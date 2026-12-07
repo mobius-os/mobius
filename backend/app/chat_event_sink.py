@@ -8,11 +8,13 @@ rather than reaching through the broader chat scheduler.
 
 import asyncio
 import copy
+import secrets
 import time
 import uuid
 from datetime import UTC, datetime
 from typing import Awaitable
 
+from app import tracing
 from app.agent_lifecycle import normalize_chat_event
 from app.broadcast import get_broadcast
 from app.chat_logging import get_logger as _get_logger
@@ -57,6 +59,7 @@ from app.agent_activity import (
   activity_from_command,
   app_tool_result_text,
   is_app_tool_call,
+  is_routine_tool,
   activity_from_result,
   activity_from_task_output,
   activity_without_receipt,
@@ -67,10 +70,9 @@ from app.agent_activity import (
 from app.peer_message import (
   peer_message_from_call, settle_peer_message,
 )
-from app.owner_card_receipts import (
-  owner_card_receipt_id as _owner_card_receipt_id,
-)
+from app.owner_card_receipts import turn_end_receipt_id as _turn_end_receipt_id
 from app.runtime_types import ChatEvent
+from app.screenshot_steps import SAVED_IMAGE_FIELD, saved_screenshot_file
 from app.secure_inputs import redact_reveal_markers
 from app.tool_edit_preview import edit_diff_sidecar_id
 
@@ -224,6 +226,7 @@ def active_sink_memory_diagnostics(*, include_payloads: bool = True) -> list[dic
 def steered_into_turn_event(
   stored_messages: list[dict],
   *,
+  pending_revision: int,
   assistant_message_id: str | None = None,
   sealed_items: list[dict] | None = None,
   next_assistant_message_id: str | None = None,
@@ -245,9 +248,13 @@ def steered_into_turn_event(
   path publishes NOTHING at arrival — the 202's own `pending_messages` is what
   keeps the accepted row visible until the cut, so there is no second channel
   reconciling the same tray.
+
+  ``pending_revision`` is the queue revision this cut committed, so the client
+  ignores any queue list read before it.
   """
   return {
     "type": "steered_into_turn",
+    "pending_revision": pending_revision,
     "messages": [
       {
         **copy.deepcopy(msg),
@@ -352,9 +359,11 @@ class ChatEventSink:
     run_token: str | None = None,
     *,
     agent_activity_binding: AgentActivityBinding = EMPTY_AGENT_ACTIVITY_BINDING,
+    provider_id: str | None = None,
   ):
     self.bc = bc
     self.chat_id = chat_id
+    self.provider_id = provider_id
     # Exact manifest-declared app commands this turn may decorate. Resolve once
     # while the caller's DB session is live; provider turns can run for hours.
     self._agent_activity_binding = agent_activity_binding
@@ -374,6 +383,8 @@ class ChatEventSink:
       run_token or f"assistant-{uuid.uuid4().hex}"
     )
     self.assistant_blocks: list = []
+    # Exact helper report for this assistant segment; not live prose.
+    self._assistant_result: tuple[str, str] | None = None
     self._activity_frontier = None
     self._activity_raw_length = 0
     self.session_id: str | None = None
@@ -410,6 +421,9 @@ class ChatEventSink:
     # only the bounded raw tail needed by protocol receipts; presentation
     # carving and persisted tool output remain independent.
     self._app_output_tails: dict[str, str] = {}
+    self._turn_end_ids: set[str] = set()
+    # Open tracing spans for this turn's tool calls, keyed by tool_use_id.
+    self._tool_spans: dict[str, object] = {}
 
   def _start_side_task(
     self,
@@ -516,6 +530,15 @@ class ChatEventSink:
     """Build a bounded transcript snapshot plus its full-text sidecars."""
     snapshot = copy.deepcopy(build_assistant_message(blocks))
     snapshot["id"] = assistant_message_id or self.assistant_message_id
+    report = self._assistant_result
+    if report is not None and report[0] == snapshot["id"]:
+      # The ordinary last text already carries most final answers. Persist a
+      # separate result only when it differs (including an explicit empty one).
+      texts = [block["content"].strip() for block in snapshot.get("blocks") or []
+               if block.get("type") == "text" and isinstance(block.get("content"), str)
+               and block["content"].strip()]
+      if not texts or texts[-1] != report[1].strip():
+        snapshot["result"] = report[1]
     stashes: list[StashThinkingTrace] = []
     for source, persisted in zip(
       [b for b in blocks if b.get("type") != "text_boundary"],
@@ -592,9 +615,14 @@ class ChatEventSink:
   def _stamp_app_activity(
     self, event: ChatEvent, *, result_content: object = None,
   ) -> None:
-    """Attach one generic app-owned activity across the tool lifecycle."""
+    """Attach one generic app-owned activity across the tool lifecycle.
+
+    A call whose owner declared the tool routine is marked once, at its start.
+    """
     if event.get("type") in ("tool_start", "tool_input"):
       if event.get("type") == "tool_start":
+        if is_routine_tool(event.get("tool"), self._agent_activity_binding):
+          event["routine"] = True
         activity = activity_from_app_tool(
           event.get("tool"), self._agent_activity_binding,
         )
@@ -723,6 +751,21 @@ class ChatEventSink:
         pm = blk.get("peer_message")
         return pm if isinstance(pm, dict) else None
     return None
+
+  def _stamp_saved_screenshot(self, event: ChatEvent) -> None:
+    """Name the chat-media file a screenshot step saved (screenshot_steps).
+
+    Read from the full result before reduction, so the step can render its
+    picture without the chat downloading that result again.
+    """
+    blk = _tool_block_for_event(self.assistant_blocks, event.get("tool_use_id"))
+    name = saved_screenshot_file(
+      blk.get("tool") if blk is not None else None,
+      event.get("content"),
+      self.chat_id,
+    )
+    if name is not None:
+      event[SAVED_IMAGE_FIELD] = name
 
   def _stamp_peer_message(self, event: ChatEvent) -> None:
     """Name a Möbius peer-network exchange on the event, in two phases.
@@ -955,8 +998,16 @@ class ChatEventSink:
         )
       return final_name
 
-  async def _resolve_uncertain_generated_files(self) -> None:
-    """Merge every late file commit before a terminal snapshot can replace it."""
+  def generated_file_commit_unresolved(self) -> bool:
+    """Whether a timed-out file commit may still land; settling decides it."""
+    return bool(self._uncertain_generated_files)
+
+  async def settle_uncertain_generated_files(self) -> None:
+    """Merge every late file commit before a terminal snapshot can replace it.
+
+    Finalize always calls this; a runner may call it earlier to learn a
+    capture's outcome while the turn can still say so.
+    """
     for path, pending in list(self._uncertain_generated_files.items()):
       final_name = await _await_ack(get_writer().submit(
         ResolveGeneratedFilePublication(chat_id=self.chat_id, path=path),
@@ -994,7 +1045,9 @@ class ChatEventSink:
 
   async def generated_file_capacity(self) -> int:
     """Return how many files can fit before performing any disk copies."""
-    if not self.chat_id:
+    # An unresolved commit may still consume a row, and a publication behind
+    # it would only leave another frozen copy. Report no room until it settles.
+    if not self.chat_id or self._uncertain_generated_files:
       return 0
     try:
       return int(await _await_ack(get_writer().submit(
@@ -1045,6 +1098,27 @@ class ChatEventSink:
         retry = RecordAgentLifecycle(values=cmd.values)
         await _await_ack(get_writer().submit(retry))
 
+  def _trace_tool_event(self, event: ChatEvent) -> None:
+    """One span per tool call: its name, duration and failure, never content."""
+    tool_use_id = event.get("tool_use_id")
+    if not isinstance(tool_use_id, str) or not tool_use_id:
+      return
+    event_type = event.get("type")
+    if event_type == "tool_start" and tool_use_id not in self._tool_spans:
+      tool = str(event.get("tool") or "unknown")
+      self._tool_spans[tool_use_id] = tracing.start_span(
+        f"tool {tool}", {"mobius.tool": tool, "mobius.chat_id": self.chat_id},
+      )
+    elif event_type == "tool_output" and event.get("output_exit_code") not in (None, 0):
+      tracing.annotate(self._tool_spans.get(tool_use_id), {"mobius.tool.failed": True})
+    elif event_type == "tool_end":
+      tracing.end_span(self._tool_spans.pop(tool_use_id, None))
+
+  def _end_open_tool_spans(self) -> None:
+    for handle in self._tool_spans.values():
+      tracing.end_span(handle, error="turn ended before the tool finished")
+    self._tool_spans.clear()
+
   def publish(self, event: ChatEvent) -> bool:
     """Publishes an ordinary event and routes any due save to the actor.
 
@@ -1063,6 +1137,13 @@ class ChatEventSink:
     not enter this ordinary broadcast-before-save path.
     """
     event_type = event.get("type")
+    if event_type == "assistant_result":
+      # Projection metadata belongs to the exact segment and goes through the
+      # normal writer snapshot, never a second user-visible text broadcast.
+      content = event.get("content")
+      if isinstance(content, str):
+        self._assistant_result = (self.assistant_message_id, content)
+      return True
     assert event_type != "question", (
       "question events must go through publish_question(), not publish()"
     )
@@ -1078,6 +1159,7 @@ class ChatEventSink:
     # live transcript surface.
     if event_type in ("tool_start", "tool_input"):
       self._stash_full_edit_diff(event)
+    self._trace_tool_event(event)
     if event_type in ("tool_start", "tool_input"):
       # A helper's parent shows what the helper is doing right now. Claude
       # names the tool on tool_start and sends its text on tool_input.
@@ -1093,7 +1175,7 @@ class ChatEventSink:
     # the carved presentation. Generic reduction establishes a missing exit
     # code first, so a failed command cannot mint successful protocol state.
     output_reduced = False
-    owner_card_receipt_id = None
+    turn_end_receipt_id = None
     if event_type == "tool_output":
       # An explicit secure-input reveal reaches the provider as a tool result,
       # but the marked envelope must not enter Möbius's live UI, transcript, or
@@ -1114,12 +1196,13 @@ class ChatEventSink:
       # Settle a peer-network exchange from the FULL result JSON before it can be
       # carved by reduction (the envelope is one object, not a tail-safe line).
       self._stamp_peer_message(event)
+      self._stamp_saved_screenshot(event)
       if (
         event.get("output_complete") is True
         and event.get("output_exit_code") in (None, 0)
       ):
-        owner_card_receipt_id = _owner_card_receipt_id(event.get("content"))
-        if owner_card_receipt_id is None and not (event.get("content") or "").strip():
+        turn_end_receipt_id = _turn_end_receipt_id(event.get("content"))
+        if turn_end_receipt_id is None and not event.get("content"):
           # A provider that streams output deltas may omit its re-aggregated
           # copy on completion (see events.py's no-clobber rule). The receipt
           # text still lives in the tool block's streamed output, and the
@@ -1128,8 +1211,15 @@ class ChatEventSink:
             self.assistant_blocks, event.get("tool_use_id"),
           )
           if blk is not None:
-            owner_card_receipt_id = _owner_card_receipt_id(blk.get("output"))
-      output_reduced = self._reduce_tool_output(event)
+            turn_end_receipt_id = _turn_end_receipt_id(blk.get("output"))
+      if event.get("output_delta") is True:
+        # One piece is not the tool's full output, so never stash it under the
+        # tool's id. The reducer keeps only a bounded tail; bound the wire too.
+        output_reduced = False
+        if isinstance(event.get("content"), str):
+          event["content"] = event["content"][-TOOL_OUTPUT_INLINE_THRESHOLD:]
+      else:
+        output_reduced = self._reduce_tool_output(event)
       if not output_reduced and event.get("output_exit_code") is None:
         exit_code = tool_output_exit_code(full_tool_output)
         if exit_code is not None:
@@ -1144,18 +1234,17 @@ class ChatEventSink:
     if event_type in ("thinking", "thinking_final"):
       self._prepare_thinking_event(event)
 
-    # The helper that creates a saved owner card is transport, not a second
-    # user-visible action.  Mark only a successful, completed receipt whose
-    # exact continuation card is already present in this turn.  That validated
-    # identity lets both the live renderer and historical projection hide the
-    # enclosing command/tool even though its result necessarily arrives AFTER
-    # the card (the clean post-receipt finish boundary above).
-    owner_card_receipt_matches = (
-      owner_card_receipt_id is not None
-      and self.has_continuation_card(owner_card_receipt_id)
-    )
-    if owner_card_receipt_matches:
-      event["owner_card_question_id"] = owner_card_receipt_id
+    # The tool that saves a key card is transport, not a second user-visible
+    # action. Mark only a successful, completed receipt whose exact key card
+    # is already present in this turn. That validated identity lets both the
+    # live renderer and historical projection hide the enclosing command/tool
+    # even though its result necessarily arrives AFTER the card.
+    if (
+      turn_end_receipt_id is not None
+      and event.get("output_exit_code") in (None, 0)
+      and self.has_key_card(turn_end_receipt_id)
+    ):
+      event["owner_card_question_id"] = turn_end_receipt_id
 
     # Accumulate the event into assistant_blocks and decide whether a
     # save is due (immediate for save-triggering types, throttled
@@ -1240,13 +1329,15 @@ class ChatEventSink:
             thinking_stashes=stashes,
           )
         )
-    if owner_card_receipt_matches:
+    if (turn_end_receipt_id is not None
+        and event.get("output_exit_code") in (None, 0)
+        and self.ends_turn(turn_end_receipt_id)):
       # A completed provider event is the first universal boundary at which the
       # result is no longer in flight. It covers MCP and command-backed helpers
       # alike, without a timer or a second transport callback. Claude's root
-      # turns have normally already ended themselves at the card (its runner's
+      # turns have normally already ended themselves there (its runner's
       # PostToolUse hook), in which case this is a no-op claim.
-      self._request_finish_turn_after_owner_card(owner_card_receipt_id)
+      self._request_finish_turn_after_owner_card(turn_end_receipt_id)
     return True
 
   async def finalize(
@@ -1275,13 +1366,14 @@ class ChatEventSink:
     The error block shape matches the renderer's "error" branch (see
     reconcile_interrupted_chats and MsgContent.jsx: keyed on block["message"]).
     """
+    self._end_open_tool_spans()
     if not (self.chat_id and self.run_token):
       return
     # A timed-out RecordGeneratedFile may still be ahead of us in the same
     # FIFO writer. Resolve it before Finalize can replace its atomic live
     # snapshot with this sink's file-less in-memory state. If the writer is
     # still unavailable, let the terminal barrier fail closed instead.
-    await self._resolve_uncertain_generated_files()
+    await self.settle_uncertain_generated_files()
     await self._flush_lifecycle()
     # An app activity deferred to a background task whose task_done never reached us
     # (turn stopped, provider suppressed the terminal frame) must not persist
@@ -1294,6 +1386,11 @@ class ChatEventSink:
       if self._last_error:
         # Synthesize an error block so the failure is durable in the transcript.
         blocks = [{"type": "error", "message": self._last_error}]
+      elif (self._assistant_result is not None
+            and self._assistant_result[0] == self.assistant_message_id
+            and self._assistant_result[1]):
+        # A provider report without renderable prose is still a real answer.
+        blocks = [{"type": "text", "content": self._assistant_result[1]}]
       elif getattr(self, "_lost_reply_marker", False):
         # Defense-in-depth: a normally-owned run reached a CLEAN provider
         # terminal but produced zero renderable content (a Claude synthetic-
@@ -1418,12 +1515,17 @@ class ChatEventSink:
           self._publish_activity_frontier()
           raise
       user_msgs = user_msg if isinstance(user_msg, list) else [user_msg]
+      from app.chat_steering import active_model_for_chat
       ack = get_writer().submit(
         AppendSteeredUserMessage(
           chat_id=self.chat_id,
           run_token="",
           user_msgs=user_msgs,
           consume_pending_cids=consume_pending_cids,
+          active_model=(
+            active_model_for_chat(self.chat_id, self.provider_id)
+            if self.provider_id else None
+          ),
         )
       )
       return await _await_ack(ack)
@@ -1451,6 +1553,7 @@ class ChatEventSink:
     try:
       self.bc.publish(steered_into_turn_event(
         stored_messages,
+        pending_revision=stored_result["pending_revision"],
         assistant_message_id=sealed_message_id,
         sealed_items=sealed_items,
         next_assistant_message_id=self.assistant_message_id,
@@ -1562,35 +1665,36 @@ class ChatEventSink:
     # Committed durably — now (and only now) show the card.
     self._publish_activity_frontier()
     self.bc.publish(event)
-    # A continuation card is terminal, but this save path is still inside the
-    # provider's tool call: ending the turn here would reject that in-flight
-    # call before its successful receipt reaches the tool. The turn ends at the
-    # next boundary instead — for Claude in the PostToolUse hook that sees the
-    # receipt, otherwise in `publish()` on the matching completed tool result.
-    # Committing the card here is what makes `has_continuation_card` true by
-    # the time either boundary asks.
+    # A key card (routes/key_requests.py) is saved inside the provider's tool
+    # call: ending the turn here would reject that in-flight call before its
+    # receipt reaches the tool. The turn ends at the next boundary instead —
+    # for Claude in the PostToolUse hook that sees the receipt, for Codex in
+    # its turn-end rendezvous, otherwise in `publish()` on the matching
+    # completed tool result. Committing the card here is what makes
+    # `has_key_card` true by the time either boundary asks.
     # The card is persisted: record the save time so a subsequent throttled
     # snapshot in publish() doesn't redundantly re-commit the same state
     # immediately after.
     self._last_save = time.monotonic()
 
   def _request_finish_turn_after_owner_card(self, question_id: str) -> None:
-    """Claim the clean card end synchronously, then signal it asynchronously.
+    """Claim the clean turn end synchronously, then signal it asynchronously.
 
-    The provider-neutral card-end signal. A runner that already ended its own
-    turn at the card (Claude's root agents do, before the receipt ever reaches
-    the model) reports the end already owned and nothing more happens here.
+    The provider-neutral turn-end signal for a recorded helper question or a
+    saved key card. A runner that already ended its own turn there (Claude's
+    root agents do, before the receipt ever reaches the model) reports the end
+    already owned and nothing more happens here.
 
-    Validate the exact continuation card against this sink's live transcript
-    before touching a runner. The provider's ownership marker must be set in
-    this same callback: its terminal event can already be queued behind the
+    Validate that this turn recorded the exact receipt before touching a
+    runner. The provider's ownership marker must be set in this same
+    callback: its terminal event can already be queued behind the
     completed tool result, so deferring the whole request to a task races that
     terminal and can leak its raw interruption error. Only the actual provider
-    interrupt runs as a side task. Native provider questions have no
-    continuation marker and are never cut here.
+    interrupt runs as a side task. Native provider questions record no
+    receipt and are never cut here.
     """
-    if not self.has_continuation_card(question_id):
-      raise ValueError("Continuation owner-input card is not current for this turn.")
+    if not self.ends_turn(question_id):
+      raise ValueError("Turn-end receipt is not current for this turn.")
     from app.runner_registry import registry
     for handle in registry.get_handles(self.chat_id):
       begin = getattr(handle, "begin_finish_after_owner_card", None)
@@ -1613,17 +1717,31 @@ class ChatEventSink:
           warn=True,
         )
 
-  def has_continuation_card(self, question_id: str) -> bool:
-    """Whether this turn saved exactly this continuation owner-input card.
+  def record_turn_end(self) -> str:
+    """Name a recorded turn-ending result so this turn's end hook honors it."""
+    receipt_id = secrets.token_urlsafe(12)
+    self._turn_end_ids.add(receipt_id)
+    return receipt_id
 
-    Claude's card-end hook asks before it refuses to continue the agent loop,
-    so an arbitrary receipt-shaped tool result — an old card re-printed, a
-    child agent's receipt quoted in a Task summary — can never end a turn.
+  def ends_turn(self, receipt_id: str) -> bool:
+    """Whether this turn produced this turn-ending receipt: a helper's
+    question to its parent, or a key card it saved.
+
+    Claude's card-end hook and Codex's turn-end route ask before ending the
+    turn, so an arbitrary receipt-shaped tool result — an old receipt
+    re-printed, a child agent's receipt quoted in a Task summary — can never
+    end a turn. Owner-input requests never end a turn.
     """
+    return receipt_id in self._turn_end_ids or self.has_key_card(receipt_id)
+
+  def has_key_card(self, question_id: str) -> bool:
+    """Whether this turn saved exactly this key card (`request_key`), the one
+    owner card saved mid-turn."""
     return any(
       block.get("type") == "question"
       and block.get("question_id") == question_id
       and block.get("response_mode") == "continuation"
+      and isinstance(block.get("key_request"), dict)
       for block in self.assistant_blocks
     )
 
@@ -1648,12 +1766,18 @@ async def commit_steer_cut(
     return await commit(user_msg, consume_pending_cids)
 
   user_msgs = user_msg if isinstance(user_msg, list) else [user_msg]
+  from app.runner_registry import RunnerKind, registry
+  handles = [handle for kind in (RunnerKind.CLAUDE_SDK, RunnerKind.CODEX_SDK)
+             if (handle := registry.get_handle(chat_id, kind)) is not None]
   ack = get_writer().submit(
     AppendSteeredUserMessage(
       chat_id=chat_id,
       run_token="",
       user_msgs=user_msgs,
       consume_pending_cids=consume_pending_cids,
+      # Out-of-band fallback has no owning sink/provider; fail closed if two
+      # stale cross-provider handles coexist rather than guess a model.
+      active_model=getattr(handles[0], "model", None) if len(handles) == 1 else None,
     )
   )
   stored_result = await _await_ack(ack)
@@ -1663,7 +1787,9 @@ async def commit_steer_cut(
     if not isinstance(stored_messages, list) or not stored_messages:
       stored_messages = user_msgs
     try:
-      raw_bc.publish(steered_into_turn_event(stored_messages))
+      raw_bc.publish(steered_into_turn_event(
+        stored_messages, pending_revision=stored_result["pending_revision"],
+      ))
     except Exception:
       _get_logger().exception(
         "publishing the fallback steer cut failed chat_id=%s; the split "

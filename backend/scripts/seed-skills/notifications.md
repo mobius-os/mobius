@@ -1,6 +1,6 @@
 # Notifications
 
-When and how to send push notifications, why saved question cards need no push from you, and the rule against ever executing an outbound-channel script live. This file is the source of truth for notification policy. `Read` it before sending a push or writing a script that does.
+When and how to send push notifications, why owner requests need no push from you, and the rule against ever executing an outbound-channel script live. This file is the source of truth for notification policy. `Read` it before sending a push or writing a script that does.
 
 Send push notifications for meaningful events — not routine confirmations. If the partner has the chat open, the notify endpoint suppresses the push itself; no guard needed on your side.
 
@@ -9,8 +9,9 @@ Send push notifications for meaningful events — not routine confirmations. If 
 ## When to notify
 
 - A long-running task finishes (app built, data imported).
-- Something needs the partner's attention that no saved card covers (an error,
-  for example). A question goes on a card, which notifies by itself.
+- Something needs the partner's attention that no owner request covers (an
+  error, for example). A question is an owner request, which notifies by
+  itself.
 - The partner explicitly asks to be notified.
 
 ---
@@ -28,23 +29,34 @@ item or when a completed item should be visible now.
 - When the partner may be away, also send a push with the deep link: the push is
   the durable "look at this later" channel and `open_item` is the instant one.
 
+Kind `settings` takes the partner to Settings instead, focused on a section:
+`ai-providers` (connecting Claude, Codex or Möbius), `background-agents`,
+`github`, or `models`; omit the id for Settings itself. It opens in the
+foreground, so use it when they asked to see it or accepted your offer to open
+it. Opening only navigates: signing in, entering credentials, disconnecting and
+every other change there stay the partner's own taps, so say what to tap rather
+than implying it is done. The matching push target is `/shell/?settings=SECTION`.
+
 ---
 
-## Saved owner-input cards notify for you
+## Owner requests notify for you
 
-When you save a `request_question`, `request_approval`, `request_restart`, or
-sealed secure-input card, Möbius sends the owner one "Möbius needs your answer"
-notification for that card. Its tap opens this chat at the open question, and it
-stays quiet while the owner is already watching the chat. Do not call
-`notify_owner` for a card: a second push would only duplicate it. Asking in
-prose without a card sends nothing and is not a way to wait for the owner.
+Requests recorded with `owner_input` (questions, approvals, restarts and secure
+input) are shown to the owner when the turn ends, and Möbius sends one
+"Möbius needs your answer" notification for a request, or a revision of one,
+they have not been shown before. A background or scheduled run that ends with
+the same open requests sends nothing new. Its tap opens this chat at its
+requests, and it stays quiet while the owner is already watching the chat. Do
+not call `notify_owner` for a request: a second push would only duplicate it. Asking in
+prose without a request sends nothing and is not a way to wait for the owner.
 
 ---
 
 ## Sending one
 
 Call `notify_owner` with `title` and `body`. It defaults `target` to this chat;
-pass `/shell/?app=APP_ID` to open an app, and up to two `actions`
+pass `/shell/?app=APP_ID` to open an app or `/shell/?settings=SECTION` for a
+Settings section, and up to two `actions`
 (`{action, title, target}`, e.g. `open_app` and `open_chat`).
 
 Optional `tag` (1-128 chars of `A-Z a-z 0-9 _ . : -`, the same shape as a

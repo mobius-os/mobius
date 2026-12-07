@@ -1,6 +1,5 @@
 """Artifact persistence and public-site ownership for installed apps."""
 
-import asyncio
 import html
 import logging
 import mimetypes
@@ -15,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app import fs_locks, storage_io
+from app import fs_locks, settled, storage_io
 from app.artifact_data import (
   ArtifactDataError,
   MAX_ARTIFACT_KEYS,
@@ -35,7 +34,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.deps import (
   Principal, get_principal, reject_cross_site,
-  require_nondelegated_owner_control,
+  require_installation_owner_control,
 )
 from app.publication import (
   InvalidPublicationRegistry,
@@ -201,7 +200,7 @@ async def _revoke_publish_token(
     if not target.exists():
       continue
     try:
-      await asyncio.to_thread(shutil.rmtree, target)
+      await settled.run_settled(shutil.rmtree, target)
     except OSError as exc:
       log.warning("revoked token %s cleanup failed for %s: %s",
                   token, target, exc)
@@ -549,7 +548,9 @@ async def publish_app_site(
   stable per project (kept in the project's build/ dir) so re-publishing
   updates the SAME URL. Owner or the app's own token only.
   """
-  require_nondelegated_owner_control(principal)
+  # A public URL outlives a guest's grant, so guest lineage is refused on
+  # every bearer, including an app token minted from a guest's session.
+  require_installation_owner_control(principal)
   if principal.app_id is not None and principal.app_id != app_id:
     raise HTTPException(403, "An app may only publish its own site.")
   project_id = (body.project_id or "").strip() or None
@@ -619,7 +620,7 @@ async def publish_app_site(
     promoted = False
     preserve_stage = False
     try:
-      await asyncio.to_thread(_snapshot)
+      await settled.run_settled(_snapshot)
       # Keep the exchange itself on this task so cancellation cannot leave the
       # thread committing a swap after ``promoted`` incorrectly stayed false.
       atomic_promote_directory(stage, destination)
@@ -638,7 +639,7 @@ async def publish_app_site(
           pass
       if promoted and record.state == "staged":
         try:
-          await asyncio.to_thread(shutil.rmtree, destination)
+          await settled.run_settled(shutil.rmtree, destination)
         except OSError:
           pass
       elif promoted and republishing:
@@ -665,7 +666,7 @@ async def publish_app_site(
     finally:
       if not preserve_stage and stage.exists() and not stage.is_symlink():
         try:
-          await asyncio.to_thread(shutil.rmtree, stage)
+          await settled.run_settled(shutil.rmtree, stage)
         except OSError:
           pass
   return {
@@ -683,7 +684,9 @@ async def unpublish_app_site(
   principal: Principal = Depends(get_principal),
 ):
   """Revoke a published URL permanently, then remove its snapshot and hint."""
-  require_nondelegated_owner_control(principal)
+  # A public URL outlives a guest's grant, so guest lineage is refused on
+  # every bearer, including an app token minted from a guest's session.
+  require_installation_owner_control(principal)
   if principal.app_id is not None and principal.app_id != app_id:
     raise HTTPException(403, "An app may only unpublish its own site.")
   if project_id and not _PUBLISH_PROJECT_RE.match(project_id):

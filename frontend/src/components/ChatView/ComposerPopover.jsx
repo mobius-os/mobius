@@ -37,7 +37,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ChevronDown,
   Code,
   FileDocument,
   InfoCircle,
@@ -47,6 +46,7 @@ import ChatAgentNetwork from './ChatAgentNetwork.jsx'
 import BrainUsageIcon from './BrainUsageIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
 import ChatSettingsPanel from './ChatSettingsPanel.jsx'
+import { providerSetupHandlers } from './ModelPickerRow.jsx'
 import ArtifactPickerSection from './ArtifactPickerSection.jsx'
 import {
   chatArtifactPickerItems,
@@ -57,10 +57,9 @@ import { chatAppArtifactQueries, chatQueries } from '../../hooks/queries.js'
 import { measurePopoverMaxHeight } from './composerPopoverHeight.js'
 import { focusComposerElement } from './composerFocusPolicy.js'
 import useModelSelectionPopover from './hooks/useModelSelectionPopover.js'
-import useScrollActivity from './hooks/useScrollActivity.js'
 import useComposerPopoverClose from './hooks/useComposerPopoverClose.js'
 import { resolvedChatSettings } from './modelSelectionPolicy.js'
-import { compactChangesSummary } from './chatChangesLifecycle.js'
+import { compactChangesSummary } from './chatChanges.js'
 import {
   appArtifactAttentionDecision,
   appArtifactTouchKey,
@@ -71,13 +70,7 @@ import {
   appTouchCursorsForBrainOpen,
 } from './chatAppArtifactAcknowledgement.js'
 import { formatUsageMenuText } from './chatUsageFormat.js'
-import {
-  changesAttentionCursor,
-  hasUnseenChangesAttention,
-  readSeenChangesAttention,
-  writeSeenChangesAttention,
-} from './brainChangesAttention.js'
-import { useChatChangesOverview } from './useChatChangesOverview.js'
+import { useChatChanges } from './useChatChanges.js'
 import './ChatWork.css'
 
 export default function ComposerPopover({
@@ -86,6 +79,7 @@ export default function ComposerPopover({
   chatReady = true,
   onAttachClick,
   onChangeChatInfo,
+  onOpenProviderSettings,
   // Live-derived in the parent: `chatInfo.has_assistant_turns` is
   // set once on mount and never refreshed when the running turn
   // finishes. Without the live override, cross-provider picks would
@@ -138,11 +132,10 @@ export default function ComposerPopover({
     modelSelectionRequest,
     composerInputRef,
   )
-  useScrollActivity(panelRef, open)
   const usageQuery = chatQueries.usage.useQuery(chatId, {
     enabled: Boolean(open && !embedded && chatReady && chatId && onOpenUsage),
   })
-  const usageSummary = formatUsageMenuText(usageQuery.data?.totals)
+  const usageSummary = formatUsageMenuText(usageQuery.data?.totals, usageQuery.data?.coverage)
   const artifactsQuery = useQuery({
     queryKey: [
       'chat-work-artifacts',
@@ -155,50 +148,24 @@ export default function ComposerPopover({
       chatId,
       { signal, request: apiFetch, relatedApps: appArtifacts },
     ),
-    enabled: Boolean(open && !embedded && chatReady && artifactsAppId && chatId),
-    staleTime: 0,
+    // Load with the chat, not with the menu: opening the picker should not
+    // insert artifacts after the rest of the menu has already painted.
+    enabled: Boolean(!embedded && chatReady && artifactsAppId && chatId),
+    staleTime: 30_000,
   })
-  const changesOverview = useChatChangesOverview(chatId, initialChangeEntries, {
-    // This compact query previously stayed live through the persistent review
-    // card. Keep it live here after removing that card so the existing Brain
-    // button can carry one geometry-free attention dot for Changes.
-    enabled: Boolean(!embedded && chatReady && chatId),
+  // Changes is informational, so its summary is read only while the menu
+  // that shows it is open.
+  const changes = useChatChanges(chatId, initialChangeEntries, {
+    enabled: Boolean(open && !embedded && chatReady && chatId),
   })
   const chatArtifacts = artifactsQuery.data || []
   const artifactItems = chatArtifactPickerItems(appArtifacts, chatArtifacts)
-  const latestArtifact = artifactItems[0] || null
-  const otherArtifacts = artifactItems.slice(1)
   const [artifactsExpanded, setArtifactsExpanded] = useState(false)
   const [iconDropQueue, setIconDropQueue] = useState([])
   const artifactTouchesRef = useRef(null)
   const unseenArtifactCount = unseenAppArtifactCount(appArtifacts)
-  const changesNeedOwner = Boolean(
-    changesOverview.lifecycleAvailable
-    && (Number(changesOverview.counts?.attention || 0) > 0
-      || changesOverview.workState === 'attention'),
-  )
-  const currentChangesCursor = changesAttentionCursor(changesOverview)
-  const currentChatKey = String(chatId || '')
-  const [seenChangesState, setSeenChangesState] = useState(() => ({
-    chatKey: currentChatKey,
-    cursor: readSeenChangesAttention(chatId),
-  }))
-  const seenChangesCursor = seenChangesState.chatKey === currentChatKey
-    ? seenChangesState.cursor
-    : readSeenChangesAttention(chatId)
-  const unseenChangesAttention = hasUnseenChangesAttention(
-    currentChangesCursor,
-    seenChangesCursor,
-  )
-  const hasUnseenBrainActivity = unseenArtifactCount > 0 || unseenChangesAttention
+  const hasUnseenBrainActivity = unseenArtifactCount > 0
   const iconDropApp = iconDropQueue[0] || null
-
-  useEffect(() => {
-    setSeenChangesState({
-      chatKey: currentChatKey,
-      cursor: readSeenChangesAttention(chatId),
-    })
-  }, [chatId, currentChatKey])
 
   useEffect(() => {
     if (!appArtifactsReady) {
@@ -399,13 +366,6 @@ export default function ComposerPopover({
       wasInputFocusedRef.current = wasFocused
       setIconDropQueue([])
       acknowledgeUnseenAppUpdates(appTouches)
-      if (currentChangesCursor) {
-        writeSeenChangesAttention(chatId, currentChangesCursor)
-        setSeenChangesState({
-          chatKey: currentChatKey,
-          cursor: currentChangesCursor,
-        })
-      }
     }
     setOpen(current => !current)
     if (!wasFocused && el) {
@@ -448,7 +408,6 @@ export default function ComposerPopover({
           unseenArtifactCount > 0
             ? `${unseenArtifactCount} app ${unseenArtifactCount === 1 ? 'update' : 'updates'} available.`
             : '',
-          unseenChangesAttention ? 'Changes need attention.' : '',
         ].filter(Boolean).join(' ')}
         aria-haspopup="dialog"
         aria-expanded={open}
@@ -491,7 +450,7 @@ export default function ComposerPopover({
               </button>
             )}
           </div>
-          {!embedded && artifactsAppId && artifactsQuery.isError && !latestArtifact && (
+          {!embedded && artifactsAppId && artifactsQuery.isError && !artifactItems.length && (
             <div className="composer-popover__section composer-popover__section--artifacts">
               <button
                 type="button"
@@ -508,15 +467,12 @@ export default function ComposerPopover({
               </button>
             </div>
           )}
-          {!embedded && latestArtifact && (
+          {!embedded && artifactItems.length > 0 && (
             <ArtifactPickerSection
-              latestArtifact={latestArtifact}
-              otherArtifacts={otherArtifacts}
+              artifacts={artifactItems}
               expanded={artifactsExpanded}
               onToggle={() => setArtifactsExpanded(value => !value)}
               onOpenArtifact={handleOpenArtifactItem}
-              documentIcon={<FileDocument width={18} height={18} />}
-              disclosureIcon={<ChevronDown width={15} height={15} aria-hidden="true" />}
             />
           )}
           {chatReady && chatInfo && chatId && (
@@ -532,6 +488,12 @@ export default function ComposerPopover({
                 autoResumeError={autoResumeError}
                 onAutoResumeChange={onAutoResumeChange}
                 onChange={onChangeChatInfo}
+                {...providerSetupHandlers({
+                  embedded,
+                  onOpenProviderSettings,
+                  onOpenApp: onOpenAppArtifact,
+                  close: () => setOpen(false),
+                })}
                 providerSwitchState={providerSwitchState}
                 settingsSaveTailRef={settingsSaveTailRef}
                 providerUsage={providerUsage}
@@ -551,16 +513,11 @@ export default function ComposerPopover({
                 <span className="composer-popover__row-main">
                   <span className="composer-popover__row-title-line">
                     <span className="composer-popover__row-title">Changes</span>
-                    {changesNeedOwner && (
-                      <span className="composer-popover__row-attention">
-                        Needs you
-                      </span>
-                    )}
                   </span>
                   <span className="composer-popover__row-sub">
-                    {changesOverview.loading && !changesOverview.hasWork
-                      ? 'Checking this chat’s work…'
-                      : compactChangesSummary(changesOverview)}
+                    {changes.loading && changes.files.length === 0
+                      ? 'Checking this chat’s edits…'
+                      : compactChangesSummary(changes)}
                   </span>
                 </span>
               </button>
@@ -583,7 +540,7 @@ export default function ComposerPopover({
                   <span className="composer-popover__row-sub">
                     {usageQuery.isLoading
                       ? 'Checking this chat’s usage…'
-                      : (usageSummary || '0 in · 0 out · 0 cache · $0.00')}
+                      : (usageSummary || 'No usage yet')}
                   </span>
                 </span>
               </button>

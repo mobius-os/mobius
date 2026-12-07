@@ -91,7 +91,7 @@ test('gesture scroll frames defer anchor, spacer, and persistence work until set
     /addEventListener\('scrollend', settleReaderScroll/,
     'native scrollend should complete the same settlement path early',
   )
-  assert.match(hotPath, /atBottom:\s*distanceToBottom\s*<=\s*FOLLOW_STICK_BAND_PX/,
+  assert.match(hotPath, /atBottom:\s*distanceToBottom\s*<=\s*followStickBand\(\)/,
     'the intent reducer must latch the follow-stick band, not a pixel-exact tail')
   assert.match(hotPath, /readerScrollEscapeDirection\(/,
     'directionless native scrollbar movement must update the escape latch')
@@ -231,7 +231,7 @@ test('automatic geometry owners and newer semantic actions share reader authorit
   )
   assert.ok(
     paginationPath.indexOf('flushSync(() =>')
-      < paginationPath.indexOf('restorePaginationPrepend(paginationAnchor)'),
+      < paginationPath.indexOf('restorePaginationPrepend(anchor)'),
     'pagination must restore the captured coordinate in the same task after commit',
   )
   assert.ok(

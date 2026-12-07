@@ -83,8 +83,10 @@ describe('.md-image-frame reserves height before image decode', () => {
   })
 
   test('frame width can shrink from first-layout image dimensions', () => {
-    assert.match(body, /width:\s*min\(100%,\s*var\(--md-image-fit-width/,
-      'portrait screenshots must shrink the frame width instead of showing side letterboxes')
+    assert.match(body, /width:\s*var\(--md-image-fit-width/,
+      'server dimensions must set the preferred width before image bytes arrive')
+    assert.match(body, /max-width:\s*100%/,
+      'the definite preferred width must still shrink to its containing column')
   })
 
   test('frame background is transparent so any remaining containment blends into chat', () => {
@@ -137,15 +139,19 @@ describe('ExpandableImage reserves the frame BEFORE the token resolves (lever 3)
       'the <img> must render only once previewSrc is ready, inside an always-present frame')
     assert.match(src, /src=\{previewSrc\}/,
       'the transcript must fetch the derivative rather than the full original')
-    assert.match(src, /<ImageLightbox\s+src=\{resolvedSrc\}/,
+    // The viewer has its own address (a fresh token for the full original), so
+    // opening never rewrites the preview's URL behind it.
+    assert.match(src, /<ImageLightbox\s+src=\{viewerSrc\}/,
       'opening an image must still hand the full original to the lightbox')
+    assert.match(src, /refreshedImageSrc\(\s*href\s*,\s*resolvedSrc\s*\)[\s\S]{0,120}setViewerSrc\(\s*src\s*\)/,
+      'the viewer address is the refreshed full original, never the derived preview')
   })
 
   test('seeds first-paint aspect ratio from response metadata', () => {
     assert.match(src, /imageDimensionsForHref/,
       'server-read dimensions must seed --md-image-ratio on the first paint')
     assert.match(src, /imageVarsFromDims/)
-    assert.doesNotMatch(src, /naturalWidth|naturalHeight|onLoad=/,
+    assert.doesNotMatch(src, /naturalWidth|naturalHeight/,
       'image decode must never revise frame geometry')
   })
 

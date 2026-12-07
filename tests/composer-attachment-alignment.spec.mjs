@@ -1,3 +1,4 @@
+import { expectComposerValue } from './_composer.mjs'
 /** Attachments grow above the composer without moving its text or action. */
 import { test, expect } from '@playwright/test'
 import { attachCleanup, createTaggedChat } from './_chatTracker.mjs'
@@ -41,7 +42,7 @@ for (const viewport of [{ width: 1512, height: 911 }, { width: 390, height: 844 
         return stable
       }).toBe(true)
 
-      await painted.locator('input[type="file"]').setInputFiles({
+      await painted.locator('input[data-attach="composer"]').setInputFiles({
         name: 'alignment.svg',
         mimeType: 'image/svg+xml',
         buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="#8364f0"/></svg>'),
@@ -50,13 +51,13 @@ for (const viewport of [{ width: 1512, height: 911 }, { width: 390, height: 844 
       await expect(remove).toBeVisible()
       await expect(painted.locator('.chat__attach-card-spin')).toHaveCount(0)
       await expect.poll(geometry).toEqual(before)
-      await expect(composer).toHaveValue(draft)
+      await expectComposerValue(composer, draft)
       await expect(composer).toBeFocused()
 
       await remove.click()
       await expect(remove).toHaveCount(0)
       await expect.poll(geometry).toEqual(before)
-      await expect(composer).toHaveValue(draft)
+      await expectComposerValue(composer, draft)
       await expect(composer).toBeFocused()
     })
   }
@@ -71,7 +72,7 @@ for (const viewport of [{ width: 1512, height: 911 }, { width: 390, height: 844 
     const painted = page.locator('[data-chat-surface="painted"]')
     const composer = painted.getByRole('textbox', { name: 'Message Möbius…' })
     await expect(composer).toBeVisible()
-    await painted.locator('input[type="file"]').setInputFiles({
+    await painted.locator('input[data-attach="composer"]').setInputFiles({
       name: 'alignment.svg',
       mimeType: 'image/svg+xml',
       buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="#8364f0"/></svg>'),
@@ -97,7 +98,7 @@ for (const viewport of [{ width: 1512, height: 911 }, { width: 390, height: 844 
         await expect(painted.locator('.chat__pill')).not.toHaveAttribute('data-composer-tall')
       }
       await expect.poll(horizontalGeometry).toEqual(before)
-      await expect(composer).toHaveValue(draft)
+      await expectComposerValue(composer, draft)
       await expect(composer).toBeFocused()
     }
   })

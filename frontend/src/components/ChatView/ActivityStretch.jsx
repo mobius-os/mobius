@@ -7,6 +7,7 @@ import {
   activityDisplayState,
   activityMemoSig,
   activityCollapsedLabel,
+  activityHeadlineTools,
   activitySummaryTools,
   thoughtDurationLabel,
 } from './groupBlocks.js'
@@ -21,7 +22,7 @@ import { useThinkingTrace } from './useThinkingTrace.js'
 import { useDisclosureState } from './disclosureState.js'
 import { mergePositionedActivityEntries } from './activityPosition.js'
 import { restartCardActivityEntries } from './streamReducers.js'
-import HelperResultCard, { HelperRow } from './HelperResultCard.jsx'
+import HelperResultCard from './HelperResultCard.jsx'
 import { isWorkingHelper } from './workingHelper.js'
 import { helperLaunches } from './helperLaunches.js'
 
@@ -152,7 +153,7 @@ function SingleActivity({
     )
   }
   if (item.type === 'helper_result') {
-    return <HelperResultCard event={item} chatId={chatId} onInternalNav={onInternalNav} />
+    return <HelperResultCard event={item} chatId={chatId} />
   }
   return (
     <ToolBlock
@@ -237,7 +238,7 @@ function GroupedActivityStretch({
   // The line's glyph matches its LEADING label word: the currently-running
   // tool's activity while one runs (toolGroupSummary leads with it), else the
   // first-seen activity (the past-tense sentence leads with that).
-  const summaryTools = activitySummaryTools(entries)
+  const summaryTools = activityHeadlineTools(entries)
   const leadTool = [...summaryTools].reverse().find(tool => tool.status === 'running')
     || summaryTools[0]
   const leadToolIcon = toolActivityIcon(effectiveToolName(leadTool))
@@ -290,7 +291,8 @@ function GroupedActivityStretch({
       toolCount: Number.isInteger(summaryToolCount)
         ? summaryToolCount
         : tools.length,
-      thinkingOnly: tools.length === 0,
+      // Reasoning that a routine save joined still reads as reasoning.
+      thinkingOnly: summaryTools.length === 0,
     }
   }, [sig, summaryToolCount]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -432,11 +434,10 @@ function GroupedActivityStretch({
           const launched = launches.rowAt.get(item)
           if (launched) {
             return (
-              <HelperRow
+              <HelperResultCard
                 key={assistantBlockKey(item, idx)}
                 event={launched}
                 chatId={chatId}
-                onInternalNav={onInternalNav}
               />
             )
           }
@@ -448,7 +449,6 @@ function GroupedActivityStretch({
                 key={assistantBlockKey(item, idx)}
                 subagent={item.subagent}
                 chatId={chatId}
-                onInternalNav={onInternalNav}
               />
             )
           }
@@ -458,7 +458,6 @@ function GroupedActivityStretch({
                 key={item.activityId || item.id || idx}
                 event={item}
                 chatId={chatId}
-                onInternalNav={onInternalNav}
               />
             )
           }

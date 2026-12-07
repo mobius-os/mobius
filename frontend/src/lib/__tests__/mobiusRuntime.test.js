@@ -113,6 +113,57 @@ test('a probed reachability verdict outranks later raw browser events', async (t
   await new Promise(resolve => setTimeout(resolve, 0))
 })
 
+test('init seeds the frame verdict its host kept before the runtime listened', async (t) => {
+  const names = ['navigator', 'window', 'document', 'indexedDB']
+  const originals = names.map(name => Object.getOwnPropertyDescriptor(globalThis, name))
+  t.after(() => names.forEach((name, i) => {
+    if (originals[i]) Object.defineProperty(globalThis, name, originals[i])
+    else delete globalThis[name]
+  }))
+  const messageHandlers = []
+  const shellWindow = {}
+  const define = (name, value) => Object.defineProperty(globalThis, name, {
+    configurable: true, value,
+  })
+  define('navigator', { onLine: true })
+  define('window', {
+    location: { origin: 'https://mobius.test' },
+    parent: shellWindow,
+    addEventListener(type, callback) {
+      if (type === 'message') messageHandlers.push(callback)
+    },
+    removeEventListener() {},
+  })
+  define('document', {
+    hidden: false,
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
+  })
+  define('indexedDB', new IDBFactory())
+
+  const runtime = await import(
+    `../../../public/mobius-runtime.js?frame-visibility=${Date.now()}`
+  )
+  // app-frame.html received AppCanvas's load-time hide before this module ran.
+  const api = runtime.init({ appId: 998, getToken: async () => null, frameVisible: false })
+  const seen = []
+  api.onVisibilityChange(v => seen.push(v))
+  assert.equal(api.visible, false)
+  for (const callback of messageHandlers) {
+    callback({
+      source: shellWindow,
+      data: { type: 'moebius:frame-visibility', visible: true },
+    })
+  }
+  assert.equal(api.visible, true)
+  assert.deepEqual(seen, [false, true])
+  await api.storage.pendingCount()
+  await api.storage._drain()
+  api.storage._destroy()
+  await new Promise(resolve => setTimeout(resolve, 0))
+})
+
 test('no pending op → fallback stands (the cached/server value)', () => {
   assert.deepEqual(overlayPending([], 'hi.json', SERVER), SERVER)
   assert.deepEqual(overlayPending([put('other.json', QUEUED)], 'hi.json', SERVER), SERVER)
@@ -190,6 +241,13 @@ test('app chat metadata body exposes owner visibility only on create', () => {
   assert.deepEqual(appChatMetadataBody({ ownerVisible: true }), {})
 })
 
+test('app chat metadata preserves an explicit effort without inventing a default', () => {
+  assert.deepEqual(appChatMetadataBody({ effort: 'high' }), { effort: 'high' })
+  assert.deepEqual(appChatMetadataBody({ effort: 'low' }, { includeProvider: false }), { effort: 'low' })
+  assert.deepEqual(appChatMetadataBody({ effort: null }), { effort: null })
+  assert.equal(Object.hasOwn(appChatMetadataBody({ model: 'chosen-model' }), 'effort'), false)
+})
+
 test('chat.start creates one owner-visible app chat and submits its first turn', async () => {
   const previousFetch = globalThis.fetch
   const calls = []
@@ -261,6 +319,9 @@ test('chat.start admits a scoped first turn atomically and exposes reuse', async
     const result = await chat.start({
       title: 'Fix and review contribution',
       draft: 'Review the exact prepared head.',
+      provider: 'claude',
+      model: 'chosen-model',
+      effort: 'high',
       scope: 'contribute-review:exact-head',
       scopeLabel: 'Fix and review contribution',
     })
@@ -275,12 +336,67 @@ test('chat.start admits a scoped first turn atomically and exposes reuse', async
     assert.equal(calls[0].url, '/api/app-chats/start')
     const body = JSON.parse(calls[0].init.body)
     assert.equal(body.title, 'Fix and review contribution')
+    assert.equal(body.provider, 'claude')
+    assert.equal(body.model, 'chosen-model')
+    assert.equal(body.effort, 'high')
     assert.equal(body.scope, 'contribute-review:exact-head')
     assert.equal(body.scope_label, 'Fix and review contribution')
     assert.equal(body.owner_visible, true)
     assert.equal(body.content, 'Review the exact prepared head.')
     assert.equal(typeof body.cid, 'string')
     assert.equal(typeof body.timezone, 'string')
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('chat.start keeps a terminal scoped refusal code instead of retrying work', async () => {
+  const previousFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url, init })
+    return new Response(JSON.stringify({
+      detail: { code: 'scope_cancelled', chat_id: 'cancelled-chat', message: 'cancelled' },
+    }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+  }
+  try {
+    const chat = makeChat({ appId: 80, getToken: async () => 'app-token', storage: null })
+    await assert.rejects(
+      chat.start({ draft: 'Prepare it.', scope: 'contribute-cycle:lost' }),
+      (error) => {
+        assert.match(error.message, /scoped start failed \(409\)/)
+        assert.equal(error.code, 'scope_cancelled')
+        assert.equal(error.chatId, 'cancelled-chat')
+        assert.equal(error.status, 409)
+        return true
+      },
+    )
+    assert.deepEqual(calls.map(call => call.url), ['/api/app-chats/start'])
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('chat.cancelStart fences one exact scope and returns its definitive outcome', async () => {
+  const previousFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url, init })
+    return new Response(JSON.stringify({
+      scope: 'contribute-cycle:pending', outcome: 'started', chat_id: 'admitted-chat',
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  try {
+    const chat = makeChat({ appId: 80, getToken: async () => 'app-token', storage: null })
+    const result = await chat.cancelStart({ scope: ' contribute-cycle:pending ' })
+
+    assert.deepEqual(result, { outcome: 'started', chatId: 'admitted-chat' })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, '/api/app-chats/start/cancel')
+    assert.equal(calls[0].init.method, 'POST')
+    assert.deepEqual(JSON.parse(calls[0].init.body), { scope: 'contribute-cycle:pending' })
+    await assert.rejects(chat.cancelStart({ scope: '  ' }), /opts\.scope must not be empty/)
+    assert.equal(calls.length, 1)
   } finally {
     globalThis.fetch = previousFetch
   }
@@ -406,9 +522,64 @@ async function withFakeWindow(fn) {
   }
 }
 
+// Existing ownership tests start in an already promoted, visible document.
+function makeVisibleNav(options) {
+  const nav = makeNav(options)
+  window.emit?.({ type: 'moebius:frame-visibility', visible: true })
+  return nav
+}
+
+test('nav restoration waits for trusted visibility and starts its timeout at send', async () => {
+  const previousSetTimeout = globalThis.setTimeout
+  const previousClearTimeout = globalThis.clearTimeout
+  const timers = []
+  globalThis.setTimeout = (cb, ms) => { timers.push({ cb, ms }); return timers.length }
+  globalThis.clearTimeout = () => {}
+  try {
+    await withFakeWindow(async ({ window, parent }) => {
+      const nav = makeNav({ location: '{"detail":"notes"}', waitForNavigationReady: true })
+      const first = nav.open('collection')
+      const second = nav.open('detail')
+      window.emit({ type: 'moebius:frame-visibility', visible: false })
+      window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: false })
+      window.emit({ type: 'moebius:frame-visibility', visible: true }, { source: {} })
+      window.emit({ type: 'moebius:frame-visibility', visible: true }, { origin: 'https://other.test' })
+      assert.equal(parent.messages.length, 0)
+      assert.equal(timers.length, 0, 'hidden restoration has no ownership deadline')
+      window.emit({ type: 'moebius:frame-visibility', visible: true })
+      assert.deepEqual(parent.messages.map(msg => msg.data.label), ['collection', 'detail'])
+      assert.deepEqual(timers.map(timer => timer.ms), [5000, 5000])
+      window.emit({ type: 'moebius:frame-visibility', visible: true })
+      assert.equal(parent.messages.length, 2, 'visibility replay must not resend')
+      for (const msg of parent.messages) {
+        window.emit({ type: 'moebius:nav-push-ack', requestId: msg.data.requestId })
+      }
+      assert.equal(await first.ready, true)
+      assert.equal(await second.ready, true)
+      first.close()
+      second.close()
+    })
+  } finally {
+    globalThis.setTimeout = previousSetTimeout
+    globalThis.clearTimeout = previousClearTimeout
+  }
+})
+
+test('closing a deferred nav request cancels it before visibility can send it', async () => {
+  await withFakeWindow(async ({ window, parent }) => {
+    const nav = makeNav({ waitForNavigationReady: true })
+    const handle = nav.open('detail')
+    handle.close()
+    assert.deepEqual(await handle.outcome, { status: 'cancelled' })
+    assert.equal(await handle.ready, false)
+    window.emit({ type: 'moebius:frame-visibility', visible: true })
+    assert.equal(parent.messages.length, 0)
+  })
+})
+
 test('nav helper waits for ack before owning a back entry', async () => {
   await withFakeWindow(async ({ window, parent }) => {
-    const nav = makeNav()
+    const nav = makeVisibleNav()
     let backed = false
     const handle = nav.open('detail', () => { backed = true })
     const push = parent.messages.at(-1).data
@@ -428,38 +599,55 @@ test('nav helper waits for ack before owning a back entry', async () => {
 test('projects runtime sends bounded requests and accepts only its parent response', async () => {
   await withFakeWindow(async ({ window, parent }) => {
     const projects = makeProjects()
-    const pending = projects.create({
-      templateId: 'webstudio:web-app',
-      name: `  ${'A'.repeat(300)}  `,
-    })
-    const message = parent.messages.at(-1)
-    assert.equal(message.origin, 'https://mobius.test')
-    assert.equal(message.data.type, 'moebius:projects')
-    assert.equal(message.data.action, 'create')
-    assert.equal(message.data.templateId, 'webstudio:web-app')
-    assert.equal(message.data.name.length, 256)
+    try {
+      const pending = projects.create({
+        templateId: 'webstudio:web-app',
+        name: `  ${'A'.repeat(300)}  `,
+      })
+      const message = parent.messages.at(-1)
+      assert.equal(message.origin, 'https://mobius.test')
+      assert.equal(message.data.type, 'moebius:projects')
+      assert.equal(message.data.action, 'create')
+      assert.equal(message.data.templateId, 'webstudio:web-app')
+      assert.equal(message.data.name.length, 256)
 
-    window.emit({
-      type: 'moebius:projects-result',
-      requestId: message.data.requestId,
-      ok: true,
-      result: { id: 'project-1' },
-    }, { origin: 'https://attacker.test' })
-    window.emit({
-      type: 'moebius:projects-result',
-      requestId: message.data.requestId,
-      ok: true,
-      result: { id: 'project-1' },
-    })
-    assert.deepEqual(await pending, { id: 'project-1' })
-    projects._destroy()
+      let settled = false
+      pending.then(() => { settled = true }, () => { settled = true })
+      window.emit({
+        type: 'moebius:projects-result',
+        requestId: message.data.requestId,
+        ok: true,
+        result: { id: 'attacker-origin' },
+      }, { origin: 'https://attacker.test' })
+      await Promise.resolve()
+      assert.equal(settled, false, 'even the parent cannot reply from a foreign origin')
+
+      window.emit({
+        type: 'moebius:projects-result',
+        requestId: message.data.requestId,
+        ok: true,
+        result: { id: 'attacker-sibling' },
+      }, { source: {} })
+      await Promise.resolve()
+      assert.equal(settled, false, 'same-origin siblings cannot settle the parent request')
+
+      window.emit({
+        type: 'moebius:projects-result',
+        requestId: message.data.requestId,
+        ok: true,
+        result: { id: 'project-1' },
+      })
+      assert.deepEqual(await pending, { id: 'project-1' })
+    } finally {
+      projects._destroy()
+    }
   })
 })
 
 test('reversible nav restores the same app view on Forward and can unwind again', async () => {
   await withFakeWindow(async ({ window, parent }) => {
     const events = []
-    const nav = makeNav()
+    const nav = makeVisibleNav()
     const handle = nav.open('report', {
       onBack: () => events.push('back'),
       onForward: () => events.push('forward'),
@@ -487,7 +675,7 @@ test('reversible nav restores the same app view on Forward and can unwind again'
 test('a reversible in-app close keeps Forward restoration but emits one pop', async () => {
   await withFakeWindow(async ({ window, parent }) => {
     let forwards = 0
-    const handle = makeNav().open('report', {
+    const handle = makeVisibleNav().open('report', {
       onBack() {},
       onForward() { forwards += 1 },
     })
@@ -505,7 +693,7 @@ test('a reversible in-app close keeps Forward restoration but emits one pop', as
 
 test('a fresh runtime explicitly rejects Forward state it cannot reconstruct', async () => {
   await withFakeWindow(async ({ window, parent }) => {
-    makeNav()
+    makeVisibleNav()
     window.emit({ type: 'moebius:nav-forward', requestId: 'missing-entry' })
     assert.deepEqual(parent.messages.at(-1).data, {
       type: 'moebius:nav-forward-rejected',
@@ -517,7 +705,7 @@ test('a fresh runtime explicitly rejects Forward state it cannot reconstruct', a
 test('Forward is rejected when onForward synchronously closes the restored view', async () => {
   await withFakeWindow(async ({ window, parent }) => {
     let handle
-    handle = makeNav().open('report', {
+    handle = makeVisibleNav().open('report', {
       onBack() {},
       onForward() { handle.close() },
     })
@@ -739,7 +927,7 @@ test('capabilities reject direct top-level use instead of bypassing the host', a
 
 test('nav helper ignores same-origin messages from non-parent frames', async () => {
   await withFakeWindow(async ({ window, parent }) => {
-    const nav = makeNav()
+    const nav = makeVisibleNav()
     const handle = nav.open('detail')
     const push = parent.messages.at(-1).data
 
@@ -757,7 +945,7 @@ test('nav helper ignores same-origin messages from non-parent frames', async () 
 
 test('nav helper handles rejected pushes without owning or popping', async () => {
   await withFakeWindow(async ({ window, parent }) => {
-    const nav = makeNav()
+    const nav = makeVisibleNav()
     const handle = nav.open('detail')
     const push = parent.messages.at(-1).data
 
@@ -771,7 +959,7 @@ test('nav helper handles rejected pushes without owning or popping', async () =>
 
 test('nav helper close after ownership emits one pop and is idempotent', async () => {
   await withFakeWindow(async ({ window, parent }) => {
-    const handle = makeNav().open('detail')
+    const handle = makeVisibleNav().open('detail')
     const push = parent.messages.at(-1).data
     window.emit({ type: 'moebius:nav-push-ack', requestId: push.requestId })
     await handle.outcome
@@ -784,7 +972,7 @@ test('nav helper close after ownership emits one pop and is idempotent', async (
 
 test('nav helper auto-pops a late ack after local close', async () => {
   await withFakeWindow(async ({ window, parent }) => {
-    const nav = makeNav()
+    const nav = makeVisibleNav()
     const handle = nav.open('detail')
     const push = parent.messages.at(-1).data
 
@@ -809,7 +997,7 @@ test('nav helper rejects direct top-level use instead of growing a second host',
   standalone.parent = standalone
   globalThis.window = standalone
   try {
-    const handle = makeNav().open('detail')
+    const handle = makeVisibleNav().open('detail')
     assert.deepEqual(await handle.outcome, { status: 'unavailable' })
     assert.equal(await handle.ready, false)
     assert.equal(listeners.size, 0)
@@ -829,7 +1017,7 @@ test('nav helper reports timeout and compensates a late acknowledgement', async 
   globalThis.clearTimeout = () => {}
   try {
     await withFakeWindow(async ({ window, parent }) => {
-      const handle = makeNav().open('detail')
+      const handle = makeVisibleNav().open('detail')
       const push = parent.messages.at(-1).data
       timers.find((timer) => timer.ms === 5000).cb()
       assert.deepEqual(await handle.outcome, { status: 'timeout' })
@@ -848,7 +1036,7 @@ test('nav helper reports timeout and compensates a late acknowledgement', async 
 test('nav helper reports a postMessage error without rejecting either promise', async () => {
   await withFakeWindow(async ({ parent }) => {
     parent.postMessage = () => { throw new Error('frame detached') }
-    const handle = makeNav().open('detail')
+    const handle = makeVisibleNav().open('detail')
     assert.deepEqual(await handle.outcome, { status: 'error' })
     assert.equal(await handle.ready, false)
   })
@@ -857,7 +1045,7 @@ test('nav helper reports a postMessage error without rejecting either promise', 
 test('nav helper sends shell back only to the most recent owned entry', async () => {
   await withFakeWindow(async ({ window, parent }) => {
     const backed = []
-    const nav = makeNav()
+    const nav = makeVisibleNav()
     const first = nav.open('first', () => backed.push('first'))
     const firstPush = parent.messages.at(-1).data
     window.emit({ type: 'moebius:nav-push-ack', requestId: firstPush.requestId })
@@ -872,6 +1060,68 @@ test('nav helper sends shell back only to the most recent owned entry', async ()
     assert.deepEqual(backed, ['second'])
     window.emit({ type: 'moebius:nav-back' })
     assert.deepEqual(backed, ['second', 'first'])
+  })
+})
+
+test('nav location reports bounded JSON to the parent and exposes the restored place', async () => {
+  await withFakeWindow(async ({ parent }) => {
+    const nav = makeVisibleNav({ location: '{"tab":"browse","item":"notes"}' })
+    assert.deepEqual(nav.location, { tab: 'browse', item: 'notes' })
+
+    nav.setLocation({ tab: 'browse', item: 'notes' })
+    assert.equal(parent.messages.length, 1, 'the replacement document must report its own place')
+    nav.setLocation({ tab: 'browse', item: 'notes' })
+    assert.equal(parent.messages.length, 1, 'later unchanged reports are deduplicated')
+
+    nav.setLocation({ tab: 'library' })
+    assert.deepEqual(parent.messages.at(-1), {
+      data: { type: 'moebius:nav-location', location: '{"tab":"library"}' },
+      origin: 'https://mobius.test',
+    })
+    assert.deepEqual(nav.location, { tab: 'library' })
+    nav.location.tab = 'mutated'
+    assert.deepEqual(nav.location, { tab: 'library' }, 'readers get a copy')
+
+    nav.setLocation(null)
+    assert.equal(parent.messages.at(-1).data.location, null)
+    assert.equal(nav.location, null)
+  })
+})
+
+test('the first report after promotion reconciles a restored place changed by the outgoing frame', async () => {
+  await withFakeWindow(async ({ window, parent }) => {
+    let saved = '{"detail":"A"}'
+    const nav = makeNav({ location: saved, waitForNavigationReady: true })
+    // The outgoing frame stays interactive while this document mounts.
+    saved = '{"detail":"B"}'
+    window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true })
+    assert.equal(parent.messages.length, 0, 'inherited location is not an app report')
+    nav.setLocation({ detail: 'A' })
+    saved = parent.messages.at(-1)?.data.location
+    assert.equal(saved, '{"detail":"A"}', 'the saved place must match the promoted screen')
+    nav.setLocation({ detail: 'A' })
+    assert.equal(parent.messages.length, 1)
+  })
+})
+
+test('nav location rejects oversized or non-JSON values without reporting them', async () => {
+  await withFakeWindow(async ({ parent }) => {
+    const nav = makeVisibleNav()
+    assert.throws(() => nav.setLocation({ query: 'x'.repeat(5000) }), RangeError)
+    assert.throws(() => nav.setLocation(() => {}), TypeError)
+    const cyclic = {}
+    cyclic.self = cyclic
+    assert.throws(() => nav.setLocation(cyclic), TypeError)
+    assert.equal(parent.messages.length, 0)
+    assert.equal(nav.location, null)
+  })
+})
+
+test('nav location ignores restored text that is not bounded JSON', async () => {
+  await withFakeWindow(async () => {
+    assert.equal(makeVisibleNav({ location: '{broken' }).location, null)
+    assert.equal(makeVisibleNav({ location: JSON.stringify({ q: 'x'.repeat(5000) }) }).location, null)
+    assert.equal(makeVisibleNav({ location: { tab: 'object, not text' } }).location, null)
   })
 })
 
@@ -1080,4 +1330,160 @@ test('Projects source import stays parent-mediated and bounds the source identit
     assert.deepEqual(await pending, { id: 'linked-project' })
     projects._destroy()
   })
+})
+
+test('hosts without readiness opt-in still send and time out without visibility messages', async () => {
+  const previousSetTimeout = globalThis.setTimeout
+  const previousClearTimeout = globalThis.clearTimeout
+  const timers = []
+  globalThis.setTimeout = (cb, ms) => { timers.push({ cb, ms }); return timers.length }
+  globalThis.clearTimeout = () => {}
+  try {
+    await withFakeWindow(async ({ parent }) => {
+      const handle = makeNav().open('detail')
+      assert.equal(parent.messages.length, 1)
+      assert.equal(timers[0].ms, 5000)
+      timers[0].cb()
+      assert.deepEqual(await handle.outcome, { status: 'timeout' })
+      assert.equal(await handle.ready, false)
+      timers[1].cb()
+    })
+  } finally {
+    globalThis.setTimeout = previousSetTimeout
+    globalThis.clearTimeout = previousClearTimeout
+  }
+})
+
+test('background restoration waits without an ownership deadline only after the host defers growth', async () => {
+  const previousSetTimeout = globalThis.setTimeout
+  const previousClearTimeout = globalThis.clearTimeout
+  const timers = new Map()
+  let timerId = 0
+  globalThis.setTimeout = (cb, ms) => { timers.set(++timerId, { cb, ms }); return timerId }
+  globalThis.clearTimeout = id => timers.delete(id)
+  try {
+    await withFakeWindow(async ({ window, parent }) => {
+      const nav = makeNav({ waitForNavigationReady: true })
+      window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true, navigationFocused: false })
+      const handle = nav.open('restored')
+      assert.equal(parent.messages.length, 1)
+      window.emit({ type: 'moebius:nav-push-deferred', requestId: parent.messages[0].data.requestId })
+      assert.equal(timers.size, 0, 'focus wait has no ownership timeout')
+      window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true, navigationFocused: false })
+      assert.equal(parent.messages.length, 1, 'background visibility does not retry history growth')
+      window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true, navigationFocused: true })
+      const push = parent.messages.at(-1).data
+      assert.equal(push.userActivated, false)
+      assert.equal(push.label, 'restored')
+      assert.equal(timers.size, 1)
+      window.emit({ type: 'moebius:nav-push-ack', requestId: push.requestId })
+      assert.equal(await handle.ready, true)
+      handle.close()
+    })
+  } finally {
+    globalThis.setTimeout = previousSetTimeout
+    globalThis.clearTimeout = previousClearTimeout
+  }
+})
+
+test('an activated background-pane request still waits for promotion, not focus', async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userActivation: { isActive: true } } })
+  try {
+    await withFakeWindow(async ({ window, parent }) => {
+      const nav = makeNav({ waitForNavigationReady: true })
+      window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: false, navigationFocused: false })
+      const handle = nav.open('clicked')
+      assert.equal(parent.messages.length, 0)
+      window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true, navigationFocused: false })
+      const push = parent.messages.at(-1).data
+      assert.equal(push.userActivated, true)
+      window.emit({ type: 'moebius:nav-push-ack', requestId: push.requestId })
+      assert.equal(await handle.ready, true)
+      handle.close()
+    })
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'navigator', previous)
+    else delete globalThis.navigator
+  }
+})
+
+test('a user gesture flushes deferred outer views before its own inner view', async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const userActivation = { isActive: false }
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userActivation } })
+  try {
+    await withFakeWindow(async ({ window, parent }) => {
+      const nav = makeNav({ waitForNavigationReady: true })
+      window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true, navigationFocused: false })
+      const outer = nav.open('outer')
+      window.emit({ type: 'moebius:nav-push-deferred', requestId: parent.messages[0].data.requestId })
+      parent.messages.length = 0
+      userActivation.isActive = true
+      const inner = nav.open('inner')
+      assert.deepEqual(parent.messages.map(m => m.data.label), ['outer', 'inner'])
+      for (const { data } of parent.messages) {
+        assert.equal(data.userActivated, true)
+        window.emit({ type: 'moebius:nav-push-ack', requestId: data.requestId })
+      }
+      assert.equal(await outer.ready, true)
+      assert.equal(await inner.ready, true)
+      inner.close()
+      outer.close()
+    })
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'navigator', previous)
+    else delete globalThis.navigator
+  }
+})
+
+test('background restoration can acquire a reused slot without waiting for focus', async () => {
+  await withFakeWindow(async ({ window, parent }) => {
+    const nav = makeNav({ waitForNavigationReady: true })
+    window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true, navigationFocused: false })
+    const handle = nav.open('restored')
+    const push = parent.messages.at(-1).data
+    window.emit({ type: 'moebius:nav-push-ack', requestId: push.requestId })
+    assert.equal(await handle.ready, true)
+    assert.deepEqual(await handle.outcome, { status: 'owned' })
+    handle.close()
+  })
+})
+
+test('closing a focus-deferred restoration cancels it without a later push', async () => {
+  await withFakeWindow(async ({ window, parent }) => {
+    const nav = makeNav({ waitForNavigationReady: true })
+    window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true, navigationFocused: false })
+    const handle = nav.open('detail')
+    window.emit({ type: 'moebius:nav-push-deferred', requestId: parent.messages[0].data.requestId })
+    handle.close()
+    assert.deepEqual(await handle.outcome, { status: 'cancelled' })
+    window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true, navigationFocused: true })
+    assert.equal(parent.messages.length, 1)
+  })
+})
+
+test('promotion flushes queued restoration before a queued user gesture in a background pane', async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const userActivation = { isActive: false }
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userActivation } })
+  try {
+    await withFakeWindow(async ({ window, parent }) => {
+      const nav = makeNav({ waitForNavigationReady: true })
+      const outer = nav.open('outer')
+      userActivation.isActive = true
+      const inner = nav.open('inner')
+      assert.equal(parent.messages.length, 0)
+      window.emit({ type: 'moebius:frame-visibility', visible: true, navigationReady: true, navigationFocused: false })
+      assert.deepEqual(parent.messages.map(m => m.data.label), ['outer', 'inner'])
+      for (const { data } of parent.messages) window.emit({ type: 'moebius:nav-push-ack', requestId: data.requestId })
+      assert.equal(await outer.ready, true)
+      assert.equal(await inner.ready, true)
+      inner.close()
+      outer.close()
+    })
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'navigator', previous)
+    else delete globalThis.navigator
+  }
 })

@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app import app_cron, app_jobs, models, schemas
+from app import app_cron, app_jobs, fs_locks, models, schemas, settled
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
@@ -16,7 +16,7 @@ from app.deps import (
   require_installation_owner_control,
 )
 from app.manifest_contract import ManifestContractError, validate_cron_expr
-from app.resource_access import live_app_or_404
+from app.resource_access import live_app_or_404, recheck_app_identity
 
 
 router = APIRouter()
@@ -109,16 +109,15 @@ def _schedule_from_crontab_text(
     command_path = app_cron.crontab_command_path(line)
     if not command_path.startswith(needle):
       continue
-    # A line whose job script is gone is DEBRIS, not a declaration. Cron
-    # registration is add-only — the scaffold rewrites the line for the path
-    # it installs and leaves every other line alone — so an app that renames
-    # its job leaves the old entry behind forever. Trusting it here let the
-    # dead line win purely because it sorted first, which then (a) reported a
-    # phantom job and cadence on /api/apps/schedules, and (b) failed the
-    # reconciler's own is_file() guard, so the app's REAL schedule was never
-    # re-registered and the whole supervision pass reported a warning.
-    # Skipping debris lets discovery fall through to the durable init-cron.sh
-    # declaration and then the manifest — both of which state real intent.
+    # A line whose job script is gone is DEBRIS, not a declaration. Older
+    # registration was add-only per job filename, so an app that renamed its
+    # job left the old entry behind (registration now replaces the app's
+    # entry, but instances may still carry that debris). Trusting it here let
+    # the dead line win purely because it sorted first, which then (a)
+    # reported a phantom job and cadence on /api/apps/schedules, and (b)
+    # failed the reconciler's own is_file() guard, so the app's REAL schedule
+    # was never re-registered and the whole supervision pass reported a
+    # warning. Skipping debris lets discovery fall through to the next source.
     if not (runtime_dir / Path(command_path).name).is_file():
       continue
     return cron, Path(command_path).name
@@ -126,18 +125,26 @@ def _schedule_from_crontab_text(
 
 
 def _app_schedule(app: models.App, live_crontab: str, runtime_dir: Path) -> tuple[str, str] | None:
+  """The app's current schedule: its durable declaration, then live, then manifest.
+
+  The declaration is written before every live change, so it is never older
+  than a supervised live line. The live crontab can instead hold several
+  supervised lines for one app (a renamed job left by older registration).
+  Preferring whichever sorts first would re-register the stale job, and since
+  registration replaces the app's entry, that would delete the current one.
+  """
   source_dir = Path(app.source_dir)
-  live = _schedule_from_crontab_text(
-    source_dir, live_crontab, runtime_dir, supervised_only=True,
-  )
-  if live is not None:
-    return live
   for replay_dir in _cron_replay_dirs_for_app(app, runtime_dir):
     schedule = _schedule_from_crontab_text(
       source_dir, _read_init_cron_text(replay_dir), runtime_dir,
     )
     if schedule is not None:
       return schedule
+  live = _schedule_from_crontab_text(
+    source_dir, live_crontab, runtime_dir, supervised_only=True,
+  )
+  if live is not None:
+    return live
   return _manifest_schedule(runtime_dir)
 
 
@@ -157,6 +164,16 @@ def _app_zone_declaration(app: models.App) -> tuple[str, str] | None:
     if declaration is not None:
       return declaration
   return None
+
+
+def _has_live_wall_clock_gate(source_dir: Path, live_crontab: str) -> bool:
+  """Whether a live supervised entry for this app is a ``--wall-clock`` gate."""
+  needle = f"{str(source_dir).rstrip('/')}/"
+  return any(
+    app_cron.is_wall_clock_gate(line)
+    and app_cron.crontab_command_path(line).startswith(needle)
+    for line in live_crontab.splitlines()
+  )
 
 
 def _is_orphaned_supervised_entry(line: str, apps_root: Path, runtime_roots: dict[Path, Path] | None = None) -> bool:
@@ -323,6 +340,14 @@ def reconcile_app_cron_supervision(
       declaration = _app_zone_declaration(app)
     except (OSError, RuntimeError, ValueError) as exc:
       warnings.append(f"app {app.id}: {exc}")
+      rejected_sources.add(resolved_source)
+      continue
+    if declaration is None and _has_live_wall_clock_gate(source_dir, live_crontab):
+      # The gate's every-minute cadence is not the schedule: without its
+      # declaration, re-registering it would run the job every minute.
+      warnings.append(
+        f"app {app.id}: wall-clock schedule has no timezone declaration"
+      )
       rejected_sources.add(resolved_source)
       continue
     try:
@@ -555,6 +580,8 @@ def get_app_job_context(
     accepted_root = None
   return {
     "app_id": app_id,
+    # Owner-facing links use configured origin, never the job's request host.
+    "public_origin": get_settings().frontend_origin.rstrip("/"),
     # The supervisor binds the scheduled script to this exact app before
     # granting its token. This is non-secret durable identity, not owner
     # configuration or a filesystem grant.
@@ -573,7 +600,7 @@ def get_app_job_context(
   "/{app_id}/schedule",
   dependencies=[Depends(reject_cross_site)],
 )
-def update_app_schedule(
+async def update_app_schedule(
   app_id: int,
   body: schemas.AppScheduleUpdate,
   db: Session = Depends(get_db),
@@ -594,7 +621,23 @@ def update_app_schedule(
       status_code=403,
       detail="App token can only update its own schedule.",
     )
-  app = live_app_or_404(db, app_id)
+  original = live_app_or_404(db, app_id)
+  expected_nonce = principal.app_instance_id or original.token_nonce
+  async with fs_locks.install_uninstall_lock():
+    # Authentication may have opened a transaction before this lock wait.
+    # Re-read after a competing delete/update, never save against a stale row.
+    db.rollback()
+    recheck_app_identity(db, app_id, expected_nonce)
+    app = live_app_or_404(db, app_id)
+    async with fs_locks.source_dir_lock(app.source_dir):
+      return await settled.run_settled(
+        _update_app_schedule_unlocked, app, body,
+      )
+
+
+def _update_app_schedule_unlocked(app: models.App, body: schemas.AppScheduleUpdate):
+  """Validate and save while the route owns the lifecycle and source locks."""
+  app_id = app.id
   from app import cron_tz
   try:
     validate_cron_expr(body.cron)
@@ -632,23 +675,24 @@ def update_app_schedule(
   # Provenance lets accepted updates keep this choice instead of resetting it
   # to the manifest default (see app_cron.owner_schedule_to_keep). It is
   # recorded before registering, so no declaration exists without it.
-  app_cron.record_schedule_choice(app_id, app_cron.ScheduleChoice(
-    source="owner",
-    cron=body.cron,
-    job=job_name,
-    timezone=timezone,
-    manifest_default=manifest_schedule[0] if manifest_schedule else None,
-  ))
-  if timezone is not None:
-    materialized = cron_tz.materialize_zone_cron(body.cron, timezone)
-    app_cron.register_cron(
-      slug, materialized, job_path, app_id,
-      timezone=timezone, zone_cron=body.cron,
-    )
-    return {
-      "cron": materialized, "job": job_name,
-      "timezone": timezone, "zone_cron": body.cron,
-    }
-  app_cron.register_cron(slug, body.cron, job_path, app_id)
+  with app_cron.schedule_choice_rollback(app_id):
+    app_cron.record_schedule_choice(app_id, app_cron.ScheduleChoice(
+      source="owner",
+      cron=body.cron,
+      job=job_name,
+      timezone=timezone,
+      manifest_default=manifest_schedule[0] if manifest_schedule else None,
+    ))
+    if timezone is not None:
+      materialized = cron_tz.materialize_zone_cron(body.cron, timezone)
+      app_cron.register_cron(
+        slug, materialized, job_path, app_id,
+        timezone=timezone, zone_cron=body.cron,
+      )
+      return {
+        "cron": materialized, "job": job_name,
+        "timezone": timezone, "zone_cron": body.cron,
+      }
+    app_cron.register_cron(slug, body.cron, job_path, app_id)
   return {"cron": body.cron, "job": job_name, "timezone": None,
           "zone_cron": None}

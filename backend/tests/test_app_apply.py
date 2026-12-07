@@ -1,6 +1,7 @@
 """Explicit mini-app source application."""
 from app.chat_writer import create_chat
 
+import asyncio
 import io
 import json
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import call, patch
 
 import pytest
 
-from app import app_apply, app_git, icon_assets, models
+from app import app_apply, app_consent, app_git, applied_app_runtime, icon_assets, models
 from app.config import get_settings
 from app.database import SessionLocal
 
@@ -117,9 +118,9 @@ def test_new_app_compile_does_not_hold_sqlite_write_lock(
   concurrent_chat_id = "chat-created-during-app-compile"
 
   async def compile_while_chat_is_created(
-    _source, *, out_path, source_path=None,
+    _source, *, out_path, source_path=None, source_root=None,
   ):
-    del source_path
+    del source_path, source_root
     concurrent = SessionLocal()
     try:
       # A regression should fail promptly instead of waiting out the live
@@ -670,6 +671,7 @@ def test_store_managed_apply_refreshes_only_previously_approved_skills(
   contract = dict(row.capability_contract or {})
   contract["agent"] = {**(contract.get("agent") or {}), "skills": ["guide.md"]}
   row.capability_contract = contract
+  row.accepted_consent = app_consent.platform_acceptance(contract)  # the owner answered
   db.commit()
   (source / "guide.md").write_text("# Locally revised guidance\n")
 
@@ -703,6 +705,7 @@ def test_store_managed_apply_keeps_every_member_of_an_approved_folder_skill(
   contract = dict(row.capability_contract or {})
   contract["agent"] = {**(contract.get("agent") or {}), "skills": ["guide/"]}
   row.capability_contract = contract
+  row.accepted_consent = app_consent.platform_acceptance(contract)  # the owner answered
   db.commit()
   (source / "guide" / "publish.md").write_text("# Publish, revised\n")
   (source / "guide" / "notes.md").write_text("# Notes\n")
@@ -787,6 +790,23 @@ def test_local_manifest_icon_is_materialized_with_its_accepted_revision(
   assert client.get(f"/api/apps/{app_id}/icon").status_code == 404
 
 
+def test_local_apply_scales_down_a_large_icon_like_install(client, auth, db):
+  """Apply used to refuse anything over 4096 px that install merely skipped."""
+  from PIL import Image
+  source = _source()
+  output = io.BytesIO()
+  Image.new("RGB", (5000, 4800), (40, 90, 180)).save(output, format="PNG")
+  _declare_icon(source, output.getvalue())
+
+  applied = _apply(client, auth, source)
+
+  assert applied.status_code == 200, applied.text
+  row = db.query(models.App).populate_existing().filter_by(
+    id=applied.json()["app"]["id"],
+  ).one()
+  assert Image.open(io.BytesIO(row.icon_png)).size == (1024, 1024)
+
+
 def test_invalid_local_manifest_icon_keeps_previous_revision(
   client, auth, db,
 ):
@@ -831,6 +851,60 @@ def test_compile_failure_keeps_previous_live_revision(client, auth, db):
   assert row.compiled_path == previous_bundle
   assert "first" in row.jsx_source
   assert app_git.head_sha(source, app_git.LOCAL_BRANCH) == previous_head
+
+
+def test_stalled_build_is_reported_as_environment_not_source(
+  client, auth, db, monkeypatch,
+):
+  """A build stopped by its wall limit must not read as a compile failure."""
+  from app import compiler
+
+  source = _source()
+  created = _apply(client, auth, source)
+  app_id = created.json()["app"]["id"]
+  row = db.query(models.App).populate_existing().filter_by(id=app_id).one()
+  previous_bundle = row.compiled_path
+  previous_head = app_git.head_sha(source, app_git.LOCAL_BRANCH)
+  (source / "index.jsx").write_text(
+    "export default function App(){ return 'second' }\n"
+  )
+  monkeypatch.setattr(compiler, "ROLLDOWN_WALL_LIMIT_SECS", 1)
+  monkeypatch.setattr(
+    compiler, "rolldown_command",
+    lambda *_args, **_kwargs: ["sleep", "300"],
+  )
+
+  failed = _apply(client, auth, source)
+
+  assert failed.status_code == 503
+  detail = failed.json()["detail"]
+  assert detail["code"] == "build_stalled"
+  assert "source was not judged" in detail["message"]
+  row = db.query(models.App).populate_existing().filter_by(id=app_id).one()
+  assert row.compiled_path == previous_bundle
+  assert "first" in row.jsx_source
+  assert app_git.head_sha(source, app_git.LOCAL_BRANCH) == previous_head
+
+
+def test_compile_failure_reports_the_error_and_location_without_colour(client, auth):
+  source = _source()
+  _apply(client, auth, source)
+  # The compiler colours every character of a quoted source line, so one long
+  # line used to push the error header past the response's tail cap.
+  style = ", ".join(f"key{i}: 'value {i}'" for i in range(20))
+  (source / "index.jsx").write_text(
+    "export default function App() {\n"
+    f"  return <div style={{{{{style}}}}}>Hello {{ </div>\n"
+    "}\n"
+  )
+
+  failed = _apply(client, auth, source)
+
+  assert failed.status_code == 422
+  stderr = failed.json()["detail"]["stderr"]
+  assert "\x1b" not in stderr
+  assert "PARSE_ERROR" in stderr
+  assert "─[ index.jsx:" in stderr
 
 
 def test_invalid_manifest_keeps_previous_live_revision(client, auth, db):
@@ -1122,6 +1196,55 @@ def test_reapply_unchanged_source_has_no_commit_or_timestamp_change(
   assert app_git.head_sha(source, app_git.LOCAL_BRANCH) == head
 
 
+@pytest.mark.parametrize("module, step, served_while_blocked", [
+  (app_git, "materialize_tree", b"screen-v1"),
+  (applied_app_runtime, "prepare_runtime", b"screen-v2"),
+])
+def test_cancelled_apply_finishes_under_its_locks(
+  client, auth, db, monkeypatch, module, step, served_while_blocked,
+):
+  """A cancelled Apply keeps its locks until its writes end, and is not cut short.
+
+  Unsettled, the cancel released the source lock while the thread still wrote,
+  and skipped Apply's rollback, leaving new static assets on an old revision.
+  """
+  from app import fs_locks, schemas
+  from app.routes import apps as routes
+  from tests.cancel_helpers import BlockedWorker, cancel_while_worker_blocked
+
+  source = _source()
+  asset = source / "listing-assets" / "screen.png"
+  asset.parent.mkdir()
+  asset.write_bytes(b"screen-v1")
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest["static_assets"] = {"listing/screen.png": "listing-assets/screen.png"}
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  assert _apply(client, auth, source).status_code == 200
+  served = source / "static" / "listing" / "screen.png"
+  asset.write_bytes(b"screen-v2")
+  (source / "index.jsx").write_text(
+    "export default function App() { return <div>second</div> }\n"
+  )
+  worker = BlockedWorker(wraps=getattr(module, step))
+  monkeypatch.setattr(module, step, worker)
+
+  outcome = asyncio.run(cancel_while_worker_blocked(
+    fs_locks.source_dir_lock(str(source)),
+    lambda: routes.apply_app_source(
+      schemas.AppApply(source_dir=str(source)), db, None,
+    ),
+    worker,
+    while_blocked=lambda: served.read_bytes() == served_while_blocked,
+  ))
+
+  assert isinstance(outcome, asyncio.CancelledError), repr(outcome)
+  db.expire_all()
+  row = db.query(models.App).filter_by(slug="demo").one()
+  assert "second" in row.jsx_source
+  assert row.source_commit == app_git.head_sha(source, app_git.LOCAL_BRANCH)
+  assert served.read_bytes() == b"screen-v2"
+
+
 def test_local_source_revision_clears_previously_verified_distribution_manifest(
   client, auth, db,
 ):
@@ -1162,6 +1285,21 @@ def test_local_manifest_identity_is_immutable(client, auth, db):
   row = db.query(models.App).populate_existing().filter_by(id=app_id).one()
   assert row.slug == "demo"
   assert app_git.head_sha(source, app_git.LOCAL_BRANCH) == previous_head
+
+
+def test_local_manifest_identity_uses_stored_address_parser():
+  from types import SimpleNamespace
+
+  source = Path("/apps/local-name")
+  app = SimpleNamespace(manifest_url="https://example.test/app#manifest-id=stored-id")
+  app_apply._validate_local_identity(
+    source, {"id": "stored-id", "name": "Stored"}, app,
+  )
+  app.manifest_url += "&other=fragment"
+  with pytest.raises(app_apply.AppApplyError, match="source-directory name"):
+    app_apply._validate_local_identity(
+      source, {"id": "stored-id", "name": "Stored"}, app,
+    )
 
 
 def test_local_apply_updates_runtime_capabilities_with_source(
@@ -1226,6 +1364,28 @@ def test_local_manifest_does_not_grant_live_server_permissions(
   assert row.filesystem_access is False
   assert row.connections_manage is False
   assert row.connect_manage is False
+
+
+def test_local_manifest_names_each_privileged_grant_it_cannot_hold(client, auth):
+  source = _source()
+  manifest = json.loads((source / "mobius.json").read_text())
+  # identity_manage has no App column and github_connect is declared false:
+  # neither is a grant a local apply silently drops.
+  manifest["permissions"] = {
+    "manage_apps": True, "github_access": True, "github_connect": False,
+    "identity_manage": True,
+  }
+  (source / "mobius.json").write_text(json.dumps(manifest))
+
+  created = _apply(client, auth, source)
+
+  assert created.status_code == 200, created.text
+  ignored = "permissions.{} is ignored for a local app; only a Store-installed app can hold it"
+  expected = [ignored.format("manage_apps"), ignored.format("github_access")]
+  assert created.json()["warnings"] == expected
+  repeated = _apply(client, auth, source)
+  assert repeated.json()["mode"] == "unchanged"
+  assert repeated.json()["warnings"] == expected
 
 
 def test_local_package_flag_requires_an_installed_store_app(client, auth, db):
@@ -1322,7 +1482,7 @@ def test_store_ordinary_apply_warns_when_local_package_declarations_diverge(
   diverged = _apply(client, auth, source)
   assert diverged.status_code == 200, diverged.text
   assert diverged.json()["warnings"] == [
-    app_apply._STORE_LOCAL_PACKAGE_DIVERGED
+    app_apply.STORE_LOCAL_PACKAGE_DIVERGED
   ]
   row = db.query(models.App).populate_existing().filter_by(id=app_id).one()
   assert not (row.capability_contract.get("agent") or {}).get("tools")
@@ -1348,7 +1508,7 @@ def test_store_ordinary_apply_warns_on_any_dropped_manifest_edit(
 
   assert applied.status_code == 200, applied.text
   assert applied.json()["warnings"] == [
-    app_apply._STORE_LOCAL_PACKAGE_DIVERGED
+    app_apply.STORE_LOCAL_PACKAGE_DIVERGED
   ]
 
 
@@ -1461,6 +1621,11 @@ def test_store_local_package_apply_explicitly_accepts_manifest_authority(
 
   # Ordinary Store apply must recover the approved skill list from the durable
   # contract rather than treating the absent manifest authority as no skills.
+  # The widened package is dormant until the owner answers its first-open
+  # request; its skills stay aside until then.
+  assert not (Path(get_settings().data_dir) / "shared" / "skills" / "guide.md").exists()
+  from test_app_fixtures import accept_app_consent
+  accept_app_consent(client, auth, app_id)
   (source / "guide.md").write_text("# Locally revised guidance\n")
   ordinary = _apply(client, auth, source)
 

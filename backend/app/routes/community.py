@@ -6,7 +6,7 @@ import asyncio
 import base64
 from datetime import UTC, datetime
 import hashlib
-import mimetypes
+from pathlib import Path
 import re
 from typing import Any, Literal
 from urllib.parse import quote
@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app import fs_locks, github_auth, models
+from app import fs_locks, github_auth, models, settled, store_listing_source
 from app.community_broker import (
   COMMUNITY_PREFIX,
   CommunityBrokerError,
@@ -27,12 +27,17 @@ from app.community_broker import (
 from app.community_publish import (
   CommunityPublicationJournal,
   CommunityPublicationError,
+  accepted_history_contains,
   build_public_snapshot,
   delete_publication_journal,
+  keeps_a_listed_license,
   list_publication_journals,
   new_publication_journal,
   public_store_listing,
-  read_public_store_asset,
+  store_listing_review,
+  read_public_snapshot,
+  public_store_asset,
+  read_public_store_asset_bytes,
   read_publication_journal,
   write_publication_journal,
 )
@@ -41,7 +46,7 @@ from app.deps import (
   Principal, get_principal,
   get_owner_or_app_with_github_access,
   get_owner_or_app_with_manage_apps,
-  reject_cross_site, require_nondelegated_owner_control,
+  reject_cross_site, require_account_owner, require_account_owner_control,
 )
 
 
@@ -77,8 +82,9 @@ def _store_github_owner_control(
   owner: models.Owner = Depends(_store_github_owner),
   principal: Principal = Depends(get_principal),
 ) -> models.Owner:
-  """Require explicit owner confirmation without dropping Store app grants."""
-  require_nondelegated_owner_control(principal)
+  """Publish under the owner's GitHub and Möbius identity: the owner (or a
+  Store app acting for them) confirms it, never a helper or a guest."""
+  require_account_owner_control(principal)
   return owner
 
 
@@ -86,8 +92,9 @@ def _store_owner_control(
   owner: models.Owner = Depends(get_owner_or_app_with_manage_apps),
   principal: Principal = Depends(get_principal),
 ) -> models.Owner:
-  """Protect public expression while preserving the Store app capability."""
-  require_nondelegated_owner_control(principal)
+  """Protect public expression under the owner's identity (reviews,
+  withdrawals, install receipts) while preserving the Store app capability."""
+  require_account_owner_control(principal)
   return owner
 
 
@@ -313,6 +320,40 @@ def _remote_publication_is_current(
   )
 
 
+def _local_app_id(app: models.App) -> str:
+  return f"app:{app.id}:{app.slug}"
+
+
+async def _listed_in_store(app: models.App, files: list[dict[str, str]]) -> bool:
+  """Whether the Store lists this app, when its license makes that matter.
+
+  An app the Store already lists may keep publishing under another free
+  license it declares; the Host admits that update only when its listed
+  revision declares the same one. A listing is this identity's publication
+  of the app linked to a listed revision. Any other license never asks.
+  """
+  if not keeps_a_listed_license(files):
+    return False
+  local_app_id = _local_app_id(app)
+  offset: object = 0
+  while isinstance(offset, int) and offset <= 10_000:
+    payload, _, _ = await _broker_result(
+      "GET", f"{COMMUNITY_PREFIX}/publications",
+      params={"limit": 100, "offset": offset},
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+      return False
+    if any(
+      isinstance(item, dict)
+      and item.get("local_app_id") == local_app_id
+      and item.get("revision_id")
+      for item in payload["items"]
+    ):
+      return True
+    offset = payload.get("next_offset")
+  return False
+
+
 def _publication_journal(
   *,
   local_app_id: str,
@@ -448,14 +489,14 @@ async def _github_json(
   return payload, response.status_code
 
 
-@router.get("/identity")
+@router.get("/identity", dependencies=[Depends(require_account_owner)])
 async def community_identity(
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
 ) -> JSONResponse:
   return await _request("GET", "/identity")
 
 
-@router.get("/github-status")
+@router.get("/github-status", dependencies=[Depends(require_account_owner)])
 async def community_github_status(
   _: models.Owner = Depends(_store_github_owner),
 ) -> dict[str, str | bool]:
@@ -463,7 +504,8 @@ async def community_github_status(
 
   Connection setup and credential details remain owned by Contribute. The
   Store inherits the already-reviewed local authority without receiving the
-  token, OAuth controls, scopes, or resumable device-flow state.
+  token, OAuth controls, scopes, or resumable device-flow state. It is the
+  owner's account, so never a guest's.
   """
   state = github_auth.read_state() or {}
   connected = bool(state.get("token"))
@@ -478,15 +520,31 @@ async def list_community_apps(
   q: str = Query(default="", max_length=160),
   limit: int = Query(default=50, ge=1, le=100),
   offset: int = Query(default=0, ge=0, le=10_000),
+  sort: Literal["updated", "trending", "installs"] = "updated",
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
 ) -> JSONResponse:
+  """List community apps, newest update first or as a registry ranking.
+
+  Install counts stay in the registry; a ranking returns only the order of
+  apps that clear its public minimum. The registry echoes `sort`, so a client
+  can tell a ranking from an older registry that ignored the parameter; the
+  identity broker must also allow it (broker route epoch 10).
+  """
+  # `sort` mirrors the registry's LISTING_SORTS (mobius.you
+  # services/mobius_launch/community_registry.py) and the identity broker's
+  # COMMUNITY_LISTING_SORTS; extend all three together. The default is left
+  # off the wire so the newest-first listing stays the request every broker
+  # and registry version already accepts.
   return await _request(
     "GET", f"{COMMUNITY_PREFIX}/apps",
-    params={"q": q, "limit": limit, "offset": offset},
+    params={
+      "q": q, "limit": limit, "offset": offset,
+      "sort": None if sort == "updated" else sort,
+    },
   )
 
 
-@router.get("/publications")
+@router.get("/publications", dependencies=[Depends(require_account_owner)])
 async def list_community_publications(
   limit: int = Query(default=100, ge=1, le=100),
   offset: int = Query(default=0, ge=0, le=10_000),
@@ -603,14 +661,15 @@ async def publish_local_app_to_github(
 
   try:
     async with fs_locks.source_dir_lock(str(app.source_dir)):
-      accepted_commit, files = await asyncio.to_thread(build_public_snapshot, app)
-    await asyncio.to_thread(public_store_listing, files)
+      accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
+    listed = await _listed_in_store(app, files)
+    await asyncio.to_thread(public_store_listing, files, listed=listed)
   except CommunityPublicationError as exc:
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
     ) from exc
 
-  local_app_id = f"app:{app.id}:{app.slug}"
+  local_app_id = _local_app_id(app)
   async with _publication_lock(local_app_id):
     repository_name = body.repository_name.casefold()
     journal = _publication_journal(
@@ -798,10 +857,16 @@ async def _publish_local_source(
         github, "GET", f"/repos/{encoded_repo}/commits/{parent_sha}",
       )
       parent_message = str((parent.get("commit") or {}).get("message") or "")
-      if repository_marker not in parent_message:
+      # A repository is continued only when it is provably this app's: either
+      # an earlier Store publication marked it, or its main branch is already
+      # part of the app's accepted history, so the fast-forward below keeps
+      # everything on GitHub. Anything else is someone else's code.
+      if repository_marker not in parent_message and not await asyncio.to_thread(
+        accepted_history_contains, app, accepted_commit, parent_sha,
+      ):
         raise HTTPException(
           409,
-          "That repository already exists and was not created for this local app. Choose another name.",
+          "That repository already exists, and its latest version is not part of this app's history. Choose another name.",
         )
     else:
       # GitHub rejects every Git Database write while a repository has no
@@ -877,7 +942,9 @@ async def _publish_local_source(
     return repository, source_commit_sha
 
 
-@router.get("/publications/github/preview")
+@router.get(
+  "/publications/github/preview", dependencies=[Depends(require_account_owner)],
+)
 async def preview_local_app_publication(
   app_id: int = Query(gt=0),
   db: Session = Depends(get_db),
@@ -893,8 +960,27 @@ async def preview_local_app_publication(
     raise HTTPException(404, "App not found.")
   try:
     async with fs_locks.source_dir_lock(str(app.source_dir)):
-      accepted_commit, files = await asyncio.to_thread(build_public_snapshot, app)
-    listing = await asyncio.to_thread(public_store_listing, files)
+      # Lenient: whatever publication would refuse becomes a checklist item,
+      # so the editor always gets a draft to fix it from.
+      accepted_commit, files, problems = await settled.run_settled(
+        read_public_snapshot, app,
+      )
+    try:
+      listed = await _listed_in_store(app, files)
+    except HTTPException:
+      # Without the Store's answer, the License item says what a new
+      # listing needs; publishing asks again.
+      listed = False
+    # The review is pure work on the bytes already read (decoding images,
+    # scanning for metadata), so it holds no lock.
+    review = await asyncio.to_thread(
+      store_listing_review, files, problems, listed=listed,
+    )
+    async with fs_locks.source_dir_lock(str(app.source_dir)):
+      await settled.run_settled(
+        store_listing_source.note_what_saving_fixes,
+        review["checklist"], Path(str(app.source_dir)), app,
+      )
   except CommunityPublicationError as exc:
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
@@ -903,15 +989,20 @@ async def preview_local_app_publication(
     f"/api/community/publications/github/preview/assets/{app.id}/"
     f"{accepted_commit}/"
   )
+  icon = (review["listing"] or review["draft"])["icon"]
   return {
     "app_id": app.id,
     "name": app.name,
     "slug": app.slug,
     "accepted_commit": accepted_commit,
     "repository_name": app.slug,
-    "icon_url": preview_base + quote(str(listing["icon"]), safe="/"),
-    "asset_base": preview_base + "static/",
-    "listing": listing,
+    "icon_url": preview_base + quote(str(icon), safe="/") if icon else None,
+    "asset_root": preview_base,
+    "ready": review["ready"],
+    "checklist": review["checklist"],
+    "listing": review["listing"],
+    "draft": review["draft"],
+    "license_options": review["license_options"],
   }
 
 
@@ -939,19 +1030,23 @@ async def preview_local_app_publication_asset(
     raise HTTPException(404, "Listing asset not found.")
   try:
     async with fs_locks.source_dir_lock(str(app.source_dir)):
-      content = await asyncio.to_thread(
-        read_public_store_asset, app, accepted_commit, asset_path,
+      raw = await settled.run_settled(
+        read_public_store_asset_bytes, app, accepted_commit, asset_path,
       )
+    # Decoding and stripping work on the bytes already read, off the lock.
+    content, media_type = await asyncio.to_thread(public_store_asset, raw)
   except CommunityPublicationError as exc:
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
     ) from exc
-  media_type = mimetypes.guess_type(asset_path)[0] or "application/octet-stream"
   return Response(
     content,
     media_type=media_type,
     headers={
-      "Cache-Control": "public, max-age=31536000, immutable",
+      # Commit-keyed, so immutable; private because an incomplete listing's
+      # draft art must not sit in shared caches. Telling drafts apart here
+      # would need the whole review, and only the owner's editor reads it.
+      "Cache-Control": "private, max-age=31536000, immutable",
       "X-Content-Type-Options": "nosniff",
     },
   )

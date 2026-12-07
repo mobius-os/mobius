@@ -1,3 +1,5 @@
+import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
+
 // Normalize to a bare UTC wall-clock string so values from different sources
 // compare consistently: optimistic client stamps are ISO-with-`Z`, while the
 // server serializes naive-UTC without a suffix. Both denote UTC, so dropping a
@@ -12,10 +14,7 @@ function pinnedAt(item) {
 }
 
 function pinnedAtMillis(item) {
-  const value = item?.pinned_at
-  if (!value) return Number.NaN
-  const normalized = /(?:Z|[+-]\d\d:\d\d)$/.test(value) ? value : `${value}Z`
-  return Date.parse(normalized)
+  return parseApiTimestamp(item?.pinned_at)
 }
 
 /**
@@ -53,12 +52,11 @@ function recentAt({ kind, item }) {
   if (kind === 'chat') {
     return item?.activity_at || item?.updated_at || item?.created_at || ''
   }
-  if (kind === 'artifact') return item?.last_opened_at || ''
   return item?.last_opened_at || item?.updated_at || item?.created_at || ''
 }
 
 function newestRecentFirst(a, b) {
-  return recentAt(b).localeCompare(recentAt(a))
+  return normalizedStamp(recentAt(b)).localeCompare(normalizedStamp(recentAt(a)))
 }
 
 /**
@@ -95,19 +93,20 @@ export function projectPendingDrawerPins(
 /**
  * Build the drawer's navigation projection without mutating query-cache arrays.
  *
- * Pinned chats, apps, and projects share one stable section ordered
+ * Pinned chats and apps share one stable section ordered
  * oldest-pin-first, so a
  * new pin appends at the bottom and manual drag-to-reorder owns the rest.
- * Unpinned chats and apps share one newest-first Recents section; archived
- * chats leave both for the Archived section, newest archive first. Projects and
- * built artifacts join only after an explicit open; file changes and rebuilds
- * alone never manufacture recency. An artifact row is its own destination and
- * carries no project belonging; the composite id only addresses it.
+ * Unpinned chats outside any project share one newest-first Recents section
+ * (project chats are reached from their project) and every installed
+ * app appears in its own newest-first Apps strip; archived
+ * chats leave both for the Archived section, newest archive first. Projects
+ * never appear in the drawer: a project pin only lifts it to the top of the
+ * Projects screen. Their built artifacts list inside the project folder.
  * Chat activity follows owner conversation activity; app activity follows
  * explicit opens, falling back to bundle update/creation time until the first
  * open. The searchable apps grid keeps its own stable ordering.
  */
-export function buildDrawerSections(chats = [], apps = [], projects = []) {
+export function buildDrawerSections(chats = [], apps = []) {
   const conversationRows = chats.filter(chat => chat.has_messages)
   // Archived chats leave Pinned and Recents for their own section, most
   // recently archived first. The server clears a pin when it archives.
@@ -142,43 +141,56 @@ export function buildDrawerSections(chats = [], apps = [], projects = []) {
     ...appRows
       .filter(app => app.pinned_at)
       .map(item => ({ kind: 'app', item })),
-    ...projects
-      .filter(project => project.pinned_at)
-      .map(item => ({ kind: 'project', item })),
   ].sort(oldestPinnedFirst)
 
+  // A chat linked to a project lives inside that project's workspace, so it
+  // stays out of Recents. An explicit pin still lifts it into Pinned.
   const recents = [
     ...chatRows
-      .filter(chat => !chat.pinned_at)
+      .filter(chat => !chat.pinned_at && !chat.project)
       .map(item => ({ kind: 'chat', item })),
-    ...appRows
-      .filter(app => !app.pinned_at)
-      .map(item => ({ kind: 'app', item })),
-    ...projects
-      .filter(project => !project.pinned_at && project.last_opened_at)
-      .map(item => ({ kind: 'project', item })),
-    ...projects.flatMap(project => (
-      Array.isArray(project?.artifacts) ? project.artifacts : []
-    )
-      .filter(artifact => (
-        artifact?.status === 'ok' && artifact?.has_output && artifact?.last_opened_at
-      ))
-      .map(artifact => ({
-        kind: 'artifact',
-        item: {
-          ...artifact,
-          id: `${project.id}:${artifact.id}`,
-          artifact_id: artifact.id,
-        },
-      }))),
   ].sort(newestRecentFirst)
+
+  // Every installed app, pinned or not, lives in the drawer's Apps strip rather
+  // than Recents, most recently opened first. Pinning adds a Pinned shortcut;
+  // it never removes the app from the strip.
+  const recentApps = appRows
+    .map(item => ({ kind: 'app', item }))
+    .sort(newestRecentFirst)
+    .map(({ item }) => item)
 
   return {
     pinned,
     recents,
+    recentApps,
     archived,
     apps: appRows,
   }
+}
+
+/**
+ * The row's own stable order. Newly installed apps join at the front and
+ * removed ones drop out. When an app becomes the most recently opened
+ * (`promote`), it moves to the front only if it sat beyond the icons visible
+ * without scrolling (`visibleCount`); an app already in view keeps its place,
+ * so opening it never reshuffles what the owner is looking at.
+ */
+export function reconcileStripOrder(previous, recentIds, promote, visibleCount) {
+  const ids = recentIds.map(String)
+  // Lists still loading: keep the remembered order untouched.
+  if (!ids.length) return (previous || []).map(String)
+  const known = new Set(ids)
+  const kept = (previous || []).map(String).filter(id => known.has(id))
+  const keptSet = new Set(kept)
+  const next = [...ids.filter(id => !keptSet.has(id)), ...kept]
+  if (promote != null) {
+    const at = next.indexOf(String(promote))
+    if (at >= visibleCount) {
+      next.splice(at, 1)
+      next.unshift(String(promote))
+    }
+  }
+  return next
 }
 
 export function filterInstalledApps(apps = [], query = '') {
@@ -194,12 +206,36 @@ export function filterInstalledApps(apps = [], query = '') {
 // The shared menu names a row by identity, so it must survive that row
 // disappearing mid-render (deleted, filtered, or refreshed away) as ordinary
 // absence rather than a crash.
-export function findDrawerMenuItem(menu, chats = [], apps = [], projects = []) {
+export function findDrawerMenuItem(menu, chats = [], apps = []) {
   if (!menu) return null
-  const items = menu.kind === 'chat'
-    ? (chats || [])
-    : menu.kind === 'project'
-      ? (projects || [])
-      : (apps || [])
+  const items = menu.kind === 'chat' ? (chats || []) : (apps || [])
   return items.find(item => item?.id === menu.id) || null
+}
+
+// What a screen reader hears for an Apps-row icon: its name plus the same
+// status its dot shows ("Needs you" outranks "New", as on screen).
+export function appTileLabel(name, { needsYou = false, fresh = false, building = false } = {}) {
+  const parts = [name || 'App']
+  if (needsYou) parts.push('needs you')
+  else if (fresh) parts.push('new')
+  if (building) parts.push('building')
+  return parts.join(', ')
+}
+
+// How far a mouse wheel turn should scroll the collapsed Apps row sideways,
+// or 0 to leave the event to the browser. Sideways input (trackpads,
+// Shift+wheel) and pinch-zoom stay native, and so does a turn the row can no
+// longer follow, so the wheel scrolls the sidebar again at either end.
+const WHEEL_LINE_PX = 16
+export function wheelRowScrollDelta(event, row) {
+  if (!event || !row || event.ctrlKey || event.shiftKey) return 0
+  const { deltaX = 0, deltaY = 0, deltaMode = 0 } = event
+  if (!deltaY || Math.abs(deltaX) >= Math.abs(deltaY)) return 0
+  const unit = deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? row.clientWidth : 1
+  const delta = deltaY * unit
+  const max = row.scrollWidth - row.clientWidth
+  if (max <= 0) return 0
+  if (delta < 0 && row.scrollLeft <= 0) return 0
+  if (delta > 0 && row.scrollLeft >= max - 1) return 0
+  return delta
 }

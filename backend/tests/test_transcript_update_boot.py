@@ -17,12 +17,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import agent_admission, chat as chat_mod, chat_writer, models, resource_pressure, startup
+from app import agent_admission, chat as chat_mod, chat_search, chat_writer, models, resource_pressure, startup
 from app import transcript_rows
 from app.chat_writer import create_chat
 from app.config import get_settings
 from app.database import SessionLocal, engine
 from tests.test_drain_for_restart import _live_turn, _run, _seed
+
+# Boot starts background conversion, which must not depend on the host's disk.
+pytestmark = pytest.mark.usefixtures("healthy_data_disk")
 
 
 def _unconvert(*chat_ids):
@@ -128,7 +131,7 @@ async def test_one_unconverted_orphan_never_blocks_every_restart_resume(monkeypa
   assert _run(cid)["status"] == "parked"
   registry.reset_for_tests()
   chat_mod.unregister_active_sink(cid, sink)
-  chat_mod._restart_draining_chats.clear()
+  chat_mod._park_handoffs.clear()
   chat_mod.draining = False
   with SessionLocal() as db:
     db.add(create_chat(id="sweep-orphan-b", title="b", messages=[{"role": "user", "content": "go", "ts": 1}]))
@@ -157,7 +160,7 @@ async def test_a_failing_orphan_candidate_is_isolated(monkeypatch):
   await chat_mod.drain_all_for_restart(restart_nonce=nonce)
   registry.reset_for_tests()
   chat_mod.unregister_active_sink(cid, sink)
-  chat_mod._restart_draining_chats.clear()
+  chat_mod._park_handoffs.clear()
   chat_mod.draining = False
   with SessionLocal() as db:
     db.add(create_chat(id="sweep-bad", title="b", messages=[]))
@@ -234,7 +237,7 @@ async def test_background_conversion_stops_before_turns_are_deferred(monkeypatch
   monkeypatch.setattr(resource_pressure, "resource_status", facts)
   await chat_writer.convert_remaining_transcripts()
   assert chat_writer.transcript_conversion_status["state"] == "blocked"
-  assert agent_admission._deferral(facts()) is None
+  assert agent_admission._deferral(facts(), starting_turns=0) is None
   assert facts()["pressure"]["disk"]["state"] != "critical"
 
 
@@ -330,6 +333,6 @@ def test_search_reports_how_many_chats_are_searchable_by_title_only(client, auth
   assert response.status_code == 200
   assert isinstance(response.json(), list)
   with SessionLocal() as db:
-    count = transcript_rows.unconverted_count(db)
-  assert count >= 1
+    count = chat_search.unindexed_chat_count(db)
+  assert count >= 1  # The unconverted helper chat shows in this test's drawer.
   assert response.headers["X-Search-Unindexed-Chats"] == str(count)

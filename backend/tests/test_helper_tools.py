@@ -6,6 +6,7 @@ from tests.goal_fixtures import goal_run as make_goal_run
 
 import asyncio
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -209,6 +210,10 @@ def test_follow_up_restarts_a_settled_helper_and_owes_its_next_result(
   )
   row = db.get(models.Delegation, delegation_id)
   row.delivered_run_id = "child-run-follow-up"
+  db.add(models.ChatRun(
+    id=row.parent_root_run_id, root_run_id=row.parent_root_run_id,
+    chat_id=parent_id, status="completed", provider="claude",
+  ))
   db.commit()
   started = []
 
@@ -334,6 +339,25 @@ def test_reading_a_helper_that_is_still_working_leaves_its_result_owed(
   assert row.delivered_run_id is None and row.incorporated_run_id is None
 
 
+def test_reading_a_failed_helper_with_no_report_counts_as_receiving_it(
+  client, owner_token, db,
+):
+  """The failure itself is the result: an agent that read it must be able to
+  settle its Goal even though the helper wrote nothing."""
+  parent_id, _child_id, delegation_id = _seed_delegation(
+    db, suffix="read-empty-failure", child_status="failed",
+  )
+  response = client.post(
+    f"/api/delegations/{delegation_id}/result-read", json={},
+    headers={"Authorization": f"Bearer {owner_token}"},
+  )
+  assert response.status_code == 200, response.text
+  db.expire_all()
+  row = db.get(models.Delegation, delegation_id)
+  assert row.delivered_run_id is not None
+  assert delegations_mod.available_delegation_results(db, parent_id) == []
+
+
 # ----------------------------------------------------------------- live delivery
 
 
@@ -436,13 +460,14 @@ def test_claude_stop_does_not_wake_an_unread_helper_result(
 
   async def settle_then_stop():
     handle = ActiveClaudeClient(_Client(), chat_id=parent_id)
+    handle.mark_connected()
     registry.register(handle)
     try:
       await delegations_mod.wake_parent_after_child_settled(child_id)
       assert interrupts == []
       handle.mark_finished()  # Simulate the runner's completed SDK drain.
-      stopped, cleared = await chat_mod.stop_chat_for(parent_id)
-      assert stopped is True and cleared == []
+      outcome = await chat_mod.stop_chat_for(parent_id)
+      assert outcome.stopped is True
       assert handle.interrupt_requested is True
     finally:
       registry.unregister(parent_id, handle.kind)
@@ -695,6 +720,7 @@ def test_the_conversation_panel_shows_a_helpers_own_steps(client, owner_token, d
   assert response.status_code == 200, response.text
   body = response.json()
   assert body["provider"] == "claude" and body["child_chat_id"] == child_id
+  assert body["status"] == "completed"
   assert [b.get("role") or b.get("type") for b in body["blocks"]] == ["user", "tool", "assistant"]
   assert body["blocks"][0]["content"] == "Do the bounded task."
   # Only the parent that spawned the helper can open it.
@@ -716,3 +742,81 @@ def test_claudes_step_text_arriving_after_its_start_is_shown(db, monkeypatch):
 
   assert delegations_mod.helper_current_activity(child_id) == {"tool": "Bash", "summary": "npm test"}
   assert published == [parent_id, parent_id]
+
+
+def test_ask_parent_is_a_delegated_only_tool_bound_to_the_helpers_own_delegation(monkeypatch):
+  from app import platform_tools
+
+  assert "ask_parent" in platform_tools.expected_control_tool_names(top_level=False)
+  assert "ask_parent" not in platform_tools.expected_control_tool_names(top_level=True)
+
+  control = _control(monkeypatch, CHAT_ID="child-1", MOBIUS_DELEGATION_ID="del-7")
+  receipt = {"question_id": "q-1", "status": "asked", "note": "End your turn now."}
+  calls = _capture_api(control, monkeypatch, {"/api/delegations/del-7/questions": receipt})
+  assert control._call_ask_parent({"question": " Which DB? ", "options": ["a", "b"]}) == receipt
+  assert calls == [(
+    "POST", "/api/delegations/del-7/questions",
+    {"question": "Which DB?", "options": ["a", "b"]},
+  )]
+  # A receipt bound to the live run is shaped like the shared turn-end receipt,
+  # which the provider's post-tool end hook recognizes.
+  ending = {**receipt, "turn_end_id": "end-1"}
+  _capture_api(control, monkeypatch, {"/api/delegations/del-7/questions": ending})
+  shaped = json.loads(control._call_ask_parent({"question": "Which DB?"}))
+  assert shaped == {**ending, "state": "turn_end"}
+  # Provider receipt decoding is covered with the shared receipt module's
+  # protocol tests; this boundary owns the exact MCP response shape.
+  with pytest.raises(ValueError):
+    control._call_ask_parent({"question": "x", "helper": "someone"})
+  with pytest.raises(ValueError):
+    control._call_ask_parent({"question": "x", "options": "a"})
+
+  top_level = _control(monkeypatch, CHAT_ID="parent-1", MOBIUS_RUN_TOKEN="run-1")
+  denied = top_level._call_tool({"name": "ask_parent", "arguments": {"question": "x"}})
+  assert denied["isError"] is True
+
+
+def test_message_agent_answers_an_exact_question_and_reports_an_attached_retry(monkeypatch):
+  control = _control(monkeypatch, CHAT_ID="parent-1")
+  listed = {"items": [_row(id="del-q", task_key="migrate", status="needs_input",
+                           question={"id": "q-1", "question": "Which DB?", "options": []})]}
+  answered = {"value": False}
+
+  def reply(_payload):
+    return _row(id="del-q", status="running", already_answered=answered["value"])
+
+  calls = _capture_api(control, monkeypatch, {
+    "/api/delegations?parent_chat_id=parent-1": listed,
+    "/api/delegations/del-q/messages": reply,
+  })
+  assert control._call_list_agents({})["helpers"][0]["question"]["id"] == "q-1"
+  first = control._call_message_agent({"helper": "migrate", "message": "sqlite", "question_id": "q-1"})
+  assert ("POST", "/api/delegations/del-q/messages",
+          {"message": "sqlite", "question_id": "q-1"}) in calls
+  assert first["note"].startswith("Answer delivered")
+  answered["value"] = True
+  again = control._call_message_agent({"helper": "migrate", "message": "sqlite", "question_id": "q-1"})
+  assert "nothing new started" in again["note"]
+  with pytest.raises(ValueError):
+    control._call_message_agent({"helper": "migrate", "message": "x", "question_id": " "})
+
+
+@pytest.mark.parametrize("status", ["failed", "completed"])
+def test_helper_preview_distinguishes_ordinary_failure_from_completion(
+  client, owner_token, db, status,
+):
+  parent, child, delegation = _seed_delegation(
+    db, suffix=f"preview-{status}", child_status=status,
+    result_blocks=[{"type": "error", "message": "Private failure diagnostic"}],
+  )
+  headers = {"Authorization": f"Bearer {owner_token}"}
+  response = client.get(f"/api/chats/{parent}/helpers/{delegation}", headers=headers)
+  assert response.status_code == 200, response.text
+  assert response.json()["status"] == status
+  assert response.json()["blocks"] == [
+    {"role": "user", "content": "Do the bounded task."},
+  ]
+  assert "Private failure diagnostic" not in response.text
+  assert client.get(
+    f"/api/chats/{child}/helpers/{delegation}", headers=headers,
+  ).status_code == 404

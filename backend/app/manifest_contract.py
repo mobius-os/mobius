@@ -8,8 +8,17 @@ import posixpath
 import re
 import shlex
 
+# One Store listing image (icon, banner or screenshot). Small enough that a
+# full listing upload (icon, banner and every screenshot, base64-encoded)
+# stays below the API's request body cap.
+STORE_LISTING_IMAGE_MAX_BYTES = 6 * 1024 * 1024
+MAX_STORE_SCREENSHOTS = 5
+# A Store category id (store.category), a slug the Store app defines. The
+# listing editor shows and saves only this shape.
+STORE_CATEGORY = re.compile(r"[a-z][a-z0-9-]{0,39}")
+
 REQUIRED_STRING_FIELDS = ("id", "name", "version", "description", "entry")
-RECOGNIZED_CAPABILITIES = (
+BOOLEAN_PERMISSIONS = (
   "manage_apps",
   "manage_skills",
   "github_access",
@@ -18,9 +27,30 @@ RECOGNIZED_CAPABILITIES = (
   "connections_manage",
   "connect_manage",
   "identity_manage",
+  "credits_manage",
   "railway_manage",
+  "channels_manage",
+  "helper_activity_read",
+  "location_history_read",
 )
+# What an app's service may pay for from the owner's credits, as
+# ``"<seller handle>/<app>"`` entries naming the creators' priced apps.
+# ``"*/<app>"`` names every creator's app of that name: a marketplace pays
+# whichever creator listed what its buyer chose, so it cannot name them.
+SPEND_CREDITS_TARGET = re.compile(
+  r"(?:\*|[a-z0-9][a-z0-9_-]{0,39})/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
+)
+SPEND_CREDITS_MAX = 16
+# The owner's own priced apps whose sales an app's service may check by charge
+# id: read-only, so it is its own permission rather than a spend grant.
+CHECK_CREDITS_CHARGES_APP = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
+CHECK_CREDITS_CHARGES_MAX = 16
+RECOGNIZED_CAPABILITIES = (*BOOLEAN_PERMISSIONS, "spend_credits", "check_credits_charges")
 SKILLS_COUNT_MAX = 5
+# Wire protocols an app-secret model provider may declare. `responses` runs on
+# the Codex engine; `anthropic_messages` runs on the Claude engine through the
+# local model relay (see MODEL-PROVIDERS.md).
+MODEL_PROVIDER_PROTOCOLS = ("responses", "anthropic_messages", "gemini")
 MANIFEST_MAX_BYTES = 64 * 1024
 # The one size bound for an app package: every file its manifest declares
 # (entry, job, source files, static assets, storage seeds, icon), summed per
@@ -42,7 +72,24 @@ PROJECT_ARTIFACT_TYPES_COUNT_MAX = 12
 PROJECT_ARTIFACT_EXTENSIONS_COUNT_MAX = 16
 AGENT_ACTIVITIES_COUNT_MAX = 16
 SERVICE_REQUEST_MAX_BYTES = 8 * 1024 * 1024
+# Anonymous requests a minute one public app service accepts from all its
+# visitors together. A public service may declare more, up to the cap, when its
+# product needs a faster cadence; the owner accepts it on apply, so the reviewed
+# number is the service's ceiling.
+PUBLIC_SERVICE_REQUESTS_PER_MINUTE = 60
+PUBLIC_SERVICE_REQUESTS_PER_MINUTE_MAX = 600
+# One visitor may spend at most this fraction (1/N) of a service's allowance,
+# never less than the default, so one visitor cannot spend every other's share.
+PUBLIC_SERVICE_VISITOR_SHARES = 4
+SERVICE_TRANSFER_MAX_BYTES = 60 * 1024 * 1024
 SERVICE_ALIASES_MAX = 4
+SERVICE_ROUTE_LIMITS_MAX = 16
+SERVICE_ROUTE_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+SERVICE_ROUTE_PATH_MAX = 512
+# A declared route is already in its one matched form: never percent-encoded
+# (exchanges match the once-decoded path), never a query or fragment, and no
+# whitespace or control characters that render ambiguously in review.
+_SERVICE_ROUTE_PATH_FORBIDDEN = re.compile(r"[%?#\s\x00-\x1f\x7f-\x9f]")
 AGENT_TOOLS_MAX = 16
 AGENT_TOOL_DESCRIPTION_MAX = 2000
 AGENT_TOOL_SCHEMA_MAX_BYTES = 8 * 1024
@@ -55,6 +102,10 @@ _SOURCE_FILES_MANAGED_EXACT = frozenset((
   "index.jsx", ".gitignore", "init-cron.sh", ".mobius-static-assets.json",
 ))
 _CRON_FIELD_OK = re.compile(r"[0-9\*/,\- ]+", re.ASCII)
+# Debian cron's get_number reads each number into a MAX_TEMPSTR (1000) buffer
+# and refuses the whole crontab install at 1000 digits; shorter zero-padded
+# numbers such as `005` install fine.
+_CRON_NUMBER_MAX_DIGITS = 999
 _SKILL_FILENAME_OK = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$")
 # A folder skill is `<id>/`: `<id>/SKILL.md` plus sibling markdown the entry
 # links to relatively, mirroring installed ecosystem skills so progressive
@@ -297,8 +348,18 @@ def validate_cron_expr(expr: str) -> None:
         _fail(f"schedule.default has an empty {label} item: {expr!r}")
       base, separator, step_text = item.partition("/")
       if separator:
-        if "/" in step_text or not step_text.isdigit():
+        if (
+          "/" in step_text or not step_text.isdigit()
+          or len(step_text) > _CRON_NUMBER_MAX_DIGITS
+        ):
           _fail(f"schedule.default has an invalid {label} step: {expr!r}")
+        # Debian cron accepts a step only after `*` or `a-b`; `5/15` makes
+        # it refuse the whole crontab install.
+        if base != "*" and "-" not in base:
+          _fail(
+            f"schedule.default has a {label} step without `*` or a range "
+            f"(use e.g. `5-59/15`): {expr!r}"
+          )
         try:
           step = int(step_text)
         except ValueError:
@@ -308,7 +369,11 @@ def validate_cron_expr(expr: str) -> None:
       if base == "*":
         continue
       start_text, dash, end_text = base.partition("-")
-      if not start_text.isdigit() or (dash and not end_text.isdigit()) or "-" in end_text:
+      if (
+        not start_text.isdigit() or (dash and not end_text.isdigit())
+        or "-" in end_text or len(start_text) > _CRON_NUMBER_MAX_DIGITS
+        or len(end_text) > _CRON_NUMBER_MAX_DIGITS
+      ):
         _fail(f"schedule.default has an invalid {label} value: {expr!r}")
       try:
         start = int(start_text)
@@ -359,6 +424,18 @@ def static_asset_entries(value) -> dict[str, str]:
       entries[dest] = src
     return entries
   _fail("Manifest `static_assets` must be an object or array.")
+
+
+# These runtime features can load dependencies beyond the JavaScript
+# bundle. The contract requires executable entries to be declared, so those
+# files are protected by package_input_paths/source_files. Keep a denylist:
+# an allowlist would reject inert Store metadata without improving the proof.
+# Unknown fields are inert because the platform never reads them; when adding
+# a runtime feature, include it here if it can load undeclared dependencies.
+EXECUTABLE_MANIFEST_FIELDS = frozenset({
+  "service", "setup", "schedule", "python", "agent_activities", "tools",
+  "project_templates", "model_provider",
+})
 
 
 def package_input_paths(manifest: Mapping) -> Iterator[str]:
@@ -416,6 +493,120 @@ def package_limit_message(declared: int) -> str:
   )
 
 
+def service_route_key(path: str) -> str:
+  """The canonical route an exchange path is matched by: `/` plus its non-empty segments.
+
+  HTTP routes deliver the once-decoded path without a leading slash, tool calls
+  use `/tools/<name>` and platform policies a bare relative path; all three
+  name the same route through this one form. It never decodes again, resolves
+  dot segments, or folds case: the app owns its route identity.
+  """
+  return "/" + "/".join(segment for segment in path.split("/") if segment)
+
+
+def is_service_route_path(path) -> bool:
+  """Whether a declared route-limit path is already exactly its canonical key."""
+  return (
+    isinstance(path, str)
+    and 1 < len(path) <= SERVICE_ROUTE_PATH_MAX
+    and service_route_key(path) == path
+    and not any(segment in (".", "..") for segment in path.split("/"))
+    and _SERVICE_ROUTE_PATH_FORBIDDEN.search(path) is None
+  )
+
+
+def accepted_service_max_bytes(service: Mapping) -> int | None:
+  """A stored service's whole per-direction ceiling, or None when not exactly well formed.
+
+  The one reading of an accepted `max_request_bytes`/`max_response_bytes`
+  pair, shared by runtime enforcement and update review. Both directions must
+  be the same integer (not a bool or float that merely compares equal) within
+  the platform maximum. A service accepted before these fields existed had the
+  8 MiB default.
+  """
+  request_bytes = service.get("max_request_bytes", SERVICE_REQUEST_MAX_BYTES)
+  response_bytes = service.get("max_response_bytes", SERVICE_REQUEST_MAX_BYTES)
+  if (
+    type(request_bytes) is not int or type(response_bytes) is not int
+    or request_bytes != response_bytes
+    or not 1 <= request_bytes <= SERVICE_TRANSFER_MAX_BYTES
+  ):
+    return None
+  return request_bytes
+
+
+def accepted_service_route_limits(
+  route_limits, max_bytes: int | None = None,
+) -> dict[tuple[str, str], int] | None:
+  """Accepted route ceilings by (method, path), or None when not exactly well formed.
+
+  The one reading of a stored contract's `service.route_limits`, shared by
+  runtime enforcement and update review so neither can accept a shape the
+  other refuses. An accepted contract is not trusted: every entry must be
+  exactly what `contract_from_manifest` emits. `max_bytes` additionally
+  bounds each ceiling by the service's whole grant.
+  """
+  if not isinstance(route_limits, list) or len(route_limits) > SERVICE_ROUTE_LIMITS_MAX:
+    return None
+  routes: dict[tuple[str, str], int] = {}
+  for limit in route_limits:
+    if not isinstance(limit, dict) or set(limit) != {
+      "method", "path", "max_request_bytes", "max_response_bytes",
+    }:
+      return None
+    method, path = limit["method"], limit["path"]
+    request_bytes, response_bytes = limit["max_request_bytes"], limit["max_response_bytes"]
+    # Validate both selectors before using them as a key: an unhashable or
+    # non-canonical stored value is malformed, never an exception.
+    if not isinstance(method, str) or method not in SERVICE_ROUTE_METHODS:
+      return None
+    if not is_service_route_path(path):
+      return None
+    if (
+      type(request_bytes) is not int or type(response_bytes) is not int
+      or request_bytes != response_bytes or request_bytes < 1
+      or (max_bytes is not None and request_bytes > max_bytes)
+      or (method, path) in routes
+    ):
+      return None
+    routes[(method, path)] = request_bytes
+  return routes
+
+
+def validate_service_route_limits(route_limits, max_bytes: int) -> None:
+  """Validate the reviewed per-route ceilings that narrow a service's grant."""
+  if not isinstance(route_limits, list) or len(route_limits) > SERVICE_ROUTE_LIMITS_MAX:
+    _fail(
+      "Manifest `service.route_limits` must be an array with at most "
+      f"{SERVICE_ROUTE_LIMITS_MAX} entries."
+    )
+  seen: set[tuple[str, str]] = set()
+  for index, limit in enumerate(route_limits):
+    field = f"service.route_limits[{index}]"
+    if not isinstance(limit, Mapping) or set(limit) != {"method", "path", "max_bytes"}:
+      _fail(f"Manifest `{field}` must contain exactly `method`, `path`, and `max_bytes`.")
+    method = limit["method"]
+    if not isinstance(method, str) or method not in SERVICE_ROUTE_METHODS:
+      _fail(f"Manifest `{field}.method` must be one of GET, POST, PUT, PATCH, or DELETE.")
+    path = limit["path"]
+    if not is_service_route_path(path):
+      _fail(
+        f"Manifest `{field}.path` must be an absolute canonical path of non-empty "
+        f"segments, at most {SERVICE_ROUTE_PATH_MAX} characters, without a "
+        "trailing slash, dot segments, percent-encoding, query, fragment, "
+        "whitespace, or control characters."
+      )
+    route_bytes = limit["max_bytes"]
+    if type(route_bytes) is not int or not 1 <= route_bytes <= max_bytes:
+      _fail(
+        f"Manifest `{field}.max_bytes` must be an integer from 1 byte to the "
+        "service's `max_bytes`."
+      )
+    if (method, path) in seen:
+      _fail(f"Manifest `service.route_limits` repeats {method} {path}.")
+    seen.add((method, path))
+
+
 def _validate_running_label(running_label, field: str) -> None:
   if (
     not isinstance(running_label, str)
@@ -443,14 +634,18 @@ def validate_agent_tools(tools, *, has_service: bool) -> None:
     field = f"tools[{index}]"
     if not isinstance(tool, Mapping) or not (
       {"name", "description", "input_schema"} <= set(tool)
-      <= {"name", "description", "input_schema", "always_load", "result_independent"}
+      <= {
+        "name", "description", "input_schema", "always_load", "routine",
+        "result_independent",
+      }
     ):
       _fail(
         f"Manifest `{field}` must contain `name`, `description`, and "
-        "`input_schema`, and optionally `always_load`."
+        "`input_schema`, and optionally `always_load` and `routine`."
       )
-    if not isinstance(tool.get("always_load", False), bool):
-      _fail(f"Manifest `{field}.always_load` must be true or false.")
+    for flag in ("always_load", "routine"):
+      if not isinstance(tool.get(flag, False), bool):
+        _fail(f"Manifest `{field}.{flag}` must be true or false.")
     # Retired: `result_independent` once routed calls through a hidden reply
     # channel. Published manifests may still carry it, so it stays valid and
     # has no effect; every tool call is an ordinary result-bearing call.
@@ -509,11 +704,20 @@ def validate_manifest_contract(manifest) -> None:
   if model_provider is not None:
     if not isinstance(model_provider, Mapping):
       _fail("Manifest `model_provider` must be an object.")
+    # The identity_broker transport is inert: the platform owns the Möbius
+    # service-discovered catalogue and the registry skips this declaration.
+    # It stays valid, and reserved to the reviewed `identity` app, so
+    # installed copies and the published Möbius · You package keep applying.
     broker = model_provider.get("transport") == "identity_broker"
     expected = {"name", "base_url", "models", "default_model"}
     expected |= {"transport"} if broker else {"secret_name"}
-    if set(model_provider) != expected:
+    # App-secret providers may name their wire protocol; omission means the
+    # original OpenAI Responses contract.
+    optional = set() if broker else {"protocol"}
+    if not expected <= set(model_provider) <= expected | optional:
       _fail("Manifest `model_provider` has invalid fields for its transport.")
+    if model_provider.get("protocol", "responses") not in MODEL_PROVIDER_PROTOCOLS:
+      _fail("Manifest `model_provider.protocol` must be `responses`, `anthropic_messages` or `gemini`.")
     if not isinstance(model_provider["name"], str) or not 1 <= len(model_provider["name"].strip()) <= 80:
       _fail("Manifest `model_provider.name` must be 1–80 characters.")
     url = urlparse(model_provider["base_url"] if isinstance(model_provider["base_url"], str) else "")
@@ -528,7 +732,16 @@ def validate_manifest_contract(manifest) -> None:
         _fail("Manifest `model_provider.base_url` must be an HTTPS API base URL without credentials or query.")
       secret_name = model_provider["secret_name"]
       if not isinstance(secret_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", secret_name):
-        _fail("Manifest `model_provider.secret_name` must name one app secret.")
+        _fail("Manifest `model_provider.secret_name` must name the key the app asks for.")
+    # A declared effort must survive every launch path on the protocol's
+    # engine: Responses-only values cannot be sent to Claude or dropped by
+    # its helper/compaction dispatchers.
+    messages = model_provider.get("protocol") == "anthropic_messages"
+    allowed_efforts = (
+      {"low", "medium", "high", "max"}
+      if messages
+      else {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+    )
     entries = model_provider["models"]
     if not isinstance(entries, list) or not 1 <= len(entries) <= 32:
       _fail("Manifest `model_provider.models` must contain 1–32 models.")
@@ -543,8 +756,10 @@ def validate_manifest_contract(manifest) -> None:
       if not isinstance(entry["label"], str) or not 1 <= len(entry["label"].strip()) <= 100:
         _fail("Manifest model labels must be 1–100 characters.")
       efforts = entry.get("effort_levels")
-      if efforts is not None and (not isinstance(efforts, list) or not efforts or len(efforts) > 8
-          or not all(isinstance(value, str) and value in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"} for value in efforts)
+      # On the Claude engine an empty list means the model takes no effort,
+      # so the owner's default effort is not sent (Responses has `none`).
+      if efforts is not None and (not isinstance(efforts, list) or (not efforts and not messages) or len(efforts) > 8
+          or not all(isinstance(value, str) and value in allowed_efforts for value in efforts)
           or len(set(efforts)) != len(efforts)):
         _fail("Manifest model effort_levels contains unsupported or duplicate values.")
       window = entry.get("context_window")
@@ -625,9 +840,21 @@ def validate_manifest_contract(manifest) -> None:
   if manifest.get("icon") is not None:
     validate_repo_relative_path(manifest["icon"], "icon")
 
-  for field in ("offline_capable", "embeds_agent", "shell_shortcuts"):
+  for field in ("offline_capable", "embeds_agent", "shell_shortcuts", "owner_confirm"):
     if field in manifest and not isinstance(manifest[field], bool):
       _fail(f"Manifest `{field}` must be a boolean.")
+  if "agent_role" in manifest:
+    # Ignoring it would leave the app undeclared, which is full access.
+    _fail(
+      "Manifest `agent_role` is now `agent`: "
+      '{"scope": "tools|read|edit|admin", "allow_tools": [...], "reason": "..."}.'
+    )
+  if manifest.get("agent") is not None:
+    from app.agent_roles import normalize_declaration
+    try:
+      normalize_declaration(manifest["agent"])
+    except ValueError as exc:
+      _fail(str(exc))
 
   permissions = manifest.get("permissions", {})
   if not isinstance(permissions, Mapping):
@@ -653,16 +880,35 @@ def validate_manifest_contract(manifest) -> None:
       f"Manifest permission {names} has been removed; server-side app jobs "
       "run as ordinary Möbius processes."
     )
-  job_secrets = permissions.get("job_secret_read", [])
+  if "job_secret_read" in permissions:
+    _fail(
+      "Manifest permission `permissions.job_secret_read` has been removed; apps "
+      "never read key values. Ask for a key with POST /api/keys/requests and "
+      "use it through /api/keys/use (see 'Keys' in the building-apps guide)."
+    )
+  targets = permissions.get("spend_credits", [])
   if (
-    not isinstance(job_secrets, list) or len(job_secrets) > 16
-    or any(not isinstance(name, str) or not re.fullmatch(
-      r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name,
-    ) for name in job_secrets)
-    or len(set(job_secrets)) != len(job_secrets)
+    not isinstance(targets, list) or len(targets) > SPEND_CREDITS_MAX
+    or any(not isinstance(target, str) or not SPEND_CREDITS_TARGET.fullmatch(target)
+           for target in targets)
+    or len(set(targets)) != len(targets)
   ):
-    _fail("Manifest `permissions.job_secret_read` must list up to 16 unique secret names.")
-  for field in RECOGNIZED_CAPABILITIES:
+    _fail(
+      "Manifest `permissions.spend_credits` must list up to "
+      f"{SPEND_CREDITS_MAX} unique \"<seller>/<app>\" or \"*/<app>\" entries it may pay for."
+    )
+  checked_apps = permissions.get("check_credits_charges", [])
+  if (
+    not isinstance(checked_apps, list) or len(checked_apps) > CHECK_CREDITS_CHARGES_MAX
+    or any(not isinstance(app, str) or not CHECK_CREDITS_CHARGES_APP.fullmatch(app)
+           for app in checked_apps)
+    or len(set(checked_apps)) != len(checked_apps)
+  ):
+    _fail(
+      "Manifest `permissions.check_credits_charges` must list up to "
+      f"{CHECK_CREDITS_CHARGES_MAX} unique priced app names whose charges it checks."
+    )
+  for field in BOOLEAN_PERMISSIONS:
     if field in permissions and not isinstance(permissions[field], bool):
       _fail(f"Manifest `permissions.{field}` must be a boolean.")
 
@@ -907,6 +1153,10 @@ def validate_manifest_contract(manifest) -> None:
     if path not in (source_files or []):
       _fail(f"Manifest `setup.steps[{index}]` must be listed in `source_files`.")
 
+  tools = manifest.get("tools")
+  if tools is not None:
+    validate_agent_tools(tools, has_service=manifest.get("service") is not None)
+
   agent_activities = manifest.get("agent_activities", {})
   if not isinstance(agent_activities, Mapping):
     _fail("Manifest `agent_activities` must be an object.")
@@ -916,10 +1166,7 @@ def validate_manifest_contract(manifest) -> None:
       f"(max {AGENT_ACTIVITIES_COUNT_MAX})."
     )
   declared_sources = set(source_files or []) if isinstance(source_files, list) else set()
-  declared_tools = {
-    tool.get("name") for tool in (manifest.get("tools") or [])
-    if isinstance(tool, Mapping)
-  } if isinstance(manifest.get("tools"), list) else set()
+  declared_tools = {tool["name"] for tool in tools or []}
   activity_entries: set[str] = set()
   activity_tools: set[str] = set()
   for activity_id, activity in agent_activities.items():
@@ -929,7 +1176,7 @@ def validate_manifest_contract(manifest) -> None:
     # by a simple shell invocation of one of its source files.
     if isinstance(activity, Mapping) and set(activity) == {"tool", "running_label"}:
       tool = activity.get("tool")
-      if tool not in declared_tools:
+      if not isinstance(tool, str) or tool not in declared_tools:
         _fail(f"Manifest `{field}.tool` must name one of the app's `tools`.")
       if tool in activity_tools:
         _fail("Manifest agent_activities must use distinct tools.")
@@ -964,11 +1211,12 @@ def validate_manifest_contract(manifest) -> None:
   service = manifest.get("service")
   if service is not None:
     if not isinstance(service, Mapping) or set(service) - {
-      "id", "aliases", "entry", "access",
+      "id", "aliases", "entry", "access", "max_bytes", "route_limits",
+      "public_requests_per_minute",
     }:
       _fail(
         "Manifest `service` must contain only `id`, `aliases`, `entry`, "
-        "and `access`."
+        "`access`, `max_bytes`, `route_limits`, and `public_requests_per_minute`."
       )
     if package_id is not None and "id" not in service:
       _fail("Manifest `service.id` is required when `package_id` is declared.")
@@ -1005,6 +1253,29 @@ def validate_manifest_contract(manifest) -> None:
       )
     if service.get("access", "self") not in {"self", "apps", "public"}:
       _fail("Manifest `service.access` must be `self`, `apps`, or `public`.")
+    if "public_requests_per_minute" in service:
+      allowance = service["public_requests_per_minute"]
+      if service.get("access", "self") != "public":
+        _fail(
+          "Manifest `service.public_requests_per_minute` applies only to a "
+          "service with `access: public`."
+        )
+      if (
+        isinstance(allowance, bool) or not isinstance(allowance, int)
+        or not PUBLIC_SERVICE_REQUESTS_PER_MINUTE
+        <= allowance <= PUBLIC_SERVICE_REQUESTS_PER_MINUTE_MAX
+      ):
+        _fail(
+          "Manifest `service.public_requests_per_minute` must be an integer "
+          f"from {PUBLIC_SERVICE_REQUESTS_PER_MINUTE} to "
+          f"{PUBLIC_SERVICE_REQUESTS_PER_MINUTE_MAX}."
+        )
+    max_bytes = service["max_bytes"] if "max_bytes" in service else SERVICE_REQUEST_MAX_BYTES
+    if type(max_bytes) is not int or not 1 <= max_bytes <= SERVICE_TRANSFER_MAX_BYTES:
+      _fail(
+        "Manifest `service.max_bytes` must be an integer from 1 byte to 60 MiB."
+      )
+    validate_service_route_limits(service.get("route_limits", []), max_bytes)
 
   # The app's own Python environment (app_python_env). Apply and install
   # check that the listed file exists in the accepted tree.
@@ -1062,10 +1333,6 @@ def validate_manifest_contract(manifest) -> None:
           f"Manifest `skills[{index}]` {entry!r} must list "
           f"`{entry}{FOLDER_SKILL_ENTRY}` in `source_files`."
         )
-
-  tools = manifest.get("tools")
-  if tools is not None:
-    validate_agent_tools(tools, has_service=service is not None)
 
   system_prompt = manifest.get("system_prompt")
   if system_prompt is not None:

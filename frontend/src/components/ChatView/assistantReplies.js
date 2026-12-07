@@ -2,16 +2,23 @@
 import { isActivityBlock, storedBlockRange, withStoredBlockIndex } from './peerTimeline.js'
 import { waitWokeItsAnswer } from './waitHistory.js'
 import { assistantAnchorKey, messageKey } from '../../lib/chatDetailCache.js'
-import { assistantReplyRoot, isHiddenReplyCarrier, projectSteerContinuationMessage } from './steerContinuity.js'
+import { assistantReplyRoot, isHiddenReplyCarrier, projectSteerContinuationMessage, projectSteerPrefixMessage } from './steerContinuity.js'
+import { splitSteerMarkdown } from './markdown/steerMarkdownRange.js'
 
 /** Groups retain every source row/index, including the invisible delivery carriers.
  * Only a committed hidden steer can connect two explicit same-run identities. */
-export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), activeIndex = -1, activeKey, displayKeys = new Map() } = {}) {
+const EMPTY_NOTES = Object.freeze([])
+
+export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), activeIndex = -1, activeKey, displayKeys = new Map(), previousGroups = null } = {}) {
   const groups = new Map()
+  const previousByKey = new Map()
+  if (previousGroups) {
+    for (const old of previousGroups.values()) previousByKey.set(old.rows[0].key, old)
+  }
   for (let start = 0; start < messages.length; start += 1) {
     const first = messages[start]
     if (first?.role !== 'assistant' || first.hidden) continue
-    const rows = [{ message: first, index: start, notes: [] }]
+    const rows = [{ message: first, index: start, notes: EMPTY_NOTES }]
     const root = assistantReplyRoot(first)
     let end = start
     while (root) {
@@ -28,20 +35,48 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
       const candidate = messages[next]
       if (!sawCarrier || assistantReplyRoot(candidate) !== root) break
       notes.push(...(slots.get(next) || []))
-      rows.push({ message: candidate, index: next, notes })
+      rows.push({ message: candidate, index: next, notes: notes.length ? notes : EMPTY_NOTES })
       end = next
     }
     const lastVisibleIndex = rows.findLast(row => !row.message.hidden)?.index ?? -1
-    const group = { start, end, lastVisibleIndex, rows: rows.map(row => ({
+    const keyedRows = rows.map(row => ({
       ...row,
       key: row.index === activeIndex && activeKey ? activeKey
         : displayKeys.get(row.message.id) || messageKey(row.message, offset + row.index),
       anchorKey: assistantAnchorKey(offset + row.index),
-    })) }
+    }))
+    // Physical indices shift on prepend, but the persisted message and its
+    // absolute keys do not. Keep the expensive reply projection's inputs by
+    // identity while still publishing current indices for active-row lookup.
+    const priorRows = previousByKey.get(keyedRows[0].key)?.presentationRows
+    const samePresentation = priorRows?.length === keyedRows.length
+      && keyedRows.every((row, index) => {
+        const prior = priorRows[index]
+        return prior.message === row.message && prior.key === row.key
+          && prior.anchorKey === row.anchorKey && prior.notes === row.notes
+      })
+    const presentationRows = samePresentation ? priorRows : keyedRows.map(
+      ({ message, key, anchorKey, notes }) => ({ message, key, anchorKey, notes }),
+    )
+    const group = { start, end, lastVisibleIndex, rows: keyedRows, presentationRows }
     for (let index = start; index <= end; index += 1) groups.set(index, group)
     start = end
   }
   return groups
+}
+
+/** Whether a reply has shown only the turn's opening rows so far: activity
+ *  (thinking, tools, helper results) and compaction notices, and none of its
+ *  prose or any other block yet. While its turn runs, such a reply directly
+ *  below the block of open requests is drawn in the slot the asking message's
+ *  footer held (OwnerRequestsPanel.css, --owner-block-slot), so the turn's
+ *  first rows replace that footer without moving the block; its first text
+ *  ends this. A row with no blocks is read by its content, as it renders. */
+export function replyOpening(messages) {
+  return messages.some(msg => !msg.hidden) && messages.every(msg => msg.hidden || (
+    Array.isArray(msg.blocks) && msg.blocks.length
+      ? msg.blocks.every(block => isActivityBlock(block) || block?.type === 'context_compaction')
+      : !String(msg.content || '').trim()))
 }
 
 /** The selected source already paints its question; only parallel saved rows dedup it. */
@@ -84,13 +119,17 @@ function joinMediaDimensions(earlier, later) {
  * thoughts/tools/timeline beats retain their position and existing safe cuts.
  * All rows keep their original keys and activity coordinates for restoration. */
 export function presentAssistantReply(rows, { activeIndex = -1, positions = new Map() } = {}) {
-  const presented = rows.map(row => ({ ...row, message: row.message }))
+  const presented = rows.map((row, index) => ({ ...row, message: index === 0 ? row.message
+    : projectSteerContinuationMessage(rows[index - 1].message, row.message, { active: index === activeIndex }) }))
+  // Resolve formatting before joining prose, while each source interval is intact.
+  for (let index = presented.length - 1; index > 0; index -= 1) {
+    presented[index - 1].message = projectSteerPrefixMessage(presented[index - 1].message, presented[index].message)
+  }
   let textOwner = null
   for (let index = 1; index < presented.length; index += 1) {
     const previous = rows[index - 1].message
     const current = rows[index].message
-    const projected = projectSteerContinuationMessage(previous, current, { active: index === activeIndex })
-    presented[index].message = projected
+    const projected = presented[index].message
     const replay = projected?.steer_replay
     const before = sourceBlocks(previous)
     const after = sourceBlocks(current)
@@ -110,7 +149,8 @@ export function presentAssistantReply(rows, { activeIndex = -1, positions = new 
       const ownerBlocks = [...sourceBlocks(ownerMessage)]
       ownerBlocks[owner.block] = {
         ...ownerBlocks[owner.block], content: replay.text,
-        reply_text_owner: true,
+        markdown_range: replay.prefixRange?.source !== replay.text
+          ? splitSteerMarkdown(replay.prefixRange?.source, replay.text.length)?.before : undefined,
         reply_live_text: index === activeIndex && after.length === 1,
       }
       // The owner now shows the later row's text, so it needs that row's

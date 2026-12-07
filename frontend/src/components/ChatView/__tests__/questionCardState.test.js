@@ -8,14 +8,16 @@ import { LocalAnswersContext } from '../localAnswersContext.js'
 import { questionDraftKey, writeQuestionDraft } from '../questionDraft.js'
 
 const component = readFileSync(new URL('../QuestionCard.jsx', import.meta.url), 'utf8')
+const optionRowSource = readFileSync(new URL('../optionRow.jsx', import.meta.url), 'utf8')
 const chatView = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
 const css = readFileSync(new URL('../QuestionCard.css', import.meta.url), 'utf8')
 
-test('the paperclip is an icon left of the last answer box, not a row below', () => {
+test('every answer has its own paperclip, an icon left of its box', () => {
   const single = renderToStaticMarkup(createElement(QuestionCard, {
     chatId: 'clip', questionId: 'clip-q', questions: [{ question: 'Anything else?', options: [] }],
   }))
-  assert.match(single, /class="qcard__answer-row"><input[^>]*class="qcard__file-input"[^>]*\/><button[^>]*class="qcard__attach"[\s\S]*?<\/button><div class="qcard__composer/)
+  assert.match(single, /class="qcard__answer-row[^"]*"><button[^>]*class="qcard__attach"[\s\S]*?<\/button><div class="qcard__composer/)
+  assert.equal((single.match(/class="qcard__file-input"/g) || []).length, 1)
   assert.doesNotMatch(single, /attach or paste/)
   const grouped = renderToStaticMarkup(createElement(QuestionCard, {
     chatId: 'clip', questionId: 'clip-g', questions: [
@@ -23,8 +25,8 @@ test('the paperclip is an icon left of the last answer box, not a row below', ()
       { question: 'Second?', options: [] },
     ],
   }))
-  assert.equal((grouped.match(/class="qcard__attach"/g) || []).length, 1)
-  assert.ok(grouped.indexOf('class="qcard__attach"') > grouped.indexOf('Second?'))
+  assert.equal((grouped.match(/class="qcard__answer-row[^"]*"><button[^>]*class="qcard__attach"/g) || []).length, 2)
+  assert.equal((grouped.match(/class="qcard__file-input"/g) || []).length, 1)
 })
 
 test('a file-only question answer can submit and ordinary cards offer upload', () => {
@@ -53,6 +55,7 @@ test('a file-only question answer can submit and ordinary cards offer upload', (
     }))
     assert.match(submitted, /aria-label="Files for this answer"/)
     assert.match(submitted, /chat__attachments/)
+    assert.doesNotMatch(submitted, /Files for all answers/)
     // The attach row stays with the Submitted action row, so answering never
     // moves the card; it only stops taking files.
     assert.match(submitted, /class="qcard__attach"[^>]*disabled=""/)
@@ -169,11 +172,14 @@ test('question option explanations remain selectable without choosing them', () 
   assert.match(optionRule, /user-select:\s*text/)
   assert.match(optionRule, /-webkit-user-select:\s*text/)
   assert.match(optionRule, /-webkit-touch-callout:\s*default/)
-  assert.match(component, /const OptionSurface = inactive \? 'div' : 'button'/,
-    'answered or disabled options should become static selectable content')
+  assert.match(optionRowSource, /tabIndex=\{inactive \? undefined : 0\}/,
+    'answered or disabled options stay selectable but leave the tab order')
+  assert.match(optionRowSource, /onClick=\{inactive \? undefined/,
+    'answered or disabled options cannot change the answer')
+  assert.match(component, /inactive,\s*selectionRef: pointerSelectionRef,\s*onPick: \(\) => selectOption/)
   assert.match(
-    component,
-    /event\.detail !== 0[\s\S]*pointerSelectionChangedWithin\([\s\S]*event\.currentTarget[\s\S]*\) return[\s\S]*selectOption/,
+    optionRowSource,
+    /event\.detail !== 0[\s\S]*pointerSelectionChangedWithin\([\s\S]*event\.currentTarget[\s\S]*\) return[\s\S]*onPick\(\)/,
     'a pointer selection should not also choose the live option',
   )
 })
@@ -185,11 +191,13 @@ test('unanswered question cards do not have a stale gray state', () => {
     'unanswered cards should not receive a stale visual class')
   assert.doesNotMatch(component, /This question is no longer active/,
     'unanswered cards should not tell the user the question expired')
-  assert.match(component, /\{!completedAction && \(answered \|\| !disabled\) && \([\s\S]*<button[\s\S]*className="qcard__submit"/,
+  assert.match(component, /const showsAnswerControls = answered \|\| shownAnswerableRef\.current/,
+    'answered cards and cards this mount has shown answerable keep their controls')
+  assert.match(component, /\{!completedAction && showsAnswerControls && \([\s\S]*<button[\s\S]*className=\{?[`"]qcard__submit/,
     'submit button should remain in place after an answer is submitted')
   assert.match(component, /let submitLabel = writtenRestartAction \? 'Continue' : 'Submit'[\s\S]*if \(answered\) submitLabel = 'Submitted'[\s\S]*if \(submitting\) submitLabel = 'Submitting…'/,
     'the retained submit button should explain pending and answered states without rewriting legacy Restart cards')
-  assert.match(component, /\{!completedAction && \(!disabled \|\| answered\) && hasOptions && \(\s*<div className="qcard__hint"/,
+  assert.match(component, /\{!completedAction && showsAnswerControls && hasOptions && \(\s*<div className="qcard__hint"/,
     'selection hints should stay in place after submission only when there are choices')
   assert.doesNotMatch(component, /qcard__opt--other/,
     'a custom answer should be a direct writing surface, not an Other option')
@@ -258,14 +266,14 @@ test('multiple questions read as one compact decision panel', () => {
   assert.match(component, /className=\{`qcard\$\{grouped \? ' qcard--grouped'/)
   assert.match(component, /\{questions\.length\} decisions/)
   assert.match(component, /Answer each question, then submit them together\./)
-  assert.match(css, /\.qcard\s*\{[\s\S]*?width:\s*min\(100%, 640px\);[\s\S]*?margin:\s*10px auto;/)
+  assert.match(css, /\.qcard\s*\{[\s\S]*?width:\s*100%;[\s\S]*?margin:\s*10px 0;/)
   assert.match(css, /\.qcard--grouped\s*\{[\s\S]*?overflow:\s*hidden;/)
   assert.match(css, /\.qcard--grouped \.qcard__q \+ \.qcard__q\s*\{[\s\S]*?margin-top:\s*0;/)
 })
 
 test('a failed question submission does not append a transcript row', () => {
   const start = chatView.indexOf('const doSendSilent = useCallback')
-  const end = chatView.indexOf('function handleSubmit(e)', start)
+  const end = chatView.indexOf('function handleSubmit(e', start)
   assert.ok(start >= 0 && end > start, 'doSendSilent source should be present')
   const silentSubmit = chatView.slice(start, end)
   assert.doesNotMatch(
@@ -292,7 +300,7 @@ test('a failed question submission does not append a transcript row', () => {
 
 test('question submission paints a resumed turn only after the POST commits', () => {
   const start = chatView.indexOf('const doSendSilent = useCallback')
-  const end = chatView.indexOf('function handleSubmit(e)', start)
+  const end = chatView.indexOf('function handleSubmit(e', start)
   const silentSubmit = chatView.slice(start, end)
   const send = silentSubmit.indexOf('const response = await streamSend')
   const paintRunning = silentSubmit.indexOf('setServerRunningState(true)')
@@ -307,7 +315,7 @@ test('question submission paints a resumed turn only after the POST commits', ()
 
 test('question submission freezes the visible anchor before the async handoff', () => {
   const start = chatView.indexOf('const doSendSilent = useCallback')
-  const end = chatView.indexOf('function handleSubmit(e)', start)
+  const end = chatView.indexOf('function handleSubmit(e', start)
   const silentSubmit = chatView.slice(start, end)
   const freeze = silentSubmit.indexOf('freezeQuestionSubmission(questionSubmissionContext)')
   const send = silentSubmit.indexOf('const response = await streamSend')
@@ -368,4 +376,58 @@ test('terminal restart actions show upstream status detail without dead submissi
     assert.match(html, /qcard__action-detail/)
     assert.doesNotMatch(html, /qcard__submit|qcard__opts/)
   }
+})
+
+test('incomplete cards omit progress counts but still guide a Submit attempt', async () => {
+  const { unansweredQuestions } = await import('../questionSubmission.js')
+  const pending = [{ question: 'A?' }, { question: 'B?' }, { question: 'C?' }]
+  assert.deepEqual(
+    unansweredQuestions(pending, { 'B?': 'Yes' }, {}, [{ name: 'c.txt', group: 'C?' }])
+      .map(q => q.question),
+    ['A?'],
+    'a choice or a file of its own answers a question; the rest stay in card order',
+  )
+
+  const questions = ['First?', 'Second?', 'Third?'].map(question => ({
+    question, options: [{ label: 'Yes' }, { label: 'No' }],
+  }))
+  const html = renderToStaticMarkup(createElement(QuestionCard, {
+    chatId: 'hint-chat', questionId: 'hint-q', questions, onAnswer: () => {},
+  }))
+  assert.doesNotMatch(html, /qcard__submit-hint|questions still need|questions to submit/)
+  const submit = html.match(/<button[^>]*class="qcard__submit[^"]*"[^>]*>/)?.[0] || ''
+  assert.match(submit, /qcard__submit--incomplete/)
+  assert.match(submit, /aria-disabled="true"/)
+  assert.doesNotMatch(submit, /\sdisabled=""/, 'a native disabled button could not lead to the missing question')
+  assert.match(html, /data-question-index="2"/)
+  assert.match(component, /if \(needsAnswers\) \{\s*showFirstUnanswered/)
+})
+
+test('a question card fills the reply column whatever its text, open or answered', () => {
+  // Replies shrink each piece to its content. A card sized that way was as
+  // narrow as its question and changed width once an answer was typed.
+  const messages = readFileSync(new URL('../MsgContent.jsx', import.meta.url), 'utf8')
+  const chatCss = readFileSync(new URL('../ChatView.css', import.meta.url), 'utf8')
+  assert.match(chatCss, /\.chat__owner-card\s*\{[^}]*align-self:\s*stretch;/)
+  assert.match(messages, /className="chat__owner-card">\s*<Card\b/,
+    'the question card row takes the reply column')
+  assert.match(messages, /className="chat__owner-card" ref=\{answerable \? pendingQuestionRef : undefined\}>\s*<SecureInputCard/,
+    'the secure-input card row takes it too')
+  assert.doesNotMatch(css, /\.qcard\s*\{[^}]*(?:max-width|640px)/, 'no cap narrower than the reply text')
+})
+
+test('a typed-only question opens one line tall, the same as the box under choices', () => {
+  // The box grows with its answer (see the browser layout spec), so an empty
+  // box need not reserve room; #2209 opened typed-only boxes four lines tall.
+  const render = options => renderToStaticMarkup(createElement(QuestionCard, {
+    chatId: 'height', questionId: `height-${options.length}`,
+    questions: [{ question: 'What next?', options }],
+  }))
+  for (const html of [render([]), render([{ id: 'a', label: 'Yes' }, { id: 'b', label: 'No' }])]) {
+    assert.match(html, /class="qcard__answer-row"/)
+    assert.match(html, /<textarea[^>]*class="qcard__input"[^>]*rows="1"|<textarea[^>]*rows="1"[^>]*class="qcard__input"/)
+  }
+  assert.doesNotMatch(component, /qcard__answer-row--typed/)
+  assert.doesNotMatch(css, /qcard__answer-row--typed/)
+  assert.match(css, /\.qcard__input\s*\{[^}]*min-height:\s*38px;/, 'one line plus padding')
 })

@@ -1,3 +1,4 @@
+import { expectComposerValue } from './_composer.mjs'
 import { test, expect } from '@playwright/test'
 import { attachCleanup, createTaggedChat } from './_chatTracker.mjs'
 import { mockAcceptedMessages, releaseMockRoutesAfterEach } from './_mockAcceptedMessages.mjs'
@@ -25,7 +26,7 @@ test('an uploaded attachment survives a chat switch and remains sendable', async
   const composer = paintedChat.getByRole('textbox', { name: 'Message Möbius…' })
   await expect(composer).toBeVisible({ timeout: 8000 })
   await composer.fill('Keep this file with my unfinished message')
-  await paintedChat.locator('input[type="file"]').setInputFiles({
+  await paintedChat.locator('input[data-attach="composer"]').setInputFiles({
     name: 'draft-note.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('draft attachment'),
@@ -53,7 +54,7 @@ test('an uploaded attachment survives a chat switch and remains sendable', async
     waitUntil: 'domcontentloaded',
   })
 
-  await expect(composer).toHaveValue('Keep this file with my unfinished message')
+  await expectComposerValue(composer, 'Keep this file with my unfinished message')
   await expect(paintedChat.getByRole('button', { name: 'Remove draft-note.txt' })).toBeVisible()
 
   let sentBody = null
@@ -115,7 +116,7 @@ test('a sent image keeps one geometry while its media token resolves', async ({ 
   const paintedChat = page.locator('[data-chat-surface="painted"]')
   const composer = paintedChat.getByRole('textbox', { name: 'Message Möbius…' })
   await expect(composer).toBeVisible({ timeout: 8000 })
-  await paintedChat.locator('input[type="file"]').setInputFiles({
+  await paintedChat.locator('input[data-attach="composer"]').setInputFiles({
     name: 'send-geometry.svg',
     mimeType: 'image/svg+xml',
     buffer: Buffer.from(imageSvg),

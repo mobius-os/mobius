@@ -29,6 +29,7 @@ from app.database import SessionLocal
 from app.platform_restart import activation_notice, activation_wait_verdict
 from app.routes import chats_stream
 from app.timeutil import now_naive_utc
+from tests import owner_input_fixtures as inputs
 
 
 @pytest.fixture(autouse=True)
@@ -220,7 +221,7 @@ def test_free_text_cannot_claim_restart_but_post_stop_button_still_does():
       chat_id="restart-guard", question_id=qid,
       answers={"restart": "Restart now"},
     ))
-  assert _submit(PrepareChatStop(chat_id="restart-guard")) == 1
+  assert _submit(PrepareChatStop(chat_id="restart-guard")).cancelled_activations == 1
   with SessionLocal() as db:
     chat = db.get(models.Chat, "restart-guard")
     wait = db.get(models.ChatWait, wait_id)
@@ -642,12 +643,7 @@ def test_authenticated_agent_from_another_chat_dispatches_restart_once(
   )
   answerer_auth = {"Authorization": f"Bearer {answerer_token}"}
   try:
-    saved = client.post(
-      f"/api/chats/{chat.id}/restart-request", json={},
-      headers={"Authorization": f"Bearer {token}"},
-    )
-    assert saved.status_code == 200, saved.text
-    qid = saved.json()["question_id"]
+    qid = inputs.save_legacy_restart(sink)
     with SessionLocal() as read:
       row = read.get(models.Chat, chat.id)
       block = list(transcript_rows.history(row))[-1]["blocks"][-1]
@@ -696,15 +692,14 @@ def test_route_sends_written_restart_feedback_without_restart_authority(
     expires_delta=timedelta(minutes=5),
   )
   try:
-    saved = client.post(
-      f"/api/chats/{chat.id}/restart-request", json={},
-      headers={"Authorization": f"Bearer {token}"},
-    )
-    assert saved.status_code == 200, saved.text
-    qid = saved.json()["question_id"]
+    sink.publish({"type": "text", "content": "The fix is committed and tested."})
+    qid = inputs.save_legacy_restart(sink)
     with SessionLocal() as read:
       row = read.get(models.Chat, chat.id)
-      block = list(transcript_rows.history(row))[-1]["blocks"][-1]
+      message = list(transcript_rows.history(row))[-1]
+      block = message["blocks"][-1]
+      # The turn's closing text is saved with its card, before it.
+      assert message["blocks"][0]["content"] == "The fix is committed and tested."
       prompt = block["questions"][0]["question"]
       wait_id = block["platform_action"]["wait_id"]
     response = client.post(
@@ -1075,13 +1070,9 @@ def _save_restart_card(client, chat, db, *, objective=None) -> str:
         headers={"Authorization": f"Bearer {token}"},
       )
       assert promoted.status_code == 200, promoted.text
-    saved = client.post(
-      f"/api/chats/{chat.id}/restart-request", json={},
-      headers={"Authorization": f"Bearer {token}"},
-    )
+    inputs.save_legacy_restart(sink)
   finally:
     unregister_active_sink(chat.id, sink)
-  assert saved.status_code == 200, saved.text
   if objective is not None:
     from app import chat as chat_mod
 
@@ -1096,6 +1087,150 @@ def _save_restart_card(client, chat, db, *, objective=None) -> str:
   with SessionLocal() as read:
     block = list(transcript_rows.history(read.get(models.Chat, chat.id)))[-1]["blocks"][-1]
     return block["questions"][0]["question"]
+
+
+def _restart_request_prompt(client, chat, db) -> str:
+  """What a restart request asks the owner once a turn end shows it."""
+  run_id = f"request-disclosure-{chat.id}"
+  _submit(chat_writer.StartTurn(
+    chat_id=chat.id, run_token=run_id,
+    user_msg={"role": "user", "content": "Prepare", "ts": 1},
+  ))
+  sink = ChatEventSink(create_broadcast(chat.id), chat.id, run_token=run_id)
+  added = inputs.add(client, chat.id, inputs.agent_auth(db, chat.id, run_id), "restart",
+                     kind="restart")
+  assert added.status_code == 200, added.text
+  inputs.publish_now(sink)
+  return inputs.entry(inputs.shown(chat.id), "restart")["prompt"]
+
+
+def test_restart_request_reports_proved_served_boot_debt(
+  client, chat, db, monkeypatch, tmp_path,
+):
+  import subprocess
+  from app import platform_restart, platform_update
+
+  path = "backend/app/config.py"
+  subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True)
+  subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "t@example.com"], check=True)
+  subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "t"], check=True)
+  (tmp_path / "test.txt").write_text("base\n")
+  subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+  subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "base"], check=True)
+  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-served-debt")
+  monkeypatch.setattr(platform_update, "PLATFORM_REPO", tmp_path)
+  monkeypatch.setattr(platform_update, "_served_platform_sha", lambda: "a" * 40)
+  monkeypatch.setattr(platform_update, "_activation_paths_between", lambda *_: [path])
+  monkeypatch.setattr(
+    platform_update, "_pending_activation_work",
+    lambda *_, **__: ([], [path]),
+  )
+
+  assert platform_restart.pending_restart_paths() == [path]
+  # The card says there are changes to load; the paths stay in its requirement.
+  assert _restart_request_prompt(client, chat, db).startswith(
+    "Restart Möbius to load platform changes?"
+  )
+
+
+def test_restart_request_discloses_unsaved_edits_the_restart_would_also_load(
+  client, chat, db, monkeypatch,
+):
+  # A restart serves the whole tree, so another chat's unfinished edit goes
+  # live with it; the owner must see that on the card, not only the commits.
+  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-disclosure")
+  monkeypatch.setattr(
+    "app.platform_restart.pending_restart_paths",
+    lambda: ["backend/app/routes/identity.py"],
+  )
+  monkeypatch.setattr(
+    "app.platform_restart.uncommitted_restart_paths",
+    lambda: ["backend/app/models.py", "backend/app/system_prompts.py"],
+  )
+
+  question = _restart_request_prompt(client, chat, db)
+
+  assert question.startswith("Restart Möbius to load platform changes?")
+  assert "also loads unsaved edits" in question
+  assert "another chat's unfinished work" in question
+  # The entry says what a restart does; it never lists files.
+  assert "backend/" not in question
+  assert question.endswith("for tens of seconds.")
+
+
+def test_restart_request_stays_plain_when_the_tree_is_clean(
+  client, chat, db, monkeypatch,
+):
+  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-clean")
+  monkeypatch.setattr("app.platform_restart.pending_restart_paths", lambda: [])
+  monkeypatch.setattr(
+    "app.platform_restart.uncommitted_restart_paths", lambda: [],
+  )
+
+  question = _restart_request_prompt(client, chat, db)
+
+  assert question.startswith("Restart Möbius now?")
+  assert "unsaved" not in question
+
+
+def test_uncommitted_restart_paths_lists_only_restart_loaded_working_edits(
+  tmp_path, monkeypatch,
+):
+  import subprocess
+
+  from app import platform_restart, platform_update
+
+  def git(*args):
+    subprocess.run(
+      ["git", "-C", str(tmp_path), *args], check=True, capture_output=True,
+    )
+
+  git("init", "-q")
+  git("config", "user.email", "t@example.com")
+  git("config", "user.name", "t")
+  (tmp_path / "backend/app").mkdir(parents=True)
+  (tmp_path / "backend/tests").mkdir(parents=True)
+  (tmp_path / "backend/app/models.py").write_text("a = 1\n")
+  (tmp_path / "backend/app/settled.py").write_text("b = 1\n")
+  git("add", "-A")
+  git("commit", "-qm", "base")
+  (tmp_path / "backend/app/models.py").write_text("a = 2\n")
+  (tmp_path / "backend/app/new_module.py").write_text("c = 1\n")
+  (tmp_path / "backend/tests/test_new.py").write_text("def test(): pass\n")
+  monkeypatch.setattr(platform_update, "PLATFORM_REPO", tmp_path)
+
+  assert platform_restart.uncommitted_restart_paths() == [
+    "backend/app/models.py", "backend/app/new_module.py",
+  ]
+
+
+def test_uncommitted_restart_paths_name_dual_use_boot_module_edits(
+  tmp_path, monkeypatch,
+):
+  # Boot modules classify as image work, yet the restarted server still
+  # imports their served copy, so an unfinished edit there goes live too.
+  import subprocess
+
+  from app import platform_restart, platform_update
+
+  def git(*args):
+    subprocess.run(
+      ["git", "-C", str(tmp_path), *args], check=True, capture_output=True,
+    )
+
+  git("init", "-q")
+  git("config", "user.email", "t@example.com")
+  git("config", "user.name", "t")
+  (tmp_path / "backend/app").mkdir(parents=True)
+  (tmp_path / "backend/app/config.py").write_text("a = 1\n")
+  git("add", "-A")
+  git("commit", "-qm", "base")
+  (tmp_path / "backend/app/config.py").write_text("a = 2\n")
+  monkeypatch.setattr(platform_update, "PLATFORM_REPO", tmp_path)
+
+  assert platform_restart.uncommitted_restart_paths() == [
+    "backend/app/config.py",
+  ]
 
 
 def test_each_chat_saves_its_own_restart_decision_without_a_shared_claim(
@@ -1135,6 +1270,7 @@ def test_each_chat_saves_its_own_restart_decision_without_a_shared_claim(
       assert read.get(models.Chat, chat_id).pending_question_id == qid
 
 
+@pytest.mark.real_in_process_restart
 @pytest.mark.parametrize("selected", ["first", "second"])
 @pytest.mark.parametrize("also_click_other", [False, True])
 def test_any_restart_card_wakes_all_registered_chats_once_without_bypassing_input(
@@ -1161,7 +1297,7 @@ def test_any_restart_card_wakes_all_registered_chats_once_without_bypassing_inpu
       "role": "user", "content": "B", "cid": f"b-{chat_id}", "ts": 3,
     }))
   stopped_id, _, stopped_wait, _, _ = participants["stopped"]
-  assert _submit(PrepareChatStop(chat_id=stopped_id)) == 1
+  assert _submit(PrepareChatStop(chat_id=stopped_id)).cancelled_activations == 1
   input_id, input_qid, input_wait, _, _ = participants["unrelated-input"]
   newer_qid = "unrelated-owner-decision"
   with SessionLocal() as read:
@@ -1247,7 +1383,9 @@ def test_any_restart_card_wakes_all_registered_chats_once_without_bypassing_inpu
         row = read.get(models.Chat, chat_id)
         resumed = read.get(models.ChatRun, f"activation-resume-{wait_id}")
         assert resumed.root_run_id == root_id
-        assert resumed.goal_id == root_id
+        saved_goal_id = read.get(models.ChatWait, wait_id).goal_id
+        assert saved_goal_id and saved_goal_id != root_id
+        assert resumed.goal_id == saved_goal_id
         assert row.pending_question_id is None
         assert [m["content"] for m in row.pending_messages] == ["B"]
         assert sum(m.get("cid") == f"activation-result-{wait_id}" for m in list(transcript_rows.history(row))) == 1

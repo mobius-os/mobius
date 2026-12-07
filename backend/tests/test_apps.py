@@ -32,23 +32,22 @@ def _service_auth():
   return {"Authorization": f"Bearer {token}"}
 
 
-def _published_candidate(row: models.App) -> install.InstallCandidate:
+def _published_candidate(
+  row: models.App, entry_bytes: bytes | None = None,
+) -> install.InstallCandidate:
+  """The candidate a fetch of the row's package returns, as fetches build it."""
   tree = app_git.read_ref_tree(row.source_dir, row.source_commit)
   manifest = json.loads(tree["mobius.json"])
-  return install.InstallCandidate(
+  return install._new_candidate(
     manifest=manifest,
     raw_base="https://raw.githubusercontent.com/example/app/main/",
-    entry_bytes=tree[manifest["entry"]],
+    entry_bytes=entry_bytes or tree[manifest["entry"]],
     icon_processed=None,
     icon_warning=None,
     bundled_job=None,
     static_assets={},
     source_files={},
     seeds={},
-    capability_contract={},
-    capability_digest="test-capabilities",
-    candidate_digest="test-candidate",
-    source_review_digest="test-source",
   )
 
 
@@ -173,6 +172,53 @@ def test_update_app_attaches_distribution_manifest_without_changing_install_iden
   fetch.assert_awaited_once_with(distribution_url)
 
 
+@pytest.mark.parametrize("address_kind", ["plain", "stored", "previous-id", "wrong-id"])
+def test_update_app_distribution_fetch_normalizes_and_binds_stored_addresses(
+  client, auth, db, address_kind,
+):
+  app = create_local_app(
+    client, auth, name="Address probe", description="test",
+    manifest_extra={"previous_id": "previous-app"},
+  )
+  row = db.query(models.App).filter(models.App.id == app["id"]).one()
+  tree = app_git.read_ref_tree(row.source_dir, row.source_commit)
+  manifest = json.loads(tree["mobius.json"])
+  base = "https://example.test/address-probe"
+  bound_id = {
+    "wrong-id": "wrong-app", "previous-id": "previous-app",
+  }.get(address_kind, manifest["id"])
+  address = (
+    base + "/mobius.json" if address_kind == "plain"
+    else base + "#manifest-id=" + bound_id
+  )
+
+  async def fetch_bytes(cli, url, *args, **kwargs):
+    assert url.startswith(base + "/"), url
+    return tree[url.removeprefix(base + "/")]
+
+  with patch("app.install._http_get", new=AsyncMock(side_effect=fetch_bytes)) as fetch:
+    response = client.patch(
+      f"/api/apps/{app['id']}",
+      json={"published_manifest_url": address},
+      headers=auth,
+    )
+
+  assert fetch.await_args_list[0].args[1] == base + "/mobius.json"
+  db.refresh(row)
+  assert row.manifest_url is None
+  if address_kind == "wrong-id":
+    assert response.status_code == 409, response.text
+    assert "no longer the 'wrong-app' app" in response.json()["detail"]
+    assert fetch.await_count == 1
+    assert row.published_manifest_url is None
+  else:
+    assert response.status_code == 200, response.text
+    assert row.published_manifest_url == base + "/mobius.json"
+    assert response.json()["distribution_manifest"] == {
+      "id": manifest["id"], "url": base + "/mobius.json", "kind": "published",
+    }
+
+
 def test_update_app_rejects_distribution_package_that_is_not_the_accepted_revision(
   client, auth, db,
 ):
@@ -180,8 +226,7 @@ def test_update_app_rejects_distribution_package_that_is_not_the_accepted_revisi
     client, auth, name="Stale publication", description="test",
   )
   row = db.query(models.App).filter(models.App.id == app["id"]).one()
-  candidate = _published_candidate(row)
-  candidate = replace(candidate, entry_bytes=b"export default 'stale'\n")
+  candidate = _published_candidate(row, b"export default 'stale'\n")
 
   with patch(
     "app.install.fetch_install_candidate",
@@ -361,8 +406,12 @@ def test_list_apps_does_not_hydrate_source_or_icon_payloads(client, auth, db):
   assert "apps.icon_override_png AS apps_icon_override_png" not in projection
 
 
+@pytest.mark.parametrize("base", [
+  "https://raw.githubusercontent.com/example/app/main",
+  "https://raw.githubusercontent.com/example/app/main/mobius.json?ref=main",
+])
 def test_list_apps_exposes_one_fetchable_source_manifest_contract(
-  client, auth, db,
+  client, auth, db, base,
 ):
   app = models.App(
     source_dir="/tmp/mobius-tests/source-manifest-contract",
@@ -370,10 +419,7 @@ def test_list_apps_exposes_one_fetchable_source_manifest_contract(
     description="Installed from a published manifest",
     jsx_source="export default function App() { return null }",
     slug="published-app",
-    manifest_url=(
-      "https://raw.githubusercontent.com/example/app/main"
-      "#manifest-id=published-app"
-    ),
+    manifest_url=base + "#manifest-id=published-app",
   )
   db.add(app)
   db.commit()
@@ -460,6 +506,64 @@ def test_delete_then_purge_preserves_platform_core_source(client, auth, db):
 
   assert source_dir.exists()
   assert (source_dir / "index.jsx").exists()
+
+
+@pytest.mark.parametrize("action", ["purge", "uninstall", "clear storage"])
+def test_cancelled_removal_holds_its_lock_until_its_thread_ends(
+  client, auth, db, monkeypatch, action,
+):
+  """A cancelled uninstall, purge or data wipe keeps its lock while it writes."""
+  import asyncio
+  from datetime import UTC, datetime, timedelta
+  from app import fs_locks
+  from app.routes import apps as routes
+  from tests.cancel_helpers import BlockedWorker, cancel_while_worker_blocked
+
+  data_dir = Path(get_settings().data_dir)
+  source_dir = data_dir / "apps" / "removal"
+  source_dir.mkdir(parents=True)
+  (source_dir / "index.jsx").write_text("export default function App() {}")
+  app = models.App(
+    name="Removal", jsx_source="", source_dir=str(source_dir), slug="removal",
+  )
+  db.add(app)
+  db.commit()
+  app_id = app.id
+  storage = data_dir / "apps" / str(app_id)
+  storage.mkdir()
+  (storage / "notes.json").write_text("{}")
+  if action == "purge":
+    app.deleted_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=8)
+    db.commit()
+  owner = db.query(models.Owner).one()
+  target, attr, lock, operation = {
+    "purge": (
+      routes, "_rmtree_strict", fs_locks.install_uninstall_lock(),
+      lambda: routes.list_apps(db, None),
+    ),
+    "uninstall": (
+      routes.app_jobs, "terminate_app_jobs", fs_locks.install_uninstall_lock(),
+      lambda: routes.delete_app(app_id, db, owner),
+    ),
+    "clear storage": (
+      routes, "_rmtree_strict", fs_locks.app_storage_lock(app_id),
+      lambda: routes.delete_app_data(app_id, db, None),
+    ),
+  }[action]
+  worker = BlockedWorker(wraps=getattr(target, attr))
+  monkeypatch.setattr(target, attr, worker)
+
+  outcome = asyncio.run(cancel_while_worker_blocked(lock, operation, worker))
+
+  assert isinstance(outcome, asyncio.CancelledError), repr(outcome)
+  db.expire_all()
+  row = db.get(models.App, app_id)
+  if action == "purge":
+    assert row is None  # The purge ran to its end, not half-way.
+  elif action == "uninstall":
+    assert row.deleted_at is not None
+  else:
+    assert not storage.exists()
 
 
 def test_delete_scheduled_app_disables_own_cron_replay(
@@ -653,6 +757,42 @@ def test_reconcile_fails_closed_on_malformed_zone_declaration(
   register.assert_not_called()
 
 
+def test_reconcile_never_downgrades_a_wall_clock_gate_without_declaration(
+  client, auth, db,
+):
+  """A live wall-clock gate whose declaration is gone (cleared app data, or an
+  app deleting its schedule folder) is disabled, never re-registered as an
+  every-minute job."""
+  source_dir = Path(get_settings().data_dir) / "apps" / "memory"
+  source_dir.mkdir(parents=True)
+  (source_dir / "fetch.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+  app_id = create_local_app(
+    client, _service_auth(), name="Memory", description="test",
+    source_dir=source_dir,
+  )["id"]
+  gate = (
+    f"* * * * * python3 /app/scripts/app-job-runner.py --scheduled "
+    f"--wall-clock Europe/Belgrade 0\\ 5\\ \\*\\ \\*\\ \\* "
+    f"{app_id} {source_dir}/fetch.sh"
+  )
+  owner_line = "0 1 * * * /usr/local/bin/owner-backup"
+
+  from app.routes import app_schedules as apps_module
+  with patch(
+    "app.app_cron.read_crontab", return_value=f"{gate}\n{owner_line}\n",
+  ), \
+       patch("app.app_cron.write_crontab", return_value=True) as write, \
+       patch("app.app_cron.register_cron") as register:
+    count, warnings, infrastructure_ready = apps_module.reconcile_app_cron_supervision(db)
+
+  assert count == 0
+  assert len(warnings) == 1
+  assert "no timezone declaration" in warnings[0]
+  assert infrastructure_ready is True
+  write.assert_called_once_with(f"{owner_line}\n")
+  register.assert_not_called()
+
+
 def test_reconcile_blocks_cron_when_rejected_entry_cannot_be_disabled(
   client, auth, db,
 ):
@@ -756,11 +896,32 @@ def test_invalid_zone_cadence_does_not_suppress_healthy_app_cron(
     "99 * * * *", "0 25 * * *", "0 0 0 * *", "0 0 * 13 *",
     "0 0 * * 8", "*/0 * * * *", "1-0 * * * *", "1,,2 * * * *",
     f"*/{'9' * 4500} * * * *", "٠ * * * *", "0 * * * *\n",
+    # Debian cron refuses a step after a single number and the whole crontab
+    # install fails with it, which keeps cron off for every app at boot.
+    "5/15 * * * *", "0 9/2 * * *", "0 0 * * 1/2", "1,5/10 * * * *",
+    # Debian cron refuses any number of 1000 or more digits, even zero-padded.
+    f"{'0' * 999}5 * * * *", f"*/{'0' * 999}5 * * * *",
+    f"0 0 * * 1-{'0' * 999}5",
   ],
 )
 def test_cron_contract_rejects_values_the_scaffold_cannot_install(cron):
   with pytest.raises(ManifestContractError):
     validate_cron_expr(cron)
+
+
+@pytest.mark.parametrize(
+  "cron",
+  [
+    "*/15 * * * *", "5-59/15 * * * *", "0 9-17/2 * * 1-5", "00 09 * * *",
+    "0,30 * 1-31/2 */3 0-7",
+    # Zero-padded numbers below cron's 1000-digit limit install fine, so
+    # existing schedules using them must keep validating after an upgrade.
+    "005 * * * *", "*/015 * * * *", "0 0 * * 001-005",
+    f"{'0' * 998}5 * * * *",
+  ],
+)
+def test_cron_contract_accepts_values_debian_cron_installs(cron):
+  validate_cron_expr(cron)
 
 
 def test_app_schedules_expose_zone_declaration(client, auth):
@@ -831,6 +992,55 @@ def test_renamed_job_debris_does_not_shadow_the_real_schedule(client, auth, db):
   written = write.call_args.args[0]
   assert f"{source_dir}/job.sh" not in written
   assert f"{source_dir}/fetch.sh" in written
+
+
+def test_reconcile_keeps_the_declared_job_over_leftover_renamed_job_entries(
+  client, auth, db,
+):
+  """Rename debris whose old job still exists must not win reconciliation.
+
+  Older registration left the renamed job's supervised line in place and
+  appended the new one after it. Registration now replaces the app's entry,
+  so if discovery still took the first live line, the next boot would
+  re-register the stale job and delete the owner's current schedule.
+  """
+  from app import app_cron
+  source_dir = Path(get_settings().data_dir) / "apps" / "renamer"
+  source_dir.mkdir(parents=True)
+  for name in ("first.sh", "second.sh"):
+    (source_dir / name).write_text("#!/bin/sh\n", encoding="utf-8")
+  app_id = create_local_app(
+    client, _service_auth(), name="Renamer", description="test",
+    source_dir=source_dir,
+  )["id"]
+  runner = "/data/platform/backend/scripts/app-job-runner.py"
+  state = app_cron.schedule_state_dir(app_id)
+  state.mkdir(parents=True, exist_ok=True)
+  (state / "init-cron.sh").write_text(
+    f'ENTRY="0 2 * * * python3 {runner} --scheduled {app_id} '
+    f'{source_dir}/second.sh"\n',
+    encoding="utf-8",
+  )
+  live = (
+    f"0 1 * * * python3 {runner} --scheduled {app_id} {source_dir}/first.sh\n"
+    f"0 2 * * * python3 {runner} --scheduled {app_id} {source_dir}/second.sh\n"
+  )
+
+  from app.routes import app_schedules as apps_module
+  with patch("app.app_cron.read_crontab", lambda: live):
+    r = client.get("/api/apps/schedules", headers=auth)
+    assert r.status_code == 200, r.text
+    assert [(j["cron"], j["job"]) for j in r.json()] == [("0 2 * * *", "second.sh")]
+
+    with patch("app.app_cron.register_cron") as register, \
+         patch("app.app_cron.write_crontab", return_value=True):
+      count, warnings, _ = apps_module.reconcile_app_cron_supervision(db)
+
+  assert warnings == []
+  assert count == 1
+  register.assert_called_once_with(
+    "renamer", "0 2 * * *", source_dir / "second.sh", app_id,
+  )
 
 
 def test_prune_spares_unsupervised_and_unreadable_crontabs(client, auth, db):

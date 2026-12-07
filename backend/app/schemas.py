@@ -3,15 +3,22 @@
 from datetime import UTC, datetime
 from pathlib import PurePath
 import re
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 from pydantic import (
-  BaseModel, ConfigDict, Field, computed_field, field_validator,
-  model_validator,
+  BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, computed_field,
+  field_validator, model_validator,
 )
 
+from app.manifest_contract import (
+  MAX_STORE_SCREENSHOTS,
+  STORE_CATEGORY,
+  STORE_LISTING_IMAGE_MAX_BYTES,
+)
+from app.manifest_identity import requested_manifest_source
 from app.providers import PROVIDERS, _model_belongs_to_other_provider
+from app.update_chat import UpdateAgentChoice
 
 
 class SetupRequest(BaseModel):
@@ -20,6 +27,8 @@ class SetupRequest(BaseModel):
   # setup payloads before password hashing work. bcrypt receives a fixed-width
   # digest, so every character remains significant.
   password: str = Field(min_length=1, max_length=1024)
+  # One-time code from the server log / <data_dir>/setup-code (setup_code.py).
+  setup_code: str = Field(default="", max_length=64)
 
   @field_validator("username", mode="before")
   @classmethod
@@ -101,6 +110,62 @@ class AppApply(BaseModel):
   accept_local_package: bool = False
 
 
+class StoreListingImageIn(BaseModel):
+  """Keep a tracked source image (``path``) or upload new bytes."""
+
+  model_config = ConfigDict(extra="forbid")
+
+  path: str | None = Field(default=None, max_length=512)
+  data_base64: str | None = None
+
+  @field_validator("data_base64")
+  @classmethod
+  def _bounded_upload(cls, value: str | None) -> str | None:
+    # Checked here, before decoding, so a too-large image gets a clear
+    # message; the bound also keeps a full listing under the body cap.
+    if value is not None and len(value) > -(-STORE_LISTING_IMAGE_MAX_BYTES // 3) * 4:
+      raise ValueError(
+        f"Each image must be at most {STORE_LISTING_IMAGE_MAX_BYTES // (1024 * 1024)} MB.",
+      )
+    return value
+
+  @model_validator(mode="after")
+  def _one_source(self):
+    if (self.path is None) == (self.data_base64 is None):
+      raise ValueError("Give either path or data_base64.")
+    return self
+
+
+class StoreListingScreenshotIn(StoreListingImageIn):
+  alt: str = Field(default="", max_length=2000)
+  label: str | None = Field(default=None, max_length=1000)
+
+
+class StoreListingIn(BaseModel):
+  """The whole Store listing as the owner wants it saved.
+
+  ``icon`` and ``hero`` differ on null because one is required and the other
+  optional: a null ``icon`` keeps the app's current icon, while a null
+  ``hero`` removes the banner.
+  """
+
+  model_config = ConfigDict(extra="forbid")
+
+  tagline: str = Field(default="", max_length=1000)
+  description: str = Field(default="", max_length=20_000)
+  icon: StoreListingImageIn | None = None
+  hero: StoreListingImageIn | None = None
+  screenshots: list[StoreListingScreenshotIn] = Field(
+    default_factory=list, max_length=MAX_STORE_SCREENSHOTS,
+  )
+  # A Store category slug the Store app defines. Omitted keeps the current one;
+  # an empty string removes it.
+  category: str | None = Field(default=None, pattern=rf"^(?:{STORE_CATEGORY.pattern})?$")
+  # An SPDX id from store_licenses.OFFERED_LICENSES. Omitted keeps the
+  # current license; the save refuses any other value.
+  license: str | None = Field(default=None, max_length=40)
+
+
 class AppResolveUpdate(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
@@ -155,6 +220,36 @@ class AppUpdate(BaseModel):
     return value
 
 
+class UninstalledAppOut(BaseModel):
+  """An app in its recovery window: uninstalled, not yet deleted for good."""
+
+  id: int
+  name: str
+  slug: str
+  version: str | None = None
+  deleted_at: datetime
+  expires_at: datetime
+  # Time left in the window, measured on the server. A countdown runs from this
+  # rather than from expires_at so a device clock that is off cannot end it early.
+  seconds_left: float
+  # A small copy of the app's icon, sent here because the public icon route
+  # hides uninstalled apps on purpose.
+  icon_data_url: str | None = None
+  background_color: str | None = None
+  theme_color: str | None = None
+  # Where the app came from, so the Store can tell which of its pages is this app.
+  manifest_url: str | None = None
+  package_id: str | None = None
+
+  @computed_field
+  @property
+  def source_manifest(self) -> AppSourceManifest | None:
+    if not self.manifest_url:
+      return None
+    url, manifest_id = requested_manifest_source(self.manifest_url)
+    return None if manifest_id is None else AppSourceManifest(id=manifest_id, url=url)
+
+
 class AppOut(BaseModel):
   id: int
   name: str
@@ -204,6 +299,9 @@ class AppOut(BaseModel):
   # Internal publication inputs. Clients receive the typed projections below,
   # never the nullable persistence fields or executable path.
   published_manifest_url: str | None = Field(default=None, exclude=True)
+  # Consent inputs to the frame reload key (granted direct sites).
+  accepted_consent: dict | None = Field(default=None, exclude=True)
+  project_templates_json: Any = Field(default=None, exclude=True)
   public_name: str | None = Field(default=None, exclude=True)
   public_bundle_path: str | None = Field(default=None, exclude=True)
   public_bundle_digest: str | None = Field(default=None, exclude=True)
@@ -211,6 +309,13 @@ class AppOut(BaseModel):
   public_access_contract: dict | None = Field(default=None, exclude=True)
   public_access_digest: str | None = Field(default=None, exclude=True)
   public_published_at: datetime | None = Field(default=None, exclude=True)
+  # Internal source for frame and storage-generation projections. App-scoped
+  # JWTs separately carry this nonce as app_nonce.
+  token_nonce: str | None = Field(default=None, exclude=True)
+  # The installation, never reused (models.App.install_id). An app grant in a
+  # key save (PUT /api/keys/<name>) names it beside the id; it is no credential.
+  install_id: str | None = None
+  runtime_revision: str | None = Field(default=None, exclude=True)
   # The manifest version currently installed (e.g. "1.7.0"). Null for
   # user-built apps and for rows installed before the column existed
   # (they backfill on their next update). The store reads this to show
@@ -240,6 +345,38 @@ class AppOut(BaseModel):
 
   @computed_field
   @property
+  def passive_block_module_digest(self) -> str | None:
+    """Pre-execution admission for this accepted applied bundle, or None."""
+    from app.app_capabilities import passive_block_module_digest
+
+    return passive_block_module_digest(self)
+
+  @computed_field
+  @property
+  def passive_block_ask(self) -> bool:
+    """Whether this app's passive blocks may offer a host-drawn ask."""
+    from app.app_capabilities import passive_block_ask
+
+    return passive_block_ask(self)
+
+  @computed_field
+  @property
+  def frame_version(self) -> str:
+    """The app frame's reload key; see app_compile_contract.app_frame_version."""
+    from app.app_compile_contract import app_frame_version
+
+    return app_frame_version(self)
+
+  @computed_field
+  @property
+  def storage_generation(self) -> str:
+    """Stable across app updates; rotates when app data is wiped."""
+    from app.app_compile_contract import app_storage_generation
+
+    return app_storage_generation(self.token_nonce)
+
+  @computed_field
+  @property
   def icon_url(self) -> str | None:
     """Versioned public reference to the effective accepted icon asset."""
     if not self.has_icon:
@@ -253,13 +390,10 @@ class AppOut(BaseModel):
     """Return the public source contract without exposing identity parsing."""
     if not self.manifest_url:
       return None
-    base, marker, manifest_id = self.manifest_url.rpartition("#manifest-id=")
-    if not marker or not base or not manifest_id:
+    url, manifest_id = requested_manifest_source(self.manifest_url)
+    if manifest_id is None:
       return None
-    return AppSourceManifest(
-      id=manifest_id,
-      url=f"{base.rstrip('/')}/mobius.json",
-    )
+    return AppSourceManifest(id=manifest_id, url=url)
 
   @computed_field
   @property
@@ -383,10 +517,36 @@ class AppPreviewOut(BaseModel):
   capability_contract: dict
   capability_digest: str
   installed_contract: dict | None = None
+  # Whether the installed version ships project templates; with the contract it
+  # fixes the installed side's rows (a templates change is an access change).
+  installed_project_templates: bool = False
   capability_diff: dict
+  # What a fresh install would download; None when any declared file's size is
+  # unknown, and for update previews, which arrive as a Git transfer instead.
+  download_bytes: int | None = None
+
+  # The owner-facing rows (app_consent.py): the one source of wording that the
+  # install dialog, the first-open popup and the Store's reviews all show.
+  @computed_field
+  @property
+  def access_rows(self) -> list[dict]:
+    from app import app_consent
+
+    return app_consent.rows_for_manifest(self.manifest, self.capability_contract)
+
+  @computed_field
+  @property
+  def installed_access_rows(self) -> list[dict]:
+    from app import app_consent
+
+    return app_consent.rows_from_contract(
+      self.installed_contract,
+      project_builders=self.installed_project_templates,
+    )
 
 
 class ReconciliationReceiptOut(BaseModel):
+  kept_local_paths: list[str] = Field(default_factory=list)
   proven_present: list[str] = Field(default_factory=list)
   local_only_paths: list[str] = Field(default_factory=list)
   new_upstream_paths: list[str] = Field(default_factory=list)
@@ -486,6 +646,26 @@ class UpdateCandidatePreviewOut(BaseModel):
   source_digest: str = Field(
     min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$",
   )
+  # Mirrors update-check's pending_update_state so the Store can surface a
+  # conflict warning during review rather than letting the install attempt
+  # fail or silently re-create the resolver.
+  pending_update_state: Literal[
+    "none", "needs_resolution", "replay_pending", "unknown",
+  ] = "none"
+
+
+class UpdateCandidateRejection(BaseModel):
+  """Why install would refuse a discovered update candidate for this app.
+
+  ``identity_mismatch``: the candidate is not this installed package under
+  install's identity rule (another or no installed row, a changed permanent
+  ``package_id``, or a rename install does not accept).
+  ``repository_moved``: the candidate lives in another repository than the
+  app's Git origin, so discovery does not fetch it; reinstalling from the
+  Store follows a move the new repository proves.
+  """
+  code: Literal["identity_mismatch", "repository_moved"]
+  message: str
 
 
 class UpdateCheckOut(BaseModel):
@@ -524,6 +704,12 @@ class UpdateCheckOut(BaseModel):
   candidate_source_digest: str | None = Field(
     default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$",
   )
+  # Informational only; the candidate still requires review. Null means
+  # the previous contract or final candidate could not be compared.
+  access_change: Literal["widens", "changed", "unchanged"] | None = None
+  # Set, with `update_available` null, when the fetched candidate is one that
+  # install would refuse for this app; null for every other unknown.
+  candidate_rejected: UpdateCandidateRejection | None = None
   checked_at: datetime
 
 
@@ -534,9 +720,19 @@ class AppConflictResolverChatOut(BaseModel):
 
 
 class AppConflictResolverChatRequest(BaseModel):
-  # The published App Store still names the one resolution there is: keep
-  # local work while taking the update. Any other choice is refused rather
-  # than silently replaced.
+  agent: UpdateAgentChoice | None = None
+  # Accepted for compatibility with the published Store's request.
+  resolution_policy: Literal["preserve_local"] | None = None
+
+
+class AppConflictResolverBatchChatRequest(BaseModel):
+  """One owner-approved resolver turn for a complete Store issue set."""
+
+  model_config = ConfigDict(extra="forbid")
+
+  app_ids: list[int] = Field(min_length=1, max_length=50)
+  agent: UpdateAgentChoice | None = None
+  # Accepted for compatibility with the published Store's request.
   resolution_policy: Literal["preserve_local"] | None = None
 
 
@@ -648,6 +844,10 @@ class ChatCompactRequest(BaseModel):
   """Optional owner guidance for one manual chat compaction."""
 
   instructions: str | None = Field(default=None, max_length=4000)
+  # An explicit request identity opts into manual, resumable batches. Old
+  # bodyless clients retain their bounded one-request compaction contract.
+  batch_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+  recovery_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
   @field_validator("instructions")
   @classmethod
@@ -659,7 +859,7 @@ class ChatCompactRequest(BaseModel):
 
 
 class ChatProviderSwitch(BaseModel):
-  """Atomic cross-provider switch prepared by the incoming provider."""
+  """Atomic cross-provider switch, handed over from saved chat state."""
 
   provider: str
 
@@ -685,9 +885,35 @@ class ChatProviderSwitch(BaseModel):
     if _model_belongs_to_other_provider(model, self.provider):
       raise ValueError("target model does not belong to target provider")
     self.agent_settings_json.model = model
-    if effort not in PROVIDERS[self.provider].switch_efforts:
+    if self.provider == "mobius":
+      if not PROVIDERS["mobius"].validate_model_effort(model, effort):
+        raise ValueError("target effort does not belong to target model")
+    elif effort not in PROVIDERS[self.provider].switch_efforts:
       raise ValueError("target effort does not belong to target provider")
     return self
+
+
+class OwnerRequestAnswer(BaseModel):
+  """One answer to an open request: the revision the owner was shown, the
+  option ids picked (never labels) and any typed text, kept apart."""
+
+  model_config = ConfigDict(extra="forbid")
+  request_id: str = Field(min_length=1, max_length=64)
+  revision: int
+  selected: list[str] = Field(default_factory=list, max_length=8)
+  text: str | None = None
+
+
+class OwnerRequestAnswers(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  answers: list[OwnerRequestAnswer] = Field(min_length=1, max_length=20)
+  attachments: list[dict] | None = None
+  cid: str | None = Field(default=None, max_length=128)
+
+
+class RestartRequestPress(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  revision: int
 
 
 class SendMessage(BaseModel):
@@ -695,6 +921,9 @@ class SendMessage(BaseModel):
   # Exact physical run shown by Resume; stale recovery controls cannot start
   # a new continuation after automatic recovery has already advanced it.
   resume_run_id: str | None = None
+  # Explicit, warned Continue anyway control for one storage- or
+  # process-waiting run. The name predates the process floor.
+  allow_low_storage: bool = False
   # Goal Resume names the durable obligation, not an unrelated chat tail.
   resume_goal_id: str | None = Field(default=None, min_length=1, max_length=64)
   resume_goal_revision: int | None = Field(default=None, ge=0)
@@ -709,9 +938,9 @@ class SendMessage(BaseModel):
   # never an auth boundary — a duplicate cid is treated as a duplicate
   # POST retry, not a security event.
   cid: str | None = None
-  # Internal UI hint: Stop can collapse already-queued messages and ask
-  # the backend to steer them into the live turn even when the chat's
-  # normal send-while-running behavior is queueing.
+  # Internal UI hint: the queue's Steer control asks the backend to steer
+  # already-queued messages into the live turn even when the chat's normal
+  # send-while-running behavior is queueing.
   force_steer: bool = False
   # A new composer message that should be durably reserved and steered in one
   # request. Unlike force_steer, this does not name an existing queued row:
@@ -750,11 +979,24 @@ class SendMessage(BaseModel):
   # The shell's one-tap Resume is a product action, not owner-authored prose.
   # The provider still needs a short prompt to open a new turn after the old
   # process has gone away, but persistence/rendering attribute that prompt as
-  # a continuation marker rather than a user bubble.
-  continuation: Literal["manual"] | None = None
+  # a continuation marker rather than a user bubble. "queue" is an empty send:
+  # it starts the next turn from the queued messages a Stop held.
+  continuation: Literal["manual", "queue"] | None = None
+  # (app_id, scope) when POST /api/app-chats/start sends this first turn. A
+  # private attribute, so request JSON can never set it; the send carries it
+  # onto the writer command that accepts the message (app_chat_scopes).
+  _scoped_start: tuple[int, str] | None = PrivateAttr(default=None)
+  # Set only by send_owner_message_to_helper (routes/chats_stream.py): the
+  # owner is messaging a helper's own chat directly. Private for the same
+  # reason, so request JSON can never claim owner authorship.
+  _helper_owner_message: bool = PrivateAttr(default=False)
 
   @model_validator(mode="after")
   def validate_continuation(self):
+    if self.allow_low_storage and (
+      self.continuation != "manual" or not self.resume_run_id
+    ):
+      raise ValueError("Continue anyway requires the exact waiting run")
     goal_target = self.resume_goal_id is not None or self.resume_goal_revision is not None
     if goal_target and (
       self.resume_goal_id is None or self.resume_goal_revision is None
@@ -767,6 +1009,8 @@ class SendMessage(BaseModel):
       and self.content.strip().lower() != "continue"
     ):
       raise ValueError("manual continuation does not accept message content")
+    if self.continuation == "queue" and (self.content.strip() or self.attachments):
+      raise ValueError("sending the queue does not accept message content")
     return self
 
 
@@ -798,6 +1042,17 @@ class PushSubscribeRequest(BaseModel):
 
 class PushUnsubscribeRequest(BaseModel):
   endpoint: str
+
+
+class PushDeviceRequest(BaseModel):
+  """The FCM token from the mobile app's ``MobiusNative.registerPush()``.
+
+  FCM tokens are printable ASCII without spaces; this bounds what the relay is
+  handed without encoding today's token format. Other fields the app returns
+  (``platform``, APNs details) are ignored: the relay delivers through FCM.
+  """
+
+  token: str = Field(pattern=r"^[\x21-\x7e]{1,4096}$")
 
 
 class NotificationAction(BaseModel):
@@ -986,6 +1241,8 @@ class ModelEntry(BaseModel):
   # without teaching every picker about that model id. An empty list means the
   # model takes no effort setting.
   effort_levels: list[str] | None = None
+  # Live model default, used when a picker changes to a different effort scale.
+  default_effort: str | None = None
   # Effective pre-compaction capacity for this exact model. The composer uses
   # it before a chat has a run, so a new chat can show `0 / N` immediately
   # rather than waiting for the first provider event to establish the limit.
@@ -997,21 +1254,22 @@ class ModelRegistryResponse(BaseModel):
 
   # Map provider id → ordered list of models.
   providers: dict[str, list[ModelEntry]]
+  defaults: dict[str, str] = Field(default_factory=dict)
+  replacements: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
 class ModelPrefsUpdate(BaseModel):
-  """`PATCH /api/owner/model-prefs` body.
+  """`PATCH /api/owner/model-prefs` body: only the models being changed.
 
-  `hidden_ids` replaces the persisted list verbatim — the modal
-  always sends the full set so partial-update merge logic isn't
-  needed. Passing an empty list clears all hidden entries (shows
-  everything). Unknown IDs are tolerated; they no-op until/unless
-  the registry surfaces them again.
+  `hidden` maps a model id to true (hide it from the picker) or false (show
+  it). Models not named keep their current visibility. Unknown ids are
+  tolerated; they no-op until/unless the registry surfaces them again.
   """
 
   model_config = ConfigDict(extra="forbid")
 
-  hidden_ids: list[str] = Field(default_factory=list)
+  # One Save of the picker modal names at most the whole registry.
+  hidden: dict[str, StrictBool] = Field(max_length=500)
 
 
 class NotificationOut(BaseModel):

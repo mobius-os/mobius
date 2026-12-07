@@ -1,6 +1,7 @@
 """Compiles JSX source strings to ES modules using Rolldown."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -9,10 +10,12 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from app import timeutil
+from app import timeutil, tracing
 from app.app_compile_contract import (
   COMPILED_RUNTIME_BANNER,
-  ROLLDOWN_TIMEOUT_SECS,
+  ROLLDOWN_WALL_LIMIT_SECS,
+  RolldownStalled,
+  compile_failure_detail,
   rolldown_command,
   rolldown_report_contract_error,
 )
@@ -317,38 +320,47 @@ def _remove_unsupported_output(out: Path) -> None:
 async def _run_rolldown(
   command: list[str], *, cwd: str | None,
 ) -> tuple[int, bytes]:
-  async with build_lease_async():
+  with tracing.span("app.build") as build_span:
+    async with contextlib.AsyncExitStack() as stack:
+      with tracing.span("app.build.wait_for_slot"):
+        await stack.enter_async_context(build_lease_async())
+      returncode, stderr = await _spawn_rolldown(command, cwd=cwd)
+    tracing.annotate(build_span, {"mobius.build.exit_code": returncode})
+    return returncode, stderr
+
+
+async def _spawn_rolldown(
+  command: list[str], *, cwd: str | None,
+) -> tuple[int, bytes]:
+  try:
+    proc = await asyncio.create_subprocess_exec(
+      *command,
+      cwd=cwd,
+      stdout=asyncio.subprocess.PIPE,
+      stderr=asyncio.subprocess.PIPE,
+    )
+  except FileNotFoundError:
+    raise RuntimeError(
+      "Node.js is not installed or not on PATH. "
+      "The Docker image installs it automatically."
+    )
+  try:
+    _, stderr = await asyncio.wait_for(
+      proc.communicate(), timeout=ROLLDOWN_WALL_LIMIT_SECS,
+    )
+  except asyncio.TimeoutError:
+    proc.kill()
+    await proc.communicate()
+    raise RolldownStalled() from None
+  except asyncio.CancelledError:
+    # Shutdown must not leave a child writing after locks are released.
+    proc.kill()
     try:
-      proc = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=cwd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-      )
-    except FileNotFoundError:
-      raise RuntimeError(
-        "Node.js is not installed or not on PATH. "
-        "The Docker image installs it automatically."
-      )
-    try:
-      _, stderr = await asyncio.wait_for(
-        proc.communicate(), timeout=ROLLDOWN_TIMEOUT_SECS,
-      )
-    except asyncio.TimeoutError:
-      proc.kill()
       await proc.communicate()
-      raise RuntimeError(
-        f"Rolldown timed out after {ROLLDOWN_TIMEOUT_SECS} seconds"
-      )
-    except asyncio.CancelledError:
-      # Shutdown must not leave a child writing after locks are released.
-      proc.kill()
-      try:
-        await proc.communicate()
-      except Exception:
-        pass
-      raise
-    return proc.returncode or 0, stderr
+    except Exception:
+      pass
+    raise
+  return proc.returncode or 0, stderr
 
 
 async def compile_jsx(
@@ -356,6 +368,7 @@ async def compile_jsx(
   *,
   out_path: str | Path,
   source_path: str | Path | None = None,
+  source_root: str | Path | None = None,
 ) -> str:
   """Compiles JSX source to an ES module and returns the output path.
 
@@ -369,13 +382,19 @@ async def compile_jsx(
     source_path: Optional real filesystem entrypoint. When present,
       Rolldown compiles that path directly, allowing relative imports from
       sibling files in the app source tree. When omitted, the legacy
-      string-only path writes ``jsx_source`` to a temp file and compiles that.
+      string-only path writes ``jsx_source`` to a private temp folder and
+      compiles that.
+    source_root: The app source tree containing ``source_path``; required
+      with it. Rolldown may read modules only inside this tree and the
+      platform runtime packages, never other files the server can read.
 
   Returns:
     The absolute path of the compiled JS file.
 
   Raises:
     CompileError: If the JSX is invalid or Rolldown rejects the source.
+    RolldownStalled: If the build outlived its wall-time limit; the source
+      was not judged.
   """
   # Fail loudly on malformed source before invoking Rolldown — the
   # silent-0-byte case produces a downstream "no default export" at
@@ -389,16 +408,18 @@ async def compile_jsx(
   out = Path(out_path)
 
   entry_path = Path(source_path) if source_path is not None else None
-  tmp_path = None
+  tmp_dir = None
   compile_cwd = None
   if entry_path is None:
-    with tempfile.NamedTemporaryFile(
-      suffix=".jsx", mode="w", delete=False, encoding="utf-8"
-    ) as f:
-      f.write(jsx_source)
-      tmp_path = f.name
-    entry_path = Path(tmp_path)
+    # A private folder, so the confinement root holds nothing but this entry.
+    tmp_dir = tempfile.mkdtemp(prefix="mobius-jsx-")
+    entry_path = Path(tmp_dir) / "entry.jsx"
+    entry_path.write_text(jsx_source, encoding="utf-8")
+    root = Path(tmp_dir)
   else:
+    if source_root is None:
+      raise ValueError("compile_jsx needs source_root with source_path")
+    root = Path(source_root)
     # Compile real source trees from their root with a relative entry name.
     # Besides keeping sibling imports natural, this makes output deterministic:
     # Rolldown's generated module comments no longer embed a random temporary
@@ -414,14 +435,15 @@ async def compile_jsx(
   report_path = Path(report_name)
   try:
     returncode, stderr = await _run_rolldown(
-      rolldown_command(command_entry, out, report=report_path),
+      rolldown_command(
+        command_entry, out, report=report_path, source_root=root,
+      ),
       cwd=compile_cwd,
     )
     if returncode != 0:
-      decoded_stderr = stderr.decode()
       raise CompileError(
         "Compilation failed.",
-        stderr=decoded_stderr,
+        stderr=compile_failure_detail(returncode, stderr),
         source_path=entry_path,
       )
     try:
@@ -436,8 +458,8 @@ async def compile_jsx(
       )
   finally:
     report_path.unlink(missing_ok=True)
-    if tmp_path is not None:
-      os.unlink(tmp_path)
+    if tmp_dir is not None:
+      shutil.rmtree(tmp_dir, ignore_errors=True)
 
   return str(out)
 
@@ -536,6 +558,9 @@ async def recompile_app_bundle(db, app, jsx_source: str) -> None:
       jsx_source,
       out_path=staged,
       source_path=compile_source_path,
+      source_root=(
+        Path(snapshot.name) if snapshot is not None else Path(app.source_dir)
+      ),
     )
   except Exception:
     if snapshot is not None:

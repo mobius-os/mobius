@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -41,7 +42,7 @@ def test_normalize_claude_usage_keeps_current_and_model_windows():
     "5-hour", "Weekly", "Opus weekly",
   ]
   assert [window["kind"] for window in snapshot["windows"]] == [
-    "other", "weekly", "other",
+    "five_hour", "weekly", "other",
   ]
   assert snapshot["windows"][0]["used_percent"] == 34.2
   assert snapshot["windows"][0]["resets_at"] == "2026-07-30T17:00:00+00:00"
@@ -93,7 +94,7 @@ def test_normalize_codex_usage_reads_primary_secondary_and_credits():
     "5-hour", "7-day",
   ]
   assert [window["kind"] for window in snapshot["windows"]] == [
-    "other", "weekly",
+    "five_hour", "weekly",
   ]
   assert snapshot["windows"][1]["used_percent"] == 54
   assert snapshot["credit_balance"] == "18.50 credits"
@@ -2324,3 +2325,308 @@ def test_a_saved_reading_past_the_stale_bound_is_not_served(monkeypatch, tmp_pat
   body = asyncio.run(provider_usage.read_provider_usage("claude", str(tmp_path)))
 
   assert body["state"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_usage_snapshot_checks_provider_auth_off_the_event_loop(monkeypatch, tmp_path):
+  """Möbius check_auth is a synchronous broker call (3 s timeout); a stalled
+  broker must not freeze every other request on the loop."""
+  from app import provider_usage
+  loop_thread = threading.get_ident()
+  seen = []
+
+  def check_auth(_self, _data_dir):
+    seen.append(threading.get_ident())
+    return "not connected"
+
+  # Class level: undoing an instance patch would leave the original bound on
+  # the shared provider instance, shadowing later class-level patches.
+  monkeypatch.setattr(
+    type(provider_usage.providers.PROVIDERS["mobius"]), "check_auth", check_auth,
+  )
+  snapshot = await provider_usage._provider_snapshot("mobius", str(tmp_path))
+  assert snapshot["state"] == "disconnected"
+  assert seen and loop_thread not in seen
+
+
+@pytest.mark.asyncio
+async def test_sequential_disconnect_clears_a_successful_reading(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  data_dir = str(tmp_path)
+  answers = [WEEKLY_READY, {**WEEKLY_READY, "state": "disconnected"}]
+
+  async def snapshot(_provider_id, _data_dir):
+    return answers.pop(0)
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", snapshot)
+  assert (await provider_usage.read_provider_usage("codex", data_dir))["state"] == "ready"
+  result = await provider_usage.read_provider_usage("codex", data_dir, force_refresh=True)
+  assert result["state"] == "disconnected"
+  assert provider_usage._cache_key("codex", data_dir) not in provider_usage._provider_usage_cache
+  assert not provider_usage._last_reading_path(data_dir, "codex").exists()
+
+
+def test_abandoned_staged_reading_is_removed_by_the_next_stage(monkeypatch, tmp_path):
+  """A crash inside atomic_write leaves a .tmp stage; the next successful
+  reading removes its own provider's and leaves another provider's alone."""
+  from app import provider_usage
+
+  data_dir = str(tmp_path)
+  path = provider_usage._last_reading_path(data_dir, "codex")
+  path.parent.mkdir(parents=True)
+  abandoned = path.parent / f".{path.name}.crashed.tmp"
+  other_provider = path.parent / ".claude-last-reading.json.crashed.tmp"
+  for staged in (abandoned, other_provider):
+    staged.write_text("{}")
+
+  async def snapshot(_provider_id, _data_dir):
+    return WEEKLY_READY
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", snapshot)
+  assert asyncio.run(provider_usage.read_provider_usage("codex", data_dir))["state"] == "ready"
+
+  assert not abandoned.exists()
+  assert other_provider.exists()
+  assert json.loads(path.read_bytes())["snapshot"]["state"] == "ready"
+  assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", ["ready", "unavailable", "refused"])
+@pytest.mark.parametrize("invalidation", ["auth", "allowance"])
+async def test_account_change_while_a_probe_awaits_publishes_only_the_new_account(
+  monkeypatch, tmp_path, invalidation, retry,
+):
+  """An invalidation landing while a probe awaits the provider wins: neither
+  that probe's answer nor the previous account's reading is served, cached,
+  or left on disk for a restart to restore, even when the retry fails."""
+  from app import provider_usage
+
+  provider_usage._provider_usage_cache.clear()
+  provider_usage._provider_usage_locks.clear()
+  data_dir = str(tmp_path)
+  key = provider_usage._cache_key("codex", data_dir)
+  path = provider_usage._last_reading_path(data_dir, "codex")
+  previous = {**WEEKLY_READY, "credit_balance": "previous"}
+  started = asyncio.Event()
+  finish_previous = asyncio.Event()
+  probes = 0
+
+  async def snapshot(_provider_id, _data_dir):
+    nonlocal probes
+    probes += 1
+    if probes == 1:
+      return previous
+    if probes == 2:
+      started.set()
+      await finish_previous.wait()
+      return previous
+    if retry == "refused":
+      raise provider_usage.ProviderUsageRefused("codex", None)
+    if retry == "unavailable":
+      return provider_usage._unavailable()
+    return {**WEEKLY_READY, "credit_balance": "current"}
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", snapshot)
+  await provider_usage.read_provider_usage("codex", data_dir)
+  assert path.exists()
+  # Past the fresh hold but inside the stale bound, so the previous reading
+  # would otherwise be a servable fallback for a failed probe.
+  provider_usage._provider_usage_cache[key].next_check_at = 0
+  invalidate = (
+    provider_usage.forget_provider_usage if invalidation == "auth"
+    else provider_usage.provider_allowance_changed
+  )
+
+  read = asyncio.create_task(provider_usage.read_provider_usage("codex", data_dir))
+  await started.wait()
+  invalidate("codex", data_dir)
+  assert key not in provider_usage._provider_usage_cache
+  assert not path.exists()
+  finish_previous.set()
+  result = await read
+
+  assert probes == 3
+  cached = provider_usage._provider_usage_cache[key]
+  if retry == "ready":
+    assert result["credit_balance"] == "current"
+    assert cached.snapshot["credit_balance"] == "current"
+    assert json.loads(path.read_text())["snapshot"]["credit_balance"] == "current"
+  else:
+    assert result["state"] == "unavailable"
+    assert result["stale"] is False
+    assert cached.snapshot["state"] == "unavailable"
+    assert cached.consecutive_refusals == (1 if retry == "refused" else 0)
+    assert not path.exists()
+  provider_usage._provider_usage_cache.clear()  # the restart
+  restored = provider_usage._restored_reading("codex", data_dir)
+  if retry == "ready":
+    assert restored.snapshot["credit_balance"] == "current"
+  else:
+    assert restored is None
+
+
+@pytest.mark.asyncio
+async def test_reads_queued_behind_a_refused_probe_share_its_backoff(
+  monkeypatch, tmp_path,
+):
+  """Parallel chats waiting on one refused probe serve its held answer: one
+  refusal stays one provider request until the provider's Retry-After ends."""
+  from app import provider_usage
+
+  provider_usage._provider_usage_cache.clear()
+  provider_usage._provider_usage_locks.clear()
+  data_dir = str(tmp_path)
+  key = provider_usage._cache_key("codex", data_dir)
+  started = asyncio.Event()
+  release = asyncio.Event()
+  probes = 0
+
+  async def snapshot(_provider_id, _data_dir):
+    nonlocal probes
+    probes += 1
+    if probes == 1:
+      return WEEKLY_READY
+    started.set()
+    await release.wait()
+    raise provider_usage.ProviderUsageRefused("codex", 120)
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", snapshot)
+  ready = await provider_usage.read_provider_usage("codex", data_dir)
+  provider_usage._provider_usage_cache[key].next_check_at = 0
+
+  first = asyncio.create_task(provider_usage.read_provider_usage("codex", data_dir))
+  await started.wait()
+  queued = [
+    asyncio.create_task(provider_usage.read_provider_usage("codex", data_dir))
+    for _ in range(3)
+  ]
+  await asyncio.sleep(0)
+  assert not any(task.done() for task in queued)
+  release.set()
+  results = await asyncio.gather(first, *queued)
+
+  assert probes == 2
+  assert results == [{**ready, "stale": True}] * 4
+  cached = provider_usage._provider_usage_cache[key]
+  assert cached.consecutive_refusals == 1
+  assert cached.next_check_at >= provider_usage.time.monotonic() + 100
+  assert await provider_usage.read_provider_usage("codex", data_dir) == {
+    **ready, "stale": True,
+  }
+  assert probes == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", ["ready", "unavailable", "refused", "disconnected"])
+@pytest.mark.parametrize("invalidation", ["auth", "allowance"])
+@pytest.mark.parametrize("failure", ["unavailable", "refused"])
+async def test_account_change_while_a_probe_fails_never_serves_the_previous_account(
+  monkeypatch, tmp_path, failure, invalidation, retry,
+):
+  """The awaited probe fails instead of answering: its captured fallback
+  still belongs to the previous account, so the retry's outcome is served
+  and the previous reading is neither returned nor left on disk."""
+  from app import provider_usage
+
+  monkeypatch.setattr(provider_usage, "_provider_usage_cache", {})
+  monkeypatch.setattr(provider_usage, "_provider_usage_locks", {})
+  monkeypatch.setattr(provider_usage, "_provider_usage_generation", {})
+  monkeypatch.setattr(provider_usage, "_configured_plan_label", lambda *_a: "Plan")
+  data_dir = str(tmp_path)
+  key = provider_usage._cache_key("codex", data_dir)
+  path = provider_usage._last_reading_path(data_dir, "codex")
+  previous = {**WEEKLY_READY, "credit_balance": "previous"}
+  started = asyncio.Event()
+  release = asyncio.Event()
+  probes = 0
+
+  async def snapshot(_provider_id, _data_dir):
+    nonlocal probes
+    probes += 1
+    if probes == 1:
+      return previous
+    if probes == 2:
+      started.set()
+      await release.wait()
+      state = failure
+    else:
+      state = retry
+    if state == "refused":
+      raise provider_usage.ProviderUsageRefused("codex", None)
+    if state == "ready":
+      return {**WEEKLY_READY, "credit_balance": "current"}
+    return {"state": state, "windows": [], "credit_balance": None}
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", snapshot)
+  await provider_usage.read_provider_usage("codex", data_dir)
+  provider_usage._provider_usage_cache[key].next_check_at = 0
+  invalidate = (
+    provider_usage.forget_provider_usage if invalidation == "auth"
+    else provider_usage.provider_allowance_changed
+  )
+
+  read = asyncio.create_task(provider_usage.read_provider_usage("codex", data_dir))
+  await started.wait()
+  invalidate("codex", data_dir)
+  release.set()
+  result = await read
+
+  assert probes == 3
+  assert result.get("credit_balance") != "previous"
+  if retry == "ready":
+    assert result["credit_balance"] == "current"
+    assert json.loads(path.read_text())["snapshot"]["credit_balance"] == "current"
+  else:
+    assert result["state"] != "ready"
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["unavailable", "refused"])
+async def test_a_disconnect_and_a_later_failing_probe_cannot_revive_the_old_reading(
+  monkeypatch, tmp_path, failure,
+):
+  """A probe queued behind a disconnecting probe waits for it, then fails
+  without falling back to the reading the disconnect cleared."""
+  from app import provider_usage
+
+  monkeypatch.setattr(provider_usage, "_provider_usage_cache", {})
+  monkeypatch.setattr(provider_usage, "_provider_usage_locks", {})
+  monkeypatch.setattr(provider_usage, "_provider_usage_generation", {})
+  monkeypatch.setattr(provider_usage, "_configured_plan_label", lambda *_a: "Plan")
+  data_dir = str(tmp_path)
+  started = asyncio.Event()
+  release = asyncio.Event()
+  probes = 0
+
+  async def snapshot(_provider_id, _data_dir):
+    nonlocal probes
+    probes += 1
+    if probes == 1:
+      return WEEKLY_READY
+    if probes == 2:
+      started.set()
+      await release.wait()
+      return {"state": "disconnected", "windows": [], "credit_balance": None}
+    if failure == "refused":
+      raise provider_usage.ProviderUsageRefused("codex", None)
+    return provider_usage._unavailable()
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", snapshot)
+  await provider_usage.read_provider_usage("codex", data_dir)
+  provider_usage._provider_usage_cache[
+    provider_usage._cache_key("codex", data_dir)
+  ].next_check_at = 0
+
+  disconnecting = asyncio.create_task(provider_usage.read_provider_usage("codex", data_dir))
+  await started.wait()
+  failing = asyncio.create_task(provider_usage.read_provider_usage("codex", data_dir))
+  await asyncio.sleep(0)
+  assert probes == 2 and not failing.done()
+  release.set()
+
+  assert (await disconnecting)["state"] == "disconnected"
+  assert (await failing)["state"] == "unavailable"
+  assert not provider_usage._last_reading_path(data_dir, "codex").exists()

@@ -14,12 +14,14 @@ release, which reconciles them from ``updated_at`` after a rollback.
 import heapq
 import json
 import re
+import unicodedata
 from types import SimpleNamespace
 
 from sqlalchemy import text as sql
 from sqlalchemy.orm import Session
 
 from app import chat_visibility
+from app.chat_message_content import strip_upload_augmentation
 
 # Private-use sentinels around snippet matches. The API converts them to a
 # JSON-friendly form; they can never collide with real transcript text.
@@ -27,15 +29,45 @@ _MARK_OPEN = "\ue000"
 _MARK_CLOSE = "\ue001"
 
 
-def _fts_query(tokens: list[str]) -> str:
-  """Build a safe FTS5 query from already-neutralized tokens."""
-  quoted = [f'"{token}"' for token in tokens]
-  quoted[-1] = f"{quoted[-1]}*"
-  return " ".join(quoted)
+def _fts_query(tokens: list[str], raw_query: str) -> str:
+  """Build the FTS5 candidate query for NFC ``tokens`` of ``raw_query``.
+
+  The index keeps each document's stored spelling. ``unicode61
+  remove_diacritics 2`` already folds a composed and a decomposed Latin
+  spelling of ``Réunion`` to one token, so Latin text needs only
+  the NFC comparison in ``_rank_results``. The per-word ``OR "<NFD>"`` and the
+  mixed-spelling branch exist for scripts whose decomposed form the tokenizer
+  does not fold, such as Hangul syllables versus their jamo. Keep them: they
+  find those documents without reindexing every stored transcript.
+  """
+  def conjunction(words: list[str], *, include_decomposed: bool) -> str:
+    clauses = []
+    for index, token in enumerate(words):
+      suffix = "*" if index == len(words) - 1 else ""
+      exact = f'"{token}"{suffix}'
+      decomposed = unicodedata.normalize("NFD", token) if include_decomposed else token
+      clauses.append(
+        exact if token == decomposed else f'({exact} OR "{decomposed}"{suffix})'
+      )
+    return " AND ".join(clauses)
+
+  query = conjunction(tokens, include_decomposed=True)
+  # A query typed with some letters composed and others decomposed (Hangul
+  # pasted from mixed sources) matches a document stored with that same
+  # mixture only through its own spelling. A wholly NFC or NFD query is
+  # already covered above; ``\w+`` would also split a decomposed Latin query
+  # at its combining marks, which only adds candidates that ranking discards.
+  if raw_query not in (
+    unicodedata.normalize("NFC", raw_query),
+    unicodedata.normalize("NFD", raw_query),
+  ):
+    original = _query_tokens(raw_query)
+    if original:
+      query = f"({query}) OR ({conjunction(original, include_decomposed=False)})"
+  return query
 
 
 def _query_tokens(raw: str) -> list[str]:
-  """Normalize one query consistently across both database backends."""
   return re.findall(r"\w+", raw, flags=re.UNICODE)
 
 
@@ -93,7 +125,7 @@ def _snippet(
   return "".join(pieces)
 
 
-def _candidate_rows(db: Session, tokens: list[str]):
+def _candidate_rows(db: Session, fts_query: str):
   """Stream FTS candidates of live chats, grouped by chat and position.
 
   While the previous release's column exists, a chat's prose entries count
@@ -113,13 +145,23 @@ def _candidate_rows(db: Session, tokens: list[str]):
       "JOIN chat_search_entries e ON e.id = chat_search_entries_fts.rowid "
       "JOIN chats chat ON chat.id = e.chat_id "
       "WHERE chat.deleted_at IS NULL AND chat_search_entries_fts MATCH :query "
+      # A project member's own chats are theirs alone (project_guest_chats).
+      "AND chat.id NOT IN (SELECT chat_id FROM project_guest_chats) "
       "AND (e.seq < 0 OR :rows_authoritative OR EXISTS "
       "(SELECT 1 FROM chat_transcript_state s WHERE s.chat_id = e.chat_id)) "
       "ORDER BY e.chat_id, e.seq"
     ).execution_options(stream_results=True, max_row_buffer=256),
-    {"query": _fts_query(tokens),
+    {"query": fts_query,
      "rows_authoritative": transcript_rows.rows_are_authority(db)},
   )
+
+
+def _in_owner_drawer(settings: str | None, app_id: int | None) -> bool:
+  # Raw JSON-column text, decoded as the ORM's JSON type would.
+  return chat_visibility.visible_in_owner_drawer(SimpleNamespace(
+    agent_settings_json=None if settings is None else json.loads(settings),
+    created_by_app_id=app_id,
+  ))
 
 
 def _visible_rows(rows):
@@ -128,14 +170,15 @@ def _visible_rows(rows):
   for row in rows:
     chat_id, *_rest, settings, app_id = row
     if chat_id not in visible:
-      # Raw JSON-column text, decoded as the ORM's JSON type would.
-      visible[chat_id] = chat_visibility.visible_in_owner_drawer(SimpleNamespace(
-        agent_settings_json=None if settings is None else json.loads(settings),
-        created_by_app_id=app_id,
-      ))
+      visible[chat_id] = _in_owner_drawer(settings, app_id)
     if visible[chat_id]:
       chat_id, seq, ts, role, raw, *rest = row[:8]
-      yield (chat_id, seq, ts, role, bytes(raw).decode("utf-8", "replace"), *rest)
+      text = bytes(raw).decode("utf-8", "replace")
+      if role == "user":
+        # The index still holds the hidden upload manifest; never match or
+        # show it. A chat matched only there gets no spans and is dropped.
+        text = strip_upload_augmentation(text)
+      yield (chat_id, seq, ts, role, text, *rest)
 
 
 def _iso_timestamp(stored: str) -> str | None:
@@ -185,6 +228,10 @@ def _rank_results(rows, tokens: list[str], limit: int) -> list[dict]:
         "match_count": 0,
         "best_prose": None,
       }
+    # FTS already admits equivalent spellings. Use the same Unicode form
+    # for the exact comparison and the displayed snippet, without changing
+    # the original transcript or its reveal anchor.
+    doc_text = unicodedata.normalize("NFC", doc_text)
     spans = _match_spans(doc_text, patterns)
     if not spans:
       continue
@@ -224,9 +271,35 @@ def _rank_results(rows, tokens: list[str], limit: int) -> list[dict]:
   return output
 
 
+def unindexed_chat_count(db: Session) -> int:
+  """Drawer chats whose message text search will reach once converted.
+
+  Only live chats the owner's drawer shows count, since search never returns
+  any other chat. A chat whose conversion failed in this run is not waiting:
+  its message text stays unsearchable until a write converts it or a restart
+  retries it, and diagnostics (/api/debug/status, ``transcript_conversion``)
+  name it with its error.
+  """
+  from app import transcript_rows
+  from app.chat_writer import transcript_conversion_status
+
+  if transcript_rows.rows_are_authority(db):
+    return 0
+  failed = transcript_conversion_status["failed"]
+  return sum(
+    1 for chat_id, settings, app_id in db.execute(sql(
+      "SELECT c.id, c.agent_settings_json, c.created_by_app_id FROM chats c "
+      "WHERE c.deleted_at IS NULL AND NOT EXISTS "
+      "(SELECT 1 FROM chat_transcript_state s WHERE s.chat_id = c.id)"
+    ))
+    if chat_id not in failed and _in_owner_drawer(settings, app_id)
+  )
+
+
 def search(db: Session, raw_query: str, limit: int = 20) -> list[dict]:
   """Return ranked chat hits with only the fields consumed by the shell."""
-  tokens = _query_tokens(raw_query)
+  tokens = _query_tokens(unicodedata.normalize("NFC", raw_query))
   if not tokens or limit <= 0:
     return []
-  return _rank_results(_visible_rows(_candidate_rows(db, tokens)), tokens, limit)
+  fts_query = _fts_query(tokens, raw_query)
+  return _rank_results(_visible_rows(_candidate_rows(db, fts_query)), tokens, limit)

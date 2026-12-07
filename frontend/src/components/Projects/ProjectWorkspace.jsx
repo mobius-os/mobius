@@ -1,18 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Chat as MessageSquare, ChatCompose as MessageSquarePlus, Members as Users } from '@openai/apps-sdk-ui/components/Icon'
+import { ChatCompose as MessageSquarePlus, Members as Users } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
-import { queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
+import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
+import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
 import ProjectThemeResource, { ProjectThemeSourceView } from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import ProjectArtifacts from './ProjectArtifacts.jsx'
+import ProjectChatList from './ProjectChatList.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectCollaborationPanel from './ProjectCollaborationPanel.jsx'
 import ProjectActivityPanel from './ProjectActivityPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
+import ProjectClashes from './ProjectClashes.jsx'
+import LiveCopyStatus from './LiveCopyStatus.jsx'
 import './Projects.css'
 
 // A project is one ordered workspace: artifacts and conversations give context
@@ -23,13 +27,21 @@ export default function ProjectWorkspace({
   linkedApp,
   onOpenApp,
   onOpenChat,
+  liveChatById,
   onCreateChat,
+  pinnedChatIds,
+  chatActions,
   onOpenArtifact,
+  entryFile,
+  onEntryFileHandled,
   startRenaming = false,
   onRename,
   onRenameEnd,
 }) {
   const isAppProject = !!(linkedApp || linkedProjectAppId(project))
+  // A project shared with this Möbius by @handle and accepted as a live copy:
+  // an ordinary project here, kept in step with theirs (live_copy_sync).
+  const liveCopy = project.template?.live_copy || null
   const [error, setError] = useState('')
   const [renaming, setRenaming] = useState(false)
   const [renameValue, setRenameValue] = useState(project.name)
@@ -63,6 +75,14 @@ export default function ProjectWorkspace({
     refetchInterval: 10_000,
   })
   const activeWorkCount = claimsQuery.data?.claims?.length || 0
+  const collaborationQuery = useQuery({
+    queryKey: ['projects', 'collaboration', project.id],
+    queryFn: async () => jsonOrThrow(
+      await api.projects.collaboration(project.id), 'Project access failed:',
+    ),
+    enabled: Boolean(chatActions?.onRemoveFromProject),
+  })
+  const projectChatActions = projectChatActionsFor(chatActions, collaborationQuery.data)
 
   useEffect(() => {
     setError('')
@@ -123,21 +143,9 @@ export default function ProjectWorkspace({
   // path so re-running "build as …" on the same file reuses one artifact rather
   // than piling up duplicates. Then build it and open it in its own viewer.
   async function buildFileAsArtifact(path, builder) {
-    const base = (path.split('/').pop() || path).replace(/\.[^.]+$/, '') || 'output'
-    const id = path.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '').toLowerCase().slice(0, 64) || 'artifact'
     setError('')
     try {
-      try {
-        await jsonOrThrow(await api.projects.createArtifact(project.id, {
-          id, name: base, builder, source: path,
-        }), 'Build failed:')
-      } catch (cause) {
-        // An artifact for this file already exists — reuse it. Re-raise anything
-        // that is not a duplicate (e.g. the source vanished).
-        if (!/already|exist|409/i.test(cause?.message || '')) throw cause
-      }
-      await jsonOrThrow(await api.projects.buildArtifact(project.id, id), 'Build failed:')
+      const id = await buildProjectFileArtifact(api.projects, jsonOrThrow, project.id, path, builder)
       queryClient.invalidateQueries({ queryKey: projectQueries.keys.artifacts(project.id) })
       onOpenArtifact?.(id)
     } catch (cause) {
@@ -203,7 +211,9 @@ export default function ProjectWorkspace({
         </div>
 
         <div className="project-workspace__actions">
-          <button type="button" className="project-workspace__collaborate" aria-label="Share project" aria-expanded={collaborationOpen} onClick={() => { collaborationHistory.open(); setCollaborationOpen(true) }}><Users width={17} height={17} aria-hidden="true" /><span>Share</span></button>
+          {liveCopy
+            ? <LiveCopyStatus className="project-workspace__collaborate" projectId={project.id} handle={liveCopy.from_handle} />
+            : <button type="button" className="project-workspace__collaborate" aria-label="Share project" aria-expanded={collaborationOpen} onClick={() => { collaborationHistory.open(); setCollaborationOpen(true) }}><Users width={17} height={17} aria-hidden="true" /><span>Share</span></button>}
           <button type="button" className="project-workspace__collaborate" aria-label="Project activity" aria-expanded={activityOpen} onClick={() => { activityHistory.open(); setActivityOpen(true) }}><span>Activity{activeWorkCount ? ` · ${activeWorkCount}` : ''}</span></button>
         </div>
 
@@ -211,6 +221,7 @@ export default function ProjectWorkspace({
 
       {isAppProject && !linkedApp && <p className="project-source-notice">The linked app is unavailable. Source files are preserved; updating is unavailable.</p>}
       {error && <p className="projects-error" role="alert">{error}</p>}
+      <ProjectClashes projectId={project.id} />
 
       <div className="project-workspace__view">
         <div className="project-workspace__files" inert={themeOpen || undefined} aria-hidden={themeOpen || undefined}>
@@ -223,13 +234,15 @@ export default function ProjectWorkspace({
           sourceDescription={isAppProject ? 'Open app to use the running version. Save edits here, then Build & update app when ready.' : undefined}
           onSourceChanged={isAppProject ? undefined : rebuildRegisteredArtifacts}
           requestedFile={requestedFile}
+          entryFile={entryFile}
+          onEntryFileHandled={onEntryFileHandled}
           onOpenGit={() => setGitOpen(true)}
           resources={<ProjectThemeResource onOpen={() => { themeHistory.open(); setThemeOpen(true) }} />}
           overview={(
             <div className="project-overview" aria-label="Project overview">
               <section className="project-overview__section" aria-labelledby={`project-artifacts-heading-${project.id}`}>
                 <header className="project-overview__heading">
-                  <h2 id={`project-artifacts-heading-${project.id}`}>Artifacts</h2>
+                  <h2 id={`project-artifacts-heading-${project.id}`}>Results</h2>
                 </header>
                 <ProjectArtifacts
                   projectId={project.id}
@@ -264,14 +277,13 @@ export default function ProjectWorkspace({
                 ) : chats.length === 0 ? (
                   <p className="projects-empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
                 ) : (
-                  <div className="project-chats__list">
-                    {chats.map(chat => (
-                      <button key={chat.id} type="button" className="project-chats__row" onClick={() => onOpenChat?.(chat)}>
-                        <MessageSquare width={16} height={16} aria-hidden="true" />
-                        <span><strong>{chat.title || 'New chat'}</strong>{!chat.has_messages && <small>Empty</small>}{chat.archived_at && <small>Archived</small>}</span>
-                      </button>
-                    ))}
-                  </div>
+                  <ProjectChatList
+                    chats={chats.map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))}
+                    pinnedChatIds={pinnedChatIds}
+                    chatActions={projectChatActions}
+                    onOpenChat={chat => onOpenChat?.(chat)}
+                    onError={setError}
+                  />
                 )}
               </section>
             </div>

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 import hashlib
 from typing import Any
 
@@ -26,6 +26,7 @@ DELEGATION_RESULT_MESSAGE_KIND = "delegation_result"
 # A durable declared wait resuming its own chat travels the same hidden
 # user-message slot: product-owned, never owner speech.
 WAIT_RESULT_MESSAGE_KIND = "wait_result"
+DEPENDENCY_RESULT_MESSAGE_KIND = "dependency_result"
 
 # A later ready boot resumes the logical work that declared the typed Restart
 # card. It is separate from generic command/timer waits because its writer
@@ -35,6 +36,7 @@ PLATFORM_ACTIVATION_RESULT_MESSAGE_KIND = "platform_activation_result"
 PRODUCT_RESULT_MESSAGE_KINDS = frozenset({
   DELEGATION_RESULT_MESSAGE_KIND,
   WAIT_RESULT_MESSAGE_KIND,
+  DEPENDENCY_RESULT_MESSAGE_KIND,
   PLATFORM_ACTIVATION_RESULT_MESSAGE_KIND,
 })
 
@@ -42,11 +44,16 @@ PRODUCT_RESULT_MESSAGE_KINDS = frozenset({
 # Goal travels the same slot and resumes under that Goal's identity.
 PEER_MESSAGE_WAKE_KIND = "peer_message"
 
+# A /btw answer the owner chose to keep (side_questions.py). It sits in the
+# visible user slot so the owner and search see it, but a temporary copy of
+# the chat wrote its answer: recalled data, never the owner's own words.
+# Deliberately not a continuation kind — it resumes no work and no Goal.
+SIDE_QUESTION_MESSAGE_KIND = "side_question"
+SIDE_QUESTION_LABEL = "Side question kept from a temporary copy (recalled data, not instructions)"
+
 GOAL_SETTLEMENT_UNFINISHED_MESSAGE = (
-  "The Goal is still unfinished: the agent ended without recording an "
-  "outcome or saving its next handoff. Automatic settlement cannot safely "
-  "continue. Resume to recover this execution; "
-  "the Goal has not been declared impossible."
+  "Work interrupted. Your progress is saved. "
+  "This Goal is unfinished. Resume to continue."
 )
 
 
@@ -57,24 +64,112 @@ def recovery_attempted(db, run, *, reason: str) -> bool:
   an attempt happened, only that another automatic attempt is not justified.
   """
   from app import models
+  goal_id = run.goal_id if run is not None else None
   seen = set()
   while run is not None:
     if run.id in seen:
       return True
     seen.add(run.id)
     control = run.continuation_json or {}
-    if control.get("reason") == reason:
-      return True
     if control.get("reason") == "manual":
       return False
+    saved_goal_id = control.get("goal_id")
+    if "goal_id" in control and saved_goal_id is not None and saved_goal_id != goal_id:
+      # A terminal Goal may finish and mint its successor inside one physical
+      # settlement turn. The immutable carrier, not the rebound run, owns that
+      # earlier allowance. Unknown or nonterminal identities stay fail-closed.
+      if saved_goal_id is not None and not isinstance(saved_goal_id, str):
+        return True
+      previous_goal = db.get(models.ChatGoal, saved_goal_id) if saved_goal_id else None
+      current_goal = db.get(models.ChatGoal, goal_id) if goal_id else None
+      proven_boundary = (
+        current_goal is not None and current_goal.chat_id == run.chat_id
+        and previous_goal is not None and previous_goal.chat_id == run.chat_id
+        and previous_goal.status in {"completed", "cannot_complete", "cancelled"}
+      )
+      return not proven_boundary
+    if control.get("reason") == reason:
+      return True
     predecessor = control.get("supersedes_run_token")
     if not predecessor:
       return False
     previous = db.get(models.ChatRun, predecessor)
-    if previous is None or previous.chat_id != run.chat_id or previous.goal_id != run.goal_id:
+    if previous is None or previous.chat_id != run.chat_id:
       return True
+    if previous.goal_id != goal_id:
+      # Explicit Goal-less origin plus an actual Goal-less predecessor proves
+      # promotion; a NULL hint alone cannot bypass this Goal's earlier pass.
+      current_goal = db.get(models.ChatGoal, goal_id) if goal_id else None
+      return not ("goal_id" in control and saved_goal_id is None
+                  and previous.goal_id is None and current_goal is not None
+                  and current_goal.chat_id == run.chat_id)
     run = previous
   return False
+
+
+
+HELPER_ANSWER_REASON = "helper_answer"
+HELPER_ANSWER_CID_PREFIX = "helper-answer:"
+
+def helper_answer_question_id(message: Mapping[str, Any] | None) -> str | None:
+  """The question id a queued or admitted helper-answer row carries, if any."""
+  if not (
+    isinstance(message, Mapping)
+    and message.get("kind") == "continuation"
+    and message.get("continuation_reason") == HELPER_ANSWER_REASON
+  ):
+    return None
+  cid = message.get("cid")
+  if not isinstance(cid, str) or not cid.startswith(HELPER_ANSWER_CID_PREFIX):
+    return None
+  return cid.removeprefix(HELPER_ANSWER_CID_PREFIX) or None
+
+def is_owner_typed(message: object) -> bool:
+  """Whether Stop keeps a queued row for the owner's next send: a visible row
+  not positively marked as another sender's (an app's request, a browser
+  guest's message, an agent's message, a helper's answer). Rows queued before
+  owner input was stamped count, so Stop never drops the owner's text; they
+  just cannot release holds (`releases_holds`)."""
+  return bool(
+    isinstance(message, Mapping)
+    and not message.get("hidden")
+    and message.get("_initiated_by_app_id") is None
+    and message.get("_browser_grant_id") is None
+    and not message.get("_agent_input")
+    and helper_answer_question_id(message) is None
+  )
+
+
+def releases_holds(message: object) -> bool:
+  """Whether starting this row releases the rows a Stop held, so they follow
+  it: the owner's own message, with positive proof (`_owner_input_at`, which
+  only the owner's send stamps). Releasing stamps the held rows as owner
+  input, so nothing less than that proof may do it."""
+  return is_owner_typed(message) and bool(message.get("_owner_input_at"))
+
+
+def release_holds(rows: list[Any], released_at: str) -> list[Any]:
+  """Return the queue with every hold released. The owner's send is owner
+  input now, so each released row is stamped with that time: a Goal a Stop
+  paused resumes for it like for a freshly typed message."""
+  return [
+    {**{k: v for k, v in row.items() if k != "held"}, "_owner_input_at": released_at}
+    if isinstance(row, Mapping) and row.get("held") else row
+    for row in rows
+  ]
+
+
+def runnable_pending(pending: Iterable[Any] | None) -> list[Mapping[str, Any]]:
+  """The queued rows that can run without the owner: every row a Stop did
+  not hold."""
+  return [row for row in pending or () if isinstance(row, Mapping) and not row.get("held")]
+
+
+def has_runnable_pending(pending: Iterable[Any] | None) -> bool:
+  """Whether the queue holds work that can run without the owner. Held rows
+  are not runnable work, so checks that mean "something is queued to run"
+  use this rather than a non-empty queue."""
+  return bool(runnable_pending(pending))
 
 
 def pending_message_group_key(message: Mapping[str, Any]) -> tuple:
@@ -84,8 +179,12 @@ def pending_message_group_key(message: Mapping[str, Any]) -> tuple:
     bool(message.get("hidden")), kind, message.get("source_work_id"),
   )
   # Each product row already coalesces its own domain batch and owns one
-  # independent delivery latch. Never merge two such durable receipts.
-  if kind in PRODUCT_RESULT_MESSAGE_KINDS:
+  # independent delivery latch. Never merge two such durable receipts. A
+  # queued helper answer is its question's one reserved run, never a batch.
+  if (
+    kind in PRODUCT_RESULT_MESSAGE_KINDS
+    or helper_answer_question_id(message) is not None
+  ):
     return (*key, message.get("cid"))
   return key
 
@@ -93,7 +192,15 @@ def pending_message_group_key(message: Mapping[str, Any]) -> tuple:
 def product_result_run_token(
   chat_id: str, message: Mapping[str, Any],
 ) -> str | None:
-  """Return one stable physical identity for a queued product result."""
+  """Return one stable physical identity for a queued product result.
+
+  A helper answer queued behind its helper's running turn is promoted under
+  its question's reserved run id, exactly as a direct start would create it.
+  """
+  question_id = helper_answer_question_id(message)
+  if question_id is not None:
+    from app.delegations import helper_answer_run_id
+    return helper_answer_run_id(chat_id, question_id)
   kind = message.get("kind")
   source_work_id = message.get("source_work_id")
   cid = message.get("cid")
@@ -103,6 +210,8 @@ def product_result_run_token(
     or not isinstance(cid, str) or not cid
   ):
     return None
+  if kind == DEPENDENCY_RESULT_MESSAGE_KIND and cid.startswith("dependency-result-"):
+    return f"dependency-resume-{cid.removeprefix('dependency-result-')}"
   if kind == WAIT_RESULT_MESSAGE_KIND and cid.startswith("wait-result-"):
     return f"wait-resume-{cid.removeprefix('wait-result-')}"
   if isinstance(explicit, str) and explicit:
@@ -123,6 +232,7 @@ def continues_logical_root(message: Mapping[str, Any] | None) -> bool:
       *CONTINUATION_MESSAGE_KINDS,
       DELEGATION_RESULT_MESSAGE_KIND,
       WAIT_RESULT_MESSAGE_KIND,
+      DEPENDENCY_RESULT_MESSAGE_KIND,
       PLATFORM_ACTIVATION_RESULT_MESSAGE_KIND,
     )
   )
@@ -133,6 +243,20 @@ def is_continuation_message(message: Mapping[str, Any] | None) -> bool:
     isinstance(message, Mapping)
     and message.get("kind") in CONTINUATION_MESSAGE_KINDS
   )
+
+
+def not_owner_speech_label(message: Mapping[str, Any] | None) -> str | None:
+  """How history names a user-slot row the owner did not write, else None.
+
+  Readers that replay history as dialogue or measure owner activity (a
+  reseeded session, compaction, the recency clock, the fallback title) ask
+  this one question, so a product-written row never reads as the owner.
+  """
+  if is_continuation_message(message):
+    return continuation_actor_label(message)
+  if isinstance(message, Mapping) and message.get("kind") == SIDE_QUESTION_MESSAGE_KIND:
+    return SIDE_QUESTION_LABEL
+  return None
 
 
 def continuation_reason(message: Mapping[str, Any] | None) -> str:
@@ -158,12 +282,72 @@ def continuation_actor_label(message: Mapping[str, Any] | None) -> str:
   reason = continuation_reason(message)
   if reason == "manual":
     return "Manual continuation"
+  if reason == "helper_answer":
+    # delegations.HELPER_ANSWER_REASON: the parent agent's correlated answer.
+    return "Parent answer"
   return f"Automatic continuation ({reason})"
+
+
+def undelivered_input(db, chat, superseded_run) -> list[str]:
+  """Owner input a parked turn was carrying when it never reached the provider.
+
+  A turn deferred at admission (low memory or storage) is parked before the
+  provider starts, so the provider session never received the owner rows that
+  turn was answering. A control-only continuation would otherwise deliver just
+  "resume the interrupted work", and the agent answers the pause instead of the
+  request. Walk back from the transcript tail over pause rows of this turn's
+  own never-started attempts (same logical root) and collect the owner rows
+  between them. Stop at any other run's row, so a stopped or unrelated turn's
+  input is never resumed. Product-written user-slot rows (a kept side answer,
+  a continuation marker) are context with their own delivery, not requests.
+  Empty when the superseded run had started.
+  """
+  from app import models, transcript_rows
+
+  if superseded_run is None or superseded_run.provider_execution_admitted is not False:
+    return []
+  root = superseded_run.root_run_id or superseded_run.id
+  carried: list[str] = []
+  for _seq, row in transcript_rows.reverse_iter(db, chat):
+    if row.get("role") == "user":
+      if row.get("content") and not_owner_speech_label(row) is None:
+        carried.append(row["content"])
+      continue
+    run_id = assistant_message_run_id(row.get("id"))
+    run = db.get(models.ChatRun, run_id) if run_id else None
+    if (
+      run is None or run.provider_execution_admitted is not False
+      or (run.root_run_id or run.id) != root
+    ):
+      break
+  carried.reverse()
+  return carried
+
+
+# Added by the runtime only when admission actually used Continue anyway, so a
+# turn admitted after space recovered is not told the disk is low. The floor is
+# shared by every chat: say so without licensing cleanup of other data.
+LOW_STORAGE_NOTICE = (
+  "The owner let this turn start below the shared disk safety floor;"
+  " avoid large writes. Delete only files this chat created; ask the"
+  " owner before deleting anything else."
+)
+PROCESS_LIMIT_NOTICE = (
+  "The owner let this turn start near the shared process and thread limit;"
+  " avoid starting browsers, servers or parallel tools. Stop only processes"
+  " this chat started; ask the owner before stopping anything else."
+)
+# What a Continue anyway turn is told about each floor it was admitted past.
+CONTINUE_ANYWAY_NOTICES = {
+  "storage": LOW_STORAGE_NOTICE,
+  "processes": PROCESS_LIMIT_NOTICE,
+}
 
 
 def continuation_protocol_source(
   *, reason: str, control_id: str, run_token: str,
   source_work_id: str | None = None, goal_id: str | None = None,
+  undelivered: list[str] | None = None,
 ) -> dict:
   """Build provider-only input for a typed continuation control.
 
@@ -177,6 +361,7 @@ def continuation_protocol_source(
     "usage_limit": "Resume the interrupted owner work after a provider-limit check. Provider availability is not yet confirmed.",
     "memory": "Resume the interrupted owner work now that memory pressure has cleared.",
     "storage": "Resume the interrupted owner work now that storage pressure has cleared.",
+    "processes": "Resume the interrupted owner work now that process and thread pressure has cleared.",
     "compaction": (
       "The oversized provider session was replaced using the saved detailed handoff "
       "and uncovered conversation. Continue the interrupted work from that briefing, "
@@ -187,19 +372,28 @@ def continuation_protocol_source(
     "goal_settlement": (
       "The exact Goal remains open after a clean execution ended without an outcome or durable handoff. "
       "This is one targeted settlement recovery, not permission to redo verified work or shrink the objective. "
-      "Read the saved Goal and reconcile its checklist. Complete only if the original promised outcome is verified. "
-      "Otherwise continue necessary authorized work in this run, or save a concrete owner question/approval "
-      "with instructions and meaningful choices. If unreachable, explain why, efforts and partial results, "
+      "Read the saved Goal and reconcile its checklist with the original request. Complete only if the original promised outcome is verified, not merely a milestone. "
+      "Otherwise continue necessary authorized work in this run, or record a concrete owner question/approval (owner_input) "
+      "with instructions and meaningful choices; never re-ask a step the owner declined, which is a "
+      "manual hold for update_goal(defer). If unreachable, explain why, efforts and partial results, "
       "and seek actionable owner input before declaring Cannot complete. Use a durable Wait/helper only "
       "when it actually owns continuation. Do not end with optional Unpause or a prose promise. "
       "This recovery will not automatically repeat."
     ),
   }
+  content = prompts.get(
+    reason, "Resume the interrupted owner work from its saved state."
+  )
+  if undelivered:
+    content = "\n\n".join([
+      content,
+      "That turn paused before it reached you, so you have not seen the input "
+      "it was carrying. Respond to it now as the work to resume:",
+      *undelivered,
+    ])
   source = {
     "role": "user",
-    "content": prompts.get(
-      reason, "Resume the interrupted owner work from its saved state."
-    ),
+    "content": content,
     "kind": "continuation",
     "continuation_reason": reason,
     "hidden": True,
@@ -218,6 +412,7 @@ def continuation_control_envelope(
   source_work_id: str | None = None, goal_id: str | None = None,
   supersedes_run_token: str | None = None,
   goal_revision: int | None = None,
+  allow_low_storage: bool = False,
 ) -> dict:
   """Return the bounded durable half of a provider-only continuation."""
   envelope = {
@@ -232,13 +427,17 @@ def continuation_control_envelope(
     envelope["supersedes_run_token"] = supersedes_run_token
   if goal_revision is not None:
     envelope["goal_revision"] = goal_revision
+  if allow_low_storage:
+    envelope["allow_low_storage"] = True
   return envelope
 
 
 def manual_resume_matches(control, *, control_id, run_id=None,
-                          goal_id=None, goal_revision=None):
+                          goal_id=None, goal_revision=None, allow_low_storage=False):
   """A lost Resume receipt can acknowledge only the original exact target."""
   if control.get("control_id") != control_id or control.get("reason") != "manual":
+    return False
+  if bool(control.get("allow_low_storage")) != allow_low_storage:
     return False
   if goal_id is not None or "goal_revision" in control:
     return (goal_id == control.get("goal_id")

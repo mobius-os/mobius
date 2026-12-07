@@ -19,6 +19,7 @@ import asyncio
 import json
 import stat
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -121,14 +122,10 @@ async def test_mobius_switch_filters_picker_and_default_without_hiding_other_mod
 ):
   data_dir = str(tmp_path)
   assert providers.mobius_models_enabled(data_dir)
-  monkeypatch.setattr(providers, "sync_app_model_providers", lambda *_a, **_kw: None)
-  declaration = {
-    "name": "Möbius", "base_url": "http://127.0.0.1:8765/v1",
-    "default_model": "inkling", "transport": "identity_broker",
-    "models": [{"id": "spark", "label": "Spark", "effort_levels": ["minimal", "low", "medium", "high", "max"]},
-               {"id": "inkling", "label": "Evolve"}],
-  }
-  providers.PROVIDERS["mobius"].set_declaration(6, declaration)
+  async def no_registry_refresh(*_args, **_kwargs):
+    return None
+
+  monkeypatch.setattr(providers, "refresh_app_model_providers", no_registry_refresh)
   providers.invalidate_model_cache()
   try:
     for provider_id in providers.PROVIDERS:
@@ -146,11 +143,10 @@ async def test_mobius_switch_filters_picker_and_default_without_hiding_other_mod
     assert "mobius" not in after
     assert "claude" in after and "codex" in after
     assert providers.PROVIDERS["mobius"].check_auth(data_dir) == (
-      "This model provider is turned off in its app."
+      "Möbius models are turned off in Settings."
     )
     assert providers.resolve_default_provider(data_dir, "mobius") != "mobius"
   finally:
-    providers.PROVIDERS["mobius"].set_declaration(None, None)
     providers.invalidate_model_cache()
 
 
@@ -234,22 +230,10 @@ async def test_effort_support_uses_claude_cache_without_turn_time_discovery(monk
   assert await providers.model_supports_effort("/data", None) is True
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cache_age", [None, 10_000])
-async def test_effort_support_fetches_only_claude_when_cache_is_cold_or_expired(
-  monkeypatch, tmp_path, cache_age,
-):
-  monkeypatch.setattr(providers, "_model_registry_cache", {})
-  if cache_age is not None:
-    monkeypatch.setitem(providers._model_registry_cache, "claude", (
-      time.monotonic() - cache_age,
-      [{"id": "claude-live-no-effort", "effort_levels": ["low"]}],
-    ))
-  calls = []
-
+def _only_claude_discovery(monkeypatch, calls, answer):
   async def claude_models(_data_dir):
     calls.append("claude")
-    return [{"id": "claude-live-no-effort", "effort_levels": []}]
+    return answer
 
   async def other_models(_data_dir):
     pytest.fail("a Claude turn must not fetch another provider")
@@ -262,6 +246,17 @@ async def test_effort_support_fetches_only_claude_when_cache_is_cold_or_expired(
   monkeypatch.setattr(providers, "list_models", lambda *_a, **_kw: pytest.fail(
     "a Claude turn must not list all providers"
   ))
+
+
+@pytest.mark.asyncio
+async def test_effort_support_fetches_only_claude_when_cache_is_cold(
+  monkeypatch, tmp_path,
+):
+  monkeypatch.setattr(providers, "_model_registry_cache", {})
+  calls = []
+  _only_claude_discovery(
+    monkeypatch, calls, [{"id": "claude-live-no-effort", "effort_levels": []}],
+  )
   data_dir = str(tmp_path)
   assert await providers.model_supports_effort(data_dir, "claude-live-no-effort") is False
   assert await providers.model_supports_effort(data_dir, "claude-live-no-effort") is False
@@ -270,32 +265,170 @@ async def test_effort_support_fetches_only_claude_when_cache_is_cold_or_expired(
   assert await providers.model_supports_effort(data_dir, "claude-opus-4-8") is True
 
 
+@pytest.mark.asyncio
+async def test_effort_support_waits_for_fresh_claude_capability_at_execution(
+  monkeypatch, tmp_path,
+):
+  """A stale picker row cannot make execution send rejected saved effort."""
+  monkeypatch.setattr(providers, "_model_registry_cache", {})
+  monkeypatch.setattr(providers, "_model_refresh_tasks", {})
+  monkeypatch.setitem(providers._model_registry_cache, "claude", (
+    time.monotonic() - 10_000,
+    [{"id": "claude-live-no-effort", "effort_levels": ["low"]}],
+  ))
+  calls = []
+  _only_claude_discovery(
+    monkeypatch, calls, [{"id": "claude-live-no-effort", "effort_levels": []}],
+  )
+  data_dir = str(tmp_path)
+  assert await providers.model_supports_effort(data_dir, "claude-live-no-effort") is False
+  assert calls == ["claude"]
+
+
+@pytest.mark.asyncio
+async def test_expired_model_list_is_served_without_waiting_while_one_refresh_runs(
+  monkeypatch, tmp_path,
+):
+  """Stale-while-revalidate: callers of an expired catalog never wait on the
+  ~1 s discovery subprocess, and concurrent callers start one refresh."""
+  monkeypatch.setattr(providers, "_model_registry_cache", {})
+  monkeypatch.setattr(providers, "_model_refresh_tasks", {})
+  monkeypatch.setattr(providers, "sync_app_model_providers", lambda *_a, **_kw: None)
+  monkeypatch.setattr(providers, "provider_selectable", lambda _d, pid: pid == "codex")
+  stale = [{"id": "gpt-old", "label": "Old"}]
+  monkeypatch.setitem(
+    providers._model_registry_cache, "codex", (time.monotonic() - 10_000, stale),
+  )
+  release = asyncio.Event()
+  calls = []
+
+  async def slow_codex_models(_data_dir):
+    calls.append("codex")
+    await release.wait()
+    return [{"id": "gpt-new", "label": "New"}]
+
+  monkeypatch.setattr(providers.PROVIDERS["codex"], "fetch_models", slow_codex_models)
+  data_dir = str(tmp_path)
+
+  first, second = await asyncio.wait_for(asyncio.gather(
+    providers.list_models(data_dir), providers.list_models(data_dir),
+  ), timeout=1.0)
+  assert first["codex"] == stale and second["codex"] == stale
+  await asyncio.sleep(0)
+  assert calls == ["codex"]
+
+  release.set()
+  await providers._model_refresh_tasks["codex"]
+  fresh = await providers.list_models(data_dir)
+  assert [row["id"] for row in fresh["codex"]] == ["gpt-new"]
+  assert calls == ["codex"]
+
+
+@pytest.mark.asyncio
+async def test_model_list_with_no_catalog_waits_for_discovery(monkeypatch, tmp_path):
+  monkeypatch.setattr(providers, "_model_registry_cache", {})
+  monkeypatch.setattr(providers, "_model_refresh_tasks", {})
+  monkeypatch.setattr(providers, "sync_app_model_providers", lambda *_a, **_kw: None)
+  monkeypatch.setattr(providers, "provider_selectable", lambda _d, pid: pid == "codex")
+
+  async def codex_models(_data_dir):
+    return [{"id": "gpt-new", "label": "New"}]
+
+  monkeypatch.setattr(providers.PROVIDERS["codex"], "fetch_models", codex_models)
+  result = await providers.list_models(str(tmp_path))
+  assert [row["id"] for row in result["codex"]] == ["gpt-new"]
+  assert providers._model_refresh_tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_failed_background_refresh_keeps_the_live_catalog_and_retries_sooner(
+  monkeypatch, tmp_path,
+):
+  """A refresh failure must not downgrade a live catalog to KNOWN_MODELS for
+  a full TTL; the live rows stay and the next refresh comes sooner."""
+  monkeypatch.setattr(providers, "_model_registry_cache", {})
+  monkeypatch.setattr(providers, "_model_refresh_tasks", {})
+  monkeypatch.setattr(providers, "sync_app_model_providers", lambda *_a, **_kw: None)
+  monkeypatch.setattr(providers, "provider_selectable", lambda _d, pid: pid == "codex")
+  live = [{"id": "gpt-live", "label": "Live"}]
+  monkeypatch.setitem(
+    providers._model_registry_cache, "codex", (time.monotonic() - 10_000, live),
+  )
+
+  async def failing_codex_models(_data_dir):
+    raise RuntimeError("discovery down")
+
+  monkeypatch.setattr(providers.PROVIDERS["codex"], "fetch_models", failing_codex_models)
+  data_dir = str(tmp_path)
+  assert (await providers.list_models(data_dir))["codex"] == live
+  await asyncio.gather(
+    providers._model_refresh_tasks["codex"], return_exceptions=True,
+  )
+
+  stamped_at, entries = providers._model_registry_cache["codex"]
+  assert entries == live
+  remaining = providers._MODEL_CACHE_TTL_SECONDS - (time.monotonic() - stamped_at)
+  assert 0 < remaining <= providers._MODEL_REFRESH_RETRY_SECONDS
+  assert (await providers.list_models(data_dir))["codex"] == live
+
+
+@pytest.mark.asyncio
+async def test_cold_refresh_failure_still_serves_known_models(monkeypatch, tmp_path):
+  monkeypatch.setattr(providers, "_model_registry_cache", {})
+
+  async def failing_codex_models(_data_dir):
+    raise RuntimeError("discovery down")
+
+  monkeypatch.setattr(providers.PROVIDERS["codex"], "fetch_models", failing_codex_models)
+  _, entries = await providers._fetch_model_entries(str(tmp_path), "codex")
+  assert entries == providers._fallback_models("codex")
+  assert providers._fresh_model_entries("codex") == entries
+
+
+@pytest.mark.asyncio
+async def test_refresh_task_on_a_closed_loop_does_not_block_new_refreshes(
+  monkeypatch, tmp_path,
+):
+  """A task whose loop closed never reports done(); refreshes must resume."""
+  monkeypatch.setattr(providers, "_model_registry_cache", {})
+  dead_loop = asyncio.new_event_loop()
+  dead_loop.close()
+  orphan = SimpleNamespace(done=lambda: False, get_loop=lambda: dead_loop)
+  monkeypatch.setattr(providers, "_model_refresh_tasks", {"codex": orphan})
+  stale = [{"id": "gpt-old", "label": "Old"}]
+  monkeypatch.setitem(
+    providers._model_registry_cache, "codex", (time.monotonic() - 10_000, stale),
+  )
+
+  async def codex_models(_data_dir):
+    return [{"id": "gpt-new", "label": "New"}]
+
+  monkeypatch.setattr(providers.PROVIDERS["codex"], "fetch_models", codex_models)
+  assert providers._served_model_entries(str(tmp_path), "codex") == stale
+  refresh = providers._model_refresh_tasks["codex"]
+  assert refresh is not orphan
+  await refresh
+  assert [row["id"] for row in providers._model_registry_cache["codex"][1]] == ["gpt-new"]
+
+
 def test_mobius_effort_scale_uses_the_public_product_model():
   assert "spark" not in providers.MODEL_EFFORT_LEVELS
   assert "inkling" not in providers.MODEL_EFFORT_LEVELS
 
 
 @pytest.mark.asyncio
-async def test_mobius_registry_uses_accepted_app_catalog_without_broker_request(
-  tmp_path, monkeypatch,
-):
-  """The accepted declaration owns stable picker IDs, even if the broker differs."""
-  monkeypatch.setattr(
-    providers.MobiusProvider,
-    "check_auth",
-    lambda self, _data_dir: None,
-  )
-
-  class ForbiddenClient:
-    def __init__(self, *args, **kwargs):
-      raise AssertionError("accepted app model discovery must not call the broker")
-
-  monkeypatch.setattr(httpx, "AsyncClient", ForbiddenClient)
-
-  provider = providers.MobiusProvider()
-  provider.set_declaration(6, {"name": "Möbius", "base_url": "http://127.0.0.1:8765/v1", "models": [{"id": "inkling", "label": "Evolve"}]})
-  rows = await provider.fetch_models(str(tmp_path))
-  assert rows == [{"id": "inkling", "label": "Evolve"}]
+async def test_mobius_discovery_runs_broker_work_off_the_event_loop(tmp_path, monkeypatch):
+  import threading
+  provider = providers.PROVIDERS["mobius"]
+  event_thread = threading.get_ident()
+  calls = []
+  def refresh(data_dir):
+    assert threading.get_ident() != event_thread
+    calls.append(data_dir)
+    return provider.declaration["models"]
+  monkeypatch.setattr(provider, "_refresh_catalogue", refresh)
+  assert await provider.fetch_models(str(tmp_path)) == provider.declaration["models"]
+  assert calls == [str(tmp_path)]
 
 
 # --- Expired-token refresh (the 401 root cause) -----------------------

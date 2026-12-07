@@ -547,7 +547,7 @@ async def test_mobius_supervised_runner_is_not_offered_an_install_command(
 
 
 @pytest.mark.asyncio
-async def test_outbound_revoke_fails_closed_until_remote_confirms(
+async def test_outbound_revoke_ends_local_access_when_remote_is_unreachable(
   tmp_path, monkeypatch,
 ):
   profiles = tmp_path / "outbound"
@@ -573,10 +573,59 @@ async def test_outbound_revoke_fails_closed_until_remote_confirms(
   stopped = []
   monkeypatch.setattr(connect_outbound, "_stop_process_tree", stopped.append)
 
-  with pytest.raises(connect_outbound.OutboundConnectError, match="kept"):
-    await connect_outbound.revoke_profile(profile_id)
-  assert connect_outbound._profile_dir(profile_id).is_dir()
-  assert stopped == []
+  assert await connect_outbound.revoke_profile(profile_id) is False
+  assert not connect_outbound._profile_dir(profile_id).exists()
+  assert stopped[0] == profile_id
+
+
+def test_overlapping_outbound_revokes_both_succeed(tmp_path, monkeypatch):
+  profiles = tmp_path / "outbound"
+  monkeypatch.setattr(connect_outbound, "_profiles_dir", lambda: profiles)
+  profile_id = "o_0123456789abcdef"
+  connect_outbound._atomic_json(connect_outbound._meta_path(profile_id), {
+    "id": profile_id, "base_url": "https://friend.example", "status": "active",
+  })
+  connect_outbound._atomic_json(
+    connect_outbound._runner_config_path(profile_id),
+    {"connections": [{"url": "https://friend.example", "host_id": "h", "token": "t"}]},
+  )
+  monkeypatch.setattr(connect_outbound, "_stop_process_tree", lambda _id: None)
+
+  def other_revoke_finishes_first(_config):
+    # The other revoke discards the profile while this notice is in flight.
+    with connect_outbound._lock:
+      connect_outbound._discard(profile_id)
+
+  monkeypatch.setattr(connect_outbound, "_disconnect_remote", other_revoke_finishes_first)
+  assert connect_outbound._revoke_profile(profile_id) is True
+  assert not connect_outbound._profile_dir(profile_id).exists()
+
+
+def test_outbound_revoke_stops_runner_before_contacting_remote(
+  tmp_path, monkeypatch,
+):
+  profiles = tmp_path / "outbound"
+  monkeypatch.setattr(connect_outbound, "_profiles_dir", lambda: profiles)
+  profile_id = "o_0123456789abcdef"
+  connect_outbound._atomic_json(connect_outbound._meta_path(profile_id), {
+    "id": profile_id, "base_url": "https://friend.example", "status": "active",
+  })
+  connect_outbound._atomic_json(
+    connect_outbound._runner_config_path(profile_id),
+    {"connections": [{"url": "https://friend.example", "host_id": "h", "token": "t"}]},
+  )
+  events = []
+  monkeypatch.setattr(connect_outbound, "_stop_process_tree", lambda _id: events.append("stop"))
+
+  def notify(_config):
+    meta = json.loads(connect_outbound._meta_path(profile_id).read_text(encoding="utf-8"))
+    # Supervision must not relaunch the runner during the remote notice.
+    assert not connect_outbound._needs_relaunch(profile_id, meta)
+    events.append("notify")
+
+  monkeypatch.setattr(connect_outbound, "_disconnect_remote", notify)
+  assert connect_outbound._revoke_profile(profile_id) is True
+  assert events[:2] == ["stop", "notify"]
 
 
 def test_outbound_revoke_uses_single_connection_from_multi_config(
@@ -600,13 +649,13 @@ def test_outbound_revoke_uses_single_connection_from_multi_config(
   )
   monkeypatch.setattr(connect_outbound, "_stop_process_tree", lambda _id: None)
 
-  connect_outbound._revoke_profile(profile_id)
+  assert connect_outbound._revoke_profile(profile_id) is True
 
   assert disconnected == [{**connection, "name": None}]
   assert not connect_outbound._profile_dir(profile_id).exists()
 
 
-def test_outbound_revoke_keeps_ambiguous_multi_connection_credentials(
+def test_outbound_revoke_never_sends_ambiguous_credentials_but_ends_access(
   tmp_path, monkeypatch,
 ):
   profiles = tmp_path / "outbound"
@@ -629,11 +678,10 @@ def test_outbound_revoke_keeps_ambiguous_multi_connection_credentials(
   stopped = []
   monkeypatch.setattr(connect_outbound, "_stop_process_tree", stopped.append)
 
-  with pytest.raises(connect_outbound.OutboundConnectError, match="kept"):
-    connect_outbound._revoke_profile(profile_id)
+  assert connect_outbound._revoke_profile(profile_id) is False
 
-  assert connect_outbound._profile_dir(profile_id).is_dir()
-  assert stopped == []
+  assert not connect_outbound._profile_dir(profile_id).exists()
+  assert stopped[0] == profile_id
 
 
 def test_outbound_observed_remote_revocation_allows_local_profile_cleanup(
@@ -683,7 +731,7 @@ def test_outbound_observed_remote_revocation_allows_local_profile_cleanup(
     "_disconnect_remote",
     lambda _config: pytest.fail("revoked credentials must not be required"),
   )
-  connect_outbound._revoke_profile(profile_id)
+  assert connect_outbound._revoke_profile(profile_id) is True
   assert not connect_outbound._profile_dir(profile_id).exists()
 
 
@@ -696,7 +744,7 @@ def test_outbound_observed_remote_revocation_allows_local_profile_cleanup(
   ],
   ids=["missing-config", "corrupt-config", "missing-credential"],
 )
-def test_outbound_revoke_keeps_ambiguous_unreadable_credentials(
+def test_outbound_revoke_ends_access_with_unreadable_credentials(
   tmp_path, monkeypatch, config_text,
 ):
   profiles = tmp_path / "outbound"
@@ -717,11 +765,10 @@ def test_outbound_revoke_keeps_ambiguous_unreadable_credentials(
   stopped = []
   monkeypatch.setattr(connect_outbound, "_stop_process_tree", stopped.append)
 
-  with pytest.raises(connect_outbound.OutboundConnectError, match="kept"):
-    connect_outbound._revoke_profile(profile_id)
+  assert connect_outbound._revoke_profile(profile_id) is False
 
-  assert connect_outbound._profile_dir(profile_id).is_dir()
-  assert stopped == []
+  assert not connect_outbound._profile_dir(profile_id).exists()
+  assert stopped[0] == profile_id
 
 
 def test_outbound_revoke_does_not_signal_a_reused_runner_pid(monkeypatch):
@@ -885,6 +932,96 @@ def test_outbound_reconcile_pid_write_failure_stops_started_runner_and_marks_err
       process.wait(timeout=5)
 
 
+def test_outbound_runner_killed_by_a_signal_keeps_access_and_relaunches(
+  tmp_path, monkeypatch,
+):
+  profiles = tmp_path / "outbound"
+  monkeypatch.setattr(connect_outbound, "_profiles_dir", lambda: profiles)
+  killed = "o_" + "7" * 16
+  connect_outbound._atomic_json(connect_outbound._meta_path(killed), {
+    "id": killed, "base_url": "https://friend.example", "status": "active",
+  })
+
+  class Owned:
+    def poll(self):
+      return -9
+
+  owned = {killed: Owned()}
+  monkeypatch.setattr(connect_outbound, "_owned_processes", owned)
+  monkeypatch.setattr(connect_outbound, "_process_alive", lambda _profile_id: False)
+  launched = []
+  monkeypatch.setattr(
+    connect_outbound, "_launch",
+    lambda profile_id, *args: launched.append(profile_id),
+  )
+  monkeypatch.setattr(connect_outbound, "_download_relaunch_runners", dict)
+  monkeypatch.setattr(connect_outbound, "_kill_backoff", {})
+  clock = [1000.0]
+  monkeypatch.setattr(connect_outbound.time, "monotonic", lambda: clock[0])
+
+  connect_outbound._reconcile_once()
+  connect_outbound._reconcile_once()
+  # Relaunch waits out the backoff instead of spinning on every pass.
+  assert launched == []
+  clock[0] += connect_outbound._RECONCILE_SECONDS
+  connect_outbound._reconcile_once()
+
+  meta = json.loads(connect_outbound._meta_path(killed).read_text(encoding="utf-8"))
+  assert meta["status"] == "active"
+  assert launched == [killed]
+
+  # Each further kill doubles the wait, up to the cap.
+  first = connect_outbound._record_kill(killed)
+  second = connect_outbound._record_kill(killed)
+  assert second == 2 * first
+  for _ in range(20):
+    last = connect_outbound._record_kill(killed)
+  assert last == connect_outbound._KILL_BACKOFF_MAX_SECONDS
+
+
+def test_outbound_reconnect_relaunches_a_stopped_connection_with_its_pairing(
+  tmp_path, monkeypatch,
+):
+  profiles = tmp_path / "outbound"
+  monkeypatch.setattr(connect_outbound, "_profiles_dir", lambda: profiles)
+  stopped, unpaired = "o_" + "8" * 16, "o_" + "9" * 16
+  for profile_id in (stopped, unpaired):
+    connect_outbound._atomic_json(connect_outbound._meta_path(profile_id), {
+      "id": profile_id, "base_url": "https://friend.example", "status": "error",
+    })
+  config = connect_outbound._runner_config_path(stopped)
+  config.parent.mkdir(parents=True, exist_ok=True)
+  config.write_text(json.dumps({
+    "url": "https://friend.example", "token": "t", "host_id": "h",
+  }), encoding="utf-8")
+  monkeypatch.setattr(connect_outbound, "_owned_processes", {})
+  monkeypatch.setattr(connect_outbound, "_process_alive", lambda _profile_id: False)
+  launched = []
+  monkeypatch.setattr(
+    connect_outbound, "_launch", lambda profile_id, *args: launched.append(profile_id),
+  )
+
+  connect_outbound._reconnect_profile(stopped)
+  with pytest.raises(connect_outbound.OutboundConnectError):
+    connect_outbound._reconnect_profile(unpaired)
+  # Reconnecting a connection that is already running leaves it alone.
+  monkeypatch.setattr(connect_outbound, "_process_alive", lambda profile_id: profile_id == stopped)
+  monkeypatch.setattr(
+    connect_outbound, "_stop_process_tree",
+    lambda profile_id: (_ for _ in ()).throw(AssertionError("stopped a live runner")),
+  )
+  assert connect_outbound._reconnect_profile(stopped)["online"] is True
+
+  def status(profile_id):
+    return json.loads(
+      connect_outbound._meta_path(profile_id).read_text(encoding="utf-8"),
+    )["status"]
+
+  assert launched == [stopped]
+  assert status(stopped) == "active"
+  assert status(unpaired) == "error"
+
+
 def test_outbound_routes_use_connect_manage_capability(
   client, auth, monkeypatch,
 ):
@@ -896,7 +1033,19 @@ def test_outbound_routes_use_connect_manage_capability(
     "online": True,
     "created_at": 1,
   }
-  monkeypatch.setattr(connect_outbound, "list_profiles", lambda: [public])
+  # Profile files are read under the outbound lock pairing also holds, so
+  # the listing runs off the event loop.
+  listed_on_loop = []
+
+  def list_profiles():
+    try:
+      asyncio.get_running_loop()
+      listed_on_loop.append(True)
+    except RuntimeError:
+      listed_on_loop.append(False)
+    return [public]
+
+  monkeypatch.setattr(connect_outbound, "list_profiles", list_profiles)
 
   denied = _app_auth(client, auth, granted=False)
   assert client.get("/api/connect/outbound", headers=denied).status_code == 403
@@ -904,6 +1053,7 @@ def test_outbound_routes_use_connect_manage_capability(
   assert client.get("/api/connect/outbound", headers=granted).json() == {
     "connections": [public], "agent_access": True,
   }
+  assert listed_on_loop == [False]
 
 
 def test_outbound_mutations_require_permission_and_report_domain_failures(
@@ -917,23 +1067,32 @@ def test_outbound_mutations_require_permission_and_report_domain_failures(
   path = "/api/connect/outbound"
   assert client.post(path, headers=denied, json=body).status_code == 403
   assert client.delete(path + "/o_0123456789abcdef", headers=denied).status_code == 403
+  assert client.post(path + "/o_0123456789abcdef/reconnect", headers=denied).status_code == 403
   granted = _app_auth(client, auth, granted=True)
+
+  async def unreconnectable(_profile_id):
+    raise connect_outbound.OutboundConnectError("Remove it and grant access again.")
+
+  monkeypatch.setattr(connect_outbound, "reconnect_profile", unreconnectable)
+  response = client.post(path + "/o_0123456789abcdef/reconnect", headers=granted)
+  assert response.status_code == 409
+  assert response.json()["detail"] == "Remove it and grant access again."
   assert client.post(path, headers=granted, json={**body, "label": "  "}).status_code == 422
 
   async def rejected_pairing(_label, _command, agent=False):
     raise connect_outbound.OutboundConnectError("Pairing was rejected.")
 
-  async def rejected_revocation(_profile_id):
-    raise connect_outbound.OutboundConnectError("Access was kept.")
+  async def unconfirmed_revocation(_profile_id):
+    return False
 
   monkeypatch.setattr(connect_outbound, "create_profile", rejected_pairing)
-  monkeypatch.setattr(connect_outbound, "revoke_profile", rejected_revocation)
+  monkeypatch.setattr(connect_outbound, "revoke_profile", unconfirmed_revocation)
   response = client.post(path, headers=granted, json=body)
   assert response.status_code == 400
   assert response.json()["detail"] == "Pairing was rejected."
   response = client.delete(path + "/o_0123456789abcdef", headers=granted)
-  assert response.status_code == 409
-  assert response.json()["detail"] == "Access was kept."
+  assert response.status_code == 200
+  assert response.json() == {"ok": True, "remote_notified": False}
 
 
 def test_pairing_code_exchange_is_rate_limited(client):
@@ -1005,6 +1164,51 @@ def test_pairing_accepts_the_code_without_its_hyphen(client, auth):
 
   assert paired.status_code == 200, paired.text
   assert paired.json()["host_id"] == pairing["id"]
+
+
+def test_shared_pairing_link_lasts_until_used_replaced_or_removed(
+  client, auth, monkeypatch,
+):
+  created = client.post("/api/connect/hosts", headers=auth, json={}).json()
+  sent = created["pairing_code"]
+  assert "expires_at" not in created
+  # Days later, re-opening the command shows the same link instead of
+  # silently breaking the one already sent.
+  monkeypatch.setattr(connect_routes, "_now", lambda: time.time() + 7 * 86400)
+  shown = client.get(f"/api/connect/hosts/{created['id']}/pairing", headers=auth)
+  assert shown.json()["pairing_code"] == sent
+
+  replaced = client.post(
+    f"/api/connect/hosts/{created['id']}/pairing", headers=auth,
+  ).json()["pairing_code"]
+  assert replaced != sent
+  assert client.post("/api/connect/pair", json={"code": sent}).status_code == 400
+
+  removed = client.post("/api/connect/hosts", headers=auth, json={}).json()
+  assert client.delete(
+    f"/api/connect/hosts/{removed['id']}", headers=auth,
+  ).status_code in (200, 204)
+  assert client.post(
+    "/api/connect/pair", json={"code": removed["pairing_code"]},
+  ).status_code == 400
+
+  paired = client.post("/api/connect/pair", json={"code": replaced})
+  assert paired.status_code == 200, paired.text
+  assert client.post("/api/connect/pair", json={"code": replaced}).status_code == 400
+
+
+def test_code_that_lapsed_under_the_old_time_limit_stays_dead(client, auth):
+  host = client.post("/api/connect/hosts", headers=auth, json={}).json()
+  record = connect_routes._load_host(host["id"])
+  record["pairing_expires_at"] = time.time() - 60
+  connect_routes._save_host(record)
+
+  assert client.post(
+    "/api/connect/pair", json={"code": host["pairing_code"]},
+  ).status_code == 400
+  reshown = client.get(f"/api/connect/hosts/{host['id']}/pairing", headers=auth)
+  assert reshown.json()["pairing_code"] != host["pairing_code"]
+  assert "pairing_expires_at" not in connect_routes._load_host(host["id"])
 
 
 def test_pairing_is_one_time_and_delete_revokes_runner(client, auth):
@@ -3074,3 +3278,58 @@ def test_malformed_host_id_is_rejected_before_touching_the_filesystem(client, au
     response = client.get(f"/api/connect/hosts/{host_id}/commands", headers=auth)
     assert response.status_code == 400, response.text
   assert client.get("/api/connect/hosts/h_0123456789abcdef/commands", headers=auth).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_large_script_crosses_admission_and_executes_through_runner_stdin(
+  client, auth,
+):
+  pairing, _ = _paired_host(client, auth)
+  channel = connect_routes._Channel()
+  connect_routes._channels[pairing["id"]] = channel
+  request_id = "f" * 16
+  script = "# café 🛰 '$literal'\n" * 20_000 + "printf '%s' '$literal café 🛰'\n"
+  assert len(script.encode("utf-8")) > 64 * 1024
+
+  request = asyncio.create_task(connect_routes.exec_on_host(
+    pairing["id"],
+    connect_routes.ExecBody(script=script, shell="bash", timeout=10, request_id=request_id),
+    _owner=object(),
+  ))
+  event = await asyncio.wait_for(channel.queue.get(), timeout=1)
+  assert event["script"] == script
+  assert "cmd" not in event
+  [persisted] = connect_routes._load_host(pairing["id"])["active_commands"]
+  assert persisted["script"] == script
+  proc, _command_file = connect_runner._spawn_command(
+    None, event.get("cwd"), script=event["script"], shell=event["shell"],
+  )
+  connect_routes._mark_command_started(pairing["id"], request_id)
+  stdout, stderr = await asyncio.to_thread(
+    proc.communicate, input=event["script"].encode("utf-8"), timeout=5,
+  )
+  connect_routes._finish_command(pairing["id"], request_id, {
+    "stdout": stdout.decode("utf-8"), "stderr": stderr.decode("utf-8"),
+    "exit_code": proc.returncode, "outcome": "completed",
+  })
+  result = await request
+  assert result["stdout"] == "$literal café 🛰"
+  assert result["stderr"] == ""
+  assert result["exit_code"] == 0
+
+
+def test_inline_command_admission_uses_the_shared_body_budget_not_character_count():
+  text = "echo ok\n#" + "é" * 100_000
+  assert connect_routes.ExecBody(cmd=text).cmd == text
+
+
+def test_script_requests_still_obey_the_shared_http_body_guard(client, auth):
+  from app.main import _MAX_REQUEST_BODY_BYTES
+
+  # Declared oversized bodies are rejected before validation or execution.
+  response = client.post(
+    "/api/connect/hosts/not-a-real-host/exec",
+    headers={**auth, "Content-Length": str(_MAX_REQUEST_BODY_BYTES + 1)},
+    json={"script": "echo must-not-run"},
+  )
+  assert response.status_code == 413, response.text

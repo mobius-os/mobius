@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -21,6 +22,8 @@ _BACKEND_DIR = _SCRIPT_DIR.parent
 if str(_BACKEND_DIR) not in sys.path:
   sys.path.insert(0, str(_BACKEND_DIR))
 from app import app_python_env, cron_tz
+from app.process_groups import RUN_MARKER_ENV, run_marker
+from app.resource_pressure import disk_is_critical
 from app.manifest_contract import (
   ManifestContractError,
   job_interpreter,
@@ -40,6 +43,10 @@ TOKEN_FILE = DATA_DIR / "service-token.txt"
 SUPERVISOR_LOG = DATA_DIR / "cron-logs" / "app-jobs.log"
 SUPERVISOR_LOG_CAP = 2 * 1024 * 1024
 READY_WAIT_SECONDS = 90
+
+
+class _AwaitingApproval(Exception):
+  """The app is dormant until the owner answers its permission request."""
 WALL_CLOCK_STATE_DIR = DATA_DIR / "run" / "app-wall-clock"
 
 
@@ -83,6 +90,8 @@ def _wait_for_ready(
           token = _mint_app_token(app_id)
           if token:
             return token
+    except _AwaitingApproval:
+      raise
     except Exception:
       pass
     remaining = deadline - time.monotonic()
@@ -250,6 +259,10 @@ def _mint_app_token(app_id: int) -> str | None:
       value = json.load(response)
     token = value.get("token") if isinstance(value, dict) else None
     return token.strip() if isinstance(token, str) and token.strip() else None
+  except urllib.error.HTTPError as exc:
+    if exc.code == 409 and b"consent_required" in exc.read():
+      raise _AwaitingApproval from exc
+    return None
   except Exception:
     return None
 
@@ -361,11 +374,15 @@ def _execute_job(
   }
   _atomic_json(lease, lease_value)
   try:
-    app_token = (
-      _wait_for_ready(app_id)
-      if wait_for_ready
-      else _mint_app_token(app_id)
-    )
+    try:
+      app_token = (
+        _wait_for_ready(app_id)
+        if wait_for_ready
+        else _mint_app_token(app_id)
+      )
+    except _AwaitingApproval:
+      _log(app_id, "skipped: waiting for owner approval")
+      return 4
     if not app_token:
       _log(app_id, "failed: timed out waiting for backend and app credential")
       return 4
@@ -376,6 +393,11 @@ def _execute_job(
       # this line covers outages too — don't read it as proof of
       # uninstall without checking the backend was up at this stamp.
       _log(app_id, "skipped: app not live (uninstalled/tombstoned) or backend unreachable")
+      return 4
+    if disk_is_critical(DATA_DIR):
+      # The storage guard is pausing work so the data volume does not fill;
+      # a job started now would only be stopped again within a second.
+      _log(app_id, "skipped: storage is critically low; runs again at its next schedule")
       return 4
     context = _job_context(app_id, app_token)
     if context is None:
@@ -401,6 +423,10 @@ def _execute_job(
       _log(app_id, f"failed: {runtime_job.name}: {exc}")
       return 4
     child_env = app_python_env.activated_environment(child_env, python_env)
+    # The run marker names this job's processes, so the storage guard stops a
+    # job that keeps writing once the volume is critical (see
+    # process_groups.stop_agent_commands), exactly as it stops agent commands.
+    child_env[RUN_MARKER_ENV] = run_marker(f"app-job:{app_id}:{uuid.uuid4().hex}")
     try:
       command = _job_command(runtime_job, app_id, python_env)
     except (OSError, ManifestContractError) as exc:

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
+from app.agent_work_claims import WorkReport
 from app.broadcast import get_broadcast
 from app.database import get_db
 from app.deps import (
@@ -33,7 +34,9 @@ router = APIRouter(prefix="/api/chats", tags=["goal-plans"])
 class GoalPromotionRequest(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
-  objective: str = Field(min_length=1, max_length=1000)
+  # Like an owner's /goal objective, an agent's is not capped and is shown
+  # whole; the tool asks for a short heading with the detail in tasks.
+  objective: str = Field(min_length=1)
 
   @field_validator("objective")
   @classmethod
@@ -83,9 +86,8 @@ def _plan_refusal(exc: GoalPlanError) -> HTTPException:
 
 def _publish(chat_id: str, plan: dict[str, Any]) -> None:
   broadcast = get_broadcast(chat_id)
-  if broadcast is None or not broadcast.running:
-    return
-  broadcast.publish({"type": "goal_plan_updated", "plan": plan})
+  if broadcast is not None and broadcast.running:
+    broadcast.publish({"type": "goal_plan_updated", "plan": plan})
 
 
 @router.get("/{chat_id}/goal-plan")
@@ -100,13 +102,21 @@ def get_goal_plan(
   rows = presented_goal_rows(db, chat_id)
   if goal_id is not None:
     from app import models
-    from app.goal_plans import _goal_rows_for_physical
     run = db.query(models.ChatRun).filter(
       models.ChatRun.chat_id == chat_id, models.ChatRun.goal_id == goal_id,
     ).order_by(models.ChatRun.started_at.desc(), models.ChatRun.id.desc()).first()
-    if run is None:
+    goal = db.get(models.ChatGoal, goal_id)
+    if goal is None or goal.chat_id != chat_id:
       raise HTTPException(status_code=404, detail="Goal not found in this chat.")
-    rows = _goal_rows_for_physical(db, run)
+    if run is None and goal.completion_run_id is not None:
+      run = db.get(models.ChatRun, goal.completion_run_id)
+    if run is None:
+      run = db.query(models.ChatRun).filter(
+        models.ChatRun.chat_id == chat_id,
+      ).order_by(models.ChatRun.started_at.desc(), models.ChatRun.id.desc()).first()
+    if run is None:
+      raise HTTPException(status_code=404, detail="Goal has no execution in this chat.")
+    rows = (run, goal)
   plan = serialize_plan(db, *rows) if rows is not None else None
   return {
     "plan": plan,
@@ -157,6 +167,7 @@ async def promote_current_run_to_goal(
       "run_not_current": "A newer agent turn now owns this chat.",
       "different_goal_active": "This turn already owns a different Goal.",
       "logical_root_missing": "The running turn has no durable logical root.",
+      "claim_adoption_conflict": "An exact work claim changed or would create a Goal dependency cycle. Inspect it before promoting again.",
     }
     raise HTTPException(
       status_code=409,
@@ -166,10 +177,8 @@ async def promote_current_run_to_goal(
     broadcast = get_broadcast(chat_id)
     if broadcast is not None and broadcast.running:
       broadcast.publish({
-        "type": "goal_activated",
-        "objective": result["objective"],
-        "root_run_id": result["root_run_id"],
-        "run_id": result["run_id"],
+        "type": "goal_activated", "objective": result["objective"],
+        "root_run_id": result["root_run_id"], "run_id": result["run_id"],
       })
   return result
 
@@ -212,18 +221,15 @@ async def clear_presented_goal(
   await settle_claims_with_owner(chat_id)
   broadcast = get_broadcast(chat_id)
   if broadcast is not None and broadcast.running:
-    broadcast.publish({
-      "type": "goal_cleared",
-      "goal_id": result["goal_id"],
-    })
+    broadcast.publish({"type": "goal_cleared", "goal_id": result["goal_id"]})
   return {"cleared": True, "goal": None}
 
 
 class CannotCompleteOutcome(BaseModel):
   model_config = ConfigDict(extra="forbid")
-  reason: str = Field(min_length=1, max_length=1500)
-  efforts: str = Field(min_length=1, max_length=2000)
-  unmet_outcome: str = Field(min_length=1, max_length=1000)
+  reason: str = Field(min_length=1)
+  efforts: str = Field(min_length=1)
+  unmet_outcome: str = Field(min_length=1)
 
 
 class GoalUpdateRequest(BaseModel):
@@ -232,21 +238,20 @@ class GoalUpdateRequest(BaseModel):
   model_config = ConfigDict(extra="forbid")
   goal_id: str | None = Field(default=None, min_length=1, max_length=64)
   tasks: list[dict[str, Any]] | None = Field(default=None, min_length=1)
-  next_action: str | None = Field(default=None, min_length=1, max_length=2000)
+  next_action: str | None = Field(default=None, min_length=1)
   complete: bool | str | None = None
   cannot_complete: CannotCompleteOutcome | None = None
-  cancel: str | None = Field(default=None, min_length=1, max_length=4000)
-  defer: str | None = Field(default=None, min_length=1, max_length=2000)
-  finished_claims: list[str] = Field(default_factory=list, max_length=50)
+  cancel: str | None = Field(default=None, min_length=1)
+  defer: str | None = Field(default=None, min_length=1)
+  finished_claims: list[str] = Field(default_factory=list)
+  claim_reports: dict[str, WorkReport] = Field(default_factory=dict)
 
   @field_validator("complete", mode="before")
   @classmethod
   def completion_signal(cls, value):
-    # Preserve already-running clients with the old string tool schema.
-    # Advertise only true to new agents; never coerce 1 or "true" into it.
     if value is None or value is True:
       return value
-    if isinstance(value, str) and value.strip() and len(value) <= 4000:
+    if isinstance(value, str) and value.strip():
       return value
     raise ValueError("complete must be true")
 
@@ -256,6 +261,8 @@ class GoalUpdateRequest(BaseModel):
       self.complete, self.cannot_complete, self.cancel, self.defer, self.next_action,
     )) > 1:
       raise ValueError("Choose one outcome, deferral, or next action.")
+    if self.claim_reports.keys() - set(self.finished_claims):
+      raise ValueError("Claim reports must name only finished_claims.")
     if self.finished_claims and self.complete is None:
       raise ValueError("Only a completion can name finished claims.")
     return self
@@ -270,7 +277,7 @@ class GoalUpdateRequest(BaseModel):
 
 
 def _goal_summary(db: Session, goal) -> dict[str, Any]:
-  from app.agent_work_claims import open_claim_keys
+  from app.agent_work_claims import completable_claim_keys, open_claim_keys
   from app.goals import goal_hold
   return {
     "hold": goal_hold(goal) if goal.status == "stopped" else None,
@@ -278,6 +285,9 @@ def _goal_summary(db: Session, goal) -> dict[str, Any]:
     "objective": goal.objective, "next_action": goal.next_action,
     "result": goal.result,
     "held_work_keys": sorted(open_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id)),
+    "completable_work_keys": sorted(completable_claim_keys(
+      db, chat_id=goal.chat_id, goal_id=goal.id,
+    )),
   }
 
 
@@ -331,6 +341,89 @@ async def _attach_run_to_goal(db: Session, chat_id: str, principal: Principal,
   return _active_rows_or_409(db, chat_id, principal)
 
 
+@router.get("/{chat_id}/goal-brief")
+def read_goal_brief(
+  chat_id: str,
+  task: str | None = Query(default=None, min_length=1, max_length=64),
+  field: str | None = Query(default=None),
+  principal: Principal = Depends(get_agent_run_principal),
+  db: Session = Depends(get_db),
+):
+  """read_goal: expand one task of the calling agent's own Goal, on demand.
+
+  With ``field`` it returns that one text whole instead: a task's title,
+  note, result or completion_condition, or with no task the Goal's
+  objective, next_action or checkpoint (as far as this agent may see them).
+  The control tool pages any result too long for one provider tool result.
+
+  The same projection a turn receives, refocused on ``task``. Without a
+  task a helper re-reads its assignment brief; a coordinator is pointed to
+  update_goal with no arguments, its one overview. A helper reads only the
+  Goal its delegation chain anchors; the owner's next step and
+  other Goals never reach it. Read-only: it never attaches a run or lifts a
+  hold. The full saved plan stays at goal-plan.
+  """
+  if principal.chat_id != chat_id:
+    raise HTTPException(status_code=403, detail="Agent run belongs to another chat.")
+  get_active_chat_for_principal(db, chat_id, principal)
+  from app.goals import GoalTextNotFound, read_goal_text, read_goal_view
+  try:
+    if field is not None:
+      return read_goal_text(
+        db, chat_id, principal.run_id, delegation_id=principal.delegation_id,
+        task_id=task, field=field,
+      )
+    return read_goal_view(
+      db, chat_id, principal.run_id, delegation_id=principal.delegation_id,
+      task_id=task,
+    )
+  except PermissionError as exc:
+    raise HTTPException(status_code=403, detail=str(exc)) from exc
+  except GoalTextNotFound as exc:
+    raise HTTPException(status_code=404, detail=str(exc)) from exc
+  except ValueError as exc:
+    raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+class CompactionBriefRequest(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  thread_id: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/{chat_id}/goal-brief/compaction", dependencies=[Depends(reject_cross_site)])
+async def take_context_after_compaction(
+  chat_id: str,
+  body: CompactionBriefRequest,
+  principal: Principal = Depends(get_agent_run_principal),
+  db: Session = Depends(get_db),
+):
+  """Codex's post-compaction hook: this live turn's fresh context, once.
+
+  The context is the Goal brief and, for a top-level turn, the open owner
+  requests (app/compaction_context.py). Codex runs this hook only after it
+  compacts, so the call itself marks the need. Only the run that owns the
+  streaming turn on that exact Codex thread may take it, never a finished or
+  stopping one. Empty context means nothing to restore or a failed read; the
+  next turn's context, read_goal and owner_input list then cover it.
+  """
+  from app.chat_event_sink import get_active_sink
+  from app.runner_registry import RunnerKind, registry
+
+  if principal.chat_id != chat_id:
+    raise HTTPException(status_code=403, detail="Agent run belongs to another chat.")
+  get_active_chat_for_principal(db, chat_id, principal, load_fields=())
+  sink = get_active_sink(chat_id)
+  handle = registry.get_handle(chat_id, RunnerKind.CODEX_SDK)
+  if sink is None or sink.run_token != principal.run_id or handle is None:
+    raise HTTPException(status_code=409, detail="This run has no live Codex turn.")
+  db.close()  # The context loads in its own short session; hold no connection.
+  try:
+    context = await handle.context_after_compaction(body.thread_id)
+  except LookupError as exc:
+    raise HTTPException(status_code=409, detail=str(exc)) from exc
+  return {"context": context}
+
+
 @router.post("/{chat_id}/goal/update", dependencies=[Depends(reject_cross_site)])
 async def update_goal(
   chat_id: str, body: GoalUpdateRequest,
@@ -369,6 +462,7 @@ async def update_goal(
           cannot_complete=(body.cannot_complete.model_dump() if body.cannot_complete else None),
           cancel=body.cancel, defer=body.defer,
           finished_claims=body.finished_claims,
+          claim_reports={key: report.model_dump(exclude_none=True) for key, report in body.claim_reports.items()},
         )
         db.refresh(goal)
     except (GoalPlanError, GoalPlanConflict) as exc:
@@ -389,3 +483,61 @@ async def update_goal(
     from app.agent_coordination import settle_claims_with_owner
     await settle_claims_with_owner(chat_id)
   return {"goal": _goal_summary(db, goal), "plan": plan}
+
+
+class HelperTaskUpdateRequest(BaseModel):
+  """A partial checklist edit, never an outcome or whole-plan replacement."""
+  model_config = ConfigDict(extra="forbid")
+  tasks: list[dict[str, Any]] = Field(min_length=1)
+
+
+@router.post("/{chat_id}/goal/tasks", dependencies=[Depends(reject_cross_site)])
+async def update_helper_goal_tasks(
+  chat_id: str, body: HelperTaskUpdateRequest,
+  principal: Principal = Depends(get_agent_run_principal),
+  db: Session = Depends(get_db),
+):
+  """Merge helper patches under the same lock and revision as coordinator edits.
+
+  No parent wake or approval handshake: the UI invalidation is enough. A
+  routine write returns only touched task states, not a fresh full brief.
+  """
+  from app import chat_queue, models
+  from app.goal_plans import goal_assignment, stage_helper_task_edits
+  from app.goals import update_goal_record
+
+  if principal.chat_id != chat_id or principal.delegation_id is None:
+    raise HTTPException(status_code=403, detail="Only the assigned helper may edit its branch.")
+  get_active_chat_for_principal(db, chat_id, principal)
+  assignment = goal_assignment(db, chat_id)
+  if assignment is None or assignment.delegation_id != principal.delegation_id:
+    raise HTTPException(status_code=403, detail="This helper has no Goal assignment.")
+  owner_chat_id, goal_id = assignment.goal.chat_id, assignment.goal.id
+  # Follow cancellation's ancestor-before-descendant lock order. A helper
+  # being stopped must settle before its write can recheck run authority.
+  async with (chat_queue.get_transition_lock(owner_chat_id),
+              chat_queue.get_transition_lock(chat_id)):
+    # The caller may have waited behind a coordinator edit or Stop. Resolve
+    # authority again and merge into fresh state, never the pre-lock snapshot.
+    db.rollback()
+    db.expire_all()
+    assignment = goal_assignment(db, chat_id)
+    row = db.get(models.Delegation, principal.delegation_id)
+    run = db.get(models.ChatRun, principal.run_id)
+    if (assignment is None or assignment.delegation_id != principal.delegation_id
+        or assignment.goal.id != goal_id or row is None
+        or row.cancelled_at is not None or row.interrupted_at is not None
+        or run is None or run.chat_id != chat_id or run.status != "running"):
+      raise HTTPException(status_code=409, detail="This helper no longer owns the assignment.")
+    try:
+      stage_helper_task_edits(assignment, body.tasks)
+      update_goal_record(db, run, assignment.goal, assignment.goal.revision, tasks=body.tasks)
+    except (GoalPlanError, GoalPlanConflict) as exc:
+      db.rollback()
+      if isinstance(exc, GoalPlanError):
+        raise _plan_refusal(exc) from exc
+      raise HTTPException(status_code=409, detail=str(exc)) from exc
+    touched = {edit["id"] for edit in body.tasks}
+    return {"goal_id": goal_id, "revision": assignment.goal.revision,
+            "tasks": [{"id": task["id"], "status": task["status"]}
+                      for task in assignment.goal.plan_json["tasks"] if task["id"] in touched]}

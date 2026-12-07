@@ -166,12 +166,13 @@ test('open_item drops malformed item ids but OMITS a malformed source (degrade)'
   assert.equal(r.placement, PLACE_WITH_FOCUS, 'no source → default with-focus')
 })
 
-// Agents place chats and apps only; Settings is an owner-driven surface, never
-// an agent-requestable item. The itemKind whitelist (chat|app) is the structural
-// exclusion — a 'settings' open-item is dropped exactly like any unknown kind,
-// so no resolver path, source, or activation can smuggle a Settings tab into a
-// pane on the agent's behalf. (The backend open_item enum excludes it too.)
-test('an agent open_item can NEVER request the Settings tab', () => {
+// The placement resolver handles chats and apps only. An agent may OPEN Settings
+// (open_item kind 'settings'), but Shell routes that to its single Settings
+// navigation (openSettingsSection), never through this resolver: the itemKind
+// whitelist (chat|app) drops a 'settings' request exactly like any unknown kind,
+// so no source, placement, or activation can create a second Settings tab or
+// split a pane on the agent's behalf.
+test('an agent open_item never PLACES a Settings tab through the resolver', () => {
   assert.equal(openItemWorkspaceRequest({ itemKind: 'settings', itemId: 'settings' }), null)
   assert.equal(openItemWorkspaceRequest({
     itemKind: 'settings', itemId: 'settings', activation: 'foreground',
@@ -807,8 +808,12 @@ test('shell reconciles both durable drawer lists whenever the system stream reco
   )
   assert.match(shellSource, /const reconcileSystemStateOnOpen = useCallback/)
   assert.match(shellSource, /const SYSTEM_RECONNECT_LIST_TIMEOUT_MS = 5_000/)
-  assert.match(shellSource, /reconcileSystemStateOnOpen[\s\S]*refreshApps\(\{ timeoutMs: SYSTEM_RECONNECT_LIST_TIMEOUT_MS, signal \}\)/)
-  assert.match(shellSource, /reconcileSystemStateOnOpen[\s\S]*fetchFreshChats\(\{ timeoutMs: SYSTEM_RECONNECT_LIST_TIMEOUT_MS, signal \}\)/)
+  assert.match(shellSource, /const SYSTEM_RECONNECT_LIST_MAX_TIMEOUT_MS = 20_000/,
+    'retry bounds stay below the system stream connect deadline')
+  assert.match(shellSource, /reconcileSystemStateOnOpen = useCallback\(async \(\{ signal, failedAttempts = 0 \} = \{\}\) => \{\s*const listTimeoutMs = reconnectListTimeoutMs\(failedAttempts\)/,
+    'a first reconnect keeps the short bound; only retries widen it')
+  assert.match(shellSource, /reconcileSystemStateOnOpen[\s\S]*refreshApps\(\{ timeoutMs: listTimeoutMs, signal \}\)/)
+  assert.match(shellSource, /reconcileSystemStateOnOpen[\s\S]*fetchFreshChats\(\{ timeoutMs: listTimeoutMs, signal \}\)/)
   assert.match(shellSource, /reconcileSystemStateOnOpen[\s\S]*reconcileLocalChatRuns\([\s\S]*?refreshedChats,[\s\S]*?visibleChatIdsRef\.current/,
     'fresh reconnect truth retires a local active-work marker whose finish event was missed')
   assert.match(chatLifecycleSource, /withoutSettledLocalChatRuns\(localIds, rows,[\s\S]*?acknowledgedIds: acknowledgedLocalChatRunIdsRef\.current[\s\S]*?protectedIds/,

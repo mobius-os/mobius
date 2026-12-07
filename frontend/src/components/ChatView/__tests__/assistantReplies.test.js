@@ -1,13 +1,47 @@
 /* Hidden cuts preserve continuous prose, source identity, and one reference footer. */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { assistantReplyGroups, presentAssistantReply, replyQuestionSuppression } from '../assistantReplies.js'
+import { assistantReplyGroups, presentAssistantReply, replyOpening, replyQuestionSuppression } from '../assistantReplies.js'
 import { messageSources } from '../messageSources.js'
 import { assistantReplyRoot, projectSettledSteerContinuations, projectSteerContinuationMessage } from '../steerContinuity.js'
 const assistant = (content, n = 0, extras = {}) => ({ role: 'assistant', id: n ? `run:assistant:${n}` : 'run', content, blocks: [{ type: 'text', content }], ...extras })
 const carrier = (kind = 'peer_message', extras = {}) => ({ role: 'user', hidden: true, steered: true, source_work_id: 'run', kind, ...extras })
 const rows = messages => assistantReplyGroups(messages).get(0).rows
 const text = row => row.message.blocks.filter(b => b.type === 'text').map(b => b.content).join('')
+
+test('history prepend retains settled reply projection inputs at stable absolute keys', () => {
+ const old = { role: 'assistant', id: 'older', content: 'Older' }
+ const current = [assistant('First'), carrier(), assistant('First continued', 1)]
+ const beforeGroups = assistantReplyGroups(current, { offset: 10 })
+ const before = beforeGroups.get(0)
+ const after = assistantReplyGroups([old, ...current], {
+  offset: 9, previousGroups: beforeGroups,
+ }).get(1)
+ assert.notEqual(after, before, 'current physical indices belong to the new page')
+ assert.deepEqual(after.rows.map(row => row.index), [1, 3])
+ assert.deepEqual(after.rows.map(row => row.key), before.rows.map(row => row.key))
+ assert.equal(after.presentationRows, before.presentationRows)
+
+ const changed = assistantReplyGroups([old, current[0], current[1], { ...current[2], content: 'Changed' }], {
+  offset: 9, previousGroups: new Map([[1, after]]),
+ }).get(1)
+ assert.notEqual(changed.presentationRows, before.presentationRows,
+  'a changed saved reply must recompute its displayed content')
+
+ const withNotes = assistantReplyGroups([old, ...current], {
+  offset: 9, previousGroups: new Map([[1, after]]),
+  slots: new Map([[2, [{ id: 'peer-note' }]]]),
+ }).get(1)
+ assert.notEqual(withNotes.presentationRows, after.presentationRows,
+  'a newly projected peer boundary must not reuse an old reply layout')
+
+ const active = assistantReplyGroups([old, ...current], {
+  offset: 9, previousGroups: new Map([[1, after]]), activeIndex: 3,
+  activeKey: 'live-row-key',
+ }).get(1)
+ assert.notEqual(active.presentationRows, after.presentationRows,
+  'a live-to-saved display key handoff must not reuse the old anchor')
+})
 
 for (const provider of ['claude', 'codex', 'mobius', 'responses']) {
  test(`${provider}: an exact replay continues the original paragraph across a hidden cut`, () => {
@@ -108,10 +142,9 @@ test('suffix-only and settled short messages stay lossless, never guessed into p
  }
 })
 
-test('fused prose keeps its Markdown surface but no cursor while later activity runs', () => {
+test('fused prose shows no cursor while later activity runs', () => {
  const current = assistant('Prefix suffix', 1, { blocks: [{ type: 'text', content: 'Prefix suffix' }, { type: 'tool', tool: 'Bash', status: 'running' }] })
  const shown = presentAssistantReply(rows([assistant('Prefix'), carrier(), current]), { activeIndex: 1 })
- assert.equal(shown[0].message.blocks[0].reply_text_owner, true)
  assert.equal(shown[0].message.blocks[0].reply_live_text, false)
  assert.equal(shown[1].message.blocks[1].status, 'running')
 })
@@ -193,4 +226,26 @@ test('the single selected reply source never suppresses its own question card', 
    'a parallel durable row still deduplicates the active live card')
  assert.equal(replyQuestionSuppression(null, -1, 0), null,
    'settled history is never hidden after the live surface retires')
+})
+
+test('a reply is opening while it has shown only activity and compaction notices, until its first text or other block', () => {
+  const row = (...blocks) => ({ role: 'assistant', blocks })
+  const thinking = { type: 'thinking', content: 'Reading the answers.' }
+  const tool = { type: 'tool', tool: 'Bash', status: 'running', input: { command: 'ls' } }
+  const compaction = { type: 'context_compaction', provider: 'claude' }
+  // The opening rows a turn can show before it says anything.
+  assert.equal(replyOpening([row(thinking)]), true)
+  assert.equal(replyOpening([row(tool)]), true)
+  assert.equal(replyOpening([row(compaction, thinking, tool)]), true)
+  assert.equal(replyOpening([row(thinking, { type: 'text', content: '' }, tool)]), true, 'an empty separator is not text')
+  assert.equal(replyOpening([row(thinking), { role: 'user', hidden: true, content: 'steer' }, row(tool)]), true, 'hidden carriers are not shown')
+  assert.equal(replyOpening([{ role: 'assistant', content: '' }]), true, 'a live reply with nothing yet')
+  // Its first text, or any other block, ends the opening.
+  assert.equal(replyOpening([row(thinking, { type: 'text', content: 'Publishing now.' })]), false)
+  assert.equal(replyOpening([row(thinking), row({ type: 'text', content: 'Done.' })]), false)
+  assert.equal(replyOpening([{ role: 'assistant', content: 'Done.' }]), false)
+  assert.equal(replyOpening([row(tool, { type: 'question', question: 'Which?' })]), false)
+  assert.equal(replyOpening([row(tool, { type: 'error', message: 'Failed' })]), false)
+  assert.equal(replyOpening([row(tool, { type: 'generated_file', path: 'a.png' })]), false)
+  assert.equal(replyOpening([]), false, 'no rows shown is not a reply')
 })

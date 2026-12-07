@@ -6,12 +6,14 @@ import { peerTime } from './peerTimeline.js'
 import { formatDateTime, formatTime } from '../../lib/dateTimeFormat.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { useDisclosureState } from './disclosureState.js'
-import { isWorkingHelper } from './workingHelper.js'
+import { helperPresentation, isWorkingHelper } from './workingHelper.js'
 import { elapsedLabel } from './toolTasks.js'
 import { toolCallLabel } from './toolActivityLabel.js'
-import HelperConversation from './HelperConversation.jsx'
+import { helperTitle } from './helperTitle.js'
+import { helperPreviewTarget, useHelperPanel } from './helperPanelContext.js'
 import { modelDisplayName } from './chatUsageFormat.js'
 import { modelQueries } from '../../hooks/queries.js'
+import { catalogProviders } from '../../lib/modelCatalog.js'
 
 const PROVIDER_NAMES = { claude: 'Claude', codex: 'Codex', mobius: 'Möbius' }
 
@@ -49,34 +51,25 @@ function useElapsed(startedAt, running) {
 }
 
 
-// What a settled helper's row says in place of its live step.
-const SETTLED = {
-  completed: ['done', 'Helper finished'],
-  failed: ['failed', 'Failed'],
-  needs_review: ['failed', 'Needs review'],
-  interrupted: ['failed', 'Interrupted'],
-}
-
 /* A helper's one row, from launch to result: its name, provider and model,
    then what it is doing now with a running clock, or how it ended and how long
-   it took. One tap opens its conversation (task, steps and result) over this
-   chat, read-only and updating live while it works. */
-export function HelperRow({ event, chatId, onInternalNav }) {
-  const [open, setOpen] = useState(false)
-  const rowRef = useRef(null)
-  const name = event.task_key || 'Helper'
+   it took. A tap previews its conversation in the chat's one preview panel
+   (HelperPanelHost). */
+export function HelperRowLine({ event, chatId }) {
+  const panel = useHelperPanel()
+  const target = chatId && event.delegation_id ? helperPreviewTarget(event, chatId) : null
+  const name = helperTitle(event)
   const working = isWorkingHelper({ ...event, type: 'helper_result' })
   const paused = event.status === 'paused'
   const live = useElapsed(event.started_at, working && !paused)
-  const [dot, outcome] = working
-    ? [paused ? 'failed' : 'running', paused ? 'Paused' : helperStep(event) || 'Working']
-    : SETTLED[event.status] || ['failed', 'Stopped']
+  const { dot, label } = helperPresentation(event.status)
+  const outcome = working && !paused ? helperStep(event) || label : label
   const elapsed = working
     ? live
     : Number.isFinite(event.duration_ms) ? elapsedLabel(event.duration_ms) : null
-  const registry = modelQueries.registry.useQuery().data
+  const registry = catalogProviders(modelQueries.registry.useQuery().data)
   const sub = [helperEngine(event, registry), outcome].filter(Boolean).join(' · ')
-  const canOpen = !!(chatId && event.delegation_id)
+  const canOpen = !!(panel && target)
   const running = working && !paused
   const body = <>
     <span className={`chat__subagent-dot chat__subagent-dot--${dot}`} aria-hidden="true" />
@@ -91,33 +84,24 @@ export function HelperRow({ event, chatId, onInternalNav }) {
     {canOpen && <ChevronRight className="chat__subagent-open" width={14} height={14} aria-hidden="true" />}
   </>
   const rowClass = `chat__subagent${running ? ' chat__subagent--running' : ''}`
-  return <div ref={rowRef} className={`chat__subagents-list chat__helper-row${working ? ' chat__helper-working' : ''}`}>
+  return <div className={`chat__subagents-list chat__helper-row${working ? ' chat__helper-working' : ''}`}>
     {canOpen
       ? <button
           type="button"
           className={`${rowClass} chat__subagent--openable`}
           aria-label={`${name}: ${sub}. Open its conversation`}
           aria-haspopup="dialog"
-          onClick={() => setOpen(true)}
+          onClick={click => panel.open(target, click.currentTarget)}
         >{body}</button>
       : <div className={rowClass}>{body}</div>}
-    {open && <HelperConversation
-      chatId={chatId}
-      taskId={event.delegation_id}
-      name={name}
-      status={working ? (paused ? 'stopped' : 'running') : dot === 'done' ? 'done' : event.status === 'failed' ? 'failed' : 'stopped'}
-      host={rowRef.current?.closest('.chat')}
-      onClose={() => setOpen(false)}
-      onInternalNav={onInternalNav}
-    />}
   </div>
 }
 
-export default function HelperResultCard({ event, chatId, onInternalNav }) {
-  return <HelperRow event={event} chatId={chatId} onInternalNav={onInternalNav} />
+export default function HelperResultCard({ event, chatId }) {
+  return <HelperRowLine event={event} chatId={chatId} />
 }
 
-export function HelperResultGroupCard({ events, chatId, onInternalNav }) {
+export function HelperResultGroupCard({ events, chatId }) {
   const [open, setOpen] = useDisclosureState(
     chatId,
     `helper-results:${events.map(event => event.activityId || event.id).join(',')}`,
@@ -151,7 +135,7 @@ export function HelperResultGroupCard({ events, chatId, onInternalNav }) {
     </button>
     <div ref={detailRef} id={detailId} className="chat__tool-detail chat__peer-detail chat__helper-result-group-detail" role="region"
       aria-labelledby={headerId} tabIndex={open ? 0 : undefined} hidden={!open}>
-      {open && events.map(event => <HelperResultCard key={event.activityId || event.id} event={event} chatId={chatId} onInternalNav={onInternalNav} />)}
+      {open && events.map(event => <HelperResultCard key={event.activityId || event.id} event={event} chatId={chatId} />)}
     </div>
   </div>
 }

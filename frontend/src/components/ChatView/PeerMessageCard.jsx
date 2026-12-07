@@ -4,12 +4,14 @@ import { useId, useRef } from 'react'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { ArrowDown, ArrowUp } from '@openai/apps-sdk-ui/components/Icon'
 import { usePeerTimelineRecord } from './peerTimelineContext.js'
-import { peerTime } from './peerTimeline.js'
+import { peerNoteMessageId, peerTime } from './peerTimeline.js'
 import { formatDateTime, formatTime } from '../../lib/dateTimeFormat.js'
 import { peerMessageCardModel } from './peerMessageCard.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { useDisclosureState } from './disclosureState.js'
 import { toolCallLabel } from './toolActivityLabel.js'
+import { openInternalLink } from './internalLink.js'
+import PeerNoteBody, { noteReaders } from './PeerNoteBody.jsx'
 
 const KIND_LABEL = {
   note: 'Note',
@@ -151,10 +153,9 @@ export default function PeerMessageCard({ t, chatId, disclosureKey, records: sup
                     <KindBadge kind={model.kind} />
                     <DeliveryBadge delivery={model.delivery} record={record} />
                   </span>
-                  {model.body && <div className="chat__peer-body"><StandardMarkdown text={model.body} onInternalNav={onInternalNav} /></div>}
-                  {model.bodyTruncated && (
-                    <span className="chat__peer-excerpt">Excerpt — full note not shown</span>
-                  )}
+                  <PeerNoteBody readers={noteReaders(chatId, peerNoteMessageId(record))}
+                    body={model.body} truncated={model.bodyTruncated}
+                    render={text => <div className="chat__peer-body"><StandardMarkdown text={text} onInternalNav={onInternalNav} /></div>} />
                 </div>
               </div>
             )}
@@ -176,10 +177,9 @@ export default function PeerMessageCard({ t, chatId, disclosureKey, records: sup
                           </span>
                         )}
                       </span>
-                      {note.body && <div className="chat__peer-body"><StandardMarkdown text={note.body} onInternalNav={onInternalNav} /></div>}
-                      {note.bodyTruncated && (
-                        <span className="chat__peer-excerpt">Excerpt — full note not shown</span>
-                      )}
+                      <PeerNoteBody readers={noteReaders(chatId, peerNoteMessageId(records[index]))}
+                        body={note.body} truncated={note.bodyTruncated}
+                        render={text => <div className="chat__peer-body"><StandardMarkdown text={text} onInternalNav={onInternalNav} /></div>} />
                     </li>
                   ))}
                 </ul>
@@ -194,11 +194,7 @@ export default function PeerMessageCard({ t, chatId, disclosureKey, records: sup
             {records.length > 0 && <div className="chat__peer-links">{[...new Map(records.map(note => {
               const sent = model.direction === 'send'
               return [sent ? note.recipient_chat_id : note.sender_chat_id, sent ? note.recipient_name : note.sender_name]
-            })).entries()].filter(([id]) => typeof id === 'string' && id !== chatId).map(([id, name]) => <a key={id} href={`/shell?chat=${encodeURIComponent(id)}`} onClick={event => {
-              if (!onInternalNav || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-              event.preventDefault()
-              onInternalNav(new URL(event.currentTarget.href))
-            }}>Open {name || 'source chat'}</a>)}</div>}
+            })).entries()].filter(([id]) => typeof id === 'string' && id !== chatId).map(([id, name]) => <a key={id} href={`/shell?chat=${encodeURIComponent(id)}`} onClick={event => openInternalLink(event, event.currentTarget.href, onInternalNav)}>Open {name || 'source chat'}</a>)}</div>}
             {model.status === 'failed' && model.reason && (
               <div className="chat__peer-section">
                 <span className="chat__peer-kicker">Failed</span>

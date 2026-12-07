@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from starlette.concurrency import run_in_threadpool
 
 from app import providers
 from app.runtime_identity import broker_request
@@ -97,6 +98,9 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
   return value if value > 0 else None
 
 
+# Readers and invalidators all run on the server's one event loop: the
+# asyncio lock coalesces probes, and the generation fences an invalidation
+# that lands while a probe awaits. Nothing here is shared with other threads.
 _provider_usage_cache: dict[tuple[str, str], _CachedProviderUsage] = {}
 _provider_usage_locks: dict[tuple[str, str], asyncio.Lock] = {}
 _provider_usage_generation: dict[tuple[str, str], int] = {}
@@ -140,6 +144,9 @@ _CLAUDE_WINDOW_LABELS = {
   "agent_sdk_monthly": "Agent SDK monthly",
 }
 _CLAUDE_WINDOW_ORDER = tuple(_CLAUDE_WINDOW_LABELS)
+# Typed meanings the chat's brain gauge selects by; every other window is
+# shown by label only.
+_CLAUDE_WINDOW_KINDS = {"five_hour": "five_hour", "seven_day": "weekly"}
 
 _PLAN_LABELS = {
   "free": "Free plan",
@@ -259,7 +266,7 @@ def normalize_claude_usage(
       continue
     normalized = _window(
       window_id,
-      "weekly" if window_id == "seven_day" else "other",
+      _CLAUDE_WINDOW_KINDS.get(window_id, "other"),
       _CLAUDE_WINDOW_LABELS.get(window_id, _humanize_window_id(window_id)),
       raw.get("utilization", raw.get("used_percentage")),
       raw.get("resets_at", raw.get("resetsAt")),
@@ -382,6 +389,8 @@ def _codex_window_kind(raw: dict[str, Any], window_id: str) -> str:
   duration = raw.get("window_duration_mins", raw.get("windowDurationMins"))
   if duration == 10_080 or (duration is None and window_id == "secondary"):
     return "weekly"
+  if duration == 300 or (duration is None and window_id == "primary"):
+    return "five_hour"
   return "other"
 
 
@@ -1181,14 +1190,27 @@ def _remember_reading(provider_id: str, data_dir: str, snapshot: dict) -> None:
   a restart is such an outage, and the provider often refuses the first
   reads after it, so without this the gauge vanished for minutes.
   """
+  path = _last_reading_path(data_dir, provider_id)
   try:
+    _discard_abandoned_stages(path)
     atomic_write(
-      _last_reading_path(data_dir, provider_id),
+      path,
       json.dumps({"observed_at": time.time(), "snapshot": snapshot}) + "\n",
       mode=0o600,
     )
   except OSError:
     log.debug("%s usage reading not persisted", provider_id, exc_info=True)
+
+
+def _discard_abandoned_stages(path: Path) -> None:
+  """Remove temp files a crash left inside an earlier atomic_write.
+
+  The only writer of this reading is synchronous on the server's one event
+  loop, so no write can be in flight here and any stage left is abandoned.
+  """
+  for staged in path.parent.glob(f".{path.name}.*.tmp"):
+    with suppress(OSError):
+      staged.unlink()
 
 
 def _restored_reading(
@@ -1257,7 +1279,8 @@ def _snapshot_resets_are_current(
 
 async def _provider_snapshot(provider_id: str, data_dir: str) -> dict[str, Any]:
   provider = providers.PROVIDERS[provider_id]
-  if provider.check_auth(data_dir) is not None:
+  # check_auth may be a broker round trip (Möbius); keep it off the loop.
+  if await run_in_threadpool(provider.check_auth, data_dir) is not None:
     return {
       "state": "disconnected",
       "plan_label": None,

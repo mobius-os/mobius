@@ -58,13 +58,18 @@ def test_sweep_never_follows_symlinks(tmp_path):
   root = _sessions(tmp_path)
   outside = tmp_path / "outside.jsonl"
   outside.write_text("keep")
-  link = root / "linked.jsonl"
+  os.utime(outside, (0, 0))
+  link = root / "rollout-linked.jsonl"
   link.symlink_to(outside)
+  # Age the link itself too: the sweep reads the link's own mtime, so a fresh
+  # link would be skipped as young even without the regular-file guard.
+  os.utime(link, (0, 0), follow_symlinks=False)
 
   result = sweep_stale_provider_sessions(tmp_path, now=4_000_000, max_age_days=0)
 
   assert link.is_symlink()
   assert outside.read_text() == "keep"
+  assert result["scanned_files"] == 1
   assert result["removed_files"] == 0
 
 
@@ -179,3 +184,47 @@ def test_claude_malformed_settings_are_never_replaced(tmp_path):
     ensure_claude_settings_defaults(tmp_path)
 
   assert path.read_text() == "not-json"
+
+
+def _cancel_acquire(monkeypatch, then):
+  """Cancel an async session-lock acquire while its thread blocks."""
+  import asyncio
+  from app import codex_session_lock
+  from tests.cancel_helpers import BlockedWorker
+
+  worker = BlockedWorker(then)
+  monkeypatch.setattr(codex_session_lock, "acquire_codex_session_activity", worker)
+
+  async def run():
+    task = asyncio.create_task(
+      codex_session_lock.acquire_codex_session_activity_async("/unused"),
+    )
+    assert await asyncio.to_thread(worker.entered.wait, 5)
+    task.cancel("turn stopped")
+    await asyncio.sleep(.02)
+    assert not task.done()
+    worker.release.set()
+    with pytest.raises(asyncio.CancelledError, match="^turn stopped$"):
+      await task
+
+  asyncio.run(run())
+
+
+def test_cancelled_session_lock_acquire_releases_the_lock_it_got(monkeypatch):
+  released = []
+
+  class Acquired:
+    def release(self):
+      released.append(True)
+
+  _cancel_acquire(monkeypatch, Acquired)
+  assert released == [True]
+
+
+def test_cancelled_session_lock_acquire_logs_its_failure(monkeypatch, caplog):
+  def fail():
+    raise OSError("no codex home")
+
+  _cancel_acquire(monkeypatch, fail)
+  assert "Codex session lock acquire failed after its caller was cancelled" in caplog.text
+  assert "no codex home" in caplog.text

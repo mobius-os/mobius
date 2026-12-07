@@ -20,23 +20,28 @@ reconcile is cleaned up on the next pass; and a merge-shaped legacy history is
 left untouched with an explicit normalization error.
 """
 
+import ast
 import asyncio
 import hashlib
 import json
+import logging
 import os
+import uuid
 import select
 import signal
 import subprocess
 import stat
+import sys
 import textwrap
 import threading
+import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from app import app_git, platform_activation, platform_boot, restart_util
+from app import app_git, platform_activation, platform_boot, platform_restart, restart_util
 from app import platform_update as pu
 from tests.test_app_git import bump_ctime_without_changing_bytes
 
@@ -156,6 +161,15 @@ def _local_commit(platform: Path, *, edits: dict, msg: str = "local edit") -> st
   return _git(platform, "rev-parse", "main").stdout.strip()
 
 
+def _image_boot_input_hashes(platform: Path, rev: str = "HEAD") -> dict[str, str]:
+  """Complete boot provenance for test images, unlike explicit legacy cases."""
+  return {
+    path: hashlib.sha256(content).hexdigest()
+    for path in platform_activation.IMAGE_PLATFORM_BOOT_MODULES
+    if (content := pu._git_blob(platform, rev, path)) is not None
+  }
+
+
 def _served_sha(platform: Path) -> str:
   return _git(platform, "rev-parse", "HEAD").stdout.strip()
 
@@ -194,6 +208,7 @@ def clone_env(tmp_path, monkeypatch):
   monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", tmp_path / ".restart")
   monkeypatch.setattr(pu, "SERVING_SOURCE_FILE", tmp_path / ".serving-source")
   monkeypatch.setattr(pu, "SERVING_SHA_FILE", tmp_path / ".serving-sha")
+  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-0")  # _boot_started_server starts the next
   monkeypatch.setattr(pu, "CONFLICT_FLAG", tmp_path / ".conflict")
   monkeypatch.setattr(pu, "ROLLED_BACK_FLAG", tmp_path / ".rolled-back")
   monkeypatch.setattr(pu, "RECONCILE_PRE_FLAG", tmp_path / ".reconcile-pre")
@@ -305,11 +320,11 @@ def test_local_edit_preserved_across_update(clone_env):
   served = (platform / "backend/app/main.py").read_text()
   assert "LINE_A = 111" in served  # local edit
   assert "LINE_C = 333" in served  # upstream edit
-  # One commit carries the final local tree on the exact target, regardless of
-  # how many historical local commits produced it.
+  # Each local unit lands as one commit carrying its final bytes on the exact
+  # target, regardless of how many historical local commits produced it.
   assert _parents(platform, res.new_sha) == [target]
   assert _overlay_subjects(platform, target) == [
-    "Reconcile local platform source with reviewed upstream",
+    "keep line A local",
   ]
   assert pu.recorded_upstream_sha(platform) == target
   assert res.overlay["mode"] == "net"
@@ -332,7 +347,7 @@ def test_net_merge_omits_local_change_already_present_upstream(clone_env):
 
   assert res.status == "updated"
   assert _overlay_subjects(platform, target) == [
-    "Reconcile local platform source with reviewed upstream",
+    "local keep",
   ]
   assert (platform / "backend/app/foo.py").read_text() == "VALUE = 'keep'\n"
 
@@ -396,8 +411,8 @@ def test_conflict_serves_old_and_flags(clone_env):
 
 def test_conflict_flags_newer_updates_when_origin_advances(clone_env):
   """A pinned conflict reports ``newer_updates_available`` once origin/main moves
-  past the version it is pinned to, so Settings can offer one combined
-  review+resolve instead of forcing a resolve per stacked release."""
+  past the version it is pinned to, so Settings can suggest cancelling it and
+  reviewing the latest instead of resolving a stale release."""
   origin, platform = clone_env
   _local_commit(platform, edits={"backend/app/main.py":
     _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LOCAL'")})
@@ -414,6 +429,24 @@ def test_conflict_flags_newer_updates_when_origin_advances(clone_env):
 
   status = pu.platform_status(platform)
   assert status["state"] == pu.PlatformUpdateState.CONFLICT.value
+  assert status["newer_updates_available"] is True
+
+
+def test_prepared_update_flags_newer_when_origin_advances(clone_env):
+  """A prepared (finish-stage) update, not just a conflict, reports
+  ``newer_updates_available`` once origin/main moves past the release it is
+  pinned to, so Settings can suggest cancelling it and reviewing the latest."""
+  origin, platform = clone_env
+  _park_resolved_line_a_conflict(platform, origin)
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert pu.unfinished_update(platform)["stage"] == "finish"
+  assert pu.platform_status(platform)["newer_updates_available"] is False
+
+  _advance_origin(origin, edits={"docs/RELEASE.md": "later\n"}, msg="later deploy")
+  _git(platform, "fetch", "-q", "origin")
+
+  status = pu.platform_status(platform)
+  assert status["unfinished_update"]["stage"] == "finish"
   assert status["newer_updates_available"] is True
 
 
@@ -470,7 +503,7 @@ def test_contributed_squash_uses_provenance_for_both_histories(clone_env):
   assert "LINE_A = 'LOCAL FOLLOWUP'" in served
   assert "LINE_C = 9001" in served
   assert _overlay_subjects(platform, target) == [
-    "Reconcile local platform source with reviewed upstream",
+    "local followup",
   ]
   assert res.overlay["mode"] == "net"
   assert pre not in _git(platform, "rev-list", "HEAD").stdout.split()
@@ -564,9 +597,13 @@ def test_partial_provenance_parks_only_the_genuine_conflict(clone_env):
   assert pu.continue_platform_overlay_update(platform) == "prepared"
   assert _finish_prepared(platform) == "replayed"
 
-  assert _overlay_subjects(platform, target) == [
-    "Reconcile local platform source with reviewed upstream",
-  ]
+  # main.py, which the reviewed change also shaped, is committed apart from
+  # foo.py and names that unit, so it still guards the file next update.
+  assert _overlay_subjects(platform, target) == ["later local edits"] * 2
+  assert "Mobius-Overlay-Also: " in _git(
+    platform, "log", "-1", "--format=%B", f"{target}..HEAD",
+    "--", "backend/app/main.py",
+  ).stdout
   served = (platform / "backend/app/main.py").read_text()
   assert "LINE_A = 'LOCAL FOLLOWUP'" in served and "LINE_C = 9001" in served
   assert (platform / "backend/app/foo.py").read_text() == "VALUE = 'RESOLVED'\n"
@@ -629,7 +666,9 @@ def test_long_local_history_merges_once_and_never_replays_commits(
 
 
 def _boot_started_server(platform: Path, source: str = "platform") -> None:
-  """What the boot script records once it has chosen what uvicorn serves."""
+  """What the boot script records once it has chosen what uvicorn serves,
+  in a boot of its own."""
+  os.environ["MOBIUS_BOOT_ID"] = f"boot-{uuid.uuid4().hex}"
   pu.SERVING_SOURCE_FILE.write_text(source + "\n")
   pu.SERVING_SHA_FILE.write_text(_served_sha(platform) + "\n")
 
@@ -706,10 +745,15 @@ def test_boot_revert_returns_to_the_saved_state_only_after_a_swap(clone_env):
 def test_a_prepared_update_can_be_cancelled_until_it_is_swapped_in(clone_env):
   origin, platform = clone_env
   served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "resolver-chat", flag["overlay"])
   assert pu.continue_platform_overlay_update(platform) == "prepared"
+  marker = pu._completed_resolver_path(platform)
+  assert json.loads(marker.read_text())["chat_id"] == "resolver-chat"
   assert pu.unfinished_update(platform)["cancellable"] is True
 
   pu.cancel_unfinished_update(platform)
+  assert not marker.exists()
   assert pu.unfinished_update(platform) is None
   assert _served_sha(platform) == served
   assert pu.swap_in_prepared_update(cutover=True, repo=platform) is False
@@ -843,6 +887,7 @@ def test_resolver_refuses_unstaged_final_bytes_without_losing_them(clone_env):
   assert "LINE_A = 'FINAL'" in (platform / "backend/app/main.py").read_text()
   assert (platform / "notes.txt").read_text() == "resolved with context\n"
   assert _overlay_subjects(platform, target) == [
+    "local edit",
     "Reconcile local platform source with reviewed upstream",
   ]
 
@@ -916,8 +961,80 @@ def test_a_late_commit_that_conflicts_is_parked_after_boot_and_holds_resumes(
   assert "LINE_A = 'RESOLVED AND LATE'" in (
     platform / "backend/app/main.py"
   ).read_text()
-  assert not pu.late_edits_pending()
   assert pu._is_ancestor(platform, target, _served_sha(platform))
+  _assert_restored_late_edits_finish_once_loaded(platform)
+
+
+@pytest.mark.parametrize("killed_before_record", [False, True])
+def test_a_resolved_late_edit_that_fails_to_start_is_set_aside_on_revert(
+  clone_env, monkeypatch, killed_before_record,
+):
+  """The resolver's answer is work the reverted-to tree lacks: a boot that
+  cannot start it returns to the late edit and keeps the answer at a set-aside
+  ref the receipt names, not only in the reflog. That holds when the process
+  died after the merge cleared the conflict flag, before it recorded the
+  merge-back: the next boot must not take the answer for its own tree."""
+  origin, platform = clone_env
+  _park_resolved_line_a_conflict(platform, origin)
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LATE'"),
+  }, msg="late conflicting edit")
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert _finish_prepared(platform) == "conflict"
+  replay = Path(pu._read_conflict_flag()["overlay"]["worktree"])
+  (replay / "backend/app/main.py").write_text(
+    _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'RESOLVED AND LATE'"),
+  )
+  _git(replay, "add", "backend/app/main.py")
+  if killed_before_record:
+    def killed(*args, **kwargs):
+      raise KeyboardInterrupt("killed")
+    with monkeypatch.context() as patch:
+      patch.setattr(pu, "_record_update_activation", killed)
+      with pytest.raises(KeyboardInterrupt):
+        pu.continue_platform_overlay_update(platform)
+    assert not pu.CONFLICT_FLAG.exists()
+    assert pu.read_prepared_update()["replayed"] is None
+  else:
+    assert pu.continue_platform_overlay_update(platform) == "updated"
+  resolved = _served_sha(platform)
+  late = pu.read_prepared_update()["late"]
+
+  # The restart that loads the answer fails its startup check.
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  assert pu.revert_failed_update(platform)
+
+  assert _served_sha(platform) == late
+  assert "LINE_A = 'LATE'" in (platform / "backend/app/main.py").read_text()
+  refs = _reported_private_recovery_refs(platform)
+  assert refs and all(ref.startswith(pu._SET_ASIDE_PREFIX + "/") for ref in refs)
+  assert any(
+    _git(platform, "rev-parse", ref).stdout.strip() == resolved for ref in refs
+  ), "the resolver's answer must be named by a set-aside ref"
+  assert pu.read_prepared_update()["state"] == "prepared"
+
+
+def _assert_restored_late_edits_finish_once_loaded(platform: Path) -> None:
+  """Late edits merged back after the server imported the update are not
+  loaded yet: the swap stays (resumes held, a restart owed, the boot can still
+  go back) until a restarted server serves them."""
+  record = pu.read_prepared_update()
+  assert record["state"] == "swapped"
+  assert record["replayed"] == _served_sha(platform)
+  assert pu.late_edits_pending()
+  assert pu.unfinished_update(platform) == {
+    "target_sha": record["target"], "stage": "finish", "action": "restart",
+    "cancellable": False,
+  }
+  assert not pu.confirm_platform_swap_loaded(platform)
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  _boot_started_server(platform)
+  assert pu.complete_platform_swap(platform) == "replayed"
+  assert not pu.late_edits_pending()
+  assert pu.confirm_platform_swap_loaded(platform)
+  assert pu.read_prepared_update() is None
+  assert pu.unfinished_update(platform) is None
 
 
 def test_uncommitted_late_edits_survive_a_conflicting_late_commit(clone_env):
@@ -956,7 +1073,6 @@ def test_uncommitted_late_edits_survive_a_conflicting_late_commit(clone_env):
   _git(replay, "add", "backend/app/main.py")
 
   assert pu.continue_platform_overlay_update(platform) == "updated"
-  assert not pu.late_edits_pending()
   assert "LINE_A = 'RESOLVED, LATE AND DIRTY'" in (
     platform / "backend/app/main.py"
   ).read_text()
@@ -970,6 +1086,28 @@ def test_uncommitted_late_edits_survive_a_conflicting_late_commit(clone_env):
   assert "late conflicting commit" in _git(
     platform, "log", "-1", "--format=%s", pu._PRE_UPDATE_REF,
   ).stdout
+  _assert_restored_late_edits_finish_once_loaded(platform)
+  assert (platform / "backend/app/foo.py").read_text() == "VALUE = 'DIRTY'\n"
+
+
+def test_startup_merge_back_of_only_uncommitted_edits_waits_for_a_restart(
+  clone_env,
+):
+  """A server that imported the update before its late edits came back has
+  not loaded them, even when they all return uncommitted and the checkout's
+  commit is still the one it serves."""
+  origin, platform = clone_env
+  _park_resolved_line_a_conflict(platform, origin)
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  (platform / "backend/app/foo.py").write_text("VALUE = 'DIRTY'\n")
+  assert pu.swap_in_prepared_update(cutover=True, repo=platform)
+  _boot_started_server(platform)  # started on the update without the edits
+
+  assert pu.complete_platform_swap(platform) == "replayed"
+
+  assert (platform / "backend/app/foo.py").read_text() == "VALUE = 'DIRTY'\n"
+  _assert_restored_late_edits_finish_once_loaded(platform)
+  assert (platform / "backend/app/foo.py").read_text() == "VALUE = 'DIRTY'\n"
 
 
 def _swapped_with_late_commit(platform: Path, origin: Path) -> tuple[str, str]:
@@ -1290,7 +1428,12 @@ def test_a_late_uncommitted_edit_that_conflicts_parks_after_boot(clone_env):
   assert _git(platform, "status", "--porcelain").stdout.splitlines() == [
     " M backend/app/main.py",
   ]
-  assert not pu.late_edits_pending()
+  # The edits came back uncommitted, so the checkout's commit is still the one
+  # this server imported; only a later boot has loaded them.
+  _assert_restored_late_edits_finish_once_loaded(platform)
+  assert "LINE_A = 'RESOLVED WITH DIRTY'" in (
+    platform / "backend/app/main.py"
+  ).read_text()
 
 
 def test_an_answer_that_fails_the_startup_check_is_never_prepared(
@@ -1822,7 +1965,7 @@ def test_original_dirty_edit_conflicting_with_resolution_parks_again(clone_env):
   _git(replay, "add", "backend/app/foo.py")
   assert pu.continue_platform_overlay_update(platform) == "updated"
   assert _overlay_subjects(platform, target) == [
-    "Reconcile local platform source with reviewed upstream",
+    "local edit",
   ]
   assert "LINE_A = 'BOTH'" in (platform / "backend/app/main.py").read_text()
   assert (platform / "backend/app/foo.py").read_text() == (
@@ -1895,7 +2038,7 @@ def test_uncommitted_edits_stay_uncommitted_across_a_parked_conflict(clone_env):
 
   target = _git(platform, "rev-parse", "origin/main").stdout.strip()
   assert _overlay_subjects(platform, target) == [
-    "Reconcile local platform source with reviewed upstream",
+    "local edit",
   ]
   assert "LINE_A = 'BOTH'" in (platform / "backend/app/main.py").read_text()
   assert (platform / "backend/app/foo.py").read_text() == "VALUE = 'DIRTY AGAIN'\n"
@@ -1907,7 +2050,7 @@ def test_uncommitted_edits_stay_uncommitted_across_a_parked_conflict(clone_env):
   assert not worktree.exists()
 
 
-def test_a_dirty_edit_that_itself_conflicts_is_parked_and_continued(clone_env):
+def test_a_dirty_edit_that_itself_conflicts_is_parked_and_continued(clone_env, db, chat):
   origin, platform = clone_env
   served = _served_sha(platform)
   (platform / "backend/app/main.py").write_text(
@@ -1925,6 +2068,8 @@ def test_a_dirty_edit_that_itself_conflicts_is_parked_and_continued(clone_env):
   assert _served_sha(platform) == served
   assert "LINE_A = 'DIRTY'" in (platform / "backend/app/main.py").read_text()
 
+  pu._write_conflict_flag(target, res.conflict_paths, chat.id, res.overlay)
+
   worktree = Path(res.overlay["worktree"])
   (worktree / "backend/app/main.py").write_text(
     _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'MERGED'"),
@@ -1938,6 +2083,15 @@ def test_a_dirty_edit_that_itself_conflicts_is_parked_and_continued(clone_env):
   assert _git(platform, "status", "--porcelain").stdout.splitlines() == [
     " M backend/app/main.py",
   ]
+  marker = pu._completed_resolver_path(platform)
+  assert json.loads(marker.read_text()) == {"target": target, "chat_id": chat.id}
+  db.refresh(chat)
+  assert chat.archived_at is None
+  pu._write_activation_marker(target, [], upstream_sha=target)
+  assert not pu.platform_status(platform)["activation"]["required_actions"]
+  db.refresh(chat)
+  assert chat.archived_at is not None
+  assert not marker.exists()
 
 
 def test_dirty_resolution_merges_with_a_late_commit(clone_env):
@@ -1968,7 +2122,7 @@ def test_dirty_resolution_merges_with_a_late_commit(clone_env):
 
   assert pu.continue_platform_overlay_update(platform) == "updated"
   assert _overlay_subjects(platform, target) == [
-    "Reconcile local platform source with reviewed upstream",
+    "late commit",
   ]
   assert _git(platform, "show", "HEAD:backend/app/late.py").stdout == "LATE = True\n"
   assert "LINE_A = 'RESOLVED'" in (platform / "backend/app/main.py").read_text()
@@ -2121,7 +2275,7 @@ def test_a_multi_commit_unit_that_landed_as_one_review_is_dropped(clone_env):
   assert res.status == "updated", res
   assert res.overlay["mode"] == "net"
   assert _overlay_subjects(platform, target) == [
-    "Reconcile local platform source with reviewed upstream",
+    "keep",
   ]
   assert (platform / "backend/app/bar.py").read_text() == "VALUE = 'keep'\n"
   assert (platform / "backend/app/foo.py").read_text() == "VALUE = 'release'\n"
@@ -2149,7 +2303,7 @@ def test_a_whitespace_different_change_is_not_mistaken_for_the_review(clone_env)
   assert res.status == "updated", res
   assert res.overlay["mode"] == "net"
   assert _overlay_subjects(platform, target) == [
-    "Reconcile local platform source with reviewed upstream",
+    "respaced",
   ]
   assert "LINE_A =  'X'" in (platform / "backend/app/main.py").read_text()
 
@@ -2305,7 +2459,7 @@ def test_check_for_updates_fetches_then_reports_available(clone_env):
   ).stdout.strip()
   assert status["installed_release_sha"] == installed
   assert status["recorded_upstream_sha"] == installed
-  # This field is deliberately about releases stacked behind a conflict, not
+  # This field is about releases stacked behind an in-flight update, not
   # ordinary update availability. ``available`` is the ordinary signal.
   assert status["newer_updates_available"] is False
   # A check only advances remote-tracking refs — the served tree is NOT mutated.
@@ -2532,6 +2686,7 @@ def _make_hook_repo(tmp_path: Path, *, complete: bool = True) -> Path:
   (scripts / "check-frontend-deps.mjs").write_text(
     "#!/usr/bin/env node\n// committed helper\n"
   )
+  (scripts / "wt-npm.sh").write_text("#!/bin/sh\n# committed runner\n")
   if complete:
     (scripts / "githooks" / "pre-push").write_text(
       "#!/bin/sh\necho committed-pre-push\n"
@@ -2566,6 +2721,8 @@ def test_hook_refresh_uses_only_committed_allowlisted_sources(tmp_path):
   assert (hooks / "check-frontend-deps.mjs").read_text() == (
     "#!/usr/bin/env node\n// committed helper\n"
   )
+  assert (hooks / "wt-npm.sh").read_text() == "#!/bin/sh\n# committed runner\n"
+  assert (hooks / "wt-npm.sh").stat().st_mode & 0o777 == 0o755
   assert not (hooks / "post-checkout").exists()
   assert (hooks / "pre-commit").stat().st_mode & 0o777 == 0o755
   assert (hooks / "pre-push").stat().st_mode & 0o777 == 0o755
@@ -2869,7 +3026,7 @@ def test_platform_conflict_resolver_message_points_at_the_parked_worktree():
   )
 
   assert parked["worktree"] in content
-  assert "continue_platform_overlay_update" in content
+  assert "/api/platform/overlay-finish" in content
   assert "final local source" in content
   assert "all marked files together" in content
   assert "merge --no-ff" not in content
@@ -2880,6 +3037,121 @@ def test_platform_conflict_resolver_message_points_at_the_parked_worktree():
   assert "without touching the live checkout" in content
   assert "merged back after it boots" in content
   assert "A plain restart never swaps in an update that needs a new image" in content
+
+
+@pytest.fixture
+def parked_resolution():
+  return {
+    "mode": "net",
+    "worktree": "/data/platform/.git/mobius-overlay-candidate",
+    "served": "c" * 40, "pre": "d" * 40, "stage": "committed",
+    "base": "b" * 40, "right": "a" * 40,
+    "paths": ["backend/app/main.py"],
+  }
+
+
+def test_resolver_omits_two_sided_review_for_a_flag_without_snapshots(
+  parked_resolution,
+):
+  parked = {
+    key: value for key, value in parked_resolution.items()
+    if key not in {"base", "right", "pre"}
+  }
+  content = pu._platform_conflict_resolver_message("e" * 40, [], parked)
+
+  assert "/api/platform/overlay-finish" in content
+  assert "git diff --cached" not in content
+  # Without the fixed snapshots the single-candidate guidance stays, but it
+  # still keeps both sides' tests rather than those of a winning side.
+  assert "including both sides' tests" in content
+  assert "tests belong with the side" not in content
+  assert "Stage the resolved files" in content
+
+
+@pytest.mark.parametrize("stage", ["committed", "working"])
+@pytest.mark.parametrize("replay", [False, True])
+def test_resolver_reviews_both_exact_inputs_including_saved_working_edits(
+  parked_resolution, stage, replay,
+):
+  parked = {**parked_resolution, "stage": stage, "replay": replay}
+  source = parked["pre"] if stage == "working" else parked["served"]
+  content = pu._platform_conflict_resolver_message("e" * 40, [], parked)
+
+  assert f"git diff {parked['base']} {source} --" in content
+  assert f"git diff {parked['base']} {parked['right']} --" in content
+  assert f"git diff --cached {source} --" in content
+  assert f"git diff --cached {parked['right']} --" in content
+  assert "PR status is not evidence" in content
+  assert "tests from both input snapshots" in content
+  assert "ask the owner about genuinely incompatible behavior" in content
+  assert "tests belong with the side" not in content
+
+
+def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
+  """Selecting a whole side (including its tests) looks green in that side's
+  diff. The other frozen input reveals the lost contract even after fetching
+  a newer release which contains the local feature."""
+  origin, platform = clone_env
+  code = "backend/app/foo.py"
+  local_test = "backend/tests/test_native_steering.py"
+  incoming_test = "backend/tests/test_incoming_guard.py"
+  local_contract = "from app.foo import VALUE\nassert VALUE[0] == 'native'\n"
+  incoming_contract = "from app.foo import VALUE\nassert VALUE[1] is True\n"
+  source = _local_commit(platform, edits={
+    code: "VALUE = ('native', False)\n", local_test: local_contract,
+  })
+  target = _advance_origin(origin, edits={
+    code: "VALUE = ('interrupt', True)\n", incoming_test: incoming_contract,
+  })
+  result = pu.reconcile_clone(platform)
+  assert result.status == "conflict"
+  candidate = Path(result.overlay["worktree"])
+  message = pu._platform_conflict_resolver_message(
+    target, result.conflict_paths, result.overlay,
+  )
+  commands = [part.split() for part in message.split("`")
+              if part.startswith("git diff ")]
+  assert len(commands) == 4
+
+  # The next release is now published; it must not replace either review input.
+  newer = _advance_origin(origin, edits={
+    code: "VALUE = ('native', True)\n", local_test: local_contract,
+  })
+  pu._fetch(platform)
+  assert newer not in message
+  for command, contract in zip(commands[:2], (local_contract, incoming_contract)):
+    diff = _git(candidate, *command[1:]).stdout
+    assert contract.strip() in diff.replace("+", "")
+
+  # Choosing upstream loses native steering AND the test that would catch it.
+  _git(candidate, "read-tree", "--reset", "-u", target)
+  local_diff = _git(candidate, *commands[2][1:]).stdout
+  assert "-assert VALUE[0] == 'native'" in local_diff
+  assert "deleted file mode" in local_diff
+  assert _git(candidate, *commands[3][1:]).stdout == ""
+
+  # Choosing local instead loses the incoming protection and its test.
+  _git(candidate, "read-tree", "--reset", "-u", source)
+  incoming_diff = _git(candidate, *commands[3][1:]).stdout
+  assert "-assert VALUE[1] is True" in incoming_diff
+  assert "deleted file mode" in incoming_diff
+  assert _git(candidate, *commands[2][1:]).stdout == ""
+
+  # One implementation can satisfy both contracts, without chasing newer.
+  (candidate / code).write_text("VALUE = ('native', True)\n")
+  (candidate / incoming_test).write_text(incoming_contract)
+  _git(candidate, "add", code, incoming_test)
+  for command in commands[2:]:
+    assert "deleted file mode" not in _git(candidate, *command[1:]).stdout
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert pu.read_prepared_update()["target"] == target
+  assert _served_sha(platform) == source
+  assert _finish_prepared(platform) == "replayed"
+  namespace = {}
+  exec((platform / code).read_text(), namespace)
+  for path in (local_test, incoming_test):
+    contract = (platform / path).read_text().split("\n", 1)[1]
+    exec(contract, namespace)
 
 
 def test_status_restart_needed_when_disk_head_changed_after_boot(clone_env):
@@ -3560,7 +3832,10 @@ def test_status_owes_no_image_for_a_local_edit_to_an_image_input(
   pu.SERVING_SOURCE_FILE.write_text("platform\n")
   pu.SERVING_SHA_FILE.write_text(official + "\n")
   monkeypatch.setattr(pu, "_build_info", lambda: {
-    "image_inputs": {path: hashlib.sha256(baked.encode()).hexdigest()},
+    "image_inputs": {
+      **_image_boot_input_hashes(platform, official),
+      path: hashlib.sha256(baked.encode()).hexdigest(),
+    },
   })
 
   _local_commit(platform, edits={path: "local customization\n"})
@@ -3592,7 +3867,10 @@ def test_status_owes_the_image_of_a_contained_release_past_a_stale_marker(
   _git(platform, "merge", "-q", "--ff-only", release_a)
   _git(platform, "branch", "-f", "upstream", release_a)
   monkeypatch.setattr(pu, "_build_info", lambda: {
-    "image_inputs": {path: hashlib.sha256(b"release a\n").hexdigest()},
+    "image_inputs": {
+      **_image_boot_input_hashes(platform, release_a),
+      path: hashlib.sha256(b"release a\n").hexdigest(),
+    },
   })
   pu.SERVING_SOURCE_FILE.write_text("platform\n")
   pu.SERVING_SHA_FILE.write_text(release_a + "\n")
@@ -3631,7 +3909,10 @@ def test_damaged_deployed_runtime_stays_owed_even_when_the_release_matches(
   official = _local_commit(platform, edits={path: "image\n"})
   _git(platform, "branch", "-f", "upstream", official)
   monkeypatch.setattr(pu, "_build_info", lambda: {
-    "image_inputs": {path: hashlib.sha256(b"image\n").hexdigest()},
+    "image_inputs": {
+      **_image_boot_input_hashes(platform, official),
+      path: hashlib.sha256(b"image\n").hexdigest(),
+    },
   })
   deployed = tmp_path / "deployed-runtime"
   deployed.mkdir()
@@ -3685,7 +3966,10 @@ def test_source_only_update_keeping_a_local_dockerfile_needs_no_image(
   _git(platform, "merge", "-q", "--ff-only", official)
   _git(platform, "branch", "-f", "upstream", official)
   monkeypatch.setattr(pu, "_build_info", lambda: {
-    "image_inputs": {"Dockerfile": hashlib.sha256(b"FROM official\n").hexdigest()},
+    "image_inputs": {
+      **_image_boot_input_hashes(platform, official),
+      "Dockerfile": hashlib.sha256(b"FROM official\n").hexdigest(),
+    },
   })
   _local_commit(platform, edits={"Dockerfile": "FROM official\nRUN local\n"})
   current = _served_sha(platform)
@@ -3787,6 +4071,160 @@ def test_boot_retires_compatible_host_paths_but_preserves_required_migrations(
       assert marker["paths"] == expected
     else:
       assert marker is None
+
+
+def test_host_certified_helper_retires_the_helper_migration_from_status(
+  clone_env, monkeypatch,
+):
+  """Boot keeps the helper migration owed because the container cannot do
+  host work, but the host's certified helper protocol is the proof that it
+  was done: status then stops asking for host maintenance."""
+  from app import deployment_control
+
+  monkeypatch.setattr(platform_activation, "deployment_kind", lambda: "self_hosted")
+  _, platform = clone_env
+  pu._write_activation_marker(
+    _served_sha(platform), ["deployment/self-hosted-helper.required"],
+  )
+  certified = []
+  monkeypatch.setattr(
+    deployment_control, "host_helper_meets_release",
+    lambda release=None, repo=None: bool(certified),
+  )
+  assert pu.platform_status(platform)["activation"]["level"] == "host_maintenance"
+
+  certified.append(True)
+  status = pu.platform_status(platform)
+  assert status["activation"]["level"] == "live"
+  assert status["state"] != pu.PlatformUpdateState.ACTIVATION_NEEDED.value
+  # The marker keeps the requirement: a later helper downgrade owes it again.
+  assert pu._read_activation_marker()["paths"] == ["deployment/self-hosted-helper.required"]
+
+
+def test_review_asks_the_host_about_the_exact_incoming_release(
+  clone_env, monkeypatch,
+):
+  """The review of a release that raises the helper requirement keeps host
+  maintenance unless the host certified a helper for that exact release."""
+  from app import deployment_control
+
+  monkeypatch.setattr(platform_activation, "deployment_kind", lambda: "self_hosted")
+  origin, platform = clone_env
+  before = _served_sha(platform)
+  _advance_origin(
+    origin, edits={"deployment/self-hosted-helper.required": "99\n"},
+    msg="raise the helper protocol",
+  )
+  _git(platform, "fetch", "-q", "origin")
+  target = _git(platform, "rev-parse", "origin/main").stdout.strip()
+  asked = []
+  certified_for = set()
+
+  def meets(release=None, repo=None):
+    asked.append((release, repo))
+    return release in certified_for
+
+  monkeypatch.setattr(deployment_control, "host_helper_meets_release", meets)
+  impact = pu._incoming_activation_impact(platform, before, target, read_host=True)
+  assert impact["level"] == "host_maintenance"
+  assert asked == [(target, platform)]
+
+  certified_for.add(target)
+  assert pu._incoming_activation_impact(
+    platform, before, target, read_host=True,
+  )["level"] != "host_maintenance"
+
+
+def test_rebuild_request_and_finish_review_use_the_host_certification(
+  clone_env, monkeypatch,
+):
+  """The reviewed rebuild request, the finish review of a prepared update and
+  the Apply response judge a helper-raising release by the evidence the owner
+  reviewed: a certified host leaves only the image replacement, so dispatch is
+  not refused as external activation. The marker still records the work."""
+  from app import deployment_control
+
+  monkeypatch.setattr(platform_activation, "deployment_kind", lambda: "self_hosted")
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  marker = "deployment/self-hosted-helper.required"
+  target = _advance_origin(origin, edits={
+    "Dockerfile": "FROM official-new\n", marker: "99\n",
+  })
+  _git(platform, "fetch", "origin")
+  certified = []
+  monkeypatch.setattr(
+    deployment_control, "host_helper_meets_release",
+    lambda release=None, repo=None: bool(certified),
+  )
+
+  def reviewed():
+    preview = pu.platform_update_preview(platform, target_sha=target)
+    return pu.reviewed_container_rebuild_plan(
+      repo=platform, plan_id=preview["plan_id"], current_sha=current,
+      target_sha=target, image_digest=None,
+    )
+
+  def finish_review():
+    record = {
+      "state": "prepared", "snapshot": current, "prepared": target,
+      "target": target, "image_digest": None, "requires_image": True,
+      "local_tests": None,
+    }
+    with monkeypatch.context() as m:
+      m.setattr(pu, "read_prepared_update", lambda: record)
+      return pu.prepared_update_preview(platform)["activation"]
+
+  plan = reviewed()
+  assert platform_activation.requires_agent_activation(plan["activation"])
+  assert "host_maintenance" in finish_review()["required_actions"]
+
+  certified.append(True)
+  plan = reviewed()
+  assert plan["activation"]["required_actions"] == ["image_rebuild"]
+  assert plan["incoming_activation"]["required_actions"] == ["image_rebuild"]
+  assert not platform_activation.requires_agent_activation(plan["activation"])
+  assert finish_review()["required_actions"] == ["image_rebuild"]
+
+  # The Apply response discounts certified host work; the marker keeps it.
+  pu.SERVING_SOURCE_FILE.write_text("platform\n")
+  pu.SERVING_SHA_FILE.write_text(current + "\n")
+  head = _local_commit(platform, edits={marker: "99\n"})
+  impact = pu._record_update_activation(platform, head, current, read_host=True)
+  assert "host_maintenance" not in impact["required_actions"]
+  assert marker in pu._read_activation_marker()["paths"]
+
+
+def test_boot_and_record_paths_never_read_host_helper_evidence(
+  clone_env, monkeypatch,
+):
+  """Boot runs the record/finalize path from the image's boot closure, which
+  does not include deployment_control. Those paths keep recording the helper
+  requirement and never ask the host; only status and reviews do."""
+  monkeypatch.setattr(platform_activation, "deployment_kind", lambda: "self_hosted")
+  _, platform = clone_env
+  served = _served_sha(platform)
+  pu.SERVING_SOURCE_FILE.write_text("platform\n")
+  pu.SERVING_SHA_FILE.write_text(served + "\n")
+  head = _local_commit(
+    platform, edits={"deployment/self-hosted-helper.required": "99\n"},
+  )
+
+  def must_not_read_host(*_args, **_kwargs):
+    raise AssertionError("a boot/record path read host helper evidence")
+
+  monkeypatch.setattr(pu, "_without_certified_host_helper", must_not_read_host)
+  marker = "deployment/self-hosted-helper.required"
+  recorded = pu._record_update_activation(platform, head, served)
+  assert recorded["level"] == "host_maintenance"
+  assert marker in pu._read_activation_marker()["paths"]
+  assert pu._owed_activation(platform, served, head)["level"] == "host_maintenance"
+  assert pu._incoming_activation_impact(platform, served, head)["level"] == "host_maintenance"
+  pu._complete_boot_activation(platform)
+  assert pu._read_activation_marker()["paths"] == [marker]
+  # Status is the owner-facing reader and does ask.
+  with pytest.raises(AssertionError, match="read host helper evidence"):
+    pu.platform_status(platform)
 
 
 def test_boot_rebuild_retires_only_upstream_covered_image_paths(
@@ -4168,6 +4606,42 @@ def test_next_reconcile_retires_progress_from_dead_process(clone_env):
     pu._UPDATE_PROGRESS.update(original)
 
 
+def test_progress_read_retires_an_apply_cut_off_by_restart(clone_env):
+  _, platform = clone_env
+  original = dict(pu._UPDATE_PROGRESS)
+  try:
+    pu._set_update_progress(
+      pu.PlatformUpdatePhase.TESTING,
+      plan_id="b" * 64, target_sha=_served_sha(platform), active=True,
+    )
+
+    # No reconcile holds the lock, so no process can still own this record.
+    recovered = pu.current_update_progress()
+
+    assert recovered["active"] is False
+    assert recovered["phase"] == pu.PlatformUpdatePhase.FAILED.value
+    assert recovered["error"].startswith("Möbius restarted before this update finished")
+  finally:
+    pu._UPDATE_PROGRESS.update(original)
+
+
+def test_progress_read_keeps_a_running_apply_active(clone_env):
+  _, platform = clone_env
+  original = dict(pu._UPDATE_PROGRESS)
+  try:
+    with pu._reconcile_flock():
+      pu._set_update_progress(
+        pu.PlatformUpdatePhase.TESTING,
+        plan_id="c" * 64, target_sha=_served_sha(platform), active=True,
+      )
+      current = pu.current_update_progress()
+
+    assert current["active"] is True
+    assert current["phase"] == pu.PlatformUpdatePhase.TESTING.value
+  finally:
+    pu._UPDATE_PROGRESS.update(original)
+
+
 @pytest.mark.asyncio
 async def test_live_apply_progress_survives_its_own_reconcile_lock(clone_env):
   _, platform = clone_env
@@ -4301,6 +4775,7 @@ def test_update_preview_accepts_target_dependencies_already_in_running_image(
     ).hexdigest()
     for path in pu._PYTHON_DEPENDENCY_INPUTS
   }
+  image_inputs.update(_image_boot_input_hashes(platform, target))
   monkeypatch.setattr(pu, "_build_info", lambda: {"image_inputs": image_inputs})
 
   preview = pu.platform_update_preview(platform, target_sha=target)
@@ -4337,6 +4812,7 @@ def test_target_dependency_proof_fails_closed_for_incomplete_provenance(
     ).hexdigest()
     for path in pu._PYTHON_DEPENDENCY_INPUTS
   }
+  image_inputs.update(_image_boot_input_hashes(platform, target))
   if provenance == "missing":
     image_inputs.pop("backend/requirements.txt")
   elif provenance == "malformed":
@@ -4385,6 +4861,7 @@ def _lock_only_update(clone_env, target_lock: str):
     ).hexdigest()
     for path in pu._PYTHON_DEPENDENCY_INPUTS
   }
+  image_inputs.update(_image_boot_input_hashes(platform, base))
   return platform, base, target, image_inputs
 
 
@@ -4432,7 +4909,7 @@ def test_hash_only_lock_update_needs_no_image_from_preview_to_boot(
   assert pu.swap_in_prepared_update(cutover=True, repo=platform) is True
   pu.settle_prepared_update_for_this_image(platform)
   assert pu.recorded_upstream_sha(platform) == target
-  assert pu.release_packages_missing_from_image(platform) is None
+  assert _official_newer_gap(platform) is None
   assert pu.image_input_drift(platform) == []
 
 
@@ -4458,8 +4935,77 @@ def test_lock_update_the_image_may_not_install_still_needs_an_image(
   # Served on the old image anyway, the release is refused and reported.
   _git(platform, "merge", "-q", "--ff-only", target)
   pu._set_upstream(platform, target)
-  assert "newer release" in pu.release_packages_missing_from_image(platform)
+  assert "newer release" in _official_newer_gap(platform)
   assert pu.image_input_drift(platform) == ["backend/requirements.lock"]
+
+
+def _official_newer_gap(repo: Path, image: str | None = None) -> str | None:
+  """What an image without ``check-packages`` refuses at boot: any gap with an
+  input from a newer official release (``restart_util.image_package_verdict``)."""
+  gap = pu.python_package_gap(repo, image)
+  return pu.describe_package_gap(gap) if gap and gap["origin"] == "official_newer" else None
+
+
+def _shallow_seed_at(tmp_path, origin, sha: str) -> Path:
+  """A served checkout as an image seeds it: one commit deep, nothing fetched
+  since, so it holds neither a newer image's commit nor its history."""
+  seed = tmp_path / f"seed-{sha[:8]}"
+  _git(tmp_path, "init", "-q", str(seed))
+  _git(seed, "fetch", "-q", "--depth", "1", f"file://{origin}", sha)
+  _git(seed, "checkout", "-q", "-B", "main", "FETCH_HEAD")
+  _git(seed, "update-ref", "refs/remotes/origin/main", sha)
+  _git(seed, "branch", "-f", "upstream", sha)
+  return seed
+
+
+def _image_built_from(monkeypatch, tmp_path, platform, sha: str) -> None:
+  """Run as the image built from ``sha``: its package inputs and lineage."""
+  monkeypatch.setattr(pu, "_build_info", lambda: {
+    "sha": sha,
+    "image_inputs": {
+      path: hashlib.sha256(
+        _git(platform, "show", f"{sha}:{path}").stdout.encode(),
+      ).hexdigest()
+      for path in pu._PYTHON_DEPENDENCY_INPUTS
+    },
+  })
+  lineage = tmp_path / f"lineage-{sha[:8]}"
+  lineage.write_text(_git(platform, "rev-list", sha).stdout)
+  monkeypatch.setenv("MOBIUS_IMAGE_LINEAGE_PATH", str(lineage))
+
+
+def test_container_only_upgrade_across_a_package_release_boots_on_a_shallow_seed(
+  clone_env, monkeypatch, tmp_path,
+):
+  """A newer image under its older release's source is a container-only
+  upgrade, even when the checkout never fetched the image's commit."""
+  origin, _ = clone_env
+  platform, base, target, _ = _lock_only_update(
+    clone_env, _IMAGE_LOCK.replace("package-a==1", "package-a==2"),
+  )
+  seed = _shallow_seed_at(tmp_path, origin, base)
+  _image_built_from(monkeypatch, tmp_path, platform, target)
+
+  assert _official_newer_gap(seed, target) is None
+
+  # Without the image's recorded lineage the seed cannot order the two.
+  monkeypatch.setenv("MOBIUS_IMAGE_LINEAGE_PATH", str(tmp_path / "absent"))
+  assert "newer release" in _official_newer_gap(seed, target)
+
+
+def test_image_rollback_under_a_newer_package_release_is_still_refused(
+  clone_env, monkeypatch, tmp_path,
+):
+  """The lineage proves only ancestry: an older image never serves source
+  from a release it does not descend from."""
+  origin, _ = clone_env
+  platform, base, target, _ = _lock_only_update(
+    clone_env, _IMAGE_LOCK.replace("package-a==1", "package-a==2"),
+  )
+  seed = _shallow_seed_at(tmp_path, origin, target)
+  _image_built_from(monkeypatch, tmp_path, platform, base)
+
+  assert "newer release" in _official_newer_gap(seed, base)
 
 
 @pytest.mark.asyncio
@@ -4507,6 +5053,7 @@ async def test_source_apply_uses_target_dependency_proof_from_running_image(
     ).hexdigest()
     for path in pu._PYTHON_DEPENDENCY_INPUTS
   }
+  image_inputs.update(_image_boot_input_hashes(platform, target))
   monkeypatch.setattr(pu, "_build_info", lambda: {"image_inputs": image_inputs})
 
   preview = pu.platform_update_preview(platform, target_sha=target)
@@ -4565,6 +5112,61 @@ def test_update_preview_excludes_local_edits(clone_env):
   assert "LINE_C = 333" in preview["diff"]  # upstream change is shown
   assert "LINE_A = 111" not in preview["diff"]  # local edit is excluded
   assert preview["conflict_paths"] == []
+
+
+def test_update_preview_files_use_proven_equivalence_base_not_old_git_base(clone_env):
+  """A reviewed contribution already present locally is not a new file change."""
+  origin, platform = clone_env
+  base = _served_sha(platform)
+  shared = _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'SHARED REVIEW'")
+  reviewed = _local_commit(platform, edits={"backend/app/main.py": shared})
+  diff = app_git._canonical_diff(platform, base, reviewed)
+  assert diff is not None
+  digest = hashlib.sha256(diff).hexdigest()
+  assert app_git.record_pending_equivalent_change(
+    platform, base_sha=base, head_sha=reviewed, source_sha=reviewed,
+    diff_sha256=digest, contribution_id="preview-equivalent-change",
+  )
+  landed_target = _advance_origin(
+    origin, edits={"backend/app/main.py": shared}, msg="squash reviewed change",
+  )
+  target = _advance_origin(
+    origin, edits={"backend/app/foo.py": "VALUE = 'new release'\n"},
+    msg="new release file",
+  )
+  assert app_git.mark_equivalent_change_landed(
+    platform, digest, upstream_sha=landed_target,
+  )
+  pu._fetch(platform)
+
+  preview = pu.platform_update_preview(platform)
+
+  assert preview["target_sha"] == target
+  assert preview["plan_id"] == pu._update_plan_id(reviewed, target)
+  assert preview["total_commits"] == 2  # History still starts at Git's base.
+  assert [file["path"] for file in preview["files"]] == ["backend/app/foo.py"]
+  assert "new release" in preview["diff"]
+  assert "SHARED REVIEW" not in preview["diff"]
+  assert preview["conflict_paths"] == []
+
+
+def test_update_preview_without_equivalence_keeps_plain_base_diff(clone_env):
+  origin, platform = clone_env
+  base = _served_sha(platform)
+  target = _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_C = 3", "LINE_C = 300"),
+    "backend/app/foo.py": "VALUE = 'new release'\n",
+  })
+  pu._fetch(platform)
+
+  preview = pu.platform_update_preview(platform)
+
+  assert preview["target_sha"] == target
+  assert {file["path"] for file in preview["files"]} == {
+    "backend/app/main.py", "backend/app/foo.py",
+  }
+  assert preview["diff"] == _git(platform, "diff", f"{base}..{target}").stdout
+  assert preview["total_commits"] == 1
 
 
 def test_update_preview_predicts_the_apply_conflict_without_touching_the_checkout(
@@ -4704,7 +5306,7 @@ async def test_apply_installs_exact_preview_target_without_refetching_moving_ori
 
 @pytest.mark.asyncio
 async def test_cancelled_apply_finishes_its_admitted_transaction(
-  monkeypatch, clone_env,
+  monkeypatch, clone_env, caplog,
 ):
   origin, platform = clone_env
   reviewed = _advance_origin(
@@ -4744,6 +5346,52 @@ async def test_cancelled_apply_finishes_its_admitted_transaction(
   progress = pu.platform_update_progress()
   assert progress["active"] is False
   assert progress["phase"] == pu.PlatformUpdatePhase.COMPLETE.value
+  # The lost client is the one fact progress cannot show afterwards.
+  assert "client disconnected" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_apply_reports_local_tests_as_their_own_logged_phase(
+  monkeypatch, clone_env, caplog,
+):
+  origin, platform = clone_env
+  _advance_origin(
+    origin,
+    edits={"backend/app/main.py":
+      _MAIN_PY.replace("LINE_C = 3", "LINE_C = 403")},
+  )
+  pu._fetch(platform)
+  preview = pu.platform_update_preview(platform)
+  phases = []
+  set_progress = pu._set_update_progress
+
+  def recorded_progress(phase, **kwargs):
+    phases.append(phase)
+    set_progress(phase, **kwargs)
+
+  monkeypatch.setattr(pu, "_set_update_progress", recorded_progress)
+  caplog.set_level(logging.INFO, logger="app.platform_update")
+
+  await pu.apply_platform_update(
+    SimpleNamespace(),
+    plan_id=preview["plan_id"],
+    current_sha=preview["current_sha"],
+    target_sha=preview["target_sha"],
+    repo=platform,
+  )
+
+  assert phases[-1] == pu.PlatformUpdatePhase.COMPLETE
+  testing = phases.index(pu.PlatformUpdatePhase.TESTING)
+  assert phases.index(pu.PlatformUpdatePhase.FINALIZING) > testing
+  # Every transition leaves a durable line naming how long the previous phase took.
+  plan = preview["plan_id"][:12]
+  transitions = [
+    record.getMessage() for record in caplog.records
+    if f"platform update {plan}" in record.getMessage()
+  ]
+  assert len(transitions) == len(phases)
+  assert "phase testing after" in "\n".join(transitions)
+  assert "platform update local tests for" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -4826,7 +5474,7 @@ async def test_apply_keeps_cross_process_lock_through_final_progress(
   # Keep its real flock and durable progress writes; isolate unrelated work so
   # bounded event waits contain a broken handshake, not a full update's runtime.
   monkeypatch.setattr(pu, "_reconcile_under_lock", reconciled)
-  monkeypatch.setattr(pu, "_record_update_activation", lambda *_args:
+  monkeypatch.setattr(pu, "_record_update_activation", lambda *_args, **_kw:
     platform_activation.classify_activation([]))
   monkeypatch.setattr(pu, "_refresh_git_hooks", lambda *_args: None)
   monkeypatch.setattr(pu, "_set_update_progress", paused_progress)
@@ -5037,6 +5685,244 @@ def test_frontend_touching_update_invalidates_the_build_stamp(clone_env, monkeyp
 
 
 # --- the running image compared with the served source -----------------------
+
+_LEGACY_BOOT_INPUTS = (
+  "backend/app/__init__.py", "backend/app/memory_observability.py",
+  "backend/app/platform_boot.py", "backend/app/platform_update.py",
+  "backend/app/platform_activation.py", "backend/app/app_git.py",
+  "backend/app/runtime_provenance.py", "backend/app/managed_paths.py",
+  "backend/app/config.py",
+)
+
+
+@pytest.fixture
+def legacy_baked_boot(clone_env, monkeypatch, tmp_path):
+  origin, platform = clone_env
+  inputs = {path: "BOOT_VERSION = 1\n" for path in _LEGACY_BOOT_INPUTS}
+  inputs["Dockerfile"] = "FROM python:3.12\n"
+  frozen = _advance_origin(origin, edits=inputs)
+  pu._fetch(platform)
+  _git(platform, "merge", "--ff-only", "origin/main")
+  _git(platform, "branch", "-f", "upstream", frozen)
+  baked_root = tmp_path / "platform-baked"
+  for path, content in inputs.items():
+    baked_path = baked_root / path
+    baked_path.parent.mkdir(parents=True, exist_ok=True)
+    baked_path.write_text(content)
+  # Existing images have a real input map, but these boot keys were not yet
+  # classified. Test actual frozen Git blobs, not matching checkout guesses.
+  info = {"sha": frozen, "image_inputs": {
+    "Dockerfile": hashlib.sha256(inputs["Dockerfile"].encode()).hexdigest(),
+  }}
+  monkeypatch.setattr(pu, "_build_info", lambda: info)
+  monkeypatch.setattr(pu, "BAKED_PLATFORM_REPO", baked_root, raising=False)
+  return origin, platform, baked_root, info
+
+
+@pytest.mark.parametrize("path", _LEGACY_BOOT_INPUTS)
+def test_legacy_baked_boot_hash_is_proved_from_frozen_image_bytes(legacy_baked_boot, path):
+  _, platform, baked_root, info = legacy_baked_boot
+  content = (baked_root / path).read_bytes()
+  assert pu._image_runs(platform, path, info["image_inputs"], content)
+  assert not pu._image_runs(platform, path, info["image_inputs"], b"BOOT_VERSION = 2\n")
+
+
+def test_legacy_boot_proof_is_shared_by_drift_and_activation_retirement(legacy_baked_boot):
+  _, platform, _, info = legacy_baked_boot
+  frozen = info["sha"]
+  path = "backend/app/platform_update.py"
+  assert pu.image_input_drift(platform) == []
+  assert pu._image_work_owed(platform, [path], frozen) == []
+  _local_commit(platform, edits={path: "BOOT_VERSION = 2\n"})
+  assert pu.image_input_drift(platform) == [path]
+  # An official image can retire the release input, not claim to run a local edit.
+  assert pu._image_work_owed(platform, [path], frozen) == []
+  assert pu._image_work_owed(platform, [path], _served_sha(platform)) == [path]
+
+
+def test_satisfied_boot_image_still_owes_served_restart(legacy_baked_boot, monkeypatch):
+  origin, platform, _, info = legacy_baked_boot
+  path = "backend/app/config.py"
+  frozen = info["sha"]
+  pu.SERVING_SOURCE_FILE.write_text("platform\n")
+  pu.SERVING_SHA_FILE.write_text(frozen + "\n")
+  head = _local_commit(platform, edits={path: "BOOT_VERSION = 2\n"})
+  assert pu._platform_activation_impact(platform)["required_actions"] == ["server_restart"]
+  assert pu._record_update_activation(platform, head, frozen)["required_actions"] == ["server_restart"]
+  assert path in pu._read_activation_marker()["paths"]
+  assert pu._owed_activation(platform, frozen, head, release=frozen)["required_actions"] == ["server_restart"]
+  monkeypatch.setattr(pu, "PLATFORM_REPO", platform)
+  assert platform_restart.pending_restart_paths() == [path]
+  release = _advance_origin(origin, edits={"release.txt": "next\n"})
+  pu._fetch(platform)
+  plan = pu.reviewed_container_rebuild_plan(
+    plan_id=pu._update_plan_id(head, release), current_sha=head,
+    target_sha=release, image_digest=None, repo=platform,
+  )
+  assert plan["activation"]["required_actions"] == ["server_restart"]
+
+
+def test_boot_image_drift_alone_does_not_owe_restart(legacy_baked_boot):
+  _, platform, _, _ = legacy_baked_boot
+  _local_commit(platform, edits={"backend/app/config.py": "BOOT_VERSION = 2\n"})
+  assert pu._platform_activation_impact(platform)["required_actions"] == []
+
+
+def test_unknown_boot_image_proof_does_not_claim_served_only_restart(
+  legacy_baked_boot, monkeypatch,
+):
+  _, platform, _, info = legacy_baked_boot
+  frozen = info.pop("sha")
+  pu.SERVING_SOURCE_FILE.write_text("platform\n")
+  pu.SERVING_SHA_FILE.write_text(frozen + "\n")
+  head = _local_commit(platform, edits={"backend/app/config.py": "BOOT_VERSION = 2\n"})
+  assert pu._platform_activation_impact(platform)["required_actions"] == ["image_rebuild"]
+  assert pu._owed_activation(platform, frozen, head, release=frozen)["required_actions"] == ["image_rebuild"]
+  monkeypatch.setattr(pu, "PLATFORM_REPO", platform)
+  assert platform_restart.pending_restart_paths() == []
+
+
+def test_official_boot_change_still_owes_image(legacy_baked_boot):
+  origin, platform, _, info = legacy_baked_boot
+  path = "backend/app/config.py"
+  target = _advance_origin(origin, edits={path: "BOOT_VERSION = 3\n"})
+  pu._fetch(platform)
+  assert pu._platform_activation_impact(
+    platform, served_to_head=[path], release=target,
+  )["required_actions"] == ["image_rebuild"]
+
+
+def test_pre_rule_release_boot_retires_served_boot_debt(legacy_baked_boot):
+  """Run a released image's actual classifier and retirement body (the #1660
+  release, from before baked boot modules were image work), then inspect
+  status through the served candidate. Candidate boot code is not the code
+  that the installed image executes."""
+  _, platform, _, info = legacy_baked_boot
+  path = "backend/app/config.py"
+  frozen = info["sha"]
+  pu.SERVING_SOURCE_FILE.write_text("platform\n")
+  pu.SERVING_SHA_FILE.write_text(frozen + "\n")
+  head = _local_commit(platform, edits={path: "BOOT_VERSION = 2\n"})
+  pu._record_update_activation(platform, head, frozen)
+  assert path in pu._read_activation_marker()["paths"]
+
+  exact = "2e3ffb264a6badf37de0315dd7e5a8b72802af1a"  # #1660
+  source_repo = Path(__file__).resolve().parents[2]
+  for relative in ("backend/app/platform_activation.py", "backend/app/platform_update.py"):
+    present = subprocess.run(
+      ["git", "cat-file", "-e", f"{exact}:{relative}"], cwd=source_repo,
+      capture_output=True, check=False,
+    )
+    if present.returncode != 0:
+      pytest.skip("the released image's source objects are absent from this checkout")
+  def frozen_source(relative):
+    return subprocess.run(
+      ["git", "show", f"{exact}:{relative}"], cwd=source_repo,
+      check=True, capture_output=True, text=True,
+    ).stdout
+
+  frozen_activation = ModuleType("_released_platform_activation")
+  sys.modules[frozen_activation.__name__] = frozen_activation
+  try:
+    exec(frozen_source("backend/app/platform_activation.py"), frozen_activation.__dict__)
+    assert frozen_activation.classify_activation([path])["required_actions"] == ["server_restart"]
+    source = frozen_source("backend/app/platform_update.py")
+    function = next(
+      node for node in ast.parse(source).body
+      if isinstance(node, ast.FunctionDef) and node.name == "_complete_boot_activation"
+    )
+    namespace = {
+      "Path": Path, "platform_activation": frozen_activation,
+      "_read_activation_marker": pu._read_activation_marker,
+      "_write_activation_marker": pu._write_activation_marker,
+      "RESTART_NEEDED_FLAG": pu.RESTART_NEEDED_FLAG,
+      "current_build_sha": lambda: frozen,
+      "_rev": pu._rev, "_is_ancestor": pu._is_ancestor,
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "released-boot", "exec"), namespace)
+    namespace["_complete_boot_activation"](platform)
+  finally:
+    sys.modules.pop(frozen_activation.__name__, None)
+  pu.SERVING_SHA_FILE.write_text(head + "\n")
+  assert pu._read_activation_marker() is None
+  assert pu.platform_status(platform)["activation"]["required_actions"] == []
+
+
+@pytest.mark.parametrize("image_record", ["legacy", "boot_hashes"])
+def test_restart_retires_served_boot_debt_under_the_image_classifier(
+  legacy_baked_boot, monkeypatch, image_record,
+):
+  """The image keeps a local boot-module edit as image work it can never run,
+  but the restart that loaded the served source settled the served half."""
+  _, platform, _, info = legacy_baked_boot
+  path = "backend/app/config.py"
+  frozen = info["sha"]
+  if image_record == "boot_hashes":
+    info["image_inputs"].update(_image_boot_input_hashes(platform, frozen))
+  pu.SERVING_SOURCE_FILE.write_text("platform\n")
+  pu.SERVING_SHA_FILE.write_text(frozen + "\n")
+  head = _local_commit(platform, edits={path: "BOOT_VERSION = 2\n"})
+  pu._record_update_activation(platform, head, frozen)
+  monkeypatch.setattr(pu, "current_build_sha", lambda: frozen)
+
+  pu._complete_boot_activation(platform)
+  pu.SERVING_SHA_FILE.write_text(head + "\n")
+
+  assert pu._read_activation_marker()["image_paths"] == []
+  assert pu.platform_status(platform)["activation"]["required_actions"] == []
+  monkeypatch.setattr(pu, "PLATFORM_REPO", platform)
+  assert platform_restart.pending_restart_paths() == []
+
+
+@pytest.mark.parametrize("missing", ["sha", "commit", "baked_file", "baked_matches_blob", "blob"])
+def test_legacy_boot_proof_refuses_missing_or_disagreeing_image_evidence(legacy_baked_boot, missing):
+  _, platform, baked_root, info = legacy_baked_boot
+  path = "backend/app/platform_boot.py"
+  content = (baked_root / path).read_bytes()
+  if missing == "sha":
+    info.pop("sha")
+  elif missing == "commit":
+    info["sha"] = "0" * 40
+  elif missing == "baked_file":
+    (baked_root / path).unlink()
+  elif missing == "baked_matches_blob":
+    (baked_root / path).write_bytes(b"unverified image bytes")
+  else:
+    info["sha"] = _git(platform, "rev-parse", "HEAD~1").stdout.strip()
+  assert not pu._image_runs(platform, path, info["image_inputs"], content)
+  assert not pu._image_runs(platform, path, info["image_inputs"], None)
+  assert pu._image_work_owed(platform, [path], _served_sha(platform)) == [path]
+
+
+@pytest.mark.parametrize("recorded", [None, "malformed", "0" * 64])
+def test_legacy_boot_proof_never_overrides_an_existing_recorded_input(legacy_baked_boot, recorded):
+  _, platform, baked_root, info = legacy_baked_boot
+  path = "backend/app/platform_boot.py"
+  info["image_inputs"][path] = recorded
+  assert not pu._image_runs(platform, path, info["image_inputs"], (baked_root / path).read_bytes())
+
+
+def test_legacy_boot_proof_does_not_infer_other_missing_image_inputs(legacy_baked_boot):
+  _, platform, baked_root, info = legacy_baked_boot
+  path = "Dockerfile"
+  info["image_inputs"].pop(path)
+  assert not pu._image_runs(platform, path, info["image_inputs"], (baked_root / path).read_bytes())
+  assert pu.image_input_drift(platform) is None  # No usable legacy input record.
+
+
+def test_reviewed_baked_boot_update_uses_existing_image_replacement_gate(legacy_baked_boot):
+  origin, platform, _, _ = legacy_baked_boot
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/platform_update.py": "BOOT_VERSION = 2\n"})
+  pu._fetch(platform)
+  preview = pu.platform_update_preview(platform, target_sha=target)
+  assert preview["activation"]["required_actions"] == ["image_rebuild"]
+  reviewed = pu.reviewed_container_rebuild_plan(
+    repo=platform, current_sha=current, target_sha=target,
+    image_digest=None, plan_id=preview["plan_id"],
+  )
+  assert reviewed["activation"]["required_actions"] == ["image_rebuild"]
+
 
 def test_image_input_drift_feeds_the_activation_state(clone_env, monkeypatch, tmp_path):
   _origin, platform = clone_env
@@ -6162,10 +7048,12 @@ def test_entrypoint_settles_guards_and_probes_before_any_served_code_runs():
   order = [
     0,
     branch.index("if ! _platform_boot guard 2>&1; then"),
-    branch.index("if _platform_import_probe; then"),
+    branch.index("if _platform_servable; then"),
     branch.index("elif _platform_boot revert"),
   ]
   assert order == sorted(order)
+  # Served means it imports and was not set aside for never finishing its start.
+  assert "_platform_import_probe && _platform_boot admit 2>&1" in script
   assert "reconcile_clone_sync" not in body
   assert "cd /app/platform-baked/backend" in script
 
@@ -6330,6 +7218,333 @@ def test_a_local_requirements_edit_does_not_hide_a_newer_release_lock(clone_env)
   _record_image_inputs(platform, old_lock)
   with pytest.raises(pu.BootTransactionError, match="newer release"):
     pu.settle_prepared_update_for_this_image(platform)
+
+
+def _image_behind_a_release_pin(platform: Path, origin: Path, monkeypatch, installed):
+  """The source took an official release's newer agent SDK pin, and the
+  running image installs an older one (or none)."""
+  _with_python_inputs(platform, origin)
+  old_image = _served_sha(platform)
+  old_lock = (platform / "backend/requirements.lock").read_bytes()
+  newer = _advance_origin(origin, edits={
+    "backend/requirements.lock": "fastapi==1\nclaude-agent-sdk==0.2.165\n",
+  })
+  pu._fetch(platform)
+  _git(platform, "merge", "-q", "--ff-only", newer)
+  pu._set_upstream(platform, newer)
+  _boot_image(old_image)
+  _record_image_inputs(platform, old_lock)
+  monkeypatch.setattr(pu, "_installed_version", {"fastapi": "1", **installed}.get)
+  return newer
+
+
+def test_package_gap_names_package_versions_and_fix_release(clone_env, monkeypatch):
+  origin, platform = clone_env
+  newer = _image_behind_a_release_pin(
+    platform, origin, monkeypatch, {"claude-agent-sdk": "0.2.161"},
+  )
+
+  gap = pu.python_package_gap(platform)
+
+  assert gap["packages"] == [{
+    "name": "claude-agent-sdk", "declared": "==0.2.165",
+    "installed": "0.2.161", "kind": "version", "origin": "official_newer",
+  }]
+  assert gap["origin"] == "official_newer" and gap["declared_by"] == newer
+  assert gap["fix"] == {"action": "replace_container", "target_sha": newer}
+  assert gap["blocking"] is False
+  reason = pu.describe_package_gap(gap)
+  assert "newer release" in reason
+  assert "claude-agent-sdk: source declares ==0.2.165, this image has 0.2.161" in reason
+  assert f"Replace the container with release {newer[:12]}" in reason
+
+
+def test_version_only_gap_warns_but_does_not_refuse_restart(clone_env, monkeypatch):
+  """The same source already runs on this image; refusing its boot would
+  leave the instance unable to restart even to load a fix."""
+  origin, platform = clone_env
+  _image_behind_a_release_pin(platform, origin, monkeypatch, {"claude-agent-sdk": "0.2.161"})
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+
+
+def test_missing_distribution_still_refuses(clone_env, monkeypatch):
+  origin, platform = clone_env
+  _image_behind_a_release_pin(platform, origin, monkeypatch, {})
+
+  assert pu.python_package_gap(platform)["blocking"] is True
+  with pytest.raises(
+    pu.BootTransactionError, match="claude-agent-sdk: source declares ==0.2.165, this image does not have it",
+  ):
+    pu.settle_prepared_update_for_this_image(platform)
+
+
+def test_a_local_missing_package_beside_an_official_version_bump_does_not_block(
+  clone_env, monkeypatch,
+):
+  """Each shortfall keeps its input's provenance: a distribution only a local
+  declaration adds never blocks, nor is it blamed on the official release."""
+  origin, platform = clone_env
+  newer = _image_behind_a_release_pin(
+    platform, origin, monkeypatch, {"claude-agent-sdk": "0.2.161"},
+  )
+  local = _local_commit(platform, edits={
+    "backend/requirements.txt": "fastapi\nlocally-added\n",
+  })
+
+  gap = pu.python_package_gap(platform)
+
+  assert {item["name"]: (item["kind"], item["origin"]) for item in gap["packages"]} == {
+    "claude-agent-sdk": ("version", "official_newer"),
+    "locally-added": ("missing", "local"),
+  }
+  assert gap["blocking"] is False
+  assert gap["fix"] == {"action": "replace_container", "target_sha": newer, "commit": local}
+  reason = pu.describe_package_gap(gap)
+  release_part, local_part = reason.split(" A local change ")
+  assert "claude-agent-sdk" in release_part and "locally-added" not in release_part
+  assert "locally-added" in local_part and f"Revert local commit {local[:12]}" in local_part
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+
+
+def test_a_local_package_gap_names_the_local_commit_and_never_refuses(clone_env, monkeypatch):
+  origin, platform = clone_env
+  _with_python_inputs(platform, origin)
+  image = _served_sha(platform)
+  image_lock = (platform / "backend/requirements.lock").read_bytes()
+  local = _local_commit(platform, edits={
+    "backend/requirements.lock": "fastapi==1\nlocally-added==1\n",
+  })
+  _boot_image(image)
+  _record_image_inputs(platform, image_lock)
+  monkeypatch.setattr(pu, "_installed_version", {"fastapi": "1"}.get)
+
+  gap = pu.python_package_gap(platform)
+
+  assert gap["origin"] == "local" and gap["blocking"] is False
+  assert gap["fix"] == {"action": "revert_local_declaration", "commit": local}
+  assert [item["kind"] for item in gap["packages"]] == ["missing"]
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+
+
+def test_status_reports_the_verdict_restart_admission_acts_on(clone_env, monkeypatch):
+  """Status and restart admission share ``restart_util.image_package_verdict``:
+  an image without ``check-packages`` refuses any official-newer gap, and one
+  with it answers for itself."""
+  from app import restart_util
+
+  origin, platform = clone_env
+  _image_behind_a_release_pin(platform, origin, monkeypatch, {"claude-agent-sdk": "0.2.161"})
+
+  blocker = pu.platform_status(platform)["restart_blocker"]
+  assert blocker["packages"][0]["name"] == "claude-agent-sdk"
+  assert blocker["blocking"] is True
+
+  baked = {**blocker, "blocking": False}
+  monkeypatch.setattr(restart_util, "image_boot_checks_packages", lambda: True)
+  monkeypatch.setattr(restart_util, "_baked_package_verdict", lambda root: (True, baked))
+  assert pu.platform_status(platform)["restart_blocker"] == baked
+
+
+def test_restart_blocker_is_recomputed_after_a_live_install(clone_env, monkeypatch, tmp_path):
+  """The cached verdict is keyed by installed distributions, so a live
+  ``pip install`` that closes the gap shows on the next status read."""
+  import site
+
+  from app import restart_util
+
+  _origin, platform = clone_env
+  site_dir = tmp_path / "site-packages"
+  site_dir.mkdir()
+  monkeypatch.setattr(site, "getsitepackages", lambda: [str(site_dir)])
+  monkeypatch.setattr(site, "getusersitepackages", lambda: str(tmp_path / "no-user-site"))
+  verdicts = []
+  monkeypatch.setattr(
+    restart_util, "image_package_verdict",
+    lambda root: verdicts.append(root) or (True, None, True),
+  )
+  pu._RESTART_BLOCKER_CACHE.clear()
+
+  pu.restart_blocker(platform)
+  pu.restart_blocker(platform)
+  assert len(verdicts) == 1
+
+  (site_dir / "claude_agent_sdk-0.2.165.dist-info").mkdir()
+  os.utime(site_dir, ns=(1, site_dir.stat().st_mtime_ns + 1))
+  pu.restart_blocker(platform)
+  assert len(verdicts) == 2
+
+
+def test_a_strict_stand_in_for_a_failed_image_check_is_not_kept(clone_env, monkeypatch):
+  """When the image's own check fails or times out, the strict rule stands
+  in for that read only briefly: the next read after it expires asks the
+  image again, as restart admission would, instead of showing the stand-in
+  until something else changes."""
+  from app import restart_util
+
+  origin, platform = clone_env
+  _image_behind_a_release_pin(platform, origin, monkeypatch, {"claude-agent-sdk": "0.2.161"})
+  answers = [None]
+  monkeypatch.setattr(restart_util, "image_boot_checks_packages", lambda: True)
+  monkeypatch.setattr(restart_util, "_baked_package_verdict", lambda root: answers[-1])
+  clock = [1000.0]
+  monkeypatch.setattr(pu.time, "monotonic", lambda: clock[0])
+  pu._RESTART_BLOCKER_CACHE.clear()
+
+  stand_in = pu.restart_blocker(platform)
+  assert stand_in["blocking"] is True  # the strict rule, for now
+  assert restart_util.image_package_verdict(platform).settled is False
+  answers.append((True, {**stand_in, "blocking": False}))
+  assert pu.restart_blocker(platform)["blocking"] is True  # still within its window
+
+  clock[0] += pu._UNSETTLED_BLOCKER_SECONDS
+  assert pu.restart_blocker(platform)["blocking"] is False
+  clock[0] += 3600
+  answers.append(None)
+  assert pu.restart_blocker(platform)["blocking"] is False  # a settled answer keeps
+
+
+def test_concurrent_status_reads_share_one_image_check(clone_env, monkeypatch):
+  """Status polls on a stale cache wait for the one running image check
+  instead of each starting its own subprocess."""
+  import threading
+
+  from app import restart_util
+
+  _origin, platform = clone_env
+  entered = threading.Event()
+  release = threading.Event()
+  calls = []
+
+  def slow_verdict(root):
+    calls.append(root)
+    entered.set()
+    release.wait(5)
+    return True, None, True
+
+  monkeypatch.setattr(restart_util, "image_package_verdict", slow_verdict)
+  pu._RESTART_BLOCKER_CACHE.clear()
+  readers = [threading.Thread(target=pu.restart_blocker, args=(platform,)) for _ in range(3)]
+  readers[0].start()
+  assert entered.wait(5)
+  for reader in readers[1:]:
+    reader.start()
+  release.set()
+  for reader in readers:
+    reader.join(5)
+
+  assert len(calls) == 1
+
+
+@pytest.mark.parametrize("declared,installed,kind", [
+  (">=3", "2", "version"),
+  (">=2", "2.1", None),
+  ("~=2.0", "2.9", None),
+  ("==2.*", "2.3", None),
+  ("==2.*", "3.0", "version"),
+  ("", "1", None),
+  ("==1", None, "missing"),
+  ("@https://example.invalid/pkg.whl", "1", "unsupported"),
+])
+def test_package_gap_judges_declarations_by_their_version_range(
+  clone_env, monkeypatch, declared, installed, kind,
+):
+  """A range, ``~=`` or wildcard is judged by what it admits; one this check
+  cannot judge is never assumed satisfied."""
+  _origin, platform = clone_env
+  _with_python_inputs(platform, _origin)
+  image = _served_sha(platform)
+  image_lock = (platform / "backend/requirements.lock").read_bytes()
+  _local_commit(platform, edits={"backend/requirements.lock": f"fastapi==1\npkg{declared}\n"})
+  _boot_image(image)
+  _record_image_inputs(platform, image_lock)
+  monkeypatch.setattr(pu, "_installed_version", {"fastapi": "1", "pkg": installed}.get)
+
+  gap = pu.python_package_gap(platform)
+
+  kinds = {item["name"]: item["kind"] for item in (gap or {}).get("packages", [])}
+  assert kinds.get("pkg") == kind
+
+
+def test_package_gap_holds_every_declaration_and_reports_unnamed_ones(
+  clone_env, monkeypatch,
+):
+  """Repeated declarations all constrain a package (a later ``Pkg<4`` cannot
+  drop ``pkg>=3``), and a dependency line naming no package is reported as
+  unverifiable rather than skipped."""
+  _origin, platform = clone_env
+  _with_python_inputs(platform, _origin)
+  image = _served_sha(platform)
+  image_lock = (platform / "backend/requirements.lock").read_bytes()
+  _local_commit(platform, edits={
+    "backend/requirements.lock": "fastapi==1\npkg>=3\nPkg<4\n-e ./local-package\n",
+  })
+  _boot_image(image)
+  _record_image_inputs(platform, image_lock)
+  monkeypatch.setattr(pu, "_installed_version", {"fastapi": "1", "pkg": "2"}.get)
+
+  gap = pu.python_package_gap(platform)
+
+  assert {item["name"]: (item["declared"], item["kind"]) for item in gap["packages"]} == {
+    "pkg": (">=3,<4", "version"),
+    "-e ./local-package": (None, "unsupported"),
+  }
+  reason = pu.describe_package_gap(gap)
+  assert "-e ./local-package: a declaration this check cannot verify" in reason
+  assert "pkg: source declares >=3,<4, this image has 2" in reason
+
+
+def test_package_gap_counts_only_declarations_for_this_interpreter(clone_env, monkeypatch):
+  """A marker excluding this interpreter declares nothing here: split pins
+  give the applicable one alone, and a package declared only for another
+  platform is not missing."""
+  _origin, platform = clone_env
+  _with_python_inputs(platform, _origin)
+  image = _served_sha(platform)
+  image_lock = (platform / "backend/requirements.lock").read_bytes()
+  here = f"{sys.version_info.major}.{sys.version_info.minor}"
+  _local_commit(platform, edits={"backend/requirements.lock": (
+    f"fastapi==1\npkg==1 ; python_version < '{here}'\n"
+    f"pkg==2 ; python_version >= '{here}' --hash=sha256:aa\n"
+    "elsewhere==1 ; sys_platform == 'no-such-platform'\n"
+    "repeated>=1\nrepeated<3 ; os_name == 'posix' or os_name != 'posix'\n"
+  )})
+  _boot_image(image)
+  _record_image_inputs(platform, image_lock)
+  monkeypatch.setattr(pu, "_installed_version", {"fastapi": "1", "pkg": "2", "repeated": "3"}.get)
+
+  gap = pu.python_package_gap(platform)
+
+  assert [(item["name"], item["declared"], item["kind"]) for item in gap["packages"]] == [
+    ("repeated", ">=1,<3", "version"),
+  ]
+
+
+def test_an_uncommitted_local_gap_says_to_revert_the_edit():
+  gap = {
+    "packages": [{"name": "pkg", "declared": "==2", "installed": None,
+                  "kind": "missing", "origin": "local"}],
+    "inputs": ["backend/requirements.lock"], "origin": "local", "declared_by": None,
+    "fix": {"action": "revert_local_declaration", "commit": None}, "blocking": False,
+  }
+
+  reason = pu.describe_package_gap(gap)
+
+  assert "Revert the uncommitted edit or wait for its release." in reason
+
+
+def test_a_gap_without_a_known_release_names_none():
+  gap = {
+    "packages": [{"name": "pkg", "declared": "==2", "installed": "1",
+                  "kind": "version", "origin": "official_newer"}],
+    "inputs": ["backend/requirements.lock"], "origin": "official_newer", "declared_by": None,
+    "fix": {"action": "replace_container", "target_sha": None}, "blocking": False,
+  }
+
+  reason = pu.describe_package_gap(gap)
+
+  assert "Replace the container with a release that includes them (Settings" in reason
+  assert "local commit" not in reason
 
 
 def test_the_boot_protocol_can_only_advance_with_a_new_image():
@@ -7850,7 +9065,26 @@ def test_update_rolls_back_when_it_breaks_a_local_edits_own_test(clone_env):
   origin, platform = clone_env
   _release_with_test_runner(origin, platform)
   pre = _local_commit(platform, edits=_LOCAL_VOICE, msg="local voice")
-  # Text-clean and import-clean: only running the local code shows the break.
+  # Text-clean, import-clean and every name still resolves: only running the
+  # local code shows the break.
+  _advance_origin(origin, edits={"backend/app/store.py": "MESSAGES = ['goodbye']\n"},
+                  msg="change store contents")
+
+  res = pu.reconcile_clone(platform)
+
+  assert res.status == "rolled_back"
+  assert _served_sha(platform) == pre
+  assert "test_last_reads_the_store" in pu._read_rolled_back_flag()["error"]
+  assert (platform / "backend/app/store.py").read_text() == _STORE_PY
+
+
+def test_update_rolls_back_when_a_local_edit_uses_a_name_the_release_moved(clone_env):
+  origin, platform = clone_env
+  _release_with_test_runner(origin, platform)
+  # No local tests: only reading the edited file shows the moved name.
+  pre = _local_commit(platform, edits={
+    "backend/app/voice.py": _LOCAL_VOICE["backend/app/voice.py"],
+  }, msg="local voice without tests")
   _advance_origin(origin, edits={"backend/app/store.py": "LEGACY = ['hello']\n"},
                   msg="rename store field")
 
@@ -7858,7 +9092,7 @@ def test_update_rolls_back_when_it_breaks_a_local_edits_own_test(clone_env):
 
   assert res.status == "rolled_back"
   assert _served_sha(platform) == pre
-  assert "test_last_reads_the_store" in pu._read_rolled_back_flag()["error"]
+  assert "backend/app/voice.py:3 uses app.store.MESSAGES" in pu._read_rolled_back_flag()["error"]
   assert (platform / "backend/app/store.py").read_text() == _STORE_PY
 
 
@@ -7912,7 +9146,7 @@ def test_reviewed_prepare_checks_local_tests_without_touching_served_checkout(cl
   _release_with_test_runner(origin, platform)
   pre = _local_commit(platform, edits=_LOCAL_VOICE, msg="local voice")
   target = _advance_origin(origin, edits={
-    "backend/app/store.py": "LEGACY = ['hello']\n" if breaks else _STORE_PY + "OTHER = 1\n",
+    "backend/app/store.py": "MESSAGES = ['goodbye']\n" if breaks else _STORE_PY + "OTHER = 1\n",
   })
   pu._fetch(platform)
   # A concurrent working edit is not part of the frozen reviewed snapshot.
@@ -7946,7 +9180,7 @@ def test_prepare_retains_limits_of_local_test_evidence(clone_env, monkeypatch, m
   if mode == "missing_runner":
     changes["scripts/wt-pytest.sh"] = "exit 78\n"
   elif mode == "collection":
-    changes["backend/app/store.py"] = "raise ImportError('no dependency')\n"
+    changes["backend/app/store.py"] = _STORE_PY + "raise ImportError('no dependency')\n"
     # Collection imports store; a collection error is not a failed test id.
     pre = _local_commit(platform, edits={
       "backend/tests/test_voice.py": "from app import store\n" + _LOCAL_VOICE["backend/tests/test_voice.py"],
@@ -7990,19 +9224,19 @@ def test_local_runner_requires_comparable_executed_test_ids(tmp_path, baseline, 
   tests.mkdir(parents=True)
   test = tests / "test_local.py"
   test.write_text(baseline)
-  before = lt.run(tmp_path, ["tests/test_local.py"])
+  before = lt.run(tmp_path, ["backend/tests/test_local.py"])
   test.write_text(candidate)
   # Avoid Python's same-second bytecode cache affecting this tiny fixture.
   import shutil
   shutil.rmtree(tests / "__pycache__", ignore_errors=True)
-  after = lt.run(tmp_path, ["tests/test_local.py"])
-  report = lt.compare(["tests/test_local.py"], before, after)
+  after = lt.run(tmp_path, ["backend/tests/test_local.py"])
+  report = lt.compare(["backend/tests/test_local.py"], before, after)
   assert report["status"] == expected
 
 
 def test_local_runner_rejects_missing_files_and_exit_report_disagreement(tmp_path):
   from app import local_change_tests as lt
-  assert lt.run(tmp_path, ["tests/missing.py"]).unavailable
+  assert lt.run(tmp_path, ["backend/tests/missing.py"]).unavailable
   report = tmp_path / "report.xml"
   report.write_text('<testsuite tests="1" failures="0" errors="0" skipped="0">'
                     '<testcase classname="tests.test_a" name="test_a"/></testsuite>')
@@ -8052,7 +9286,7 @@ def test_local_runner_timeout_kills_descendants_and_removes_runtime(tmp_path):
     'mktemp -d "$TMPDIR/runtime.XXXXXX" > runtime-path\n'
     'sleep 60 &\necho $! > child-pid\nwait\n'
   )
-  result = lt.run(tmp_path, ["tests/test_local.py"], timeout=1)
+  result = lt.run(tmp_path, ["backend/tests/test_local.py"], timeout=1)
   assert "timed out" in result.unavailable
   assert not Path((tmp_path / "runtime-path").read_text().strip()).exists()
   pid = int((tmp_path / "child-pid").read_text().strip())
@@ -8066,7 +9300,7 @@ def test_local_runner_unavailable_output_is_not_retained(tmp_path):
   (tmp_path / "backend/tests").mkdir(parents=True)
   (tmp_path / "backend/tests/test_local.py").touch()
   (tmp_path / "scripts/wt-pytest.sh").write_text('echo private-local-data; exit 78\n')
-  result = lt.run(tmp_path, ["tests/test_local.py"])
+  result = lt.run(tmp_path, ["backend/tests/test_local.py"])
   assert result.unavailable == "local tests produced no report (exit 78)"
 
 
@@ -8113,3 +9347,1513 @@ def test_image_activation_preserves_late_nested_repository_without_false_incoher
   assert _git(nested, "rev-parse", "HEAD").stdout == nested_head
   assert (nested / "owner.txt").read_text() == "independent owner work\n"
   assert (nested / "uncommitted.txt").read_text() == "do not discard\n"
+
+
+# --- Overlay units: identity across updates and retirement of merged PRs ----
+
+_FOO_DRAFT = "VALUE = 'draft'\n"
+_FOO_MERGED = "VALUE = 'merged'\n"
+
+
+def _unit_message(subject: str, unit: str, disposition: str = "local-only") -> str:
+  return app_git.overlay_message(subject, unit=unit, disposition=disposition)
+
+
+def _draft_pr_unit(platform: Path, origin: Path) -> str:
+  """A local draft marked for PR #77, unrelated local work, and a release that
+  merged a rewritten #77."""
+  _local_commit(platform, edits={"backend/app/foo.py": _FOO_DRAFT},
+                msg=_unit_message("Draft foo", "foo-draft", "pending-pr:#77"))
+  _local_commit(platform, edits={"backend/app/local.py": "LOCAL = 1\n"},
+                msg="local feature")
+  return _advance_origin(origin, edits={"backend/app/foo.py": _FOO_MERGED},
+                         msg="Rewrite foo (#77)")
+
+
+def test_diverged_update_emits_one_commit_per_unit_and_retires_a_merged_pr(clone_env):
+  origin, platform = clone_env
+  target = _draft_pr_unit(platform, origin)
+  pu._fetch(platform)
+  assert app_git.merge_refs(platform, "main", target).status == "conflict"
+  preview = pu.platform_update_preview(platform)
+  assert preview["conflict_paths"] == []
+  assert preview["retired_paths"] == [{
+    "path": "backend/app/foo.py", "pr": 77, "unit": "foo-draft", "proof": "pending-pr",
+  }]
+
+  res = pu.reconcile_clone(platform)
+
+  assert res.status == "updated", res
+  assert (platform / "backend/app/foo.py").read_text() == _FOO_MERGED
+  assert (platform / "backend/app/local.py").read_text() == "LOCAL = 1\n"
+  # The retired unit emits nothing; the other unit keeps its own commit.
+  assert _overlay_subjects(platform, target) == ["local feature"]
+  assert [item.path for item in res.reconciliation.retired_paths] == ["backend/app/foo.py"]
+  [pinned] = _retired_pins(platform)
+  assert pinned.endswith(f"-{target[:8]}")
+  assert _git(platform, "show", f"{pinned}:backend/app/foo.py").stdout == _FOO_DRAFT
+  assert pinned in pu.platform_status(platform)["recovery_refs"]
+
+
+def _retired_pins(platform: Path) -> list[str]:
+  return _git(
+    platform, "for-each-ref", "--format=%(refname)", f"{pu._SET_ASIDE_PREFIX}/retired-*",
+  ).stdout.split()
+
+
+def test_the_agent_repair_path_pins_the_copies_it_retires(clone_env):
+  origin, platform = clone_env
+  target = _draft_pr_unit(platform, origin)
+  pu._fetch(platform)
+  served = _served_sha(platform)
+  plan = _apply_plan(served, target, platform)
+  plan.pop("repo")
+
+  pu.park_update_for_agent(**plan, repo=platform)
+
+  [pinned] = _retired_pins(platform)
+  assert _git(platform, "rev-parse", pinned).stdout.strip() == served
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert _retired_pins(platform) == [pinned]
+
+
+def test_a_failed_prepare_pins_nothing_and_a_prepared_one_pins_once(
+  clone_env, monkeypatch,
+):
+  origin, platform = clone_env
+  target = _draft_pr_unit(platform, origin)
+  pu._fetch(platform)
+  served = _served_sha(platform)
+  plan = _apply_plan(served, target, platform)
+  plan.pop("repo")
+
+  with monkeypatch.context() as failing:
+    def broken(*_args, **_kwargs):
+      raise pu.PlatformUpdateError("local tests failed")
+    failing.setattr(pu, "_prepare", broken)
+    with pytest.raises(pu.PlatformUpdateError):
+      pu.prepare_reviewed_update(**plan, repo=platform)
+  assert _retired_pins(platform) == []
+
+  assert pu.prepare_reviewed_update(**plan, repo=platform)["state"] == "prepared"
+  [pinned] = _retired_pins(platform)
+  assert _git(platform, "show", f"{pinned}:backend/app/foo.py").stdout == _FOO_DRAFT
+
+
+def test_owner_choice_local_unit_is_never_retired_and_the_resolver_keeps_it(clone_env):
+  origin, platform = clone_env
+  _draft_pr_unit(platform, origin)
+  draft = _git(platform, "rev-parse", "main~1").stdout.strip()
+  app_git.mark_overlay_disposition(platform, draft, "owner-choice:local")
+
+  res = pu.reconcile_clone(platform)
+
+  assert res.status == "conflict" and res.conflict_paths == ["backend/app/foo.py"]
+  parked = pu._read_conflict_flag()["overlay"]
+  assert parked["units"] == {"backend/app/foo.py": "foo-draft"}
+  assert parked["unit_intent"]["foo-draft"]["disposition"] == "owner-choice:local"
+  assert "left" not in parked
+  message = pu._platform_conflict_resolver_message(res.target_sha, res.conflict_paths, parked)
+  assert (
+    "- `foo-draft` (Draft foo): backend/app/foo.py. "
+    "The owner chose to keep this local: preserve it."
+  ) in message
+
+
+def test_retired_copies_leave_only_the_residual_conflict_for_the_resolver(clone_env):
+  origin, platform = clone_env
+  _local_commit(platform, edits={"backend/app/foo.py": _FOO_DRAFT},
+                msg=_unit_message("Draft foo", "foo-draft", "pending-pr:#77"))
+  served = _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LOCAL'"),
+  }, msg="local line A")
+  target = _advance_origin(origin, edits={
+    "backend/app/foo.py": _FOO_MERGED,
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'UPSTREAM'"),
+  }, msg="Rewrite foo (#77)")
+  pu._fetch(platform)
+  assert sorted(app_git.merge_refs(platform, served, target).conflict_paths) == [
+    "backend/app/foo.py", "backend/app/main.py",
+  ]
+  # Review predicts exactly what Apply parks.
+  assert pu.platform_update_preview(platform)["conflict_paths"] == ["backend/app/main.py"]
+
+  res = pu.reconcile_clone(platform)
+
+  assert res.status == "conflict" and res.conflict_paths == ["backend/app/main.py"]
+  parked = pu._read_conflict_flag()["overlay"]
+  assert parked["served"] == served
+  assert _git(platform, "rev-parse", f"{parked['left']}^").stdout.strip() == served
+  assert parked["units"] == {"backend/app/main.py": "c-" + served[:8] + "-local-line-a"}
+  # The resolver reviews against the candidate's local side, not the served
+  # commit that still carries the set-aside draft.
+  message = pu._platform_conflict_resolver_message(target, res.conflict_paths, parked)
+  assert f"`git diff --cached {parked['left']} --`" in message
+  assert f"`git diff {parked['base']} {parked['left']} --`" in message
+  assert served not in message
+  worktree = Path(parked["worktree"])
+  assert (worktree / "backend/app/foo.py").read_text() == _FOO_MERGED
+  (worktree / "backend/app/main.py").write_text(
+    _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"),
+  )
+  _git(worktree, "add", "backend/app/main.py")
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert _finish_prepared(platform) == "replayed"
+  assert (platform / "backend/app/foo.py").read_text() == _FOO_MERGED
+  assert "LINE_A = 'BOTH'" in (platform / "backend/app/main.py").read_text()
+  assert _overlay_subjects(platform, target) == ["local line A"]
+
+
+def test_old_image_late_edit_squash_is_split_back_into_units_on_next_update(
+  clone_env, monkeypatch,
+):
+  """A unit chain prepared by new code boots on an older image, which squashes
+  late edits into one commit; the next update recovers their unit."""
+  origin, platform = clone_env
+  _local_commit(platform, edits={"backend/app/alpha.py": "A = 1\n"},
+                msg=_unit_message("Add alpha", "alpha"))
+  target = _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_C = 3", "LINE_C = 33"),
+  })
+  pu._fetch(platform)
+  plan = _apply_plan(_served_sha(platform), target, platform)
+  plan.pop("repo")
+  assert pu.prepare_reviewed_update(**plan, repo=platform)["state"] == "prepared"
+  _local_commit(platform, edits={"backend/app/late.py": "LATE = 1\n"},
+                msg=_unit_message("Late beta", "late-beta"))
+  with monkeypatch.context() as old_image:
+    old_image.setattr(pu, "_net_overlay_commit", pu._single_overlay_commit)
+    assert _finish_prepared(platform) == "replayed"
+  assert _overlay_subjects(platform, target) == [
+    "Add alpha", "Reconcile local platform source with reviewed upstream",
+  ]
+
+  newer = _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_C = 3", "LINE_C = 333"),
+  })
+  res = pu.reconcile_clone(platform)
+
+  assert res.status == "updated", res
+  assert _overlay_subjects(platform, newer) == ["Add alpha", "Late beta"]
+  assert "Mobius-Overlay-Unit: late-beta" in _git(
+    platform, "log", "-1", "--format=%B",
+  ).stdout
+  assert (platform / "backend/app/late.py").read_text() == "LATE = 1\n"
+
+
+def test_status_reports_local_overlay_size_and_what_the_next_update_retires(clone_env):
+  origin, platform = clone_env
+  _draft_pr_unit(platform, origin)
+  pu._fetch(platform)
+
+  overlay = pu.platform_status(platform)["local_overlay"]
+
+  assert overlay["release_sha"] == pu.recorded_upstream_sha(platform)
+  assert (overlay["files"], overlay["unit_count"], overlay["large"]) == (2, 2, False)
+  assert {unit["slug"] for unit in overlay["units"]} >= {"foo-draft"}
+  assert overlay["retirable"] == {"files": 1, "prs": [77]}
+  assert overlay["computed_for"][0] == _served_sha(platform)
+
+
+def test_status_overlay_follows_a_disposition_mark_without_a_new_commit(clone_env):
+  origin, platform = clone_env
+  _draft_pr_unit(platform, origin)
+  pu._fetch(platform)
+  assert pu.platform_status(platform)["local_overlay"]["retirable"]["files"] == 1
+
+  draft = _git(platform, "rev-parse", "HEAD^").stdout.strip()
+  app_git.mark_overlay_disposition(platform, draft, "owner-choice:local")
+  overlay = pu.platform_status(platform)["local_overlay"]
+
+  assert overlay["retirable"] == {"files": 0, "prs": []}
+  assert {u["slug"]: u["disposition"] for u in overlay["units"]}["foo-draft"] == (
+    "owner-choice:local"
+  )
+
+
+def test_status_overlay_follows_a_newly_recorded_merge_witness(clone_env):
+  origin, platform = clone_env
+  draft = _local_commit(platform, edits={"backend/app/foo.py": _FOO_DRAFT},
+                        msg="Draft foo")
+  _local_commit(platform, edits={"backend/app/local.py": "LOCAL = 1\n"},
+                msg="local feature")
+  merge = _advance_origin(origin, edits={"backend/app/foo.py": _FOO_MERGED},
+                          msg="Rewrite foo (#77)")
+  pu._fetch(platform)
+  assert pu.platform_status(platform)["local_overlay"]["retirable"]["files"] == 0
+  reviewed = pu.platform_update_preview(platform)
+
+  app_git.record_merged_contribution(
+    platform, number=77, repo_slug=app_git.PLATFORM_RELEASE_REPO,
+    head_sha=draft, merge_sha=merge, paths=["backend/app/foo.py"],
+  )
+
+  assert pu.platform_status(platform)["local_overlay"]["retirable"] == {
+    "files": 1, "prs": [77],
+  }
+  # Apply would now retire a file Review never showed, so that review is stale.
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_invalid"):
+    pu._validate_update_plan(
+      platform, plan_id=reviewed["plan_id"],
+      current_sha=reviewed["current_sha"], target_sha=reviewed["target_sha"],
+    )
+  fresh = pu.platform_update_preview(platform)
+  assert fresh["plan_id"] != reviewed["plan_id"]
+  assert [item["path"] for item in fresh["retired_paths"]] == ["backend/app/foo.py"]
+  pu._validate_update_plan(
+    platform, plan_id=fresh["plan_id"],
+    current_sha=fresh["current_sha"], target_sha=fresh["target_sha"],
+  )
+
+
+# --- A stalled update is surfaced and resumable ------------------------------
+
+_HOURS = 3600
+
+
+def _parked_update(platform: Path, *, chat_id: str | None = None, hours_ago: float = 10):
+  """An update parked for its resolver ``hours_ago``, with nothing touched since."""
+  worktree = platform.parent / "candidate"
+  _git(platform, "worktree", "add", "--detach", "-q", str(worktree), "HEAD")
+  blob = _git(worktree, "rev-parse", "HEAD:backend/app/main.py").stdout.strip()
+  subprocess.run(  # leave the file unmerged, as a parked conflict does
+    ["git", "-C", str(worktree), "update-index", "--index-info"], check=True, text=True,
+    input="".join(f"100644 {blob} {stage}\tbackend/app/main.py\n" for stage in (1, 2, 3)),
+  )
+  target = _served_sha(platform)
+  then = time.time() - hours_ago * _HOURS
+  pu._write_conflict_flag(target, ["backend/app/main.py"], chat_id, overlay={
+    "mode": "net", "worktree": str(worktree), "target": target,
+    "parked_at": pu.datetime.fromtimestamp(then, pu.timezone.utc).isoformat(),
+  })
+  index = worktree / _git(worktree, "rev-parse", "--git-path", "index").stdout.strip()
+  for path in (pu.CONFLICT_FLAG, index):
+    os.utime(path, (then, then))
+  return worktree, index, then
+
+
+def test_parked_at_is_written_once_and_preserved(clone_env):
+  """A re-park of the same update (another conflict on continue, a restart
+  under the resolver) keeps when it first waited; another target starts over."""
+  _origin, platform = clone_env
+  target = "a" * 40
+  pu._write_conflict_flag(target, ["x"], overlay={"mode": "net", "parked_at": "2026-01-01T09:00:00+00:00"})
+
+  assert pu._parked_at(target) == "2026-01-01T09:00:00+00:00"
+  assert pu._parked_at("b" * 40) != "2026-01-01T09:00:00+00:00"
+
+  local = _local_commit(platform, edits={"backend/app/main.py":
+    _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LOCAL'")})
+  assert local
+  pu.CONFLICT_FLAG.unlink()
+  _advance_origin(_origin, edits={"backend/app/main.py":
+    _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'UPSTREAM'")})
+  first = pu.reconcile_clone(platform).overlay["parked_at"]
+  assert pu._read_conflict_flag()["overlay"]["parked_at"] == first
+  assert pu.reconcile_clone(platform).overlay["parked_at"] == first
+
+
+def test_stall_detected_after_threshold_without_progress(clone_env, db):
+  _origin, platform = clone_env
+  _worktree, _index, then = _parked_update(platform)
+  pending = pu.unfinished_update(platform)
+
+  assert pu.detect_update_stall(db, pending, repo=platform, now=then + 5 * _HOURS) is None
+  stalled = pu.detect_update_stall(db, pending, repo=platform, now=then + 7 * _HOURS)
+
+  assert stalled["reason"] == "resolver_missing"
+  assert stalled["idle_hours"] == 7.0
+  assert stalled["remaining_paths"] == ["backend/app/main.py"]
+  assert stalled["actions"] == ["resume", "retry", "cancel"]
+
+
+def test_a_detected_stall_persists_across_reads(clone_env, db):
+  """Reading which files are still unmerged must not rewrite the candidate's
+  index: its mtime is a progress signal, so a status poll would otherwise
+  clear the stall it reports and start a new episode."""
+  _origin, platform = clone_env
+  _worktree, index, then = _parked_update(platform)
+  pending = pu.unfinished_update(platform)
+  before = index.stat().st_mtime_ns
+
+  first = pu.detect_update_stall(db, pending, repo=platform)
+  second = pu.detect_update_stall(db, pending, repo=platform)
+
+  assert first and second and first["episode"] == second["episode"]
+  assert second["remaining_paths"] == ["backend/app/main.py"]
+  assert index.stat().st_mtime_ns == before
+
+
+def test_an_app_chat_bound_as_resolver_counts_as_missing(clone_env, db):
+  """Like resume, the stall reader never treats an app-created chat as the
+  update's resolver."""
+  from app import models
+  from app.chat_writer import create_chat
+
+  _origin, platform = clone_env
+  app = models.App(
+    slug="stall-resolver-app", source_dir="/tmp/mobius-tests/stall-resolver-app",
+    name="studio", description="t", jsx_source="export default () => null",
+  )
+  db.add(app)
+  db.commit()
+  _worktree, _index, then = _parked_update(platform, chat_id="app-chat")
+  db.add(create_chat(id="app-chat", title="t", messages=[], created_by_app_id=app.id))
+  db.commit()
+
+  stalled = pu.detect_update_stall(
+    db, pu.unfinished_update(platform), repo=platform, now=then + 7 * _HOURS,
+  )
+
+  assert stalled["reason"] == "resolver_missing" and stalled["resolver_chat_id"] is None
+
+
+def test_worktree_change_resets_stall(clone_env, db):
+  _origin, platform = clone_env
+  _worktree, index, then = _parked_update(platform)
+  pending = pu.unfinished_update(platform)
+  before = pu.detect_update_stall(db, pending, repo=platform, now=then + 7 * _HOURS)
+
+  later = then + 3 * _HOURS
+  os.utime(index, (later, later))  # the resolver staged part of an answer
+
+  assert pu.detect_update_stall(db, pending, repo=platform, now=then + 7 * _HOURS) is None
+  after = pu.detect_update_stall(db, pending, repo=platform, now=later + 7 * _HOURS)
+  assert after["episode"] != before["episode"]
+
+
+def test_an_idle_resolver_stalls_but_one_waiting_on_the_owner_does_not(clone_env, db):
+  from app import models
+  from app.chat_writer import create_chat
+
+  _origin, platform = clone_env
+  _worktree, _index, then = _parked_update(platform, chat_id="resolver-1")
+  db.add(create_chat(id="resolver-1", title="Resolve platform update conflict",
+                     messages=[], pending_messages=[], provider="claude"))
+  db.commit()
+  db.query(models.Chat).filter(models.Chat.id == "resolver-1").update({
+    models.Chat.updated_at: pu.datetime.fromtimestamp(then, pu.timezone.utc).replace(tzinfo=None),
+  })
+  db.commit()
+  pending = pu.unfinished_update(platform)
+
+  stalled = pu.detect_update_stall(db, pending, repo=platform, now=then + 7 * _HOURS)
+  assert stalled["reason"] == "resolver_idle"
+  assert stalled["resolver_chat_id"] == "resolver-1"
+
+  db.query(models.Chat).filter(models.Chat.id == "resolver-1").update({
+    models.Chat.pending_question_id: "q-1",
+  })
+  db.commit()
+  assert pu.detect_update_stall(db, pending, repo=platform, now=then + 7 * _HOURS) is None
+
+
+def test_a_finish_whose_restart_is_refused_stalls_at_once(clone_env, db):
+  pending = {"target_sha": "a" * 40, "stage": "finish", "action": "restart", "cancellable": True}
+  blocker = {"blocking": True}
+
+  stalled = pu.detect_update_stall(db, pending, blocker=blocker, now=time.time())
+
+  assert stalled["reason"] == "restart_blocked"
+  assert stalled["actions"] == ["cancel"]
+  assert pu.detect_update_stall(db, pending, blocker={"blocking": False}) is None
+
+
+def test_a_refused_restart_is_not_a_stall_while_its_container_replacement_runs(
+  clone_env, db, monkeypatch,
+):
+  """A replacement bound to the update is its progress, and the new image is
+  what closes the package gap."""
+  pending = {"target_sha": "a" * 40, "stage": "finish", "action": "replace", "cancellable": False}
+  monkeypatch.setattr(pu, "read_prepared_update", lambda: {"operation": {"id": "op-1"}})
+
+  assert pu.detect_update_stall(db, pending, blocker={"blocking": True}) is None
+
+  monkeypatch.setattr(pu, "read_prepared_update", lambda: {"operation": None})
+  assert pu.detect_update_stall(db, pending, blocker={"blocking": True})["reason"] == "restart_blocked"
+
+
+def test_status_names_a_stalled_update(clone_env, db):
+  _origin, platform = clone_env
+  _parked_update(platform)
+  status = {"unfinished_update": pu.unfinished_update(platform), "restart_blocker": None}
+
+  enriched = pu.with_update_stall(db, status)
+
+  assert enriched["unfinished_update"]["stalled"]["reason"] == "resolver_missing"
+
+
+@pytest.mark.asyncio
+async def test_stall_notification_fires_once_per_episode(
+  clone_env, db, owner_token, monkeypatch, tmp_path,
+):
+  """One bell row per stall; new progress that stalls again notifies again."""
+  from app import models, push
+  from app.database import SessionLocal
+
+  _origin, platform = clone_env
+  monkeypatch.setattr(pu, "STALL_NOTIFIED_PATH", tmp_path / ".stall-notified")
+  _worktree, index, then = _parked_update(platform)
+  sent = []
+
+  async def record(session, owner_id, **kwargs):
+    # Stands in for delivery: the durable bell row only, never a push.
+    sent.append(kwargs)
+    session.add(models.Notification(
+      id=kwargs["notification_id"], owner_id=owner_id,
+      source_type=kwargs["source_type"], title=kwargs["title"], body=kwargs["body"],
+    ))
+    session.commit()
+
+  monkeypatch.setattr(push, "notify_owner_async", record)
+
+  first = await pu.notify_update_stall_once(SessionLocal, platform)
+  assert first and first.startswith("platform-stall-")
+  assert await pu.notify_update_stall_once(SessionLocal, platform) is None
+  assert len(sent) == 1 and sent[0]["source_type"] == "platform_stall"
+  # No resolver chat to open, so it links to Settings, as its text says.
+  assert sent[0]["target"] == "/shell/?settings"
+  assert len(sent[0]["source_type"]) <= 16
+
+  later = then + _HOURS  # progress, then idle past the threshold again
+  os.utime(index, (later, later))
+  second = await pu.notify_update_stall_once(SessionLocal, platform)
+  assert second and second != first
+  assert len(sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_idle_resolver_notification_opens_the_chat_it_names(
+  clone_env, db, owner_token, monkeypatch, tmp_path,
+):
+  """The alert links the resolver chat, so its text says to open that chat,
+  and names Settings only for the actions that live there."""
+  from app import models, push
+  from app.chat_writer import create_chat
+  from app.database import SessionLocal
+
+  _origin, platform = clone_env
+  monkeypatch.setattr(pu, "STALL_NOTIFIED_PATH", tmp_path / ".stall-notified")
+  _worktree, _index, then = _parked_update(platform, chat_id="resolver-1")
+  db.add(create_chat(id="resolver-1", title="Resolve platform update conflict",
+                     messages=[], pending_messages=[], provider="claude"))
+  db.commit()
+  db.query(models.Chat).filter(models.Chat.id == "resolver-1").update({
+    models.Chat.updated_at: pu.datetime.fromtimestamp(then, pu.timezone.utc).replace(tzinfo=None),
+  })
+  db.commit()
+  sent = []
+
+  async def record(session, owner_id, **kwargs):
+    sent.append(kwargs)
+    session.add(models.Notification(
+      id=kwargs["notification_id"], owner_id=owner_id,
+      source_type=kwargs["source_type"], title=kwargs["title"], body=kwargs["body"],
+    ))
+    session.commit()
+
+  monkeypatch.setattr(push, "notify_owner_async", record)
+
+  assert await pu.notify_update_stall_once(SessionLocal, platform)
+  assert sent[0]["target"] == "/shell/?chat=resolver-1"
+  assert sent[0]["body"].startswith("Its resolver chat stopped before finishing. Open it to continue")
+  assert "Open Settings" not in sent[0]["body"]
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_marker_only_finish_notifies_once_across_passes(
+  clone_env, db, owner_token, monkeypatch, tmp_path,
+):
+  """Without a prepared record the finish comes from the activation marker;
+  its stall episode must not change as supervisor passes go by."""
+  from app import models, push
+  from app.database import SessionLocal
+
+  _origin, platform = clone_env
+  monkeypatch.setattr(pu, "STALL_NOTIFIED_PATH", tmp_path / ".stall-notified")
+  monkeypatch.setattr(pu, "restart_blocker", lambda repo: {"blocking": True})
+  official = _git(platform, "rev-parse", "HEAD").stdout.strip()
+  pu.RESTART_NEEDED_FLAG.write_text(json.dumps({
+    "version": 2, "target_sha": official, "upstream_sha": official,
+    "paths": ["Dockerfile"], "image_paths": ["Dockerfile"],
+  }), encoding="utf-8")
+  pending = pu.unfinished_update(platform)
+  assert pending["stage"] == "finish" and pu.read_prepared_update() is None
+  sent = []
+
+  async def record(session, owner_id, **kwargs):
+    sent.append(kwargs)
+    session.add(models.Notification(
+      id=kwargs["notification_id"], owner_id=owner_id,
+      source_type=kwargs["source_type"], title=kwargs["title"], body=kwargs["body"],
+    ))
+    session.commit()
+
+  monkeypatch.setattr(push, "notify_owner_async", record)
+
+  # Settings hides the pause while any container replacement runs, so the
+  # bell stays quiet then too.
+  async def replacing():
+    return True
+
+  monkeypatch.setattr(pu, "_container_replacement_active", replacing)
+  assert await pu.notify_update_stall_once(SessionLocal, platform) is None
+  assert sent == []
+
+  async def idle():
+    return False
+
+  monkeypatch.setattr(pu, "_container_replacement_active", idle)
+
+  now = time.time()
+  episodes = [
+    pu.detect_update_stall(db, pending, blocker={"blocking": True}, repo=platform,
+                           now=now + offset)["episode"]
+    for offset in (0, _HOURS)
+  ]
+  assert episodes[0] == episodes[1]
+
+  first = await pu.notify_update_stall_once(SessionLocal, platform)
+  monkeypatch.setattr(pu.time, "time", lambda: now + 2 * _HOURS)
+  assert first and await pu.notify_update_stall_once(SessionLocal, platform) is None
+  assert len(sent) == 1
+  # This finish needs a new container, so the alert points at replacing it.
+  assert pending["action"] == "replace"
+  assert "choose Finish update to replace the container" in sent[0]["body"]
+  assert sent[0]["target"] == "/shell/?settings"
+
+
+@pytest.mark.asyncio
+async def test_resume_restarts_the_idle_bound_resolver(clone_env, db, monkeypatch):
+  from app.chat_writer import create_chat
+
+  _origin, platform = clone_env
+  worktree, _index, _then = _parked_update(platform, chat_id="resolver-1")
+  db.add(create_chat(id="resolver-1", title="Resolve platform update conflict",
+                     messages=[], pending_messages=[], provider="claude"))
+  db.commit()
+  started = []
+
+  async def fake_start(**kwargs):
+    started.append(kwargs)
+    return True
+
+  monkeypatch.setattr("app.chat_start.start_programmatic_chat_turn", fake_start)
+
+  result = await pu.resume_platform_conflict_resolver(db, platform)
+
+  assert result == {"chat_id": "resolver-1", "created": False, "started": True}
+  assert started[0]["chat_id"] == "resolver-1"
+  assert "backend/app/main.py" in started[0]["content"]
+  assert str(worktree) in started[0]["content"]
+  assert "/api/platform/overlay-finish" in started[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_resume_of_an_older_updaters_conflict_repeats_its_abandon_instructions(
+  clone_env, db, monkeypatch,
+):
+  """A conflict an older updater recorded is abandoned and reviewed again,
+  never continued in a candidate it does not have."""
+  from app.chat_writer import create_chat
+
+  _origin, platform = clone_env
+  target = _served_sha(platform)
+  pu._write_conflict_flag(target, ["backend/app/main.py"], "resolver-old")
+  db.add(create_chat(id="resolver-old", title="Resolve platform update conflict",
+                     messages=[], pending_messages=[], provider="claude"))
+  db.commit()
+  started = []
+
+  async def fake_start(**kwargs):
+    started.append(kwargs)
+    return True
+
+  monkeypatch.setattr("app.chat_start.start_programmatic_chat_turn", fake_start)
+
+  await pu.resume_platform_conflict_resolver(db, platform)
+
+  content = started[0]["content"]
+  assert "abandon_platform_overlay_update" in content
+  assert "continue_platform_overlay_update" not in content
+  assert "recorded by an older updater" in content
+
+
+@pytest.mark.asyncio
+async def test_resume_opens_a_new_resolver_when_the_bound_chat_has_no_model(
+  clone_env, db, monkeypatch,
+):
+  """A system turn needs an explicitly selected model; without one, Resume
+  opens a new resolver (which gets the background-agent model) instead of
+  failing."""
+  from app.chat_start import ProgrammaticChatModelRequired
+  from app.chat_writer import create_chat
+
+  _origin, platform = clone_env
+  _parked_update(platform, chat_id="resolver-no-model")
+  db.add(create_chat(id="resolver-no-model", title="Resolve platform update conflict",
+                     messages=[], pending_messages=[], provider="claude"))
+  db.commit()
+
+  async def refuse(**kwargs):
+    raise ProgrammaticChatModelRequired("no explicitly selected model")
+
+  async def fake_spawn(session, paths, target_sha, overlay=None):
+    return {"chat_id": "new-resolver", "created": True, "started": True}
+
+  monkeypatch.setattr("app.chat_start.start_programmatic_chat_turn", refuse)
+  monkeypatch.setattr(pu, "spawn_platform_conflict_chat", fake_spawn)
+
+  result = await pu.resume_platform_conflict_resolver(db, platform)
+
+  assert result == {"chat_id": "new-resolver", "created": True, "started": True}
+  assert pu._read_conflict_flag()["chat_id"] == "new-resolver"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_resumes_of_a_model_less_resolver_open_one_replacement(
+  clone_env, db, monkeypatch,
+):
+  """Both Resume taps see the same unusable resolver; the second, after
+  waiting for the first, returns its replacement instead of starting
+  another agent on the same parked worktree."""
+  from app.chat_start import ProgrammaticChatModelRequired
+  from app.chat_writer import create_chat
+
+  _origin, platform = clone_env
+  _parked_update(platform, chat_id="resolver-no-model")
+  db.add(create_chat(id="resolver-no-model", title="Resolve platform update conflict",
+                     messages=[], pending_messages=[], provider="claude"))
+  db.commit()
+  spawned = []
+
+  async def refuse(**kwargs):
+    await asyncio.sleep(0)  # both taps observe the old binding first
+    raise ProgrammaticChatModelRequired("no explicitly selected model")
+
+  async def fake_spawn(session, paths, target_sha, overlay=None):
+    await asyncio.sleep(0)  # let the other tap reach the creation lock
+    chat_id = f"replacement-{len(spawned) + 1}"
+    spawned.append(chat_id)
+    session.add(create_chat(id=chat_id, title="Resolve platform update conflict",
+                            messages=[], pending_messages=[], provider="claude"))
+    session.commit()
+    return {"chat_id": chat_id, "created": True, "started": True}
+
+  monkeypatch.setattr("app.chat_start.start_programmatic_chat_turn", refuse)
+  monkeypatch.setattr(pu, "spawn_platform_conflict_chat", fake_spawn)
+  # A contended asyncio.Lock binds to this test's event loop.
+  monkeypatch.setattr(pu, "_resolver_creation_lock", asyncio.Lock())
+
+  first, second = await asyncio.gather(
+    pu.resume_platform_conflict_resolver(db, platform),
+    pu.resume_platform_conflict_resolver(db, platform),
+  )
+
+  assert spawned == ["replacement-1"]
+  assert first == {"chat_id": "replacement-1", "created": True, "started": True}
+  assert second == {"chat_id": "replacement-1", "created": False, "started": False}
+  assert pu._read_conflict_flag()["chat_id"] == "replacement-1"
+
+
+@pytest.mark.asyncio
+async def test_resume_recreates_a_missing_resolver_and_rebinds_the_update(
+  clone_env, db, monkeypatch,
+):
+  _origin, platform = clone_env
+  _parked_update(platform, chat_id="deleted-resolver")
+  calls = []
+
+  async def fake_spawn(session, paths, target_sha, overlay=None):
+    calls.append((paths, target_sha, overlay["mode"]))
+    return {"chat_id": "new-resolver", "created": True, "started": True}
+
+  monkeypatch.setattr(pu, "spawn_platform_conflict_chat", fake_spawn)
+
+  result = await pu.resume_platform_conflict_resolver(db, platform)
+
+  assert result["chat_id"] == "new-resolver" and result["created"] is True
+  assert calls == [(["backend/app/main.py"], _served_sha(platform), "net")]
+  assert pu._read_conflict_flag()["chat_id"] == "new-resolver"
+
+
+@pytest.mark.asyncio
+async def test_the_resolver_is_the_chat_its_update_binds_not_one_with_its_title(
+  clone_env, db, owner_token, monkeypatch,
+):
+  """An earlier update's resolver that is still running shares the title but
+  not this update; concurrent clicks open exactly one resolver."""
+  from app import models
+  from app.chat_writer import create_chat
+
+  _origin, platform = clone_env
+  worktree, _index, _then = _parked_update(platform)
+  db.add(create_chat(id="earlier-resolver", title="Resolve platform update conflict",
+                     messages=[], pending_messages=[], provider="claude"))
+  db.add(models.ChatRun(id="earlier-run", root_run_id="earlier-run",
+                        chat_id="earlier-resolver", status="running", provider="claude"))
+  db.commit()
+  started = []
+
+  async def fake_start(**kwargs):
+    await asyncio.sleep(0)  # let the other click in while this one opens
+    started.append(kwargs)
+    return True
+
+  monkeypatch.setattr("app.chat_start.start_programmatic_chat_turn", fake_start)
+  monkeypatch.setattr("app.push.notify_owner", lambda *args, **kwargs: None)
+  # A contended asyncio.Lock binds to this test's event loop.
+  monkeypatch.setattr(pu, "_resolver_creation_lock", asyncio.Lock())
+
+  first, second = await asyncio.gather(
+    pu.create_platform_conflict_resolver_chat(db, platform),
+    pu.create_platform_conflict_resolver_chat(db, platform),
+  )
+
+  assert first["created"] is True and first["chat_id"] != "earlier-resolver"
+  assert second == {"chat_id": first["chat_id"], "created": False, "started": False}
+  assert [call["chat_id"] for call in started] == [first["chat_id"]]
+  assert str(worktree) in started[0]["content"]
+  assert pu._read_conflict_flag()["chat_id"] == first["chat_id"]
+
+
+# --- backend-owned overlay finish ---------------------------------------------
+# A resolver's staged answer is finished by the update owner, not a foreground
+# shell: admission answers at once, the checks outlive the caller, and every
+# ending (success, failure, process loss) leaves one truthful record.
+
+
+@pytest.fixture
+def finish_env(clone_env, monkeypatch):
+  monkeypatch.setattr(pu, "_UPDATE_PROGRESS", dict(pu._UPDATE_PROGRESS))
+  monkeypatch.setattr(pu, "_overlay_finish_task", None)
+  monkeypatch.setattr(pu, "_FINISH_LOCK_WAIT_SECONDS", 0.2)
+  return clone_env
+
+
+def _gate_local_tests(monkeypatch, during=None):
+  """Hold the finish inside its local-change tests until released."""
+  started, release, calls = threading.Event(), threading.Event(), []
+  original = pu._check_local_tests
+
+  def gated(*args, **kwargs):
+    from app import local_change_tests
+    calls.append(local_change_tests._PROCESS_MARKER.get())
+    if during:
+      during()
+    started.set()
+    assert release.wait(30), "the test never released the gated local tests"
+    return original(*args, **kwargs)
+
+  monkeypatch.setattr(pu, "_check_local_tests", gated)
+  return started, release, calls
+
+
+async def _owned_finish() -> dict:
+  return await asyncio.wait_for(pu._overlay_finish_task.task, 60)
+
+
+def _set_aside_files(platform: Path, path: str) -> list[str]:
+  """Every version of ``path`` kept under a set-aside recovery ref."""
+  refs = _git(
+    platform, "for-each-ref", "--format=%(refname)", pu._SET_ASIDE_PREFIX,
+  ).stdout.split()
+  found = []
+  for ref in refs:
+    shown = _git(platform, "show", f"{ref}:{path}", check=False)
+    if shown.returncode == 0:
+      found.append(shown.stdout)
+  return found
+
+
+@pytest.mark.asyncio
+async def test_overlay_finish_answers_on_admission_and_outlives_its_caller(
+  finish_env, monkeypatch,
+):
+  origin, platform = finish_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  started, release, calls = _gate_local_tests(monkeypatch)
+  try:
+    # The caller leaves before admission is even answered.
+    caller = asyncio.create_task(
+      pu.finish_platform_overlay_update(target_sha=target, repo=platform),
+    )
+    await asyncio.sleep(0)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await caller
+
+    assert await asyncio.to_thread(started.wait, 30)
+    running = pu.platform_update_progress()
+    operation = running["plan_id"]
+    assert running["active"] is True and running["operation"] == "overlay_finish"
+    assert running["target_sha"] == target and len(operation) == 64
+    assert running["phase"] == "testing"
+    assert pu.overlay_finish_check(operation) == 1
+    # Its tests run under this finish's own marker.
+    assert calls == [pu._finish_test_marker(operation)]
+
+    # The resolver edits the candidate meanwhile, including an ignored file,
+    # and asks again: it joins the same operation, whose answer was frozen.
+    (worktree / "backend/app/main.py").write_text("SCRATCH = True\n")
+    ignored = worktree / "backend/app/__pycache__/scratch.pyc"
+    ignored.parent.mkdir(parents=True, exist_ok=True)
+    ignored.write_bytes(b"scratch")
+    joined = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+    assert joined["plan_id"] == operation and joined["active"] is True
+    with pytest.raises(pu.PlatformUpdateError, match="platform_update_in_progress"):
+      await pu.finish_platform_overlay_update(target_sha="f" * 40, repo=platform)
+  finally:
+    release.set()
+  final = await _owned_finish()
+
+  assert len(calls) == 1
+  assert final["plan_id"] == operation and final["active"] is False
+  assert final["phase"] == "complete" and final["result"] == "prepared"
+  record = pu.read_prepared_update()
+  assert record["target"] == target and record["snapshot"] == served
+  prepared_main = _git(platform, "show", f"{record['prepared']}:backend/app/main.py").stdout
+  assert "LINE_A = 'RESOLVED'" in prepared_main and "SCRATCH" not in prepared_main
+  # The candidate is gone, but the edits made while it ran were kept.
+  assert not worktree.exists()
+  assert "SCRATCH = True\n" in _set_aside_files(platform, "backend/app/main.py")
+  assert _set_aside_files(platform, "backend/app/__pycache__/scratch.pyc") == ["scratch"]
+  assert not pu.CONFLICT_FLAG.exists()
+  assert _served_sha(platform) == served
+  assert pu.overlay_finish_check(operation) == 0
+
+  # A lost reply, repeated after the park cleared, reports the same ending.
+  again = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  await _owned_finish()
+  assert again["plan_id"] == operation and again["result"] == "prepared"
+  assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_untouched_candidate_is_removed_without_a_recovery_ref(
+  finish_env,
+):
+  origin, platform = finish_env
+  _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+
+  await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  assert (await _owned_finish())["result"] == "prepared"
+
+  assert _git(
+    platform, "for-each-ref", pu._SET_ASIDE_PREFIX,
+  ).stdout.strip() == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("break_answer, refusal", [
+  (lambda wt: (wt / "backend/app/main.py").write_text("UNSTAGED = 1\n"),
+   "Stage every intended resolution"),
+  (lambda wt: _git(wt, "merge", "--abort"), "parked merge is no longer"),
+])
+async def test_overlay_finish_refuses_a_stale_answer_without_starting(
+  finish_env, break_answer, refusal,
+):
+  origin, platform = finish_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  before = pu.platform_update_progress()
+  break_answer(worktree)
+
+  with pytest.raises(pu.PlatformUpdateError) as refused:
+    await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  with pytest.raises(pu.PlatformUpdateError):
+    await _owned_finish()
+
+  assert refusal in str(refused.value)
+  assert pu.platform_update_progress() == before
+  assert pu.read_prepared_update() is None and pu.CONFLICT_FLAG.exists()
+  assert _served_sha(platform) == served
+
+
+@pytest.mark.asyncio
+async def test_overlay_finish_refuses_another_release(finish_env):
+  origin, platform = finish_env
+  _park_resolved_line_a_conflict(platform, origin)
+
+  with pytest.raises(pu.PlatformUpdateError, match="belongs to another release"):
+    await pu.finish_platform_overlay_update(target_sha="e" * 40, repo=platform)
+  with pytest.raises(pu.PlatformUpdateError):
+    await _owned_finish()
+
+  assert pu.platform_update_progress()["operation"] == "apply"
+  assert pu.CONFLICT_FLAG.exists() and pu.read_prepared_update() is None
+
+
+@pytest.mark.asyncio
+async def test_overlay_finish_refuses_rather_than_queues_behind_an_apply(finish_env):
+  origin, platform = finish_env
+  _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+
+  async with pu._APPLY_LOCK:
+    with pytest.raises(pu.PlatformUpdateError, match="platform_update_in_progress"):
+      await asyncio.wait_for(
+        pu.finish_platform_overlay_update(target_sha=target, repo=platform), 5,
+      )
+
+  assert pu.CONFLICT_FLAG.exists()
+
+
+@pytest.mark.asyncio
+async def test_overlay_finish_waits_out_a_brief_lock_holder(finish_env, monkeypatch):
+  origin, platform = finish_env
+  _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+  monkeypatch.setattr(pu, "_FINISH_LOCK_WAIT_SECONDS", 10.0)
+  holding, release = threading.Event(), threading.Event()
+
+  def brief_holder():
+    with pu._reconcile_flock():
+      holding.set()
+      release.wait(10)
+
+  holder = threading.Thread(target=brief_holder)
+  holder.start()
+  try:
+    assert holding.wait(10)
+    threading.Timer(0.3, release.set).start()
+    admitted = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  finally:
+    release.set()
+    holder.join(10)
+
+  assert admitted["active"] is True
+  assert (await _owned_finish())["result"] == "prepared"
+
+
+@pytest.mark.asyncio
+async def test_failed_overlay_finish_is_recorded_and_rerun_only_when_named(
+  finish_env, monkeypatch,
+):
+  origin, platform = finish_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  probes = []
+
+  def failing_probe(platform_root=None):
+    probes.append(platform_root)
+    raise restart_util.RestartSourceInvalid("startup check failed")
+
+  monkeypatch.setattr("app.restart_util.validate_restart_source", failing_probe)
+
+  admitted = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  with pytest.raises(pu.PlatformUpdateError, match="startup check failed"):
+    await _owned_finish()
+
+  operation = admitted["plan_id"]
+  failed = pu.platform_update_progress()
+  assert failed["plan_id"] == operation and failed["phase"] == "failed"
+  assert failed["active"] is False and failed["result"] is None
+  assert "startup check failed" in failed["error"]
+  # The probe ran on the committed answer, never the editable candidate.
+  assert probes and probes[0] != worktree
+  assert worktree.exists() and pu.CONFLICT_FLAG.exists()
+  assert pu.read_prepared_update() is None and _served_sha(platform) == served
+  assert pu.overlay_finish_check(operation) == 0
+
+  # Repeating the same request reports the failure; it does not run again.
+  repeated = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  await _owned_finish()
+  assert repeated["plan_id"] == operation and repeated["phase"] == "failed"
+  # A retry token for any other operation is refused, not taken as a fresh one.
+  with pytest.raises(pu.PlatformUpdateError, match="names another finish"):
+    await pu.finish_platform_overlay_update(
+      target_sha=target, retry_operation_id="0" * 64, repo=platform,
+    )
+  with pytest.raises(pu.PlatformUpdateError):
+    await _owned_finish()
+  assert len(probes) == 1
+
+  # The cause was outside the staged answer (the environment): fixing it and
+  # naming the failed operation runs that same answer again.
+  monkeypatch.setattr("app.restart_util.validate_restart_source", lambda platform_root=None: None)
+  retried = await pu.finish_platform_overlay_update(
+    target_sha=target, retry_operation_id=operation, repo=platform,
+  )
+  final = await _owned_finish()
+  assert retried["active"] is True and retried["plan_id"] == operation
+  assert final["phase"] == "complete" and final["result"] == "prepared"
+  assert pu.read_prepared_update()["target"] == target
+
+
+@pytest.mark.asyncio
+async def test_a_retry_token_without_its_recorded_failure_is_refused(finish_env):
+  origin, platform = finish_env
+  _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+  with pu._reconcile_flock():
+    flag, parked, answer = pu._parked_answer(platform)
+  operation = pu._overlay_finish_id(flag, parked, answer)
+
+  # The right id, but the record names no finish of it: no implicit run.
+  with pytest.raises(pu.PlatformUpdateError, match="No recorded finish"):
+    await pu.finish_platform_overlay_update(
+      target_sha=target, retry_operation_id=operation, repo=platform,
+    )
+  with pytest.raises(pu.PlatformUpdateError):
+    await _owned_finish()
+  assert pu.read_prepared_update() is None and pu.CONFLICT_FLAG.exists()
+
+  # A retry token naming a finish that did not fail returns its record.
+  await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  assert (await _owned_finish())["result"] == "prepared"
+
+
+@pytest.mark.asyncio
+async def test_a_finish_an_older_boot_retired_is_still_this_operation(
+  finish_env, monkeypatch,
+):
+  """The image's baked boot retires an active record with its own code,
+  which writes no ``operation``/``result`` and Apply's wording."""
+  origin, platform = finish_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  with pu._reconcile_flock():
+    flag, parked, answer = pu._parked_answer(platform)
+  operation = pu._overlay_finish_id(flag, parked, answer)
+  pu._set_update_progress(
+    pu.PlatformUpdatePhase.TESTING, plan_id=operation, target_sha=target,
+    active=True, operation="overlay_finish",
+  )
+  # What /app/platform-baked's _finish_interrupted_update_progress writes.
+  pu.UPDATE_PROGRESS_PATH.write_text(json.dumps({
+    "active": False,
+    "error": (
+      "Möbius restarted before this update finished. Review the update again "
+      "before retrying."
+    ),
+    "image_digest": None, "phase": "failed", "plan_id": operation,
+    "target_sha": target, "updated_at": time.time(),
+  }, sort_keys=True))
+  assert pu.platform_update_progress()["operation"] == "apply"
+
+  assert pu.overlay_finish_check(operation) == 0
+  repeated = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  await _owned_finish()
+  assert repeated["plan_id"] == operation and repeated["phase"] == "failed"
+  assert pu.read_prepared_update() is None and worktree.exists()
+
+  retried = await pu.finish_platform_overlay_update(
+    target_sha=target, retry_operation_id=operation, repo=platform,
+  )
+  final = await _owned_finish()
+  assert retried["plan_id"] == operation
+  assert final["result"] == "prepared" and final["operation"] == "overlay_finish"
+  assert _served_sha(platform) == served
+
+
+@pytest.mark.asyncio
+async def test_a_restaged_answer_is_a_new_operation(finish_env, monkeypatch):
+  origin, platform = finish_env
+  _served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  monkeypatch.setattr(
+    "app.restart_util.validate_restart_source",
+    lambda platform_root=None: (_ for _ in ()).throw(
+      restart_util.RestartSourceInvalid("startup check failed"),
+    ),
+  )
+  first = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  with pytest.raises(pu.PlatformUpdateError):
+    await _owned_finish()
+
+  (worktree / "backend/app/main.py").write_text(
+    _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'RESOLVED AGAIN'"),
+  )
+  _git(worktree, "add", "backend/app/main.py")
+  monkeypatch.setattr("app.restart_util.validate_restart_source", lambda platform_root=None: None)
+  second = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  final = await _owned_finish()
+
+  assert second["plan_id"] != first["plan_id"]
+  assert final["result"] == "prepared"
+  prepared = pu.read_prepared_update()["prepared"]
+  assert "RESOLVED AGAIN" in _git(platform, "show", f"{prepared}:backend/app/main.py").stdout
+
+
+def _late_edit_park(platform: Path, origin: Path, *, dirty: bool) -> tuple[str, Path]:
+  """Park late edits that overlap a swapped-in update, answer staged."""
+  _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LATE'"),
+  }, msg="late conflicting commit")
+  if dirty:
+    (platform / "backend/app/main.py").write_text(
+      _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LATE DIRTY'"),
+    )
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert _finish_prepared(platform) == "conflict"
+  replay = Path(pu._read_conflict_flag()["overlay"]["worktree"])
+  (replay / "backend/app/main.py").write_text(
+    _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'RESOLVED AND LATE'"),
+  )
+  _git(replay, "add", "backend/app/main.py")
+  return pu._read_conflict_flag()["overlay"]["target"], replay
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_a_late_edit_finish_never_records_the_local_update_commit_as_the_release(
+  clone_env, monkeypatch, dirty,
+):
+  """Late edits merge onto the booted update, a local commit on the release.
+  Recording that commit as the release would count every local change under it
+  as official, so the next update would drop them."""
+  origin, platform = clone_env
+  merge_base, _replay = _late_edit_park(platform, origin, dirty=dirty)
+  release = pu.read_prepared_update()["target"]
+  assert merge_base != release
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(
+    flag["upstream"], flag["paths"], "resolver-chat", overlay=flag["overlay"],
+  )
+  retired = []
+  monkeypatch.setattr(
+    pu.app_git, "retire_landed_equivalent_changes",
+    lambda _repo, target: retired.append(target),
+  )
+
+  if dirty:
+    # The uncommitted edit overlaps the committed answer and parks again.
+    assert pu.continue_platform_overlay_update(platform) == "conflict"
+    replay = Path(pu._read_conflict_flag()["overlay"]["worktree"])
+    (replay / "backend/app/main.py").write_text(
+      _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'RESOLVED, LATE AND DIRTY'"),
+    )
+    _git(replay, "add", "backend/app/main.py")
+  assert pu.continue_platform_overlay_update(platform) == "updated"
+
+  assert pu.recorded_upstream_sha(platform) == release
+  # The swap can still be reverted: contribution provenance waits for it.
+  assert retired == []
+  # The receipt names the release, so confirming it can file the resolver.
+  receipt = json.loads(pu._completed_resolver_path(platform).read_text())
+  assert receipt == {"target": release, "chat_id": "resolver-chat"}
+
+
+@pytest.mark.asyncio
+async def test_a_late_edit_finish_keeps_edits_made_while_its_tests_ran(
+  finish_env, monkeypatch,
+):
+  origin, platform = finish_env
+  target, replay = _late_edit_park(platform, origin, dirty=False)
+  digest = "sha256:" + "d" * 64
+  pu._set_update_progress(
+    pu.PlatformUpdatePhase.COMPLETE, plan_id="a" * 64, target_sha=target,
+    image_digest=digest, active=False,
+  )
+
+  def resolver_keeps_editing():
+    (replay / "backend/app/extra.py").write_text("EXTRA = 'mid-finish'\n")
+
+  started, release, calls = _gate_local_tests(monkeypatch, during=resolver_keeps_editing)
+  try:
+    admitted = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+    assert await asyncio.to_thread(started.wait, 30)
+  finally:
+    release.set()
+  final = await _owned_finish()
+
+  assert final["result"] == "updated" and final["phase"] == "complete"
+  # Late finalize runs its local tests under this finish's marker too.
+  assert calls == [pu._finish_test_marker(admitted["plan_id"])]
+  assert "LINE_A = 'RESOLVED AND LATE'" in (platform / "backend/app/main.py").read_text()
+  assert not (platform / "backend/app/extra.py").exists()
+  assert _set_aside_files(platform, "backend/app/extra.py") == ["EXTRA = 'mid-finish'\n"]
+  # The re-parked flag had no digest; the same release keeps its reviewed one.
+  assert final["image_digest"] == digest
+
+
+@pytest.mark.asyncio
+async def test_a_late_edit_finish_that_reparks_keeps_candidate_edits(
+  finish_env, monkeypatch,
+):
+  origin, platform = finish_env
+  target, replay = _late_edit_park(platform, origin, dirty=True)
+  original_merge = app_git.merge_refs
+  edited = []
+
+  def merge_while_resolver_edits(*args, **kwargs):
+    if not edited:
+      edited.append(True)
+      (replay / "backend/app/extra.py").write_text("EXTRA = 'before repark'\n")
+    return original_merge(*args, **kwargs)
+
+  monkeypatch.setattr(app_git, "merge_refs", merge_while_resolver_edits)
+
+  await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  final = await _owned_finish()
+
+  assert final["result"] == "conflict" and final["phase"] == "blocked"
+  assert final["error"] is None
+  flag = pu._read_conflict_flag()
+  assert flag["overlay"]["stage"] == "working" and flag["overlay"]["replay"] is True
+  assert _set_aside_files(platform, "backend/app/extra.py") == ["EXTRA = 'before repark'\n"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, cause, phase", [
+  ("rolled_back", "ImportError: probe failed", "blocked"),
+  ("error", "rollback_incomplete: checkout changed; recovery marker retained", "failed"),
+])
+async def test_a_finish_keeps_the_cause_of_a_rollback_or_failed_transition(
+  finish_env, monkeypatch, status, cause, phase,
+):
+  origin, platform = finish_env
+  _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+  monkeypatch.setattr(pu, "_continue_parked_resolution", lambda *a, **k: (status, cause))
+
+  await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  final = await _owned_finish()
+
+  assert final["phase"] == phase and final["error"] == cause
+  assert final["result"] == (status if status == "rolled_back" else None)
+
+
+_KILLED_FINISH_CHILD = textwrap.dedent("""
+  import json, sys, time
+  from pathlib import Path
+  from app import local_change_tests, platform_update as pu, restart_util
+
+  paths, repo, target, pidfile = (
+    json.loads(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4],
+  )
+  for name, value in paths.items():
+    setattr(pu, name, Path(value))
+  restart_util.validate_restart_source = lambda platform_root=None: None
+
+  def hang(*args, **kwargs):
+    # A runner in its own session, as wt-pytest.sh is, that outlives us.
+    local_change_tests._run_process(
+      repo, ["sh", "-c", f"echo $$ > {pidfile}.tmp && mv {pidfile}.tmp {pidfile}; exec sleep 3600"],
+      Path(pidfile).parent, time.monotonic() + 3600,
+    )
+
+  pu._check_local_tests = hang
+  pu._finish_overlay_operation_sync(
+    target_sha=target, retry_operation_id=None, repo=repo,
+    admitted=lambda progress: print(progress["plan_id"], flush=True),
+  )
+""")
+
+
+def _read_line(stream, timeout: float) -> str:
+  ready, _, _ = select.select([stream], [], [], timeout)
+  assert ready, "the worker process did not report in time"
+  return stream.readline().strip()
+
+
+def _wait_for(predicate, timeout: float, what: str):
+  deadline = time.monotonic() + timeout
+  while time.monotonic() < deadline:
+    value = predicate()
+    if value:
+      return value
+    time.sleep(0.05)
+  raise AssertionError(f"timed out waiting for {what}")
+
+
+@pytest.mark.asyncio
+async def test_overlay_finish_killed_with_its_process_is_retired_not_replayed(
+  finish_env, tmp_path,
+):
+  """A real worker process holds the lock, then dies by SIGKILL mid-tests."""
+  from app import process_groups
+
+  origin, platform = finish_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  paths = {
+    name: str(getattr(pu, name)) for name in (
+      "CONFLICT_FLAG", "RECONCILE_LOCK", "UPDATE_PROGRESS_PATH",
+      "PREPARED_UPDATE_PATH", "DEPENDENCY_RECEIPT_PATH", "UPGRADE_FLAG",
+      "RESTART_NEEDED_FLAG", "SERVING_SOURCE_FILE", "SERVING_SHA_FILE",
+      "ROLLED_BACK_FLAG", "RECONCILE_PRE_FLAG", "OFFLINE_FLAG",
+      "ACTIVATION_V2_CUTOVER_RECEIPT", "BOOT_TRANSACTION_MARKER",
+    )
+  }
+  pidfile = tmp_path / "runner.pid"
+  child = subprocess.Popen(
+    [sys.executable, "-c", _KILLED_FINISH_CHILD, json.dumps(paths),
+     str(platform), target, str(pidfile)],
+    cwd=Path(pu.__file__).resolve().parents[1], stdout=subprocess.PIPE, text=True,
+  )
+  try:
+    runner = None
+    operation = None
+    try:
+      operation = _read_line(child.stdout, 60)
+      runner = int(_wait_for(
+        lambda: pidfile.exists() and pidfile.read_text().strip(), 60, "the test runner",
+      ))
+      ticks = process_groups._start_ticks(runner)
+      assert pu.platform_update_progress()["phase"] == "testing"
+      assert pu.overlay_finish_check(operation) == 1
+      with pytest.raises(pu.PlatformUpdateError, match="platform_update_in_progress"):
+        await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+    finally:
+      child.kill()
+      child.wait(30)
+    # The worker is gone; its runner, in its own session, is not.
+    assert process_groups._is_same_process(runner, ticks)
+    # The record still says active; the read-only check sees its owner is
+    # gone without changing it.
+    assert pu.platform_update_progress()["active"] is True
+    assert pu.overlay_finish_check(operation) == 0
+    assert pu.platform_update_progress()["active"] is True
+
+    # A request that takes the lock itself retires it, ends exactly the dead
+    # finish's runner, and does not run again.
+    repeated = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+    await _owned_finish()
+    _wait_for(lambda: not process_groups._is_same_process(runner, ticks), 10, "the runner to end")
+    assert repeated["plan_id"] == operation and repeated["phase"] == "failed"
+    assert repeated["active"] is False and repeated["operation"] == "overlay_finish"
+    assert "nothing retried it" in repeated["error"]
+    assert pu.read_prepared_update() is None
+    assert worktree.exists() and pu.CONFLICT_FLAG.exists()
+    assert _served_sha(platform) == served
+
+    retried = await pu.finish_platform_overlay_update(
+      target_sha=target, retry_operation_id=operation, repo=platform,
+    )
+    final = await _owned_finish()
+    assert retried["plan_id"] == operation
+    assert final["phase"] == "complete" and final["result"] == "prepared"
+  finally:
+    if operation:
+      process_groups.terminate_run_processes(
+        pu._finish_test_marker(operation), logger=logging.getLogger(__name__),
+        label="overlay finish crash-test cleanup",
+      )
+
+
+def test_a_progress_read_retires_a_dead_finish_and_ends_its_runners(finish_env, tmp_path):
+  from app import process_groups
+
+  _origin, platform = finish_env
+  operation = "d" * 64
+  runner = subprocess.Popen(
+    ["sleep", "3600"], start_new_session=True,
+    env={**os.environ, process_groups.RUN_MARKER_ENV: pu._finish_test_marker(operation)},
+  )
+  bystander = subprocess.Popen(
+    ["sleep", "3600"], start_new_session=True,
+    env={**os.environ, process_groups.RUN_MARKER_ENV: pu._finish_test_marker("e" * 64)},
+  )
+  try:
+    pu._set_update_progress(
+      pu.PlatformUpdatePhase.TESTING, plan_id=operation,
+      target_sha=_served_sha(platform), active=True, operation="overlay_finish",
+    )
+
+    recovered = pu.current_update_progress()
+
+    assert recovered["active"] is False and recovered["phase"] == "failed"
+    assert recovered["operation"] == "overlay_finish" and recovered["plan_id"] == operation
+    assert "retry_operation_id" in recovered["error"]
+    assert runner.wait(10) is not None
+    assert bystander.poll() is None
+  finally:
+    for proc in (runner, bystander):
+      if proc.poll() is None:
+        proc.kill()
+      proc.wait(10)
+
+
+def test_local_test_runners_carry_the_owning_marker(tmp_path):
+  from app import local_change_tests, process_groups
+
+  seen = tmp_path / "marker"
+  argv = ["sh", "-c", f'printf %s "${process_groups.RUN_MARKER_ENV}" > {seen}']
+  with local_change_tests.process_marker("owned-marker"):
+    assert local_change_tests._run_process(tmp_path, argv, tmp_path, time.monotonic() + 30) == 0
+  assert seen.read_text() == "owned-marker"
+  assert local_change_tests._PROCESS_MARKER.get() is None
+
+
+def test_overlay_finish_check_reports_a_replaced_record_as_broken(finish_env, capsys):
+  _origin, platform = finish_env
+  pu._set_update_progress(
+    pu.PlatformUpdatePhase.PREPARING, plan_id="a" * 64,
+    target_sha=_served_sha(platform), active=True,
+  )
+
+  assert pu.overlay_finish_check("d" * 64) == 2
+  assert "no longer names this finish operation" in capsys.readouterr().out
+
+
+def test_overlay_finish_check_rereads_a_finish_that_ended_during_its_probe(
+  finish_env, monkeypatch, capsys,
+):
+  _origin, platform = finish_env
+  operation, target = "e" * 64, _served_sha(platform)
+  pu._set_update_progress(
+    pu.PlatformUpdatePhase.TESTING, plan_id=operation, target_sha=target,
+    active=True, operation="overlay_finish",
+  )
+  probes = []
+
+  def finish_ends_then_releases() -> bool:
+    # The finish writes its terminal record, then releases the lock, between
+    # the check's first read and its lock probe.
+    if not probes:
+      pu._set_update_progress(
+        pu.PlatformUpdatePhase.COMPLETE, plan_id=operation, target_sha=target,
+        active=False, operation="overlay_finish", result="prepared",
+      )
+    probes.append(True)
+    return False
+
+  monkeypatch.setattr(pu, "_reconcile_lock_held", finish_ends_then_releases)
+  assert pu.overlay_finish_check(operation) == 0
+  out = capsys.readouterr().out
+  assert "stopped before" not in out
+  assert json.loads(out)["phase"] == "complete"
+  assert probes == [True]
+
+
+def test_resolver_instructions_finish_through_the_update_owner(parked_resolution):
+  target = "a" * 40
+  for overlay in (parked_resolution, {**parked_resolution, "replay": True}):
+    content = pu._platform_conflict_resolver_message(target, ["backend/app/main.py"], overlay)
+
+    assert "/api/platform/overlay-finish" in content
+    assert '{"target_sha":"' + target + '"}' in content
+    assert "overlay_finish_check" in content and "declare a wait" in content
+    assert "stopped or restarted, or because you fixed a cause outside" in content
+    assert "returns the recorded failure" in content
+    assert "`/data/platform` until it ends" in content
+    assert "declare the wait again" in content
+    assert "continue_platform_overlay_update" not in content
+
+
+def test_confirmed_resolver_archive_retries_after_activation_clears(
+  clone_env, db, chat, monkeypatch,
+):
+  """A retained resolver marker waits for real activation, then status files it."""
+  from app import models
+  _origin, platform = clone_env
+  target = pu.recorded_upstream_sha(platform)
+  marker = pu._completed_resolver_path(platform)
+  marker.write_text(json.dumps({"target": target, "chat_id": chat.id}))
+  pu._write_activation_marker(target, ["backend/app/main.py"], upstream_sha=target)
+
+  pending = pu.platform_status(platform)
+  db.refresh(chat)
+  assert pending["activation"]["required_actions"]
+  assert chat.archived_at is None
+  assert marker.exists()
+
+  pu._write_activation_marker(target, [], upstream_sha=target)
+  from app import database
+  real_session = database.SessionLocal
+  monkeypatch.setattr(database, "SessionLocal", lambda: (_ for _ in ()).throw(
+    RuntimeError("database temporarily unavailable"),
+  ))
+  pu.platform_status(platform)
+  db.refresh(chat)
+  assert chat.archived_at is None and marker.exists()
+  monkeypatch.setattr(database, "SessionLocal", real_session)
+  complete = pu.platform_status(platform)
+  db.refresh(chat)
+  assert not complete["activation"]["required_actions"]
+  assert chat.archived_at is not None
+  assert db.get(models.Chat, chat.id).deleted_at is None
+  assert not marker.exists()

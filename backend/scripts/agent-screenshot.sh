@@ -61,6 +61,63 @@ case "$SCREENSHOT_RECOVERY_COUNT" in
   *) SCREENSHOT_RECOVERY_COUNT=1 ;;
 esac
 
+# Two different limits bound browser commands, and they mean different things.
+#
+# The step ceiling detects a wedged browser. agent-browser bounds each action
+# itself (AGENT_BROWSER_DEFAULT_TIMEOUT, 25 s by default) and answers with an
+# error when that expires, so a command still running past that bound plus a
+# small grace has a stuck daemon behind it. Only then does the helper reset the
+# session and retry once. A shorter fixed kill misreads a slow machine as a
+# stuck browser: on a loaded 1 GB server ordinary commands take ~5 s, and
+# killing the first navigation mid-flight is what wedges the daemon.
+#
+# The capture deadline bounds the whole capture, including that one recovery,
+# so the helper reports and cleans up before its caller's own limit kills it
+# mid-command. Only the caller knows that limit, so it passes the time it can
+# wait as MOBIUS_SCREENSHOT_BUDGET_SECONDS; the screenshot tool sets it a
+# cleanup margin below its own timeout. A direct shell invocation cannot know
+# its caller's limit, so it defaults to the longest shell command an agent can
+# run (600 s): that never ends a capture a slower machine would have finished,
+# and only bounds a capture that is truly running away. Reaching the deadline
+# means the machine is too busy, not that the browser is stuck, so it never
+# triggers a session reset.
+#
+# A command started with only a few seconds left would be killed mid-flight,
+# which can wedge the daemon just as a too-short step kill does. When less than
+# one busy-machine command (~5 s on a loaded 1 GB server) remains, the helper
+# stops before starting the next command instead.
+#
+# The step grace covers agent-browser's own per-command overhead on top of its
+# action timeout: CLI startup plus the daemon round trip, observed at ~5 s on a
+# loaded 1 GB server. A grace equal to that overhead would turn an ordinary
+# `wait` failure on such a machine into a false "stuck" verdict and a needless
+# reset, so the grace is three times it. With the default 25 s action timeout
+# a truly stuck daemon is still caught 40 s in, leaving room for the one reset.
+case "${MOBIUS_SCREENSHOT_BUDGET_SECONDS:-}" in
+  ''|*[!0-9]*) CAPTURE_BUDGET_SECONDS=600 ;;
+  *) CAPTURE_BUDGET_SECONDS=$((10#$MOBIUS_SCREENSHOT_BUDGET_SECONDS)) ;;
+esac
+MIN_COMMAND_SECONDS=5
+STEP_GRACE_SECONDS=15
+case "${AGENT_BROWSER_DEFAULT_TIMEOUT:-}" in
+  ''|*[!0-9]*) BROWSER_ACTION_TIMEOUT_MS=25000 ;;
+  *) BROWSER_ACTION_TIMEOUT_MS=$((10#$AGENT_BROWSER_DEFAULT_TIMEOUT)) ;;
+esac
+BROWSER_STEP_CEILING_SECONDS=$((
+  (BROWSER_ACTION_TIMEOUT_MS + 999) / 1000 + STEP_GRACE_SECONDS
+))
+# The recovery re-exec inherits the original deadline rather than starting a
+# fresh budget.
+CAPTURE_DEADLINE=""
+if [ "$SCREENSHOT_RECOVERY_COUNT" -eq 1 ]; then
+  case "${MOBIUS_SCREENSHOT_DEADLINE:-}" in
+    ''|*[!0-9]*) : ;;
+    *) CAPTURE_DEADLINE=$((10#$MOBIUS_SCREENSHOT_DEADLINE)) ;;
+  esac
+fi
+[ -n "$CAPTURE_DEADLINE" ] \
+  || CAPTURE_DEADLINE=$((EPOCHSECONDS + CAPTURE_BUDGET_SECONDS))
+
 cleanup() {
   local path
   for path in \
@@ -70,11 +127,39 @@ cleanup() {
   done
 }
 
+restart_capture_once() {
+  # Reset this chat's exact browser profile, then re-run the whole capture once
+  # under the original deadline, so one capture can never outlive its caller's
+  # budget. Do not queue `agent-browser close` behind a stuck daemon: it can
+  # create a competing supervisor while the old command is still in flight. Go
+  # straight to the exact profile-owned process boundary instead. Returns only
+  # when that reset could not be verified.
+  python3 "$(dirname "${BASH_SOURCE[0]}")/agent_browser_session_reset.py" \
+    "$AGENT_BROWSER_PROFILE" || return 1
+  clear_stale_browser_profile_lock
+  if [ "$CURRENT_PAGE" -eq 1 ]; then
+    echo "agent-screenshot.sh: current-page state was lost during browser reset; open and prepare the page again before capturing" >&2
+    exit 1
+  fi
+  cleanup
+  export MOBIUS_SCREENSHOT_RECOVERY_COUNT=1
+  export MOBIUS_SCREENSHOT_DEADLINE="$CAPTURE_DEADLINE"
+  exec bash "${BASH_SOURCE[0]}" "${ORIGINAL_ARGS[@]}"
+}
+
 die() {
   local timed_out_phase=""
+  local timed_out_limit=""
   if [ -n "$BROWSER_TIMEOUT_FILE" ] && [ -s "$BROWSER_TIMEOUT_FILE" ]; then
-    timed_out_phase="$(head -n 1 "$BROWSER_TIMEOUT_FILE")"
-    if [ "$SCREENSHOT_RECOVERY_COUNT" -eq 0 ]; then
+    timed_out_phase="$(sed -n 1p "$BROWSER_TIMEOUT_FILE")"
+    timed_out_limit="$(sed -n 2p "$BROWSER_TIMEOUT_FILE")"
+    if [ "$timed_out_limit" = deadline ]; then
+      # A busy machine, not a stuck browser: resetting would destroy a working
+      # session and retrying has no time left. The session is left running; a
+      # later capture resets it once if it turns out to be stuck.
+      printf 'agent-screenshot.sh: %s did not finish within the %ss capture budget; the machine is too busy, so the browser session was left running instead of being reset\n' \
+        "$timed_out_phase" "$CAPTURE_BUDGET_SECONDS" >&2
+    elif [ "$SCREENSHOT_RECOVERY_COUNT" -eq 0 ]; then
       if [ "$CURRENT_PAGE" -eq 1 ]; then
         printf 'agent-screenshot.sh: %s timed out; cleaning up the isolated browser session\n' \
           "$timed_out_phase" >&2
@@ -82,21 +167,8 @@ die() {
         printf 'agent-screenshot.sh: %s timed out; restarting this chat\047s isolated browser session once\n' \
           "$timed_out_phase" >&2
       fi
-      # Do not queue `agent-browser close` behind the timed-out daemon. It can
-      # create a competing supervisor while the old command is still in flight.
-      # Go straight to the exact profile-owned process boundary instead.
-      if python3 "$(dirname "${BASH_SOURCE[0]}")/agent_browser_session_reset.py" \
-          "$AGENT_BROWSER_PROFILE"; then
-        clear_stale_browser_profile_lock
-        if [ "$CURRENT_PAGE" -eq 1 ]; then
-          echo "agent-screenshot.sh: current-page state was lost during browser reset; open and prepare the page again before capturing" >&2
-          exit 1
-        fi
-        cleanup
-        export MOBIUS_SCREENSHOT_RECOVERY_COUNT=1
-        exec bash "${BASH_SOURCE[0]}" "${ORIGINAL_ARGS[@]}"
-      fi
-      echo "agent-screenshot.sh: the isolated browser session could not be reset safely" >&2
+      restart_capture_once \
+        || echo "agent-screenshot.sh: the isolated browser session could not be reset safely" >&2
     else
       printf 'agent-screenshot.sh: %s timed out again after one isolated browser-session restart\n' \
         "$timed_out_phase" >&2
@@ -107,8 +179,13 @@ die() {
         echo "agent-screenshot.sh: final isolated browser cleanup could not be verified" >&2
       fi
     fi
+  else
+    # Once a command timed out, every later check short-circuits without
+    # running, so its own failure message ("stale shell loaded", "token
+    # rejected") would misreport the cause. The timeout line above is the
+    # reason; report the caller's message only when no timeout was recorded.
+    printf 'agent-screenshot.sh: %s\n' "$*" >&2
   fi
-  printf 'agent-screenshot.sh: %s\n' "$*" >&2
   if [ -n "$BROWSER_ERROR_FILE" ] && [ -s "$BROWSER_ERROR_FILE" ]; then
     tail -n 2 "$BROWSER_ERROR_FILE" | sed 's/^/agent-browser: /' >&2
   fi
@@ -116,36 +193,55 @@ die() {
 }
 
 browser_command() {
-  local timeout_seconds="$1"
+  # Runs one agent-browser command under the step ceiling or the remaining
+  # capture deadline, whichever is sooner (see CAPTURE_BUDGET_SECONDS). A
+  # kill records the phase and which limit fired in BROWSER_TIMEOUT_FILE, since
+  # callers run this in subshells; die() reads it to choose the recovery.
   local status=0
-  shift
+  local remaining
+  local limit=step
+  local ceiling="$BROWSER_STEP_CEILING_SECONDS"
   if [ -n "$BROWSER_TIMEOUT_FILE" ] && [ -s "$BROWSER_TIMEOUT_FILE" ]; then
+    return 124
+  fi
+  remaining=$((CAPTURE_DEADLINE - EPOCHSECONDS))
+  if [ "$remaining" -lt "$ceiling" ]; then
+    limit=deadline
+    ceiling="$remaining"
+  fi
+  if [ "$remaining" -lt "$MIN_COMMAND_SECONDS" ]; then
+    # Too little time for even one busy-machine command (see
+    # MIN_COMMAND_SECONDS): stop cleanly rather than kill it mid-flight.
+    # agent-browser never ran, so leave its error file empty and say so in
+    # this helper's own name.
+    : > "$BROWSER_ERROR_FILE"
+    echo "agent-screenshot.sh: capture budget ran out before the next command" >&2
+    printf '%s\n%s\n' "$BROWSER_PHASE" deadline > "$BROWSER_TIMEOUT_FILE"
     return 124
   fi
   : > "$BROWSER_ERROR_FILE"
   # The browser daemon outlives this process. Never let it inherit the capture
   # transaction's flock descriptor or every later capture would block behind a
   # lock whose owning helper already exited.
-  timeout --kill-after=2s "${timeout_seconds}s" agent-browser "$@" 9>&- \
+  timeout --kill-after=2s "${ceiling}s" agent-browser "$@" 9>&- \
     2>"$BROWSER_ERROR_FILE" || status=$?
   # GNU timeout reports 137 when the client ignores TERM and needs KILL.
-  # Treat either deadline outcome as a poisoned session, not a retryable error.
+  # Treat either outcome as a timeout, never as a retryable command error.
   [ "$status" -ne 137 ] || status=124
   if [ "$status" -eq 124 ] && [ ! -s "$BROWSER_ERROR_FILE" ]; then
-    printf 'command timed out after %ss\n' "$timeout_seconds" \
+    printf 'command timed out after %ss\n' "$ceiling" \
       > "$BROWSER_ERROR_FILE"
   fi
   if [ "$status" -eq 124 ] && [ -n "$BROWSER_TIMEOUT_FILE" ]; then
-    printf '%s\n' "$BROWSER_PHASE" > "$BROWSER_TIMEOUT_FILE"
+    printf '%s\n%s\n' "$BROWSER_PHASE" "$limit" > "$BROWSER_TIMEOUT_FILE"
   fi
   return "$status"
 }
 
 browser_wait() {
-  # agent-browser's DOM wait normally returns after its own 25s deadline. The
-  # outer bound is solely for a daemon already poisoned by an earlier caller;
-  # it converts that infrastructure hang into the same one-reset recovery path.
-  browser_command 30 wait "$@"
+  # agent-browser's DOM wait returns after its own action timeout, inside the
+  # step ceiling, so only a stuck daemon reaches the reset path.
+  browser_command wait "$@"
 }
 
 browser_eval_retry() {
@@ -153,7 +249,7 @@ browser_eval_retry() {
   local output=""
   local attempt
   for attempt in 1 2 3; do
-    if output="$(browser_command 5 eval "$expression")"; then
+    if output="$(browser_command eval "$expression")"; then
       printf '%s' "$output"
       return 0
     fi
@@ -172,25 +268,32 @@ browser_ensure_fonts_ready() {
 }
 
 browser_screenshot_retry() {
+  # With `prepared`, the caller has just captured this same page with the
+  # viewport and fonts settled, so the first attempt skips re-preparing it; the
+  # kept PNG's IHDR still proves the viewport, and any retry prepares again.
   local output_path="$1"
+  local prepared="${2:-}"
   local attempt
   local byte_count
   for attempt in 1 2 3; do
-    # Navigation/service-worker handoffs can replace the page after an earlier
-    # viewport command. Configure the page that will produce THIS screenshot,
-    # not merely the page that existed at helper startup.
-    if ! browser_set_viewport_retry; then
-      continue
+    if [ "$attempt" -gt 1 ] || [ "$prepared" != prepared ]; then
+      # Navigation/service-worker handoffs can replace the page after an
+      # earlier viewport command. Configure the page that will produce THIS
+      # screenshot, not merely the page that existed at helper startup.
+      if ! browser_set_viewport_retry; then
+        continue
+      fi
+      # DOM/style changes between comparison shots can request a face that
+      # was not used before the final viewport selected its responsive layout.
+      # Settle the exact computed font specs at the capture boundary rather
+      # than treating an earlier global status as a permanent guarantee.
+      BROWSER_PHASE="font readiness"
+      if ! browser_ensure_fonts_ready; then
+        continue
+      fi
     fi
-    # DOM/style changes between comparison shots can request a face that was
-    # not used before the final viewport selected its responsive layout. Settle
-    # the exact computed font specs at the capture boundary rather than treating
-    # an earlier global status as a permanent guarantee.
-    BROWSER_PHASE="font readiness"
-    if ! browser_ensure_fonts_ready; then
-      continue
-    fi
-    if browser_command 5 screenshot "$output_path" >/dev/null; then
+    BROWSER_PHASE="screenshot capture"
+    if browser_command screenshot "$output_path" >/dev/null; then
       byte_count="$(wc -c < "$output_path" 2>/dev/null || printf '0')"
       if { [ "${CAPTURE_MIN_BYTES:-0}" -le 0 ] \
             || [ "${byte_count:-0}" -ge "${CAPTURE_MIN_BYTES}" ]; } \
@@ -239,16 +342,16 @@ browser_open_origin_retry() {
   local settled=""
   local attempt
   for attempt in 1 2 3 4 5; do
-    browser_command 5 open "$url" >/dev/null || true
+    browser_command open "$url" >/dev/null || true
     [ ! -s "$BROWSER_TIMEOUT_FILE" ] || return 1
     sleep 0.2
     current="$(
-      browser_command 5 get url || true
+      browser_command get url || true
     )"
     [ ! -s "$BROWSER_TIMEOUT_FILE" ] || return 1
     sleep 0.2
     confirmed="$(
-      browser_command 5 get url || true
+      browser_command get url || true
     )"
     [ ! -s "$BROWSER_TIMEOUT_FILE" ] || return 1
     if [ "$current" != "$confirmed" ]; then
@@ -264,7 +367,7 @@ browser_open_origin_retry() {
           esac
           sleep 0.2
           settled="$(
-            browser_command 5 get url || true
+            browser_command get url || true
           )"
           [ "$confirmed" = "$settled" ] && return 0
           ;;
@@ -285,24 +388,21 @@ browser_open_origin_retry() {
 }
 
 browser_open_exact_retry() {
+  # Only used for about:blank, which has no redirect or service worker that
+  # could move the page after it commits, so one read proves arrival. Origin
+  # navigations need browser_open_origin_retry's stability check instead.
   local url="$1"
   local current=""
-  local confirmed=""
   local attempt
   for attempt in 1 2 3 4 5; do
-    browser_command 5 open "$url" >/dev/null || true
+    browser_command open "$url" >/dev/null || true
     [ ! -s "$BROWSER_TIMEOUT_FILE" ] || return 1
     sleep 0.2
     current="$(
-      browser_command 5 get url || true
+      browser_command get url || true
     )"
     [ ! -s "$BROWSER_TIMEOUT_FILE" ] || return 1
-    sleep 0.2
-    confirmed="$(
-      browser_command 5 get url || true
-    )"
-    [ ! -s "$BROWSER_TIMEOUT_FILE" ] || return 1
-    [ "$current" = "$url" ] && [ "$confirmed" = "$url" ] && return 0
+    [ "$current" = "$url" ] && return 0
   done
   return 1
 }
@@ -310,7 +410,7 @@ browser_open_exact_retry() {
 browser_set_viewport_retry() {
   local attempt
   for attempt in 1 2 3 4 5; do
-    if browser_command 5 set viewport "$VIEWPORT_WIDTH" "$VIEWPORT_HEIGHT" \
+    if browser_command set viewport "$VIEWPORT_WIDTH" "$VIEWPORT_HEIGHT" \
         "$VIEWPORT_PIXEL_RATIO" \
         >/dev/null; then
       return 0
@@ -354,12 +454,15 @@ clear_stale_browser_profile_lock() {
     # not establish profile ownership: verify the exact browser root and its
     # user-data-dir before retaining the lock. Unreadable process state is
     # uncertain, so leave the lock untouched rather than risk a live profile.
-    if python3 - "$owner_pid" "$AGENT_BROWSER_PROFILE" <<'PYOWNER'
+    if python3 - "$owner_pid" "$AGENT_BROWSER_PROFILE" \
+      "$(dirname "${BASH_SOURCE[0]}")/.." <<'PYOWNER'
 import os
 from pathlib import Path
 import sys
 
-pid, profile = sys.argv[1:]
+pid, profile, backend = sys.argv[1:]
+sys.path.insert(0, backend)
+from app.browser_processes import BROWSER_EXECUTABLES
 try:
   args = (Path('/proc') / pid / 'cmdline').read_bytes().split(b'\0')
 except FileNotFoundError:
@@ -369,7 +472,7 @@ except OSError:
 args = [a.decode('utf-8', errors='surrogateescape') for a in args if a]
 if not args:
   raise SystemExit(1)
-browser = Path(args[0]).name in {'chrome', 'chromium', 'chromium-browser'}
+browser = Path(args[0]).name in BROWSER_EXECUTABLES
 directory = next((arg.split('=', 1)[1] for arg in args
                   if arg.startswith('--user-data-dir=')), None)
 if directory is None and '--user-data-dir' in args:
@@ -403,13 +506,7 @@ recover_singleton_contention() {
   # Chromium explicitly refused this exact profile rather than merely
   # failing a command. Reset its verified owners once, then start a fresh
   # authenticated capture; never bypass the mounted-frame/freshness gates.
-  if python3 "$(dirname "${BASH_SOURCE[0]}")/agent_browser_session_reset.py" \
-      "$AGENT_BROWSER_PROFILE"; then
-    clear_stale_browser_profile_lock
-    cleanup
-    export MOBIUS_SCREENSHOT_RECOVERY_COUNT=1
-    exec bash "${BASH_SOURCE[0]}" "${ORIGINAL_ARGS[@]}"
-  fi
+  restart_capture_once
   die "browser profile contention could not be reset safely"
 }
 
@@ -541,6 +638,79 @@ PY
 fi
 read -r VIEWPORT_WIDTH VIEWPORT_HEIGHT VIEWPORT_PIXEL_RATIO <<<"$NORMALIZED_VIEWPORT"
 
+# Fail fast when the container lacks the headroom a Chromium launch and render
+# need, instead of dying mid-capture with a generic failure (observed: capture
+# death at ~57 MiB free of the cgroup cap). memory.current counts reclaimable
+# page cache, so inactive_file is added back before comparing.
+MIN_FREE_MEMORY_MB="${MOBIUS_SCREENSHOT_MIN_FREE_MB:-150}"
+AVAILABLE_MEMORY_MB="$(python3 - <<'PY'
+from pathlib import Path
+
+def read_int(path: str) -> int | None:
+  try:
+    text = Path(path).read_text().strip()
+  except OSError:
+    return None
+  return None if text == "max" else int(text)
+
+limit = read_int("/sys/fs/cgroup/memory.max")
+current = read_int("/sys/fs/cgroup/memory.current")
+if limit is not None and current is not None:
+  reclaimable = 0
+  try:
+    for line in Path("/sys/fs/cgroup/memory.stat").read_text().splitlines():
+      if line.startswith("inactive_file "):
+        reclaimable = int(line.split()[1])
+        break
+  except OSError:
+    pass
+  print((limit - current + reclaimable) // 1048576)
+else:
+  for line in Path("/proc/meminfo").read_text().splitlines():
+    if line.startswith("MemAvailable:"):
+      print(int(line.split()[1]) // 1024)
+      break
+PY
+)" || AVAILABLE_MEMORY_MB=""
+if [ -n "$AVAILABLE_MEMORY_MB" ] \
+    && [ "$AVAILABLE_MEMORY_MB" -lt "$MIN_FREE_MEMORY_MB" ]; then
+  die "only ${AVAILABLE_MEMORY_MB} MiB of memory headroom remains (need ${MIN_FREE_MEMORY_MB} MiB to render a capture safely); finish or stop the memory-heavy work first, or lower MOBIUS_SCREENSHOT_MIN_FREE_MB deliberately"
+fi
+OUTPUT_DISK_FREE_MB="$(df -Pm "$(dirname "$OUT")" 2>/dev/null | awk 'NR==2 {print $4}')"
+if [ -n "$OUTPUT_DISK_FREE_MB" ] && [ "$OUTPUT_DISK_FREE_MB" -lt 20 ]; then
+  die "only ${OUTPUT_DISK_FREE_MB} MB free on the output volume; free disk space before capturing"
+fi
+
+# Headless Chromium has no pointing device, so it reports `hover: none` /
+# `pointer: none` and silently drops every `@media (hover: hover)` desktop
+# style from captures. At desktop widths, launch the session's browser through
+# the Blink-settings wrapper that restores desktop pointer capabilities. An
+# already-running session keeps its launch flags, so verify its capabilities
+# after startup and recycle it when they do not match the requested width.
+# The daemon resolves the executable from its own working directory, so the
+# wrapper path must be absolute.
+WRAPPER_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/chrome-desktop-pointer.sh"
+if [ "$VIEWPORT_WIDTH" -lt 1024 ] && [ "${AGENT_BROWSER_EXECUTABLE_PATH:-}" = "$WRAPPER_PATH" ]; then
+  export AGENT_BROWSER_EXECUTABLE_PATH="${MOBIUS_SCREENSHOT_REAL_BROWSER:-}"
+  unset MOBIUS_SCREENSHOT_REAL_BROWSER
+fi
+if [ "$VIEWPORT_WIDTH" -ge 1024 ] && [ -x "$WRAPPER_PATH" ] \
+    && [ "${AGENT_BROWSER_EXECUTABLE_PATH:-}" != "$WRAPPER_PATH" ]; then
+  REAL_BROWSER="${AGENT_BROWSER_EXECUTABLE_PATH:-}"
+  if [ -z "$REAL_BROWSER" ]; then
+    CONFIG_PATH="${AGENT_BROWSER_CONFIG:-/app/agent-browser-config.json}"
+    if [ -f "$CONFIG_PATH" ]; then
+      REAL_BROWSER="$(python3 -c \
+        'import json, sys; print(json.load(open(sys.argv[1])).get("executablePath", ""))' \
+        "$CONFIG_PATH" 2>/dev/null)" || REAL_BROWSER=""
+    fi
+  fi
+  if [ -n "$REAL_BROWSER" ] && [ -x "$REAL_BROWSER" ]; then
+    export MOBIUS_SCREENSHOT_REAL_BROWSER="$REAL_BROWSER"
+    export AGENT_BROWSER_EXECUTABLE_PATH="$WRAPPER_PATH"
+  fi
+fi
+
 # One chat can host parallel agents, but its browser commands target one
 # persistent profile. Serialize the complete navigation/capture transaction so
 # two helpers cannot interleave routes, viewport changes, or output ownership.
@@ -566,7 +736,7 @@ trap cleanup EXIT
 if [ "$CURRENT_PAGE" -eq 0 ]; then
   # Start the browser, then wait narrowly for its command socket before applying
   # viewport state. A cold launch can return before that socket is connectable.
-  browser_command 5 open "${API_BASE_URL}/api/browser-bootstrap" >/dev/null || true
+  browser_command open "${API_BASE_URL}/api/browser-bootstrap" >/dev/null || true
   recover_singleton_contention
   if ! browser_set_viewport_retry; then
     recover_singleton_contention
@@ -622,7 +792,7 @@ print(
   + visual + reset + " return true })()"
 )
 ' \
-      | browser_command 5 eval --stdin >/dev/null; then
+      | browser_command eval --stdin >/dev/null; then
     TOKEN_READY=1
     break
   fi
@@ -662,6 +832,12 @@ else
   if ! browser_set_viewport_retry; then
     die "no open browser page was available for current-page capture"
   fi
+  # A blank page never records a first paint, so the paint gate below would
+  # spend the whole capture budget on a page that has nothing to capture.
+  BROWSER_PHASE="current page presence"
+  if [ "$(browser_eval_retry "location.href" || true)" = '"about:blank"' ]; then
+    die "the browser has no prepared page (about:blank); open and prepare the page in this chat's browser session again before capturing"
+  fi
 fi
 
 # The URL can canonicalize before the replacement document has committed.
@@ -687,12 +863,31 @@ sleep 0.3
 # at the FINAL capture boundary, after the initial paint above. The token is
 # read inside the page and never appears in argv or output.
 BROWSER_PHASE="authentication verification"
-AUTH_OK="$(browser_eval_retry \
-  "(async () => { const token = localStorage.getItem('token'); const login = () => document.querySelector('[data-auth-surface=login]'); if (!token || login()) return false; try { const res = await fetch('/api/chats?agent-screenshot-auth=' + Date.now(), { cache: 'no-store', headers: { Authorization: 'Bearer ' + token } }); return res.status === 200 && !!localStorage.getItem('token') && !login(); } catch { return false; } })()" \
+AUTH_RESULT_RAW="$(browser_eval_retry \
+  "(async () => { const token = localStorage.getItem('token'); const login = () => document.querySelector('[data-auth-surface=login]'); if (!token || login()) return 'rejected'; try { const res = await fetch('/api/owner/timezone?agent-screenshot-auth=' + Date.now(), { cache: 'no-store', headers: { Authorization: 'Bearer ' + token } }); if (res.status === 401 || res.status === 403) return 'rejected'; if (!res.ok) return 'unavailable'; return !!localStorage.getItem('token') && !login() ? 'ok' : 'rejected'; } catch { return 'unavailable'; } })()" \
   || true)"
-if [ "$AUTH_OK" != "true" ]; then
-  die "authentication failed; the token was rejected or the login page remained visible"
+if [ -s "$BROWSER_TIMEOUT_FILE" ]; then
+  AUTH_OK="unavailable"
+else
+  # agent-browser eval prints JSON, including quotes around JavaScript strings.
+  # Only the three probe outcomes are valid; malformed/non-string output is
+  # an unavailable probe, never an authentication denial or a successful check.
+  AUTH_OK="$(printf '%s' "$AUTH_RESULT_RAW" | python3 -c '
+import json
+import sys
+
+try:
+    result = json.load(sys.stdin)
+except json.JSONDecodeError:
+    result = None
+print(result if isinstance(result, str) and result in ("ok", "rejected", "unavailable") else "unavailable")
+')"
 fi
+case "$AUTH_OK" in
+  ok) ;;
+  rejected) die "authentication failed; the token was rejected or the login page remained visible" ;;
+  *) die "authentication probe unavailable; the server or browser did not answer" ;;
+esac
 
 # For shell routes, prove the browser loaded the same hashed entry asset that
 # exists in the currently-built dist. This turns stale screenshots into a clear
@@ -700,9 +895,39 @@ fi
 # public app hosts have their own entry shapes, but still receive controller
 # detachment + cache-busted navigation.
 SHELL_SETTLED_EXPR=""
-PUBLIC_APP_PAGE="$(browser_eval_retry \
-  "document.querySelector('body > iframe#app') !== null && document.querySelector('body > #status') !== null" \
+# Check pointer capabilities with the existing page-shape probe to keep the
+# capture within its command budget on slow servers.
+BROWSER_PHASE="page and pointer capabilities"
+PAGE_STATE="$(browser_eval_retry \
+  "[document.querySelector('body > iframe#app') !== null && document.querySelector('body > #status') !== null, matchMedia('(hover: hover)').matches]" \
   || true)"
+read -r PUBLIC_APP_PAGE HOVER_STATE <<<"$(printf '%s' "$PAGE_STATE" | python3 -c '
+import json, sys
+try:
+  values = json.load(sys.stdin)
+  assert isinstance(values, list) and len(values) == 2
+  assert all(isinstance(value, bool) for value in values)
+  print(*(str(value).lower() for value in values))
+except (ValueError, AssertionError):
+  print("unknown unknown")
+')"
+if [ "$PUBLIC_APP_PAGE" = unknown ]; then
+  die "browser could not verify page and pointer capabilities"
+fi
+EXPECTED_HOVER=false
+if [ "$VIEWPORT_WIDTH" -ge 1024 ] && [ -n "${MOBIUS_SCREENSHOT_REAL_BROWSER:-}" ]; then
+  EXPECTED_HOVER=true
+fi
+if { [ "$VIEWPORT_WIDTH" -lt 1024 ] && [ "$HOVER_STATE" = true ]; } || \
+   { [ "$EXPECTED_HOVER" = true ] && [ "$HOVER_STATE" = false ]; }; then
+  if [ "$CURRENT_PAGE" -eq 1 ]; then
+    die "current page uses pointer capabilities for a different viewport; open the page again before capturing"
+  elif [ "$SCREENSHOT_RECOVERY_COUNT" -eq 0 ]; then
+    restart_capture_once || die "browser pointer capabilities could not be reset"
+  else
+    die "browser pointer capabilities do not match the requested viewport"
+  fi
+fi
 case "$ROUTE" in
   /apps/*) : ;;
   *)
@@ -843,7 +1068,9 @@ if ! browser_eval_retry \
   die "page did not commit after capture priming"
 fi
 
-if ! browser_screenshot_retry "$CAPTURE_OUT"; then
+# The warm-up just settled this page's viewport and fonts; only the two frames
+# above have passed since.
+if ! browser_screenshot_retry "$CAPTURE_OUT" prepared; then
   die "page remained too busy to capture after bounded retries"
 fi
 mv -f "$CAPTURE_OUT" "$OUT"

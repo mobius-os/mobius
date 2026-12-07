@@ -9,15 +9,44 @@ export function resolveQuestionAnswer(answer, otherText) {
 }
 
 /**
- * Card-level files can stand in for the answer only on a single-question card.
- * On a grouped card every question needs its own answer, so a file never
- * claims to have answered questions it says nothing about.
+ * The group of a restored draft file whose question the card no longer asks.
+ * It stays card-level and is sent untagged, but never answers a question, not
+ * even a single-question card's. NUL keeps it apart from any question text.
+ */
+export const ORPHANED_FILE_GROUP = '\u0000orphaned'
+
+/** An untagged legacy file has an unambiguous answer only on a single-question card. */
+export function fileBelongsToQuestion(tag, question, questionCount) {
+  return tag === question || (questionCount === 1 && tag == null)
+}
+
+/** The server `question` tag for a file group; orphaned and legacy files have none. */
+export function fileQuestionTag(group) {
+  return group == null || group === ORPHANED_FILE_GROUP ? undefined : group
+}
+
+/**
+ * A restored draft file tagged for a question the card no longer asks would be
+ * hidden yet still submitted, and the server refuses it; mark it orphaned.
+ */
+export function restoredQuestionFiles(files, questions) {
+  const asked = new Set(questions.map(question => question.question))
+  return files.map(file => (file.group == null || asked.has(file.group) ? file : { ...file, group: ORPHANED_FILE_GROUP }))
+}
+
+/**
+ * Every question needs its own answer: text, a choice, or files belonging to
+ * that question. Untagged legacy files count only when there is one question.
  */
 export function questionAnswersReady(questions, answers, otherTexts, files) {
-  const filesAnswer = questions.length === 1 && files.length > 0
-  return questions.every(question => (
+  return unansweredQuestions(questions, answers, otherTexts, files).length === 0
+}
+
+/** The questions that still need an answer, in card order. */
+export function unansweredQuestions(questions, answers, otherTexts, files) {
+  return questions.filter(question => !(
     Boolean(resolveQuestionAnswer(answers[question.question], otherTexts[question.question]))
-    || filesAnswer
+    || files.some(file => fileBelongsToQuestion(file.group, question.question, questions.length))
   ))
 }
 

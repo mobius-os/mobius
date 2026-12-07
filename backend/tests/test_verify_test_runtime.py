@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 
+import pytest
+
 from app.platform_activation import dependency_fingerprint_paths
 from scripts.verify_test_runtime import PLATFORM_ROOT, platform_head, validate_runtime
 
@@ -266,17 +268,70 @@ def test_node_runtime_satisfies_the_pinned_agent_browser_engine():
   for package in ("jq", "ripgrep", "sqlite3", "unzip"):
     assert re.search(rf"\b{package}\b", apt_layer)
   # The image-owned agent-browser config registers nothing a workspace could
-  # extend: empty on amd64, and only the image's own Chromium on arm64.
+  # extend: it names only a browser the image itself installed.
   config_layer = dockerfile[
     dockerfile.index("RUN install -d -m 0755 /app"):
     dockerfile.index("chmod 0644 /app/agent-browser-config.json")
   ]
   assert "printf '{\"executablePath\": \"/usr/bin/chromium\"}\\n';" in config_layer
-  assert "printf '{}\\n';" in config_layer
   assert "fi > /app/agent-browser-config.json" in config_layer
   assert "node:24-trixie-slim sh -c" in preship
   assert "node:22" not in dockerfile
   assert "node:22" not in preship
+
+
+def test_amd64_agents_default_to_the_headless_shell_matching_full_chrome():
+  """A 1 GB container cannot start full Chrome; the lean shell must be default.
+
+  Full Chrome stays installed for full-browser features. Both come from the
+  same pinned Chrome for Testing version, and only full Chrome sits where
+  agent-browser's own `chrome-*` discovery looks.
+  """
+  dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+  shell = "/browsers/headless-shell/chrome-headless-shell"
+  browser_layer = dockerfile[
+    dockerfile.index("ARG CHROME_VERSION="):
+    dockerfile.index("# Only Liberation fonts are installed")
+  ]
+  assert 'mv /tmp/cft/chrome-linux64 "${browsers}/chrome-${CHROME_VERSION}"' in browser_layer
+  assert 'mv /tmp/cft/chrome-headless-shell-linux64 "${browsers}/headless-shell"' in browser_layer
+  assert f'"${{browsers}}/headless-shell/chrome-headless-shell" --version' in browser_layer
+  assert "chown -R mobius:mobius /opt/agent-browser" in browser_layer
+
+  config_layer = dockerfile[
+    dockerfile.index("RUN install -d -m 0755 /app"):
+    dockerfile.index("chmod 0644 /app/agent-browser-config.json")
+  ]
+  assert (
+    f"printf '{{\"executablePath\": \"/opt/agent-browser{shell}\"}}\\n';"
+  ) in config_layer
+  assert "printf '{}\\n';" not in config_layer
+
+
+def test_chrome_for_testing_downloads_are_pinned_and_sha256_verified():
+  """Chrome for Testing publishes no checksums, so the image pins its own.
+
+  An unpinned `agent-browser install` took whatever Stable was current at
+  build time and trusted it on TLS alone (mobius-os/mobius#1849).
+  """
+  dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+  assert not re.search(r"^\s*agent-browser install\b", dockerfile, re.MULTILINE)
+  assert re.search(r"^ARG CHROME_VERSION=\d+\.\d+\.\d+\.\d+$", dockerfile, re.MULTILINE)
+  for argument in ("CHROME_SHA256", "CHROME_HEADLESS_SHELL_SHA256"):
+    assert re.search(rf"^ARG {argument}=[0-9a-f]{{64}}$", dockerfile, re.MULTILINE)
+  browser_layer = dockerfile[
+    dockerfile.index("ARG CHROME_VERSION="):
+    dockerfile.index("# Only Liberation fonts are installed")
+  ]
+  assert (
+    'base="https://storage.googleapis.com/chrome-for-testing-public/'
+    '${CHROME_VERSION}/linux64"'
+  ) in browser_layer
+  assert '"$CHROME_SHA256" /tmp/chrome.zip' in browser_layer
+  assert '"$CHROME_HEADLESS_SHELL_SHA256" /tmp/headless-shell.zip' in browser_layer
+  assert "| sha256sum -c -; \\" in browser_layer
+  # Verification happens before either archive is unpacked.
+  assert browser_layer.index("sha256sum -c -") < browser_layer.index("unzip")
 
 
 def test_tectonic_release_is_verified_for_supported_image_architectures():
@@ -728,6 +783,62 @@ def test_documented_browser_commands_use_disposable_runner():
   assert '/home/' not in test_script
 
 
+def _assert_pinned_action(workflow: str, action: str):
+  uses = re.findall(
+    rf"^\s*(?:-\s*)?uses:\s+{re.escape(action)}@(\S+)([^\n]*)$",
+    workflow, re.MULTILINE,
+  )
+  assert uses, f"Required action missing: {action}"
+  for ref, comment in uses:
+    assert re.fullmatch(r"[0-9a-fA-F]{40}", ref), f"{action} needs a full commit SHA"
+    assert re.fullmatch(r"\s+#\s+v\d+(?:\.\d+){0,2}\s*", comment), (
+      f"{action} needs a version comment"
+    )
+
+
+@pytest.mark.parametrize("ref, comment", [
+  ("v7", " # v7"),
+  ("a" * 39, " # v7"),
+  ("a" * 41, " # v7"),
+  ("g" * 40, " # v7"),
+  ("a" * 40, ""),
+  ("a" * 40, " # pinned"),
+])
+def test_action_pin_contract_rejects_mutable_or_undocumented_refs(ref, comment):
+  with pytest.raises(AssertionError):
+    _assert_pinned_action(f"  - uses: actions/checkout@{ref}{comment}\n", "actions/checkout")
+
+
+def test_action_pin_contract_checks_every_use_and_requires_the_step():
+  with pytest.raises(AssertionError, match="Required action missing"):
+    _assert_pinned_action("steps: []", "actions/checkout")
+  with pytest.raises(AssertionError, match="full commit SHA"):
+    _assert_pinned_action(
+      f"- uses: actions/checkout@{'a' * 40} # v7\n- uses: actions/checkout@v7\n",
+      "actions/checkout",
+    )
+
+
+@pytest.mark.parametrize("action", [
+  "actions/checkout", "docker/setup-buildx-action", "docker/login-action",
+  "docker/build-push-action",
+])
+def test_workflow_contract_accepts_action_pin_bumps(monkeypatch, action):
+  workflow_path = ROOT / ".github" / "workflows" / "main-image.yml"
+  original_read = Path.read_text
+  workflow = workflow_path.read_text(encoding="utf-8")
+  bumped, replacements = re.subn(
+    rf"({re.escape(action)}@)[0-9a-f]{{40}}", rf"\g<1>{'b' * 40}", workflow,
+  )
+  assert replacements > 0
+
+  def read_text(path, *args, **kwargs):
+    return bumped if path == workflow_path else original_read(path, *args, **kwargs)
+
+  monkeypatch.setattr(Path, "read_text", read_text)
+  test_manual_and_pull_request_runs_cover_suites_and_main_image()
+
+
 def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   test_workflow = (ROOT / ".github" / "workflows" / "test.yml").read_text(
     encoding="utf-8"
@@ -744,7 +855,8 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   ).exists()
   test_triggers = test_workflow.split("\npermissions:\n", 1)[0]
   image_triggers = image_workflow.split("\npermissions:\n", 1)[0]
-  # The backend check spans its checks, test shards, and combining gate.
+  # The backend check spans its checks, test shards, the all-unconverted
+  # boundary suites, and the combining gate.
   backend = test_workflow.split("\n  backend-checks:\n", 1)[1].split(
     "\n  frontend-unit:\n", 1,
   )[0]
@@ -756,7 +868,9 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   backend_env = (
     ROOT / ".github" / "actions" / "backend-env" / "action.yml"
   ).read_text(encoding="utf-8")
-  assert backend.count("uses: ./.github/actions/backend-env") == 2
+  assert backend.count("uses: ./.github/actions/backend-env") == 3
+  assert "MOBIUS_TEST_ALL_UNCONVERTED: '1'" in backend
+  assert "needs: [backend-checks, backend-tests, backend-all-unconverted]" in backend
   assert "openai-codex==$(sed -n 's/^ARG CODEX_SDK_VERSION=//p' Dockerfile)" in backend_env
   for job in (backend, e2e):
     assert "github.event_name == 'pull_request'" not in job
@@ -811,10 +925,11 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   assert image_workflow.count("for _ in $(seq 1 12)") == 2
   assert "recovery" not in image_workflow.lower()
   assert "core-releases" not in image_workflow
-  assert "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in image_workflow
-  assert "docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c" in image_workflow
-  assert "docker/login-action@dbcb813823bdd20940b903addbd779551569679f" in image_workflow
-  assert "docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a" in image_workflow
+  for action in (
+    "actions/checkout", "docker/setup-buildx-action", "docker/login-action",
+    "docker/build-push-action",
+  ):
+    _assert_pinned_action(image_workflow, action)
   assert "DOCKER_BUILD_RECORD_UPLOAD: 'false'" in image_workflow
 
 
@@ -831,3 +946,23 @@ def test_hosted_concurrency_is_scoped_to_the_pull_request():
   assert "merge_group:" in workflow
   assert "github.event.pull_request.head.ref" not in workflow
   assert "cancel-in-progress: true" in workflow
+
+
+def test_installed_codex_sdk_matches_the_release_pin():
+  """A stale shared venv must not run SDK-shape tests against another pin.
+
+  Hosted CI installs exactly this pin (.github/actions/backend-env). A local
+  venv built from requirements.lock alone has no SDK and nothing to compare.
+  """
+  import importlib.metadata
+
+  import pytest
+
+  try:
+    installed = importlib.metadata.version("openai-codex")
+  except importlib.metadata.PackageNotFoundError:
+    pytest.skip("openai-codex is not installed in this runtime")
+  dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+  match = re.search(r"(?m)^ARG CODEX_SDK_VERSION=(\S+)$", dockerfile)
+  assert match, "Dockerfile must pin CODEX_SDK_VERSION"
+  assert installed == match.group(1)

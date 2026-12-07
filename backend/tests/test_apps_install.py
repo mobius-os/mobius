@@ -13,17 +13,26 @@ from datetime import UTC, datetime
 import hashlib
 import io
 import json
+import logging
 import os
+import shlex
 import subprocess
+import time
 from pathlib import Path
 from unittest.mock import patch, AsyncMock, MagicMock
 from urllib.parse import urlparse
 
+import httpx
 import pytest
+from fastapi import HTTPException
 
-from app import app_apply, app_git, install, models
+from app import (
+  app_apply, app_cron, app_git, git_transfers, install, models, pending_update,
+  transcript_rows,
+)
 from app.config import get_settings
-from test_app_fixtures import create_local_app
+from test_app_fixtures import accept_app_consent, create_local_app
+from tests.cancel_helpers import assert_cancellation_drains_worker_under_lock
 
 
 @pytest.fixture(autouse=True)
@@ -37,12 +46,25 @@ def _bypass_cron_scaffold():
 
 @pytest.fixture(autouse=True)
 def _stub_resolver_run_chat():
-  """Resolver-chat endpoint tests never want a real agent turn, so stub
-  run_chat to a no-op. A test that needs the real spawn behavior patches over
-  this locally."""
-  async def _noop(*args, **kwargs):
+  """Complete resolver turns without starting a real agent."""
+  async def _noop():
     return None
-  with patch("app.chat.run_chat", new=_noop):
+
+  def _complete_turn(*args, chat_id, run_token, **kwargs):
+    from app.broadcast import remove_broadcast
+    from app.chat import discard_starting
+    from app.chat_writer import FinishRun, get_writer
+
+    # Settle before returning the response so later test-owned run states
+    # cannot race with asynchronous stub cleanup.
+    get_writer().submit(FinishRun(
+      chat_id=chat_id, run_token=run_token,
+    )).result(timeout=5)
+    discard_starting(chat_id)
+    remove_broadcast(chat_id)
+    return _noop()
+
+  with patch("app.chat_start.run_chat", new=_complete_turn):
     yield
 
 
@@ -182,6 +204,25 @@ def test_install_rejects_a_scheduled_job_without_runtime_declaration(
   assert response.json()["detail"] == "Schedule job is missing a shebang."
 
 
+def test_package_fetch_resolves_its_host_off_the_event_loop(monkeypatch):
+  """getaddrinfo blocks, so a fetch must not resolve on the server's loop."""
+  url = "https://x.test/repo/mobius.json"
+  on_loop = []
+
+  def validate(target):
+    try:
+      asyncio.get_running_loop()
+      on_loop.append(True)
+    except RuntimeError:
+      on_loop.append(False)
+    return target, "x.test", "x.test"
+
+  monkeypatch.setattr(install, "_validate_url_safe", validate)
+  client = _fake_async_client({url: (200, b"{}")})()
+  assert asyncio.run(install._http_get(client, url, 1024)) == b"{}"
+  assert on_loop == [False]
+
+
 def test_validate_url_safe_blocks_ipv6_embedded_ipv4():
   # SSRF: an IPv6 that embeds a blocked IPv4 must be rejected — IPv4-compatible
   # (::127.0.0.1), IPv4-mapped (::ffff:169.254.169.254), and well-known NAT64
@@ -241,11 +282,15 @@ def test_install_fresh_app_writes_everything(client, auth, tmp_path, bypass_url_
   with patch(
     "app.install.httpx.AsyncClient",
     side_effect=_fake_async_client(responses),
-  ):
+  ), patch("app.install.activity.log_event") as activity_log:
     r = client.post("/api/apps/install", headers=auth, json={
       "manifest_url": base + "mobius.json",
     })
   assert r.status_code == 201, r.text
+  events = [call for call in activity_log.call_args_list if call.args == ("app_install",)]
+  assert len(events) == 1
+  assert "kept_local_paths" not in events[0].kwargs
+  assert "reconciliation" not in events[0].kwargs
   payload = r.json()
   assert payload["mode"] == "install"
   assert payload["version"] == "1.0.0"
@@ -280,6 +325,16 @@ def test_install_fresh_app_writes_everything(client, auth, tmp_path, bypass_url_
   assert row["theme_color"] == "#223344"
   assert row["background_color"] == "#101820"
   assert row["display"] == "fullscreen"
+  assert payload["frame_version"] == row["frame_version"]
+  assert payload["storage_generation"] == row["storage_generation"]
+  install_fields = {
+    "mode", "upstream_version", "warnings", "conflict_paths", "divergence",
+    "reconciliation",
+  }
+  assert {k: v for k, v in payload.items() if k not in install_fields} == row
+  assert set(payload) == set(row) | install_fields
+  assert "token_nonce" not in payload
+  assert "runtime_revision" not in payload
 
 
 def test_install_fresh_service_app_syncs_aliases_during_activation(
@@ -413,10 +468,11 @@ def test_install_static_site_assets_route_css_fonts_and_chunks(
   assert "text/html" not in bad_font_path.headers.get("content-type", "")
 
 
+@pytest.mark.parametrize("label", ["STATIC_MODULE_OK", "import x from './nope.js'"])
 def test_install_bundles_static_module_from_logical_destination(
-  client, auth, bypass_url_validation,
+  client, auth, bypass_url_validation, label,
 ):
-  """Logical static destination x is compiled from source path static/x."""
+  """Publication treats generated static JS as opaque, including import-like strings."""
   base = "https://static-module.test/repo/"
   entry = (
     "import label from './static/generated.js';\n"
@@ -434,7 +490,7 @@ def test_install_bundles_static_module_from_logical_destination(
   responses = {
     base + "mobius.json": (200, json.dumps(manifest).encode()),
     base + "index.jsx": (200, entry.encode()),
-    base + "build/generated.js": (200, b"export default 'STATIC_MODULE_OK'"),
+    base + "build/generated.js": (200, f"export default {json.dumps(label)}".encode()),
   }
   with patch(
     "app.install.httpx.AsyncClient",
@@ -446,7 +502,7 @@ def test_install_bundles_static_module_from_logical_destination(
 
   assert result.status_code == 201, result.text
   bundle = Path(result.json()["compiled_path"])
-  assert "STATIC_MODULE_OK" in bundle.read_text()
+  assert label in bundle.read_text()
 
 
 def test_static_site_asset_update_removes_old_manifest_owned_files(
@@ -598,7 +654,8 @@ def test_register_cron_passes_job_name_to_scaffold(tmp_path):
   fake_scaffold.write_text("#!/bin/bash\n")
 
   with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
-       patch("app.app_cron.subprocess.run") as mock_run:
+       patch("app.app_cron.subprocess.run") as mock_run, \
+       patch("app.app_cron._install_declared_entry") as install_live:
     mock_run.return_value = MagicMock(returncode=0, stderr="")
     app_cron.register_cron(
       "reflection", "0 6 * * *", job_path, 42, scaffold=fake_scaffold,
@@ -616,6 +673,11 @@ def test_register_cron_passes_job_name_to_scaffold(tmp_path):
   assert mock_run.call_args.kwargs["env"]["MOBIUS_APP_JOB_RUNNER"].endswith(
     "scripts/app-job-runner.py"
   )
+  # The scaffold only declares; the backend then installs that declaration.
+  assert mock_run.call_args.kwargs["env"]["MOBIUS_CRON_DECLARE_ONLY"] == "1"
+  install_live.assert_called_once_with(
+    app_cron.schedule_state_dir(42) / "init-cron.sh",
+  )
 
 
 def test_cron_scaffold_prefers_the_served_checkout():
@@ -629,7 +691,7 @@ def test_cron_scaffold_prefers_the_served_checkout():
 
 
 def test_register_cron_gives_scaffold_the_complete_zone_identity(tmp_path):
-  """The scaffold owns durable declaration + live update as one ordered unit."""
+  """The scaffold's durable declaration carries the whole zone identity."""
   from app import app_cron
 
   app_dir = tmp_path / "reflection"
@@ -639,7 +701,8 @@ def test_register_cron_gives_scaffold_the_complete_zone_identity(tmp_path):
   fake_scaffold.write_text("#!/bin/bash\n")
 
   with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
-       patch("app.app_cron.subprocess.run") as mock_run:
+       patch("app.app_cron.subprocess.run") as mock_run, \
+       patch("app.app_cron._install_declared_entry"):
     mock_run.return_value = MagicMock(returncode=0, stderr="")
     app_cron.register_cron(
       "reflection", "* * * * *", job_path, 42,
@@ -698,6 +761,8 @@ def test_register_cron_omits_app_id_when_none(tmp_path):
   assert mock_run.call_args.args[0] == [
     str(fake_scaffold), "selfcontained", "0 6 * * *", "job.sh",
   ]
+  # With no app identity the scaffold still installs its own live entry.
+  assert "MOBIUS_CRON_DECLARE_ONLY" not in mock_run.call_args.kwargs["env"]
 
 
 def test_register_cron_refuses_real_subprocess_in_test_runtime(
@@ -767,7 +832,7 @@ def test_crontab_without_app_is_prefix_safe_and_preserves_header():
   )
 
   # Removing "news" keeps the PATH header AND every news-2 line.
-  out = install._crontab_without_app(crontab, Path("/data/apps/news"))
+  out = app_cron.crontab_without_app(crontab, Path("/data/apps/news"))
   assert out is not None
   assert "/data/apps/news/fetch.sh" not in out
   assert "/data/apps/news/sync-cron.sh" not in out
@@ -775,7 +840,7 @@ def test_crontab_without_app_is_prefix_safe_and_preserves_header():
   assert "PATH=/usr/local/bin:/usr/bin:/bin" in out   # header preserved
 
   # Removing "news-2" leaves both news lines untouched.
-  out2 = install._crontab_without_app(crontab, Path("/data/apps/news-2"))
+  out2 = app_cron.crontab_without_app(crontab, Path("/data/apps/news-2"))
   assert out2 is not None
   assert "/data/apps/news-2/fetch.sh" not in out2
   assert "/data/apps/news/fetch.sh 12" in out2
@@ -786,17 +851,17 @@ def test_crontab_without_app_is_prefix_safe_and_preserves_header():
     "0 9 * * * /data/apps/news/fetch.sh 12\n"
     "0 6 * * * /data/apps/agg/run.sh --feed /data/apps/news/headlines\n"
   )
-  out3 = install._crontab_without_app(with_argref, Path("/data/apps/news"))
+  out3 = app_cron.crontab_without_app(with_argref, Path("/data/apps/news"))
   assert out3 is not None
   assert "/data/apps/news/fetch.sh" not in out3
   assert "/data/apps/agg/run.sh --feed /data/apps/news/headlines" in out3
 
   # No matching entry → None (caller skips the rewrite entirely).
-  assert install._crontab_without_app(crontab, Path("/data/apps/ghost")) is None
+  assert app_cron.crontab_without_app(crontab, Path("/data/apps/ghost")) is None
 
   # Removing the only entries yields an empty crontab (not None).
   single = "0 9 * * * /data/apps/solo/job.sh\n"
-  assert install._crontab_without_app(single, Path("/data/apps/solo")) == ""
+  assert app_cron.crontab_without_app(single, Path("/data/apps/solo")) == ""
 
   # Edge shapes: @shorthand schedules + inline VAR=val command prefixes are
   # cleaned; comments + env lines that merely contain the path are kept.
@@ -807,7 +872,7 @@ def test_crontab_without_app_is_prefix_safe_and_preserves_header():
     "0 6 * * * TZ=UTC /data/apps/news/fetch.sh\n"
     "@reboot /data/apps/other/boot.sh\n"
   )
-  out4 = install._crontab_without_app(edge, Path("/data/apps/news"))
+  out4 = app_cron.crontab_without_app(edge, Path("/data/apps/news"))
   assert out4 is not None
   assert "@daily /data/apps/news/fetch.sh" not in out4        # shorthand dropped
   assert "TZ=UTC /data/apps/news/fetch.sh" not in out4        # env-prefixed dropped
@@ -858,6 +923,7 @@ def test_install_update_path_in_place(client, auth, bypass_url_validation):
     })
   assert r1.status_code == 201
   v1_id = r1.json()["id"]
+  v1_generation = r1.json()["storage_generation"]
 
   # User edits the prompt seed before the update lands.
   data_dir = Path(get_settings().data_dir)
@@ -886,6 +952,7 @@ def test_install_update_path_in_place(client, auth, bypass_url_validation):
   assert payload["mode"] == "update"
   assert payload["version"] == "1.2.0"
   assert payload["id"] == v1_id  # same row, not a duplicate
+  assert payload["storage_generation"] == v1_generation
   # User's edit is preserved
   assert user_prompt_path.read_text() == "USER EDITED"
   # JSX got refreshed in source_dir
@@ -985,6 +1052,14 @@ def test_derive_repo_ref_from_raw_github_manifest_url():
   ) == ("https://github.com/acme/widgets.git", "main")
 
 
+@pytest.mark.parametrize("address", [
+  "https://raw.githubusercontent.com/example/app/main/mobius.json",
+  "https://raw.githubusercontent.com/example/app/main#manifest-id=app",
+])
+def test_stored_address_preserves_git_clone_eligibility(address):
+  assert install._derive_repo_ref(address) == ("https://github.com/example/app.git", "main")
+
+
 def test_derive_repo_ref_returns_none_for_non_github_and_inline():
   from app.install import _derive_repo_ref
 
@@ -1026,15 +1101,6 @@ def test_commit_pinned_install_clones_exact_reviewed_commit(
 ):
   """A commit-pinned install is a real clone fixed to the reviewed commit."""
   pinned_jsx = "export default function App() { return <div>pinned git</div> }"
-  work, bare, commit = _make_clone_fixture(
-    tmp_path, pinned_jsx, "export const cards = ['pinned']",
-  )
-  _push_clone_fixture(
-    work, bare,
-    "export default function App() { return <div>later tip</div> }",
-    "export const cards = ['later']",
-  )
-  base = f"https://raw.githubusercontent.com/acme/pinned/{commit}/"
   manifest = {
     "id": "pinned-fetch",
     "name": "Pinned Fetch",
@@ -1043,6 +1109,15 @@ def test_commit_pinned_install_clones_exact_reviewed_commit(
     "entry": "index.jsx",
     "permissions": {"cross_app_access": "none", "share_with_apps": "none"},
   }
+  work, bare, commit = _make_clone_fixture(
+    tmp_path, pinned_jsx, "export const cards = ['pinned']", manifest,
+  )
+  _push_clone_fixture(
+    work, bare,
+    "export default function App() { return <div>later tip</div> }",
+    "export const cards = ['later']",
+  )
+  base = f"https://raw.githubusercontent.com/acme/pinned/{commit}/"
   responses = {
     base + "mobius.json": (200, json.dumps(manifest).encode()),
     base + "index.jsx": (200, pinned_jsx.encode()),
@@ -1067,6 +1142,35 @@ def test_commit_pinned_install_clones_exact_reviewed_commit(
 
 
 
+def test_git_clone_timeout_reads_as_a_timeout_not_a_missing_source(
+  client, auth, db, bypass_url_validation,
+):
+  base = "https://raw.githubusercontent.com/acme/slow-git/main/"
+  manifest = {
+    "id": "slow-git", "name": "Slow Git", "version": "1.0.0",
+    "description": "Git lineage is required", "entry": "index.jsx",
+  }
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses),
+  ), patch(
+    "app.install.app_git.stage_clone",
+    side_effect=app_git.GitTransferTimeout("it ran longer than 600 seconds"),
+  ):
+    failed = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert failed.status_code == 409, failed.text
+  detail = failed.json()["detail"]
+  assert detail["code"] == "git_transfer_timeout"
+  assert "timed out: it ran longer than 600 seconds" in detail["message"]
+  assert "Nothing was installed." in detail["message"]
+  assert db.query(models.App).filter_by(slug="slow-git").first() is None
+
+
 def test_known_git_origin_clone_failure_rolls_back_instead_of_importing_http(
   client, auth, db, tmp_path, bypass_url_validation,
 ):
@@ -1083,18 +1187,23 @@ def test_known_git_origin_clone_failure_rolls_back_instead_of_importing_http(
   with patch(
     "app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses),
   ), patch(
-    "app.install.app_git.clone_upstream", side_effect=RuntimeError("offline"),
+    "app.install.app_git.stage_clone",
+    side_effect=app_git.GitTransferFailed("Could not resolve host"),
   ):
     failed = client.post("/api/apps/install", headers=auth, json={
       "manifest_url": base + "mobius.json",
     })
   assert failed.status_code == 409, failed.text
   assert failed.json()["detail"]["code"] == "git_install_unavailable"
+  assert failed.json()["detail"]["retryable"] is True
+  assert "Retry when its source is available" in failed.json()["detail"]["message"]
   assert db.query(models.App).filter_by(slug="required-git").first() is None
   source_dir = Path(get_settings().data_dir) / "apps" / "required-git"
   assert not source_dir.exists()
 
-  _, bare, commit = _make_clone_fixture(tmp_path, JSX, "export const cards = []")
+  _, bare, commit = _make_clone_fixture(
+    tmp_path, JSX, "export const cards = []", manifest,
+  )
   with patch(
     "app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses),
   ), patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
@@ -1106,18 +1215,99 @@ def test_known_git_origin_clone_failure_rolls_back_instead_of_importing_http(
   assert app_git.head_sha(source_dir, "upstream") == commit
 
 
+def test_root_manifest_not_named_mobius_json_installs_over_http(
+  client, auth, db, bypass_url_validation,
+):
+  """A Git package is read from its root mobius.json, so a root manifest with
+  another name is imported over HTTP rather than cloned."""
+  base = "https://raw.githubusercontent.com/acme/other-name/main/"
+  manifest = {
+    "id": "other-name", "name": "Other Name", "version": "1.0.0",
+    "description": "Root manifest named app.json", "entry": "index.jsx",
+  }
+  assert install._derive_repo_ref(base + "app.json") is None
+  responses = {
+    base + "app.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses),
+  ), patch(
+    "app.install.app_git.stage_clone",
+    side_effect=AssertionError("a non-mobius.json manifest must not be cloned"),
+  ):
+    response = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "app.json",
+    })
+  assert response.status_code == 201, response.text
+  source_dir = Path(get_settings().data_dir) / "apps" / "other-name"
+  assert (source_dir / "index.jsx").read_text() == JSX
+
+
+def test_install_refuses_both_a_manifest_url_and_an_inline_manifest(
+  client, auth, db, bypass_url_validation,
+):
+  base = "https://raw.githubusercontent.com/acme/both/main/"
+  manifest = {
+    "id": "both", "name": "Both", "version": "1.0.0",
+    "description": "Two sources", "entry": "index.jsx",
+  }
+  with patch(
+    "app.install.app_git.stage_clone",
+    side_effect=AssertionError("refused before any transfer"),
+  ):
+    response = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json", "manifest": manifest,
+      "raw_base": base,
+    })
+  assert response.status_code == 400, response.text
+  assert "exactly one" in response.json()["detail"]
+  assert db.query(models.App).filter_by(slug="both").first() is None
+
+
+def test_clone_failure_on_a_full_disk_is_not_retryable(
+  client, auth, db, bypass_url_validation,
+):
+  """Only a transient failure is marked retryable; a full disk fails again."""
+  import errno
+
+  base = "https://raw.githubusercontent.com/acme/full-disk/main/"
+  manifest = {
+    "id": "full-disk", "name": "Full Disk", "version": "1.0.0",
+    "description": "Staging fails locally", "entry": "index.jsx",
+  }
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses),
+  ), patch(
+    "app.install.app_git.stage_clone",
+    side_effect=OSError(errno.ENOSPC, "No space left on device"),
+  ):
+    failed = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert failed.status_code == 409, failed.text
+  assert failed.json()["detail"]["code"] == "git_install_unavailable"
+  assert failed.json()["detail"]["retryable"] is False
+  assert db.query(models.App).filter_by(slug="full-disk").first() is None
+
+
 def test_fresh_clone_cannot_replace_owner_reviewed_source(
   client, auth, db, tmp_path, bypass_url_validation,
 ):
   from app import install
-  _, bare, commit = _make_clone_fixture(
-    tmp_path, JSX.replace("ok", "unreviewed change"), "export const cards = []",
-  )
   base = "https://raw.githubusercontent.com/acme/reviewed/main/"
   manifest = {
     "id": "reviewed", "name": "Reviewed", "version": "1.0.0",
     "description": "Reviewed source is binding", "entry": "index.jsx",
   }
+  _, bare, commit = _make_clone_fixture(
+    tmp_path, JSX.replace("ok", "unreviewed change"), "export const cards = []",
+    manifest,
+  )
   digest = install.package_content_digest(
     manifest=manifest, entry_bytes=JSX.encode(), bundled_job=None, source_files={},
     icon_processed=None, static_assets={}, seeds={},
@@ -1132,10 +1322,64 @@ def test_fresh_clone_cannot_replace_owner_reviewed_source(
     response = client.post("/api/apps/install", headers=auth, json={
       "manifest_url": base + "mobius.json", "reviewed_source_digest": digest,
     })
+  # The package is read from the clone itself, so the reviewed digest binds
+  # the exact bytes that would be adopted.
   assert response.status_code == 409, response.text
-  assert response.json()["detail"]["code"] == "git_source_mismatch"
+  assert response.json()["detail"]["code"] == "update_changed"
   assert db.query(models.App).filter_by(slug="reviewed").first() is None
   assert not (Path(get_settings().data_dir) / "apps" / "reviewed").exists()
+
+
+def test_cancelled_install_rolls_back_only_after_its_git_worker_exits(
+  db, tmp_path, monkeypatch, bypass_url_validation, caplog,
+):
+  from app import install
+
+  base = "https://raw.githubusercontent.com/acme/cancelled/main/"
+  manifest = {
+    "id": "cancelled", "name": "Cancelled", "version": "1.0.0",
+    "description": "Cancelled mid-install", "entry": "index.jsx",
+  }
+  _, bare, commit = _make_clone_fixture(
+    tmp_path, JSX, "export const cards = []", manifest,
+  )
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+  }
+  source_dir = Path(get_settings().data_dir) / "apps" / "cancelled"
+  monkeypatch.setattr(
+    install.httpx, "AsyncClient", MagicMock(side_effect=_fake_async_client(responses)),
+  )
+  monkeypatch.setattr(install, "_derive_repo_ref", lambda url: (bare.as_uri(), commit))
+
+  async def cancelled_install():
+    prepared = await install.prepare_package(base + "mobius.json")
+    try:
+      await install.install_from_manifest(
+        db, manifest_url=base + "mobius.json", manifest=None, raw_base=None,
+        prepared=prepared,
+      )
+    finally:
+      git_transfers.discard_staged(prepared.staged_clone)
+
+  def refused():
+    raise HTTPException(409, "The adopted clone cannot be committed.")
+
+  caplog.set_level(logging.INFO, logger="mobius.settled")
+  assert_cancellation_drains_worker_under_lock(
+    _source_lock(source_dir), cancelled_install, monkeypatch,
+    install.app_git, "commit_local",
+    while_blocked=lambda: source_dir.is_dir(), then=refused,
+  )
+  db.expire_all()
+  assert db.query(models.App).filter_by(slug="cancelled").first() is None
+  assert not source_dir.exists()
+  # The pass's own refusal is not lost behind the caller's cancellation, but
+  # an expected, rolled-back refusal is not reported as an error either.
+  assert "refused after its caller was cancelled" in caplog.text
+  assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
 
 def test_update_dropping_schedule_unregisters_orphan_cron(
     client, auth, bypass_url_validation):
@@ -1576,6 +1820,67 @@ def test_install_rolls_back_on_compile_failure(client, auth, bypass_url_validati
   assert "rollback-target" not in slugs
 
 
+def test_install_reports_a_stalled_build_as_structured_environment_503(
+  client, auth, bypass_url_validation,
+):
+  """A stalled build is not a compile failure: same refusal shape as apply."""
+  from app.app_compile_contract import RolldownStalled
+
+  base = "https://x.test/stalled/"
+  responses = {
+    base + "mobius.json": (200, json.dumps({
+      **MANIFEST_NEWS, "id": "stalled-target",
+    }).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+    base + "icon.png": (200, _png_bytes()),
+    base + "prompt.md": (200, PROMPT.encode()),
+    base + "fetch.sh": (200, b""),
+  }
+
+  async def stalled(*_args, **_kwargs):
+    raise RolldownStalled()
+
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_fake_async_client(responses),
+  ), patch("app.install.compile_jsx", side_effect=stalled):
+    r = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+
+  assert r.status_code == 503, r.text
+  assert r.json()["detail"] == RolldownStalled().detail()
+  assert r.json()["detail"]["code"] == "build_stalled"
+  slugs = [a["slug"] for a in client.get("/api/apps/", headers=auth).json()]
+  assert "stalled-target" not in slugs
+
+
+@pytest.mark.asyncio
+async def test_ancillary_resolution_does_not_swallow_a_stalled_build():
+  """A stall proves nothing about bundle equality, so it must surface."""
+  from app.app_compile_contract import RolldownStalled
+
+  manifest = {
+    "id": "stall-check", "name": "Stall", "version": "1.0.0",
+    "entry": "index.jsx", "description": "Stall check",
+  }
+
+  async def stalled(*_args, **_kwargs):
+    raise RolldownStalled()
+
+  from fastapi import HTTPException
+
+  with patch("app.install.compile_jsx", side_effect=stalled), \
+      pytest.raises(HTTPException) as exc:
+    await install._kept_local_bundle_unchanged(
+      {"index.jsx": b"export default function App() { return null }"},
+      manifest, {}, {}, ["README.md"],
+    )
+
+  assert exc.value.status_code == 503
+  assert exc.value.detail["code"] == "build_stalled"
+
+
 def test_install_inline_manifest_requires_raw_base(client, auth):
   """Inline `manifest` without `raw_base` → 400 (we don't know where
   to fetch entry JSX from)."""
@@ -1891,42 +2196,56 @@ def test_install_accepts_valid_cron_shapes(client, auth, bypass_url_validation):
 
 
 def test_install_rejects_decompression_bomb_icon(client, auth, bypass_url_validation):
-  """Fix 2: a tiny PNG that decodes to a giant image must be rejected
-  before PIL's `load()` allocates gigabytes. We patch `Image.open` to
-  return a mock whose `.size` reports 50000x50000 — the dimension gate
-  fires before `load()`, so the install endpoint treats it as a 415
-  icon error and surfaces it as a non-fatal warning (icons are
-  optional). The app installs without the icon."""
-  from unittest.mock import patch as _patch, MagicMock
+  """Pillow refuses a real oversized header before allocating its pixels.
+
+  Icon rejection remains nonfatal for imports; no pixel decode may run.
+  """
+  from PIL import Image
+
+  icon = io.BytesIO()
+  Image.new("1", (6000, 6000)).save(icon, format="PNG")
   base = "https://x.test/bomb/"
   responses = {
     base + "mobius.json": (200, json.dumps({
       **MANIFEST_NEWS, "id": "bomb-icon",
     }).encode()),
     base + "index.jsx": (200, JSX.encode()),
-    base + "icon.png": (200, b"\x89PNG\r\n\x1a\n" + b"bogus"),  # any bytes
+    base + "icon.png": (200, icon.getvalue()),
     base + "prompt.md": (200, PROMPT.encode()),
     base + "fetch.sh": (200, b""),
   }
-  fake_img = MagicMock()
-  fake_img.size = (50000, 50000)
-  fake_img.mode = "RGB"
-  with _patch(
+  with patch(
     "app.install.httpx.AsyncClient",
     side_effect=_fake_async_client(responses),
-  ), _patch("PIL.Image.open", return_value=fake_img):
+  ), patch("PIL.PngImagePlugin.PngImageFile.load") as load:
     r = client.post("/api/apps/install", headers=auth, json={
       "manifest_url": base + "mobius.json",
     })
-  # Icon rejection is non-fatal — the install succeeds, the icon path
-  # surfaces as a warning. The important assertion is that PIL.load()
-  # was NEVER called (i.e. no gigabyte allocation).
-  fake_img.load.assert_not_called()
+  load.assert_not_called()
   assert r.status_code == 201, r.text
-  assert any("icon" in w.lower() for w in r.json()["warnings"])
+  assert any("32 million pixels" in warning for warning in r.json()["warnings"])
 
 
 # --- Stream byte counter aborts mid-download (fix 3) ----------------
+
+
+@pytest.mark.asyncio
+async def test_package_download_encodes_literal_declared_names(monkeypatch):
+  """Declared names are literal paths; HTTP installs must request them encoded."""
+  requested = []
+
+  async def fake_get(_client, url, _max_bytes, _hops=0):
+    requested.append(url)
+    return b"x"
+
+  monkeypatch.setattr(install, "_http_get", fake_get)
+  download = install._PackageDownload(object(), "https://raw.example/app/")
+  await download.read("assets/100%.png")
+  await download.read("a b.js")
+  assert requested == [
+    "https://raw.example/app/assets/100%25.png",
+    "https://raw.example/app/a%20b.js",
+  ]
 
 
 @pytest.mark.asyncio
@@ -2001,6 +2320,76 @@ def test_install_surfaces_github_rate_limit_as_429(client, auth, bypass_url_vali
   assert r.status_code == 429, r.text
   assert "GitHub rate-limited" in r.json()["detail"]
   assert "minute" in r.json()["detail"]
+
+
+
+@pytest.mark.parametrize("headers", [
+  {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1783620000"},
+  {"retry-after": "60"},
+])
+def test_install_surfaces_github_403_rate_limit_as_429(
+  client, auth, bypass_url_validation, headers,
+):
+  """GitHub reports exhausted rate limits as 403, not as a permission error."""
+  base = "https://raw.githubusercontent.com/mobius-os/app-test/main/"
+  responses = {base + "mobius.json": (403, b"API rate limit exceeded", headers)}
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_fake_async_client(responses),
+  ):
+    r = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert r.status_code == 429, r.text
+  assert "GitHub rate-limited" in r.json()["detail"]
+  assert "Upstream 403" not in r.json()["detail"]
+
+
+def test_install_keeps_an_ordinary_403_as_an_upstream_error(
+  client, auth, bypass_url_validation,
+):
+  base = "https://raw.githubusercontent.com/mobius-os/app-test/main/"
+  responses = {
+    base + "mobius.json": (403, b"forbidden", {"x-ratelimit-remaining": "42"}),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_fake_async_client(responses),
+  ):
+    r = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert r.status_code == 502, r.text
+  assert "Upstream 403" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("host, status, expected", [
+  ("api.github.com", 403, 429),
+  ("github.com", 403, 429),
+  ("raw.githubusercontent.com", 403, 429),
+  ("example.test", 403, 502),
+  ("github.com.example.test", 403, 502),
+  ("notgithub.test", 403, 502),
+  ("example.test", 429, 429),
+])
+@pytest.mark.parametrize("headers", [
+  {"retry-after": "60"}, {"x-ratelimit-remaining": "0"},
+])
+def test_install_reinterprets_rate_limit_403_only_for_github_hosts(
+  client, auth, bypass_url_validation, host, status, expected, headers,
+):
+  url = f"https://{host}/mobius.json"
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_fake_async_client({url: (status, b"unavailable", headers)}),
+  ):
+    response = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": url,
+    })
+
+  assert response.status_code == expected, response.text
+  if expected == 502:
+    assert "Upstream 403" in response.json()["detail"]
 
 
 # --- Update path rolls back compiled bundle (fix 4) -----------------
@@ -2310,7 +2699,9 @@ def test_trusted_origin_first_adoption_conflict_resolves_and_finalizes(
 
   # Identity remains the canonical catalog URL while the local bare remote
   # supplies the exact Git commit without external network access.
-  with patch(
+  with _serve_github_from(
+    origin_bare, "https://github.com/mobius-os/app-trusted-adoption.git",
+  ), patch(
     "app.install.httpx.AsyncClient",
     side_effect=_fake_async_client(responses),
   ), patch(
@@ -2341,7 +2732,7 @@ def test_trusted_origin_first_adoption_conflict_resolves_and_finalizes(
     f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth,
   )
   assert selected.status_code == 200, selected.text
-  checkout = install.pending_update_worktree(repo)
+  checkout = pending_update.pending_update_worktree(repo)
   assert app_git.merge_in_progress(checkout)
   assert not (repo / ".git" / "MERGE_HEAD").exists()
   _resolve_in(checkout, {
@@ -2375,7 +2766,7 @@ def test_trusted_origin_first_adoption_conflict_resolves_and_finalizes(
   )
   assert row.manage_apps is True
   assert row.connect_manage is True
-  assert install.read_pending_conflict_update_receipt(
+  assert pending_update.read_pending_conflict_update_receipt(
     repo,
     app_id=app_id,
     upstream_commit=row.upstream_commit,
@@ -2419,7 +2810,7 @@ def test_trusted_origin_pending_adoption_rejects_mismatched_and_stale_receipts(
     "permissions": {"manage_apps": True},
   }
 
-  install.stage_pending_conflict_update(
+  pending_update.stage_pending_conflict_update(
     repo,
     app_id=app_id,
     upstream_commit=upstream_commit,
@@ -2436,9 +2827,9 @@ def test_trusted_origin_pending_adoption_rejects_mismatched_and_stale_receipts(
   )
   assert mismatched.status_code == 409, mismatched.text
   assert mismatched.json()["detail"]["code"] == "pending_update_identity_changed"
-  assert not install.pending_update_worktree(repo).exists()
+  assert not pending_update.pending_update_worktree(repo).exists()
 
-  install.stage_pending_conflict_update(
+  pending_update.stage_pending_conflict_update(
     repo,
     app_id=app_id,
     upstream_commit="0" * 40,
@@ -2454,7 +2845,7 @@ def test_trusted_origin_pending_adoption_rejects_mismatched_and_stale_receipts(
     f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth,
   )
   assert stale.status_code == 409, stale.text
-  assert not install.pending_update_worktree(repo).exists()
+  assert not pending_update.pending_update_worktree(repo).exists()
   db.expire_all()
   row = db.query(models.App).filter(models.App.id == app_id).one()
   assert row.manifest_url is None
@@ -2571,7 +2962,7 @@ def test_trusted_origin_adoption_accepts_equal_tree_with_unrelated_history(
     manifest_url: (200, json.dumps(manifest).encode()),
     raw_base + "index.jsx": (200, JSX.encode()),
   }
-  with patch(
+  with _serve_github_from(bare, expected_origin), patch(
     "app.install.httpx.AsyncClient",
     side_effect=_fake_async_client(responses),
   ), patch(
@@ -2927,7 +3318,7 @@ def test_recover_stays_successful_after_post_commit_skill_cleanup_failure(
   assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
 
   with patch(
-    "app.install.restore_app_skills",
+    "app.app_skills.restore_app_skills",
     new=AsyncMock(side_effect=RuntimeError("restore failed")),
   ):
     recovered = client.post(f"/api/apps/{app_id}/recover", headers=auth)
@@ -2958,6 +3349,143 @@ JSX_MULTI = (
   "  return <div>{title}{footer}{a}{b}{c}{d}{e}</div>\n"
   "}\n"
 )
+
+
+def test_app_update_leaves_the_database_writable_until_its_final_commit(
+  client, auth, db, bypass_url_validation,
+):
+  """An update's slow phase (git, merge, file writes, compile) must not hold
+  SQLite's database-wide write lock: chat saves and every other writer run
+  behind a 5-second busy timeout, and a batch of updates once made them fail
+  with "database is locked". This update renames the app and replaces its
+  service aliases, the row changes that used to be written early."""
+  import sqlite3
+  from app.database import engine
+
+  base = "https://packages.test/x/app-lock-probe/main/"
+
+  def manifest(version, name, aliases):
+    return {
+      "id": "lock-probe", "name": name, "version": version,
+      "description": "Update write-lock probe", "entry": "index.jsx",
+      "permissions": {"cross_app_access": "none", "share_with_apps": "none"},
+      "service": {
+        "id": "lock-probe", "entry": "service.py", "access": "public",
+        "aliases": aliases,
+      },
+      "source_files": ["service.py"],
+      "runtime": {"imports": ["react"], "esm_deps": []},
+    }
+
+  def post(body):
+    responses = {
+      base + "mobius.json": (200, json.dumps(body).encode()),
+      base + "index.jsx": (200, JSX.encode()),
+      base + "service.py": (200, b"def handle(req):\n    return {}\n"),
+    }
+    with patch(
+      "app.install.httpx.AsyncClient",
+      side_effect=_fake_async_client(responses),
+    ):
+      return client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": base + "mobius.json",
+      })
+
+  first = post(manifest("1.0.0", "Lock Probe", ["lock-old", "lock-kept"]))
+  assert first.status_code == 201, first.text
+  app_id = first.json()["id"]
+
+  def another_writer_can_commit() -> bool:
+    conn = sqlite3.connect(engine.url.database, timeout=0)
+    try:
+      conn.execute("BEGIN IMMEDIATE")
+      conn.execute("ROLLBACK")
+      return True
+    except sqlite3.OperationalError as exc:
+      assert "locked" in str(exc)
+      return False
+    finally:
+      conn.close()
+
+  observed = []
+  real_activate = install._activate_install_source
+
+  async def activate_then_probe(*args, **kwargs):
+    result = await real_activate(*args, **kwargs)
+    observed.append(another_writer_can_commit())
+    return result
+
+  with patch.object(install, "_activate_install_source", activate_then_probe):
+    second = post(manifest("2.0.0", "Lock Probe Renamed", ["lock-kept", "lock-new"]))
+
+  assert second.status_code == 201, second.text
+  assert second.json()["mode"] == "update"
+  assert observed == [True]
+  db.expire_all()
+  assert db.get(models.App, app_id).name == "Lock Probe Renamed"
+  aliases = db.query(models.AppServiceAlias).filter_by(app_id=app_id).all()
+  assert sorted(alias.service_id for alias in aliases) == ["lock-kept", "lock-new"]
+
+
+def test_app_rename_leaves_the_database_writable_until_its_final_commit(
+  client, auth, db, bypass_url_validation,
+):
+  """A ``previous_id`` rename must also stage its identity migration. The
+  adopt-previous-id path flushed the new slug/source_dir early, so SQLite's
+  database-wide write lock was held across git, merge, file writes and compile
+  — exactly the contention the update path already avoids. This renames the
+  app (slug + source_dir move) and probes writability after the slow phase."""
+  import sqlite3
+
+  from app.database import engine
+
+  base = "https://rename-lock.test/repo/"
+
+  r1 = _install_simple(
+    client, auth, base, _simple_manifest("rename-lock-old"),
+  )
+  assert r1.status_code == 201, r1.text
+  app_id = r1.json()["id"]
+
+  def another_writer_can_commit() -> bool:
+    conn = sqlite3.connect(engine.url.database, timeout=0)
+    try:
+      conn.execute("BEGIN IMMEDIATE")
+      conn.execute("ROLLBACK")
+      return True
+    except sqlite3.OperationalError as exc:
+      assert "locked" in str(exc)
+      return False
+    finally:
+      conn.close()
+
+  observed = []
+  real_activate = install._activate_install_source
+
+  async def activate_then_probe(*args, **kwargs):
+    result = await real_activate(*args, **kwargs)
+    observed.append(another_writer_can_commit())
+    return result
+
+  with patch.object(install, "_activate_install_source", activate_then_probe):
+    renamed = _install_simple(
+      client, auth, base,
+      _simple_manifest(
+        "rename-lock-new", version="2.0.0", previous_id="rename-lock-old",
+      ),
+    )
+
+  assert renamed.status_code == 201, renamed.text
+  assert renamed.json()["mode"] == "update"
+  assert renamed.json()["id"] == app_id
+  assert renamed.json()["slug"] == "rename-lock-new"
+  # The rename's slow phase ran with the write lock free; before the fix the
+  # early row flush held it here and this observed False.
+  assert observed == [True]
+  db.expire_all()
+  app = db.get(models.App, app_id)
+  assert app.slug == "rename-lock-new"
+  assert app.source_dir.endswith("/apps/rename-lock-new")
 
 
 def _install_v1(client, auth, base, manifest, jsx):
@@ -3018,7 +3546,7 @@ def test_pending_update_receipts_from_earlier_releases_stay_readable(
     receipt |= {"resolution_policy": "preserve_local", "reviewed_tree_oid": None}
   (pending / "receipt.json").write_text(json.dumps(receipt))
 
-  legacy = install.read_pending_conflict_update_receipt(
+  legacy = pending_update.read_pending_conflict_update_receipt(
     source, app_id=42, upstream_commit="a" * 40,
   )
   assert legacy is not None
@@ -3095,6 +3623,20 @@ def test_git_conflicting_update_leaves_source_unchanged_until_resolve(
   assert update.status_code == 200, update.text
   assert update.json()["update_available"] is True
   assert update.json()["pending_update_state"] == "needs_resolution"
+
+  # The pre-install review reports the same pending state, so the Store can
+  # block the install instead of re-entering the resolver.
+  def preview_state():
+    with _git_update_source(
+      _git_candidate({**m, "version": "2.0.0"}, jsx_v2),
+    ):
+      preview = client.get(
+        f"/api/apps/{payload['id']}/update-candidate-preview", headers=auth,
+      )
+    assert preview.status_code == 200, preview.text
+    return preview.json()["pending_update_state"]
+
+  assert preview_state() == "needs_resolution"
   assert update.json()["needs_resolution"] is True
   assert update.json()["upstream_version"] == "2.0.0"
   bypass = client.patch(
@@ -3137,6 +3679,7 @@ def test_git_conflicting_update_leaves_source_unchanged_until_resolve(
     f"/api/apps/{payload['id']}/update-check", headers=auth,
   )
   assert resolved_update.json()["pending_update_state"] == "replay_pending"
+  assert preview_state() == "replay_pending"
   redundant_resolver = client.post(
     f"/api/apps/{payload['id']}/conflict-resolver-chat", headers=auth,
   )
@@ -3275,6 +3818,8 @@ def test_resolved_conflict_changed_candidate_fails_closed_and_clears_receipt(
     app = db.query(App).filter(App.id == app_id).first()
     assert app.version == "1.0.0"
     assert app.jsx_source == JSX_MULTI
+    assert app.conflict_resolver_chat_id is None
+    assert app.conflict_resolver_upstream_commit is None
   finally:
     db.close()
   assert bundle.read_bytes() == old_bundle
@@ -3517,7 +4062,7 @@ def test_conflict_resolver_merges_in_private_checkout_before_its_turn(
   data_dir = Path(get_settings().data_dir)
   app_dir = data_dir / "apps" / "click-conflict"
   jsx_file = app_dir / "index.jsx"
-  checkout = install.pending_update_worktree(app_dir)
+  checkout = pending_update.pending_update_worktree(app_dir)
 
   local = JSX_MULTI.replace("ORIGINAL TITLE", "AGENT TITLE")
   jsx_file.write_text(local)
@@ -3531,7 +4076,7 @@ def test_conflict_resolver_merges_in_private_checkout_before_its_turn(
   async def fake_start_turn(db, chat_id, title, content, provider):
     assert app_git.merge_in_progress(checkout)
     assert str(checkout) in content
-    assert "update to v2.0.0" in content
+    assert "## Click Conflict to v2.0.0" in content
     return True
 
   monkeypatch.setattr(
@@ -3566,6 +4111,878 @@ def test_conflict_resolver_merges_in_private_checkout_before_its_turn(
   assert "AGENT TITLE" in materialized and "UPSTREAM TITLE" in materialized
   assert jsx_file.read_text() == local
   assert not (app_dir / ".git" / "MERGE_HEAD").exists()
+
+
+def _prepare_conflict_resolver_apps(client, auth, suffixes):
+  apps = []
+  for suffix in suffixes:
+    base = f"https://batch-conflict-{suffix}.test/repo/"
+    manifest = {
+      **MANIFEST_NEWS,
+      "id": f"batch-conflict-{suffix}",
+      "name": f"Batch Conflict {suffix.title()}",
+    }
+    installed = _install_v1(client, auth, base, manifest, JSX_MULTI)
+    assert installed.status_code == 201, installed.text
+    app_dir = (
+      Path(get_settings().data_dir) / "apps" / f"batch-conflict-{suffix}"
+    )
+    app_dir.joinpath("index.jsx").write_text(
+      JSX_MULTI.replace("ORIGINAL TITLE", f"LOCAL {suffix.upper()}"),
+    )
+    updated = _update_v2(
+      client,
+      auth,
+      base,
+      {**manifest, "version": "2.0.0"},
+      JSX_MULTI.replace("ORIGINAL TITLE", f"UPSTREAM {suffix.upper()}"),
+    )
+    assert updated.status_code == 201, updated.text
+    assert updated.json()["mode"] == "conflict"
+    apps.append((installed.json()["id"], app_dir, manifest["name"]))
+  return apps
+
+
+def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  # The published Store sends every blocked update in one request. Exercise
+  # real preparation and each recorded upstream version in the seed message.
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  app_ids = [app_id for app_id, _path, _name in apps]
+
+  from app import providers
+  monkeypatch.setattr(providers.CodexProvider, "check_auth", lambda self, data_dir: None)
+  starts = []
+
+  async def fake_start_turn(db, chat_id, title, content, provider):
+    # Mirrors the real helper's idempotence: only an unstarted chat starts.
+    started = chat_id not in {start["chat_id"] for start in starts}
+    starts.append({"chat_id": chat_id, "content": content})
+    return started
+
+  monkeypatch.setattr(
+    "app.routes.apps._start_conflict_resolver_turn",
+    fake_start_turn,
+  )
+  monkeypatch.setattr(
+    "app.background_agents.resolve_background_chat_choice",
+    lambda data_dir, db: {
+      "provider": "codex",
+      "agent_settings": {"model": "gpt-5.5", "effort": "xhigh"},
+    },
+  )
+  response = client.post(
+    "/api/apps/conflict-resolver-batch",
+    headers=auth,
+    json={"app_ids": app_ids, "resolution_policy": "preserve_local",
+          "agent": {"provider": "codex", "model": "gpt-5.5", "effort": "high"}},
+  )
+  assert response.status_code == 200, response.text
+  body = response.json()
+  assert body["created"] is True
+  assert body["started"] is True
+  assert len(starts) == 1
+  assert starts[0]["chat_id"] == body["chat_id"]
+  for _id, _path, name in apps:
+    assert f"## {name} to v2.0.0" in starts[0]["content"]
+    assert f'python "$SCRIPTS_DIR/resolve_app_update.py" {_path}' in starts[0]["content"]
+  # One real merge per app, each in its private checkout; the served source
+  # directories are never half-merged.
+  assert all(
+    app_git.merge_in_progress(pending_update.pending_update_worktree(path))
+    and not (path / ".git" / "MERGE_HEAD").exists()
+    for _id, path, _name in apps
+  )
+
+  from app.database import SessionLocal
+  db = SessionLocal()
+  try:
+    stored = db.query(models.App).filter(models.App.id.in_(app_ids)).all()
+    assert {app.conflict_resolver_chat_id for app in stored} == {
+      body["chat_id"],
+    }
+    resolver = db.get(models.Chat, body["chat_id"])
+    assert resolver.provider == "codex"
+    assert resolver.agent_settings_json["model"] == "gpt-5.5"
+    assert resolver.agent_settings_json["effort"] == "high"
+  finally:
+    db.close()
+
+  repeated = client.post(
+    "/api/apps/conflict-resolver-batch",
+    headers=auth,
+    json={"app_ids": [*reversed(app_ids), app_ids[0]],
+          "agent": {"provider": "codex", "model": "gpt-5.4", "effort": "low"}},
+  )
+  assert repeated.status_code == 200, repeated.text
+  assert repeated.json() == {
+    "chat_id": body["chat_id"],
+    "created": False,
+    "started": False,
+  }
+  assert [start["chat_id"] for start in starts] == [body["chat_id"]] * 2
+
+
+@pytest.mark.parametrize("running_check", [
+  "running", "parked", "resume_pending", "in_process",
+  "waiting_for_owner", "waiting_in_process", "queued_owner",
+])
+@pytest.mark.parametrize("selection", ["overlap", "subset", "single"])
+def test_conflict_resolver_cannot_displace_a_running_batch(
+  client, auth, bypass_url_validation, monkeypatch, running_check, selection,
+):
+  from app.database import SessionLocal
+
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two", "three"))
+  ids = [item[0] for item in apps]
+  first = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": ids[:2]},
+  )
+  assert first.status_code == 200, first.text
+  chat_id = first.json()["chat_id"]
+  running = True
+  with SessionLocal() as db:
+    run = db.query(models.ChatRun).filter_by(chat_id=chat_id).one()
+    run.status = (
+      running_check if running_check in models.NONTERMINAL_RUN_STATUSES else "completed"
+    )
+    if running_check == "waiting_for_owner":
+      db.get(models.Chat, chat_id).pending_question_id = "resolver-owner-question"
+    db.commit()
+  if running_check == "queued_owner":
+    from app.chat_writer import AppendPending, CancelPending, get_writer
+    get_writer().submit(AppendPending(
+      chat_id=chat_id, user_msg={
+        "role": "user", "content": "Please continue", "ts": 1, "cid": "queued-owner",
+      },
+    )).result(timeout=5)
+  monkeypatch.setattr(
+    "app.questions.is_waiting",
+    lambda cid: running_check == "waiting_in_process" and running and cid == chat_id,
+  )
+  monkeypatch.setattr(
+    "app.chat.is_chat_running",
+    lambda cid: running_check == "in_process" and running and cid == chat_id,
+  )
+  with SessionLocal() as db:
+    chat_count = db.query(models.Chat).count()
+    original_bindings = [
+      (db.get(models.App, app_id).conflict_resolver_chat_id,
+       db.get(models.App, app_id).conflict_resolver_upstream_commit)
+      for app_id in ids
+    ]
+
+  # A busy chat is reusable even for a subset, without touching its checkout.
+  exact = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": ids[:2]},
+  )
+  assert exact.status_code == 200, exact.text
+  assert exact.json() == {"chat_id": chat_id, "created": False, "started": False}
+  selected = ids[1:] if selection == "overlap" else ids[1:2]
+
+  def request():
+    return client.post(
+      f"/api/apps/{selected[0]}/conflict-resolver-chat"
+      if selection == "single" else "/api/apps/conflict-resolver-batch",
+      headers=auth, json={"app_ids": selected} if selection != "single" else {},
+    )
+
+  def cannot_park(*args):
+    pytest.fail("A refused request must not touch a running resolver's checkout")
+
+  with monkeypatch.context() as guard:
+    guard.setattr("app.routes.apps._park_pending_update", cannot_park)
+    blocked = request()
+  if selection != "overlap":
+    assert blocked.status_code == 200, blocked.text
+    assert blocked.json() == {"chat_id": chat_id, "created": False, "started": False}
+    return
+  assert blocked.status_code == 409, blocked.text
+  detail = blocked.json()["detail"]
+  assert detail["code"] == "conflict_resolver_running"
+  assert detail["chat_id"] == chat_id
+  assert detail["app_ids"] == ids[:2]
+  assert apps[0][2] in detail["message"]
+  assert "Wait" not in detail["message"]
+  with SessionLocal() as db:
+    assert db.query(models.Chat).count() == chat_count
+    assert [
+      (db.get(models.App, app_id).conflict_resolver_chat_id,
+       db.get(models.App, app_id).conflict_resolver_upstream_commit)
+      for app_id in ids
+    ] == original_bindings
+
+  running = False
+  if running_check == "queued_owner":
+    get_writer().submit(CancelPending(chat_id=chat_id, cid="queued-owner")).result(timeout=5)
+  with SessionLocal() as db:
+    db.query(models.ChatRun).filter_by(chat_id=chat_id).one().status = "completed"
+    db.get(models.Chat, chat_id).pending_question_id = None
+    db.commit()
+  admitted = request()
+  assert admitted.status_code == 200, admitted.text
+  assert admitted.json()["created"] is True
+  assert admitted.json()["chat_id"] != chat_id
+  with SessionLocal() as db:
+    assert db.get(models.App, ids[0]).conflict_resolver_chat_id is None
+    assert all(
+      db.get(models.App, app_id).conflict_resolver_chat_id == admitted.json()["chat_id"]
+      for app_id in selected
+    )
+
+
+def test_conflict_resolver_start_is_serialized_with_overlapping_request(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  from app import fs_locks
+  from app.database import SessionLocal
+  from app.routes import apps as routes
+  from contextlib import asynccontextmanager
+  from fastapi import HTTPException
+
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two", "three"))
+  ids = [item[0] for item in apps]
+
+  async def compete():
+    lifecycle = asyncio.Lock()
+    start_entered, release_start, second_attempt = (
+      asyncio.Event(), asyncio.Event(), asyncio.Event(),
+    )
+    starts, running = [], set()
+    attempts = 0
+
+    @asynccontextmanager
+    async def observed_lifecycle():
+      nonlocal attempts
+      attempts += 1
+      if attempts == 2:
+        second_attempt.set()
+      async with lifecycle:
+        yield
+
+    async def start_turn(db, chat_id, *_args):
+      starts.append(chat_id)
+      start_entered.set()
+      await release_start.wait()
+      running.add(chat_id)
+      return True
+
+    monkeypatch.setattr(fs_locks, "install_uninstall_lock", observed_lifecycle)
+    monkeypatch.setattr(routes, "_start_conflict_resolver_turn", start_turn)
+    monkeypatch.setattr("app.run_state.has_run_in", lambda db, cid, statuses: cid in running)
+    monkeypatch.setattr("app.chat.is_chat_running", lambda cid: False)
+    with SessionLocal() as first_db, SessionLocal() as second_db:
+      first = asyncio.create_task(routes._create_conflict_resolver_chat(first_db, ids[:2]))
+      second = None
+      try:
+        await start_entered.wait()
+        assert lifecycle.locked()
+        second = asyncio.create_task(routes._create_conflict_resolver_chat(second_db, ids[1:]))
+        await second_attempt.wait()
+        # Do not expose the newly bound chat as idle to a competing request
+        # while its durable start is still awaiting the writer.
+        assert lifecycle.locked()
+        assert not second.done()
+        assert not pending_update.pending_update_worktree(apps[2][1]).exists()
+        release_start.set()
+        opened = await first
+        with pytest.raises(HTTPException) as blocked:
+          await second
+        assert blocked.value.status_code == 409
+        assert blocked.value.detail["chat_id"] == opened.chat_id
+        assert blocked.value.detail["app_ids"] == ids[:2]
+        assert starts == [opened.chat_id]
+      finally:
+        release_start.set()
+        tasks = [task for task in (first, second) if task is not None]
+        for task in tasks:
+          if not task.done():
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+  asyncio.run(asyncio.wait_for(compete(), timeout=10))
+
+
+def test_clean_store_install_clears_pending_receipt_and_resolver_binding(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  from app import fs_locks
+  from app.database import SessionLocal
+
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one",))
+  app_id, app_dir, _name = apps[0]
+  opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  assert pending_update.pending_update_receipt_file(app_dir).exists()
+  drop_worktree = pending_update._drop_pending_update_worktree
+
+  def cleanup_under_source_lock(source_dir):
+    # This callback runs in the cleanup worker, after install released its
+    # materialization lock. Publication must still be excluded here.
+    assert fs_locks.source_dir_lock(str(source_dir)).locked()
+    drop_worktree(source_dir)
+
+  monkeypatch.setattr(pending_update, "_drop_pending_update_worktree", cleanup_under_source_lock)
+  # A later Store release agrees with the owner's local title, so a normal
+  # install supersedes the blocked update without using resolve-update.
+  updated = _update_v2(
+    client, auth, "https://batch-conflict-one.test/repo/",
+    {**MANIFEST_NEWS, "id": "batch-conflict-one", "name": apps[0][2],
+     "version": "3.0.0"},
+    JSX_MULTI.replace("ORIGINAL TITLE", "LOCAL ONE"),
+  )
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "update"
+  assert not pending_update.pending_update_receipt_file(app_dir).exists()
+  assert not pending_update.pending_update_worktree(app_dir).exists()
+  with SessionLocal() as db:
+    app = db.get(models.App, app_id)
+    assert app.conflict_resolver_chat_id is None
+    assert app.conflict_resolver_upstream_commit is None
+
+
+@pytest.mark.parametrize("failure", ["commit", "worktree"])
+def test_successful_install_is_not_failed_by_pending_cleanup(
+  client, auth, bypass_url_validation, monkeypatch, failure,
+):
+  from app.database import SessionLocal
+  from sqlalchemy.exc import SQLAlchemyError
+
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one",))
+  app_id, app_dir, name = apps[0]
+  opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  clear_pending = install.clear_pending_conflict_update
+
+  async def fail_cleanup(db, app, *, completed=False):
+    if failure == "commit":
+      with patch.object(db, "commit", side_effect=SQLAlchemyError("cleanup commit failed")):
+        await clear_pending(db, app, completed=completed)
+    else:
+      with patch.object(pending_update, "_drop_pending_update_worktree", side_effect=OSError("cleanup failed")):
+        await clear_pending(db, app, completed=completed)
+
+  monkeypatch.setattr(install, "clear_pending_conflict_update", fail_cleanup)
+  updated = _update_v2(
+    client, auth, "https://batch-conflict-one.test/repo/",
+    {**MANIFEST_NEWS, "id": "batch-conflict-one", "name": name, "version": "3.0.0"},
+    JSX_MULTI.replace("ORIGINAL TITLE", "LOCAL ONE"),
+  )
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "update"
+  assert updated.json()["version"] == "3.0.0"
+  assert pending_update.pending_update_worktree(app_dir).exists()
+  with SessionLocal() as db:
+    app = db.get(models.App, app_id)
+    assert app.version == "3.0.0"
+    # The install was committed before this best-effort effect. A failed
+    # cleanup commit rolls back only the attempted resolver unbinding.
+    assert app.conflict_resolver_chat_id == (opened.json()["chat_id"] if failure == "commit" else None)
+
+
+@pytest.mark.parametrize("selection", ["subset", "single", "overlap"])
+def test_conflict_resolver_never_reuses_a_different_batch(
+  client, auth, bypass_url_validation, selection,
+):
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two", "three"))
+  app_ids = [app_id for app_id, _path, _name in apps]
+  first = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": app_ids[:2]},
+  )
+  assert first.status_code == 200, first.text
+  original_chat_id = first.json()["chat_id"]
+
+  selected = app_ids[1:] if selection == "overlap" else app_ids[1:2]
+  if selection == "single":
+    response = client.post(
+      f"/api/apps/{selected[0]}/conflict-resolver-chat", headers=auth,
+    )
+  else:
+    response = client.post(
+      "/api/apps/conflict-resolver-batch", headers=auth,
+      json={"app_ids": selected},
+    )
+  assert response.status_code == 200, response.text
+  assert response.json()["created"] is True
+  assert response.json()["chat_id"] != original_chat_id
+
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    assert db.get(models.App, app_ids[0]).conflict_resolver_chat_id is None
+    for app_id in selected:
+      app = db.get(models.App, app_id)
+      assert app.conflict_resolver_chat_id == response.json()["chat_id"]
+      assert app.conflict_resolver_upstream_commit == app.upstream_commit
+    chat = db.get(models.Chat, response.json()["chat_id"])
+    seed = list(transcript_rows.history(chat))[0]["content"]
+    assert apps[0][2] not in seed
+    assert all(apps[app_ids.index(app_id)][2] in seed for app_id in selected)
+
+
+def test_conflict_resolver_batch_does_not_reuse_stale_revision_bindings(
+  client, auth, bypass_url_validation,
+):
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  app_ids = [app_id for app_id, _path, _name in apps]
+  first = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": app_ids},
+  )
+  assert first.status_code == 200, first.text
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    db.get(models.App, app_ids[1]).conflict_resolver_upstream_commit = "old-revision"
+    db.commit()
+
+  response = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": app_ids},
+  )
+  assert response.status_code == 200, response.text
+  assert response.json()["created"] is True
+  assert response.json()["chat_id"] != first.json()["chat_id"]
+
+
+def test_conflict_resolver_validates_all_receipts_before_parking_any_app(
+  client, auth, bypass_url_validation,
+):
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  pending_update.pending_update_receipt_file(apps[1][1]).unlink()
+  response = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": [app_id for app_id, _path, _name in apps]},
+  )
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "pending_update_missing"
+  assert response.json()["detail"]["app_id"] == apps[1][0]
+  assert all(
+    not pending_update.pending_update_worktree(path).exists()
+    for _id, path, _name in apps
+  )
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    assert all(
+      db.get(models.App, app_id).conflict_resolver_chat_id is None
+      for app_id, _path, _name in apps
+    )
+
+
+@pytest.mark.parametrize("completion", ["finish", "lost_response", "deleted"])
+def test_conflict_resolver_reuses_remaining_batch_after_app_leaves(
+  client, auth, bypass_url_validation, completion,
+):
+  from app.database import SessionLocal
+
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  app_ids = [item[0] for item in apps]
+  opened = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": app_ids},
+  )
+  assert opened.status_code == 200, opened.text
+  if completion == "deleted":
+    with SessionLocal() as db:
+      db.get(models.App, app_ids[0]).deleted_at = datetime.now(UTC)
+      db.commit()
+  else:
+    app_dir = apps[0][1]
+    _resolve_in(pending_update.pending_update_worktree(app_dir), {
+      "index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE"),
+    })
+    base = "https://batch-conflict-one.test/repo/"
+    replay = {
+      base + "index.jsx": (200, JSX_MULTI.replace(
+        "ORIGINAL TITLE", "UPSTREAM ONE",
+      ).encode()),
+      base + "icon.png": (200, _png_bytes()),
+      base + "prompt.md": (200, b"v2 prompt"),
+      base + "fetch.sh": (200, b""),
+    }
+    finished = _finish(client, auth, app_dir, replay)
+    assert finished.status_code == 200, finished.text
+    if completion == "lost_response":
+      # Simulate a finish interrupted after removing its receipt, before
+      # clearing the binding. Its idempotent success path must converge too.
+      with SessionLocal() as db:
+        app = db.get(models.App, app_ids[0])
+        app.conflict_resolver_chat_id = opened.json()["chat_id"]
+        app.conflict_resolver_upstream_commit = app.upstream_commit
+        db.commit()
+      again = _finish(client, auth, app_dir, replay)
+      assert again.status_code == 200, again.text
+    with SessionLocal() as db:
+      app = db.get(models.App, app_ids[0])
+      assert app.conflict_resolver_chat_id is None
+      assert app.conflict_resolver_upstream_commit is None
+      # The other app still owns this batch: one successful finish cannot file it.
+      assert db.get(models.Chat, opened.json()["chat_id"]).archived_at is None
+
+  retry = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": app_ids[1:]},
+  )
+  assert retry.status_code == 200, retry.text
+  assert retry.json() == {
+    "chat_id": opened.json()["chat_id"], "created": False, "started": False,
+  }
+  if completion == "finish":
+    second_dir = apps[1][1]
+    _resolve_in(pending_update.pending_update_worktree(second_dir), {
+      "index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED SECOND"),
+    })
+    base = "https://batch-conflict-two.test/repo/"
+    replay = {
+      base + "index.jsx": (200, JSX_MULTI.replace(
+        "ORIGINAL TITLE", "UPSTREAM TWO",
+      ).encode()),
+      base + "icon.png": (200, _png_bytes()),
+      base + "prompt.md": (200, b"v2 prompt"),
+      base + "fetch.sh": (200, b""),
+    }
+    finished = _finish(client, auth, second_dir, replay)
+    assert finished.status_code == 200, finished.text
+    with SessionLocal() as db:
+      archived = db.get(models.Chat, opened.json()["chat_id"])
+      assert archived.archived_at is not None
+      assert archived.deleted_at is None
+
+
+@pytest.mark.parametrize("selection", ["overlap", "subset"])
+def test_conflict_resolver_displaced_chat_cannot_be_reused_for_remainder(
+  client, auth, bypass_url_validation, selection,
+):
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two", "three"))
+  ids = [item[0] for item in apps]
+  first = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": ids[:2]},
+  )
+  assert first.status_code == 200, first.text
+  rebound = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": ids[1:] if selection == "overlap" else ids[1:2]},
+  )
+  assert rebound.status_code == 200, rebound.text
+  remainder = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": ids[:1]},
+  )
+  assert remainder.status_code == 200, remainder.text
+  assert remainder.json()["created"] is True
+  assert remainder.json()["chat_id"] not in {
+    first.json()["chat_id"], rebound.json()["chat_id"],
+  }
+
+
+@pytest.mark.parametrize("failure", ["live_merge", "no_conflict", "missing_app"])
+def test_conflict_resolver_preconditions_fail_before_any_checkout_is_parked(
+  client, auth, bypass_url_validation, failure,
+):
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  ids = [item[0] for item in apps]
+  failing_repo = apps[1][1]
+  if failure == "live_merge":
+    app_git._run(
+      failing_repo, "merge", "--no-commit", "--no-ff", "upstream", check=False,
+    )
+    assert app_git.merge_in_progress(failing_repo)
+    code, status = "earlier_resolver_merge", 409
+  elif failure == "no_conflict":
+    base = app_git._run(failing_repo, "merge-base", "main", "upstream").stdout.strip()
+    app_git._run(failing_repo, "reset", "--hard", base)
+    code, status = "conflict_state_changed", 409
+  else:
+    ids[1] = 999999
+    code, status = "app_not_found", 404
+  response = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth,
+    json={"app_ids": ids},
+  )
+  assert response.status_code == status, response.text
+  assert response.json()["detail"]["code"] == code
+  assert response.json()["detail"]["app_id"] == ids[1]
+  assert all(not pending_update.pending_update_worktree(path).exists()
+             for _id, path, _name in apps)
+
+
+def test_conflict_resolver_batch_cannot_deadlock_contribute_publication(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  from app import fs_locks
+  from app.database import SessionLocal
+  from app.routes import apps as routes
+  from contextlib import asynccontextmanager
+
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  ids = [item[0] for item in apps]
+  storage_lock = fs_locks.app_storage_lock
+
+  async def run_competing_operations():
+    attempting_second_app = asyncio.Event()
+    second_lock = storage_lock(ids[1])
+    source_lock = fs_locks.source_dir_lock(str(apps[0][1]))
+
+    @asynccontextmanager
+    async def observed_storage_lock(app_id):
+      if app_id == ids[1]:
+        attempting_second_app.set()
+      async with storage_lock(app_id):
+        yield
+
+    monkeypatch.setattr(fs_locks, "app_storage_lock", observed_storage_lock)
+
+    async def publish():
+      # Contribute already owns its storage lock, and next needs the first
+      # app's source. The batch must not hold that source while waiting on us.
+      async with second_lock:
+        await attempting_second_app.wait()
+        async with source_lock:
+          pass
+
+    async def start_turn(*args):
+      return False
+
+    monkeypatch.setattr(routes, "_start_conflict_resolver_turn", start_turn)
+    with SessionLocal() as db:
+      publisher = asyncio.create_task(publish())
+      await asyncio.sleep(0)  # publisher owns app B before the batch enters
+      batch = asyncio.create_task(routes._create_conflict_resolver_chat(db, ids))
+      tasks = [publisher, batch]
+      try:
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=3)
+      finally:
+        for task in tasks:
+          task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+  asyncio.run(run_competing_operations())
+
+
+def _source_lock(source_dir):
+  from app import fs_locks
+
+  return fs_locks.source_dir_lock(str(Path(source_dir).resolve()))
+
+
+@pytest.mark.parametrize("step", ["_validate_pending_update", "_park_pending_update"])
+def test_cancelled_resolver_batch_drains_worker_before_releasing_source(
+  db, tmp_path, monkeypatch, step,
+):
+  from app.routes import apps as routes
+
+  repo = tmp_path / "app"
+  repo.mkdir()
+  app = models.App(
+    name="Cancellation probe", slug="cancellation-probe",
+    source_dir=str(repo), upstream_commit="upstream",
+  )
+  db.add(app)
+  db.commit()
+
+  async def history_complete(source_dir):
+    return None
+
+  monkeypatch.setattr(routes, "_complete_history", history_complete)
+  monkeypatch.setattr(routes.app_git, "is_repo", lambda repo: True)
+  monkeypatch.setattr(routes, "_pending_store_update_receipt", lambda *args: {})
+  monkeypatch.setattr(
+    routes, "_validate_pending_update",
+    lambda *args: routes._PendingUpdatePlan(conflict_paths=["index.jsx"]),
+  )
+  monkeypatch.setattr(routes, "_upstream_version", lambda *args: "2")
+  monkeypatch.setattr(routes, "_park_pending_update", lambda *args: [])
+  assert_cancellation_drains_worker_under_lock(
+    _source_lock(repo), lambda: routes._create_conflict_resolver_chat(db, [app.id]),
+    monkeypatch, routes, step,
+  )
+
+
+def test_cancelled_resolver_finish_drains_merge_commit_before_releasing_source(
+  db, tmp_path, monkeypatch,
+):
+  from app import schemas
+  from app.routes import apps as routes
+
+  repo = tmp_path / "finish"
+  receipt_file = pending_update.pending_update_receipt_file(repo)
+  receipt_file.parent.mkdir(parents=True)
+  receipt_file.write_text("pending")
+  app = models.App(
+    name="Finish probe", slug="finish-probe",
+    source_dir=str(repo), upstream_commit="upstream",
+  )
+  db.add(app)
+  db.commit()
+  monkeypatch.setattr(routes, "_validate_source_dir", lambda *args: str(repo))
+  monkeypatch.setattr(routes, "_pending_store_update_app", lambda *args, **kwargs: app)
+  monkeypatch.setattr(
+    routes, "_pending_store_update_receipt",
+    lambda *args: {"upstream_commit": "upstream"},
+  )
+  assert_cancellation_drains_worker_under_lock(
+    _source_lock(repo),
+    lambda: routes.resolve_app_update(
+      schemas.AppResolveUpdate(source_dir=str(repo)), db, None,
+    ),
+    monkeypatch, routes, "_require_pending_resolution",
+  )
+
+
+def test_cancelled_pending_cleanup_drains_worktree_removal_before_releasing_source(
+  db, tmp_path, monkeypatch,
+):
+  from app import fs_locks
+
+  repo = tmp_path / "cleanup"
+  receipt_file = pending_update.pending_update_receipt_file(repo)
+  receipt_file.parent.mkdir(parents=True)
+  receipt_file.write_text("pending")
+  app = models.App(
+    name="Cleanup probe", slug="cleanup-probe",
+    source_dir=str(repo), upstream_commit="upstream",
+    conflict_resolver_upstream_commit="upstream",
+  )
+  db.add(app)
+  db.commit()
+
+  async def cleanup():
+    async with fs_locks.source_dir_lock(str(repo.resolve())):
+      await install.clear_pending_conflict_update(db, app)
+
+  assert_cancellation_drains_worker_under_lock(
+    _source_lock(repo), cleanup, monkeypatch, pending_update, "_drop_pending_update_worktree",
+  )
+  assert not receipt_file.exists()
+  assert app.conflict_resolver_upstream_commit is None
+
+
+def test_incomplete_history_tells_the_owner_why(tmp_path, monkeypatch):
+  from fastapi import HTTPException
+  from app.routes import apps as routes
+
+  monkeypatch.setattr(routes.app_git, "merge_in_progress", lambda repo: False)
+  monkeypatch.setattr(pending_update, "pending_update_resolved", lambda *args: False)
+  monkeypatch.setattr(pending_update, "pending_update_worktree", lambda repo: tmp_path / "none")
+
+  def hidden_base(repo):
+    raise app_git.HistoryIncomplete(
+      "the app's Git history is incomplete (no merge base between main and upstream)",
+    )
+
+  monkeypatch.setattr(routes.app_git, "merge_upstream", hidden_base)
+  with pytest.raises(HTTPException) as caught:
+    routes._validate_pending_update(tmp_path, {"upstream_commit": "upstream"})
+  assert caught.value.detail == {
+    "code": "git_update_unavailable",
+    "message": "The app's Git history is incomplete, so the update can't be "
+    "merged safely; retry when its source is reachable. The installed version "
+    "was left unchanged.",
+    "retryable": True,
+  }
+
+
+def test_conflict_resolver_batch_deduplicates_and_sorts_canonical_sources(
+  db, tmp_path, monkeypatch,
+):
+  from app import fs_locks
+  from app.routes import apps as routes
+  from contextlib import asynccontextmanager
+
+  # String-path ordering differs from pathlib's component ordering here.
+  first, last = tmp_path / "a-sibling", tmp_path / "a" / "child"
+  first.mkdir()
+  last.mkdir(parents=True)
+  alias = tmp_path / "alias"
+  alias.symlink_to(last, target_is_directory=True)
+  apps = [models.App(
+    name=f"Source {index}", slug=f"source-{index}", source_dir=str(source),
+    upstream_commit="upstream",
+  ) for index, source in enumerate((last, first, alias))]
+  db.add_all(apps)
+  db.commit()
+  ids = [app.id for app in apps]
+  acquired = []
+  storage_lock, source_lock = fs_locks.app_storage_lock, fs_locks.source_dir_lock
+
+  @asynccontextmanager
+  async def storage(app_id):
+    acquired.append(("app", app_id))
+    async with storage_lock(app_id):
+      yield
+
+  @asynccontextmanager
+  async def source(path):
+    acquired.append(("source", path))
+    async with source_lock(path):
+      yield
+
+  async def start_turn(*args):
+    return False
+
+  monkeypatch.setattr(fs_locks, "app_storage_lock", storage)
+  monkeypatch.setattr(fs_locks, "source_dir_lock", source)
+  monkeypatch.setattr(app_git, "is_repo", lambda repo: True)
+  monkeypatch.setattr(routes, "_pending_store_update_receipt", lambda *args: {})
+  monkeypatch.setattr(
+    routes, "_validate_pending_update",
+    lambda *args: routes._PendingUpdatePlan(conflict_paths=[]),
+  )
+  monkeypatch.setattr(routes, "_park_pending_update", lambda *args: [])
+  monkeypatch.setattr(routes, "_upstream_version", lambda *args: "2.0.0")
+  monkeypatch.setattr(routes, "_start_conflict_resolver_turn", start_turn)
+
+  async def create():
+    return await asyncio.wait_for(
+      routes._create_conflict_resolver_chat(db, list(reversed(ids))), timeout=3,
+    )
+
+  result = asyncio.run(create())
+  assert result.created is True
+  assert acquired == [
+    *(("app", app_id) for app_id in sorted(ids)),
+    ("source", str(first)), ("source", str(last)),
+  ]
+
+
+def test_conflict_resolver_partial_parking_is_private_and_retryable(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  from app.routes import apps as routes
+
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  ids = [item[0] for item in apps]
+  park = routes._park_pending_update
+  fail_once = True
+
+  def fail_second(repo, receipt, merge):
+    nonlocal fail_once
+    if repo == apps[1][1] and fail_once:
+      fail_once = False
+      raise routes._conflict_state_changed()
+    return park(repo, receipt, merge)
+
+  monkeypatch.setattr(routes, "_park_pending_update", fail_second)
+  response = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth, json={"app_ids": ids},
+  )
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["app_id"] == ids[1]
+  assert app_git.merge_in_progress(pending_update.pending_update_worktree(apps[0][1]))
+  assert not pending_update.pending_update_worktree(apps[1][1]).exists()
+  assert all(not app_git.merge_in_progress(repo) for _id, repo, _name in apps)
+  for _id, repo, _name in apps:
+    assert "LOCAL" in repo.joinpath("index.jsx").read_text()
+
+  retry = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth, json={"app_ids": ids},
+  )
+  assert retry.status_code == 200, retry.text
+  assert all(app_git.merge_in_progress(pending_update.pending_update_worktree(repo))
+             for _id, repo, _name in apps)
 
 
 def _resolve_in(checkout: Path, files: dict[str, str]) -> None:
@@ -3620,7 +5037,7 @@ def test_finishing_installs_only_a_committed_resolution(
 
   base = "https://finish-guard.test/repo/"
   app_id, app_dir, replay = _conflicted_app(client, auth, base, "finish-guard")
-  checkout = install.pending_update_worktree(app_dir)
+  checkout = pending_update.pending_update_worktree(app_dir)
 
   uncommitted = _finish(client, auth, app_dir, replay)
   assert uncommitted.status_code == 409, uncommitted.text
@@ -3637,7 +5054,7 @@ def test_finishing_installs_only_a_committed_resolution(
   assert incomplete.status_code == 409, incomplete.text
   assert incomplete.json()["detail"]["code"] == "resolution_incomplete"
 
-  # Opening the resolver again restarts the abandoned merge.
+  # Reopening an idle resolver restarts its abandoned merge.
   reopened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
   assert reopened.status_code == 200, reopened.text
   assert app_git.merge_in_progress(checkout)
@@ -3664,7 +5081,7 @@ def test_interrupted_or_legacy_finish_converges_by_rerunning(
 
   base = "https://legacy-finish.test/repo/"
   app_id, app_dir, replay = _conflicted_app(client, auth, base, "legacy-finish")
-  app_git.remove_overlay_worktree(app_dir, install.pending_update_worktree(app_dir))
+  app_git.remove_overlay_worktree(app_dir, pending_update.pending_update_worktree(app_dir))
   # The earlier release merged in the served folder and committed there.
   app_git._run(app_dir, "merge", "--no-commit", "--no-ff", "upstream", check=False)
   (app_dir / "index.jsx").write_text(
@@ -3707,6 +5124,32 @@ def _conflicted_app_with_local_file(client, auth, base, slug):
   return app_id, app_dir, replay, upstream
 
 
+def test_resolver_checkout_removed_after_validation_requires_a_fresh_plan(
+  client, auth, bypass_url_validation,
+):
+  from app.database import SessionLocal
+  from app.routes import apps as routes
+  from fastapi import HTTPException
+
+  app_id, repo, _replay = _conflicted_app(
+    client, auth, "https://removed-checkout.test/repo/", "removed-checkout",
+  )
+  with SessionLocal() as db:
+    receipt = routes._pending_store_update_receipt(db.get(models.App, app_id), str(repo))
+  merge = routes._validate_pending_update(repo, receipt)
+  assert merge.checkout is not None  # plan reuses the in-progress merge
+  app_git.remove_overlay_worktree(repo, pending_update.pending_update_worktree(repo))
+  with pytest.raises(HTTPException) as caught:
+    routes._park_pending_update(repo, receipt, merge)
+  assert caught.value.status_code == 409
+  assert caught.value.detail["code"] == "conflict_state_changed"
+  assert not pending_update.pending_update_worktree(repo).exists()
+
+  retry = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  assert retry.status_code == 200, retry.text
+  assert app_git.merge_in_progress(pending_update.pending_update_worktree(repo))
+
+
 def test_files_the_resolver_deletes_stay_deleted(client, auth, bypass_url_validation):
   """The installed tree is the resolver's commit, deletions included."""
   from app import install
@@ -3715,7 +5158,7 @@ def test_files_the_resolver_deletes_stay_deleted(client, auth, bypass_url_valida
   _app_id, app_dir, replay, _upstream = _conflicted_app_with_local_file(
     client, auth, base, "resolver-delete",
   )
-  checkout = install.pending_update_worktree(app_dir)
+  checkout = pending_update.pending_update_worktree(app_dir)
   (checkout / "index.jsx").write_text(
     JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE"),
   )
@@ -3737,7 +5180,7 @@ def test_taking_the_update_exactly_removes_local_only_files(
   _app_id, app_dir, replay, upstream = _conflicted_app_with_local_file(
     client, auth, base, "resolver-exact",
   )
-  checkout = install.pending_update_worktree(app_dir)
+  checkout = pending_update.pending_update_worktree(app_dir)
   app_git._run(checkout, "read-tree", "-u", "--reset", "upstream")
   _resolve_in(checkout, {})
 
@@ -3756,7 +5199,7 @@ def test_a_finish_that_stopped_after_its_receipt_is_repeat_safe(
 
   base = "https://finish-residue.test/repo/"
   app_id, app_dir, replay = _conflicted_app(client, auth, base, "finish-residue")
-  checkout = install.pending_update_worktree(app_dir)
+  checkout = pending_update.pending_update_worktree(app_dir)
   _resolve_in(checkout, {
     "index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE"),
   })
@@ -3787,7 +5230,7 @@ def test_a_newer_release_never_installs_an_older_resolution(
 
   base = "https://newer-release.test/repo/"
   _app_id, app_dir, _replay = _conflicted_app(client, auth, base, "newer-release")
-  checkout = install.pending_update_worktree(app_dir)
+  checkout = pending_update.pending_update_worktree(app_dir)
   _resolve_in(checkout, {
     "index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE"),
   })
@@ -3832,7 +5275,7 @@ def test_overlapping_live_edit_sends_finish_back_to_the_resolver(
 
   base = "https://late-overlap.test/repo/"
   app_id, app_dir, replay = _conflicted_app(client, auth, base, "late-overlap")
-  checkout = install.pending_update_worktree(app_dir)
+  checkout = pending_update.pending_update_worktree(app_dir)
   entry = app_dir / "index.jsx"
   _resolve_in(checkout, {
     "index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE"),
@@ -3955,6 +5398,8 @@ def test_verified_publication_handoff_connects_identity_across_source_conflict(
     "app.install.httpx.AsyncClient",
     side_effect=_fake_async_client(responses),
   ):
+    # As the publication route does: the verified candidate is the package.
+    candidate = asyncio.run(install.fetch_install_candidate(base + "mobius.json"))
     result = asyncio.run(install.install_from_manifest(
       db,
       manifest_url=base + "mobius.json",
@@ -3962,6 +5407,7 @@ def test_verified_publication_handoff_connects_identity_across_source_conflict(
       raw_base=None,
       source="publication_handoff",
       publication_handoff_app_id=app_id,
+      prepared=install.PreparedPackage(candidate),
     ))
 
   assert result.mode == "conflict"
@@ -4080,10 +5526,7 @@ def test_update_candidate_preview_fetches_incoming_diff_without_mutation(
     base + "prompt.md": (200, b"v2 prompt"),
     base + "fetch.sh": (200, b""),
   }
-  with patch(
-    "app.routes.apps._fetch_update_candidate",
-    return_value=_git_candidate(next_manifest, jsx_v2),
-  ):
+  with _git_update_source(_git_candidate(next_manifest, jsx_v2)):
     preview = client.get(
       f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
     )
@@ -4096,6 +5539,7 @@ def test_update_candidate_preview_fetches_incoming_diff_without_mutation(
   assert "a/index.jsx" in payload["upstream_diff"]
   assert "b/index.jsx" in payload["upstream_diff"]
   assert len(payload["source_digest"]) == 64
+  assert payload["pending_update_state"] == "none"
   assert jsx_file.read_text() == before
 
   changed_after_review = jsx_v2.replace("INCOMING FOOTER", "MOVED AGAIN")
@@ -4117,6 +5561,46 @@ def test_update_candidate_preview_fetches_incoming_diff_without_mutation(
   listed = client.get("/api/apps/", headers=auth).json()
   row = next(app for app in listed if app["id"] == app_id)
   assert row["version"] == "1.0.0"
+
+
+def test_update_candidate_preview_classifies_git_transfer_timeout_without_mutation(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  base = "https://raw.githubusercontent.com/acme/preview-timeout/main/"
+  manifest = {
+    "id": "preview-timeout", "name": "Preview timeout", "version": "1.0.0",
+    "description": "Git preview timeout", "entry": "index.jsx",
+  }
+  _, bare, _ = _make_clone_fixture(tmp_path, JSX_MULTI, "", manifest)
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, JSX_MULTI, "", bare,
+  )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  repo = Path(get_settings().data_dir) / "apps" / manifest["id"]
+  before = (repo / "index.jsx").read_bytes()
+  upstream = app_git.head_sha(repo, app_git.UPSTREAM_BRANCH)
+
+  with patch(
+    "app.install._derive_repo_ref", return_value=(bare.as_uri(), "main"),
+  ), patch(
+    "app.app_git._transfer",
+    side_effect=app_git.GitTransferTimeout("it ran longer than 600 seconds"),
+  ) as network:
+    response = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
+    )
+
+  network.assert_called_once()
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "git_transfer_timeout"
+  assert "timed out: it ran longer than 600 seconds" in detail["message"]
+  assert "installed version was left unchanged" in detail["message"]
+  assert (repo / "index.jsx").read_bytes() == before
+  assert app_git.head_sha(repo, app_git.UPSTREAM_BRANCH) == upstream
+  db.expire_all()
+  assert db.get(models.App, app_id).version == manifest["version"]
 
 
 def test_update_candidate_preview_applies_the_reviewed_commit_without_refetch(
@@ -4288,7 +5772,7 @@ def test_store_update_of_a_resolved_release_finishes_it(
   assert press_update().json()["mode"] == "conflict"
   opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
   assert opened.status_code == 200, opened.text
-  checkout = install.pending_update_worktree(source_dir)
+  checkout = pending_update.pending_update_worktree(source_dir)
   resolved = JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE")
   (checkout / "index.jsx").write_text(resolved)
 
@@ -4302,6 +5786,641 @@ def test_store_update_of_a_resolved_release_finishes_it(
   assert finished.json()["version"] == "2.0.0"
   assert (source_dir / "index.jsx").read_text() == resolved
   assert not checkout.exists()
+
+
+def _publish_clone_files(work: Path, bare: Path, files: dict[str, str]) -> str:
+  for rel, text in files.items():
+    (work / rel).parent.mkdir(parents=True, exist_ok=True)
+    (work / rel).write_text(text, encoding="utf-8")
+  head = _fixture_commit(work, "release")
+  subprocess.run(
+    ["git", "-C", str(work), "push", "-q", str(bare), "main"],
+    check=True, env=app_git._git_env(work),
+  )
+  return head
+
+
+def _press_reviewed_update(client, auth, app_id, bare, manifest_url):
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
+    preview = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview",
+      headers=auth,
+      params={"manifest_url": manifest_url},
+    )
+  assert preview.status_code == 200, preview.text
+  with patch("app.install.httpx.AsyncClient"):
+    return client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": manifest_url,
+      "reviewed_source_digest": preview.json()["source_digest"],
+      "update_app_id": app_id,
+      "reviewed_upstream_commit": preview.json()["upstream_commit"],
+    })
+
+
+def _install_readme_fixture(client, auth, tmp_path, app_id, manifest, files=None):
+  base = f"https://raw.githubusercontent.com/example/{app_id}/main/"
+  work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps(manifest), "README.md": "readme v1\n",
+    **(files or {}),
+  })
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
+    include_source_file="cards.js" in (manifest.get("source_files") or []),
+    files=files,
+  )
+  assert installed.status_code == 201, installed.text
+  source_dir = Path(get_settings().data_dir) / "apps" / manifest["id"]
+  return base, work, bare, installed.json()["id"], source_dir
+
+
+@pytest.mark.parametrize("field", [
+  "service", "setup", "schedule", "python", "agent_activities", "tools",
+  "project_templates", "model_provider",
+])
+@pytest.mark.asyncio
+async def test_executable_manifest_features_are_excluded_from_ancillary_resolution(field):
+  # Independent list of features the platform executes; the JS-only gate
+  # cannot prove their dependency completeness, even if disabled.
+  manifest = {
+    "id": "runtime-feature", "name": "Runtime", "version": "1.0.0",
+    "entry": "index.jsx", "description": "Runtime feature",
+  }
+  assert not await install._kept_local_bundle_unchanged(
+    {"index.jsx": b"export default function App() { return null }"},
+    {**manifest, field: None}, {}, {}, ["README.md"],
+  )
+
+
+def test_update_package_paths_uses_declarations_not_metadata():
+  manifest = {
+    "id": "declarations", "name": "README.md", "description": "README.md",
+    "version": "1.0.0", "entry": "index.jsx", "icon": "logo.png",
+    "source_files": ["service.py", "setup.sh", "requirements.lock", "prompt.md",
+                     "guide/SKILL.md", "guide/notes.md"],
+    "service": {"entry": "service.py"},
+    "setup": {"steps": ["setup.sh"]},
+    "python": {"lock": "requirements.lock"},
+    "system_prompt": "prompt.md", "skills": ["guide/"],
+    "schedule": {"default": "0 * * * *", "job": "job.sh"},
+    "static_assets": {"served.js": "art/module.js"},
+    "storage_seeds": {"seed.json": "seed-source.json", "inline.json": {"text": "README.md"}},
+  }
+  local = {**manifest, "source_files": [*manifest["source_files"], "local.js"]}
+  with patch("app.install.app_git.read_blob", return_value=json.dumps(local).encode()):
+    protected = install._update_package_paths("unused", manifest)
+  assert protected == {
+    "mobius.json", "index.jsx", "logo.png", "job.sh", "service.py", "setup.sh",
+    "requirements.lock", "prompt.md", "guide/SKILL.md", "guide/notes.md", "local.js",
+    "art/module.js", "static/", "seed-source.json",
+  }
+  assert protected.isdisjoint({"README.md", "served.js", "guide/undeclared.md", "seed.json"})
+
+
+def test_served_static_conflict_parks_for_the_resolver(
+  client, auth, tmp_path, bypass_url_validation,
+):
+  """Undeclared files below static/ are served, so they are never kept local."""
+  manifest = _simple_manifest("served-static")
+  base = "https://raw.githubusercontent.com/example/served-static/main/"
+  index = (
+    "fetch('/app-assets/served-static/store/rules.txt').then(r => r.text());"
+    " export default () => <div>rules</div>"
+  )
+  work, bare, _ = _make_clone_fixture(tmp_path, index, CLONE_CARDS_V1)
+  (work / "static/store").mkdir(parents=True)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps(manifest), "static/store/rules.txt": "BASE_POLICY",
+  })
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, index, CLONE_CARDS_V1, bare,
+  )
+  assert installed.status_code == 201, installed.text
+  source_dir = Path(installed.json()["source_dir"])
+  served = client.get("/app-assets/served-static/store/rules.txt")
+  assert served.status_code == 200 and served.text == "BASE_POLICY"
+  (source_dir / "static/store/rules.txt").write_text("LOCAL_POLICY")
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "static/store/rules.txt": "UPSTREAM_POLICY",
+  })
+
+  updated = _press_reviewed_update(
+    client, auth, installed.json()["id"], bare, base + "mobius.json",
+  )
+
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "conflict", updated.text
+  assert "static/store/rules.txt" in updated.json()["conflict_paths"]
+  assert client.get("/app-assets/served-static/store/rules.txt").text == "BASE_POLICY"
+
+
+@pytest.mark.parametrize("local", [
+  None, b"not json", b"[]", b'{"entry": "index.jsx"}',
+  json.dumps({**MANIFEST_NEWS, "tools": [{"name": ["x"]}]}).encode(),
+  json.dumps({**MANIFEST_NEWS, "agent_activities": {
+    "broken": {"tool": ["x"], "running_label": "Running"},
+  }}).encode(),
+  b" " * (install._MANIFEST_MAX_BYTES + 1), b"[" * 2000 + b"]" * 2000,
+])
+def test_invalid_local_manifest_protects_every_path(local):
+  with patch("app.install.app_git.read_blob", return_value=local):
+    assert install._update_package_paths("unused", MANIFEST_NEWS) is None
+
+
+@pytest.mark.parametrize("patch_fields", [
+  {"tools": [{"name": ["x"]}]},
+  {"agent_activities": {"broken": {"tool": ["x"], "running_label": "Running"}}},
+])
+def test_unhashable_tool_shapes_raise_manifest_contract_error(patch_fields):
+  from app.manifest_contract import ManifestContractError, validate_manifest_contract
+
+  with pytest.raises(ManifestContractError):
+    validate_manifest_contract({**MANIFEST_NEWS, **patch_fields})
+
+
+def test_unreadable_local_manifest_protects_every_path():
+  with patch("app.install.app_git.read_blob", side_effect=OSError("unreadable")):
+    assert install._update_package_paths("unused", MANIFEST_NEWS) is None
+
+
+@pytest.mark.parametrize("files,declared", [
+  ({"index.jsx": b"import './missing.js'"}, []),
+  ({"index.jsx": b"import './sibling.js'", "sibling.js": b"export default 1"}, []),
+  ({"index.jsx": b"export default 1"}, ["missing.js"]),
+])
+def test_incomplete_source_cannot_auto_keep_ancillary_conflicts(files, declared):
+  manifest = {"entry": "index.jsx", "source_files": declared}
+  assert install._source_completeness(files, manifest, {}).errors
+
+
+@pytest.mark.parametrize("module,complete", [
+  (b"export default 1", True),
+  (b"import './missing.js'", False),
+])
+def test_benign_completeness_checks_actual_static_alias_bytes(module, complete):
+  manifest = {"entry": "index.jsx", "static_assets": {"module.js": "art/module.js"}}
+  files = {"index.jsx": b"import './static/module.js'"}
+  assert (not install._source_completeness(files, manifest, {"module.js": module}).errors) is complete
+
+
+@pytest.mark.parametrize("runtime", [
+  {"service": {"entry": "service.py"}},
+  {"schedule": {"job": "job.sh"}},
+  {"schedule": {"job": "job.py"}},
+  {"schedule": {"job": "job"}},
+  {"schedule": {"job": "job.js"}},
+  {"setup": {"steps": ["setup.sh"]}},
+  {"agent_activities": {"build": {"entry": "build.sh"}}},
+  {"project_templates": [{"artifact_types": [{"script": "build.sh"}]}]},
+])
+@pytest.mark.asyncio
+async def test_unchecked_runtime_dependencies_keep_the_resolver_fallback(runtime):
+  manifest = {"entry": "index.jsx", **runtime}
+  assert not await install._kept_local_bundle_unchanged(
+    {"index.jsx": b"export default 1"}, manifest, {}, {}, ["README.md"],
+  )
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_undeclared_package_version_conflict_uses_existing_auto_merge(
+  client, auth, tmp_path, bypass_url_validation, declared,
+):
+  manifest = {
+    "id": "package-version", "name": "Package version", "version": "1.0.0",
+    "description": "Version merge", "entry": "index.jsx",
+    **({"source_files": ["cards.js"]} if declared else {}),
+  }
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  # Establish a shared base for the version conflict, then edit both sides.
+  package = {"name": "package-version", "version": "1.0.0"}
+  (source_dir / "package.json").write_text(json.dumps(package))
+  app_git.commit_local(source_dir, "package base")
+  _publish_clone_files(work, bare, {"package.json": json.dumps(package)})
+  first = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+  assert first.status_code == 201, first.text
+  (source_dir / "package.json").write_text(json.dumps({**package, "version": "1.0.1"}))
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "package.json": json.dumps({**package, "version": "2.0.0"}),
+  })
+
+  updated = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "update"
+  assert json.loads((source_dir / "package.json").read_text())["version"] == "2.0.0"
+  assert not pending_update.pending_conflict_update_receipt_present(source_dir)
+
+
+def test_directory_file_conflict_goes_to_resolver_on_retries(
+  client, auth, tmp_path, bypass_url_validation,
+):
+  manifest = {
+    "id": "directory-conflict", "name": "Directory conflict", "version": "1.0.0",
+    "description": "Owner file against upstream directory", "entry": "index.jsx",
+    "source_files": ["cards.js"],
+  }
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  (source_dir / "notes").write_text("owner notes\n")
+  (work / "notes").mkdir()
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "notes/a.md": "upstream notes\n",
+  })
+
+  for _ in range(2):
+    updated = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+    assert updated.status_code == 201, updated.text
+    assert updated.json()["mode"] == "conflict"
+    assert pending_update.pending_conflict_update_receipt_present(source_dir)
+    assert (source_dir / "notes").read_text() == "owner notes\n"
+    assert not (source_dir / "notes~main").exists()
+
+
+@pytest.mark.parametrize("store_shaped", [False, True])
+def test_conflict_outside_the_package_keeps_local_and_updates(
+  client, auth, tmp_path, bypass_url_validation, store_shaped,
+):
+  """Ancillary README conflicts keep the owner's version while updating.
+
+  Undeclared listing media under static/store can still be served.
+  """
+  manifest = {
+    "id": "undeclared-conflict", "name": "Undeclared", "version": "1.0.0",
+    "description": "README.md", "entry": "index.jsx",
+    "source_files": ["cards.js"],
+  }
+  files = {}
+  if store_shaped:
+    manifest.update({
+      "author": "Example", "license": "MIT", "homepage": "https://example.test",
+      "store": {
+        "tagline": "Example community app", "description": "A community utility.",
+        "screenshots": [{"src": "static/store/screen.png", "alt": "App screen"}],
+      },
+      "categories": ["utilities"],
+      "system_app": False,
+      "runtime": "react", "skills": ["guide.md"], "system_prompt": "prompt.md",
+      "source_files": ["cards.js", "guide.md", "prompt.md"],
+    })
+    files = {"guide.md": "# Guide\n", "prompt.md": "App instructions\n"}
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest, files,
+  )
+  (source_dir / "README.md").write_text("readme local\n")
+  index_v2 = CLONE_INDEX_V1.replace("TITLE_V1", "TITLE_V2")
+  upstream_v2 = _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "README.md": "readme upstream\n",
+    "index.jsx": index_v2,
+  })
+
+  with patch("app.install.activity.log_event") as activity_log:
+    updated = _press_reviewed_update(
+      client, auth, app_id, bare, base + "mobius.json",
+    )
+  assert updated.status_code == 201, updated.text
+  receipt = updated.json()["reconciliation"]
+  assert any(
+    call.args == ("app_install",) and call.kwargs.get("kept_local_paths") == receipt["kept_local_paths"]
+    and "reconciliation" not in call.kwargs
+    for call in activity_log.call_args_list
+  )
+  assert updated.json()["mode"] == "update"
+  assert updated.json()["version"] == "2.0.0"
+  assert any("README.md" in warning for warning in updated.json()["warnings"])
+  assert updated.json()["reconciliation"]["kept_local_paths"] == ["README.md"]
+  assert (source_dir / "README.md").read_text() == "readme local\n"
+  assert (source_dir / "index.jsx").read_text() == index_v2
+  assert not pending_update.pending_conflict_update_receipt_present(source_dir)
+  assert app_git.ref_is_ancestor(source_dir, upstream_v2, "main") is True
+
+  # The advanced base keeps later releases ordinary merges.
+  index_v3 = CLONE_INDEX_V1.replace("TITLE_V1", "TITLE_V3")
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "3.0.0"}),
+    "index.jsx": index_v3,
+  })
+  again = _press_reviewed_update(
+    client, auth, app_id, bare, base + "mobius.json",
+  )
+  assert again.status_code == 201, again.text
+  assert again.json()["mode"] == "update"
+  assert again.json()["divergence"] == "clean_merge"
+  assert (source_dir / "README.md").read_text() == "readme local\n"
+  assert (source_dir / "index.jsx").read_text() == index_v3
+
+
+@pytest.mark.parametrize("missing_import", [False, True])
+def test_static_alias_completeness_controls_ancillary_conflict_fallback(
+  client, auth, tmp_path, bypass_url_validation, missing_import,
+):
+  manifest = {
+    "id": "static-completeness", "name": "Static completeness", "version": "1.0.0",
+    "description": "Static imports", "entry": "index.jsx",
+    "static_assets": {"module.js": "raw_module.js"},
+  }
+  index = "import value from './static/module.js'; export default () => <div>{value}</div>"
+  module = "export default 'original'"
+  base = "https://raw.githubusercontent.com/example/static-completeness/main/"
+  work, bare, _ = _make_clone_fixture(tmp_path, index, CLONE_CARDS_V1)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps(manifest), "README.md": "original\n", "raw_module.js": module,
+  })
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, index.encode()),
+    base + "raw_module.js": (200, module.encode()),
+  }
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")), patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses),
+  ):
+    installed = client.post("/api/apps/install", headers=auth, json={"manifest_url": base + "mobius.json"})
+  assert installed.status_code == 201, installed.text
+  source_dir = Path(installed.json()["source_dir"])
+  (source_dir / "README.md").write_text("local\n")
+  updated_module = "import './missing.js'; export default 'updated'" if missing_import else "export default 'updated'"
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "README.md": "upstream\n", "raw_module.js": updated_module,
+  })
+
+  updated = _press_reviewed_update(client, auth, installed.json()["id"], bare, base + "mobius.json")
+
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == ("conflict" if missing_import else "update")
+  assert (source_dir / "README.md").read_text() == "local\n"
+  assert (source_dir / "static/module.js").read_text() == (module if missing_import else updated_module)
+
+
+@pytest.mark.parametrize("local_executable", [False, True])
+def test_ancillary_conflict_preserves_local_executable_mode(
+  client, auth, tmp_path, bypass_url_validation, local_executable,
+):
+  manifest = {
+    "id": "local-mode", "name": "Local mode", "version": "1.0.0",
+    "description": "Mode preservation", "entry": "index.jsx", "source_files": ["cards.js"],
+  }
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  readme = source_dir / "README.md"
+  readme.write_text("local mode and content\n")
+  readme.chmod(0o755 if local_executable else 0o644)
+  # Exercise both directions of disagreement with the upstream mode.
+  if local_executable:
+    app_git._run(source_dir, "update-index", "--chmod=+x", "README.md")
+    app_git.commit_local(source_dir, "local executable")
+    (work / "README.md").chmod(0o644)
+  else:
+    (work / "README.md").chmod(0o755)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "README.md": "upstream mode and content\n",
+  })
+
+  updated = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "update"
+  assert readme.read_text() == "local mode and content\n"
+  assert bool(readme.stat().st_mode & 0o111) is local_executable
+  assert ("README.md" in app_git.read_tree_exec_paths(source_dir, "main")) is local_executable
+
+
+def test_ancillary_owner_edit_survives_upstream_deletion(
+  client, auth, tmp_path, bypass_url_validation,
+):
+  manifest = {
+    "id": "upstream-delete", "name": "Upstream delete", "version": "1.0.0",
+    "description": "Edit preservation", "entry": "index.jsx", "source_files": ["cards.js"],
+  }
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  owner_bytes = b"owner edited readme\n"
+  (source_dir / "README.md").write_bytes(owner_bytes)
+  (work / "README.md").unlink()
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+  })
+
+  updated = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "update"
+  assert updated.json()["reconciliation"]["kept_local_paths"] == ["README.md"]
+  assert "README.md" in " ".join(updated.json()["warnings"])
+  assert (source_dir / "README.md").read_bytes() == owner_bytes
+  assert app_git.read_blob(source_dir, "main", "README.md") == owner_bytes
+
+
+def test_ancillary_conflict_preserves_local_deletion(
+  client, auth, tmp_path, bypass_url_validation,
+):
+  manifest = {
+    "id": "local-delete", "name": "Local delete", "version": "1.0.0",
+    "description": "Deletion preservation", "entry": "index.jsx", "source_files": ["cards.js"],
+  }
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  (source_dir / "README.md").unlink()
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "README.md": "upstream edit\n",
+  })
+
+  updated = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "update"
+  assert not (source_dir / "README.md").exists()
+  assert app_git.read_blob(source_dir, "main", "README.md") is None
+
+
+@pytest.mark.parametrize("declared_by", ["incoming", "local"])
+def test_conflict_in_a_declared_file_still_needs_the_resolver(
+  client, auth, tmp_path, bypass_url_validation, declared_by,
+):
+  """Either manifest declaring the path keeps it a package conflict."""
+  manifest = {
+    "id": f"declared-{declared_by}", "name": "Declared", "version": "1.0.0",
+    "description": "Declared conflict", "entry": "index.jsx",
+    "source_files": ["cards.js"],
+  }
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  declaring = {**manifest, "source_files": ["cards.js", "README.md"]}
+  (source_dir / "README.md").write_text("readme local\n")
+  if declared_by == "local":
+    (source_dir / "mobius.json").write_text(json.dumps(declaring))
+  incoming = declaring if declared_by == "incoming" else manifest
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**incoming, "version": "2.0.0"}),
+    "README.md": "readme upstream\n",
+  })
+
+  conflicted = _press_reviewed_update(
+    client, auth, app_id, bare, base + "mobius.json",
+  )
+
+  assert conflicted.status_code == 201, conflicted.text
+  assert conflicted.json()["mode"] == "conflict"
+  assert "README.md" in conflicted.json()["conflict_paths"]
+  assert (source_dir / "README.md").read_text() == "readme local\n"
+  assert pending_update.pending_conflict_update_receipt_present(source_dir)
+  opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  checkout = pending_update.pending_update_worktree(source_dir)
+  assert "<<<<<<<" in (checkout / "README.md").read_text()
+
+
+@pytest.mark.parametrize("local_deleted", [False, True])
+def test_conflict_in_an_undeclared_import_still_needs_the_resolver(
+  client, auth, tmp_path, bypass_url_validation, local_deleted,
+):
+  """A Git install can bundle an imported file its manifest omits, so that
+  file stays part of what the update must reconcile."""
+  manifest = {
+    "id": "undeclared-import", "name": "Undeclared import",
+    "version": "1.0.0", "description": "Imported", "entry": "index.jsx",
+  }
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  if local_deleted:
+    (source_dir / "cards.js").unlink()
+  else:
+    (source_dir / "cards.js").write_text(
+      CLONE_CARDS_V1.replace("CARD_V1", "CARD_LOCAL"),
+    )
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "cards.js": CLONE_CARDS_V1.replace("CARD_V1", "CARD_UPSTREAM"),
+  })
+
+  conflicted = _press_reviewed_update(
+    client, auth, app_id, bare, base + "mobius.json",
+  )
+
+  assert conflicted.status_code == 201, conflicted.text
+  assert conflicted.json()["mode"] == "conflict"
+  assert conflicted.json()["conflict_paths"] == ["cards.js"]
+
+
+def test_update_accepts_the_apps_own_stored_manifest_url(
+  client, auth, tmp_path, bypass_url_validation,
+):
+  """The `manifest_url` the app list returns installs its update as is."""
+  manifest = {
+    "id": "stored-address", "name": "Stored address", "version": "1.0.0",
+    "description": "Stored identity key", "entry": "index.jsx",
+    "source_files": ["cards.js"],
+  }
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  listed = client.get("/api/apps/", headers=auth)
+  stored = next(app for app in listed.json() if app["id"] == app_id)["manifest_url"]
+  assert stored == base.rstrip("/") + "#manifest-id=stored-address"
+  index_v2 = CLONE_INDEX_V1.replace("TITLE_V1", "TITLE_V2")
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "index.jsx": index_v2,
+  })
+
+  updated = _press_reviewed_update(client, auth, app_id, bare, stored)
+
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "update"
+  assert updated.json()["id"] == app_id
+  assert updated.json()["manifest_url"] == stored
+  assert (source_dir / "index.jsx").read_text() == index_v2
+
+
+def test_install_from_a_stored_manifest_url_keeps_its_package_binding(
+  client, auth, bypass_url_validation,
+):
+  base = "https://stored-key.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "stored-key"}
+  installed = _install_v1(client, auth, base, manifest, JSX)
+  assert installed.status_code == 201, installed.text
+  stored = installed.json()["manifest_url"]
+  assert stored.endswith("#manifest-id=stored-key")
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+    base + "icon.png": (200, _png_bytes()),
+    base + "prompt.md": (200, PROMPT.encode()),
+    base + "fetch.sh": (200, b""),
+  }
+
+  def post(url):
+    with patch(
+      "app.install.httpx.AsyncClient",
+      side_effect=_fake_async_client(responses),
+    ):
+      return client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": url,
+      })
+
+  reinstalled = post(stored)
+  assert reinstalled.status_code == 201, reinstalled.text
+  assert reinstalled.json()["id"] == installed.json()["id"]
+  assert reinstalled.json()["mode"] == "update"
+
+  # The identity names one package; another app at that address is refused.
+  other = post(stored.replace("#manifest-id=stored-key", "#manifest-id=other"))
+  assert other.status_code == 409, other.text
+
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": stored.replace("#manifest-id=stored-key", "#manifest-id=other"),
+    })
+  assert preview.status_code == 409, preview.text
+
+
+def test_install_preview_compares_a_renamed_app_with_the_row_install_updates(
+  client, auth, bypass_url_validation,
+):
+  """A `previous_id` rename previews against the installed row, not as new."""
+  base = "https://preview-rename.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "preview-rename"}
+  installed = _install_v1(client, auth, base, manifest, JSX)
+  assert installed.status_code == 201, installed.text
+  renamed = {
+    **manifest, "id": "preview-renamed", "previous_id": "preview-rename",
+    "version": "2.0.0",
+  }
+  responses = {
+    base + "mobius.json": (200, json.dumps(renamed).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+    base + "icon.png": (200, _png_bytes()),
+    base + "prompt.md": (200, PROMPT.encode()),
+    base + "fetch.sh": (200, b""),
+  }
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["installed_contract"] is not None
+  assert preview.json()["installed_contract"] == preview.json()["capability_contract"]
+
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)):
+    applied = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert applied.status_code == 201, applied.text
+  assert applied.json()["mode"] == "update"
+  assert applied.json()["id"] == installed.json()["id"]
 
 
 def test_missing_reviewed_git_commit_is_a_stale_update(
@@ -4348,21 +6467,19 @@ def test_update_candidate_preview_rejects_a_different_catalog_app(
     other_url.rsplit("/", 1)[0] + "/prompt.md": (200, PROMPT.encode()),
     other_url.rsplit("/", 1)[0] + "/fetch.sh": (200, b""),
   }
-  with patch(
-    "app.routes.apps._fetch_update_candidate",
-    return_value=_git_candidate(manifest, JSX),
-  ):
+  with _git_update_source(_git_candidate(manifest, JSX)):
     preview = client.get(
       f"/api/apps/{app_id}/update-candidate-preview",
       headers=auth,
       params={"manifest_url": other_url},
     )
   assert preview.status_code == 409, preview.text
-  assert "does not match" in preview.json()["detail"]
+  assert preview.json()["detail"]["code"] == "identity_mismatch"
+  assert "different app" in preview.json()["detail"]["message"]
 
 
 
-def test_update_check_accepts_app_token_with_manage_apps_for_other_app(
+def test_update_check_manager_token_reads_installed_local_version(
   client, db, auth, bypass_url_validation,
 ):
   """The App Store can check updates for apps it manages."""
@@ -4723,6 +6840,7 @@ def test_service_rename_requires_and_routes_one_reviewed_transition_alias(
   assert unsafe.status_code == 409
   assert "previous identity" in unsafe.text
   assert transition.status_code == 201, transition.text
+  accept_app_consent(client, auth, transition.json()["id"])
   assert client.get("/api/app-services/social/status").status_code == 200
   assert client.get("/api/app-services/common/status").status_code == 200
   app = db.query(models.App).filter_by(package_id="app.example.social").one()
@@ -4776,6 +6894,151 @@ def test_package_identity_adopts_a_github_owner_transfer_by_repository_id(
   assert adopted.json()["id"] == app_id
   assert adopted.json()["slug"] == "social"
   assert adopted.json()["package_id"] == moved["package_id"]
+
+
+def _recording_async_client(responses: dict, requested: list[str]):
+  factory = _fake_async_client(responses)
+
+  def make(*args, **kwargs):
+    client = factory()
+    stream = client.stream
+
+    def recording_stream(method, url, **stream_kwargs):
+      requested.append(url)
+      return stream(method, url, **stream_kwargs)
+
+    client.stream = recording_stream
+    return client
+
+  return make
+
+
+@pytest.mark.parametrize("repo, repository_id", [
+  ("mobius-os/app-store", 1253755424),
+  ("mobius-os/app-social", 1354986466),
+  ("Mobius-OS/App-Store", 1253755424),
+])
+def test_trusted_catalog_package_identity_needs_no_github_api(
+  client, auth, db, bypass_url_validation, repo, repository_id,
+):
+  """First boot must not spend the anonymous API budget on its own catalog."""
+  base = f"https://raw.githubusercontent.com/{repo}/main/"
+  manifest = _simple_manifest("store")
+  manifest["package_id"] = "urn:uuid:cbcc33c4-6ff4-4bab-abe7-b9d9363ab72b"
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+  }
+  requested: list[str] = []
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_recording_async_client(responses, requested),
+  ), patch("app.install._derive_repo_ref", return_value=None):
+    installed = client.post(
+      "/api/apps/install", headers=auth,
+      json={"manifest_url": base + "mobius.json"},
+    )
+
+  assert installed.status_code == 201, installed.text
+  assert not [url for url in requested if "api.github.com" in url]
+  row = db.get(models.App, installed.json()["id"])
+  assert row.source_identity == f"github:{repository_id}"
+
+
+def test_trusted_catalog_identity_is_read_before_any_request():
+  from app.install import _resolve_source_identity
+
+  def refuse(request: httpx.Request) -> httpx.Response:
+    raise AssertionError(f"unexpected request to {request.url}")
+
+  async def resolve():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as cli:
+      return await _resolve_source_identity(
+        cli,
+        "https://raw.githubusercontent.com/mobius-os/app-store/main/mobius.json",
+      )
+
+  assert asyncio.run(resolve()) == (
+    "github:1253755424",
+    "https://raw.githubusercontent.com/mobius-os/app-store/main/mobius.json",
+  )
+
+
+def test_other_repository_identity_still_asks_github_and_reports_its_limit(
+  client, auth, bypass_url_validation,
+):
+  base = "https://raw.githubusercontent.com/alice/app-notes/main/"
+  manifest = _simple_manifest("notes")
+  manifest["package_id"] = "urn:uuid:4c1f4a52-9d0b-5a57-9b5e-2a3a0e7f5b11"
+  reset = int(time.time()) + 600
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+    "https://api.github.com/repos/alice/app-notes": (
+      403, b"rate limited",
+      {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)},
+    ),
+  }
+  requested: list[str] = []
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_recording_async_client(responses, requested),
+  ), patch("app.install._derive_repo_ref", return_value=None):
+    refused = client.post(
+      "/api/apps/install", headers=auth,
+      json={"manifest_url": base + "mobius.json"},
+    )
+
+  assert "https://api.github.com/repos/alice/app-notes" in requested
+  assert refused.status_code == 429, refused.text
+  assert "GitHub rate-limited" in refused.json()["detail"]
+  assert 590 <= int(refused.headers["retry-after"]) <= 600
+
+
+def test_store_installed_through_the_api_updates_without_handoff(
+  client, auth, db, bypass_url_validation,
+):
+  """Rows that stored the API-resolved id keep matching the table's id."""
+  base = "https://raw.githubusercontent.com/mobius-os/app-store/main/"
+  manifest = _simple_manifest("store")
+  manifest["package_id"] = "urn:uuid:cbcc33c4-6ff4-4bab-abe7-b9d9363ab72b"
+  first = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+    "https://api.github.com/repos/mobius-os/app-store": (
+      200, b'{"id":1253755424,"full_name":"mobius-os/app-store"}',
+    ),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client(first),
+  ), patch("app.install._derive_repo_ref", return_value=None), patch.dict(
+    "app.install._TRUSTED_CATALOG_REPOSITORY_IDS", clear=True,
+  ):
+    installed = client.post(
+      "/api/apps/install", headers=auth,
+      json={"manifest_url": base + "mobius.json"},
+    )
+  assert installed.status_code == 201, installed.text
+  assert db.get(
+    models.App, installed.json()["id"],
+  ).source_identity == "github:1253755424"
+
+  update = {**manifest, "version": "2.0.0"}
+  second = {
+    base + "mobius.json": (200, json.dumps(update).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client(second),
+  ), patch("app.install._derive_repo_ref", return_value=None):
+    updated = client.post(
+      "/api/apps/install", headers=auth,
+      json={"manifest_url": base + "mobius.json"},
+    )
+
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "update"
+  assert updated.json()["id"] == installed.json()["id"]
 
 
 def test_package_identity_rejects_a_different_repository_without_old_source_handoff(
@@ -4880,8 +7143,66 @@ def test_package_identity_accepts_a_different_repository_named_by_old_source(
   assert moved.json()["manifest_url"].startswith(new_base.rstrip("/"))
 
 
-def test_rename_adopts_predecessor_across_same_owner_repository_move(
+def test_package_identity_handoff_accepts_old_source_whose_id_changed(
   client, auth, bypass_url_validation,
+):
+  """The old source may rename its manifest id under the same package_id."""
+  old_base = "https://raw.githubusercontent.com/alice/app-kanban/main/"
+  new_base = "https://raw.githubusercontent.com/acme/app-kanban/main/"
+  package_id = "urn:uuid:9e136d55-9631-585a-aa75-a745a5dc8f2e"
+  old = _simple_manifest("kanban")
+  old["package_id"] = package_id
+  old_api = json.dumps({"id": 100, "full_name": "alice/app-kanban"}).encode()
+  new_api = json.dumps({"id": 200, "full_name": "acme/app-kanban"}).encode()
+  first_responses = {
+    old_base + "mobius.json": (200, json.dumps(old).encode()),
+    old_base + "index.jsx": (200, JSX.encode()),
+    "https://api.github.com/repos/alice/app-kanban": (200, old_api),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_fake_async_client(first_responses),
+  ), patch("app.install._derive_repo_ref", return_value=None):
+    installed = client.post(
+      "/api/apps/install", headers=auth,
+      json={"manifest_url": old_base + "mobius.json"},
+    )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+
+  renamed_old = _simple_manifest("kanban-board")
+  renamed_old.update({
+    "package_id": package_id,
+    "moved_to": {"manifest_url": new_base + "mobius.json"},
+  })
+  new = _simple_manifest("kanban-board", version="2.0.0")
+  new["package_id"] = package_id
+  moved_responses = {
+    new_base + "mobius.json": (200, json.dumps(new).encode()),
+    new_base + "index.jsx": (200, JSX.encode()),
+    old_base + "mobius.json": (200, json.dumps(renamed_old).encode()),
+    "https://api.github.com/repos/acme/app-kanban": (200, new_api),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_fake_async_client(moved_responses),
+  ), patch("app.install._derive_repo_ref", return_value=None):
+    moved = client.post(
+      "/api/apps/install", headers=auth,
+      json={"manifest_url": new_base + "mobius.json"},
+    )
+
+  assert moved.status_code == 201, moved.text
+  assert moved.json()["id"] == app_id
+  assert moved.json()["package_id"] == package_id
+
+
+# Git accepts a remote with or without `.git`; either names the predecessor.
+@pytest.mark.parametrize("old_origin", [
+  "https://github.com/acme/app-old.git", "https://github.com/acme/app-old",
+])
+def test_rename_adopts_predecessor_across_same_owner_repository_move(
+  client, auth, bypass_url_validation, old_origin,
 ):
   """A package and repository rename preserves the row, storage, and data."""
   old_base = "https://raw.githubusercontent.com/acme/app-old/main/"
@@ -4895,10 +7216,7 @@ def test_rename_adopts_predecessor_across_same_owner_repository_move(
     app_id = first.json()["id"]
     old_source = Path(get_settings().data_dir) / "apps" / "old"
     subprocess.run(
-      [
-        "git", "remote", "add", "origin",
-        "https://github.com/acme/app-old.git",
-      ],
+      ["git", "remote", "add", "origin", old_origin],
       cwd=old_source,
       check=True,
     )
@@ -5009,6 +7327,36 @@ def test_rename_adopts_predecessor_row_and_moves_source_dir(
   assert r3.json()["id"] == gym_id
 
 
+@pytest.mark.parametrize("renamed_package_id, message", [
+  (None, "This installed app requires its permanent package identity."),
+  (
+    "urn:uuid:9b1e7a52-0c3d-5f4e-8a6b-7c2d1e0f3a94",
+    "Permanent package identity changed.",
+  ),
+])
+def test_rename_never_replaces_the_predecessor_package_identity(
+  client, auth, bypass_url_validation, renamed_package_id, message,
+):
+  """A previous_id rename is held to the same package rule as any update."""
+  base = "https://rename.test/packaged/"
+  original = _simple_manifest("gym")
+  original["package_id"] = "urn:uuid:5d2c8f61-4b7a-5e93-9c1d-2f6a8b3e7d05"
+  first = _install_simple(client, auth, base, original)
+  assert first.status_code == 201, first.text
+
+  renamed = _simple_manifest("workout", version="2.0.0", previous_id="gym")
+  if renamed_package_id is not None:
+    renamed["package_id"] = renamed_package_id
+  refused = _install_simple(client, auth, base, renamed)
+
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"] == message
+  listed = client.get("/api/apps/", headers=auth).json()
+  assert [(a["slug"], a["package_id"]) for a in listed] == [
+    ("gym", original["package_id"]),
+  ]
+
+
 def test_catalog_rename_adopts_trusted_checkout_with_unrelated_git_history(
   client, auth, bypass_url_validation,
 ):
@@ -5116,6 +7464,7 @@ def test_catalog_rename_adopts_trusted_checkout_with_unrelated_git_history(
     Path(get_settings().data_dir) / "apps" / "social" / "index.jsx"
   ).read_text() == new_index
   assert storage.read_text() == '{"kept": true}'
+  accept_app_consent(client, auth, app_id)
   assert client.get("/api/app-services/social/status").status_code == 200
   assert client.get("/api/app-services/common/status").status_code == 200
 
@@ -5360,12 +7709,25 @@ def _fixture_commit(repo: Path, msg: str) -> str:
   ).stdout.strip()
 
 
-def _make_clone_fixture(tmp_path, index: str, cards: str):
+@contextmanager
+def _serve_github_from(bare: Path, github_url: str):
+  """Let Git transfer a catalog's GitHub URL from a local bare repository."""
+  with patch.dict(os.environ, {
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": f"url.{bare.as_uri()}.insteadOf",
+    "GIT_CONFIG_VALUE_0": github_url,
+  }):
+    yield
+
+
+def _make_clone_fixture(tmp_path, index: str, cards: str, manifest=None):
   work = tmp_path / "catalog-work"
   bare = tmp_path / "catalog.git"
   subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
   (work / "index.jsx").write_text(index, encoding="utf-8")
   (work / "cards.js").write_text(cards, encoding="utf-8")
+  if manifest is not None:
+    (work / "mobius.json").write_text(json.dumps(manifest), encoding="utf-8")
   head = _fixture_commit(work, "v1")
   subprocess.run(
     ["git", "clone", "-q", "--bare", str(work), str(bare)],
@@ -5375,9 +7737,13 @@ def _make_clone_fixture(tmp_path, index: str, cards: str):
   return work, bare, head
 
 
-def _push_clone_fixture(work: Path, bare: Path, index: str, cards: str) -> str:
+def _push_clone_fixture(
+  work: Path, bare: Path, index: str, cards: str, manifest=None,
+) -> str:
   (work / "index.jsx").write_text(index, encoding="utf-8")
   (work / "cards.js").write_text(cards, encoding="utf-8")
+  if manifest is not None:
+    (work / "mobius.json").write_text(json.dumps(manifest), encoding="utf-8")
   head = _fixture_commit(work, "update")
   subprocess.run(
     ["git", "-C", str(work), "push", "-q", str(bare), "main"],
@@ -5389,7 +7755,7 @@ def _push_clone_fixture(work: Path, bare: Path, index: str, cards: str) -> str:
 
 def _install_clone_fixture(
   client, auth, base, manifest, index, cards, bare, *,
-  include_source_file=False,
+  include_source_file=False, files=None,
 ):
   responses = {
     base + "mobius.json": (200, json.dumps(manifest).encode()),
@@ -5397,6 +7763,9 @@ def _install_clone_fixture(
   }
   if include_source_file:
     responses[base + "cards.js"] = (200, cards.encode())
+  responses.update({
+    base + rel: (200, text.encode()) for rel, text in (files or {}).items()
+  })
   with patch(
     "app.install._derive_repo_ref", return_value=(bare.as_uri(), "main"),
   ), patch(
@@ -5427,7 +7796,7 @@ def test_clone_update_fast_forward_uses_full_origin_tree(
     "permissions": {"cross_app_access": "none", "share_with_apps": "none"},
   }
   work, bare, _ = _make_clone_fixture(
-    tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1,
+    tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1, manifest,
   )
   r1 = _install_clone_fixture(
     client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
@@ -5436,7 +7805,9 @@ def test_clone_update_fast_forward_uses_full_origin_tree(
 
   index_v2 = CLONE_INDEX_V1.replace("TITLE_V1", "TITLE_V2")
   cards_v2 = CLONE_CARDS_V1.replace("CARD_V1", "CARD_V2")
-  new_head = _push_clone_fixture(work, bare, index_v2, cards_v2)
+  new_head = _push_clone_fixture(
+    work, bare, index_v2, cards_v2, {**manifest, "version": "2.0.0"},
+  )
   r2 = _install_clone_fixture(
     client, auth, base, {**manifest, "version": "2.0.0"},
     index_v2, CLONE_CARDS_V1, bare,
@@ -5449,6 +7820,7 @@ def test_clone_update_fast_forward_uses_full_origin_tree(
   assert (src / "index.jsx").read_text() == index_v2
   assert (src / "cards.js").read_text() == cards_v2
   assert app_git.head_sha(src, app_git.UPSTREAM_BRANCH) == new_head
+  assert app_git.head_sha(src, app_git.FETCHED_REF) == new_head
   origin_head = app_git._run(src, "rev-parse", "origin/main").stdout.strip()
   assert origin_head == new_head
   assert app_git.local_diverged_from(src, new_head) is False
@@ -5468,7 +7840,7 @@ def test_clone_update_diverged_clean_merge_carries_local_and_origin(
     "permissions": {"cross_app_access": "none", "share_with_apps": "none"},
   }
   work, bare, _ = _make_clone_fixture(
-    tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1,
+    tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1, manifest,
   )
   r1 = _install_clone_fixture(
     client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
@@ -5481,7 +7853,9 @@ def test_clone_update_diverged_clean_merge_carries_local_and_origin(
   )
 
   cards_v2 = CLONE_CARDS_V1.replace("FOOTER_V1", "FOOTER_V2")
-  _push_clone_fixture(work, bare, CLONE_INDEX_V1, cards_v2)
+  _push_clone_fixture(
+    work, bare, CLONE_INDEX_V1, cards_v2, {**manifest, "version": "2.0.0"},
+  )
   r2 = _install_clone_fixture(
     client, auth, base, {**manifest, "version": "2.0.0"},
     CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
@@ -5510,7 +7884,7 @@ def test_clone_update_conflict_keeps_served_old_source(
     "permissions": {"cross_app_access": "none", "share_with_apps": "none"},
   }
   work, bare, _ = _make_clone_fixture(
-    tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1,
+    tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1, manifest,
   )
   r1 = _install_clone_fixture(
     client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
@@ -5521,7 +7895,9 @@ def test_clone_update_conflict_keeps_served_old_source(
   (src / "index.jsx").write_text(local_index, encoding="utf-8")
 
   upstream_index = CLONE_INDEX_V1.replace("TITLE_V1", "TITLE_UPSTREAM")
-  _push_clone_fixture(work, bare, upstream_index, CLONE_CARDS_V1)
+  _push_clone_fixture(
+    work, bare, upstream_index, CLONE_CARDS_V1, {**manifest, "version": "2.0.0"},
+  )
   r2 = _install_clone_fixture(
     client, auth, base, {**manifest, "version": "2.0.0"},
     upstream_index, CLONE_CARDS_V1, bare,
@@ -5560,7 +7936,7 @@ def test_clone_update_fetch_failure_preserves_installed_git_revision(
     "permissions": {"cross_app_access": "none", "share_with_apps": "none"},
   }
   work, bare, _ = _make_clone_fixture(
-    tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1,
+    tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1, manifest,
   )
   r1 = _install_clone_fixture(
     client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
@@ -5570,8 +7946,10 @@ def test_clone_update_fetch_failure_preserves_installed_git_revision(
 
   index_v2 = CLONE_INDEX_V1.replace("TITLE_V1", "TITLE_HTTP_V2")
   cards_v2 = CLONE_CARDS_V1.replace("CARD_V1", "CARD_HTTP_V2")
-  _push_clone_fixture(work, bare, index_v2, cards_v2)
-  with patch("app.app_git.fetch_upstream", side_effect=RuntimeError("offline")):
+  _push_clone_fixture(
+    work, bare, index_v2, cards_v2, {**manifest, "version": "2.0.0"},
+  )
+  with patch("app.app_git.import_staged", side_effect=RuntimeError("offline")):
     r2 = _install_clone_fixture(
       client, auth, base, {**manifest, "version": "2.0.0"},
       index_v2, cards_v2, bare, include_source_file=True,
@@ -5588,7 +7966,7 @@ def test_clone_update_fetch_failure_preserves_installed_git_revision(
 def test_real_git_review_drift_does_not_advance_installed_upstream(
   client, auth, db, tmp_path, bypass_url_validation, drift_kind,
 ):
-  """The immutable Git package must match every byte reviewed over HTTP."""
+  """The Git package an update adopts must match every byte the owner reviewed."""
   from app import install
 
   base = f"https://raw.githubusercontent.com/acme/review-drift-{drift_kind}/main/"
@@ -5671,7 +8049,7 @@ def test_real_git_review_drift_does_not_advance_installed_upstream(
     })
 
   assert rejected.status_code == 409, rejected.text
-  assert rejected.json()["detail"]["code"] == "git_source_mismatch"
+  assert rejected.json()["detail"]["code"] == "update_changed"
   assert app_git.head_sha(source_dir, "upstream") == first
   assert (source_dir / "index.jsx").read_text() == local
   row = db.query(models.App).populate_existing().filter_by(
@@ -5734,6 +8112,7 @@ def test_untrusted_synthetic_origin_fails_without_rewriting_history(
     tmp_path,
     "import './cards.js'\nexport default () => <div>REAL_REPO</div>\n",
     "export const card = 'REAL_CARD'\n",
+    {**manifest, "version": "2.0.0"},
   )
   app_git._run(src, "remote", "add", "origin", bare.as_uri())
   app_git._run(src, "fetch", "--depth", "1", "origin", "main")
@@ -5760,7 +8139,7 @@ def test_untrusted_synthetic_origin_fails_without_rewriting_history(
     })
 
   assert r2.status_code == 409, r2.text
-  assert r2.json()["detail"]["code"] == "git_source_mismatch"
+  assert r2.json()["detail"]["code"] == "git_update_unavailable"
   assert (src / "index.jsx").read_text() == index_v1
   assert (src / "cards.js").read_text() == cards_v1
   assert app_git.head_sha(src, app_git.UPSTREAM_BRANCH) == db_upstream
@@ -5840,11 +8219,11 @@ def test_catalog_app_rebinds_equal_local_tree_from_synthetic_history(
   canonical_origin = (
     "https://github.com/mobius-os/app-catalog-rebind.git"
   )
-  with patch(
+  with _serve_github_from(bare, canonical_origin), patch(
     "app.install.httpx.AsyncClient",
     side_effect=_fake_async_client(responses_v2),
   ), patch(
-    "app.install._derive_repo_ref", return_value=(bare.as_uri(), "main"),
+    "app.install._derive_repo_ref", return_value=(canonical_origin, "main"),
   ), patch(
     "app.install.app_git.origin_url", return_value=canonical_origin,
   ):
@@ -6129,7 +8508,7 @@ def test_git_manifest_accepts_exact_size_boundary(tmp_path):
   assert summary.manifest["id"] == MANIFEST_MULTI["id"]
 
 
-def test_git_package_inputs_are_bounded_like_http_installs(monkeypatch):
+def test_git_candidate_inputs_are_bounded_like_http_installs(monkeypatch):
   from app import install
 
   manifest = {
@@ -6146,10 +8525,10 @@ def test_git_package_inputs_are_bounded_like_http_installs(monkeypatch):
   monkeypatch.setattr(install, "_PACKAGE_MAX_BYTES", len(JSX) + 399)
 
   with pytest.raises(install.PackageTooLarge, match="MiB app package limit"):
-    install._read_git_package_inputs(tree, strict=True)
+    install._read_git_candidate_inputs(tree, strict=True)
 
   monkeypatch.setattr(install, "_PACKAGE_MAX_BYTES", len(JSX) + 400)
-  assert install._read_git_package_inputs(tree, strict=True).static_assets
+  assert install._read_git_candidate_inputs(tree, strict=True).static_assets
 
 
 def _commit_package(root: Path, files: dict[str, bytes]) -> tuple[Path, str]:
@@ -6237,7 +8616,7 @@ def test_preview_with_old_or_odd_recorded_baseline_manifest(
   })
   materialized = _spy_git_materialized_paths(monkeypatch)
   candidate = _git_candidate({**MANIFEST_MULTI, "id": slug, "source_files": []}, JSX)
-  with patch("app.routes.apps._fetch_update_candidate", AsyncMock(return_value=candidate)):
+  with _git_update_source(candidate):
     preview = client.get(f"/api/apps/{app_id}/update-candidate-preview", headers=auth)
   assert preview.status_code == 200, preview.text
   diff = preview.json()["upstream_diff"]
@@ -6260,7 +8639,10 @@ def test_update_check_legacy_baseline_over_bound_degrades(
   manifest = {**MANIFEST_MULTI, "id": slug, "source_files": []}
   candidate = _git_candidate(manifest, JSX)
   materialized = _spy_git_materialized_paths(monkeypatch)
-  monkeypatch.setattr(install, "fetch_git_package_summary", lambda *a, **k: candidate)
+  monkeypatch.setattr(
+    "app.routes.apps._fetch_update_commit", AsyncMock(return_value=candidate.commit),
+  )
+  monkeypatch.setattr(install, "read_git_package_summary", lambda *a, **k: candidate)
   monkeypatch.setattr(install, "read_git_install_candidate", lambda *a, **k: candidate)
   monkeypatch.setattr(install, "trusted_catalog_checkout", lambda *a, **k: None)
   monkeypatch.setattr(install, "_PACKAGE_MAX_BYTES", 1000)
@@ -6385,7 +8767,8 @@ def test_update_preview_materializes_only_needed_baseline_paths(
     {**manifest, "source_files": ["added.js"], "static_assets": {}}, JSX,
     sources={"added.js": b"new declared source"},
   )
-  monkeypatch.setattr(apps, "_fetch_update_candidate", AsyncMock(return_value=candidate))
+  monkeypatch.setattr(apps, "_fetch_update_commit", AsyncMock(return_value=candidate.commit))
+  monkeypatch.setattr(install, "read_git_install_candidate", lambda *a, **k: candidate)
   preview = client.get(
     f"/api/apps/{response.json()['id']}/update-candidate-preview", headers=auth,
   )
@@ -6435,7 +8818,8 @@ def test_update_preview_does_not_apply_candidate_limits_to_installed_source(
     {**manifest, "source_files": ["big.js"] if oversized == "new_path" else []}, JSX,
     sources={"big.js": b"small new source"} if oversized == "new_path" else {},
   )
-  monkeypatch.setattr(apps, "_fetch_update_candidate", AsyncMock(return_value=candidate))
+  monkeypatch.setattr(apps, "_fetch_update_commit", AsyncMock(return_value=candidate.commit))
+  monkeypatch.setattr(install, "read_git_install_candidate", lambda *a, **k: candidate)
   preview = client.get(
     f"/api/apps/{response.json()['id']}/update-candidate-preview", headers=auth,
   )
@@ -6458,10 +8842,7 @@ def test_update_preview_says_an_oversized_release_is_too_large(
   r1 = _install_v1(client, auth, base, {**MANIFEST_NEWS, "id": "oversized-preview"}, JSX)
   assert r1.status_code == 201, r1.text
   reason = install.package_limit_message(65 * 1024 * 1024)
-  with patch(
-    "app.routes.apps._fetch_update_candidate",
-    side_effect=install.PackageTooLarge(reason),
-  ):
+  with _git_update_source(read_error=install.PackageTooLarge(reason)):
     preview = client.get(
       f"/api/apps/{r1.json()['id']}/update-candidate-preview", headers=auth,
     )
@@ -6478,6 +8859,8 @@ def test_applying_an_oversized_reviewed_update_says_it_is_too_large(
   app = create_local_app(client, auth, name="Oversized reviewed update")
   reason = install.package_limit_message(65 * 1024 * 1024)
   with patch("app.install._reviewed_commit_has_manifest", return_value=True), patch(
+    "app.install.fetch_app_commit", AsyncMock(return_value="f" * 40),
+  ), patch(
     "app.install.read_git_install_candidate",
     side_effect=install.PackageTooLarge(reason),
   ):
@@ -6869,15 +9252,24 @@ def _git_candidate(manifest, jsx, sources=None, job=b"#!/bin/sh\n"):
   )
 
 
+@contextmanager
+def _git_update_source(candidate=None, *, fetch=None, read_error=None):
+  """Serve one update: the unlocked commit fetch, then the locked read."""
+  commit = AsyncMock(return_value="f" * 40, side_effect=fetch)
+  read = MagicMock(return_value=candidate, side_effect=read_error)
+  with patch("app.routes.apps._fetch_update_commit", commit), patch(
+    "app.install.read_git_install_candidate", read,
+  ), patch("app.install.read_git_package_summary", read):
+    yield commit
+
+
 def _update_check(
   client, headers, base, app_id, manifest, jsx, sources=None,
   job=b"#!/bin/sh\n",
   candidate_manifest_url=None,
 ):
   candidate = _git_candidate(manifest, jsx, sources=sources, job=job)
-  with patch(
-    "app.install.fetch_git_package_summary", return_value=candidate,
-  ), patch("app.install.read_git_install_candidate", return_value=candidate):
+  with _git_update_source(candidate):
     return client.get(
       f"/api/apps/{app_id}/update-check",
       headers=headers,
@@ -6891,17 +9283,52 @@ def _update_check(
 
 
 
+def test_repeat_update_checks_reuse_one_fetch_until_the_recorded_upstream_moves(
+  client, auth, bypass_url_validation,
+):
+  """Store opens re-check every app; only discovery reuses a recent fetch.
+
+  A changed recorded upstream (install, update, reinstall) fetches afresh,
+  and the candidate preview the owner acts on always fetches.
+  """
+  base = "https://uc-reuse.test/repo/"
+  manifest_v1 = {**MANIFEST_NEWS, "id": "uc-reuse"}
+  installed = _install_v1(client, auth, base, manifest_v1, JSX_MULTI)
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  repo = Path(get_settings().data_dir) / "apps" / "uc-reuse"
+  manifest_v2 = {**manifest_v1, "version": "2.0.0"}
+  upstream_v2 = JSX_MULTI.replace("ORIGINAL TITLE", "UPSTREAM TITLE")
+
+  with _git_update_source(_git_candidate(manifest_v2, upstream_v2)) as fetch:
+    for _ in range(2):
+      res = client.get(f"/api/apps/{app_id}/update-check", headers=auth)
+      assert res.status_code == 200, res.text
+      assert res.json()["update_available"] is True
+    assert fetch.await_count == 1
+
+    client.get(f"/api/apps/{app_id}/update-candidate-preview", headers=auth)
+    assert fetch.await_count == 2
+
+    app_git.record_upstream(
+      repo, {"index.jsx": upstream_v2.encode()}, base + "mobius.json", "2.0.0",
+    )
+    res = client.get(f"/api/apps/{app_id}/update-check", headers=auth)
+    assert res.status_code == 200, res.text
+    assert fetch.await_count == 3
+
+
 def test_known_origin_check_never_falls_back_to_http(tmp_path):
   """An origin outage cannot silently change the source being reviewed."""
-  from app.routes.apps import _fetch_update_candidate
+  from app.routes.apps import _fetch_update_commit
   app_git.ensure_repo(tmp_path)
   app_git._run(tmp_path, "remote", "add", "origin", "https://github.com/acme/source.git")
-  with patch("app.install.fetch_git_install_candidate", side_effect=RuntimeError("offline")), patch(
+  with patch("app.app_git._transfer", side_effect=RuntimeError("offline")), patch(
     "app.install._http_get", new_callable=AsyncMock,
   ) as http_get:
     with pytest.raises(RuntimeError, match="offline"):
-      asyncio.run(_fetch_update_candidate(
-        tmp_path, "https://raw.githubusercontent.com/acme/source/main/mobius.json", strict=True,
+      asyncio.run(_fetch_update_commit(
+        tmp_path, "https://raw.githubusercontent.com/acme/source/main/mobius.json",
       ))
   http_get.assert_not_called()
 
@@ -6909,7 +9336,7 @@ def test_known_origin_check_never_falls_back_to_http(tmp_path):
 def test_git_update_candidate_reads_one_commit_without_advancing_managed_refs(
   tmp_path,
 ):
-  from app.install import fetch_git_install_candidate
+  from app.install import fetch_app_commit, read_git_install_candidate
 
   work = tmp_path / "candidate-work"
   bare = tmp_path / "candidate.git"
@@ -6933,7 +9360,9 @@ def test_git_update_candidate_reads_one_commit_without_advancing_managed_refs(
   subprocess.run(
     ["git", "clone", "-q", "--bare", str(work), str(bare)], check=True,
   )
-  assert app_git.clone_upstream(installed, bare.as_uri(), "main") == first
+  staged = app_git.stage_clone(bare.as_uri(), "main", tmp_path / "transfers")
+  app_git.adopt_clone(staged, installed)
+  assert staged.sha == first
 
   manifest["version"] = "2.0.0"
   (work / "mobius.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -6947,12 +9376,10 @@ def test_git_update_candidate_reads_one_commit_without_advancing_managed_refs(
     ["git", "-C", str(work), "push", "-q", str(bare), "main"], check=True,
   )
 
-  with patch(
-    "app.install._derive_repo_ref", return_value=(bare.as_uri(), "main"),
-  ):
-    candidate = fetch_git_install_candidate(
-      installed, "https://example.invalid/mobius.json", strict=True,
-    )
+  commit = asyncio.run(fetch_app_commit(installed, "main"))
+  candidate = read_git_install_candidate(
+    installed, commit, "https://example.invalid/mobius.json", strict=True,
+  )
 
   assert candidate.commit == second
   assert candidate.manifest["version"] == "2.0.0"
@@ -7019,6 +9446,36 @@ def test_update_check_uses_identity_matched_live_candidate_for_pinned_install(
   assert response.status_code == 200, response.text
   assert response.json()["update_available"] is True
   assert response.json()["upstream_version"] == "2.0.0"
+
+
+@pytest.mark.parametrize("route", ["update-check", "update-candidate-preview"])
+def test_update_discovery_resolves_identity_off_the_event_loop(
+  client, auth, bypass_url_validation, route,
+):
+  """Its database (and legacy Git origin) reads never block the loop."""
+  base = "https://uc-off-loop.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "uc-off-loop"}
+  installed = _install_v1(client, auth, base, manifest, JSX)
+  assert installed.status_code == 201, installed.text
+  on_loop = []
+  resolve = install.resolve_update_row
+
+  def recording_resolve(*args, **kwargs):
+    try:
+      asyncio.get_running_loop()
+      on_loop.append(True)
+    except RuntimeError:
+      on_loop.append(False)
+    return resolve(*args, **kwargs)
+
+  with _git_update_source(_git_candidate(manifest, JSX)), patch(
+    "app.install.resolve_update_row", recording_resolve,
+  ):
+    response = client.get(
+      f"/api/apps/{installed.json()['id']}/{route}", headers=auth,
+    )
+  assert response.status_code == 200, response.text
+  assert on_loop == [False]
 
 
 def test_update_check_ignores_candidate_from_different_package(
@@ -7124,7 +9581,7 @@ def test_update_check_final_fence_preserves_concurrent_pending_conflict(
       base + "mobius.json",
       "2.0.0",
     )
-    install.stage_pending_conflict_update(
+    pending_update.stage_pending_conflict_update(
       repo,
       app_id=app_id,
       upstream_commit=current_upstream,
@@ -7133,12 +9590,12 @@ def test_update_check_final_fence_preserves_concurrent_pending_conflict(
       capability_digest="test-capability-digest",
       candidate_digest="0" * 64,
     )
-    return _git_candidate(manifest_v2, upstream_v2)
+    return "f" * 40
 
-  monkeypatch.setattr(
-    "app.install.fetch_git_package_summary", advance_during_fetch,
-  )
-  res = client.get(f"/api/apps/{app_id}/update-check", headers=auth)
+  with _git_update_source(
+    _git_candidate(manifest_v2, upstream_v2), fetch=advance_during_fetch,
+  ):
+    res = client.get(f"/api/apps/{app_id}/update-check", headers=auth)
   assert res.status_code == 200, res.text
   payload = res.json()
   assert payload["update_available"] is True
@@ -7186,9 +9643,8 @@ def test_update_check_ignores_invalid_preview_metadata_but_install_rejects_it(
   with patch(
     "app.install.httpx.AsyncClient",
     side_effect=_fake_async_client(responses),
-  ), patch(
-    "app.routes.apps._fetch_update_candidate",
-    side_effect=HTTPException(400, "previews[0].source is required"),
+  ), _git_update_source(
+    read_error=HTTPException(400, "previews[0].source is required"),
   ):
     preview = client.get(
       f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
@@ -7244,9 +9700,8 @@ def test_update_check_malformed_candidate_degrades_to_unknown(
   installed = _install_v1(client, auth, base, manifest, JSX)
   assert installed.status_code == 201, installed.text
   candidate = {**manifest, **invalid} if isinstance(invalid, dict) else invalid
-  with patch(
-    "app.install.fetch_git_package_summary",
-    side_effect=ValueError(f"invalid candidate: {candidate!r}"),
+  with _git_update_source(
+    read_error=ValueError(f"invalid candidate: {candidate!r}"),
   ):
     response = client.get(
       f"/api/apps/{installed.json()['id']}/update-check",
@@ -7275,6 +9730,29 @@ def test_update_check_changed_file_is_true(
   assert res.json()["update_available"] is True
 
 
+def test_update_check_highlights_widening_without_applying_the_release(
+  client, auth, bypass_url_validation,
+):
+  base = "https://uc-access-change.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "uc-access-change"}
+  installed = _install_v1(client, auth, base, manifest, JSX)
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+
+  proposed = {
+    **manifest, "version": "2.0.0",
+    "permissions": {**manifest.get("permissions", {}), "chat_log_access": "summary"},
+  }
+  response = _update_check(client, auth, base, app_id, proposed, JSX)
+  assert response.status_code == 200, response.text
+  assert response.json()["update_available"] is True
+  assert response.json()["access_change"] == "widens"
+
+  current = client.get(f"/api/apps/{app_id}", headers=auth).json()
+  assert current["version"] == manifest["version"]
+  assert current["chat_log_access"] != "summary"
+
+
 def test_update_check_version_unchanged_content_changed_is_true(
   client, auth, bypass_url_validation,
 ):
@@ -7293,6 +9771,7 @@ def test_update_check_version_unchanged_content_changed_is_true(
   payload = res.json()
   assert payload["update_available"] is True
   assert payload["upstream_version"] == payload["local_version"] == "1.0.0"
+  assert payload["access_change"] == "unchanged"
 
 
 def test_update_check_added_file_is_true(
@@ -7412,10 +9891,7 @@ def test_update_check_network_failure_degrades_to_null(
   app_id = r1.json()["id"]
 
   # A failed Git fetch degrades to unknown rather than breaking Store refresh.
-  with patch(
-    "app.install.fetch_git_package_summary",
-    side_effect=RuntimeError("synthetic origin outage"),
-  ):
+  with _git_update_source(fetch=RuntimeError("synthetic origin outage")):
     res = client.get(f"/api/apps/{app_id}/update-check", headers=auth)
   assert res.status_code == 200, res.text
   assert res.json()["update_available"] is None
@@ -7444,11 +9920,9 @@ def test_update_check_releases_db_connection_before_remote_fetch(
       "update-check kept its request DB connection checked out while "
       "starting remote work"
     )
-    raise HTTPException(status_code=502, detail="synthetic upstream outage")
+    raise RuntimeError("synthetic upstream outage")
 
-  with patch(
-    "app.install.fetch_git_package_summary", new=_slow_remote_fetch,
-  ):
+  with _git_update_source(fetch=_slow_remote_fetch):
     res = client.get(f"/api/apps/{app_id}/update-check", headers=auth)
 
   assert res.status_code == 200, res.text
@@ -7702,7 +10176,7 @@ def test_store_install_then_manifest_edit_apply_warns(
 
   assert applied.status_code == 200, applied.text
   assert applied.json()["warnings"] == [
-    app_apply._STORE_LOCAL_PACKAGE_DIVERGED
+    app_apply.STORE_LOCAL_PACKAGE_DIVERGED
   ]
 
 
@@ -7791,3 +10265,1548 @@ def test_install_rejects_source_files_inside_git_metadata(
   assert "`.git` directory" in r.json()["detail"]
   data_dir = Path(get_settings().data_dir)
   assert not (data_dir / "apps" / "git-metadata-app").exists()
+
+
+@pytest.mark.parametrize("route", ["update-check", "update-candidate-preview"])
+def test_update_discovery_preserves_stored_address_binding(
+  client, auth, tmp_path, bypass_url_validation, route,
+):
+  manifest = {
+    "id": "bound-update", "name": "Bound update", "version": "1.0.0",
+    "description": "Binding", "entry": "index.jsx", "source_files": ["cards.js"],
+  }
+  base, work, bare, app_id, _ = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps({**manifest, "version": "2.0.0"})})
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
+    response = client.get(f"/api/apps/{app_id}/{route}", headers=auth, params={
+      "manifest_url": base.rstrip("/") + "#manifest-id=another-app",
+    })
+  if route == "update-check":
+    assert response.status_code == 200, response.text
+    assert response.json()["update_available"] is None
+    rejection = response.json()["candidate_rejected"]
+  else:
+    assert response.status_code == 409, response.text
+    rejection = response.json()["detail"]
+  assert rejection["code"] == "identity_mismatch"
+  assert "another-app" in rejection["message"]
+
+
+@pytest.mark.parametrize("route", ["update-check", "update-candidate-preview"])
+def test_update_discovery_fallback_follows_package_id_across_id_change(
+  client, auth, tmp_path, bypass_url_validation, route,
+):
+  """A package_id app keeps update discovery after renaming its manifest id."""
+  manifest = {
+    "id": "pkg-update", "name": "Package update", "version": "1.0.0",
+    "description": "Binding", "entry": "index.jsx", "source_files": ["cards.js"],
+    "package_id": "urn:uuid:3b7f0f8e-2d1c-5a7e-9a4b-0c6d2e1f8a90",
+  }
+  base = "https://pkg-update.test/repo/"
+  work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
+    include_source_file=True,
+  )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  renamed = {**manifest, "id": "pkg-update-renamed", "version": "2.0.0"}
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(renamed)})
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
+    response = client.get(f"/api/apps/{app_id}/{route}", headers=auth)
+  assert response.status_code == 200, response.text
+  if route == "update-check":
+    assert response.json()["update_available"] is True
+  else:
+    assert response.json()["upstream_commit"]
+
+
+@pytest.mark.parametrize("route", ["update-check", "update-candidate-preview"])
+def test_update_discovery_explicit_stored_address_follows_package_id(
+  client, auth, tmp_path, bypass_url_validation, route,
+):
+  """The row's own address finds its package after a manifest id rename."""
+  manifest = {
+    "id": "pkg-explicit", "name": "Package explicit", "version": "1.0.0",
+    "description": "Binding", "entry": "index.jsx", "source_files": ["cards.js"],
+    "package_id": "urn:uuid:9d4e2b1a-6c3f-5d8e-a2b7-1f0e9c8d7b6a",
+  }
+  base = "https://pkg-explicit.test/repo/"
+  work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
+    include_source_file=True,
+  )
+  assert installed.status_code == 201, installed.text
+  renamed = {**manifest, "id": "pkg-explicit-renamed", "version": "2.0.0"}
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(renamed)})
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
+    response = client.get(
+      f"/api/apps/{installed.json()['id']}/{route}", headers=auth,
+      params={"manifest_url": installed.json()["manifest_url"]},
+    )
+  assert response.status_code == 200, response.text
+  if route == "update-check":
+    assert response.json()["update_available"] is True
+  else:
+    assert response.json()["upstream_commit"]
+
+
+@pytest.mark.parametrize("route", ["update-check", "update-candidate-preview"])
+@pytest.mark.parametrize("candidate_package_id", [None, "urn:uuid:another-package"])
+@pytest.mark.parametrize("catalog_address", [False, True])
+def test_update_discovery_never_offers_what_install_refuses(
+  client, auth, tmp_path, bypass_url_validation, route, candidate_package_id,
+  catalog_address,
+):
+  """With or without a catalog address, discovery applies install's package rule."""
+  manifest = {
+    "id": "pkg-strict", "name": "Package strict", "version": "1.0.0",
+    "description": "Binding", "entry": "index.jsx", "source_files": ["cards.js"],
+    "package_id": "urn:uuid:7a1c3e5f-2b4d-5f6a-8c9e-0d1f2a3b4c5d",
+  }
+  base = "https://pkg-strict.test/repo/"
+  work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
+    include_source_file=True,
+  )
+  assert installed.status_code == 201, installed.text
+  republished = {**manifest, "version": "2.0.0"}
+  republished.pop("package_id")
+  if candidate_package_id:
+    republished["package_id"] = candidate_package_id
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(republished)})
+  params = {"manifest_url": base + "mobius.json"} if catalog_address else {}
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
+    response = client.get(
+      f"/api/apps/{installed.json()['id']}/{route}", headers=auth, params=params,
+    )
+  if route == "update-check":
+    assert response.status_code == 200, response.text
+    assert response.json()["update_available"] is None
+    rejection = response.json()["candidate_rejected"]
+  else:
+    assert response.status_code == 409, response.text
+    rejection = response.json()["detail"]
+  assert rejection["code"] == "identity_mismatch"
+  assert "permanent package identity" in rejection["message"].lower()
+
+
+def test_reviewed_update_applies_package_id_rename_through_stored_address(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  """An update offered after an id rename can also be applied by address."""
+  manifest = {
+    "id": "pkg-apply", "name": "Package apply", "version": "1.0.0",
+    "description": "Binding", "entry": "index.jsx", "source_files": ["cards.js"],
+    "package_id": "urn:uuid:5c2a7d1e-8f3b-5e6a-b1c4-7d9e0f2a3b4c",
+  }
+  base = "https://pkg-apply.test/repo/"
+  work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
+    include_source_file=True,
+  )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  stored_address = db.get(models.App, app_id).manifest_url
+  assert stored_address == base.rstrip("/") + "#manifest-id=pkg-apply"
+  renamed = {**manifest, "id": "pkg-apply-renamed", "version": "2.0.0"}
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(renamed)})
+
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
+    preview = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
+    )
+  assert preview.status_code == 200, preview.text
+  with patch("app.install.httpx.AsyncClient"):
+    applied = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": stored_address,
+      "reviewed_source_digest": preview.json()["source_digest"],
+      "update_app_id": app_id,
+      "reviewed_upstream_commit": preview.json()["upstream_commit"],
+    })
+
+  assert applied.status_code == 201, applied.text
+  assert applied.json()["id"] == app_id
+  assert applied.json()["version"] == "2.0.0"
+
+
+@pytest.mark.parametrize("manifest_id,previous_id,allowed", [
+  ("current", None, True), ("renamed", "current", True), ("other", None, False),
+])
+def test_stored_address_binding_accepts_only_the_package_or_its_predecessor(
+  manifest_id, previous_id, allowed,
+):
+  from app.manifest_identity import require_bound_manifest
+
+  manifest = {"id": manifest_id, "previous_id": previous_id}
+  if allowed:
+    require_bound_manifest(manifest, "current")
+  else:
+    with pytest.raises(ValueError, match="no longer"):
+      require_bound_manifest(manifest, "current")
+
+
+def test_stored_address_binding_accepts_the_rows_package_id():
+  from app.manifest_identity import require_bound_manifest
+
+  manifest = {"id": "renamed", "package_id": "urn:uuid:p"}
+  require_bound_manifest(manifest, "current", "urn:uuid:p")
+  with pytest.raises(ValueError, match="identity changed"):
+    require_bound_manifest(manifest, "current", "urn:uuid:other")
+  with pytest.raises(ValueError, match="requires its permanent package"):
+    require_bound_manifest({"id": "current"}, "current", "urn:uuid:p")
+  with pytest.raises(ValueError, match="no longer"):
+    require_bound_manifest(manifest, "current")
+
+
+@pytest.mark.parametrize("reference,bypass_scan", [
+  ("import(`./helper.js`)", False),
+  ("new URL('./helper.js', import.meta.url)", False),
+  ("import(`./helper.js`)", True),
+])
+def test_update_does_not_keep_an_undeclared_runtime_dependency(
+  client, auth, tmp_path, bypass_url_validation, reference, bypass_scan,
+):
+  manifest = {
+    "id": "runtime-dependency", "name": "Runtime dependency", "version": "1.0.0",
+    "description": "Dependency conflict", "entry": "index.jsx",
+    "source_files": ["cards.js"],
+  }
+  index = CLONE_INDEX_V1 + "\nexport const dependency = " + reference + ";\n"
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+    {"index.jsx": index, "helper.js": "export const helper = 'HELPER_V1';\n"},
+  )
+  local = "export const helper = 'HELPER_LOCAL';\n"
+  (source_dir / "helper.js").write_text(local)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "index.jsx": index.replace("TITLE_V1", "TITLE_V2"),
+    "helper.js": "export const helper = 'HELPER_UPSTREAM';\n",
+  })
+  if bypass_scan:
+    # Even if the static scanner misses a dependency, real bundler inputs
+    # prevent dropping upstream edits to it.
+    with patch("app.install._source_completeness", return_value=install.SourceCheckResult()):
+      updated = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+  else:
+    updated = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "conflict"
+  assert (source_dir / "helper.js").read_text() == local
+  assert "TITLE_V1" in (source_dir / "index.jsx").read_text()
+
+
+def test_committed_resolution_keeps_late_edits_outside_the_package(
+  client, auth, tmp_path, bypass_url_validation,
+):
+  manifest = {
+    "id": "late-ancillary", "name": "Late ancillary", "version": "1.0.0",
+    "description": "Resolution", "entry": "index.jsx", "source_files": ["cards.js"],
+  }
+  base, work, bare, app_id, app_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  (app_dir / "index.jsx").write_text(CLONE_INDEX_V1.replace("TITLE_V1", "LOCAL_TITLE"))
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "index.jsx": CLONE_INDEX_V1.replace("TITLE_V1", "UPSTREAM_TITLE"),
+  })
+  parked = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+  assert parked.json()["mode"] == "conflict", parked.text
+  opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  checkout = pending_update.pending_update_worktree(app_dir)
+  _resolve_in(checkout, {
+    "index.jsx": CLONE_INDEX_V1.replace("TITLE_V1", "RESOLVED_TITLE"),
+    "README.md": "resolution\n",
+  })
+  (app_dir / "README.md").write_text("late local\n")
+  finished = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+  assert finished.status_code == 201, finished.text
+  assert "README.md" in finished.json()["reconciliation"]["kept_local_paths"]
+  assert (app_dir / "README.md").read_text() == "late local\n"
+  assert "RESOLVED_TITLE" in (app_dir / "index.jsx").read_text()
+  assert not checkout.exists()
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_stored_address_follows_only_an_installed_permanent_package(
+  client, auth, bypass_url_validation, installed,
+):
+  base = "https://raw.githubusercontent.com/alice/app-rename/main/"
+  manifest = _simple_manifest("before-rename")
+  manifest["package_id"] = "urn:uuid:9e136d55-9631-585a-aa75-a745a5dc8f2e"
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+    "https://api.github.com/repos/alice/app-rename": (
+      200, json.dumps({"id": 100, "full_name": "alice/app-rename"}).encode(),
+    ),
+  }
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)), patch(
+    "app.install._derive_repo_ref", return_value=None,
+  ):
+    if installed:
+      first = client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": base + "mobius.json",
+      })
+      assert first.status_code == 201, first.text
+    renamed = {**manifest, "id": "after-rename", "version": "2.0.0"}
+    responses[base + "mobius.json"] = (200, json.dumps(renamed).encode())
+    address = base.rstrip("/") + "#manifest-id=before-rename"
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": address,
+    })
+    assert preview.status_code == (200 if installed else 409), preview.text
+    result = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": address,
+    })
+  if installed:
+    assert result.status_code == 201, result.text
+    assert result.json()["id"] == first.json()["id"]
+  else:
+    assert result.status_code == 409, result.text
+
+
+@pytest.mark.asyncio
+async def test_ancillary_build_never_materializes_undeclared_parent_paths(tmp_path):
+  import tempfile
+
+  manifest = _simple_manifest("safe-bundle")
+  index = JSX
+  tree = {
+    "index.jsx": index.encode(), "../escaped.js": b"must not escape",
+    "helper.js": b"export default 1",
+  }
+  temporary_directory = tempfile.TemporaryDirectory
+  with patch("app.install.tempfile.TemporaryDirectory", side_effect=lambda **kw:
+    temporary_directory(dir=tmp_path, **kw)
+  ), patch("app.install._source_completeness", return_value=install.SourceCheckResult()):
+    complete = await install._kept_local_bundle_unchanged(
+      tree, manifest, {}, {}, ["helper.js"],
+    )
+  # Unsafe paths fail closed before either build can escape its root.
+  assert not complete
+  assert not (tmp_path / "escaped.js").exists()
+
+
+def test_nonstandard_manifest_filename_preserves_package_source_identity(
+  client, auth, db, bypass_url_validation,
+):
+  manifest_url = "https://custom-manifest.test/package/app.json"
+  manifest = _simple_manifest("custom-manifest")
+  manifest["package_id"] = "urn:uuid:9e136d55-9631-585a-aa75-a745a5dc8f2e"
+  responses = {
+    manifest_url: (200, json.dumps(manifest).encode()),
+    "https://custom-manifest.test/package/index.jsx": (200, JSX.encode()),
+  }
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)):
+    first = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": manifest_url,
+    })
+    assert first.status_code == 201, first.text
+    app_id = first.json()["id"]
+    original_identity = db.get(models.App, app_id).source_identity
+    expected = "url:" + hashlib.sha256(manifest_url.encode()).hexdigest()
+    assert original_identity == expected
+    responses[manifest_url] = (200, json.dumps({**manifest, "version": "2.0.0"}).encode())
+    updated = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": manifest_url,
+    })
+    assert updated.status_code == 201, updated.text
+    assert updated.json()["id"] == app_id
+    assert updated.json()["version"] == "2.0.0"
+
+
+def test_fetch_install_accepts_interpolated_module_url(
+  client, auth, bypass_url_validation,
+):
+  base = "https://interpolated-url.test/package/"
+  manifest = _simple_manifest("interpolated-url")
+  source = JSX + (
+    "\nconst x = 'icon';"
+    " export const image = new URL(`./a/${x}.png`, import.meta.url);"
+  )
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, source.encode()),
+  }
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)):
+    installed = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert installed.status_code == 201, installed.text
+
+
+@pytest.mark.parametrize("shadow", ["extension", "package-main"])
+def test_update_shadowing_outside_declared_package_requires_resolver(
+  client, auth, tmp_path, bypass_url_validation, shadow,
+):
+  manifest = {
+    "id": "shadowing", "name": "Shadowing", "version": "1.0.0",
+    "description": "Dependency conflict", "entry": "index.jsx",
+    "source_files": ["cards.js"],
+  }
+  if shadow == "extension":
+    manifest["source_files"].append("util.jsx")
+    index = CLONE_INDEX_V1 + "\nimport util from './util'; export const u = util;\n"
+    files = {
+      "index.jsx": index, "util.jsx": "export default 'DECLARED';\n",
+      "util.ts": "export default 'BASE';\n",
+    }
+    path, local, upstream = "util.ts", "export default 'LOCAL';\n", "export default 'UPSTREAM';\n"
+  else:
+    manifest["source_files"].extend(["lib/index.js", "lib/local.js", "lib/upstream.js"])
+    index = CLONE_INDEX_V1 + "\nimport util from './lib'; export const u = util;\n"
+    files = {
+      "index.jsx": index, "lib/index.js": "export default 'BASE';\n",
+      "lib/local.js": "export default 'LOCAL';\n",
+      "lib/upstream.js": "export default 'UPSTREAM';\n",
+      "lib/package.json": '{"main":"index.js"}',
+    }
+    path, local, upstream = "lib/package.json", '{"main":"local.js"}', '{"main":"upstream.js"}'
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest, files,
+  )
+  (source_dir / path).write_text(local)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "index.jsx": index.replace("TITLE_V1", "TITLE_V2"), path: upstream,
+  })
+  updated = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+  assert updated.status_code == 201, updated.text
+  assert updated.json()["mode"] == "conflict"
+  assert (source_dir / path).read_text() == local
+  assert "TITLE_V1" in (source_dir / "index.jsx").read_text()
+
+
+@pytest.mark.parametrize("busy_build", [1, 2])
+def test_ancillary_build_slot_timeout_is_transient_not_a_conflict(
+  client, auth, tmp_path, bypass_url_validation, busy_build,
+):
+  from app.build_admission import BuildLeaseUnavailable
+
+  manifest = {**_simple_manifest("busy-build"), "source_files": ["cards.js"]}
+  base, work, bare, app_id, source_dir = _install_readme_fixture(
+    client, auth, tmp_path, manifest["id"], manifest,
+  )
+  (source_dir / "README.md").write_text("local\n")
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "README.md": "upstream\n",
+  })
+  compile_jsx = install.compile_jsx
+  builds = 0
+
+  async def busy(*args, **kwargs):
+    nonlocal builds
+    builds += 1
+    if builds == busy_build:
+      raise BuildLeaseUnavailable("busy")
+    return await compile_jsx(*args, **kwargs)
+
+  with patch("app.install.compile_jsx", side_effect=busy):
+    updated = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+  assert updated.status_code == 503, updated.text
+  assert not pending_update.pending_conflict_update_receipt_present(source_dir)
+  assert (source_dir / "README.md").read_text() == "local\n"
+  retried = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+  assert retried.status_code == 201, retried.text
+  assert retried.json()["mode"] == "update"
+
+
+@pytest.mark.parametrize("operation", ["preview", "install"])
+def test_stored_address_binding_does_not_borrow_another_installed_package(
+  client, auth, bypass_url_validation, operation,
+):
+  base = "https://raw.githubusercontent.com/alice/bound-app/main/"
+  other_base = "https://raw.githubusercontent.com/alice/other-app/main/"
+  manifest = {**_simple_manifest("bound-app"), "package_id": "urn:uuid:9e136d55-9631-585a-aa75-a745a5dc8f2e"}
+  other = {**_simple_manifest("other-app"), "package_id": "urn:uuid:9e136d55-9631-585a-aa75-a745a5dc8f2f"}
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    other_base + "mobius.json": (200, json.dumps(other).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+    other_base + "index.jsx": (200, JSX.encode()),
+    "https://api.github.com/repos/alice/bound-app": (200, b'{"id":101,"full_name":"alice/bound-app"}'),
+    "https://api.github.com/repos/alice/other-app": (200, b'{"id":102,"full_name":"alice/other-app"}'),
+  }
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)), patch(
+    "app.install._derive_repo_ref", return_value=None,
+  ):
+    for source in (base, other_base):
+      installed = client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": source + "mobius.json",
+      })
+      assert installed.status_code == 201, installed.text
+    responses[base + "mobius.json"] = (200, json.dumps(other).encode())
+    result = client.post(f"/api/apps/{operation}", headers=auth, json={
+      "manifest_url": base.rstrip("/") + "#manifest-id=bound-app",
+    })
+  assert result.status_code == 409, result.text
+
+
+@pytest.mark.parametrize("operation", ["preview", "install"])
+def test_live_row_wins_a_stored_address_shared_with_a_tombstone(
+  client, auth, db, bypass_url_validation, operation,
+):
+  """The live app binds an address it shares with an earlier tombstone."""
+  manifest = {**_simple_manifest("duplicate-proof"), "package_id": "app.example.duplicate"}
+  base = "https://duplicate-proof.test/repo/"
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+  }
+  shared = base.rstrip("/") + "#manifest-id=duplicate-proof"
+  # The tombstone gets the lower id, so an unordered lookup could return it.
+  old = models.App(
+    name="Old duplicate", slug="old-duplicate",
+    source_dir="/tmp/unused-duplicate-proof",
+    manifest_url="https://elsewhere.test/repo#manifest-id=old-duplicate",
+    deleted_at=datetime(2026, 1, 1, tzinfo=UTC),
+  )
+  db.add(old)
+  db.commit()
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)):
+    live = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert live.status_code == 201, live.text
+  assert live.json()["manifest_url"] == shared and live.json()["id"] > old.id
+  old.manifest_url = shared
+  db.commit()
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)):
+    result = client.post(f"/api/apps/{operation}", headers=auth, json={
+      "manifest_url": shared,
+    })
+  assert result.status_code in (200, 201), result.text
+  if operation == "install":
+    assert result.json()["id"] == live.json()["id"]
+
+
+@pytest.mark.asyncio
+async def test_ancillary_bundle_comparison_uses_same_root_and_upstream_deletions(tmp_path):
+  manifest = _simple_manifest("compare-bundle")
+  tree = {"index.jsx": JSX.encode(), "README.md": b"owner", "bundle.js": b"source"}
+  entries = []
+
+  async def compile_tree(source, *, source_path, source_root, out_path):
+    entries.append(source_path)
+    assert (source_path.parent / "bundle.js").read_bytes() == b"source"
+    assert (source_path.parent / "README.md").exists() is (len(entries) == 1)
+    Path(out_path).write_bytes(b"identical bundle")
+
+  with patch("app.install.compile_jsx", side_effect=compile_tree):
+    assert await install._kept_local_bundle_unchanged(tree, manifest, {}, {}, ["README.md"])
+  assert entries[0] == entries[1]
+
+
+@pytest.mark.parametrize("selection", ["exact", "single"])
+def test_busy_resolver_retry_does_not_recreate_aborted_checkout(
+  client, auth, bypass_url_validation, monkeypatch, selection,
+):
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  ids = [item[0] for item in apps]
+  opened = client.post("/api/apps/conflict-resolver-batch", headers=auth,
+                       json={"app_ids": ids})
+  assert opened.status_code == 200, opened.text
+  chat_id = opened.json()["chat_id"]
+  monkeypatch.setattr("app.chat.is_chat_running", lambda cid: cid == chat_id)
+  checkout = pending_update.pending_update_worktree(apps[0][1])
+  app_git.remove_overlay_worktree(apps[0][1], checkout)
+  retry = client.post(
+    "/api/apps/conflict-resolver-batch" if selection == "exact" else
+    f"/api/apps/{ids[0]}/conflict-resolver-chat", headers=auth,
+    json={"app_ids": ids} if selection == "exact" else {},
+  )
+  assert retry.status_code == 200, retry.text
+  assert retry.json() == {"chat_id": chat_id, "created": False, "started": False}
+  assert not checkout.exists()
+
+
+@pytest.mark.parametrize("state", ["idle", "live", "owner_question", "live_question"])
+def test_stale_resolver_binding_blocks_current_revision_only_while_busy(
+  client, auth, bypass_url_validation, monkeypatch, state,
+):
+  from app.database import SessionLocal
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  app_id = apps[0][0]
+  opened = client.post("/api/apps/conflict-resolver-batch", headers=auth,
+                       json={"app_ids": [item[0] for item in apps]})
+  assert opened.status_code == 200, opened.text
+  chat_id = opened.json()["chat_id"]
+  with SessionLocal() as db:
+    db.get(models.App, app_id).conflict_resolver_upstream_commit = "old-revision"
+    if state == "owner_question":
+      db.get(models.Chat, chat_id).pending_question_id = "open-owner-question"
+    db.commit()
+  busy = state != "idle"
+  monkeypatch.setattr("app.chat.is_chat_running", lambda cid: state == "live" and cid == chat_id)
+  monkeypatch.setattr("app.questions.is_waiting", lambda cid: state == "live_question" and cid == chat_id)
+  retry = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  if busy:
+    assert retry.status_code == 409, retry.text
+    detail = retry.json()["detail"]
+    assert detail["chat_id"] == chat_id
+    assert apps[0][2] in detail["message"]
+    assert "earlier update" in detail["message"]
+    assert "open or stop" in detail["message"]
+  else:
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["created"] is True
+    assert retry.json()["chat_id"] != chat_id
+  with SessionLocal() as db:
+    assert db.get(models.App, apps[1][0]).conflict_resolver_chat_id == (
+      chat_id if busy else None
+    )
+
+
+@pytest.mark.parametrize("app_count", [1, 50])
+def test_conflict_resolver_prompt_bounds_paths_and_total_size(app_count):
+  from app.routes import apps as routes
+
+  paths = [f"{i:04}-" + "x" * 250 for i in range(1000)]
+  items = [
+    (models.App(name=f"App {i}"), Path(f"/data/apps/app-{i}"), paths, "2.0")
+    for i in range(app_count)
+  ]
+  prompt = routes._conflict_resolver_prompt(items)
+
+  assert len(prompt) <= routes._CONFLICT_RESOLVER_MAX_PROMPT_CHARS
+  assert "Run `git status` in each private checkout for the complete conflict list." in prompt
+  sections = prompt.split("## ")[1:]
+  assert len(sections) == app_count
+  shown_total = 0
+  for section, (_, repo, _, _) in zip(sections, items):
+    shown = sum(line.startswith("  - ") and "paths omitted" not in line
+                for line in section.splitlines())
+    assert shown <= routes._CONFLICT_RESOLVER_MAX_PATHS_PER_APP
+    assert f"({len(paths) - shown} paths omitted; use git status.)" in section
+    assert f"Finish with: python \"$SCRIPTS_DIR/resolve_app_update.py\" {repo}" in section
+    shown_total += shown
+  if app_count == 1:
+    assert shown_total == routes._CONFLICT_RESOLVER_MAX_PATHS_PER_APP
+  else:
+    assert shown_total < app_count * routes._CONFLICT_RESOLVER_MAX_PATHS_PER_APP
+
+
+def test_conflict_resolver_finish_command_preserves_complete_shell_quoted_path():
+  from app.routes import apps as routes
+
+  repo = Path("/data/owner's apps; $(touch unwanted)/" + "/".join(["x" * 100] * 3))
+  prompt = routes._conflict_resolver_prompt([
+    (models.App(name="App"), repo, [], None),
+  ])
+  command = next(line.removeprefix("Finish with: ") for line in prompt.splitlines()
+                 if line.startswith("Finish with: "))
+  assert len(str(repo)) > 240
+  assert command.endswith(shlex.quote(str(repo)))
+  assert shlex.split(command) == ["python", "$SCRIPTS_DIR/resolve_app_update.py", str(repo)]
+  assert "Nothing left to reconcile; just finish it." in prompt
+
+
+def test_conflict_resolver_prompt_rejects_oversized_metadata_without_truncating_commands():
+  from fastapi import HTTPException
+  from app.routes import apps as routes
+
+  items = [
+    (models.App(name=f"App {i}"), Path("/data/" + "/".join(["x" * 100] * 10) + f"/{i}"), [], None)
+    for i in range(50)
+  ]
+  with pytest.raises(HTTPException) as exc:
+    routes._conflict_resolver_prompt(items)
+  assert exc.value.status_code == 413
+  assert "select fewer apps" in exc.value.detail
+
+
+def test_conflict_resolver_rejects_oversized_prompt_before_parking_any_checkout(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  from app.database import SessionLocal
+  from app.routes import apps as routes
+
+  apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
+  ids = [app_id for app_id, _repo, _name in apps]
+  monkeypatch.setattr(routes, "_CONFLICT_RESOLVER_MAX_PROMPT_CHARS", 1)
+
+  def cannot_park(*args):
+    pytest.fail("Prompt budgeting must reject the batch before any checkout is parked")
+
+  monkeypatch.setattr(routes, "_park_pending_update", cannot_park)
+  rejected = client.post(
+    "/api/apps/conflict-resolver-batch", headers=auth, json={"app_ids": ids},
+  )
+  assert rejected.status_code == 413, rejected.text
+  assert "select fewer apps" in rejected.json()["detail"]
+  assert all(not pending_update.pending_update_worktree(repo).exists()
+             for _app_id, repo, _name in apps)
+  with SessionLocal() as db:
+    assert all(db.get(models.App, app_id).conflict_resolver_chat_id is None
+               for app_id in ids)
+
+
+def test_install_git_transfer_has_the_transfer_ceiling(
+  client, auth, db, bypass_url_validation, monkeypatch,
+):
+  """An overlong clone is reported as a timeout and installs nothing."""
+  base = "https://raw.githubusercontent.com/acme/unopened/main/"
+  manifest = {
+    "id": "unopened", "name": "Unopened", "version": "1.0.0",
+    "description": "Connection never opens", "entry": "index.jsx",
+  }
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+  }
+  seen = []
+  real_popen = app_git.subprocess.Popen
+
+  class SlowTransfer(real_popen):
+    timed_out = False
+
+    def communicate(self, *args, **kwargs):
+      if not self.timed_out and "fetch" in self.args:
+        self.timed_out = True
+        seen.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(self.args, kwargs["timeout"])
+      return super().communicate(*args, **kwargs)
+
+  monkeypatch.setattr(app_git.subprocess, "Popen", SlowTransfer)
+  with patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses),
+  ):
+    failed = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert seen == [app_git._GIT_TRANSFER_TIMEOUT]
+  assert failed.status_code == 409, failed.text
+  assert failed.json()["detail"]["code"] == "git_transfer_timeout"
+  assert db.query(models.App).filter_by(slug="unopened").first() is None
+
+
+def test_update_git_transfer_timeout_preserves_installed_revision(
+  client, auth, tmp_path, bypass_url_validation, monkeypatch,
+):
+  base = "https://raw.githubusercontent.com/acme/fetch-ceiling/main/"
+  manifest = {
+    "id": "fetch-ceiling", "name": "Fetch ceiling", "version": "1.0.0",
+    "description": "Locked update transfer", "entry": "index.jsx",
+  }
+  _, bare, first = _make_clone_fixture(
+    tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1, manifest,
+  )
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
+  )
+  assert installed.status_code == 201, installed.text
+  seen = []
+  real_popen = app_git.subprocess.Popen
+
+  class SlowTransfer(real_popen):
+    timed_out = False
+
+    def communicate(self, *args, **kwargs):
+      if not self.timed_out and ("fetch" in self.args):
+        self.timed_out = True
+        seen.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(self.args, kwargs["timeout"])
+      return super().communicate(*args, **kwargs)
+
+  monkeypatch.setattr(app_git.subprocess, "Popen", SlowTransfer)
+  failed = _install_clone_fixture(
+    client, auth, base, {**manifest, "version": "2.0.0"},
+    CLONE_INDEX_V1, CLONE_CARDS_V1, bare,
+  )
+  assert seen == [app_git._GIT_TRANSFER_TIMEOUT]
+  assert failed.status_code == 409, failed.text
+  assert failed.json()["detail"]["code"] == "git_transfer_timeout"
+  src = Path(get_settings().data_dir) / "apps" / "fetch-ceiling"
+  assert app_git.head_sha(src, app_git.UPSTREAM_BRANCH) == first
+  assert (src / "index.jsx").read_text() == CLONE_INDEX_V1
+
+
+@pytest.mark.parametrize("operation", ["update", "resolver"])
+def test_shallow_history_never_transfers_under_locks_and_preserves_installed_app(
+  client, auth, db, bypass_url_validation, monkeypatch, operation,
+):
+  from app import install
+
+  base = "https://unshallow-timeout.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "unshallow-timeout"}
+  installed = _install_v1(client, auth, base, manifest, JSX_MULTI)
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  repo = Path(get_settings().data_dir) / "apps" / manifest["id"]
+  local = JSX_MULTI.replace("ORIGINAL TITLE", "LOCAL TITLE")
+  (repo / "index.jsx").write_text(local)
+  incoming = JSX_MULTI.replace("ORIGINAL TITLE", "UPSTREAM TITLE")
+  upstream_before = app_git.head_sha(repo, app_git.UPSTREAM_BRANCH)
+
+  def hide_merge_base(source_dir):
+    # Model a depth-one upstream graft left by an earlier fetch. The update's
+    # merge refuses it locally; the resolver completes history before locking.
+    app_git._run(source_dir, "remote", "add", "origin", base)
+    upstream = app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH)
+    (Path(source_dir) / ".git" / "shallow").write_text(upstream + "\n")
+
+  real_merge = app_git.merge_upstream
+  if operation == "update":
+    def merge_with_hidden_base(source_dir, **kwargs):
+      hide_merge_base(source_dir)
+      return real_merge(source_dir, **kwargs)
+
+    monkeypatch.setattr(app_git, "merge_upstream", merge_with_hidden_base)
+  else:
+    conflict = _update_v2(
+      client, auth, base, {**manifest, "version": "2.0.0"}, incoming,
+    )
+    assert conflict.status_code == 201, conflict.text
+    assert conflict.json()["mode"] == "conflict"
+    hide_merge_base(repo)
+    upstream_before = app_git.head_sha(repo, app_git.UPSTREAM_BRANCH)
+
+  seen = []
+  real_popen = app_git.subprocess.Popen
+
+  class SlowTransfer(real_popen):
+    timed_out = False
+
+    def communicate(self, *args, **kwargs):
+      if not self.timed_out and ("--unshallow" in self.args):
+        self.timed_out = True
+        seen.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(self.args, kwargs["timeout"])
+      return super().communicate(*args, **kwargs)
+
+  monkeypatch.setattr(app_git.subprocess, "Popen", SlowTransfer)
+  if operation == "update":
+    failed = _update_v2(
+      client, auth, base, {**manifest, "version": "2.0.0"}, incoming,
+    )
+  else:
+    failed = client.post(
+      f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth,
+    )
+
+  assert failed.status_code == 409, failed.text
+  if operation == "update":
+    assert seen == []
+    assert failed.json()["detail"]["code"] == "git_update_unavailable"
+  else:
+    assert seen == [app_git._GIT_TRANSFER_TIMEOUT]
+    assert failed.json()["detail"]["code"] == "git_transfer_timeout"
+  assert (repo / "index.jsx").read_text() == local
+  assert app_git.head_sha(repo, app_git.UPSTREAM_BRANCH) == upstream_before
+  assert not pending_update.pending_update_worktree(repo).exists()
+  db.expire_all()
+  assert db.get(models.App, app_id).version == manifest["version"]
+
+
+def test_git_source_error_without_failure_has_no_leading_space():
+  error = install.git_source_error("The app was not changed.", RuntimeError("unavailable"))
+  assert error.detail["message"] == "The app was not changed."
+
+
+@pytest.mark.asyncio
+async def test_ancillary_source_check_and_tree_writes_leave_event_loop(monkeypatch):
+  import threading
+
+  event_loop_thread = threading.get_ident()
+  manifest = _simple_manifest("threaded-ancillary")
+  tree = {"index.jsx": JSX.encode(), "README.md": b"owner"}
+  checked = []
+  writes = []
+  entries = []
+  write_bytes = Path.write_bytes
+
+  def check_source(*args):
+    checked.append(threading.get_ident())
+    return install.SourceCheckResult()
+
+  def record_write(path, data):
+    if path.name != "bundle.js":
+      writes.append(threading.get_ident())
+    return write_bytes(path, data)
+
+  async def compile_tree(source, *, source_path, source_root, out_path):
+    assert threading.get_ident() == event_loop_thread
+    entries.append(source_path)
+    expected = b"owner" if len(entries) == 1 else b"upstream"
+    assert (source_path.parent / "README.md").read_bytes() == expected
+    Path(out_path).write_bytes(b"identical bundle")
+
+  removed = []
+  rmtree = install.shutil.rmtree
+
+  def record_rmtree(path, *args, **kwargs):
+    removed.append(threading.get_ident())
+    return rmtree(path, *args, **kwargs)
+
+  monkeypatch.setattr(install, "_source_completeness", check_source)
+  monkeypatch.setattr(Path, "write_bytes", record_write)
+  monkeypatch.setattr(install, "compile_jsx", compile_tree)
+  monkeypatch.setattr(install.shutil, "rmtree", record_rmtree)
+  assert await install._kept_local_bundle_unchanged(
+    tree, manifest, {}, {"README.md": b"upstream"}, ["README.md"],
+  )
+  assert len(removed) == 1 and removed[0] != event_loop_thread
+  assert len(checked) == 1 and checked[0] != event_loop_thread
+  assert len(writes) == 3 and all(thread != event_loop_thread for thread in writes)
+  assert len(entries) == 2 and entries[0] == entries[1]
+
+
+@pytest.mark.parametrize("url", [
+  "https://raw.githubusercontent.com/Alice/App-Notes/main/mobius.json",
+  "https://raw.githubusercontent.com:443/alice/app-notes/main/mobius.json",
+  "https://RAW.GitHubUserContent.com/alice/app-notes/main/mobius.json",
+  "https://raw.githubusercontent.com/alice/app-notes/main#manifest-id=notes",
+])
+def test_raw_github_address_forms_agree_on_one_package(url):
+  """Identity, origin and clone eligibility read a root address one way."""
+  assert install._github_root_manifest_identity(url) == ("alice", "app-notes")
+  assert app_git.same_origin(
+    install._github_origin_url(url), "https://github.com/alice/app-notes.git",
+  )
+  clone_url, ref = install._derive_repo_ref(url)
+  assert app_git.same_origin(clone_url, "https://github.com/alice/app-notes.git")
+  assert ref == "main"
+
+
+@pytest.mark.parametrize("url", [
+  "https://raw.githubusercontent.com/alice/app-notes/feature/x/mobius.json",
+  "https://raw.githubusercontent.com/alice/app-notes/main/apps/mobius.json",
+  "https://raw.githubusercontent.com/alice/app-notes/main/app.json",
+  "http://raw.githubusercontent.com/alice/app-notes/main/mobius.json",
+  "https://user@raw.githubusercontent.com/alice/app-notes/main/mobius.json",
+  "https://raw.githubusercontent.com:8443/alice/app-notes/main/mobius.json",
+  "https://raw.githubusercontent.com/alice/../main/mobius.json",
+  "https://raw.githubusercontent.com/-alice/app-notes/main/mobius.json",
+  "https://raw.githubusercontent.com/alice/app%2Fnotes/main/mobius.json",
+  "https://raw.githubusercontent.com/alice/app-notes/feature%2Fx/mobius.json",
+  "https://example.test/alice/app-notes/main/mobius.json",
+])
+def test_non_root_addresses_are_neither_identities_nor_clones(url):
+  assert install._github_root_manifest_identity(url) is None
+  assert install._derive_repo_ref(url) is None
+  assert install._trusted_catalog_origin_url(url) is None
+
+
+def test_trusted_catalog_origin_compares_case_insensitively(tmp_path):
+  """GitHub names are case-insensitive; a recorded origin's case is not identity."""
+  app_git.ensure_repo(tmp_path)
+  app_git._run(
+    tmp_path, "remote", "add", "origin", "https://github.com/Mobius-OS/App-Notes.git",
+  )
+  assert install._trusted_catalog_origin_matches(
+    tmp_path,
+    "https://raw.githubusercontent.com/mobius-os/app-notes/main/mobius.json",
+  )
+  assert not install._trusted_catalog_origin_matches(
+    tmp_path,
+    "https://raw.githubusercontent.com/mobius-os/app-other/main/mobius.json",
+  )
+
+
+def test_staged_clone_binds_identity_only_from_the_bounded_manifest(
+  tmp_path, monkeypatch,
+):
+  """An oversized manifest is refused before any identity request is made."""
+  manifest = {
+    "id": "huge-manifest", "name": "Huge", "version": "1.0.0",
+    "description": "x" * (80 * 1024), "entry": "index.jsx",
+    "package_id": "urn:uuid:2c4e6a8b-1d3f-5a7c-9e0b-2d4f6a8c0e1b",
+  }
+  _, bare, _ = _make_clone_fixture(tmp_path, JSX, "export const cards = []", manifest)
+  resolved = []
+
+  async def resolve(*args):
+    resolved.append(args)
+    raise AssertionError("identity resolved from an unbounded manifest read")
+
+  monkeypatch.setattr(install, "_resolve_package_identity", resolve)
+  staged = app_git.stage_clone(bare.as_uri(), "main", tmp_path / "transfers")
+  try:
+    with pytest.raises(HTTPException) as refused:
+      asyncio.run(install._staged_clone_candidate(
+        "https://raw.githubusercontent.com/acme/huge/main/mobius.json",
+        staged, db=None,
+      ))
+  finally:
+    git_transfers.discard_staged(staged)
+  assert refused.value.status_code in (413, 422), refused.value.detail
+  assert resolved == []
+
+
+def test_install_without_a_reviewed_commit_requires_its_prepared_package(db):
+  """No caller fetches a package under the lifecycle lock any more."""
+  fetch = AsyncMock()
+  with patch("app.install._fetch_install_candidate", fetch):
+    with pytest.raises(ValueError, match="prepared package"):
+      asyncio.run(install.install_from_manifest(
+        db, manifest_url="https://prepared.test/repo/mobius.json",
+        manifest=None, raw_base=None,
+      ))
+  fetch.assert_not_called()
+
+
+def test_changed_source_on_a_fresh_install_asks_for_a_new_review(
+  client, auth, bypass_url_validation,
+):
+  """A fresh install has no update preview to refresh."""
+  base = "https://fresh-review.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "fresh-review"}
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+    base + "icon.png": (200, _png_bytes()),
+    base + "prompt.md": (200, PROMPT.encode()),
+    base + "fetch.sh": (200, b""),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses),
+  ):
+    refused = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+      "reviewed_source_digest": "0" * 64,
+    })
+  assert refused.status_code == 409, refused.text
+  detail = refused.json()["detail"]
+  assert detail["code"] == "update_changed"
+  assert "update preview" not in detail["message"]
+  assert "Review the app again" in detail["message"]
+
+
+_PARITY_ALICE = "https://raw.githubusercontent.com/alice/app-notes/main/"
+_PARITY_BOB = "https://raw.githubusercontent.com/bob/app-notes/main/"
+_PARITY_MOVED = "https://raw.githubusercontent.com/alice/app-notes-moved/main/"
+_PARITY_MANIFEST = {
+  "id": "parity-notes", "name": "Parity notes", "version": "1.0.0",
+  "description": "Identity parity", "entry": "index.jsx",
+  "source_files": ["cards.js"],
+}
+
+
+@contextmanager
+def _github_transport(
+  repositories: dict[str, Path], manifests: dict[str, dict] | None = None,
+):
+  """Serve GitHub repositories from local bare ones, and raw manifests from
+  ``manifests``, patching only the network transfer: addresses, origins and
+  origin checks stay production's."""
+  real = app_git._transfer
+
+  def transfer(stage, url, ref, **kwargs):
+    for name, bare in repositories.items():
+      if app_git.same_origin(url, f"https://github.com/{name}.git"):
+        return real(stage, bare.as_uri(), ref, **kwargs)
+    raise AssertionError(f"unexpected Git transfer from {url}")
+
+  with patch.object(app_git, "_transfer", transfer), patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client({
+      url: (200, json.dumps(manifest).encode())
+      for url, manifest in (manifests or {}).items()
+    }),
+  ):
+    yield
+
+
+def _install_parity_app(client, auth, tmp_path):
+  """Install the parity app from alice/app-notes, as a real Store install."""
+  work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(_PARITY_MANIFEST)})
+  with _github_transport(
+    {"alice/app-notes": bare},
+    {_PARITY_ALICE + "mobius.json": _PARITY_MANIFEST},
+  ):
+    installed = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": _PARITY_ALICE + "mobius.json",
+    })
+  assert installed.status_code == 201, installed.text
+  source_dir = Path(get_settings().data_dir) / "apps" / "parity-notes"
+  assert app_git.origin_url(source_dir) == "https://github.com/alice/app-notes.git"
+  return installed.json()["id"], work, bare
+
+
+@pytest.mark.parametrize("candidate_fields, catalog_base, verdict", [
+  # The same package, one release later.
+  ({}, _PARITY_ALICE, "offered"),
+  # Another app's package in this app's own repository: install would add a
+  # new app, so discovery reports it.
+  ({"id": "parity-other"}, _PARITY_ALICE, "identity_mismatch"),
+  # A listing in another owner's repository is never fetched into this app,
+  # with or without a permanent identity naming this app as predecessor.
+  (
+    {
+      "id": "parity-renamed", "previous_id": "parity-notes",
+      "package_id": "urn:uuid:6a1f0c2e-7b3d-5e4f-9a8b-1c2d3e4f5a6b",
+      "previous_manifest_url": _PARITY_ALICE + "mobius.json",
+    },
+    _PARITY_BOB, "repository_moved",
+  ),
+  (
+    {
+      "id": "parity-renamed", "previous_id": "parity-notes",
+      "previous_manifest_url": _PARITY_ALICE + "mobius.json",
+    },
+    _PARITY_BOB, "repository_moved",
+  ),
+  ({"id": "parity-other"}, _PARITY_BOB, "repository_moved"),
+])
+def test_update_discovery_and_install_resolve_the_same_row(
+  client, auth, db, tmp_path, bypass_url_validation, candidate_fields,
+  catalog_base, verdict,
+):
+  """Update-check, the update preview and the reviewed install share one verdict."""
+  app_id, work, bare = _install_parity_app(client, auth, tmp_path)
+  candidate = {**_PARITY_MANIFEST, "version": "2.0.0", **candidate_fields}
+  head = _publish_clone_files(work, bare, {"mobius.json": json.dumps(candidate)})
+  catalog_url = catalog_base + "mobius.json"
+
+  # Each repository serves the same published commit; only the app's own
+  # origin may be fetched for discovery.
+  with _github_transport({"alice/app-notes": bare, "bob/app-notes": bare}):
+    check = client.get(
+      f"/api/apps/{app_id}/update-check", headers=auth,
+      params={"manifest_url": catalog_url},
+    )
+    preview = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
+      params={"manifest_url": catalog_url},
+    )
+  assert check.status_code == 200, check.text
+  if verdict == "offered":
+    assert check.json()["update_available"] is True, check.text
+    assert preview.status_code == 200, preview.text
+  else:
+    assert check.json()["update_available"] is None
+    assert check.json()["candidate_rejected"]["code"] == verdict
+    assert preview.status_code == 409, preview.text
+    assert preview.json()["detail"] == check.json()["candidate_rejected"]
+
+  # Install the same reviewed commit as an update of this row.
+  reviewed_digest = install.read_git_package_summary(bare, head).source_digest
+  with _github_transport({"alice/app-notes": bare, "bob/app-notes": bare}):
+    applied = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": catalog_url,
+      "reviewed_source_digest": reviewed_digest,
+      "update_app_id": app_id,
+      "reviewed_upstream_commit": head,
+    })
+  if verdict == "offered":
+    assert applied.status_code == 201, applied.text
+    assert applied.json()["id"] == app_id
+    assert applied.json()["version"] == "2.0.0"
+  else:
+    assert applied.status_code in (400, 409), applied.text
+    db.expire_all()
+    assert db.get(models.App, app_id).version == "1.0.0"
+
+
+def test_repository_move_is_reported_by_discovery_and_followed_by_reinstall(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  """A same-owner repository move and rename without `package_id` (the shape
+  the pages and integrations apps shipped). Discovery reads only the app's own
+  origin, so it says the repository moved; reinstalling from the Store follows
+  the reviewed predecessor address onto the same row."""
+  app_id, work, bare = _install_parity_app(client, auth, tmp_path)
+  storage_file = Path(get_settings().data_dir) / "apps" / str(app_id) / "data.json"
+  storage_file.parent.mkdir(parents=True, exist_ok=True)
+  storage_file.write_text('{"kept": true}')
+  moved = {
+    **_PARITY_MANIFEST, "version": "2.0.0", "id": "parity-renamed",
+    "previous_id": "parity-notes",
+    "previous_manifest_url": _PARITY_ALICE + "mobius.json",
+  }
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(moved)})
+  transport = {"alice/app-notes": bare, "alice/app-notes-moved": bare}
+
+  with _github_transport(transport):
+    check = client.get(
+      f"/api/apps/{app_id}/update-check", headers=auth,
+      params={"manifest_url": _PARITY_MOVED + "mobius.json"},
+    )
+    preview = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
+      params={"manifest_url": _PARITY_MOVED + "mobius.json"},
+    )
+  assert check.status_code == 200, check.text
+  assert check.json()["update_available"] is None
+  rejection = check.json()["candidate_rejected"]
+  assert rejection["code"] == "repository_moved"
+  assert "reinstalling it from the Store" in rejection["message"]
+  assert preview.status_code == 409, preview.text
+  assert preview.json()["detail"] == rejection
+
+  with _github_transport(transport, {_PARITY_MOVED + "mobius.json": moved}):
+    reinstalled = client.post("/api/apps/install", headers=auth, json={
+      "manifest_url": _PARITY_MOVED + "mobius.json",
+    })
+  assert reinstalled.status_code == 201, reinstalled.text
+  assert reinstalled.json()["mode"] == "update"
+  assert reinstalled.json()["id"] == app_id
+  assert reinstalled.json()["slug"] == "parity-renamed"
+  assert storage_file.read_text() == '{"kept": true}'
+  db.expire_all()
+  assert app_git.same_origin(
+    app_git.origin_url(db.get(models.App, app_id).source_dir),
+    "https://github.com/alice/app-notes-moved.git",
+  )
+
+
+def test_install_preview_resolves_its_row_off_the_event_loop(
+  client, auth, bypass_url_validation,
+):
+  """Its database (and legacy Git origin) reads never block the loop."""
+  base = "https://preview-off-loop.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "preview-off-loop"}
+  installed = _install_v1(client, auth, base, manifest, JSX)
+  assert installed.status_code == 201, installed.text
+  on_loop = []
+  resolve = install.resolve_package_row
+
+  def recording_resolve(*args, **kwargs):
+    try:
+      asyncio.get_running_loop()
+      on_loop.append(True)
+    except RuntimeError:
+      on_loop.append(False)
+    return resolve(*args, **kwargs)
+
+  responses = {base + "mobius.json": (200, json.dumps(manifest).encode())}
+  with patch(
+    "app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses),
+  ), patch("app.install.resolve_package_row", recording_resolve):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["installed_contract"] is not None
+  assert on_loop == [False]
+
+
+# MANIFEST_NEWS minus its icon, job and seed files, so a test names every file.
+_MANIFEST_WITHOUT_FILES = {
+  key: value for key, value in MANIFEST_NEWS.items()
+  if key not in ("icon", "schedule", "storage_seeds")
+}
+
+
+def _intercepting_client(responses: dict, intercept):
+  """`_fake_async_client` whose requests first pass through `intercept`.
+
+  `intercept(method, url, headers)` returns a response context to answer that
+  request itself, or None to leave it to the canned `responses`.
+  """
+  make = _fake_async_client(responses)
+
+  def factory(*args, **kwargs):
+    client = make()
+    canned_stream = client.stream
+
+    def stream(method, url, **kw):
+      answer = intercept(method, url, dict(kw.get("headers") or {}))
+      return answer if answer is not None else canned_stream(method, url, **kw)
+
+    client.stream = stream
+    return client
+
+  return factory
+
+
+def _recording_client(responses: dict, requests: list):
+  """`_fake_async_client`, also recording each request's method, url and headers."""
+  def record(method, url, headers):
+    requests.append((method, url, headers))
+
+  return _intercepting_client(responses, record)
+
+
+class _StalledResponse:
+  """A response that never arrives; counts the lookups that get cancelled."""
+
+  def __init__(self, cancelled: list):
+    self._cancelled = cancelled
+
+  async def __aenter__(self):
+    try:
+      await asyncio.sleep(30)
+    except asyncio.CancelledError:
+      self._cancelled.append(1)
+      raise
+
+  async def __aexit__(self, *exc):
+    return False
+
+
+@pytest.fixture
+def empty_size_cache(monkeypatch):
+  """File sizes learned by one test must not answer another's lookups."""
+  monkeypatch.setattr(install, "_FILE_SIZE_CACHE", {})
+
+
+def test_install_preview_reports_download_size_without_fetching_app_code(
+  client, auth, bypass_url_validation, empty_size_cache,
+):
+  """The Store shows this before install, so only headers are read."""
+  base = "https://preview-size.test/repo/"
+  manifest = {
+    **_MANIFEST_WITHOUT_FILES, "id": "preview-size", "entry": "index.jsx",
+    "source_files": ["lib.js"], "static_assets": {"a.png": "static/a.png"},
+  }
+  sized = lambda size: (200, b"", {"Content-Length": str(size)})
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": sized(1000),
+    base + "lib.js": sized(200),
+    base + "static/a.png": sized(30),
+  }
+  requests: list = []
+  with patch("app.install.httpx.AsyncClient", side_effect=_recording_client(responses, requests)):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["download_bytes"] == 1230
+  file_requests = [r for r in requests if not r[1].endswith("mobius.json")]
+  assert {method for method, _url, _h in file_requests} == {"HEAD"}
+  assert all(h["Accept-Encoding"] == "identity" for _m, _u, h in file_requests)
+
+
+def test_install_preview_omits_download_size_when_a_file_size_is_unknown(
+  client, auth, bypass_url_validation, empty_size_cache,
+):
+  """A missing size hides the number instead of showing a wrong one."""
+  base = "https://preview-size-unknown.test/repo/"
+  manifest = {
+    **_MANIFEST_WITHOUT_FILES, "id": "preview-size-unknown", "entry": "index.jsx",
+    "source_files": ["lib.js"],
+  }
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, b"", {"Content-Length": "1000"}),
+    # lib.js is absent: the fake answers 404.
+  }
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["download_bytes"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [
+  {"Content-Length": "40", "Content-Encoding": "gzip"},
+  {},
+])
+async def test_remote_file_size_never_reports_a_compressed_or_missing_length(
+  headers, bypass_url_validation, empty_size_cache,
+):
+  class _Client:
+    def stream(self, method, url, **kwargs):
+      return _StreamCtx(200, b"", headers=headers)
+
+  assert await install._remote_file_size(_Client(), "https://x.test/a.js") is None
+
+
+def test_install_preview_gives_up_on_stalled_size_lookups_instead_of_waiting(
+  client, auth, bypass_url_validation, empty_size_cache, monkeypatch,
+):
+  """Install waits on this preview, so optional sizes get a bounded wait."""
+  monkeypatch.setattr(install, "_SIZE_LOOKUP_DEADLINE", 0.2)
+  base = "https://preview-size-stalled.test/repo/"
+  manifest = {
+    **_MANIFEST_WITHOUT_FILES, "id": "preview-size-stalled", "entry": "index.jsx",
+    "source_files": ["lib.js"],
+  }
+  responses = {base + "mobius.json": (200, json.dumps(manifest).encode())}
+  cancelled: list = []
+  stall_heads = lambda method, url, headers: (
+    _StalledResponse(cancelled) if method == "HEAD" else None
+  )
+  started = time.monotonic()
+  with patch("app.install.httpx.AsyncClient", side_effect=_intercepting_client(responses, stall_heads)):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["download_bytes"] is None
+  assert preview.json()["capability_digest"]
+  assert time.monotonic() - started < 10
+  assert len(cancelled) == 2
+
+
+def test_install_preview_sizes_files_while_reading_the_installed_contract(
+  client, auth, bypass_url_validation, empty_size_cache,
+):
+  """Hides the size lookup's latency behind the database read."""
+  import threading
+
+  base = "https://preview-size-overlap.test/repo/"
+  manifest = {**_MANIFEST_WITHOUT_FILES, "id": "preview-size-overlap"}
+  sizing_started = threading.Event()
+
+  async def sizing(_manifest, _raw_base):
+    sizing_started.set()
+    return 1234
+
+  def read_installed_contract(_manifest, _source):
+    # Awaited one after the other, the lookup would only start once this returns.
+    assert sizing_started.wait(timeout=5)
+    return None, False
+
+  with patch.object(install, "package_download_bytes", sizing), patch(
+    "app.routes.apps._installed_contract_for_preview", read_installed_contract,
+  ):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest": manifest, "raw_base": base,
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["download_bytes"] == 1234
+
+
+def test_install_preview_reuses_file_sizes_it_learned_moments_ago(
+  client, auth, bypass_url_validation, empty_size_cache, monkeypatch,
+):
+  """Reopening a listing must not spend the request budget installs share."""
+  base = "https://preview-size-cached.test/repo/"
+  manifest = {
+    **_MANIFEST_WITHOUT_FILES, "id": "preview-size-cached", "entry": "index.jsx",
+    "source_files": ["lib.js"],
+  }
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, b"", {"Content-Length": "1000"}),
+    base + "lib.js": (200, b"", {"Content-Length": "200"}),
+  }
+  requests: list = []
+
+  def preview_download_bytes():
+    with patch("app.install.httpx.AsyncClient", side_effect=_recording_client(responses, requests)):
+      preview = client.post("/api/apps/preview", headers=auth, json={
+        "manifest_url": base + "mobius.json",
+      })
+    assert preview.status_code == 200, preview.text
+    return preview.json()["download_bytes"]
+
+  heads = lambda: [r for r in requests if r[0] == "HEAD"]
+  assert preview_download_bytes() == 1200
+  assert len(heads()) == 2
+  assert preview_download_bytes() == 1200
+  assert len(heads()) == 2
+  monkeypatch.setattr(install, "_FILE_SIZE_TTL", 0.0)
+  assert preview_download_bytes() == 1200
+  assert len(heads()) == 4
+
+
+def test_file_size_cache_forgets_the_oldest_size_past_its_bound(
+  empty_size_cache, monkeypatch,
+):
+  monkeypatch.setattr(install, "_FILE_SIZE_CACHE_MAX", 2)
+  for name, size in (("a", 1), ("b", 2), ("a", 3), ("c", 4)):
+    install._remember_file_size(f"https://x.test/{name}", size)
+  assert {url.rsplit("/", 1)[1]: size for url, (_t, size) in install._FILE_SIZE_CACHE.items()} == {
+    "a": 3, "c": 4,
+  }
+
+
+def test_staged_clone_binds_identity_before_its_one_package_read(
+  db, tmp_path, monkeypatch,
+):
+  """A permanent package's identity comes from its bounded manifest, so the
+  package is read and its digests derived once, already bound."""
+  manifest = {
+    "id": "staged-once", "name": "Staged once", "version": "1.0.0",
+    "description": "Identity", "entry": "index.jsx",
+    "source_files": ["cards.js"],
+    "package_id": "urn:uuid:8e1a3c5d-7f9b-5d2e-a4c6-8e0a2c4e6b8d",
+  }
+  work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
+
+  async def resolve(_client, resolved_manifest, source_url):
+    assert resolved_manifest["package_id"] == manifest["package_id"]
+    return "github:42", None, source_url
+
+  built = []
+  new_candidate = install._new_candidate
+
+  def counting_new_candidate(**kwargs):
+    built.append(kwargs["source_identity"])
+    return new_candidate(**kwargs)
+
+  monkeypatch.setattr(install, "_resolve_package_identity", resolve)
+  monkeypatch.setattr(install, "_new_candidate", counting_new_candidate)
+  staged = app_git.stage_clone(bare.as_uri(), "main", tmp_path / "transfers")
+  try:
+    candidate = asyncio.run(install._staged_clone_candidate(
+      "https://raw.githubusercontent.com/acme/staged-once/main/mobius.json",
+      staged, db=None,
+    ))
+  finally:
+    git_transfers.discard_staged(staged)
+  assert built == ["github:42"]
+  assert candidate.source_identity == "github:42"
+
+
+@pytest.mark.parametrize("address", [
+  "https://raw.githubusercontent.com/mobius-os/app-store/fix%231/mobius.json",
+  "https://raw.githubusercontent.com/mobius-os/app-store/v1%2B2/",
+])
+def test_resolved_source_address_keeps_an_encoded_ref_one_segment(address):
+  """The canonical address re-encodes what the parser decoded: a ref `fix#1`
+  must not turn into the ref `fix` with a fragment."""
+  from app.manifest_identity import parse_root_manifest
+
+  root = parse_root_manifest(address)
+  assert root.url == address
+  assert parse_root_manifest(root.url) == root
+  identity, canonical = asyncio.run(
+    install._resolve_source_identity(None, address),
+  )
+  assert identity == "github:1253755424"
+  assert canonical == address
+
+
+def test_staged_clone_binds_identity_when_only_the_bounded_read_fails(
+  db, tmp_path, monkeypatch,
+):
+  """A failed bounded manifest read is not a permanent 422: the full read's
+  accepted manifest binds the identity instead."""
+  manifest = {
+    "id": "staged-fallback", "name": "Staged fallback", "version": "1.0.0",
+    "description": "Identity", "entry": "index.jsx",
+    "source_files": ["cards.js"],
+    "package_id": "urn:uuid:4b6d8f0a-2c4e-5a6b-8d0f-2a4c6e8a0b2d",
+  }
+  work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
+  _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
+  resolved = []
+
+  async def resolve(_client, resolved_manifest, source_url):
+    resolved.append(resolved_manifest["package_id"])
+    return "github:42", None, source_url
+
+  monkeypatch.setattr(app_git, "read_committed_file", lambda *a, **k: None)
+  monkeypatch.setattr(install, "_resolve_package_identity", resolve)
+  staged = app_git.stage_clone(bare.as_uri(), "main", tmp_path / "transfers")
+  try:
+    candidate = asyncio.run(install._staged_clone_candidate(
+      "https://raw.githubusercontent.com/acme/staged-fallback/main/mobius.json",
+      staged, db=None,
+    ))
+  finally:
+    git_transfers.discard_staged(staged)
+  assert resolved == [manifest["package_id"]]
+  assert candidate.source_identity == "github:42"

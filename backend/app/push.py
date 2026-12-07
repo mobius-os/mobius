@@ -2,10 +2,12 @@
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +16,7 @@ from py_vapid import Vapid
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import models, presence
+from app import models, notification_channels, presence
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -106,10 +108,36 @@ def get_vapid_claims() -> dict:
 
 
 _DELIVERY_TIMEOUT_SECONDS = 10
+# Push services refuse an encrypted request over 4096 bytes. aes128gcm adds an
+# 86-byte header, a padding delimiter and a 16-byte tag around the plaintext.
+_WEB_PUSH_MAX_PLAINTEXT_BYTES = 4096 - 86 - 1 - 16
+
+
+def _web_push_data(payload: dict) -> str:
+  """Serialize compactly, shortening body then title so the request fits."""
+  from app.push_relay import fit_text
+
+  def encode(title: str, body: str) -> str:
+    fitted = dict(payload)
+    if "title" in payload:
+      fitted["title"] = title
+    if payload.get("body") is not None:
+      fitted["body"] = body
+    return json.dumps(fitted, ensure_ascii=False, separators=(",", ":"))
+
+  title, body = fit_text(
+    str(payload.get("title") or ""), str(payload.get("body") or ""),
+    lambda t, b: len(encode(t, b).encode()), _WEB_PUSH_MAX_PLAINTEXT_BYTES,
+  )
+  return encode(title, body)
 
 
 def send_push(subscription_info: dict, payload: dict) -> bool:
-  """Send a Web Push notification. Returns True on success, False on gone."""
+  """Send a Web Push notification. Returns True on success, False on gone.
+
+  Push services report an expired subscription as 410 Gone or 404 Not Found
+  (FCM's answer for stale subscriptions); both mean the subscription is dead.
+  """
   if _vapid is None:
     raise RuntimeError("VAPID not initialized — call init_vapid() first")
   # Startup and suppressed notifications do not need the delivery stack.
@@ -121,7 +149,7 @@ def send_push(subscription_info: dict, payload: dict) -> bool:
     # avoids the PEM-vs-raw-key parsing ambiguity in from_string().
     webpush(
       subscription_info=subscription_info,
-      data=json.dumps(payload),
+      data=_web_push_data(payload),
       vapid_private_key=_vapid,
       vapid_claims=get_vapid_claims(),
       content_encoding="aes128gcm",
@@ -131,7 +159,7 @@ def send_push(subscription_info: dict, payload: dict) -> bool:
     )
     return True
   except WebPushException as e:
-    if e.response is not None and e.response.status_code == 410:
+    if e.response is not None and e.response.status_code in (404, 410):
       return False
     logger.error("Web Push failed: %s", e)
     raise
@@ -142,6 +170,40 @@ class _PreparedPush:
   notification_id: str
   payload: dict
   subscriptions: tuple[dict, ...]
+  # Native push devices (Möbius mobile app): {"id", "token", "registered_at"}.
+  devices: tuple[dict, ...] = ()
+  # Outside channels (Slack, Discord, …) and the message they receive.
+  channels: tuple[notification_channels.Selected, ...] = ()
+  channel_message: notification_channels.Message | None = None
+
+
+# APNs caps a collapse id at 64 bytes; FCM accepts the same key.
+_COLLAPSE_KEY_MAX_BYTES = 64
+_RELAY_BATCH = 100
+
+
+def _collapse_key(tag: str | None, notification_id: str) -> str:
+  key = tag or notification_id
+  if len(key.encode()) <= _COLLAPSE_KEY_MAX_BYTES:
+    return key
+  return "c:" + hashlib.sha256(key.encode()).hexdigest()[:_COLLAPSE_KEY_MAX_BYTES - 2]
+
+
+# The relay accepts data values up to 2048 characters and the whole message up
+# to 4 KB. Measuring the URL as encoded JSON bytes keeps room for the title even
+# when the target is multibyte or needs escaping.
+_TAP_URL_MAX_BYTES = 2048
+
+
+def tap_url(target: str | None) -> str:
+  """The phone opens this on tap: always a page of this installation."""
+  origin = get_settings().frontend_origin.rstrip("/")
+  if (
+    not isinstance(target, str) or not target.startswith("/") or target.startswith("//")
+    or len(json.dumps(origin + target, ensure_ascii=False).encode()) > _TAP_URL_MAX_BYTES
+  ):
+    target = "/shell/"
+  return origin + target
 
 
 def _prepare_owner_notification(
@@ -176,8 +238,8 @@ def _prepare_owner_notification(
       agents; the /send default), 'app' + source_id=str(app_id) (also
       lights the drawer activity dot). New subsystems add a short
       stable slug.
-    - target: in-scope deep-link only — '/shell/?app=<id>' or
-      '/shell/?chat=<id>'.
+    - target: in-scope deep-link only — '/shell/?app=<id>',
+      '/shell/?chat=<id>' or '/shell/?settings=<section>'.
       Clients treat it as UNTRUSTED and fail closed on anything else.
     - tag: optional grouping key for the OS notification only (history rows
       are unaffected). It is namespaced as '<source_type>:<source_id>:<tag>'
@@ -205,7 +267,7 @@ def _prepare_owner_notification(
   # to the app. Make that canonical completion edge own the drawer dot too,
   # rather than requiring every cron script to remember a parallel signal.
   from app.app_activity import mark_from_notification
-  activity_app_id = mark_from_notification(
+  activity = mark_from_notification(
     db, source_type=source_type, source_id=source_id,
   )
   try:
@@ -243,12 +305,16 @@ def _prepare_owner_notification(
       pass
     return notification_id, None
 
-  if activity_app_id is not None:
-    # The row above is durable; this replay-free event only makes a live shell
-    # refetch immediately. A reconnect/boot refetch recovers a missed event.
+  if activity is not None:
+    # The row above is durable. The replay-free event carries the marker
+    # version written in that transaction so a live shell marks that one app
+    # instead of re-downloading every app row; a reconnect/boot refetch
+    # recovers a missed event.
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({
-      "type": "app_activity", "appId": str(activity_app_id),
+      "type": "app_activity", "appId": str(activity.app_id),
+      "unseenActivityVersion": activity.version,
+      "appCreatedAt": activity.app_created_at,
     })
 
   # Replay-free nudge so a live shell's bell badge refetches immediately;
@@ -301,6 +367,22 @@ def _prepare_owner_notification(
       .all()
     )
   ]
+  devices = [
+    {"id": device_id, "token": token, "registered_at": registered_at}
+    for device_id, token, registered_at in (
+      db.query(
+        models.PushDevice.id, models.PushDevice.token,
+        models.PushDevice.registered_at,
+      )
+      .filter(models.PushDevice.owner_id == owner_id)
+      .all()
+    )
+  ]
+  channels = notification_channels.channels_for(db, owner_id, source_type, source_id)
+  channel_message = notification_channels.Message(
+    title=title, body=body, url=tap_url(target), notification_id=notification_id,
+    source_type=source_type, source_id=source_id,
+  ) if channels else None
   # Web Push is remote I/O and may wait on several endpoints. Copy the four
   # scalar fields we need, then release the checkout before delivery. If stale
   # subscriptions are found, delivery opens a fresh short cleanup transaction.
@@ -309,11 +391,28 @@ def _prepare_owner_notification(
     notification_id=notification_id,
     payload=payload,
     subscriptions=tuple(subscriptions),
+    devices=tuple(devices),
+    channels=channels,
+    channel_message=channel_message,
   )
 
 
+# Phone sends go through the identity broker and the mobius.you relay and can
+# take tens of seconds when either is slow. They run here, off the caller's
+# thread, so no notification producer (sync or async) waits on the relay.
+_NATIVE_SENDS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="native-push")
+
+
+def _send_native_later(prepared: _PreparedPush) -> None:
+  _NATIVE_SENDS.submit(_deliver_native_and_clean, prepared)
+
+
 def _deliver_prepared_push(prepared: _PreparedPush) -> None:
-  """Perform remote delivery from scalar data; safe to call in a worker."""
+  """Perform remote delivery from scalar data; safe to call in a worker.
+
+  Web Push is delivered before this returns; phone sends are handed to the
+  native-push workers.
+  """
   stale_ids = []
   for sub in prepared.subscriptions:
     sub_info = {
@@ -327,6 +426,12 @@ def _deliver_prepared_push(prepared: _PreparedPush) -> None:
     except Exception:
       logger.exception("push delivery failed for sub %s", sub["id"][:8])
 
+  if prepared.devices:
+    _send_native_later(prepared)
+
+  if prepared.channels:
+    notification_channels.send_later(prepared.channels, prepared.channel_message)
+
   if stale_ids:
     from app.database import SessionLocal
     with SessionLocal() as cleanup_db:
@@ -334,6 +439,62 @@ def _deliver_prepared_push(prepared: _PreparedPush) -> None:
         models.PushSubscription.id.in_(stale_ids)
       ).delete(synchronize_session=False)
       cleanup_db.commit()
+
+
+def _deliver_native_and_clean(prepared: _PreparedPush) -> None:
+  """Send to the owner's phones, then forget the ones the relay reports dead."""
+  try:
+    stale_devices = _deliver_native(prepared)
+    if not stale_devices:
+      return
+    from app.database import SessionLocal
+    with SessionLocal() as cleanup_db:
+      for device in stale_devices:
+        # A phone that registered again while the send was in flight has a
+        # fresh relay binding; keep it.
+        cleanup_db.query(models.PushDevice).filter(
+          models.PushDevice.id == device["id"],
+          models.PushDevice.registered_at == device["registered_at"],
+        ).delete(synchronize_session=False)
+      cleanup_db.commit()
+  except Exception:
+    logger.exception("native push delivery failed for notification %s", prepared.notification_id[:8])
+
+
+def _deliver_native(prepared: _PreparedPush) -> list[dict]:
+  """Send to the owner's phones through the relay; returns the dead devices.
+
+  Like Web Push there is no retry: a failed send leaves the notification in
+  the owner's history. Logs name device ids only, never tokens or content.
+  """
+  devices = prepared.devices
+  if not devices:
+    return []
+  from app import push_relay
+
+  payload = prepared.payload
+  stale = []
+  for start in range(0, len(devices), _RELAY_BATCH):
+    batch = devices[start:start + _RELAY_BATCH]
+    try:
+      statuses = push_relay.send(
+        [device["token"] for device in batch],
+        title=payload["title"],
+        body=payload["body"] or "",
+        data={"url": tap_url(payload["target"]), "notificationId": prepared.notification_id},
+        collapse_key=_collapse_key(payload["tag"], prepared.notification_id),
+      )
+    except push_relay.RelayError as exc:
+      logger.warning(
+        "native push to %d device(s) failed: %s", len(batch), exc.code,
+      )
+      continue
+    for device, status in zip(batch, statuses):
+      if status == "invalid_token":
+        stale.append(device)
+      elif status != "ok":
+        logger.warning("native push to device %s: %s", device["id"][:8], status)
+  return stale
 
 
 def notify_owner(

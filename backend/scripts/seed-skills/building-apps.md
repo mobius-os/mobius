@@ -34,6 +34,12 @@ required by the advanced feature below. An installable app starts as a
 root-level repository package and is installed from its raw `mobius.json` URL;
 an ordinary local app stays on the quickstart path.
 
+A Store-installed app is dormant until the owner accepts what it asks for in
+one popup the first time they open it. Declare what the app needs in
+`mobius.json` as before; neither you nor the app can approve it. The rows and
+their wording are defined once by the platform (`CAPABILITIES.md`, "First-open
+consent for Store apps").
+
 ### Accepting a local chat-history scope for an installed app
 
 Editing and applying a Store-installed app's source never silently widens its
@@ -51,6 +57,10 @@ raw/`full` tier. The update preserves the rest of the Store-reviewed capability
 contract instead of rebuilding or replacing it. Keep the same scope declared
 in `mobius.json`, then verify the returned `chat_log_access`. This is an owner
 permission action, not a substitute for applying the source revision.
+
+Other privileged grants (`github_access`, `manage_apps`, and the rest listed in
+`building-apps-quickstart.md`) have no such route: only a reviewed Store
+install can hold them, and a local app's manifest value is ignored.
 
 ---
 
@@ -147,8 +157,73 @@ When the partner asks to share a local-first app as a repo, make the existing so
 1. Keep `mobius.json` at the repo root with stable `id`, `name`, `version`, `description`, `entry`, `icon`, complete `source_files`, any `static_assets`, permissions, and offline flags.
 2. Keep runtime data, tokens, logs, generated reports, and local caches out of the repo; source plus declared static assets only.
 3. Initialize git in the app source if needed: `git init -b main`, commit, push to GitHub, and keep the package at repo root on `main` or a tag. Root packages give the installer a real `origin` clone and clean PR-friendly diffs; repo subdirs and branch names with slashes fall back to synthetic upstream tracking.
-4. Run `python3 /data/platform/backend/scripts/validate-app.py /data/apps/<name>` before push. It checks the declared source/import closure and bundles the real entry with the installer’s exact Rolldown contract, catching missing files, missing default exports, and production-only compile failures locally.
+4. Run `python3 /data/platform/backend/scripts/validate-app.py /data/apps/<name>` before push. It checks the declared source/import closure and bundles the real entry with the installer’s exact Rolldown contract, catching missing files, missing default exports, and production-only compile failures locally. Exit 3 (`INCONCLUSIVE`, or `build_stalled` from apply) means the machine was too busy to finish the build, not that the source is wrong: retry later instead of editing.
 5. Smoke-install from the raw GitHub `mobius.json` URL on a clean instance or under a test slug before calling it shareable.
+
+### Store listing — what the App Store shows before anyone installs
+
+Publishing from the App Store's **Publish** tab makes the app's last applied
+source public, and the Store refuses it without a listing. The listing is part
+of the app's source, so it is reviewed, versioned and published with the code:
+
+```json
+"icon": "icon.png",
+"store": {
+  "tagline": "One line on what it does for the owner (at most 120 bytes).",
+  "description": "Plain text: what it does, who it is for, what stays private (at most 4000 bytes).",
+  "hero": "static/store/hero.png",
+  "screenshots": [
+    {"src": "static/store/main.png", "alt": "What the image shows, concretely.", "label": "Optional short caption"}
+  ]
+}
+```
+
+- `icon` and every listing image must be committed files; listing images live
+  under `static/store/`. `hero` is optional; 1–5 screenshots are required,
+  each with concrete `alt` text (at most 300 bytes) and an optional `label`
+  (at most 120 bytes).
+- Every listing image, the icon included, must be a real PNG, JPEG or WebP
+  file of at most 6 MB, 8192 px on its longest side, and 32 million pixels in
+  all (so 8192x8192 is too large; 5000x5000 fits). The file extension alone
+  does not count. Images saved through the Store editor lose their EXIF,
+  location and text metadata.
+- Publishing makes the whole source public, so before it does, every
+  committed PNG, JPEG and WebP (not only listing art) is checked for hidden
+  metadata: EXIF and GPS, XMP, PNG text chunks, C2PA provenance, JPEG
+  comments and thumbnails, and bytes after the image ends. The preview's
+  `details` item names every such file. Clean one by re-saving its pixels,
+  e.g. `python3 -c "from PIL import Image, ImageOps; im = ImageOps.exif_transpose(Image.open('f.jpg')); icc = im.info.get('icc_profile'); im.info.clear(); im.save('f.jpg', quality=95, icc_profile=icc)"`
+  (turning it upright first, since the orientation tag goes with the rest,
+  and keeping its colour profile;
+  the same works for PNG and WebP without `quality`), or remove it if
+  nothing uses it. A bare PNG `tIME` timestamp is allowed; any PNG text
+  chunk is not, whatever its key (`Software`, `Author`, `Comment`, XMP...).
+- Publishing requires a free license: `license` in `mobius.json` must be
+  one the Store offers (`MIT`, `Apache-2.0` or `GPL-3.0-or-later`; the
+  preview's `license_options`), with its full text in a root license file
+  (normally `LICENSE`). An app the Store already lists under another
+  free license may keep publishing updates under that same license. The
+  choice is the owner's, made in the Store editor's license picker, so
+  don't pick one for them. Never overwrite or
+  delete license text that is already there: a remix must keep its
+  upstream copyright notices.
+- `store.category` is optional and places the app on a Store shelf. It is a
+  category id from the Store's own list: lowercase letters, digits and
+  hyphens, at most 40 characters (`productivity`, not `Productivity`). The
+  choice is the owner's, made in the Store editor's category picker, so don't
+  pick one for them; the editor treats any other value as no category.
+- Screenshots must be truthful and private: capture the app's real UI in an
+  empty, demo, or fixture state, never the owner's own records, names,
+  accounts, chats, or machines. Build a small demo state if the app has none.
+- Apply the app so the listing is in its accepted source, then check it with
+  `mapi "/api/community/publications/github/preview?app_id=<id>"`. Its
+  `checklist` names every unmet item at once, and `ready` is true only when
+  `listing` is exactly what the Store will publish.
+- The owner can also write the listing by hand in the Store's Publish tab,
+  which saves it into this same source. An older app with no `mobius.json`
+  needs an agent to create one first, preserving its existing permissions,
+  capabilities, and any schedule; a listing save will not guess that contract.
+- Publishing itself stays the owner's action in the Store.
 
 **Don't hand-bump a version constant in app source.** If an app carries its released version inline (e.g. `const APP_VERSION = '1.2.0'`), leave that line alone — the catalog/installer sets it per release, not your edits. Bumping it locally guarantees a merge conflict on the *next* update: your bump and the new release's bump land on the same line, so every update stops to ask the owner to reconcile a version number. Git already tracks your edits — you never need a version bump to record them. (This is the single most common avoidable update conflict.)
 
@@ -259,18 +334,26 @@ manifest, layered by how always-on they are:
 - **A system-prompt fragment (always-on, while installed).**
   `"system_prompt": "<name>.md"` (also a root-level `source_files` entry) —
   the file is appended to the base system prompt for EVERY chat, but ONLY while
-  the app is installed; uninstall removes it. Use it for a short,
+  the app is installed; uninstall removes it. Chats read it from the app's
+  last applied version, so an edit reaches chats started after the next
+  apply, never while it is still being written. Use it for a short,
   always-relevant default the agent should carry without being asked, and keep
   it tight — it costs tokens on every session. Memory ships `memory-core.md`;
   Pages ships `pages-core.md`. Max 256 KB.
 - **Agent tools (callable by every agent run, while installed).** `"tools"`:
   up to 16 entries requiring `name` (`^[a-z][a-z0-9_]{0,39}$`),
   `description`, and `input_schema` (a JSON Schema `object`). Optional boolean
-  `always_load` controls eager tool discovery. Requires a
+  `always_load` controls eager tool discovery. Optional boolean `routine`
+  marks bookkeeping whose successful result the owner never needs to act on
+  (a save or a log): the chat folds such a call into the surrounding activity
+  instead of giving it its own row, and a failed call still shows. Requires a
   `service`: agents see `<app slug>_<name>`, and each call reaches the service
   as `POST /tools/<name>` with body `{"arguments": ..., "call": ...}` and the
   app's own authority (`backend/app/app_tools.py`). Only the platform reaches
-  `tools/`: HTTP calls to the service there get 404, so `call` is trustworthy. Helpers get the tools too:
+  `tools/`: HTTP calls to the service there get 404, so `call` is trustworthy.
+  A non-public service also gets `limited_providers`, the provider ids (e.g.
+  `["claude"]`) whose runs recently hit a usage or rate limit; a tool that runs
+  a provider CLI itself can skip those instead of failing first. Helpers get the tools too:
   the request's `actor` has `delegated: true` for a helper. Current helpers
   use one trusted mode and report `access: "write"`; `"read"` remains only as
   a defensive value for a retired or orphaned delegated identity, not a
@@ -286,7 +369,12 @@ manifest, layered by how always-on they are:
   `pip-compile --generate-hashes` lock (list it in `source_files`) and declare
   `"python": {"lock": "requirements.lock"}`. Apply or install then builds the
   app's own environment on `/data` from wheels only. It checks the environment
-  by running the service's setup code, which is your code, unsandboxed. The
+  by running the service's setup code, which is your code; a Store install
+  runs it before the owner approves the app. On a host that can build agent
+  rooms the check has no network, the source and environment are read-only,
+  and only `APP_STORAGE_DIR` is writable, so module-level setup must not
+  connect anywhere or write next to its source; a `PermissionError` on Apply
+  means it tried. The
   service and every job then run with the environment first on `PATH`, and a
   `#!/usr/bin/env python3` job uses its interpreter. If a package fails to
   build, the Apply fails and names it. After a platform update that changes
@@ -357,6 +445,351 @@ line, which the tool's service returns in its result text (the shell reads that
 line whether the provider reports the result as text or as the JSON of an MCP
 result object). Everything else about the receipt is identical.
 
+### App blocks in assistant replies
+
+An app's skill or fragment can ask the agent to show something the app owns as
+a fenced `mobius-app` JSON block in its reply. Only the owner's assistant
+replies render it; owner messages, peer notes, helper summaries, documents,
+errors and every other Markdown surface keep it as code. The block is a
+conversation-written snapshot and a destination, never authority: opening it
+starts nothing and approves nothing.
+
+````text
+```mobius-app
+{"app":"example","intent":"open:item-42","title":"Item 42",
+ "facts":[{"label":"Source","value":"owner/repo","href":"https://github.com/owner/repo"}],
+ "badges":[{"label":"Ready","tone":"success"}]}
+```
+````
+
+Lengths count JavaScript characters (UTF-16 code units); the whole JSON is at
+most 16384.
+
+- Required: `app` (installed slug), `intent` and `title` (1-240). An intent is
+  `kind:payload`: `kind` is 1-32 of `a-z`, `0-9`, `-` starting with a letter;
+  `payload` is 1-256 printable ASCII characters with no whitespace. Invalid
+  JSON or a bad required field leaves an ordinary code block.
+- Optional: up to 8 `facts` `{label (80), value (240), href?, lines?}`; up to 3
+  `badges` `{label (40), tone}` with tone `success|attention|danger|accent|neutral`;
+  up to 12 `items` `{title, intent, facts? (up to 4), badges?, action?}`;
+  `action` `{label (40), intent}`; `inline` (default `true`; `false` is a
+  link-only snapshot without actions); `expand` (default `true`; only the
+  JSON boolean `false` turns it off: no "Show details here" and no inline
+  app view ever, and an action opens the app at its intent like a link;
+  passive sessions and their Confirm are unaffected. Use it when every item
+  already links to its own entry in the app); `expand_label` (40); `height` (240-640,
+  default 480; a non-number is ignored). `href` is kept only for an
+  uncredentialed `https:` URL. Text is validated, never truncated: a field
+  over its limit (in parentheses) is invalid, so its fact, badge, item or
+  action is dropped and an over-limit `expand_label` falls back to the default.
+  An item title follows the root rule (1-240), and invalid facts don't use up
+  the 8 slots. A field of the wrong JSON type (an object, array or null where
+  a string or number belongs) is invalid the same way and never breaks the
+  reply.
+  Every intent field has the same bound. A repeated item intent or badge
+  label keeps only its first entry.
+- A fact that is a change size may add `lines: {added, removed}` (whole
+  numbers, 0 to 1e9): the host then draws its value as "+added −removed",
+  the added count in the theme's green text colour and the removed count in
+  its danger text colour, with the signs kept so colour is never the only cue
+  and a spoken name ("64 lines added, 12 removed"). Keep the same text in
+  `value` (for example "+64 −12"): an older host shows it instead, and a fact
+  with invalid `lines` shows `value` too. Nothing else is coloured this way.
+- An item is drawn as its title over one quiet metadata line, its facts
+  joined by a dot, each with its visible label. `"item_facts": "values"` opts
+  the block in to value-only rows (labels kept for assistive technology); use
+  it only when every value reads on its own ("owner/repo", "3 files · +88
+  −21"). An app's confirmation rows keep visible labels unless the block
+  also sets `"confirm_facts": "values"`, which draws them value-only too
+  (labels kept for assistive technology). Set it only when each confirmation
+  value still reads on its own at approval time. Older hosts ignore it and
+  keep the labels.
+- Every block links to `/shell/?app=<slug>&intent=<intent>`, and each item to
+  its own intent. Nothing app-owned runs until the reader clicks the expand
+  control or an action; the app's ordinary view then opens in the transcript
+  with that one intent. That embedded view may open a chat or an app, nothing
+  else, and never restores or overwrites the app's saved place in the shell.
+  If the app is not installed, the block keeps its snapshot and says so.
+- Every block is captioned "From this conversation": its title, facts and
+  badges are the agent's words, not status the app verified. The caption is
+  hidden only while a passive session shows the app's own confirmation rows.
+- `"status_placement": "footer"` opts an inline block with an `action` and
+  `"expand": false` in to a compact card: there is no header row, and the
+  title, its mark and badges sit in the footer beside the control, under the
+  app's name, which the host always draws there. The footer keeps its height
+  while the control is hidden (for example while your title reports work),
+  your rows' `links` are drawn in that footer in place of the control, and
+  the "From this conversation" caption is kept for assistive technology only.
+  Only the block sets this; an app report cannot. On any other block (no
+  `action`, an inline view, or not `"interaction": "inline"`) it is ignored,
+  as it is by older hosts: they draw the ordinary card.
+- To act on many records, put a short app-owned handle in the intent (for
+  example `send-batch:sel-7f3a`) and resolve it in the app to the exact
+  records it names. A twelve-id list does not fit the 256-character payload.
+  The handle is a reference, never approval.
+
+### Passive block sessions
+
+A block with `"interaction": "inline"` can show live status and an in-place
+Confirm without the reader opening the app. It needs all three of:
+
+1. `"capabilities": {"chat.blocks.passive": {"version": 1}}` in `mobius.json`,
+   accepted by the owner and applied (the editable manifest alone is never
+   enough; the frame checks the exact applied bundle's SHA-256 before running);
+2. `export const appBlockSessions = true` from the entry module;
+3. a default component that, given `props.blockSession`, exchanges the
+   messages below. Its output is never shown.
+
+Otherwise the block is static. An "unsupported" result belongs to the applied
+revision that gave it: after the app is updated, the block negotiates again. While the block is near the viewport the host
+runs a hidden, inert instance of the app; it cannot navigate, open chats or
+apps, or use other host requests, and it never reads or writes the app's saved
+shell place. At most 3 idle hidden instances run per app (the blocks nearest
+the viewport, measured as the page scrolls); further blocks stay static with
+an explicit open unless they have a saved display (below), and an instance that reports `retain` always keeps its frame.
+An idle instance is released when its block leaves the viewport, but the block
+keeps showing your last complete (not `loading`) report, read-only, for the
+same block, app revision, chat and `latest` verdict. Scrolling back does not
+start your app again; it reads again on the next entry after a refresh hint it
+did not answer, or when that saved display no longer applies. A tap on a
+saved action starts a new document and sends `activate` only once that
+document has reported the action as available; Confirm, Cancel and asks are
+never sent from a saved display. A tapped block gets a hidden instance at
+once, even when the idle ones are taken. If the block leaves the viewport
+area before that instance is ready, the tap is dropped, never sent later.
+A view the reader opened in a static block stays open until they close it,
+even if a slot frees up. Module startup and
+session hydration must be read-only. The host draws every control; the app
+reports state.
+
+**`actions[].intent` is untrusted.** The actions in `blockSession` and
+`app-block-init` come from the block, which the conversation wrote; any text
+the agent read can steer them, and a hidden instance mounts just because the
+block scrolled into view. Use an intent only to look up your own data for
+display. Never act, publish, or change state because of an intent at startup
+or on `app-block-init`; act only on an owner `confirm`, and check that
+request against your own data first.
+
+`props.blockSession` is `{sessionId, generation, actions, items, features,
+context, checkpoint, retain, recoveryError, subscribe(cb), setState(state)}`, where `actions` is
+`[{key, intent, label}]` and `key` is the action's intent, and `items` is
+`[{intent}]`: the block's item intents in card order, after the host's
+validation and deduplication (an empty array when the block lists no items).
+Like `actions[].intent`, `items` is agent-printed and untrusted: it tells a
+single block-level action which records the card shows, but re-verify every
+intent against your own data before you build a confirmation, and build that
+confirmation list from your data, never from the block.
+
+`context` is attested by the chat host, never read from the block:
+`{chatId, latest, intent}` when the block is in a chat transcript, otherwise
+`null`. `chatId` is the chat the block is rendered in, `intent` the block's own
+parsed intent, and `latest` is whether it is that chat's newest block with the
+same app and that `intent` (check `intent` before relying on `latest` as
+"newest of my kind": a block printed with another intent is its own group); it changes to
+`false` (in a new `app-block-init`) as soon as a newer one appears. Use
+`chatId` to scope what the block shows to that chat's own data, so a block
+printed in one chat can never act on another chat's records; use `latest` to
+let only the newest block of a kind stay live. The host does not lock older
+blocks itself: their controls still send events, so report them `hidden` or
+`open` when your app wants only the newest one to act. The host also posts
+window messages; read them with `subscribe` or a `message` listener that checks
+`event.source === window.parent`:
+
+- `{type:'moebius:app-block-init', sessionId, generation, actions, items,
+  features, checkpoint, retain, recoveryError}` when the session envelope
+  changes. `features` lists what this host draws beyond the original report
+  fields: `"row-state"` means `title`, `items`, `itemFacts`, `open` and the
+  `accent` tone below. Without it the host ignores them (and draws an `open`
+  action as an ordinary button), so keep your older presentation there.
+  `"rows-v2"` means `rows`, `titleTone`, `titleBusy`, `context` and
+  `app-block-refresh` below; a host without it sends no `context` and ignores
+  those fields. `"lines-v1"` means a row's `lines` below; without it put the
+  change size in `meta` as text. `"ask-v1"` means `ask` below; it is listed
+  only when the owner has also granted your app `chat.blocks.ask`.
+- `{type:'moebius:app-block-refresh', sessionId, generation, reason}`, a hint
+  to re-read your own state: `reason` is `turn` (a turn in this chat
+  settled) or `visible` (the tab became visible again). It is sent only to a
+  mounted document of a visible chat, carries no data and grants nothing.
+  Read cheaply (local storage); leave network checks to an owner action.
+  The document is not reloaded for it; report again if your state changed.
+- `{type:'moebius:app-block-action', sessionId, generation, key, event, nonce}`,
+  `event` one of `activate | confirm | cancel`. Each reader click sends one
+  event; the host sends no other event until you acknowledge that `nonce`.
+  **Only `confirm` may cause an effect** (publish, write, send, spend).
+  `activate` asks you to prepare: read, then report `confirming` with the
+  exact list, or say why nothing can be done. `cancel` withdraws a
+  confirmation. Neither may change anything outside your document. The host
+  relies on this: a `confirm` still unacknowledged when the document reloads
+  is held for recovery, while an unacknowledged `activate` or `cancel` is
+  simply discarded and the controls come back. An action that needs no list
+  still goes through `confirming`.
+
+A message for another session or document `generation`, or for a module without
+the export, is stopped before any app listener sees it. A reload or app update
+starts a new generation; the previous document's controls are discarded.
+
+Report state with `setState(state)`, which stamps `type`, `sessionId` and
+`generation` for you, or by posting
+`{type:'moebius:app-block-state', sessionId, generation, ...state}` to the
+parent yourself. `generation` must be the number from this document's
+`blockSession` (the same value every `app-block-init` carries). A reload keeps
+the frame's window, so the host cannot tell documents apart by sender: it drops
+any report with a missing, older or newer generation, acknowledgements
+included.
+
+- `actions`: up to 24 `{key, label?, disabled?, busy?, hidden?, open?,
+  confirming?, confirmation?, note?, tone?, status?, statusTone?, links?,
+  badges?}`, one per key from `actions` (a key you do not report stays
+  "Loading…"; use `hidden: true` to remove its control). Unknown keys are
+  dropped. Text is plain and bounded (`label` and `status` 40, `note` 500);
+  `links` are up to 12 `{label, url}` with uncredentialed `https:` URLs; tones
+  are `neutral|success|attention|danger|accent`; `badges` replaces the block's saved
+  badges for that action (omit to keep them, `[]` to clear them). `status` is
+  drawn as a small pill in its tone and `note` as one plain line beside the
+  control, never in a warning colour. `busy` adds a spinner to the disabled
+  control. `open: true` turns the control into a link that opens the block in
+  your app (the block's own intent) with `label` as its text; it sends no
+  event, so use it when nothing can be done from the chat. It is ignored while
+  the action is confirming.
+- `title` (120): plain text that replaces the block's saved title while your
+  document reports, for a header that says what happened ("3 pull requests
+  opened"). It is your app's framing, not something the host verified, and it
+  stays while a confirmation is open. Outside a confirmation, and unless you
+  report `rows`, the caption then reads "Rows from this conversation",
+  because the rows are still the block's. Omit it or send `''`
+  to keep the saved title.
+- `titleTone` and `titleBusy` (`rows-v2`): a small mark before your live
+  `title`: a spinner while busy, a check for `success` or `accent`, an
+  exclamation mark for `attention` or `danger`, nothing for `neutral`. The
+  title's words must say the state; the mark only reinforces it.
+- `rows` (`rows-v2`): your own list for the block, up to 12 `{title (120),
+  meta? (160), lines?, pill? (40), tone?, busy?, links?, intent?}`. They replace the
+  block's saved items and root facts for display, and the "From this
+  conversation" caption goes, because nothing saved is shown. `meta` is one
+  quiet line under the title (for example "owner/repo · +12 −4"); with
+  `lines-v1`, `lines: {added, removed}` is drawn at the end of that line as a
+  coloured change size, as for a fact, so leave it out of `meta`; `pill` a
+  status pill in `tone` with a spinner when `busy`, `links` up to 2 `{label
+  (40), url}` with uncredentialed `https:` URLs, and `intent` an app intent
+  the row's title opens in your app. Rows carry no controls: while you report
+  rows, item actions are not drawn, only the block's own action. A complete
+  confirmation still owns the block while it is open, and while an action is
+  confirming without a complete list the saved card is shown, exactly as
+  without rows. Omit `rows` to keep the saved items; `[]` shows none. With no
+  rows, no visible action and no `summary`, the block folds to one quiet line
+  (your `title`, for example "Continued below"); when it is not the chat's
+  newest block of its kind, that line offers "Jump to latest" (which moves
+  focus to the newest block) in place of its open link.
+- `itemFacts: "values"`: the same value-only row facts as the block's
+  `item_facts`, for rows whose values read on their own. Confirmation rows
+  keep their labels.
+- `items`: up to 12 `{intent, status?, statusTone?, busy?, note?, links?}`,
+  live state for the block's listed rows, matched by the row's `intent` (the
+  intents in `blockSession.items`); unknown intents are dropped and the first
+  report for an intent wins. `status` (40) is a pill with `statusTone`, `busy`
+  adds a spinner to it, `note` (200) is one short plain line under the row,
+  and `links` are up to 2 `{label (40), url}` with uncredentialed `https:`
+  URLs, opened outside Möbius. Row state is decoration only: it adds no
+  control, is hidden while a confirmation owns the block, and is dropped while
+  the block is held for recovery.
+- `ask` (`ask-v1`): `{refs: [{id, code, rev}]}`, 1 to 12 references to things
+  in your app that the chat's agent should fix ("Fix in chat"). Each `id` is
+  1-128 of `A-Za-z0-9._-` starting with a letter or digit, each `code` a
+  lower-case `snake_case` word of 2 to 48 characters (`^[a-z][a-z0-9_]{1,47}$`),
+  and each `rev` a lower-case hex token of 7 to 64 characters naming the state
+  you report (for example the item's current version hash, or a digest of its
+  last failure). Any other ref drops the whole ask. You supply no words: the
+  host draws its own **Fix in chat** button as the block's one action, in
+  place of yours (while it is shown none of your controls are drawn), and on
+  the owner's tap it sends this owner message in the chat, which starts (or
+  queues behind) a turn:
+
+  ```
+  Please fix what the <app slug> card in this chat flagged:
+
+  `<app slug> · <id> · <code>`
+  ```
+
+  with one line per ref (`rev` is not shown). Your document gets no event, and
+  the ask causes no effect in your app: only `confirm` can. Document what your
+  codes mean in your app's skill, so the agent knows what to do. The host
+  ignores `ask` while any action is confirming or busy, during recovery,
+  without admission, outside a chat transcript and on any block that is not
+  that chat's newest of its app and intent. The message's client id is a hash
+  of the chat, the block's saved content (app, intent, title and the intents
+  it lists and acts on) and the refs with their `rev`, so the server posts one
+  ask about one state once, however often it is tapped, retried or reloaded,
+  on any device; after a duplicate the button says "Requested in chat". Change
+  `rev` when the state changes (the agent restaged, a new failure) and the
+  owner can ask again. The block identity is its content, not its position:
+  two identical blocks in one chat share their asks, by design. After a tap
+  the button reads "Requested in chat" (announced politely) until a turn in
+  the chat settles. Omit `ask` (or
+  report `null`) when nothing needs the agent. An ask needs
+  `"chat.blocks.ask": {"version": 1}` in `mobius.json` beside
+  `chat.blocks.passive`, accepted by the owner and applied; without it the host
+  neither lists `ask-v1` nor draws an ask, so keep your earlier action.
+- `notice` (500) and `summary` (240): plain text shown in the block.
+- `loading: true`: this report is an incomplete read, not an empty result
+  (for example while you read local storage after a refresh). The host keeps
+  showing your last complete report and sends no owner event until a report
+  without it arrives, so always follow up with `loading: false` (or omit it),
+  including when the read failed, or the failure stays hidden behind the old
+  display. Older hosts ignore it and draw the report as it is.
+- `ackNonce`: the `nonce` of the last owner event you accepted. Acknowledge
+  without acting twice on the same nonce.
+- `retain: true` while you own a confirmation, an operation in progress or an
+  unknown outcome; the host then keeps your document alive offscreen and does
+  not replace it with an app update. If an update removes the capability or
+  its applied admission while you retain, the block keeps your document and
+  its checkpoint, sends no new owner event, and tells the reader to open the
+  app to check the result; it becomes static once you release. Release it
+  only after cancellation or a settled result.
+- `checkpoint`: `{id (1-128), data (string, at most 32768 UTF-8 bytes)}` or
+  `null`, opaque to the host and returned in the next document's
+  `app-block-init`. Put only what is needed to recover an unresolved outcome
+  in it, never an approval or a request to replay. A new document must report
+  `checkpointAck` equal to the checkpoint `id` it imported before its controls
+  are enabled; until then they stay disabled. `recoveryError: true` reports a
+  checkpoint you could not use and keeps the block locked with a note to open
+  the app.
+
+**Confirmation contract.** To ask for Confirm, report the action with
+`confirming: true` and `confirmation`: the complete, current list of what
+Confirm will do, `[{title, facts: [{label, value, lines?}]}]` with 1-256 items,
+at most 8 facts each and every text 1-512 characters (`lines` is a change
+size, as for a block fact; `value` stays required). Only one action may be
+confirming at a time, and a `hidden` action never is: if two or more report
+`confirming: true`, the host enables no Confirm, shows no list, and asks the
+reader to open the app. Describe the exact targets your app will act on now,
+from your own data, not the block's saved snapshot. While it is open, your
+list owns the block: its items are the block's only rows, in the same layout
+(title, then facts, linking nowhere), and the saved facts, rows, other
+controls and "From this conversation" caption are hidden. The confirming
+action is drawn once, in the block's footer, as "Not now" and Confirm, even
+when it is an item's action or several placements share its key. No heading
+or explanation is added: give each item the facts the card's own rows show,
+and the rows look the same before and after the press unless something
+changed. "Not now" brings the saved card back. The block's saved badges are
+hidden unless you supply `badges`. Facts of up to 512 characters wrap inside
+the block. The host never shortens the list: a missing, empty, oversized or
+malformed `confirmation` keeps the saved card and Confirm disabled, and shows
+"Open the app to review this action. Its full current identity is unavailable
+here." Confirm stays disabled until, during this showing of that exact
+confirmation (the action and its list), both the first and the last of your
+rows have been on screen at least once (as observed after this showing's own
+layout; a position under an earlier list never counts), and then Confirm
+itself has been on screen in a visible page for about 500 ms without
+interruption. The rows are drawn above Confirm, so reaching the first row
+means scrolling up through the list; a jump past the middle is not detected.
+A showing ends, and the next one starts from nothing, when the list changes or
+disappears, when Confirm or "Not now" is pressed, or on reload; Confirm
+leaving the screen or the page being hidden restarts the delay. So a
+double-click on the action, a list swapped just before a click, or a list
+whose first row was never on screen never sends `confirm`. Treat
+`confirm` as a request: check it again in the app before acting, and report
+`busy` and then the result.
+
 ---
 
 ## Storage — `window.mobius.storage` is the default
@@ -398,33 +831,63 @@ await window.mobius.storage.pendingCount()  // unsynced writes — for sync logi
 
 Conflict policy for `set()`/`setText()`/`setBlob()` is last-write-wins per path; where a lost edit would matter, either store one file per record (`items/<uuid>.json`) so concurrent edits to different records don't clobber, or compare-and-swap a genuinely shared file (below). In the default opaque shell frame, use `window.mobius.storage`: raw IndexedDB/OPFS cannot open under an opaque origin. A future reviewed high-capability/per-app-origin architecture may add those APIs without weakening the shell-origin default; do not restore `allow-same-origin` to get them today.
 
-### Secrets — use the app-scoped encrypted store
+### Keys — ask once, then borrow through the vault
 
-Never put API keys, access tokens, or passwords in `window.mobius.storage`, source files, shared storage, chat, or logs. The platform has a deliberately small encrypted secret surface: at most 16 named values per app and no listing endpoint. An app can store, replace, delete, or check its own values, but only the owner or owner-scoped chat agent can decrypt them.
+Never put API keys, access tokens, or passwords in `window.mobius.storage`, source files, shared storage, chat, or logs, and never build a field that asks the owner to paste a key into the app. Keys live in the owner's key vault (**Settings › Keys**). The owner and the owner's agents may read them; **an app never receives a value**, not in its frame, service or job. An app borrows a key: it names the key and the destination, and Möbius sends the request with the key added.
+
+1. **Ask once.** `POST /api/keys/requests` with the app's own token. It answers `granted`, `pending` or `denied`, and asking again is how the app checks. Nothing notifies the owner: Möbius asks them in a dialog over your app while they have it open (straight away, or the next time they open it), so ask when the owner does something that needs the key. Describe exactly what the app needs: the sites, methods and paths, and how the key is sent (`inject`: a header, with an optional prefix, or a query parameter; headers sites log as metadata, such as `User-Agent`, are refused). A service that needs more than one token (a username and password, an id plus a secret, a secret in the body) asks for a key of several `parts` (`[{name, label, secret?}]`, names only, never values; the owner pastes each on the card) with a matching `inject`: `{type: basic, username, password}`, or `{type: slots, slots: [...]}` placing parts in header templates (`Token {id}:{secret}`), query parameters or JSON/form body fields. A service that signs requests or mints tokens uses `{type: aws_sigv4, ..., service: s3}` (S3-compatible storage only: S3, R2, B2, MinIO; other AWS APIs are refused) or `{type: jwt_bearer, ...}` (Google service accounts, GitHub Apps), and a user's own sign-in (OAuth 2) uses `{type: oauth2_refresh, ...}` (below); the vault signs and the secret never reaches the app. Mark a key-file part `multiline: true`. Parts proposed as not secret are shown in the clear and not redacted, and the part that is the secret itself is always secret. The exact shapes are in the vault design (KEY_VAULT_DESIGN.md, Keys with several parts). Name exact hosts: a request for `*.example.com` is refused, because on a shared domain (`*.workers.dev`, `*.vercel.app`, `*.supabase.co`) anyone can own a subdomain. Only the owner can allow every subdomain, on the key's page. The owner sees the app's name, your reason, the sites and methods and, for a new key, how it is sent; only what they approve takes effect, and the sites they approve are for your app alone. An app may hold at most ten open requests. If the app already has the key and asks for sites it lacks, the answer stays `granted` for the sites it has, lists the missing ones in `sites_not_allowed`, and reports the owner's answer on them in `sites_request` (`pending` or `denied`); asking again is how the app checks. If the owner switched the app off on the key's page, the answer is `paused` and borrows are refused until they switch it back on; tell the owner rather than asking again.
+2. **Borrow.** Send the ordinary HTTPS request to `/api/keys/use/<key>/<host>/<path>?<query>` with the app's token. Möbius identifies the app from that token, the vault checks the owner's grant and the sites approved for your app, adds the key, and returns the site's answer. HTTPS on port 443 only. Redirects come back unfollowed: the status is the site's 3xx and its target is in the `X-Vault-Location` header (there is no `Location`, so `fetch` never follows it). An echoed key is redacted. Answers stream back as they arrive, so server events and streamed model output work, though the last few hundred bytes of each piece wait for the next one (that hold-back is what keeps redaction safe), so an event can arrive slightly late. Of the site's answer headers only these reach the app: `Content-Type`, `Content-Language`, `Content-Disposition`, `ETag`, `Last-Modified`, `Expires`, `Vary`, `Retry-After` and the `RateLimit*` and `X-RateLimit-*` families. A service or job reads them all. The app's frame is a separate origin, so its `fetch` reads all but `Vary`, and of the rate-limit families only `RateLimit`, `RateLimit-Policy`, `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`; any other (such as `X-RateLimit-Used`) reads as `null` there. Both read `X-Vault-Location` and `X-Vault-Denied`. A broken-off answer ends as a failed read, never as a short complete one. A borrow ends after 300 seconds. A busy vault answers 429, and so does a borrow while the same app already has 8 running: retry later.
 
 ```jsx
-await fetch(`/api/apps/${appId}/secrets/provider-key`, {
-  method: 'PUT',
-  headers: {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  },
-  body: JSON.stringify({ value: key }),
-})
+const auth = { Authorization: `Bearer ${token}` }
+const asked = await (await fetch('/api/keys/requests', {
+  method: 'POST',
+  headers: { ...auth, 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    key: 'openweather',
+    reason: 'Shows the forecast for your saved cities.',
+    sites: [{ host: 'api.openweathermap.org', methods: ['GET'], paths: ['/data/2.5/*'] }],
+    inject: { type: 'query', name: 'appid' },
+  }),
+})).json()
+if (asked.status !== 'granted') { /* show "Waiting for your approval": Möbius asks the owner over this app while it is open */ }
 
-const configured = (await fetch(`/api/apps/${appId}/secrets/provider-key`, {
-  method: 'HEAD',
-  headers: { Authorization: `Bearer ${token}` },
-})).ok
+const res = await fetch('/api/keys/use/openweather/api.openweathermap.org/data/2.5/weather?q=Paris', { headers: auth })
+if (res.headers.get('X-Vault-Denied')) { /* not approved, or wrong site/path */ }
+const forecast = await res.json()
 ```
 
-`DELETE` the same path to clear it. An app-token `GET` is deliberately forbidden: a later UI compromise must not recover a credential the user entered months earlier. An app that teaches the agent a workflow can ship a manifest-declared skill and a helper script. The helper runs inside the owner-scoped chat turn, fetches the value with `$AGENT_TOKEN`, calls the provider, saves output under `/data/chats/$CHAT_ID/media/`, and prints only the resulting media path—not the secret:
+**A user's sign-in (OAuth 2: Gmail, Calendar, other Google APIs).** Ask for a key of `parts` `client_id` (`secret: false`, required) and `client_secret`, never a refresh token (clients without a secret are not supported), with `inject` `{type: oauth2_refresh, client_id: 'client_id', client_secret: 'client_secret', refresh_token: 'refresh_token', token_endpoint, revoke_endpoint?, client_auth?: 'post'|'basic'}`. The owner pastes the client on the card and approves the endpoints with the sites. Signing in then fills `refresh_token`, inside the vault: the app sends the owner to the provider's consent page itself (from a click, `window.open`; ask for offline access so the provider gives a refresh token), gets the `code` back at a `redirect_uri` registered for the client, and hands it to `POST /api/keys/<key>/oauth2/exchange` `{code, redirect_uri, code_verifier?}`, which answers only `{signed_in, scope, email}`. `GET /api/keys/<key>/oauth2` answers `{signed_in, token_host, client_id}`, and `POST /api/keys/<key>/oauth2/disconnect` signs out (`{signed_in: false, revoked}`). Borrows are sent with an access token the vault renews and caches; the app never sees the client secret, the refresh token or any access token, and can sign in only a key it may already use. A borrow answers 409 with `code: 'not_signed_in'` before anyone signed in, and `code: 'reauth_required'` once the provider refuses the sign-in: show a sign-in button for both. Signing in decides which account the key acts as for everyone who uses it, so the owner is notified, naming your app, whenever it signs the key in or out (never when the vault renews it).
 
-```bash
-KEY=$(mapi -f /api/apps/<app-id>/secrets/provider-key)
+```jsx
+const GOOGLE = { type: 'oauth2_refresh', client_id: 'client_id', client_secret: 'client_secret',
+  refresh_token: 'refresh_token', token_endpoint: 'https://oauth2.googleapis.com/token',
+  revoke_endpoint: 'https://oauth2.googleapis.com/revoke' }
+await fetch('/api/keys/requests', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({
+  key: 'google', reason: 'Reads and drafts your mail and shows your calendar.', inject: GOOGLE,
+  parts: [{ name: 'client_id', label: 'Client ID', secret: false }, { name: 'client_secret', label: 'Client secret' }],
+  sites: ['gmail.googleapis.com', 'www.googleapis.com', 'openidconnect.googleapis.com']
+    .map(host => ({ host, methods: ['GET', 'POST'], paths: ['/*'] })),
+}) })
+const { signed_in, client_id } = await (await fetch('/api/keys/google/oauth2', { headers: auth })).json()
+if (!signed_in) {  // on the owner's click; check `state` when the code comes back
+  window.open('https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({ client_id, redirect_uri,
+    response_type: 'code', access_type: 'offline', prompt: 'consent', state,
+    scope: 'openid email https://www.googleapis.com/auth/gmail.readonly' }))
+}
+// Where the provider sent the owner back:
+await fetch('/api/keys/google/oauth2/exchange', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ code, redirect_uri }) })
+const labels = await fetch('/api/keys/use/google/gmail.googleapis.com/gmail/v1/users/me/labels', { headers: auth })
 ```
 
-Keep that variable inside the helper process. Never echo it, pass it on a command line, or persist it in browser storage, React Query, a file, or a log.
+A service or job does the same with its `APP_TOKEN` against `$API_BASE_URL`. The app's Möbius token never travels to the third party; send any other headers the site needs, and choose a key slot other than `Authorization` only when the site authenticates that way. Answers are served with a sandboxing policy, so treat them as data, never as a page. Keep request bodies under 10 MiB and responses under 20 MiB.
+
+An agent setting an app up saves a key the owner provides through a sealed secret request (`owner_input`, kind `secret`; `python3 /data/platform/backend/scripts/store-key.py NAME` as the consumer, saved without sites: the first borrow asks the owner for its site with `request_key`, and you add `--site HOST:METHODS:PATHS` only when the owner already said where the key goes; it refuses to replace a key that already has that name unless you add `--replace`, which you do only when the owner asked to replace it; a failed receipt does not say why, so check `mapi /api/keys` for the name before recording the request) and tests it by borrowing it the same way (`mapi /api/keys/use/NAME/<host>/<path>`). Read the value (`GET /api/keys/<name>/value`) only when a tool needs the raw key, and never print it: command output stays in the chat log. Only the owner's own input can approve an app's request, add an app to a key, give an app or the agents more sites, or switch a paused app back on; the server refuses agents. When you need a key on a site it does not list, or a key the owner has not saved yet, your borrow is refused with an `ask` hint: ask the owner with the `request_key` tool (`key`, a one-sentence `reason`, exact `sites`, optional `inject` for a new key or one nothing sends yet, and your closing `message`). If you may already use the key there, or the owner already said no, it answers at once with no card (`answered_without_card` and the vault's `granted`, `paused` or `denied`) and your turn continues. The same happens when a request for that key is already waiting: the note says where the owner answers it (Settings › Keys, which lists every waiting request, and the asking chat's card while it shows one). Otherwise it saves a key card in this chat and ends your turn, the one owner card that does (everything else is asked with `owner_input` and shown after your turn ends): the chat shows that it is waiting for the owner, who answers on that card (pasting a new key there, never into chat), and the answer resumes you as **Allow** or **Not now**, so do not poll. No notification is sent: the card is the ask. An agent that replaces a key's value or changes how it is sent through `/api/keys` notifies the owner; `store-key.py` writes to the vault directly and notifies no one, so tell the owner when you replace a key with it. To change one thing, send only that field with the key's `revision` (from the list): an omitted `inject` or `grants` keeps the current one. A key whose Agents switch is off can be neither borrowed nor read by agents, and only the owner can turn it back on. Delegated helpers may borrow a key but never read its value.
+
+The vault sends a key only as one of the recipes above. A secret used any other way has no borrow path, so an app cannot use it: a webhook signing secret, HMAC request signing other than S3-compatible storage's SigV4, a private key used other than as a token the vault signs. Do not work around that by asking the owner to paste it into the app.
+
+The old `/api/apps/{id}/secrets/{name}` routes still answer for one release, deprecated, on top of the vault: an app can save, check and delete its own values there, but nothing reads one back with an app token, including the app's own service and jobs. Code that read a value that way stops working when this vault ships; move it to the handshake above.
 
 ### Concurrent writers — compare-and-swap, not last-write-wins
 
@@ -458,7 +921,7 @@ Do not copy a generic auto-recovery callback that writes from inside `storage.on
 - **Carry intent onto any recovery write that can queue** by passing the original `conflictContext` with the fresh version guard, so a recovery that conflicts again still has the intent it needs.
 - **Queued is not accepted.** A `durability: "queued"` result is not server acceptance, and a separate `pendingCount()` check cannot prove it; only `durability === 'synced'` confirms the write.
 
-**Any view the agent might write to externally MUST `subscribe()`, not load-on-mount.** A current-session draft, today's log, an inbox — anything the Möbius agent populates from a chat turn while the app sits open — has to use `window.mobius.storage.subscribe(path, cb)` so it repaints when that storage changes under it. A view that only reads once in its mount effect leaves the owner staring at a blank panel after the agent writes. If a view genuinely can't subscribe, tell the owner up front they must reopen or refresh to see agent-written entries — and never claim the shell remounts a mini-app when your turn ends, because there is no such guarantee (the iframe stays in the LRU cache).
+**A view showing externally-written data MUST re-read, not load-once-on-mount — and `subscribe()` alone is not the re-read.** A subscription fires on this app's own `set`/`remove` and when its own queued writes sync; a write made from *outside* the running app (an agent chat turn, a cron job) never reaches an open view through `subscribe()` by itself — there is no server push. For a current-session draft, today's log, an inbox — anything the Möbius agent populates while the app sits open — keep the `subscribe()` *and* re-read with `get()` when the view becomes visible plus a modest interval while visible: a `get()` whose server value changed notifies the path's subscribers, so the same callback repaints. A view that only reads once in its mount effect leaves the owner staring at a blank panel after the agent writes. If a view genuinely can't do this, tell the owner up front they must reopen or refresh to see agent-written entries — and never claim the shell remounts a mini-app when your turn ends, because there is no such guarantee (the iframe stays in the LRU cache).
 
 ### The `.json`-no-envelope trap (silent data loss)
 
@@ -619,8 +1082,13 @@ const res = await fetch(`/api/proxy?url=${encodeURIComponent(url)}`, {
 ```
 
 The proxy is GET-only, requires the bearer in the header (never a query
-parameter), and truncates bodies at 2,097,152 bytes. Request small renditions,
-not full-resolution media. A cross-origin `<img src>` cannot attach the bearer,
+parameter), and truncates bodies at 2,097,152 bytes. GET follows up to five
+redirect hops, validating each destination against SSRF rules rather than
+returning upstream 3xx responses as-is. Request small renditions,
+not full-resolution media: add `&w=<pixels>` (16–1600; about twice the
+displayed CSS width) and a PNG, JPEG, WebP or GIF wider than that comes back as
+a smaller WebP, while anything else is returned unchanged. A cross-origin
+`<img src>` cannot attach the bearer,
 so fetch through the proxy and convert the result to a `data:` URL before
 rendering it; the bundled CSP allows `data:` images but not blob object URLs.
 Use `Promise.allSettled` for multi-provider searches and always keep a static
@@ -655,6 +1123,222 @@ and make the copyable element `user-select: all` so long-press/tap-to-select
 works on touch. Do not add `allow-same-origin` or an app-specific parent bridge
 to reach the clipboard; the shared helper already owns the attributed host
 fallback.
+
+## Sharing — `navigator.share` from a tap
+
+App frames in the shell, standalone, and public-link hosts, and web-service
+apps, are delegated `web-share`, so a Share button calls the ordinary Web Share
+API. The browser requires a live user gesture and shows its own share sheet.
+Many desktop browsers have no `navigator.share`, so feature-detect it and keep
+the clipboard as the fallback. A dismissed sheet rejects with `AbortError`;
+treat that as a cancel, not a failure:
+
+```jsx
+async function onShare() {
+  if (!navigator.share) return onCopy() // the clipboard path above
+  try {
+    await navigator.share({ title, text, url })
+  } catch (err) {
+    if (err.name !== 'AbortError') onCopy()
+  }
+}
+```
+
+Before sharing files, check `navigator.canShare?.({ files })`.
+
+## Owner confirmation — `window.mobius.ownerGrant.request`
+
+A few actions must be the owner's own decision, not just something the app's
+token is allowed to do (merging or reviewing a pull request on GitHub). Ask the
+shell to confirm it first, then repeat your normal request unchanged:
+
+```js
+// Feature-detect: older shells do not have it.
+if (typeof window.mobius.ownerGrant?.request === 'function') {
+  // The platform's action id, the route's path parameters (besides your app
+  // id) as a flat object of strings, and the exact JSON body you will send.
+  const confirmed = await window.mobius.ownerGrant.request(
+    'merge', {}, { repo: 'owner/name', number: 123, head_sha: sha, method: 'squash' })
+  if (!confirmed) return // the owner cancelled
+}
+await publicWrite(...) // the same request as always
+```
+
+The action ids are `merge`, `open_for_review`, `back_to_draft`, `close`,
+`ask_rereview`, `ask_approval`, `verdict` and `repair` (scope `{run_id}`),
+`follow` (scope `{record_id}`) and `respond_post`. The shell draws its own sheet outside your frame, and the server
+writes its words from what it knows, so pass identifiers, never text for the
+owner to read. The promise resolves `true` once the owner tapped Confirm,
+`false` if they cancelled or the frame was hidden, and rejects with the
+platform's own sentence in `error.message` (and `error.code`) when the action
+cannot go ahead, or when this tab's shell is too old to answer (it never
+acknowledges the request, and the promise rejects after a few seconds): show
+that sentence rather than your own. The server does not check the action's own
+rules when it describes it, so the route may still refuse after the owner
+confirmed.
+
+You never receive a grant. It lives briefly on the server (120 seconds), bound
+to your app and that exact request, and one request spends it: send the request
+as you normally would. A request the route then refuses has already spent it,
+so the owner confirms again.
+
+Enforcement is your choice, per app. An app that declares
+`"owner_confirm": true` in `mobius.json` (a top-level boolean, beside
+`embeds_agent`) is refused `403 owner_grant_required` at the guarded routes
+unless a matching grant exists: Merge, the five status changes, a verdict
+decision and a repair decision. An app without it is not refused. The platform
+reads the declaration from the installed manifest, so it changes only when the
+owner installs or updates a version of your app that carries it. Declaring it
+adds no permission row to the owner's first-open consent and cannot make an
+installed app wait for approval when it updates. Declare it only in a version
+that asks the shell before every one of those taps. No manifest permission is
+needed to ask. For GitHub review and merge flows the platform advertises
+support as `owner_confirm: true` in the `capabilities` of the review-presets
+response; use the sheet when both that key and the function above are present.
+
+## Phone location tracking
+
+The Möbius phone app can record the device's location, including in the
+background. An app controls that recording with the `location.tracking`
+capability and reads what was recorded with the `location_history_read`
+server permission:
+
+```json
+"permissions": { "location_history_read": true },
+"capabilities": {
+  "location.tracking": { "version": 1, "reason": "Record your walks." }
+}
+```
+
+```js
+const caps = window.mobius.capabilities
+const state = await caps.invoke('location.tracking', { operation: 'get' })
+// state: { available, enabled, status, options: { interval, distance, background } }
+if (state.available) {
+  await caps.invoke('location.tracking', { operation: 'start' })
+  await caps.invoke('location.tracking', {
+    operation: 'set-options', options: { interval: 60000 }, // ms between fixes
+  })
+}
+const res = await fetch('/api/location/positions?limit=1000', {
+  headers: { Authorization: `Bearer ${token}` },
+})
+const { positions } = await res.json() // newest first, at most 5000
+```
+
+`available` is `true` only inside the phone app, where `enabled` and
+`options` describe that phone. Elsewhere `get` reports what the owner's phones
+last told the server (`enabled` when any phone is tracking, with that phone's
+`options`, and `status: null`), and `start`, `stop`, and `set-options` reject
+with code `unavailable`, so show the state read-only there. `status` is the phone's
+answer: `started`, `denied`, `disabled`, `unavailable`, or `stopped`; explain
+`denied` and `disabled` to the owner. If the phone cannot confirm that it
+stopped, `stop` rejects with code `stop_failed` and tracking stays on; say so
+rather than showing it off. Tracking keeps running after the owner
+leaves your app, until it is stopped, the phone app is closed, or the owner
+signs out; signing out also erases positions the phone had not uploaded yet.
+
+## Priced calls paid with credits
+
+The owner, or an installed Store app with accepted `credits_manage` consent
+(including frames), pairs this Möbius with a credits service using
+`POST /api/identity/credits/pair` `{operator_url, key}`; a Settings connect
+control is planned. Shared-browser guests and delegated helpers cannot pair.
+
+`credits_manage` works only for installed Store apps with accepted owner
+consent. An owner-built local app never gets it, even if its `mobius.json`
+declares it: its account requests receive 403. A local app may still pay with
+`spend_credits` (below): it needs no standing grant, because every charge
+waits for the owner's Pay. It may also check a charge (below). A delegated
+helper cannot spend credits, including through an otherwise approved app
+service.
+
+An app can charge for one of its actions. The creator publishes the price
+once from their own Möbius with
+`PUT /api/identity/credits/prices/<app>/<action>` `{price_micro}`. One credit
+is one unit of the paired ledger's currency (one pound on a `gbp` ledger), and
+1 credit = 1,000,000 micro. Another owner's copy pays for each call from its **own
+service**, never its frame. Its manifest lists every `"<seller>/<app>"` it pays
+for, which the owner sees at install, and a charge to anything else is refused
+with `seller_not_allowed`: `"permissions": { "spend_credits": ["ana/prompts"] }`.
+
+```js
+const res = await fetch(`${process.env.API_BASE_URL}/api/identity/credits/charges`, {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${process.env.APP_TOKEN}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ seller: 'ana', app: 'prompts', action: 'run',
+    idempotency_key: runId, max_price_micro: shownPrice }),
+})
+```
+
+Read the price first (`GET /api/identity/credits/prices/<seller>?app_slug=<app>`;
+`spend_credits` covers this read). Its answer carries `currency`, the paired
+ledger's lowercase ISO code such as `"gbp"`, next to `prices`. Show the price
+to the owner in that currency (400,000 micro on `gbp` is £0.40, never "0.40
+credits" or dollars), and send it as `max_price_micro`; a higher current
+price refuses with `price_changed`. Reuse one `idempotency_key` per call so a
+retry never pays twice. An upstream 5xx,
+transport failure or unreadable receipt answers 503 `charge_outcome_unknown`:
+the service may still have charged. Retry with the same key, never a new one;
+the client never retries automatically. Do the paid work only after a 200,
+and explain each refusal by its `detail.code`: `not_paired`
+(the owner has not connected credits yet), `insufficient_credits`, `price_changed`,
+`price_not_found`, `price_unreadable` (the creator's price could not be read;
+nothing was asked or charged), `currency_unreadable` (502 from the price read
+or a charge: the ledger's currency could not be read, so nothing was asked or
+charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
+(the credits service refused the key; the owner needs to pair again).
+The key is scoped to your app, so another app's identical key never replays
+your charge.
+
+Every charge waits for the owner. The first request answers 409
+`confirmation_required` while Möbius shows the owner who is paid, for what and
+the price; retry the same charge with the same key every few seconds. It
+answers 200 once they press Pay, or 403 `payment_declined` if they cancel.
+A cancel holds: every retry with that key keeps answering `payment_declined`,
+so stop retrying it; a new purchase in your app takes a new key. Payments come
+from credits only; a `method` other than `"credits"` answers 422
+`payment_method_unsupported`. At most five of your app's payments wait at
+once; another answers 429 `too_many_payments_waiting`. The `*` in a
+`"*/<app>"` grant means any creator of that app; it is never itself a seller.
+
+A 200 answer tells your app only about its own charge — the
+`charge_id`, the amount charged, and `replayed` when the service replayed an
+earlier identical call — never the owner's balance. A refusal keeps only its
+`code`, `message` and the figures about your call (`required_micro`,
+`price_micro`, `max_price_micro`), never the owner's balance or spend cap.
+
+A marketplace that unlocks an item for a buyer on another Möbius checks the
+charge id that buyer's Möbius reports before unlocking:
+`GET /api/identity/credits/charges/<charge_id>` answers who paid, for which
+`{app, action}`, and how much. It needs its own read-only permission, listing
+the owner's priced apps whose sales it checks:
+`"permissions": { "check_credits_charges": ["prompts"] }`, one consent row
+that moves no money. Only the app's own service may ask, on either lane (the
+public lane is where a visitor says they paid), and it sees only a charge that
+paid this owner for one of those apps: any other, including the owner's own
+purchases, answers 404 `charge_not_found`. A local app may use it too, since
+it reads only the owner's own sales. Unlock only the item that charge's
+`action` names, only when its `status` is `"charged"`, and record each charge
+id once so one payment never unlocks twice. A refund or lost dispute of the
+card payment behind a charge, or the service operator's reversal, makes it
+`"partially_reversed"` or `"reversed"`, with `reversed_micro` of its
+`amount_micro` given back to the buyer, and a refund that later fails lowers
+`reversed_micro` again. Nothing tells your app when that happens: a reversal
+after you unlocked an item shows only if you read the receipt again. Each check
+is a call to the credits service under this installation's key, so check a
+visitor's claim once and keep the answer rather than asking again on every
+visit.
+
+Showing the owner's balance or history, buying credits, publishing prices or
+moving earnings is a separate critical grant, `"credits_manage": true`.
+`identity_manage` does not include it, and only a Store app can hold it. An
+app with it keeps seeing the balance in a charge answer.
+
+## Managed-app update events
+
+Shell-mounted apps whose reviewed contract grants `data.manage_apps === true` receive each completed update, uninstall or permanent erase, and recovery synchronously as `{type: 'moebius:managed-app-event', event: {type: 'app_updated' | 'app_deleted' | 'app_recovered', appId}}` through `window`'s `message` event, with a string `appId`; check `event.source === window.parent` before consuming it.
+Events are not replayed, and standalone app pages do not receive them, so retain the ordinary initial load and refresh fallback.
 
 ## Host capabilities (microphone and future device/browser access)
 
@@ -726,6 +1410,22 @@ const preferences = await window.mobius.capabilities.invoke('device.storage', {
 The same capability works in the signed-in shell and in a hosted public app.
 It is device-local, best-effort, and partitioned by app installation; use
 `window.mobius.storage` for durable owner data or public server-side state.
+
+When a provider's terms require that requests and media loads come straight
+from the person's device (not through your service), declare the exact sites
+with `network.direct`. The frame may then load images from and `fetch` those
+origins; scripts never widen. Prefer a service proxy whenever terms allow it,
+since every listed site sees the viewer's device address:
+
+```json
+"capabilities": {
+  "network.direct": {
+    "version": 1,
+    "reason": "Search and show GIFs from KLIPY.",
+    "origins": ["https://api.klipy.com", "https://static.klipy.com"]
+  }
+}
+```
 
 For live voice, video or screen sharing between people the app connects,
 declare `media.call`: the shell owns devices, connections and painted video,
@@ -834,6 +1534,185 @@ useEffect(() => {
 - Keep the chat as the interaction surface; it gives the user a persistent
   transcript, normal agent tooling, and follow-up questions in one place.
 
+### What the app's agents can reach — `agent`
+
+Declare one access scope for every agent the app starts. The owner sees it in
+the app's permission popup, and Möbius enforces it outside the agent:
+
+```json
+"agent": {
+  "scope": "edit",
+  "allow_tools": ["web"],
+  "reason": "Builds and edits the sites you make here."
+}
+```
+
+| Scope | The app's files and data | Use it for |
+|---|---|---|
+| `tools` | none (an empty folder) | work done only through its tools, with no private data |
+| `read` | read | summaries, insights, answers |
+| `edit` | read and change | building and editing the app's own work |
+| `admin` | everything the owner can do | trusted apps that manage Möbius |
+
+- Every agent keeps its AI program's own tools (shell, reading and editing
+  files, planning), which work inside its room. `allow_tools` adds Möbius
+  tools that reach beyond the room:
+  - `web`: search the web and open public pages;
+  - `notify`: send the owner push notifications;
+  - `ask`: ask the owner a question or for approval before a key step with
+    `owner_input` (the request is shown when the turn ends; the answer starts
+    the next);
+  - `screenshot`: see this app's own screens; Möbius opens the app's page as
+    the owner, outside the room;
+  - `helpers`: start helper agents; they run in a room with the same scope
+    and tools, never more;
+  - `keys`: use the keys the owner lets this app use, on the sites approved
+    for it, through `$API_BASE_URL/api/keys/use/<key>/<host>/<path>` with
+    `$AGENT_TOKEN`; the agent never sees a value and cannot ask for a new key
+    (the app asks from its own window);
+  - `<app>.<tool>`: one tool another installed app offers agents, such as
+    `memory.search`.
+
+  `web` and `keys` may be declared for any scope. Beside private data (the
+  app's files, its screens or another app's tool) the popup tells the owner
+  that app data may reach the web, or the sites approved for the app's keys.
+- `reason` is the app's own reason, 1–80 characters. The popup shows it beside
+  the platform's own description of what the scope grants.
+- Tools, Read and Edit agents run in a room the kernel locks: their folder is
+  the app's storage directory (`APP_STORAGE_DIR`), the app's stored data is
+  reachable with `$AGENT_TOKEN` at `$API_BASE_URL/api/storage/apps/<id>/`, and
+  everything else (other apps, the owner's accounts, the internet) is refused
+  with a short reason. They run on Claude, Codex or Möbius models.
+- `admin` omits `allow_tools`: its agents keep full access, as do apps that
+  declare no scope. Prefer the narrowest scope that does the job; Admin is
+  shown to the owner as full access to their Möbius.
+- App chats never get the owner's MCP connections (Gmail, Calendar, Drive)
+  unless an `admin` declaration names them:
+  `"connections": ["google/calendar"]` (each `<manager>/<service>`; Google's
+  are `google/gmail`, `google/calendar` and `google/drive`). Its chats, and
+  their helpers, then get only those, while a chat started with narrower
+  `agent_access` gets none. A Store app asks the owner for them, and again
+  when an update adds one. A Möbius older than this field refuses the
+  manifest.
+- An update that adds reach (Read to Edit, a new tool) asks the owner again;
+  one that narrows asks nothing. Removing an accepted scope counts as asking
+  for full access. The older `agent_role` field is refused, never ignored.
+- **One chat with less reach.** `POST /api/app-chats` and
+  `POST /api/app-chats/start` take an optional
+  `agent_access: {"scope": "tools|read|edit", "allow_tools": [...]}` that
+  confines that one chat, and its helpers, to less than the app's own scope.
+  An app with several kinds of requester uses it, for example a chat bridge
+  giving a colleague web access only while the owner's threads keep Admin.
+  It may only narrow what the owner accepted (otherwise 422), it is fixed when
+  the chat is created, and a reused scope asked for different access answers
+  409 `access_mismatch`. Use a new scope for new access: a narrower agent
+  never inherits a wider chat's transcript.
+- **Start a confined chat in two steps.** A Möbius older than this feature
+  ignores `agent_access` and runs the chat with the app's own access, and an
+  app can be installed on any Möbius version. So `/start` with
+  `agent_access` alone would send the first turn at full access there. This
+  sequence is required whenever the app may run on an older Möbius:
+  1. `POST /api/app-chats` with the `scope` and `agent_access`, and no message.
+  2. Check that the response's `agent_access` has the `scope` you asked for.
+     **If it is missing or `null`, do not send the turn**: this Möbius cannot
+     confine the chat. Tell the requester it needs a Möbius update; never fall
+     back to an unconfined chat.
+  3. `POST /api/app-chats/start` with the same `scope`, `agent_access` and the
+     first message. It sends the turn into that chat and echoes its
+     `agent_access` too.
+
+---
+
+## Pausing work while the app is hidden
+
+The shell keeps recently used apps loaded but hidden so switching back is
+instant. While an app is hidden, its frame reads as a hidden page the standard
+way (`document.hidden`, `document.visibilityState`, and `visibilitychange` on
+the way out and back), so engines and libraries that follow the Page Visibility
+API pause themselves. The frame also pauses the app's sound: it suspends every
+Web Audio context and pauses playing `<audio>`/`<video>` elements — including
+media that begins on its own while hidden, such as autoplay or a clip that was
+still loading — holds any `resume()` or `play()` the app calls while hidden, and
+on return resumes exactly what it paused, never what the app paused itself (nor
+an element the app removed from the page while hidden). A held `resume()` or
+`play()` resolves right away: it reports that the request was accepted, not that
+audio is playing, and a later failure when it actually starts on return is not
+surfaced — so don't treat that resolution as proof sound is audible.
+
+Timers keep running, so pause polling, animation, and game clocks yourself and
+catch up on return:
+
+```jsx
+useEffect(() => {
+  let timer = null
+  const stop = window.mobius.onVisibilityChange((visible) => {
+    clearInterval(timer)
+    if (!visible) return
+    refresh() // catch up at once on return, then resume the cadence
+    timer = setInterval(refresh, 5000)
+  })
+  return () => { clearInterval(timer); stop() }
+}, [])
+```
+
+`window.mobius.visible` is `true` only while the shell shows this frame and the
+tab is visible. `onVisibilityChange(cb)` calls `cb(visible)` immediately and on
+every change, and returns an unsubscribe function. A Store app that may run on
+an older Möbius checks `window.mobius.runtimeFeatures?.frameVisibility` and
+otherwise falls back to `document.hidden` with `visibilitychange`; on those
+hosts, pause the app's own sound as well.
+
+Playback the owner starts deliberately and expects to keep hearing (a podcast,
+read-aloud, music) keeps playing while the app is hidden if the app opens a
+shell media session for it. The drawer then shows a now-playing control:
+
+```js
+const send = (message) => window.parent.postMessage(
+  { type: 'moebius:media-session', sessionId: 'episode-42', ...message },
+  window.location.origin,
+)
+send({ event: 'open', title: 'Episode 42', playbackState: 'playing' })
+send({ event: 'update', playbackState: 'paused' }) // 'loading' | 'playing' | 'paused'
+send({ event: 'close' })                            // playback ended
+// The drawer's controls arrive as
+// { type: 'moebius:media-control', sessionId, action: 'play' | 'pause' | 'stop' }.
+```
+
+The page still reads as hidden while such playback continues.
+
+Hidden documents get no animation frames: `requestAnimationFrame` callbacks wait
+for the app's return, as they do on a really hidden page. The same hold covers
+sound and frame loops from the moment the owner opens the mobile drawer over the
+app, so a heavy game cannot starve the drawer and its sound stops before they
+pick a destination. The app stays painted beneath the drawer and does not read
+as hidden, and closing the drawer picks it back up. Because a covered app gets
+no `visibilitychange`, a loop that advances by elapsed time should cap its step,
+so the first frame after the drawer closes does not jump the game forward.
+
+A document you nest by setting an iframe's `srcdoc` (through the property or
+`setAttribute`) gets all of this with no code. The drawer hold applies to the
+shell's main app pane; app views shown elsewhere are held only while hidden.
+Nothing else is reached: iframes inserted through `innerHTML`, documents
+written with `document.write`, workers, and documents loaded from a URL (such
+as a packaged `/app-embeds/` game). Each
+child frame of a reached document is still forwarded the verdict as a
+`moebius:frame-visibility` message, so a nested document the frame cannot reach
+only has to listen:
+
+```js
+window.addEventListener('message', (event) => {
+  if (event.source !== window.parent) return
+  const { type, visible, covered, backgroundPlayback } = event.data || {}
+  if (type !== 'moebius:frame-visibility') return
+  setGamePaused((!visible || covered) && !backgroundPlayback)
+})
+```
+
+`<audio>`/`<video>` inside an open shadow root isn't reached either — the
+frame's scan doesn't cross shadow boundaries and `play` events don't escape
+them — so pause shadow-DOM media yourself from `onVisibilityChange` as well.
+Plain (light-DOM) elements and `new Audio()` are handled for you.
+
 ---
 
 ## Communicating with the shell
@@ -851,12 +1730,58 @@ const { chatId } = await window.mobius.chat.start({
 window.parent.postMessage({ type: 'moebius:open-chat', chatId }, '*')
 ```
 
-Use `moebius:new-chat` only for an editable draft. Do not add an `autoSend`
-field to that shell message: retained panes and navigation make a
-create-then-send handoff inherently timing-sensitive. `window.mobius.chat.start`
-is the shared first-turn primitive. It creates a visible app-owned chat, waits
-for the first message to be accepted, then returns its id for navigation. Catch
-errors and preserve the source UI so the owner can retry without losing work.
+`moebius:new-chat` always opens an editable draft; the owner's own Send is
+what approves app-chosen text, so the shell ignores any `autoSend` field.
+`window.mobius.chat.start` is the shared first-turn primitive. It creates a
+visible app-owned chat, waits for the first message to be accepted, then
+returns its id for navigation. Catch errors and preserve the source UI so the
+owner can retry without losing work.
+
+Pass `scope: '<one exact job id>'` when a retry, reload, or second pane must
+never start the same job twice. Möbius admits at most one first turn per app
+and scope while that scope's chat exists: repeating the call after a lost
+response returns `{ chatId, outcome: 'reused' }`, even if the owner has since
+stopped that turn or removed it from the queue. If the owner deletes the chat,
+the scope is released and the next `chat.start` creates a fresh chat. Before
+releasing anything the app reserved for an unconfirmed start, call
+`await window.mobius.chat.cancelStart({ scope })`. It resolves
+`{ outcome: 'cancelled' }` when no turn of that scope will be admitted any
+more, or `'started'` with the existing `chatId`. After a cancellation,
+`chat.start` for the scope rejects with `error.code` `'scope_cancelled'`;
+treat it as final. A new attempt needs a new scope.
+
+To cancel work that already started, `await window.mobius.chat.stop(chatId)`.
+Stop ends the running turn. Messages your app queued in that chat go with the
+Stop; messages the owner typed stay queued until the owner sends. When Stop
+ended the chat's run and settled its queue, the result carries
+`stop_receipt: { chat_id, run_id }`: the run Stop ended, or the chat's latest
+idle run (`run_id: null` if it never ran). It certifies only that run. Later
+work in the chat, such as an owner send, a Wait firing, or a helper result,
+runs under a different `run_id`. Bind the cancellation to the receipt's
+`run_id`, never to a later `chat.status(chatId)`: a status with another
+`run_id`, or with `running: true`, is newer work and is not cancelled. Without
+a receipt (`stop_receipt: null`) nothing was certified, even with
+`stopped: true`. Keep any reservation and call Stop again later.
+
+`moebius:open-chat` with a `draft` adds that text after the owner's unsent
+draft in that chat, keeping their attachments; it never replaces or sends it.
+When a message there still awaits resolution, or the draft cannot be saved
+there, the draft opens in a new chat instead. It reports nothing back, and what
+happens when the chat no longer exists depends on the host. When the app needs
+to know the chat exists, or to return the owner to one exact conversation with
+no fallback, post
+`moebius:open-existing-chat` with a `requestId` of the form
+`open-chat:<a>:<b>` and wait for the matching reply. Older hosts ignore this
+request, so stop waiting after a few seconds without a reply and keep the
+source UI usable:
+
+```jsx
+const requestId = `open-chat:${Date.now()}:${Math.random().toString(36).slice(2)}`
+window.parent.postMessage({ type: 'moebius:open-existing-chat', requestId, chatId, draft }, '*')
+// -> { type: 'moebius:open-chat-result', requestId, ok, result: { outcome } }
+// outcome: 'opened' | 'target_missing' (deleted) | 'unavailable' (not reachable
+// now, or the chat holds a failed message the owner must resolve first)
+```
 
 The opaque app document cannot name the shell as a target origin, so raw
 app-to-shell messages use `'*'`. For reply protocols, require
@@ -901,6 +1826,21 @@ last revision the platform acknowledged, and resend until it catches up. A
 failed report then repairs itself on a later request instead of leaving a
 stale count, and an installation that already has unread items reports them
 the first time it runs.
+
+### Refresh the moment something arrives
+
+Polling still leaves a gap after new data lands. When Möbius sees new activity
+for the app (an app-attributed notification, or a change to its sidebar unread
+badge), the open app hears it at the same instant as the sidebar:
+
+```jsx
+useEffect(() => window.mobius.onActivity?.(() => refresh()), [])
+```
+
+The nudge carries no content, so treat it as "check now". After a dropped
+connection Möbius nudges each open app once. Keep polling as the fallback for
+an older Möbius (`window.mobius.runtimeFeatures?.appActivity`) and the
+standalone app page.
 
 ### Shell shortcuts
 
@@ -990,10 +1930,11 @@ useEffect(() => {
 
   Element fullscreen remains unavailable for this path on iOS. In a launch where `matchMedia('(display-mode: fullscreen)').matches`, skip the redundant request — but do not infer that iOS removed its own status bar.
 
-### Mouse-look and controllers
+### Mouse-look, controllers, and motion sensors
 
 App frames, including the shell, standalone, and public-link hosts, grant pointer
-lock and the Gamepad API directly, so a game uses the ordinary browser APIs:
+lock, the Gamepad API, and the device motion sensors directly, so an app uses the
+ordinary browser APIs:
 
 - **Pointer lock:** call `canvas.requestPointerLock()` from a click, then read
   `movementX`/`movementY`. Esc always releases it; show a "click to play"
@@ -1002,6 +1943,13 @@ lock and the Gamepad API directly, so a game uses the ordinary browser APIs:
 - **Gamepad:** poll `navigator.getGamepads()` each frame after a
   `gamepadconnected` event. Controllers only report once the page has focus
   and a button is pressed.
+- **Motion and tilt:** listen for `devicemotion` (acceleration, rotation rate)
+  and `deviceorientation` (alpha/beta/gamma angles). Where
+  `DeviceMotionEvent.requestPermission` exists (iOS), call it from a tap
+  before listening and handle `'denied'`; elsewhere events simply arrive.
+  These fire only while the app is visible, and a desktop browser usually
+  reports no motion at all, so keep a non-motion fallback. Background or
+  long-running motion recording is not available to apps this way.
 
 ### Splash / status-bar color
 
@@ -1064,8 +2012,10 @@ target**:
 
 - `owned` — the current AppCanvas host installed it; render the nested view.
 - `rejected` — the shell refused the request, so no back target exists; stay on
-  the current view.
-- `timeout` — shell ownership is unknown. Stay on the current view; the helper
+  the current view. With navigation-ready hosts, a hidden cached frame waits
+  until visible before sending; being hidden alone does not reject the request.
+- `timeout` — shell ownership is unknown after a sent request times out (the
+  visibility wait has no timeout). Stay on the current view; the helper
   keeps the request correlation briefly and removes a late-installed target.
 - `error` — the request could not be sent, so no back target exists; stay on the
   current view.
@@ -1077,6 +2027,15 @@ target**:
 Unknown future statuses should be treated like failure. `handle.ready` remains
 as a compatibility promise (`true` only for `owned`), but its historical
 `false` folded all other outcomes together. New code should use `outcome`.
+
+The runtime can also give every owned `nav.open` level an edge swipe, but
+Möbius turns it on for no device yet, so keep a visible Back for nested views.
+Where a host turns it on, a swipe right from the app's left edge does exactly
+what system Back does for the newest level, so it runs that level's `onBack`.
+It stays off while a modal dialog is open (`<dialog open>`, or `role="dialog"`
+with `aria-modal="true"`) and beside a pane divider, and a nested iframe inside
+the app never receives it. Do not build your own edge-swipe Back: where the
+system already has one, one swipe would go back twice.
 
 ### Android back-preview — host-mediated back protocol
 
@@ -1150,7 +2109,7 @@ The shell installs a back-sentinel in its own history on `nav-push`, so the OS s
 - The host caps pending sentinels at 20 per app. On overflow it responds `{type:'moebius:nav-push-rejected', requestId}` — the helper above rejects its promise, so you simply don't render the nested view. If you bypass the helper, treat a rejection as a hard "stay where you are" and do NOT increment your local counter, or your count drifts above the host's permanently and the next `nav-pop` consumes the wrong sentinel.
 - The `requestId` is optional on the wire (the shell echoes whatever you send), but use a fresh id per push when multiple can be in flight — a stale ack can otherwise resolve a later promise.
 
-**Across app switches:** app-sentinels are preserved across drawer-driven app switches. Nest 2 levels in app A, drawer-tap to app B, and the user gets browser-style back (first back returns to app A showing its nested view, then unwinds app A, last back exits). Your iframe stays mounted in the LRU cache while invisible, so its state is preserved — just respond to `moebius:nav-back` correctly even when currently invisible (by the time it arrives, your iframe is visible again).
+**Across app switches:** app-sentinels are preserved across drawer-driven app switches. Nest 2 levels in app A, drawer-tap to app B, and the user gets browser-style back (first back returns to app A showing its nested view, then unwinds app A, last back exits). Your iframe stays mounted in the LRU cache while invisible, so its state is preserved until the frame is recreated (see *Keep your place across reloads*) — just respond to `moebius:nav-back` correctly even when currently invisible (by the time it arrives, your iframe is visible again).
 
 **Forward restoration:** the runtime retains each reversible entry's handlers.
 After Back it keeps the entry dormant; when browser Forward revisits the same
@@ -1162,3 +2121,40 @@ retires that ghost slot instead of swallowing the next Back. The
 internals: raw-protocol callers remain one-way and must not set `reversible`
 themselves. For multi-level navigation, each level needs its own reversible
 helper closure; labels are diagnostic, not a serialized navigation tree.
+
+### Keep your place across reloads
+
+The shell recreates an app's frame when its code changes (an agent apply or a
+Store update), when the bounded frame cache evicts it, after a crash, and when
+the shell itself reloads. In-memory state, including `nav.open` handlers, is
+gone then. Settings writes (pin, rename, permissions, icon) do not reload it.
+
+An app with nested views reads `window.mobius.nav.location` on start and reports
+its current place with `nav.setLocation(value)`.
+
+- The location is a small JSON value: at most 4 KiB as UTF-8 JSON
+  (`RangeError` above that, `TypeError` for non-JSON). Keep ids and view names
+  in it, and drafts or larger state in `window.mobius.storage`.
+  `setLocation(null)` clears it.
+- Finish asynchronous restoration before reporting: the first report replaces
+  the saved place. Restore outer views before inner views, and cancel a pending
+  restoration if a newer destination arrives or the component unmounts.
+- Restore through the same path as a user action, so a restored nested view
+  calls `nav.open(...)` and Back still works. Treat the saved value as untrusted
+  input: check its ids against loaded data and fall back to the start view.
+  `nav.open` waits for promotion and visibility. Restoration never moves pane
+  focus: reusing the current retired history slot proceeds even in a background
+  pane; adding a history entry waits for pane focus. `ready` and `outcome` can
+  stay pending until that focus arrives, without an ownership timeout running.
+  The timeout runs only while a sent request awaits an ownership reply. Closing
+  an unsent handle cancels it. Mount the app before awaiting restoration; do not
+  add timers to retry it.
+  Restoring several nested levels in the shell can leave inactive browser
+  history slots, requiring extra Back presses after the restored views close.
+- The shell keeps one location per app installation for the current browser
+  tab. It survives a shell reload, not closing the tab, and is cleared on sign
+  out, or when this shell wipes app data or uninstalls the app. Other apps never
+  receive it.
+- Feature-detect with `typeof window.mobius?.nav?.setLocation === 'function'`
+  (or `window.mobius.runtimeFeatures.navLocation`); without it the app starts at
+  its home view as before.

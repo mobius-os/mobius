@@ -7,7 +7,7 @@ append (POST /messages), cancel (DELETE /pending), and promote
 DB serialization authority is the single-writer actor (C2), NOT this
 lock. Every JSON-blob read-modify-write now runs as a writer-actor
 command (`AppendPending` / `CancelPending` / `PromotePending` /
-`ClearPending`) on the actor's one thread, so the lost-update race the
+`HoldPending`) on the actor's one thread, so the lost-update race the
 lock used to guard is closed at the source — the actor is the sole
 runtime mutator of the blob.
 
@@ -70,6 +70,11 @@ from app import schemas
 # monkeypatch it small and trip the bound deterministically without waiting
 # 65 real seconds.
 TERMINAL_LOCK_TIMEOUT_SECS = 65.0
+
+# Pauses before resubmitting a PromotePending whose commit was rolled back by a
+# transient lock. Three attempts (each at most the 5s busy timeout) plus these
+# pauses and the following FinishRun stay well inside the terminal bound above.
+PROMOTE_RETRY_DELAYS_SECS = (1.0, 3.0)
 
 
 class TerminalDisposition(enum.Enum):
@@ -171,6 +176,10 @@ class _CrossLoopTransitionLock:
       await asyncio.sleep(0.01)
     return True
 
+  def try_acquire(self) -> bool:
+    """Take the lock only if it is free right now; never wait."""
+    return self._lock.acquire(blocking=False)
+
   def release(self) -> None:
     self._lock.release()
 
@@ -226,6 +235,8 @@ async def promote_pending_messages_locked(
   run_token: str,
   ending_status: str = "completed",
   ending_run_token: str = "",
+  owner_send: bool = False,
+  restore_archived: bool = False,
 ) -> tuple[list[schemas.ChatMessage], dict | None, str | None]:
   """Inner promote logic. PRECONDITION: caller holds the per-chat
   queue lock.
@@ -251,7 +262,9 @@ async def promote_pending_messages_locked(
   returning promoted=None, which would be indistinguishable from an empty
   queue and let the caller clear the marker on stranded work) — propagate so
   the turn-end caller surfaces a transport error / leaves the marker rather
-  than promoting a write that never landed.
+  than promoting a write that never landed. A ``CommitDropped`` (definitively
+  rolled back behind another writer's lock) is resubmitted first, after the
+  pauses in ``PROMOTE_RETRY_DELAYS_SECS``.
   """
   del db  # the actor owns the JSON-blob write on its own session
   if not chat_id:
@@ -263,15 +276,27 @@ async def promote_pending_messages_locked(
     get_writer,
   )
 
-  ack = get_writer().submit(
-    PromotePending(
-      chat_id=chat_id,
-      run_token=run_token,
-      ending_status=ending_status,
-      ending_run_token=ending_run_token,
-    )
+  from app.chat_writer import CommitDropped
+
+  command = dict(
+    chat_id=chat_id,
+    run_token=run_token,
+    ending_status=ending_status,
+    ending_run_token=ending_run_token,
+    owner_send=owner_send,
+    restore_archived=restore_archived,
   )
-  result = await await_ack(ack)
+  for delay in (*PROMOTE_RETRY_DELAYS_SECS, None):
+    try:
+      result = await await_ack(get_writer().submit(PromotePending(**command)))
+      break
+    except CommitDropped:
+      # Definitively rolled back (another writer held SQLite's lock past the
+      # busy timeout): submitting again is the same promotion, only later.
+      # An ack TIMEOUT stays fatal: that write may still land.
+      if delay is None:
+        raise
+      await asyncio.sleep(delay)
   if isinstance(result, PromotePendingBlocked):
     raise PendingAdmissionBlocksPromotion(result)
   if result.get("settlement_error"):
@@ -421,6 +446,9 @@ async def drain_and_release(
         # FinishRun preserves an open question marker when one exists.
         await finish_run_strict(
           chat_id, ending_run_token, "interrupted",
+          end_reason=(
+            "activation" if hold.reason == "activation" else "owner_input"
+          ),
         )
         discard_starting(chat_id)
         forget_chat(chat_id)

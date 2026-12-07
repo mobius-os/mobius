@@ -30,6 +30,9 @@ def _purge_chat_storage(chat_id: str) -> None:
     data_dir / "shared" / "memory" / "chats" / chat_id,
     ignore_errors=True,
   )
+  # Its own copy of a shared project (agent_workspaces).
+  from app.agent_workspaces import WORKSPACES_DIRNAME
+  shutil.rmtree(data_dir / WORKSPACES_DIRNAME / chat_id, ignore_errors=True)
 
 
 def purge_expired_chat_tombstones(db: Session) -> list[str]:
@@ -67,6 +70,22 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
   if not chat_ids:
     return []
 
+  # Delegated child chats are part of their parent's durable lifecycle.
+  # Purging either side reclaims the complete parent/child graph, nested
+  # helpers included: walk down until no new child chat appears.
+  graphs = {}
+  for chat_id in chat_ids:
+    graph = frontier = {chat_id}
+    while frontier:
+      frontier = {
+        row[0] for row in db.query(models.Delegation.child_chat_id).filter(
+          models.Delegation.parent_chat_id.in_(frontier),
+        ).all()
+      } - graph
+      graph = graph | frontier
+    graphs[chat_id] = graph
+  graph_ids = set().union(*graphs.values())
+
   # Delegations share the same physical ChatRun supervision as their chats.
   # The soft-delete boundary normally cancels them, but a
   # timed-out provider (or an older tombstone from before that rule) must keep
@@ -74,7 +93,7 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
   from app.delegations import active_delegation_ids_for_chat
   blocked_ids = {
     chat_id
-    for chat_id in chat_ids
+    for chat_id in graph_ids
     if active_delegation_ids_for_chat(db, chat_id)
   }
   # Defensive: never hard-purge a tombstoned chat that still owns a NONTERMINAL
@@ -86,33 +105,28 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
   # terminal. Idempotent: a still-blocked chat is simply reconsidered later.
   blocked_ids.update(
     row[0] for row in db.query(models.ChatRun.chat_id).filter(
-      models.ChatRun.chat_id.in_(chat_ids),
+      models.ChatRun.chat_id.in_(graph_ids),
       models.ChatRun.status.in_(models.NONTERMINAL_RUN_STATUSES),
     ).all()
   )
-  chat_ids = [chat_id for chat_id in chat_ids if chat_id not in blocked_ids]
+  chat_ids = [
+    chat_id for chat_id in chat_ids if not graphs[chat_id] & blocked_ids
+  ]
   if not chat_ids:
     return []
 
-  # Delegated child chats are part of their parent's durable lifecycle.
-  # Purging either side reclaims the complete parent/child graph.
-  chat_id_set = set(chat_ids)
-  delegation_rows = db.query(
-    models.Delegation.id, models.Delegation.child_chat_id,
-  ).filter(
+  chat_id_set = set().union(*(graphs[chat_id] for chat_id in chat_ids))
+  delegation_rows = db.query(models.Delegation.id).filter(
     (models.Delegation.parent_chat_id.in_(chat_id_set))
     | (models.Delegation.child_chat_id.in_(chat_id_set))
   ).all()
   delegation_ids = {row[0] for row in delegation_rows}
-  chat_id_set.update(row[1] for row in delegation_rows)
-  if delegation_ids:
-    child_rows = db.query(models.Delegation.child_chat_id).filter(
-      models.Delegation.id.in_(delegation_ids),
-    ).all()
-    chat_id_set.update(row[0] for row in child_rows)
   chat_ids = sorted(chat_id_set)
 
   if delegation_ids:
+    db.query(models.DelegationQuestion).filter(
+      models.DelegationQuestion.delegation_id.in_(delegation_ids),
+    ).delete(synchronize_session=False)
     db.query(models.Delegation).filter(
       models.Delegation.id.in_(delegation_ids),
     ).delete(synchronize_session=False)
@@ -131,9 +145,11 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
   )).delete(synchronize_session=False)
 
   dependent_models = (
+    models.ChatCompactionDraft,
     models.ChatActivityPosition,
     models.ChatLiveAssistant,
     models.ChatEmbedGrant,
+    models.ProjectGuestChat,
     models.AgentLifecycleEvent,
     models.ChatRunUpdate,
     models.ChatRun,
@@ -155,6 +171,8 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
     (models.AgentCoordinationMessage.from_chat_id.in_(chat_ids))
     | (models.AgentCoordinationMessage.to_chat_id.in_(chat_ids))
   ).delete(synchronize_session=False)
+  from app.agent_coordination import delete_unreferenced_bodies
+  delete_unreferenced_bodies(db)
   db.query(models.ProjectAgentMessage).filter(
     (models.ProjectAgentMessage.from_chat_id.in_(chat_ids))
     | (models.ProjectAgentMessage.to_chat_id.in_(chat_ids))
@@ -176,28 +194,28 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
   # not rely on FK enforcement for lifecycle cleanup). Any legacy unfinished
   # claim reaching this seven-day boundary becomes reclaimable before its last
   # owner identity is removed.
-  now = now_naive_utc()
-  db.query(models.AgentWorkClaim).filter(
-    models.AgentWorkClaim.owner_chat_id.in_(chat_ids),
-    models.AgentWorkClaim.completed_at.is_(None),
-    models.AgentWorkClaim.released_at.is_(None),
-  ).update({
-    models.AgentWorkClaim.released_at: now,
-    models.AgentWorkClaim.updated_at: now,
-    models.AgentWorkClaim.outcome: (
-      "Owning chat was deleted before this action completed."
-    ),
-    models.AgentWorkClaim.revision: models.AgentWorkClaim.revision + 1,
-  }, synchronize_session=False)
+  from app.agent_work_claims import stage_release_claims_for_chat
+  from app.goal_dependencies import stage_retire_chat_dependencies
+  from app.decision_cards import stage_deleted_decision_rows
+  titles = dict(db.query(models.Chat.id, models.Chat.title).filter(models.Chat.id.in_(chat_ids)).all())
+  for chat_id in chat_ids:
+    stage_deleted_decision_rows(db, chat_id, titles.get(chat_id))
+    stage_release_claims_for_chat(db, chat_id)
+    stage_retire_chat_dependencies(db, chat_id)
+  db.query(models.SavedDecisionCard).filter(
+    models.SavedDecisionCard.chat_id.in_(chat_ids),
+  ).delete(synchronize_session=False)
+  db.query(models.GoalDependency).filter(
+    models.GoalDependency.waiting_chat_id.in_(chat_ids),
+  ).delete(synchronize_session=False)
   db.query(models.AgentWorkClaim).filter(
     models.AgentWorkClaim.owner_chat_id.in_(chat_ids),
   ).update({
     models.AgentWorkClaim.owner_chat_id: None,
   }, synchronize_session=False)
-  # Do not rely on SQLite FK enforcement for the follower side either.
-  db.query(models.AgentWorkInterest).filter(
-    models.AgentWorkInterest.chat_id.in_(chat_ids),
-  ).delete(synchronize_session=False)
+  # Legacy interest audit history has no guarantee beyond chat retention.
+  # The existing FK may cascade on purge; without FK enforcement inert rows
+  # may remain. No runtime consumer relies on either their presence or absence.
   # Transcript rows, search entries and damage copies go with each chat
   # through the `chats_deleted` trigger, in this same transaction.
   db.query(models.Chat).filter(

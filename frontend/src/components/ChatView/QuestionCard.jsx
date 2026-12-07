@@ -1,5 +1,8 @@
+import DependencyBacklinks from './DependencyBacklinks.jsx'
+import { InlineMarkdown, StandardMarkdown } from './markdown/BlockRenderer.jsx'
+import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import { LocalAnswersContext } from './localAnswersContext.js'
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import './QuestionCard.css'
 import {
   clearQuestionDraft,
@@ -16,23 +19,27 @@ import {
   queueClipboardTextUndoably,
 } from './markdownClipboard.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
-import {
-  pointerSelectionChangedWithin,
-  textSelectionSnapshot,
-} from '../../lib/selectableTextControl.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
 import useFileUpload from './useFileUpload.js'
 import FileChips from './FileChips.jsx'
 import Attachments from './Attachments.jsx'
 import { pastedFiles, filePasteNeedsDefaultPrevented } from './pasteUpload.js'
 import { Paperclip } from '@openai/apps-sdk-ui/components/Icon'
-import { resolveQuestionAnswer, questionAnswersReady, questionOptionSubmission } from './questionSubmission.js'
+import { ORPHANED_FILE_GROUP, fileBelongsToQuestion, fileQuestionTag, restoredQuestionFiles, resolveQuestionAnswer, questionOptionSubmission, unansweredQuestions } from './questionSubmission.js'
 import {
   isRestartCardAction,
   restartCardSelectedOptions,
   restartCardStatusDetail,
   restartCardStatusLabel,
 } from './restartCard.js'
+import { questionActionCompleted } from './questionOpen.js'
+import { KEY_ALLOW } from './keyRequestCardState.js'
+import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
+import KeyRequestDetails from './KeyRequestDetails.jsx'
+import { optionRow } from './optionRow.jsx'
+import { KeyUnlockDetails, KeyUnlockField } from './KeyUnlockDetails.jsx'
+import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
+import { dpx } from '../../lib/desktopDensity.js'
 
 
 const CUSTOM_ANSWER_MAX_HEIGHT = 180
@@ -42,7 +49,8 @@ const MAX_ANSWER_FILES = 20
 
 
 function resizeCustomAnswer(textarea) {
-  autoGrowTextarea(textarea, CUSTOM_ANSWER_MAX_HEIGHT)
+  // Mirrors the CSS max-height, so read it as rendered.
+  autoGrowTextarea(textarea, dpx(CUSTOM_ANSWER_MAX_HEIGHT))
 }
 
 
@@ -54,9 +62,11 @@ export function CustomAnswerArea({
   onChange,
   onSubmitShortcut,
   onPasteFiles,
-  question,
+  questionTextId,
+  description,
   value,
 }) {
+  const id = useId()
   const textareaRef = useRef(null)
   const plainPasteRef = useRef(false)
   const pendingCaretRef = useRef(null)
@@ -69,7 +79,8 @@ export function CustomAnswerArea({
     if (caret !== null) {
       try { textarea?.setSelectionRange(caret, caret) } catch { /* detached */ }
     }
-  }, [value])
+    // A description marks a reply set aside, drawn on one line: re-measured.
+  }, [value, description])
 
   // Paste behaves as in the message composer: files attach, copied Möbius
   // text keeps its Markdown (plain with Cmd/Ctrl+Shift+V), and the insertion
@@ -122,7 +133,10 @@ export function CustomAnswerArea({
       className="qcard__input"
       data-chat-scroll-region
       data-chat-inline-editor="question-answer"
-      aria-label={`Custom answer for: ${question}`}
+      id={id}
+      aria-label="Custom answer for:"
+      aria-labelledby={`${id} ${questionTextId}`}
+      aria-description={description}
       placeholder={answered ? 'No custom answer' : (placeholder || 'Or type your own answer…')}
       autoComplete="off"
       rows={1}
@@ -154,7 +168,13 @@ export default function QuestionCard({
   questions,
   questionId,
   answeredMap,
+  neededBy = [],
+  onInternalNav,
   platformAction,
+  // An agent's key ask (KeyQuestionCard.jsx): the card answers the vault first.
+  keyCard = null,
+  // Fixed choices only: no typed reply and no files.
+  choicesOnly: onlyChoices = false,
   submittedOptions,
   attachments,
   onAnswer,
@@ -171,6 +191,7 @@ export default function QuestionCard({
   pendingCardRef,
 }) {
   const draftKey = questionDraftKey(chatId, questionId, questions)
+  const cardId = useId()
   const [answers, setAnswers] = useState(
     () => readQuestionDraft(draftKey).answers,
   )
@@ -180,17 +201,23 @@ export default function QuestionCard({
   const [submitting, setSubmitting] = useState(false)
   const [submitted, setSubmitted] = useState(null)
   const [submitError, setSubmitError] = useState('')
+  // Set by a tap on Submit while answers are missing: the unanswered
+  // questions' hints turn to the accent colour so the gap is easy to find.
+  const [showMissing, setShowMissing] = useState(false)
+  const submitHintId = `qcard-submit-hint-${encodeURIComponent(draftKey)}`
   const pointerSelectionRef = useRef(null)
   const preparedSubmissionRef = useRef(null)
   const fileInputRef = useRef(null)
   const initialFilesRef = useRef(null)
-  if (initialFilesRef.current === null) initialFilesRef.current = readQuestionDraft(draftKey).files
+  if (initialFilesRef.current === null) initialFilesRef.current = restoredQuestionFiles(readQuestionDraft(draftKey).files, questions)
+  const attachTargetRef = useRef(null)
   const { files, addFiles, removeFile, clearFiles, discardFiles } = useFileUpload({ chatId, initialFiles: initialFilesRef.current })
   const readyFiles = files.filter(file => file.status === 'done')
-  function addAnswerFiles(list) {
+  // The limit covers the whole card, matching the server's per-submission cap.
+  function addAnswerFiles(list, question) {
     const room = MAX_ANSWER_FILES - files.length
-    if (list.length > room) setSubmitError(`Attach at most ${MAX_ANSWER_FILES} files to one answer.`)
-    return room > 0 ? addFiles(list.slice(0, room)) : Promise.resolve()
+    if (list.length > room) setSubmitError(`Attach at most ${MAX_ANSWER_FILES} files to one card.`)
+    return room > 0 ? addFiles(list.slice(0, room), question) : Promise.resolve()
   }
   // Like the composer: wait for uploads in flight; a failed one shows its
   // error on the chip and is simply not sent.
@@ -206,11 +233,20 @@ export default function QuestionCard({
   // A ready-boot receipt is independent of the offered action. Keep an
   // unanswered button and written reply available without manufacturing an
   // owner answer or bypassing the server's continuation hold.
-  const completedAction = Boolean(actionStatusLabel)
-    && platformAction?.status !== 'awaiting_owner'
+  const completedAction = questionActionCompleted(platformAction)
   const answered = Boolean(submitted) || !!answeredMap || completedAction
   const locallyQueued = !answered && Boolean(localAnswer)
   const selectionLocked = answered || locallyQueued
+  // The choice hint, paperclip, and Submit slot. A card first shown inactive
+  // (history; a stopped or superseded question opened later) stays compact.
+  // Once this mount has shown the card answerable, Stop or supersession only
+  // makes those controls inert: removing them collapsed the card by ~80px
+  // under the owner's eyes, and at the chat bottom the transcript slid down.
+  // The flag only ever latches on, so an interrupted render can at worst keep
+  // the inert controls; it can never hide them from a live card.
+  const shownAnswerableRef = useRef(!disabled)
+  if (!disabled) shownAnswerableRef.current = true
+  const showsAnswerControls = answered || shownAnswerableRef.current
   const attachLocked = selectionLocked || submitting || disabled
   const displayAnswers = answeredMap || localAnswer?.body?.answers || submitted?.answers || {}
   const grouped = questions.length > 1
@@ -219,6 +255,11 @@ export default function QuestionCard({
   const respondedRestartAction = (
     writtenRestartAction && platformAction?.status === 'responded'
   )
+  // A key card takes only its choices: no typed reply and no files.
+  const choicesOnly = Boolean(onlyChoices || platformAction || keyCard)
+  const chosenKeyOption = keyCard
+    ? (questions[0]?.options || []).find(option => option.label === answers[questions[0]?.question])?.id
+    : null
 
   // ChatView is keyed by chat, so switching away remounts this card. Keep an
   // unsubmitted selection in the same per-tab cache as composer drafts; the
@@ -238,13 +279,34 @@ export default function QuestionCard({
     writeQuestionDraft(draftKey, { answers, otherTexts, files })
   }, [draftKey, answers, otherTexts, files, answered, discardFiles])
 
-  const allAnswered = questionAnswersReady(questions, answers, otherTexts, readyFiles)
+  const unanswered = unansweredQuestions(questions, answers, otherTexts, readyFiles)
+  const allAnswered = unanswered.length === 0
   const selectedOptions = restartCardSelectedOptions(
     platformAction,
     questions,
     answers,
   )
   const canSubmit = allAnswered && !pendingFiles && (!restartAction || selectedOptions !== null)
+    && (!keyCard || ['pending', 'denied', 'allowed', 'gone'].includes(keyCard.state) && keyCard.ready(chosenKeyOption))
+  // Incomplete cards stay tappable to reveal the first missing answer. Pending
+  // uploads alone still disable submission until their durable IDs arrive.
+  const unansweredLook = !allAnswered && !pendingFiles && !restartAction
+    && !selectionLocked
+  const needsAnswers = unansweredLook && !disabled && !submitting
+  // Quiet until a tap: the card shows no progress count up front.
+  const submitHint = needsAnswers && showMissing
+    ? 'Answer each question before submitting'
+    : ''
+
+  function showFirstUnanswered(questionCard) {
+    setShowMissing(true)
+    const index = questions.indexOf(unanswered[0])
+    const node = questionCard?.querySelector(`[data-question-index="${index}"]`)
+    if (!node) return
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+    node.scrollIntoView?.({ block: 'center', behavior: reduce ? 'auto' : 'smooth' })
+    node.querySelector('.qcard__opt-choice[tabindex="0"], textarea')?.focus({ preventScroll: true })
+  }
 
   function selectOption(question, label) {
     if (selectionLocked || disabled) return
@@ -310,13 +372,31 @@ export default function QuestionCard({
       return
     }
     preparedSubmissionRef.current = null
+    if (keyCard) {
+      // The owner's answer reaches the vault first; the card only records it.
+      setSubmitError('')
+      setSubmitting(true)
+      try {
+        await keyCard.settle(chosenKeyOption)
+      } catch (error) {
+        setSubmitError(error?.message || 'That answer didn’t save. Please try again.')
+        setSubmitting(false)
+        if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
+        return
+      }
+    }
     const resolved = {}
     const lines = questions.map(q => {
+      const own = readyFiles.filter(file => fileBelongsToQuestion(file.group, q.question, questions.length))
       const val = resolveQuestionAnswer(answers[q.question], otherTexts[q.question])
-        || (questions.length === 1 && readyFiles.length ? `Attached ${readyFiles.length} file${readyFiles.length === 1 ? '' : 's'}` : '')
+        || (own.length ? `Attached ${own.length} file${own.length === 1 ? '' : 's'}` : '')
       resolved[q.question] = val
-      return `- ${q.question}: ${val.replace(/\n/g, '\n  ')}`
+      const filesLine = own.length ? `\n  Files: ${own.map(file => file.name).join(', ')}` : ''
+      return `- ${q.question}: ${val.replace(/\n/g, '\n  ')}${filesLine}`
     })
+    const answerAttachments = readyFiles.map(({ name, size, mime_type, group }) => ({
+      name, size, mime_type, ...(fileQuestionTag(group) != null ? { question: group } : {}),
+    }))
     setSubmitError('')
     setSubmitting(true)
     try {
@@ -324,14 +404,14 @@ export default function QuestionCard({
         lines.join('\n'),
         resolved,
         questionId,
-        { questionCard, preparedSubmission, attachments: readyFiles.map(({ name, size, mime_type }) => ({ name, size, mime_type })), ...questionOptionSubmission(questions, answers) },
+        { questionCard, preparedSubmission, attachments: answerAttachments, ...questionOptionSubmission(questions, answers) },
       )
       // Only settle (and therefore clear the durable per-tab draft) after the
       // answer endpoint confirms that the transcript write committed.
       if (accepted === false || accepted?.status === 'locally_queued' || accepted?.status === 'locally_settled') {
         if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
       } else {
-        setSubmitted({ answers: resolved, attachments: readyFiles })
+        setSubmitted({ answers: resolved, attachments: answerAttachments })
         clearFiles()
       }
     } catch (error) {
@@ -362,18 +442,28 @@ export default function QuestionCard({
   if (locallyQueued) submitLabel = localAnswer.deliveryOutcome === 'delivered'
     ? 'Confirming answer…' : 'Queued on this device'
 
-  const answerFiles = platformAction ? null : (
-    <div className="qcard__answer-files" role="group" aria-label={grouped ? 'Files for all answers' : 'Files for this answer'}>
+  // Files sit inside the answer they belong to. Card-level files sit below the
+  // answers: untagged ones on a grouped card (they predate per-answer files)
+  // and restored draft files whose question left the card.
+  const sentAttachments = attachments || localAnswer?.body?.attachments || submitted?.attachments || []
+  const fileTray = (owns, label) => choicesOnly ? null : (
+    <div className="qcard__answer-files" role="group" aria-label={label}>
       {selectionLocked
-        ? <Attachments attachments={attachments || localAnswer?.body?.attachments || submitted?.attachments} chatId={chatId} />
-        : <FileChips files={files} onRemove={removeFile} chatId={chatId} disabled={submitting || disabled} />}
+        ? <Attachments attachments={sentAttachments.filter(file => owns(file.question))} chatId={chatId} />
+        : <FileChips files={files.filter(file => owns(file.group))} onRemove={removeFile} chatId={chatId} disabled={submitting || disabled} />}
     </div>
   )
+  const cardLevel = tag => tag === ORPHANED_FILE_GROUP || (grouped && tag == null)
+  const hasCardFiles = selectionLocked
+    ? sentAttachments.some(file => cardLevel(file.question))
+    : files.some(file => cardLevel(file.group))
 
   return (
     <div
       className={`qcard${grouped ? ' qcard--grouped' : ''}${answered ? ' qcard--answered' : ''}`}
       data-scroll-anchor-key={draftKey}
+      data-question-id={questionId}
+      tabIndex={-1}
       ref={answered ? null : pendingCardRef}
       aria-disabled={disabled && !answered ? true : undefined}
       aria-label={grouped ? `${questions.length} decisions` : undefined}
@@ -402,9 +492,13 @@ export default function QuestionCard({
         const selected = answers[q.question]
         const isMulti = q.multiSelect
         const options = q.options || []
+        // Allow on a key another app saved for itself stays hidden until the
+        // owner opens "use that key anyway", unless Allow is already chosen.
         const visibleOptions = writtenRestartAction
           ? options.filter(opt => opt.id === platformAction.restart_option_id)
-          : options
+          : keyCard?.hidesAllow && chosenKeyOption !== KEY_ALLOW
+            ? options.filter(opt => opt.id !== KEY_ALLOW)
+            : options
         const hasOptions = visibleOptions.length > 0
         const selectedArr = isMulti
           ? (Array.isArray(selected) ? selected : [])
@@ -438,18 +532,26 @@ export default function QuestionCard({
         const selectionCount = selectionLocked
           ? (isMulti ? answeredArr.length : (answeredValue ? 1 : 0))
           : selectedArr.length
+        // Screen-reader names point at the rendered question, not its Markdown.
+        const questionTextId = `${cardId}-q${qi}`
+        const attachId = `${questionTextId}-attach`
 
         return (
-          <div key={qi} className="qcard__q">
+          <div
+            key={qi}
+            className={`qcard__q${showMissing && needsAnswers && unanswered.includes(q) ? ' qcard__q--missing' : ''}`}
+            data-question-index={qi}
+          >
             {q.header && (
-              <div className="qcard__header">{q.header}</div>
+              <div className="qcard__header"><InlineMarkdown text={q.header} /></div>
             )}
-            <div className="qcard__text">{q.question}</div>
+            <div className="qcard__text" id={questionTextId}><StandardMarkdown text={q.question} literalTags onInternalNav={onInternalNav} /></div>
+            {keyCard && !answered && (keyCard.unlock ? <KeyUnlockDetails card={keyCard} /> : <KeyRequestDetails card={keyCard} />)}
             {/* Single- vs multi-select was indistinguishable until you tapped
                 and watched whether a prior pick cleared. Surface it up front:
                 a caption (with a live count for multi) plus a per-option glyph
                 (□ checkbox for multi, ○ radio for single). */}
-            {!completedAction && (!disabled || answered) && hasOptions && (
+            {!completedAction && showsAnswerControls && hasOptions && (
               <div className="qcard__hint">
                 {writtenRestartAction
                   ? platformAction.observation?.observed_at
@@ -466,7 +568,7 @@ export default function QuestionCard({
             {!completedAction && hasOptions && <div
               className="qcard__opts"
               role={isMulti ? 'group' : 'radiogroup'}
-              aria-label={q.question}
+              aria-labelledby={questionTextId}
             >
               {/* For multi-select answered state, the comma-joined value is
                   parsed above so each chosen option highlights correctly. */}
@@ -477,79 +579,48 @@ export default function QuestionCard({
                 const isActive = selectionLocked
                   ? isChosen
                   : (isMulti ? selectedArr.includes(opt.label) : selected === opt.label)
-                const dimmed = answered && !isChosen
-                const OptionSurface = inactive ? 'div' : 'button'
-                return (
-                  <OptionSurface
-                    key={oi}
-                    type={inactive ? undefined : 'button'}
-                    role={isMulti ? 'checkbox' : 'radio'}
-                    aria-checked={isActive}
-                    aria-disabled={inactive || undefined}
-                    className={`qcard__opt${isActive ? ' qcard__opt--on' : ''}${dimmed ? ' qcard__opt--dim' : ''}${inactive ? ' qcard__opt--static' : ''}`}
-                    onPointerDown={inactive ? undefined : () => {
-                      pointerSelectionRef.current = textSelectionSnapshot()
-                    }}
-                    onClick={inactive ? undefined : (event) => {
-                      const selectionBeforePointer = pointerSelectionRef.current
-                      pointerSelectionRef.current = null
-                      if (
-                        event.detail !== 0
-                        && pointerSelectionChangedWithin(
-                          selectionBeforePointer,
-                          event.currentTarget,
-                        )
-                      ) return
-                      selectOption(q.question, opt.label)
-                    }}
-                    title={opt.description || ''}
-                  >
-                    <span
-                      className={`qcard__mark qcard__mark--${isMulti ? 'box' : 'radio'}`}
-                      aria-hidden="true"
-                    />
-                    {/* Description renders inline, not only as title= — a
-                        title tooltip is invisible on touch, and this is a
-                        phone-first surface. */}
-                    {opt.description ? (
-                      <span className="qcard__opt-body">
-                        <span className="qcard__opt-label">{opt.label}</span>
-                        <span className="qcard__opt-desc">{opt.description}</span>
-                      </span>
-                    ) : (
-                      opt.label
-                    )}
-                  </OptionSurface>
-                )
+                return optionRow({
+                  rowKey: oi,
+                  label: opt.label,
+                  description: opt.description,
+                  descriptionId: `${questionTextId}-opt${oi}`,
+                  role: isMulti ? 'checkbox' : 'radio',
+                  active: isActive,
+                  dimmed: answered && !isChosen,
+                  inactive,
+                  selectionRef: pointerSelectionRef,
+                  onPick: () => selectOption(q.question, opt.label),
+                  onInternalNav,
+                })
               })}
             </div>}
+            {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW && (
+              keyCard.unlock
+                ? <KeyUnlockField card={keyCard} disabled={inactive} />
+                : <KeyPasteField answer={keyCard.answer} disabled={inactive} />
+            )}
             {(!completedAction || respondedRestartAction)
+              && !keyCard && !onlyChoices
               && (!restartAction || writtenRestartAction) && (
               <div className="qcard__answer-row">
-                {/* The paperclip sits left of the last answer box and stays
-                    while the action row does, so Submit, queueing and the
-                    Submitted state never move the card; once the answer is
-                    locked it only stops taking files. */}
-                {qi === questions.length - 1 && !platformAction && (answered || !disabled) && (
-                  <>
-                    <input ref={fileInputRef} type="file" multiple className="qcard__file-input"
-                      disabled={attachLocked}
-                      aria-label="Attach files to your answer"
-                      onChange={e => {
-                        const selected = Array.from(e.target.files || [])
-                        e.target.value = ''
-                        if (!attachLocked) addAnswerFiles(selected)
-                      }} />
-                    <button type="button" className="qcard__attach" aria-label="Attach a photo or file"
-                      title="Attach a photo or file" disabled={attachLocked} onClick={() => fileInputRef.current?.click()}>
-                      <Paperclip width={18} height={18} aria-hidden="true" />
-                    </button>
-                  </>
+                {/* Each answer has its own paperclip on the left of its box.
+                    It stays while the action row does, so Submit, queueing
+                    and the Submitted state never move the card; once the
+                    answer is locked it only stops taking files. */}
+                {!choicesOnly && showsAnswerControls && (
+                  <button type="button" className="qcard__attach"
+                    id={attachId}
+                    aria-label={grouped ? 'Attach a photo or file to your answer to:' : 'Attach a photo or file'}
+                    aria-labelledby={grouped ? `${attachId} ${questionTextId}` : undefined}
+                    title="Attach a photo or file" disabled={attachLocked} onClick={() => {
+                      attachTargetRef.current = q.question
+                      fileInputRef.current?.click()
+                    }}>
+                    <Paperclip width={18} height={18} aria-hidden="true" />
+                  </button>
                 )}
                 <div className={`qcard__composer${isOtherSelected || answeredWithOther ? ' qcard__composer--active' : ''}`}>
-                  {/* A single answer shows its files inside the box, as the
-                      message composer does; a grouped card shows them once below. */}
-                  {!grouped && answerFiles}
+                  {fileTray(tag => fileBelongsToQuestion(tag, q.question, questions.length), 'Files for this answer')}
                   <CustomAnswerArea
                     answered={selectionLocked}
                     canSubmit={canSubmit}
@@ -558,11 +629,11 @@ export default function QuestionCard({
                       ? 'Or tell me what you’d like to do instead…'
                       : hasOptions ? undefined : 'Type your answer…'}
                     onChange={text => setOtherText(q.question, text)}
-                    onPasteFiles={platformAction || inactive ? undefined : addAnswerFiles}
+                    onPasteFiles={platformAction || inactive ? undefined : pasted => addAnswerFiles(pasted, q.question)}
                     onSubmitShortcut={(questionCard) => {
                       if (canSubmit) handleSubmit(questionCard, null)
                     }}
-                    question={q.question}
+                    questionTextId={questionTextId}
                     value={selectionLocked
                       ? writtenAnswer
                       : (otherTexts[q.question] || '')}
@@ -574,8 +645,22 @@ export default function QuestionCard({
         )
         })}
       </div>
-      {grouped && answerFiles}
-      {!completedAction && (answered || !disabled) && (
+      {!!neededBy.length && <details className="qcard__related-work">
+        <summary>Related work<ChevronRight className="chat__panel-chevron" width={14} height={14} aria-hidden="true" /></summary>
+        <DependencyBacklinks chats={neededBy} onInternalNav={onInternalNav} />
+      </details>}
+      {hasCardFiles && fileTray(cardLevel, 'Files for all answers')}
+      {!choicesOnly && showsAnswerControls && (
+        <input ref={fileInputRef} type="file" multiple className="qcard__file-input"
+          disabled={attachLocked}
+          aria-label="Attach files to your answer"
+          onChange={e => {
+            const selected = Array.from(e.target.files || [])
+            e.target.value = ''
+            if (!attachLocked) addAnswerFiles(selected, attachTargetRef.current)
+          }} />
+      )}
+      {!completedAction && showsAnswerControls && (
         <>
           {locallyQueued && (
             <div className="qcard__queue-status" role="status">
@@ -587,10 +672,21 @@ export default function QuestionCard({
           {submitError && !answered && !locallyQueued && (
             <div className="qcard__submit-error" role="status">{submitError}</div>
           )}
+          {submitHint && (
+            <div className="qcard__submit-hint" id={submitHintId}>{submitHint}</div>
+          )}
+          {keyCard && keyCard.guard.early !== null && !answered && (
+            <div className="qcard__submit-hint" role="status">{earlyAnswerHint(keyCard.guard.early)}</div>
+          )}
           <button
             type="button"
-            className="qcard__submit"
+            // A card stopped before it was answered keeps the quiet outline it had,
+            // dimmed by :disabled, rather than turning into a dimmed primary.
+            className={`qcard__submit${unansweredLook ? ' qcard__submit--incomplete' : ''}`}
+            aria-disabled={needsAnswers || (keyCard && !keyCard.guard.active) || undefined}
+            aria-describedby={submitHint ? submitHintId : undefined}
             onPointerDown={(event) => {
+              if (needsAnswers) return
               if (event.button !== 0 || event.isPrimary === false) return
               const questionCard = event.currentTarget.closest('.qcard')
               preparedSubmissionRef.current = onPrepareAnswer?.(questionCard) || null
@@ -601,11 +697,21 @@ export default function QuestionCard({
               if (event.buttons !== 0) cancelPreparedSubmission()
             }}
             onClick={(event) => {
+              if (needsAnswers) {
+                showFirstUnanswered(event.currentTarget.closest('.qcard'))
+                return
+              }
               const prepared = preparedSubmissionRef.current
               preparedSubmissionRef.current = null
+              // Submit on a key card wakes only once the card has been still
+              // and untouched for a moment, as every key answer does.
+              if (keyCard && !keyCard.guard.counts(event)) {
+                if (prepared) onCancelAnswer?.(prepared)
+                return
+              }
               handleSubmit(event.currentTarget.closest('.qcard'), prepared)
             }}
-            disabled={!canSubmit || disabled || selectionLocked || submitting}
+            disabled={(!canSubmit && !needsAnswers) || disabled || selectionLocked || submitting}
           >
             {submitLabel}
           </button>

@@ -74,6 +74,8 @@ def test_fresh_boot_tracks_owner_data_but_never_runtime_repositories(tmp_path):
     _nested_repo(repo)
   owner_repository = tmp_path / "shared" / "projects" / "owner-repository"
   _nested_repo(owner_repository)
+  (tmp_path / "credits-client").mkdir()
+  (tmp_path / "credits-client" / "credentials.json").write_text("{}", encoding="utf-8")
 
   init_data_repo.write_ignore(tmp_path)
   state, removed = init_data_repo.reconcile(tmp_path)
@@ -81,6 +83,7 @@ def test_fresh_boot_tracks_owner_data_but_never_runtime_repositories(tmp_path):
   assert (state, removed) == ("initialized", 0)
   tracked = set(_git(tmp_path, "ls-files").splitlines())
   assert {".gitignore", "owner.txt"}.issubset(tracked)
+  assert not any(path.startswith("credits-client/") for path in tracked)
   assert not any(
     path.startswith(("run/", "agent-scratch/", "worktrees/", "contrib/", "contributions/"))
     for path in tracked
@@ -190,3 +193,37 @@ def test_boot_policy_replaces_a_symlink_instead_of_following_it(tmp_path):
   assert (tmp_path / ".gitignore").read_text(encoding="utf-8") == (
     init_data_repo.DATA_GITIGNORE
   )
+
+
+def test_upgrade_untracks_app_update_batch_receipts(tmp_path):
+  """Receipts committed before the policy existed leave the safety repo."""
+  _init_repo(tmp_path)
+  receipts = tmp_path / "app-update-batches"
+  receipts.mkdir()
+  receipt = receipts / "00000000-0000-0000-0000-000000000001.json"
+  receipt.write_text("{}\n", encoding="utf-8")
+  _git(tmp_path, "add", "app-update-batches")
+  _commit(tmp_path, "historical receipt")
+
+  init_data_repo.write_ignore(tmp_path)
+  assert init_data_repo.reconcile(tmp_path) == ("reconciled", 1)
+  assert not any(
+    path.startswith("app-update-batches/")
+    for path in _git(tmp_path, "ls-files").splitlines()
+  )
+  assert receipt.read_text(encoding="utf-8") == "{}\n"
+
+
+def test_boot_readiness_bookkeeping_never_enters_the_safety_repository(tmp_path):
+  """Boot rewrites this count around every start; it is runtime state."""
+  (tmp_path / "owner.txt").write_text("owner data\n", encoding="utf-8")
+  record = tmp_path / ".platform-unready-boots.json"
+  record.write_text('{"sha": "abc", "unready_boots": 1}', encoding="utf-8")
+  (tmp_path / f"{record.name}.123.tmp").write_text("{}", encoding="utf-8")
+
+  init_data_repo.write_ignore(tmp_path)
+  assert init_data_repo.reconcile(tmp_path) == ("initialized", 0)
+
+  tracked = set(_git(tmp_path, "ls-files").splitlines())
+  assert "owner.txt" in tracked
+  assert not any(path.startswith(".platform-unready-boots") for path in tracked)

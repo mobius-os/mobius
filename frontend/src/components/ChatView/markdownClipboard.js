@@ -1,7 +1,8 @@
-/** Clipboard contract for rendered assistant prose.
+import { replaceMarkdownSelection } from './textEditor.js'
+/** Clipboard contract for rendered chat prose: replies and owner messages.
  *
  * Copy keeps native selection, but replaces the clipboard payload with two
- * representations of the selected assistant text:
+ * representations of the selected text:
  *   - text/markdown: source Markdown (or an equivalent serialization when the
  *     selection cuts through only part of a rendered block)
  *   - text/plain: the same selection without Markdown punctuation
@@ -30,22 +31,133 @@ function tagOf(node) {
   return String(node?.tagName || '').toLowerCase()
 }
 
-function escapeMarkdownText(text) {
-  return String(text || '')
+/** Escape only what Markdown would actually reinterpret, so copied prose stays
+ * readable: inline delimiters and table pipes anywhere, block and setext
+ * markers only at a line start, `_` only off a word boundary, `&` only where
+ * it would form an entity. "well-known", "1. item" mid-sentence, and
+ * "A & B" copy unchanged. Copy trimming strips every Unicode space, so any
+ * non-newline whitespace counts as indentation before a marker.
+ *
+ * `linePrefix` is what already precedes the text on its output line (only
+ * indentation or digits), or null when the text continues a line, as after
+ * "**Term**"; then only lines after its own newlines start a line. */
+function escapeMarkdownText(text, linePrefix = '') {
+  const inline = String(text || '')
     .replace(/\\/g, '\\\\')
-    .replace(/([`*_[\]~<>#+\-!|&])/g, '\\$1')
-    .replace(/(\d+)([.)])(?=\s)/g, '$1\\$2')
+    .replace(/[`*[\]~<|]/g, '\\$&')
+    .replace(/_/g, (match, offset, value) => (
+      /[\p{L}\p{N}]/u.test(value[offset - 1] || '') && /[\p{L}\p{N}]/u.test(value[offset + 1] || '')
+        ? match : '\\_'
+    ))
+    .replace(/&(?=#?\w+;)/g, '\\&')
+  // A NUL stands in for mid-line text: it is neither indentation nor a digit,
+  // so no line-start rule matches before it.
+  const prefix = linePrefix ?? '\0'
+  return `${prefix}${inline}`
+    .replace(/(^|\n)([^\S\n]*)([#>+=-])/g, '$1$2\\$3')
+    .replace(/(^|\n)([^\S\n]*\d+)([.)])(?=\s|$)/g, '$1$2\\$3')
+    .slice(prefix.length)
 }
 
-function inlineCode(text) {
+const BLOCK_TAGS = new Set([
+  'p', 'ul', 'ol', 'li', 'pre', 'blockquote', 'table', 'hr',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div',
+])
+
+/** Join serialized children, starting a block on its own line when it follows
+ * inline text in the same parent (a list item's text and its nested list).
+ * Each child learns what precedes it on its line, or null mid-line (see
+ * escapeMarkdownText). `adjoin` may adjust the text so far before a part is
+ * appended. */
+function joinChildren(node, serialize, adjoin = out => out) {
+  let out = ''
+  for (const child of childrenOf(node)) {
+    const lineTail = out.slice(out.lastIndexOf('\n') + 1)
+    const part = serialize(child, /^[^\S\n]*\d*$/.test(lineTail) ? lineTail : null)
+    if (!part) continue
+    out = adjoin(out, part)
+    if (out && !out.endsWith('\n') && BLOCK_TAGS.has(tagOf(child))) out += '\n'
+    out += part
+  }
+  return out
+}
+
+/** Whether a cloned node holds anything copy would emit. Chrome the copy
+ * ignores (a code block's language label, buttons) does not count. */
+function hasSelectedContent(node) {
+  if (!node) return false
+  if (node.nodeType === TEXT_NODE) return /\S/.test(node.nodeValue ?? node.textContent ?? '')
+  if (node.nodeType === DOCUMENT_FRAGMENT_NODE) return childrenOf(node).some(hasSelectedContent)
+  if (node.nodeType !== ELEMENT_NODE || ignoredElement(node)) return false
+  if (tagOf(node) === 'img' || tagOf(node) === 'annotation') return true
+  return childrenOf(node).some(hasSelectedContent)
+}
+
+function listItemsOf(node) {
+  const start = Number(node.getAttribute?.('start') || 1)
+  return childrenOf(node)
+    .filter(child => tagOf(child) === 'li')
+    .map((item, index) => {
+      const value = item.getAttribute?.('value')
+      return { item, number: value ? Number(value) : start + index }
+    })
+    // A drag that ends at the very start of the next item (or begins at the
+    // end of the previous one) selects no text there; it is not a list row.
+    .filter(({ item }) => hasSelectedContent(item))
+}
+
+/** A partial selection inside one list item or one table cell is just that
+ * text: strip the list and table structure that only encloses it. Structure
+ * stays when the selection really spans several items or cells, and a quote
+ * keeps its quote marker. Only partial selections unwrap: a whole block that
+ * is a one-item list or a one-cell table keeps its structure. */
+export function unwrapEnclosingStructure(node) {
+  let current = node
+  for (;;) {
+    const tag = tagOf(current)
+    let next = null
+    if (tag === 'ul' || tag === 'ol') {
+      const items = listItemsOf(current)
+      if (items.length === 1) next = items[0].item
+    } else if (tag === 'table') {
+      const cells = [
+        ...Array.from(current.querySelectorAll?.('th') || []),
+        ...Array.from(current.querySelectorAll?.('td') || []),
+      ].filter(hasSelectedContent)
+      if (cells.length === 1) next = cells[0]
+    } else if (tag !== 'blockquote') {
+      // The selection fragment itself, a layout wrapper, or the single item
+      // or cell found above: descend only through layout wrappers into one
+      // enclosing list or table.
+      const meaningful = childrenOf(current).filter(hasSelectedContent)
+      if (meaningful.length === 1 && ['ul', 'ol', 'table', 'div'].includes(tagOf(meaningful[0]))) {
+        next = meaningful[0]
+      }
+    }
+    if (!next) return current
+    current = next
+  }
+}
+
+/** Backtick delimiters that keep `text` one inline code span: longer than any
+ * backtick run inside it, and padded with a space when it starts or ends with
+ * a backtick or a space (CommonMark strips one padding space per side). The
+ * composer's code shortcut shares this rule with copy. */
+export function inlineCodeDelimiters(text) {
   const value = String(text || '')
   const runs = value.match(/`+/g) || []
   const fence = '`'.repeat(Math.max(1, ...runs.map(run => run.length + 1)))
-  const needsPadding = /^`|`$|^\s|\s$/.test(value)
-  return `${fence}${needsPadding ? ' ' : ''}${value}${needsPadding ? ' ' : ''}${fence}`
+  const padding = /^`|`$|^\s|\s$/.test(value) ? ' ' : ''
+  return { open: `${fence}${padding}`, close: `${padding}${fence}` }
 }
 
-function codeFence(text) {
+function inlineCode(text) {
+  const { open, close } = inlineCodeDelimiters(text)
+  return `${open}${String(text || '')}${close}`
+}
+
+/** A code-block fence longer than any backtick fence inside `text`. */
+export function codeFence(text) {
   const runs = String(text || '').match(/`{3,}/g) || []
   return '`'.repeat(Math.max(3, ...runs.map(run => run.length + 1)))
 }
@@ -76,18 +188,32 @@ function texFrom(node) {
 }
 
 function markdownChildren(node) {
-  return childrenOf(node).map(markdownNode).join('')
+  // Copy never emits an image, and literal "[" is escaped, so a part starting
+  // with "[" is a link: a bare "!" just before it would make it an image.
+  return joinChildren(node, markdownNode, (out, part) => (
+    part.startsWith('[') ? out.replace(/(\\*)!$/, (match, slashes) => (
+      slashes.length % 2 ? match : `${slashes}\\!`
+    )) : out
+  ))
 }
 
 function listMarkdown(node, ordered) {
-  const start = ordered ? Number(node.getAttribute?.('start') || 1) : 1
-  const items = childrenOf(node).filter(child => tagOf(child) === 'li')
-  return items.map((item, index) => {
-    const marker = ordered ? `${start + index}. ` : '- '
+  return listItemsOf(node).map(({ item, number }) => {
+    const marker = ordered ? `${number}. ` : '- '
+    const indent = ' '.repeat(marker.length)
     const content = markdownChildren(item).trim()
     const lines = content.split('\n')
-    return `${marker}${lines[0] || ''}${lines.slice(1).map(line => `\n  ${line}`).join('')}`
+    return `${marker}${lines[0] || ''}${lines.slice(1).map(line => (line ? `\n${indent}${line}` : '\n')).join('')}`
   }).join('\n') + '\n\n'
+}
+
+/** A GFM row splits on a pipe preceded by an even number of backslashes, so
+ * escape exactly those; text pipes arrive escaped already, code pipes do not.
+ * (GFM cannot keep a single literal backslash right before a code pipe.) */
+function escapeCellPipes(cell) {
+  return cell.replace(/(\\*)\|/g, (match, slashes) => (
+    slashes.length % 2 ? match : `${slashes}\\|`
+  ))
 }
 
 function tableMarkdown(node) {
@@ -95,7 +221,7 @@ function tableMarkdown(node) {
   if (rows.length === 0) return ''
   const cells = row => childrenOf(row)
     .filter(cell => ['th', 'td'].includes(tagOf(cell)))
-    .map(cell => markdownChildren(cell).trim().replace(/\|/g, '\\|').replace(/\n/g, ' '))
+    .map(cell => escapeCellPipes(markdownChildren(cell).trim()).replace(/\n/g, ' '))
   const head = cells(rows[0])
   if (head.length === 0) return ''
   const body = rows.slice(1).map(cells)
@@ -113,9 +239,9 @@ export function markdownFromFragment(node) {
   return markdownNode(node).trim()
 }
 
-function markdownNode(node) {
+function markdownNode(node, linePrefix = '') {
   if (!node) return ''
-  if (node.nodeType === TEXT_NODE) return escapeMarkdownText(node.nodeValue ?? node.textContent)
+  if (node.nodeType === TEXT_NODE) return escapeMarkdownText(node.nodeValue ?? node.textContent, linePrefix)
   if (node.nodeType === DOCUMENT_FRAGMENT_NODE) return markdownChildren(node)
   if (node.nodeType !== ELEMENT_NODE || ignoredElement(node)) return ''
 
@@ -128,7 +254,11 @@ function markdownNode(node) {
     return classHas(node, 'md-math-block') ? `$$\n${tex}\n$$\n\n` : `$${tex}$`
   }
 
-  if (/^h[1-6]$/.test(tag)) return `${'#'.repeat(Number(tag[1]))} ${childMarkdown().trim()}\n\n`
+  if (/^h[1-6]$/.test(tag)) {
+    // A trailing "#" run after a space would close the heading and vanish.
+    const content = childMarkdown().trim().replace(/(^|\s)(#+)$/, '$1\\$2')
+    return `${'#'.repeat(Number(tag[1]))} ${content}\n\n`
+  }
   if (tag === 'p') return `${childMarkdown().trim()}\n\n`
   if (tag === 'strong' || tag === 'b') return `**${childMarkdown()}**`
   if (tag === 'em' || tag === 'i') return `_${childMarkdown()}_`
@@ -156,7 +286,7 @@ function markdownNode(node) {
     const alt = node.getAttribute?.('alt') || ''
     // Rendered media URLs may carry short-lived authorization. Never copy a
     // transformed DOM URL; whole-block copies use the original source instead.
-    return alt ? escapeMarkdownText(alt) : ''
+    return alt ? escapeMarkdownText(alt, linePrefix) : ''
   }
   if (tag === 'blockquote') {
     const value = childMarkdown().trim()
@@ -170,16 +300,14 @@ function markdownNode(node) {
 }
 
 function plainChildren(node) {
-  return childrenOf(node).map(plainNode).join('')
+  return joinChildren(node, plainNode)
 }
 
 function plainList(node, ordered) {
-  const start = ordered ? Number(node.getAttribute?.('start') || 1) : 1
-  const items = childrenOf(node).filter(child => tagOf(child) === 'li')
-  return items.map((item, index) => {
-    const marker = ordered ? `${start + index}. ` : '- '
+  return listItemsOf(node).map(({ item, number }) => {
+    const marker = ordered ? `${number}. ` : '- '
     const content = plainChildren(item).trim()
-    return `${marker}${content.replace(/\n/g, '\n  ')}`
+    return `${marker}${content.replace(/\n/g, `\n${' '.repeat(marker.length)}`)}`
   }).join('\n') + '\n\n'
 }
 
@@ -266,22 +394,35 @@ function cloneRangeWithContext(range, block) {
   return selected
 }
 
-function selectedAssistantPayload(root, selection, markdownForBlock) {
+function selectedMarkdownPayload(root, selection, markdownForBlock) {
   if (!root || !selection || selection.rangeCount !== 1 || selection.isCollapsed) return null
   const range = selection.getRangeAt(0)
-  const blocks = Array.from(root.querySelectorAll('[data-assistant-markdown-block]'))
+  // A selection that starts or ends outside this message keeps the native
+  // copy: this surface can only serialize its own blocks, so overriding the
+  // clipboard here would silently drop the other messages in the selection.
+  const within = node => node === root || root.contains(node)
+  if (!within(range.startContainer) || !within(range.endContainer)) return null
+  const blocks = Array.from(root.querySelectorAll('[data-markdown-block]'))
     .filter(block => rangeIntersectsNode(range, block))
   if (blocks.length === 0) return null
 
   const markdown = []
   const plain = []
-  for (const block of blocks) {
-    const overlap = rangeInsideNode(range, block)
-    if (!overlap) continue
-    const fragment = cloneRangeWithContext(overlap, block)
+  let covered = ''
+  const overlaps = blocks
+    .map(block => ({ block, overlap: rangeInsideNode(range, block) }))
+    .filter(({ overlap }) => overlap)
+  for (const { block, overlap } of overlaps) {
+    covered += overlap.toString()
     const fullRange = block.ownerDocument.createRange()
     fullRange.selectNodeContents(block)
     const selectedAllRenderedText = overlap.toString() === fullRange.toString()
+    const clone = cloneRangeWithContext(overlap, block)
+    // Only a selection wholly inside one block is "just this item's text"; a
+    // selection reaching another block keeps the list or table it cuts through.
+    const fragment = overlaps.length === 1 && !selectedAllRenderedText
+      ? unwrapEnclosingStructure(clone)
+      : clone
     const raw = selectedAllRenderedText ? markdownForBlock(block) : ''
     const markdownPart = raw?.trim() || markdownFromFragment(fragment)
     const plainPart = plainTextFromFragment(fragment)
@@ -289,6 +430,13 @@ function selectedAssistantPayload(root, selection, markdownForBlock) {
     if (plainPart) plain.push(plainPart)
   }
   if (markdown.length === 0 || plain.length === 0) return null
+  // A selection can include visible text that no Markdown block owns — an
+  // attachment name beside the prose, for instance. This surface serializes
+  // only its blocks, so overriding the clipboard would silently drop that
+  // text: keep the native copy instead. Whitespace differs between the DOM
+  // and the serialization, so compare the selected characters without it.
+  const bare = text => String(text || '').replace(/\s+/g, '')
+  if (bare(covered) !== bare(range.toString())) return null
   return { markdown: markdown.join('\n\n'), plainText: plain.join('\n\n') }
 }
 
@@ -305,10 +453,10 @@ export function markdownClipboardHtml(markdown, plainText) {
   return `<span ${MARKDOWN_CARRIER_ATTR}="${encoded}">${escapeHtml(plainText).replace(/\n/g, '<br>')}</span>`
 }
 
-/** React onCopy handler used by the response-level copy surface. */
-export function copyAssistantSelection(event, markdownForBlock) {
+/** React onCopy handler used by the message-level Markdown copy surface. */
+export function copyMarkdownSelection(event, markdownForBlock) {
   const selection = event.currentTarget?.ownerDocument?.getSelection?.()
-  const payload = selectedAssistantPayload(event.currentTarget, selection, markdownForBlock)
+  const payload = selectedMarkdownPayload(event.currentTarget, selection, markdownForBlock)
   if (!payload || !event.clipboardData) return false
 
   let plainWritten = false
@@ -370,8 +518,11 @@ export function insertClipboardText(value, selectionStart, selectionEnd, text) {
  * the replacement to the textarea's native undo stack. The command emits the
  * normal input event, so React's existing onChange path remains the sole owner
  * of composer state. It must run just after the cancelled paste event; running
- * it inside that event makes Chromium discard the edit's undo transaction. */
-export function queueClipboardTextUndoably(textarea, text, onRejected) {
+ * it inside that event makes Chromium discard the edit's undo transaction.
+ * Formatting shortcuts reuse the same edit; `onInserted` runs right after a
+ * native insert so they can select the text the owner will type over. */
+export function queueClipboardTextUndoably(textarea, text, onRejected, onInserted) {
+  if (replaceMarkdownSelection(textarea, text)) { onInserted?.(); return true }
   const document = textarea?.ownerDocument
   const queueMicrotask = document?.defaultView?.queueMicrotask
   if (
@@ -385,7 +536,8 @@ export function queueClipboardTextUndoably(textarea, text, onRejected) {
     try {
       inserted = document.execCommand('insertText', false, String(text || ''))
     } catch { /* the controlled fallback below preserves paste itself */ }
-    if (!inserted) onRejected?.()
+    if (inserted) onInserted?.()
+    else onRejected?.()
   })
   return true
 }

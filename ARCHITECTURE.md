@@ -130,6 +130,8 @@ The owner's customizations end up *on top of* the current release, as if they'd 
 - **Clean merge** → the merged tree is replayed as a single-parent commit on the new `upstream` tip and the app recompiles onto the new code.
 - **Conflict** (the release and the local edits touched the same lines) → an **owner-clicked agent chat** resolves it. The update attempt records the new upstream plus a durable receipt bound to every fetched source/static/icon/seed byte, and leaves live files untouched. When the owner chooses "Resolve in chat", apps materialize standard conflict markers (`start_conflict_merge`, a `git merge --no-commit --no-ff upstream`) for the agent to edit; the platform updater leaves the live tree untouched and writes the markers into its isolated candidate worktree for the resolver. Saving marker-free source records a *single-parent replay* — `--no-ff` points `MERGE_HEAD` at the upstream tip and the commit takes only that one parent, so even a resolved conflict stays linear (`A → B → X`), never the 2-parent commit a plain `git merge` would leave. The canonical installer then verifies the receipt and promotes source, bundle, static files, DB metadata, icon, seeds, cron, and skills through its normal lifecycle. If fetch/materialization fails after the source commit, the previous app remains served and the receipt survives for startup/user retry. Both app and platform conflicts are click-gated: the update surfaces `mode=conflict` / conflict paths or a Settings conflict state, and the owner chooses "Resolve in chat" before an agent turn starts. The owner never hand-merges; back out with `git merge --abort`.
 
+**Store update batches run on the server.** "Update all" in the App Store posts the exact reviewed commits (`POST /api/apps/update-batches` with a client-chosen batch id; per app: `app_id`, `manifest_url`, `upstream_commit`, `source_digest`, `capability_digest`). `app_update_batches.py` writes one receipt per batch under `/data/app-update-batches/` before it starts work, then runs every entry through `install.install_requested_app`, the same path a single reviewed update takes. At most two entries run at once across all batches. Their Git transfers overlap outside every lock while leaving transfer workers for interactive installs. The other entries stay `queued`. Each local install then takes the lifecycle lock in turn. One entry's failure or conflict never stops its siblings. The Store follows progress with `GET /api/apps/update-batches[/{id}]` and the `/{id}/events` SSE stream, so closing the tab changes nothing. Retrying the same id attaches to the batch already running, never a second one. An app already updating in another batch is refused with `409 app_update_running`. A conflicted entry shows its resolver chat. It becomes `updated` once the accepted source contains the reviewed commit and no pending-update receipt remains. On shutdown the owner cancels running entries; each install settles its current pass before releasing its locks. A planned restart kills the process about 30 s after shutdown begins, so a restart during "Update all" usually leaves running entries to boot settlement, and queued entries become not applied. Recovery never replays an approval. Restart, cancellation and later refreshes all use one rule to decide whether an update landed. It is `updated` only if the accepted `source_commit` contains the reviewed commit and no pending-update receipt names that commit. A later update's receipt or a leftover pending directory doesn't count. It is `conflict` only if a pending-update receipt names that commit. Otherwise the entry is `failed` (`update_not_applied`). A failed entry keeps the installer's `error_code` and `retryable`. Finished receipts are kept for 30 days. If the receipts are unreadable, only batch updates are disabled (503); the next request retries the read, and the receipt files are left in place.
+
 The platform clone fetches the selected target and fast-forwards when local
 `main` is already contained in it. Otherwise it compares the final local and
 upstream trees once, records the reconciled tree as one local commit on the
@@ -205,7 +207,7 @@ and any newly added runtime module stay image-owned.
 | **Mini-apps** (`/data/apps/<slug>`) | `.git` per app (installed apps; agent-built bespoke apps have no upstream to track) | yes — whole source tree on `upstream`, single-parent replay, so **multi-file apps update cleanly** | `backend/app/app_git.py` + `install.py` |
 | **Platform** (`/data/platform` — backend *and* frontend) | `.git` | yes — clone-native `git fetch origin`, then fast-forward or merge the final trees once into an isolated candidate (off-tree conflict handling, import probe with rollback); ancestry availability (`origin/main` not yet an ancestor of local `main`) | `backend/app/platform_update.py` |
 
-Mini-apps use **one** small tree-aware engine (`app_git.py`): `record_upstream` commits the *whole source tree* on `upstream`, `merge_upstream` verdicts a clean-vs-conflict via `git merge-tree`, and a clean apply records the merged tree as a **single-parent** commit on top of `upstream` (linear `A→B→X`). Mini-apps are thin callers of that primitive — they pass their own source tree. The platform (backend + frontend, one served clone) is clone-native instead: it uses `git fetch origin`, a provably lossless fast-forward when possible, and otherwise compares the final trees once rather than replaying historical local commits. Mini-app update discovery is different: the store compares the catalog manifest version against the installed `App.version` (the new release lives in the remote catalog, so a local ancestry check can't see it). There is no per-surface protected-file scaffolding.
+Mini-apps use **one** small tree-aware engine (`app_git.py`): `record_upstream` commits the *whole source tree* on `upstream`, `merge_upstream` verdicts a clean-vs-conflict via `git merge-tree`, and a clean apply records the merged tree as a **single-parent** commit on top of `upstream` (linear `A→B→X`). Mini-apps are thin callers of that primitive — they pass their own source tree. The platform (backend + frontend, one served clone) is clone-native instead: it uses `git fetch origin`, a provably lossless fast-forward when possible, and otherwise compares the final trees once rather than replaying historical local commits. Mini-app update discovery is different: the new release lives in the remote catalog, so a local ancestry check can't see it; `update-check` fetches the candidate commit and compares its package with the recorded `upstream` (see *Update discovery* under the manifest section). There is no per-surface protected-file scaffolding.
 
 ## Backend (`backend/app/`)
 
@@ -241,20 +243,30 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `pending_questions.py` | Shared `PendingQuestion` dataclass for AskUserQuestion interception (split out to break the `questions`↔runner import cycle; the registry itself lives in `questions.py`) |
 | `tool_summaries.py` | Tool-input summary strings (shared by SDK + subprocess paths) |
 | `tool_sources.py` | `normalize_tool_sources()` — normalizes provider web-search results into bounded `{title, url, snippet}` metadata stored on WebSearch blocks and rendered once in the message-level Sources row; an iterative count/depth budget and HTTP(S)-only URL gate keep provider payload cost fixed before SSE or persistence |
-| `restart_util.py` | `restart_this_worker()` — arms a daemon SIGKILL fallback, then SIGTERMs its own pid; shared by `/api/admin/restart` and `/api/platform/restart` so the two restart paths can't drift. Pairs with uvicorn's `--timeout-graceful-shutdown 10` (entrypoint.sh) — without a bound, an open chat SSE stream held graceful shutdown open forever and the container never cycled (6ac51b0) |
+| `restart_util.py` | `restart_this_worker()` — arms a daemon SIGKILL fallback, drains, then publishes the restart request the root-owned poller accepts (an unpublishable request ends the boot with SIGKILL instead); shared by `/api/admin/restart` and `/api/platform/restart` so the two restart paths can't drift. Pairs with uvicorn's `--timeout-graceful-shutdown 10` (entrypoint.sh) — without a bound, an open chat SSE stream held graceful shutdown open forever and the container never cycled (6ac51b0) |
 
 ### Mini-apps, storage, files
 
 | File | Role |
 |------|------|
 | `install.py` | Atomic install + update lifecycle for mini-apps from a manifest |
+| `pending_update.py` | A Store update parked on a conflict: its receipt under the app's `.git`, the resolver's private checkout beside it, and clearing both once the resolution is installed |
+| `app_skills.py` | Shared skills an app's manifest declares: the post-install sync into `/data/shared/skills` with its ownership sidecar, and deactivate/restore/purge across uninstall and recovery |
+| `git_transfers.py` | Git clones and fetches into private staging on their own small pool, outside any app lock; one shared transfer per commit; `OriginMismatch` refuses a source that is not the app's origin |
+| `app_update_batches.py` | Server-owned reviewed update batches: durable per-batch receipts, concurrent entries through the single-update path, restart settlement from app rows |
 | `app_git.py` | Per-app git repo (`/data/apps/<slug>/.git`): pristine `upstream` history + a local working branch |
 | `app_apply.py` | Explicitly validates, commits, compiles, and publishes one coherent mini-app source revision |
 | `storage_io.py` | Filesystem helpers for per-app + shared storage; lives apart from `routes/storage.py` so `install.py` can reuse it. Also owns `etag_matches()`, the If-Match CAS compare — RFC 9110-correct (wildcard, weak tags, multi-value) plus deliberate tolerance for a proxy content-encoding suffix (Caddy `encode` rewrites `"<tok>"` to `"<tok>-gzip"`; a strict compare would 412 every compressible CAS write) |
+| `storage_response.py` | Mutable-file responses pin an opened inode through streaming, so content, length and version headers stay consistent across atomic replacements. Linux descriptor aliases retain Starlette's bounded reads and byte-range support; offloaded path-send is disabled so descriptor lifetime stays with the response. |
+| `streaming.py` | `ClosingStreamingResponse`: closes a server-sent event generator as soon as ASGI abandons a send, so a dropped reader's resources go promptly (system notify and update-batch progress streams) |
 | `fs_locks.py` | In-process async locks serializing storage-tree / source-tree mutations against app uninstall |
 | `app_compile_contract.py` | Canonical self-contained mini-app compiler contract, dependency list, and runtime ABI |
 | `app_runtime_inject.js` | React + `mobius-runtime` bridge injected into every compiled app bundle |
+| `agent_roles.py` | App agent access (`agent` in the manifest: `scope`, `allow_tools`, `reason`, and for Admin the owner `connections` its chats may use): Tools, Read and Edit agents run whole in a kernel-locked room (`scripts/mobius_fence.py`: Landlock walls plus a seccomp connect guard) with a run-bound agent key whose default-deny allow-list (`AgentKeyScope`) admits only the gateway, the app's own storage by scope, and the routes of declared tools; Admin and undeclared apps keep full access |
+| `agent_gateway.py` | The Agent Gateway (`/api/agent-gateway`): a confined agent's only way to its model; serves only the run provider's model endpoints, drops provider-run tools the app did not declare, and adds the owner's login outside the room |
 | `app_services.py` | Bounded JSON request/response execution for reviewed app-owned server policy; binds every invocation to the accepted immutable runtime and a short-lived app token |
+| `commit_watch.py` | Calls back after a committed session write touches watched tables; drives `access_signal` and `public_service_index` without polling |
+| `public_service_index.py` | In-process snapshot of which ids name a public app service, with each one's rate bucket and allowance, so the anonymous door counts and refuses callers without a query per request; committed app or alias changes discard it |
 | `runtime_types.py` | Shared runtime type definitions |
 | `net_utils.py` | SSRF-safe URL validation shared by the install fetcher and the proxy |
 | `resource_access.py` | Resource-access helpers, incl. `live_app` / `live_app_or_404` (tombstone-aware app resolution) |
@@ -270,6 +282,28 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `self_reminders.py` | Agent self-scheduling: append-only store of relational check-ins |
 | `theme.py` | Theme CSS management and HTML injection |
 | `push.py` | VAPID key management and Web Push delivery |
+| `push_relay.py` | Native push to the mobile app via the mobius.you relay (through the identity broker) |
+
+### Identity app Railway read extensions
+
+Installed Identity apps may use additive read opt-ins; without them the existing
+response shapes remain unchanged for independently deployed strict clients.
+`GET /api/identity/railway?dashboard=1` adds `dashboard_url` in available,
+signed-out, reconnect, and unavailable states. It is the validated configured
+account origin (the SSO issuer on managed installations) plus `/dashboard`, not
+an upstream or request-supplied destination. Reading it never probes a protected
+mutation. Deployment creation, deletion, resizing, recovery and Railway
+disconnection remain account-dashboard actions, behind the owner's sign-in.
+
+`GET /api/identity/railway/deployments/<id>/metrics?cost=1` forwards `cost=1`
+through both the managed broker and linked-account bridge. Its optional `cost`
+contains only display strings: `heading` (at most 200 characters), `note` (360),
+and `percent` (40). The bridge validates those fields and projects away any
+other cost fields; it never exposes raw billing data. Runtime, CPU, memory,
+volume and network keep their existing exact contracts. An older account
+service may omit cost even when requested; absence is unknown, not zero. The
+managed broker admits only the canonical GET metrics query `cost=1` and rejects
+other, duplicate or noncanonical query forms (route epoch 11).
 
 ### Recovery boundary
 
@@ -323,6 +357,7 @@ not part of the baked boot infrastructure.
 | `chat_log_redaction.py` | Server-side structural redaction for the gated chat-log read API |
 | `chat_media.py` | One-way startup migration that moves old chat images and stored URLs onto the canonical `/media/` path |
 | `http_caching.py` | Range/206 hardening for revalidating `FileResponse`s |
+| `settled.py` | Thread work a cancelled caller must wait out. Under a lock, each thread call uses `run_settled`, so a cancel lands at the next call and never starts a new step, such as a public GitHub write. A whole section is settled only where an in-process rollback must run (App Apply, the tombstone purge). A plain `asyncio.to_thread` is allowed only for a read, marked `# unsettled: read-only (<reason>)`. `test_settled.py` lints direct calls in lock blocks; the markers are reviewed claims |
 | `timeutil.py` | `now_naive_utc()` + `SOFT_DELETE_TTL`; SQLite stores naive datetimes (mixing aware/naive `TypeError`s on compare) |
 | `presence.py` | Chat-broadcast presence (`has_watchers(chat_id)`) — `push.notify_owner` uses it to skip a push when a live SSE subscriber is already watching |
 | `questions.py` | The AskUserQuestion pending-future registry + lifecycle (`_pending` dict; `register`/`deliver_answer`/`get`/`claim`/`claim_if`/`cancel`) — both SDK runners insert into it, `POST /messages` resolves, Stop cancels |
@@ -335,6 +370,7 @@ Each module exposes a `router`; registration is in `routes/__init__.py`.
 |------|------|
 | `auth.py` | Setup, login, CLI provider auth (`/api/auth/provider/*`) — Claude via self-managed PKCE OAuth, Codex via a `codex login --device-auth` subprocess |
 | `apps.py` | Mini-app registry CRUD, `/module` and `/frame` serving (ETag revalidation), `POST /{id}/publish` (site snapshot → `/sites/<token>/`), and `DELETE /{id}/data` — wipe an app's runtime storage keeping it installed (no tombstone/recovery window; takes only the innermost `app_storage_lock`, liveness re-checked under it) |
+| `app_update_batches.py` | `POST/GET /api/apps/update-batches`, `GET /{id}` and its `/{id}/events` SSE progress stream (owner or a `manage_apps` app; admission needs non-delegated control) |
 | `chat.py` | `POST /api/chat/stop` — interrupts the agent turn |
 | `chats.py` | Chat CRUD + reversible soft-delete with recovery; the chat-load serializer drops tool outputs >4KB to an `output_truncated`/`output_full_len` marker (read-side only — the stored message keeps the full text; blocks ≤4KB or without a message `ts` stay inline), lazy-fetched by `ToolBlock` on expand via `GET /{id}/tool-output?ts=&i=`; also `GET /{id}/agent-context` — read-only inspection of the assembled prompt (system prompt + injected memory / app-context / compaction blocks) |
 | `chats_stream.py` | `POST /messages` (starts a turn, returns 202) + `GET /stream` (SSE) |
@@ -352,8 +388,8 @@ Each module exposes a `router`; registration is in `routes/__init__.py`.
 | `platform.py` | Owner-gated platform self-update: `GET /api/platform/status`, `POST /apply`, `POST /restart` (drives Settings → Updates; thin caller of `platform_update.py`) |
 | `notify.py` | System-event notifications to active broadcasts |
 | `notifications.py` | Push notification sending + history |
-| `push.py` | Web Push subscription management |
-| `theme.py` | `GET /api/theme` — effective theme CSS + bg with default fallback |
+| `push.py` | Web Push subscriptions and native push devices |
+| `theme.py` | `GET /api/theme` — effective theme CSS + bg with default fallback, plus the light/dark switch preview; `POST /api/theme/mode` — the switch |
 | `settings.py` | Owner-level configuration |
 | `github.py` | GitHub connect status + read-only REST/GraphQL passthrough for in-product upstream contributions (pairs with `github_auth.py` + the `contributing.md` skill) |
 | `self_reminders.py` | Agent self-scheduling endpoints |
@@ -429,27 +465,35 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 
 ### Desktop density and coordinate spaces
 
-Desktop web (the `min-width: 1024px` shell) intentionally uses document-level
-`zoom: 0.9`; narrower layouts stay at `1`. Scaling the whole interface is both
-more complete and easier to maintain than hundreds of component-specific font,
-spacing, hit-area, and pane overrides.
+Desktop web (the `min-width: 1024px` shell) is denser than phones: every
+length reads at 0.9 of its phone size. That density is generated at build time,
+not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
+follows each CSS rule that sets px or rem lengths with a desktop copy: the
+rule's declarations from the first scaled one onwards, in order (so a later
+refinement such as `border-top: 0` after `border:` still wins), with px scaled
+by 0.9 and rounded to whole pixels (box sizes to even pixels so centred glyphs
+stay centred; hairlines never drop below 1px) and rem kept rem-relative through
+CSS `round()`, so the reader's browser font size still applies. Text and edges
+land on whole pixels and render as crisply as other desktop apps, where the old
+`zoom: 0.9` painted fractional sizes. Rules desktop never matches (max-width
+below 1024px) and keyframes are left alone; touch-only rules are scaled too, so
+a landscape iPad matches the old zoom. rem custom properties scale unrounded
+(Tailwind multiplies `--spacing` before use, and `round()` would break them in
+older browsers).
 
-Author zoom creates one boundary. Painted pointer/touch coordinates, DOMRects,
-and VisualViewport measurements are in **client space**; element client/offset/
-scroll dimensions and CSS lengths are in unscaled **layout space**. Custom JavaScript
-that crosses this boundary uses `frontend/src/lib/layoutSpace.js`: capture the
-owning space once, convert layout geometry once, then keep models and writes in
-layout space. Gesture slop, swipe, and dismiss thresholds intentionally remain
-physical client pixels so density does not change how far a finger must travel.
+The copies are gated on the `mobius-desktop-density` class on `<html>` through
+a zero-specificity `:where()`, and only the shell sets that class, so login,
+setup, embedded chats and standalone or shared pages keep native sizes, as
+they did when the zoom lived in `Shell.css`. The factor, breakpoint and class
+live in `frontend/src/lib/desktopDensity.js`; the few desktop sizes owned by
+JavaScript use it too (sidebar widths in `useDesktopSidebar.js`, pane tiers and
+minimum pane sizes in `paneModel.js`). Icon sizes given as JSX attributes are
+not scaled.
 
-Do not replace the root zoom with `transform: scale(...)`: transforms do not
-relayout the viewport and reintroduce gutters, clipping, and hit-test problems.
-Do not pass shell density into mini-app frames; the browser maps a scaled host
-frame into each app's native document. `currentCSSZoom` is preferred, with
-the document root's computed zoom as the older-browser fallback. The document
-root uses offset geometry because its client dimensions can remain painted-size
-under author zoom. Layout-space unit tests and the desktop-density browser test
-protect this policy.
+Mini-app frames are not scaled: apps render at their own native size.
+`frontend/src/lib/layoutSpace.js` still converts client and layout space when a
+document zoom is present (browser or embedder zoom), so custom geometry code
+keeps using it rather than assuming the two spaces match.
 
 ### Top-level components (`frontend/src/components/`)
 
@@ -487,9 +531,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | `CompactionCard.jsx` | Compaction summary affordance |
 | `Attachments.jsx` | File/image attachment previews |
 | `ConnectionStatus.jsx` | SSE reconnection indicator |
-| `ManageModelsModal.jsx` | Model management modal |
 | `streamReducers.js` | Stream-event reducers |
-| `resolveStopResend.js` | Stop → collapse-queue → re-send logic |
 | `chatRuntimeState.js` | Pure queue/stream branch helpers (`canFastForwardQueue`, referenced by the steer contract below) |
 | `streamPromotion.js` | Pure helpers sealing live stream items into the exact identity-owned durable assistant row on promote/steer (`promoteAssistantStream`, `streamItemsHaveRenderableContent`) — ChatView owns *when* promotion happens, this owns *how* |
 | `streamSnapshotCache.js` | Versioned `sessionStorage` cache of the visible streaming items plus their assistant-message identity (the R4 leave-and-return restore) |
@@ -499,7 +541,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | `usePaginationLifecycle.js` | Commit-boundary fence for asynchronous older-history requests and delayed follow-up frames |
 | `useVoiceInput.js` | Web Speech API with Android-Chrome workarounds |
 | `useFileUpload.js` | File-upload state + API calls |
-| `hooks/usePendingQueue.js` | Owns the pending-queue state + all its mutations (optimistic vs server-confirmed `serverTs` rows); its `pendingMessagesRef` is what `handleStop` snapshots and the steer/fast-forward gate reads |
+| `hooks/usePendingQueue.js` | Owns the pending-queue state + all its mutations (optimistic vs server-confirmed `serverTs` rows); its `pendingMessagesRef` is what doSend and the steer/fast-forward gate read |
 | `hooks/useBridgePartial.js` | One-shot mount-time decision: REPLACE the kept partial of an in-flight turn on first promote vs APPEND a new assistant message (ts-keyed, not role-keyed) |
 | `markdown/` | `BlockRenderer.jsx`, `blocks.jsx`, `InlineContent.jsx`, `ImageLightbox.jsx`, `highlight.js` (lazy highlight.js), `math.js` (KaTeX) |
 
@@ -513,6 +555,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | `useOnlineStatus.js` | Connectivity verdict (page-side `/api/health` probe; feeds SW connectivity) |
 | `useProviderAuthStatus.js` | Provider auth status polling |
 | `usePushSubscription.js` | Web Push subscription after login |
+| `useNativePush.js` | Registers native push in the Möbius mobile app on load |
 | `queries.js` | TanStack Query setup + query definitions |
 
 ### App runtime, service worker, libs
@@ -546,12 +589,12 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | Change offline / SW behavior | `frontend/src/sw.js` + `frontend/src/sw-cache-policy.js` (read *Service worker + offline* below first) |
 | Change the in-product agent's instructions | `skill/core.md` (constitution) or `backend/scripts/seed-skills/*.md` (per-task skills) — see below |
 | Add/install a skill | Ecosystem installs go through `POST /api/skills/install` (`routes/skills.py`; the Skills app + `finding-skills.md` seed drive it); platform skills live in `backend/scripts/seed-skills/` and advance at server start from their recorded `.seed-skills.json` baseline, while local changes stay in place for review; the index (`skills-index.md`) is generated — never hand-edit it |
-| Change a bootstrap app (Store / Skills / Memory / Reflection / Integrations / Möbius · You) | Change its catalog repository (`mobius-os/app-<slug>`). `backend/app/bootstrap.py` installs the canonical manifest on first boot; afterward the app is an ordinary owner-editable app under `/data/apps/<slug>` |
+| Change a bootstrap app (Store / Skills / Memory / Reflection / Integrations / Social) | Change its catalog repository (`mobius-os/app-<slug>`). `backend/app/bootstrap.py` installs the canonical manifest on first boot; afterward the app is an ordinary owner-editable app under `/data/apps/<slug>` |
 | Theme CSS / tokens | `backend/app/theme.py` + `routes/theme.py` + `frontend/src/hooks/useTheme.js` |
 
 ## In-product agent context — three layers
 
-The in-product agent is a first-class reader of this code, and its behavior has three layers. (1) **Base constitution** — the live platform checkout's `skill/core.md`; `chat._read_skill_text()` caches only this tracked platform text for the process lifetime, so edits and platform updates take effect after a server restart. `/app/skill/core.md` is only the image-baked degraded-boot fallback when the live checkout is unavailable. (2) **Installed-app contributions** — any app's manifest may declare one root-level `system_prompt` markdown file; install review is the consent. When a chat starts its first turn, live (`deleted_at IS NULL`) app fragments are composed in stable id order with its effective base constitution and stored as one content-addressed prompt snapshot. Every later turn, provider switch, and compaction uses those exact bytes. Install, update, and uninstall affect chats started afterwards, while an existing chat keeps the prompt it began with. (3) **On-demand skills** — `/data/shared/skills/*.md`; platform skills reconcile against `.seed-skills.json` at server start, preserving local changes, while app-owned skills arrive through manifests and are deactivated/restored with their owner app. Independently of optional apps, every chat maintains its name, a short `## Summary`, and a cumulative `## Digest` under `/data/shared/memory/chats/<id>/index.md`. New sessions receive only recent descriptions + Summaries. The working agent writes that note through its run-bound `checkpoint_chat` tool; there is no turn-end summarizer. Compaction prefers the chat's cumulative Digest. The optional Memory app owns graph instructions, its skill, reader, seeds, builder, Git publisher, and retrieval telemetry; no router/fact note is injected. Uninstall changes future chat prompts and removes the skill/jobs while leaving existing prompt snapshots and core chat summaries intact.
+The in-product agent is a first-class reader of this code, and its behavior has three layers. (1) **Base constitution** — the live platform checkout's `skill/core.md`; `chat._read_skill_text()` caches only this tracked platform text for the process lifetime, so edits and platform updates take effect after a server restart. `/app/skill/core.md` is only the image-baked degraded-boot fallback when the live checkout is unavailable. (2) **Installed-app contributions** — any app's manifest may declare one root-level `system_prompt` markdown file; install review is the consent. When a chat starts its first turn, live (`deleted_at IS NULL`) app fragments are composed in stable id order with its effective base constitution and stored as one content-addressed prompt snapshot. Each fragment is read from the app's applied revision (`source_commit`), not from the live fragment file in its worktree, so an unapplied or half-written edit changes no prompt. Every later turn, provider switch, and compaction uses those exact bytes. Install, update, explicit Apply, and uninstall affect chats started afterwards, while an existing chat keeps the prompt it began with. (3) **On-demand skills** — `/data/shared/skills/*.md`; platform skills reconcile against `.seed-skills.json` at server start, preserving local changes, while app-owned skills arrive through manifests and are deactivated/restored with their owner app. Independently of optional apps, every chat maintains its name, a short `## Summary`, and a cumulative `## Digest` under `/data/shared/memory/chats/<id>/index.md`. New sessions receive only recent descriptions + Summaries. The working agent writes that note through its run-bound `checkpoint_chat` tool; there is no turn-end summarizer. Compaction prefers the chat's cumulative Digest. The optional Memory app owns graph instructions, its skill, reader, seeds, builder, Git publisher, and retrieval telemetry; no router/fact note is injected. Uninstall changes future chat prompts and removes the skill/jobs while leaving existing prompt snapshots and core chat summaries intact.
 
 Platform skill reconciliation is a server startup step, not part of the source
 updater or the image. The served checkout applies its own
@@ -590,7 +633,7 @@ App and Skills-owned basenames are excluded from platform reconciliation.
 ├── compiled/app-*-<sha256>.js  immutable Rolldown output selected by each App row
 ├── apps/<slug>/index.jsx   agent-editable JSX source (keyed by app slug)
 ├── apps/<slug>/...          per-app runtime data + per-app git repo
-├── app-secrets/<id>/       encrypted app-scoped credentials (outside app repos)
+├── .vault/                 key vault: encrypted keys, grants, app requests (socket-only)
 ├── shared/                 cross-app shared files (theme.css, skills/, memory/)
 ├── shell/                  agent's editable shell copy (src/ + dist/)
 ├── cli-auth/claude/        CLI credentials
@@ -613,7 +656,7 @@ rather than relying on those old conditional statements.
 **Layers + where they live:** core platform = `/data/platform`, a git repo whose
 backend is served from `backend/` and frontend from `frontend/dist`; mini-apps
 (`/data/apps/<slug>`, each a git repo); baked boot infrastructure in the image;
-Runtime trees are gitignored (db, compiled, app-secrets, cli-auth).
+Runtime trees are gitignored (db, compiled, .vault, cli-auth).
 
 **Updates** flow through git. `backend/app/platform_update.py` is clone-native:
 `/data/platform` is a real `git clone` of the canonical repo, so an update
@@ -641,9 +684,12 @@ stamp `entrypoint.sh` writes at boot), `platform_sha`, `platform_dirty`,
 (it also hard-blocks deploying a checkout strictly BEHIND
 `origin/main`).
 
-**Bootstrap apps (Store, Skills, Memory, Reflection, Integrations, and Möbius ·
-You)** install from their canonical catalog manifests through
-`backend/app/bootstrap.py` on first boot. These are recovery or management
+**Bootstrap apps (Store, Skills, Memory, Reflection, Integrations, and Social)**
+install from their canonical catalog manifests through
+`backend/app/bootstrap.py` on first boot. New deployments no longer install
+Möbius · You: the Möbius account and models live in Settings; the built-in
+provider discovers its catalogue through the service, and an existing copy is
+an ordinary app. These are recovery or management
 surfaces; domain apps are installed explicitly rather than named in platform
 boot policy. Each becomes an ordinary owner-editable app under
 `/data/apps/<slug>` and follows the same update and divergence rules as any
@@ -1027,7 +1073,7 @@ path means routing it through the same entries rather than inventing another rul
 | Event | Before | After | Scroll write |
 |---|---|---|---|
 | First direct/queued/steered user row becomes visible | any | `PIN_USER_MSG` | New row to top |
-| Later send submitted at the physical autoscroll tail (mode may be one frame stale) | any | `PIN_USER_MSG` | New row to top |
+| Later send submitted at the physical autoscroll tail (mode may be one frame stale; a follower still where `FOLLOW_BOTTOM` last wrote counts before layout follows newly committed output) | any | `PIN_USER_MSG` | New row to top |
 | Later send submitted anywhere else | hold or stale follow | `ANCHOR_AT`/existing hold | None |
 | Reader reaches or explicitly swipes toward physical bottom | any | `FOLLOW_BOTTOM` | User-owned; follow the one physical tail, including remaining reservation |
 | Composer press or edit begins at physical bottom | any hold | `FOLLOW_BOTTOM` | No immediate write; the next owned layout follows the existing physical tail |
@@ -1144,9 +1190,16 @@ recovery. The platform process then publishes an intent and restart request; it
 does not terminate itself on the normal path.
 
 The frozen root-owned entrypoint poller validates and consumes the request,
-records its one-shot nonce in `/data/.restart-ledger`, and only then terminates
-pid 1. At the very start of the next entrypoint invocation, the ledger binds
-that accepted nonce to the new `MOBIUS_BOOT_ID`. The app only continues a
+records its one-shot nonce in `/data/.restart-ledger`, and only then asks the
+image's container supervisor (`backend/runtime/container_supervisor.py`) to end
+the boot and rerun the entrypoint inside the same container. If the worker
+cannot publish its request at all, it ends its boot as a failure (SIGKILL, exit
+137), so the host's restart policy replaces the container. Because an in-app
+Restart keeps the container, root-made changes outside `/data` (for example
+under `/etc`, `/usr` or `/app`) survive it on every host, as they already did
+under Docker's own restart; only a container replacement (a redeploy or image
+update) resets them. At the very start of the next entrypoint invocation, the
+ledger binds that accepted nonce to the new `MOBIUS_BOOT_ID`. The app only continues a
 restart park when the root-owned boot acknowledgement matches the nonce on the
 latest exact DB run and the restart policy is on. At startup, the same
 authorization converts matching stranded `running` rows into due restart parks
@@ -1232,9 +1285,104 @@ saved card, or genuine automatic wake. The existing writer/continuation runner
 admits one bounded settlement pass after a clean unhanded ending; another such
 ending records a visible technical recovery failure, not a fabricated outcome.
 No separate Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
-Goal labels derive only from that Goal's cards, Waits, helpers and eligible parks;
+Settlement and Goal labels share `chat_handoffs.goal_handoffs`: typed records
+for that exact Goal's cards, Waits, self-resuming helpers, claim dependencies,
+and eligible parks. A viable pending claim follow or owed automatic outcome
+prevents settlement; a missing or failed source is manual recovery, not a
+healthy handoff. The Goal presentation names the source chat and condition
+without implying a polling deadline;
 chat-wide handoff guards conflicting actions without borrowing another task's
 question. Retired revision-budget columns remain inert historical schema.
+
+
+Claim follows are `GoalDependency` rows, separate from observable/timed Waits.
+A collision or approval de-duplication registers the exact open top-level Goal
+against the claim's **acquisition UUID**, atomically with the ownership decision.
+Transfers retain that UUID; release then reacquisition gets a new UUID. Helpers,
+Goal-less callers, self-follows and direct A↔B cycles receive explicit no-follow
+results. Transfer checks existing subscribers too and rolls back if the former
+open Goal cannot retain its follow. The policy is 64 outstanding claim follows
+per Goal, independent of the eight-Wait cap. Longer cycles are not forbidden by
+admission; a detected chain of stalled sources is recovery, not promised progress.
+Graph mutation holds the tenant fence and refreshes acquisition ownership before
+checking any edge, including an existing follow. A former follower becoming the
+executor is suppressed by exact Goal, not by chat and not withdrawn: other
+Goals in that chat remain subscribed. A valid round-trip transfer can restore
+its pending follow after quota and cycle checks. Withdrawn or settled rows never
+revive this way. Same-chat Goal ownership rebinds use this same transition,
+so changing physical executors cannot strand a previously suppressed Goal.
+Attaching a Goal to a Goal-less physical attempt atomically adopts only its
+open Goal-less acquisitions, under the same graph fence and cycle checks,
+whether the Goal is new or an existing intent being explicitly resumed.
+The same transaction adopts this attempt's unowned helpers and live ordinary
+Waits, so execution, liveness and result admission share one ownership truth.
+Wait declaration fences and refreshes its exact creating run's snapshot, so
+concurrent attachment cannot miss a newly committed handoff.
+Older attempts, disposed Wait results and card-owned activation keep their
+saved identities. Source diagnostics stay in the stored dependency outcome;
+follower notices and summaries exclude that operator-only evidence.
+Earlier attempts' claims do not become Goal-owned merely by sharing a chat or
+causal root; an explicit refresh of the exact work key can adopt them.
+Replacing a completed Goal in the same physical turn also requires explicit
+claim refresh. A stamped source stall retains bounded structured evidence of
+the claim, owner run/Goal/root, latest chat attempt and native handoffs observed,
+never transcript content or an inferred "newest Goal" owner.
+
+`goal_dependency_sources` owns registration and immutable source outcomes. Finish,
+release, Goal hold/end and chat deletion stamp subscribed outcomes in the same
+transaction as the source transition. A failed or clean-ended source without an
+exact-Goal native continuation produces factual `owner_not_progressing`, never
+automatic takeover. Another Goal's run or card is not proof of source liveness.
+Native progress ownership is shared with `goal_handoffs`, including accepted
+exact-Goal queued continuations between answer commit and run admission. Source
+nonviability reconciliation is a writer command serialized with those queue/run
+transitions, not a foreign-session snapshot or a cross-chat asyncio lock.
+`goal_dependencies` owns selection and delivery through the existing continuation
+queue, writer and supervisor. Scheduling is not receipt: only successful provider
+execution of the exact waiting Goal acknowledges its admitted result set. Held
+Goals retain results without reopening; terminal Goals retire them; dependent
+chat deletion withdraws them even if the chat is restored. Exhausted/ambiguous
+carriers surface manual recovery; there is no unlimited retry or new runner.
+
+Migration 0090 creates the dependency schema and claim acquisition identities.
+It performs **no legacy interest backfill**, even for apparently running sources
+or saved cards. A persisted running marker is not proof of a live executor after
+startup recovery. Every `AgentWorkInterest` stays unchanged in the old table as
+non-waking audit history; only a new follow creates a `GoalDependency`. This
+avoids inventing acquisition identity, receipt or wake authority for old work.
+Runtime follows and chat retention never read or write that table. The original
+schema is retained: audit rows have no retention guarantee after their chat is
+hard-purged. The existing chat FK may cascade-delete them; with FK enforcement
+off they may remain as inert historical provenance. Nothing reads those rows or
+relies on their presence after purge. No audit-table rebuild or destructive
+migration is applied. Completion and release send no follower peer
+notice and use no notification latch: immutable dependency outcomes drive
+exact-Goal delivery. The retry-safe claim notice and `notification_revision`
+remain solely for prompt transfer/revocation interrupts to the former executor.
+A separate `transfer_notice_revision` preserves the transfer event identity when
+completion or release advances the claim revision before its interrupt is sent.
+Ordinary peer messages and ambiguous historical messages remain intact.
+
+The same exact dependency projection supplies drawer, runtime and Goal details.
+Deliberate holds use a distinct quiet square; a stalled work source never promises
+an automatic dependency wake. Source cards and the Goal owning a live acquisition
+show deduplicated, owner-only `needed_by` chat backlinks in their existing details.
+These are read-side context, not requests, notifications or new attention.
+Exact-chat embeds receive only dependency facts already saved in their own chat,
+without foreign-chat enrichment or navigation IDs (including nested outcomes).
+Settled dependencies use Waiting's clock and typed outcome in transcript history,
+anchored only to a visible segment of the exact receiving or declaring run.
+Retiring an unresolved subscription retains safe source identity without inventing
+a source result or receiving-run receipt. The owner can **Stop following** one
+pending or owed dependency in expanded Goal details. Its authenticated route
+submits `WithdrawGoalDependency`: the writer preserves any saved outcome, stamps
+`withdrawn`, removes only its queued notices and invalidates its unentered
+carrier. Already-entered work is not stopped, but cannot receipt that withdrawn
+edge. Source cards/claims, other follows and the open/held Goal are unchanged;
+with no handoff left, ordinary settlement or Resume remains accountable.
+Repeat registration and transfers never re-arm a withdrawn edge. The bounded unfinished-settlement error
+code remains durable, but reads as calm recovery with explicit Resume rather than
+an alarm; unrelated execution failures retain their failure presentation.
 
 Persisted plans use the same task validation as plan writes. An unreadable
 plan keeps its Goal open, cannot authorize completion, and can be repaired
@@ -1256,8 +1404,8 @@ No model summarizer, delta cache, extra focus record,
 or duplicate copy of the incoming message is involved. Agents continue working
 in their current run rather than ending turns to refresh context. Task additions and updates operate on the existing record. Completion
 is an explicit revision-checked operation with verification evidence and no
-unfinished tasks or running helpers. It takes delivery of the Goal's fired
-Waits so they do not wake a finished Goal; an open card or armed Wait does not
+unfinished tasks or running helpers. It retires the Goal's fired
+Waits without claiming provider receipt, so they do not wake a finished Goal; an open card or armed Wait does not
 block it. A green plan alone is not completion.
 
 Workspace `AgentWorkClaim` rows are narrower: they serialize one shared action
@@ -1332,8 +1480,9 @@ that is data compatibility, not a second delivery mechanism.
 (ignoring whitespace) is unmet, and other unsuccessful results or a 120-second
 timeout fail the check. At the deadline, the final check still runs: met wins,
 broken reports failed, and only still-unmet expires. Timer due means met.
-Cancellation applies to armed waits and creates no wake. Every committed check
-outcome emits `chat_wait_changed`, independently of continuation admission.
+Cancellation disarms an armed monitor or withdraws future delivery of an owed result;
+neither creates a wake. Every committed check outcome emits `chat_wait_changed`,
+independently of continuation admission.
 
 The sweep bounds concurrent checks, delivers existing terminal receipts first,
 then admits newly terminal results as their checks finish. It serializes wake
@@ -1344,9 +1493,26 @@ admission, and process-group cleanup uses the session leader PID even after the
 shell has exited while children still hold output pipes.
 
 A terminal result has one deterministic message/run identity. Its delivery
-latch advances only after provider-task admission or proven adoption by a later
-completed owner turn, never merely after queue persistence. Fresh programmatic
-continuations share `programmatic_start_blocked`: saved Q&A/sealed input, usage
+receipt advances only after a successful provider call on the exact Goal's
+receiving run, never merely after admission or queue persistence. Unowned Waits
+retain chat-wide delivery. Selection, writer admission and acknowledgement all
+check the receiving run's Goal; admission freezes the carried IDs in
+`ChatRun.admitted_wait_results_json`, and `received_run_id` records the successful
+carrier. Success cannot receipt a result that fired after its prompt snapshot.
+The activation exception retains its earlier scheduling receipt (`scheduled`).
+New ordinary dispositions distinguish `delivered`, `retired_by_goal_outcome`,
+`withdrawn` and `withdrawn_after_attempt`; old ambiguous timestamps become
+`legacy_consumed`, with no fabricated receiving run and no historical wake storm. A Goal-owned carrier
+superseded before proven provider entry uses the existing single retry identity
+only with writer-stamped `owner_superseded_by_run_id` evidence;
+an unrelated turn cannot adopt its result. Stop/hold still blocks that wake.
+Delivery and recovery presentation select the same bounded carrier. After that
+retry fails, is interrupted, or completes without a successful receipt, the result
+stays owed for the Goal's next authorized turn and presents manual recovery,
+never another automatic replay.
+A crash after provider execution but before acknowledgement remains ambiguous:
+results stay owed, not proof of exactly-once model execution or external effects.
+Fresh programmatic continuations share `programmatic_start_blocked`: saved Q&A/sealed input, usage
 parks, and manual restart holds retain authority. Exact already-committed,
 empty continuations remain attachable; ambiguous partial execution is not
 blindly replayed. Legacy source-less Wait rows and stored `auto_continuation`
@@ -1357,13 +1523,47 @@ Goal completed. A warning means a failed check or unmet deadline, not necessaril
 failure of the external work. Goal recovery uses the declaring run and will not
 restore a stopped/dismissed Goal. The wait itself is independent: chat Stop ends
 a turn/questions/consumer but does not cancel armed monitors. Deletion cancels
-armed monitors. A remaining product decision is whether Stop should also dismiss
-terminal, queued wait results: currently their undelivered row can requeue a
-notice cleared by Stop, and the wait cancel action accepts only armed rows.
-Do not broaden Stop silently while cleaning up the implementation.
+armed monitors. For Goal-less waits, the existing undelivered row can still
+requeue a notice cleared by Stop; Goal-owned results remain blocked by their
+Goal's hold. The ordinary Wait cancel action withdraws armed monitors and
+fired-but-unreceived follow-ups through the chat writer, ordered with provider
+admission and success receipts. It returns `withdrawn` before any attempt, or
+`withdrawn_after_attempt` when every admitting attempt has ended without a
+successful receipt, including resolved provider-limit pauses (`parked_notified`).
+The latter stops future delivery; it never retracts earlier
+provider input or tool effects. A live or unresolved admitting run returns
+`not_withdrawable`; an existing receipt returns `already_delivered`. The read-side
+`can_withdraw` projection shares this eligibility check, but the writer rechecks
+it at mutation. Withdrawal also removes its queued result notices, interrupts
+exact never-admitted Wait carriers, and clears their live-message pointers in
+the same transaction, without stopping unrelated turns. Delivered history stays
+unchanged and Restart-activation Waits
+remain card-owned. Do not broaden Stop silently while cleaning up the
+implementation.
 
-History markers derive from durable wait rows, using assistant timestamps as
-temporary/final anchors; no duplicate outcomes are written into chat messages.
+The ordinary Wait lifecycle remains:
+
+| Event | Armed monitor | Fired, unreceived result |
+| --- | --- | --- |
+| Stop / owner hold | Keeps observing | Kept owed; no automatic Goal reopening |
+| Later owner continuation of that Goal | Unchanged | Eligible for that exact Goal's successful receipt |
+| Explicit Goal outcome | Keeps observing | Retired, not delivered |
+| Stop waiting / Stop follow-up | Withdrawn without a wake | Future delivery withdrawn before admission or after all attempts end; live/unknown attempts must settle first |
+| Chat deletion | Withdrawn in lifecycle transaction | Existing supervisor cancels on observing deletion |
+
+Deletion/restore timing for ordinary results is unchanged: restore before the
+supervisor observes deletion can retain an owed result. Goal-less waits also
+retain their existing Stop behavior. Neither is a new cross-chat dependency
+policy: dependencies share the handoff projection and exact-Goal receipt seam,
+but retain their own source-outcome and withdrawal lifecycle.
+
+History markers derive from durable wait rows, using exact receiving-run identity
+for new receipts and timestamps only for legacy or temporary anchors; no duplicate outcomes are written into chat messages.
+Explicit retirement/withdrawal markers carry their disposition and stay beside
+the declaring answer or another visible answer of their owning Goal, never an
+invented recipient. They cannot become an answer's starting cause. Legacy
+ambiguous receipts and the activation scheduling exception retain their prior
+placement; a page with no visible owning answer omits the non-waking marker.
 This currently scans terminal history and can move a temporary marker to the
 wake's answer. Measure before changing that projection or adding a history index.
 
@@ -1424,10 +1624,10 @@ owns explicit, bounded Claude/Codex delegation from a live chat, including
 provider enable switches, recursion limits and read/write task scope. Installing
 or pausing Subagents therefore does not enable, disable or reconfigure Memory.
 
-### Provider switch (compaction handoff)
+### Provider switch (direct handover)
 
 Sessions are not portable across providers, so switching provider mid-chat uses
-an **incoming-provider handoff**: the composer confirms and POSTs the target
+a **direct handover**: the composer confirms and POSTs the target
 provider, model, effort, and a stable switch id to
 `/chats/{id}/provider-switch`. A successful response is explicitly versioned as
 `provider-switch-v1` and echoes both the switch id and target provider; a generic
@@ -1435,19 +1635,29 @@ provider, model, effort, and a stable switch id to
 remains as a rolling-upgrade bridge for older clients that compact and then
 PATCH the provider.
 
-The incoming provider runs a disposable, tool-free synthesis turn over the complete
-cumulative `## Digest` plus the complete current transcript. Large sources are folded
-through bounded progressive synthesis turns so no middle interval is silently
-omitted. The writer actor then stores that portable brief, changes
+No provider is asked to prepare anything. `direct_handover.py` assembles the
+handover from state Möbius already owns: the chat note's `## Summary` and
+cumulative `## Digest`, then the messages after the digest's verified coverage,
+word for word. A switch therefore takes the same moment whatever the chat's size
+and works while either provider is out of allowance. The handover is bounded: a
+part that does not fit keeps its newest paragraphs and says older ones were left
+out, and the replayed block points at the original messages, so nothing is
+omitted silently. A note without verified coverage contributes its digest beside
+the most recent messages; a chat without a note hands over its most recent
+messages. The writer actor then stores that handover, changes
 provider/settings, clears the outgoing session, and supersedes outgoing
 `parked`/`resume_pending` runs in one conditional transaction; sends, settings
 PATCHes, app-chat PATCHes, and auto-resume share the same per-chat transition lock,
-while a Summary or transcript change invalidates the commit. Provider-switch UI
+while a Digest or transcript change invalidates the commit. Provider-switch UI
 state is keyed by chat outside the keyed `ChatView`, so navigation cannot unlock a
-handoff or lose its idempotent retry id. The brief is replayed into the incoming provider's first
+handoff or lose its idempotent retry id. The handover is replayed into the incoming provider's first
 real turn as a `<compacted_chat>` block, so the new agent continues rather than
 starting cold. Same-provider model swaps skip the handoff because their session
-context is preserved.
+context is preserved. A usage-limit or credits pause offers the switch on its
+card, and the switch row offers the paused turn's own Resume, so interrupted
+work continues on the provider the chat moved to. A session that is lost or
+retired restarts from the same handover (`_build_resumed_context`). `/compact`
+remains the owner's way to have a model condense the context.
 
 ### Staying aligned (enforcement)
 
@@ -1463,18 +1673,22 @@ updating a matching tracked test in the same change.
 
 ## Stop-chat contract
 
-Stop is a two-layer contract: the backend interrupts and clears, while `frontend/src/components/ChatView/ChatView.jsx:handleStop` owns the user-visible collapse-and-resend behavior. On entry, `handleStop` synchronously guards against double clicks, snapshots `pendingQueue.pendingMessagesRef.current`, joins queued text with a single `\n`, dedupes attachments by `name`, bumps `fetchGenRef`, and clears the pending queue before awaiting `/api/chat/stop`. The endpoint `backend/app/routes/chat.py:chat_stop` returns `{"stopped": bool, "cleared_pending_cids": [...]}` from `chat.py:stop_chat` (cleared-set identity is the stable `cid`; `ts` is display metadata), and the frontend runs that through `resolveStopResend()` for both clean-stop and timeout branches: `null`/missing `cleared_pending_cids` falls back to the whole snapshot, `[]` resends nothing, exact matches resend only those queued rows, and an unmatched cleared cid falls back to the whole snapshot rather than dropping work.
+Stop only interrupts the running turn. It never resends or starts the owner's queue: the messages the owner typed stay queued and visible, the composer keeps the owner's draft, and those messages wait for the owner's next send. Two sends release them. An empty Send (`POST /messages` with `continuation: "queue"`, offered as "Send queued messages" on the queue tray, and by Enter in an empty composer, while no turn runs) releases them as owner input of that moment, so they take exactly a typed message's admission: they start now as the same combined turn the queue would drain into, released in the commit that starts it (`PromotePending.owner_send`), so a refused start leaves them held; or, while a turn, restart drain, activation or auto-resuming provider-limit park owns the chat (the rule the typed send shares, `chats_stream._input_must_queue`; the empty Send always waits for such a park, since it only releases the owner's own rows), they rejoin the ordinary queue (`ReleaseHeld`) and drain after that work. When nothing is held any more (another device already sent or cancelled the rows) the empty Send answers `duplicate` rather than an error. Released rows keep their queue order, so a hidden machine row queued ahead of them runs first. A typed message runs alone first, and the held messages drain after that turn, whether the chat was idle or another turn (for example a Wait or helper result) was running. A shared browser guest cannot send the owner's queue (403): it would run as the owner's work, outside the guest's revocable grant, and a guest's typed message never releases the owner's holds.
 
-`backend/app/chat.py:stop_chat_for` is an interrupt primitive, not a queue-drain primitive. It snapshots the generation, calls `bump_run_generation(chat_id)` before killing handles, registers `_clear_after_terminal_generation` when handles exist, clears pending under `chat_queue.get_lock()`, cancels any live `app.questions` pending question, then calls each runner handle's `stop(timeout=2.0)`. If every handle stops it unregisters them and finalizes the broadcast (discarding `_starting`); the stuck run-marker is cleared via the actor only on the no-handles path — active handles hand that clear to `run_chat`'s finally block. If any handle times out it leaves the registry entry and broadcast intact for runner-side teardown and returns `stopped=False` — in that branch the frontend must NOT disconnect or start a second run. Instead, if `resolveStopResend()` returns text, `handleStop` calls `doSend(..., { pin:false })` while `isStreamingRef` is still true, so the message follows the queue path and is re-persisted as pending.
+`backend/app/chat.py:stop_chat_for` snapshots the generation, calls `bump_run_generation(chat_id)` before killing handles, registers `_clear_after_terminal_generation` when handles exist, then settles the queue under `chat_queue.get_lock()` through the writer's `HoldPending`. The owner's rows (`continuations.is_owner_typed`: visible rows not positively marked as another sender's, so rows queued before owner input was stamped count) survive, marked `held`. `AppendPending` marks a visible row the owner, an app or a guest did not send (an agent token's) with `_agent_input`. Stop drops a row an app, a browser guest or an agent queued, a queued helper result (its Delegation row still owes the result) and a retired Goal control; a helper's queued answer and other hidden machine carriers stay queued, unheld, with their own delivery semantics. It then cancels any live `app.questions` pending question and calls each runner handle's `stop(timeout=2.0)`. If every handle stops it unregisters them and finalizes the broadcast (discarding `_starting`); the stuck run-marker is cleared via the actor only on the no-handles path — active handles hand that clear to `run_chat`'s finally block. If any handle times out it leaves the registry entry and broadcast intact for runner-side teardown and returns `stopped=False`, and the frontend keeps the stream attached. The terminal setup-error cleanup (no owner, auth error, unsupported provider) settles the queue the same way.
 
-The generation bump is the key invariant. A dying `_run_chat_impl` rechecks ownership in its terminal path; after Stop it must resolve to `STALE_NO_ACTION` (or the Stop-handoff cleanup), never promote pending or schedule a backend continuation behind the frontend's resend. Do not refetch pending from the server after Stop to rebuild the resend — Stop already cleared the durable queue, so the local snapshot is the only source that preserves text + attachments; and do not resend the full snapshot unconditionally on `stopped:false` — the natural turn-end drain may already have consumed some rows, and `cleared_pending_cids` is the only guard against duplicate follow-up work.
+A held row is never promoted by itself and is not runnable work: `continuations.has_runnable_pending` (any row not held) replaces "the queue is non-empty" wherever that meant work waiting to run (busy and compaction checks, a compaction pause continuing, machine continuations, quiet card closes, the idle-queue sweep's head). `PromotePending` promotes only unheld rows. Holds are released in one way (`continuations.release_holds`, which also stamps the release time as the rows' owner input, so a Goal the Stop paused may resume) from three places, one per owner action: the empty Send that starts now (`PromotePending.owner_send`, atomic with its start), the empty Send that queues behind other work (`ReleaseHeld`), and `PromotePending` starting a row with positive owner proof (`continuations.releases_holds`: an owner-typed row carrying the `_owner_input_at` only the owner's send stamps; a legacy unstamped row is held but never releases), so the held rows drain after that message. Machine continuations (`StartContinuation`, which delivers Wait and Goal-dependency results) and peer steering skip held rows rather than wait behind them; automatic steering of a new owner message does not, so that message queues and releases the holds at its turn. A held row that reaches the transcript (a steer, a promotion) loses its `held` mark. An empty Send restores an archived chat like a typed one. The generation bump remains the key invariant: a dying `_run_chat_impl` rechecks ownership in its terminal path and after Stop resolves to `STALE_NO_ACTION` (or the Stop-handoff cleanup), never promoting pending or scheduling a continuation. By construction no client-side copy of the queue exists to lose or send twice.
+
+`frontend/src/components/ChatView/ChatView.jsx:handleStop` guards against double clicks, bumps `fetchGenRef` (the stream-end refetch is skipped while Stop runs, so older server state cannot overwrite the partial it promotes), posts `/api/chat/stop` and confirms idle through the runtime read, whose `pending_messages` (now `held`) it hydrates. It hydrates the server's queue after a failed Stop too, since the server settles the queue before it interrupts the turn. The tray then says the held rows wait for the owner (true after Stop and after a setup error; with rows queued since, it counts the held ones and says the rest send after the turn), and while no turn runs (`queueAwaitsOwnerSend`) it offers "Send queued messages" (not to a shared-browser guest, whom the server refuses; the guest's tray says the rows wait for the owner); the composer keeps its mic for the owner and guest alike. A held row never stays reserved for a steer a Stop ended: it shows in the tray again. A refused empty Send shows the server's reason and leaves the queue as it was. When a message with owner proof starts (the server's stamp, or a row this device just typed), the client releases its local holds as the server does (`usePendingQueue.promoteManyByCid`), and an accepted empty Send clears them all (`releaseHolds`). The endpoint `backend/app/routes/chat.py:chat_stop` still answers `cleared_pending_cids: []`: an older cached client resends only what that lists, so it never sends the kept queue a second time.
+
+A per-chat Stop also returns `stop_receipt: {chat_id, run_id}` when it ended run `run_id` (every handle stopped, or with no process the run was durably closed) and settled the queue behind it (owner rows held, others dropped); with no running run, `run_id` is the chat's latest idle run (`null` if it never ran). That is all it certifies. Work that runs afterwards, such as a Wait outside a Goal firing, a helper result, or an owner send, starts a different run, so app cancellation binds to `run_id` and treats any later run as newer work. The receipt is `null` for an unconfirmed Stop, the global sweep, a Stop that left the queue runnable (a preserving caller or a failed hold), or a Stop whose run close did not persist. `run_id` is the chat's latest `ChatRun` as read by the writer's `PrepareChatStop` (`ChatStopPrepared`) inside the transition lock, carried out through `chat.py:ChatStopOutcome.receipt`; it is never re-read after the interrupt, since a status read after Stop releases the lock may already name a successor. `ChatStopOutcome` unpacks as `(stopped, receipt)`.
 
 ## Owner questions
 
 Owner questions have one advertised lifecycle: the provider-neutral
-`mobius_control.request_question` tool saves a durable terminal card, ends the
-current provider turn, and starts exactly one continuation when the owner
-answers. Codex turns set `tools.experimental_request_user_input.enabled=false`
+`mobius_control.owner_input` tool records a durable request without ending the
+turn, the turn's end shows it to the owner, and the owner's answer starts
+exactly one continuation. Codex turns set `tools.experimental_request_user_input.enabled=false`
 to exclude the native tool in every collaboration mode; Claude turns disallow
 both `AskUserQuestion` and `request_user_input`. This is a
 capability invariant rather than a prompting preference: agents cannot choose a
@@ -1496,21 +1710,25 @@ Three frontend gates must stay aligned. `AssistantReply.jsx` renders live and sa
 
 ### Saved owner-input pauses
 
-Ordinary choices use `mobius_control.request_question` and
-`POST /api/chats/{id}/question`; approvals use `mobius_control.request_approval`
-and `POST /api/chats/{id}/approval`. Both tools share
-the control server's `owner_approval.py` library and `save_owner_question`
-(`mobius_control_mcp.py call <tool>` is the command-line fallback).
-This is an application decision, not the provider's sandbox-permission or
-clarifying-question protocol. The route uses the active `ChatEventSink` and
-`QuestionCommit` to save an ordinary question with
-`response_mode: "continuation"` before returning a receipt. No SDK future,
-held HTTP request, or new approval table is involved. A same-run, same-payload
-retry has the same question identity; a different open question conflicts.
-The receipt is neither an answer nor consent. Agent guidance makes publishing
-the card the final action: all explanation, preparation and closeout precede
-it; no text or tools follow. The saved marker blocks normal sends and queue
-promotion until owner response or Stop, with no human timeout or idle agent.
+Every agent-authored owner input, ordinary question, approval, restart and secret alike, is
+asked through `mobius_control.owner_input` (`POST /api/chats/{id}/input-requests`;
+`mobius_control_mcp.py call owner_input` is the command-line fallback), which
+records a durable request and never ends the turn (see the request list
+below). This is an application decision, not the provider's sandbox-permission
+or clarifying-question protocol. When the turn ends by itself, the platform
+shows the owner every open request; nothing is added to the transcript. No SDK
+future or held HTTP request is involved. Recording is neither an answer nor
+consent, and no request bars a turn. Platform-authored key-request and vault
+Unlock cards (`POST /api/chats/{id}/key-request`) and shared-project deletion
+confirmation cards retain the saved-card path: the server writes their exact
+scope, their own tap settles them, and saving ends the turn. Those cards, cards saved by an earlier release
+(a lone approval, restart or secure-input card, or an old question card) and a
+native provider question are **barring**: their
+marker blocks normal sends and queue promotion until owner response or Stop,
+with no human timeout or idle agent. A helper's `ask_parent` question and
+these saved cards are the results that still end a turn at a tool boundary
+(Claude's PostToolUse hook, Codex's `POST /api/chats/{id}/turn-end`, the
+sink's recorded receipt or saved key card).
 
 `Finalize` preserves the exact still-open continuation marker.
 `FinishRun` also preserves it except on explicit Stop; neither resurrects a
@@ -1524,7 +1742,43 @@ Both answer paths use `answers_applied` and identity-keyed answer carry.
 Native question futures retain their existing answer/cancel behavior and
 share the same open-card slot as a compatibility path for existing sessions.
 
-Saved options may explicitly set `on_answer: "close"` (default `"resume"`).
+**Owner-input request list** (`owner_input_requests.py`; the contract, the
+per-kind entries, answer paths, Stop behaviour, guarantees and known debt are
+in `OWNER_INPUT_REQUESTS_DESIGN.md`). An agent records what it needs as
+durable rows through the top-level `owner_input` tool without ending its turn.
+When a root run completes with no barring card, the `ShowOwnerRequests` writer
+command stamps each open row's `shown_revision` (pushing only for a revision
+not shown before). The owner's view is a projection of the open, shown rows
+(`owner_requests` on chat detail and `/runtime`, pushed whole as
+`owner_requests_changed`), drawn as one block inside the assistant message
+that ended the turn, above its footer, never saved; it steps aside into a
+folded line for the owner's chat message or a turn the owner did not start,
+and the requests still open return in a fresh block at that turn's end. The owner settles each request on its own by id and the
+revision shown (`POST /api/chats/{id}/input-requests/answers`, `.../{request
+id}/restart`, the sealed submit); one predicate, `offered`, guards every path,
+and each settlement that reaches the agent is one hidden continuation whose
+`owner_answers` (each with the request as asked and the option ids chosen)
+the transcript draws as the answered block, greyed, where it was asked. Only
+the owner settles
+an approval, restart or secret. On an approval and a one-choice question a
+picked option is the whole answer (a pick sent with text or files is refused),
+and a pressed restart reads as restarted once the activation check sees its
+restart happen.
+
+Only `pending_question_id` bars: a key card, a card saved by an earlier
+release, a native provider question; every admission and recovery guard reads
+it alone. Open requests never bar; waiting projections
+(`questions.owner_waiting`, `owner_input_requests.waiting_chat_ids`) read the
+rows, and while a barring card is pending no block is shown.
+
+The settled requests reach the root agent (never helpers) at the next turn
+start; the full open list goes again only where the agent's context lost it
+(a new provider session, a turn after a compaction, and in-turn after a
+compaction through `compaction_context.py`), and an owner message steered
+into a running turn names the open keys.
+
+Options of saved cards (not of requests, whose every answer reaches the agent)
+may explicitly set `on_answer: "close"` (default `"resume"`).
 Every newly saved option receives an immutable ID; the browser sends actual
 selections in `selected_options`, keyed by subquestion ID, alongside the normal
 prompt-keyed `answers`. Free text, including text equal to an option label,
@@ -1556,12 +1810,14 @@ Both transitions use the existing outbox transaction and replay lock. No
 separate failure database or logout lifetime is introduced. The server's queue
 continues to own turn ordering, and each question card owns its answer draft.
 
-Platform restarts use the narrower `mobius_control.request_restart` and
-`POST /api/chats/{id}/restart-request`. The caller supplies no command, commit,
-or option identity. The server derives an immutable action from the relevant
-committed restart-loadable source and adds server-generated option ids to a
-typed card with one **Restart now** action and an ordinary written-response
-path. A selected **Restart now** is an owner action dispatched by the platform,
+Platform restarts are an `owner_input` request of kind `restart`. The caller
+supplies no command, commit, or option identity. When the request is shown,
+the server derives an immutable action from the relevant committed
+restart-loadable source and the current boot into the request's one
+activation wait (`activation-<request id>`, refreshed by later turn ends until
+pressed); the owner gets one **Restart now** button beside an ordinary
+written reply (a card saved by an earlier release keeps its typed card and
+server-generated option id). A pressed **Restart now** is an owner action dispatched by the platform,
 not a synthetic Yes message or a new agent turn. Written feedback atomically
 cancels that card's activation wait and queues a normal continuation without
 granting restart authority. The durable execution claim precedes the side
@@ -1586,10 +1842,15 @@ activation wait; ordinary question,
 secure-input, manual-crash, usage and unrelated wait barriers retain their own
 lifecycle.
 
-Sealed inputs use the same continuation question, with safe `secure_input`
-metadata rendered by `SecureInputCard`. `QuestionCommit` atomically creates a
-private `SavedSecureInput` row containing only command/cwd/action/status, never
-values or a saved agent environment. The helper returns the saved receipt.
+Sealed inputs are an `owner_input` request of kind `secret`, shown with safe
+`secure_input` metadata (on cards saved by an earlier release, on the block,
+rendered by `SecureInputCard`). The request row holds only prompts, labels and
+the pre-authored consumer. The turn end that shows it (on an earlier card,
+`QuestionCommit`) atomically creates a private `SavedSecureInput` row (keyed
+by the request id, or by the card id on an earlier card) containing only
+command/cwd/action/status, never values or a saved agent environment. Values
+go only to `POST /api/secure-inputs/{chat}/{id}/submit`, claimable only while
+the request is offered at the revision the owner filled in.
 `ClaimSecureInput` commits pending → consuming before backend-owned execution;
 values travel solely through RAM/stdin, output is discarded, and execution is
 limited to two minutes. `SettleSecureInput` commits a fixed safe result, answer
@@ -1602,12 +1863,6 @@ existing recovery cadence settle orphan execution claims as outcome-unknown;
 neither ever repeats the consumer. Pending cards survive restart indefinitely;
 submitted values do not. Existing transient requests and explicitly approved
 reveal preserve their live one-use behavior, not a persisted secret path.
-
-Regression coverage: `test_owner_approvals.py` drives the actual control-tool
-dispatch, helper, authenticated route, writer, answer queue, and terminal
-transition. It covers creation retries, save/broadcast failures, immediate
-and late answers, duplicate submissions, stopped/interrupted/failed runs,
-foreign run authority, and native-question overlap.
 
 ## Chat persistence — single-writer actor
 
@@ -1623,6 +1878,8 @@ entries and purge cleanup are schema triggers. See
 
 
 All chat-domain mutations — transcript writes, run-markers, question rows, answers, finalize, error-persist — route through the single-writer actor in `chat_writer.py` as **domain commands** (`PersistTranscript`, `QuestionCommit`, `Finalize`, `PersistError`, `AnswerQuestion`, `Barrier`, `DrainAndStop`). Every command allocates an ack `Future`, but only the strict paths (`QuestionCommit`, `Finalize`, `AnswerQuestion`, `Barrier`, `DrainAndStop`) *await* it (commit-before-ack); `PersistTranscript` and `PersistError` are submitted fire-and-forget — `PersistTranscript` additionally coalesces rapid streaming snapshots, while `PersistError` does not coalesce. One dedicated thread owns the SQLAlchemy session and a FIFO command queue; async callers submit a command and await its `Future`. The blocking `db.commit()` (which SQLite's `busy_timeout` can stall up to 5s) thus never runs on the event loop, and the actor never touches asyncio or `ChatBroadcast` (those stay loop-owned).
+
+The two commands that accept a new user message, `StartTurn` and `AppendPending`, also stamp the accepting chat's own pending `/start` binding admitted in that same commit (`app_chat_scopes.admit_scoped_first_turn`, `AppChatScopeStart.admitted_at`), with one conditional UPDATE that never creates a binding. `POST /api/app-chats/start` therefore never needs to infer admission from messages or the queue, which an owner Stop or queued-message removal can erase. The command `/start` itself issues carries its exact `(app_id, scope)` (`scoped_start`, set through a private `SendMessage` attribute no request can supply); for that command the UPDATE must match the live, not yet admitted binding or the writer rolls the whole command back with `ScopedStartRefused`: a cancel that commits after `/start` timed out still fences the queued command (409 `scope_cancelled`), and a retry's second command after an earlier timed-out one admitted the turn answers `reused`. Ordinary sends carry no identity and are never refused.
 
 Streaming state lives in its own `chat_live_assistants` row, exposed on a Chat instance as `live_assistant`: `PersistTranscript`/`PersistError` replace only that bounded snapshot. A separate column on `chats` is insufficient: SQLite rewrites the overflow payload of a row even when only a small column changes. The snapshot writer does not update the historical row unless the active assistant identity actually changes. Read routes overlay that current assistant on immutable history. `QuestionCommit` merges the card into history before broadcast, `Finalize` performs the terminal merge and clears the live value, and startup reconciliation performs the same merge after a crash. This keeps one-second crash-resilient snapshots without quadratic transcript rewrites as chats grow. The live table has one primary-key row per chat, cleared in the same transaction as finalization/recovery and reclaimed with the chat's existing retention lifecycle. Migration `0045_chat_live_assistants` copies prior snapshots in SQL and drops the old column; it does not decode whole histories in Python, change save cadence, or introduce a concurrency cap.
 
@@ -1657,6 +1914,7 @@ and ownership semantics without flaky wall-clock thresholds.
 - **Commit-before-ack (strict paths):** the caller's `await` on `QuestionCommit`/`Finalize`/`AnswerQuestion`/`Barrier`/`DrainAndStop` doesn't unblock until the commit succeeds; `PersistTranscript` and `PersistError` are fire-and-forget (submitted without awaiting the ack).
 - **Questions commit-before-broadcast:** a question row is durable before its SSE push fires, so a reconnect's catch-up burst always finds it.
 - **Concurrency invariant:** ack `Future`s are NEVER resolved while a producer lock is held — collect `(ack, value)` under the lock, resolve after release — so even a synchronous done-callback that re-enters `submit()`/`stop()` can't deadlock. Do not move an ack resolution back inside a `with` block.
+- **Queue ordering:** every `pending_messages` write advances `Chat.pending_revision` in the same commit (`_replace_pending`). Every response or event that carries the queue, or acknowledges a queue write (queued send, edit, cancel, steer cut, promotion), carries that revision. The browser keeps the newest revision it has seen and ignores a whole list read at an older one (`usePendingQueue.hydrate`), so a list read before a cancel cannot bring the row back and one read before a confirmed send cannot drop it.
 
 **GUARDRAIL — never write `Chat.messages` / `Chat.live_assistant` / `Chat.pending_messages` directly** from a request handler or SDK runner. SQLite WAL serializes commits but NOT the app-level JSON snapshot READ: two readers both see the pre-write snapshot and one silently overwrites the other (the lost-update race the actor closes). The only justified direct writer is `reconcile_interrupted_chats` (`chat.py`, runs at boot before the actor starts); all runtime writes otherwise pass through the actor.
 
@@ -1797,7 +2055,7 @@ they race the shell's indexed cursor and break Safari's source-state fallback.
 
 Möbius uses one root-scoped service worker, `frontend/src/sw.js`, to keep shell and mini-app navigations same-origin when offline. The shell route is the Workbox app-shell path: `NavigationRoute(createHandlerBoundToURL('/index.html'))` serves the precached shell, with `/apps/`, `/app-assets/`, `/app-embeds/`, `/shell/embed`, `/sites`, and selected published-style paths denied so backend-owned documents don't become the SPA by accident. Mini-app code is split from that shell path: `/api/apps/{id}/frame` and `/api/apps/{id}/module` match `isAppCodeRoute()` and go through `appCodeHandler(OFFLINE_APPS_CACHE, { gated: false })` — frame/module caching is deliberately NOT gated by `offline_capable`. Standalone `/apps/<slug>/` navigations use the same handler with `gated: true`: only a `200` carrying `X-Mobius-Offline: 1` is stored; a headerless `200` purges the standalone entry. The server sets that header for `offline_capable` apps in `routes/app_runtime.py:get_frame`/`get_module` and `routes/standalone.py:standalone_shell`.
 
-`appCodeHandler()` normalizes the cache key by stripping `token`/`_`/`install` but KEEPING `v`; freshness rides `?v=<app.updated_at>` becoming a new key, not a connectivity probe. Once a versioned entry exists, `shouldServeCacheFirst()` serves it immediately while `event.waitUntil()` refreshes in the background. Cold paths and refreshes use `cache: 'reload'` through `boundedFetch()` so browser HTTP-cache revalidation can't hand the SW a bodyless `304` (`NET_TIMEOUT_MS` is a 3000ms hang guard, not a latency knob). `appCodeStoreAction()` is the storage policy: ungated frame/module stores every `200`, gated standalone stores only `X-Mobius-Offline: 1`, all non-`200` ignored; `applyAppCodeStore()` tolerates quota failures and deletes superseded same-route entries with a different `v`.
+`appCodeHandler()` normalizes the cache key by stripping `token`/`_`/`install` but KEEPING `v`; freshness rides `?v=<app.frame_version>` becoming a new key, not a connectivity probe. Once a versioned entry exists, `shouldServeCacheFirst()` serves it immediately while `event.waitUntil()` refreshes in the background. Cold paths and refreshes use `cache: 'reload'` through `boundedFetch()` so browser HTTP-cache revalidation can't hand the SW a bodyless `304` (`NET_TIMEOUT_MS` is a 3000ms hang guard, not a latency knob). `appCodeStoreAction()` is the storage policy: ungated frame/module stores every `200`, gated standalone stores only `X-Mobius-Offline: 1`, all non-`200` ignored; `applyAppCodeStore()` tolerates quota failures and deletes superseded same-route entries with a different `v`.
 
 Packaged static documents use a separate rule. `/app-embeds/` entry documents
 retain their own response-sandboxed cache key. A response-sandboxed opaque child
@@ -1822,9 +2080,12 @@ is network-first; a warm document that missed a transient event discovers the wa
 generation on a later foreground boundary and advertises it without interrupting work.
 
 Before the explicit navigation, `flushPersistedQueryCache()` writes the current
-allowlisted cache directly; this normally guarantees the reloaded ChatView hydrates
-the latest assistant row rather than a previous partial while its authoritative GET
-revalidates. The wait is bounded by `awaitCacheFlushBeforeReload()`: IndexedDB can be
+allowlisted cache directly, so the reloaded ChatView hydrates the latest assistant
+row rather than a previous partial while its authoritative GET revalidates, unless
+the write misses the deadline below. Both this write and the throttled one use
+`shouldPersistQuery`, which skips a query still on its first fetch: TanStack would
+dehydrate its in-flight Promise, IndexedDB cannot clone that, and one such entry
+would fail the whole write. The wait is bounded by `awaitCacheFlushBeforeReload()`: IndexedDB can be
 blocked by another browser lifecycle transaction, and a best-effort cache write must
 never strand an owner-requested refresh. The write may still finish after the deadline.
 
@@ -1834,7 +2095,9 @@ Every mini-app ships a `mobius.json`; the dependency-free source of truth is `ba
 
 Published apps should generate one random UUID once and declare it as `package_id` (for example `urn:uuid:550e8400-e29b-41d4-a716-446655440000`). It remains unchanged across product, manifest-id, repository-path, and owner renames. GitHub-backed packages are additionally bound to GitHub's immutable numeric repository identity, so a repository rename or transfer only changes the fetch locator. Moving code into a different repository is an explicit trust transfer: the old trusted manifest declares the same `package_id` plus `moved_to: {"manifest_url": "https://.../mobius.json"}`. Existing installs accept the new repository only after fetching and verifying that declaration from their current source; a separate fork generates a new package id. A reviewed service uses its own stable `service.id`, independent of both the package's current `id` and installed slug. Manifests that declare both `package_id` and `service` must declare `service.id` explicitly.
 
-Optional fields the parser recognizes include `package_id`, `moved_to`, `previous_id`, `icon`, colors/display, `offline_capable`, `embeds_agent`, `offline`, `permissions`, `storage_seeds`, `static_assets`, `source_files`, `skills`, `system_prompt`, `schedule`, `agent_activities`, and `shell_shortcuts` (`false` stops the app frame capturing the shell's keyboard shortcuts, for apps such as editors that need those chords). `previous_id` and `previous_manifest_url` remain bounded migration aids for installs that predate permanent package identities; they are not the steady-state identity model. Decorative-only fields such as `author`, `license`, and `homepage` are not validated or stored. Three gotchas: (1) **`runtime` (`imports`/`esm_deps`) is informational**; dependency resolution is governed by the pinned self-contained compiler in `app_compile_contract.py`. (2) **`storage_seeds` value type is a switch**: a string is a repo-relative file the installer fetches; a non-string is stored inline as JSON. (3) **`schedule.job` has dual semantics** — with an exactly five-field `schedule.default` it installs recurring cron; without it the script is an on-demand build hook. In either mode the script declares its interpreter with an absolute shebang; the platform never guesses from its filename or executable bit. Logical `static_assets` destination `x` is materialized at source path `static/x`. One 64 MiB `PACKAGE_MAX_BYTES` bounds every file a package declares (entry, icon, job, source files, static assets and file seeds), summed per declaration because each is written separately (`manifest_contract.package_bytes`): HTTP and Git installs charge that sum, local apply and `validate-app.py` check it from file sizes, and Store publication bounds both it and its whole tree, so every published app is installable. Beyond the 64 KiB manifest cap and the skill and system-prompt caps that bound agent context, no declared file or file kind has its own size or count cap; Store publication also limits a release to 250 files. The compile contract refuses a compiled module larger than the 8 MiB the shell loads, so large data belongs in `static_assets`, fetched at runtime.
+**Update discovery.** `GET /api/apps/{id}/update-check` and `GET /api/apps/{id}/update-candidate-preview` fetch the candidate Git commit (optionally from a catalog `manifest_url`) and resolve it to an installed row with the installer's own rule, `install.resolve_package_row`: permanent `package_id`, then the stored or ref-independent address, then a `previous_manifest_url` whose resolved GitHub repository id equals the candidate's (an unresolved identity, as on a legacy row, proves nothing), then a `previous_id` rename. The install preview uses the same rule. A candidate is offered only when that rule names this app, so discovery never offers an update that install would refuse or apply to a different row. When it doesn't, `update-check` returns `update_available: null` with `candidate_rejected: {code, message}`, and the preview answers 409 with the same object as `detail`. Discovery reads a candidate only from the app's own Git origin: a catalog `manifest_url` in another repository (a moved or renamed repository, or another owner's) is not fetched and is reported as `repository_moved`. Reinstalling from the Store follows such a move when the new repository proves it is the same app (a same-owner `previous_id` rename, or matching GitHub repository ids for a permanent package); otherwise it adds a separate app. A candidate in the app's own repository that the rule does not name as this app is `identity_mismatch`. Clients should treat unknown codes the same way. Every other unknown (no Git source, a failed fetch, an unreadable package) keeps `candidate_rejected: null`.
+
+Optional fields the parser recognizes include `package_id`, `moved_to`, `previous_id`, `icon`, colors/display, `offline_capable`, `embeds_agent`, `agent_role`, `offline`, `permissions`, `storage_seeds`, `static_assets`, `source_files`, `skills`, `system_prompt`, `schedule`, `agent_activities`, and `shell_shortcuts` (`false` stops the app frame capturing the shell's keyboard shortcuts, for apps such as editors that need those chords). `previous_id` and `previous_manifest_url` remain bounded migration aids for installs that predate permanent package identities; they are not the steady-state identity model. Decorative-only fields such as `author` and `homepage` are not validated or stored. `license` is not stored either, but Store publication requires it to be one of the free licenses the Store offers (`store_licenses.OFFERED_LICENSES`), with its text in a root license file (normally `LICENSE`). An app the Store already lists may instead keep another free license it declares (`store_licenses.LISTED_FREE_SPDX`); the Host admits that update only when the listed revision declares the same one. Three gotchas: (1) **`runtime` (`imports`/`esm_deps`) is informational**; dependency resolution is governed by the pinned self-contained compiler in `app_compile_contract.py`. (2) **`storage_seeds` value type is a switch**: a string is a repo-relative file the installer fetches; a non-string is stored inline as JSON. (3) **`schedule.job` has dual semantics** — with an exactly five-field `schedule.default` it installs recurring cron; without it the script is an on-demand build hook. In either mode the script declares its interpreter with an absolute shebang; the platform never guesses from its filename or executable bit. Logical `static_assets` destination `x` is materialized at source path `static/x`. One 64 MiB `PACKAGE_MAX_BYTES` bounds every file a package declares (entry, icon, job, source files, static assets and file seeds), summed per declaration because each is written separately (`manifest_contract.package_bytes`): HTTP and Git installs charge that sum, local apply and `validate-app.py` check it from file sizes, and Store publication bounds both it and its whole tree, so every published app is installable. Beyond the 64 KiB manifest cap and the skill and system-prompt caps that bound agent context, no declared file or file kind has its own size or count cap; Store publication also limits a release to 250 files. The compile contract refuses a compiled module larger than the 8 MiB the shell loads, so large data belongs in `static_assets`, fetched at runtime.
 
 `agent_activities` is the app-neutral presentation contract for scripts an app
 asks the chat agent to run. Each activity declares an id, a repo-relative
@@ -1926,7 +2189,40 @@ and busy ones cost no query per event. Bytes already
 forwarded to a remote service cannot be recalled.
 Installation identity, credential, access administration and lifecycle controls
 remain separately gated; ordinary readable owner-input cards retain their
-existing participant-answer contract.
+existing participant-answer contract. The owner's Möbius account (profile,
+sign-in email, deployments and credit), management of the owner's GitHub
+connection, and publishing or changing anything on GitHub or the Community
+Store under the owner's identity (Contribute's sends, updates, assignments,
+merges and replies, project pushes, Reviewer posts, Store listings, reviews
+and install receipts) are refused to any bearer carrying a guest's lineage:
+the guest's session and the apps, services, agents and helpers it starts,
+whatever access the guest holds (`deps.require_account_owner`,
+`require_account_owner_control`). The apps a guest uses may still read GitHub
+through the owner's connection, as part of the shared workspace, and resolve
+handles in the public directory. This is an API boundary, not a sandbox
+around what a guest-started agent or a guest-edited app can later do.
+
+The owner may turn on **Full access** for one account grant (`full_access`,
+off by default; a one-time link is a bare cookie and never holds it). It lifts
+exactly one gate, `require_owner_or_full_access_control`, for that grant's
+lineage while `browser_access.has_full_access` holds; it is read on every
+check, so turning it off or revoking applies to the next request, including
+work the guest already started. It is a deliberate subset of what a connected
+Möbius with Full access can do (that one holds the owner's own agent bearer):
+deleting and recovering chats and projects, watching and stopping a chat's
+compaction, setting an app's badge, deleting an uninstalled app, applying
+reviewed app and platform updates, cancelling an update that was never
+swapped in, restarting, and notification housekeeping. A delegated helper's
+bearer never passes it. `require_installation_owner_control` itself never
+admits a guest, so a route stays owner-only unless it opts in, and a test pins
+the opted-in set. By rule, no opted-in route mints or uses a credential,
+spends or chooses the owner's credit or provider, makes the owner's own
+decision (app consent and permissions, runtime capabilities, payments,
+settings), manages sharing or invites of any kind, subscribes to the owner's
+notifications, forges the owner's records, or starts work under the owner's
+lineage or creates anything else that would outlive the grant (jobs,
+schedules, reminders, skills, resolver chats, hosted publications, paired
+machines). Shared folders and screen control refuse every guest.
 
 Revocation commits access denial first, then cancels attributed app-service
 invocations, chat runs, queued input and Connect commands. Rejected queued input
@@ -1956,6 +2252,18 @@ transaction consumes the browser-bound proof,
 rechecks local permission, and retires the previous browser session. Failed proof
 validation leaves that prior session unchanged. Verified proof admission expires
 within 60 seconds; old pending rows are pruned on subsequent starts.
+
+A recipient can leave without waiting for the owner. Shared with me carries a
+`leave_url` for every share and invitation, to a confirmation page in the
+sharing instance's shared shell. A sharing instance that predates leaving
+shows a page that cannot complete it.
+Its Leave button is a same-origin POST to `/session/account/leave/start`, so
+a cross-site link alone ends nothing; that runs the same proof flow under a
+separate pending cookie. The cookie that matches the callback state decides
+its purpose, so a sign-in proof can never leave and a leave proof can never
+sign in. A leave proof is spent in the callback itself, which runs the
+owner's revoke and `end_grant`, including directory removal, so no
+confirmation window can lapse. Declining an invitation is the same action.
 
 Local validation pins the issuer, runtime origin and grantor credential generation
 (or managed instance ID and owner subject). Changing those bindings invalidates

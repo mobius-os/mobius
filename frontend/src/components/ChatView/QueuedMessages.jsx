@@ -1,30 +1,21 @@
 import { useRef, useState } from 'react'
-import { flushSync } from 'react-dom'
 import {
   ArrowRotateCw,
-  Check,
+  ArrowUp,
   ChevronDown,
   DoubleChevronRight,
+  Paperclip,
   Pencil,
   X,
 } from '@openai/apps-sdk-ui/components/Icon'
 import { stripAugmentation } from './msgText.js'
 import { cidOf } from './messageIdentity.js'
 import { queuedHint } from './queuedHint.js'
-import { placeCaretAtTextEnd } from './composerFocusPolicy.js'
-import { autoGrowTextarea } from './composerTextareaSizing.js'
-import { restoreQueuedEditorAfterSave } from './queuedEditorFocus.js'
-import { isInlineEditorSubmit } from './composerShortcuts.js'
-import { isTouchPrimary } from '../../lib/pointerPrimary.js'
+import { queuedFilesLabel, queuedPreview } from './queuedPreview.js'
 import {
   pointerSelectionChangedWithin,
   textSelectionSnapshot,
 } from '../../lib/selectableTextControl.js'
-
-const TRUNCATE_AT = 80
-// Matches .queued__editor-input max-height; the JS fallback caps growth here
-// for browsers without native field-sizing.
-const EDITOR_MAX_HEIGHT = 160
 
 /**
  * Queued-messages tray rendered above the chat input.
@@ -35,31 +26,34 @@ const EDITOR_MAX_HEIGHT = 160
  *
  * Each queued message is itself a collapsible row showing a truncated
  * first line. Click the row to expand and see the full content. The pencil
- * opens an inline editor to revise the text before the current turn promotes
- * it; the X cancels (DELETE the pending message on the backend).
+ * opens the message in the chat box (ChatInputBar's history), where Enter
+ * saves it in the same queue position; while it is open there the row offers
+ * Stop editing instead of the pencil (or "Saving…" while Enter's save runs),
+ * and stays shown even when the tray is collapsed. The X cancels (DELETE the
+ * pending message on the backend).
  *
  * Visual model: a soft, slightly raised stack — distinct from the chat
  * transcript so it's clear these are "not yet sent" turns. Lives between
  * the chat list and the input form. Empty queue → nothing rendered.
  */
 export default function QueuedMessages({
-  items, onCancel, onEdit, onRetry, onSteerOne, steerActive, steerBusy = false,
-  turnActive = false, online = true, restarting = false, focusComposer,
+  items, onCancel, onEditInComposer, inComposerCid = null, inComposerSaving = false, onStopEditing,
+  onRetry, onSteerOne,
+  steerActive, steerBusy = false, turnActive = false, online = true,
+  restarting = false, onSendHeld, sharedGuest = false,
 }) {
   const [expanded, setExpanded] = useState(() => new Set())
   const [collapsed, setCollapsed] = useState(false)
-  const [editingCid, setEditingCid] = useState(null)
-  const [editDraft, setEditDraft] = useState('')
-  const [editSaving, setEditSaving] = useState(false)
-  const [editError, setEditError] = useState('')
   const pointerSelectionRef = useRef(null)
-  const editorRef = useRef(null)
 
   if (!items || items.length === 0) return null
 
   // The caption states the real reason these are waiting (see queuedHint).
   const rejectedCount = items.filter(msg => msg.recoveryAvailable).length
-  const hint = rejectedCount ? `${rejectedCount} ${rejectedCount === 1 ? 'needs' : 'need'} attention — kept here` : queuedHint({ turnActive, online, restarting })
+  const hint = rejectedCount ? `${rejectedCount} ${rejectedCount === 1 ? 'needs' : 'need'} attention — kept here` : queuedHint({
+    turnActive, online, restarting, sharedGuest,
+    held: items.filter(msg => msg.held).length, total: items.length,
+  })
 
   // Stable key: the row's `cid` (client-minted, or a `legacy-<ts>`
   // derivation for pre-cid rows). cid is minted once at compose time and
@@ -82,84 +76,6 @@ export default function QueuedMessages({
     setCollapsed(c => !c)
   }
 
-  function beginEdit(msg) {
-    if (editSaving) return
-    const cid = cidOf(msg)
-    // Reveal the editor synchronously so the textarea exists inside this tap's
-    // call stack (also expand, so the whole message is visible while editing a
-    // truncated row), then move focus to it before the gesture ends. iOS keeps
-    // the soft keyboard open only across a focus change that happens within the
-    // user gesture; autoFocus fires after the tapped pencil is already gone,
-    // which drops the keyboard mid-composition.
-    flushSync(() => {
-      setEditingCid(cid)
-      setEditDraft(stripAugmentation(msg.content || ''))
-      setEditError('')
-      setExpanded(prev => new Set(prev).add(cid))
-    })
-    const el = editorRef.current
-    if (el) {
-      try { el.focus({ preventScroll: true }) } catch { el.focus() }
-      placeCaretAtTextEnd(el)
-      // Reveal the whole message being edited (fallback for browsers without
-      // native field-sizing).
-      autoGrowTextarea(el, EDITOR_MAX_HEIGHT)
-    }
-  }
-
-  function cancelEdit() {
-    if (editSaving) return
-    // Hand focus back to the composer so the soft keyboard stays up and the
-    // owner can keep typing, then tear the editor down.
-    focusComposer?.()
-    setEditingCid(null)
-    setEditDraft('')
-    setEditError('')
-  }
-
-  async function saveEdit(msg) {
-    if (editSaving) return
-    const visible = editDraft.trim()
-    if (!visible) {
-      setEditError('Queued message cannot be empty.')
-      return
-    }
-    if (visible === stripAugmentation(msg.content || '').trim()) {
-      cancelEdit()
-      return
-    }
-    // Move focus to the composer now, inside this tap, before the textarea is
-    // disabled below. A disabled field blurs — on mobile that would drop the
-    // soft keyboard for the whole save round-trip. Handing focus to the
-    // composer keeps the keyboard up and leaves the owner ready to keep typing.
-    focusComposer?.()
-    setEditSaving(true)
-    setEditError('')
-    // Send only the owner's visible text; the server re-derives the hidden
-    // session-file manifest, so the browser never round-trips it. onEdit
-    // reports an explicit outcome so a race can't read as success: 'saved'
-    // applied, 'gone' already promoted/cancelled, 'error' transport.
-    const outcome = await onEdit?.(cidOf(msg), visible)
-    flushSync(() => {
-      setEditSaving(false)
-      if (outcome === 'saved') {
-        setEditingCid(null)
-        setEditDraft('')
-      } else if (outcome === 'confirming') {
-        setEditError('Delivery is being confirmed. Your edit is kept here.')
-      } else if (outcome === 'waiting') {
-        setEditError('Reconnect to confirm this edit. Your changes are kept here.')
-      } else if (outcome === 'context_pending') {
-        setEditError('This message includes app context. It can be edited after delivery is confirmed.')
-      } else if (outcome === 'gone') {
-        setEditError('This message already started — it can’t be edited now.')
-      } else {
-        setEditError('Couldn’t save this edit. Try again.')
-      }
-    })
-    restoreQueuedEditorAfterSave(outcome, editorRef.current)
-  }
-
   function onHdrKeyDown(e) {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
@@ -168,13 +84,18 @@ export default function QueuedMessages({
   }
 
   const itemsId = 'queued-items'
+  // A collapsed tray still shows the row open in the chat box: with no strip
+  // above the box, that row and its Stop editing are the edit's only cue and
+  // its only touch exit.
+  const shownItems = collapsed ? items.filter(msg => keyOf(msg) === inComposerCid) : items
 
   return (
     <div
-      className={`queued${collapsed ? ' queued--collapsed' : ''}`}
+      className={`queued${shownItems.length ? '' : ' queued--collapsed'}`}
       role="list"
       aria-label="Queued messages"
     >
+      <div className="queued__bar">
       <div
         className="queued__hdr"
         role="button"
@@ -191,6 +112,9 @@ export default function QueuedMessages({
         <span className="queued__count">
           {items.length} queued
         </span>
+        {collapsed && shownItems.length > 0 && (
+          <span className="chat__sr-only">, showing only the message in the chat box</span>
+        )}
         <span className="queued__hint">
           {hint}
         </span>
@@ -201,185 +125,166 @@ export default function QueuedMessages({
           aria-hidden="true"
         />
       </div>
-      {!collapsed && (
+      {onSendHeld && (
+        // A Stop held the queue and nothing runs: send it as one turn. The
+        // composer keeps its mic; an empty Enter sends the queue too.
+        <button
+          type="button"
+          className="queued__action queued__send-held"
+          onPointerDown={event => event.preventDefault()}
+          onClick={onSendHeld}
+          aria-label="Send queued messages"
+          title="Send queued messages"
+        >
+          <ArrowUp width={16} height={16} aria-hidden="true" />
+        </button>
+      )}
+      </div>
+      {shownItems.length > 0 && (
         <div id={itemsId} className="queued__items">
-          {items.map(msg => {
+          {shownItems.map(msg => {
             const key = keyOf(msg)
             const text = stripAugmentation(msg.content || '')
             const isExpanded = expanded.has(key)
-            const needsTruncation = text.length > TRUNCATE_AT || text.includes('\n')
-            const firstLine = text.split('\n')[0]
-            const preview = firstLine.length > TRUNCATE_AT
-              ? firstLine.slice(0, TRUNCATE_AT) + '…'
-              : firstLine + (text.includes('\n') ? ' …' : '')
+            const { preview, needsTruncation } = queuedPreview(text)
+            const filesLabel = queuedFilesLabel(msg.attachments)
+            const filesOnly = filesLabel && !text
             const MessageSurface = needsTruncation ? 'button' : 'div'
-            const isEditing = editingCid === key
+            const inComposer = inComposerCid === key
             const rejected = msg.recoveryAvailable
 
             return (
               <div
                 key={key}
-                className={`queued__row${isExpanded ? ' queued__row--expanded' : ''}${isEditing ? ' queued__row--editing' : ''}`}
+                className={`queued__row${isExpanded ? ' queued__row--expanded' : ''}${inComposer ? ' queued__row--in-composer' : ''}`}
                 role="listitem"
               >
-                {isEditing ? (
-                  <div className="queued__editor">
-                    <textarea
-                      ref={editorRef}
-                      className="queued__editor-input"
-                      value={editDraft}
-                      onChange={(event) => {
-                        setEditDraft(event.target.value)
-                        setEditError('')
-                        autoGrowTextarea(event.target, EDITOR_MAX_HEIGHT)
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Escape') {
-                          event.preventDefault()
-                          cancelEdit()
-                          return
-                        }
-                        // Empty draft can't save, so leave Enter as a newline.
-                        if (!editDraft.trim()) return
-                        if (isInlineEditorSubmit(event, { isTouchPrimary: isTouchPrimary() })) {
-                          event.preventDefault()
-                          void saveEdit(msg)
-                        }
-                      }}
-                      aria-label="Edit queued message"
-                      rows={2}
-                      disabled={editSaving}
+                <MessageSurface
+                  type={needsTruncation ? 'button' : undefined}
+                  className={`queued__toggle${needsTruncation ? '' : ' queued__toggle--static'}`}
+                  onPointerDown={needsTruncation ? () => {
+                    pointerSelectionRef.current = textSelectionSnapshot()
+                  } : undefined}
+                  onClick={needsTruncation ? (event) => {
+                    const selectionBeforePointer = pointerSelectionRef.current
+                    pointerSelectionRef.current = null
+                    if (
+                      event.detail !== 0
+                      && pointerSelectionChangedWithin(
+                        selectionBeforePointer,
+                        event.currentTarget,
+                      )
+                    ) return
+                    toggle(key)
+                  } : undefined}
+                  aria-expanded={needsTruncation ? isExpanded : undefined}
+                  aria-label={needsTruncation
+                    ? (isExpanded ? 'Collapse message' : 'Expand message')
+                    : undefined}
+                >
+                  {needsTruncation && (
+                    <ChevronDown
+                      className={`queued__chevron${isExpanded ? ' queued__chevron--open' : ''}`}
+                      width={10}
+                      height={10}
+                      aria-hidden="true"
                     />
-                    <div className="queued__editor-actions">
-                      <button
-                        type="button"
-                        className="queued__action queued__edit-save"
-                        onPointerDown={(e) => e.preventDefault()}
-                        onClick={() => void saveEdit(msg)}
-                        aria-label="Save queued message edit"
-                        title="Save edit"
-                        disabled={editSaving || !editDraft.trim()}
-                      >
-                        <Check width={16} height={16} aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="queued__action queued__edit-cancel"
-                        onPointerDown={(e) => e.preventDefault()}
-                        onClick={cancelEdit}
-                        aria-label="Discard queued message edit"
-                        title="Discard edit"
-                        disabled={editSaving}
-                      >
-                        <X width={16} height={16} aria-hidden="true" />
-                      </button>
-                    </div>
-                    {editError && (
-                      <div className="queued__editor-error" role="status">
-                        {editError}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <>
-                    <MessageSurface
-                      type={needsTruncation ? 'button' : undefined}
-                      className={`queued__toggle${needsTruncation ? '' : ' queued__toggle--static'}`}
-                      onPointerDown={needsTruncation ? () => {
-                        pointerSelectionRef.current = textSelectionSnapshot()
-                      } : undefined}
-                      onClick={needsTruncation ? (event) => {
-                        const selectionBeforePointer = pointerSelectionRef.current
-                        pointerSelectionRef.current = null
-                        if (
-                          event.detail !== 0
-                          && pointerSelectionChangedWithin(
-                            selectionBeforePointer,
-                            event.currentTarget,
-                          )
-                        ) return
-                        toggle(key)
-                      } : undefined}
-                      aria-expanded={needsTruncation ? isExpanded : undefined}
-                      aria-label={needsTruncation
-                        ? (isExpanded ? 'Collapse message' : 'Expand message')
-                        : undefined}
-                    >
-                      {needsTruncation && (
-                        <ChevronDown
-                          className={`queued__chevron${isExpanded ? ' queued__chevron--open' : ''}`}
-                          width={10}
-                          height={10}
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="queued__text">
-                        {isExpanded ? text : preview}
-                        {rejected && <span className="queued__rejection" role="status">
-                          Send rejected. Your message is kept here.
-                        </span>}
-                      </span>
-                    </MessageSurface>
-                    {rejected && (
-                      <button
-                        type="button"
-                        className="queued__action"
-                        onPointerDown={event => event.preventDefault()}
-                        onClick={() => onRetry?.(cidOf(msg))}
-                        aria-label="Retry this message"
-                        title="Retry this message"
-                      >
-                        <ArrowRotateCw width={16} height={16} aria-hidden="true" />
-                      </button>
-                    )}
-                    {steerActive && !rejected && (
-                      // Per-row fast-forward (owner ask, 2026-07-17): the same
-                      // double-chevron as the composer's steer button, in the
-                      // queue action's compact neutral well — send exactly THIS
-                      // message into the running turn now. Order is send · edit ·
-                      // cancel (owner ask, 2026-08-21).
-                      // Render it with the optimistic row so the action well and
-                      // cancel-X arrive together. An early tap waits for this
-                      // row's queue write in ChatView before force-steering it.
-                      <button
-                        type="button"
-                        className="queued__action queued__steer"
-                        onPointerDown={(e) => e.preventDefault()}
-                        onTouchEnd={(e) => {
-                          e.preventDefault()
-                          onSteerOne?.(cidOf(msg))
-                        }}
-                        onClick={() => onSteerOne?.(cidOf(msg))}
-                        aria-label="Send this queued message now"
-                        title="Send now"
-                        disabled={steerBusy}
-                      >
-                        <DoubleChevronRight width={16} height={16} aria-hidden="true" />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="queued__action queued__edit"
-                      onPointerDown={(e) => e.preventDefault()}
-                      onClick={() => beginEdit(msg)}
-                      aria-label="Edit queued message"
-                      title={rejected ? 'Retry keeps the original message unchanged.' : 'Edit'}
-                      disabled={editSaving || rejected}
-                    >
-                      <Pencil width={16} height={16} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      className="queued__action queued__cancel"
-                      onPointerDown={(e) => e.preventDefault()}
-                      onClick={() => onCancel?.(cidOf(msg))}
-                      aria-label={rejected ? 'Discard local copy of this message' : 'Cancel queued message'}
-                      title={rejected ? 'Discard local copy' : 'Cancel'}
-                    >
-                      <X width={16} height={16} aria-hidden="true" />
-                    </button>
-                  </>
+                  )}
+                  {(!filesOnly || rejected) && (
+                    <span className="queued__text">
+                      {isExpanded ? text : preview}
+                      {rejected && <span className="queued__rejection" role="status">
+                        Send rejected. Your message is kept here.
+                      </span>}
+                    </span>
+                  )}
+                  {filesLabel && (
+                    <span className={`queued__files${filesOnly ? ' queued__files--only' : ''}`}>
+                      <Paperclip width={14} height={14} aria-hidden="true" />
+                      <span className="queued__files-name">{filesLabel}</span>
+                    </span>
+                  )}
+                </MessageSurface>
+                {rejected && (
+                  <button
+                    type="button"
+                    className="queued__action"
+                    onPointerDown={event => event.preventDefault()}
+                    onClick={() => onRetry?.(cidOf(msg))}
+                    aria-label="Retry this message"
+                    title="Retry this message"
+                  >
+                    <ArrowRotateCw width={16} height={16} aria-hidden="true" />
+                  </button>
                 )}
+                {steerActive && !rejected && !inComposer && (
+                  // Per-row fast-forward (owner ask, 2026-07-17): the same
+                  // double-chevron as the composer's steer button, in the
+                  // queue action's compact neutral well — send exactly THIS
+                  // message into the running turn now. Order is send · edit ·
+                  // cancel (owner ask, 2026-08-21).
+                  // Render it with the optimistic row so the action well and
+                  // cancel-X arrive together. An early tap waits for this
+                  // row's queue write in ChatView before force-steering it.
+                  // The row open in the chat box has none: it would send the
+                  // saved text and ignore the edit there.
+                  <button
+                    type="button"
+                    className="queued__action queued__steer"
+                    onPointerDown={(e) => e.preventDefault()}
+                    onTouchEnd={(e) => {
+                      e.preventDefault()
+                      onSteerOne?.(cidOf(msg))
+                    }}
+                    onClick={() => onSteerOne?.(cidOf(msg))}
+                    aria-label="Send this queued message now"
+                    title="Send now"
+                    disabled={steerBusy}
+                  >
+                    <DoubleChevronRight width={16} height={16} aria-hidden="true" />
+                  </button>
+                )}
+                {inComposer ? (
+                  // The chat box holds this message; this returns it to the
+                  // draft without saving (Esc on a keyboard).
+                  // While its save runs the control says so and is disabled:
+                  // stopping could not undo a save already sent.
+                  <button
+                    type="button"
+                    className="queued__in-composer"
+                    onPointerDown={(e) => e.preventDefault()}
+                    // A keyboard press is a click with no pointer detail.
+                    onClick={(event) => onStopEditing?.(event.detail === 0)}
+                    title={inComposerSaving ? undefined : 'Back to your draft (Esc)'}
+                    disabled={inComposerSaving}
+                  >
+                    {inComposerSaving ? 'Saving…' : 'Stop editing'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="queued__action queued__edit"
+                    // Keep the composer focused; the chat box focuses itself
+                    // inside this tap so iOS keeps the soft keyboard.
+                    onPointerDown={(e) => e.preventDefault()}
+                    onClick={() => onEditInComposer?.(cidOf(msg))}
+                    aria-label="Edit queued message"
+                    title={rejected ? 'Retry keeps the original message unchanged.' : 'Edit in the chat box'}
+                    disabled={rejected}
+                  >
+                    <Pencil width={16} height={16} aria-hidden="true" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="queued__action queued__cancel"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => onCancel?.(cidOf(msg))}
+                  aria-label={rejected ? 'Discard local copy of this message' : 'Cancel queued message'}
+                  title={rejected ? 'Discard local copy' : 'Cancel'}
+                >
+                  <X width={16} height={16} aria-hidden="true" />
+                </button>
               </div>
             )
           })}

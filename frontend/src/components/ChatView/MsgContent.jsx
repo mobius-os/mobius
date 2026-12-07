@@ -1,4 +1,5 @@
 import { Fragment, memo, useMemo } from 'react'
+import { useGeneratedFiles } from './hooks/useGeneratedFiles.js'
 import { usePositionedPeerNotes } from './peerTimelineContext.js'
 import {
   insertPositionedActivity,
@@ -6,34 +7,49 @@ import {
   mergeAdjacentPeerActivityEntries,
   mergePositionedActivityEntries,
 } from './activityPosition.js'
-import { ProgressiveMarkdown, StandardMarkdown } from './markdown/BlockRenderer.jsx'
+import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
+import { TailMessageContext } from './markdown/appBlockChat.js'
+import { markdownImageHrefs } from './markdown/markdownParser.js'
+import { safeImageHref } from './markdown/InlineContent.jsx'
 import ActivityStretch from './ActivityStretch.jsx'
 import {
   activitySummaryTools,
   groupActivityRuns,
   coalesceThinkingEntries,
 } from './groupBlocks.js'
-import { foldAppActivityOperations } from './activityGrouping.js'
+import { foldAppActivityOperations, joinRoutineToActivity } from './activityGrouping.js'
 import QuestionCard from './QuestionCard.jsx'
-import { isDurableRestartOffer } from './restartCard.js'
+import KeyQuestionCard from './KeyQuestionCard.jsx'
+import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
+import { questionCardOpen } from './questionOpen.js'
 import SecureInputCard from './SecureInputCard.jsx'
-import Attachments from './Attachments.jsx'
+import Attachments, { attachmentIsGalleryImage, generatedImageHref } from './Attachments.jsx'
 import CompactionCard from './CompactionCard.jsx'
 import ContinuationCard from './ContinuationCard.jsx'
-import { isContinuationMessage } from './chatRuntimeState.js'
+import SideQuestionNote from './SideQuestionNote.jsx'
+import PauseRecordCard from './PauseRecordCard.jsx'
+import { isContinuationMessage, isSideQuestionMessage, PAUSE_RECORD_BLOCK } from './chatRuntimeState.js'
 import { questionKey } from './questionKey.js'
 import {
+  cardMessageBlock,
   legacyRestartActivityOwners,
   repairInterleavedQuestionText,
+  renderedBlockEntries,
   restartCardActivityEntries,
-  suppressedQuestionToolIndices,
 } from './streamReducers.js'
 import { stripAugmentation } from './msgText.js'
 import ErrorCard, { errorCardViewModel } from './ErrorCard.jsx'
-import { ownsRecoveryAction } from './recoveryCard.js'
+import { ownsRecoveryAction, ownsSwitchResume } from './recoveryCard.js'
+import ResumeButton from './ResumeButton.jsx'
+import RecoveryActions from './RecoveryActions.jsx'
+import { helperCanRetry } from './helperRecovery.js'
+import { ParentChatLink } from './HelperChatSendNotice.jsx'
+import { HELPER_CHAT_SEND_LINK_TEXT } from './sendFailure.js'
+import { RESOURCE_PAUSE_LABELS } from './waitingPresentation.js'
 import ContextCompactionMarker from './ContextCompactionMarker.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
-import { copyAssistantSelection } from './markdownClipboard.js'
+import { copyMarkdownSelection } from './markdownClipboard.js'
+import { markdownRangeSource } from './markdown/steerMarkdownRange.js'
 import { goalMessageObjectiveFromText } from './goalProgress.js'
 import GoalHistoryCard from './GoalHistoryCard.jsx'
 import WaitHistoryCard from './WaitHistoryCard.jsx'
@@ -54,44 +70,57 @@ function blockAnswerable(block, { msg, isLastMsg, liveQuestionId, onQuestionAnsw
   // not by block position, so a card trailed by parallel output or a terminal
   // error stays answerable. liveQuestionId clears when the question is answered
   // or the turn ends, so nothing is answerable once it's null.
-  const durableRestart = isDurableRestartOffer(block?.platform_action)
   return !!(
     onQuestionAnswer
     && msg.role === 'assistant'
-    && block?.type === 'question'
-    && !block.answers
-    && (
-      durableRestart
-      || (isLastMsg && liveQuestionId && block.question_id === liveQuestionId)
-    )
+    && questionCardOpen(block, isLastMsg ? liveQuestionId : null)
   )
 }
 
-function AssistantCopySurface({ msg, markdownByIndex, children }) {
-  if (msg.role !== 'assistant') return children
+/** Prose rendered through the markdown formatter (replies and owner messages)
+ * copies back as Markdown, so a selection pasted into the composer keeps its
+ * formatting. Each rendered text block carries `data-markdown-block`. */
+function MarkdownCopySurface({ msg, markdownByIndex, tail = false, children }) {
+  // The one wrapper every message body shares also tells its app blocks
+  // whether this is the chat's last message (appBlockChat.js).
+  const body = <TailMessageContext.Provider value={tail === true}>{children}</TailMessageContext.Provider>
+  if (msg.role !== 'assistant' && msg.role !== 'user') return body
 
   function markdownForBlock(element) {
-    const index = element.dataset.assistantMarkdownBlock
+    const index = element.dataset.markdownBlock
     // A supplied map is authoritative, including a missing entry. Streaming
     // and cold-rendered blocks intentionally omit source until the whole block
     // is visible; falling back to msg.content here would copy the hidden tail.
     if (markdownByIndex) return markdownByIndex.get(index) ?? ''
-    return msg.content ?? ''
+    if (msg.role === 'user') return stripAugmentation(msg.content ?? '')
+    return msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? ''
   }
 
   return (
     <div
-      className="chat__assistant-copy-surface"
-      onCopy={(event) => copyAssistantSelection(event, markdownForBlock)}
+      className="chat__markdown-copy-surface"
+      onCopy={(event) => copyMarkdownSelection(event, markdownForBlock)}
     >
-      {children}
+      {body}
     </div>
   )
 }
 
-function UserMessageText({ text }) {
+/** Owner text renders through the same formatter as replies, with the
+ * owner-text rules (typed line breaks and tag-like text stay as typed; see
+ * markdownParser.js). A `/goal` command keeps its Goal tag. */
+function UserMessageText({ text, onInternalNav, mediaDimensions }) {
   const goalObjective = goalMessageObjectiveFromText(text)
-  if (!goalObjective) return text
+  if (!goalObjective) {
+    return (
+      <StandardMarkdown
+        text={text}
+        writtenByOwner
+        onInternalNav={onInternalNav}
+        mediaDimensions={mediaDimensions}
+      />
+    )
+  }
 
   return (
     <span className="chat__goal-message">
@@ -104,42 +133,94 @@ function UserMessageText({ text }) {
 
 /** Owner messages delivered together render as ONE bubble (one row for
  * spacing/scroll) with a quiet squiggle where each original message began. */
-function UserMessageSegments({ segments }) {
+function UserMessageSegments({ segments, onInternalNav, mediaDimensions }) {
   return segments.map((segment, i) => (
     <Fragment key={i}>
       {i > 0 && <span className="chat__batch-squiggle" aria-hidden="true" />}
-      <UserMessageText text={segment} />
+      <UserMessageText
+        text={segment}
+        onInternalNav={onInternalNav}
+        mediaDimensions={mediaDimensions}
+      />
     </Fragment>
   ))
 }
 
-function GoalHistory({ msg }) {
+function GoalHistory({ msg, onInternalNav }) {
   if (msg.role !== 'assistant' || !Array.isArray(msg.goal_summaries)) return null
   return msg.goal_summaries.map(summary => (
-    <GoalHistoryCard key={summary.id} summary={summary} />
+    <GoalHistoryCard key={summary.id} summary={summary} onInternalNav={onInternalNav} />
   ))
 }
 
 // Whatever started this answer leads it and stays visible while it streams:
 // a recovery resume (projected from its run) or a wait that woke the chat.
-function AnswerCause({ msg }) {
+function AnswerCause({ msg, onInternalNav }) {
   if (msg.role !== 'assistant') return null
   const waits = (msg.wait_summaries || []).filter(waitWokeItsAnswer)
   if (!msg.continuation_reason && !waits.length) return null
   return (
     <div className="chat__answer-cause">
       {msg.continuation_reason && <ContinuationCard msg={msg} />}
-      {waits.map(summary => <WaitHistoryCard key={summary.id} summary={summary} />)}
+      {waits.map(summary => <WaitHistoryCard key={summary.id} summary={summary} onInternalNav={onInternalNav} />)}
     </div>
   )
 }
 
 // A deliberately stopped wait is an outcome of the answer that owned it.
-function StoppedWaits({ msg }) {
+function StoppedWaits({ msg, onInternalNav }) {
   if (msg.role !== 'assistant' || !Array.isArray(msg.wait_summaries)) return null
   return msg.wait_summaries
     .filter(summary => !waitWokeItsAnswer(summary))
-    .map(summary => <WaitHistoryCard key={summary.id} summary={summary} />)
+    .map(summary => <WaitHistoryCard key={summary.id} summary={summary} onInternalNav={onInternalNav} />)
+}
+
+// Image hrefs a text block's Markdown renders, cached per block object: a
+// streaming answer re-renders on every delta, but only its growing tail block
+// has new text to lex. Rejected (unsafe) URLs never count, because the
+// renderer drops them too.
+const markdownImagePathsByBlock = new WeakMap()
+
+function markdownImagePaths(block) {
+  let paths = markdownImagePathsByBlock.get(block)
+  if (!paths) {
+    paths = markdownImageHrefs(block.content || block.text || '')
+      .map(safeImageHref).filter(Boolean)
+      .map(src => new URL(src, 'https://mobius.local').pathname)
+    markdownImagePathsByBlock.set(block, paths)
+  }
+  return paths
+}
+
+/** Where each published file shows. A picture appears as soon as it is
+ * published, right after the step that produced it when the server named one,
+ * unless the prose already embeds it. Every other file, and any document only
+ * once the turn has finished, sits after the answer. */
+function generatedFileLayout(files, { chatId, isStreaming, embeddedImageKey }) {
+  const embedded = new Set(embeddedImageKey.split('\n'))
+  const visible = files.filter(file => attachmentIsGalleryImage(file)
+    ? !embedded.has(generatedImageHref(chatId, file.name))
+    : !isStreaming)
+  const byStep = new Map()
+  for (const file of visible) {
+    const step = attachmentIsGalleryImage(file) ? file.source_tool_use_id : null
+    if (step) byStep.set(step, [...(byStep.get(step) || []), file])
+  }
+  return {
+    visible,
+    byStep,
+    afterAnswer: visible.filter(file => !byStep.has(file.source_tool_use_id)),
+  }
+}
+
+/** One string naming every image path the message's prose embeds, so a memo
+ * can depend on the set's content rather than on a per-render Set. */
+function embeddedImagePathKey(blocks) {
+  return (blocks || [])
+    .map(block => cardMessageBlock(block) || block)
+    .flatMap(block => block?.type === 'text' ? markdownImagePaths(block) : [])
+    .sort()
+    .join('\n')
 }
 
 function MsgContentInner({
@@ -154,8 +235,20 @@ function MsgContentInner({
   // interrupt note (a resumable error block on the last message) shows the
   // button. Compared in the memo below, so pass a stable reference.
   onResume,
+  // Open the composer's model picker, for a card whose way out is another
+  // model or provider (a refusal, a usage limit, a credits pause). Absent when
+  // the picker is hidden. A stable reference; compared in the memo below.
+  onChooseModel,
+  // A provider refusal can also start a fresh provider session. Stable reference.
+  onRefusalFreshSession,
+  // Only the installation owner may bypass the storage or process floor; the
+  // server refuses Continue anyway from anyone else, who keeps plain Resume.
+  canContinueAnyway = false,
+  // A helper's chat retries only its own usage-limit park through its
+  // delegation; every other recovery action is the parent chat's.
+  helperChat = false,
+  helperParentChatId = null,
   resumeState,
-  continuationWait = null,
   handoff = null,
   onInternalNav,
   autoResumeEnabled,
@@ -171,6 +264,9 @@ function MsgContentInner({
   // fresh function reference every render and defeat it.
   isLastMsg,
   liveQuestionId,
+  // The visible row before the transcript tail, given only to the tail row. A
+  // provider switch card needs it to see whether it follows a paused turn.
+  previousMsg = null,
   // Callback refs (ChatView's useNudgeTargetRef) that publish the DOM node of
   // the card each footer nudge watches. This renderer serves BOTH surfaces of
   // the active answer — the durable message row and the live streaming <li> —
@@ -196,15 +292,17 @@ function MsgContentInner({
   activitySourceBlocks,
 }) {
   const positionedNotes = usePositionedPeerNotes(activityMessageId || msg.id)
-  const generatedFiles = useMemo(() => (
-    msg.role === 'assistant' && !isStreaming
-      ? (msg.blocks || []).flatMap(block =>
-          block.type === 'generated_files' && Array.isArray(block.files)
-            ? block.files.map(file => ({ ...file, kind: 'generated' }))
-            : [],
-        )
-      : []
-  ), [msg.role, msg.blocks, isStreaming])
+  // One identity per message while its files are unchanged: open image
+  // previews and document cards derive from this list. It holds every
+  // published file; the layout below decides where each one shows.
+  const generatedFiles = useGeneratedFiles(msg)
+  const embeddedImageKey = generatedFiles.some(attachmentIsGalleryImage)
+    ? embeddedImagePathKey(msg.blocks)
+    : ''
+  const fileLayout = useMemo(
+    () => generatedFileLayout(generatedFiles, { chatId, isStreaming, embeddedImageKey }),
+    [generatedFiles, chatId, isStreaming, embeddedImageKey],
+  )
   // Build a stable per-render answerable predicate that closes over the
   // scalar props (no function prop needed from ChatView).
   const isQuestionAnswerable = (block) =>
@@ -213,9 +311,31 @@ function MsgContentInner({
     // Render the compaction as its own labeled card rather than the generic
     // ToolBlock — see CompactionCard. The stored `content` is untouched, so
     // chat.py's `_latest_compaction_brief` still replays the same text.
+    const continuesPausedWork = ownsSwitchResume({
+      msg,
+      previousMsg,
+      isLastMessage: isLastMsg,
+      canResume: !!onResume,
+    })
     return (
       <div className="chat__tools">
         <CompactionCard msg={msg} />
+        {continuesPausedWork && (
+          <div className="chat__recovery-actions">
+            <ResumeButton
+              label="Continue"
+              pendingLabel="Continuing…"
+              onClick={() => onResume()}
+              resumeState={resumeState}
+              submissionBlocked={submissionBlocked}
+            />
+            {resumeState?.error && (
+              <span className="chat__recovery-action-error" role="alert">
+                {resumeState.error}
+              </span>
+            )}
+          </div>
+        )}
       </div>
     )
   }
@@ -224,12 +344,16 @@ function MsgContentInner({
     return <ContinuationCard msg={msg} />
   }
 
+  if (isSideQuestionMessage(msg)) {
+    return <SideQuestionNote msg={msg} />
+  }
+
   if (msg.blocks?.length || positionedNotes?.length) {
     // Repair the one historical malformed sequence produced when a provider's
     // authoritative completion lost identity across request_user_input. This
     // is render-time as well as reducer-time so already-saved chats self-heal
     // without rewriting partner transcripts.
-    const displayBlocks = repairInterleavedQuestionText(msg.blocks?.length ? msg.blocks : msg.content ? [{ type: 'text', content: msg.content }] : [])
+    const displayBlocks = repairInterleavedQuestionText(msg.blocks?.length ? msg.blocks : msg.content ? [{ type: 'text', content: msg.content, markdown_range: msg.markdown_range }] : [])
     // A legacy compact activity may have sampled out the successful Restart
     // request while retaining earlier failed attempts. Mirror the ordinary
     // tool/card pairing: the latest eligible activity or standalone request
@@ -239,17 +363,11 @@ function MsgContentInner({
       displayBlocks,
       msg.interaction_tool_projection_version,
     )
-    // The persisted transcript keeps the raw AskUserQuestion tool block
-    // AND the question card (backend events.process_event appends both);
-    // the live stream absorbs the tool twin into the card. Skip the twin
-    // here so a reopened chat matches the live view — render-time, so it
-    // also cleans up already-persisted old chats with no backend migration.
-    const skipToolIdx = suppressedQuestionToolIndices(displayBlocks)
-
     // Entry idx is the POST-suppression position, not the raw msg.blocks
     // ordinal. The two surfaces of the active answer disagree about the twin:
     // the live reducer absorbs the AskUserQuestion tool into the question card,
-    // while the DB partial keeps both and relies on the render-time skip above.
+    // while the DB partial keeps both and relies on the render-time skip in
+    // renderedBlockEntries, which also numbers a reply's Copy parts.
     // Raw ordinals therefore differ by one for every block after a mid-turn
     // question, and an ordinal-keyed entry (thinking, a tokenless tool, the
     // question itself) would change key across the live↔DB surface switch —
@@ -258,14 +376,7 @@ function MsgContentInner({
     // surfaces produce identical positions for identical visible content, so
     // keys survive the switch. (Appends only ever extend the tail, so earlier
     // positions — and their keys — are stable mid-run too.)
-    const entries = displayBlocks
-      .map((block, i) => ({ item: block, rawIdx: i }))
-      // Deliverables are positioned separately below, so they do not change
-      // the visible tail used by Resume/Try-now ownership.
-      .filter(({ item, rawIdx }) => (
-        item.type !== 'generated_files' && !skipToolIdx.has(rawIdx)
-      ))
-      .map(({ item }, pos) => ({ item, idx: pos }))
+    const entries = renderedBlockEntries(displayBlocks)
     // Repair already-persisted transcripts where a continuous reasoning pass was
     // fragmented into many thinking blocks: coalesce runs of adjacent thinking
     // AFTER idx assignment (each survivor keeps its first fragment's position)
@@ -279,9 +390,16 @@ function MsgContentInner({
       activitySourceBlocks || displayBlocks,
       chatId,
     )
+    const coalescedEntries = coalesceThinkingEntries(
+      mergeAdjacentPeerActivityEntries(positionedEntries),
+    )
+    // A live turn keeps stream order; a settled reply folds its routine saves
+    // into its earlier activity line (joinRoutineToActivity).
+    // Folding paged app receipts removes separators between compact runs.
+    // Merge only afterward so newly adjacent work shares one disclosure.
     const finalEntries = mergeAdjacentCompactActivityEntries(
-      coalesceThinkingEntries(
-        mergeAdjacentPeerActivityEntries(positionedEntries),
+      foldAppActivityOperations(
+        isStreaming ? coalescedEntries : joinRoutineToActivity(coalescedEntries),
       ),
     )
     // The rendered tail's entry idx — the anchor for "is this block the tail"
@@ -297,14 +415,17 @@ function MsgContentInner({
     const questionOwnsTurn = finalEntries.some(({ item }) => (
       isQuestionAnswerable(item)
     ))
-    const assistantMarkdownByIndex = new Map(
-      msg.role !== 'assistant' ? [] : finalEntries.flatMap(({ item, idx }) => {
+    const markdownByIndex = new Map(
+      finalEntries.flatMap(({ item, idx }) => {
         if (item.type !== 'text' || !item.content) return []
+        if (msg.role === 'user') return [[String(idx), stripAugmentation(item.content)]]
+        if (msg.role !== 'assistant') return []
         const coldFraction = Number(item._coldRenderFraction)
         const fullyRendered = !(
           Number.isFinite(coldFraction) && coldFraction > 0 && coldFraction < 1
         )
-        return fullyRendered ? [[String(idx), item.content]] : []
+        return fullyRendered ? [[String(idx), item.markdown_range
+          ? markdownRangeSource(item.markdown_range) : item.content]] : []
       }),
     )
 
@@ -313,7 +434,7 @@ function MsgContentInner({
     // nodes — text, question, error, and provider context compaction.
     const renderBlock = (block, i) => {
       if (block.type === 'goal_history') {
-        return <GoalHistoryCard key={`goal-${block.summary.id}`} summary={block.summary} />
+        return <GoalHistoryCard key={`goal-${block.summary.id}`} summary={block.summary} onInternalNav={onInternalNav} />
       }
       if (block.type === 'activity' && Array.isArray(block.entries)) {
         // Cold, very long turns can reach this renderer with their adjacent
@@ -382,12 +503,14 @@ function MsgContentInner({
             <HelperResultCard
               event={block}
               chatId={chatId}
-              onInternalNav={onInternalNav}
             />
           </div>
         )
       }
       if (block.type === 'text') {
+        // A card's closing message hides with its card while the live
+        // surface renders both.
+        if (block.ownerCard && suppressedQuestionKeys?.has(questionKey(block.ownerCard))) return null
         const text = msg.role === 'user'
           ? stripAugmentation(block.content) : block.content
         if (!text) return null
@@ -395,23 +518,25 @@ function MsgContentInner({
           <div
             key={assistantBlockKey(block, i)}
             className={`chat__text chat__text--${msg.role}`}
-            data-assistant-markdown-block={msg.role === 'assistant' ? i : undefined}
+            data-markdown-block={msg.role === 'assistant' || msg.role === 'user' ? i : undefined}
           >
             {msg.role === 'assistant'
-              ? (isActiveAnswer || block.reply_text_owner
-                  ? <ProgressiveMarkdown
-                      text={text}
-                      isStreaming={block.reply_live_text || (isStreaming && i === lastEntryIdx)}
-                      onInternalNav={onInternalNav}
-                      mediaDimensions={msg.media_dimensions}
-                    />
-                  : <StandardMarkdown
-                      text={text}
-                      renderFraction={block._coldRenderFraction}
-                      onInternalNav={onInternalNav}
-                      mediaDimensions={msg.media_dimensions}
-                    />)
-              : msg.role === 'user' ? <UserMessageText text={text} /> : text}
+              ? <StandardMarkdown
+                  text={text}
+                  markdownRange={block.markdown_range}
+                  isStreaming={block.reply_live_text || (isStreaming && i === lastEntryIdx)}
+                  renderFraction={block._coldRenderFraction}
+                  onInternalNav={onInternalNav}
+                  mediaDimensions={msg.media_dimensions}
+                  allowAppBlocks
+                />
+              : msg.role === 'user'
+                ? <UserMessageText
+                    text={text}
+                    onInternalNav={onInternalNav}
+                    mediaDimensions={msg.media_dimensions}
+                  />
+                : text}
           </div>
         )
       }
@@ -446,7 +571,7 @@ function MsgContentInner({
         )
         if (block.secure_input) {
           return (
-            <div key={assistantBlockKey(block, i)} ref={answerable ? pendingQuestionRef : undefined}>
+            <div key={assistantBlockKey(block, i)} className="chat__owner-card" ref={answerable ? pendingQuestionRef : undefined}>
               <SecureInputCard
                 chatId={chatId}
                 interactive={answerable}
@@ -461,17 +586,27 @@ function MsgContentInner({
             </div>
           )
         }
+        const Card = block.key_request ? KeyQuestionCard : QuestionCard
+        const signInId = permissionSignIn(block.questions)
+        const answerHandler = answerable && signInId
+          ? withPermissionSignIn(onQuestionAnswer, signInId, block.questions)
+          : onQuestionAnswer
         return (
-          <div key={assistantBlockKey(block, i)}>
-            <QuestionCard
+          <div key={assistantBlockKey(block, i)} className="chat__owner-card">
+            <Card
               chatId={chatId}
               questions={block.questions || []}
               questionId={block.question_id}
               answeredMap={answers}
+              neededBy={block.needed_by}
+              onInternalNav={onInternalNav}
               platformAction={block.platform_action}
+              {...(block.key_request ? { keyRequest: block.key_request } : {})}
               submittedOptions={block.selected_options}
               attachments={block.attachments}
-              onAnswer={answerable ? onQuestionAnswer : undefined}
+              // A connected service's card takes only its listed choices.
+              choicesOnly={Boolean(block.questions?.[0]?.owner_only)}
+              onAnswer={answerable ? answerHandler : undefined}
               onPrepareAnswer={answerable ? onQuestionSubmitIntent : undefined}
               onCancelAnswer={answerable ? onQuestionSubmitCancel : undefined}
               disabled={!answerable && !answers}
@@ -489,6 +624,9 @@ function MsgContentInner({
             interactive={isActiveAnswer && isStreaming}
           />
         )
+      }
+      if (block.type === PAUSE_RECORD_BLOCK) {
+        return <PauseRecordCard key={assistantBlockKey(block, i)} block={block} />
       }
       if (block.type === 'error') {
         // Errors persist as their own block (backend's
@@ -518,69 +656,99 @@ function MsgContentInner({
           canResume: !!onResume,
           questionOwnsTurn,
         })
-        const { parked, resourceWait, modelCapacity } = errorCardViewModel(block)
+        const { parked, credits, resourceWait, modelCapacity, providerRefusal } = errorCardViewModel(block)
         const automaticContinuation = recoveryOwner && parked
           && handoff?.kind === 'automatic' && !!autoResumeEnabled
-        // A resource wait owns its automatic retry. Offering Resume while the
-        // same measured pressure remains only launches a turn admission will
-        // re-park. Once the scheduler reports manual recovery, expose the
-        // existing recovery action instead of leaving the owner at a dead end.
+        // Resource waits retain automatic retry. A warned storage or process
+        // action can admit one cleanup turn even while that measured pressure
+        // remains.
+        const continueAnywayCopy = RESOURCE_PAUSE_LABELS[block.pause?.kind]?.continueAnyway
+        const continueAnywayAvailable = recoveryOwner && canContinueAnyway && !helperChat
+          && !!continueAnywayCopy
+          && ['automatic', 'recovery'].includes(handoff?.kind)
         // Auto-continue schedules the next attempt; it does not remove the
         // owner's explicit retry after adding credits or changing providers.
         const manualResumeAvailable = recoveryOwner
+          && !continueAnywayAvailable
           && ((!resourceWait && !modelCapacity) || handoff?.kind === 'recovery')
+          && (!helperChat || helperCanRetry(block))
+        // The server would refuse these actions here, so name where they live.
+        const parentOwnsRecovery = recoveryOwner && helperChat && !manualResumeAvailable
+        const autoResumeToggleAvailable = recoveryOwner && parked && !modelCapacity
+          && autoResumeAvailable && !!onAutoResumeChange
+        // A provider limit or credits pause can be answered by moving the chat
+        // to a provider that still has allowance. Model-busy and resource waits
+        // are not about the provider's allowance, so they never offer it.
+        const switchProviderAvailable = recoveryOwner && !!onChooseModel
+          && ((parked && !modelCapacity && !resourceWait) || credits)
         return (
           <ErrorCard
             key={assistantBlockKey(block, i)}
             block={block}
-            continuationWait={recoveryOwner ? continuationWait : null}
             manualRecovery={recoveryOwner && handoff?.kind === 'recovery'}
             autoResume={automaticContinuation}
             resetElapsed={!!limitResetElapsed}
             recoveryCredit={recoveryCredit}
+            refusalActions={recoveryOwner && providerRefusal ? {
+              switchModel: !!onChooseModel,
+              freshSession: !!onRefusalFreshSession,
+            } : null}
             cardRef={recoveryOwner ? resumeCardRef : undefined}
           >
-            {recoveryOwner && parked && !modelCapacity && autoResumeAvailable && onAutoResumeChange && (
+            {recoveryOwner && providerRefusal && (onChooseModel || onRefusalFreshSession) && (
               <div className="chat__recovery-actions">
-                <button
-                  type="button"
-                  className={`chat__recovery-action${autoResumeEnabled
-                    ? ' chat__recovery-action--quiet'
-                    : ''}`}
-                  onClick={() => onAutoResumeChange(!autoResumeEnabled)}
-                  disabled={!!autoResumeSaving || submissionBlocked}
-                >
-                  {autoResumeSaving
-                    ? 'Saving…'
-                    : autoResumeEnabled
-                      ? 'Turn off auto-continue'
-                      : 'Auto-continue this chat'}
-                </button>
-                {autoResumeError && (
-                  <span className="chat__recovery-action-error" role="alert">
-                    {autoResumeError}
-                  </span>
+                {onChooseModel && (
+                  <button
+                    type="button"
+                    className="chat__recovery-action"
+                    onClick={onChooseModel}
+                    disabled={submissionBlocked}
+                  >
+                    Switch model
+                  </button>
+                )}
+                {onRefusalFreshSession && (
+                  <button
+                    type="button"
+                    className="chat__recovery-action"
+                    onClick={onRefusalFreshSession}
+                    disabled={submissionBlocked}
+                  >
+                    Start fresh session
+                  </button>
                 )}
               </div>
             )}
-            {manualResumeAvailable && (
-              <button
-                type="button"
-                className="chat__resume chat__recovery-action"
-                onClick={onResume}
-                disabled={submissionBlocked || resumeState?.pending || resumeState?.unavailable}
-                aria-busy={resumeState?.pending || undefined}
-                title={submissionBlocked
-                  ? 'Wait for the provider switch to finish.'
-                  : resumeState?.unavailable
-                    ? 'Möbius is reconnecting this paused turn.'
-                  : undefined}
-              >
-                {resumeState?.pending ? 'Resuming…' : resumeState?.unavailable ? 'Reconnecting…' : parked
-                  ? limitResetElapsed ? 'Try now' : (recoveryCredit?.actionLabel || 'Try now')
-                  : 'Resume'}
-              </button>
+            {continueAnywayAvailable && (
+              <span className="chat__recovery-copy">{continueAnywayCopy}</span>
             )}
+            {parentOwnsRecovery && (
+              <span className="chat__recovery-copy">
+                This helper continues from its {helperParentChatId
+                  ? <ParentChatLink parentChatId={helperParentChatId} onInternalNav={onInternalNav} />
+                  : HELPER_CHAT_SEND_LINK_TEXT}.
+              </span>
+            )}
+            <RecoveryActions
+              resume={(manualResumeAvailable || continueAnywayAvailable) ? {
+                label: continueAnywayAvailable
+                  ? 'Continue anyway'
+                  : parked
+                  ? limitResetElapsed ? 'Try now' : (recoveryCredit?.actionLabel || 'Try now')
+                  : 'Resume',
+                pendingLabel: continueAnywayAvailable ? 'Continuing…' : 'Resuming…',
+                onClick: () => onResume({ allowLowStorage: continueAnywayAvailable }),
+              } : null}
+              onSwitchProvider={switchProviderAvailable ? onChooseModel : null}
+              autoResume={autoResumeToggleAvailable ? {
+                enabled: !!autoResumeEnabled,
+                saving: !!autoResumeSaving,
+                error: autoResumeError,
+                onToggle: () => onAutoResumeChange(!autoResumeEnabled),
+              } : null}
+              resumeState={resumeState}
+              submissionBlocked={submissionBlocked}
+            />
             {recoveryOwner && resumeState?.error && (
               <span className="chat__recovery-action-error" role="alert">
                 {resumeState.error}
@@ -596,30 +764,44 @@ function MsgContentInner({
     // stretch, after the pages of one app operation become one row. Live items
     // arrive here after conversion to the same block shape, so the transcript
     // doesn't reshuffle on promote.
-    const nodes = groupActivityRuns(foldAppActivityOperations(finalEntries))
-    const generatedFiles = msg.role === 'assistant' && !isStreaming
-      ? (msg.blocks || []).flatMap(block =>
-          block.type === 'generated_files' && Array.isArray(block.files)
-            ? block.files.map(file => ({ ...file, kind: 'generated' }))
-            : [],
-        )
-      : []
-    // The inbox is captured after the turn ends, which can be after a saved
-    // question. Place those files after the agent's last prose but before any
-    // terminal question card, including in already-saved transcripts.
+    const nodes = groupActivityRuns(finalEntries)
+    // A picture follows the step that made it. If that step is not on screen
+    // (an older or reduced transcript), it joins the files after the answer.
+    const shownSteps = new Set(nodes.flatMap(node => (
+      node.group ? node.group.map(entry => entry.item?.tool_use_id).filter(Boolean) : []
+    )))
+    const followsShownStep = file => fileLayout.byStep.has(file.source_tool_use_id)
+      && shownSteps.has(file.source_tool_use_id)
+    const afterAnswerFiles = [...fileLayout.byStep.keys()].every(step => shownSteps.has(step))
+      ? fileLayout.afterAnswer
+      : fileLayout.visible.filter(file => !followsShownStep(file))
+    const stepAttachments = node => {
+      const steps = (node.group || []).map(entry => entry.item?.tool_use_id)
+        .filter(step => fileLayout.byStep.has(step))
+      return steps.map(step => (
+        <Attachments
+          key={`generated-files-${step}`}
+          attachments={fileLayout.byStep.get(step)}
+          chatId={chatId}
+          mediaDimensions={msg.media_dimensions}
+        />
+      ))
+    }
+    // The rest sit after the agent's last prose and before any terminal
+    // question card, including in already-saved transcripts.
     const lastTextNode = nodes.findLastIndex(node => node.single?.item?.type === 'text')
-    const beforeQuestionNode = generatedFiles.length
+    const beforeQuestionNode = afterAnswerFiles.length
       ? nodes.findIndex((node, index) =>
           index > lastTextNode && node.single?.item?.type === 'question',
         )
       : -1
-    const fileAttachments = generatedFiles.length
-      ? <Attachments key="generated-files" attachments={generatedFiles} chatId={chatId} />
+    const fileAttachments = afterAnswerFiles.length
+      ? <Attachments key="generated-files" attachments={afterAnswerFiles} chatId={chatId} mediaDimensions={msg.media_dimensions} />
       : null
 
     return (
-      <AssistantCopySurface msg={msg} markdownByIndex={assistantMarkdownByIndex}>
-        <AnswerCause msg={msg} />
+      <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex} tail={isLastMsg}>
+        <AnswerCause msg={msg} onInternalNav={onInternalNav} />
         {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} />}
         {nodes.flatMap((node, nodeIdx) => {
           const before = nodeIdx === beforeQuestionNode ? [fileAttachments] : []
@@ -655,15 +837,15 @@ function MsgContentInner({
                   onInternalNav={onInternalNav}
                 />
               </div>
-            )]
+            ), ...stepAttachments(node)]
           }
           return [...before, renderBlock(node.single.item, node.single.idx)]
         })}
         {/* The final attachment owns each deliverable, before any terminal question. */}
         {beforeQuestionNode < 0 && fileAttachments}
-        {!isStreaming && <GoalHistory msg={msg} />}
-        {!isStreaming && <StoppedWaits msg={msg} />}
-      </AssistantCopySurface>
+        {!isStreaming && <GoalHistory msg={msg} onInternalNav={onInternalNav} />}
+        {!isStreaming && <StoppedWaits msg={msg} onInternalNav={onInternalNav} />}
+      </MarkdownCopySurface>
     )
   }
 
@@ -671,38 +853,41 @@ function MsgContentInner({
     ? stripAugmentation(msg.content) : msg.content
 
   return (
-    <AssistantCopySurface msg={msg}>
-      <AnswerCause msg={msg} />
+    <MarkdownCopySurface msg={msg} tail={isLastMsg}>
+      <AnswerCause msg={msg} onInternalNav={onInternalNav} />
       {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} />}
       {text ? (
         <div
-          key={isActiveAnswer ? 0 : undefined}
           className={`chat__text chat__text--${msg.role}`}
-          data-assistant-markdown-block={msg.role === 'assistant' ? 0 : undefined}
+          data-markdown-block={msg.role === 'assistant' || msg.role === 'user' ? 0 : undefined}
         >
           {msg.role === 'assistant'
-            ? (isActiveAnswer
-                ? <ProgressiveMarkdown
-                    text={text}
-                    isStreaming={isStreaming}
-                    onInternalNav={onInternalNav}
-                    mediaDimensions={msg.media_dimensions}
-                  />
-                : <StandardMarkdown
-                    text={text}
-                    onInternalNav={onInternalNav}
-                    mediaDimensions={msg.media_dimensions}
-                  />)
+            ? <StandardMarkdown
+                text={text}
+                markdownRange={msg.markdown_range}
+                isStreaming={isStreaming}
+                onInternalNav={onInternalNav}
+                mediaDimensions={msg.media_dimensions}
+                allowAppBlocks
+              />
             : msg.role === 'user'
               ? (msg.segments?.length > 1
-                  ? <UserMessageSegments segments={msg.segments} />
-                  : <UserMessageText text={text} />)
+                  ? <UserMessageSegments
+                      segments={msg.segments}
+                      onInternalNav={onInternalNav}
+                      mediaDimensions={msg.media_dimensions}
+                    />
+                  : <UserMessageText
+                      text={text}
+                      onInternalNav={onInternalNav}
+                      mediaDimensions={msg.media_dimensions}
+                    />)
               : text}
         </div>
       ) : null}
-      {!isStreaming && <GoalHistory msg={msg} />}
-      {!isStreaming && <StoppedWaits msg={msg} />}
-    </AssistantCopySurface>
+      {!isStreaming && <GoalHistory msg={msg} onInternalNav={onInternalNav} />}
+      {!isStreaming && <StoppedWaits msg={msg} onInternalNav={onInternalNav} />}
+    </MarkdownCopySurface>
   )
 }
 
@@ -725,8 +910,12 @@ export default memo(MsgContentInner, (prev, next) => {
     && prev.onQuestionSubmitIntent === next.onQuestionSubmitIntent
     && prev.onQuestionSubmitCancel === next.onQuestionSubmitCancel
     && prev.onResume === next.onResume
+    && prev.onChooseModel === next.onChooseModel
+    && prev.onRefusalFreshSession === next.onRefusalFreshSession
+    && prev.canContinueAnyway === next.canContinueAnyway
+    && prev.helperChat === next.helperChat
+    && prev.helperParentChatId === next.helperParentChatId
     && prev.resumeState === next.resumeState
-    && prev.continuationWait === next.continuationWait
     && prev.handoff === next.handoff
     && prev.onInternalNav === next.onInternalNav
     && prev.autoResumeEnabled === next.autoResumeEnabled
@@ -738,6 +927,7 @@ export default memo(MsgContentInner, (prev, next) => {
     && prev.recoveryCredit === next.recoveryCredit
     && prev.submissionBlocked === next.submissionBlocked
     && prev.isLastMsg === next.isLastMsg
+    && prev.previousMsg === next.previousMsg
     && prev.liveQuestionId === next.liveQuestionId
     // The nudge refs are props, so an exhaustive comparator has to include
     // them: a ref whose identity changed must reach the DOM node, or React

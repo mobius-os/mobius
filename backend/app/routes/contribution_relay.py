@@ -17,10 +17,9 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from slowapi import Limiter
-from slowapi.util import get_remote_address
 from sqlalchemy.orm import Session
 
-from app import contribution_config, contribution_runtime, fs_locks
+from app import contribution_config, contribution_runtime, fs_locks, settled
 from app.config import get_settings
 from app.contribution_broker import (
   CONTRIBUTION_PREFIX,
@@ -40,7 +39,7 @@ from app.deps import (
   Principal,
   get_principal,
   reject_cross_site,
-  require_nondelegated_owner_or_app_control,
+  require_account_owner_control,
 )
 from app.github_contribution_git import (
   _assert_clean_worktree,
@@ -48,6 +47,7 @@ from app.github_contribution_git import (
   _assert_fresh,
   _assert_merges_with_upstream,
   _git_env,
+  _scratch_home,
   _validate_branch,
   _validate_repo_slug,
 )
@@ -62,11 +62,12 @@ from app.github_contributions import (
   _settle_equivalence,
   _validate_submit_app,
 )
+from app.net_utils import rate_limit_client
 from app.storage_io import atomic_write
 
 
 router = APIRouter(prefix="/api/contribution-relay", tags=["contribution-relay"])
-_limiter = Limiter(key_func=get_remote_address)
+_limiter = Limiter(key_func=rate_limit_client)
 log = logging.getLogger(__name__)
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _CONTRIBUTION_ID = re.compile(r"^ctr_[0-9a-f]{32}$")
@@ -118,9 +119,7 @@ ANONYMOUS_CONTRIBUTION_OWNER = "mobius-os"
 class RelaySubmitIn(BaseModel):
   confirm_publication: Literal[True]
   public_identity: Literal["anonymous"] = "anonymous"
-  submitter: Literal["contribute-button", "chat-review-card"] = (
-    "contribute-button"
-  )
+  submitter: Literal["contribute-button"] = "contribute-button"
 
 
 class RelayWithdrawIn(BaseModel):
@@ -128,15 +127,16 @@ class RelayWithdrawIn(BaseModel):
 
 
 def _run_git_bytes(repo: Path, *args: str) -> bytes:
-  result = subprocess.run(
-    ["git", "-C", str(repo), *args],
-    cwd=str(repo),
-    env=_git_env(repo),
-    capture_output=True,
-    text=False,
-    timeout=60,
-    check=False,
-  )
+  with _scratch_home(_git_env(repo)) as env:
+    result = subprocess.run(
+      ["git", "-C", str(repo), *args],
+      cwd=str(repo),
+      env=env,
+      capture_output=True,
+      text=False,
+      timeout=60,
+      check=False,
+    )
   if result.returncode:
     detail = (result.stderr or result.stdout or b"Git command failed.")[:600]
     raise ContributionSubmitError(
@@ -881,6 +881,15 @@ def _reviewed_public_metadata(record: dict) -> tuple[str, str]:
       "published.",
       code="relay_review_text_invalid",
     )
+  if plan.get("screenshots"):
+    # The bot cannot host images in the owner's fork; Send from the owner's
+    # own GitHub account carries them.
+    raise ContributionSubmitError(
+      "Screenshots can be sent only from your own GitHub account, not "
+      "through the Möbius bot. Connect GitHub, or ask the agent to prepare "
+      "this without screenshots. Nothing was published.",
+      code="relay_screenshots_unsupported",
+    )
   return (
     _validated_reviewed_title(plan.get("title")),
     _validated_reviewed_body(plan.get("body_draft")),
@@ -1068,7 +1077,7 @@ async def _settle_relay_equivalence(record: dict) -> None:
       if upstream_sha is None:
         return
     async with fs_locks.source_dir_lock(str(source_repo)):
-      await asyncio.to_thread(_settle_equivalence, record, upstream_sha)
+      await settled.run_settled(_settle_equivalence, record, upstream_sha)
   except Exception:
     log.warning(
       "terminal relay contribution equivalence settlement failed %s",
@@ -1624,7 +1633,7 @@ async def _adopt_legacy_control_attempt_if_needed(
   "/{app_id}/{record_id}/submit",
   dependencies=[
     Depends(reject_cross_site),
-    Depends(require_nondelegated_owner_or_app_control),
+    Depends(require_account_owner_control),
   ],
 )
 @_limiter.limit("5/minute")
@@ -1952,8 +1961,8 @@ async def submit_through_mobius(
           await source_locks.enter_async_context(
             fs_locks.source_dir_lock(lock_path)
           )
-        await asyncio.to_thread(_assert_pending_equivalence_preflight, claimed)
-        _initial_merge, initial_payload = await asyncio.to_thread(
+        await settled.run_settled(_assert_pending_equivalence_preflight, claimed)
+        _initial_merge, initial_payload = await settled.run_settled(
           _relay_snapshot_payload, claimed, diff_path, record_id,
         )
 
@@ -2029,7 +2038,7 @@ async def submit_through_mobius(
           )
           claim_receipt_witness = str(claim_receipt.get("witness") or "")
           claimed = journaled
-          lock_paths = await asyncio.to_thread(
+          lock_paths = await asyncio.to_thread(  # unsettled: read-only (computes lock paths)
             _relay_source_lock_paths,
             claimed,
             include_installed_source=True,
@@ -2039,8 +2048,8 @@ async def submit_through_mobius(
               fs_locks.source_dir_lock(lock_path)
             )
 
-        await asyncio.to_thread(_assert_pending_equivalence_preflight, claimed)
-        merge, payload = await asyncio.to_thread(
+        await settled.run_settled(_assert_pending_equivalence_preflight, claimed)
+        merge, payload = await settled.run_settled(
           _relay_snapshot_payload, claimed, diff_path, record_id,
         )
         rebuilt_revision, rebuilt_request_sha = _request_revision(
@@ -2358,7 +2367,7 @@ async def relay_contribution_status(
   "/{app_id}/{record_id}/withdraw",
   dependencies=[
     Depends(reject_cross_site),
-    Depends(require_nondelegated_owner_or_app_control),
+    Depends(require_account_owner_control),
   ],
 )
 @_limiter.limit("5/minute")

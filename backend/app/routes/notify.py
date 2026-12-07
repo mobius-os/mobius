@@ -16,19 +16,13 @@ import logging
 import time
 from typing import Annotated
 
-import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
-from app import models
-from app.broadcast import (
-  get_active_broadcast,
-  get_all_active_broadcasts,
-  get_broadcast,
-  get_system_broadcast,
-)
+from app import models, project_guest_chats
+from app.streaming import ClosingStreamingResponse
+from app.broadcast import get_broadcast, get_system_broadcast, publish_system_event
 from app.database import get_db
 from app.deps import (
   revocable_browser_stream,
@@ -46,46 +40,11 @@ log = logging.getLogger(__name__)
 _KEEPALIVE_INTERVAL = 30
 
 
-class _SystemEventStreamingResponse(StreamingResponse):
-  """Close the event iterator when ASGI abandons an in-flight body send."""
-
-  async def __call__(self, scope, receive, send):
-    try:
-      await super().__call__(scope, receive, send)
-    finally:
-      close = getattr(self.body_iterator, "aclose", None)
-      if close is not None:
-        # A server can cancel the outer ASGI task as well as Starlette's body
-        # task. Re-enter the suspended async generator even in that state.
-        with anyio.CancelScope(shield=True):
-          await close()
-
-
 # Characters kept from a build_phase label. The label is the one free-text
 # field on this otherwise-closed schema and renders untrusted in the chat foot
 # (and the polite live region), so a single POST cannot flood the rail with an
 # unbounded string.
 _LABEL_MAX = 80
-
-# Catch-up-unsafe events: they ride the system broadcast alone and are NEVER
-# fanned out to per-chat broadcasts, because a chat reconnect replaying an old
-# copy from its event log would fire a spurious shell apply (or a stale
-# failure signal). SystemBroadcast has no replay, so one delivery per client —
-# no frontend dedup needed. These diagnostics remain classified here so every
-# producer uses the same system-bus-only contract (the frontend also never
-# recognizes them on a chat stream).
-_SYSTEM_BUS_ONLY_EVENTS = frozenset({
-  "shell_rebuilding",
-  "shell_rebuilt",
-  "shell_apply_now",
-  "shell_rebuild_failed",
-  "app_build_failed",
-  "app_created",
-  "app_preview_ready",
-  # open_item is an ACTION event (open this now); a chat reconnect replaying it
-  # would re-open the item a second time, so it rides the replay-free system bus.
-  "open_item",
-})
 
 # The typed fields an `open_item` request carries (split-pane design §6.3), plus
 # the closed enums their strings must belong to. Confined to `open_item` alone by
@@ -94,6 +53,15 @@ _OPEN_ITEM_FIELDS = (
   "itemKind", "itemId", "sourceKind", "sourceId", "placement", "activation",
 )
 _OPEN_ITEM_KINDS = frozenset({"app", "chat"})
+# Settings opens the shell's one Settings screen, optionally focused on a
+# section. It is navigation, never placement: no source, no placement, and only
+# a foreground activation, and every action inside Settings stays the owner's.
+# The ids mirror frontend/src/lib/settingsSections.js (pinned by
+# tests/test_notify_open_item.py).
+_SETTINGS_SECTIONS = frozenset({
+  "ai-providers", "background-agents", "github", "google", "keys", "models",
+  "mobius-account", "mobius-models",
+})
 _OPEN_ITEM_PLACEMENTS = frozenset({"beside-source", "with-source", "with-focus"})
 _OPEN_ITEM_ACTIVATIONS = frozenset({"background", "foreground"})
 
@@ -174,8 +142,10 @@ class NotifyBody(BaseModel):
       for name in ("label", "chatId", "appId", "error"):
         if getattr(self, name) is not None:
           raise ValueError(f"{name} is not valid for open_item events")
+      if self.itemKind == "settings":
+        return self._confine_settings_open()
       if self.itemKind not in _OPEN_ITEM_KINDS:
-        raise ValueError("open_item requires itemKind in {app, chat}")
+        raise ValueError("open_item requires itemKind in {app, chat, settings}")
       # itemId / sourceId must be non-empty AND non-whitespace: an empty string
       # passes a bare None-check and the pairing check below, but names nothing —
       # the shell would drop it, so reject at the wire instead of a silent 204.
@@ -227,6 +197,20 @@ class NotifyBody(BaseModel):
       return self
     if self.label is not None:
       self.label = self.label[:_LABEL_MAX]
+    return self
+
+
+  def _confine_settings_open(self) -> "NotifyBody":
+    if self.itemId is not None and self.itemId not in _SETTINGS_SECTIONS:
+      raise ValueError(
+        "open_item settings itemId must be one of "
+        f"{', '.join(sorted(_SETTINGS_SECTIONS))}, or omitted for Settings itself"
+      )
+    for name in ("sourceKind", "sourceId", "placement"):
+      if getattr(self, name) is not None:
+        raise ValueError(f"{name} is not valid when opening Settings")
+    if self.activation not in (None, "foreground"):
+      raise ValueError("Settings opens in the foreground only")
     return self
 
 
@@ -297,7 +281,11 @@ def notify(
   # A missing or deleted item is refused here, so every caller (the open_item
   # tool, a direct POST) learns nothing was opened; the shell still confirms
   # before placing in case the item disappears in between.
-  if body.type == "open_item":
+  if body.type == "open_item" and body.itemKind == "settings":
+    event["itemKind"] = "settings"
+    if body.itemId is not None:
+      event["itemId"] = body.itemId
+  elif body.type == "open_item":
     if not _open_item_exists(db, body.itemKind, body.itemId):
       raise HTTPException(
         status_code=404,
@@ -316,30 +304,7 @@ def notify(
     if body.activation is not None:
       event["activation"] = body.activation
 
-  # ALWAYS publish to the system broadcast — Shell subscribes to it
-  # for system events regardless of which view the user is on.
-  # Without this, an app_updated emitted after the chat finished
-  # streaming (or while the user is on the canvas / settings) would
-  # have nowhere to land: chat broadcasts close shortly after the
-  # turn ends, and the canvas view never had a subscription.
-  get_system_broadcast().publish(event)
-
-  # Fan out to running per-chat broadcasts ONLY for catch-up-SAFE list/theme
-  # refreshes (theme_updated, app_updated), where a chat reconnect's replay is
-  # a genuine backstop for a dropped system stream. The shell-rebuild lifecycle
-  # events (shell_rebuilding/rebuilt/apply_now/rebuild_failed) are
-  # catch-up-UNSAFE: a replayed `shell_rebuilt` tells the Shell a fresh build
-  # just landed and triggers a spurious apply. They ride the system broadcast
-  # alone (no replay), so single-bus delivery is exactly one hit and the
-  # frontend needs no dedup.
-  if body.type not in _SYSTEM_BUS_ONLY_EVENTS:
-    targets = get_all_active_broadcasts()
-    if not targets:
-      bc = get_active_broadcast()
-      if bc is not None:
-        targets = [bc]
-    for bc in targets:
-      bc.publish(event)
+  publish_system_event(event)
 
   # Agent affordance from design §1.5: the event still reaches clients through
   # the normal broadcast path above, and the watcher also publishes any dirty
@@ -404,6 +369,10 @@ async def stream_system_events(
       last_embed_auth_check = now_mono
       return chat_embed_session_is_active(embed_session_id)
 
+    # Whether a chat is a member's is fixed when it is created, so each
+    # stream asks once per chat it hears about, off the event loop.
+    member_chats: dict[str, bool] = {}
+
     try:
       # Hello so the client knows the connection is live before any
       # real event arrives. EventSource clients ignore unknown types
@@ -423,13 +392,22 @@ async def stream_system_events(
         except asyncio.TimeoutError:
           yield ": keepalive\n\n"
           continue
-        if embedded_chat_id is not None and str(event.get("chatId") or "") != embedded_chat_id:
-          continue
+        if embedded_chat_id is not None:
+          if str(event.get("chatId") or "") != embedded_chat_id:
+            continue
+        else:
+          unknown = project_guest_chats.event_chat_ids(event) - member_chats.keys()
+          if unknown:
+            members = await asyncio.to_thread(project_guest_chats.member_chat_ids, unknown)
+            member_chats.update({chat_id: chat_id in members for chat_id in unknown})
+          event = project_guest_chats.owner_event(event, member_chats.__getitem__)
+          if event is None:
+            continue
         yield f"data: {json.dumps(event)}\n\n"
     finally:
       broadcast.unsubscribe(queue)
 
-  return _SystemEventStreamingResponse(
+  return ClosingStreamingResponse(
     revocable_browser_stream(generate(), principal),
     media_type="text/event-stream",
     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

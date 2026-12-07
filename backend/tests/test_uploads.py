@@ -28,6 +28,59 @@ def test_upload_single_file(client, db, auth, chat):
   assert chat.uploads[0]["name"] == "hello.txt"
 
 
+def test_upload_limit_reports_reliable_effective_cap(client, auth, chat):
+  import os
+  from app.routes.uploads import _MAX_UPLOAD_BYTES
+  from app.main import _MAX_REQUEST_BODY_BYTES
+  res = client.get(f"/api/chats/{chat.id}/upload-limits", headers=auth)
+  assert res.status_code == 200
+  assert res.json() == {"max_bytes": _MAX_UPLOAD_BYTES}
+  assert _MAX_UPLOAD_BYTES <= 50 * 1024 * 1024
+  if "MAX_UPLOAD_MB" not in os.environ:
+    assert _MAX_UPLOAD_BYTES == 50 * 1024 * 1024
+  assert _MAX_REQUEST_BODY_BYTES == 64 * 1024 * 1024
+  assert _MAX_REQUEST_BODY_BYTES - _MAX_UPLOAD_BYTES >= 14 * 1024 * 1024
+
+
+def test_original_file_limit_is_inclusive(client, auth, chat, monkeypatch):
+  import sys
+  for mod in list(sys.modules.values()):
+    if getattr(mod, "__name__", "") == "app.routes.uploads":
+      monkeypatch.setattr(mod, "_MAX_UPLOAD_BYTES", 1024, raising=False)
+  endpoint = next((r.endpoint for r in client.app.routes
+                   if getattr(r, "path", None) == "/api/chats/{chat_id}/uploads"
+                   and "POST" in getattr(r, "methods", set())), None)
+  if endpoint is not None:
+    monkeypatch.setitem(endpoint.__globals__, "_MAX_UPLOAD_BYTES", 1024)
+  advertised = client.get(f"/api/chats/{chat.id}/upload-limits", headers=auth)
+  assert advertised.json() == {"max_bytes": 1024}
+  fit = client.post(f"/api/chats/{chat.id}/uploads", headers=auth,
+                    files=[("files", ("fit.png", io.BytesIO(b"x" * 1024), "image/png"))])
+  assert fit.status_code == 200
+  too_large = client.post(f"/api/chats/{chat.id}/uploads", headers=auth,
+                          files=[("files", ("large.png", io.BytesIO(b"x" * 1025), "image/png"))])
+  assert too_large.status_code == 413
+
+
+def test_animated_20_mib_gif_round_trips_exact_original(client, auth, chat):
+  animation = io.BytesIO()
+  Image.new("RGB", (2, 2), "red").save(
+    animation, "GIF", save_all=True,
+    append_images=[Image.new("RGB", (2, 2), "blue")], duration=[80, 90],
+  )
+  original = animation.getvalue() + b"\0" * (20 * 1024 * 1024 - len(animation.getvalue()))
+  uploaded = client.post(
+    f"/api/chats/{chat.id}/uploads",
+    files=[("files", ("moving.gif", io.BytesIO(original), "image/gif"))],
+    headers=auth,
+  )
+  assert uploaded.status_code == 200, uploaded.text
+  served = client.get(f"/api/chats/{chat.id}/uploads/moving.gif", headers=auth)
+  assert served.content == original
+  with Image.open(io.BytesIO(served.content)) as image:
+    assert image.n_frames == 2
+
+
 def test_upload_files_rejects_cross_site_request(client, auth, chat):
   data = io.BytesIO(b"hello world")
   cross = client.post(
@@ -108,6 +161,17 @@ def test_serve_uploaded_file(client, db, auth, chat):
   )
   assert res.status_code == 200
   assert res.content == b"secret"
+
+
+def test_upload_named_limit_remains_served_as_original(client, auth, chat):
+  uploaded = client.post(
+    f"/api/chats/{chat.id}/uploads", headers=auth,
+    files=[("files", ("limit", io.BytesIO(b"original"), "application/octet-stream"))],
+  )
+  assert uploaded.status_code == 200
+  served = client.get(f"/api/chats/{chat.id}/uploads/limit", headers=auth)
+  assert served.status_code == 200
+  assert served.content == b"original"
 
 
 def test_serve_uploaded_image_preview_without_touching_original(
@@ -381,7 +445,7 @@ def test_discard_removes_only_unclaimed_drafts(client, db, auth, chat):
 
 def test_admitted_messages_claim_their_uploads(client, db, auth, chat):
   from pathlib import Path
-  from app.chat_writer import get_writer, AppendPending, ClearPending, StartTurn
+  from app.chat_writer import get_writer, AppendPending, HoldPending, StartTurn
 
   started = _upload(client, auth, chat, "started.txt")
   queued = _upload(client, auth, chat, "queued.txt")
@@ -397,7 +461,7 @@ def test_admitted_messages_claim_their_uploads(client, db, auth, chat):
     chat_id=chat.id, user_msg={"role": "user", "content": "and this",
                                "attachments": [{"name": queued["name"]}]},
   )).result(timeout=5)
-  writer.submit(ClearPending(chat_id=chat.id)).result(timeout=5)
+  writer.submit(HoldPending(chat_id=chat.id)).result(timeout=5)
 
   db.refresh(chat)
   claimed = {u["name"]: u["claimed"] for u in chat.uploads}
@@ -521,6 +585,42 @@ def test_session_file_notice_marks_own_files_and_hides_unsent_drafts(client, db,
   assert any("report.pdf" in line and "attached to this message" in line for line in lines)
   assert any("sent.pdf" in line and "attached to this message" not in line for line in lines)
   assert not any("draft.pdf" in line for line in lines)
+
+
+def test_session_file_notice_names_this_chats_file_not_the_stored_path(client, db, auth, chat):
+  """A stale stored `path` (an older branch's copy of its source's record, or a
+  moved chat folder) never sends the agent to another chat's files."""
+  from pathlib import Path
+  from app.config import get_settings
+  from app.routes.chats_stream import _content_with_uploads
+
+  record = _upload(client, auth, chat, "notes.txt")
+  other_chat = Path(get_settings().data_dir) / "chats" / "source-chat" / "uploads" / "notes.txt"
+  chat.uploads = [{**record, "path": str(other_chat), "claimed": True}]
+  db.commit()
+
+  notice = _content_with_uploads(chat, "next")
+
+  assert f"notes.txt → {Path(record['path']).resolve()}" in notice
+  assert "source-chat" not in notice
+
+
+def test_upload_names_that_leave_the_chats_folder_are_never_offered(client, db, auth, chat):
+  """Names are resolved inside this chat's own upload folder, so a tampered
+  record cannot point the agent or an answer at another chat's files."""
+  from fastapi import HTTPException
+  from app.upload_lifecycle import upload_dir
+  from app.routes.chats_stream import _canonical_question_attachments, _content_with_uploads
+
+  escaping = f"../../{chat.id}-other/uploads/notes.txt"
+  other_chat = (upload_dir(chat.id) / escaping).resolve()
+  chat.uploads = [{"name": escaping, "path": str(other_chat), "size": 1, "claimed": True}]
+  db.commit()
+
+  assert _content_with_uploads(chat, "next") == "next"
+  with pytest.raises(HTTPException) as refused:
+    _canonical_question_attachments(chat, [{"name": escaping}])
+  assert refused.value.status_code == 409
 
 
 def test_pending_edit_keeps_the_rows_attachment_mark(client, db, auth, chat):
@@ -660,3 +760,29 @@ def test_upload_cleanup_only_when_the_record_did_not_land(db, chat, monkeypatch,
     assert on_disk == [] and not chat.uploads
   else:
     assert on_disk == ["kept.txt"] and [u["name"] for u in chat.uploads] == ["kept.txt"]
+
+
+@pytest.mark.parametrize("step", ["_record_uploads", "_forget_draft"])
+def test_a_cancelled_upload_write_holds_the_chat_lock_until_it_ends(
+  client, db, auth, chat, monkeypatch, step,
+):
+  """A client that goes away never releases the chat lock under its commit."""
+  from fastapi import UploadFile
+  from app import chat_queue
+  from app.deps import Principal
+  from app.routes import uploads
+  from tests.cancel_helpers import assert_cancellation_drains_worker_under_lock
+
+  record = _upload(client, auth, chat, "draft.txt", b"draft")
+  principal = Principal(owner=db.query(models.Owner).first(), app_id=None)
+
+  def operation():
+    if step == "_record_uploads":
+      file = UploadFile(file=io.BytesIO(b"new"), filename="new.txt")
+      return uploads.upload_files(chat.id, [file], principal, db)
+    return uploads.delete_upload(chat.id, record["name"], principal=principal, db=db)
+
+  assert_cancellation_drains_worker_under_lock(
+    chat_queue.get_lock(chat.id), operation, monkeypatch, uploads, step,
+    then=lambda: [] if step == "_record_uploads" else False,
+  )

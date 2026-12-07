@@ -16,6 +16,7 @@ import assert from 'node:assert/strict'
 
 import {
   upsertQuestionItem,
+  attachViewedImage,
   attachToolOutput,
   closeToolLifecycle,
   closeAllToolLifecycles,
@@ -74,6 +75,22 @@ test('generated image fingerprints reach the live attachment entry', () => {
   assert.equal(items[0].files[0].sha256, digest)
 })
 
+test('a native picture keeps its producing step and capture size live', () => {
+  const items = attachGeneratedFile([], {
+    name: 'generated-image-1.png', size: 12, mime_type: 'image/png', previewable: true,
+    source_tool_use_id: 'ig_1', width: 1536, height: 1024,
+  })
+  assert.deepEqual(items[0].files[0], {
+    name: 'generated-image-1.png', size: 12, mime_type: 'image/png', previewable: true,
+    source_tool_use_id: 'ig_1', width: 1536, height: 1024,
+  })
+  // An unproven size never reaches the frame.
+  const unsized = attachGeneratedFile([], {
+    name: 'x.png', mime_type: 'image/png', width: 0, height: '9', source_tool_use_id: '',
+  })
+  assert.deepEqual(Object.keys(unsized[0].files[0]).sort(), ['mime_type', 'name', 'previewable', 'size'])
+})
+
 function questionEvent(id, text) {
   return {
     type: 'question',
@@ -91,6 +108,13 @@ test('Codex tool start preserves provider-neutral Memory recall metadata', () =>
   })
   assert.deepEqual(items[0].recall, { status: 'searching' })
   assert.equal(items[0].tool_use_id, 'cmd-1')
+})
+
+test('a tool start keeps the routine mark its owner declared', () => {
+  const [marked] = startToolLifecycle([], { tool: 'mobius_control:checkpoint_chat', routine: true })
+  const [plain] = startToolLifecycle([], { tool: 'Bash' })
+  assert.equal(marked.routine, true)
+  assert.equal('routine' in plain, false)
 })
 
 test('app-owned activity survives start and completion on the same tool', () => {
@@ -928,6 +952,15 @@ test('completed owner-card receipt identity reaches the live tool item', () => {
   assert.equal(next[0].owner_card_question_id, 'saved-card')
 })
 
+test('a live screenshot step keeps the name of the picture it saved', () => {
+  const prev = [toolItem('mcp__mobius_control__screenshot', { tool_use_id: 'shot' })]
+  const next = attachToolOutput(prev, 'excerpt', {
+    tool_use_id: 'shot', output_truncated: true, output_full_len: 264566,
+    saved_image: 'shot-1.png',
+  })
+  assert.equal(next[0].saved_image, 'shot-1.png')
+})
+
 test('suppresses every AskUserQuestion twin when two questions are in one message', () => {
   const blocks = [
     { type: 'tool', tool: 'AskUserQuestion', input: 'Q1', output: '', status: 'done' },
@@ -1310,4 +1343,70 @@ test('replaceThinkingContent adds a thought that never streamed and ignores no-o
   assert.equal(added[1].content, 'Unseen thought.')
   assert.equal(replaceThinkingContent(added, 'think-2', 'Unseen thought.'), added)
   assert.equal(replaceThinkingContent(added, null, 'x'), added)
+})
+
+test('viewed_image binds a snapshot only to its exact finished view', () => {
+  const name = `viewed-${'a'.repeat(64)}.png`
+  const prev = [
+    { type: 'tool', tool: 'ViewImage', tool_use_id: 'view-1', status: 'done' },
+    { type: 'tool', tool: 'Bash', tool_use_id: 'shell', status: 'done' },
+  ]
+  assert.equal(attachViewedImage(prev, { tool_use_id: 'shell', viewed_image_media: name }), prev)
+  assert.equal(attachViewedImage(prev, { tool_use_id: 'missing', viewed_image_media: name }), prev)
+  assert.equal(attachViewedImage(prev, { viewed_image_media: name }), prev)
+  assert.equal(attachViewedImage(prev, { tool_use_id: 'view-1', viewed_image_media: '../x.png' }), prev)
+
+  const next = attachViewedImage(prev, { tool_use_id: 'view-1', viewed_image_media: name })
+  assert.equal(next[0].viewed_image_media, name)
+  assert.equal(prev[0].viewed_image_media, undefined)
+  // Catch-up replay of the same event changes nothing.
+  assert.equal(attachViewedImage(next, { tool_use_id: 'view-1', viewed_image_media: name }), next)
+})
+
+// ---------------------------------------------------------------------------
+// tool_output: marked Codex command pieces append; everything else replaces
+// ---------------------------------------------------------------------------
+
+const OUTPUT_PIECES = ['collected 3 items\n', 'test_a PASSED\n', 'test_b FAILED\n']
+
+function deltaEvent(content) {
+  return { type: 'tool_output', content, tool_use_id: 'cmd-1', output_delta: true }
+}
+
+test('marked command output pieces accumulate on the live tool', () => {
+  let items = [toolItem('Bash', { tool_use_id: 'cmd-1' })]
+  for (const piece of OUTPUT_PIECES) {
+    const event = deltaEvent(piece)
+    items = attachToolOutput(items, event.content, event)
+  }
+  assert.equal(items[0].output, OUTPUT_PIECES.join(''))
+})
+
+test('unmarked file-change output still replaces', () => {
+  let items = [toolItem('Edit', { tool_use_id: 'fc-1' })]
+  for (const content of ['Proposed: update a.py', 'Proposed: update a.py', 'Updated a.py']) {
+    items = attachToolOutput(items, content, { tool_use_id: 'fc-1' })
+  }
+  assert.equal(items[0].output, 'Updated a.py')
+})
+
+test('a completion replaces accumulated pieces with the full text', () => {
+  let items = [toolItem('Bash', { tool_use_id: 'cmd-1' })]
+  for (const piece of OUTPUT_PIECES) {
+    items = attachToolOutput(items, piece, deltaEvent(piece))
+  }
+  items = attachToolOutput(items, 'the complete aggregate', {
+    tool_use_id: 'cmd-1', output_complete: true, output_exit_code: 1,
+  })
+  assert.equal(items[0].output, 'the complete aggregate')
+})
+
+test('accumulated command output keeps the same bounded tail as the server', () => {
+  let items = [toolItem('Bash', { tool_use_id: 'cmd-1' })]
+  for (let index = 0; index < 2000; index++) {
+    const piece = `line ${index}\n`
+    items = attachToolOutput(items, piece, deltaEvent(piece))
+  }
+  assert.ok(items[0].output.length <= 4096)
+  assert.ok(items[0].output.endsWith('line 1999\n'))
 })

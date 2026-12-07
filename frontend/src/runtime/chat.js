@@ -146,6 +146,7 @@ export function appChatMetadataBody(
   if (hasOwn(opts, 'model')) {
     body.model = opts.model == null ? '' : String(opts.model)
   }
+  if (hasOwn(opts, 'effort')) body.effort = opts.effort
   if (includeProvider && hasOwn(opts, 'provider')) {
     const provider = opts.provider == null ? '' : String(opts.provider).trim()
     if (provider) body.provider = provider
@@ -282,7 +283,17 @@ export function makeEmbedAuthorizationHandoff({
 // Overridable per mount via opts.bootstrapTimeoutMs (tests, unusual hosts).
 const EMBED_BOOTSTRAP_TIMEOUT_MS = 15000
 
-export function makeChat({ appId, getToken, storage }) {
+// `embedUrls` lets a host other than an app open existing chats in the same
+// embedded chat: a project member's page mints its grants from the project
+// (``routes/project_guest_chats``). Defaults to the app's own chat routes.
+const APP_EMBED_URLS = {
+  capability: chatId => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+  sessions: (chatId, instanceId) => (
+    `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`
+  ),
+}
+
+export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
   const CONTROL_TIMEOUT_MS = 20_000
   let controlSequence = 0
   const pendingControls = new Map()
@@ -405,7 +416,7 @@ export function makeChat({ appId, getToken, storage }) {
 
   async function mintEmbedCapability(chatId, instanceId) {
     const res = await appChatFetch(
-      `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+      embedUrls.capability(chatId),
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -426,10 +437,45 @@ export function makeChat({ appId, getToken, storage }) {
     if (!chatId || !instanceId) return
     try {
       await appChatFetch(
-        `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`,
+        embedUrls.sessions(chatId, instanceId),
         { method: 'DELETE' },
       )
     } catch (e) {}
+  }
+
+  // A scoped refusal keeps the backend's code and chat id. `scope_cancelled`
+  // is terminal: no replay of that scope ever starts work.
+  async function scopedChatError(method, summary, res) {
+    const data = await res.json().catch(() => null)
+    const detail = data && typeof data.detail === 'object' && data.detail ? data.detail : {}
+    const error = new Error(`window.mobius.chat.${method}: ${summary} (${res.status})`)
+    error.status = res.status
+    if (typeof detail.code === 'string') error.code = detail.code
+    if (detail.chat_id) error.chatId = String(detail.chat_id)
+    return error
+  }
+
+  // Fence one scoped start before releasing whatever the app reserved for it.
+  // Resolves { outcome: 'cancelled' | 'started', chatId }: a
+  // 'started' scope already admitted its turn (use chat.stop to stop it).
+  async function cancelChatStart(opts = {}) {
+    const scope = opts.scope == null ? '' : String(opts.scope).trim()
+    if (!scope) {
+      throw new Error('window.mobius.chat.cancelStart: opts.scope must not be empty')
+    }
+    const res = await appChatFetch('/api/app-chats/start/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope }),
+    })
+    if (!res.ok) {
+      throw await scopedChatError('cancelStart', 'cancel failed', res)
+    }
+    const data = await res.json().catch(() => null)
+    if (!['cancelled', 'started'].includes(data?.outcome)) {
+      throw new Error('window.mobius.chat.cancelStart: cancel failed (unknown outcome)')
+    }
+    return { outcome: data.outcome, chatId: data.chat_id ? String(data.chat_id) : null }
   }
 
   // Start a first-class owner-visible chat and submit its first turn without
@@ -480,7 +526,7 @@ export function makeChat({ appId, getToken, storage }) {
         }),
       })
       if (!res.ok) {
-        throw new Error(`window.mobius.chat.start: scoped start failed (${res.status})`)
+        throw await scopedChatError('start', 'scoped start failed', res)
       }
       const data = await res.json().catch(() => null)
       if (!data?.chat_id) {
@@ -816,14 +862,14 @@ export function makeChat({ appId, getToken, storage }) {
       const chrome = document.createElement('div')
       chrome.style.cssText = (
         'display:flex;align-items:center;gap:6px;flex:0 0 auto;'
-        + 'padding:6px 8px;border-bottom:1px solid rgba(148,163,184,.28);'
-        + 'background:rgba(248,250,252,.94);'
+        + 'padding:6px 8px;border-bottom:1px solid var(--border-light);'
+        + 'background:var(--surface);'
       )
       selectEl = document.createElement('select')
       selectEl.setAttribute('aria-label', 'Chat')
       selectEl.style.cssText = (
-        'min-width:0;flex:1 1 auto;height:28px;border:1px solid rgba(148,163,184,.55);'
-        + 'border-radius:6px;background:#fff;color:#111827;font:500 12px system-ui,sans-serif;'
+        'min-width:0;flex:1 1 auto;height:28px;border:1px solid var(--border);'
+        + 'border-radius:6px;background:var(--surface-2);color:var(--text);font:500 12px var(--font);'
         + 'padding:0 26px 0 8px;'
       )
       newChatButton = document.createElement('button')
@@ -832,8 +878,8 @@ export function makeChat({ appId, getToken, storage }) {
       newChatButton.title = 'New chat'
       newChatButton.setAttribute('aria-label', 'New chat')
       newChatButton.style.cssText = (
-        'width:28px;height:28px;flex:0 0 28px;border:1px solid rgba(148,163,184,.55);'
-        + 'border-radius:6px;background:#fff;color:#111827;font:600 18px/1 system-ui,sans-serif;'
+        'width:28px;height:28px;flex:0 0 28px;border:1px solid var(--border);'
+        + 'border-radius:6px;background:var(--surface-2);color:var(--text);font:600 18px/1 var(--font);'
         + 'display:grid;place-items:center;cursor:pointer;'
       )
       onChatSelectChange = () => { switchToChat(selectEl.value).catch(() => {}) }
@@ -1032,6 +1078,7 @@ export function makeChat({ appId, getToken, storage }) {
     }
   }
   chat.start = startChat
+  chat.cancelStart = cancelChatStart
   chat.list = listChats
   chat.status = chatId => requestChatControl('status', chatId)
   chat.stop = chatId => requestChatControl('stop', chatId)

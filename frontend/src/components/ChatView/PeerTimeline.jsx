@@ -14,6 +14,8 @@ import {
 import { groupTimelineRows } from './timelineRowGrouping.js'
 import { activityEventsFromPages, peerRecordTool, peerTime, foldPeerActivity } from './peerTimeline.js'
 
+const EMPTY_TIMELINE_MAP = new Map()
+
 export function usePeerTimeline(chatId, messages, enabled, activeTools) {
   const query = useInfiniteQuery({
     queryKey: chatActivityQueryKey(chatId),
@@ -32,16 +34,21 @@ export function usePeerTimeline(chatId, messages, enabled, activeTools) {
     if (enabled && hasNextPage && !isFetching && !isError && oldestLoaded >= windowStart) void fetchNextPage()
   }, [enabled, hasNextPage, isFetching, isError, oldestLoaded, windowStart, fetchNextPage])
   return useMemo(
-    () => ({
-      ...foldPeerActivity(
+    () => {
+      const timeline = foldPeerActivity(
         messages,
         projectChatActivity(messages, events, chatId, activeTools),
         chatId,
-      ),
-      // Source identity for the scroll handover; streaming projection alone
-      // must not schedule pre-paint geometry reads on every token.
-      activityEvents: events,
-    }),
+      )
+      return {
+        ...timeline,
+        tools: timeline.tools.size ? timeline.tools : EMPTY_TIMELINE_MAP,
+        positions: timeline.positions.size ? timeline.positions : EMPTY_TIMELINE_MAP,
+        // Source identity for the scroll handover; streaming projection alone
+        // must not schedule pre-paint geometry reads on every token.
+        activityEvents: events,
+      }
+    },
     [messages, events, chatId, activeTools],
   )
 }
@@ -59,7 +66,7 @@ export function PeerTimelineRows({ notes, chatId, onInternalNav }) {
     return <li key={key} className="chat__msg chat__msg--assistant chat__msg--peer" data-peer-id={note.type === 'peer_message' ? note.id : undefined} data-activity-id={groupedHelpers ? undefined : note.activityId} data-key={key} tabIndex={-1}>
     <div className="chat__tools">
       {groupedHelpers
-        ? <HelperResultGroupCard events={group} chatId={chatId} onInternalNav={onInternalNav} />
+        ? <HelperResultGroupCard events={group} chatId={chatId} />
         : groupedPeers
         ? <ActivityStretch
             entries={group.map((peer, index) => ({
@@ -75,7 +82,7 @@ export function PeerTimelineRows({ notes, chatId, onInternalNav }) {
             onInternalNav={onInternalNav}
           />
         : note.type === 'helper_result'
-        ? <HelperResultCard event={note} chatId={chatId} onInternalNav={onInternalNav} />
+        ? <HelperResultCard event={note} chatId={chatId} />
         : <PeerMessageCard onInternalNav={onInternalNav} t={peerRecordTool(note, chatId)} chatId={chatId} disclosureKey={`peer-${note.id}`} records={[note]} />}
     </div>
   </li>

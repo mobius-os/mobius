@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import re
 
-from sqlalchemy.orm import object_session
-
 from app import transcript_rows
 from app.events import tool_output_exit_code
 from app.memory_recall import (
@@ -16,10 +14,13 @@ from app.memory_recall import (
 )
 from app.owner_card_receipts import owner_card_receipt_id
 from app.peer_message import bounded_peer_message
+from app.screenshot_steps import SAVED_IMAGE_FIELD, saved_screenshot_file
 from app.tool_sources import normalize_tool_sources
 
 
 _QUESTION_TOOLS = {"AskUserQuestion", "request_user_input"}
+# The removed restart tool, kept so history recorded before restarts were
+# asked through `owner_input` still folds its transport into the card.
 _RESTART_REQUEST_TOOLS = {
   "mobius_control:request_restart",
   "mcp__mobius_control__request_restart",
@@ -121,7 +122,7 @@ class MaterializedHistory:
     live = chat.live_assistant
     self.live = live if (isinstance(live, dict) and live.get("role") == "assistant"
                          and isinstance(live.get("blocks"), list) and live["blocks"]) else None
-    self.live_index = (transcript_rows.assistant_index(self.history.db, chat, self.live)
+    self.live_index = (self.history.assistant_index(self.live)
                        if self.live is not None else -1)
 
   def __len__(self):
@@ -166,8 +167,8 @@ def materialized_messages(chat):
 
 def materialized_metadata(chat, view=None):
   """Cheap stable coordinates for Goal, Wait and recovery placement."""
-  rows = transcript_rows.metadata(object_session(chat), chat)
   view = view if view is not None else materialized_messages(chat)
+  rows = view.history.metadata()
   if view.live is not None:
     if view.live_index < 0:
       rows.append(view.live)
@@ -179,6 +180,7 @@ def materialized_metadata(chat, view=None):
 def project_messages_for_detail(
   messages: list[dict],
   *,
+  chat_id: str,
   fetchable_tool_output_ids: set[str],
   live_message: dict | None = None,
 ) -> list[dict]:
@@ -192,6 +194,10 @@ def project_messages_for_detail(
   A task (helper or background command) still marked running in a historical
   message lost its terminal fact when its turn ended or was interrupted first,
   so it reads as stopped rather than live forever.
+
+  A screenshot step stored before steps named their saved picture recovers
+  ``saved_image`` from its excerpt here, before the excerpt is dropped, so the
+  chat never downloads the full result to find it (see screenshot_steps).
 
   Copy only messages and blocks that change.  This keeps the persisted JSON and
   live-assistant snapshot immutable, and preserves the common small-chat path.
@@ -210,6 +216,12 @@ def project_messages_for_detail(
       if not isinstance(block, dict) or block.get("type") != "tool":
         continue
       next_block = block
+      if SAVED_IMAGE_FIELD not in block:
+        saved_image = saved_screenshot_file(
+          block.get("tool"), block.get("output"), chat_id,
+        )
+        if saved_image is not None:
+          next_block = {**block, SAVED_IMAGE_FIELD: saved_image}
       if (
         block.get("output_truncated") is True
         and isinstance(block.get("tool_use_id"), str)
@@ -217,7 +229,7 @@ def project_messages_for_detail(
         and block["tool_use_id"] in fetchable_tool_output_ids
         and "output" in block
       ):
-        next_block = dict(block)
+        next_block = dict(next_block)
         next_block.pop("output", None)
       tasks = block.get("subagent")
       if isinstance(tasks, dict) and any(
@@ -395,9 +407,26 @@ def project_legacy_memory_recalls(
   return projected if projected is not None else messages
 
 
+def _quiet_routine_call(block: dict) -> bool:
+  """A routine call that did not fail (the shell's isRoutineTool)."""
+  activity = block.get("app_activity")
+  activity = activity if isinstance(activity, dict) else {}
+  return (
+    block.get("routine") is True
+    and block.get("status") != "failed"
+    and block.get("output_exit_code") in (None, 0)
+    and activity.get("status") != "failed"
+    and not activity.get("warning")
+    and not activity.get("receipt_missing")
+  )
+
+
 def _distinctive_activity(block: dict, binding: RecallBinding) -> bool:
-  """Keep notable one-line activity beats out of a folded metadata run."""
-  if block.get("type") != "tool":
+  """Keep notable one-line activity beats out of a folded metadata run.
+
+  A routine call folds into the run even when it carries an app activity.
+  """
+  if block.get("type") != "tool" or _quiet_routine_call(block):
     return False
   skills = block.get("skills")
   if (
@@ -423,6 +452,10 @@ def _distinctive_activity(block: dict, binding: RecallBinding) -> bool:
   # bounded marker is all its dedicated card needs after raw MCP output is
   # omitted from a compact chat read.
   if bounded_peer_message(block.get("peer_message")) is not None:
+    return True
+  # A generated picture is shown right after the step that made it, so that
+  # step keeps its id and prompt instead of folding into "ran commands".
+  if block.get("tool") == "ImageGen":
     return True
   if block.get("tool") != "Read":
     return False
@@ -461,7 +494,7 @@ def _compact_activity_item(block: dict, binding: RecallBinding) -> dict:
       else block.get("status") or "done"
     ),
   }
-  for key in ("tool_use_id", "output_exit_code"):
+  for key in ("tool_use_id", "output_exit_code", "routine"):
     if key in block:
       tool[key] = block[key]
   if isinstance(block.get("subagent"), dict):
@@ -652,11 +685,7 @@ def compact_messages_for_detail(
         if activity and block.get("type") == "tool"
         else None
       )
-      distinctive = activity and (
-        bool(recovered_recall)
-        or isinstance(block.get("app_activity"), dict)
-        or _distinctive_activity(block, binding)
-      )
+      distinctive = activity and _distinctive_activity(block, binding)
       if activity and not distinctive:
         run.append((raw_index, block))
         continue

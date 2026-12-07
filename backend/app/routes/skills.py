@@ -53,7 +53,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
-from app import activity, catalog_index, data_git, install, models, skills
+from app import (
+  activity, app_skills, catalog_index, data_git, install, models, skills,
+)
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
@@ -64,6 +66,8 @@ from app.deps import (
 )
 from app import fs_locks
 from app.manifest_contract import SKILL_MAX_BYTES
+from app.net_utils import pinned_client
+from app.settled import run_settled
 from app.storage_io import atomic_write
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
@@ -829,6 +833,7 @@ def list_skills(principal=Depends(get_principal)) -> dict:
 )
 async def install_skill(
   body: SkillInstall,
+  db: Session = Depends(get_db),
   _: models.Owner = Depends(get_owner_or_app_with_manage_skills),
 ) -> dict:
   """Fetch a skill (SKILL.md dir or single markdown) from GitHub into the tree.
@@ -842,7 +847,7 @@ async def install_skill(
 
   # follow_redirects=False — install._http_get walks the chain itself so every
   # hop is SSRF-revalidated and IP-pinned.
-  async with httpx.AsyncClient(follow_redirects=False, timeout=install._HTTP_TIMEOUT) as client:
+  async with pinned_client(timeout=install._HTTP_TIMEOUT) as client:
     name, files, source, commit, executables = await _fetch_files(client, body)
 
   if "SKILL.md" not in files or not files["SKILL.md"].strip():
@@ -865,6 +870,13 @@ async def install_skill(
           f"(provenance: {_provenance_of(skills_dir, name)}). Remove or "
           "rename it first, or install under a different `name`.",
         )
+    if app_skills.holds_restorable_skill(db, skills_dir, name):
+      raise HTTPException(
+        409,
+        f"A skill named {name!r} belongs to an app skill that is set aside "
+        "and can still be restored (for example, a deleted app in its "
+        "recovery window). Install under a different `name`.",
+      )
 
     # One crash-recoverable transition, in four durable steps:
     #   1. stage the complete bounded tree in a fresh dot-prefixed dir
@@ -1020,10 +1032,7 @@ async def update_skill(
     )
   else:
     source_body = SkillInstall(url=body.source.url, name=name)
-  async with httpx.AsyncClient(
-    follow_redirects=False,
-    timeout=install._HTTP_TIMEOUT,
-  ) as client:
+  async with pinned_client(timeout=install._HTTP_TIMEOUT) as client:
     fetched_name, files, source, commit, executables = await _fetch_files(
       client, source_body,
     )
@@ -1142,7 +1151,7 @@ async def update_skill(
 
     if (data_dir / ".git").is_dir():
       try:
-        ok, detail = await asyncio.to_thread(
+        ok, detail = await run_settled(
           data_git.snapshot_path,
           data_dir,
           f"shared/skills/{name}",
@@ -1419,12 +1428,32 @@ async def uninstall_skill(
         "the install record was kept.",
       )
 
-    if target_kind == "dir" and (data_dir / ".git").is_dir():
+    removes_flat = target_kind == "absent" and flat_kind == "file"
+    recorded_sha = record.get("skill_sha256")
+    if removes_flat and isinstance(recorded_sha, str):
+      # A flat file under an installed name may be the agent's own later skill
+      # (the installed dir removed by hand). Delete only the recorded bytes;
+      # a record without a digest still gets the snapshot below.
       try:
-        ok, detail = await asyncio.to_thread(
+        current_sha = hashlib.sha256(flat.read_bytes()).hexdigest()
+      except OSError as exc:
+        raise HTTPException(
+          500, f"Could not read {name!r} ({exc}); nothing was deleted.",
+        )
+      if current_sha != recorded_sha:
+        raise HTTPException(
+          409,
+          f"Refusing to remove {name!r}: shared/skills/{name}.md is not the "
+          "installed file. Inspect and remove it manually; the install record "
+          "was kept.",
+        )
+
+    if (target_kind == "dir" or removes_flat) and (data_dir / ".git").is_dir():
+      try:
+        ok, detail = await run_settled(
           data_git.snapshot_path,
           data_dir,
-          f"shared/skills/{name}",
+          f"shared/skills/{name}" + (".md" if removes_flat else ""),
           f"pre-uninstall snapshot of skill {name}",
         )
       except Exception as exc:  # pragma: no cover - defensive

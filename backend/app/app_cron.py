@@ -1,10 +1,12 @@
 """Shared cron declaration and parsing primitives for installed apps."""
 
 import json
+import logging
 import os
 import re
 import shlex
 import subprocess
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -12,8 +14,15 @@ from fastapi import HTTPException
 
 from app.config import get_settings
 
+log = logging.getLogger(__name__)
+
 BAKED_CRON_SCAFFOLD = Path("/app/scripts/init-cron-scaffold.sh")
 _ALLOW_TEST_CRON_ENV = "MOBIUS_ALLOW_TEST_CRON"
+# With this set the scaffold writes only the durable declaration and
+# register_cron installs the live entry itself (replace_managed_schedule).
+# A direct scaffold run leaves it unset and keeps the scaffold's own live write.
+_DECLARE_ONLY_ENV = "MOBIUS_CRON_DECLARE_ONLY"
+_DECLARED_ENTRY = re.compile(r"""^\s*ENTRY=(?:"([^"]+)"|'([^']+)')\s*$""", re.M)
 
 
 class CronDeclarationError(HTTPException):
@@ -44,9 +53,16 @@ def cron_mutation_blocked_in_test_runtime() -> bool:
   )
 
 
+# Platform-owned and id-keyed, like app-runtime/ and app-envs/. Reconciliation
+# trusts these files, so they stay outside the app's data tree
+# (/data/apps/<id>), which its storage token, its Edit-role agents and Clear
+# data all reach.
+SCHEDULES_DIRNAME = "app-schedules"
+
+
 def schedule_state_dir(app_id: int) -> Path:
-  """Owner schedule declarations live with app data, not editable source."""
-  return Path(get_settings().data_dir) / "apps" / str(int(app_id)) / "schedule"
+  """The owner's schedule declaration for one app: choice.json, init-cron.sh."""
+  return Path(get_settings().data_dir) / SCHEDULES_DIRNAME / str(int(app_id))
 
 
 _SCHEDULE_CHOICE_FILE = "choice.json"
@@ -83,6 +99,55 @@ def record_schedule_choice(app_id: int, choice: ScheduleChoice) -> None:
 
 def clear_schedule_choice(app_id: int) -> None:
   (schedule_state_dir(app_id) / _SCHEDULE_CHOICE_FILE).unlink(missing_ok=True)
+
+
+def _restore_schedule_file(path: Path, data: bytes | None, mode: int | None) -> None:
+  if data is None:
+    path.unlink(missing_ok=True)
+    return
+  tmp = path.with_name(f".{path.name}.{os.getpid()}.rollback")
+  try:
+    tmp.write_bytes(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+  finally:
+    tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def schedule_choice_rollback(app_id: int):
+  """Restore a rejected save, not an accepted install awaiting cron retry.
+
+  The caller holds install_uninstall_lock from validation through rollback.
+  Snapshot raw bytes: unreadable or malformed provenance is not absence, and
+  a failed snapshot must refuse the save before either durable file changes.
+  """
+  snapshots = []
+  for name in (_SCHEDULE_CHOICE_FILE, "init-cron.sh"):
+    path = schedule_state_dir(app_id) / name
+    try:
+      try:
+        data = path.read_bytes()
+      except FileNotFoundError:
+        data, mode = None, None
+      else:
+        mode = path.stat().st_mode & 0o7777
+    except OSError as exc:
+      raise CronInfrastructureError(
+        500, "Could not read the current schedule; nothing was changed.",
+      ) from exc
+    snapshots.append((path, data, mode))
+  try:
+    yield
+  except BaseException:
+    for path, data, mode in snapshots:
+      try:
+        _restore_schedule_file(path, data, mode)
+      except OSError:
+        log.exception(
+          "Could not roll back schedule file %s for app %s", path.name, app_id,
+        )
+    raise
 
 
 def read_schedule_choice(app_id: int) -> ScheduleChoice | None:
@@ -137,12 +202,14 @@ def register_cron(
   *,
   scaffold: Path | None = None,
 ) -> None:
-  """Install one durable, supervised app schedule through the scaffold.
+  """Install one durable, supervised app schedule.
 
-  The scaffold atomically records the complete durable declaration before it
-  installs the live crontab entry. A failed durable write therefore cannot
-  change live behavior, while a later live-write failure leaves a declaration
-  that startup reconciliation can retry safely.
+  The scaffold atomically records the complete durable declaration first; for
+  an app id this function then materializes that declaration as the app's one
+  live entry (``replace_managed_schedule``). A failed durable write therefore
+  cannot change live behavior, while a later live-write failure leaves a
+  declaration that startup reconciliation can retry safely. Without an app id
+  the scaffold installs its standalone entry itself.
 
   ``app_id`` is passed to the common job runner as the target application.
   ``timezone`` and ``zone_cron`` form one inseparable wall-clock identity: the
@@ -195,6 +262,7 @@ def register_cron(
   env["MOBIUS_APP_JOB_RUNNER"] = str(runner_script())
   if app_id is not None:
     env["MOBIUS_APP_CRON_STATE_DIR"] = str(schedule_state_dir(app_id))
+    env[_DECLARE_ONLY_ENV] = "1"
   try:
     result = subprocess.run(
       command, capture_output=True, text=True, timeout=30, env=env,
@@ -207,6 +275,32 @@ def register_cron(
     raise CronInfrastructureError(
       500,
       f"Cron registration failed: {result.stderr.strip()[:400]}",
+    )
+  if app_id is not None:
+    _install_declared_entry(schedule_state_dir(app_id) / "init-cron.sh")
+
+
+def _install_declared_entry(init_path: Path) -> None:
+  """Make the just-written declaration the app's one live crontab entry."""
+  try:
+    match = _DECLARED_ENTRY.search(init_path.read_text())
+  except OSError:
+    match = None
+  entry = (match.group(1) or match.group(2)) if match else ""
+  if not crontab_command_path(entry):
+    raise CronInfrastructureError(
+      500, "Cron registration wrote no schedule declaration.",
+    )
+  current = read_crontab()
+  if current is None:
+    raise CronInfrastructureError(
+      500, "Cron registration could not read the live crontab; "
+      "the declaration is kept for the next reconciliation.",
+    )
+  if not write_crontab(replace_managed_schedule(current, entry)):
+    raise CronInfrastructureError(
+      500, "Cron registration could not write the live crontab; "
+      "the declaration is kept for the next reconciliation.",
     )
 
 
@@ -313,6 +407,13 @@ def is_supervised_crontab_entry(line: str) -> bool:
   return _supervised_job_path(_crontab_command_tokens(line)) is not None
 
 
+def is_wall_clock_gate(line: str) -> bool:
+  """Whether cron invokes the app-job runner as an every-minute ``--wall-clock``
+  gate, whose crontab cadence is not the app's real schedule."""
+  tokens = _crontab_command_tokens(line)
+  return _supervised_job_path(tokens) is not None and "--wall-clock" in tokens
+
+
 def crontab_command_path(line: str) -> str:
   """Return the app executable path from one cron line, or an empty string."""
   tokens = _crontab_command_tokens(line)
@@ -324,3 +425,100 @@ def crontab_command_path(line: str) -> str:
   while tokens and _SHELL_ASSIGNMENT.match(tokens[0]):
     tokens.pop(0)
   return tokens[0] if tokens else ""
+
+
+def replace_managed_schedule(current: str, entry: str) -> str:
+  """Return ``current`` with ``entry`` as its app's only managed schedule.
+
+  A line is replaced when it runs the same job, or when it is a supervised
+  line for the same app whose job has a different name (the app changed its
+  job). Every other line, including ones whose arguments merely mention the
+  job path, is kept.
+  """
+  entry_tokens = _crontab_command_tokens(entry)
+  job = crontab_command_path(entry)
+  # The supported runner CLI ends with APP_ID JOB.
+  app_id = entry_tokens[-2] if _supervised_job_path(entry_tokens) else None
+  kept = []
+  for line in current.splitlines():
+    tokens = _crontab_command_tokens(line)
+    previous_job = _supervised_job_path(tokens)
+    if job and crontab_command_path(line) == job:
+      continue
+    # Match the job's directory as well as the id: an id reused by another
+    # app must never let this app erase that app's schedule.
+    if (
+      app_id is not None
+      and previous_job is not None
+      and tokens[-2] == app_id
+      and Path(previous_job).parent == Path(job).parent
+    ):
+      continue
+    kept.append(line)
+  return "\n".join([*kept, entry]) + "\n"
+
+
+def crontab_without_app(current: str, source_dir: Path) -> str | None:
+  """Return `current` crontab text with every line whose COMMAND runs a
+  script under `source_dir` removed — or None if nothing matched, so the
+  caller can skip rewriting entirely.
+
+  Matches on the command's executable path (see `crontab_command_path`),
+  NOT a whole-line substring: that keeps the news/news-2 prefix safe AND
+  avoids dropping an unrelated app whose ARGUMENTS merely reference this
+  app's dir (e.g. `... /data/apps/agg/run.sh --feed /data/apps/news/x`).
+  Comments, blanks, and `PATH=`/env lines run no command and are preserved;
+  `@daily`/`@reboot` shorthand and inline `VAR=val <cmd>` are handled too.
+  """
+  needle = f"{str(source_dir).rstrip('/')}/"
+  kept, dropped = [], False
+  for ln in current.splitlines():
+    if crontab_command_path(ln).startswith(needle):
+      dropped = True
+    else:
+      kept.append(ln)
+  if not dropped:
+    return None
+  return ("\n".join(kept) + "\n") if kept else ""
+
+
+def unregister_cron(source_dir: Path) -> None:
+  """Remove crontab entries that invoke scripts under `source_dir`.
+
+  Called on app delete so a removed app does not leave a crontab entry
+  firing a now-missing script. The spool isn't on the /data volume, so
+  an orphan self-clears on the next container restart anyway — this just
+  stops it firing (and erroring) in the meantime, and prevents stale
+  lines like the `news-2/job.sh` orphan from accumulating across
+  reinstalls. Best-effort: every failure is swallowed, exactly like the
+  source-tree rmtree this accompanies. Runs `crontab -u mobius` (the
+  server runs as mobius, which may edit its own crontab).
+  """
+  if cron_mutation_blocked_in_test_runtime():
+    return
+  try:
+    listing = subprocess.run(
+      ["crontab", "-u", "mobius", "-l"],
+      capture_output=True, text=True, timeout=10,
+    )
+  except (OSError, subprocess.SubprocessError):
+    return
+  if listing.returncode != 0:
+    # No crontab yet, or no crontab binary (as in the test image) —
+    # nothing to clean.
+    return
+  new_crontab = crontab_without_app(listing.stdout, source_dir)
+  if new_crontab is None:
+    return  # no entry referenced this app — leave the crontab untouched
+  try:
+    proc = subprocess.run(
+      ["crontab", "-u", "mobius", "-"],
+      input=new_crontab, text=True, timeout=10, check=False,
+    )
+  except (OSError, subprocess.SubprocessError):
+    return
+  if proc.returncode != 0:
+    log.warning(
+      "cron: failed to rewrite mobius crontab on app delete (rc=%s)",
+      proc.returncode,
+    )

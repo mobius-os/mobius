@@ -230,6 +230,7 @@ def test_chat_reads_keep_goal_identity_after_a_mid_turn_question(
     "status": "active",
     "resumable": False,
     "handoff": {"kind": "working", "reason": None},
+    "plan": None,
   }
   assert runtime.json()["goal"] == detail.json()["goal"]
 
@@ -284,19 +285,13 @@ def test_waiting_ignores_restart_without_authorized_nonce(chat, db):
 
 @pytest.mark.parametrize("status", ["parked", "resume_pending"])
 @pytest.mark.parametrize("park_reason", ["restart", "model_capacity"])
-@pytest.mark.parametrize("hold,replayed,expected", [
-  (True, None, "restoring_edits"),
-  (True, "restored-sha", "restart_required"),
-  (False, "restored-sha", "restart"),
-])
+@pytest.mark.parametrize("late_edits", [True, False])
 def test_continuation_wait_agrees_across_detail_and_runtime(
-  client, auth, chat, db, monkeypatch, status, hold, replayed, expected, park_reason,
+  client, auth, chat, db, monkeypatch, status, late_edits, park_reason,
 ):
   from app import platform_update
-  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: hold)
-  monkeypatch.setattr(platform_update, "read_prepared_update", lambda: {
-    "replayed": replayed,
-  })
+  # Unmerged late update edits never change what a park says it waits for.
+  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: late_edits)
   base = datetime.now(UTC)
   db.add(make_goal_run(db,
     id="restart-wait", chat_id=chat.id, status=status, provider="codex",
@@ -311,9 +306,7 @@ def test_continuation_wait_agrees_across_detail_and_runtime(
     return runtime["continuation_wait"]
 
   reason = read_wait()
-  if park_reason == "model_capacity" and not hold:
-    expected = None
-  assert reason == expected
+  assert reason == ("restart" if park_reason == "restart" else None)
   # Reading presentation must not launch, retire or otherwise mutate the park.
   db.expire_all()
   assert db.get(models.ChatRun, "restart-wait").status == status
@@ -338,7 +331,7 @@ def test_terminal_recovery_history_never_claims_to_be_waiting(chat, db, status, 
   assert continuation_wait_for_chat(db, chat.id) is None
 
 
-def test_busy_model_wait_clears_when_restored_work_is_loaded(chat, db, monkeypatch):
+def test_busy_model_park_shows_no_wait_while_late_edits_are_pending(chat, db, monkeypatch):
   from app import platform_update
   from app.chat import continuation_wait_for_chat
   db.add(make_goal_run(db,
@@ -347,9 +340,6 @@ def test_busy_model_wait_clears_when_restored_work_is_loaded(chat, db, monkeypat
   ))
   db.commit()
   monkeypatch.setattr(platform_update, "late_edits_pending", lambda: True)
-  monkeypatch.setattr(platform_update, "read_prepared_update", lambda: {"replayed": "restored"})
-  assert continuation_wait_for_chat(db, chat.id) == "restart_required"
-  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: False)
   assert continuation_wait_for_chat(db, chat.id) is None
   assert db.get(models.ChatRun, "busy-model-wait").status == "parked"
 
@@ -382,6 +372,7 @@ def test_chat_reads_retain_completed_and_paused_goals(client, auth, chat, db):
     "resumable": True,
     "pause_reason": "unknown",
     "handoff": {"kind": "recovery", "reason": "unknown_stop"},
+    "plan": None,
   }
   assert runtime["goal"] == detail["goal"]
 
@@ -421,11 +412,13 @@ def test_chat_usage_reports_totals_and_historic_coverage(
 
   assert response.status_code == 200
   payload = response.json()
-  assert payload["coverage"] == {
-    "runs": 2,
-    "runs_with_usage": 1,
-    "runs_with_cost": 1,
-  }
+  assert payload["coverage"]["runs"] == 2
+  assert payload["coverage"]["runs_with_usage"] == 1
+  assert payload["coverage"]["runs_with_cost"] == 1
+  # The unmeasured historic run keeps the observed sums from reading as a
+  # complete chat aggregate.
+  assert payload["coverage"]["runs_by_quality"]["final"] == 1
+  assert payload["coverage"]["runs_by_quality"]["missing"] == 1
   assert payload["totals"] == {
     "input_tokens": 900,
     "output_tokens": 200,
@@ -441,6 +434,9 @@ def test_chat_usage_reports_totals_and_historic_coverage(
   assert measured["provider_session_id"] == "thread-1"
   assert measured["model_context_window"] == 200_000
   assert measured["usage"]["calculation"] == "thread_delta"
+  assert measured["usage_quality"] == "final"
+  historic = next(run for run in payload["runs"] if run["id"] == "historic-run")
+  assert historic["usage_quality"] == "missing"
 
 
 def test_current_chat_usage_is_bounded_to_selected_provider_session(
@@ -1061,6 +1057,9 @@ def test_send_requires_explicit_model_before_any_durable_side_effect(
 def test_fresh_send_response_includes_stored_user_message(
   client, auth, chat, db, monkeypatch,
 ):
+  from app.routes.chats_stream import _selected_model_for_chat
+
+  expected_model = _selected_model_for_chat(chat)
   async def _noop_run_chat(*args, **kwargs):
     return None
 
@@ -1082,6 +1081,7 @@ def test_fresh_send_response_includes_stored_user_message(
   db.refresh(chat)
   assert list(transcript_rows.history(chat)) == [body["message"]]
   assert chat.provider == "claude"
+  assert client.get("/api/owner/model-prefs", headers=auth).json()["recent_ids"][0] == expected_model
 
 
 def test_uploaded_file_can_start_a_turn_without_typed_text(
@@ -1414,20 +1414,15 @@ def test_restart_park_handoff_requires_exact_ready_boot_authorization(chat, db, 
   }
 
 
-def test_park_handoff_does_not_promise_wake_before_required_source_restart(chat, db, monkeypatch):
+def test_park_handoff_remains_automatic_during_late_edits(chat, db, monkeypatch):
   from app import platform_update
   from app.chat import continuation_handoff_for_chat
   db.add(make_goal_run(db, id="late-edits-park", chat_id=chat.id, status="parked",
     provider="codex", park_reason="memory", started_at=datetime.now(UTC)))
   db.commit()
   monkeypatch.setattr(platform_update, "late_edits_pending", lambda: True)
-  monkeypatch.setattr(platform_update, "read_prepared_update", lambda: {"replayed": "new-source"})
   assert continuation_handoff_for_chat(db, chat.id) == {
-    "kind": "recovery", "reason": "restart_required",
-  }
-  monkeypatch.setattr(platform_update, "read_prepared_update", lambda: {"replayed": None})
-  assert continuation_handoff_for_chat(db, chat.id) == {
-    "kind": "automatic", "reason": "restoring_edits",
+    "kind": "automatic", "reason": "memory",
   }
 
 
@@ -1450,3 +1445,54 @@ def test_compact_park_handoff_never_selects_chat_transcript(chat, db):
   assert chat_reads
   assert all("messages_v1" not in query for query in chat_reads)
   assert not any("FROM chat_messages" in query for query in queries)
+
+
+def test_detail_carries_when_each_reply_run_ended_without_changing_row_identity(client, auth, db):
+  """A row's `ts` is when its turn started; the footer needs when it ended."""
+  db.add(create_chat(id="run-ended", title="Ended", messages=[
+    {"role": "user", "cid": "ask", "content": "Go", "ts": 1},
+    {"role": "assistant", "id": "done-run", "content": "a", "ts": 2},
+    {"role": "user", "hidden": True, "steered": True, "content": "note", "ts": 3},
+    {"role": "assistant", "id": "done-run:assistant:1", "content": "b", "ts": 4},
+    {"role": "assistant", "id": "open-run", "content": "c", "ts": 5},
+    {"role": "assistant", "content": "legacy", "ts": 6},
+  ]))
+  ended = datetime(2026, 11, 14, 9, 30)  # stored naive, in UTC
+  db.add(models.ChatRun(id="done-run", chat_id="run-ended", status="completed", ended_at=ended))
+  db.add(models.ChatRun(id="open-run", chat_id="run-ended", status="running"))
+  db.commit()
+
+  rows = client.get("/api/chats/run-ended?limit=10", headers=auth).json()["messages"]
+
+  ended_ms = round(ended.replace(tzinfo=UTC).timestamp() * 1000)
+  assert [row.get("run_ended_ts") for row in rows] == [None, ended_ms, None, ended_ms, None, None]
+  assert [row["ts"] for row in rows] == [1, 2, 3, 4, 5, 6], "row identity is untouched"
+  stored = transcript_rows.at(db, db.get(models.Chat, "run-ended"), 1)
+  assert "run_ended_ts" not in stored, "the field is read-side only"
+
+
+def test_detail_end_times_skip_runs_closed_by_recovery_and_follow_branches(client, auth, db):
+  """A run closed by startup recovery records the recovery, not the reply's
+  end, so it has none. A branch's copied replies keep their source's runs."""
+  ended = datetime(2026, 11, 14, 9, 30)
+  db.add(create_chat(id="branch-source", title="Source", messages=[
+    {"role": "user", "cid": "ask", "content": "Go", "ts": 1},
+    {"role": "assistant", "id": "source-run", "content": "a", "ts": 2},
+    {"role": "user", "cid": "again", "content": "Again", "ts": 3},
+    {"role": "assistant", "id": "recovered-run", "content": "b", "ts": 4},
+  ]))
+  db.add(create_chat(id="branch-copy", title="Branch", messages=[
+    {"role": "user", "cid": "ask", "content": "Go", "ts": 1},
+    {"role": "assistant", "id": "source-run", "content": "a", "ts": 2},
+  ], branch_origin={"chat_id": "branch-source", "title": "Source", "through_count": 2}))
+  db.add(models.ChatRun(id="source-run", chat_id="branch-source", status="completed", ended_at=ended))
+  db.add(models.ChatRun(id="recovered-run", chat_id="branch-source", status="interrupted",
+                        end_reason="server_restart", ended_at=ended + timedelta(hours=3)))
+  db.commit()
+
+  source = client.get("/api/chats/branch-source?limit=10", headers=auth).json()["messages"]
+  branch = client.get("/api/chats/branch-copy?limit=10", headers=auth).json()["messages"]
+
+  ended_ms = round(ended.replace(tzinfo=UTC).timestamp() * 1000)
+  assert [row.get("run_ended_ts") for row in source] == [None, ended_ms, None, None]
+  assert [row.get("run_ended_ts") for row in branch] == [None, ended_ms]

@@ -1,13 +1,20 @@
+/* The card fills the reply column and shares the reply text's left edge, so
+   an open card, an answered one and an app block all line up. Its row in the
+   transcript stretches for it (.chat__owner-card). */
 .qcard {
   box-sizing: border-box;
-  width: min(100%, 640px);
+  width: 100%;
   overflow-wrap: anywhere;
-  margin: 10px auto;
+  margin: 10px 0;
   padding: 16px;
   border-radius: 14px;
-  background: var(--surface, rgba(255,255,255,.06));
+  background: var(--surface);
   border: 1px solid var(--border-light, var(--border));
 }
+/* The card is a programmatic landing spot for links to a saved question, not
+   a control. Focusing it must not paint the UA ring around the whole card;
+   its options, answer box and Submit keep their own keyboard indicators. */
+.qcard:focus { outline: none; }
 .qcard--answered {
   /* Keep the card geometry unchanged after submission. Individual controls
      are disabled, while the Submit slot remains visible as "Submitted". */
@@ -67,7 +74,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 9%, var(--surface));
-  color: var(--accent);
+  color: var(--accent-text, var(--accent));
   font-size: 12px;
   font-weight: 700;
 }
@@ -104,6 +111,34 @@
   color: var(--text);
 }
 
+/* Reuse chat Markdown without its transcript gutter or roomier line height. */
+.qcard .md-blocks {
+  min-width: 0;
+  gap: .5em;
+}
+/* A quote (a service's preview, e.g. the email a held send would deliver)
+   keeps the same small gap between its paragraphs and lists. */
+.qcard .md-blockquote {
+  display: flex;
+  flex-direction: column;
+  gap: .5em;
+}
+.qcard :is(.md-paragraph, .md-heading) {
+  margin: 0;
+  padding: 0;
+  line-height: inherit;
+}
+.qcard .md-list {
+  padding-left: 1.5em;
+}
+.qcard .md-list-item {
+  padding-left: 0;
+  line-height: inherit;
+}
+.qcard .md-inline-code {
+  font-size: .95em;
+}
+
 .qcard__hint {
   font-size: 11px;
   color: var(--muted, var(--text));
@@ -127,6 +162,11 @@
   background: transparent;
   color: var(--text);
   font-size: 13px;
+  /* Native-button metrics, so a div choice lines up with a button one. */
+  line-height: normal;
+  text-align: center;
+  min-width: 0;
+  max-width: 100%;
   cursor: pointer;
   transition: background .15s, border-color .15s, color .15s;
   /* Don't let the browser's default mouse-focus ring linger on the
@@ -144,10 +184,27 @@
 /* Option description — inline under the label (a title= tooltip is invisible
    on touch). Quiet by design: small, muted, left-aligned with the label. The
    mark stays top-aligned so a two-line option still reads as one choice. */
-.qcard__opt:has(.qcard__opt-body) {
+.qcard__opt:has(.qcard__opt-body),
+.qcard__opt:has(> .qcard__opt-desc) {
   flex: 1 1 220px;
   align-items: flex-start;
   text-align: left;
+}
+/* A Q&A choice: the radio/checkbox holds the mark and label; its explanation
+   sits below, outside the control, aligned with the label past the mark. */
+.qcard__opt:has(> .qcard__opt-desc) {
+  flex-direction: column;
+  gap: 2px;
+}
+.qcard__opt-choice {
+  display: flex;
+  align-items: inherit;
+  gap: 7px;
+  min-width: 0;
+  outline: none;
+}
+.qcard__opt > .qcard__opt-desc {
+  padding-left: 21px; /* mark width + gap */
 }
 .qcard__opt-body {
   display: flex;
@@ -163,12 +220,13 @@
 .qcard__opt:active:not(.qcard__opt--static) {
   opacity: .75;
 }
-.qcard__opt:focus-visible {
+.qcard__opt:focus-visible,
+.qcard__opt:has(> .qcard__opt-choice:focus-visible) {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 .qcard__opt:hover:not(.qcard__opt--static) {
-  background: var(--surface-2, rgba(128,128,128,.1));
+  background: var(--surface-2);
 }
 .qcard__opt--on {
   background: color-mix(in srgb, var(--accent) 12%, var(--surface));
@@ -234,7 +292,7 @@
   top: 1px;
   width: 4px;
   height: 7px;
-  border: 1.5px solid var(--accent-fg, #fff);
+  border: 1.5px solid var(--accent-fg);
   border-top: none;
   border-left: none;
   transform: rotate(45deg);
@@ -254,7 +312,7 @@
   min-width: 0;
   border: 1px solid var(--border);
   border-radius: 8px;
-  background: var(--surface-2, rgba(128,128,128,.1));
+  background: var(--surface-2);
   transition: border-color .15s, box-shadow .15s;
 }
 .qcard__composer--active {
@@ -337,10 +395,13 @@
   color: var(--muted);
   cursor: pointer;
 }
-.qcard__attach:hover:not(:disabled) {
+.qcard__attach:hover:not(:disabled):not([aria-disabled="true"]) {
   color: var(--text);
 }
-.qcard__attach:disabled {
+/* The question block's paperclip is a label (ownerAnswerFiles.jsx), inert
+   through aria-disabled rather than disabled. */
+.qcard__attach:disabled,
+.qcard__attach[aria-disabled="true"] {
   cursor: default;
   opacity: .5;
 }
@@ -368,37 +429,80 @@
   margin: 0 16px 8px;
 }
 
+/* The card action size (index.css --card-action-*) at the card's trailing
+   edge, in the neutral button fill: the question block's Submit, which
+   restates these in OwnerRequestsPanel.css. */
 .qcard__submit {
+  position: relative;
   display: block;
-  width: 100%;
-  margin-top: 12px;
-  padding: 10px;
-  border-radius: 8px;
-  border: none;
-  background: var(--accent);
-  color: var(--accent-fg, #fff);
-  font-size: 14px;
+  width: fit-content;
+  min-width: var(--card-action-min-width);
+  min-height: var(--card-action-height);
+  margin: 12px 0 0 auto;
+  padding: 0 var(--card-action-pad);
+  border-radius: var(--card-action-radius);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--card-action-font);
   font-weight: 600;
   cursor: pointer;
   transition: background .15s, opacity .15s;
 }
+@media (any-pointer: coarse) {
+  .qcard__submit::after {
+    content: "";
+    position: absolute;
+    inset: calc(-1 * var(--card-action-touch-reach)) 0;
+  }
+}
 .qcard--grouped .qcard__submit {
-  width: calc(100% - 32px);
-  margin: 0 16px 16px;
+  width: fit-content;
+  margin: 0 16px 16px auto;
 }
 .qcard--grouped .qcard__submit-error + .qcard__submit {
   margin-top: 0;
 }
-.qcard__submit:hover:not(:disabled) {
-  background: var(--accent-hover, var(--accent));
+.qcard__submit:hover:not(:disabled):not(.qcard__submit--incomplete) {
+  background: color-mix(in srgb, var(--text) 12%, var(--surface-2));
 }
 .qcard__submit:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+/* A truly disabled control is exempt from text contrast (WCAG 1.4.3,
+   inactive components), so its dimmed label is intentionally below 4.5:1. */
 .qcard__submit:disabled {
   opacity: .4;
   cursor: default;
+}
+/* Waiting only for answers: stays tappable so a tap can lead to the first
+   unanswered question. Because it is operable, its label stays readable as a
+   quiet outlined button rather than a dimmed primary. */
+.qcard__submit--incomplete {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--muted);
+}
+.qcard__submit-hint {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: center;
+}
+.qcard__submit-hint + .qcard__submit {
+  margin-top: 8px;
+}
+.qcard--grouped .qcard__submit-hint {
+  margin: 0 16px 8px;
+}
+.qcard--grouped .qcard__submit-hint + .qcard__submit {
+  margin-top: 0;
+}
+.qcard__q--missing .qcard__hint {
+  color: var(--accent-text, var(--accent));
+  font-weight: 600;
 }
 
 @media (max-width: 560px) {
@@ -420,11 +524,11 @@
   }
 
   .qcard--grouped .qcard__submit {
-    width: calc(100% - 28px);
-    margin-inline: 14px;
+    margin-inline: auto 14px;
   }
 
-  .qcard--grouped .qcard__submit-error {
+  .qcard--grouped .qcard__submit-error,
+  .qcard--grouped .qcard__submit-hint {
     margin-inline: 14px;
   }
 }
@@ -445,4 +549,30 @@
   .qcard--grouped > .qcard__answer-files {
     padding-inline: 14px;
   }
+}
+
+/* A key request (KeyRequestDetails.jsx): the shared card's lines
+   (KeyRequest.jsx) between the question and its choices, and the paste
+   field for a new key below them. */
+.qcard__key {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.qcard__key-line {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.qcard .settings-keys__paste { margin-top: 8px; }
+
+/* The Unlock card's note that Möbius, not the agent, drew it (KeyUnlockDetails.jsx). */
+.qcard__unlock-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.qcard__unlock-note svg {
+  flex: none;
+  margin-top: 3px;
 }

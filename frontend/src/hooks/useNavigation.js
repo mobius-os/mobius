@@ -3,6 +3,8 @@ import {
   dropPopsForEntry,
   isMobiusNavState,
   isTopmostAppEntry,
+  isCurrentRetiredAppEntry,
+  retireAppEntries,
   navEntryId,
   navEntryIndex,
   navTraversalDirection,
@@ -12,17 +14,20 @@ import {
   selectNavPopTarget,
   updateCurrentNavEntry,
 } from '../lib/navHistory.js'
+import { requestChatQuestionReveal } from '../lib/chatQuestionReveal.js'
+import { isShellLinkId } from '../lib/notificationTarget.js'
 import { resolveInitialNav } from '../lib/resolveInitialNav.js'
 import {
   consumeReturnView,
   parseShellDeepLink,
   persistActiveNavigation,
+  previousPageDied,
   readRestoredCanvas,
   readStoredChatId,
 } from '../lib/navigationPersistence.js'
 import { drawerOpenBlockedByDrag } from '../lib/drawerLifecycle.js'
 import { shellReload } from '../lib/shellReloadState.js'
-import { isOwnerWorkspace, ownerStore } from '../lib/workspaceStorage.js'
+import { isOwnerWorkspace, localStore, ownerStore } from '../lib/workspaceStorage.js'
 import { recordClientError } from '../lib/errorLog.js'
 import * as tabModel from '../components/Shell/tabModel.js'
 import * as paneModel from '../components/Shell/paneModel.js'
@@ -92,6 +97,16 @@ const safeStoredChatId = readStoredChatId
 // the installed standalone PWA instead of a browser tab, because it's
 // inside the manifest scope (`/shell/`).
 export const deepLink = parseShellDeepLink(window.location)
+// Seed once per page load, not once per Shell/ChatView mount. An unconsumed
+// request stays available to the first eligible visible chat surface.
+if (deepLink?.view === 'chat' && deepLink.focusQuestion) {
+  requestChatQuestionReveal(deepLink.chatId, deepLink.questionId)
+}
+
+// Read once per page load: the browser killed this tab's previous page. The
+// workspace boots without any app mounted (paneModel.withoutBootApps) and the
+// cold-restored app is not pre-mounted, so a crashing app cannot loop.
+export const recoveringFromCrash = previousPageDied()
 
 // Cold-restore of the active view/app (mirror of moebius_active_chat) so a
 // COLD relaunch of the shell PWA lands on the app the user was viewing
@@ -111,7 +126,8 @@ const returnView = ownerWorkspace ? consumeReturnView() : null
 // live /api/apps list ONCE and demotes a restored-but-uninstalled canvas
 // to chat. See ARCHITECTURE.md (Navigation back-stack + drawer model).
 export const coldRestoredCanvasAppId =
-  (!shellReload?.activeView && !deepLink?.view && restored?.view === 'canvas')
+  (!recoveringFromCrash && !shellReload?.activeView && !deepLink?.view
+    && restored?.view === 'canvas')
     ? restored.appId
     : null
 
@@ -143,6 +159,7 @@ export const coldRestoredCanvasAppId =
  *   replaceImplicitBootTab
  *                       true when the only boot tab is the unpinned home
  *                       surface, which an explicit deep link replaces.
+ *   beforeDrawerOpenRef   captures focus before the modal makes content inert.
  *   beforeRestoreRouteRef optional synchronous Back/Forward destination hook,
  *                       run after validation but before workspace mutation.
  *
@@ -161,7 +178,8 @@ export default function useNavigation({
   replaceImplicitBootTab,
   dragActiveRef,
   beforeRestoreRouteRef,
-  navigationStorage = localStorage,
+  beforeDrawerOpenRef,
+  navigationStorage = localStore(),
   routePath = '/shell/',
 }) {
   // Monotonic presentation signal for re-revealing an already-active tab. The
@@ -199,6 +217,9 @@ export default function useNavigation({
   // An explicit tap/swipe close can start the panel transition immediately
   // while drawerOpenRef remains true until Back consumes the drawer sentinel.
   const [drawerVisible, setDrawerVisible] = useState(false)
+  // Set from the opening tap until the drawer commits. An app under the opening
+  // drawer stops competing for the device at once, not two painted frames later.
+  const [drawerOpening, setDrawerOpening] = useState(false)
   // Android's embedded-surface hit-test map can lag the input that opens the
   // drawer. When opening over an app, wait through one painted frame before
   // exposing the scrim so that input/compositor ownership settles first. The
@@ -233,6 +254,11 @@ export default function useNavigation({
   // remount (pushNavEntry is not idempotent). See the mount effect below.
   const seededHomeRef = useRef(false)
   const historyInitializedRef = useRef(false)
+  // The first commit renders the restored workspace; the mount effect below
+  // then applies an explicit boot destination (deep link, reload claim). Shell
+  // mounts content surfaces only after that decision, so a restored chat that
+  // the launch replaces never starts its own transcript reads.
+  const [bootRouteApplied, setBootRouteApplied] = useState(false)
 
   const navStackRef = useRef([])
   // Monotonic shell-route generation. Delayed cold-boot slug resolution uses
@@ -485,12 +511,8 @@ export default function useNavigation({
   // unmount cleanup can call it as a backstop.
   const retireAppHistory = useCallback((appId, reason = 'evict') => {
     const target = String(appId)
-    for (const [entryId, rec] of appEntryOwnersRef.current) {
-      if (rec.appId === target && rec.status !== 'retired') {
-        consumedAppEntryIdsRef.current.add(entryId)
-        rec.status = 'retired'
-        rec.retiredReason = reason
-      }
+    for (const entryId of retireAppEntries(appEntryOwnersRef.current, target, reason)) {
+      consumedAppEntryIdsRef.current.add(entryId)
     }
     for (const [key, pending] of pendingAppForwardsRef.current) {
       if (pending.appId !== target) continue
@@ -534,7 +556,10 @@ export default function useNavigation({
       content.chatId,
       content.appId,
       content.paneId,
-      content.projectId ? { projectId: content.projectId } : null,
+      content.projectId ? {
+        projectId: content.projectId,
+        ...(content.artifactRef ? { artifactRef: content.artifactRef } : {}),
+      } : null,
     )
   }, [workspaceStateRef, overlayShowingForWs])
 
@@ -650,10 +675,12 @@ export default function useNavigation({
     if (activeViewRef.current === 'canvas') {
       if (drawerPreparingRef.current) return
       drawerPreparingRef.current = true
+      setDrawerOpening(true)
       drawerPrepareRafRef.current = requestAnimationFrame(() => {
         drawerPrepareRafRef.current = requestAnimationFrame(() => {
           drawerPrepareRafRef.current = 0
           drawerPreparingRef.current = false
+          setDrawerOpening(false)
           commitDrawerOpen()
         })
       })
@@ -669,6 +696,7 @@ export default function useNavigation({
       drawerPrepareRafRef.current = 0
     }
     drawerPreparingRef.current = false
+    setDrawerOpening(false)
     return true
   }
 
@@ -710,6 +738,7 @@ export default function useNavigation({
           closeTraversal.recovered = true
         }
         drawerOpenRef.current = true
+        beforeDrawerOpenRef?.current?.()
         setDrawerVisible(true)
         return
       }
@@ -741,6 +770,7 @@ export default function useNavigation({
     // Advance the ref synchronously so a same-batch open→close sees "open" and
     // does not leave the just-pushed sentinel dangling (§5.3.2).
     drawerOpenRef.current = true
+    beforeDrawerOpenRef?.current?.()
     setDrawerVisible(true)
   }
 
@@ -805,7 +835,8 @@ export default function useNavigation({
    * history can't do. On back-gesture, handleBack consumes one of these
    * sentinels by forwarding moebius:nav-back to the iframe.
    *
-   * Returns true on success, false on rejection (not visible, or cap hit).
+   * Returns true on success, false on rejection (not visible, or cap hit),
+   * or "deferred" when background restoration would grow history.
    * `appNavPush(appId)` keeps the AppCanvas callback signature; the owner pane is
    * DERIVED from the workspace, so a stale `paneId` prop during a no-reparent
    * cross-pane move can't mis-route the install (contract §3.2.1).
@@ -820,11 +851,23 @@ export default function useNavigation({
     const ownerPaneId = appOwnerPaneId(ws, appId)
     if (ownerPaneId == null) return false
     const ownerKey = ownerKeyOf(ownerPaneId, appId)
+    const current = currentNavStateRef.current
+    const entryId = navEntryId(current)
+    const record = appEntryOwnersRef.current.get(entryId)
+    // Check the host's own cursor identity; child-frame history is not visible
+    // in top-level history.state or navigation.entries().
+    const reuse = isCurrentRetiredAppEntry(record, entryId, navEntryId(history.state))
+      && current.kind === 'app'
+      && String(current.appNav?.appId) === String(appId)
+      && String(current.route?.paneId) === String(ownerPaneId)
+      && (!record || ownerKeyOf(record.paneId, record.appId) === ownerKey)
+    // Restoration never moves focus. Reusing a retired slot needs no new Back
+    // target; only history growth waits for the owner to focus the pane.
+    if (!reuse && navMeta.userActivated === false
+        && ownerPaneId !== paneModel.SINGLE_SLOT_PANE
+        && ownerPaneId !== ws.focusedPaneId) return 'deferred'
     if ((appSentinelCountsRef.current.get(ownerKey) || 0) >= MAX_APP_SENTINELS) return false
-    // Focus the visible owner pane (design §5: an app gesture focuses its pane).
-    // The SYNTHETIC single-world owner has no tree pane to focus — single mode has
-    // no pane focus — so skip the FOCUS for it (finding 8).
-    if (ownerPaneId !== paneModel.SINGLE_SLOT_PANE) {
+    if (navMeta.userActivated !== false && ownerPaneId !== paneModel.SINGLE_SLOT_PANE) {
       dispatchWorkspace({ type: 'FOCUS', paneId: ownerPaneId })
     }
     const appNav = {
@@ -835,11 +878,14 @@ export default function useNavigation({
     }
     let state
     try {
-      state = pushShellEntry(
-        'app',
-        navRoute('canvas', null, Number(appId), ownerPaneId),
-        appNav,
-      )
+      const route = navRoute('canvas', null, Number(appId), ownerPaneId)
+      if (reuse) {
+        state = updateCurrentNavEntry(route, { kind: 'app', appNav })
+        currentNavStateRef.current = state
+        consumedAppEntryIdsRef.current.delete(entryId)
+      } else {
+        state = pushShellEntry('app', route, appNav)
+      }
     } catch { return false }
     addAppEntry(navEntryId(state), ownerPaneId, appId, appNav)
     return true
@@ -1163,7 +1209,7 @@ export default function useNavigation({
   // snapshotRoute() is still the route being left. Returns false when there is
   // nothing to record.
   function recordChatNavigation(chatId, { paneId } = {}) {
-    if (chatId == null || String(chatId).trim() === '') return false
+    if (chatId == null || !isShellLinkId(String(chatId))) return false
     const previousRoute = snapshotRoute()
     const nextRoute = navRoute('chat', String(chatId), null, targetPaneFor(paneId))
     if (sameRoute(previousRoute, nextRoute)) return false
@@ -1224,8 +1270,10 @@ export default function useNavigation({
       openTab = tab
     } else if (view === 'chat') {
       const chatId = 'chatId' in opts ? opts.chatId : activeChatIdRef.current
-      // Reject a missing/empty chat id before any history write (§1.3.1).
-      if (chatId == null || String(chatId).trim() === '') return
+      // Reject a missing or non-id chat before any history write (§1.3.1).
+      // Every chat source (links, app frames, notifications, restored tabs)
+      // funnels through here, so a new entry point cannot open a `../` id.
+      if (chatId == null || !isShellLinkId(String(chatId))) return
       nextRoute = navRoute('chat', String(chatId), null, targetPaneId)
       openTab = tabModel.makeTab('chat', chatId)
     } else {
@@ -1380,9 +1428,9 @@ export default function useNavigation({
         }
         bootPaneId = workspaceStateRef.current.ws.focusedPaneId
       }
-      // A marked provider return, not an ordinary Settings link, may replace
-      // the stale destination claimed by a prior shell reload.
+      // A provider return or explicit result launch replaces a stale claimed reload.
       const claimedReloadDestination = shellReload?.destinationClaimed && !deepLink?.providerReturn
+        && deepLink?.view !== 'artifact'
         ? {
             view: shellReload.activeView,
             appId: shellReload.activeAppId ?? null,
@@ -1448,6 +1496,12 @@ export default function useNavigation({
           { view: 'projects', chatId: null, appId: null, paneId: bootPaneId },
           tabModel.projectsTab(),
         )
+      } else if (deepLink?.view === 'artifact' && deepLink.projectId && deepLink.artifactId) {
+        const artifactRef = tabModel.artifactTabId(deepLink.projectId, deepLink.artifactId)
+        bootDeepLink(
+          { view: 'artifact', projectId: deepLink.projectId, artifactRef, chatId: null, appId: null, paneId: bootPaneId },
+          tabModel.artifactTab(deepLink.projectId, deepLink.artifactId),
+        )
       } else if (deepLink?.view === 'project' && deepLink.projectId) {
         bootDeepLink(
           { view: 'project', projectId: deepLink.projectId, chatId: null, appId: null, paneId: bootPaneId },
@@ -1470,6 +1524,18 @@ export default function useNavigation({
         openBootTab(tabModel.makeTab('chat', initialNav.chatId))
       }
 
+      // A page killed while showing an app (iOS Safari kills a page that runs out
+      // of memory, then reloads it) must not reopen that app on its own: it would
+      // crash again until Safari gives up with "A problem repeatedly occurred".
+      // The restored workspace already mounts no app (a restored app screen is
+      // the empty home); a reload or launch target that names an app is
+      // overridden here. Go home (the latest chat, or the empty chat home); the
+      // app stays one tap away.
+      if (recoveringFromCrash && snapshotRoute().view === 'canvas') {
+        restoreRoute(navRoute('chat', null, null, bootPaneId, { homeSeed: true }))
+        bootPaneId = workspaceStateRef.current.ws.focusedPaneId
+      }
+
       // Reset URL to /shell/ once on mount (must match the manifest scope). The
       // deep-link path is now in workspace/Settings state, no need to keep it
       // visible. Whether to seed HOME is derived from the ACTUAL booted view — not
@@ -1487,13 +1553,20 @@ export default function useNavigation({
       // still retains the surrounding entries. Explicit launch destinations
       // instead start a new shell-relative history model as before.
       const existing = history.state
+      // App sentinels use the visible owner (the synthetic slot in single
+      // mode), not the hidden builder pane carried by ordinary route hints.
+      const resumeRoute = existing?.kind === 'app' && initialRoute.view === 'canvas'
+        ? navRoute('canvas', null, initialRoute.appId,
+          appOwnerPaneId(workspaceStateRef.current.ws, initialRoute.appId))
+        : initialRoute
       const resumeEntry = !deepLink?.view && !returnView
         && !claimedReloadDestination
         // A base entry showing a non-chat surface still needs the HOME seed
         // behind it, so only a chat base entry is resumed as-is.
-        && (existing?.kind === 'nav' || (existing?.kind === 'base' && !seedHome))
+        && (existing?.kind === 'nav' || existing?.kind === 'app'
+          || (existing?.kind === 'base' && !seedHome))
         && isMobiusNavState(existing)
-        && sameRoute(existing.route, initialRoute)
+        && sameRoute(existing.route, resumeRoute)
       currentNavStateRef.current = resumeEntry
         ? existing
         : replaceNavEntry('base', routePath, baseRoute)
@@ -1517,6 +1590,7 @@ export default function useNavigation({
       // destination with another base entry.
       currentNavStateRef.current = history.state
     }
+    setBootRouteApplied(true)
 
     function handleForward(destination, sourceRoute) {
       // A forward traversal abandons any in-flight drawer close: clear the LOGICAL
@@ -1621,6 +1695,7 @@ export default function useNavigation({
       if (destination?.kind === 'drawer') {
         drawerPushedRef.current = true
         drawerOpenRef.current = true
+        beforeDrawerOpenRef?.current?.()
         setDrawerVisible(true)
       } else {
         drawerPushedRef.current = false
@@ -1990,7 +2065,9 @@ export default function useNavigation({
           const consumeRecoveredClose = () => {
             settleRecoveredDrawerClose(destination, recoveredSource)
           }
-          if (e.canIntercept) e.intercept({ handler: consumeRecoveredClose })
+          if (e.canIntercept) {
+            e.intercept({ handler: consumeRecoveredClose, focusReset: 'manual' })
+          }
           else setTimeout(consumeRecoveredClose, 0)
           return
         }
@@ -2037,7 +2114,11 @@ export default function useNavigation({
           // slide); otherwise let the traversal commit and consume right
           // after — the drawer branch of handleBack keys on our own refs,
           // not on the destination.
-          if (e.canIntercept) e.intercept({ handler: consume })
+          // A tap, toggle, or swipe close has already handed focus back (to
+          // the restored composer or Drawer's previous target) before this
+          // traversal starts. The Navigation API's default focus reset would
+          // then move focus to <body> and drop a restored touch keyboard.
+          if (e.canIntercept) e.intercept({ handler: consume, focusReset: 'manual' })
           else setTimeout(consume, 0)
           return
         }
@@ -2222,28 +2303,13 @@ export default function useNavigation({
   const navigateForward = useCallback(() => {
     const current = currentNavStateRef.current
     const currentIndex = navEntryIndex(current)
-    // An iframe can append untagged entries to the shared physical history.
-    // Never issue a shell shortcut while its cursor is on one of those entries.
+    // Guard against drift in the shell's own history tracking. Child-frame
+    // entries do not change these top-level state or Navigation API stores.
     if (!isMobiusNavState(history.state)
         || navEntryId(history.state) !== navEntryId(current)) return false
-    // Where the Navigation API exposes its entries, verify the physical next
-    // entry is ours too. It can also recover a pre-marker shell branch left by
-    // an older document version. The marker alone cannot see a later iframe
-    // push that truncated the old Forward branch.
-    let nextShellEntry = null
-    if (typeof navigation !== 'undefined' && typeof navigation.entries === 'function') {
-      try {
-        const entries = navigation.entries()
-        const position = navigation.currentEntry?.index
-        if (Number.isInteger(position)) {
-          nextShellEntry = isMobiusNavState(entries[position + 1]?.getState?.())
-        }
-      } catch { /* best-effort mirror; classic state remains authoritative */ }
-    }
-    if (nextShellEntry === false || currentIndex == null || (
+    if (currentIndex == null || (
       currentIndex >= furthestNavIndexRef.current
       && current?.hasShellForward !== true
-      && nextShellEntry !== true
     )) return false
     if (typeof navigation !== 'undefined' && navigation.canGoForward === false) return false
     try {
@@ -2266,8 +2332,14 @@ export default function useNavigation({
     const kind = history.state.kind === 'drawer' && !drawerPushedRef.current
       ? 'nav'
       : history.state.kind
-    currentNavStateRef.current = updateCurrentNavEntry(snapshotRoute(), { kind })
-  }, [activeView, activeChatId, activeAppId, activeProjectId, contentRoute.paneId, snapshotRoute])
+    const route = snapshotRoute()
+    if (kind === 'app' && route.view === 'canvas'
+        && String(history.state.appNav?.appId) === String(route.appId)) {
+      route.paneId = appOwnerPaneId(workspaceStateRef.current.ws, route.appId) ?? route.paneId
+    }
+    currentNavStateRef.current = updateCurrentNavEntry(route, { kind })
+  }, [activeView, activeChatId, activeAppId, activeProjectId, contentRoute.paneId,
+    snapshotRoute, appOwnerPaneId, workspaceStateRef])
 
   // A queued close from a hidden cached app becomes safe once shell Back restores
   // that app and its sentinel to the current tagged entry — or once a split/focus
@@ -2292,12 +2364,14 @@ export default function useNavigation({
 
   return {
     initialNav,
+    bootRouteApplied,
     activeView,
     activeAppId,
     activeChatId,
     activeProjectId,
     activeArtifactRef,
     drawerOpen: drawerVisible,
+    drawerOpening,
     // Strictly "the full-workspace takeover overlay is up" — NOT "focused content
     // is Settings" (a builder tab is the latter without the overlay). The render
     // gates pane suppression on THIS, never on activeView, so builder Settings

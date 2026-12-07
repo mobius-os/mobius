@@ -156,3 +156,28 @@ test('a missing chat cache accepts the first runtime snapshot', () => {
   assert.equal(cache.updates(), 1)
   assert.deepEqual(cache.value(), { running: true })
 })
+
+
+test('runtime normalization retains the bounded Goal union even without background wake ownership', () => {
+  const value = { count: 0, items: [], with_goal: {
+    goal_id: 'goal', count: 1, items: [{ id: 'foreground-helper', status: 'running' }],
+  } }
+  assert.deepEqual(normalizeBackgroundHelpers(value), value)
+})
+
+test('owner projection cache never accepts older or conflicting equal-version envelopes', () => {
+  const state = { owner_requests: [{ id: 'new' }], owner_requests_hidden: false,
+    owner_block_run_id: 'rt-new', owner_requests_version: 9, running: true }
+  const client = { value: state, getQueryData() { return this.value }, setQueryData(_key, update) { this.value = update(this.value) } }
+  updateChatRuntimeCache(client, ['chat'], { owner_requests: [{ id: 'old' }], owner_requests_hidden: true,
+    owner_block_run_id: 'rt-old', owner_requests_version: 3, running: false })
+  assert.deepEqual(client.value.owner_requests, state.owner_requests)
+  assert.equal(client.value.owner_block_run_id, 'rt-new')
+  assert.equal(client.value.running, false, 'unrelated newer metadata may still update')
+  updateChatRuntimeCache(client, ['chat'], { owner_requests: [{ id: 'conflict' }], owner_requests_hidden: true,
+    owner_block_run_id: 'rt-conflict', owner_requests_version: 9 })
+  assert.deepEqual(client.value.owner_requests, state.owner_requests)
+  updateChatRuntimeCache(client, ['chat'], { owner_requests: [{ id: 'newer' }], owner_requests_hidden: false,
+    owner_block_run_id: 'rt-later', owner_requests_version: 10 })
+  assert.deepEqual(client.value.owner_requests, [{ id: 'newer' }])
+})

@@ -17,14 +17,13 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
-from urllib.parse import parse_qs, urlsplit
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app import (
-  app_git, app_python_env, chat_app_artifacts, icon_assets, managed_paths, models,
-  service_preload, timeutil,
+  app_git, app_project_chats, app_python_env, chat_app_artifacts, icon_assets,
+  managed_paths, models, pending_update, service_preload, timeutil, tracing,
 )
 from app.app_capabilities import (
   contract_from_app_state,
@@ -39,7 +38,9 @@ from app.compiler import (
   unlink_app_bundle,
 )
 from app.config import get_settings
+from app.manifest_identity import requested_manifest_source
 from app.manifest_contract import (
+  BOOLEAN_PERMISSIONS,
   MANIFEST_MAX_BYTES,
   PACKAGE_MAX_BYTES,
   ManifestContractError,
@@ -72,7 +73,7 @@ _LOCAL_PACKAGE_WARNING = (
   "and skills; a future reviewed Store update may replace them."
 )
 
-_STORE_LOCAL_PACKAGE_DIVERGED = (
+STORE_LOCAL_PACKAGE_DIVERGED = (
   "This app is Store-managed, so its live package comes from the accepted "
   "manifest. Your local mobius.json changes were NOT applied by this "
   "ordinary apply. Re-apply with --accept-local-package to make the local "
@@ -396,7 +397,7 @@ def _store_local_package_divergence(app: models.App, snapshot_dir: Path) -> str 
     )
   except (OSError, ValueError, applied_app_runtime.AppliedRuntimeUnavailable):
     return None
-  return _STORE_LOCAL_PACKAGE_DIVERGED if local != accepted else None
+  return STORE_LOCAL_PACKAGE_DIVERGED if local != accepted else None
 
 
 def _entry_source(snapshot_dir: Path, relative: str) -> str:
@@ -478,11 +479,9 @@ def _validate_local_identity(
 ) -> None:
   accepted_ids = {source_dir.name}
   if app is not None and app.manifest_url:
-    accepted_ids.update(
-      value for value in parse_qs(urlsplit(app.manifest_url).fragment).get(
-        "manifest-id", []
-      ) if value
-    )
+    _, bound_id = requested_manifest_source(app.manifest_url)
+    if bound_id is not None:
+      accepted_ids.add(bound_id)
   if manifest["id"] not in accepted_ids:
     raise AppApplyError(
       "manifest_id_mismatch",
@@ -603,6 +602,25 @@ def _apply_local_manifest_runtime(
     service=service,
     tools=list(manifest.get("tools") or []),
     model_provider=manifest.get("model_provider"),
+    agent_access=manifest.get("agent"),
+  )
+
+
+def _ignored_local_grant_warnings(app: models.App, manifest: dict) -> tuple[str, ...]:
+  """Name the server grants a local manifest declares but the owner never gave.
+
+  Only a reviewed Store install sets a grant that has its own App column, so a
+  local manifest's declaration of one is silently inert. Say so on the apply
+  result instead of letting the first sign be a 403 that blames the manifest.
+  """
+  declared = manifest.get("permissions") or {}
+  return tuple(
+    f"permissions.{key} is ignored for a local app; only a Store-installed "
+    "app can hold it"
+    for key in BOOLEAN_PERMISSIONS
+    if key in models.App.__table__.columns
+    and declared.get(key) is True
+    and not getattr(app, key)
   )
 
 
@@ -653,6 +671,35 @@ async def apply_source_revision(
   app: models.App | None,
   chat_id: str | None,
   accept_local_package: bool = False,
+  expected_tree: app_git.WorktreeTree | None = None,
+) -> ApplyResult:
+  """Compile, accept, and publish one source revision (traced as app.apply).
+
+  ``expected_tree`` pins the exact candidate a caller already checked; any
+  other snapshot is refused as ``source_changed``.
+  """
+  with tracing.span("app.apply", {
+    "mobius.app_id": app.id if app is not None else None,
+    "mobius.chat_id": chat_id,
+  }):
+    return await _apply_source_revision(
+      db,
+      source_dir=source_dir,
+      app=app,
+      chat_id=chat_id,
+      accept_local_package=accept_local_package,
+      expected_tree=expected_tree,
+    )
+
+
+async def _apply_source_revision(
+  db: Session,
+  *,
+  source_dir: str,
+  app: models.App | None,
+  chat_id: str | None,
+  accept_local_package: bool = False,
+  expected_tree: app_git.WorktreeTree | None = None,
 ) -> ApplyResult:
   """Compile, accept, and publish one source revision.
 
@@ -678,9 +725,7 @@ async def apply_source_revision(
       status_code=409,
     )
   if accept_local_package and app is not None:
-    from app import install
-
-    if install.pending_update_receipt_file(source_path).is_file():
+    if pending_update.pending_update_receipt_file(source_path).is_file():
       # Finishing the pending update installs its reviewed package metadata;
       # accepting local metadata now would be silently overwritten by it.
       raise AppApplyError(
@@ -701,6 +746,13 @@ async def apply_source_revision(
   candidate = await _git_operation(
     "snapshot", app_git.snapshot_worktree, source_path,
   )
+  if expected_tree is not None and candidate != expected_tree:
+    raise AppApplyError(
+      "source_changed",
+      "App source changed after it was checked; retry once the current edit "
+      "is complete.",
+      status_code=409,
+    )
   previous_bundle = None
   published = None
   staged = None
@@ -739,13 +791,14 @@ async def apply_source_revision(
         provider = manifest.get("model_provider")
         if (not store_managed and isinstance(provider, dict)
             and provider.get("transport") == "identity_broker"):
-          # The broker signs with the owner's Möbius account, so only the
-          # reviewed Möbius · You package may route turns through it. Local
-          # apps declare their own HTTPS endpoint and app-secret key.
+          # The broker signs with the owner's Möbius account. The platform
+          # owns that provider and ignores this declaration, but only the
+          # reviewed Möbius · You package may still carry it. Local apps
+          # declare their own HTTPS endpoint and vault key.
           raise AppApplyError(
             "local_model_broker",
             "Local apps may declare an HTTPS model provider with their own "
-            "app secret, not the protected Möbius broker transport.",
+            "vault key, not the protected Möbius broker transport.",
           )
         schedule = manifest.get("schedule")
         job_name = schedule.get("job") if isinstance(schedule, dict) else None
@@ -806,6 +859,7 @@ async def apply_source_revision(
         source,
         out_path=staged,
         source_path=snapshot_dir / entry_relative,
+        source_root=snapshot_dir,
       )
 
       stable = await _git_operation(
@@ -961,18 +1015,24 @@ async def apply_source_revision(
           warnings = (*warnings, _LOCAL_PACKAGE_WARNING)
         elif store_divergence_warning:
           warnings = (*warnings, store_divergence_warning)
+        elif not store_managed:
+          warnings = (*warnings, *_ignored_local_grant_warnings(app, manifest))
         return ApplyResult(app=app, mode="unchanged", warnings=warnings)
 
       app.jsx_source = source
       app.compiled_path = str(published)
       app.updated_at = timeutil.now_naive_utc()
       if chat_id is not None:
-        chat_app_artifacts.record_touch(
+        first_touch = chat_app_artifacts.record_touch(
           db,
           chat_id=chat_id,
           app_id=app.id,
           touched_at=app.updated_at,
         )
+        # A chat's first update of an app files it under the app's Project;
+        # later updates leave a chat the owner took out of it alone.
+        if first_touch:
+          app_project_chats.file_chat(db, chat_id, app)
       try:
         db.commit()
       except Exception:
@@ -1002,6 +1062,8 @@ async def apply_source_revision(
         warnings = (*warnings, _LOCAL_PACKAGE_WARNING)
       elif store_divergence_warning:
         warnings = (*warnings, store_divergence_warning)
+      elif not store_managed:
+        warnings = (*warnings, *_ignored_local_grant_warnings(app, manifest))
       return ApplyResult(
         app=app,
         mode="created" if created else "updated",

@@ -12,6 +12,56 @@ export function isContinuationMessage(message) {
     || message?.kind === 'auto_continuation'
 }
 
+/** An added `/btw` answer: kept context for the agent, never an owner message. */
+export function isSideQuestionMessage(message) {
+  return message?.kind === 'side_question'
+}
+
+/** True when a failed chat activation never reached a working server: the
+ * device or proxy could not connect, the read timed out, or the server
+ * answered as a restarting or failing service does (408 or 5xx). */
+export function activationServerUnreachable(error) {
+  const message = String(error?.message || '')
+  return (error?.name === 'TypeError'
+      && /failed to fetch|networkerror|load failed|fetch failed/i.test(message))
+    || error?.name === 'TimeoutError'
+    || /^(?:CHAT_RUNTIME_FAILED|CHAT_LOAD_FAILED)_(?:408|5\d\d)$/.test(message)
+}
+
+const READABLE_CACHE_STATES = new Set(['paintable', 'stream-catchup'])
+
+/** Whether a failed activation opens the chat's cached latest messages,
+ * read-only, in place of a saved reading position the cache cannot resolve.
+ * Only an unreachable server allows it: a server that answered could have
+ * resolved the position, and a search or decision reveal must land on its
+ * own row. `latestCacheState` classifies the cache with no reading anchor. */
+export function opensOfflineLatestFrame({ error, searchActivation, latestCacheState }) {
+  return !searchActivation
+    && activationServerUnreachable(error)
+    && READABLE_CACHE_STATES.has(latestCacheState)
+}
+
+/** Whether an activation keeps the offline latest frame on screen while it
+ * asks the server again. The saved position leaves the cache unable to open at
+ * that position on its own — `missing` (the row is absent) or `validating` (the
+ * row is cached but its nested coordinate is still unproven) — and hiding the
+ * frame on every quiet retry would blank a readable chat for the whole restart.
+ * This only preserves the already-shown frame: it never grants reuse. Verified
+ * reuse stays gated on the classifier's complete-window proof
+ * (`READABLE_CACHE_STATES`), so a kept frame still re-reads and re-validates,
+ * and the nested anchor is resolved by that proof, never by the fallback.
+ * A search or decision reveal is a different reading intent, not the quiet
+ * retry this frame belongs to: it must wait for its own row, never inherit the
+ * unrelated latest tail, so a reveal never keeps the frame. */
+export function activationKeepsOfflineFrame({
+  offlineFrameShown, searchActivation, cacheState, latestCacheState,
+}) {
+  return offlineFrameShown
+    && !searchActivation
+    && !READABLE_CACHE_STATES.has(cacheState)
+    && READABLE_CACHE_STATES.has(latestCacheState)
+}
+
 const ACTIVATION_RETRY_DELAYS_MS = [1000, 3000, 8000, 15000, 30000]
 
 /** Delay before quietly retrying a failed chat activation, or null to stop.
@@ -21,11 +71,8 @@ const ACTIVATION_RETRY_DELAYS_MS = [1000, 3000, 8000, 15000, 30000]
  * least as long as the read timeout: one load in flight at a time. */
 export function activationRetryDelay(error, attempt, readTimeoutMs) {
   const message = String(error?.message || '')
-  const transientNetworkError = error?.name === 'TypeError'
-    && /failed to fetch|networkerror|load failed|fetch failed/i.test(message)
-  const transient = transientNetworkError
-    || error?.name === 'TimeoutError'
-    || /^(?:CHAT_RUNTIME_FAILED|CHAT_LOAD_FAILED)_(?:408|425|429|5\d\d)$/.test(message)
+  const transient = activationServerUnreachable(error)
+    || /^(?:CHAT_RUNTIME_FAILED|CHAT_LOAD_FAILED)_(?:425|429)$/.test(message)
     || message === 'CHAT_RUNTIME_OUT_OF_ORDER'
   const delay = transient ? ACTIVATION_RETRY_DELAYS_MS[attempt] : undefined
   if (delay === undefined) return null
@@ -39,6 +86,11 @@ export function activationRetryDelay(error, attempt, readTimeoutMs) {
  * - The load error wins over a cached running marker, and it is stable as soon
  *   as it renders. While quiet retries run it stays up, saying so, rather than
  *   holding Shell or flashing per attempt.
+ * - A saved window the owner already read presents at once, idle or
+ *   mid-reply: reopening a chat should not wait on the network. It opens at
+ *   the reader's saved coordinate; runtime truth and any live reply reconcile
+ *   beneath it. Controls that act on live state wait for it (see
+ *   liveControlsReady).
  * - Otherwise a transcript or empty frame waits for runtime truth; a cold
  *   activation or a failed one over a safe cached transcript is stable early. */
 export function chatEntryFrame({
@@ -50,23 +102,71 @@ export function chatEntryFrame({
   activationPhase,
   activationSettled,
   transcriptPaintable,
+  cachedFrame = false,
 }) {
   const empty = messageCount === 0
   const showLoadError = empty && (activationRetrying || (loadError && !loading))
   const showEmpty = empty && !loadError && !activationRetrying && !turnActive && !loading
   const displayReady = showLoadError
     || activationPhase === 'cold'
+    || (cachedFrame && !loading && !empty)
     || (activationSettled && !loading && (transcriptPaintable || showEmpty))
     || (activationPhase === 'error' && !loading && transcriptPaintable)
   return { showEmpty, showLoadError, displayReady }
 }
 
+/** Which controls a chat frame may offer, by activation phase. A saved frame
+ * presents before runtime truth, so its liveness, queue and open cards are
+ * provisional: Send, a reply's Try again, answers and Resume (`act`) wait for
+ * activation to settle. Stop (`stop`), whose queue resend is a send, waits
+ * too, and stays available on a failed activation, where the frame may show a
+ * turn that is still running and Stop is the only way to end it. */
+export function liveControlsReady(activationPhase, activationSettled) {
+  return { act: !!activationSettled, stop: !!activationSettled || activationPhase === 'error' }
+}
+
+const ANSWER_BEFORE_ACTIVATION = 'This chat is still loading. Your choice is still here — submit it again in a moment.'
+
+/** The refusal an answer tapped before activation settles reports on its own
+ * card. Shaped as a 409 so the card shows this detail and keeps the choice. */
+export function answerBeforeActivationError() {
+  return Object.assign(new Error(ANSWER_BEFORE_ACTIVATION), {
+    status: 409,
+    detail: ANSWER_BEFORE_ACTIVATION,
+  })
+}
+
+/** Display-only history of a pause that a later continuation resolved. It
+ * wraps the original pause as `source`, so the card classifies it exactly as
+ * the live pause card did, and its distinct type keeps every Resume,
+ * tail-recovery and nudge path from treating it as actionable. */
+export const PAUSE_RECORD_BLOCK = 'pause_record'
+
+// Continuations the owner or a parent agent chose. Each stays visible even
+// when the work paused again immediately.
+const DELIBERATE_CONTINUATIONS = new Set(['manual', 'question_answer', 'helper_answer'])
+
+// A continuation marker, or a recovery run's answer carrying its projected
+// continuation reason, resumes whatever the previous visible row paused.
+const resumesPreviousRow = message => isContinuationMessage(message)
+  || (message?.role === 'assistant' && !!message.continuation_reason)
+
+// Nothing but lifecycle history would remain once the pause block is gone.
+const onlyLifecycle = (row, remainingBlocks) => remainingBlocks.length === 0
+  && !row.goal_summaries?.length && !row.wait_summaries?.length
+
+const samePause = (a, b) => (a?.pause?.kind ?? null) === (b?.pause?.kind ?? null)
+  && (a?.code ?? null) === (b?.code ?? null)
+
 /**
- * Project a completed resume as one product event instead of leaving the old
- * actionable pause beside its continuation marker. The durable transcript is
- * untouched; only the render projection drops the resumable tail block that
- * the following continuation has superseded. Runtime and stream identity can
- * confirm the successor before its transcript row has been hydrated.
+ * A confirmed continuation settles its actionable pause into a history record:
+ * the chat keeps showing that work paused (a platform update, low storage, a
+ * limit) beside the resume notice, without a stale Resume control or "will
+ * continue" copy. An automatic retry that paused again for the same cause and
+ * produced nothing else is hidden, so a re-parking wait reads as one pause and
+ * one resume; a different cause or a deliberate continuation keeps its record.
+ * The durable transcript is untouched. Runtime and stream identity can confirm
+ * the successor before its transcript row has been hydrated.
  */
 export function supersedeResumedPauseBlocks(messages, {
   running = false,
@@ -78,19 +178,27 @@ export function supersedeResumedPauseBlocks(messages, {
   let projected = messages
   let previousVisibleIndex = -1
   let activeAssistantInTranscript = false
+  // For each resuming row, the pause it settled: the cause a retry repeats.
+  const pauseResumedBy = new Map()
   const supersedePause = index => {
     const previous = projected[index]
     const blocks = Array.isArray(previous?.blocks) ? previous.blocks : []
     const tail = blocks.at(-1)
     if (previous?.role !== 'assistant' || tail?.type !== 'error'
-        || tail.resumable !== true) return
+        || tail.resumable !== true) return null
     if (projected === messages) projected = [...messages]
     const remainingBlocks = blocks.slice(0, -1)
+    const repeated = pauseResumedBy.get(index)
+    if (repeated && samePause(repeated, tail) && onlyLifecycle(previous, remainingBlocks)
+        && !DELIBERATE_CONTINUATIONS.has(previous.continuation_reason)) {
+      projected[index] = { ...previous, blocks: [], hidden: true }
+      return repeated
+    }
     projected[index] = {
       ...previous,
-      blocks: remainingBlocks,
-      ...(remainingBlocks.length === 0 ? { hidden: true } : {}),
+      blocks: [...remainingBlocks, { type: PAUSE_RECORD_BLOCK, source: tail }],
     }
+    return tail
   }
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]
@@ -99,11 +207,9 @@ export function supersedeResumedPauseBlocks(messages, {
     }
     if (message?.hidden) continue
 
-    // A recovery run's answer carries its projected continuation reason.
-    const resumes = isContinuationMessage(message)
-      || (message?.role === 'assistant' && !!message.continuation_reason)
-    if (resumes && previousVisibleIndex >= 0) {
-      supersedePause(previousVisibleIndex)
+    if (resumesPreviousRow(message) && previousVisibleIndex >= 0) {
+      const settled = supersedePause(previousVisibleIndex)
+      if (settled) pauseResumedBy.set(index, settled)
     }
 
     previousVisibleIndex = index
@@ -118,13 +224,87 @@ export function supersedeResumedPauseBlocks(messages, {
   return projected
 }
 
+const EMPTY_TIMELINE = new Map()
+const combinedRecoveryRows = new WeakMap()
+const sameRecoveryEvent = (a, b) => a.type === b.type && a.source === b.source
+  && a.ts === b.ts && a.reason === b.reason
+
+// The same resumed row and events reuse one display copy, so the reply
+// projection's identity check keeps the rendered answer across recomputes.
+function withRecoveryEvents(row, events) {
+  const cached = combinedRecoveryRows.get(row)
+  if (cached?.recovery_events.length === events.length
+      && cached.recovery_events.every((event, index) => sameRecoveryEvent(event, events[index]))) {
+    return cached
+  }
+  const combined = { ...row, recovery_events: events }
+  combinedRecoveryRows.set(row, combined)
+  return combined
+}
+
+/** Fold a settled pause record into the notice of the row that resumed it, for
+ * display only. Runs on the peer-timeline projection: a peer note or helper
+ * result drawn between the two rows (in a slot, or positioned on the pause row
+ * or a hidden carrier between them) is a boundary like prose, questions and
+ * Goal/Wait outcomes, so the timeline keeps its order. A row left with nothing
+ * but lifecycle history is hidden and its earlier events carried forward.
+ * Source rows and timestamps stay untouched for recovery and search. */
+export function combineRecoveryHistory(messages, { slots = EMPTY_TIMELINE, positions = EMPTY_TIMELINE } = {}) {
+  if (!Array.isArray(messages)) return messages
+  let result = messages
+  let previousIndex = -1
+  const write = (index, row) => {
+    if (result === messages) result = [...messages]
+    result[index] = row
+  }
+  const positioned = row => row?.id != null && !!positions.get(row.id)?.length
+  const timelineBetween = (from, to) => {
+    if (positioned(messages[from])) return true
+    for (let index = from + 1; index <= to; index += 1) {
+      if (slots.get(index)?.length || (index < to && positioned(messages[index]))) return true
+    }
+    return false
+  }
+  for (let index = 0; index < messages.length; index += 1) {
+    const row = messages[index]
+    if (row?.hidden) continue
+    const previous = result[previousIndex]
+    const pause = previous?.blocks?.at(-1)
+    if (resumesPreviousRow(row) && pause?.type === PAUSE_RECORD_BLOCK
+        && !timelineBetween(previousIndex, index)) {
+      const remaining = previous.blocks.slice(0, -1)
+      // A resumed row that paused again folds only when its own resume is
+      // already recorded; otherwise its notice would disappear.
+      const folds = onlyLifecycle(previous, remaining)
+        && (!previous.continuation_reason || !!previous.recovery_events)
+      if (folds || remaining.length) {
+        write(previousIndex, folds
+          ? { ...previous, blocks: [], hidden: true }
+          : { ...previous, blocks: remaining })
+        write(index, withRecoveryEvents(row, [
+          ...(folds ? previous.recovery_events || [] : []),
+          // The paused run's end; the row's own ts is when its answer began.
+          { type: 'pause', source: pause.source, ts: previous.run_ended_ts },
+          { type: 'resume', reason: row.continuation_reason, ts: row.ts },
+        ]))
+      }
+    }
+    previousIndex = index
+  }
+  return result
+}
+
 /** A visible transcript row authored by the owner, excluding product events
- * that retain role=user only because the provider receives `continue`. */
+ * that retain role=user only because the provider receives `continue`, and
+ * added side questions, which the agent receives as context, not a request.
+ * So neither is resent from ↑ history, copied as the owner's words, or read
+ * as the start of a turn. */
 export function isOwnerUserMessage(message) {
   return !!message
     && message.role === 'user'
     && !message.hidden
     && !isContinuationMessage(message)
+    && !isSideQuestionMessage(message)
 }
 
 /** The complete, contiguous batch of owner rows that reached the provider as
@@ -335,6 +515,24 @@ export function shouldRepairRuntimeStream({
     || !shouldAttachRunningStream({ running, pendingQuestionId })
   ) return false
   return connectionError !== 'retrying'
+}
+
+/**
+ * Whether the chat stream is demonstrably delivering: it already carries run,
+ * question, steer, and queue-promotion events, so the active-turn runtime read
+ * can drop to a slow safety cadence. "Demonstrably" means a body read
+ * (keepalives included) within one server keepalive (30 s) plus grace. A
+ * half-open socket can stay `isStreaming` with no error indefinitely, and then
+ * the fast runtime read is its only recovery.
+ */
+export const RUNTIME_SAFETY_POLL_MS = 15_000
+export const RUNTIME_STREAM_FRESH_MS = 35_000
+
+export function runtimeStreamDelivering({
+  isStreaming, connectionError, lastReadAt, now = Date.now(),
+}) {
+  return Boolean(isStreaming && !connectionError && lastReadAt > 0
+    && now - lastReadAt < RUNTIME_STREAM_FRESH_MS)
 }
 
 export function runtimeSnapshot(value = {}) {

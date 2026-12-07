@@ -153,25 +153,12 @@ def test_request_user_input_bridge_has_no_user_answer_timeout():
   assert "_BRIDGE_USER_ANSWER_TIMEOUT" not in source
 
 
-def test_subagent_activity_is_natively_modeled_and_fallback_removed():
-  """Lock in the native subAgentActivity contract this SDK bump established.
-
-  This is the inverse of the earlier tripwire. Before openai-codex
-  rust-v0.145.0-alpha.13 the generated ThreadItem union omitted the
-  `subAgentActivity` variant, so resuming a thread whose history contained one
-  raised a validation error that `_resume_codex_thread` caught and worked
-  around. The pinned SDK now models the variant natively, the workaround is
-  gone, and the runner classifies the item explicitly (a documented no-op in
-  the tool-event dispatch). Assert every leg of that so a future SDK that
-  renames or drops the type — or a change that resurrects the fallback — fails
-  loudly rather than silently reopening the resume gap.
-  """
+def test_subagent_activity_is_natively_modeled_and_dispatched():
+  """Persisted completion activity parses natively and reaches dispatch."""
   import inspect
 
   pytest.importorskip("openai_codex")
   from openai_codex.generated import v2_all
-  from app import codex_sdk_runner
-
   schema = json.dumps(v2_all.ThreadItem.model_json_schema())
   assert getattr(v2_all, "SubAgentActivityThreadItem", None) is not None, (
     "The Codex SDK no longer exposes SubAgentActivityThreadItem. If upstream "
@@ -180,13 +167,7 @@ def test_subagent_activity_is_natively_modeled_and_fallback_removed():
   )
   assert "subAgentActivity" in schema
 
-  # The runner imports the native item and hands it to dispatch as a non-None
-  # entry (defensive block, so a predates-it SDK still boots). The matching
-  # 0.152.1 app-server persists a completed marker missing from its generated
-  # Python enum, so the provider boundary accepts that one known wire value
-  # without making arbitrary future schema drift permissive.
-  sdk = codex_sdk_runner._sdk_imports()
-  assert sdk["SubAgentActivityThreadItem"] is not None
+  assert v2_all.SubAgentActivityKind("completed").value == "completed"
   completed = v2_all.SubAgentActivityThreadItem.model_validate({
     "type": "subAgentActivity",
     "id": "activity-1",
@@ -204,6 +185,11 @@ def test_subagent_activity_is_natively_modeled_and_fallback_removed():
       "agentPath": "/root/reviewer",
     })
 
+  from app import codex_sdk_runner
+
+  sdk = codex_sdk_runner._sdk_imports()
+  assert sdk["SubAgentActivityThreadItem"] is v2_all.SubAgentActivityThreadItem
+
   # The item is classified explicitly at the dispatch sites, not dropped by
   # fall-through.
   assert "SubAgentActivityThreadItem" in inspect.getsource(
@@ -212,11 +198,6 @@ def test_subagent_activity_is_natively_modeled_and_fallback_removed():
   assert "SubAgentActivityThreadItem" in inspect.getsource(
     codex_sdk_runner._tool_completed_events
   )
-
-  # The old compatibility path is gone: neither the resume wrapper nor its
-  # error-classifier should linger as dead code.
-  assert not hasattr(codex_sdk_runner, "_resume_codex_thread")
-  assert not hasattr(codex_sdk_runner, "_is_subagent_activity_resume_validation_error")
 
 
 def test_context_compaction_item_is_available_to_the_runner():
@@ -316,7 +297,7 @@ def test_lifecycle_notification_fields_and_status_enums_are_pinned():
     "spawnAgent", "sendInput", "resumeAgent",
   }
   assert {item.value for item in v2_all.SubAgentActivityKind} >= {
-    "started", "interacted", "interrupted",
+    "started", "interacted", "interrupted", "completed",
   }
 
 
@@ -394,11 +375,51 @@ def test_turn_terminal_status_and_message_phase_contracts_are_pinned():
     "completed", "interrupted", "failed", "inProgress",
   }
   assert {item.value for item in v2_all.MessagePhase} == {
-    "commentary", "final_answer",
+    "commentary", "partial_answer", "final_answer",
   }
   assert v2_all.Turn.model_fields["status"].annotation is v2_all.TurnStatus
   phase_annotation = v2_all.AgentMessageThreadItem.model_fields["phase"].annotation
   assert v2_all.MessagePhase in getattr(phase_annotation, "__args__", ())
+
+
+@pytest.mark.parametrize(
+  "phases, succeeds",
+  [
+    (["partial_answer"], False),
+    (["final_answer", "partial_answer"], False),
+    (["partial_answer", "final_answer"], True),
+  ],
+)
+def test_native_partial_answer_never_substitutes_for_a_final_answer(phases, succeeds):
+  """Accept the SDK's new phase without weakening last-message completion."""
+  from openai_codex.generated import v2_all
+  from app import codex_sdk_runner
+  from app.codex_events import _codex_terminal_error
+
+  sdk = codex_sdk_runner._sdk_imports()
+  turn = v2_all.Turn.model_validate({
+    "id": "turn-partial",
+    "status": "completed",
+    "items": [
+      {
+        "id": f"message-{index}",
+        "type": "agentMessage",
+        "text": "An answer fragment.",
+        "phase": phase,
+      }
+      for index, phase in enumerate(phases)
+    ],
+  })
+  error, status, last_phase = _codex_terminal_error(
+    turn, sdk,
+    interrupt_requested=False,
+    completed_message_phases=["final_answer"],
+  )
+  assert (error is None) is succeeds
+  assert status == "completed"
+  assert last_phase == phases[-1]
+  with pytest.raises(ValueError):
+    v2_all.MessagePhase("unknown-future-phase")
 
 
 def test_reasoning_effort_enum_tolerates_unknown_efforts():
@@ -484,3 +505,44 @@ def test_native_goal_resume_sdk_contract_is_pinned():
   assert {status.value for status in ThreadGoalStatus} == {
     "active", "paused", "blocked", "usageLimited", "budgetLimited", "complete",
   }
+
+
+def test_native_image_generation_contract_is_imported_and_translated():
+  v = pytest.importorskip('openai_codex.generated.v2_all')
+  from app import codex_sdk_runner
+
+  sdk = codex_sdk_runner._sdk_imports()
+  assert sdk['ImageGenerationThreadItem'] is v.ImageGenerationThreadItem
+  assert set(v.ImageGenerationThreadItem.model_fields) >= {
+    'id', 'status', 'result', 'revised_prompt', 'saved_path', 'failure',
+  }
+  item = v.ImageGenerationThreadItem(
+    id='image-call', type='imageGeneration', status='completed',
+    result='private-base64-not-for-chat', savedPath='/private/image.png',
+  )
+  assert codex_sdk_runner._tool_start_event(item, sdk)['tool'] == 'ImageGen'
+  events = codex_sdk_runner._tool_completed_events(item, sdk)
+  assert events[0]['output_exit_code'] == 0
+  assert 'private' not in json.dumps(events)
+  assert events[-1] == {'type': 'tool_end'}
+
+
+def test_image_prompt_known_only_at_completion_becomes_the_bounded_step_input():
+  v = pytest.importorskip('openai_codex.generated.v2_all')
+  from app import codex_sdk_runner
+
+  sdk = codex_sdk_runner._sdk_imports()
+  started = v.ImageGenerationThreadItem(
+    id='image-call', type='imageGeneration', status='in_progress', result='',
+  )
+  assert codex_sdk_runner._tool_start_event(started, sdk)['input'] == ''
+  prompt = 'A red fox curled up in   fresh snow. ' * 12
+  completed = v.ImageGenerationThreadItem(
+    id='image-call', type='imageGeneration', status='completed', result='',
+    revisedPrompt=prompt,
+  )
+  backfill = codex_sdk_runner._tool_completed_events(completed, sdk)[0]
+  assert backfill['type'] == 'tool_input'
+  # Whitespace collapses and the alt text stays a description, not a page.
+  assert len(backfill['input']) == 200 and backfill['input'].endswith('…')
+  assert backfill['input'].startswith('A red fox curled up in fresh snow.')

@@ -24,6 +24,11 @@
 #    container on the candidate image with the same volume, report success,
 #    and require the candidate to serve its own tree and settle the update.
 #    Source-only updates: Apply, restart, and require the candidate tree.
+# 6. Press Restart now on the updated instance. An image with the container
+#    supervisor must rerun its boot inside the same container, because
+#    `--restart no` (like Railway's default ON_FAILURE for a clean stop) would
+#    never bring a stopped one back, and the new boot must bind the accepted
+#    request that continues its chats.
 
 set -euo pipefail
 
@@ -43,8 +48,10 @@ cleanup() {
 trap cleanup EXIT
 
 fail() {
-  echo "upgrade path: $*" >&2
+  # Diagnostics first, the reason last: it then ends the step's log, where
+  # readers and scripts/ci-failures.sh look, instead of scrolling out of view.
   docker logs "$name" --tail 80 >&2 2>&1 || true
+  echo "upgrade path: $*" >&2
   exit 1
 }
 
@@ -87,6 +94,36 @@ body() { sed '$d' <<<"$1"; }
 code() { tail -n1 <<<"$1"; }
 field() {  # <json> <python expression over d>; JSON on stdin (a preview can exceed ARG_MAX)
   python3 -c 'import json, sys; d = json.load(sys.stdin); print(eval(sys.argv[1]))' "$2" <<<"$1"
+}
+
+restart_now_in_place() {
+  local before boot new_boot="" back=0 reply logs ack
+  before=$(docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' "$name")
+  boot=$(docker exec "$name" cat /data/.restart-ledger/boot-id)
+  reply=$(api POST /api/admin/restart)
+  [ "$(code "$reply")" = 200 ] || fail "Restart now was refused ($(code "$reply")): $(body "$reply")"
+  for _ in $(seq 1 240); do
+    [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ] \
+      || fail "Restart now stopped the container instead of restarting inside it"
+    new_boot=$(docker exec "$name" cat /data/.restart-ledger/boot-id 2>/dev/null || true)
+    if [ -n "$new_boot" ] && [ "$new_boot" != "$boot" ] \
+        && docker exec "$name" curl -fsS -o /dev/null http://127.0.0.1:8000/api/health 2>/dev/null; then
+      back=1
+      break
+    fi
+    sleep 1
+  done
+  [ "$back" = 1 ] || fail "the instance did not serve a new boot within 240s of Restart now"
+  [ "$(docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' "$name")" = "$before" ] \
+    || fail "Restart now replaced the container instead of rerunning its boot ($before before)"
+  logs=$(docker logs "$name" 2>&1)
+  grep -q "planned restart: starting a fresh boot" <<<"$logs" \
+    || fail "the container supervisor did not rerun the boot"
+  ack=$(docker exec "$name" cat /data/.restart-ledger/ack.json) \
+    || fail "the new boot did not bind the accepted restart, so its chats would not continue"
+  [ "$(field "$ack" 'd.get("source_boot_id")')" = "$boot" ] \
+    && [ "$(field "$ack" 'd.get("target_boot_id")')" = "$new_boot" ] \
+    || fail "the new boot bound another restart: $ack"
 }
 
 # A helper migration is a successful source install plus an explicit operator
@@ -134,7 +171,11 @@ docker cp "$work/candidate.bundle" "$name:/tmp/candidate.bundle"
 docker exec "$name" chmod 0644 /tmp/candidate.bundle
 as_mobius git -C /data/platform fetch -q /tmp/candidate.bundle \
   "$bundle_ref:refs/remotes/origin/main" || fail "the previous release could not fetch the candidate"
-reply=$(api POST /api/auth/setup '{"username":"owner","password":"upgrade-path-owner-password"}')
+# Releases with a one-time owner setup code issue it on the status read and
+# keep it in the data folder; older releases have none and ignore the field.
+api GET /api/auth/setup/status >/dev/null
+setup_code=$(as_mobius cat /data/setup-code 2>/dev/null | tr -d '[:space:]' || true)
+reply=$(api POST /api/auth/setup "{\"username\":\"owner\",\"password\":\"upgrade-path-owner-password\",\"setup_code\":\"$setup_code\"}")
 [ "$(code "$reply")" = 200 ] || fail "owner setup failed: $(body "$reply")"
 token=$(field "$(body "$reply")" 'd["access_token"]')
 # Releases before #1561 refused such edits by design; test the promise from
@@ -151,14 +192,28 @@ if as_mobius grep -q "def local_image_changes" /data/platform/backend/app/platfo
 fi
 
 echo "3. an available host helper supports the replacement handshake"
+# Replacement dispatch refuses a helper whose certified protocol is older than
+# the serving and target releases require (deployment/self-hosted-helper.required),
+# so the stand-in certifies the larger of the two, like a helper freshly
+# installed from the trusted checkout. Releases from before the requirement
+# have no file and accept any certification.
+helper_protocol=$(
+  { git -C "$REPO" show "$previous:deployment/self-hosted-helper.required" 2>/dev/null
+    git -C "$REPO" show "$candidate:deployment/self-hosted-helper.required" 2>/dev/null
+    echo 1
+  } | sort -n | tail -1 | tr -d '[:space:]'
+)
+[[ "$helper_protocol" =~ ^[0-9]+$ ]] \
+  || fail "deployment/self-hosted-helper.required is not a number: $helper_protocol"
 docker exec "$name" sh -c '
   set -e
   mkdir -p /data/mobius-rebuild/inbox
   chown mobius:mobius /data/mobius-rebuild/inbox
-  chmod 0700 /data/mobius-rebuild/inbox
-  printf "%s\n" "{\"supported\":true,\"state\":\"idle\",\"handoff\":\"external-cutover-v1\",\"request_versions\":[1,2]}" \
-    > /data/mobius-rebuild/status.json
-  chmod 0644 /data/mobius-rebuild/status.json'
+  chmod 0700 /data/mobius-rebuild/inbox'
+printf '{"supported":true,"state":"idle","handoff":"external-cutover-v1","request_versions":[1,2],"helper_protocol":%s}\n' \
+    "$helper_protocol" \
+  | docker exec -i "$name" sh -c \
+    'cat > /data/mobius-rebuild/status.json && chmod 0644 /data/mobius-rebuild/status.json'
 
 echo "4. the owner presses Update"
 reply=$(api GET /api/platform/update-preview)
@@ -201,8 +256,8 @@ if [ "$needs_image" = True ]; then
   # verify, finalize the chat handoff, report success.
   operation=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
   helper_status() {  # <state> <message>: what the helper mirrors into /data
-    printf '{"supported":true,"operation_id":"%s","state":"%s","expected_sha":"%s","request_nonce":"%s","code":null,"message":"%s","handoff":"external-cutover-v1","request_versions":[1,2],"updated_at":"%s"}\n' \
-      "$operation" "$1" "$candidate" "$nonce" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '{"supported":true,"operation_id":"%s","state":"%s","expected_sha":"%s","request_nonce":"%s","code":null,"message":"%s","handoff":"external-cutover-v1","request_versions":[1,2],"helper_protocol":%s,"updated_at":"%s"}\n' \
+      "$operation" "$1" "$candidate" "$nonce" "$2" "$helper_protocol" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }
   write_status() { helper_status "$@" | docker exec -i "$name" sh -c 'cat > /data/mobius-rebuild/status.json'; }
   ledger() { docker exec "$name" python3 -P /app/runtime/restart_ledger.py "$1" "$operation"; }
@@ -228,7 +283,10 @@ else
   reply=$(api POST /api/platform/apply "$plan")
   # Every applied outcome is fine (updated, up_to_date for live-only changes,
   # restart_needed); conflict, rolled_back or an error is a refusal.
-  applied_state=$([ "$(code "$reply")" = 200 ] && field "$(body "$reply")" 'd.get("state")')
+  [ "$(code "$reply")" = 200 ] \
+    || fail "the previous release refused to apply the candidate ($(code "$reply")): $(body "$reply")"
+  applied_state=$(field "$(body "$reply")" 'd.get("state")') \
+    || fail "the previous release returned an invalid apply response ($(code "$reply")): $(body "$reply")"
   if [ "$needs_helper" = true ]; then
     [ "$applied_state" = activation_needed ] && reviewed_helper_preview "$(body "$reply")" \
       || fail "the installed candidate lost its reviewed helper-maintenance handoff: $(body "$reply")"
@@ -263,6 +321,13 @@ if [ "$needs_image" = True ]; then
   done
   as_mobius test ! -e "$record" || fail "the update never settled: $(as_mobius cat "$record")"
 fi
+# Images from before the container supervisor restart by ending the container.
+case "$(docker inspect -f '{{join .Config.Entrypoint " "}}' "$name")" in
+  *container_supervisor.py*)
+    echo "6. the owner presses Restart now and the instance comes back in place"
+    restart_now_in_place ;;
+  *) echo "6. skipped: this image restarts by ending the container" ;;
+esac
 if [ "$needs_helper" = true ]; then
   reply=$(api GET /api/platform/status)
   [ "$(code "$reply")" = 200 ] && helper_maintenance_pending "$(body "$reply")" \

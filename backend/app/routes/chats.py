@@ -1,5 +1,7 @@
 """Routes for chat CRUD operations."""
 
+import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -7,17 +9,19 @@ import re
 import threading
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Text, case, cast, func
+from pydantic import AfterValidator, BaseModel, Field, field_validator
+from sqlalchemy import JSON, Text, case, cast, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.context_budget import CLAIM_SUMMARY_CHARS, CLAIM_TEXT_CHARS
 from app import chat_writer, transcript_rows
+from app.app_chat_scopes import SCOPE_MAX, ScopedStartRefused, chat_scope
 from app.chat_handoffs import project_handoff
 from app import (
   activity,
@@ -27,10 +31,12 @@ from app import (
   chat_search,
   drawer_pins,
   models,
+  project_guest_chats,
   providers,
   questions,
   schemas,
   secure_inputs,
+  side_questions,
 )
 from app.chat_visibility import (
   coerce_agent_settings,
@@ -38,8 +44,10 @@ from app.chat_visibility import (
   visible_in_owner_drawer,
 )
 from app.chat_event_sink import active_sink_assistant_message_id
+from app.chat_message_identity import assistant_message_run_id
+from app.run_end_times import run_ended_ts
+from app.owner_input_requests import owner_requests, waiting_chat_ids
 from app.chat_activity import chat_activity_page
-from app.chat_context import recent_chat_summary_order
 from app.chat_waits import (
   outstanding_wait_chat_ids,
   outstanding_waits_for_chat,
@@ -50,6 +58,7 @@ from app.chat import (
   _finish_run,
   bump_run_generation,
   is_chat_running,
+  is_chat_busy,
   mark_chat_deleted,
   recover_chat_generation,
   stop_chat_for,
@@ -72,14 +81,18 @@ from app.chat_titles import (
   first_user_message_title,
   renamed_event,
 )
-from app.database import get_db
-from app.delegations import background_helper_chat_ids, serialize_background_helpers
-from app.goal_plans import presented_goal, presented_deferred_goals
+from app.database import SessionLocal, get_db
+from app.settled import run_settled
+from app.delegations import (
+  background_helper_chat_ids, delegation_statuses, serialize_background_helpers,
+)
+from app.goal_plans import presented_goal, presented_deferred_goals, presented_dependency_goals
 from app.helper_transcripts import read_helper_conversation
 from app.memory_observability import record_memory_checkpoint_once
 from app.owner_input import OwnerInputKind
 from app.deps import (
   Principal, get_current_owner_for_lifecycle_control,
+  get_current_owner_for_full_access_control,
   get_chat_view_principal, get_owner_or_chat_embed_principal,
   get_current_owner, get_principal,
   reject_cross_site, require_nondelegated_owner_control,
@@ -98,13 +111,16 @@ from app.run_state import (
 )
 from app.schemas import ChatCompactRequest, ChatPatch, ChatProviderSwitch
 from app.timeutil import now_naive_utc, SOFT_DELETE_TTL
-from app.platform_restart import restart_observation_key
 from app.tool_output_storage import (
   TOOL_OUTPUT_STORAGE_PREFIX,
   decode_tool_output,
   tool_output_length,
 )
-from app.usage_metrics import CHAT_TOKEN_FIELDS, summarize_chat_run_tokens
+from app.usage_metrics import (
+  CHAT_TOKEN_FIELDS,
+  run_usage_quality,
+  summarize_chat_run_tokens,
+)
 
 log = logging.getLogger(__name__)
 
@@ -148,6 +164,103 @@ def _latest_run_snapshot(
     models.ChatRunUpdate.chat_id == chat_id,
   ).order_by(models.ChatRunUpdate.id.desc()).first()
   return (row[0], row[1], row[2]) if row is not None else (None, None, 0)
+
+
+# The version key detects change in a dependency's outcome without reading
+# it whole: its first _KEY_TEXT_CHARS characters plus its total length. An
+# outcome is written whole once, when the dependency resolves (or its source
+# is retained), so a later write changes its length or its head. The head
+# is sized to hold what a Goal card shows of a claim (its summary and outcome
+# at their display limits) with room for the outcome's other fields.
+_KEY_TEXT_CHARS = 2 * (CLAIM_SUMMARY_CHARS + CLAIM_TEXT_CHARS)
+
+
+def _lifecycle_projection_key(
+  db: Session, chat_id: str, runtime_revision: int, *, include_foreign_context: bool,
+) -> str:
+  """Version the detail cards projected from lifecycle rows, not Chat.messages.
+
+  Settled Wait, terminal Goal and dependency cards, restart receipts and their
+  continuation hold, and "needed by" backlinks on this chat's question cards
+  change without a transcript write, so ``updated_at`` alone cannot prove a
+  retained detail page current. Their anchors come from the transcript, which
+  ``updated_at`` already versions. Armed waits and open Goals are left out:
+  runtime carries them itself, and a routine check or plan revision must not
+  invalidate the page. Keep this in step with the read-side projections in
+  ``_chat_detail_response``.
+  """
+  from app.goal_dependencies import outstanding_dependencies
+
+  wait, goal, dependency = models.ChatWait, models.ChatGoal, models.GoalDependency
+  waits = db.query(
+    wait.id, wait.kind, wait.status, wait.checks_count, wait.met_at, wait.cancelled_at,
+    wait.last_checked_at, wait.resume_delivered_at, wait.received_run_id,
+    wait.result_disposition, wait.result_disposed_at,
+  ).filter(
+    wait.chat_id == chat_id, wait.status.in_(("met", "expired", "failed", "cancelled")),
+  ).order_by(wait.id).all()
+  goals = db.query(goal.id, goal.status, goal.revision, goal.completed_at).filter(
+    goal.chat_id == chat_id, goal.status.in_(("completed", "cannot_complete", "cancelled")),
+  ).order_by(goal.id).all()
+  # A dependency's outcome and a claim's summary can be long: the key reads
+  # what the cards show of them (a bounded head) and their length, never the
+  # whole text. An outcome is written whole when it resolves.
+  outcome_text = cast(dependency.outcome_json, Text)
+  dependencies = db.query(
+    dependency.id, dependency.resolved_at, dependency.result_disposition,
+    dependency.result_disposed_at, dependency.received_run_id, dependency.withdrawn_at,
+    func.substr(outcome_text, 1, _KEY_TEXT_CHARS).label("outcome_head"),
+    func.length(outcome_text).label("outcome_chars"),
+    dependency.outcome_json["source_chat_id"].as_string().label("outcome_source"),
+    dependency.target_chat_id, dependency.target_claim_id,
+  ).filter(dependency.waiting_chat_id == chat_id).order_by(dependency.id).all()
+  # Goal cards also carry their helper tree, whose statuses follow child runs.
+  helpers = db.query(
+    models.Delegation.id, models.Delegation.cancelled_at,
+    models.Delegation.interrupted_at, models.Delegation.child_chat_id,
+  ).filter(
+    models.Delegation.goal_id.in_([row.id for row in goals]),
+  ).order_by(models.Delegation.id).all() if goals else []
+  helper_runs = db.query(func.max(models.ChatRunUpdate.id)).filter(
+    models.ChatRunUpdate.chat_id.in_({row.child_chat_id for row in helpers}),
+  ).scalar() if helpers else None
+  parts = [
+    # Wait and Goal cards also read this chat's run rows (receipts, goal links).
+    runtime_revision,
+    *([list(row) for row in rows] for rows in (waits, goals, dependencies, helpers)),
+    helper_runs,
+  ]
+  if include_foreign_context:
+    # Dependency cards name their source chat, and question cards name the
+    # chats whose live Goals need them.
+    claim_ids = {row.target_claim_id for row in dependencies if row.target_claim_id}
+    claims = db.query(
+      models.AgentWorkClaim.id, models.AgentWorkClaim.acquisition_id,
+      models.AgentWorkClaim.owner_chat_id,
+      func.substr(models.AgentWorkClaim.summary, 1, _KEY_TEXT_CHARS),
+      func.length(models.AgentWorkClaim.summary),
+    ).filter(
+      models.AgentWorkClaim.id.in_(claim_ids),
+    ).order_by(models.AgentWorkClaim.id).all() if claim_ids else []
+    source_ids = {row.target_chat_id for row in dependencies} | {
+      row.outcome_source for row in dependencies
+    } | {row.owner_chat_id for row in claims}
+    source_ids.discard(None)
+    sources = db.query(models.Chat.id, models.Chat.title, models.Chat.deleted_at).filter(
+      models.Chat.id.in_(source_ids),
+    ).order_by(models.Chat.id).all() if source_ids else []
+    backlinks = outstanding_dependencies(db).join(
+      goal, goal.id == dependency.waiting_goal_id,
+    ).join(models.Chat, models.Chat.id == dependency.waiting_chat_id).filter(
+      dependency.target_kind == "owner_card", dependency.target_chat_id == chat_id,
+      goal.status.in_(("open", "stopped")), goal.chat_id == models.Chat.id,
+      models.Chat.deleted_at.is_(None),
+    ).with_entities(
+      dependency.id, dependency.target_question_id, models.Chat.id, models.Chat.title,
+    ).order_by(dependency.id).all()
+    parts += [[list(row) for row in rows] for rows in (claims, sources, backlinks)]
+  encoded = json.dumps(parts, default=str, sort_keys=True, separators=(",", ":"))
+  return hashlib.sha256(encoded.encode()).hexdigest()[:24]
 
 
 def _active_assistant_message_id(
@@ -303,6 +416,9 @@ class ChatCreate(ChatUpdate):
   # recovery_request_id. Validated as a real UUID below so it matches the shape
   # the server otherwise mints and cannot be an arbitrary primary key.
   id: str | None = Field(default=None, min_length=1, max_length=64)
+  agent: schemas.UpdateAgentChoice | None = None
+  # One-shot filing only after this chat explicitly completes a Goal.
+  archive_on_goal_complete: bool = False
 
 
 def _project_ref_for_chat(db: Session, chat) -> dict | None:
@@ -373,8 +489,15 @@ def _mirror_agent_defaults(
   data_dir: str,
   provider_id: str,
   settings_obj: dict,
+  owner_pick: bool,
 ) -> None:
-  """Repair the best-effort defaults mirrored from a committed chat choice."""
+  """Repair the best-effort defaults mirrored from a committed chat choice.
+
+  Only the owner's own pick becomes the default for new chats; an agent
+  switching one chat's provider leaves it alone.
+  """
+  if not owner_pick:
+    return
   # Keep the model's provider in the SAME atomic shared-file update. Live model
   # discovery can expose ids outside KNOWN_MODELS, so model text alone is not a
   # durable provider classifier.
@@ -436,11 +559,7 @@ def issue_media_token(
   require_chat_embed_operation(principal, "chat:media")
   require_active_chat_access(db, chat_id, principal)
   if principal.scope == "chat_embed":
-    if (
-      principal.app_id is None
-      or principal.app_instance_id is None
-      or principal.embed_session_id is None
-    ):
+    if principal.embed_session_id is None:
       raise HTTPException(status_code=401, detail="Malformed chat embed session.")
     token = auth.create_chat_embed_media_token(
       owner_username=principal.owner.username,
@@ -533,6 +652,9 @@ def _chat_message_matches_key(
   if not isinstance(message, dict):
     return False
   target = str(key)
+  if target.startswith("question:"):
+    return any(isinstance(block, dict) and block.get("type") == "question" and block.get("question_id") == target[9:]
+               for block in message.get("blocks") or [])
   message_id = message.get("id")
   if message_id is not None and str(message_id) == target:
     return True
@@ -546,6 +668,49 @@ def _chat_message_matches_key(
   return f"{role}-{index}" == target
 
 
+def _question_anchor_index(messages, anchor_key):
+  """Locate the nested card without hydrating every historical message.
+
+  Converted transcripts search nested JSON in storage and return one scalar
+  coordinate. Legacy bodies are already resident; live overlays stay dominant.
+  """
+  from app.chat_transcript import MaterializedHistory
+  if not isinstance(messages, MaterializedHistory) or messages.history.legacy is not None:
+    return next((index for index, message in enumerate(messages)
+      if _chat_message_matches_key(message, index, anchor_key)), None)
+  if messages.live is not None and _chat_message_matches_key(messages.live, 0, anchor_key):
+    return messages.live_index if messages.live_index >= 0 else len(messages.history)
+  db = messages.history.db
+  row = models.ChatMessage
+  question_id = anchor_key[len("question:"):]
+  if db.bind.dialect.name == "sqlite":
+    blocks = func.json_each(case(
+      (func.json_type(row.body, "$.blocks") == "array", func.json_extract(row.body, "$.blocks")),
+      else_="[]",
+    )).table_valued("value", "type")
+    body = case((blocks.c.type == "object", blocks.c.value), else_="{}")
+    match = select(1).select_from(blocks).where(
+      func.json_extract(body, "$.type") == "question",
+      func.json_extract(body, "$.question_id") == question_id,
+    ).exists()
+  else:
+    saved_blocks = cast(row.body, JSON)["blocks"]
+    blocks = func.json_array_elements(case(
+      (func.json_typeof(saved_blocks) == "array", saved_blocks),
+      else_=func.json_build_array(),
+    )).table_valued("value")
+    match = select(1).select_from(blocks).where(
+      blocks.c.value.op("->>")("type") == "question",
+      blocks.c.value.op("->>")("question_id") == question_id,
+    ).exists()
+  query = db.query(row.seq).filter(row.chat_id == messages.chat.id,
+    row.seq < len(messages.history), match)
+  if messages.live is not None and messages.live_index >= 0:
+    query = query.filter(row.seq != messages.live_index)
+  found = query.order_by(row.seq).first()
+  return found[0] if found is not None else None
+
+
 def _chat_detail_window(
   messages: list,
   *,
@@ -557,21 +722,22 @@ def _chat_detail_window(
   """Select one authoritative detail window and report anchor coverage."""
   total = len(messages)
   if anchor_key is not None:
-    anchor_index = next((
+    is_question = anchor_key.startswith("question:")
+    anchor_index = (_question_anchor_index(messages, anchor_key) if is_question else next((
       index for index, message in enumerate(metadata if metadata is not None else messages)
       if _chat_message_matches_key(message, index, anchor_key)
-    ), None)
+    ), None))
     if anchor_index is not None:
-      # Exact restoration is one atomic snapshot: keep one predecessor above
-      # the saved row, then carry the current tail. Without that small amount
+      # Keep one predecessor above the saved row. Without that small amount
       # of real scroll range, a row that becomes first in the cold window can
       # only sit at the list's 8px top padding; a saved positive viewport
       # offset is clamped even though the requested row was found. The reader
       # then returns to the right message at the wrong vertical position.
-      # A page ceiling here would still silently discard the exact address the
-      # caller asked us to preserve.
+      # A bounded following range is enough to expose the requested row without
+      # hydrating every later turn in a long-running chat.
       start = max(0, anchor_index - 1)
-      return messages[start:], start, True
+      end = min(total, anchor_index + limit) if is_question else total
+      return messages[start:end], start, True
     start = max(0, total - limit)
     return messages[start:], start, False
   if before is not None:
@@ -583,6 +749,36 @@ def _chat_detail_window(
     return messages[start:end], start, None
   start = max(0, total - limit)
   return messages[start:], start, None
+
+
+def _branch_origin_ref(db: Session, chat: models.Chat) -> dict | None:
+  """What the "Branched from" divider shows: the source's current title and
+  whether it can still be opened. The provider fork point stays server-side."""
+  origin = chat.branch_origin
+  if not isinstance(origin, dict) or not origin.get("chat_id"):
+    return None
+  source = db.query(models.Chat.title, models.Chat.deleted_at).filter(
+    models.Chat.id == origin["chat_id"],
+  ).first()
+  return {
+    "chat_id": origin["chat_id"],
+    "title": source.title if source is not None else origin.get("title"),
+    "through_count": origin.get("through_count"),
+    "available": source is not None and source.deleted_at is None,
+  }
+
+
+def _project_run_ended_times(db: Session, chat_id: str, page: list) -> list:
+  """Give each assistant row of an ended run that run's end, `run_ended_ts`
+  (see app.run_end_times), without touching the stored row."""
+  def run_of(message):
+    return (assistant_message_run_id(message.get("id"))
+            if isinstance(message, dict) and message.get("role") == "assistant" else None)
+  ended = run_ended_ts(db, chat_id, {run_of(message) for message in page})
+  if not ended:
+    return page
+  return [{**message, "run_ended_ts": ended[run_of(message)]}
+          if run_of(message) in ended else message for message in page]
 
 
 def _chat_detail_response(
@@ -640,9 +836,11 @@ def _chat_detail_response(
     db=db,
     live_message=live_message,
   )
+  # The lifecycle cards projected below are versioned by _lifecycle_projection_key.
   from app.goal_plans import terminal_goal_summaries_by_message_index
   summaries_by_index = terminal_goal_summaries_by_message_index(
     db, chat.id, coordinates, message_start=start, message_end=start + len(page),
+    include_foreign_context=expose_session,
   )
   # Insert read-side lifecycle blocks before activity compaction. The completion
   # call then ends its stretch, and later prose/tools cannot drag the card down.
@@ -690,6 +888,7 @@ def _chat_detail_response(
   )
   page = project_messages_for_detail(
     page,
+    chat_id=chat.id,
     fetchable_tool_output_ids=fetchable_tool_ids,
     live_message=live_message,
   )
@@ -705,6 +904,7 @@ def _chat_detail_response(
   from app.chat_media_dimensions import project_message_image_dimensions
   page = project_message_image_dimensions(
     page,
+    db=db,
     chat_id=chat.id,
     data_dir=get_settings().data_dir,
   )
@@ -722,6 +922,24 @@ def _chat_detail_response(
       projected_message["wait_summaries"] = summaries
       next_page[relative_index] = projected_message
     page = next_page
+  from app.goal_dependencies import (source_dependency_backlinks,
+    terminal_dependency_summaries_by_message_index)
+  question_ids = {block.get("question_id") for message in page
+    for block in (message.get("blocks") or []) if isinstance(block, dict) and block.get("type") == "question"}
+  backlinks = source_dependency_backlinks(db, chat.id, question_ids=question_ids) if expose_session else {}
+  dependency_summaries = terminal_dependency_summaries_by_message_index(
+    db, chat.id, coordinates, message_start=start, message_end=start + len(page),
+    include_foreign_context=expose_session)
+  if backlinks or dependency_summaries:
+    page = [{**message,
+      **({"blocks": [{**block, "needed_by": backlinks[block["question_id"]]}
+        if isinstance(block, dict) and block.get("type") == "question" and block.get("question_id") in backlinks
+        else block for block in message["blocks"]]} if backlinks and isinstance(message.get("blocks"), list)
+        and any(isinstance(block, dict) and block.get("type") == "question"
+          and block.get("question_id") in backlinks for block in message["blocks"]) else {}),
+      **({"wait_summaries": [*message.get("wait_summaries", []), *dependency_summaries[start + index]]}
+        if start + index in dependency_summaries else {}),
+    } for index, message in enumerate(page)]
   from app.continuations import recovery_reasons_by_message_index
   recovery_reasons = recovery_reasons_by_message_index(
     db, chat.id, coordinates, message_start=start, message_end=start + len(page),
@@ -735,8 +953,12 @@ def _chat_detail_response(
       next_page[relative_index] = {**message, "continuation_reason": reason}
     page = next_page
 
+  page = _project_run_ended_times(db, chat.id, page)
+
   from app.platform_restart import project_restart_observations
   page = project_restart_observations(db, chat.id, page)
+  from app.owner_input_requests import project_restart_records
+  page = project_restart_records(db, chat.id, page)
 
   settings_obj = _coerce_agent_settings(chat.agent_settings_json) or None
   # The picker's current model must match what a message would actually use. A
@@ -744,33 +966,51 @@ def _chat_detail_response(
   # stored provider was frozen at creation; if the global model's family has
   # since changed, effective_agent_settings(provider=chat.provider) resolves no
   # model and the picker shows nothing. Derive the display provider the same way
-  # the send path does: an explicit per-chat model wins; otherwise a pristine
-  # chat follows the current global model (the single source of truth); a chat
-  # that already ran keeps its committed provider.
+  # the send path does: a per-chat model wins, staying with the saved provider
+  # when this process does not know the id yet (a discovered id after a
+  # restart); otherwise a pristine chat follows the current global model (the
+  # single source of truth); a chat that already ran keeps its committed provider.
   _has_assistant_turns = any(m.get("role") == "assistant" for m in coordinates)
-  provider = (
-    providers.provider_of_model((settings_obj or {}).get("model"))
-    or (
-      chat.provider or "claude"
-      if _has_assistant_turns
-      else providers.owner_default_provider(get_settings().data_dir, chat.provider)
-    )
-  )
+  _chat_model = (settings_obj or {}).get("model")
+  if isinstance(_chat_model, str) and _chat_model.strip():
+    provider = providers.provider_of_model(
+      _chat_model, preferred=chat.provider or "claude",
+    ) or chat.provider or "claude"
+  elif _has_assistant_turns:
+    provider = chat.provider or "claude"
+  else:
+    provider = providers.owner_default_provider(get_settings().data_dir, chat.provider)
   active_goal_objective = (
     running_goal_objective(db, chat.id) if running else None
   )
-  goal = presented_goal(db, chat.id)
+  goal = presented_goal(db, chat.id, include_foreign_context=expose_session)
   run_id, run_status, runtime_revision = _latest_run_snapshot(db, chat.id)
+  # Parent metadata is foreign context: embedded chat surfaces never see it.
+  helper = None
+  if expose_session:
+    from app.routes.chats_stream import helper_chat_ref
+    helper = helper_chat_ref(db, chat.id)
+  helper_status = None
+  if helper is not None:
+    row = helper["delegation"]
+    helper_status = delegation_statuses(db, [row], load_failed_results=True)[row.id]
   response = {
     "id": chat.id,
     "title": chat.title,
+    # An owner-named or pinned chat is kept on purpose; a fresh read of an
+    # empty one must say so before a project's New chat may reopen it.
+    "title_locked": bool(chat.title_locked),
+    "pinned_at": chat.pinned_at.isoformat() if chat.pinned_at else None,
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,
     # Settled large-output excerpts are omitted here because the disclosure
     # already fetches them from their durable sidecar on demand. Live turns
     # retain excerpts so the in-progress surface remains self-contained.
     "messages": page,
-    "restart_observation_key": restart_observation_key(db, chat.id),
+    "lifecycle_projection_key": _lifecycle_projection_key(
+      db, chat.id, runtime_revision, include_foreign_context=expose_session,
+    ),
     "pending_messages": list(chat.pending_messages or []),
+    "pending_revision": chat.pending_revision,
     "total": total,
     "offset": start,
     "running": running,
@@ -784,6 +1024,11 @@ def _chat_detail_response(
     "active_goal_objective": active_goal_objective,
     "goal": goal,
     "pending_question_id": _open_question_id_for(chat),
+    # The open requests the owner has been shown, as the block draws them.
+    # They never lock the composer or park a turn, unlike a barring card.
+    "owner_requests": owner_requests(db, chat),
+    "owner_block_run_id": chat.owner_block_run_id,
+    "owner_requests_version": chat.owner_requests_version,
     "session_id": chat.session_id if expose_session else None,
     "provider": provider,
     "created_by_app_id": chat.created_by_app_id,
@@ -801,6 +1046,14 @@ def _chat_detail_response(
     # Same ref shape as the chat list rows: the composer's @-mention of
     # project files activates only for a chat that belongs to a live project.
     "project": _project_ref_for_chat(db, chat),
+    "branch_origin": _branch_origin_ref(db, chat),
+    # Retry the existing delegated attempt, never an independent owner turn;
+    # anything else a helper's recovery card needs is done in its parent.
+    "helper_delegation_id": (helper or {}).get("delegation_id"),
+    "helper_parent_chat_id": (helper or {}).get("parent_chat_id"),
+    # The status the parent's helper rows show, so a preview of this chat
+    # learns how its helper ended after those rows are gone.
+    "helper_status": helper_status,
     # Armed durable waits: the visible "Waiting for …" state. Refreshed by the
     # detail refetches the run lifecycle already triggers, so declare (during a
     # run) and resume (a new run) both reach the UI without extra plumbing.
@@ -811,12 +1064,14 @@ def _chat_detail_response(
       serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)
     ] if expose_session else [],
     "background_helpers": (
-      serialize_background_helpers(db, chat.id)
+      serialize_background_helpers(db, chat.id, goal=goal)
       if expose_session else {"count": 0, "items": []}
     ),
   }
   response["handoff"] = project_handoff(
-    owner_input=bool(response["pending_question_id"]) or chat.id in secure_inputs.pending_chat_ids(),
+    owner_input=questions.owner_waiting(
+      response["pending_question_id"], bool(response["owner_requests"]), running=running,
+    ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=response["waits"],
     helper_count=response["background_helpers"]["count"],
@@ -903,6 +1158,8 @@ def list_chats(
     & models.Project.deleted_at.is_(None),
   ).filter(
     models.Chat.deleted_at.is_(None),
+    # A project member's own chats are theirs alone (project_guest_chats).
+    ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
   )
   if ids is not None:
     q = q.filter(models.Chat.id.in_(ids))
@@ -937,10 +1194,18 @@ def list_chats(
       "shell_chat_list_first_response",
       chat_count=len(chats),
     )
+  # Read from the request rows, as every projection does; this also keeps
+  # every drawer column on one covering index (see
+  # test_chat_list_projects_summaries_without_hydrating_transcripts).
+  shows_requests = waiting_chat_ids(db, [chat.id for chat in chats])
+  dependency_goals = presented_dependency_goals(db, (chat.id for chat in chats))
   deferred_goals = presented_deferred_goals(db, (chat.id for chat in chats))
   result = []
   for chat in chats:
-    owner_kind = "question" if chat.pending_question_id is not None else (
+    row_running = chat.id in durable_running or is_chat_running(chat.id)
+    owner_kind = "question" if questions.owner_waiting(
+      chat.pending_question_id, chat.id in shows_requests, running=row_running,
+    ) else (
       "secure_input" if chat.id in secure_input_chats else None
     )
     waits = [serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)] \
@@ -953,7 +1218,7 @@ def list_chats(
       waits=waits,
       helper_count=1 if chat.id in helper_chat_ids else 0,
       park=park,
-      goal=deferred_goals.get(chat.id),
+      goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),
     )
     result.append(_owner_chat_summary(
       chat,
@@ -971,7 +1236,10 @@ def list_chats(
         if chat.project_ref_id is not None else None
       ),
     ))
-  return result
+  # Every row is already plain JSON (isoformat strings, dicts, lists), so skip
+  # FastAPI's generic re-encoding walk: on the full drawer list it cost about
+  # as much as building the rows.
+  return JSONResponse(result)
 
 
 class ChatFailureSeenRequest(BaseModel):
@@ -996,9 +1264,10 @@ def mark_chat_failure_seen(
   return Response(status_code=204)
 
 
-# Chats whose titles are searchable but whose message text is not yet: the
-# previous release wrote them and they are not converted. Additive to the
-# result list, which stays the response body.
+# Drawer chats whose titles are searchable but whose message text is not yet:
+# the previous release wrote them and they await conversion
+# (chat_search.unindexed_chat_count). Additive to the result list, which stays
+# the response body.
 SEARCH_UNINDEXED_HEADER = "X-Search-Unindexed-Chats"
 
 
@@ -1019,7 +1288,7 @@ def search_chats(
   mark matches with private-use sentinels U+E000/U+E001; the drawer converts
   them to highlight marks.
   """
-  response.headers[SEARCH_UNINDEXED_HEADER] = str(transcript_rows.unconverted_count(db))
+  response.headers[SEARCH_UNINDEXED_HEADER] = str(chat_search.unindexed_chat_count(db))
   query = q.strip()
   if not query:
     return []
@@ -1097,6 +1366,8 @@ def list_agent_lifecycle(
     .join(models.Chat, models.Chat.id == models.AgentLifecycleEvent.chat_id)
     .filter(
       models.Chat.deleted_at.is_(None),
+      # A project member's own chats are theirs alone (project_guest_chats).
+      ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
       models.AgentLifecycleEvent.id > after_id,
     )
     .order_by(models.AgentLifecycleEvent.id.asc())
@@ -1128,6 +1399,7 @@ def list_agent_lifecycle(
       # events under their parent root. Suppressing their private child
       # ChatRun here prevents Workflows from rendering a duplicate root.
       models.Delegation.id.is_(None),
+      ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
       models.ChatRunUpdate.id > runs_after_id,
     )
     .order_by(models.ChatRunUpdate.id.asc())
@@ -1183,6 +1455,16 @@ def list_agent_lifecycle(
   }
 
 
+def _existing_chat_for_owner(db: Session, chat_id: str) -> models.Chat | None:
+  """The chat a client-supplied id already names, live or deleted, for an
+  idempotent create. A project member's chat is not the owner's to have: its
+  id is taken, but to her that chat does not exist."""
+  existing = db.query(models.Chat).filter(models.Chat.id == chat_id).first()
+  if existing is not None and project_guest_chats.row(db, chat_id) is not None:
+    raise HTTPException(status_code=409, detail="chat id is unavailable")
+  return existing
+
+
 @router.post("", dependencies=[Depends(reject_cross_site)])
 def create_chat(
   body: ChatCreate,
@@ -1205,7 +1487,7 @@ def create_chat(
       uuid.NAMESPACE_URL,
       f"mobius:error-repair:{body.recovery_request_id}",
     ))
-    existing = db.query(models.Chat).filter(models.Chat.id == chat_id).first()
+    existing = _existing_chat_for_owner(db, chat_id)
     if existing is not None:
       if existing.deleted_at is not None:
         raise HTTPException(status_code=409, detail="repair chat was deleted")
@@ -1215,7 +1497,7 @@ def create_chat(
       chat_id = str(uuid.UUID(str(body.id)))
     except (ValueError, AttributeError, TypeError):
       raise HTTPException(status_code=422, detail="invalid chat id")
-    existing = db.query(models.Chat).filter(models.Chat.id == chat_id).first()
+    existing = _existing_chat_for_owner(db, chat_id)
     if existing is not None:
       if existing.deleted_at is not None:
         raise HTTPException(status_code=409, detail="chat id was deleted")
@@ -1223,23 +1505,20 @@ def create_chat(
 
   owner = db.query(models.Owner).first()
   data_dir = get_settings().data_dir
-  # Provider follows the last-selected model (the single source of truth) so a
-  # new chat always starts on the family of the model it will actually use —
-  # never a provider whose remembered model belongs to the other family.
-  provider = providers.owner_default_provider(
-    data_dir, owner.provider if owner else None,
-  )
-
   with _OWNER_CHAT_CREATE_LOCK:
-    agent_settings = providers.snapshot_chat_agent_settings(
-      data_dir, provider,
-    )
-    if agent_settings is None and db.query(models.Chat.id).first() is not None:
-      agent_settings = providers.snapshot_chat_agent_settings(
+    if body.agent is not None:
+      from app.update_chat import resolve_update_chat_choice
+      choice = resolve_update_chat_choice(db, body.agent)
+      provider = choice["provider"]
+      agent_settings = choice["agent_settings"]
+    else:
+      provider, agent_settings = providers.snapshot_owner_chat_choice(
         data_dir,
-        provider,
-        fallback_model=providers.DEFAULT_MODELS.get(provider),
+        owner.provider if owner else None,
+        allow_unselected=db.query(models.Chat.id).first() is None,
       )
+    if body.archive_on_goal_complete:
+      agent_settings = {**(agent_settings or {}), "archive_on_goal_complete": True}
 
     chat = chat_writer.create_chat(
       id=chat_id,
@@ -1261,7 +1540,7 @@ def create_chat(
       # returns the row that won the race instead of failing.
       if not body.recovery_request_id and not body.id:
         raise
-      existing = db.query(models.Chat).filter(models.Chat.id == chat_id).first()
+      existing = _existing_chat_for_owner(db, chat_id)
       if existing is None or existing.deleted_at is not None:
         raise
       return _chat_create_response(existing, db)
@@ -1531,12 +1810,39 @@ async def patch_chat(
         ),
       )
 
+    if (target_provider or chat.provider or "claude") == "mobius" and (
+      "model" in agent_settings_patch or "effort" in agent_settings_patch
+    ):
+      selected_model = new_model or _coerce_agent_settings(chat.agent_settings_json).get("model")
+      selected_effort = agent_settings_patch.get(
+        "effort", _coerce_agent_settings(chat.agent_settings_json).get("effort"),
+      )
+      if "model" in agent_settings_patch and "effort" not in agent_settings_patch and (
+        providers.PROVIDERS["mobius"].model_effort_levels(selected_model) == []
+      ):
+        selected_effort = None
+        agent_settings_patch["effort"] = None
+      if not providers.PROVIDERS["mobius"].validate_model_effort(
+        selected_model, selected_effort,
+      ):
+        raise HTTPException(
+          status_code=422, detail="Effort does not belong to the selected Möbius model.",
+        )
+
     if body.clear_agent_settings:
-      chat.agent_settings_json = providers.snapshot_chat_agent_settings(
+      # Clearing picker overrides must not erase independent lifecycle state
+      # attached to an update resolver or an auto-filed Goal chat.
+      existing = _coerce_agent_settings(chat.agent_settings_json)
+      lifecycle = {key: existing[key] for key in (
+        "_app_update_resolver_batch", "archive_on_goal_complete", "drawer_hidden",
+        "recent_context",
+      ) if key in existing}
+      snapshot = providers.snapshot_chat_agent_settings(
         data_dir,
         chat.provider or "claude",
         fallback_model=providers.DEFAULT_MODELS.get(chat.provider or "claude"),
       )
+      chat.agent_settings_json = {**(snapshot or {}), **lifecycle} or None
     elif body.agent_settings_json is not None:
       existing = _coerce_agent_settings(chat.agent_settings_json)
       for k, v in agent_settings_patch.items():
@@ -1554,8 +1860,10 @@ async def patch_chat(
       chat.auto_resume_on_limit = body.auto_resume_on_limit
       # Existing chats keep their own stored policy. This only seeds the next
       # chat, matching other "last picked" defaults without making the setting
-      # global at runtime.
-      principal.owner.auto_resume_on_limit_default = body.auto_resume_on_limit
+      # global at runtime. Only the owner's own input records that choice: an
+      # agent adjusting one chat must not rewrite the default for later chats.
+      if is_owner_input_principal(principal):
+        principal.owner.auto_resume_on_limit_default = body.auto_resume_on_limit
 
     # Determine the effective target provider. The body may set it
     # explicitly, OR it may be implied by a model-only PATCH whose
@@ -1587,11 +1895,7 @@ async def patch_chat(
       and latest_message.get("from_provider") == (chat.provider or "claude")
     )
     if provider_changing:
-      if (
-        is_chat_running(chat_id)
-        or chat.pending_messages
-        or has_nonterminal_run(db, chat_id)
-      ):
+      if is_chat_busy(db, chat):
         raise HTTPException(
           status_code=409,
           detail="Chat is busy — finish or stop the current turn before switching.",
@@ -1614,20 +1918,23 @@ async def patch_chat(
       # be on stale state. Without this check the PATCH would succeed
       # silently and then every subsequent message turn would fail
       # auth, leaving the user confused. 409 surfaces the real
-      # problem at pick-time.
-      from app.providers import get_provider
-      candidate = get_provider(target_provider)
-      auth_error = await run_in_threadpool(
-        candidate.check_auth, get_app_settings().data_dir
-      )
-      if auth_error is not None:
-        raise HTTPException(
-          status_code=409,
-          detail=(
-            f"{candidate.name} is not connected. "
-            "Open Settings to connect, then try again."
-          ),
+      # problem at pick-time. Only a real switch is checked: the picker sends
+      # the provider with every pick, and a same-provider pick must not hang
+      # on a sign-in check (a network call for Möbius) it did not change.
+      if provider_changing:
+        from app.providers import get_provider
+        candidate = get_provider(target_provider)
+        auth_error = await run_in_threadpool(  # unsettled: read-only (provider sign-in check)
+          candidate.check_auth, get_app_settings().data_dir
         )
+        if auth_error is not None:
+          raise HTTPException(
+            status_code=409,
+            detail=(
+              f"{candidate.name} is not connected. "
+              "Open Settings to connect, then try again."
+            ),
+          )
       if chat.provider != target_provider:
         # Sessions aren't cross-provider portable: a Claude session id
         # is not a valid Codex thread id and vice versa. Wipe the
@@ -1699,14 +2006,15 @@ async def patch_chat(
     # keys actually set on the chat are written, preserving any
     # other keys already in the global file.
     settings_obj = _coerce_agent_settings(chat.agent_settings_json) or {}
+    # Only the owner's own pick in her own chats seeds the next new chat: not
+    # an agent configuring one chat, and not an embedded chat, whose session
+    # may be an app's or a project member's. Model and provider are one
+    # picker choice, so both mirrors below follow this one rule.
+    owners_default_pick = principal.scope != "chat_embed" and is_owner_input_principal(principal)
     # An auto-resume/title/pin-only PATCH must not mirror this chat's old
     # model snapshot back into the global defaults. Only an actual picker
     # mutation owns that side effect.
-    if (
-      principal.scope != "chat_embed"
-      and settings_obj
-      and picker_settings_changed
-    ):
+    if owners_default_pick and settings_obj and picker_settings_changed:
       # Model + provider are one picker choice. Persist them in one atomic
       # shared-file update so concurrent chats cannot split the pair.
       mirror_patch = {"provider": chat.provider}
@@ -1723,15 +2031,12 @@ async def patch_chat(
     # PATCH actually represents a picker/provider choice. A title, pin, or
     # auto-resume-only PATCH on a historical chat must not change which
     # provider the next new chat inherits.
-    if (
-      principal.scope != "chat_embed"
-      and chat.provider
-      and (target_provider is not None or picker_settings_changed)
-    ):
-      owner = db.query(models.Owner).first()
-      if owner is not None:
-        owner.provider = chat.provider
-        db.commit()
+    if owners_default_pick and not body.by_agent and chat.provider:
+      if target_provider is not None or picker_settings_changed:
+        owner = db.query(models.Owner).first()
+        if owner is not None:
+          owner.provider = chat.provider
+          db.commit()
 
     return {
       "ok": True,
@@ -1771,6 +2076,56 @@ def unarchive_owner_chat(
   return {"archived_at": chat.archived_at, "pinned_at": chat.pinned_at}
 
 
+class ChatBranchRequest(BaseModel):
+  # The chosen reply's stored message id.
+  through_id: str = Field(min_length=1, max_length=256)
+
+
+def _branch_in_own_session(chat_id: str, through_id: str) -> str:
+  """Create the branch on a session of its own; returns the new chat's id.
+
+  Runs as one settled thread step: once it has started, it commits or cleans
+  up its links before the request can unwind, even if the client goes away.
+  """
+  from app.chat_branches import BranchPointError, branch_chat
+
+  with SessionLocal() as db:
+    source = get_active_chat_or_404(db, chat_id)
+    if source.project_id is not None and db.query(models.Project.id).filter(
+      models.Project.id == source.project_id,
+      models.Project.deleted_at.isnot(None),
+    ).first() is not None:
+      raise HTTPException(409, "This chat's project was deleted.")
+    try:
+      # Finding the fork point reads the source's provider session file,
+      # which can be large; this keeps it off the event loop.
+      return branch_chat(db, source, through_id, data_dir=get_settings().data_dir).id
+    except BranchPointError as exc:
+      raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/{chat_id}/branch", dependencies=[Depends(reject_cross_site)])
+async def branch_owner_chat(
+  chat_id: str,
+  body: ChatBranchRequest,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Start a new chat that continues this one from the chosen reply."""
+  # A project member's own chat is not the owner's to read, so not to copy.
+  get_active_chat_or_404(db, chat_id)
+  project_id = db.query(models.Chat.project_id).filter(models.Chat.id == chat_id).scalar()
+  db.rollback()
+  # A branch joins its source's project; serialize with project deletion so
+  # it can never land in a project that is being removed.
+  async with serialize_project_lifecycle(project_id):
+    branch_id = await run_settled(_branch_in_own_session, chat_id, body.through_id)
+  branch = db.query(models.Chat).filter(models.Chat.id == branch_id).one()
+  activity.log_event("chat_created", chat_id=branch.id)
+  _reclaim_expired_tombstones_after_chat_write(db)
+  return _chat_create_response(branch, db)
+
+
 @router.get("/{chat_id}")
 def get_chat(
   chat_id: str,
@@ -1793,10 +2148,11 @@ def get_chat(
   of the first message in this page) and `total` (total message count).
 
   `anchor` is a durable rendered-row key used when restoring an older reading
-  position. If found, the response contains that row through the current tail
-  from one authoritative snapshot and reports `requested_anchor_found=true`;
-  `limit` is intentionally ignored. If it is absent, the ordinary latest page
-  is returned with `requested_anchor_found=false`.
+  position. If found, the response includes a predecessor when available and reports
+  `requested_anchor_found=true`. A `question:` anchor returns at most `limit`
+  messages starting at the matched row; other anchors extend through the tail,
+  ignoring `limit`. Both use one authoritative snapshot. If no row matches the
+  anchor, the ordinary latest page returns `requested_anchor_found=false`.
   """
   if principal.scope == "app":
     raise HTTPException(status_code=403, detail="App token is not valid here.")
@@ -1843,18 +2199,26 @@ def get_chat_runtime(
     chat_id,
     principal,
     load_fields=(
+      models.Chat.deleted_at,
       models.Chat.pending_messages,
+      models.Chat.pending_revision,
       models.Chat.pending_question_id,
       models.Chat.active_assistant_message_id,
+      models.Chat.owner_block_run_id,
+      models.Chat.owner_requests_version,
       models.Chat.updated_at,
     ),
   )
   running = is_chat_running(chat.id)
   run_id, run_status, runtime_revision = _latest_run_snapshot(db, chat.id)
+  goal = presented_goal(db, chat.id, include_foreign_context=principal.scope != "chat_embed")
   response = {
     "running": running,
     "compacting": compaction_kind(chat.id),
-    "restart_observation_key": restart_observation_key(db, chat.id),
+    "lifecycle_projection_key": _lifecycle_projection_key(
+      db, chat.id, runtime_revision,
+      include_foreign_context=principal.scope != "chat_embed",
+    ),
     "run_id": run_id,
     "run_status": "running" if running and run_id else run_status,
     "runtime_revision": runtime_revision,
@@ -1862,20 +2226,28 @@ def get_chat_runtime(
     "recovery_run_id": _recovery_run_id(db, chat.id),
     "continuation_wait": continuation_wait_for_chat(db, chat.id),
     "active_goal_objective": running_goal_objective(db, chat.id),
-    "goal": presented_goal(db, chat.id),
+    "goal": goal,
     "pending_messages": list(chat.pending_messages or []),
+    "pending_revision": chat.pending_revision,
     "pending_question_id": _open_question_id_for(chat),
+    # The open requests the owner has been shown, as the block draws them.
+    # They never lock the composer or park a turn, unlike a barring card.
+    "owner_requests": owner_requests(db, chat),
+    "owner_block_run_id": chat.owner_block_run_id,
+    "owner_requests_version": chat.owner_requests_version,
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,
     "waits": [
       serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)
     ] if principal.scope != "chat_embed" else [],
     "background_helpers": (
-      serialize_background_helpers(db, chat.id)
+      serialize_background_helpers(db, chat.id, goal=goal)
       if principal.scope != "chat_embed" else {"count": 0, "items": []}
     ),
   }
   response["handoff"] = project_handoff(
-    owner_input=bool(response["pending_question_id"]) or chat.id in secure_inputs.pending_chat_ids(),
+    owner_input=questions.owner_waiting(
+      response["pending_question_id"], bool(response["owner_requests"]), running=running,
+    ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running, waits=response["waits"],
     helper_count=response["background_helpers"]["count"],
     park=continuation_handoff_for_chat(db, chat.id),
@@ -2020,6 +2392,7 @@ def get_chat_activity_detail(
   )
   projected = project_messages_for_detail(
     [detail_message],
+    chat_id=chat.id,
     fetchable_tool_output_ids=fetchable_tool_ids,
   )[0]["blocks"]
   return {
@@ -2271,55 +2644,27 @@ def get_chat_agent_context(
   instance. All the underlying builders are pure/read-only.
   """
   from app import memory
-  from app.chat import (
-    _build_app_context,
-    _build_app_report_block,
-    _chat_settings_dict,
-    _custom_system_prompt,
-    _latest_compaction_brief,
-    _read_skill_text,
-  )
+  from app.agent_context import assemble_agent_context
   from app.compaction import load_full_digest
-  from app.providers import get_skill_origin
-  from app.system_prompts import prompt_for_chat
 
   chat = get_active_chat_or_404(db, chat_id)
   data_dir = get_settings().data_dir
-  overrides = _chat_settings_dict(chat)
-  custom = _custom_system_prompt(overrides)
-  system_prompt = prompt_for_chat(
-    chat,
-    custom if custom else _read_skill_text(),
-    db,
-    persist=False,
-  )
-  app_context_block, _env = _build_app_context(db, chat_id, data_dir)
-  app_report_block = _build_app_report_block(db, chat_id, data_dir)
-  compaction_brief = _latest_compaction_brief(chat)
+  parts = assemble_agent_context(db, chat, data_dir)
   chat_digest = load_full_digest(data_dir, chat_id)
   chat_summary_metadata = memory.load_chat_summary_metadata(data_dir, chat_id)
-  ordered_chat_ids = recent_chat_summary_order(db)
-  recent_chat_block = memory.build_memory_block(
-    data_dir,
-    ordered_chat_ids=ordered_chat_ids,
-  )
-  recent_chats = recent_chat_block.text or None
   return {
-    "system_prompt": system_prompt,
-    "system_prompt_source": (
-      "snapshot" if chat.system_prompt_snapshot_id
-      else ("custom_preview" if custom else "skill_preview")
-    ),
-    "system_prompt_origin": "custom" if custom else get_skill_origin(),
+    "system_prompt": parts.system_prompt,
+    "system_prompt_source": parts.system_prompt_source,
+    "system_prompt_origin": parts.system_prompt_origin,
     # `memory_block` remains as a compatibility alias for an older shell. The
     # owner-facing name is now precise: this is only bounded recent-chat
     # continuity, never knowledge-graph memory.
-    "recent_chats": recent_chats,
-    "recent_chat_entries": recent_chat_block.entries,
-    "memory_block": recent_chats,
-    "app_context": app_context_block,
-    "app_report": app_report_block,
-    "compaction_brief": compaction_brief,
+    "recent_chats": parts.recent_chats,
+    "recent_chat_entries": parts.recent_chat_entries,
+    "memory_block": parts.recent_chats,
+    "app_context": parts.app_context,
+    "app_report": parts.app_report,
+    "compaction_brief": parts.compaction_brief,
     # The title fallback keeps the first layer useful before the first settled
     # turn publishes its note. Once published, expose the one-line summary
     # itself so the owner can inspect all three summary layers together.
@@ -2327,6 +2672,32 @@ def get_chat_agent_context(
     "chat_summary": chat_summary_metadata["summary"],
     "chat_digest": chat_digest,
   }
+
+
+@router.get("/{chat_id}/context-sizes")
+def get_chat_context_sizes(
+  chat_id: str,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Estimated tokens of each part Möbius adds to this chat's context.
+
+  Backs the composer's ``/context`` panel. It reads the same parts as
+  ``agent-context`` but returns only their sizes, so opening the panel never
+  downloads the prompt texts. No model is called. The panel takes the total
+  and the window from the chat's usage reading and shows the remainder as the
+  conversation plus the provider's own instructions and tools.
+
+  The sizes describe what Möbius would assemble now, not a replay of what the
+  session received: one-time first-turn injections are not re-counted, and a
+  part that changed since (a new skill, a fresh summary) shows its current
+  size. They are estimates for seeing what dominates, not an audit.
+  """
+  from app.agent_context import assemble_agent_context, context_part_sizes
+
+  chat = get_active_chat_or_404(db, chat_id)
+  parts = assemble_agent_context(db, chat, get_settings().data_dir)
+  return {"parts": context_part_sizes(parts)}
 
 
 @router.get("/{chat_id}/usage")
@@ -2339,6 +2710,9 @@ def get_chat_usage(
 
   Historical rows created before usage capture remain visible with null
   counters, so callers can distinguish zero usage from missing coverage.
+  ``coverage.runs_by_quality`` and each run's ``usage_quality`` (one of
+  ``usage_metrics.USAGE_QUALITIES``) say whether the totals are a complete
+  aggregate or a lower bound; both fields are additive.
   This owner-only diagnostic is deliberately independent of the transcript:
   benchmark tooling can read it without parsing user-visible messages.
   """
@@ -2378,6 +2752,7 @@ def get_chat_usage(
         **{field: getattr(run, field) for field in CHAT_TOKEN_FIELDS},
         "model_context_window": run.model_context_window,
         "usage": run.usage_json,
+        "usage_quality": run_usage_quality(run.usage_json, run.status),
       }
       for run in runs
     ],
@@ -2475,10 +2850,21 @@ def get_current_chat_usage(
 )
 async def delete_chat(
   chat_id: str,
-  owner: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  owner: models.Owner = Depends(get_current_owner_for_full_access_control),
   db: Session = Depends(get_db),
 ):
-  """Soft-deletes a chat and stops any running agent for it."""
+  """Soft-deletes a chat and stops any running agent for it. A project
+  member's own chat is theirs to delete (``routes/project_guest_chats``); to
+  the owner it is not there."""
+  if db.get(models.ProjectGuestChat, chat_id) is not None:
+    raise HTTPException(status_code=404, detail="Chat not found.")
+  return await soft_delete_chat(chat_id, owner, db)
+
+
+async def soft_delete_chat(chat_id: str, owner: models.Owner, db: Session) -> Response:
+  """Soft-delete a chat and stop any running agent for it, for whoever may
+  delete it: the owner's ``delete_chat``, a member deleting their own chat,
+  or a removed member's private chats."""
   released_claims = []
   recovery_notification_id = None
   project_id = db.query(models.Chat.project_id).filter(models.Chat.id == chat_id).scalar()
@@ -2486,18 +2872,17 @@ async def delete_chat(
   async with serialize_project_lifecycle(project_id):
     from app.delegations import (
       active_delegation_ids_for_chat,
-      cancel_delegation_execution,
+      cancel_active_delegations_for_chat,
     )
     db.rollback()
-    for delegation_id in active_delegation_ids_for_chat(db, chat_id):
-      if not await cancel_delegation_execution(delegation_id):
-        raise HTTPException(
-          status_code=409,
-          detail=(
-            "Could not stop delegated work yet; retry chat deletion after the "
-            "active provider process exits."
-          ),
-        )
+    if not await cancel_active_delegations_for_chat(db, chat_id):
+      raise HTTPException(
+        status_code=409,
+        detail=(
+          "Could not stop delegated work yet; retry chat deletion after the "
+          "active provider process exits."
+        ),
+      )
     db.rollback()
     db.expire_all()
     # Only attempt to stop if the chat is actually running. An idle chat
@@ -2545,27 +2930,28 @@ async def delete_chat(
           # a reorder held this boundary and waited to commit.
           from app.chat_waits import stage_cancel_waits_for_chat
           from app.agent_work_claims import stage_release_claims_for_chat
+          from app.decision_cards import stage_delete_decisions
+          stage_delete_decisions(db, chat)
           stage_cancel_waits_for_chat(db, chat_id)
           released_claims = stage_release_claims_for_chat(db, chat_id)
-          # A deleted follower no longer owns a Goal that should receive exact-
-          # action notices. Retire its interests with the tombstone so one stale
-          # recipient cannot poison fanout to healthy followers.
-          db.query(models.AgentWorkInterest).filter(
-            models.AgentWorkInterest.chat_id == chat_id,
-          ).delete(synchronize_session=False)
+          from app.goal_dependencies import stage_retire_chat_dependencies
+          stage_retire_chat_dependencies(db, chat_id)
           chat.deleted_at = now_naive_utc()
-          recovery_notification_id = stage_recovery_notification(
-            db,
-            owner_id=owner.id,
-            resource_type="chat",
-            resource_id=str(chat_id),
-            resource_generation=recovery_resource_generation(
-              "chat", chat.created_at,
-            ),
-            deleted_at=chat.deleted_at,
-            expires_at=chat.deleted_at + SOFT_DELETE_TTL,
-            resource_name=chat.title or "Untitled chat",
-          )
+          # A project member's own chat was never the owner's to read or
+          # recover (project_guest_chats): no recovery notice for it.
+          if db.get(models.ProjectGuestChat, chat_id) is None:
+            recovery_notification_id = stage_recovery_notification(
+              db,
+              owner_id=owner.id,
+              resource_type="chat",
+              resource_id=str(chat_id),
+              resource_generation=recovery_resource_generation(
+                "chat", chat.created_at,
+              ),
+              deleted_at=chat.deleted_at,
+              expires_at=chat.deleted_at + SOFT_DELETE_TTL,
+              resource_name=chat.title or "Untitled chat",
+            )
           db.commit()
         # Publish the committed tombstone before best-effort run cleanup. If that
         # cleanup fails after the commit, every live shell must still project the
@@ -2603,20 +2989,26 @@ async def delete_chat(
           "Chat %s was deleted but its durable run marker could not be cleared",
           chat_id,
         )
+      deleted_at = chat.deleted_at if chat else None
   # Destructive cleanup has settled before releasing transition ownership.
-  # The tombstone and releases are already durable. Notify/wake followers as a
-  # best-effort delivery layer; failure cannot roll back an owner-requested
+  # The tombstone and releases are already durable. Nudge exact-Goal delivery as a
+  # best-effort layer; failure cannot roll back an owner-requested
   # deletion, and the released claim itself remains reclaimable by exact key.
   if released_claims:
-    from app.agent_coordination import notify_settled_claims
+    from app.goal_dependencies import deliver_pending_dependencies
     try:
-      await notify_settled_claims(
-        db, owner_id=owner.id, sender_chat_id=chat_id, settled=released_claims,
-      )
+      await deliver_pending_dependencies()
     except Exception:
       log.exception(
-        "Chat %s was deleted but claim followers were not notified", chat_id,
+        "Chat %s was deleted but claim dependencies were not nudged", chat_id,
       )
+  # Its agent's waiting key requests could only be answered on its cards.
+  # Withdrawn after the transition lock, so a vault that hangs never holds it;
+  # only requests made up to the deletion go, so a late withdrawal never
+  # touches what the chat asks for once recovered.
+  if deleted_at is not None:
+    from app import key_vault
+    await key_vault.forget_chat(str(chat_id), deleted_at)
   # The current chat has just entered its recovery window and therefore cannot
   # be selected when this existing lifecycle boundary reclaims older tombstones.
   _reclaim_expired_tombstones_after_chat_write(db)
@@ -2629,11 +3021,14 @@ async def delete_chat(
 async def recover_chat(
   chat_id: str,
   body: schemas.RecoveryRequest | None = None,
-  owner: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  owner: models.Owner = Depends(get_current_owner_for_full_access_control),
   db: Session = Depends(get_db),
 ):
-  """Restores a soft-deleted chat if the TTL window has not expired."""
+  """Restores a soft-deleted chat if the TTL window has not expired. A
+  project member's deleted chat was never the owner's to recover."""
   from app import chat_queue
+  if db.get(models.ProjectGuestChat, chat_id) is not None:
+    raise HTTPException(404, "Chat not found.")
   completed_at = None
   already_completed = False
   project_id = db.query(models.Chat.project_id).filter(models.Chat.id == chat_id).scalar()
@@ -2700,36 +3095,56 @@ async def recover_chat(
 async def switch_chat_provider(
   body: ChatProviderSwitch,
   chat_id: str,
+  principal: Principal = Depends(get_principal),
   _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
   db: Session = Depends(get_db),
 ):
-  """Have the incoming provider prepare and atomically commit a handoff.
+  """Move a chat to another provider and atomically commit its handover.
 
-  The selected provider reads the full per-chat ``## Digest`` plus the
-  complete visible transcript and synthesizes its own compact starting context
-  in bounded disposable sessions. The writer then appends that context, changes
-  provider/settings, and clears the outgoing session in one transaction. Any
-  synthesis or contention failure leaves every durable field unchanged.
+  No provider is asked to prepare anything: the handover is assembled from the
+  chat's saved note and the messages after its digest (``direct_handover``),
+  so a switch takes the same moment whatever the chat's size and works while
+  either provider is out of allowance. The writer appends that context,
+  changes provider/settings, and clears the outgoing session in one
+  transaction. Any contention failure leaves every durable field unchanged.
   """
   from app.chat_queue import get_transition_lock
 
   async with get_transition_lock(chat_id):
-    return await _compact_chat_locked(body, chat_id, db)
+    return await _switch_chat_provider_locked(
+      body, chat_id, db, owner_pick=is_owner_input_principal(principal),
+    )
 
 
-async def _compact_chat_locked(
+def _switch_handover(
+  data_dir: str, chat_id: str, messages: list[dict],
+) -> tuple[str, str | None]:
+  """Return the handover text and the digest hash its commit must still match."""
+  from app.chat_continuity import digest_fingerprint, read_note
+  from app.chat_notes import extract_full_digest
+  from app.compaction import CompactionError
+  from app.direct_handover import build_direct_handover
+
+  note = read_note(data_dir, chat_id)
+  try:
+    handover = build_direct_handover(note, messages)
+  except CompactionError as exc:
+    raise HTTPException(status_code=422, detail=str(exc))
+  digest = extract_full_digest(note)
+  return handover, digest_fingerprint(digest) if digest is not None else None
+
+
+async def _switch_chat_provider_locked(
   body: ChatProviderSwitch,
   chat_id: str,
   db: Session,
+  *,
+  owner_pick: bool,
 ):
   """Run one provider switch while settings PATCHes are excluded."""
-  from app.chat_compaction_state import compacting
   from app.chat_writer import (
     SwitchProviderWithCompaction, await_ack, get_writer,
     messages_fingerprint,
-  )
-  from app.compaction import (
-    CompactionError, load_full_digest, summarize_chat,
   )
 
   chat = get_active_chat_or_404(db, chat_id)
@@ -2784,6 +3199,7 @@ async def _compact_chat_locked(
       data_dir=data_dir,
       provider_id=body.provider,
       settings_obj=settings_obj,
+      owner_pick=owner_pick,
     )
     return {
       "ok": True,
@@ -2801,11 +3217,8 @@ async def _compact_chat_locked(
     raise HTTPException(
       status_code=409, detail="This chat already uses that provider."
     )
-  if (
-    is_chat_running(chat_id)
-    or chat.pending_messages
-    or has_running_run(db, chat_id)
-  ):
+  # A provider handoff deliberately supersedes parked continuations.
+  if is_chat_busy(db, chat, run_statuses=("running",)):
     raise HTTPException(
       status_code=409,
       detail="Chat is busy — finish or stop the current turn before switching.",
@@ -2816,119 +3229,75 @@ async def _compact_chat_locked(
   if auth_error is not None:
     raise HTTPException(status_code=409, detail=auth_error)
 
-  # Only a switch that will actually run marks the chat; refused or replayed
-  # requests return above without flashing the notice in every view.
-  with compacting(chat_id, "provider_switch"):
-    messages = list(transcript_rows.history(chat))
-    source_messages_hash = messages_fingerprint(messages)
-    source_digest = load_full_digest(data_dir, chat_id)
-    source_digest_hash = (
-      hashlib.sha256(source_digest.encode("utf-8")).hexdigest()
-      if source_digest is not None
-      else None
-    )
-    try:
-      summary = await summarize_chat(
-        messages,
-        data_dir=data_dir,
-        provider_id=body.provider,
-        source_digest=source_digest,
-        model=settings_patch.get("model"),
-        effort=settings_patch.get("effort"),
-      )
-    except CompactionError as exc:
-      raise HTTPException(status_code=422, detail=str(exc))
-    except Exception as exc:
-      log.warning(
-        "provider-switch synthesis failed for chat %s: %s", chat_id, exc,
-      )
-      raise HTTPException(
-        status_code=502,
-        detail="The incoming provider could not prepare the chat.",
-      )
+  messages = list(transcript_rows.history(chat))
+  handover, source_digest_hash = _switch_handover(data_dir, chat_id, messages)
 
-    # The note is a separate file the agent saves as it works. If it was
-    # rewritten while synthesis ran, retry from the fresh detailed source rather
-    # than committing a handoff the incoming provider derived from stale data.
-    latest_digest = load_full_digest(data_dir, chat_id)
-    latest_hash = (
-      hashlib.sha256(latest_digest.encode("utf-8")).hexdigest()
-      if latest_digest is not None
-      else None
-    )
-    if latest_hash != source_digest_hash:
-      raise HTTPException(
-        status_code=409,
-        detail=(
-          "The chat summary changed while preparing the switch. Try again."
-        ),
-      )
-
-    ack = get_writer().submit(
-      SwitchProviderWithCompaction(
-        chat_id=chat_id,
-        switch_id=body.switch_id,
-        expected_provider=source_provider,
-        provider=body.provider,
-        settings_patch=settings_patch,
-        summary=summary,
-        source_messages_hash=source_messages_hash,
-        source_digest_hash=source_digest_hash,
-        data_dir=data_dir,
-        request_fingerprint=request_fingerprint,
-      )
-    )
-    try:
-      result = await await_ack(ack)
-    except Exception:
-      raise HTTPException(
-        status_code=503, detail="Could not save the provider switch; try again."
-      )
-    if result.get("status") == "conflict":
-      reason = result.get("reason")
-      if reason == "busy":
-        detail = "Chat is busy — finish or stop the turn before switching."
-      elif reason == "provider_pinned":
-        detail = (
-          "This chat runs in the background and stays on its original "
-          "provider; its provider can't be switched."
-        )
-      elif reason == "request_mismatch":
-        detail = "That provider-switch request id has different settings."
-      else:
-        detail = "The chat changed while preparing the switch. Try again."
-      raise HTTPException(status_code=409, detail=detail)
-
-    # The actor used its own session. Refresh this request's identity map before
-    # mirroring the committed choice to new-chat defaults.
-    db.expire_all()
-    settings_obj = _coerce_agent_settings(result.get("agent_settings_json"))
-    _mirror_agent_defaults(
-      db,
+  ack = get_writer().submit(
+    SwitchProviderWithCompaction(
+      chat_id=chat_id,
+      switch_id=body.switch_id,
+      expected_provider=source_provider,
+      provider=body.provider,
+      settings_patch=settings_patch,
+      summary=handover,
+      source_messages_hash=messages_fingerprint(messages),
+      source_digest_hash=source_digest_hash,
       data_dir=data_dir,
-      provider_id=body.provider,
-      settings_obj=settings_obj,
+      request_fingerprint=request_fingerprint,
     )
-    if result.get("status") == "committed":
-      activity.log_event(
-        "provider_switch",
-        chat_id=chat_id,
-        provider=body.provider,
-        from_provider=source_provider,
+  )
+  try:
+    result = await await_ack(ack)
+  except Exception:
+    raise HTTPException(
+      status_code=503, detail="Could not save the provider switch; try again."
+    )
+  if result.get("status") == "conflict":
+    reason = result.get("reason")
+    if reason == "busy":
+      detail = "Chat is busy — finish or stop the turn before switching."
+    elif reason == "provider_pinned":
+      detail = (
+        "This chat runs in the background and stays on its original "
+        "provider; its provider can't be switched."
       )
+    elif reason == "request_mismatch":
+      detail = "That provider-switch request id has different settings."
+    else:
+      detail = "The chat changed while switching. Try again."
+    raise HTTPException(status_code=409, detail=detail)
 
-    return {
-      "ok": True,
-      "protocol": "provider-switch-v1",
-      "switch_id": body.switch_id,
-      "summary": (result.get("stored") or {}).get("content", ""),
-      "stored": result.get("stored"),
-      "provider": body.provider,
-      "agent_settings_json": settings_obj or None,
-      "effective": providers.effective_agent_settings(
-        data_dir, settings_obj or None, provider=body.provider,
-      ),
-    }
+  # The actor used its own session. Refresh this request's identity map before
+  # mirroring the committed choice to new-chat defaults.
+  db.expire_all()
+  settings_obj = _coerce_agent_settings(result.get("agent_settings_json"))
+  _mirror_agent_defaults(
+    db,
+    data_dir=data_dir,
+    provider_id=body.provider,
+    settings_obj=settings_obj,
+    owner_pick=owner_pick,
+  )
+  if result.get("status") == "committed":
+    activity.log_event(
+      "provider_switch",
+      chat_id=chat_id,
+      provider=body.provider,
+      from_provider=source_provider,
+    )
+
+  return {
+    "ok": True,
+    "protocol": "provider-switch-v1",
+    "switch_id": body.switch_id,
+    "summary": (result.get("stored") or {}).get("content", ""),
+    "stored": result.get("stored"),
+    "provider": body.provider,
+    "agent_settings_json": settings_obj or None,
+    "effective": providers.effective_agent_settings(
+      data_dir, settings_obj or None, provider=body.provider,
+    ),
+  }
 
 
 @router.post(
@@ -2947,8 +3316,17 @@ async def compact_chat(
   tagged so ``patch_chat`` accepts it exactly once as the handoff proof. New
   provider switches use the atomic ``/provider-switch`` route.
   """
+  if body is not None and body.recovery_id is not None and body.batch_id is None:
+    raise HTTPException(422, "Continue compaction requires a new batch request identity.")
+  if body is not None and body.batch_id is not None:
+    from app.manual_compaction import compact_batch
+    from app.compaction import CompactionError
+    try:
+      return await compact_batch(chat_id, body, db)
+    except CompactionError as exc:
+      raise HTTPException(422, str(exc)) from exc
   from app.chat_queue import get_transition_lock
-  from app.chat_continuity import note_path, recovery_source
+  from app.chat_continuity import read_note, recovery_source
   from app.chat_notes import extract_full_digest
   from app.chat_writer import (
     PersistCompaction, alloc_run_token, await_ack, get_writer,
@@ -2969,11 +3347,7 @@ async def compact_chat(
           "provider; its provider can't be switched."
         ),
       )
-    if (
-      is_chat_running(chat_id)
-      or chat.pending_messages
-      or has_nonterminal_run(db, chat_id)
-    ):
+    if is_chat_busy(db, chat):
       raise HTTPException(
         status_code=409,
         detail="Chat is busy — finish or stop the current turn before compacting.",
@@ -2985,10 +3359,7 @@ async def compact_chat(
       messages = list(transcript_rows.history(chat))
       data_dir = get_settings().data_dir
       try:
-        try:
-          note = note_path(data_dir, chat_id).read_text(encoding="utf-8")
-        except OSError:
-          note = ""
+        note = read_note(data_dir, chat_id)
         source_digest = extract_full_digest(note)
         source_messages = messages
         source_note_hash = None
@@ -3044,6 +3415,145 @@ async def compact_chat(
       }
 
 
+@router.get("/{chat_id}/compact-progress")
+def get_compaction_progress(
+  chat_id: str,
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+  db: Session = Depends(get_db),
+):
+  """Read saved manual preparation; observing it never starts provider work."""
+  from app.manual_compaction import latest_progress
+  return {"progress": latest_progress(db, get_active_chat_or_404(db, chat_id))}
+
+
+@router.post("/{chat_id}/compact-stop", dependencies=[Depends(reject_cross_site)])
+async def stop_manual_compaction(
+  chat_id: str,
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+  db: Session = Depends(get_db),
+):
+  """Cancel context preparation only, leaving queued input and session intact."""
+  from app.runner_registry import RunnerKind, registry
+  get_active_chat_or_404(db, chat_id)
+  db.close()
+  handle = registry.get_handle(chat_id, RunnerKind.COMPACTION)
+  if handle is not None:
+    registry.bump_generation(chat_id)
+    if not await handle.stop():
+      raise HTTPException(503, "Preparation is still stopping; no new batch was started.")
+  return {"ok": True}
+
+
+class SideQuestionAsk(BaseModel):
+  question: str = Field(min_length=1, max_length=side_questions.MAX_QUESTION_CHARS)
+
+
+class SideQuestionKeep(BaseModel):
+  # Client-minted identity: a retried add returns the row it already stored.
+  cid: str = Field(min_length=1, max_length=128)
+  question: str = Field(min_length=1, max_length=side_questions.MAX_QUESTION_CHARS)
+  # answer_side_question bounds its answers the same way, so a card that was
+  # shown can always be added.
+  answer: str = Field(min_length=1, max_length=side_questions.MAX_ANSWER_CHARS)
+  # Matches FORKABLE_PROVIDERS: only a provider whose fork can run tool-less.
+  provider: Literal["claude", "codex"]
+
+
+# How often the ``/btw`` route checks whether its client is still there.
+_SIDE_QUESTION_DISCONNECT_POLL_SECS = 1.0
+
+
+@router.post("/{chat_id}/btw", dependencies=[Depends(reject_cross_site)])
+async def ask_chat_side_question(
+  chat_id: str,
+  body: SideQuestionAsk,
+  request: Request,
+  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  db: Session = Depends(get_db),
+):
+  """Answer a ``/btw`` question from a temporary copy of this chat.
+
+  The copy forks the chat's provider session with no tools and is never
+  saved, so asking neither interrupts a running turn nor joins the queue, and
+  nothing reaches the transcript unless the owner adds the answer through
+  ``POST /side-questions``. One question runs per chat at a time.
+  """
+  chat = get_active_chat_or_404(db, chat_id)
+  try:
+    plan = side_questions.plan_side_question(
+      db, chat, body.question, get_settings().data_dir,
+    )
+  except side_questions.SideQuestionError as exc:
+    raise HTTPException(exc.status_code, exc.message) from exc
+  # The fork can take minutes; it must not hold a database connection.
+  db.close()
+  # Closing the card aborts the browser request, but an ASGI disconnect does
+  # not cancel this handler by itself. Watch for it and cancel the fork — its
+  # CancelledError path kills the fork's process group — so a closed card
+  # frees the chat's one side-question slot instead of running the fork out
+  # to its timeout.
+  answer_task = asyncio.create_task(
+    side_questions.answer_side_question(plan, get_settings().data_dir),
+  )
+  try:
+    while True:
+      done, _pending = await asyncio.wait(
+        {answer_task}, timeout=_SIDE_QUESTION_DISCONNECT_POLL_SECS,
+      )
+      if done:
+        break
+      if await request.is_disconnected():
+        raise HTTPException(
+          499, "The side question was closed before it was answered.",
+        )
+    answer = answer_task.result()
+  except side_questions.SideQuestionError as exc:
+    raise HTTPException(exc.status_code, exc.message) from exc
+  finally:
+    if not answer_task.done():
+      answer_task.cancel()
+      with contextlib.suppress(asyncio.CancelledError):
+        await answer_task
+  return {
+    "question": answer.question,
+    "answer": answer.answer,
+    "provider": answer.provider,
+  }
+
+
+@router.post("/{chat_id}/side-questions", dependencies=[Depends(reject_cross_site)])
+async def keep_chat_side_question(
+  chat_id: str,
+  body: SideQuestionKeep,
+  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  db: Session = Depends(get_db),
+):
+  """Add a side question's answer to the transcript ("Add to chat").
+
+  It never starts a turn; the agent receives it at the start of its next
+  successful one. Refused while a question card waits for the owner.
+  """
+  from app.chat_writer import AppendSideQuestion, await_ack, get_writer
+
+  get_active_chat_or_404(db, chat_id)
+  db.close()
+  try:
+    result = await await_ack(get_writer().submit(AppendSideQuestion(
+      chat_id=chat_id,
+      cid=body.cid,
+      question=body.question.strip(),
+      answer=body.answer.strip(),
+      provider=body.provider,
+    )))
+  except Exception:
+    raise HTTPException(503, "Could not add the side question; try again.")
+  if result.get("status") == "conflict":
+    raise HTTPException(
+      409, "Answer the open question first, then add the side question.",
+    )
+  return {"stored": result.get("stored")}
+
+
 # An app that opens a chat ABOUT one of its dated reports passes the report's
 # date here; chat.py reads it back from agent_settings_json on the first turn
 # and injects the stripped brief as context. Validated strictly as an ISO
@@ -3053,7 +3563,7 @@ _REPORT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # A project_id is used directly as a storage path component, so it must be a
 # safe slug — alphanumerics, dash, underscore only; no separators or traversal.
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_CHAT_SCOPE_MAX = 160
+_CHAT_SCOPE_MAX = SCOPE_MAX
 _CHAT_SCOPE_LABEL_MAX = 120
 
 
@@ -3070,6 +3580,14 @@ def _clean_app_chat_text(value: str | None, max_len: int, field: str) -> str | N
   return value
 
 
+# One app-defined scope, validated alike wherever an app names one.
+AppChatScope = Annotated[
+  str | None,
+  Field(max_length=_CHAT_SCOPE_MAX),
+  AfterValidator(lambda value: _clean_app_chat_text(value, _CHAT_SCOPE_MAX, "scope")),
+]
+
+
 class AppChatCreate(BaseModel):
   title: str | None = None
   system_prompt: str | None = Field(default=None, max_length=20000)
@@ -3079,9 +3597,17 @@ class AppChatCreate(BaseModel):
   report_date: str | None = None
   report_kind: str | None = Field(default=None, max_length=64)
   project_id: str | None = Field(default=None, max_length=64)
-  scope: str | None = Field(default=None, max_length=_CHAT_SCOPE_MAX)
+  scope: AppChatScope = None
   scope_label: str | None = Field(default=None, max_length=_CHAT_SCOPE_LABEL_MAX)
   owner_visible: bool = False
+  # False keeps this chat's summary out of the recent-chat context new
+  # sessions receive: for an integration's per-thread or scheduled chats,
+  # which would otherwise crowd the owner's own work out of it.
+  recent_context: bool = True
+  archive_on_goal_complete: bool = False
+  # Narrower reach for this one chat's agents than the app's own role, fixed
+  # at creation (agent_roles.normalize_chat_access); None keeps the app's.
+  agent_access: dict | None = None
 
   @field_validator("project_id")
   @classmethod
@@ -3106,11 +3632,6 @@ class AppChatCreate(BaseModel):
     if not _REPORT_DATE_RE.match(value):
       raise ValueError("report_date must be an ISO date (YYYY-MM-DD)")
     return value
-
-  @field_validator("scope")
-  @classmethod
-  def _validate_scope(cls, value: str | None) -> str | None:
-    return _clean_app_chat_text(value, _CHAT_SCOPE_MAX, "scope")
 
   @field_validator("scope_label")
   @classmethod
@@ -3137,17 +3658,19 @@ class AppChatStart(AppChatCreate):
 
 
 class AppChatPatch(BaseModel):
+  title: str | None = Field(default=None, max_length=500)
+  owner_visible: bool | None = None
   system_prompt: str | None = Field(default=None, max_length=20000)
   model: str | None = Field(default=None, max_length=256)
   effort: schemas.AgentEffort | None = None
   provider: str | None = None
-  scope: str | None = Field(default=None, max_length=_CHAT_SCOPE_MAX)
+  scope: AppChatScope = None
   scope_label: str | None = Field(default=None, max_length=_CHAT_SCOPE_LABEL_MAX)
 
-  @field_validator("scope")
+  @field_validator("title")
   @classmethod
-  def _validate_scope(cls, value: str | None) -> str | None:
-    return _clean_app_chat_text(value, _CHAT_SCOPE_MAX, "scope")
+  def _validate_title(cls, value: str | None) -> str | None:
+    return _clean_app_chat_text(value, 500, "title")
 
   @field_validator("scope_label")
   @classmethod
@@ -3169,6 +3692,8 @@ def _merge_app_chat_settings(
   scope: str | None = None,
   scope_label: str | None = None,
   owner_visible: bool | None = None,
+  recent_context: bool = True,
+  archive_on_goal_complete: bool = False,
 ) -> None:
   """Merge app-supplied runtime metadata into Chat.agent_settings_json."""
   from sqlalchemy.orm.attributes import flag_modified
@@ -3222,6 +3747,10 @@ def _merge_app_chat_settings(
     value = scope_label.strip()
     if value:
       settings["chat_scope_label"] = value
+  if archive_on_goal_complete:
+    settings["archive_on_goal_complete"] = True
+  if not recent_context:
+    settings["recent_context"] = False
   if owner_visible is not None:
     if owner_visible:
       settings["owner_visible"] = True
@@ -3241,11 +3770,6 @@ def _has_real_assistant_turn(chat: models.Chat) -> bool:
   )
 
 
-def _app_chat_scope(chat: models.Chat) -> str | None:
-  value = _coerce_agent_settings(chat.agent_settings_json).get("chat_scope")
-  return value.strip() if isinstance(value, str) and value.strip() else None
-
-
 def _app_chat_scope_label(chat: models.Chat) -> str | None:
   value = _coerce_agent_settings(chat.agent_settings_json).get("chat_scope_label")
   return value.strip() if isinstance(value, str) and value.strip() else None
@@ -3260,22 +3784,33 @@ def _app_chat_sort_ts(chat: models.Chat) -> float:
   return ts.timestamp()
 
 
-def _app_chat_summary(chat: models.Chat, usage: dict) -> dict:
+def _app_chat_summary(chat: models.Chat, usage: dict, shows_requests: bool) -> dict:
+  running = is_chat_running(chat.id)
   return {
     "id": chat.id,
     "title": chat.title,
+    "title_locked": bool(chat.title_locked),
+    "owner_visible": bool(
+      _coerce_agent_settings(chat.agent_settings_json).get("owner_visible"),
+    ),
     "created_by_app_id": chat.created_by_app_id,
+    "agent_access": chat.agent_access,
     "created_at": chat.created_at.isoformat() if chat.created_at else None,
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,
     "activity_at": chat.activity_at.isoformat() if chat.activity_at else None,
     "has_messages": bool(chat.has_messages),
     # A saved owner-input card is waiting: the app can show that its chat
     # needs the owner without reading the transcript.
-    "awaiting_owner": bool(chat.pending_question_id),
+    # Identity lets companions replace stale status controls; it exposes no
+    # card contents or answers and grants no additional card access.
+    "pending_question_id": chat.pending_question_id,
+    "awaiting_owner": questions.owner_waiting(
+      chat.pending_question_id, shows_requests, running=running,
+    ),
     # An agent turn is live now; an app shows this rather than guessing.
-    "running": is_chat_running(chat.id),
+    "running": running,
     "provider": chat.provider or "claude",
-    "scope": _app_chat_scope(chat),
+    "scope": chat_scope(chat),
     "scope_label": _app_chat_scope_label(chat),
     "model": _coerce_agent_settings(chat.agent_settings_json).get("model"),
     "effort": _coerce_agent_settings(chat.agent_settings_json).get("effort"),
@@ -3288,11 +3823,10 @@ def _app_chat_started(chat: models.Chat, db: Session) -> bool:
   goal = presented_goal(db, chat.id)
   return bool(
     chat.has_messages
-    or chat.pending_messages
     or chat.pending_question_id
     or chat.session_id
-    or is_chat_running(chat.id)
-    or has_nonterminal_run(db, chat.id)
+    or chat.pending_messages
+    or is_chat_busy(db, chat)
     or (goal and goal.get("status") in {"active", "paused", "completed", "cannot_complete", "cancelled"})
   )
 
@@ -3323,7 +3857,7 @@ def list_app_chats(
     models.Chat.created_by_app_id == principal.app_id,
   ).all()
   if clean_scope is not None:
-    chats = [c for c in chats if _app_chat_scope(c) == clean_scope]
+    chats = [c for c in chats if chat_scope(c) == clean_scope]
   chats.sort(key=_app_chat_sort_ts, reverse=True)
   usage_by_chat: dict[str, dict] = {}
   if chats:
@@ -3353,9 +3887,15 @@ def list_app_chats(
           for field in CHAT_TOKEN_FIELDS
         },
       }
-  empty_usage = summarize_chat_run_tokens([])
+  # The app-chat contract keeps its compact coverage shape; per-run quality
+  # labels belong to the owner's /usage view.
+  empty_usage = {
+    "coverage": {"runs": 0, "runs_with_usage": 0},
+    "totals": dict.fromkeys(CHAT_TOKEN_FIELDS),
+  }
+  shows_requests = waiting_chat_ids(db, [chat.id for chat in chats])
   return [
-    _app_chat_summary(chat, usage_by_chat.get(chat.id, empty_usage))
+    _app_chat_summary(chat, usage_by_chat.get(chat.id, empty_usage), chat.id in shows_requests)
     for chat in chats
   ]
 
@@ -3390,6 +3930,48 @@ def create_app_chat(
       status_code=403,
       detail="Use POST /api/chats for owner-created chats.",
     )
+  chat = _add_app_chat(body, principal.app_id, db)
+  db.commit()
+  db.refresh(chat)
+  return {
+    "id": chat.id,
+    "title": chat.title,
+    "created_by_app_id": chat.created_by_app_id,
+    # Echoed so an app can confirm the limit holds before sending a turn: a
+    # Möbius without per-chat access ignores the field and omits this.
+    "agent_access": chat.agent_access,
+  }
+
+
+def _app_chat_access(requested: dict | None, app_id: int, db: Session) -> dict | None:
+  """Validate a requested narrower access for one app chat.
+
+  An app may only narrow: the access must be within the role the owner
+  accepted for the app, so a chat can never reach more than its app does.
+  """
+  if requested is None:
+    return None
+  from app.agent_roles import AgentRole, normalize_chat_access, role_from_contract
+  try:
+    access = normalize_chat_access(requested)
+  except ValueError as exc:
+    raise HTTPException(status_code=422, detail=str(exc)) from exc
+  app_role = role_from_contract(
+    getattr(db.get(models.App, app_id), "capability_contract", None)
+  )
+  wanted = AgentRole(access["scope"], tuple(access["allow_tools"]), "")
+  if app_role is not None and not app_role.covers(wanted):
+    raise HTTPException(
+      status_code=422,
+      detail="agent_access can only narrow this app's own agent access.",
+    )
+  return access
+
+
+def _add_app_chat(
+  body: AppChatCreate, app_id: int, db: Session,
+) -> models.Chat:
+  """Add one app-attributed chat to the session; the caller commits it."""
   import uuid
 
   owner = db.query(models.Owner).first()
@@ -3406,14 +3988,29 @@ def create_app_chat(
       data_dir, db,
     )
     provider = background_choice["provider"]
+  elif body.provider:
+    provider = body.provider
   else:
-    provider = body.provider or providers.provider_of_model(
-      body.model,
-    ) or providers.owner_default_provider(
+    # A model id both a provider and an app declare resolves to the owner's
+    # current provider when that provider owns it.
+    default_provider = providers.owner_default_provider(
       data_dir, owner.provider if owner else None,
     )
+    provider = providers.provider_of_model(
+      body.model, preferred=default_provider,
+    ) or default_provider
   if provider not in providers.PROVIDERS:
     raise HTTPException(status_code=422, detail=f"unknown provider: {provider}")
+  from app.agent_roles import ROOM_PROVIDERS, chat_access_role
+  agent_access = _app_chat_access(body.agent_access, app_id, db)
+  if (
+    provider not in ROOM_PROVIDERS
+    and chat_access_role(db.get(models.App, app_id), agent_access)
+  ):
+    raise HTTPException(
+      status_code=422,
+      detail="This app's agents run confined, on Claude, Codex or Möbius models.",
+    )
   if body.model and providers._model_belongs_to_other_provider(
     body.model, provider,
   ):
@@ -3436,6 +4033,11 @@ def create_app_chat(
     )
   except ValueError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
+  if agent_settings is None:
+    raise HTTPException(
+      status_code=422,
+      detail="The selected model is unavailable. Refresh models and choose a current model.",
+    )
   chat = chat_writer.create_chat(
     id=str(uuid.uuid4()),
     title=body.title or "New chat",
@@ -3445,7 +4047,8 @@ def create_app_chat(
     messages=[],
     provider=provider,
     agent_settings_json=agent_settings,
-    created_by_app_id=principal.app_id,
+    created_by_app_id=app_id,
+    agent_access=agent_access,
   )
   _merge_app_chat_settings(
     chat,
@@ -3458,15 +4061,117 @@ def create_app_chat(
     scope=body.scope,
     scope_label=body.scope_label,
     owner_visible=body.owner_visible,
+    recent_context=body.recent_context,
+    archive_on_goal_complete=body.archive_on_goal_complete,
   )
   db.add(chat)
-  db.commit()
-  db.refresh(chat)
+  return chat
+
+
+def _scoped_start_lock(app_id: int, scope: str):
+  """The one lock that orders an app scope's admission and cancellation."""
+  from app import chat_queue
+  return chat_queue.get_transition_lock(f"app-scope:{app_id}:{scope}")
+
+
+def _resolve_scoped_start(
+  db: Session, app_id: int, scope: str,
+) -> tuple[str, models.AppChatScopeStart | None, models.Chat | None]:
+  """Resolve one app scope's durable first-start identity, committing what it
+  learns; the caller holds ``_scoped_start_lock``.
+
+  Returns ``(state, binding, chat)``. ``absent`` means the scope has no chat;
+  ``cancelled`` means the app fenced it; ``pending`` means its live chat has
+  no admitted first turn yet; ``started`` means it has one.
+
+  ``started`` rests on the binding's durable ``admitted_at``, which the chat
+  writer commits together with the turn it accepts for the bound chat
+  (``app_chat_scopes``), so it survives the owner's Stop or queue removal.
+  The owner deleting the bound chat (only the owner deletes chats) releases
+  the scope: the binding is dropped and the scope resolves like one that
+  never started, so the next start creates a fresh chat. A live chat already
+  carrying the scope without a binding (created by an earlier release or
+  grouped through ``POST /api/app-chats``) is bound on first sight as the
+  newest such chat, as the previous lookup chose. Its chat contents are the
+  only evidence of a turn admitted before it was bound, so when they show one
+  it is recorded at once.
+  """
+  binding = db.get(models.AppChatScopeStart, (app_id, scope))
+  if binding is not None and binding.cancelled_at is not None:
+    return "cancelled", binding, None
+  if binding is not None:
+    chat = db.query(models.Chat).filter(
+      models.Chat.id == binding.chat_id,
+      models.Chat.created_by_app_id == app_id,
+      models.Chat.deleted_at.is_(None),
+    ).first()
+    if chat is None:
+      db.delete(binding)
+      db.commit()
+      binding = None
+  if binding is None:
+    candidates = db.query(models.Chat).filter(
+      models.Chat.deleted_at.is_(None),
+      models.Chat.created_by_app_id == app_id,
+    ).all()
+    matches = [chat for chat in candidates if chat_scope(chat) == scope]
+    if not matches:
+      return "absent", None, None
+    chat = max(matches, key=_app_chat_sort_ts)
+    binding = models.AppChatScopeStart(app_id=app_id, scope=scope, chat_id=chat.id)
+    db.add(binding)
+    db.commit()
+  if binding.admitted_at is None:
+    if not _app_chat_started(chat, db):
+      return "pending", binding, chat
+    binding.admitted_at = now_naive_utc()
+    db.commit()
+  return "started", binding, chat
+
+
+def _require_same_access(
+  chat: models.Chat, requested: dict | None, app_id: int, db: Session,
+) -> None:
+  """A reused scope keeps the access its chat was created with, so a start
+  asking for different access is refused rather than silently answered by a
+  chat that reaches more (or less) than the app asked for.
+
+  The same access is compared before it is checked against the app's current
+  role: an app narrowed since the chat was created can still reuse its scope,
+  because every run is intersected with the app's current role anyway."""
+  from app.agent_roles import normalize_chat_access
+  try:
+    same = chat.agent_access == (
+      None if requested is None else normalize_chat_access(requested)
+    )
+  except ValueError:
+    same = False
+  if same:
+    return
+  if chat.agent_access != _app_chat_access(requested, app_id, db):
+    raise HTTPException(status_code=409, detail={
+      "code": "access_mismatch",
+      "chat_id": chat.id,
+      "message": "This scope's chat was started with different agent access; "
+                 "use a new scope for the new access.",
+    })
+
+
+def _scoped_start_reply(chat_id: str, outcome: str, agent_access: dict | None) -> dict:
   return {
-    "id": chat.id,
-    "title": chat.title,
-    "created_by_app_id": chat.created_by_app_id,
+    "chat_id": chat_id,
+    "outcome": outcome,
+    "response": None,
+    "agent_access": agent_access,
   }
+
+
+def _scope_cancelled(chat_id: str | None) -> HTTPException:
+  return HTTPException(status_code=409, detail={
+    "code": "scope_cancelled",
+    "chat_id": chat_id,
+    "message": "This scoped job was cancelled, so its first turn is never admitted.",
+  })
 
 
 @app_chat_router.post(
@@ -3479,10 +4184,14 @@ async def start_scoped_app_chat(
 ):
   """Atomically create-or-reuse one app-owned scoped first turn.
 
-  Scope is the idempotency identity. The lock covers lookup, allocation, and
-  first-send admission so two panes cannot both observe an absent conversation.
-  A previously-created empty row is retried in place; any row that already owns
-  a durable/live turn is returned without submitting the prompt again.
+  Scope is the idempotency identity while its chat exists, recorded in
+  ``AppChatScopeStart``. The lock covers lookup, allocation, and first-send
+  admission so two panes cannot both observe an absent conversation. A bound
+  empty chat is retried in place; a chat that already owns a durable/live turn
+  is returned without submitting the prompt again, as is a retry whose own
+  writer command lost to an earlier, timed-out request's. A scope the app
+  cancelled answers 409 ``scope_cancelled`` and never admits a turn. Deleting
+  the scope's chat releases the scope (``_resolve_scoped_start``).
   """
   if principal.app_id is None:
     raise HTTPException(
@@ -3492,56 +4201,61 @@ async def start_scoped_app_chat(
   if not body.scope:
     raise HTTPException(status_code=422, detail="scope is required")
 
-  from app import chat_queue
   from app.routes.chats_stream import send_message
 
   app_id = principal.app_id
   chat_id: str | None = None
+  # Echoed like POST /api/app-chats, so the app can see the limit its chat
+  # runs under; an older Möbius omits it (and ignores agent_access).
+  agent_access: dict | None = None
   outcome = "failed"
   failure: str | None = None
   started_at = time.monotonic()
   try:
-    async with chat_queue.get_transition_lock(
-      f"app-scope:{app_id}:{body.scope}",
-    ):
+    async with _scoped_start_lock(app_id, body.scope):
       # A concurrent request may have committed while this request waited.
       db.rollback()
-      candidates = db.query(models.Chat).filter(
-        models.Chat.deleted_at.is_(None),
-        models.Chat.created_by_app_id == app_id,
-      ).all()
-      matches = [chat for chat in candidates if _app_chat_scope(chat) == body.scope]
-      matches.sort(key=_app_chat_sort_ts, reverse=True)
-      chat = matches[0] if matches else None
-
-      if chat is not None and _app_chat_started(chat, db):
-        chat_id = chat.id
+      state, binding, chat = _resolve_scoped_start(db, app_id, body.scope)
+      if binding is not None:
+        chat_id = binding.chat_id
+      if state == "cancelled":
+        outcome = state
+        failure = "scope_cancelled"
+        raise _scope_cancelled(chat_id)
+      if state in ("started", "pending"):
+        _require_same_access(chat, body.agent_access, app_id, db)
+        agent_access = chat.agent_access
+      if state == "started":
         outcome = "reused"
-        return {"chat_id": chat.id, "outcome": outcome, "response": None}
-
-      if chat is None:
-        created = create_app_chat(
+        return _scoped_start_reply(chat_id, outcome, agent_access)
+      if state == "absent":
+        # The chat and its scope binding commit together, so no admitted chat
+        # can exist without the identity that keeps it the scope's only one.
+        chat = _add_app_chat(
           AppChatCreate(**body.model_dump(exclude={
             "content", "cid", "timezone", "viewport",
           })),
-          principal,
+          app_id,
           db,
         )
-        chat_id = str(created["id"])
-      else:
         chat_id = chat.id
+        agent_access = chat.agent_access
+        db.add(models.AppChatScopeStart(
+          app_id=app_id, scope=body.scope, chat_id=chat_id,
+        ))
+        db.commit()
 
-      response = await send_message(
-        schemas.SendMessage(
-          content=body.content,
-          cid=body.cid,
-          timezone=body.timezone,
-          viewport=body.viewport,
-        ),
-        chat_id,
-        principal,
-        db,
+      first_turn = schemas.SendMessage(
+        content=body.content,
+        cid=body.cid,
+        timezone=body.timezone,
+        viewport=body.viewport,
       )
+      # This request may time out and release the scope lock while the writer
+      # still holds its command, so the writer itself refuses the acceptance
+      # if a cancel committed first or another command already admitted one.
+      first_turn._scoped_start = (app_id, body.scope)
+      response = await send_message(first_turn, chat_id, principal, db)
       status_code = getattr(response, "status_code", 202)
       if status_code >= 400:
         failure = "first_turn_rejected"
@@ -3554,10 +4268,19 @@ async def start_scoped_app_chat(
           },
         )
       outcome = "started"
-      return {"chat_id": chat_id, "outcome": outcome, "response": None}
+      return _scoped_start_reply(chat_id, outcome, agent_access)
   except HTTPException:
     failure = failure or "request_rejected"
     raise
+  except ScopedStartRefused as refused:
+    if refused.admitted:
+      # An earlier /start command for this scope, still queued when its
+      # request timed out, admitted the first turn before this retry's did.
+      outcome = "reused"
+      return _scoped_start_reply(chat_id, outcome, agent_access)
+    outcome = "cancelled"
+    failure = "scope_cancelled"
+    raise _scope_cancelled(chat_id)
   except Exception:
     failure = "start_error"
     log.exception(
@@ -3586,6 +4309,82 @@ async def start_scoped_app_chat(
     activity.log_event("app_chat_handoff", **fields)
 
 
+def _fence_scoped_start(db: Session, app_id: int, scope: str) -> bool:
+  """Cancel a scope only while no first turn is admitted; the caller holds
+  ``_scoped_start_lock``.
+
+  Only start and cancel create bindings, both under that lock. The chat
+  writer stamps admission without it, so fencing an existing binding is a
+  compare-and-set rather than a write of what was read: a turn accepted
+  between classification and this commit keeps the scope started.
+  """
+  if db.get(models.AppChatScopeStart, (app_id, scope)) is None:
+    db.add(models.AppChatScopeStart(
+      app_id=app_id, scope=scope, cancelled_at=now_naive_utc(),
+    ))
+    db.commit()
+    return True
+  fenced = db.query(models.AppChatScopeStart).filter(
+    models.AppChatScopeStart.app_id == app_id,
+    models.AppChatScopeStart.scope == scope,
+    models.AppChatScopeStart.admitted_at.is_(None),
+    models.AppChatScopeStart.cancelled_at.is_(None),
+  ).update({"cancelled_at": now_naive_utc()}, synchronize_session=False)
+  db.commit()
+  db.expire_all()
+  return fenced == 1
+
+
+class AppChatStartCancel(BaseModel):
+  scope: AppChatScope = None
+
+
+@app_chat_router.post(
+  "/start/cancel", dependencies=[Depends(reject_cross_site)],
+)
+async def cancel_scoped_app_chat_start(
+  body: AppChatStartCancel,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """Fence one exact scope so no later start can admit its first turn.
+
+  This is the app's durable answer to an owner Cancel issued before the app
+  knows whether its start reached Möbius. It shares admission's lock, so its
+  outcome is definitive and a delayed or replayed start can never overtake it:
+  ``cancelled`` means no scoped first turn will be admitted any more;
+  ``started`` returns the chat whose turn already was, because cancellation
+  never stops work (that remains the owner's Stop). Deleting the chat already
+  stopped its work and released the scope, so such a scope is fenced as
+  ``cancelled`` too. Repeating the call is safe and never un-fences.
+  """
+  if principal.app_id is None:
+    raise HTTPException(
+      status_code=403,
+      detail="Scoped app handoffs may only be cancelled by an app token.",
+    )
+  if not body.scope:
+    raise HTTPException(status_code=422, detail="scope is required")
+  app_id = principal.app_id
+  async with _scoped_start_lock(app_id, body.scope):
+    db.rollback()
+    state = _resolve_scoped_start(db, app_id, body.scope)[0]
+    while state in ("absent", "pending"):
+      # A failed fence means the scope changed after that read: the chat
+      # writer admitted a turn, or the owner deleted the chat and released
+      # the scope. Re-read it; a released scope is fenced on the next pass.
+      state = (
+        "cancelled" if _fence_scoped_start(db, app_id, body.scope)
+        else _resolve_scoped_start(db, app_id, body.scope)[0]
+      )
+    chat_id = db.get(models.AppChatScopeStart, (app_id, body.scope)).chat_id
+  fields = {"app_id": app_id, "scope": body.scope, "outcome": f"cancel_{state}"}
+  if chat_id:
+    fields["chat_id"] = chat_id
+  activity.log_event("app_chat_handoff", **fields)
+  return {"scope": body.scope, "outcome": state, "chat_id": chat_id}
+
+
 @app_chat_router.patch(
   "/{chat_id}", dependencies=[Depends(reject_cross_site)],
 )
@@ -3596,6 +4395,9 @@ async def patch_app_chat(
   db: Session = Depends(get_db),
 ):
   """Updates runtime metadata for a chat owned by the calling app.
+
+  A nonblank title locks the chosen name; owner_visible controls drawer
+  visibility without changing app ownership. Null fields leave state unchanged.
 
   An embedded app may configure its custom base prompt while the chat is still
   empty. Once the first turn starts, the complete platform + installed-app prompt
@@ -3610,6 +4412,8 @@ async def patch_app_chat(
 
   async with get_transition_lock(chat_id):
     chat = get_active_chat_for_principal(db, chat_id, principal)
+    previous_title = chat.title
+    previously_visible = visible_in_owner_drawer(chat)
     if body.system_prompt is not None:
       if (
         chat.system_prompt_snapshot_id
@@ -3649,11 +4453,10 @@ async def patch_app_chat(
         # the creating app may still correct an empty chat's provider before
         # its first turn. Once work starts, the lifecycle gate below pins it.
         if (
-          is_chat_running(chat_id)
-          or chat.pending_messages
-          or chat.has_messages
+          chat.has_messages
           or chat.session_id
-          or has_nonterminal_run(db, chat_id)
+          or chat.pending_messages
+          or is_chat_busy(db, chat)
         ):
           raise HTTPException(
             status_code=409,
@@ -3676,6 +4479,22 @@ async def patch_app_chat(
         body = body.model_copy(update={"model": selection["model"]})
         chat.provider = body.provider
         chat.session_id = None
+    if (
+      (body.scope or "").strip() not in ("", chat_scope(chat))
+      and db.query(models.AppChatScopeStart.chat_id).filter(
+        models.AppChatScopeStart.chat_id == chat.id,
+      ).first() is not None
+    ):
+      # A `/start` binding names this chat as its scope's one job; moving the
+      # chat to another scope would let that scope bind it a second time.
+      raise HTTPException(
+        status_code=409,
+        detail="Cannot change the scope of a chat started for a scoped job.",
+      )
+    if body.title is not None:
+      # An explicit app rename has the same title lock as an app-named chat.
+      chat.title = body.title
+      chat.title_locked = True
     _merge_app_chat_settings(
       chat,
       system_prompt=body.system_prompt,
@@ -3683,10 +4502,18 @@ async def patch_app_chat(
       effort=body.effort,
       scope=body.scope,
       scope_label=body.scope_label,
+      owner_visible=body.owner_visible,
     )
     chat.updated_at = datetime.now(UTC)
     db.commit()
     db.refresh(chat)
+    # Publish only committed presentation changes, never inferred run/card state.
+    if chat.title != previous_title:
+      get_system_broadcast().publish(renamed_event(chat))
+    if visible_in_owner_drawer(chat) != previously_visible:
+      get_system_broadcast().publish({
+        "type": "chat_visibility_changed", "chatId": str(chat.id),
+      })
     return {
       "ok": True,
       "id": chat.id,

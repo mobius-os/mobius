@@ -13,7 +13,9 @@
 // assert.match dumps the whole file).
 //
 // Log path: $MOBIUS_TEST_LOG when set, otherwise one file per checkout and
-// npm script under $TMPDIR/mobius-test-logs, overwritten by the next run.
+// npm script under $MOBIUS_TEST_LOG_DIR (default $TMPDIR/mobius-test-logs),
+// overwritten by the next run. scripts/wt-npm.sh points TMPDIR at a scratch
+// directory it deletes, so it keeps the log in the caller's own TMPDIR.
 
 import { createHash } from 'node:crypto'
 import { createWriteStream, mkdirSync } from 'node:fs'
@@ -34,7 +36,8 @@ function logPath() {
   if (process.env.MOBIUS_TEST_LOG) return path.resolve(process.env.MOBIUS_TEST_LOG)
   const label = (process.env.npm_lifecycle_event || 'node-test').replace(/[^A-Za-z0-9._-]+/g, '-')
   const checkout = createHash('sha256').update(process.cwd()).digest('hex').slice(0, 10)
-  return path.join(os.tmpdir(), 'mobius-test-logs', `${label}-${checkout}.log`)
+  const directory = process.env.MOBIUS_TEST_LOG_DIR || path.join(os.tmpdir(), 'mobius-test-logs')
+  return path.join(directory, `${label}-${checkout}.log`)
 }
 
 function clip(text, limit) {
@@ -97,19 +100,27 @@ function formatFailure(failure, outputByFile) {
   const cause = error?.cause ?? error
   out.push(`✖ ${failure.name}`)
   out.push(`  at ${relativeFile(failure.file)}:${failure.line ?? '?'}`)
-  // A file-level failure with the generic "test failed" message is a test
-  // process that crashed or never loaded; its own output carries the error
-  // and has already arrived by the time the file-level result is reported.
-  const fileLevelCrash = failure.nesting === 0
-    && String(cause?.message ?? cause) === 'test failed'
-    && failure.file && !failure.entryFile
-  if (fileLevelCrash) {
-    const output = (outputByFile.get(failure.file) || '').trimEnd().split('\n')
-    out.push(`  test file exited unsuccessfully; last ${Math.min(output.length, OUTPUT_TAIL_LINES)} output lines:`)
-    out.push(indent(output.slice(-OUTPUT_TAIL_LINES).join('\n')))
-  } else {
-    if (error?.failureType && error.failureType !== 'testCodeFailure') out.push(`  (${error.failureType})`)
-    out.push(indent(describeError(cause).join('\n')))
+  try {
+    // A file-level failure with the generic "test failed" message is a test
+    // process that crashed or never loaded; its own output carries the error
+    // and has already arrived by the time the file-level result is reported.
+    const fileLevelCrash = failure.nesting === 0
+      && String(cause?.message ?? cause) === 'test failed'
+      && failure.file && !failure.entryFile
+    if (fileLevelCrash) {
+      const output = (outputByFile.get(failure.file) || '').trimEnd().split('\n')
+      out.push(`  test file exited unsuccessfully; last ${Math.min(output.length, OUTPUT_TAIL_LINES)} output lines:`)
+      out.push(indent(output.slice(-OUTPUT_TAIL_LINES).join('\n')))
+    } else {
+      if (error?.failureType && error.failureType !== 'testCodeFailure') out.push(`  (${error.failureType})`)
+      out.push(indent(describeError(cause).join('\n')))
+    }
+  } catch {
+    // A test can throw values String() cannot convert: null-prototype objects,
+    // Symbol names, or an Error whose lazily built stack reads such a message
+    // or name. Converting one here would crash the reporter and hide the
+    // failure; inspect() describes it without converting it.
+    out.push(indent(clip(inspect(cause, { depth: 2, breakLength: 120 }), MESSAGE_CHARS)))
   }
   return `${out.join('\n')}\n\n`
 }

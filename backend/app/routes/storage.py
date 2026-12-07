@@ -30,11 +30,11 @@ treated as the envelope; anything else is the inner object and is only
 accepted for `.json` paths.
 """
 
+import asyncio
 import base64
 import datetime
 import heapq
 import json
-import logging
 import mimetypes
 import os
 import re
@@ -43,7 +43,7 @@ import subprocess
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -52,6 +52,8 @@ from app import activity, fs_locks, models
 from app.config import get_settings
 from app.database import get_db
 from app import storage_io
+from app.storage_response import StorageFileResponse
+from app.theme import THEME_CSS_LOCK, save_theme_css
 from app.storage_io import (
   app_dir_usage,
   atomic_write,
@@ -75,7 +77,6 @@ from app.path_utils import has_overlong_segment, validate_path_within_base
 
 router = APIRouter(prefix="/api/storage", tags=["storage"])
 
-_log = logging.getLogger(__name__)
 _SAFE_RE = re.compile(r"^[\w.\-\/]+$")
 _GIT_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _GIT_BLOB_READ_MAX = 8 * 1024 * 1024
@@ -525,8 +526,13 @@ def _with_json_listing_content(
       read_bytes += len(raw)
       if len(raw) != size:
         continue
-      entry["content"] = json.loads(raw)
-    except (HTTPException, OSError, UnicodeDecodeError, json.JSONDecodeError,
+      content = json.loads(raw)
+      # Python accepts non-finite numbers and escaped lone surrogates that
+      # the HTTP JSON response cannot emit. Isolate them like malformed JSON,
+      # rather than letting one raw file break the whole listing page.
+      json.dumps(content, ensure_ascii=False, allow_nan=False).encode("utf-8")
+      entry["content"] = content
+    except (HTTPException, OSError, UnicodeError, ValueError,
             RecursionError):
       # RecursionError (deeply nested content) is a RuntimeError, so without it
       # a list-with-content read would 500 instead of just skipping the entry.
@@ -552,21 +558,27 @@ def _serve_file(file_path: Path, stored_mime: str | None = None):
   """
   mime = stored_mime or mimetypes.guess_type(file_path.name)[0]
   is_text = mime is None or mime.startswith(tuple(_TEXT_PREFIXES))
+  if not is_text:
+    return StorageFileResponse(file_path, media_type=mime)
   try:
-    too_big = file_path.stat().st_size > _INLINE_READ_MAX
-  except OSError:
+    with file_path.open("rb") as source:
+      source_stat = os.fstat(source.fileno())
+      if source_stat.st_size > _INLINE_READ_MAX:
+        raw = None
+      else:
+        raw = source.read(_INLINE_READ_MAX + 1)
+    if raw is not None and len(raw) <= _INLINE_READ_MAX:
+      return PlainTextResponse(
+        raw.decode("utf-8"), media_type=(mime or "text/plain"),
+        headers={"etag": file_version_token(file_path, stat_result=source_stat)},
+      )
+  except (FileNotFoundError, IsADirectoryError):
     raise HTTPException(status_code=404, detail="File not found.")
-  if not is_text or too_big:
-    return FileResponse(
-      file_path, media_type=(mime or "application/octet-stream")
-    )
-  try:
-    text = file_path.read_text(encoding="utf-8")
   except UnicodeDecodeError:
-    return FileResponse(
-      file_path, media_type=(mime or "application/octet-stream")
-    )
-  return PlainTextResponse(text, media_type=(mime or "text/plain"))
+    pass
+  return StorageFileResponse(
+    file_path, media_type=(mime or "application/octet-stream"),
+  )
 
 
 def _git_read_env() -> dict[str, str]:
@@ -705,7 +717,6 @@ def read_app_file(
   # never accept. Always expose the canonical storage version and keep mutable
   # private app data out of the browser HTTP cache; the app runtime owns its
   # explicit offline/read-through cache.
-  response.headers["ETag"] = file_version_token(file_path)
   response.headers["Cache-Control"] = "no-store"
   return response
 
@@ -1074,16 +1085,12 @@ async def write_shared_file(
   # memory — are always extensioned text the filename guess recovers), so the
   # stored-mime half of the decode result is discarded here.
   content, _ = await _decode_write_body(request, file_path)
-  # Snapshot the prior theme.css before any overwrite. The agent
-  # already does this informally; making it automatic means no
-  # accidental clobber when the agent forgets.
-  if file_path.name == "theme.css" and file_path.parent == base:
-    try:
-      from app.theme import snapshot_theme_if_present
-      snapshot_theme_if_present(settings.data_dir)
-    except Exception as exc:
-      _log.warning("theme.css snapshot failed: %s", exc)
-  atomic_write(file_path, content)
+  if file_path == base.resolve() / "theme.css":
+    # Snapshots the prior theme and waits for a light/dark switch in progress,
+    # off the event loop.
+    await asyncio.to_thread(save_theme_css, settings.data_dir, content)
+  else:
+    atomic_write(file_path, content)
   # storage_write for shared/* — debounced per (0, path) to match the
   # per-app rate-limit. app_id=0 is the documented platform-level
   # sentinel (see activity.py docstring); scope="shared" disambiguates
@@ -1129,7 +1136,11 @@ def delete_shared_file(
     deleted_size = file_path.stat().st_size
   except OSError:
     deleted_size = 0
-  file_path.unlink()
+  if file_path == base.resolve() / "theme.css":
+    with THEME_CSS_LOCK:  # so the light/dark switch cannot write it back
+      file_path.unlink()
+  else:
+    file_path.unlink()
   if activity.should_emit_storage_write(0, path):
     activity.log_event(
       "storage_write",

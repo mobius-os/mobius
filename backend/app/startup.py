@@ -8,15 +8,21 @@ therefore serve bounded diagnostics without executing partial maintenance.
 
 from __future__ import annotations
 
+import importlib.metadata
 import inspect
 import logging
+import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Awaitable, Callable, Protocol
+from typing import TYPE_CHECKING, Awaitable, Callable, Protocol
 
 from app.database import SessionLocal
 from app.memory_observability import record_memory_checkpoint
 from app.storage_io import atomic_write
+
+if TYPE_CHECKING:
+  from app.bootstrap import BootstrapOutcome
 
 
 class StartupState(Protocol):
@@ -73,6 +79,8 @@ class StartupContext:
   # regression) — assertable by a contract test and visible to diagnostics,
   # instead of vanishing into a single ERROR log line.
   failed_tasks: list[str] = field(default_factory=list)
+  # Default apps that failed only transiently, retried once serving.
+  bootstrap_retry: BootstrapOutcome | None = None
 
 
 TaskAction = Callable[[StartupContext], object | Awaitable[object]]
@@ -171,6 +179,36 @@ def _validate_provider_defaults(context: StartupContext) -> None:
   context.assert_provider_defaults(PROVIDER_NAMES)
 
 
+_DOCKERFILE = Path(__file__).resolve().parents[2] / "Dockerfile"
+
+
+def _check_codex_sdk_pin(_context: StartupContext) -> None:
+  """Name an image whose Codex SDK differs from the served source's pin.
+
+  Served source can move ahead of the image (an update that needs a rebuild).
+  This logs the mismatch at boot in addition to, not instead of, whatever the
+  first Codex turn then raises. It reads package metadata only: importing the
+  SDK here would load it on every boot (#1623 keeps it lazy). The import
+  contract itself is checked by test_codex_sdk_contract and the image build.
+  """
+  try:
+    dockerfile = _DOCKERFILE.read_text(encoding="utf-8")
+  except FileNotFoundError:
+    return  # The baked fallback platform carries no Dockerfile.
+  match = re.search(r"(?m)^ARG CODEX_SDK_VERSION=(\S+)$", dockerfile)
+  if not match:
+    raise RuntimeError("Dockerfile does not pin CODEX_SDK_VERSION")
+  try:
+    installed = importlib.metadata.version("openai-codex")
+  except importlib.metadata.PackageNotFoundError:
+    installed = "not installed"
+  if installed != match.group(1):
+    raise RuntimeError(
+      f"openai-codex is {installed} but the Dockerfile pins {match.group(1)}; "
+      "Codex chats may fail until the image is rebuilt"
+    )
+
+
 def _remove_legacy_auto_resume_setting(context: StartupContext) -> None:
   from app.providers import remove_legacy_global_auto_resume_setting
 
@@ -219,18 +257,39 @@ def _configure_claude_settings_defaults(context: StartupContext) -> None:
     context.logger.info("set Claude settings defaults: %s", ", ".join(added))
 
 
-def _migrate_theme_surface_token(context: StartupContext) -> None:
-  """Rewrite a saved theme.css's legacy --surface2 token to --surface-2.
+def _remove_legacy_app_engine_homes(context: StartupContext) -> None:
+  """Drop app model engine homes older versions kept in app storage."""
+  from app import models
+  from app.providers import remove_legacy_app_engine_homes
 
-  Fix-forward for the secondary-surface token rename (no alias). This is the
-  only code that knows the legacy name, so it must run before the theme is
-  served or an owner's saved value is lost. Idempotent and missing-file-safe;
-  runs before the database phase because it only touches shared/theme.css.
+  with SessionLocal() as db:
+    app_ids = [
+      app_id for app_id, contract in db.query(models.App.id, models.App.capability_contract)
+      if isinstance(contract, dict) and isinstance(contract.get("model_provider"), dict)
+    ]
+  removed = remove_legacy_app_engine_homes(context.settings.data_dir, app_ids)
+  if removed:
+    context.logger.info("removed legacy app engine homes: %s", ", ".join(removed))
+
+
+def _migrate_saved_theme(context: StartupContext) -> None:
+  """Bring a saved theme.css forward before the theme is served.
+
+  Two fix-forward steps, each idempotent and missing-file-safe, and each the
+  only code that knows its old values: the legacy --surface2 token becomes
+  --surface-2 (no alias, so the owner's value would otherwise be lost), and
+  retired default colours saved by a light/dark switch (the page palette, the
+  dark text colour) move to the current ones (owner-chosen colours are left
+  alone). Runs before the database
+  phase because it only touches shared/theme.css.
   """
-  from app.theme import migrate_theme_surface2_token
+  from app.theme import migrate_retired_default_palette, migrate_theme_surface2_token
 
-  if migrate_theme_surface2_token(context.settings.data_dir):
+  data_dir = context.settings.data_dir
+  if migrate_theme_surface2_token(data_dir):
     context.logger.info("migrated saved theme.css --surface2 -> --surface-2")
+  if migrate_retired_default_palette(data_dir):
+    context.logger.info("moved saved theme.css from retired default colours")
 
 
 _SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
@@ -289,11 +348,26 @@ def _verify_app_identity_cutover(context: StartupContext) -> None:
     raise RuntimeError("app identity database/filesystem cutover is incomplete")
 
 
+def _settle_launcher_sessions(context: StartupContext) -> None:
+  from app import launcher_side
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    launcher_side.settle_sessions(db, Path(context.settings.data_dir))
+
+
 def _purge_expired_chats(context: StartupContext) -> None:
   from app.chat_retention import purge_expired_chat_tombstones
 
+  from app.agent_coordination import delete_unreferenced_bodies
+
   with SessionLocal() as db:
     purged = purge_expired_chat_tombstones(db)
+    if not purged:
+      # A purge already swept; otherwise converge any shared peer-note body
+      # that concurrent prunes left behind.
+      delete_unreferenced_bodies(db)
+      db.commit()
   if purged:
     context.logger.info("purged %s expired chat tombstone(s)", len(purged))
 
@@ -385,8 +459,8 @@ async def _complete_platform_swap(context: StartupContext) -> None:
   except platform_update.BootTransactionError:
     raise  # This task's failure reason: never resume on an unplaced checkout.
   except Exception:
-    # Anything else stays best effort, as before: resumes remain held while
-    # the swap's late edits are not loaded (``late_edits_pending``).
+    # Anything else stays best effort, as before: the swap record stays, so
+    # every turn is told its late edits may not be loaded yet.
     context.logger.exception("platform update swap could not be finished")
     return
   if outcome:
@@ -455,6 +529,20 @@ def _reap_staging_bundles(_context: StartupContext) -> None:
   from app.compiler import reap_staging_bundles
 
   reap_staging_bundles()
+
+
+def _sweep_git_transfers(_context: StartupContext) -> None:
+  """Discard Git transfers an earlier process left unfinished."""
+  from app.git_transfers import git_transfer_root
+
+  shutil.rmtree(git_transfer_root(), ignore_errors=True)
+
+
+def _sweep_contribution_git_scratch(_context: StartupContext) -> None:
+  """Discard contribution Git scratch an earlier process left behind."""
+  from app.github_contribution_git import sweep_scratch_root
+
+  sweep_scratch_root()
 
 
 async def _reconcile_compiled_bundles(context: StartupContext) -> None:
@@ -544,6 +632,37 @@ def _backfill_active_assistant_identities(context: StartupContext) -> None:
     )
 
 
+def _report_unshown_owner_requests(context: StartupContext) -> None:
+  """Finish shown revisions a crashed or interrupted run left pending.
+
+  Boot has no live writer/sink for these terminal runs. The latest durable run
+  supplies their reply root when available; otherwise the explicit end
+  fallback is safer than leaving an unanswerable old wording on screen.
+  """
+  from app import models
+  from app.owner_input_requests import (
+    chats_with_unshown_requests, restart_requirement_for_recovery, stage_shown,
+  )
+
+  recovered = 0
+  with SessionLocal() as db:
+    for chat_id in chats_with_unshown_requests(db):
+      chat = db.get(models.Chat, chat_id)
+      if chat is None or chat.pending_question_id is not None:
+        continue
+      run = (db.query(models.ChatRun).filter(models.ChatRun.chat_id == chat_id)
+             .order_by(models.ChatRun.started_at.desc()).first())
+      requirement = restart_requirement_for_recovery(db, chat.id, run)
+      shown = stage_shown(db, chat, run=run, restart_requirement=requirement, stopped=True)
+      if shown:
+        db.commit()
+        recovered += 1
+      else:
+        db.rollback()
+  if recovered:
+    context.logger.warning("recovered unshown owner requests in %d chat(s)", recovered)
+
+
 def _initialize_push(_context: StartupContext) -> None:
   from app.push import init_vapid
 
@@ -584,10 +703,8 @@ async def _wake_completed_delegation_parents(context: StartupContext) -> None:
 async def _reconcile_unstarted_delegations(context: StartupContext) -> None:
   """Close the persisted-intent to first-ChatRun crash window."""
   from app.delegations import reconcile_unstarted_delegations
-  from app.routes.github import reconcile_attached_contribution_work
 
   count = await reconcile_unstarted_delegations()
-  count += await reconcile_attached_contribution_work()
   if count:
     context.logger.info("started %d persisted delegation(s)", count)
 
@@ -596,9 +713,24 @@ async def _install_bootstrap_apps(context: StartupContext) -> None:
   from app.bootstrap import ensure_bootstrap_apps_installed
 
   with SessionLocal() as db:
-    await ensure_bootstrap_apps_installed(db)
+    outcome = await ensure_bootstrap_apps_installed(db)
+  # A rate limit or slow transfer must not leave the instance without its
+  # default apps until the next restart: the runtime supervisors retry them.
+  context.bootstrap_retry = outcome if outcome.pending else None
 
 
+def _announce_setup_code(context: StartupContext) -> None:
+  """Print the one-time owner setup code while a self-hosted instance has none."""
+  from app import models, setup_code
+  from app.config import get_settings
+
+  if get_settings().mobius_sso_enabled:
+    return
+  with SessionLocal() as db:
+    if db.query(models.Owner).first() is not None:
+      setup_code.retire()
+      return
+  setup_code.current(announce=True)
 
 
 def _reconcile_app_cron(context: StartupContext) -> None:
@@ -619,19 +751,26 @@ def _reconcile_app_cron(context: StartupContext) -> None:
 def _route_diagnostics_to_chat_log(_context: StartupContext) -> None:
   from app.chat_logging import get_chat_log_handler
 
-  handler = get_chat_log_handler()
+  # The `app.*` loggers below inherit the shared handler that
+  # `chat_logging.install_platform_warning_log` puts on `app`; attaching it to
+  # them as well would write each record twice. Only their level is set here.
   for name, level in (
     ("app.providers.models", logging.WARNING),
-    ("moebius.memory", logging.INFO),
     # Shared helper hosts: starts, exits with stderr, reseeds, and dispatches
     # that never start a helper are otherwise lost with the process output.
     ("app.helper_hosts", logging.INFO),
     ("app.claude_helper_host", logging.INFO),
+    # Update phases, durations, local-test verdicts and client disconnects:
+    # the progress file keeps only the latest phase.
+    ("app.platform_update", logging.INFO),
   ):
-    logger = logging.getLogger(name)
-    if handler not in logger.handlers:
-      logger.addHandler(handler)
-    logger.setLevel(level)
+    logging.getLogger(name).setLevel(level)
+  # Outside `app`, so it needs the handler itself.
+  memory = logging.getLogger("moebius.memory")
+  handler = get_chat_log_handler()
+  if handler not in memory.handlers:
+    memory.addHandler(handler)
+  memory.setLevel(logging.INFO)
 
 
 def _capture_platform_activation_snapshot(context: StartupContext) -> None:
@@ -650,6 +789,7 @@ def _capture_platform_activation_snapshot(context: StartupContext) -> None:
 PROCESS_STARTUP_TASKS = (
   StartupTask("refresh pm-commit launcher", _refresh_commit_launcher),
   StartupTask("validate provider defaults", _validate_provider_defaults),
+  StartupTask("check Codex SDK pin", _check_codex_sdk_pin),
   StartupTask(
     "remove legacy global auto-resume setting",
     _remove_legacy_auto_resume_setting,
@@ -668,7 +808,7 @@ PROCESS_STARTUP_TASKS = (
     _configure_claude_settings_defaults,
   ),
   StartupTask("reconcile platform skills", _reconcile_platform_skills),
-  StartupTask("migrate theme surface token", _migrate_theme_surface_token),
+  StartupTask("migrate saved theme", _migrate_saved_theme),
   StartupTask(
     "initialize database",
     _initialize_database,
@@ -682,6 +822,9 @@ DATABASE_STARTUP_TASKS = (
     _verify_app_identity_cutover,
     database_failure_reason="app_identity_cutover_incomplete",
   ),
+  # Before anything mints a token: a boot on another launcher than the
+  # sessions came from signs everyone out first.
+  StartupTask("settle launcher sessions", _settle_launcher_sessions),
   # Transcript migrations below are writer domain commands. Start ownership as
   # soon as the schema and required identity cutover exist; later startup
   # failures still fail open exactly as they did when the writer started near
@@ -704,6 +847,7 @@ DATABASE_STARTUP_TASKS = (
   ),
   StartupTask("read restart authorization", _read_restart_authorization),
   StartupTask("freeze legacy app runtimes", _freeze_legacy_app_runtimes),
+  StartupTask("remove legacy app engine homes", _remove_legacy_app_engine_homes),
   StartupTask(
     "interrupt legacy read helpers",
     _interrupt_legacy_read_helpers,
@@ -716,6 +860,8 @@ DATABASE_STARTUP_TASKS = (
   ),
   StartupTask("reconcile agent lifecycle", _reconcile_agent_lifecycle),
   StartupTask("reap staging bundles", _reap_staging_bundles),
+  StartupTask("sweep app Git transfers", _sweep_git_transfers),
+  StartupTask("sweep contribution Git scratch", _sweep_contribution_git_scratch),
   StartupTask(
     "reconcile compiled bundles",
     _reconcile_compiled_bundles,
@@ -728,6 +874,7 @@ DATABASE_STARTUP_TASKS = (
   ),
   StartupTask("initialize push", _initialize_push),
   StartupTask("notify reconciled chats", _notify_reconciled_chats),
+  StartupTask("report unshown owner requests", _report_unshown_owner_requests),
   StartupTask(
     "wake completed delegation parents",
     _wake_completed_delegation_parents,
@@ -741,6 +888,7 @@ DATABASE_STARTUP_TASKS = (
     "reconcile unstarted delegations",
     _reconcile_unstarted_delegations,
   ),
+  StartupTask("announce owner setup code", _announce_setup_code),
   StartupTask(
     "reconcile app cron supervision",
     _reconcile_app_cron,

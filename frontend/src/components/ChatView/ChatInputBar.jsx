@@ -70,27 +70,36 @@
  * ║      turn when possible, otherwise it sends normally.            ║
  * ║      Shift+Enter always inserts a newline.                        ║
  * ║                                                                  ║
- * ║   8. SENT-MESSAGE HISTORY                                        ║
- * ║      Up recalls sent messages only after native textarea movement ║
- * ║      has reached the visual top; once browsing, Up/Down walk       ║
- * ║      history and Down past the newest restores the unfinished     ║
- * ║      draft. Manual edits and sends exit history. Modifier chords   ║
- * ║      and IME composition stay native.                              ║
+ * ║   8. MESSAGE HISTORY AND QUEUED EDITS                            ║
+ * ║      Up walks queued messages (newest first), then sent ones;    ║
+ * ║      Down comes back to the draft. They switch only from the     ║
+ * ║      top or bottom line; elsewhere the caret moves natively.     ║
+ * ║      The draft, with its attached files, is kept until it is     ║
+ * ║      sent: edits to browsed messages survive moves and Esc       ║
+ * ║      drops them. Enter saves a queued message in place or sends  ║
+ * ║      an earlier one again without the draft's files, then the    ║
+ * ║      draft returns. The queue's pencil opens its message here    ║
+ * ║      too. Modifier chords and IME composition stay native.       ║
  * ║                                                                  ║
  * ╚══════════════════════════════════════════════════════════════════╝
  */
 
 import { useRef, useState, useEffect, useLayoutEffect } from 'react'
+import MarkdownComposer from './MarkdownComposer.jsx'
+import { editorText, editorSelection, selectEditorRange, markdownEditorView } from './textEditor.js'
 import FileChips from './FileChips.jsx'
 import { ArrowUp, DoubleChevronRight, Stop } from '@openai/apps-sdk-ui/components/Icon'
 import {
-  composerHistoryNativeProbe,
-  composerHistoryProbeReachedBoundary,
-  resolveComposerHistoryMove,
+  composerHistoryDirection,
 } from './composerHistory.js'
+import useComposerHistory from './hooks/useComposerHistory.js'
+import ComposerHistoryStrip, { composerHistoryKeyHint } from './ComposerHistoryStrip.jsx'
 import {
+  composerFormattingMarker,
   isPlainTextPasteShortcut,
+  linkPasteText,
   resolveComposerEnterAction,
+  wrapComposerSelection,
 } from './composerShortcuts.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import ComposerMicIcon from './ComposerMicIcon.jsx'
@@ -120,10 +129,6 @@ import {
   insertClipboardText,
   queueClipboardTextUndoably,
 } from './markdownClipboard.js'
-import {
-  textareaUsesNativeSizing,
-  syncComposerTallState,
-} from './composerTextareaSizing.js'
 import {
   focusComposerElement,
   placeCaretAtTextEnd,
@@ -158,12 +163,19 @@ export function PrimaryActionGlyphs({ action }) {
   )
 }
 
-function PrimaryAction({
+export function PrimaryAction({
   sending, listening, hasInput, hasUploading, showSteer, steerReady,
-  submissionBlocked, questionBlocked,
+  submissionBlocked, questionBlocked, savesQueued = false, resendsHistory = false,
   onSubmit, onStop, onSteer, onToggleVoice,
 }) {
-  if (!questionBlocked && sending && !hasInput && showSteer) {
+  // A queued message open in the chat box is saved in place. That edits the
+  // queue rather than sending, so a running turn, a waiting question card, and
+  // the draft's own uploads leave the button to it; the save reports anything
+  // that blocks it (an empty edit included) in the history strip.
+  // A recalled sent message resends without the draft's files (`fromHistory`),
+  // so those uploads don't block it either.
+  const holdsQueuedEdit = savesQueued && !listening
+  if (!holdsQueuedEdit && !questionBlocked && sending && !hasInput && showSteer) {
     return (
       <button
         key="primary"
@@ -185,7 +197,7 @@ function PrimaryAction({
   }
   // A pending question is a protocol barrier, not queueable work. Keep the
   // draft editable, but let Stop outrank Send until the card is answered.
-  if (questionBlocked || (sending && !hasInput)) {
+  if (!holdsQueuedEdit && (questionBlocked || (sending && !hasInput))) {
     return (
       <button
         key="primary"
@@ -204,28 +216,24 @@ function PrimaryAction({
       </button>
     )
   }
-  if (hasInput && !listening) {
+  if (holdsQueuedEdit || (hasInput && !listening)) {
     return (
       <button
         key="primary"
         className="chat__action chat__send"
         type="button"
-        // Keep the textarea focused until ChatView snapshots the scroll
-        // position in doSend(). On touch browsers, the native focus shift from
-        // textarea → button can collapse the keyboard before the handler runs;
-        // that changes the viewport geometry and can invalidate an otherwise
-        // eligible FOLLOW_BOTTOM submit. ChatView snapshots the complete
-        // mode+geometry decision first, then explicitly blurs on touch devices.
+        // A button tap must not take focus from the composer: ordinary Send
+        // keeps the keyboard open and lets the owner type a follow-up.
         onPointerDown={(e) => e.preventDefault()}
         onTouchEnd={(e) => { e.preventDefault(); onSubmit(e) }}
         onClick={onSubmit}
-        aria-label="Send"
+        aria-label={holdsQueuedEdit ? 'Save queued message' : 'Send'}
         // Offline is deliberately NOT a disable here. A send composed offline is
         // recorded in the durable outbox (chatOutbox) and auto-replays on
         // reconnect, so the button must reach doSend just like the Enter path
         // (canSubmit ignores offline). Gating it on `offline` was a leftover
         // from the old online-only composer and silently swallowed offline taps.
-        disabled={hasUploading || submissionBlocked}
+        disabled={!holdsQueuedEdit && ((hasUploading && !resendsHistory) || submissionBlocked)}
       >
         <PrimaryActionGlyphs action="send" />
       </button>
@@ -259,9 +267,13 @@ function PrimaryAction({
  *   input              — current textarea value
  *   onInputChange      — receives new string
  *   onInputIntent      — runs after the controlled draft accepts an edit
- *   onSubmit           — called with FormEvent | MouseEvent | TouchEvent
+ *   onSubmit           — called with FormEvent | MouseEvent | TouchEvent and
+ *                        `{ fromHistory }`: true when the box holds an
+ *                        earlier message, whose send leaves the draft's
+ *                        attached files in the composer (contract 8)
  *   onSubmitSteer      — submits composed text and immediately steers
- *                        it when a live turn can accept steering
+ *                        it when a live turn can accept steering; same
+ *                        second argument as onSubmit
  *   inputRef           — for caller to focus/blur (e.g. dismiss keyboard)
  *   sending            — agent is currently streaming
  *   listening          — voice input active
@@ -305,7 +317,19 @@ function PrimaryAction({
  *   questionBlocked    — true while an unanswered owner question holds the
  *                        turn; the draft stays editable and Stop owns the
  *                        primary action until the card is answered.
- *   messageHistory     — visible owner-authored message text, oldest first.
+ *   messageHistory     — sent owner messages as composerHistory entries,
+ *                        oldest first (composerHistoryFromMessages).
+ *   queuedMessages     — visible queued rows; ↑ and the pencil open them here.
+ *   onSaveQueued       — the queue's save, (cid, text) → outcome string.
+ *   draftAside         — { set, take }: keeps the draft stored while history
+ *                        shows another message, and hands it back.
+ *   queuedComposerRef  — caller-owned ref. The bar installs
+ *                        `{ open(cid), setAside(cid), back(fromKeyboard) }`
+ *                        so the queue tray's pencil, × and Stop editing reach
+ *                        the chat box.
+ *   onQueuedInComposerChange — receives `{ cid, saving }` for the queued
+ *                        message the box is editing, or null, for the tray's
+ *                        Stop editing row.
  *   provider           — the chat's provider id ('claude' | 'codex'). Filters
  *                        the "/" menu to commands that actually dispatch on it;
  *                        provider-specific commands stay hidden while unknown.
@@ -328,6 +352,7 @@ export default function ChatInputBar({
   onToggleVoice,
   onStop,
   onSteer,
+  onSendQueue,
   canSteer,
   showSteer = canSteer,
   steerReady = true,
@@ -345,14 +370,16 @@ export default function ChatInputBar({
   attachTriggerRef,
   attachmentsDisabled = false,
   messageHistory = [],
+  queuedMessages = [],
+  onSaveQueued,
+  draftAside,
+  queuedComposerRef,
+  onQueuedInComposerChange,
   provider,
   projectRef = null,
 }) {
   const fileInputRef = useRef(null)
-  const historyIndexRef = useRef(null)
-  const historyDraftRef = useRef('')
   const pendingComposerCaretRef = useRef(null)
-  const historyProbeVersionRef = useRef(0)
   const pasteAsPlainTextRef = useRef(false)
   // Captures whether the textarea was focused at the moment the file
   // picker opened. Read by `handleFileSelect` to decide whether to
@@ -422,7 +449,7 @@ export default function ChatInputBar({
   function acceptFileMention(file) {
     if (!file || !mention) return
     const next = applyFileMention(input, mention, mentionAgentPath(projectRef?.root_path, file.path))
-    resetMessageHistory()
+    noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(next)
     onInputChange(next)
     focusComposerElement(inputRef?.current)
@@ -453,20 +480,76 @@ export default function ChatInputBar({
     }
   }, [attachTriggerRef, attachmentsDisabled, inputRef])
 
-  function resetMessageHistory() {
-    historyProbeVersionRef.current += 1
-    historyIndexRef.current = null
-    historyDraftRef.current = ''
+  // Typing, dictation, paste, and the menus edit whatever the box holds — the
+  // draft or a browsed message — without leaving history (contract 8).
+  function noteComposerEdit() {
     pendingComposerCaretRef.current = null
+    composerHistory.noteEdit()
   }
 
-  // Never carry a traversal or its saved draft into another chat. History
-  // list refreshes deliberately do not reset this: a queued message can move
-  // into the transcript while the owner is browsing, and that must not erase
-  // the draft that Down will restore.
+  // History moves, queued saves, and the returning draft all put text in the
+  // box through this one path, with the same voice rebase and controlled
+  // caret handoff as other programmatic edits.
+  function showComposerValue(value) {
+    pendingComposerCaretRef.current = { value, caret: value.length }
+    if (listeningRef?.current) {
+      onManualVoiceEdit?.(value)
+    }
+    onInputChange(value)
+    // Moving between entries can resolve to the value already shown, so React
+    // may not commit a render for the caret layout effect below.
+    const textarea = inputRef?.current
+    if (textarea && editorText(textarea) === value) {
+      try { selectEditorRange(textarea, value.length, value.length) } catch {}
+      pendingComposerCaretRef.current = null
+    }
+  }
+
+  // The hook resets itself when the chat changes, so a traversal or its saved
+  // draft never carries into another chat. History list refreshes do not
+  // reset it: a queued message can start while the owner is browsing, and that
+  // must not erase the draft that Down will restore.
+  const composerHistory = useComposerHistory({
+    chatId,
+    value: input,
+    sentHistory: messageHistory,
+    queuedMessages,
+    showValue: showComposerValue,
+    saveQueued: onSaveQueued,
+    draftAside,
+  })
+  const { open: openInComposer, setAside: setAsideFromComposer, escape: backToDraft } = composerHistory
+
+  // The queue tray is ChatView's sibling of this bar; its pencil, × and Stop
+  // editing reach the box through this caller-owned ref, like
+  // attachTriggerRef above.
+  useLayoutEffect(() => {
+    if (!queuedComposerRef) return undefined
+    queuedComposerRef.current = {
+      open: (cid) => {
+        openInComposer(cid)
+        // Focus inside the tap so iOS keeps (or raises) the soft keyboard.
+        focusComposerElement(inputRef?.current)
+      },
+      setAside: setAsideFromComposer,
+      back: (fromKeyboard) => {
+        backToDraft()
+        // Stop editing pressed from the keyboard holds focus, and a collapsed
+        // tray removes its row with it: hand focus back to the box. A tap
+        // never moved focus, and refocusing would raise the phone keyboard.
+        if (fromKeyboard) focusComposerElement(inputRef?.current)
+      },
+    }
+    return () => { queuedComposerRef.current = null }
+  }, [queuedComposerRef, openInComposer, setAsideFromComposer, backToDraft, inputRef])
+
+  // The tray marks the row open here; a chat box that goes away takes its
+  // mark with it.
   useEffect(() => {
-    resetMessageHistory()
-  }, [chatId])
+    const cid = composerHistory.queuedKey
+    onQueuedInComposerChange?.(cid ? { cid, saving: composerHistory.saving } : null)
+    return () => onQueuedInComposerChange?.(null)
+  }, [composerHistory.queuedKey, composerHistory.saving, onQueuedInComposerChange])
 
   // Programmatic composer edits arrive through the controlled value boundary.
   // Restore their caret after React commits without changing focus or scroll.
@@ -474,31 +557,9 @@ export default function ChatInputBar({
     const pending = pendingComposerCaretRef.current
     const textarea = inputRef?.current
     if (!pending || pending.value !== input || !textarea) return
-    try { textarea.setSelectionRange(pending.caret, pending.caret) } catch {}
+    try { selectEditorRange(textarea, pending.anchor ?? pending.caret, pending.caret) } catch {}
     pendingComposerCaretRef.current = null
   }, [input, inputRef])
-
-  // Modern browsers size the textarea from CSS (`field-sizing: content`).
-  // Observe the resulting box rather than measuring scrollHeight on every
-  // character; the pill alignment changes only when the textarea really
-  // crosses from one visual line to multiple lines.
-  useLayoutEffect(() => {
-    const textarea = inputRef?.current
-    if (
-      !textarea
-      || !textareaUsesNativeSizing()
-      || typeof ResizeObserver === 'undefined'
-    ) return undefined
-    const observer = new ResizeObserver(entries => {
-      const entry = entries[0]
-      const borderSize = Array.isArray(entry?.borderBoxSize)
-        ? entry.borderBoxSize[0]?.blockSize
-        : entry?.borderBoxSize?.blockSize
-      syncComposerTallState(textarea, borderSize ?? textarea.offsetHeight)
-    })
-    observer.observe(textarea)
-    return () => observer.disconnect()
-  }, [chatId, inputRef])
 
   // A completed attachment is a complete message in its own right. Feed that
   // through the same primary-action and keyboard-shortcut gate as typed text
@@ -524,12 +585,10 @@ export default function ChatInputBar({
     restoreFocusAfterFilePicker()
   }
 
-  function handleTextareaChange(e) {
-    const value = e.target.value
-    resetMessageHistory()
+  function handleComposerChange(value) {
+    noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
-    onInputIntent?.(e.nativeEvent)
   }
 
   function handlePaste(e) {
@@ -544,17 +603,22 @@ export default function ChatInputBar({
       return
     }
 
-    const pastedText = assistantClipboardText(
+    const textarea = e.currentTarget
+    const { start: selectionStart, end: selectionEnd } = editorSelection(textarea)
+    // A web address pasted over selected text links that text; the plain-text
+    // chord (Cmd/Ctrl+Shift+V) always pastes exactly what was copied.
+    const linkText = preferPlainText ? null : linkPasteText(
+      editorText(textarea).slice(selectionStart, selectionEnd),
+      e.clipboardData?.getData?.('text/plain'),
+    )
+    const pastedText = linkText ?? assistantClipboardText(
       e.clipboardData,
       preferPlainText,
     )
     if (pastedText === null) return
 
     e.preventDefault()
-    const textarea = e.currentTarget
-    const selectionStart = textarea.selectionStart
-    const selectionEnd = textarea.selectionEnd
-    const pasteEvent = e.nativeEvent
+    const pasteEvent = e.nativeEvent ?? e
     const applyControlledFallback = () => {
       // Some embedded browsers reject the native editing command. Keep the
       // controlled fallback so Markdown paste itself still works there.
@@ -564,7 +628,7 @@ export default function ChatInputBar({
         selectionEnd,
         pastedText,
       )
-      resetMessageHistory()
+      noteComposerEdit()
       pendingComposerCaretRef.current = next
       if (listeningRef?.current) onManualVoiceEdit?.(next.value)
       onInputChange(next.value)
@@ -575,10 +639,38 @@ export default function ChatInputBar({
     applyControlledFallback()
   }
 
+  // Cmd/Ctrl+B, I and E wrap the selection through the same undo-safe edit as
+  // paste, then select the wrapped text (or its placeholder) to type over.
+  function applyComposerFormatting(textarea, marker) {
+    const edit = wrapComposerSelection(
+      editorText(textarea),
+      editorSelection(textarea).start,
+      editorSelection(textarea).end,
+      marker,
+    )
+    const selectWrappedText = () => {
+      try { selectEditorRange(textarea, edit.selectionStart, edit.selectionEnd) } catch {}
+    }
+    const applyControlledFallback = () => {
+      noteComposerEdit()
+      pendingComposerCaretRef.current = {
+        value: edit.value,
+        anchor: edit.selectionStart,
+        caret: edit.selectionEnd,
+      }
+      if (listeningRef?.current) onManualVoiceEdit?.(edit.value)
+      onInputChange(edit.value)
+    }
+    if (queueClipboardTextUndoably(
+      textarea, edit.text, applyControlledFallback, selectWrappedText,
+    )) return
+    applyControlledFallback()
+  }
+
   function acceptSlashCommand(command) {
     if (!command || !slashCommandIsAvailable(command, provider)) return
     const value = applySlashCommand(command)
-    resetMessageHistory()
+    noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
     // The textarea never lost focus (rows suppress pointerdown), but a click
@@ -587,9 +679,22 @@ export default function ChatInputBar({
     requestAnimationFrame(() => placeCaretAtTextEnd(inputRef?.current))
   }
 
+  // A restored draft starts with its caret at the end, where typing left it,
+  // so keyboard focus continues the draft. Once per chat rather than on every
+  // focus: later native focus keeps the owner's own selection.
+  const caretPlacedForChatRef = useRef(null)
+  useLayoutEffect(() => {
+    const el = inputRef?.current
+    if (!el || !input || caretPlacedForChatRef.current === chatId) return
+    caretPlacedForChatRef.current = chatId
+    if (el.ownerDocument?.activeElement !== el) placeCaretAtTextEnd(el)
+  }, [chatId, input, inputRef])
+
   const canSubmit = !submissionBlocked && !questionBlocked
 
   function handleKeyDown(e) {
+    // Confirmation keys belong to the input method, never Send or a menu.
+    if (e.isComposing || e.nativeEvent?.isComposing || e.keyCode === 229) return
     pasteAsPlainTextRef.current = isPlainTextPasteShortcut(e)
     // The menus claim Enter and the arrows while open — the same keys that
     // otherwise send and walk sent-message history — so they resolve BEFORE
@@ -624,115 +729,105 @@ export default function ChatInputBar({
       return
     }
 
-    function applyHistoryMove(historyMove) {
-      historyIndexRef.current = historyMove.index
-      historyDraftRef.current = historyMove.draft
-      pendingComposerCaretRef.current = {
-        value: historyMove.value,
-        caret: historyMove.value.length,
-      }
-      if (listeningRef?.current) {
-        onManualVoiceEdit?.(historyMove.value)
-      }
-      onInputChange(historyMove.value)
-      // At the oldest entry another Up resolves to the same controlled value,
-      // so React may not commit a render for the layout effect above.
-      if (historyMove.value === input) {
-        try {
-          inputRef?.current?.setSelectionRange(
-            historyMove.value.length,
-            historyMove.value.length,
-          )
-        } catch {}
-        pendingComposerCaretRef.current = null
-      }
-    }
-
-    const historyMove = resolveComposerHistoryMove(e, {
-      history: messageHistory,
-      index: historyIndexRef.current,
-      draft: historyDraftRef.current,
-      value: input,
-    })
-    if (historyMove) {
+    const formattingMarker = composerFormattingMarker(e)
+    if (formattingMarker) {
       e.preventDefault()
-      applyHistoryMove(historyMove)
+      applyComposerFormatting(e.currentTarget, formattingMarker)
       return
     }
 
-    const historyProbe = composerHistoryNativeProbe(e, {
-      history: messageHistory,
-      index: historyIndexRef.current,
-      value: input,
-    })
-    if (historyProbe) {
-      const probeVersion = ++historyProbeVersionRef.current
-      requestAnimationFrame(() => {
-        const textarea = inputRef?.current
-        if (
-          historyProbeVersionRef.current !== probeVersion
-          || !composerHistoryProbeReachedBoundary(historyProbe, textarea)
-        ) return
-        const deferredMove = resolveComposerHistoryMove({
-          key: 'ArrowUp',
-          target: textarea,
-        }, {
-          history: messageHistory,
-          index: historyIndexRef.current,
-          draft: historyDraftRef.current,
-          value: input,
-          nativeBoundary: true,
-        })
-        if (deferredMove) applyHistoryMove(deferredMove)
-      })
+    // Esc gives the box back to the draft and drops kept edits. Outside
+    // history it stays native; the menus above already claimed theirs.
+    if (
+      e.key === 'Escape'
+      && composerHistory.browsing
+      && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey
+      && !e.isComposing && !e.nativeEvent?.isComposing
+    ) {
+      e.preventDefault()
+      composerHistory.escape()
       return
     }
 
+    const historyDirection = composerHistoryDirection(e)
+    const editor = markdownEditorView(inputRef?.current)
+    if (historyDirection && editor) {
+      const selection = editor.state.selection.main
+      const moved = editor.moveVertically(selection, historyDirection === 'newer')
+      const caretBox = historyDirection === 'older' && editor.coordsAtPos(selection.head)
+      const movedBox = caretBox && editor.coordsAtPos(moved.head)
+      const alreadyOnTopRow = caretBox && movedBox && Math.abs(caretBox.top - movedBox.top) < 1
+      if (selection.empty && (moved.head === selection.head || alreadyOnTopRow)
+          && composerHistory.move(historyDirection)) {
+        e.preventDefault()
+      }
+      return
+    }
     const action = resolveComposerEnterAction(e, {
       hasInput,
       canSteer,
       canRequestSteer,
       canSubmitSteer,
+      canSendQueue: !!onSendQueue && !submissionBlocked,
       isTouchPrimary: isTouchPrimary(),
     })
     if (!action) return
     e.preventDefault()
-    if (action === 'steer') {
-      resetMessageHistory()
-      onSteer()
+    if (action === 'submit' || action === 'submit-steer') {
+      submitComposer(e, { steer: action === 'submit-steer' })
       return
     }
-    if (action === 'submit-steer') {
-      if (canSubmit) {
-        resetMessageHistory()
-        onSubmitSteer(e)
-      }
+    // An empty box asks to steer queued work — unless a message is open here:
+    // then Enter belongs to that message (an empty queued edit explains why
+    // it can't be saved).
+    if (composerHistory.browsing) {
+      if (composerHistory.position?.kind === 'queued') composerHistory.submit()
       return
     }
-    if (action === 'submit') {
-      if (canSubmit) {
-        resetMessageHistory()
-        onSubmit(e)
-      }
-    }
+    if (action === 'steer') onSteer()
+    if (action === 'send-queue') onSendQueue()
   }
 
-  function handleSubmit(e) {
-    if (!canSubmit) {
+  // Enter and the send button. A queued message open here is saved in place
+  // of the original; anything else is sent as a new message, and a draft set
+  // aside by history comes back once that send clears the box. The draft's
+  // attached files belong to the draft, so an earlier message sent again from
+  // history goes without them (`fromHistory`).
+  function submitComposer(e, { steer = false } = {}) {
+    const savesQueued = composerHistory.position?.kind === 'queued'
+    if (!savesQueued && !canSubmit) {
       e?.preventDefault?.()
       return
     }
-    resetMessageHistory()
-    onSubmit(e)
+    const fromHistory = composerHistory.browsing
+    if (composerHistory.submit() === 'handled') {
+      e?.preventDefault?.()
+      return
+    }
+    if (steer) onSubmitSteer(e, { fromHistory })
+    else onSubmit(e, { fromHistory })
+  }
+
+  function handleSubmit(e) {
+    submitComposer(e)
   }
 
   const hasFiles = !!pendingFiles?.length
+  const touchPrimary = isTouchPrimary()
+  const historyKeyHint = composerHistoryKeyHint({
+    browsing: composerHistory.browsing,
+    hasEntries: composerHistory.hasEntries,
+    touch: touchPrimary,
+  })
+  const historyKeyHintId = `composer-history-keys-${chatId}`
 
   return (
     <form className="chat__form" onSubmit={handleSubmit}>
       {!attachmentsDisabled && (
         <input
           type="file"
+          data-attach="composer"
+          aria-label="Attach files to message"
           multiple
           ref={fileInputRef}
           onChange={handleFileSelect}
@@ -776,9 +871,17 @@ export default function ChatInputBar({
         listId={mentionListId}
         optionId={mentionOptionId}
       />
+      <ComposerHistoryStrip
+        position={composerHistory.position}
+        note={composerHistory.note}
+        saving={composerHistory.saving}
+        draftFileCount={pendingFiles?.length || 0}
+        touch={touchPrimary}
+        onBack={composerHistory.escape}
+      />
       <div className="chat__input-row">
         {leftButtons}
-        <div className={`chat__pill${hasFiles ? ' chat__pill--with-attach' : ''}`}>
+        <div className={`chat__pill${hasFiles ? ' chat__pill--with-attach' : ''}${hasFiles && composerHistory.browsing ? ' chat__pill--draft-aside' : ''}`}>
           {hasFiles && (
             <FileChips
               files={pendingFiles}
@@ -787,26 +890,29 @@ export default function ChatInputBar({
             />
           )}
           <div className="chat__input-line">
-            <textarea
-              ref={inputRef}
-              className="chat__input"
+            <MarkdownComposer
+              key={chatId}
+              inputRef={inputRef}
               value={input}
-              onChange={handleTextareaChange}
+              onChange={handleComposerChange}
+              onInputIntent={onInputIntent}
               onPaste={handlePaste}
               onKeyDown={handleKeyDown}
               onKeyUp={() => { pasteAsPlainTextRef.current = false }}
-              onFocus={(event) => {
-                placeCaretAtTextEnd(event.currentTarget)
-                setSlashInputFocused(true)
-              }}
+              // Native editing owns selection; explicit app-driven focus
+              // still places the caret through focusComposerElement.
+              onFocus={() => setSlashInputFocused(true)}
               onBlur={() => setSlashInputFocused(false)}
               placeholder="Message Möbius…"
               aria-label="Message Möbius…"
+              aria-describedby={historyKeyHint ? historyKeyHintId : undefined}
               name="message"
               autoComplete="off"
-              rows={1}
+              // A touch keyboard corrects words itself; the browser's own
+              // spelling popup only competes with it. Desktop keeps underlines.
+              spellCheck={!touchPrimary}
               // Combobox semantics apply only while the menu is open. Left on
-              // permanently they would announce this plain prose textarea as a
+              // permanently they would announce this prose editor as a
               // picker in every ordinary message the user writes.
               {...(slashMatches.length > 0 || mentionMatches.length > 0 ? {
                 role: 'combobox',
@@ -816,6 +922,9 @@ export default function ChatInputBar({
                 'aria-autocomplete': 'list',
               } : {})}
             />
+            {historyKeyHint && (
+              <span id={historyKeyHintId} className="chat__sr-only">{historyKeyHint}</span>
+            )}
             {rightButtons}
             <PrimaryAction
               sending={sending}
@@ -826,6 +935,8 @@ export default function ChatInputBar({
               steerReady={steerReady}
               submissionBlocked={submissionBlocked}
               questionBlocked={questionBlocked}
+              savesQueued={composerHistory.position?.kind === 'queued'}
+              resendsHistory={composerHistory.browsing}
               onSubmit={handleSubmit}
               onStop={onStop}
               onSteer={onSteer}

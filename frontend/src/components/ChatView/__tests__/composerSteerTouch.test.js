@@ -23,7 +23,7 @@ test('ordinary live-turn submission stays a queued Send, never implicit Steer', 
     /function PrimaryAction\([\s\S]*?\n}\n\n\n\/\*\*\n \* The input bar/,
   )?.[0] || ''
   const sendBlock = primaryAction.match(
-    /if \(hasInput && !listening\)[\s\S]*?<button[\s\S]*?<\/button>/,
+    /if \(holdsQueuedEdit \|\| \(hasInput && !listening\)\)[\s\S]*?<button[\s\S]*?<\/button>/,
   )?.[0] || ''
 
   assert.match(sendBlock, /className="chat__action chat__send"/)
@@ -39,7 +39,7 @@ test('ordinary live-turn submission stays a queued Send, never implicit Steer', 
 test('Send, Steer, and Stop reuse one continuously visible primary action', () => {
   assert.match(
     inputBar,
-    /if \(!questionBlocked && sending && !hasInput && showSteer\)[\s\S]*?key="primary"[\s\S]*?disabled=\{!steerReady\}/,
+    /if \(!holdsQueuedEdit && !questionBlocked && sending && !hasInput && showSteer\)[\s\S]*?key="primary"[\s\S]*?disabled=\{!steerReady\}/,
     'the semantic Steer identity must not wait for serverTs confirmation',
   )
   assert.match(
@@ -53,13 +53,13 @@ test('Send, Steer, and Stop reuse one continuously visible primary action', () =
     'an early Steer tap must await the queue write before reading steerable rows',
   )
   const steerBlock = inputBar.match(
-    /if \(!questionBlocked && sending && !hasInput && showSteer\)[\s\S]*?<button[\s\S]*?<\/button>/,
+    /if \(!holdsQueuedEdit && !questionBlocked && sending && !hasInput && showSteer\)[\s\S]*?<button[\s\S]*?<\/button>/,
   )?.[0] || ''
   const stopBlock = inputBar.match(
-    /if \(questionBlocked \|\| \(sending && !hasInput\)\)[\s\S]*?<button[\s\S]*?<\/button>/,
+    /if \(!holdsQueuedEdit && \(questionBlocked \|\| \(sending && !hasInput\)\)\)[\s\S]*?<button[\s\S]*?<\/button>/,
   )?.[0] || ''
   const sendBlock = inputBar.match(
-    /if \(hasInput && !listening\)[\s\S]*?<button[\s\S]*?<\/button>/,
+    /if \(holdsQueuedEdit \|\| \(hasInput && !listening\)\)[\s\S]*?<button[\s\S]*?<\/button>/,
   )?.[0] || ''
 
   assert.match(steerBlock, /key="primary"/)
@@ -70,7 +70,7 @@ test('Send, Steer, and Stop reuse one continuously visible primary action', () =
 test('per-row fast-forward appears with the optimistic row and dispatches on touchend', () => {
   assert.match(
     queuedMessages,
-    /\{steerActive && !rejected && \(/,
+    /\{steerActive && !rejected && !inComposer && \(/,
     'the row action should render before serverTs confirmation, alongside cancel',
   )
   assert.doesNotMatch(
@@ -124,5 +124,36 @@ test('touch steer dismisses the keyboard only after its committed row is positio
     chatView,
     /useLayoutEffect\(\(\) => \{[\s\S]*?committedSteerKeyboardDismiss[\s\S]*?querySelector\([\s\S]*?chat__msg--user\[data-cid=[\s\S]*?document\.activeElement === inputEl[\s\S]*?inputValueRef\.current === request\.draft[\s\S]*?inputEl\.blur\(\)/,
     'blur must wait for the committed row and preserve newer focus/draft intent',
+  )
+})
+
+test('a held queue turns the idle primary action into one empty Send of the queue', () => {
+  assert.match(
+    chatView,
+    /const composerBusy = turnActive \|\| \(pendingQueue\.pendingMessages\.length > 0 && !queueHeld\)/,
+    'a held queue no longer shows Stop when nothing runs',
+  )
+  assert.match(chatView, /const sendHeldQueue = queueHeld && !sharedGuest \? handleSendQueue : undefined/,
+    'a held queue reads the same to a guest, but only the owner may send it')
+  assert.match(chatView, /onSendQueue=\{sendHeldQueue\}/)
+  assert.match(
+    chatView,
+    /async function handleSendQueue\(\) \{[\s\S]*?sendAfterSettingsSaved\('', undefined, \{ continuation: 'queue' \}\)/,
+    'the empty Send asks the server to run its queue; the client sends no copy',
+  )
+  assert.match(
+    chatView,
+    /continuation: 'queue' \}\)[\s\S]{0,240}result\?\.status === 'queued'\) \{\s*pendingQueue\.releaseHolds\(\)/,
+    'an accepted empty Send clears the local holds the server released',
+  )
+  assert.match(
+    chatView,
+    /pendingQueue\.pendingMessagesRef\.current\.length > 0\s*&& !handlingStopRef\.current/,
+    'the stream-end refetch waits while Stop promotes the partial',
+  )
+  assert.match(
+    chatView,
+    /if \(Array\.isArray\(serverQueue\.pending\)\) \{\s*pendingQueue\.hydrate\(serverQueue\.pending, \{ revision: serverQueue\.revision \}\)[\s\S]*?if \(!stoppedCleanly\) return/,
+    'every Stop shows the queue the server settled, even when the interrupt failed',
   )
 })

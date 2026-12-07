@@ -6,12 +6,13 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
-import { queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
+import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import ProjectThemeResource from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import ProjectArtifacts from './ProjectArtifacts.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
+import { GuestChatList, GuestChatPane } from './GuestChats.jsx'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import './Projects.css'
 import './ProjectShare.css'
@@ -31,6 +32,18 @@ function routeProjectId() {
 
 function sessionKey(projectId) {
   return `mobius:project-session:${projectId}`
+}
+
+// A member's own Möbius opens their accepted project as
+// `/shared/project/<id>#access=<token>`. Move that pass into this tab's
+// session at once so it leaves the address bar and history.
+function adoptHandedAccess(projectId) {
+  try {
+    const match = /^#access=([A-Za-z0-9._-]{20,4096})$/.exec(window.location.hash)
+    if (!projectId || !match) return
+    sessionStorage.setItem(sessionKey(projectId), match[1])
+    window.history.replaceState(null, '', window.location.pathname + window.location.search)
+  } catch { /* the tab falls back to the ordinary expired-session screen */ }
 }
 
 function initials(name) {
@@ -55,9 +68,11 @@ export default function ProjectShare() {
   const [error, setError] = useState('')
   const [joining, setJoining] = useState(false)
   const [artifactId, setArtifactId] = useState('')
+  const [openChat, setOpenChat] = useState(null)
 
   useEffect(() => {
     if (initialProjectId) {
+      adoptHandedAccess(initialProjectId)
       let token = ''
       try { token = sessionStorage.getItem(sessionKey(initialProjectId)) || '' } catch { /* ignore */ }
       if (token) {
@@ -221,13 +236,8 @@ export default function ProjectShare() {
 
   async function buildFileAsArtifact(path, builder) {
     if (!canEdit) return
-    const base = (path.split('/').pop() || path).replace(/\.[^.]+$/, '') || 'output'
-    const id = path.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '').toLowerCase().slice(0, 64) || 'artifact'
     try {
-      const create = await api.projects.createArtifact(projectId, { id, name: base, builder, source: path })
-      if (!create.ok && create.status !== 409) await jsonOrThrow(create, 'Build failed:')
-      await jsonOrThrow(await api.projects.buildArtifact(projectId, id), 'Build failed:')
+      const id = await buildProjectFileArtifact(api.projects, jsonOrThrow, projectId, path, builder)
       await queryClient.invalidateQueries({ queryKey: ['projects', 'artifacts', projectId] })
       setArtifactId(id)
     } catch (cause) {
@@ -263,7 +273,7 @@ export default function ProjectShare() {
         <button type="button" onClick={leave}><LogOut size={16} /><span>Leave</span></button>
       </header>
       <div className="project-share__workspace">
-        {artifactId ? <ArtifactWorkspace projectId={projectId} artifactId={artifactId} projectName={project.name} readOnly={!canEdit} canShareApp={false} onOpenProject={() => setArtifactId('')} /> : <ProjectFinder
+        {openChat ? <GuestChatPane projectId={projectId} chat={openChat} canWrite={canEdit} onBack={() => setOpenChat(null)} onError={setError} /> : artifactId ? <ArtifactWorkspace projectId={projectId} artifactId={artifactId} projectName={project.name} readOnly={!canEdit} canShareApp={false} onOpenProject={() => setArtifactId('')} /> : <ProjectFinder
           projectId={projectId}
           projectName={project.name}
           artifactTypes={project.template?.artifact_types}
@@ -275,8 +285,9 @@ export default function ProjectShare() {
           overview={<div className="project-share__overview">
             {linkedProjectAppId(project)
               ? <p className="project-source-notice">You’re editing the app’s shared source. The owner builds and updates the running app. Private app data is not shared here.</p>
-              : <section><div className="project-share__section-head"><h2>Creations</h2></div><ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} /></section>}
+              : <section><div className="project-share__section-head"><h2>Results</h2></div><ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} /></section>}
             {linkedProjectAppId(project) && project.artifacts?.length > 0 && <ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} />}
+            <GuestChatList projectId={projectId} canStart={canEdit} onOpen={setOpenChat} onError={setError} />
             <ProjectThemeResource projectId={projectId} linkedApp={!!linkedProjectAppId(project)} />
             <section><div className="project-share__section-head"><h2>People</h2><span>{online} online</span></div><div className="project-share__people">{members.map(member => { const claim = claimsByActor.get(member.id === 'owner' ? 'owner' : `member:${member.id}`); return <div key={member.id}><span>{initials(member.display_name)}</span><strong>{member.you ? `${member.display_name} · You` : member.display_name}</strong><small>{claim?.summary || `${member.role}${member.online ? ' · online' : ''}`}</small></div> })}{claims.filter(claim => claim.actor_kind === 'agent').map(claim => <div key={claim.id}><span>AI</span><strong>{claim.display_name}</strong><small>{claim.summary}</small></div>)}</div></section>
           </div>}

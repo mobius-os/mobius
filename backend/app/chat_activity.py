@@ -13,13 +13,16 @@ from sqlalchemy.orm import Session
 
 from app import models
 from app.agent_coordination import (
+  with_note_heads,
   chat_message_history_query,
   serialize_messages,
 )
 from app.delegations import (
+  AWAITING_INPUT_DELEGATION_STATUSES,
   TERMINAL_DELEGATION_STATUSES,
   derived_status,
   helper_current_activity,
+  helper_titles,
   running_helper_activity_id,
 )
 
@@ -77,7 +80,7 @@ def _peer_events(
         event_id < cursor.event_id,
       ),
     ))
-  rows = query.order_by(
+  rows = with_note_heads(query).order_by(
     message.created_at.desc(), event_id.desc(),
   ).limit(limit).all()
   serialized = serialize_messages(db, rows)
@@ -130,13 +133,17 @@ def _helper_row_events(
     models.Delegation.created_at.desc(), event_id.desc(),
   ).limit(limit).all()
   events = []
+  titles = helper_titles(db, rows)
   for row in rows:
     status, run, _result = derived_status(db, row, load_result=False)
-    if run is None and status == "completed":
-      # Without a run, a source-reported "completed" is not terminal evidence;
-      # of the no-run overrides only needs_review settles a helper.
+    if run is None and status == "completed" and row.source_work_id is None:
+      # Without a run, a reported "completed" is not terminal evidence; of the
+      # no-run overrides only needs_review settles a helper. Retired
+      # source-attached rows are the exception: nothing writes their stored
+      # outcome any more, so a no-run "completed" is the final, settled fact
+      # the old reconciler recorded, not a running helper.
       status = "starting"
-    settled = status in TERMINAL_DELEGATION_STATUSES
+    settled = status in (TERMINAL_DELEGATION_STATUSES | AWAITING_INPUT_DELEGATION_STATUSES)
     stable_id = running_helper_activity_id(row.id)
     started = run.started_at if run is not None and run.started_at else row.created_at
     events.append((ActivityCursor(row.created_at, stable_id), {
@@ -145,6 +152,7 @@ def _helper_row_events(
       "created_at": row.created_at.isoformat(),
       "delegation_id": row.id,
       "task_key": row.task_key,
+      "title": titles[row.id],
       "provider": row.provider,
       "model": row.model,
       "started_at": started.isoformat() if started else None,
@@ -152,7 +160,7 @@ def _helper_row_events(
       "activity": None if settled else helper_current_activity(row.child_chat_id),
       "status": status,
       "child_chat_id": row.child_chat_id,
-      "source_work_id": row.parent_root_run_id,
+      "source_work_id": row.goal_id or row.parent_root_run_id,
       "consumption": _helper_consumption(row, run) if settled else "unknown",
     }))
   return events

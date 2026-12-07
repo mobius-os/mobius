@@ -1,15 +1,15 @@
-"""Incoming-provider synthesis for portable cross-provider chat context.
+"""Model-written synthesis of a chat's context for manual compaction.
 
-Native SDK sessions are provider-specific. A Claude session id cannot seed a
-Codex thread, or vice versa, so the provider selected by the owner runs one
-fresh, tool-free synthesis turn over the chat's full ``## Digest``.
-Only that provider-neutral result is stored and replayed into the selected
-provider's first real turn; the disposable synthesis session is never attached
-to the chat.
+When the owner compacts a chat, its provider runs fresh, tool-free synthesis
+turns over the chat's full ``## Digest`` and writes one portable briefing.
+Only that result is stored and replayed into the next fresh session; the
+disposable synthesis session is never attached to the chat. A provider switch
+does not use this module: it hands over saved state without a model call
+(``direct_handover``).
 
 Callers include the visible transcript as a freshness backstop, or its uncovered
 tail when a verified note replaces the prefix. Legacy chats without a note use
-the transcript alone. The route and writer actor own the atomic switch; this
+the transcript alone. The route and writer actor own the atomic commit; this
 module only reads the selected source and produces compacted text.
 """
 
@@ -23,13 +23,11 @@ import shutil
 import signal
 import tempfile
 from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
 from app.chat_notes import extract_full_digest
-from app.continuations import (
-  continuation_actor_label,
-  is_continuation_message,
-)
+from app.continuations import not_owner_speech_label
 from app.peer_message import peer_message_compaction_lines
 from app.provider_errors import ProviderErrorKind, classify_provider_error
 
@@ -128,10 +126,7 @@ def build_transcript_text(
     # it back into a later synthesis recursively inflates the next handoff.
     if m.get("kind") == "compaction":
       continue
-    if is_continuation_message(m):
-      role = continuation_actor_label(m).upper()
-    else:
-      role = (m.get("role") or "user").upper()
+    role = (not_owner_speech_label(m) or m.get("role") or "user").upper()
     content = m.get("content") or ""
     if content.strip():
       lines.append(f"{role}: {content}")
@@ -166,15 +161,16 @@ def _validated_briefing(value: str | None) -> str:
   return briefing
 
 
-def _utf8_chunks(text: str, max_bytes: int) -> list[str]:
+def _utf8_chunks(text: str, max_bytes: int) -> Iterator[str]:
   """Split text without dropping Unicode while bounding tokenizer input.
 
   Provider tokenizers use byte-backed vocabularies, so UTF-8 bytes are a
   conservative, model-independent upper bound on token count. Character caps
   are not: emoji or adversarial code points can encode to several bytes each.
   """
+  if max_bytes <= 0:
+    raise ValueError("UTF-8 chunk limit must be positive")
   encoded = text.encode("utf-8")
-  chunks: list[str] = []
   start = 0
   while start < len(encoded):
     end = min(start + max_bytes, len(encoded))
@@ -185,9 +181,42 @@ def _utf8_chunks(text: str, max_bytes: int) -> list[str]:
       raise CompactionError(
         "The chat contains text that cannot be compacted safely."
       )
-    chunks.append(encoded[start:end].decode("utf-8"))
+    yield encoded[start:end].decode("utf-8")
     start = end
-  return chunks
+
+
+def build_synthesis_source(
+  messages: list[dict], source_digest: str | None = None,
+) -> str:
+  """Render the same complete source and markers used by provider handoffs."""
+  source = (source_digest or "").strip()
+  transcript = build_transcript_text(messages, max_chars=None).strip()
+  if source:
+    material = f"--- FULL CHAT DIGEST ---\n{source}"
+    if transcript:
+      material += "\n\n--- CURRENT CHAT TRANSCRIPT ---\n" + transcript
+    return material
+  if not transcript:
+    raise CompactionError("Nothing to compact — the chat has no content yet.")
+  return f"--- LEGACY CHAT TRANSCRIPT ---\n{transcript}"
+
+
+def _synthesis_prompt(
+  chunk: str, index: int, total: int, briefing: str | None,
+  guidance: str,
+) -> str:
+  if briefing is None:
+    prompt = _SUMMARIZE_PROMPT + guidance + chunk
+  else:
+    prompt = (
+      _UPDATE_BRIEFING_PROMPT + guidance
+      + "--- CURRENT PORTABLE BRIEFING ---\n" + briefing
+      + "\n\n--- NEXT SOURCE SEGMENT "
+      + f"({index + 1} OF {total}) ---\n" + chunk
+    )
+  if len(prompt.encode("utf-8")) > _MAX_SYNTHESIS_PROMPT_BYTES:
+    raise CompactionError("The provider briefing is too large to compact safely.")
+  return prompt
 
 
 async def summarize_chat(
@@ -200,7 +229,7 @@ async def summarize_chat(
   effort: str | None = None,
   custom_instructions: str | None = None,
 ) -> str:
-  """Let the incoming provider synthesize its portable starting context.
+  """Let the chat's provider synthesize a portable starting context.
 
   ``source_digest`` is the preferred, complete ``## Digest`` from the
   per-chat note. The caller supplies the complete visible transcript unless it
@@ -212,25 +241,12 @@ async def summarize_chat(
   This is the one seam tests monkeypatch: the compaction endpoint awaits it,
   so a stub returning canned text makes the route hermetic.
   """
-  source = (source_digest or "").strip()
   instructions = (custom_instructions or "").strip()
   guidance = (
     _CUSTOM_GUIDANCE_PROMPT.format(instructions=instructions)
     if instructions else ""
   )
-  transcript = build_transcript_text(messages, max_chars=None).strip()
-  if source:
-    source_material = f"--- FULL CHAT DIGEST ---\n{source}"
-    if transcript:
-      # Include every supplied interval; coverage selection belongs to the
-      # caller, never to this bounded synthesis engine.
-      source_material += (
-        "\n\n--- CURRENT CHAT TRANSCRIPT ---\n" + transcript
-      )
-  else:
-    source_material = f"--- LEGACY CHAT TRANSCRIPT ---\n{transcript}"
-  if not source and not transcript:
-    raise CompactionError("Nothing to compact — the chat has no content yet.")
+  source_material = build_synthesis_source(messages, source_digest)
 
   from app.providers import get_provider
 
@@ -251,27 +267,16 @@ async def summarize_chat(
       "This chat is too large to compact safely; no provider was switched."
     )
 
-  chunks = _utf8_chunks(source_material, _SYNTHESIS_CHUNK_BYTES)
+  total_chunks = sum(1 for _ in _utf8_chunks(source_material, _SYNTHESIS_CHUNK_BYTES))
+  if total_chunks > _MAX_SYNTHESIS_CALLS:
+    raise CompactionError(
+      "This chat is too large to compact safely; no provider was switched."
+    )
   briefing: str | None = None
   try:
     async with asyncio.timeout(_SYNTHESIS_TOTAL_TIMEOUT_SECS):
-      for index, chunk in enumerate(chunks):
-        if briefing is None:
-          prompt = _SUMMARIZE_PROMPT + guidance + chunk
-        else:
-          prompt = (
-            _UPDATE_BRIEFING_PROMPT
-            + guidance
-            + "--- CURRENT PORTABLE BRIEFING ---\n"
-            + briefing
-            + "\n\n--- NEXT SOURCE SEGMENT "
-            + f"({index + 1} OF {len(chunks)}) ---\n"
-            + chunk
-          )
-        if len(prompt.encode("utf-8")) > _MAX_SYNTHESIS_PROMPT_BYTES:
-          raise CompactionError(
-            "The provider briefing is too large to compact safely."
-          )
+      for index, chunk in enumerate(_utf8_chunks(source_material, _SYNTHESIS_CHUNK_BYTES)):
+        prompt = _synthesis_prompt(chunk, index, total_chunks, briefing, guidance)
         briefing = _validated_briefing(await _run_provider_summarize_turn(
           prompt,
           data_dir=data_dir,
@@ -288,6 +293,76 @@ async def summarize_chat(
   return briefing
 
 
+async def summarize_batch(
+  source_material: str,
+  *,
+  start_chunk: int = 0,
+  briefing: str | None = None,
+  data_dir: str,
+  provider_id: str,
+  model: str | None = None,
+  effort: str | None = None,
+  custom_instructions: str | None = None,
+  checkpoint: Callable[[int, str], Awaitable[None]],
+) -> dict:
+  """Synthesize at most eight segments, durably checking each result first.
+
+  The caller owns source snapshotting, checkpoint persistence and any later
+  invocation. This function never schedules continuation or skips an interval.
+  """
+  source_bytes = len(source_material.encode("utf-8"))
+  if not source_bytes:
+    raise CompactionError("Nothing to compact — the chat has no content yet.")
+  total_chunks = sum(1 for _ in _utf8_chunks(source_material, _SYNTHESIS_CHUNK_BYTES))
+  if type(start_chunk) is not int or not 0 <= start_chunk < total_chunks:
+    raise CompactionError("Invalid synthesis cursor for this source.")
+  if (start_chunk == 0 and briefing is not None) or (
+    start_chunk > 0 and briefing is None
+  ):
+    raise CompactionError("The synthesis cursor and briefing do not match.")
+  if briefing is not None:
+    briefing = _validated_briefing(briefing)
+  instructions = (custom_instructions or "").strip()
+  guidance = (
+    _CUSTOM_GUIDANCE_PROMPT.format(instructions=instructions)
+    if instructions else ""
+  )
+  from app.providers import get_provider
+
+  try:
+    async with asyncio.timeout(_SYNTHESIS_TOTAL_TIMEOUT_SECS):
+      provider = get_provider(provider_id)
+      auth_error = provider.check_auth(data_dir)
+      if auth_error is not None:
+        raise CompactionError(auth_error)
+      await provider.ensure_auth(data_dir)
+      next_chunk = start_chunk
+      for index, chunk in enumerate(_utf8_chunks(source_material, _SYNTHESIS_CHUNK_BYTES)):
+        if index < start_chunk:
+          continue
+        prompt = _synthesis_prompt(chunk, index, total_chunks, briefing, guidance)
+        revised = _validated_briefing(await _run_provider_summarize_turn(
+          prompt, data_dir=data_dir, provider_id=provider_id,
+          model=model, effort=effort,
+        ))
+        await checkpoint(index + 1, revised)
+        briefing = revised
+        next_chunk = index + 1
+        if next_chunk - start_chunk >= _MAX_SYNTHESIS_CALLS:
+          break
+  except TimeoutError as exc:
+    raise CompactionError(
+      "Provider handoff synthesis exceeded its overall time limit."
+    ) from exc
+  return {
+    "next_chunk": next_chunk,
+    "briefing": briefing,
+    "complete": next_chunk == total_chunks,
+    "total_chunks": total_chunks,
+    "source_bytes": source_bytes,
+  }
+
+
 async def _run_provider_summarize_turn(
   prompt: str,
   *,
@@ -301,7 +376,7 @@ async def _run_provider_summarize_turn(
 
   if provider_runtime_kind(provider_id) == "claude_sdk":
     return await _run_claude_summarize_turn(
-      prompt, data_dir=data_dir, model=model, effort=effort,
+      prompt, data_dir=data_dir, provider_id=provider_id, model=model, effort=effort,
     )
   # Every Codex-runtime provider (the Möbius subscription and any future
   # adapter on that CLI) synthesizes through the same Codex turn,
@@ -323,6 +398,7 @@ async def _run_claude_summarize_turn(
   prompt: str,
   *,
   data_dir: str,
+  provider_id: str,
   model: str | None,
   effort: str | None,
 ) -> str:
@@ -338,7 +414,9 @@ async def _run_claude_summarize_turn(
 
   from app.providers import get_provider
 
-  env = get_provider("claude").build_env(base_env={}, data_dir=data_dir)
+  # The chat's own provider owns credentials: an app connection on the Claude
+  # engine must summarize through its relay, never the owner's Claude login.
+  env = get_provider(provider_id).build_env(base_env={}, data_dir=data_dir)
   claude_effort = "xhigh" if effort == "ultracode" else effort
   options = ClaudeAgentOptions(
     env=env,
@@ -442,8 +520,8 @@ def _provider_compaction_failure(
 ) -> str:
   """Return only fixed, actionable messages for known synthesis refusals.
 
-  The summarizer serves both provider switches and manual /compact, so the
-  wording must hold for either caller.
+  The summarizer serves /compact and manual recovery, so the wording must
+  hold for either caller.
   """
   unchanged = " Your existing conversation is unchanged."
   kind = classify_provider_error(text, status=status, error_type=error_type)
@@ -510,7 +588,30 @@ async def _run_codex_summarize_turn(
   effort: str | None,
 ) -> str:
   """Run an ephemeral, read-only Codex turn and return its final message."""
-  from app.providers import CODEX_NATIVE_HELPERS_OFF, get_provider
+  if provider_id == "mobius":
+    from app.providers import mobius_runtime_snapshot
+    async with mobius_runtime_snapshot(data_dir, model, effort) as snapshot:
+      if not snapshot.model:
+        raise CompactionError(
+          "This Möbius model is unavailable. Refresh models and choose a current model."
+        )
+      return await _run_codex_summarize_prepared(
+        prompt, data_dir=data_dir, provider_id=provider_id,
+        model=snapshot.model, effort=snapshot.effort,
+        provider_config_overrides=snapshot.config_overrides,
+      )
+  return await _run_codex_summarize_prepared(
+    prompt, data_dir=data_dir, provider_id=provider_id,
+    model=model, effort=effort,
+  )
+
+
+async def _run_codex_summarize_prepared(
+  prompt: str, *, data_dir: str, provider_id: str,
+  model: str | None, effort: str | None,
+  provider_config_overrides: list[str] | None = None,
+) -> str:
+  from app.providers import CODEX_NATIVE_HELPERS_OFF, CODEX_TOOLS_OFF, get_provider
 
   provider = get_provider(provider_id)
 
@@ -531,27 +632,22 @@ async def _run_codex_summarize_turn(
     "--color",
     "never",
   ]
-  # Codex has no single `tools=[]` flag. Disable every feature that can expose
-  # shell, app, browser, computer, delegation, or image tools. The read-only
-  # sandbox remains defense in depth for any future built-in that ignores a
-  # feature gate.
-  for feature in (
-    "shell_tool",
-    "unified_exec",
-    "apps",
-    "browser_use",
-    "browser_use_external",
-    "browser_use_full_cdp_access",
-    "computer_use",
-    "image_generation",
-    "goals",
+  # The read-only sandbox remains defense in depth for any future built-in
+  # that ignores a feature gate.
+  for override in (
+    *CODEX_NATIVE_HELPERS_OFF,
+    *(provider_config_overrides if provider_config_overrides is not None else provider.codex_config_overrides()),
+    *CODEX_TOOLS_OFF,
   ):
-    cmd.extend(("--disable", feature))
-  for override in (*CODEX_NATIVE_HELPERS_OFF, *provider.codex_config_overrides()):
     cmd.extend(("--config", override))
   if model:
     cmd.extend(("--model", model))
-  if effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
+  if (
+    (provider_id == "mobius" and effort and effort != "none")
+    or (provider_id != "mobius" and effort in (
+      "none", "minimal", "low", "medium", "high", "xhigh",
+    ))
+  ):
     cmd.extend(("--config", f"model_reasoning_effort={json.dumps(effort)}"))
   cmd.append("-")
   env = provider.build_env(

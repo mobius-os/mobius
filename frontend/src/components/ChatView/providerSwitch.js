@@ -1,3 +1,17 @@
+import { modelSelectionSettings, rememberEffort, validEffort } from '../ui/modelEfforts.js'
+
+export function resolveSwitchEffort(request, currentEffort, effortsByProvider) {
+  const effort = validEffort(
+    request.efforts,
+    effortsByProvider[request.provider] ?? currentEffort,
+    request.modelDefault,
+  )
+  return {
+    effort,
+    effortByProvider: rememberEffort(effortsByProvider, request.provider, effort),
+  }
+}
+
 export function createProviderSwitchId() {
   return globalThis.crypto?.randomUUID?.()
     || `switch-${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -13,11 +27,7 @@ export function providerSwitchPayload({
   return {
     provider,
     switch_id: switchId,
-    agent_settings_json: {
-      model,
-      effort,
-      effort_by_provider: effortByProvider,
-    },
+    agent_settings_json: modelSelectionSettings(model, effort, effortByProvider),
   }
 }
 

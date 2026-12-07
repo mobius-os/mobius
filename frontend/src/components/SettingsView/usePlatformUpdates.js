@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
 import { platformStatusQueries, versionQueries } from '../../hooks/queries.js'
 import { rebuildIsActive, rebuildRequestOutcome } from '../../lib/containerRebuild.js'
+import { observedApplyResult, waitForApplyOutcome } from '../../lib/platformApplyObservation.js'
 import { platformStatusFromApply, platformStatusUnavailable } from '../../lib/platformUpdateState.js'
 import { restartCanReload, restartPollDecision } from '../../lib/restartReadiness.js'
 import { inspectShellUpdate, releaseWaitingShellUpdate } from '../../lib/shellUpdate.js'
@@ -19,6 +20,14 @@ async function responseBody(response) {
     throw error
   }
   return body
+}
+
+async function readUpdateProgress() {
+  return responseBody(await api.platform.updateProgress())
+}
+
+function delay(ms) {
+  return new Promise(resolve => window.setTimeout(resolve, ms))
 }
 
 async function health() {
@@ -45,7 +54,7 @@ async function reloadShell() {
   } catch { return false }
 }
 
-export default function usePlatformUpdates({ active, refreshToken, onOpenChat }) {
+export default function usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent }) {
   const queryClient = useQueryClient()
   const versionQuery = versionQueries.current.useQuery()
   // Persisted status is display provenance only. Update actions continue to
@@ -63,6 +72,9 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat })
   const [error, setError] = useState('')
   const [errorCode, setErrorCode] = useState('')
   const [checkResult, setCheckResult] = useState('')
+  // What a still-running request is doing after its reply was lost. It is
+  // progress, never a failure: error is what offers repair.
+  const [notice, setNotice] = useState('')
   const [progress, setProgress] = useState(null)
   const [reconnect, setReconnect] = useState(null)
   const [slow, setSlow] = useState(false)
@@ -115,8 +127,9 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat })
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [active, rebuild?.state, reconnect, refreshPlatform, refreshRebuild])
 
-  // This single observation loop also owns ambiguous responses. It only reads:
-  // a lost response must never turn into an automatic second mutation.
+  // Rebuild and restart replies can be lost to the cutover itself; this loop
+  // owns them (a lost Apply reply follows its progress in settleObservedApply).
+  // It only reads: a lost response must never turn into an automatic second mutation.
   useEffect(() => {
     if (!reconnect) return
     let cancelled = false
@@ -125,44 +138,31 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat })
     let sawUnavailable = false
     let freshServerSeen = false
     const started = Date.now()
-    function settled() { setReconnect(null); setPhase('idle'); refreshPlatform() }
+    function settled() { setReconnect(null); setNotice(''); setPhase('idle'); refreshPlatform() }
     const poll = async () => {
       attempts += 1
-      if (reconnect.kind === 'apply') {
-        try {
-          const result = await responseBody(await api.platform.updateProgress())
-          if (cancelled) return
-          setProgress(result)
-          if (result?.plan_id === reconnect.plan.plan_id && !result.active) {
-            setError(result.error || (result.phase === 'blocked' ? 'The update needs attention. Review its current status.' : ''))
-            settled()
-            return
-          }
-        } catch { /* The exact operation may still be running. Keep observing. */ }
-      } else {
-        if (reconnect.kind === 'rebuild') {
-          const result = await refreshRebuild()
-          if (cancelled) return
-          const currentOperation = result && result.expected_sha === reconnect.plan.target_sha && (
-            (result.operation_id && result.operation_id !== reconnect.previousOperationId)
-            || Date.parse(result.updated_at || '') >= reconnect.requestedAt
-          )
-          if (currentOperation && ['failed', 'rolled_back', 'needs_recovery', 'no_change'].includes(result.state)) {
-            setError(result.error || result.message || '')
-            settled()
-            return
-          }
-        }
-        const current = await health()
+      if (reconnect.kind === 'rebuild') {
+        const result = await refreshRebuild()
         if (cancelled) return
-        if (!current.ok) sawUnavailable = true
-        else if (restartCanReload({
-          previousBootId: reconnect.bootId, currentBootId: current.bootId,
-          sawUnavailable, elapsedMs: Date.now() - started,
-        })) {
-          freshServerSeen = true
-          if (await reloadShell()) return
+        const currentOperation = result && result.expected_sha === reconnect.plan.target_sha && (
+          (result.operation_id && result.operation_id !== reconnect.previousOperationId)
+          || Date.parse(result.updated_at || '') >= reconnect.requestedAt
+        )
+        if (currentOperation && ['failed', 'rolled_back', 'needs_recovery', 'no_change'].includes(result.state)) {
+          setError(result.error || result.message || '')
+          settled()
+          return
         }
+      }
+      const current = await health()
+      if (cancelled) return
+      if (!current.ok) sawUnavailable = true
+      else if (restartCanReload({
+        previousBootId: reconnect.bootId, currentBootId: current.bootId,
+        sawUnavailable, elapsedMs: Date.now() - started,
+      })) {
+        freshServerSeen = true
+        if (await reloadShell()) return
       }
       if (cancelled) return
       const next = restartPollDecision(attempts)
@@ -185,7 +185,7 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat })
     let timer
     const poll = async () => {
       try {
-        const body = await responseBody(await api.platform.updateProgress())
+        const body = await readUpdateProgress()
         if (!cancelled) setProgress(body)
       } catch { /* Explanatory progress never replaces the mutation's outcome. */ }
       if (!cancelled) timer = window.setTimeout(poll, 500)
@@ -225,10 +225,11 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat })
     if (pending.current || busy) return { ok: false }
     pending.current = true
     setPhase(kind === 'rebuild' ? 'rebuilding' : 'applying')
-    setError(''); setErrorCode(''); setProgress(null); setCheckResult('')
+    setError(''); setErrorCode(''); setNotice(''); setProgress(null); setCheckResult('')
     const requestedAt = Date.now()
     const previousOperationId = rebuild?.operation_id
     const before = kind === 'rebuild' ? await health() : null
+    const progressBefore = kind === 'apply' ? await readUpdateProgress().catch(() => null) : null
     try {
       const body = await responseBody(await (kind === 'rebuild'
         ? api.platform.rebuild(plan) : api.platform.apply(plan)))
@@ -253,12 +254,17 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat })
       setError('The update returned an unexpected result. Check its status before trying again.')
       return { ok: false, state }
     } catch (cause) {
-      setError(cause.message || 'The update could not be confirmed.')
-      setErrorCode(cause.code || '')
+      if (!cause.definitive && kind === 'apply') {
+        return await settleObservedApply(plan, progressBefore?.updated_at ?? null)
+      }
       if (!cause.definitive) {
         setReconnect({ kind, plan, bootId: before?.bootId || '', requestedAt, previousOperationId })
-        setError('The connection was interrupted. Checking whether your update started; no second request will be sent.')
-      } else await Promise.all([
+        setNotice('The connection was interrupted. Checking whether your update started; no second request will be sent.')
+        return { ok: false }
+      }
+      setError(cause.message || 'The update could not be confirmed.')
+      setErrorCode(cause.code || '')
+      await Promise.all([
         refreshPlatform({ preserveCurrentOnFailure: true }),
         refreshRebuild(),
       ])
@@ -267,6 +273,24 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat })
       pending.current = false
       setPhase('idle')
     }
+  }
+
+  // The Apply reply was lost, but the server finishes an admitted update anyway:
+  // follow its progress record and return the same outcome the reply would have.
+  async function settleObservedApply(plan, after) {
+    setNotice('The connection was interrupted. Following the update on the server; no second request will be sent.')
+    const outcome = await waitForApplyOutcome({
+      planId: plan.plan_id, after, readProgress: readUpdateProgress, sleep: delay,
+    })
+    // Without the reply nothing projects this outcome onto Settings, so a failed
+    // read must not leave the pre-Apply status (and its update action) in place.
+    const status = await refreshPlatform()
+    const result = observedApplyResult(outcome, status)
+    setNotice('')
+    setError(result.error)
+    setErrorCode(result.errorCode)
+    setCheckResult(result.notice)
+    return { ok: result.ok, state: result.state }
   }
 
   async function restart() {
@@ -284,29 +308,51 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat })
     } finally { pending.current = false }
   }
 
-  async function resolve() {
+  async function resolve(selectedAgent) {
     if (pending.current || busy || !onOpenChat) return
     if (platform?.conflict_chat_id) { onOpenChat(platform.conflict_chat_id); return }
     pending.current = true
-    setPhase('resolving'); setError('')
     try {
-      const body = await responseBody(await api.platform.conflictResolverChat())
-      await refreshPlatform()
+      const agent = selectedAgent?.model ? selectedAgent : await chooseAgent()
+      if (!agent) return
+      setPhase('resolving'); setError('')
+      const body = await responseBody(await api.platform.conflictResolverChat({ agent }))
+      // The confirmed chat is the result of this request. A secondary status
+      // read must not hold navigation hostage (or turn its failure into a gap).
       if (body?.chat_id) onOpenChat(body.chat_id)
+      else setError('Möbius did not return a repair chat. Check the update status before trying again.')
+      void refreshPlatform({ preserveCurrentOnFailure: true })
     } catch (cause) { setError(cause.message || 'Could not open the repair chat.') }
+    finally { pending.current = false; setPhase('idle') }
+  }
+
+  // A stalled resolver gets a new turn in its chat, or a new chat when it is gone.
+  async function resume() {
+    if (pending.current || busy) return
+    pending.current = true
+    try {
+      // An existing update keeps its owning chat and agent across recovery.
+      const agent = platform?.conflict_chat_id ? null : await chooseAgent()
+      if (!platform?.conflict_chat_id && !agent) return
+      setPhase('resolving'); setError('')
+      const body = await responseBody(await api.platform.conflictResolverChat({ resume: true, ...(agent ? { agent } : {}) }))
+      if (body?.chat_id && onOpenChat) onOpenChat(body.chat_id)
+      void refreshPlatform({ preserveCurrentOnFailure: true })
+    } catch (cause) { setError(cause.message || 'Could not resume this update.') }
     finally { pending.current = false; setPhase('idle') }
   }
 
   // Until an update is swapped in the live source is untouched, so dropping it
   // is always safe; it is the exit from a resolver that cannot finish.
   async function cancel() {
-    if (pending.current || busy) return
+    if (pending.current || busy) return false
     pending.current = true
     setPhase('cancelling'); setError('')
     try {
       await responseBody(await api.platform.cancelUnfinishedUpdate())
       await refreshPlatform()
-    } catch (cause) { setError(cause.message || 'Could not cancel this update.') }
+      return true
+    } catch (cause) { setError(cause.message || 'Could not cancel this update.'); return false }
     finally { pending.current = false; setPhase('idle') }
   }
 
@@ -342,8 +388,8 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat })
   const clearError = useCallback(() => { setError(''); setErrorCode('') }, [])
 
   return {
-    platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
-    progress, reconnecting: !!reconnect, observingKind: reconnect?.kind, slow, check, execute, restart, resolve, cancel,
-    withdrawHostRequest, keepSettling, clearError,
+    platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, notice, checkResult,
+    progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
+    withdrawHostRequest, keepSettling, clearError, chooseAgent,
   }
 }

@@ -28,6 +28,8 @@ function PaneChatView({
   newChatSession = null,
   onNewChatSubmit,
   onNewChatRetry,
+  onNewChatCommand,
+  onBranchChat,
   artifactsAppId = null,
   runtimeActive = true,
   keepTranscriptPainted = false,
@@ -48,16 +50,19 @@ function PaneChatView({
   loadTheme,
   openAppWithIntent,
   onInternalNav,
+  onOpenProviderSettings,
   onChatMissing,
   onFirstMessage,
   onDisplayReady,
   onChatBoundaryError,
-  focusPendingQuestion = false,
   archived = false,
   setChatArchived,
 }) {
+  // A runtime-inactive pane (hidden in the other world, or a handoff cover)
+  // renders its cached artifacts and reads when it becomes active, so the
+  // same chat is not fetched once per mounted copy.
   const appArtifactsQuery = chatAppArtifactQueries.detail.useQuery(chatId, {
-    enabled: !newChatSession || newChatSession.materialized,
+    enabled: runtimeActive && (!newChatSession || newChatSession.materialized),
   })
   const builtApps = useMemo(
     () => projectChatAppArtifacts(appArtifactsQuery.data),
@@ -155,6 +160,8 @@ function PaneChatView({
         newChatSession={newChatSession}
         onNewChatSubmit={onNewChatSubmit}
         onNewChatRetry={onNewChatRetry}
+        onNewChatCommand={onNewChatCommand}
+        onBranchChat={onBranchChat}
         hidden={!runtimeActive}
         keepTranscriptPainted={keepTranscriptPainted}
         paneContentHeight={paneContentHeight}
@@ -170,12 +177,12 @@ function PaneChatView({
         artifactsAppId={artifactsAppId}
         onOpenArtifact={handleOpenArtifact}
         onInternalNav={onInternalNav}
+        onOpenProviderSettings={onOpenProviderSettings}
         onMessageStart={handleMessageStart}
         onOwnerActivity={handleOwnerActivity}
         composerRequest={composerRequest}
         onComposerRequestHandled={onComposerRequestHandled}
         onDisplayReady={onDisplayReady ? handleDisplayReady : null}
-        focusPendingQuestion={focusPendingQuestion}
         archived={archived}
         onRestoreArchived={setChatArchived ? handleRestoreArchived : undefined}
       />

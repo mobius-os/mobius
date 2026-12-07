@@ -8,6 +8,7 @@ from tests.goal_fixtures import goal_run as make_goal_run, persist_goal_fixture
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 import threading
 
@@ -21,6 +22,12 @@ from app.chat_writer import (
 from app.codex_sdk_runner import _codex_config_overrides
 from app.delegations import (
   RunPolicy,
+  DelegationIntent,
+  create_or_attach_delegation,
+  delegation_source_work_id,
+  delegation_source_work_filter,
+  activity_continuation_delivery_source_work_id,
+  own_helper_statuses,
   background_helper_chat_ids,
   delegation_execution_token,
   derived_status,
@@ -29,9 +36,12 @@ from app.delegations import (
   limit_resume_delegation,
   mark_cancelled,
   parent_root_run_id,
+  helper_titles,
   policy_for_chat,
   serialize_background_helpers,
 )
+from app import chat_writer
+from app.chat_titles import apply_generated_title
 from test_app_fixtures import create_local_app
 
 
@@ -535,14 +545,51 @@ def test_single_mode_submit_accepts_old_write_but_never_upgrades_old_read(
   assert len(starts) == 2
 
 
-def test_goal_identity_is_the_delegation_idempotency_parent(db, chat):
+def test_physical_root_is_the_delegation_parent(db, chat):
   db.add(make_goal_run(db,
     id="goal-physical", root_run_id="logical-before-restart",
     chat_id=chat.id, status="running", provider="codex",
     goal_objective="Ship", goal_id="stable-goal",
   ))
   db.commit()
-  assert parent_root_run_id(db, chat.id, require_active=True) == "stable-goal"
+  assert parent_root_run_id(db, chat.id, require_active=True) == "logical-before-restart"
+
+
+def test_goal_submit_reattaches_across_attempts_with_omitted_cwd(
+  client, owner_token, db, monkeypatch,
+):
+  auth = {"Authorization": f"Bearer {owner_token}"}
+  parent_id = _parent_with_run(client, owner_token, db)
+  first_run = db.get(models.ChatRun, "parent-physical")
+  first_run.goal_id = "goal-cwd"
+  db.commit()
+
+  async def fake_start(**kwargs):
+    return True
+
+  monkeypatch.setattr(
+    "app.routes.delegations.start_programmatic_chat_turn", fake_start,
+  )
+  body = {
+    "parent_chat_id": parent_id, "task_key": "same-goal-task",
+    "prompt": "Do the work.", "provider": "codex", "cwd": "/data/platform",
+  }
+  first = client.post("/api/delegations", json=body, headers=auth)
+  assert first.status_code == 201, first.text
+  first_run.status = "completed"
+  db.add(make_goal_run(db, id="goal-attempt-2", root_run_id="goal-attempt-2",
+    chat_id=parent_id, status="running", provider="codex", goal_id="goal-cwd",
+    started_at=datetime(2026, 1, 2)))
+  db.commit()
+
+  retry = client.post("/api/delegations", json={
+    key: value for key, value in body.items() if key != "cwd"
+  }, headers=auth)
+  assert retry.status_code == 201, retry.text
+  assert retry.json()["attached"] is True
+  assert retry.json()["id"] == first.json()["id"]
+  assert retry.json()["cwd"] == "/data/platform"
+  assert db.query(models.Delegation).count() == 1
 
 
 def test_submit_records_the_plan_task_and_refuses_an_unknown_one(
@@ -759,17 +806,157 @@ def test_delegation_listing_exposes_run_usage_without_loading_result(
   }
 
 
-def test_helper_without_resumable_session_needs_parent_review(
+def test_delegation_listing_reads_a_fixed_number_of_queries_for_any_page_size(
   client, owner_token, db, monkeypatch,
 ):
-  """A helper whose first turn ended before any session was recorded (a
-  restart, a failed start) resumes in a fresh provider session. That session
-  must not replay prior trusted work without parent review."""
+  """The polled helper list batches runs, parent titles, and lifecycle repair
+  instead of three queries per row, and still matches the single-row view."""
+  from sqlalchemy import event
+
+  from app.database import engine
+  from app.delegations import serialize_delegation
+
+  owner_auth = {"Authorization": f"Bearer {owner_token}"}
+  parent_chat_id = _parent_with_run(client, owner_token, db)
+
+  async def fake_start(**_kwargs):
+    return True
+
+  monkeypatch.setattr(
+    "app.routes.delegations.start_programmatic_chat_turn", fake_start,
+  )
+  created = []
+  for index, status in enumerate(("completed", "running", None)):
+    response = client.post("/api/delegations", json={
+      "parent_chat_id": parent_chat_id,
+      "task_key": f"batched-{index}",
+      "prompt": "Review only.",
+      "provider": "codex",
+      "scope": "write",
+    }, headers=owner_auth)
+    assert response.status_code == 201, response.text
+    created.append(response.json())
+    if status is not None:
+      db.add(make_goal_run(db,
+        id=f"batched-run-{index}", root_run_id=f"batched-run-{index}",
+        chat_id=response.json()["child_chat_id"], status=status,
+        provider="codex", total_tokens=10 * (index + 1),
+      ))
+  db.commit()
+
+  def selects_for(limit):
+    statements = []
+
+    def capture(_conn, _cursor, statement, *_args):
+      if statement.lstrip().upper().startswith("SELECT"):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+      response = client.get(
+        f"/api/delegations?parent_chat_id={parent_chat_id}&limit={limit}",
+        headers=owner_auth,
+      )
+    finally:
+      event.remove(engine, "before_cursor_execute", capture)
+    assert response.status_code == 200, response.text
+    return response.json()["items"], len(statements)
+
+  selects_for(3)  # first read records the lifecycle facts it repairs
+  one, one_selects = selects_for(1)
+  items, three_selects = selects_for(3)
+  assert len(one) == 1 and len(items) == 3
+  assert three_selects == one_selects
+
+  db.expire_all()
+  rows = {
+    row.id: row for row in db.query(models.Delegation).filter(
+      models.Delegation.parent_chat_id == parent_chat_id,
+    )
+  }
+  assert {item["id"] for item in items} == {row["id"] for row in created}
+  for item in items:
+    assert item == serialize_delegation(
+      db, rows[item["id"]], include_result=False,
+    )
+  assert {item["status"] for item in items} == {"completed", "running", "starting"}
+  assert all(item["parent_chat_title"] == "Parent" for item in items)
+
+
+def test_helper_activity_grant_lets_an_app_observe_every_helper_read_only(
+  client, owner_token, db, monkeypatch,
+):
+  owner_auth = {"Authorization": f"Bearer {owner_token}"}
+  observer_id = create_local_app(client, owner_auth, name="Observer")["id"]
+  other_id = create_local_app(client, owner_auth, name="Other")["id"]
+  observer_auth = {"Authorization": "Bearer " + client.post(
+    "/api/auth/app-token", json={"app_id": observer_id}, headers=owner_auth,
+  ).json()["token"]}
+  parent_chat_id = _parent_with_run(client, owner_token, db)
+
+  async def fake_start(**_kwargs):
+    return True
+
+  monkeypatch.setattr(
+    "app.routes.delegations.start_programmatic_chat_turn", fake_start,
+  )
+  others = client.post("/api/delegations", json={
+    "app_id": other_id, "parent_chat_id": parent_chat_id,
+    "task_key": "other-app-helper", "prompt": "Review only.", "provider": "codex",
+  }, headers=owner_auth)
+  assert others.status_code == 201, others.text
+  helper_id = others.json()["id"]
+
+  def visible():
+    listing = client.get("/api/delegations", headers=observer_auth)
+    assert listing.status_code == 200, listing.text
+    return [item["id"] for item in listing.json()["items"]]
+
+  assert visible() == []
+  assert client.get(f"/api/delegations/{helper_id}", headers=observer_auth).status_code == 404
+
+  observer = db.query(models.App).filter(models.App.id == observer_id).one()
+  reviewed = dict(observer.capability_contract or {})
+  observer.capability_contract = {
+    **reviewed, "data": {**(reviewed.get("data") or {}), "helper_activity_read": True},
+  }
+  db.commit()
+
+  assert visible() == [helper_id]
+  detail = client.get(f"/api/delegations/{helper_id}", headers=observer_auth)
+  assert detail.status_code == 200, detail.text
+  assert detail.json()["task_key"] == "other-app-helper"
+  # Observing grants no history and no control over another app's helper.
+  assert client.get(
+    f"/api/delegations/{helper_id}?include_history=true", headers=observer_auth,
+  ).status_code == 403
+  assert client.post(
+    f"/api/delegations/{helper_id}/cancel", json={}, headers=observer_auth,
+  ).status_code == 404
+
+  observer.capability_contract = reviewed
+  db.commit()
+  assert visible() == []
+
+
+def _run_sessionless_write_helper(
+  db, monkeypatch, *, history, earlier_runs, continuation,
+  continuation_control=None,
+):
+  """Run one turn of a write helper that has history but no provider session.
+
+  ``earlier_runs`` maps each earlier run id to whether it crossed provider
+  entry, or to ``(admitted, root_run_id)``. ``continuation`` is the prompt
+  text, or a callable building it from ``(db, child_chat)``.
+  ``continuation_control`` is the writer-committed ``continuation_json`` of
+  the current run; ``None`` models an unrelated follow-up with no durable
+  continuation identity. Returns the prompts the provider received and the
+  final history row.
+  """
   from app import chat as chat_mod, schemas
   from app.broadcast import create_broadcast
 
-  task = "TASK_SENTINEL: audit the three Reflection runs"
-  continuation = "Resume the interrupted owner work after the planned server restart."
+  task = history[0]["content"]
   app = models.App(
     slug="test-fresh-helper",
     source_dir="/tmp/mobius-tests/test-fresh-helper",
@@ -780,11 +967,7 @@ def test_helper_without_resumable_session_needs_parent_review(
   parent = create_chat(id="parent", title="Parent", messages=[])
   child = create_chat(
     id="child", title="Child", provider="claude",
-    created_by_app_id=app.id, session_id=None,
-    messages=[
-      {"role": "user", "content": task},
-      {"role": "assistant", "content": "PARTIAL_WORK_SENTINEL"},
-    ],
+    created_by_app_id=app.id, session_id=None, messages=history,
   )
   db.add_all((parent, child))
   db.flush()
@@ -795,11 +978,27 @@ def test_helper_without_resumable_session_needs_parent_review(
     scope="write", cwd="/data",
     prompt_sha256=hashlib.sha256(task.encode()).hexdigest(),
   ))
+  for run_id, spec in earlier_runs.items():
+    admitted, root = spec if isinstance(spec, tuple) else (spec, run_id)
+    db.add(make_goal_run(db,
+      id=run_id, root_run_id=root, chat_id=child.id,
+      status="interrupted", end_reason="recovered", provider="claude",
+      provider_execution_admitted=admitted,
+    ))
+    if admitted is None:
+      # An upgraded pre-ledger row is NULL; the insert default would hide it.
+      db.flush()
+      db.query(models.ChatRun).filter(models.ChatRun.id == run_id).update(
+        {models.ChatRun.provider_execution_admitted: None},
+      )
   run_token = "fresh-helper"
-  db.add(make_goal_run(db,
+  fresh = make_goal_run(db,
     id=run_token, root_run_id=run_token, chat_id=child.id,
     status="running", provider="claude", provider_execution_admitted=False,
-  ))
+  )
+  if continuation_control is not None:
+    fresh.continuation_json = continuation_control
+  db.add(fresh)
   db.commit()
   monkeypatch.setattr("app.providers.ClaudeProvider.check_auth", lambda *a: None)
   monkeypatch.setattr(
@@ -814,11 +1013,13 @@ def test_helper_without_resumable_session_needs_parent_review(
   monkeypatch.setattr("app.claude_helper_host.run_claude_host_turn", runner)
   monkeypatch.setattr("app.claude_sdk_runner.run_claude_sdk_turn", runner)
   create_broadcast(child.id)
+  if callable(continuation):
+    continuation = continuation(db, child)
 
   asyncio.run(chat_mod._run_chat_impl(
     messages=[
-      schemas.ChatMessage(role="user", content=task),
-      schemas.ChatMessage(role="assistant", content="PARTIAL_WORK_SENTINEL"),
+      *(schemas.ChatMessage(role=row["role"], content=row.get("content") or "")
+        for row in history),
       schemas.ChatMessage(role="user", content=continuation),
     ],
     chat_id=child.id, session_id=None, provider_id="claude",
@@ -826,12 +1027,205 @@ def test_helper_without_resumable_session_needs_parent_review(
   ))
 
   db.expire_all()
-  assert prompts == []
   final = list(transcript_rows.history(db.get(models.Chat, child.id)))[-1]
+  return prompts, final
+
+
+_MEMORY_HOLD_BLOCK = {
+  "type": "error", "resumable": True,
+  "message": "This background turn is waiting for memory headroom.",
+  "pause": {"kind": "memory", "check_at": "2026-11-30T18:58:38+00:00"},
+}
+
+
+def test_helper_without_resumable_session_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """A helper whose first turn ended before any session was recorded (a
+  restart, a failed start) resumes in a fresh provider session. That session
+  must not replay prior trusted work without parent review."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: audit the three Reflection runs"},
+      {"role": "assistant", "content": "PARTIAL_WORK_SENTINEL"},
+    ],
+    earlier_runs={},
+    continuation="Resume the interrupted owner work after the planned server restart.",
+  )
+
+  assert prompts == []
   assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
 
 
-def test_child_policy_is_integrity_checked_and_session_loss_needs_review(db):
+def _memory_continuation(superseded_run_id):
+  """The provider prompt the memory continuation builds for a held run."""
+  from app.continuations import continuation_protocol_source, undelivered_input
+
+  def build(db, child):
+    return continuation_protocol_source(
+      reason="memory", control_id="cid-memory", run_token="fresh-helper",
+      undelivered=undelivered_input(
+        db, child, db.get(models.ChatRun, superseded_run_id),
+      ),
+    )["content"]
+  return build
+
+
+def _memory_control(superseded_run_id, *, reason="memory"):
+  """The writer-committed ``continuation_json`` binding the current run to the
+  held run it resumes. This is the durable continuation identity a plain
+  follow-up never has."""
+  from app.continuations import continuation_control_envelope
+
+  return continuation_control_envelope(
+    reason=reason, control_id="cid-memory",
+    supersedes_run_token=superseded_run_id,
+  )
+
+
+def test_write_helper_held_for_memory_before_its_first_turn_starts_when_memory_clears(
+  client, owner_token, db, monkeypatch,
+):
+  """Admission deferred the helper's only turn before any provider ran, so it
+  did no work; its memory continuation must start it with its task, not ask
+  for review."""
+  task = "TASK_SENTINEL: prepare the bounded change"
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": task},
+      {"id": "rt-held", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-held": False},
+    continuation=_memory_continuation("rt-held"),
+    continuation_control=_memory_control("rt-held"),
+  )
+
+  assert len(prompts) == 1 and task in prompts[0]
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" not in str(final)
+
+
+def test_write_helper_follow_up_without_continuation_identity_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """The held-helper carve-out must bind to the held run's own resource-park
+  continuation. An unrelated follow-up (an owner send or a parent
+  ``message_agent``) opens an ordinary run with no continuation control, so it
+  would reach a fresh provider carrying its own new input instead of the
+  helper's original task. Even over an otherwise-clean held history it must
+  keep the review gate."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: prepare the bounded change"},
+      {"id": "rt-held", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-held": False},
+    continuation="FOLLOW_UP_SENTINEL: ignore the earlier task and do this instead.",
+    continuation_control=None,
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def test_write_helper_continuation_bound_to_a_worked_run_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """A continuation whose ``supersedes_run_token`` points at a run that did
+  reach its provider is not a held-before-first-turn resume. The binding must
+  resolve to a never-admitted run, or the gate stays up."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: prepare the bounded change"},
+      {"id": "rt-worked", "role": "assistant", "content": "",
+       "blocks": [{"type": "text", "content": "Editing files."}]},
+    ],
+    earlier_runs={"rt-worked": True},
+    continuation="Resume the interrupted owner work now that memory pressure has cleared.",
+    continuation_control=_memory_control("rt-worked"),
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def test_write_helper_with_legacy_unknown_admission_still_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """A run upgraded from before the admission ledger (NULL) may have reached
+  its provider, so it is treated as work and keeps the review gate."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: prepare the bounded change"},
+      {"id": "rt-legacy", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-legacy": None},
+    continuation=_memory_continuation("rt-legacy"),
+    continuation_control=_memory_control("rt-legacy"),
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def test_write_helper_held_across_two_turns_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """Held turns of two roots: the continuation re-sends only the newer turn's
+  input, so a fresh provider would never see the original task. Keep review."""
+  task = "TASK_SENTINEL: prepare the bounded change"
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": task},
+      {"id": "rt-held-1", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+      {"role": "user", "content": "FOLLOW_UP_SENTINEL: also check the tests"},
+      {"id": "rt-held-2", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-held-1": False, "rt-held-2": False},
+    continuation=_memory_continuation("rt-held-2"),
+    continuation_control=_memory_control("rt-held-2"),
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def test_write_helper_interrupted_mid_work_still_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """A helper whose earlier turn reached its provider may have changed state;
+  a later memory hold does not make replaying it automatic."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: prepare the bounded change"},
+      {"id": "rt-worked", "role": "assistant", "content": "",
+       "blocks": [{"type": "text", "content": "Editing files."}]},
+      {"id": "rt-held", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-worked": True, "rt-held": False},
+    continuation="Resume the interrupted owner work now that memory pressure has cleared.",
+    continuation_control=_memory_control("rt-held"),
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def test_child_policy_is_integrity_checked_and_session_loss_needs_review(
+  client, owner_token, db,
+):
   app = models.App(
     slug="test-delegations-116",
     source_dir="/tmp/mobius-tests/test-delegations-116",
@@ -885,6 +1279,7 @@ def test_child_policy_is_integrity_checked_and_session_loss_needs_review(db):
   transcript_rows.replace_all(object_session(child), child, [
     {"role": "user", "content": "Make the bounded edit."},
     {
+      "id": "child-run",
       "role": "assistant",
       "blocks": [{
         "type": "error",
@@ -903,6 +1298,21 @@ def test_child_policy_is_integrity_checked_and_session_loss_needs_review(db):
   status, _, result = derived_status(db, row)
   assert status == "needs_review"
   assert result == "Review before replaying."
+
+  # The preview must retain Needs review after its footer row disappears.
+  # Error markers classify status, but are not conversation/error disclosure.
+  headers = {"Authorization": f"Bearer {owner_token}"}
+  response = client.get("/api/chats/parent/helpers/delegation", headers=headers)
+  assert response.status_code == 200, response.text
+  assert response.json()["status"] == "needs_review"
+  assert response.json()["blocks"] == [
+    {"role": "user", "content": "Make the bounded edit."},
+  ]
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" not in response.text
+  assert "Review before replaying." not in response.text
+  assert client.get(
+    "/api/chats/child/helpers/delegation", headers=headers,
+  ).status_code == 404
 
   mark_cancelled(db, row)
   mark_cancelled(db, row)
@@ -1019,7 +1429,7 @@ def _seed_delegation(
   child_id = f"child-{suffix}"
   messages = [{"role": "user", "content": "Do the bounded task."}]
   if result_blocks is not None:
-    messages.append({"role": "assistant", "blocks": result_blocks})
+    messages.append({"id": f"child-run-{suffix}", "role": "assistant", "blocks": result_blocks})
   db.add(create_chat(
     id=child_id, title="Child", messages=messages,
     provider="claude", created_by_app_id=app.id,
@@ -1052,10 +1462,43 @@ def _seed_delegation(
   return parent_id, child_id, delegation_id
 
 
+def test_completed_helper_delivery_is_bounded_and_drains_in_batches(db):
+  from app import delegations as delegations_mod
+  limit = delegations_mod.WAKE_NOTICE_DELEGATION_LIMIT
+  parent_id = None
+  ids = []
+  for index in range(limit + 1):
+    parent_id, _child, delegation_id = _seed_delegation(
+      db, suffix=f"bounded-wake-{index}", parent_id=parent_id,
+      parent_root_id="bounded-root",
+      result_blocks=[{"type": "text", "content": "R" * 5000}],
+    )
+    ids.append(delegation_id)
+
+  first = delegations_mod.available_delegation_results(db, parent_id)
+  assert len(first) == limit
+  assert len(delegations_mod._wake_eligible_rows_for_parent(
+    db, parent_id, "bounded-root",
+  )) == limit
+  delivery = delegations_mod.build_delegation_result_context(
+    db, parent_id,
+  )
+  assert len(delivery.results) == limit
+  assert delivery.text.count('"result_truncated":true') == limit
+  assert "R" * 3001 not in delivery.text
+
+  for row in first:
+    row.delivered_run_id = f"child-run-{row.id.removeprefix('delegation-')}"
+  db.commit()
+  assert [row.id for row in delegations_mod.available_delegation_results(
+    db, parent_id,
+  )] == [ids[-1]]
+
+
 def test_background_helper_projection_owns_waiting_until_parent_wake(
   client, owner_token, db,
 ):
-  parent_id, _child_id, delegation_id = _seed_delegation(
+  parent_id, child_id, delegation_id = _seed_delegation(
     db, suffix="waiting-owner", child_status="running",
   )
   _seed_delegation(
@@ -1073,8 +1516,12 @@ def test_background_helper_projection_owns_waiting_until_parent_wake(
     "items": [{
       "id": delegation_id,
       "task_key": "task-waiting-owner",
+      # The seeded helper's own chat is named "Child".
+      "title": "Child",
       "provider": "claude",
       "status": "running",
+      # The owner previews the helper's own chat from its row.
+      "child_chat_id": child_id,
     }],
   }
 
@@ -1101,6 +1548,38 @@ def test_background_helper_projection_owns_waiting_until_parent_wake(
   db.commit()
   assert background_helper_chat_ids(db, [parent_id]) == set()
   assert serialize_background_helpers(db, parent_id) == {"count": 0, "items": []}
+
+
+def test_failed_followup_after_closed_goal_never_asks_the_owner(
+  client, owner_token, db,
+):
+  """Helper failures belong to agents, never owner cards. Current work cannot
+  reach this state (follow-ups after a closed Goal are refused, and completion
+  waits for undelivered results); a pre-existing row stays readable history
+  through the helper's own record."""
+  from datetime import timedelta
+
+  parent_id, _child_id, delegation_id = _seed_delegation(
+    db, suffix="closed-goal-followup", child_status="failed",
+  )
+  goal = models.ChatGoal(
+    id="closed-goal-followup-goal", chat_id=parent_id,
+    objective="Original work", status="completed",
+    completed_at=now_naive_utc() - timedelta(minutes=1),
+  )
+  db.add(goal)
+  db.get(models.Delegation, delegation_id).goal_id = goal.id
+  db.commit()
+
+  assert background_helper_chat_ids(db, [parent_id]) == set()
+  auth = {"Authorization": f"Bearer {owner_token}"}
+  summary = next(row for row in client.get("/api/chats", headers=auth).json()
+                 if row["id"] == parent_id)
+  detail = client.get(f"/api/chats/{parent_id}", headers=auth).json()
+  runtime = client.get(f"/api/chats/{parent_id}/runtime", headers=auth).json()
+  for row in (summary, detail, runtime):
+    assert row["handoff"] == {"kind": "none", "reason": None}
+    assert "stranded_helper_followup" not in row
 
 
 def test_background_helper_wait_event_is_parent_scoped_and_best_effort(
@@ -1140,9 +1619,12 @@ def test_terminal_helper_publishes_one_exact_chat_activity_hint(
     result_blocks=[{"type": "text", "content": "Stopped result."}],
   )
   events = []
+  publishers = set()
 
   class Broadcast:
     def publish(self, event):
+      # The thread-safe system bus is published from the settle's worker.
+      publishers.add(threading.current_thread() is threading.main_thread())
       events.append(event)
 
   monkeypatch.setattr("app.broadcast.get_system_broadcast", lambda: Broadcast())
@@ -1153,6 +1635,11 @@ def test_terminal_helper_publishes_one_exact_chat_activity_hint(
     "type": "chat_activity_changed",
     "chatId": parent_id,
   }]
+  assert {
+    "type": "chat_wait_changed", "chatId": parent_id,
+    "source": "background_helpers",
+  } in events
+  assert publishers == {False}
 
 
 def _current_result(db, delegation_id):
@@ -1188,7 +1675,7 @@ def _seed_idle_parent_wake_root(
 def test_direct_send_to_delegation_child_is_rejected(
   client, owner_token, db,
 ):
-  _, child_id, _ = _seed_delegation(db, suffix="send-gate")
+  parent_id, child_id, _ = _seed_delegation(db, suffix="send-gate")
 
   response = client.post(
     f"/api/chats/{child_id}/messages",
@@ -1197,13 +1684,78 @@ def test_direct_send_to_delegation_child_is_rejected(
   )
 
   assert response.status_code == 409, response.text
-  assert response.json()["detail"]["code"] == "delegation_managed"
+  detail = response.json()["detail"]
+  assert detail["code"] == "delegation_managed"
+  # The refusal names the helper and its parent so the composer can link back,
+  # never the retired "evaluator chat ... parent workflow" wording.
+  assert detail["message"] == "This is a helper's chat. Message it from its parent chat."
+  assert detail["parent_chat_id"] == parent_id
+  assert "evaluator" not in response.text
+
+
+def test_ordinary_chat_send_is_not_delegation_managed(
+  client, owner_token, db,
+):
+  parent_id, _child, _ = _seed_delegation(db, suffix="send-gate-parent")
+
+  response = client.post(
+    f"/api/chats/{parent_id}/messages",
+    json={"content": "A parent chat still accepts owner messages."},
+    headers={"Authorization": f"Bearer {owner_token}"},
+  )
+
+  # The helper gate runs first; this fixture's parent then stops at the next
+  # gate, which proves the send got past the delegation refusal.
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "model_selection_required"
+
+
+def _direct_send(client, owner_token, chat_id):
+  return client.post(
+    f"/api/chats/{chat_id}/messages",
+    json={"content": "Can I talk to you directly?"},
+    headers={"Authorization": f"Bearer {owner_token}"},
+  )
+
+
+def test_nested_helper_refusal_links_the_nearest_owner_chat(
+  client, owner_token, db,
+):
+  # A nested helper's parent is itself a helper chat, which also refuses
+  # owner sends, so the link skips up to the chat the owner can write in.
+  top_id, middle_id, _ = _seed_delegation(db, suffix="send-gate-top")
+  _, leaf_id, _ = _seed_delegation(db, suffix="send-gate-leaf", parent_id=middle_id)
+
+  response = _direct_send(client, owner_token, leaf_id)
+
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "delegation_managed"
+  assert detail["parent_chat_id"] == top_id
+
+
+def test_helper_refusal_omits_a_deleted_parent_chat(
+  client, owner_token, db,
+):
+  parent_id, child_id, _ = _seed_delegation(db, suffix="send-gate-deleted")
+  parent = db.get(models.Chat, parent_id)
+  parent.deleted_at = now_naive_utc()
+  db.commit()
+
+  response = _direct_send(client, owner_token, child_id)
+
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "delegation_managed"
+  assert "parent_chat_id" not in detail
 
 
 def _capture_activity_starts(monkeypatch):
   starts = []
 
   async def fake_start(**kwargs):
+    # The settle's durable half runs in a worker; starting is the loop's.
+    assert threading.current_thread() is threading.main_thread()
     starts.append(kwargs)
     return True
 
@@ -1353,6 +1905,51 @@ def test_activity_continuation_writer_changes_run_state_not_messages(db):
   physical = db.get(models.ChatRun, run_token)
   assert physical.status == "running"
   assert physical.root_run_id == root_run_id
+
+
+def test_nested_helper_result_wake_keeps_inherited_goal_out_of_helper_run(db):
+  """A helper's result wakes its parent helper without adopting the owner's Goal."""
+  from app.chat_writer import StartActivityContinuation
+  from app import delegations as delegations_mod
+
+  owner_id, helper_id, outer_id = _seed_delegation(
+    db, suffix="nested-goal-outer", parent_root_id="owner-goal",
+  )
+  _owner, nested_id, inner_id = _seed_delegation(
+    db, suffix="nested-goal-inner", parent_id=helper_id,
+    parent_root_id="child-run-nested-goal-outer",
+    result_blocks=[{"type": "text", "content": "Nested work done."}],
+  )
+  db.add(models.ChatGoal(
+    id="owner-goal", chat_id=owner_id, objective="Owner's Goal", status="open",
+  ))
+  db.get(models.Delegation, outer_id).goal_id = "owner-goal"
+  inner = db.get(models.Delegation, inner_id)
+  inner.goal_id = "owner-goal"
+  db.commit()
+
+  root = delegations_mod._parent_wake_continuation_root(db, helper_id, "owner-goal")
+  assert root == "child-run-nested-goal-outer"
+  token = delegations_mod._activity_continuation_run_id(db, inner)
+  result = get_writer().submit(StartActivityContinuation(
+    chat_id=helper_id, run_token=token, root_run_id=root,
+    source_work_id="owner-goal", activity_id=inner_id,
+  )).result(timeout=5)
+
+  assert isinstance(result, dict)
+  db.expire_all()
+  run = db.get(models.ChatRun, token)
+  assert (run.status, run.goal_id, run.goal_objective) == ("running", None, None)
+  assert run.activity_delivery_json == {
+    "delegation_ids": [inner_id], "source_work_id": "owner-goal",
+  }
+  assert delegations_mod.activity_continuation_delivery_source_work_id(
+    db, helper_id, token,
+  ) == "owner-goal"
+  assert delegations_mod.build_delegation_result_context(
+    db, helper_id, source_work_id="owner-goal",
+  ).delegation_ids == (inner_id,)
+  assert db.get(models.Delegation, inner_id).delivered_run_id is None
 
 
 def _seed_later_parent_turn(db, parent_id, run_id, *, provider="claude",
@@ -1540,6 +2137,165 @@ def test_activity_scope_keeps_goal_source_distinct_from_physical_root(db):
   assert delegations_mod.activity_continuation_delivery_source_work_id(
     db, parent_id, run_token,
   ) == "stable-goal-source"
+
+
+def _seed_nested_goal_wake(db, suffix, *, awaiting_answer=False):
+  """A coordinator Goal, its assigned helper, and that helper's sub-helper."""
+  goal_id = f"shared-goal-{suffix}"
+  coordinator = f"coordinator-{suffix}"
+  db.add(create_chat(id=coordinator, title="Coordinator", provider="claude"))
+  db.add(make_goal_run(
+    db, id=f"coordinator-run-{suffix}", root_run_id=f"coordinator-run-{suffix}",
+    chat_id=coordinator, status="completed", provider="claude",
+    goal_id=goal_id, goal_objective="Complete shared work",
+    goal_plan_json={"tasks": [
+      {"id": "assigned", "title": "Assigned branch", "status": "running",
+       "depends_on": []},
+      {"id": "subtask", "title": "Nested result", "status": "running",
+       "parent_id": "assigned", "depends_on": []},
+    ]},
+    started_at=now_naive_utc() - timedelta(minutes=2),
+  ))
+  parent_id, child_id, delegation_id = _seed_delegation(
+    db, suffix=suffix, result_blocks=[{"type": "text", "content": "violet"}],
+    parent_messages=[{"role": "user", "content": "Work on the assigned branch."}],
+  )
+  outer_parent, _outer_child, outer_id = _seed_delegation(
+    db, suffix=f"{suffix}-outer", parent_id=coordinator,
+    parent_root_id=f"coordinator-run-{suffix}", child_status=None,
+  )
+  assert outer_parent == coordinator
+  outer = db.get(models.Delegation, outer_id)
+  outer.child_chat_id = parent_id
+  outer.goal_id = goal_id
+  outer.goal_task_id = "assigned"
+  outer.app_id = None
+  inner = db.get(models.Delegation, delegation_id)
+  inner.goal_id = goal_id
+  inner.goal_task_id = "subtask"
+  inner.app_id = None
+  root = _seed_idle_parent_wake_root(db, delegation_id)
+  if awaiting_answer:
+    db.add(models.DelegationQuestion(
+      id=f"question-{suffix}", delegation_id=delegation_id,
+      child_chat_id=child_id, root_run_id=f"child-run-{suffix}",
+      asking_run_id=f"child-run-{suffix}",
+      answer_run_id=f"answer-run-{suffix}",
+      question="Which marker?", options_json=["violet", "amber"],
+    ))
+  db.commit()
+  return parent_id, child_id, delegation_id, outer_id, goal_id, root
+
+
+@pytest.mark.parametrize("awaiting_answer", [True, False], ids=["needs-input", "completed"])
+def test_nested_goal_parent_wake_keeps_foreign_goal_scoped_not_admitted(
+  db, awaiting_answer,
+):
+  from app.chat_writer import (
+    AdmitProviderExecution, Finalize, StartActivityContinuation,
+    StartContinuationAttached,
+  )
+  from app.goals import turn_goal_brief
+
+  suffix = f"nested-shared-{awaiting_answer}"
+  parent_id, _child_id, delegation_id, _outer_id, goal_id, root = (
+    _seed_nested_goal_wake(db, suffix, awaiting_answer=awaiting_answer)
+  )
+  row = db.get(models.Delegation, delegation_id)
+  assert derived_status(db, row, load_result=False)[0] == (
+    "needs_input" if awaiting_answer else "completed"
+  )
+  token = delegations_mod._activity_continuation_run_id(db, row)
+  cmd = StartActivityContinuation(
+    chat_id=parent_id, run_token=token, root_run_id=root,
+    source_work_id=goal_id, activity_id=delegation_id,
+  )
+  started = get_writer().submit(cmd).result(timeout=5)
+  assert "promoted" not in started
+  assert get_writer().submit(StartActivityContinuation(
+    chat_id=parent_id, run_token=token, root_run_id=root,
+    source_work_id=goal_id, activity_id=delegation_id,
+  )).result(timeout=5) == StartContinuationAttached()
+  db.expire_all()
+  run = db.get(models.ChatRun, token)
+  assert run.goal_id is None and run.goal_objective is None
+  assert run.root_run_id == root
+  assert run.activity_delivery_json == {
+    "delegation_ids": [delegation_id], "source_work_id": goal_id,
+  }
+  assert delegations_mod.activity_continuation_delivery_source_work_id(
+    db, parent_id, token,
+  ) == goal_id
+  brief = turn_goal_brief(db, parent_id, token, delegated=True)
+  assert '"focus":"assigned"' in brief
+  assert '"plan_task":"assigned"' in brief
+  assert '"depth":1' in brief
+  assert db.get(models.Delegation, delegation_id).delivered_run_id is None
+  assert db.query(models.ChatRun).filter_by(id=token).count() == 1
+
+  get_writer().submit(AdmitProviderExecution(
+    chat_id=parent_id, run_token=token,
+    activity_results=_current_result(db, delegation_id),
+  )).result(timeout=5)
+  terminal = Finalize(
+    chat_id=parent_id, run_token=token,
+    snapshot={"id": token, "role": "assistant", "blocks": [
+      {"type": "text", "content": "Result received."},
+    ]},
+    incorporate_activity_delivery=True,
+  )
+  assert get_writer().submit(terminal).result(timeout=5) is True
+  db.expire_all()
+  delivered = db.get(models.Delegation, delegation_id).delivered_run_id
+  assert delivered == f"child-run-{suffix}"
+  assert get_writer().submit(Finalize(
+    chat_id=terminal.chat_id, run_token=terminal.run_token,
+    snapshot=terminal.snapshot, incorporate_activity_delivery=True,
+  )).result(timeout=5) is True
+  db.expire_all()
+  assert db.get(models.Delegation, delegation_id).delivered_run_id == delivered
+
+
+@pytest.mark.parametrize("boundary", [
+  "stopped", "closed", "missing-goal", "foreign-assignment",
+])
+def test_nested_goal_parent_wake_refuses_closed_work_and_never_binds_unowned_goals(db, boundary):
+  from app.chat_writer import StartActivityContinuation, StartContinuationBlocked
+
+  suffix = f"nested-boundary-{boundary}"
+  parent_id, _child_id, delegation_id, outer_id, goal_id, root = (
+    _seed_nested_goal_wake(db, suffix)
+  )
+  if boundary == "stopped":
+    db.get(models.ChatRun, root).status = "stopped"
+  elif boundary == "closed":
+    db.get(models.ChatGoal, goal_id).status = "completed"
+  elif boundary == "missing-goal":
+    db.delete(db.get(models.ChatGoal, goal_id))
+  else:
+    db.get(models.Delegation, outer_id).goal_id = f"unrelated-{suffix}"
+  db.commit()
+  token = delegations_mod._activity_continuation_run_id(
+    db, db.get(models.Delegation, delegation_id),
+  )
+  result = get_writer().submit(StartActivityContinuation(
+    chat_id=parent_id, run_token=token, root_run_id=root,
+    source_work_id=goal_id, activity_id=delegation_id,
+  )).result(timeout=5)
+  if boundary in ("stopped", "closed"):
+    # The shared wake gate refuses these, so the owner's waiting view agrees.
+    assert result == StartContinuationBlocked({
+      "stopped": "parent_not_waiting", "closed": "goal_closed",
+    }[boundary])
+    db.expire_all()
+    assert db.get(models.ChatRun, token) is None
+    return
+  # A Goal that is gone or not this chain's never binds, but the result still
+  # reaches its parent: refusing here would strand a chat shown as waiting.
+  assert isinstance(result, dict)
+  db.expire_all()
+  run = db.get(models.ChatRun, token)
+  assert (run.status, run.goal_id, run.goal_objective) == ("running", None, None)
 
 
 def test_successful_finalize_consumes_exact_activity_once(db):
@@ -1777,6 +2533,12 @@ class _ActivityCheckpointProvider:
   def build_env(self, **_kwargs):
     return {}
 
+  def measured_run_accounting(self, cost_usd, usage):
+    return cost_usd, usage
+
+  def resolve_selection(self, model, effort):
+    return model, effort
+
 
 def _run_activity_checkpoint(
   db, monkeypatch, *, parent_id, root_run_id, delegation_id, response,
@@ -1847,7 +2609,7 @@ def _drive_parent_turn(
     }
 
   monkeypatch.setattr(
-    chat_mod, "get_provider", lambda _id: _ActivityCheckpointProvider(provider_id),
+    chat_mod, "registered_provider", lambda _id: _ActivityCheckpointProvider(provider_id),
   )
   monkeypatch.setattr(
     f"app.{provider_id}_sdk_runner.run_{provider_id}_sdk_turn", provider_turn,
@@ -1916,7 +2678,7 @@ def test_delegated_prompt_keeps_a_leading_goal_command_verbatim(db, monkeypatch)
     return None
 
   monkeypatch.setattr(
-    chat_mod, "get_provider", lambda _id: _ActivityCheckpointProvider("claude"),
+    chat_mod, "registered_provider", lambda _id: _ActivityCheckpointProvider("claude"),
   )
   # A helper's Claude turn may run in the parent's shared helper host; either
   # way the provider receives the same assembled prompt.
@@ -3422,3 +4184,468 @@ def test_a_wake_run_started_under_an_earlier_id_still_attaches(db):
     source_work_id="root-old-basis-orphan", activity_id=delegation_id,
   )).result(timeout=5)
   assert isinstance(attached, StartContinuationAttached)
+
+
+def test_delegation_capabilities_checks_provider_auth_off_the_event_loop(
+  client, auth, monkeypatch,
+):
+  """Möbius check_auth is a synchronous broker call (3 s timeout); a stalled
+  broker must not freeze every other request on the loop."""
+  import threading
+  from app import providers
+
+  loop_threads = []
+  auth_threads = []
+
+  async def fake_models(_data_dir):
+    loop_threads.append(threading.get_ident())
+    return {}
+
+  def check_auth(_self, _data_dir):
+    auth_threads.append(threading.get_ident())
+    return None
+
+  monkeypatch.setattr("app.routes.delegations.providers.list_models", fake_models)
+  # Patch the classes: undoing an instance patch leaves the bound original in
+  # the instance dict, which would shadow later class-level patches.
+  for provider in providers.PROVIDERS.values():
+    monkeypatch.setattr(type(provider), "check_auth", check_auth)
+  response = client.get("/api/delegations/capabilities", headers=auth)
+  assert response.status_code == 200, response.text
+  assert auth_threads and loop_threads
+  assert loop_threads[0] not in auth_threads
+
+
+def test_long_question_and_result_are_durable_but_automatic_notice_is_bounded(db):
+  from app.routes.delegations import DelegationQuestionAsk, DelegationSubmit
+  from app import delegations as delegations_mod
+  question = "Question detail " * 800
+  report = "Full report " * 800
+  assert DelegationQuestionAsk(question=question).question == question.strip()
+  assert DelegationSubmit(parent_chat_id="parent", task_key="report",
+                          prompt=report, provider="codex").prompt == report.strip()
+  _parent, _child, delegation_id = _seed_delegation(
+    db, suffix="full-result", result_blocks=[{"type": "text", "content": report}],
+  )
+  row = db.get(models.Delegation, delegation_id)
+  notice = delegations_mod._compose_wake_notice(
+    db, [row], delegations_mod.settled_result_run_ids(db, [row.id]),
+  )
+  assert report.strip() not in notice
+  assert '"result_truncated":true' in notice
+  assert report[:delegations_mod._WAKE_RESULT_MAX] in notice
+  assert "GET /api/delegations/<id>?include_history=true" in notice
+  payload = delegations_mod.serialize_delegation(db, row)
+  assert payload["result"] == report.strip()
+  assert "result_truncated" not in payload
+
+
+def test_helper_title_is_its_locked_chat_title_with_a_readable_fallback(
+  client, owner_token, db, monkeypatch,
+):
+  auth = {"Authorization": f"Bearer {owner_token}"}
+  parent_chat_id = _parent_with_run(client, owner_token, db)
+  starts = []
+
+  async def fake_start(**kwargs):
+    starts.append(kwargs)
+    return True
+
+  monkeypatch.setattr(
+    "app.routes.delegations.start_programmatic_chat_turn", fake_start,
+  )
+  body = {
+    "parent_chat_id": parent_chat_id, "task_key": "fix-tray.close_v2",
+    "prompt": "Fix the tray.", "provider": "codex", "scope": "write",
+    "title": "  Fixing the tray's\n closing conversation ",
+  }
+  created = client.post("/api/delegations", json=body, headers=auth)
+  assert created.status_code == 201, created.text
+  title = "Fixing the tray's closing conversation"
+  assert created.json()["title"] == title
+  row = db.get(models.Delegation, created.json()["id"])
+  child = db.get(models.Chat, row.child_chat_id)
+  assert (child.title, child.title_locked) == (title, True)
+
+  # The name is chosen at spawn: an attach, the first-message fallback and the
+  # helper's own chat checkpoint never rename it.
+  attached = client.post(
+    "/api/delegations", json={**body, "title": "Another"}, headers=auth,
+  )
+  assert attached.json()["attached"] is True
+  assert attached.json()["title"] == title
+  chat_writer._name_chat_from_first_message(child, "Fix the tray.")
+  assert not apply_generated_title(child, "A helper-chosen name")
+  assert helper_titles(db, [row]) == {row.id: title}
+
+  untitled = client.post("/api/delegations", json={
+    **body, "task_key": "audit-restart", "title": None,
+  }, headers=auth)
+  assert untitled.json()["title"] == "Audit restart"
+  listed = client.get(
+    f"/api/delegations?parent_chat_id={parent_chat_id}", headers=auth,
+  )
+  assert listed.status_code == 200, listed.text
+  assert {item["task_key"]: item["title"] for item in listed.json()["items"]} == {
+    "fix-tray.close_v2": title, "audit-restart": "Audit restart",
+  }
+
+  # A title is bounded by the chat title it is stored as: the longest one is
+  # kept whole, and a longer one is refused rather than cut.
+  longest = "T" * 256
+  bounded = client.post("/api/delegations", json={
+    **body, "task_key": "longest-title", "title": longest,
+  }, headers=auth)
+  assert bounded.status_code == 201, bounded.text
+  assert bounded.json()["title"] == longest
+  assert db.get(models.Chat, bounded.json()["child_chat_id"]).title == longest
+  refused = client.post("/api/delegations", json={
+    **body, "task_key": "too-long-title", "title": longest + "T",
+  }, headers=auth)
+  assert refused.status_code == 422
+  assert "256" in refused.text
+  assert db.query(models.Delegation).filter(
+    models.Delegation.task_key == "too-long-title",
+  ).count() == 0
+
+  # Helpers from before titles keep their generated chat name.
+  child.title = "Delegation · fix-tray.close_v2"
+  db.commit()
+  assert helper_titles(db, [row]) == {row.id: "Fix tray close v2"}
+
+
+def test_same_task_key_can_be_reused_by_a_new_goal_on_one_physical_run(db, chat):
+  run = make_goal_run(db, id="one-run", root_run_id="one-run",
+                      chat_id=chat.id, status="running", provider="codex",
+                      goal_id="goal-A")
+  db.add(run)
+  db.commit()
+  base = dict(app_id=None, parent_chat_id=chat.id,
+              parent_root_run_id="one-run", task_key="research",
+              prompt="Full task", provider="codex", model=None,
+              effort=None, cwd="/data")
+  a, attached = create_or_attach_delegation(db, DelegationIntent(**base, goal_id="goal-A"))
+  assert not attached and a.goal_id == "goal-A"
+  run.goal_id = "goal-B"
+  db.commit()
+  b, attached = create_or_attach_delegation(db, DelegationIntent(**base, goal_id="goal-B"))
+  assert not attached and b.id != a.id
+  assert b.parent_root_run_id == a.parent_root_run_id == "one-run"
+  assert delegation_source_work_id(a) == "goal-A"
+  assert delegation_source_work_id(b) == "goal-B"
+  assert [r.id for r in db.query(models.Delegation).filter(
+    delegation_source_work_filter("goal-A")
+  ).all()] == [a.id]
+  assert [item["id"] for item in own_helper_statuses(db, chat.id, "one-run")] == [b.id]
+  assert activity_continuation_delivery_source_work_id(
+    db, chat.id, "one-run",
+  ) == "goal-B"
+  for row in (a, b):
+    db.add(make_goal_run(db, id=f"child-{row.id}",
+      root_run_id=f"child-{row.id}", chat_id=row.child_chat_id,
+      status="completed", provider="codex"))
+  old_goal = db.get(models.ChatGoal, "goal-A")
+  old_goal.status = "completed"
+  old_goal.completion_run_id = "one-run"
+  db.commit()
+  from app import delegations as delegations_mod
+  assert [row.id for row in delegations_mod._wake_eligible_rows_for_parent(
+    db, chat.id, "goal-B",
+  )] == [b.id]
+  assert delegations_mod.parent_wake_blocker(
+    db, chat.id, "goal-A", "one-run",
+  )[0] == "goal_closed"
+
+
+def test_goal_helper_result_uses_current_attempt_and_attaches_earlier_helpers(db, chat):
+  from app import delegations as delegations_mod
+  from app.run_state import queued_continuation_root
+
+  db.add(make_goal_run(db, id="attempt-r1", root_run_id="attempt-r1",
+    chat_id=chat.id, status="completed", provider="codex", goal_id="goal-shared",
+    started_at=datetime(2026, 1, 1)))
+  db.commit()
+  base = dict(app_id=None, parent_chat_id=chat.id, goal_id="goal-shared",
+    prompt="Do the task", provider="codex", model=None, effort=None, cwd="/data")
+  d1, attached = create_or_attach_delegation(db, DelegationIntent(
+    **base, parent_root_run_id="attempt-r1", task_key="d1"))
+  assert not attached
+  db.add(make_goal_run(db, id="attempt-r2", root_run_id="attempt-r2",
+    chat_id=chat.id, status="running", provider="codex", goal_id="goal-shared",
+    started_at=datetime(2026, 1, 2)))
+  db.commit()
+  d2, attached = create_or_attach_delegation(db, DelegationIntent(
+    **base, parent_root_run_id="attempt-r2", task_key="d2"))
+  assert not attached
+  db.commit()
+
+  assert delegations_mod._parent_wake_continuation_root(
+    db, chat.id, "goal-shared") == "attempt-r2"
+  assert queued_continuation_root(db, chat.id, {
+    "kind": "delegation_result", "source_work_id": "goal-shared",
+  }) == "attempt-r2"
+  assert {item["id"] for item in own_helper_statuses(
+    db, chat.id, "attempt-r2")} == {d1.id, d2.id}
+  again, attached = create_or_attach_delegation(db, DelegationIntent(
+    **base, parent_root_run_id="attempt-r2", task_key="d2"))
+  assert attached and again.id == d2.id
+  earlier, attached = create_or_attach_delegation(db, DelegationIntent(
+    **base, parent_root_run_id="attempt-r2", task_key="d1"))
+  assert attached and earlier.id == d1.id
+
+
+def test_legacy_goal_root_resolves_its_completion_run_after_rebind(db):
+  from app import delegations as delegations_mod
+  parent_id, _child, delegation_id = _seed_delegation(
+    db, suffix="legacy-rebound", parent_root_id="goal-A",
+  )
+  db.add(make_goal_run(db, id="physical-A-then-B",
+    root_run_id="physical-A-then-B", chat_id=parent_id,
+    status="completed", provider="codex", goal_id="goal-B"))
+  db.add(models.ChatGoal(
+    id="goal-A", chat_id=parent_id, objective="Earlier task",
+    status="completed", completion_run_id="physical-A-then-B",
+  ))
+  db.commit()
+  assert delegations_mod._parent_wake_continuation_root(
+    db, parent_id, "goal-A",
+  ) == "physical-A-then-B"
+  assert delegations_mod.parent_wake_blocker(
+    db, parent_id, "goal-A", "physical-A-then-B",
+  )[0] == "goal_closed"
+
+
+# Helper results resume their source even when several helpers share it.
+# Regression: the shared resolver once demanded exactly one delegation per
+# source and crashed as soon as a parent had two helpers.
+
+def _shared_root_chat(db, chat_id):
+  db.add(models.Chat(id=chat_id, title=chat_id, legacy_messages=[]))
+
+
+def _shared_root_helper(db, helper_id, parent, root, goal=None):
+  from datetime import datetime
+  child = f"child-{helper_id}"
+  _shared_root_chat(db, child)
+  db.add(models.Delegation(id=helper_id, parent_chat_id=parent, parent_root_run_id=root,
+    goal_id=goal, task_key=helper_id, child_chat_id=child, provider="claude", scope="write",
+    cwd="/data", prompt_sha256="x" * 64, notify_parent_on_complete=True,
+    created_at=datetime(2026, 1, 1)))
+
+
+def test_helper_results_resume_a_plain_root_shared_by_several_helpers(db):
+  from datetime import datetime
+  from app.run_state import helper_result_continuation_root
+  _shared_root_chat(db, "p")
+  db.add(models.ChatRun(id="r1", chat_id="p", status="completed", provider="claude",
+    started_at=datetime(2026, 1, 1)))
+  _shared_root_helper(db, "d1", "p", "r1")
+  _shared_root_helper(db, "d2", "p", "r1")
+  db.commit()
+  assert helper_result_continuation_root(db, "p", "r1") == "r1"
+
+
+def test_helper_results_resume_an_inherited_goal_root_shared_by_several_helpers(db):
+  from datetime import datetime
+  from app.run_state import helper_result_continuation_root
+  _shared_root_chat(db, "h")
+  db.add(models.ChatRun(id="hr1", chat_id="h", status="completed", provider="claude",
+    started_at=datetime(2026, 1, 1)))
+  _shared_root_helper(db, "n1", "h", "hr1", goal="G")
+  _shared_root_helper(db, "n2", "h", "hr1", goal="G")
+  db.commit()
+  assert helper_result_continuation_root(db, "h", "G") == "hr1"
+
+
+def test_inherited_goal_helper_result_uses_latest_attempt_with_multiple_helpers(db):
+  from app.run_state import helper_result_continuation_root
+  _shared_root_chat(db, "nested")
+  db.add(models.ChatRun(id="nested-old", chat_id="nested", status="completed",
+    provider="claude", started_at=datetime(2026, 1, 1)))
+  db.add(models.ChatRun(id="nested-new", chat_id="nested", status="completed",
+    provider="claude", started_at=datetime(2026, 1, 2)))
+  _shared_root_helper(db, "old-1", "nested", "nested-old", goal="G")
+  _shared_root_helper(db, "old-2", "nested", "nested-old", goal="G")
+  _shared_root_helper(db, "new-1", "nested", "nested-new", goal="G")
+  _shared_root_helper(db, "new-2", "nested", "nested-new", goal="G")
+  db.commit()
+  assert helper_result_continuation_root(db, "nested", "G") == "nested-new"
+
+
+def test_parent_wake_plans_for_several_settled_goalless_helpers(db):
+  from datetime import datetime
+  from app.delegations import _plan_parent_wake
+  _shared_root_chat(db, "p2")
+  db.add(models.ChatRun(id="pr1", chat_id="p2", status="completed", provider="claude",
+    started_at=datetime(2026, 1, 1)))
+  for helper_id in ("e1", "e2"):
+    _shared_root_helper(db, helper_id, "p2", "pr1")
+    db.add(models.ChatRun(id=f"run-{helper_id}", chat_id=f"child-{helper_id}",
+      status="completed", provider="claude", started_at=datetime(2026, 1, 2)))
+  db.commit()
+  plan = _plan_parent_wake("p2", "pr1")
+  assert plan is not None and plan.root_run_id == "pr1"
+
+
+def test_queued_helper_result_resolves_a_root_shared_by_several_helpers(db):
+  from datetime import datetime
+  from app.continuations import DELEGATION_RESULT_MESSAGE_KIND
+  from app.run_state import queued_continuation_root
+  _shared_root_chat(db, "p3")
+  db.add(models.ChatRun(id="q1", chat_id="p3", status="running", provider="claude",
+    started_at=datetime(2026, 1, 1)))
+  _shared_root_helper(db, "f1", "p3", "q1")
+  _shared_root_helper(db, "f2", "p3", "q1")
+  db.commit()
+  queued = {"role": "user", "hidden": True, "kind": DELEGATION_RESULT_MESSAGE_KIND,
+            "source_work_id": "q1", "cid": "delegation-result:x", "content": "r"}
+  assert queued_continuation_root(db, "p3", queued) == "q1"
+
+
+def test_helper_retry_identity_is_owner_detail_only(client, owner_token, db):
+  """Recovery finds its delegation without exposing parent metadata to embeds."""
+  from app.routes.chats import _chat_detail_response
+
+  parent = create_chat(id="retry-identity-parent", title="Parent", messages=[])
+  child = create_chat(id="retry-identity-child", title="Helper", messages=[])
+  db.add_all([parent, child])
+  db.add(models.Delegation(
+    id="retry-identity-delegation", parent_chat_id=parent.id,
+    parent_root_run_id="retry-identity-root", task_key="retry-identity",
+    child_chat_id=child.id, provider="codex", scope="write", cwd="/data",
+    prompt_sha256=hashlib.sha256(b"retry identity").hexdigest(),
+  ))
+  db.commit()
+  headers = {"Authorization": f"Bearer {owner_token}"}
+  detail = client.get(f"/api/chats/{child.id}", headers=headers)
+  assert detail.status_code == 200, detail.text
+  assert detail.json()["helper_delegation_id"] == "retry-identity-delegation"
+  assert detail.json()["helper_parent_chat_id"] == parent.id
+  ordinary = client.get(f"/api/chats/{parent.id}", headers=headers)
+  assert ordinary.status_code == 200, ordinary.text
+  assert ordinary.json()["helper_delegation_id"] is None
+  assert ordinary.json()["helper_parent_chat_id"] is None
+  assert ordinary.json()["helper_status"] is None
+  embedded = _chat_detail_response(child, db=db, expose_session=False)
+  assert embedded["helper_delegation_id"] is None
+  assert embedded["helper_parent_chat_id"] is None
+  assert embedded["helper_status"] is None
+
+
+@pytest.mark.parametrize("child_status", ["running", "completed", "failed"])
+def test_helper_chat_detail_reports_the_parent_helper_read_status(
+  client, owner_token, db, child_status,
+):
+  """A helper chat's preview reads the status its parent's helper read reports."""
+  parent_id, child_id, delegation_id = _seed_delegation(
+    db, suffix=f"detail-status-{child_status}", child_status=child_status,
+  )
+  headers = {"Authorization": f"Bearer {owner_token}"}
+  detail = client.get(f"/api/chats/{child_id}?limit=20&compact=1", headers=headers)
+  helper = client.get(f"/api/chats/{parent_id}/helpers/{delegation_id}", headers=headers)
+  assert detail.status_code == 200, detail.text
+  assert helper.status_code == 200, helper.text
+  assert detail.json()["helper_status"] == helper.json()["status"]
+  assert detail.json()["helper_status"] is not None
+
+
+def test_nested_helper_detail_links_the_chat_its_refusal_names(
+  client, owner_token, db,
+):
+  """The recovery card's parent link is the send refusal's, not the raw parent."""
+  top_id, middle_id, _ = _seed_delegation(db, suffix="detail-link-top")
+  _, leaf_id, leaf_delegation = _seed_delegation(
+    db, suffix="detail-link-leaf", parent_id=middle_id,
+  )
+  headers = {"Authorization": f"Bearer {owner_token}"}
+  detail = client.get(f"/api/chats/{leaf_id}", headers=headers).json()
+  refusal = _direct_send(client, owner_token, leaf_id).json()["detail"]
+  assert detail["helper_delegation_id"] == leaf_delegation
+  assert detail["helper_parent_chat_id"] == top_id == refusal["parent_chat_id"]
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_footer_helper_union_counts_before_capping(db, monkeypatch, overlap):
+  from types import SimpleNamespace
+  from app import delegations
+
+  background = [SimpleNamespace(id=f"bg-{i}", task_key=f"Helper {i}",
+                                child_chat_id=f"child-{i}", provider="codex")
+                for i in range(20)]
+  monkeypatch.setattr(delegations, "_self_resuming_helper_rows",
+                      lambda *_: [(row, "running") for row in background])
+  monkeypatch.setattr(delegations, "_delegation_status_batch",
+                      lambda _db, rows, **_: ({row.id: "running" for row in rows}, {}))
+  nodes = [{"id": f"{'bg' if overlap else 'goal'}-{i}", "status": "running"}
+           for i in range(20)]
+  nodes[0]["children"] = [{"id": "nested", "status": "running"}]
+  nodes.append({"id": "settled", "status": "completed"})
+  goal = {"id": "goal", "status": "active", "plan": {"delegations": nodes}}
+  result = serialize_background_helpers(db, "parent", goal=goal)
+  assert result["count"] == 20  # Only background work owns automatic wake.
+  assert len(result["items"]) == 16
+  union = result["with_goal"]
+  assert union["goal_id"] == "goal"
+  assert union["count"] == (20 if overlap else 40)
+  assert len(union["items"]) == 16
+  assert len({row["id"] for row in union["items"]}) == 16
+  assert "with_goal" not in serialize_background_helpers(
+    db, "parent", goal={**goal, "status": "completed"},
+  )
+
+
+def test_footer_goal_helpers_do_not_invent_background_wake_ownership(db, monkeypatch):
+  from app import delegations
+
+  monkeypatch.setattr(delegations, "_self_resuming_helper_rows", lambda *_: [])
+  goal = {"id": "goal", "status": "paused", "plan": {"delegations": [
+    {"id": "direct", "task_key": "verify-build", "title": "Verify the build",
+     "helper_title": "Checking the release build", "status": "needs_input", "children": [
+      {"id": "nested", "status": "running"},
+    ]},
+    {"id": "settled", "status": "completed"},
+  ]}}
+  summary = serialize_background_helpers(db, "parent", goal=goal)
+  assert summary["count"] == 0
+  assert summary["items"] == []
+  assert summary["with_goal"]["count"] == 1
+  assert [row["id"] for row in summary["with_goal"]["items"]] == ["direct"]
+  # The tray names a Goal helper by its own title, not its plan task's.
+  assert summary["with_goal"]["items"][0]["title"] == "Checking the release build"
+
+
+@pytest.mark.parametrize("run_status,diagnostic,expected", [
+  ("failed", "DELEGATION_WRITE_REVIEW_REQUIRED: Review before replaying.", "needs_review"),
+  ("failed", "Ordinary failure.", "failed"),
+  ("completed", "", "completed"),
+])
+def test_footer_status_refines_failed_results_without_changing_wake_eligibility(
+  client, owner_token, db, run_status, diagnostic, expected,
+):
+  from app import delegations
+
+  parent, child, delegation = _seed_delegation(
+    db, suffix=f"footer-{expected}", child_status=run_status,
+    result_blocks=[{"type": "error", "message": diagnostic}] if diagnostic else [],
+  )
+  owed_before = delegations._self_resuming_helper_rows(db, {parent})
+  assert [row.id for row, _ in owed_before] == [delegation]
+  summary = serialize_background_helpers(db, parent)
+  assert summary["count"] == 1
+  assert summary["items"][0]["id"] == delegation
+  assert summary["items"][0]["status"] == expected
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" not in json.dumps(summary)
+  assert "Review before replaying." not in json.dumps(summary)
+  assert "Ordinary failure." not in json.dumps(summary)
+  assert [(row.id, status) for row, status in
+          delegations._self_resuming_helper_rows(db, {parent})] == [
+    (row.id, status) for row, status in owed_before
+  ]
+  headers = {"Authorization": f"Bearer {owner_token}"}
+  detail = client.get(f"/api/chats/{parent}", headers=headers)
+  assert detail.status_code == 200
+  assert detail.json()["background_helpers"] == summary
+  preview = client.get(f"/api/chats/{parent}/helpers/{delegation}", headers=headers)
+  assert preview.status_code == 200
+  assert preview.json()["status"] == expected
+  assert client.get(f"/api/chats/{child}/helpers/{delegation}", headers=headers).status_code == 404

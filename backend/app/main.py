@@ -36,9 +36,13 @@ from sqlalchemy import inspect as inspect_database
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from app.chat_logging import get_logger as get_chat_logger
+from app.chat_logging import (
+  get_logger as get_chat_logger,
+  install_platform_warning_log,
+)
 from app.config import get_settings
 from app.database import (
+  CHECKOUT_WARN_SECONDS,
   Base,
   IntegerOutOfRange,
   SessionLocal,
@@ -55,13 +59,16 @@ from app.frontend_assets import (
   live_frontend_dir,
   resolve_frontend_dir,
 )
+from app.managed_paths import SERVED_STATIC_DIR
 from app.memory_observability import record_memory_checkpoint
+from app.net_utils import rate_limit_client
 from app.runtime_provenance import (
   protected_runtime_status,
   served_runtime_status,
 )
 from app.response_policy import (
   chat_embed_csp,
+  APP_FRAME_DIRECT_ORIGINS_SCOPE_KEY,
   PLATFORM_CODE_SCOPE_KEY,
   PUBLISHED_SITE_CSP,
   absolute_csp_origin,
@@ -72,41 +79,62 @@ from app.response_policy import (
 )
 from app.storage_io import ParentIsFile, atomic_write
 from app.account_browser_access import SharedAccessError
-from app import activity, models
+from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
 # lifespan with try/except so a SyntaxError in either doesn't prevent
 # uvicorn boot. See the
 # wrapped imports in lifespan() below.
 from app.routes import (
   admin_router, agent_coordination_router, apps_router, app_services_router,
+  app_consent_router,
+  agent_gateway_router,
+  app_agent_router,
   app_tools_router,
   auth_router, browser_access_router,
   app_chat_router,
   chat_continuity_router, chat_embed_router, chat_logs_router, chat_router,
   chats_router, chats_stream_router,
   secure_inputs_router,
+  model_relay_router,
   connectors_router, connectors_public_router,
+  google_connection_router,
+  connector_confirmations_router,
   community_router,
   contribution_relay_router,
-  contribution_reviews_router,
+  contribution_reviews_router, owner_grants_router,
   chat_waits_router,
   debug_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
   reviewer_router,
   identity_router,
-  owner_approvals_router,
+  credits_router,
+  turn_end_router,
+  key_requests_router,
+  owner_input_requests_router,
   media_router,
   local_services_router, notifications_router, notify_router, proxy_router, push_router,
+  channels_router, location_router,
   screen_control_router,
+  shared_folders_router,
   public_apps_router,
   public_storage_router,
-  secrets_router, self_reminders_router, settings_router, skills_router,
+  self_reminders_router, settings_router, skills_router,
   client_error_router, client_signal_router, standalone_router, storage_router,
   theme_router, uploads_router, generated_files_router, platform_router,
   published_router,
   connect_router,
+  keys_router,
+  app_secrets_compat_router,
   projects_router,
   project_copies_router,
+  project_handle_invites_router,
+  project_clashes_router,
+  project_agent_router,
+  live_copy_source_router,
+  project_change_stream_router,
+  project_guest_chats_router,
+  live_copies_router,
+  connect_offers_router,
   shared_apps_router,
   router_import_failures,
 )
@@ -275,6 +303,7 @@ def _assert_provider_defaults(provider_names) -> None:
 @asynccontextmanager
 async def lifespan(app):
   _log = logging.getLogger(__name__)
+  install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
   # Before anything is spawned: no agent or tool may inherit server secrets.
   from app.config import withhold_server_secrets_from_children
@@ -283,6 +312,13 @@ async def lifespan(app):
   # behind are ended; their helpers' durable turns recover like any other.
   from app import helper_hosts
   helper_hosts.end_orphaned_hosts()
+  # A data volume that is already full gets its recovery reserve back
+  # before database initialization writes anything (see storage_guard).
+  from app.storage_guard import release_reserve_at_boot
+  try:
+    release_reserve_at_boot(settings.data_dir)
+  except Exception:
+    _log.warning("startup recovery-reserve check failed", exc_info=True)
   from app.startup import (
     StartupContext,
     run_startup_plan,
@@ -298,6 +334,10 @@ async def lifespan(app):
   )
   database_boot = await run_startup_plan(startup_context)
   _set_database_boot_state(database_boot)
+  if database_boot.serviceable:
+    # A database that failed its boot check is left untouched for Recovery.
+    from app.database import open_wal_anchor
+    open_wal_anchor()
   from app.runtime_supervisors import RuntimeSupervisors
   supervisors = RuntimeSupervisors(
     settings=settings,
@@ -310,6 +350,13 @@ async def lifespan(app):
   record_memory_checkpoint("startup_frontend_watcher_started")
   if database_boot.serviceable:
     await supervisors.start_database_services()
+    # Like cron mutation and restoration, the retry never runs in the test
+    # runtime, where it would reach other tests' HTTP doubles.
+    if (
+      startup_context.bootstrap_retry is not None
+      and os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
+    ):
+      supervisors.retry_bootstrap_apps(startup_context.bootstrap_retry)
     from app.saved_secure_inputs import recover_interrupted
     await recover_interrupted()
     from app.startup import _capture_platform_activation_snapshot
@@ -338,11 +385,16 @@ async def lifespan(app):
       setup_task.cancel()
       await asyncio.gather(setup_task, return_exceptions=True)
     record_memory_checkpoint("shutdown_begin")
-    try:
-      from app.public_app_transport import close_public_fetch_clients
-      await close_public_fetch_clients()
-    except Exception as exc:
-      _log.error("public fetch client shutdown failed: %s", exc, exc_info=True)
+    from app.public_app_transport import close_public_fetch_clients
+    from app.routes.proxy import close_proxy_clients
+    from app.routes.model_relay import close_model_relay_client
+    for close_clients in (
+      close_public_fetch_clients, close_proxy_clients, close_model_relay_client,
+    ):
+      try:
+        await close_clients()
+      except Exception as exc:
+        _log.error("outbound fetch client shutdown failed: %s", exc, exc_info=True)
     # Preserve the final partial request-error windows across graceful restarts.
     # This is one bounded batch append, not one write per response.
     activity.flush_request_errors()
@@ -366,22 +418,15 @@ async def lifespan(app):
       stop_writer()
     except Exception as exc:
       _log.error("chat writer stop failed: %s", exc, exc_info=True)
+    # Last database user out: closing the anchor lets SQLite checkpoint the
+    # log on the way down.
+    from app.database import close_wal_anchor
+    close_wal_anchor()
 
 settings = get_settings()
 
-def _real_peer_address(request: Request) -> str:
-  """Rate-limit key: actual TCP peer address, never X-Forwarded-For.
-
-  Port 8000 is only exposed inside the Docker network (not published to the
-  host), so the only peer that can reach it is Caddy. Trusting
-  X-Forwarded-For would let any client that injects that header bypass
-  per-IP limits; the real peer address is simpler and correct.
-  """
-  return request.client.host if request.client else "127.0.0.1"
-
-
 limiter = Limiter(
-  key_func=_real_peer_address, default_limits=["120/minute"]
+  key_func=rate_limit_client, default_limits=["120/minute"]
 )
 
 app = FastAPI(
@@ -390,6 +435,9 @@ app = FastAPI(
   version="0.1.0",
   lifespan=lifespan,
 )
+
+# Opt-in, off unless <data_dir>/tracing.json enables it; see app.tracing.
+tracing.configure(app, engine)
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
@@ -423,7 +471,7 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
 # but FastAPI buffers the WHOLE body for Pydantic-parsed endpoints (e.g. a
 # create with a huge jsx_source) before validation — an unbounded body there
 # could OOM the memory-tight host (Codex review round-9 #4, round-10 #5). The
-# cap sits ABOVE every legitimate route limit (storage 50 MB, uploads 20 MB) so
+# cap sits ABOVE legitimate route limits (including chat uploads at 50 MiB) so
 # it only ever stops abuse.
 _MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
 
@@ -583,15 +631,19 @@ def _chat_embed_csp_for_scope(scope) -> str:
 
 
 def _app_frame_csp_for_scope(scope) -> str:
-  """Let the loopback test harness exercise the real opaque app frame."""
+  """The opaque app frame's policy, widened only by that app's accepted
+  ``network.direct`` origins, which the frame route records in the scope.
+  Also lets the loopback test harness exercise the real opaque app frame."""
   delivery_origin = _loopback_delivery_origin(scope)
-  if delivery_origin is None:
+  direct_origins = tuple(scope.get(APP_FRAME_DIRECT_ORIGINS_SCOPE_KEY) or ())
+  if delivery_origin is None and not direct_origins:
     return _APP_FRAME_CSP
   return app_frame_csp(
     settings.frontend_origin,
     _SERVICE_GATEWAY_ORIGIN,
     _BROWSER_API_ORIGIN,
-    delivery_origin,
+    delivery_origin or "",
+    direct_origins,
   )
 
 # Published sites (`/sites/<token>/`) are public snapshots of the owner's own
@@ -695,7 +747,9 @@ class _SecurityHeadersMiddleware:
       elif chat_embed:
         csp = _chat_embed_csp_for_scope(scope)
       elif app_frame:
-        csp = _app_frame_csp_for_scope(scope)
+        # Decided when the response starts: the frame route names the app's
+        # accepted direct origins in the scope while it handles the request.
+        csp = None
       elif artifact_output:
         csp = _ARTIFACT_OUTPUT_CSP
       elif _APP_SERVICE_PATH.match(path):
@@ -718,9 +772,11 @@ class _SecurityHeadersMiddleware:
         if not service_surface:
           # Outside the namespace lanes, the handler that answered decides:
           # platform code runs as the shell, everything else is inert.
-          policy = csp or (
-            _SHELL_CSP if scope.get(PLATFORM_CODE_SCOPE_KEY)
-            else _INERT_CONTENT_CSP
+          policy = (
+            _app_frame_csp_for_scope(scope) if app_frame else csp or (
+              _SHELL_CSP if scope.get(PLATFORM_CODE_SCOPE_KEY)
+              else _INERT_CONTENT_CSP
+            )
           )
           headers.append((_CONTENT_SECURITY_POLICY, policy.encode("ascii")))
         message["headers"] = headers
@@ -742,6 +798,34 @@ class _SecurityHeadersMiddleware:
       raise
 
 
+class _RequestLabel:
+  """``METHOD /route/{template}`` for database holds, resolved lazily because
+  routing has not run when the request arrives.
+
+  Tasks the request starts inherit this label and can outlive it, so the
+  label settles to a string when the request ends and drops the scope (and
+  with it the request's headers).
+  """
+
+  __slots__ = ("_scope", "_text")
+
+  def __init__(self, scope):
+    self._scope = scope
+    self._text: str | None = None
+
+  def __call__(self) -> str:
+    # A task's hold can end on a worker thread while the request settles on
+    # the loop: read the scope once, since ``settle`` sets the text first.
+    scope = self._scope
+    if scope is None:
+      return self._text
+    return f'{scope.get("method", "?")} {activity.route_template(scope)}'
+
+  def settle(self) -> None:
+    self._text = self()
+    self._scope = None
+
+
 class _DatabaseRequestContextMiddleware:
   """Attributes connection checkout time to the owning HTTP request."""
 
@@ -751,16 +835,13 @@ class _DatabaseRequestContextMiddleware:
   async def __call__(self, scope, receive, send):
     if scope["type"] != "http":
       return await self.app(scope, receive, send)
-    label = f'{scope.get("method", "?")} {scope.get("path", "/")}'
+    label = _RequestLabel(scope)
     token = set_database_request_label(label)
     try:
       return await self.app(scope, receive, send)
     finally:
       reset_database_request_label(token)
-
-
-def _matched_route(scope) -> str:
-  return getattr(scope.get("route"), "path", None) or "<unmatched>"
+      label.settle()
 
 
 class _RequestErrorTelemetryMiddleware:
@@ -769,8 +850,8 @@ class _RequestErrorTelemetryMiddleware:
   Successful requests do no logging or aggregation. For failures, the activity
   module keeps bounded in-memory minute counters and writes compact summaries,
   so a retry loop remains observable without amplifying its CPU or disk cost.
-  FastAPI leaves the matched route template and path params in the ASGI scope;
-  those templates contain no user paths or query values.
+  The route template (``activity.route_template``) carries no user paths or
+  query values.
 
   Unhandled exceptions also leave their traceback in the chat log (uvicorn's
   own report reaches only the container's stdout), once per route and
@@ -813,12 +894,12 @@ class _RequestErrorTelemetryMiddleware:
     except Exception as exc:
       status = status or 500
       self._log_traceback(
-        f"{scope.get('method', '?')} {_matched_route(scope)}", exc,
+        f"{scope.get('method', '?')} {activity.route_template(scope)}", exc,
       )
       raise
     finally:
       if status is not None and status >= 400:
-        route = _matched_route(scope)
+        route = activity.route_template(scope)
         raw_app_id = (scope.get("path_params") or {}).get("app_id")
         try:
           app_id = int(raw_app_id) if raw_app_id is not None else None
@@ -910,8 +991,8 @@ app.add_middleware(
   # All sensitive endpoints are independently protected by JWT.
   allow_origins=[settings.frontend_origin, "null"],
   allow_credentials=False,
-  # HEAD is the documented app-secret presence check; an Authorization
-  # header makes the opaque frame preflight it like any other method.
+  # Apps borrow keys with any of these methods through /api/keys/use; an
+  # Authorization header makes the opaque frame preflight every one.
   allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   # The app runtime uses X-Mobius-Version to opt into ETag reads, then
   # If-Match / If-None-Match for conflict-safe writes. Sandboxed app frames
@@ -939,7 +1020,18 @@ app.add_middleware(
   ],
   # ETag is not CORS-safelisted. Expose it so getWithVersion() can actually
   # return the version token that the storage route intentionally emits.
-  expose_headers=["ETag", "X-Recovery-Notification-Id"],
+  # A key borrow (/api/keys/use) relays the site's download and rate-limit
+  # headers (routes/keys.py _RELAYED_RESPONSE_HEADERS; CORS has no prefixes,
+  # so each family member is named), X-Vault-Denied (the vault, not the site,
+  # refused the request) and X-Vault-Location (where a site's redirect points,
+  # never followed for the app).
+  expose_headers=[
+    "ETag", "X-Recovery-Notification-Id",
+    "Content-Disposition", "Retry-After",
+    "RateLimit", "RateLimit-Policy", "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
+    "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
+    "X-Vault-Denied", "X-Vault-Location",
+  ],
 )
 
 
@@ -990,7 +1082,67 @@ class _OpaqueOriginCorsMiddleware:
     return await self.app(scope, receive, send_wrapper)
 
 
+class _KeyUsePreflightMiddleware:
+  """Lets an app frame send the site's own headers through a key borrow.
+
+  A borrow (``/api/keys/use/...``) carries whatever headers the third-party
+  site needs (``Notion-Version``, ``anthropic-version``, a custom ``X-...``),
+  and a sandboxed frame preflights every one. CORSMiddleware allows only the
+  platform's fixed list, so those borrows would fail in the browser before
+  reaching the server. For a borrow's preflight from an allowed origin this
+  answers with exactly the token-shaped header names requested; the route
+  itself still drops Möbius credentials, routing and override headers before
+  anything leaves. Every other path keeps CORSMiddleware's fixed list.
+
+  Placed outside CORSMiddleware and inside _OpaqueOriginCorsMiddleware, which
+  rewrites the frame's ``null`` origin to ``*`` here too.
+  """
+
+  _PREFIX = b"/api/keys/use/"
+  _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+  _METHODS = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+
+  def __init__(self, app):
+    self.app = app
+
+  async def __call__(self, scope, receive, send):
+    if (
+      scope["type"] != "http" or scope["method"] != "OPTIONS"
+      or not (scope.get("raw_path") or scope["path"].encode()).startswith(self._PREFIX)
+    ):
+      return await self.app(scope, receive, send)
+    headers = {key: value.decode("latin-1") for key, value in scope.get("headers") or ()}
+    origin = headers.get(b"origin")
+    method = headers.get(b"access-control-request-method", "").upper()
+    requested = [
+      name.strip().lower()
+      for name in headers.get(b"access-control-request-headers", "").split(",") if name.strip()
+    ]
+    if (
+      origin not in (settings.frontend_origin, "null")
+      or method not in self._METHODS.split(", ")
+      or not all(self._TOKEN.fullmatch(name) for name in requested)
+    ):
+      return await self.app(scope, receive, send)
+    answer = [
+      (b"access-control-allow-origin", origin.encode("latin-1")),
+      (b"access-control-allow-methods", self._METHODS.encode()),
+      (b"access-control-max-age", b"600"),
+      (b"vary", b"Origin"),
+      (b"content-type", b"text/plain; charset=utf-8"),
+      (b"content-length", b"2"),
+    ]
+    if requested:
+      answer.append((b"access-control-allow-headers", ", ".join(requested).encode()))
+    await send({"type": "http.response.start", "status": 200, "headers": answer})
+    await send({"type": "http.response.body", "body": b"OK"})
+
+
+app.add_middleware(_KeyUsePreflightMiddleware)
 app.add_middleware(_OpaqueOriginCorsMiddleware)
+# A confined app agent's key reaches only its role's allow-list.
+from app.agent_roles import AgentKeyScope  # noqa: E402
+app.add_middleware(AgentKeyScope)
 
 # Security remains outside CORS and request-size enforcement so its headers
 # land on those generated responses. Request context is outermost so every
@@ -1004,15 +1156,28 @@ app.add_middleware(_DatabaseServiceabilityMiddleware)
 app.add_middleware(_SecurityHeadersMiddleware)
 app.add_middleware(_DatabaseRequestContextMiddleware)
 app.add_middleware(_RequestErrorTelemetryMiddleware)
+# Opt-in like tracing (tracing.json "stall_log"); outermost when on, so a
+# request's time to its response start includes every layer. A request is
+# late on the same measure as a long database hold.
+stall_recorder.install(app, request_seconds=CHECKOUT_WARN_SECONDS)
 
 # -- API routes --------------------------------------------------------
 app.include_router(auth_router)
 app.include_router(apps_router)
 app.include_router(app_services_router)
+app.include_router(app_consent_router)
 app.include_router(storage_router)
 app.include_router(fs_router)
 app.include_router(projects_router)
 app.include_router(project_copies_router)
+app.include_router(project_handle_invites_router)
+app.include_router(project_clashes_router)
+app.include_router(project_agent_router)
+app.include_router(live_copy_source_router)
+app.include_router(project_change_stream_router)
+app.include_router(project_guest_chats_router)
+app.include_router(live_copies_router)
+app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
 app.include_router(chat_continuity_router)
@@ -1020,23 +1185,34 @@ app.include_router(chat_embed_router)
 app.include_router(chats_router)
 app.include_router(chats_stream_router)
 app.include_router(secure_inputs_router)
+app.include_router(model_relay_router)
 app.include_router(agent_coordination_router)
 app.include_router(app_tools_router)
+app.include_router(agent_gateway_router)
+app.include_router(app_agent_router)
 app.include_router(delegations_router)
 app.include_router(chat_waits_router)
 app.include_router(goal_plans_router)
-app.include_router(owner_approvals_router)
+app.include_router(turn_end_router)
+app.include_router(key_requests_router)
+app.include_router(owner_input_requests_router)
 app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)
+app.include_router(google_connection_router)
+app.include_router(connector_confirmations_router)
 app.include_router(app_chat_router)
 app.include_router(notify_router)
 app.include_router(screen_control_router)
+app.include_router(shared_folders_router)
 app.include_router(proxy_router)
 app.include_router(public_storage_router)
 app.include_router(public_apps_router)
 app.include_router(local_services_router)
+app.include_router(location_router)
 app.include_router(connect_router)
+app.include_router(keys_router)
+app.include_router(app_secrets_compat_router)
 app.include_router(browser_access_router)
 app.include_router(client_error_router)
 app.include_router(client_signal_router)
@@ -1047,13 +1223,17 @@ app.include_router(platform_router)
 app.include_router(uploads_router)
 app.include_router(generated_files_router)
 app.include_router(media_router)
-app.include_router(secrets_router)
+# Before github_router: its /contributions/{app_id}/{record_id}/<action> paths would take
+# an owner action at /contributions/{app_id}/pulls/<action> as a record named "pulls".
+app.include_router(contribution_reviews_router)
+app.include_router(owner_grants_router)
 app.include_router(github_router)
 app.include_router(github_access_router)
 app.include_router(reviewer_router)
-app.include_router(contribution_reviews_router)
 app.include_router(identity_router)
+app.include_router(credits_router)
 app.include_router(push_router)
+app.include_router(channels_router)
 app.include_router(notifications_router)
 app.include_router(debug_router)
 app.include_router(theme_router)
@@ -1092,6 +1272,10 @@ def health(response: Response):
     # Served source can be newer than the running image. The account service
     # accepts this baked capability only when the marker belongs to this boot.
     "container_replacement_handoff": None,
+    # Where this instance sends people to sign in: public, and what the staging
+    # phone app checks before it opens a workspace. None with local sign-in or
+    # while a switch to the other launcher waits for its restart.
+    "issuer": launcher_side.published_issuer(),
   }
   from app.deployment_control import managed_cutover_ready
   from app.platform_update import BOOT_PROTOCOL, image_activates_updates
@@ -1201,8 +1385,9 @@ def ready_agent(response: Response):
 
   Basic `/api/ready` remains the container healthcheck so history can keep
   serving when agent work is resource-degraded. This public facet adds the
-  agent runtime's storage and memory prerequisites while returning stable codes
-  only; account state, exact capacity, paths, and writer details stay private.
+  agent runtime's storage, memory and process prerequisites while returning
+  stable codes only; account state, exact capacity, paths, and writer details
+  stay private.
   """
   response.headers["Cache-Control"] = "no-store"
   from app.agent_readiness import agent_readiness
@@ -1237,6 +1422,9 @@ def _served_platform_identity(
   out = {"serving_source": "unknown", "served_sha": None, "platform_sha": None,
          "platform_dirty": None, "applied_upstream_sha": None,
          "image_build_applied": False, "baked_sha": None}
+  image_build_sha = str(image_build_sha or "").strip().lower()
+  if not re.fullmatch(r"[0-9a-f]{40}", image_build_sha):
+    out["image_build_applied"] = None  # unstamped, as platform status reports
   try:
     sentinel = Path(
       os.environ.get("MOBIUS_SERVING_SOURCE_FILE", "/tmp/serving-source")
@@ -1275,12 +1463,6 @@ def _served_platform_identity(
         value = upstream.stdout.strip()
         if re.fullmatch(r"[0-9a-f]{40}", value):
           out["applied_upstream_sha"] = value
-          normalized_build = str(image_build_sha or "").strip().lower()
-          if re.fullmatch(r"[0-9a-f]{40}", normalized_build):
-            contains_build = _git(
-              "merge-base", "--is-ancestor", normalized_build, value,
-            )
-            out["image_build_applied"] = contains_build.returncode == 0
       # dirty filters .baked-sha churn + untracked dotfiles, mirroring step-3b.
       st = _git("-c", "core.fileMode=false", "status", "--porcelain")
       if st.returncode == 0:
@@ -1288,6 +1470,11 @@ def _served_platform_identity(
                  if ln.strip() and not ln.rstrip().endswith(".baked-sha")
                  and not ln.startswith("?? .")]
         out["platform_dirty"] = bool(dirty)
+      from app.platform_update import serves_image_release
+
+      out["image_build_applied"] = serves_image_release(
+        repo, out["served_sha"], image_build_sha,
+      )
     except Exception:
       pass
   return out
@@ -1474,16 +1661,29 @@ def _resolve_asset_file(asset_path: str) -> Path | None:
     pass
   roots.append(_baked_dir / "assets")  # per-request corruption/boot floor
   for root in roots:
-    try:
-      root_r = root.resolve()
-      target = (root_r / asset_path).resolve()
-    except OSError:
-      continue
-    if target == root_r or root_r not in target.parents:
-      continue  # the dir itself, or a `..` traversal escaping the root
-    if target.is_file():
+    target = _contained_file(root, asset_path)
+    if target is not None:
       return target
   return None
+
+
+def _contained_file(root: Path, rel_path: str) -> Path | None:
+  """Return the existing file ``rel_path`` names strictly inside ``root``.
+
+  Every public static lookup joins a request-controlled path to a directory,
+  and Starlette has already percent-decoded it (``..%2f`` arrives as ``../``).
+  Resolving both sides and requiring ``root`` as an ancestor is what keeps an
+  unauthenticated request from reading arbitrary files such as the signing key.
+  The directory itself, an escape, and a miss all return None.
+  """
+  try:
+    root_r = root.resolve()
+    target = (root_r / rel_path).resolve()
+  except (OSError, ValueError):
+    return None
+  if target == root_r or root_r not in target.parents:
+    return None
+  return target if target.is_file() else None
 
 
 # Root-served worker scripts: `sw.js` caches the shell, `sw-push.js` owns Web
@@ -1724,7 +1924,7 @@ def _serve_app_static_asset(
   if not source_dir:
     raise HTTPException(status_code=404, detail="Not found.")
 
-  root = (Path(source_dir) / "static").resolve()
+  root = (Path(source_dir) / SERVED_STATIC_DIR).resolve()
   try:
     target = (root / (asset_path or "index.html")).resolve()
   except OSError:
@@ -1936,16 +2136,14 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
         headers={"Cache-Control": "no-cache, must-revalidate"},
       )
 
-    file = static_dir / path
-    if not file.is_file() and static_dir != _baked_dir and path != "index.html":
+    file = _contained_file(static_dir, path)
+    if file is None and static_dir != _baked_dir and path != "index.html":
       # A complete live build can still omit an image-installed vendor asset,
       # or a new public file until that build refreshes. Pick the baked copy
       # before response policy so executable fallbacks cannot bypass the cache
       # and Range invariants enforced below.
-      baked = _baked_dir / path
-      if baked.is_file():
-        file = baked
-    if file.is_file() and path != "index.html":
+      file = _contained_file(_baked_dir, path)
+    if file is not None and path != "index.html":
       # The service worker MUST be served with `Cache-Control:
       # no-cache` so the browser revalidates it on every page load.
       # Without this header the browser caches sw.js by HTTP

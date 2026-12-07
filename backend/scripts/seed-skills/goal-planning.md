@@ -1,20 +1,23 @@
 # Goal planning
 
 Finish the read before material work on a new or resumed Goal. Bounded one-turn
-work stays standard. Only the owner promotes; honor opt-outs.
+work stays standard. Coordinators promote; delegated helpers never promote.
+Honor owner opt-outs.
 
 ## The execution loop — read this first
 
 A Goal is durable intent; execution attempts are separate. Resume its saved
 record after interruption instead of replacing unfinished scope.
 
-1. Promote, then record a small nested route. Parents verify; leaves work.
+1. As coordinator, promote and record a small nested route. Parents verify;
+   leaves work.
 2. Run ready independent sibling leaves concurrently only when authorized and
-   isolation avoids repeated input. Parallelism itself is not the saving.
+   isolation avoids repeated input. Parallelism itself is not the saving. A
+   helper files under the single running task; with several running, pass
+   `spawn_agent` its `plan_task`.
 3. Serialize dependencies, shared writes, plan revisions, and final integration.
 4. Add discoveries beneath their owner; preserve unfinished siblings.
-5. Work in-run. After verifying the outcome, call `update_goal` with
-   `complete`.
+5. Work in-run. After verifying the outcome, call `update_goal(complete: true)`.
 
 ## Route and promote
 
@@ -23,9 +26,9 @@ discovery, parallel work, long operations, or restart risk and work can begin
 now. This is judgment, not a keyword trigger. Recheck after owner choices,
 implementation approval, or expanded scope.
 
-Use the first-class `promote_goal` tool. The helper is resilience, not an
-equivalent convenience path: use it only when the tool is absent or an attempted
-tool call returns a failure:
+Use the first-class `promote_goal(objective: "...", tasks: [...])` tool.
+Use the script only when the tool is absent. A refusal is an answer; do not
+retry it through the script:
 
 ```bash
 python3 /data/platform/backend/scripts/mobius_control_mcp.py call promote_goal --args-json '{"objective":"Outcome and completion condition"}'
@@ -40,7 +43,10 @@ completion conditions in the checklist; keep the full requested outcome.
 
 Successful completion is a signal, `complete: true`, not another summary to
 write. Verify first; keep useful evidence in task results or the chat
-checkpoint rather than repeating it at completion. Communicate the outcome
+checkpoint rather than repeating it at completion. Save that chat checkpoint
+**before** calling `update_goal(complete: true)`: completing can end the run's
+claim to be the live turn, and a checkpoint attempted afterwards may be
+refused as stale. Communicate the outcome
 once in your normal visible reply, including consequential limitations or
 next actions; do not leave them only inside record details. Non-success
 outcomes and deferrals still need their specific explanations.
@@ -58,10 +64,14 @@ the fields you give, a new id adds a task. Finish one task and start the next
 in the same call — `[{id: "inspect", status: "completed", result: "..."},
 {id: "build", status: "running"}]`. Each call returns the revision and the
 running and ready tasks, so there is no separate read. With no arguments it
-returns the full plan.
+returns the full plan: that is your overview. Your turn's brief shows other
+tasks as id, title and status with `has_result`/`has_note` flags;
+`read_goal(task=<id>)` expands any one task in full, with its ancestors'
+constraints, children and prerequisite results. A helper's brief is its own
+branch, and `read_goal` with no task re-reads it.
 
-Statuses are pending, running, completed, blocked, failed, and cancelled; a
-note or result holds up to 1000 characters. Work deepest leaves.
+Statuses are pending, running, completed, blocked, failed, and cancelled.
+Keep evidence in notes and results. Work deepest leaves.
 Children inherit ancestor dependencies and make a parent **Ready to verify**,
 not complete. Verify upward; cancelled prerequisites are settled. Plans may
 change; outcomes may not. Settled tasks do not close the Goal. To work on a
@@ -74,39 +84,79 @@ refused, preserve the Goal rather than minting a replacement. An unrelated
 follow-up must remain separate. Terminal outcomes cannot reopen. A legacy interruption without recorded intent
 is unknown, not evidence that the owner paused the work.
 
+After promoting or attaching, re-claim this chat's earlier-turn action with
+`claim_agent_work` and the exact same work key; older claims are not adopted automatically.
+
 ### Responsibility, handoffs and outcomes
 
 Work in-run; turns are not a budget. An unfinished Goal remains your
 responsibility until a truthful outcome or real handoff. Do not end merely to
 refresh context, select the next task, or ask the owner to discover Unpause.
 
+Waiting for an event and deliberately pausing work are different decisions.
+Finish independent authorized work, then register the exact handoff below.
+A blocked task or a promise to resume is not registration. `update_goal(defer)`
+means a manual hold with **no automatic continuation** until a later owner
+request; do not use it to mean “continue after this dependency is ready.”
+
+- **Owner decision:** a request holds only the tasks named in its `blocks`;
+  keep working the other branches, and do not hold questions back until
+  nothing else can proceed. A task named there cannot be completed while its
+  request is open, so the Goal cannot be completed while such a request is
+  open; a request that names no task of this Goal (an offer at a handoff, or
+  only `blocks.work`) does not hold completion, and an open approval's claim
+  stays held for its answer after the Goal completes.
+  The answer resumes the same Goal. An answer covering only some requests
+  leaves the rest open; keep going with what it unblocked.
+- **Platform restart:** record `owner_input` with `kind: "restart"` as
+  `platform-maintenance.md` describes; do not substitute a generic question or
+  hold.
 - **Owner action:** give concrete instructions, explain the dependency, then
-  save a question or approval card as your last action. Its answer resumes
-  the same work. For a task the owner must perform elsewhere, choices such as
+  record a question or approval request naming the work it blocks. Its answer
+  resumes the same work. For a task the owner must perform elsewhere, choices such as
   **Done — verify and continue** and **I need help** make it actionable. A
-  `blocked` task only records the gate; it is not a handoff. Do not offer
-  `on_answer: "close"` for routine Goal blockers: that explicit no-reply choice
-  pauses the card's Goal by owner choice, rather than continuing its work.
+  `blocked` task only records the gate; it is not a handoff.
 - **External work:** a durable Wait (read `waiting.md`) or a wake-enabled helper
   owns automatic continuation only when its actual condition/result can wake
-  this chat. Never promise a wake for an unarmed condition or manual hold.
+  this chat; keep the Goal open for it and add no second Wait or hold on top.
+  Never promise a wake for an unarmed condition or manual hold.
+- **Another chat's decision:** finish independent work, then use
+  `wait_for_decision(chat_id: "SOURCE_CHAT", question_id: "EXACT_ID")` on its
+  already-shown question or approval request (or saved card). This is a real handoff for your exact open
+  Goal, not polling owner action. Never duplicate the card, poll its transcript,
+  or ask its agent to interrupt you. Results are facts, not transferred approval;
+  held Goals keep them without reopening. A barring Restart or sealed-input
+  card from an earlier release is not followable. Helpers report the
+  dependency upward.
+- **Another chat's claimed work:** if `claim_agent_work` or an approval attempt
+  returns `held_by_peer`, follow that exact claim only when the response confirms
+  this Goal's dependency was created. Then the owning chat's completion or
+  release can resume this Goal; do not poll or ask its agent for an interrupt.
+  A claim follows one shared action, not the other chat's entire Goal. If no
+  dependency was created, report the blocker rather than promising an automatic
+  continuation. A missing or failed source needs manual recovery, not a claim
+  that healthy work is under way.
 - **Deferred work:** an answered **Not now** defers that step, not every other
   authorized task. Record its reason, then continue independent work without
-  retrying the declined action. When nothing useful can proceed, call
-  `update_goal(defer: 'What was deferred and why', tasks: [...])` and end normally.
+  retrying the declined action. When nothing independent remains, that Not now
+  is the owner's choice of a manual hold, not a wait for an event above: call
+  `update_goal(defer: 'What is on manual hold and why', tasks: [...])`
+  and end normally, without asking again.
   This records **On hold**, preserves the original outcome and checklist, and
   releases this Goal's claims without calling them completed. It does not stop
-  your reply or require another question. Resolve existing helpers, questions
-  and undelivered Waits before holding; do not abandon a real handoff. A later
+  your reply or require another question. Resolve existing helpers, open owner
+  requests and undelivered Waits before holding; do not abandon a real handoff. A later
   explicit owner continuation resumes the same Goal. Never use deferral to
   conceal a crash, claim completion, or decide on the owner's behalf to stop.
-- **Completed:** verify the original promised outcome. Update obsolete internal
-  steps explicitly with a reason, without cancelling unmet requirements to
-  fake success. Call `update_goal` with `complete: true`, plus
-  final `tasks` edits and `finished_claims` for exact actions performed.
+- **Completed:** verify the original promised outcome: reconcile the owner's
+  original request against the checklist, which can omit work. Update obsolete
+  internal steps explicitly with a reason, without cancelling unmet requirements
+  to fake success. Call `update_goal(complete: true, finished_claims: ["WORK_KEY"])`
+  with only held work keys for exact actions performed; include final `tasks`
+  edits if needed.
 - **Cannot complete:** when the original outcome is genuinely unreachable,
   explain the obstacle, what you tried, partial results and what is missing.
-  First seek an actionable owner choice on a saved card—access, a feasible
+  First seek an actionable owner choice as an owner request—access, a feasible
   alternative, accepting the limitation, or calling off the work. Keep the
   Goal open while that decision is outstanding. A temporary approval gate or
   outage is not capitulation. After that choice, record `cannot_complete:
@@ -121,16 +171,37 @@ saved. No outcome closes while helpers are active; non-success outcomes retain
 explicit unmet-task reasons rather than converting them to green. A settled
 checklist alone does not close the Goal.
 
-A clean execution accidentally ending without an outcome/card/registered wake/explicit hold
-gets one targeted settlement continuation in the existing runner. It must not
-redo verified work, invent questions, narrow scope or burn unlimited turns. If
-that pass also fails to hand off or settle, a visible technical recovery
-failure preserves the Goal; it is not **Cannot complete**. Resource/restart
-recovery retains this bound. Stop and arbitrary process crashes never grant
-automatic continuation; the owner's deliberate Resume can recover execution.
+A clean execution accidentally ending without an outcome, open owner request,
+registered wake, or explicit hold gets one targeted settlement continuation in the
+existing runner. It must not redo verified work, invent questions, narrow
+scope, or burn unlimited turns. If that pass also fails to hand off or settle,
+a visible technical recovery failure preserves the Goal; it is not **Cannot
+complete**. Resource and restart recovery retain this bound. Continue
+interrupted work when the owner asks or the platform sends an authorized
+continuation. Stop, owner holds, and arbitrary crashes never grant automatic
+continuation.
 
 Never settle a Goal by stopping the chat: that presses this chat's own Stop,
 ends your run at once and cuts off anything after it. Stop remains a
 recoverable interruption, distinct from owner cancellation of the outcome.
 Only when the owner explicitly asks you to stop, summarize, then honor it last with
 `mapi -X POST /api/chat/stop -d "{\"chat_id\":\"$CHAT_ID\"}"`.
+
+## One shared nested checklist
+
+A Goal plan describes work, not agents or execution attempts. Create a task for a
+meaningful outcome; several reviewers or retries may work on the same task.
+Helpers assigned to a task can use `update_goal_tasks(tasks=[...])` to add and
+update substeps within that branch, then file children under those steps with
+`spawn_agent(plan_task=...)`. Prefix new task ids with the branch id to avoid
+collisions. Helpers without a filed assignment have no checklist-write scope.
+
+No plan-approval exchange is needed. Batch related checklist updates; they
+update the shared state and UI without waking the parent. Send messages only
+when a decision, blocker, finding or result changes another agent's work. Read
+task details on demand instead of copying full plans into prompts or messages.
+
+The assigning parent accepts its helper's boundary task after reviewing the
+normal final report; the helper leaves that task unfinished, but may verify and
+complete work beneath it. Only the coordinator settles the overall Goal. This
+reuses ordinary result delivery, not another approval protocol.

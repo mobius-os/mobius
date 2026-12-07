@@ -7,7 +7,7 @@ test('app host requests expose only the reviewed navigation contract', () => {
   assert.deepEqual(appHostRequest({
     type: 'moebius:new-chat', draft: 'hello', autoSend: 1, secret: 'drop-me',
   }), {
-    type: 'moebius:new-chat', draft: 'hello', autoSend: false,
+    type: 'moebius:new-chat', draft: 'hello',
   })
   assert.deepEqual(appHostRequest({
     type: 'moebius:open-app', appId: 'atlas', intent: 'setup', extra: true,
@@ -16,6 +16,17 @@ test('app host requests expose only the reviewed navigation contract', () => {
   })
   assert.equal(appHostRequest({ type: 'moebius:open-chat', chatId: '' }), null)
   assert.equal(appHostRequest({ type: 'unexpected', appId: 1 }), null)
+})
+
+test('an app cannot open a chat whose id is not one path segment', () => {
+  // The id is later fetched as /api/chats/<id>; `../` would reach app storage.
+  const chatId = 'x/media/a/../../../../storage/apps/7/fake-chat.json?'
+  assert.equal(appHostRequest({ type: 'moebius:open-chat', chatId }), null)
+  assert.equal(appHostRequest({
+    type: 'moebius:open-existing-chat', chatId, requestId: 'open-chat:abc:1',
+  }), null)
+  assert.equal(appHostRequest({ type: 'moebius:open-chat', chatId: 'a b' }), null)
+  assert.equal(appHostRequest({ type: 'moebius:open-chat', chatId: 'chat-1' })?.chatId, 'chat-1')
 })
 
 test('project host requests retain only the correlated, bounded contract', () => {
@@ -81,4 +92,25 @@ test('source import requests retain only the bounded source identity, never a ch
   assert.equal(result.kind, undefined)
   assert.equal(result.token, undefined)
   assert.equal(appHostRequest({ type: 'moebius:projects', requestId: 'projects:abc:2', action: 'import-sources' }).action, 'import-sources')
+})
+
+test('an app new-chat request never asks the host to submit its text', () => {
+  // The owner's composer Send is the only approval of app-chosen text; no
+  // frame flag, click, or activation signal turns the draft into a sent turn.
+  assert.deepEqual(appHostRequest({
+    type: 'moebius:new-chat', draft: 'run this', autoSend: true,
+  }), { type: 'moebius:new-chat', draft: 'run this' })
+})
+
+test('open-existing-chat needs a correlated request and drops every other field', () => {
+  const base = { type: 'moebius:open-existing-chat', chatId: 'source', draft: 'App draft' }
+  for (const requestId of [undefined, 1, 'bad', 'open-chat:a:b\n', 'projects:a:b']) {
+    assert.equal(appHostRequest({ ...base, requestId }), null)
+  }
+  assert.deepEqual(appHostRequest({ ...base, requestId: 'open-chat:a:b', autoSend: true, action: 'resume' }), {
+    type: 'moebius:open-chat', chatId: 'source', requireExisting: true, requestId: 'open-chat:a:b', draft: 'App draft',
+  })
+  assert.deepEqual(appHostRequest({ type: 'moebius:open-chat', chatId: 'source', requireExisting: true, requestId: 'open-chat:a:b' }), {
+    type: 'moebius:open-chat', chatId: 'source', draft: '',
+  }, 'only the distinct wire type is strict')
 })

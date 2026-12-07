@@ -6,6 +6,8 @@ import stat
 
 import pytest
 
+from app.chat_writer import create_chat
+
 from app import claude_helper_host as claude_host
 from app import helper_hosts
 from app.provider_errors import ProviderErrorKind, classify_provider_error
@@ -23,10 +25,14 @@ def test_turn_identity_never_lives_in_the_shared_host_environment():
     "MOBIUS_RUN_MARKER": "m1",
     "TMPDIR": "/data/agent-scratch/chat-1",
     "VIEWPORT_WIDTH": "1200",
+    # Derived from the viewport width, so it varies per turn like the width.
+    "AGENT_BROWSER_EXECUTABLE_PATH": "/scripts/chrome-desktop-pointer.sh",
+    "MOBIUS_SCREENSHOT_REAL_BROWSER": "/opt/chrome",
   })
   assert host == {"PATH": "/usr/bin", "CODEX_HOME": "/data/cli-auth/codex"}
   assert set(turn) == {
     "AGENT_TOKEN", "CHAT_ID", "MOBIUS_RUN_MARKER", "TMPDIR", "VIEWPORT_WIDTH",
+    "AGENT_BROWSER_EXECUTABLE_PATH", "MOBIUS_SCREENSHOT_REAL_BROWSER",
   }
 
 
@@ -141,6 +147,100 @@ def test_an_idle_host_closes_and_a_dead_one_is_replaced(monkeypatch):
   assert third is not second
 
 
+def test_a_cancelled_lease_finishes_closing_the_old_host_under_its_lock(monkeypatch):
+  """A new host for the conversation never starts beside a half-closed one."""
+  monkeypatch.setattr(helper_hosts, "HOST_IDLE_SECONDS", 60)
+  manager = helper_hosts.HostManager()
+  replacements = []
+
+  async def scenario():
+    closing, finish = asyncio.Event(), asyncio.Event()
+
+    class SlowClose(_FakeHost):
+      async def close(self):
+        closing.set()
+        await finish.wait()
+        await super().close()
+
+    async with manager.lease(_key(), lambda: SlowClose(_key())) as dead:
+      dead._closed = True  # the provider process died
+
+    async def lease_again():
+      async with manager.lease(
+        _key(), lambda: replacements.append(1) or _FakeHost(_key()),
+      ):
+        pass
+
+    task = asyncio.create_task(lease_again())
+    await closing.wait()
+    for _ in range(2):
+      task.cancel()
+      await asyncio.sleep(0.01)
+      assert not task.done() and manager._lock(_key()).locked()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+      await task
+    assert dead.closed and not manager._lock(_key()).locked()
+    await manager.close_all()
+
+  asyncio.run(scenario())
+  assert not replacements  # No new host started after the cancel.
+
+
+def test_a_codex_host_cancelled_while_starting_ends_its_process_group_under_the_lock(
+  monkeypatch,
+):
+  """A second cancel during start's own close never releases the lease lock."""
+  from types import SimpleNamespace
+
+  from app import codex_sdk_runner, process_groups
+  from tests.cancel_helpers import BlockedWorker
+
+  manager = helper_hosts.HostManager()
+  killed = []
+  worker = BlockedWorker(wraps=lambda pgid, **_: killed.append(pgid))
+  monkeypatch.setattr(process_groups, "terminate_process_group", worker)
+  monkeypatch.setattr(
+    codex_sdk_runner, "_install_codex_call_executor", lambda *a: None,
+  )
+  monkeypatch.setattr(codex_sdk_runner, "_codex_process_group_id", lambda c: 4242)
+
+  async def entered_then_cancelled(context):
+    return SimpleNamespace(), asyncio.CancelledError("cancelled while starting")
+
+  monkeypatch.setattr(
+    codex_sdk_runner, "_enter_codex_context_owned", entered_then_cancelled,
+  )
+
+  class _Context:
+    async def __aexit__(self, *exc):
+      return None
+
+  sdk = {"AsyncCodex": lambda config: _Context()}
+
+  async def scenario():
+    async def lease():
+      async with manager.lease(
+        _key(), lambda: helper_hosts.CodexHelperHost(_key(), sdk=sdk, config=None),
+      ):
+        raise AssertionError("a cancelled start must not lease its host")
+
+    task = asyncio.create_task(lease())
+    assert await asyncio.to_thread(worker.entered.wait, 5)
+    for _ in range(2):
+      task.cancel()
+      await asyncio.sleep(0.02)
+      assert not task.done() and manager._lock(_key()).locked()
+    worker.release.set()
+    with pytest.raises(asyncio.CancelledError):
+      await task
+    assert worker.exited.is_set() and not manager._lock(_key()).locked()
+    assert manager.live_hosts() == []
+
+  asyncio.run(scenario())
+  assert killed == [4242]
+
+
 def test_host_digest_separates_parents_and_setups_without_changing_write_identity():
   assert _key("a").digest != _key("b").digest
   assert helper_hosts.HostKey("a", "codex", "/data", "other-setup").digest != _key("a").digest
@@ -196,6 +296,7 @@ def test_dispatcher_launches_only_registered_specs_verbatim(tmp_path):
 def test_helper_calls_carry_their_own_identity_and_block_native_fanout(tmp_path):
   host = _claude_host(tmp_path)
   writer = _turn(tmp_path, dispatch_id="dw")
+  writer.started.set()
   host._turn_by_agent.update({"agent-w": writer})
 
   def call(agent, name, tool_input):
@@ -240,41 +341,23 @@ def test_a_resumed_helper_reports_to_its_current_follow_up_turn(tmp_path):
   assert host._turn_for_parent("toolu_launch") is follow_up
 
 
-def test_a_dispatcher_that_answers_without_the_call_is_asked_again(tmp_path):
-  """Seen live after a restart: the dispatcher replied "OK" without calling,
-  so the resumed helper waited out 90 s and was rebuilt from its history. The
-  host asks again at once, and each dispatch is used once, so a late original
-  call and the repeated one can never launch two helpers."""
+def test_dispatcher_reply_without_the_call_fails_once_without_retry(tmp_path, monkeypatch):
   host = _claude_host(tmp_path)
-  queries: list[str] = []
-  decisions: list[str] = []
-
-  class _ForgetfulDispatcher:
+  queries = []
+  class ForgetfulDispatcher:
     async def query(self, line):
       queries.append(line)
-      if len(queries) == 1:
-        host._dispatcher_replied()  # "OK", and no call
-        return
-      dispatch_id = line.split()[1]
-      for tool_use_id in ("toolu_late", "toolu_again"):
-        decision = await host.pre_tool_use(
-          {"tool_name": "Agent", "tool_input": {"description": dispatch_id}},
-          tool_use_id, None,
-        )
-        decisions.append(decision["hookSpecificOutput"]["permissionDecision"])
-      host._on_task_started(_Started("agent-1", "toolu_late"))
+      from claude_agent_sdk.types import UserMessage
+      host._on_dispatcher_user_message(UserMessage(content=line, origin=None))
       host._dispatcher_replied()
-      asyncio.get_running_loop().call_soon(turn.finish, "completed")
-
-  host._client = _ForgetfulDispatcher()
+  host._client = ForgetfulDispatcher()
   turn = _turn(tmp_path)
   asyncio.run(host.run_turn(turn))
-
-  assert queries == ["SPAWN d1", "SPAWN d1"]
-  assert decisions == ["allow", "deny"]
-  assert (turn.status, turn.dispatch_error, turn.agent_id) == (
-    "completed", None, "agent-1",
-  )
+  assert queries == ["SPAWN d1"] * 3
+  assert turn.dispatch_error == "not_called" and turn.status == "failed"
+  assert "No work was launched" in turn.summary
+  assert host._dispatcher_call("Agent", {"description": "d1"}, "late")[
+    "hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_a_late_end_of_the_previous_run_never_ends_a_follow_up(tmp_path):
@@ -336,7 +419,7 @@ class _DispatcherClient:
     verb, dispatch_id = line.split()
     turn = self.host._turn_by_dispatch[dispatch_id]
     tool = "Agent" if verb == "SPAWN" else "SendMessage"
-    key = "description" if verb == "SPAWN" else "summary"
+    key = "description" if verb == "SPAWN" else "to"
     decision = await self.host.pre_tool_use(
       {"tool_name": tool, "tool_input": {key: dispatch_id}},
       f"toolu_{verb.lower()}", None,
@@ -346,6 +429,9 @@ class _DispatcherClient:
     )
     # A resumed helper reports under the tool call that first launched it.
     self.host._on_task_started(_Started(turn.agent_id or "agent-1", "toolu_spawn"))
+    from claude_agent_sdk.types import UserMessage
+    self.host._on_dispatcher_user_message(UserMessage(content=line, origin=None))
+    self.host._dispatcher_replied()
     asyncio.get_running_loop().call_soon(self.settle, turn, verb)
 
 
@@ -519,16 +605,329 @@ def test_a_usage_limit_inside_a_host_parks_like_the_private_runner(
   ) is ProviderErrorKind.USAGE_LIMIT
 
 
+def _call(input_tokens, output_tokens, cache_read=0):
+  return {
+    "input_tokens": input_tokens, "output_tokens": output_tokens,
+    "cache_read_input_tokens": cache_read, "cache_creation_input_tokens": 0,
+  }
+
+
+class _Sink:
+  def __init__(self):
+    self.events = []
+
+  def publish(self, event):
+    self.events.append(event)
+
+
+def _read_stream(tmp_path, messages):
+  host = _claude_host(tmp_path)
+  turn = _turn(tmp_path)
+  turn.sink = _Sink()
+  host._turn_by_tool_use["toolu_spawn"] = turn
+
+  class _Stream:
+    async def receive_messages(self):
+      for message in messages:
+        yield message
+
+  host._client = _Stream()
+  asyncio.run(host._read())
+  return turn
+
+
+def test_a_helper_turn_counts_each_of_its_own_model_calls_once(tmp_path):
+  """Claude's task notification total is only the last model call, so the
+  turn sums its own calls. Claude repeats one call's message per content
+  block; each call counts once, with its latest usage. The dispatcher's calls
+  and anything after the turn settled are not the helper's."""
+  from claude_agent_sdk import types as sdk
+
+  def child(message_id, usage, text="x"):
+    return sdk.AssistantMessage(
+      content=[sdk.TextBlock(text=text)], model="claude",
+      parent_tool_use_id="toolu_spawn", usage=usage, message_id=message_id,
+    )
+
+  turn = _read_stream(tmp_path, [
+    sdk.TaskStartedMessage(
+      subtype="task_started", data={}, task_id="agent-1", description="d1",
+      uuid="u", session_id="s", tool_use_id="toolu_spawn", task_type="local_agent",
+    ),
+    child("msg_1", _call(10, 1, cache_read=1_000)),
+    child("msg_1", _call(10, 40, cache_read=1_000)),
+    child("msg_2", _call(20, 30, cache_read=1_100)),
+    sdk.AssistantMessage(
+      content=[sdk.TextBlock(text="dispatcher")], model="claude",
+      usage=_call(9_999, 9_999), message_id="msg_root",
+    ),
+    sdk.ResultMessage(
+      subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+      num_turns=1, session_id="host", usage=_call(8_888, 8_888),
+    ),
+    sdk.TaskNotificationMessage(
+      subtype="task_notification", data={}, task_id="agent-1", status="completed",
+      output_file="", summary="done", uuid="u", session_id="s",
+      usage={"total_tokens": 1_150, "tool_uses": 0, "duration_ms": 50},
+    ),
+    child("msg_3", _call(7_777, 7_777)),
+  ])
+
+  assert turn.status == "completed"
+  assert turn.call_usage == {
+    "msg_1": _call(10, 40, cache_read=1_000),
+    "msg_2": _call(20, 30, cache_read=1_100),
+  }
+
+
+@pytest.mark.parametrize("frames, responded", [
+  ("own_model_output", True),
+  ("own_partial_stream", True),
+  ("own_message_start", True),
+  ("own_keepalive_ping", False),
+  ("dispatcher_output_only", False),
+  ("own_synthetic_limit_error", False),
+])
+def test_a_helper_turn_records_only_its_own_provider_response(
+  tmp_path, frames, responded,
+):
+  """Availability evidence is the helper's own remote model output: the
+  dispatcher's calls and a CLI-synthesized usage-limit report are not it."""
+  from claude_agent_sdk import types as sdk
+
+  messages = {
+    "own_model_output": [sdk.AssistantMessage(
+      content=[sdk.TextBlock(text="x")], model="claude",
+      parent_tool_use_id="toolu_spawn", message_id="msg_1",
+    )],
+    "own_partial_stream": [sdk.StreamEvent(
+      uuid="e1", session_id="s", parent_tool_use_id="toolu_spawn",
+      event={"type": "content_block_delta", "index": 0,
+             "delta": {"type": "text_delta", "text": "x"}},
+    )],
+    "own_message_start": [sdk.StreamEvent(
+      uuid="e1", session_id="s", parent_tool_use_id="toolu_spawn",
+      event={"type": "message_start", "message": {"id": "msg_1"}},
+    )],
+    "own_keepalive_ping": [sdk.StreamEvent(
+      uuid="e1", session_id="s", parent_tool_use_id="toolu_spawn",
+      event={"type": "ping"},
+    )],
+    "dispatcher_output_only": [sdk.AssistantMessage(
+      content=[sdk.TextBlock(text="dispatcher")], model="claude",
+      message_id="msg_root",
+    )],
+    "own_synthetic_limit_error": [sdk.AssistantMessage(
+      content=[sdk.TextBlock(text="You've hit your usage limit")],
+      model="<synthetic>", parent_tool_use_id="toolu_spawn",
+      error="rate_limit",
+    )],
+  }[frames]
+
+  assert _read_stream(tmp_path, messages).provider_responded is responded
+
+
+@pytest.mark.parametrize("responded", [True, False])
+def test_a_hosted_turn_result_carries_its_provider_response(
+  tmp_path, monkeypatch, responded,
+):
+  def settle(turn, _verb):
+    turn.provider_responded = responded
+    settle.host._on_task_end(turn.agent_id, "completed", None, None)
+
+  turn, client, _saved = _host_turns(tmp_path, monkeypatch, settle)
+  settle.host = client.host
+  result = turn("task")
+
+  assert result["error"] is None
+  assert result.get("provider_responded", False) is responded
+
+
+def _settle_with(calls):
+  def settle(turn, verb):
+    for message_id, usage in calls(verb):
+      turn.call_usage[message_id] = usage
+    settle.host._on_task_end(turn.agent_id, "completed", None, None)
+  return settle
+
+
+def test_hosted_helper_turns_report_the_sum_of_their_own_calls(
+  tmp_path, monkeypatch,
+):
+  """Spawned and follow-up turns alike report only their own calls, with
+  Claude's input/cache/output split, as a labelled lower bound."""
+  from app.usage_metrics import run_usage_quality
+
+  settle = _settle_with(lambda verb: (
+    [("a", _call(10, 5, cache_read=100)), ("b", _call(20, 5, cache_read=150))]
+    if verb == "SPAWN" else [("c", _call(30, 7, cache_read=200))]
+  ))
+  turn, client, _saved = _host_turns(tmp_path, monkeypatch, settle)
+  settle.host = client.host
+
+  spawned = turn("task")
+  assert spawned["error"] is None
+  usage = spawned["usage_metrics"]
+  assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
+    280, 10, 290,
+  )
+  assert usage["cache_read_input_tokens"] == 250
+  assert run_usage_quality(usage, "completed") == "partial"
+
+  resumed = turn("more", spawned["session_id"])["usage_metrics"]
+  assert (resumed["input_tokens"], resumed["total_tokens"]) == (230, 237)
+
+
+def test_a_helper_with_no_model_calls_reports_no_usage(tmp_path, monkeypatch):
+  settle = _settle_with(lambda _verb: [])
+  turn, client, _saved = _host_turns(tmp_path, monkeypatch, settle)
+  settle.host = client.host
+  assert "usage_metrics" not in turn("task")
+
+
+def _owner_stops_mid_task(tmp_path, monkeypatch, *, force, claude_reports_stop):
+  """Run a real hosted turn whose helper made a model call, then end it with
+  the owner's Stop (or force-stop) through the registered runner handle, and
+  attach the turn's result metrics to its durable run like chat.py does."""
+  from app import chat as chat_mod
+  from app import models
+  from app.database import SessionLocal
+  from app.runner_registry import RunnerKind, registry
+  from app.usage_metrics import run_usage_quality, summarize_chat_run_tokens
+  from tests.goal_fixtures import goal_run
+
+  db = SessionLocal()
+  try:
+    db.add(create_chat(id="child", title="t", messages=[], pending_messages=[],
+                       provider="claude"))
+    db.add(goal_run(db, id="rt-stop", chat_id="child", status="running",
+                    provider="claude"))
+    db.commit()
+  finally:
+    db.close()
+
+  progressed = asyncio.Event()
+
+  def settle(turn, _verb):
+    turn.call_usage["msg_1"] = _call(70, 5)
+    progressed.set()
+
+  _turn_fn, client, _saved = _host_turns(tmp_path, monkeypatch, settle)
+  host = client.host
+  stopped_agents: list[str] = []
+
+  async def stop_task(agent_id):
+    stopped_agents.append(agent_id)
+    if claude_reports_stop:
+      # Claude acknowledges a stopped task with a terminal end, no counters.
+      host._on_task_end(agent_id, "stopped", None, None)
+
+  client.stop_task = stop_task
+
+  async def scenario():
+    running = asyncio.create_task(claude_host.run_claude_host_turn(
+      user_message="task", session_id=None,
+      base_env={"CHAT_ID": "child", "TMPDIR": str(tmp_path)},
+      chat_id="child", skill_text="helper", bc=None, agent_settings=None,
+      skills_enabled=False, run_policy=None, connector_plan=None,
+      helper_host_key=_key(), data_dir=str(tmp_path),
+    ))
+    await asyncio.wait_for(progressed.wait(), 10)
+    handle = registry.get_handle("child", RunnerKind.CLAUDE_SDK)
+    assert isinstance(handle, claude_host.ActiveClaudeHelperTurn)
+    stopped = await (handle.force_stop(timeout=1) if force else handle.stop(timeout=1))
+    result = await asyncio.wait_for(running, 10)
+    await chat_mod._record_run_metrics(
+      chat_id="child", run_token="rt-stop",
+      provider_session_id=result["session_id"], cost_usd=result["cost_usd"],
+      usage=result.get("usage_metrics"),
+    )
+    return stopped, result
+
+  stopped, result = asyncio.run(scenario())
+  db = SessionLocal()
+  try:
+    run = db.query(models.ChatRun).filter(models.ChatRun.id == "rt-stop").one()
+    stored = (run.total_tokens, run.input_tokens, run_usage_quality(run.usage_json, "stopped"))
+    summary = summarize_chat_run_tokens([run])
+  finally:
+    db.close()
+  assert registry.get_handle("child", RunnerKind.CLAUDE_SDK) is None
+  return stopped, stopped_agents, result, stored, summary
+
+
+@pytest.mark.parametrize("force,claude_reports_stop", [
+  (False, True),   # owner Stop: Claude reports the stopped task
+  (True, False),   # force-stop: Claude never answers stop_task
+])
+def test_an_owner_stop_keeps_the_helpers_calls_as_partial_usage(
+  tmp_path, monkeypatch, force, claude_reports_stop,
+):
+  """An owner's Stop is not a provider failure, yet the work done so far is
+  real: its calls reach the durable run as a partial lower bound, never as a
+  final or zero total, and the turn settles without waiting for a
+  notification Claude may never send."""
+  stopped, stopped_agents, result, stored, summary = _owner_stops_mid_task(
+    tmp_path, monkeypatch, force=force, claude_reports_stop=claude_reports_stop,
+  )
+  assert stopped is True
+  assert stopped_agents == ["agent-1"]
+  assert result["error"] is None
+  # Its usage was recorded without any observed model output.
+  assert "provider_responded" not in result
+  usage = result["usage_metrics"]
+  assert (usage["total_tokens"], usage["calculation"]) == (75, "helper_call_sum")
+  assert stored == (75, 70, "partial")
+  assert summary["totals"]["total_tokens"] == 75
+  assert summary["coverage"]["runs_by_quality"]["final"] == 0
+
+
+def test_a_refusal_inside_a_host_reaches_the_result_as_a_refusal(
+  tmp_path, monkeypatch,
+):
+  """A refused helper must get the refusal card, not the generic error: the
+  helper's own refusal stop reason reaches its turn's result."""
+  from claude_agent_sdk.types import AssistantMessage, TextBlock
+
+  report = "API Error: flagged."
+  host = claude_host.ClaudeHelperHost(
+    _key(), options_factory=None, session_file=tmp_path / "host.json",
+  )
+  routed = _turn(tmp_path)
+  host._turn_by_tool_use["toolu_spawn"] = routed
+
+  class _Stream:
+    async def receive_messages(self):
+      yield AssistantMessage(
+        content=[TextBlock(text=report)], model="<synthetic>",
+        parent_tool_use_id="toolu_spawn", error="invalid_request",
+        stop_reason="refusal",
+      )
+
+  host._client = _Stream()
+  asyncio.run(host._read())
+  assert routed.refused is True
+
+  def refusal_ends_the_turn(turn, _verb):
+    turn.api_error, turn.refused = routed.api_error, routed.refused
+    turn.finish("failed")
+
+  turn, _client, _saved = _host_turns(tmp_path, monkeypatch, refusal_ends_the_turn)
+  result = turn("task")
+
+  assert result["error"] == report
+  assert result["provider_refusal"] is True
+
+
 def test_a_dispatch_that_never_starts_says_what_the_dispatcher_did(
   tmp_path, monkeypatch, caplog,
 ):
   """Two helpers failed with "could not start" and left nothing to diagnose;
-  the timeout records the dispatcher's own last reply, and the host's logs
+  the exact unconsumed request records the dispatcher's last reply; logs
   reach the persistent chat log."""
   import logging
   from app import startup
 
-  monkeypatch.setattr(claude_host, "DISPATCH_START_TIMEOUT", 0.05)
   host = claude_host.ClaudeHelperHost(
     _key(), options_factory=None, session_file=tmp_path / "host.json",
   )
@@ -536,19 +935,24 @@ def test_a_dispatch_that_never_starts_says_what_the_dispatcher_did(
   class _SilentDispatcher:
     async def query(self, _line):
       host.dispatcher_last = "server_error: API Error: 529 Overloaded"
+      from claude_agent_sdk.types import UserMessage
+      host._on_dispatcher_user_message(UserMessage(content=_line, origin=None))
+      host._dispatcher_replied()
 
   host._client = _SilentDispatcher()
   turn = _turn(tmp_path)
   with caplog.at_level(logging.WARNING, logger="app.claude_helper_host"):
     asyncio.run(host.run_turn(turn))
 
-  assert turn.dispatch_error == "timeout"
-  assert "529 Overloaded" in caplog.text and "tool_call_seen=False" in caplog.text
+  assert turn.dispatch_error == "not_called"
+  assert "529 Overloaded" in caplog.text and "completed without its tool call" in caplog.text
 
+  from app import chat_logging
+  chat_logging.install_platform_warning_log()
   startup._route_diagnostics_to_chat_log(None)
-  from app.chat_logging import get_chat_log_handler
+  assert chat_logging.get_chat_log_handler() in logging.getLogger("app").handlers
   for name in ("app.helper_hosts", "app.claude_helper_host"):
-    assert get_chat_log_handler() in logging.getLogger(name).handlers
+    assert logging.getLogger(name).isEnabledFor(logging.INFO)
 
 
 def test_host_helper_sessions_round_trip():
@@ -657,11 +1061,16 @@ def test_every_hosted_helper_gets_the_claude_register_and_text_stream(tmp_path, 
     skill_text="CONSTITUTION", connector_plan=None, skills_enabled=False,
     model=None, supports_effort=supports_effort,
   )
-  host = SimpleNamespace(stderr_tail=[], pre_tool_use=None, post_tool_use=None)
+  host = SimpleNamespace(stderr_tail=[], pre_tool_use=None, post_tool_use=None,
+                         pre_compact=None, subagent_stop=None)
   for resume in (None, "host-session"):
     with ExitStack() as stack:
       options = factory(host, resume, stack)
     assert options.include_partial_messages and options.forward_subagent_text
+    assert options.permission_mode == "default"
+    assert "replay-user-messages" in options.extra_args
+    assert "PostToolUseFailure" in options.hooks
+    assert all("SubagentHandback" in agent.disallowedTools for agent in options.agents.values())
     assert set(options.agents) == {
       "mobius-helper", *(claude_host.agent_type_for(e) for e in claude_host.EFFORTS),
     }
@@ -670,6 +1079,36 @@ def test_every_hosted_helper_gets_the_claude_register_and_text_stream(tmp_path, 
     for agent in options.agents.values():
       assert agent.prompt.startswith("CONSTITUTION")
       assert "# Interruptions in Möbius" in agent.prompt
+
+
+def test_helper_pre_tool_use_fails_closed_and_post_tool_hooks_stay_permissive(tmp_path):
+  """A raising or invalid identity/env hook must block, not run unscoped."""
+  from contextlib import ExitStack
+  from types import SimpleNamespace
+
+  factory = claude_host._host_options(
+    key=SimpleNamespace(cwd=str(tmp_path)), host_env={},
+    skill_text="C", connector_plan=None, skills_enabled=False,
+    model=None, supports_effort=True,
+  )
+  host = SimpleNamespace(stderr_tail=[], pre_tool_use=None, post_tool_use=None,
+                         pre_compact=None, subagent_stop=None)
+  with ExitStack() as stack:
+    options = factory(host, None, stack)
+  assert [m.on_failure for m in options.hooks["PreToolUse"]] == ["block"]
+  for event in ("PostToolUse", "PostToolUseFailure", "PreCompact", "SubagentStop"):
+    assert all(m.on_failure is None for m in options.hooks[event]), event
+
+
+@pytest.mark.asyncio
+async def test_helper_pre_tool_use_denies_once_identity_is_closed(tmp_path):
+  """Under on_failure="block" a None return blocks; a closed host must say deny."""
+  host = _claude_host(tmp_path)
+  host._cancel_pending_identity()
+  result = await host.pre_tool_use(
+    {"tool_name": "Read", "tool_input": {}, "agent_id": "unknown-agent"}, "t1", {},
+  )
+  assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 @pytest.mark.asyncio
@@ -741,7 +1180,8 @@ async def test_reused_claude_host_keeps_dispatch_names_across_capability_changes
 
   supported = initial_support
 
-  async def supports_effort(data_dir, model):
+  async def supports_effort(data_dir, model, *, provider_id):
+    assert provider_id == "claude"
     return supported
 
   monkeypatch.setattr(providers, "model_supports_effort", supports_effort)
@@ -783,6 +1223,62 @@ async def test_reused_claude_host_keeps_dispatch_names_across_capability_changes
   assert seen == (["high", None] if initial_support else [None, None])
 
 
+@pytest.mark.asyncio
+async def test_stop_while_claude_helper_host_starts_never_dispatches_the_turn(
+  tmp_path, monkeypatch,
+):
+  """A Stop during host start found no handle; the stale turn must not run unseen."""
+  from contextlib import asynccontextmanager
+  from app import process_groups, providers
+  from app.runner_registry import RunnerKind, registry
+
+  chat_id = "stop-during-helper-host-start"
+  dispatched = []
+  reaped = []
+
+  class Host:
+    session_id = "host-session"
+
+    async def run_turn(self, turn, on_started):
+      dispatched.append(turn.spec)
+      turn.finish("completed")
+
+  @asynccontextmanager
+  async def lease(key, factory):
+    # What Stop does while the host starts and no handle is registered yet.
+    registry.bump_generation(chat_id)
+    yield Host()
+
+  async def supports_effort(data_dir, model, *, provider_id):
+    return True
+
+  monkeypatch.setattr(providers, "model_supports_effort", supports_effort)
+  monkeypatch.setattr(helper_hosts.MANAGER, "lease", lease)
+  monkeypatch.setattr(
+    process_groups, "terminate_run_processes",
+    lambda marker, **_kw: reaped.append(marker),
+  )
+  run_gen = registry.bump_generation(chat_id)
+  try:
+    result = await claude_host.run_claude_host_turn(
+      user_message="inspect", session_id=None,
+      base_env={"TMPDIR": str(tmp_path), "MOBIUS_RUN_MARKER": "m-stale"},
+      chat_id=chat_id, skill_text="", bc=None, agent_settings=None,
+      skills_enabled=False, run_policy=None, connector_plan=None,
+      helper_host_key=helper_hosts.HostKey("parent", "claude", str(tmp_path), "setup"),
+      data_dir=str(tmp_path), run_generation=run_gen,
+    )
+
+    assert result["prompt_sent"] is False
+    assert result["error"] is None
+    assert dispatched == []
+    assert registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK) is None
+    assert not list(tmp_path.glob(".helper-turn-*.env"))
+    assert reaped == ["m-stale"]
+  finally:
+    registry.forget(chat_id)
+
+
 def test_codex_host_death_observation_survives_sdk_and_counter_changes(monkeypatch):
   from types import SimpleNamespace
 
@@ -799,3 +1295,200 @@ def test_codex_host_death_observation_survives_sdk_and_counter_changes(monkeypat
   assert host.exit_evidence is evidence
   assert evidence.was_oom_killed(3)
   assert not evidence.was_oom_killed(4)
+
+
+@pytest.mark.asyncio
+async def test_cold_app_messages_helper_never_discovers_the_owners_claude_catalog(
+  tmp_path, monkeypatch,
+):
+  from contextlib import asynccontextmanager
+  from types import SimpleNamespace
+  from app import providers, process_groups
+
+  provider_id = "app-4242"
+  model = "example/flash"
+  monkeypatch.setitem(providers.PROVIDERS, provider_id, providers.AppModelProvider(4242, {
+    "name": "Example", "protocol": "anthropic_messages",
+    "default_model": model,
+    "models": [{"id": model, "label": "Flash", "effort_levels": ["high"]}],
+  }))
+  monkeypatch.setattr(providers, "_model_registry_cache", {})
+
+  async def unexpected_discovery(*args, **kwargs):
+    pytest.fail("an app helper must not discover the owner's native provider catalog")
+
+  monkeypatch.setattr(providers, "_fetch_model_entries", unexpected_discovery)
+  dispatched = []
+
+  class Host:
+    session_id = "host-session"
+
+    async def run_turn(self, turn, on_started):
+      dispatched.append(turn.spec)
+      turn.finish("completed")
+
+  @asynccontextmanager
+  async def lease(key, factory):
+    assert key.provider_id == provider_id
+    yield Host()
+
+  monkeypatch.setattr(helper_hosts.MANAGER, "lease", lease)
+  monkeypatch.setattr(process_groups, "terminate_run_processes", lambda *_a, **_kw: None)
+  result = await claude_host.run_claude_host_turn(
+    user_message="inspect", session_id=None, base_env={"TMPDIR": str(tmp_path)},
+    chat_id="app-effort-test", skill_text="", bc=None, agent_settings=None,
+    skills_enabled=False,
+    run_policy=SimpleNamespace(model=model, effort="high", scope="write"),
+    connector_plan=None,
+    helper_host_key=helper_hosts.HostKey("parent", provider_id, str(tmp_path), "setup"),
+    data_dir=str(tmp_path),
+  )
+  assert result["error"] is None
+  assert dispatched[0]["subagent_type"] == "mobius-helper-high"
+  assert providers._model_registry_cache == {}
+
+
+def test_message_dispatch_uses_required_recipient_not_optional_summary(tmp_path):
+  host = _claude_host(tmp_path)
+  turn = _turn(tmp_path, dispatch_id='message-id')
+  turn.kind = 'message'
+  turn.spec = {'to': 'actual-agent', 'message': 'Approved bounded follow-up'}
+  host._turn_by_dispatch[turn.dispatch_id] = turn
+  host._specs[turn.dispatch_id] = turn.spec
+  # Neither a mismatched tool nor optional presentation text may consume it.
+  for tool, data in [('Agent', {'description': turn.dispatch_id}),
+                     ('SendMessage', {'to': 'foreign', 'summary': turn.dispatch_id})]:
+    refused = host._dispatcher_call(tool, data, 'bad')
+    assert refused['hookSpecificOutput']['permissionDecision'] == 'deny'
+    assert turn.dispatch_id in host._specs
+  accepted = host._dispatcher_call('SendMessage',
+      {'to': turn.dispatch_id, 'message': turn.dispatch_id}, 'good')
+  assert accepted['hookSpecificOutput']['updatedInput'] == turn.spec
+  assert host._turn_by_tool_use['good'] is turn
+  assert host._dispatcher_call('SendMessage', {'to': turn.dispatch_id}, 'again')[
+      'hookSpecificOutput']['permissionDecision'] == 'deny'
+  turn.env_file.remove()
+
+
+def test_dispatcher_reaching_for_a_look_alike_tool_is_told_how_to_resume(tmp_path):
+  # Live, the Haiku dispatcher answered MESSAGE with Möbius's own
+  # send_agent_message (always loaded) instead of loading the deferred
+  # SendMessage, so every follow-up, including answers, never started.
+  host = _claude_host(tmp_path)
+  turn = _turn(tmp_path, dispatch_id='message-id')
+  turn.kind = 'message'
+  turn.spec = {'to': 'actual-agent', 'message': 'The answer'}
+  host._turn_by_dispatch[turn.dispatch_id] = turn
+  host._specs[turn.dispatch_id] = turn.spec
+  refused = host._dispatcher_call(
+      'mcp__mobius_control__send_agent_message',
+      {'recipients': [turn.dispatch_id], 'body': turn.dispatch_id}, 'wrong')
+  output = refused['hookSpecificOutput']
+  assert output['permissionDecision'] == 'deny'
+  assert 'SendMessage' in output['permissionDecisionReason']
+  assert 'select:SendMessage' in output['permissionDecisionReason']
+  # The refusal consumes nothing, so the corrected call in the same turn works.
+  assert turn.dispatch_id in host._specs
+  assert host._dispatcher_call('ToolSearch', {'query': 'select:SendMessage'}, 'load') == {}
+  accepted = host._dispatcher_call('SendMessage',
+      {'to': turn.dispatch_id, 'message': turn.dispatch_id}, 'good')
+  assert accepted['hookSpecificOutput']['updatedInput'] == turn.spec
+  turn.env_file.remove()
+
+
+def test_dispatcher_prompt_names_the_builtin_tools_and_how_to_load_sendmessage():
+  prompt = claude_host.DISPATCHER_PROMPT
+  assert 'built-in SendMessage' in prompt
+  assert 'select:SendMessage' in prompt
+  assert 'send_agent_message' in prompt  # named as the tool never to use
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', ['reply_timeout', 'launch_failed', 'unreachable'])
+async def test_follow_up_dispatch_failure_does_not_invent_session_loss(
+  tmp_path, monkeypatch, error,
+):
+  from contextlib import asynccontextmanager
+  from app import providers, process_groups
+  async def supports(*_, **__):
+    return False
+  monkeypatch.setattr(providers, 'model_supports_effort', supports)
+  monkeypatch.setattr(process_groups, 'terminate_run_processes', lambda *_a, **_kw: None)
+  class Host:
+    session_id = 'saved-host'
+    async def run_turn(self, turn, on_started):
+      turn.dispatch_error = error
+      turn.summary = 'Some work may have started.'
+  @asynccontextmanager
+  async def lease(*_):
+    yield Host()
+  monkeypatch.setattr(helper_hosts.MANAGER, 'lease', lease)
+  result = await claude_host.run_claude_host_turn(
+      user_message='Continue', session_id='claude-host:saved-host:child:launch',
+      base_env={'TMPDIR': str(tmp_path)}, chat_id='dispatch-failure',
+      skill_text='', bc=None, agent_settings={}, skills_enabled=False,
+      run_policy=None, connector_plan=None, helper_host_key=_key(), data_dir=str(tmp_path))
+  assert result['session_id'] == 'claude-host:saved-host:child:launch'
+  assert 'DELEGATION_WRITE_REVIEW_REQUIRED' in result['error']
+  assert 'will not replay work automatically' in result['error']
+  assert ('Some work may have started.' in result['error']) == (error != 'unreachable')
+  assert ('could not deliver' in result['error']) == (error == 'unreachable')
+
+
+@pytest.mark.asyncio
+async def test_a_hosted_helper_ends_at_its_own_recorded_question_and_stays_resumable(tmp_path):
+  """A hosted helper's recorded question ends only that helper's task, through
+  PostToolUse ``continue_: False`` (completed and resumable by SendMessage),
+  never ``stop_task`` (unresumable). A receipt its own run did not record, a
+  non-control tool, or another helper's question changes nothing."""
+  import json as _json
+  from types import SimpleNamespace
+  host = _claude_host(tmp_path)
+  turn = _turn(tmp_path, dispatch_id='asker')
+  turn.agent_id = 'asker'
+  turn.started.set()
+  turn.sink = SimpleNamespace(ends_turn=lambda receipt_id: receipt_id == 'mine')
+  host._turn_by_agent['asker'] = host._turn_by_dispatch['asker'] = turn
+  stopped = []
+  host._client = SimpleNamespace(stop_task=lambda agent: stopped.append(agent))
+
+  def asked(receipt_id, tool='mcp__mobius_control__ask_parent', agent='asker'):
+    return {'tool_name': tool, 'agent_id': agent, 'tool_response': [{'type': 'text', 'text': _json.dumps(
+      {'state': 'turn_end', 'turn_end_id': receipt_id, 'question_id': 'q-1'})}]}
+
+  ended = await host.post_tool_use(asked('mine'), 'ask-1', {})
+  assert ended['continue_'] is False
+  assert await host.post_tool_use(asked('not-mine'), 'ask-2', {}) == {}
+  assert await host.post_tool_use(asked('mine', tool='Read'), 'echo', {}) == {}
+  assert await host.post_tool_use(asked('mine', agent='someone-else'), 'other', {}) == {}
+  turn.done.set()
+  assert await host.post_tool_use(asked('mine'), 'late', {}) == {}
+  assert stopped == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['success', 'refusal', 'foreign', 'interrupted', 'failure'])
+async def test_hosted_claude_script_question_stops_only_at_its_own_successful_receipt(tmp_path, outcome):
+  import json
+  from types import SimpleNamespace
+  host = _claude_host(tmp_path)
+  turn = _turn(tmp_path, dispatch_id='script-asker')
+  turn.agent_id = 'script-asker'
+  turn.started.set()
+  turn.sink = SimpleNamespace(ends_turn=lambda receipt_id: receipt_id == 'mine')
+  host._turn_by_agent['script-asker'] = host._turn_by_dispatch['script-asker'] = turn
+  stopped = []
+  host._client = SimpleNamespace(stop_task=lambda agent: stopped.append(agent))
+  receipt = {'state': 'turn_end', 'turn_end_id': 'foreign' if outcome == 'foreign' else 'mine'}
+  response = {'stdout': json.dumps(receipt), 'stderr': '', 'interrupted': outcome == 'interrupted'}
+  if outcome == 'refusal':
+    response['stdout'] = json.dumps({'isError': True, 'content': [receipt]})
+  output = await host.post_tool_use({
+    'hook_event_name': 'PostToolUseFailure' if outcome == 'failure' else 'PostToolUse',
+    'tool_name': 'Bash', 'agent_id': 'script-asker', 'tool_response': response,
+  }, 'script-question', {})
+  if outcome == 'success':
+    assert output['continue_'] is False
+  else:
+    assert output == {}
+  assert stopped == []

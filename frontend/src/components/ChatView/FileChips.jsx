@@ -2,8 +2,10 @@ import { useRef, useState, useEffect } from 'react'
 import ImageLightbox from './markdown/ImageLightbox.jsx'
 import ChatPanePortal from './ChatPanePortal.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
-import { BASE } from '../../api/client.js'
+import { BASE, chatPath } from '../../api/client.js'
 import { mediaTokenParam } from '../../api/mediaToken.js'
+import { markAttachmentThumbFit } from './attachmentThumbFit.js'
+import Spinner from '../ui/Spinner.jsx'
 
 /** Classifies a file by extension into a colored badge variant.
  *  Returns {kind, label} where kind = 'pdf' | 'doc' | 'code' and
@@ -40,8 +42,10 @@ function stripExt(name) {
  *   - file (PDF/DOC/code): 168px-wide rectangle with a colored
  *     type badge and the filename below.
  *  The remove `×` is a 20×20 button floating at the card's top-
- *  right corner (half-overlapping outside). */
-export default function FileChips({ files, onRemove, chatId, disabled = false }) {
+ *  right corner (half-overlapping outside). `readOnly` draws the
+ *  same cards without it: files already sent, kept at the size they
+ *  took while attached. */
+export default function FileChips({ files, onRemove, chatId, disabled = false, readOnly = false }) {
   const trayRef = useRef(null)
   const [tokenState, setTokenState] = useState({
     chatId: null,
@@ -81,7 +85,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false })
     const isImage = !!chip.objectUrl || chip.mime_type?.startsWith('image/')
     const previewSrc = chip.objectUrl || (
       isImage && currentTokenState.param
-        ? `${BASE}/api/chats/${chatId}/uploads/${encodeURIComponent(chip.name)}${currentTokenState.param}`
+        ? `${BASE}/api${chatPath(chatId)}/uploads/${encodeURIComponent(chip.name)}${currentTokenState.param}`
         : ''
     )
     return {
@@ -139,14 +143,19 @@ export default function FileChips({ files, onRemove, chatId, disabled = false })
                 }}
                 aria-label={`Preview ${chip.name}`}
               >
-                <img className="chat__attach-card-thumb" src={previewSrc} alt="" />
+                <img
+                  className="chat__attach-card-thumb"
+                  src={previewSrc}
+                  alt=""
+                  onLoad={markAttachmentThumbFit}
+                />
               </button>
             ) : previewFailed ? (
               <span className="chat__attach-card-preview-error" role="status">
                 Preview unavailable
               </span>
             ) : isImage ? (
-              <span className="chat__attach-card-spin" aria-hidden="true" />
+              <Spinner size={12} tone="accent" className="chat__attach-card-spin" />
             ) : (
               <>
                 <span className={`chat__attach-card-icon chat__attach-card-icon--${cls.kind}`}>
@@ -156,9 +165,9 @@ export default function FileChips({ files, onRemove, chatId, disabled = false })
               </>
             )}
             {chip.status === 'uploading' && (
-              <span className="chat__attach-card-spin" aria-hidden="true" />
+              <Spinner size={12} tone="accent" className="chat__attach-card-spin" />
             )}
-            <button
+            {!readOnly && <button
               type="button"
               className="chat__attach-card-remove"
               disabled={disabled}
@@ -170,7 +179,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false })
               onPointerDown={(e) => e.preventDefault()}
               onClick={() => onRemove(chip.id)}
               aria-label={`Remove ${chip.name}`}
-            >×</button>
+            >×</button>}
           </div>
         )
       })}

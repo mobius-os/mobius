@@ -34,8 +34,8 @@ test('accepted deferred steers leave the queue and appear inline immediately', (
     /const reservedSteerMessage = combineOwnerMessagesForDisplay\([\s\S]*?pendingQueue\.steerReservedMessages/,
     'reserved steering rows need one immediate inline presentation',
   )
-  const activeSurfaceAt = source.indexOf('}).concat(activeMirrorMsgIdx < 0 && activeAssistantSurface')
-  const pendingSteerAt = source.indexOf('{reservedSteerMessage &&')
+  const activeSurfaceAt = source.indexOf('...(activeMirrorMsgIdx < 0 && activeAssistantSurface')
+  const pendingSteerAt = source.indexOf('  reservedSteerMessage && (() => {')
   const footerAt = source.indexOf('<div ref={footRef} className="chat__foot">')
   assert.ok(
     activeSurfaceAt >= 0 && pendingSteerAt > activeSurfaceAt && pendingSteerAt < footerAt,
@@ -48,17 +48,14 @@ test('accepted deferred steers leave the queue and appear inline immediately', (
   )
 })
 
-test('Stop serializes behind an in-flight steer; steer bails under a committed Stop', () => {
-  // The Stop×steer race (review 2026-07-17): Stop snapshotting mid-steer
-  // loses the optimistically-hidden rows on a not_steered resolution. The
-  // contract is two-sided — handleStop awaits steerInFlightRef (bounded)
-  // BEFORE its queue snapshot, and steerRows refuses to start once a Stop
-  // owns the teardown.
-  const stopIdx = source.indexOf('async function handleStop()')
-  const awaitIdx = source.indexOf('steerInFlightRef.current', stopIdx)
-  const snapshotIdx = source.indexOf('Snapshot the queue before doing anything destructive', stopIdx)
-  assert.ok(stopIdx >= 0 && awaitIdx > stopIdx && snapshotIdx > awaitIdx,
-    'handleStop must await the in-flight steer before snapshotting the queue')
+test('Stop leaves the queue to the server; steer bails under a committed Stop', () => {
+  // Stop holds the durable queue server-side, so it neither snapshots nor
+  // resends rows and an in-flight steer cannot change what Stop would send.
+  // A steer still refuses to start once a Stop owns the teardown.
+  const stopBody = source.match(/async function handleStop\(\) \{[\s\S]*?\n  \}\n/)?.[0] || ''
+  assert.ok(stopBody, 'handleStop exists')
+  assert.doesNotMatch(stopBody, /pendingMessagesRef|doSend\(/,
+    'Stop must not read the local queue or resend it')
   assert.match(
     source,
     /async function steerRows\(steerRowsList\) \{[\s\S]*?if \(handlingStopRef\.current\) return/,
@@ -112,7 +109,39 @@ test('the modified-Enter submit uses one direct request and presents it inline',
   )
   assert.match(
     source,
-    /function handleSubmitSteer\(e\) \{[\s\S]*?if \(submitSteerInFlightRef\.current\) return[\s\S]*?submitSteerInFlightRef\.current = true[\s\S]*?doSend\(input\.trim\(\), \{ directSteer: true \}\)[\s\S]*?\.finally\(\(\) => \{ submitSteerInFlightRef\.current = false \}\)/,
+    /function handleSubmitSteer\(e[^)]*\) \{[\s\S]*?if \(submitSteerInFlightRef\.current\) return[\s\S]*?submitSteerInFlightRef\.current = true[\s\S]*?doSend\(input\.trim\(\), \{\s*directSteer: true,[^}]*\}\)[\s\S]*?\.finally\(\(\) => \{ submitSteerInFlightRef\.current = false \}\)/,
     'the keyboard handler must synchronously guard the one direct request',
   )
+})
+
+test('ChatView routes queued edits, cancels, and Send now through one per-message order', () => {
+  // The ordering itself is tested behaviourally in
+  // hooks/__tests__/queuedEditOrder.test.js; this pins only the wiring.
+  assert.match(
+    source,
+    /const handleUpdatePending = useCallback\(\(cid, content\) => \(\s*queuedEditOrder\.run\(cid, \(\) => updateQueuedContent\(cid, content\)\)/,
+  )
+  assert.match(
+    source,
+    /const handleCancelPending = useCallback\(\(cid\) => queuedEditOrder\.run\(cid, async \(\) => \{/,
+    'the cancellation itself runs on the per-message chain',
+  )
+  assert.match(
+    source,
+    /async function handleSteerOne\(cid\) \{[\s\S]*?await queuedEditOrder\.run\(cid, async \(\) => \{[\s\S]*?const findRow/,
+    'Send now runs on the per-message chain too',
+  )
+})
+
+test('every queue write the server acknowledges hands its revision to the queue', () => {
+  for (const [pattern, message] of [
+    [/pendingQueue\.confirmQueued\(cid, \{[^}]*revision: result\.pending_revision,\s*\}\)/,
+      'a queued send confirms its row at the acknowledged revision'],
+    [/Queued-message cancellation failed'\)\s*pendingQueue\.cancelByCid\(cid, \{ revision: data\.pending_revision \}\)/,
+      'a confirmed cancel retires its row at the acknowledged revision'],
+    [/pendingQueue\.confirmQueued\(cid, \{ serverMsg, revision: data\.pending_revision \}\)/,
+      'a saved queued edit confirms its row at the acknowledged revision'],
+    [/pendingQueue\.hydrate\(serverPending, \{ revision: data\.pending_revision \}\)/,
+      'the runtime poll applies its list only at its own revision'],
+  ]) assert.match(source, pattern, message)
 })

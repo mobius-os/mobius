@@ -18,7 +18,7 @@
  *     cached, the strategy is cache-first in every connectivity state: the
  *     cached app opens immediately and a background fetch refreshes the cache.
  *     Freshness comes from the versioned frame/module URLs
- *     (`?v=<app.updated_at>` is part of the cache key), so an app update
+ *     (`?v=<app.frame_version>` is part of the cache key), so an app update
  *     naturally becomes a cache miss and loads from the network on its first
  *     open.
  *   - cache:'reload' on the network attempt avoids the 304-no-body trap that
@@ -45,6 +45,7 @@ import {
 } from 'workbox-precaching'
 import { registerRoute, setCatchHandler } from 'workbox-routing'
 import { LiveShellList } from './sw-shell-lists.js'
+import { pinnedProxyImageStrategy, trimCachePlugin } from './sw-cache-strategies.js'
 import {
   CacheFirst, StaleWhileRevalidate, NetworkFirst, NetworkOnly,
 } from 'workbox-strategies'
@@ -72,12 +73,11 @@ import {
   shouldServeCacheFirst,
   shouldFallBackToCacheOnError,
   isAppCodeRoute,
-  isCacheableProxyRequest,
+  proxyCacheLane,
   appCodeCacheKey,
   appCodeRequestMayBeStored,
   appCodeStoreAction,
   supersededVersionKeys,
-  entriesToTrim,
 } from './sw-cache-policy.js'
 import { RETAINED_RUNTIME_ASSETS } from './sw-precache-assets.js'
 import { isShellNavigationDenied } from './lib/swNavigationPolicy.js'
@@ -284,27 +284,8 @@ registerRoute(
 // (2026-06-12); the request side is the only place the case is visible.
 // packagedAssetCacheLane owns the choice. A page navigation to /app-assets
 // takes neither route: it reaches the server's fresh inert response.
-// Bounded-growth trim for APP_ASSETS_CACHE. Neither route below carries a
-// Workbox ExpirationPlugin (it's not a dep on these routes), and a single app
-// can be ~19MB of assets, so without a cap the cache grows unbounded across
-// installs and one asset-heavy app could evict the whole origin's quota.
-// cacheDidUpdate fires after each successful write; we then trim the OLDEST
-// entries (cache.keys() is insertion order) down to APP_ASSETS_MAX_ENTRIES via
-// the unit-tested entriesToTrim helper. Best-effort: a trim failure never
-// affects the served response.
-const appAssetsTrimPlugin = {
-  cacheDidUpdate: async ({ cacheName }) => {
-    try {
-      const cache = await caches.open(cacheName)
-      const keys = (await cache.keys()).map(r => r.url)
-      await Promise.all(
-        entriesToTrim(keys, APP_ASSETS_MAX_ENTRIES).map(k => cache.delete(k)),
-      )
-    } catch {
-      // ignore — the cache is over its soft cap for one extra entry at worst.
-    }
-  },
-}
+// Bounded growth for both routes below; see trimCachePlugin.
+const appAssetsTrimPlugin = trimCachePlugin(APP_ASSETS_MAX_ENTRIES)
 
 const packagedAssetCacheKeyPlugin = {
   cacheKeyWillBeUsed: async ({ request }) => {
@@ -364,9 +345,15 @@ registerRoute(
   }),
 )
 
-// /api/proxy — server-side CORS bypass; see isCacheableProxyRequest.
+// /api/proxy — server-side CORS bypass; see proxyCacheLane.
 registerRoute(
-  ({ url, request }) => isCacheableProxyRequest(url, request, self.location.origin),
+  ({ url, request }) =>
+    proxyCacheLane(url, request, self.location.origin) === 'immutable',
+  pinnedProxyImageStrategy(),
+)
+registerRoute(
+  ({ url, request }) =>
+    proxyCacheLane(url, request, self.location.origin) === 'revalidate',
   new StaleWhileRevalidate({ cacheName: 'mobius-proxy' }),
 )
 
@@ -418,7 +405,7 @@ registerRoute(
 // Frame/module strategy: CACHE-FIRST once cached. A cached app is served
 // instantly and revalidated in the background in every connectivity
 // state. This is safe and fresh enough because AppCanvas includes
-// `?v=<app.updated_at>` in the frame URL and the frame forwards that same
+// `?v=<app.frame_version>` in the frame URL and the frame forwards that same
 // version into the module URL; an app edit changes the cache key and forces a
 // network load for the new version. Stale cached versions are NOT left behind
 // until the bucket is cleared — they are pruned eagerly on the next successful

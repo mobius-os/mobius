@@ -3,16 +3,12 @@ import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { createServer } from 'vite'
+import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 import { ownsRecoveryAction } from '../recoveryCard.js'
 import { supersedeResumedPauseBlocks } from '../chatRuntimeState.js'
 import { streamItemsToAssistantPayload } from '../streamPromotion.js'
 
-const vite = await createServer({
-  appType: 'custom', logLevel: 'error',
-  server: { middlewareMode: true, hmr: false, ws: false },
-  ssr: { noExternal: ['@openai/apps-sdk-ui'] },
-})
+const vite = await createSsrRenderServer()
 const { default: ErrorCard, errorCardViewModel } = await vite.ssrLoadModule('/src/components/ChatView/ErrorCard.jsx')
 const { default: MsgContent } = await vite.ssrLoadModule('/src/components/ChatView/MsgContent.jsx')
 after(() => vite.close())
@@ -35,7 +31,8 @@ test('a credits pause renders as a calm card without rewriting history', () => {
   const html = renderToStaticMarkup(createElement(ErrorCard, { block: creditBlock }))
   assert.match(html, /chat__text--parked/)
   assert.match(html, /Your progress is saved/)
-  assert.match(html, /Add credits to your workspace, then Resume/)
+  assert.match(html, /Your OpenAI Codex workspace is out of credits/)
+  assert.match(html, /Add credits, or ask whoever manages that workspace, then Resume/)
   assert.doesNotMatch(html, /role="alert"|>Error<|automatically|retry check|Rate limit/)
   assert.deepEqual(creditBlock, original)
 })
@@ -74,11 +71,18 @@ test('credit resume keeps existing pending and unavailable button states', () =>
   }
 })
 
-test('accepted resume supersedes the old credit pause only in the render projection', () => {
+test('accepted resume settles the old credit pause only in the render projection', () => {
   const messages = [message, { role: 'user', kind: 'continuation', content: '' }]
   const projected = supersedeResumedPauseBlocks(messages)
-  assert.equal(projected[0].hidden, true)
-  assert.deepEqual(projected[0].blocks, [])
+  assert.notEqual(projected[0].hidden, true)
+  assert.deepEqual(projected[0].blocks.map(block => block.type), ['pause_record'],
+    'the actionable credit card becomes a settled history record')
+  const html = renderToStaticMarkup(createElement(MsgContent, {
+    msg: projected[0], isLastMsg: true, onResume() {},
+  }))
+  assert.match(html, /Paused while out of credits/)
+  assert.doesNotMatch(html, /<button|chat__resume|chat__text--error|role="alert"/,
+    'the settled record renders without recovery chrome even at the tail')
   assert.deepEqual(messages[0].blocks, [creditBlock])
   assert.equal(supersedeResumedPauseBlocks([message])[0], message)
 })

@@ -1,6 +1,8 @@
 """Regression coverage for authenticated screenshot readiness checks."""
 
 import fcntl
+import importlib.util
+import json
 import math
 import os
 import shutil
@@ -43,16 +45,17 @@ def _fixture_script(tmp_path: Path) -> Path:
   """
   root = tmp_path / "fixture"
   script = root / "backend" / "scripts" / SCRIPT.name
-  script.parent.mkdir(parents=True)
+  script.parent.mkdir(parents=True, exist_ok=True)
   shutil.copy2(SCRIPT, script)
   shutil.copy2(SESSION_RESET, script.with_name(SESSION_RESET.name))
+  shutil.copy2(SCRIPT.with_name("chrome-desktop-pointer.sh"), script.with_name("chrome-desktop-pointer.sh"))
   app = root / "backend" / "app"
-  app.mkdir()
+  app.mkdir(exist_ok=True)
   (app / "__init__.py").touch()
   process_owner = SCRIPT.parents[1] / "app" / "browser_processes.py"
   shutil.copy2(process_owner, app / process_owner.name)
   dist = root / "frontend" / "dist"
-  dist.mkdir(parents=True)
+  dist.mkdir(parents=True, exist_ok=True)
   (dist / "index.html").write_text(
     f'<script type="module" src="/assets/{SHELL_ENTRY}"></script>',
     encoding="utf-8",
@@ -83,10 +86,18 @@ def _fake_browser(tmp_path: Path) -> tuple[Path, Path]:
     "\"${AGENT_BROWSER_SESSION-}\" \"${AGENT_BROWSER_PROFILE-}\" "
     "\"${AGENT_BROWSER_ARGS-}\" \"${AGENT_BROWSER_DEFAULT_TIMEOUT-}\" "
     ">> \"$FAKE_BROWSER_IDENTITY_LOG\"\n"
+    "printf '%s\\n' \"${MOBIUS_SCREENSHOT_DEADLINE-}\" >> \"$FAKE_DEADLINE_LOG\"\n"
+    "if [ -n \"${FAKE_COMMAND_DELAY:-}\" ]; then\n"
+    "  python3 -c 'import sys, time; time.sleep(float(sys.argv[1]))' \"$FAKE_COMMAND_DELAY\"\n"
+    "fi\n"
     "if [ -e /proc/$$/fd/9 ]; then : > \"$FAKE_CAPTURE_LOCK_INHERITED\"; fi\n"
     "if [ \"$1\" = eval ] && [ \"${2:-}\" != --stdin ]; then\n"
     "  case \"${FAKE_TIMEOUT_EVAL_MODE:-}\" in\n"
     "    always) exit 124 ;;\n"
+    "    auth-always)\n"
+    "      case \"$2\" in */api/owner/timezone*) exit 124 ;; esac\n"
+    "      ;;\n"
+    "    freshness) case \"$2\" in *src.split*) exit 124 ;; esac ;;\n"
     "    once)\n"
     "      if [ ! -e \"$FAKE_TIMEOUT_EVAL_MARKER\" ]; then\n"
     "        : > \"$FAKE_TIMEOUT_EVAL_MARKER\"\n"
@@ -97,6 +108,13 @@ def _fake_browser(tmp_path: Path) -> tuple[Path, Path]:
     "fi\n"
     "case \"$1\" in\n"
     "  open)\n"
+    "    if [ ! -f \"$FAKE_POINTER_STATE\" ]; then\n"
+    "      case \"${AGENT_BROWSER_EXECUTABLE_PATH:-}\" in *chrome-desktop-pointer.sh) echo true ;; *) echo false ;; esac > \"$FAKE_POINTER_STATE\"\n"
+    "    fi\n"
+    "    if [ -n \"${FAKE_FIRST_OPEN_DELAY:-}\" ] && [ ! -e \"$FAKE_FIRST_OPEN_MARKER\" ]; then\n"
+    "      : > \"$FAKE_FIRST_OPEN_MARKER\"\n"
+    "      python3 -c 'import sys, time; time.sleep(float(sys.argv[1]))' \"$FAKE_FIRST_OPEN_DELAY\"\n"
+    "    fi\n"
     "    if [ \"${FAKE_SINGLETON_LOCK_ALWAYS:-0}\" = 1 ]; then\n"
     "      echo 'Failed to create a ProcessSingleton for your profile directory' >&2\n"
     "      exit 1\n"
@@ -132,10 +150,13 @@ def _fake_browser(tmp_path: Path) -> tuple[Path, Path]:
     "  eval)\n"
     "    if [ \"$2\" = \"--stdin\" ]; then cat > \"$FAKE_BROWSER_STDIN_LOG\"; exit 0; fi\n"
     "    case \"$2\" in\n"
-    "      *body\\ \\>\\ iframe#app*) printf '%s\\n' \"${FAKE_PUBLIC_APP:-false}\" ;;\n"
-    "      *src.split*) printf '%s\\n' \"${FAKE_LOADED_ASSET:-none}\" ;;\n"
+    "      *body\\ \\>\\ iframe#app*) printf '[%s,%s]\\n' \"${FAKE_PUBLIC_APP:-false}\" \"$(cat \"$FAKE_POINTER_STATE\" 2>/dev/null || echo false)\" ;;\n"
+    "      */api/owner/timezone*) printf '%s\\n' \"$FAKE_AUTH_OUTPUT\" ;;\n"
+    "      *src.split*) python3 -c 'import json,os; print(json.dumps(os.environ[\"FAKE_LOADED_ASSET\"]))' ;;\n"
+    "      *matchMedia*hover*) cat \"$FAKE_POINTER_STATE\" ;;\n"
+    "      location.href) printf '\"%s\"\\n' \"${FAKE_CURRENT_HREF:-http://mobius.test/shell/}\" ;;\n"
     "      *serviceWorker*) printf '%s\\n' true ;;\n"
-    "      *) printf '%s\\n' \"${FAKE_AUTH_OK:-false}\" ;;\n"
+    "      *) printf '%s\\n' true ;;\n"
     "    esac\n"
     "    ;;\n"
     "  set)\n"
@@ -201,11 +222,15 @@ def _run_helper(
   preview_app: bool = False,
   record_resets: bool = False,
   timeout_eval_mode: str = "",
+  auth_result: str | None = None,
+  auth_output: str | None = None,
   bootstrap_intercept_once: bool = False,
   public_app: bool = False,
   existing_output: bytes | None = None,
   profile_locked: bool = False,
   subprocess_timeout: float | None = None,
+  first_open_delay: float | None = None,
+  extra_env: dict[str, str] | None = None,
   profile_lock_target: str | None = None,
   singleton_lock_once: bool = False,
   singleton_lock_always: bool = False,
@@ -221,11 +246,12 @@ def _run_helper(
       "from pathlib import Path\n"
       "with Path(sys.argv[1]).with_suffix('.resets').open('a') as log:\n"
       "  log.write(sys.argv[1] + '\\n')\n"
+      "Path(sys.argv[1]).with_suffix('.pointer').unlink(missing_ok=True)\n"
     )
   output = tmp_path / "shot.png"
   browser_log = tmp_path / "browser.log"
   browser_profile = tmp_path / "browser-profile"
-  browser_profile.mkdir()
+  browser_profile.mkdir(exist_ok=True)
   if existing_output is not None:
     output.write_bytes(existing_output)
   if profile_lock_target is not None:
@@ -241,6 +267,9 @@ def _run_helper(
     **os.environ,
     "CHAT_ID": "",
     "AGENT_BROWSER_CONFIG": "",
+    # A desktop agent turn exports the pointer wrapper; tests choose their own.
+    "AGENT_BROWSER_EXECUTABLE_PATH": "",
+    "MOBIUS_SCREENSHOT_REAL_BROWSER": "",
     "BASH_ENV": "",
     "PATH": f"{tmp_path}:{os.environ['PATH']}",
     "TMPDIR": str(tmp_path),
@@ -253,9 +282,15 @@ def _run_helper(
     "AGENT_BROWSER_PROFILE": str(browser_profile),
     "AGENT_BROWSER_ARGS": "--test-daemon-identity",
     "AGENT_BROWSER_DEFAULT_TIMEOUT": "",
-    "FAKE_AUTH_OK": "true" if auth_ok else "false",
+    "FAKE_AUTH_OUTPUT": (
+      auth_output if auth_output is not None
+      else json.dumps(
+        auth_result if auth_result is not None else ("ok" if auth_ok else "rejected")
+      )
+    ),
     "FAKE_LOADED_ASSET": loaded_asset or SHELL_ENTRY,
     "FAKE_BROWSER_LOG": str(browser_log),
+    "FAKE_POINTER_STATE": str(tmp_path / "browser-profile.pointer"),
     "FAKE_BROWSER_IDENTITY_LOG": str(tmp_path / "browser-identity.log"),
     "FAKE_CAPTURE_LOCK_INHERITED": str(tmp_path / "capture-lock-inherited"),
     "FAKE_SCREENSHOT_MARKER": str(marker),
@@ -286,6 +321,10 @@ def _run_helper(
     "FAKE_SINGLETON_LOCK_ONCE": "1" if singleton_lock_once else "0",
     "FAKE_SINGLETON_LOCK_ALWAYS": "1" if singleton_lock_always else "0",
     "FAKE_SINGLETON_LOCK_MARKER": str(tmp_path / "singleton-lock-once"),
+    "FAKE_FIRST_OPEN_DELAY": "" if first_open_delay is None else str(first_open_delay),
+    "FAKE_FIRST_OPEN_MARKER": str(tmp_path / "first-open-delayed"),
+    "FAKE_DEADLINE_LOG": str(tmp_path / "deadline.log"),
+    **(extra_env or {}),
   }
   args = ["bash", str(script)]
   if content_only:
@@ -354,16 +393,19 @@ def test_recycled_local_profile_lock_pid_is_cleared(tmp_path: Path):
   )
 
 
-def test_live_local_chromium_profile_lock_is_preserved(tmp_path: Path):
+@pytest.mark.parametrize("browser", ["chrome", "chrome-headless-shell"])
+def test_live_local_chromium_profile_lock_is_preserved(tmp_path: Path, browser):
   profile = tmp_path / "browser-profile"
   owner = subprocess.Popen(
-    ["bash", "-c", "exec -a chrome python3 -c 'import time; time.sleep(30)' "
+    ["bash", "-c", f"exec -a {browser} python3 -c 'import time; time.sleep(30)' "
      '"--user-data-dir=$1"', "bash", str(profile)],
   )
   try:
     # Wait for exec to replace bash so the lock target names the live browser.
     for _ in range(100):
-      if (Path("/proc") / str(owner.pid) / "cmdline").read_bytes().startswith(b"chrome\0"):
+      if (Path("/proc") / str(owner.pid) / "cmdline").read_bytes().startswith(
+        f"{browser}\0".encode()
+      ):
         break
       time.sleep(0.01)
     result, output, marker, _ = _run_helper(
@@ -394,6 +436,27 @@ def test_singleton_contention_resets_exact_profile_once_then_verifies_capture(tm
   assert any(c.startswith("wait --fn ") and 'iframe[data-app-id="42"]' in c for c in commands)
 
 
+def test_singleton_recovery_inherits_the_original_capture_deadline(tmp_path: Path):
+  # The profile-contention reset re-execs too; like die()'s recovery it must
+  # keep the first attempt's deadline rather than start a fresh budget.
+  started = int(time.time())
+  result, _, _, _ = _run_helper(
+    tmp_path, auth_ok=True, singleton_lock_once=True, record_resets=True,
+    extra_env={
+      "MOBIUS_SCREENSHOT_DEADLINE": "1", "MOBIUS_SCREENSHOT_BUDGET_SECONDS": "90",
+    },
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert (tmp_path / "browser-profile.resets").read_text().count("\n") == 1
+  recovered = {
+    value for value in (tmp_path / "deadline.log").read_text().splitlines()
+    if value not in ("", "1")
+  }
+  assert len(recovered) == 1
+  assert started + 90 <= int(recovered.pop()) <= int(time.time()) + 90
+
+
 def test_repeated_singleton_contention_fails_after_one_reset(tmp_path: Path):
   result, output, marker, _ = _run_helper(
     tmp_path, auth_ok=True, singleton_lock_always=True, record_resets=True,
@@ -413,7 +476,7 @@ def test_unreadable_profile_owner_state_does_not_authorize_lock_removal(monkeypa
     raise PermissionError("cannot inspect process")
 
   monkeypatch.setattr(Path, "read_bytes", unreadable)
-  monkeypatch.setattr(sys, "argv", ["-", "123", "/tmp/profile"])
+  monkeypatch.setattr(sys, "argv", ["-", "123", "/tmp/profile", str(SCRIPT.parents[1])])
   with pytest.raises(SystemExit) as stopped:
     exec(compile(probe, str(SCRIPT), "exec"), {})
   assert stopped.value.code == 0  # retain the lock when ownership is unknown
@@ -442,8 +505,50 @@ def test_helper_refuses_to_capture_when_protected_request_rejects_token(tmp_path
 
   assert result.returncode != 0
   assert "authentication failed" in result.stderr
-  assert "/api/chats" in browser_log.read_text(encoding="utf-8")
+  assert "/api/owner/timezone" in browser_log.read_text(encoding="utf-8")
   assert not output.exists()
+  assert not marker.exists()
+
+
+@pytest.mark.parametrize("auth_result", ["unavailable", "unexpected-output"])
+def test_probe_failure_is_not_reported_as_token_rejection(tmp_path: Path, auth_result):
+  result, output, marker, browser_log = _run_helper(
+    tmp_path, auth_ok=True, auth_result=auth_result,
+  )
+  assert result.returncode != 0
+  assert "authentication probe unavailable" in result.stderr
+  assert "token was rejected" not in result.stderr
+  assert "/api/owner/timezone" in browser_log.read_text()
+  assert not output.exists() and not marker.exists()
+
+
+@pytest.mark.parametrize("auth_output", [
+  "not-json", '"ok" trailing', "null", "true", "42", '{"status":"ok"}', '["ok"]',
+])
+def test_malformed_or_nonstring_auth_output_never_authorizes_capture(tmp_path: Path, auth_output):
+  result, output, marker, _ = _run_helper(
+    tmp_path, auth_ok=True, auth_output=auth_output,
+    existing_output=b"previous good capture",
+  )
+
+  assert result.returncode != 0
+  assert "authentication probe unavailable" in result.stderr
+  assert "token was rejected" not in result.stderr
+  assert output.read_bytes() == b"previous good capture"
+  assert not marker.exists()
+
+
+def test_auth_probe_timeout_remains_unavailable_after_one_profile_reset(tmp_path: Path):
+  result, output, marker, _ = _run_helper(
+    tmp_path, auth_ok=True, timeout_eval_mode="auth-always",
+    record_resets=True, existing_output=b"previous good capture",
+    subprocess_timeout=10,
+  )
+
+  assert result.returncode != 0
+  assert "authentication verification timed out again" in result.stderr
+  assert (tmp_path / "browser-profile.resets").read_text().count("\n") == 2
+  assert output.read_bytes() == b"previous good capture"
   assert not marker.exists()
 
 
@@ -469,7 +574,7 @@ def test_helper_captures_after_authentication_is_confirmed(tmp_path: Path):
     i for i, command in enumerate(commands)
     if command.startswith("open http://mobius.test/chat/example?__mobius_capture=")
   )
-  auth_index = next(i for i, command in enumerate(commands) if "/api/chats" in command)
+  auth_index = next(i for i, command in enumerate(commands) if "/api/owner/timezone" in command)
   screenshot_index = next(i for i, command in enumerate(commands) if command.startswith("screenshot "))
   assert target_index < auth_index < screenshot_index
   assert not any(
@@ -848,7 +953,9 @@ def test_cold_capture_retries_viewport_until_browser_socket_is_ready(tmp_path: P
   assert output.exists()
   assert marker.exists()
   commands = browser_log.read_text(encoding="utf-8").splitlines()
-  assert commands.count("set viewport 412 915 1") == 5
+  # Two startup attempts, the final configuration, and the warm-up capture;
+  # the kept capture reuses the page the warm-up just prepared.
+  assert commands.count("set viewport 412 915 1") == 4
   assert commands.index("set viewport 412 915 1") < max(
     i for i, command in enumerate(commands)
     if command == "open http://mobius.test/api/browser-bootstrap"
@@ -882,7 +989,9 @@ def test_final_target_reapplies_the_requested_viewport_at_capture_boundary(tmp_p
     i for i, command in enumerate(commands)
     if i > target_index and command == "set viewport 412 915 1"
   ]
-  assert len(target_viewports) == 3
+  # Final configuration and the warm-up capture. The kept capture follows the
+  # warm-up on the same page, and its IHDR check still proves the viewport.
+  assert len(target_viewports) == 2
   assert target_index < final_viewport_index < final_screenshot_index
 
 
@@ -1240,8 +1349,9 @@ def test_command_deadline_kills_a_term_resistant_client(tmp_path: Path):
 BROWSER_ERROR_FILE="$TEST_ERROR"
 BROWSER_TIMEOUT_FILE="$TEST_TIMEOUT"
 BROWSER_PHASE="resistant client"
+BROWSER_STEP_CEILING_SECONDS=1
 status=0
-browser_command 0.2 eval true || status=$?
+browser_command eval true || status=$?
 printf '%s' "$status"
 '''
   started = time.monotonic()
@@ -1256,7 +1366,8 @@ printf '%s' "$status"
   assert result.returncode == 0, result.stderr
   assert result.stdout == "124"
   assert time.monotonic() - started < 6
-  assert (tmp_path / "timeout").read_text().strip() == "resistant client"
+  # A step-ceiling kill marks a stuck browser, which earns the reset path.
+  assert (tmp_path / "timeout").read_text().splitlines() == ["resistant client", "step"]
   pid = int((tmp_path / "pid").read_text())
   # The killed client can vanish between any two /proc reads, so read once:
   # a missing entry or a zombie's empty cmdline both mean it is gone.
@@ -1283,3 +1394,263 @@ def test_current_page_timeout_cleans_up_without_retrying_lost_document(tmp_path:
   assert sum(command.startswith("eval ") for command in commands) == 1
   assert not any(command.startswith("open ") for command in commands)
   assert not list(tmp_path.glob("mobius-agent-browser-*.??????"))
+
+
+@pytest.mark.parametrize("status,network_error,expected", [
+  (200, False, "ok"), (401, False, "rejected"), (403, False, "rejected"),
+  (500, False, "unavailable"), (200, True, "unavailable"),
+])
+def test_auth_probe_javascript_classifies_the_owner_response(status, network_error, expected):
+  line = next(line.strip() for line in SCRIPT.read_text().splitlines()
+              if "fetch('/api/owner/timezone?agent-screenshot-auth=" in line)
+  expression = json.loads(line[:-1].strip())  # Remove shell continuation, decode quoted JS.
+  script = (
+    "const localStorage = {getItem: () => 'test-token'};"
+    "const document = {querySelector: () => null};"
+    "const fetch = async (url, options) => {"
+    "if (!url.startsWith('/api/owner/timezone?')) throw Error('unexpected probe');"
+    "if (options.headers.Authorization !== 'Bearer test-token') throw Error('missing auth');"
+    + ("throw Error('offline');" if network_error else
+       f"return {{status: {status}, ok: {str(status == 200).lower()}}};")
+    + "};" + expression + ".then(result => process.stdout.write(result));"
+  )
+  result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+  assert result.stdout == expected
+
+
+def test_slow_first_navigation_on_a_busy_machine_is_not_killed_or_reset(tmp_path: Path):
+  """A loaded 1 GB server answers every command in ~5 s; that is not a hang.
+
+  A fixed 5 s kill once cut the first navigation mid-flight, wedged the
+  daemon, and then reset a healthy session. Only agent-browser's own action
+  timeout plus a grace marks a command as stuck.
+  """
+  result, output, marker, browser_log = _run_helper(
+    tmp_path, auth_ok=True, first_open_delay=6.5, record_resets=True,
+    subprocess_timeout=60,
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert "timed out" not in result.stderr
+  assert not (tmp_path / "browser-profile.resets").exists()
+  assert output.exists() and marker.exists()
+  assert browser_log.read_text().splitlines()[0].startswith(
+    "open http://mobius.test/api/browser-bootstrap"
+  )
+
+
+def test_command_past_agent_browser_own_timeout_resets_the_stuck_session_once(tmp_path: Path):
+  # agent-browser answers within its 1 s action timeout unless its daemon is
+  # stuck, so the helper's step ceiling is that bound plus a 15 s grace.
+  result, output, marker, _ = _run_helper(
+    tmp_path, auth_ok=True, first_open_delay=30, record_resets=True,
+    extra_env={"AGENT_BROWSER_DEFAULT_TIMEOUT": "1000"}, subprocess_timeout=40,
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert "browser startup timed out; restarting this chat's isolated browser session once" in result.stderr
+  assert (tmp_path / "browser-profile.resets").read_text().count("\n") == 1
+  assert output.exists() and marker.exists()
+
+
+def test_capture_deadline_stops_a_slow_command_without_resetting(tmp_path: Path):
+  # The recovery attempt inherits the original deadline; eight seconds remain,
+  # so the slow navigation starts and the deadline, not the step ceiling, ends it.
+  started = time.monotonic()
+  result, output, marker, _ = _run_helper(
+    tmp_path, auth_ok=True, first_open_delay=30, record_resets=True,
+    existing_output=b"previous good capture", subprocess_timeout=25,
+    extra_env={
+      "MOBIUS_SCREENSHOT_BUDGET_SECONDS": "140",
+      "MOBIUS_SCREENSHOT_RECOVERY_COUNT": "1",
+      "MOBIUS_SCREENSHOT_DEADLINE": str(int(time.time()) + 8),
+    },
+  )
+
+  assert result.returncode != 0
+  assert time.monotonic() - started < 15
+  assert "browser startup did not finish within the 140s capture budget" in result.stderr
+  assert "left running instead of being reset" in result.stderr
+  assert "timed out again" not in result.stderr
+  # The step that the deadline cut short must not report its own reason.
+  assert "did not become ready for viewport configuration" not in result.stderr
+  assert not (tmp_path / "browser-profile.resets").exists()
+  assert output.read_bytes() == b"previous good capture"
+  assert not marker.exists()
+
+
+def test_too_little_budget_left_fails_before_starting_a_command(tmp_path: Path):
+  # Three seconds is less than one busy-machine command: starting it would only
+  # kill it mid-flight, which can wedge the daemon.
+  started = time.monotonic()
+  result, output, marker, browser_log = _run_helper(
+    tmp_path, auth_ok=True, record_resets=True,
+    existing_output=b"previous good capture", subprocess_timeout=20,
+    extra_env={
+      "MOBIUS_SCREENSHOT_BUDGET_SECONDS": "140",
+      "MOBIUS_SCREENSHOT_RECOVERY_COUNT": "1",
+      "MOBIUS_SCREENSHOT_DEADLINE": str(int(time.time()) + 3),
+    },
+  )
+
+  assert result.returncode != 0
+  assert time.monotonic() - started < 10
+  assert "browser startup did not finish within the 140s capture budget" in result.stderr
+  assert "capture budget ran out before the next command" in result.stderr
+  assert not browser_log.exists()
+  assert not (tmp_path / "browser-profile.resets").exists()
+  assert output.read_bytes() == b"previous good capture"
+  assert not marker.exists()
+
+
+def test_timeout_reports_its_phase_not_the_skipped_check_reason(tmp_path: Path):
+  # After the freshness probe times out, the check never ran: reporting "stale
+  # shell loaded (got none)" would send the agent after a build problem.
+  result, output, marker, _ = _run_helper(
+    tmp_path, auth_ok=True, timeout_eval_mode="freshness", record_resets=True,
+    existing_output=b"previous good capture", subprocess_timeout=20,
+  )
+
+  assert result.returncode != 0
+  assert "shell freshness verification timed out; restarting" in result.stderr
+  assert "shell freshness verification timed out again" in result.stderr
+  assert "stale shell" not in result.stderr
+  assert (tmp_path / "browser-profile.resets").read_text().count("\n") == 2
+  assert output.read_bytes() == b"previous good capture"
+  assert not marker.exists()
+
+
+def test_leading_zero_action_timeout_is_decimal_not_octal(tmp_path: Path):
+  # Bash arithmetic reads 09000 as invalid octal and would abort the helper.
+  result, output, marker, _ = _run_helper(
+    tmp_path, auth_ok=True, extra_env={"AGENT_BROWSER_DEFAULT_TIMEOUT": "09000"},
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert output.exists() and marker.exists()
+
+
+def _control_module():
+  path = Path(__file__).resolve().parents[1] / "scripts" / "mobius_control_mcp.py"
+  spec = importlib.util.spec_from_file_location("mobius_control_mcp_screenshot", path)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+def test_screenshot_tool_gives_the_helper_its_budget_below_the_tool_timeout(monkeypatch):
+  control = _control_module()
+  seen = {}
+
+  def fake_run(command, **kwargs):
+    seen.update(kwargs)
+    return subprocess.CompletedProcess(command, 1, "", "capture failed")
+
+  monkeypatch.setattr(control.subprocess, "run", fake_run)
+  with pytest.raises(RuntimeError):
+    control._call_screenshot({"route": "/settings"})
+
+  budget = int(seen["env"]["MOBIUS_SCREENSHOT_BUDGET_SECONDS"])
+  assert budget == control.SCREENSHOT_CAPTURE_BUDGET_SECONDS
+  assert 0 < budget < seen["timeout"] == control.SCREENSHOT_TIMEOUT_SECONDS
+
+
+def test_capture_at_four_seconds_per_command_finishes_within_the_tool_budget(tmp_path: Path):
+  """A busy machine slows every browser command, not just one.
+
+  A fixed 90 s capture deadline once failed captures at ~3 s per command that
+  had succeeded in ~100 s before it, well inside the screenshot tool's own
+  limit. The helper's budget now comes from the tool, and an app capture makes
+  few enough commands to finish at 4 s each.
+  """
+  control = _control_module()
+  started = time.monotonic()
+  result, output, marker, browser_log = _run_helper(
+    tmp_path, auth_ok=True, route="/app/42", record_resets=True,
+    subprocess_timeout=control.SCREENSHOT_TIMEOUT_SECONDS,
+    extra_env={
+      "FAKE_COMMAND_DELAY": "4",
+      "MOBIUS_SCREENSHOT_BUDGET_SECONDS": str(control.SCREENSHOT_CAPTURE_BUDGET_SECONDS),
+    },
+  )
+  elapsed = time.monotonic() - started
+
+  assert result.returncode == 0, result.stderr
+  assert "timed out" not in result.stderr and "budget" not in result.stderr
+  assert not (tmp_path / "browser-profile.resets").exists()
+  assert output.exists() and marker.exists()
+  assert elapsed < control.SCREENSHOT_CAPTURE_BUDGET_SECONDS
+  # The helper's own pauses are stubbed here; real ones add a few seconds.
+  assert len(browser_log.read_text().splitlines()) <= 29
+
+
+def test_tool_budget_covers_a_full_capture_on_a_loaded_small_server():
+  """~5 s per command on a loaded 1 GB server times up to 29 commands, with
+  room for the helper's pauses, must fit the budget the tool hands over."""
+  control = _control_module()
+  assert control.SCREENSHOT_CAPTURE_BUDGET_SECONDS >= 29 * 5 * 1.25
+  assert control.SCREENSHOT_CAPTURE_BUDGET_SECONDS < control.SCREENSHOT_TIMEOUT_SECONDS
+
+
+def test_recovery_attempt_inherits_the_original_capture_deadline(tmp_path: Path):
+  # One poisoned eval triggers the single reset. The re-exec must keep the
+  # first attempt's deadline, or a capture could outlive the tool's limit; a
+  # stale inherited deadline is ignored by a fresh capture.
+  started = int(time.time())
+  result, _, _, _ = _run_helper(
+    tmp_path, auth_ok=True, timeout_eval_mode="once", record_resets=True,
+    extra_env={
+      "MOBIUS_SCREENSHOT_DEADLINE": "1", "MOBIUS_SCREENSHOT_BUDGET_SECONDS": "90",
+    },
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert (tmp_path / "browser-profile.resets").read_text().count("\n") == 1
+  seen = (tmp_path / "deadline.log").read_text().splitlines()
+  recovered = {value for value in seen if value != "1"}
+  assert len(recovered) == 1
+  assert started + 90 <= int(recovered.pop()) <= int(time.time()) + 90
+
+
+def test_desktop_then_phone_capture_resets_pointer_capabilities(tmp_path: Path):
+  desktop, _, _, _ = _run_helper(
+    tmp_path, auth_ok=True, viewport_width=1200, record_resets=True,
+    extra_env={"AGENT_BROWSER_EXECUTABLE_PATH": "/bin/true"},
+  )
+  assert desktop.returncode == 0, desktop.stderr
+  assert (tmp_path / "browser-profile.pointer").read_text().strip() == "true"
+  phone, _, _, _ = _run_helper(tmp_path, auth_ok=True, record_resets=True)
+  assert phone.returncode == 0, phone.stderr
+  assert (tmp_path / "browser-profile.pointer").read_text().strip() == "false"
+  assert (tmp_path / "browser-profile.resets").read_text().count("\n") == 1
+
+
+def test_current_page_capture_of_a_blank_page_fails_fast_instead_of_waiting_for_paint(
+  tmp_path: Path,
+):
+  # about:blank never records a first paint; the capture must say there is
+  # nothing prepared rather than spend its whole budget on the paint gate.
+  result, output, marker, browser_log = _run_helper(
+    tmp_path, auth_ok=True, current_page=True,
+    extra_env={"FAKE_CURRENT_HREF": "about:blank"},
+  )
+  assert result.returncode != 0
+  assert "no prepared page (about:blank)" in result.stderr
+  assert not output.exists()
+  commands = browser_log.read_text(encoding="utf-8").splitlines()
+  assert not any(command.startswith("wait ") for command in commands)
+
+
+def test_current_page_pointer_mismatch_preserves_open_session(tmp_path: Path):
+  desktop, _, _, _ = _run_helper(
+    tmp_path, auth_ok=True, viewport_width=1200, record_resets=True,
+    extra_env={"AGENT_BROWSER_EXECUTABLE_PATH": "/bin/true"},
+  )
+  assert desktop.returncode == 0, desktop.stderr
+  phone, _, _, _ = _run_helper(
+    tmp_path, auth_ok=True, current_page=True, record_resets=True,
+  )
+  assert phone.returncode != 0
+  assert "pointer capabilities for a different viewport" in phone.stderr
+  assert (tmp_path / "browser-profile.pointer").read_text().strip() == "true"
+  assert not (tmp_path / "browser-profile.resets").exists()

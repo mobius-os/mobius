@@ -199,7 +199,7 @@ def test_side_questions_preserve_work_and_unanswered_decisions():
   core = " ".join((repo / "skill" / "core.md").read_text(encoding="utf-8").split())
 
   assert "A side question is additive" in core
-  assert "continue already-authorized steps, or bring back the unresolved decision through a saved card" in core
+  assert "continue already-authorized steps, or bring back the unresolved decision through an owner request" in core
   assert "not choosing or declining it" in core
   assert "do not revive unrelated or explicitly held work" in core
   assert "Keep the unresolved next step in the chat note" in core
@@ -209,7 +209,7 @@ def test_next_step_choices_are_material_bounded_and_can_end_plainly():
   repo = Path(__file__).resolve().parents[2]
   core = " ".join((repo / "skill" / "core.md").read_text(encoding="utf-8").split())
 
-  assert "offer one saved choice" in core
+  assert "offer one choice as an owner request" in core
   assert "concrete, materially useful continuation" in core
   assert "include a finish-here, keep-local, or defer option" in core
   assert "Use an existing decision surface instead of duplicating it" in core
@@ -218,16 +218,101 @@ def test_next_step_choices_are_material_bounded_and_can_end_plainly():
   assert "no meaningful decision remains, finish declaratively" in core
 
 
-def test_required_owner_cards_keep_terminal_and_decline_claim_boundaries():
+def test_owner_requests_never_end_the_turn_and_keep_decline_claim_boundaries():
+  """Asking is recorded on a durable list and never stops the agent's work;
+  the list, not memory, says what is open, and nothing on it is consent."""
+  repo = Path(__file__).resolve().parents[2]
+  core = " ".join((repo / "skill" / "core.md").read_text(encoding="utf-8").split())
+  asking = core.split("## Asking the partner", 1)[1].split("**Claim convergent work once.**", 1)[0]
+
+  assert "**Asking never stops your work.**" in asking
+  assert "Record each missing decision as an owner request with `owner_input` the moment you know it" in asking
+  assert "in `blocks` the Goal tasks or work that wait on it" in asking
+  assert "keep doing every piece of work that does not depend on the answer" in asking
+  assert "When your turn ends by itself, whatever is still open is shown as its last item" in asking
+  # Every kind is an entry of one card that never holds the chat.
+  assert ("one card, whose entries the partner settles each on its own, that never "
+          "holds the chat") in asking
+  assert "alone on its own card" not in asking
+  assert "**A request is never an answer, consent, or approval.** Do not act on what it blocks" in asking
+  assert "An unanswered, preselected, or revised request grants nothing" in asking
+  assert "never ask again what is already open" in asking
+  assert "never ask twice for the same exact action" in asking
+  assert ("When the partner settles something in a message, resolve or withdraw it "
+          "and say so") in asking
+  assert "An approval, restart or secret is settled only by the owner, never by you" in asking
+  assert "includes a **Not now** choice." in asking
+  assert ("After a decline, release its claim with `finish_agent_work(..., release=true)`; "
+          "a withdrawal releases it for you") in asking
+  # Policy the tool description no longer repeats.
+  assert "resolve with their words as evidence, never by guessing" in asking
+  assert ("Say what a request decides once, when you record or change it; at later turn "
+          "ends, say nothing about requests that did not change") in asking
+  assert "Prefer few requests: merge related decisions into one request with options" in asking
+  # Only a request fencing this Goal's tasks holds its completion.
+  assert ("Only this Goal's requests that name its tasks in `blocks.tasks` keep it from "
+          "completing; an offer made at a handoff does not") in asking
+  # The removed card tools and their turn-ending mechanics stay gone.
+  for retired in ("request_question", "request_approval", "request_restart",
+                  "request_secret", "last action of the turn", "card's `message`",
+                  "saved receipt", "**no further text or tools**"):
+    assert retired not in core, retired
+
+
+def test_core_never_ends_a_live_turn_with_a_prose_only_question():
   repo = Path(__file__).resolve().parents[2]
   core = " ".join((repo / "skill" / "core.md").read_text(encoding="utf-8").split())
 
-  assert "`request_question` for 1–10 ordinary questions" in core
-  assert "`request_approval` for permission" in core
-  assert "`request_restart` for a platform restart" in core
-  assert "Each is the **last action of the turn**" in core
-  assert "**Not now** choice that resumes the chat, not `on_answer: \"close\"`" in core
-  assert "release the approval's work claim with `finish_agent_work(..., release=true)`" in core
+  assert "**Never end a live turn asking the owner to respond in prose.**" in core
+  assert "If work needs their answer — even to an informal question — record a request" in core
+  assert "take a confident default or finish declaratively" in core
+
+
+def test_seed_skills_describe_every_request_as_shown_and_never_barring():
+  """Approvals, restarts and secrets are shown beside every open request and
+  settled on their own; only an earlier release's barring cards hold a chat
+  or cannot be followed."""
+  seeds = Path(__file__).resolve().parents[2] / "backend" / "scripts" / "seed-skills"
+
+  def read(name):
+    return " ".join((seeds / name).read_text(encoding="utf-8").split())
+
+  secure, waiting = read("secure-input.md"), read("waiting.md")
+  planning, maintenance = read("goal-planning.md"), read("platform-maintenance.md")
+  development = read("mobius-development.md")
+
+  assert "shows it to the owner as a sealed form beside every other open request" in secure
+  assert "It never holds the chat: the owner submits or cancels it on its own" in secure
+  assert ("`<request-id>` and `<revision>` are the request's `id` and `revision` from the open "
+          "list, accepted once a turn end has shown it") in secure
+  assert "The id is the open request's `id` from that chat's `owner_requests`" in waiting
+  assert "`pending_question_id` for a barring card an older chat still shows" in waiting
+  assert ("A barring Restart or sealed secure-input card saved by an earlier release cannot be "
+          "followed") in waiting
+  assert "A barring Restart or sealed-input card from an earlier release is not followable" in planning
+  assert "open requests never hold the chat, and each settles on its own" in maintenance
+  assert ("Only a barring card saved by an earlier release (an old chat's approval, Restart, "
+          "secure-input or question card) or a key card still holds the chat") in maintenance
+  assert "the request's exact id and revision (`owner_input_requests.offered`)" in development
+  assert "**Restart requests.** A restart request's one activation wait is bound" in development
+  for text in (secure, waiting, planning, maintenance, development):
+    assert "alone on its own" not in text and "holds the chat until" not in text
+  assert "Restart cards and sealed secure-input cards cannot be followed" not in waiting
+  assert "`pending_question_id` for an approval card" not in waiting
+
+
+def test_background_runs_may_record_requests_but_never_wait_on_a_card():
+  repo = Path(__file__).resolve().parents[2]
+  core = " ".join((repo / "skill" / "core.md").read_text(encoding="utf-8").split())
+  secure = " ".join((
+    repo / "backend" / "scripts" / "seed-skills" / "secure-input.md"
+  ).read_text(encoding="utf-8").split())
+
+  assert "Background and scheduled runs may record requests, shown when the run ends, but never wait on one" in core
+  assert "helpers ask their parent with `ask_parent` instead" in core
+  assert "never open cards" not in core
+  assert "may record a secret request, shown when the run ends, but never waits on it" in secure
+  assert "must not open a live card" not in secure
 
 
 def test_goal_routing_rechecks_phase_transitions_and_prefers_platform_tool():
@@ -248,13 +333,13 @@ def test_goal_routing_rechecks_phase_transitions_and_prefers_platform_tool():
   assert "ready independent sibling leaves concurrently" in planning_normalized
   assert "Parallelism itself is not the saving" in planning_normalized
   assert "Serialize dependencies, shared writes, plan revisions" in planning_normalized
-  assert "call `update_goal` with `complete" in planning_normalized
+  assert "call `update_goal(complete: true)`" in planning_normalized
   assert "No outcome closes while helpers are active" in planning_normalized
   assert "goal_plan.py" not in planning
   assert "not a keyword trigger" in planning_normalized
-  assert "first-class `promote_goal` tool" in planning_normalized
-  assert "resilience, not an equivalent convenience path" in planning_normalized
-  assert "an attempted tool call returns a failure" in planning_normalized
+  assert "first-class `promote_goal(objective:" in planning_normalized
+  assert "Use the script only when the tool is absent" in planning_normalized
+  assert "A refusal is an answer; do not retry it through the script" in planning_normalized
   assert "one targeted settlement continuation in the existing runner" in planning_normalized
   assert "Terminal settlement" not in planning_normalized
   assert "turns are not a budget" in planning_normalized
@@ -276,6 +361,21 @@ def test_called_off_goal_settles_through_update_goal_not_chat_stop():
   assert "Only when the owner explicitly asks you to stop" in planning
 
 
+def test_goal_outcome_survives_milestones():
+  repo = Path(__file__).resolve().parents[2]
+  core = " ".join((repo / "skill" / "core.md").read_text(encoding="utf-8").split())
+  planning = " ".join((
+    repo / "backend" / "scripts" / "seed-skills" / "goal-planning.md"
+  ).read_text(encoding="utf-8").split())
+
+  assert "answered request, contribution or restart is not completion" in core
+  assert "keep milestones as tasks in the same open Goal" in core
+  assert "Record each blocking question with `owner_input`, naming its task in `blocks`" in core
+  assert "reconcile the owner's original request against the checklist" in planning
+  assert "low disk can sweep idle scratch sooner" in core
+  assert "still there after the answer" not in core
+
+
 def test_goal_responsibility_requires_truthful_outcome_or_real_handoff():
   repo = Path(__file__).resolve().parents[2]
   core = (repo / "skill" / "core.md").read_text(encoding="utf-8")
@@ -291,28 +391,39 @@ def test_goal_responsibility_requires_truthful_outcome_or_real_handoff():
 
   assert "**Never leave an invisible wait.**" in core
   assert "until a truthful outcome or real handoff" in core_normalized
-  assert "save an answerable card whose answer continues the work" in core_normalized
+  assert "record an answerable request whose answer continues the work" in core_normalized
   assert "seek an actionable owner decision before declaring **Cannot complete**" in core_normalized
   assert "A prose promise or paused Goal is not a handoff" in core_normalized
   assert "bounded execution recovery never overrides Stop or owner approval" in core_normalized
   assert "### Responsibility, handoffs and outcomes" in planning
   assert "Its answer resumes the same work" in planning_normalized
+  # A blocked branch asks at once and the rest of the Goal keeps moving.
+  assert "a request holds only the tasks named in its `blocks`" in planning_normalized
+  assert "do not hold questions back until nothing else can proceed" in planning_normalized
+  assert ("A task named there cannot be completed while its request is open, so the Goal "
+          "cannot be completed while such a request is open") in planning_normalized
+  assert "does not hold completion" in planning_normalized
+  assert "cannot be completed while any request is open" not in planning_normalized
+  assert "Otherwise record an owner request with `owner_input`" in waiting_normalized
+  assert "clarifying-question tool" not in waiting_normalized
   assert "A temporary approval gate or outage is not capitulation" in planning_normalized
-  assert "Stop and arbitrary process crashes never grant automatic continuation" in planning_normalized
+  assert "Stop, owner holds, and arbitrary crashes never grant automatic continuation" in planning_normalized
   # The retired rule demanded one owning interaction at every Goal turn end.
   assert "create exactly one owning interaction" not in planning_normalized
   assert "# Waiting visibly — durable monitors or explicit owner actions" in waiting
   assert "`--owner` is required for command waits" in waiting_normalized
   assert "exit **0 exactly when the condition is met**" in waiting_normalized
-  assert "A wait declared inside a Goal resumes under the same Goal" in waiting_normalized
+  assert "A wait declared inside a Goal is delivered only to that same Goal" in waiting_normalized
+  assert "an unrelated turn in the chat cannot consume its result" in waiting_normalized
 
 
 def test_core_question_fallback_shows_the_minimal_valid_shape():
   repo = Path(__file__).resolve().parents[2]
   core = (repo / "skill" / "core.md").read_text(encoding="utf-8")
 
-  assert "call request_question --args-json" in core
-  assert '[{"question":"...","options":[' in core
+  assert "call owner_input --args-json" in core
+  assert """'{"op":"add","key":"...","prompt":"...",""" in core
+  assert '"options":[{"label":"...","description":"..."}]}' in core
   assert "<question array>" not in core
 
 
@@ -328,7 +439,7 @@ def test_core_requires_one_claim_for_convergent_cross_chat_work():
   assert "Claims coordinate agents; they never grant the owner's authority" in core
   # An approval-gated action costs one call: the approval key is the claim,
   # and the owner's Goal lifecycle settles it without a trailing finish.
-  assert "`request_approval` with that key is the claim" in core
+  assert "an `owner_input` approval with that key is the claim" in core
   assert "Claims settle with their owner" in core
 
 
@@ -376,6 +487,18 @@ def test_meaningful_next_steps_are_answerable_choices_not_prose_only_advice():
   assert "Once the agreed outcome is verified and no meaningful decision remains, finish declaratively" in core
 
 
+def test_question_recommendations_are_genuine_optional_and_first():
+  repo = Path(__file__).resolve().parents[2]
+  core = " ".join((repo / "skill" / "core.md").read_text(
+    encoding="utf-8",
+  ).split())
+
+  assert "Label an option `(Recommended)` only when you genuinely recommend it" in core
+  assert "can explain why; put that option first" in core
+  assert "When no option is genuinely preferable, offer neutral choices or a free-text question without a recommendation" in core
+  assert "Put a defensible `(Recommended)` option first" not in core
+
+
 def test_status_questions_offer_undecided_steps_without_granting_authority():
   repo = Path(__file__).resolve().parents[2]
   core = " ".join((repo / "skill" / "core.md").read_text(
@@ -416,9 +539,12 @@ def test_owner_policy_and_card_access_stay_simple_and_explicit():
     repo / "backend" / "scripts" / "seed-skills" / "mobius-development.md"
   ).read_text(encoding="utf-8").split())
   assert "any authenticated participant that can read" in normalized_core
-  assert "Card access is deliberately uniform" in development
-  assert "do not add a second card-answer role or token hierarchy" in development
-  assert "An explicit partner request may create the card" in normalized_core
+  # A secret entry has its own submit endpoint, not the card's.
+  assert "may answer a question, or submit a secret's sealed values, through its own endpoint" in normalized_core
+  assert "through that card's endpoint" not in normalized_core
+  assert "are the authority boundary" in development
+  assert "Do not add a second answer role or token hierarchy" in development
+  assert "An explicit partner request may record a restart request" in normalized_core
   assert "platform-owned dispatch" in normalized_core
   assert "agents never issue or replay the shell command" in normalized_core
   assert "## Choose the smallest activation action" in maintenance
@@ -443,14 +569,15 @@ def test_owner_policy_and_card_access_stay_simple_and_explicit():
   assert "For a constitution-only change, default to leaving it pending" in (
     normalized_maintenance
   )
-  assert "Its receipt confirms only that the card was saved" in normalized_maintenance
-  assert "end the turn with no further text or tools" in (
+  assert "recording it does not end your turn" in normalized_maintenance
+  assert "Recording the request is not consent: never restart on your own" in (
     normalized_maintenance
   )
-  assert "Any authenticated participant that can read the card may answer it" in (
+  assert "request_restart" not in maintenance
+  assert "Only the owner presses **Restart now**, which the platform dispatches" in (
     normalized_maintenance
   )
-  assert "Do not use `request_approval`" in normalized_maintenance
+  assert "Do not use an approval request (`kind: \"approval\"`)" in normalized_maintenance
   assert "unavailable for tens of seconds" in normalized_maintenance
   assert "separate card-answer role" not in core + maintenance
 
@@ -472,20 +599,38 @@ def test_owner_can_approve_scoped_access_to_protected_local_state():
   assert "Never read or write `/data/cli-auth/`" not in core
 
 
-def test_saved_secure_input_is_a_terminal_agent_action():
+def test_secure_input_is_a_sealed_request_that_never_ends_the_turn():
   repo = Path(__file__).resolve().parents[2]
   guidance = (
     repo / "backend" / "scripts" / "seed-skills" / "secure-input.md"
   ).read_text(encoding="utf-8")
   normalized = " ".join(guidance.split())
+  core = " ".join((repo / "skill" / "core.md").read_text(encoding="utf-8").split())
 
   assert (
-    "The card is the final action of the turn, exactly like Möbius's saved "
-    "Q&A and approval cards."
+    "Recording it does **not** end your turn, wait for an answer, or receive "
+    "values"
   ) in normalized
-  assert (
-    "On a confirmed receipt, end the turn with **no further text or tools**."
-  ) in normalized
+  assert "never continue as if values were provided" in normalized
+  assert "an agent can never resolve a secret request itself" in normalized
+  assert "Never ask for one in chat" in normalized
+  assert "request_secret" not in guidance
+  assert "final action of the turn" not in normalized
+  # Credentials never pass through the chat or the model.
+  assert "record a secret request (read `secure-input`) so it never enters the transcript or the LLM API" in core
+  assert 'never say "paste it here"' in core
+
+
+def test_recording_an_owner_request_is_an_ordinary_tool_call():
+  """Recording a request no longer ends the turn, so the old rule that a card
+  request must be the turn's lone final call is retired with it."""
+  repo = Path(__file__).resolve().parents[2]
+  core = " ".join((repo / "skill" / "core.md").read_text(
+    encoding="utf-8",
+  ).split())
+
+  assert "Never batch or parallelize a card request" not in core
+  assert "Owner-input cards remain separate and last" not in core
 
 
 def test_owned_app_skill_summaries_expose_complete_initial_read_sets():
@@ -522,6 +667,45 @@ def test_owned_app_skill_summaries_expose_complete_initial_read_sets():
   assert "theming.md" in visual
 
 
+def test_visual_testing_explains_full_chrome_is_unavailable_on_small_servers():
+  repo = Path(__file__).resolve().parents[2]
+  visual = (
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+  ).read_text(encoding="utf-8")
+
+  assert "**headless shell**" in visual
+  assert "cat /sys/fs/cgroup/memory.max" in visual
+  assert "**Below 2 GiB\n(2147483648), do not start it:**" in visual
+  assert 'AGENT_BROWSER_EXECUTABLE_PATH="${FULL_CHROME:?}"' in visual
+  assert "This recipe is for amd64 only" in visual
+
+
+def test_full_chrome_recipe_gives_each_session_its_own_profile_and_removes_it():
+  # Chrome locks its profile directory, and session reset selects browsers by
+  # profile. Several named sessions in one chat share its TMPDIR, so a fixed
+  # profile name there makes a second launch fail or attach, and lets one
+  # session's reset end another session's browser.
+  repo = Path(__file__).resolve().parents[2]
+  visual = (
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+  ).read_text(encoding="utf-8")
+
+  # Missing values stop the command instead of collapsing every caller onto
+  # one shared profile, or deleting a path built from an empty value.
+  assert 'FULL_SESSION="${AGENT_BROWSER_SESSION:?}-full"' in visual
+  assert 'FULL_PROFILE="${TMPDIR:?}/agent-browser-$FULL_SESSION"' in visual
+  assert 'AGENT_BROWSER_SESSION="$FULL_SESSION"' in visual
+  assert 'AGENT_BROWSER_PROFILE="$FULL_PROFILE"' in visual
+  assert "full-chrome-profile" not in visual
+  # Cleanup runs as its own command, so it must repeat the definitions; run
+  # without them it stops on the guard. The profile is deleted only after the
+  # reset confirms no browser still owns it.
+  assert "including the cleanup, with these definitions" in visual
+  assert (
+    'agent_browser_session_reset.py" "${FULL_PROFILE:?}" && rm -rf "$FULL_PROFILE"'
+  ) in visual
+
+
 def test_visual_testing_selector_guidance_requires_observed_evidence():
   repo = Path(__file__).resolve().parents[2]
   visual = (
@@ -534,6 +718,34 @@ def test_visual_testing_selector_guidance_requires_observed_evidence():
   assert '[data-testid="..."]' not in visual
   assert "**Served before spoken.**" in visual
   assert "## Close the browser session when you are done" in visual
+
+
+def test_visual_testing_names_the_working_app_frame_pointer_path():
+  """Frame-relative boxes once made raw pointer input look blocked.
+
+  Raw mouse input does reach a response-sandboxed app frame at page
+  coordinates; `eval` stays in the shell document. The guidance must keep
+  naming the supported press-and-hold path rather than calling it untestable.
+  """
+  repo = Path(__file__).resolve().parents[2]
+  visual = (
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+  ).read_text(encoding="utf-8")
+
+  assert "`eval` always runs in the shell document" in visual
+  assert "`get box` inside the frame reports frame-relative coordinates" in visual
+  assert "agent-browser hover @eN" in visual
+  assert "agent-browser mouse down\nagent-browser wait 800\nagent-browser mouse up" in visual
+
+
+def test_visual_testing_keeps_extra_browsers_chat_scoped():
+  repo = Path(__file__).resolve().parents[2]
+  visual = (
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+  ).read_text(encoding="utf-8")
+
+  assert "Never run `agent-browser close --all`" in visual
+  assert "put its profile under `$TMPDIR`, never in\n`/data/agent-browser-profiles/`" in visual
 
 
 def test_seeded_guidance_uses_current_preview_recovery_and_resolver_contracts():
@@ -567,6 +779,9 @@ def test_core_routes_operational_recipes_to_their_owning_skills():
   # The open_item tool builds the event; its placement rules live in the skill.
   assert "The `open_item` tool" in notifications
   assert "Default `activation` to `background`" in notifications
+  # Opening Settings for the owner is navigation; the changes stay theirs.
+  assert "Opening only navigates" in notifications
+  assert "that only navigates" in core
 
 
 def test_notifications_skill_leaves_card_notifications_to_the_platform():
@@ -577,8 +792,9 @@ def test_notifications_skill_leaves_card_notifications_to_the_platform():
     repo / "backend" / "scripts" / "seed-skills" / "notifications.md"
   ).read_text()
 
-  assert "## Saved owner-input cards notify for you" in notifications
-  assert "Do not call\n`notify_owner` for a card" in notifications
+  assert "## Owner requests notify for you" in notifications
+  assert "request_question" not in notifications
+  assert "not call `notify_owner` for a request" in notifications
   assert "you fire the push yourself" not in notifications
   assert "firing the push yourself" not in notifications
   assert 'Title: "Möbius needs your answer"' not in notifications
@@ -661,10 +877,17 @@ def test_core_prompt_asks_the_working_agent_to_keep_its_note_current():
   assert "sentence case" in normalized
   assert "Set it in your first turn" in normalized
   assert "A name the owner chose always wins" in normalized
+  assert "**Chat name** (`title`)" in normalized
+  assert "**Chat summary** (`chat_summary`)" in normalized
+  assert "**Full digest** (`digest_entry`)" in normalized
+  assert "two short, connected paragraphs" in normalized
+  assert "important earlier" in normalized and "recent phase" in normalized
+  assert "not just the last turn" in normalized
+  assert "without erasing its meaning or unresolved threads" in normalized
+  assert "not an execution diary" in normalized
+  assert "`## Summary` holds the chat summary and `## Digest` the full digest" in normalized
   assert "one concise checkpoint before ending a substantive turn" in normalized
   assert "Never postpone necessary recovery saves until compaction" in normalized
-  assert "**Summary** (`chat_summary`) — one short paragraph" in normalized
-  assert "**Digest** (`digest_entry`) — append only new" in normalized
   assert "Send `title` and `chat_summary` only when they need changing" in normalized
   assert "rather than saving after each tool or intermediate result" in normalized
   assert "Omitted fields stay unchanged" in normalized
@@ -674,14 +897,18 @@ def test_core_prompt_asks_the_working_agent_to_keep_its_note_current():
 
 def test_core_prompt_states_the_runtime_facts_a_replaced_provider_prompt_gave():
   """Möbius replaces each provider's default prompt, whose guidance tells the
-  model that visible text is the reply, what a denial means, and to report
-  faithfully. Without it, updates meant for the partner ended up in thinking."""
+  model that its reply text is what the user reads, what a denial means, and to
+  report faithfully. Without it, updates meant for the partner never reached
+  them, and turns ended without a closing message."""
   repo = Path(__file__).resolve().parents[2]
   core = " ".join(
     (repo / "skill" / "core.md").read_text(encoding="utf-8").split()
   ).lower()
   for required in (
+    "**Your reply text is the conversation.**",
     "Thinking is folded away and is not a reply",
+    "**End every turn with a closing message:**",
+    "Open requests are shown to the owner after it, so it also says what each one decides",
     "A denied tool call means the partner or a Möbius guard declined it",
     "System reminders and hook output come from Möbius",
     "**Report outcomes faithfully.**",
@@ -689,3 +916,33 @@ def test_core_prompt_states_the_runtime_facts_a_replaced_provider_prompt_gave():
     "Long conversations are summarized automatically",
   ):
     assert required.lower() in core, f"constitution dropped: {required!r}"
+
+
+def test_core_guidance_names_the_current_goal_completion_syntax():
+  repo = Path(__file__).resolve().parents[2]
+  core = " ".join((repo / "skill/core.md").read_text().split())
+  planning = " ".join(
+    (repo / "backend/scripts/seed-skills/goal-planning.md").read_text().split()
+  )
+  for text in (core, planning):
+    assert 'update_goal(complete: true, finished_claims: ["WORK_KEY"])' in text
+    assert "A refusal is an answer; do not retry it through the script" in text
+    assert "complete --finished" not in text
+
+
+def test_an_agents_key_request_is_a_saved_card_in_its_chat():
+  """An agent asking for a key saves an owner card in its own chat with the
+  request_key tool and is resumed by the owner's answer, so the skills name
+  the tool and the answer rather than a hand-written block or polling. No
+  notification is sent, so the card is the ask."""
+  repo = Path(__file__).resolve().parents[2]
+  seed_dir = repo / "backend" / "scripts" / "seed-skills"
+  for name in ("building-apps.md", "secure-input.md"):
+    text = (seed_dir / name).read_text(encoding="utf-8")
+    normalized = " ".join(text.split())
+    assert "`request_key`" in normalized, name
+    assert "mobius-key-request" not in text, name
+    assert "answered_without_card" in normalized, name
+    assert "**Allow** or **Not now**, so do not poll" in normalized, name
+    assert "no notification is sent" in normalized.lower(), name
+    assert "Settings › Keys lists it too" not in normalized, name

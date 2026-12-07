@@ -17,19 +17,28 @@
 #   scripts/wt-pytest.sh backend/tests/test_foo.py -q  # repo-relative also works
 #   scripts/wt-pytest.sh -k name -x            # any pytest args
 #
-# Bypass the deps resolution by exporting SECRET_KEY yourself; this script
-# only fills it in when unset.
+# An exported SECRET_KEY is kept; this script only fills it in when unset. It
+# does not skip the Node dependency check: a checkout that locks different
+# rolldown, acorn or eslint-scope versions is refused. For tests that never
+# compile an app, set MOBIUS_WT_PYTEST_NODE_DRIFT=1 to reuse the primary
+# checkout's Node tree with a warning instead.
 set -uo pipefail
 
 # Isolate the database before Python imports anything. A test module outside
 # backend/tests is collected before that directory's conftest.py, so relying on
 # conftest to replace an inherited production DATABASE_URL is too late: a
 # module-level `from app.database import ...` has already bound the engine.
-TEST_RUNTIME_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mobius-wt-pytest.XXXXXX")" \
+# The runtime lives on /tmp, not $TMPDIR: an agent chat's $TMPDIR is durable
+# scratch on the small data volume, and a suite's databases, tmp_path trees
+# and browser temp have filled that volume and broken the agent's own tool
+# output. TMPDIR is pointed inside the runtime below, so everything a test
+# creates through tempfile is removed with it.
+TEST_SCRATCH_PARENT=/tmp
+TEST_RUNTIME_ROOT="$(mktemp -d "$TEST_SCRATCH_PARENT/mobius-wt-pytest.XXXXXX")" \
   || { echo "wt-pytest: could not create isolated runtime" >&2; exit 1; }
 cleanup_test_runtime() {
   case "$TEST_RUNTIME_ROOT" in
-    "${TMPDIR:-/tmp}"/mobius-wt-pytest.*) rm -rf -- "$TEST_RUNTIME_ROOT" ;;
+    "$TEST_SCRATCH_PARENT"/mobius-wt-pytest.*) rm -rf -- "$TEST_RUNTIME_ROOT" ;;
     *) echo "wt-pytest: refusing unsafe cleanup target: $TEST_RUNTIME_ROOT" >&2 ;;
   esac
 }
@@ -88,6 +97,60 @@ matching_contrib_node_modules() {
   return 1
 }
 
+# The lockfile entries of the Node packages backend tests execute (the same
+# rolldown/acorn/eslint-scope surface as above) and their whole dependency
+# closure, one "path version integrity" line each, using npm's nested-then-
+# hoisted resolution. A dependency the lockfile cannot resolve makes the
+# whole signature invalid (no output, nonzero exit): such a lockfile does not
+# pin what would run, so it can never justify borrowing a tree.
+backend_node_lock() {
+  node -e '
+    const pk = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).packages || {};
+    const find = (from, name) => {
+      for (let base = from; ; base = base.slice(0, Math.max(base.lastIndexOf("/node_modules/"), 0))) {
+        const key = (base ? base + "/" : "") + "node_modules/" + name;
+        if (pk[key]) return key;
+        if (!base) return null;
+      }
+    };
+    const lines = new Set();
+    const visit = (from, name) => {
+      const key = find(from, name);
+      if (!key) process.exit(1);
+      const line = `${key} ${pk[key].version} ${pk[key].integrity}`;
+      if (lines.has(line)) return;
+      lines.add(line);
+      const entry = pk[key];
+      for (const dep of Object.keys({...entry.dependencies, ...entry.optionalDependencies})) visit(key, dep);
+    };
+    ["rolldown", "acorn", "eslint-scope"].forEach((name) => visit("", name));
+    console.log([...lines].sort().join("\n"));
+  ' "$1" 2>/dev/null
+}
+
+# Last resort when no installed tree has this checkout's exact lockfile (a
+# bump of an unrelated frontend package, or an upstream merge into the
+# branch): the primary checkout, then reviewed contrib siblings, whose lockfile
+# pins the backend-executed packages exactly as this checkout does and which
+# passes the same verified-surface check. A lockfile that changes those
+# packages never borrows another tree, so compiler tests always run the
+# versions this checkout locks.
+backend_lock_matching_node_modules() {
+  local frontend want have
+  want="$(backend_node_lock "$ROOT/frontend/package-lock.json")" && [ -n "$want" ] \
+    || return 1
+  for frontend in "$MAIN/frontend" "$CONTRIB_ROOT"/*/worktree/frontend; do
+    [ "$frontend" != "$ROOT/frontend" ] || continue
+    have="$(backend_node_lock "$frontend/package-lock.json")" || continue
+    [ "$have" = "$want" ] || continue
+    if backend_test_node_deps "$frontend"; then
+      printf '%s\n' "$frontend/node_modules"
+      return 0
+    fi
+  done
+  return 1
+}
+
 if backend_test_node_deps "$ROOT/frontend"; then
   NODE_MODULES="$WORKTREE_NODE_MODULES"
 elif [ "$ROOT" != "$MAIN" ] \
@@ -96,9 +159,23 @@ elif [ "$ROOT" != "$MAIN" ] \
   NODE_MODULES="$SHARED_NODE_MODULES"
 elif NODE_MODULES="$(matching_contrib_node_modules)"; then
   echo "wt-pytest: reusing exact-lock backend-test dependencies from $(dirname "$NODE_MODULES")" >&2
+elif NODE_MODULES="$(backend_lock_matching_node_modules)"; then
+  echo "wt-pytest: frontend package-lock.json differs from $(dirname "$NODE_MODULES"), but it locks the backend's Node tools (rolldown, acorn, eslint-scope) identically; reusing them" >&2
+elif [ "${MOBIUS_WT_PYTEST_NODE_DRIFT:-0}" = "1" ]; then
+  # Opt-in only: refusing by default is what stops compiler tests from running
+  # against the wrong bundler (a mass false alarm), but Python-only tests do
+  # not need the locked tools.
+  if ! backend_test_node_deps "$MAIN/frontend"; then
+    echo "wt-pytest: MOBIUS_WT_PYTEST_NODE_DRIFT=1 needs the primary checkout's Node tools, and $MAIN/frontend/node_modules lacks them" >&2
+    echo "  install them with: (cd \"$MAIN/frontend\" && npm ci)" >&2
+    exit 1
+  fi
+  NODE_MODULES="$SHARED_NODE_MODULES"
+  echo "wt-pytest: WARNING — this checkout locks different backend Node tools; tests that compile apps are not dependency-authoritative" >&2
 else
-  echo "wt-pytest: no verified backend Node dependencies match this worktree" >&2
+  echo "wt-pytest: no verified backend Node dependencies match this worktree's locked rolldown, acorn, and eslint-scope" >&2
   echo "  install them with: (cd \"$ROOT/frontend\" && npm ci)" >&2
+  echo "  or, for tests that never compile an app, rerun with MOBIUS_WT_PYTEST_NODE_DRIFT=1" >&2
   exit 1
 fi
 NODE_BIN_DIR="$NODE_MODULES/.bin"
@@ -110,7 +187,7 @@ NODE_BIN_DIR="$NODE_MODULES/.bin"
 PYTEST_ARGS=()
 for arg in "$@"; do
   case "$arg" in
-    backend/tests/*) PYTEST_ARGS+=("${arg#backend/}") ;;
+    backend/tests | backend/tests/*) PYTEST_ARGS+=("${arg#backend/}") ;;
     *) PYTEST_ARGS+=("$arg") ;;
   esac
 done
@@ -159,6 +236,7 @@ if [ "${MOBIUS_PYTEST_SERIALIZE:-0}" = "1" ] \
   fi
 fi
 
+mkdir -p "$TEST_RUNTIME_ROOT/tmp" || exit 1
 cd "$ROOT/backend" || exit 1
 # The worktree's backend/ is on sys.path (cwd); the venv supplies deps; the
 # generated SECRET_KEY satisfies pydantic Settings for tests that build it.
@@ -178,9 +256,11 @@ TEST_ENV=(env \
   DATA_DIR="$TEST_RUNTIME_ROOT/data" \
   MOBIUS_APP_BASE="$TEST_RUNTIME_ROOT/data/apps" \
   MOBIUS_SSO_ISSUER= \
+  MOBIUS_IDENTITY_ISSUER= \
   MOBIUS_SSO_INSTANCE_ID= \
   MOBIUS_IDENTITY_BROKER_SOCKET="$TEST_RUNTIME_ROOT/no-identity-broker.sock" \
   RAILWAY_PUBLIC_DOMAIN= \
+  TMPDIR="$TEST_RUNTIME_ROOT/tmp" \
   MOBIUS_TEST_RUNTIME=1 \
   MOBIUS_TEST_DATABASE_ISOLATED=1 \
   MOEBIUS_SKIP_BOOTSTRAP=1 \

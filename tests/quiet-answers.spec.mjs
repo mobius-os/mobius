@@ -1,3 +1,4 @@
+import { expectComposerValue } from './_composer.mjs'
 /* Saved close answers never manufacture a model turn or disturb owner intent. */
 import { test, expect, serveRecoveryBuild } from './_recoveryBrowser.mjs'
 import { installMockProviderUsage, runtimeSnapshot, mockDeliveryReady } from './_chatTestPrerequisites.mjs'
@@ -89,6 +90,9 @@ async function mount(page, { reject = false, acknowledgement = 'response', resta
       return route.fulfill({ json: {} }) // No fixture mutation reaches live data.
     }
     if (url.pathname === path || url.pathname === `${path}/runtime`) return route.fulfill({ json: detail() })
+    // The fixture chat exists only here, so the real backend would 404 the
+    // picker's limit read and fail the attachment before upload.
+    if (url.pathname === `${path}/upload-limits`) return route.fulfill({ json: { max_bytes: 50 * 1024 * 1024 } })
     if (url.pathname === `${path}/stream`) { streams++; return route.fulfill({ status: 204, body: '' }) }
     if (url.pathname === '/api/chats') return route.fulfill({ json: [detail()] })
     return route.continue()
@@ -107,7 +111,7 @@ async function mount(page, { reject = false, acknowledgement = 'response', resta
   const composer = surface.getByRole('textbox', { name: 'Message Möbius…' })
   await composer.fill(draft)
   // The composer's picker, not the question card's own answer picker.
-  await surface.locator('form.chat__form input[type="file"]').setInputFiles({ name: 'draft-note.txt', mimeType: 'text/plain', buffer: Buffer.from('draft attachment') })
+  await surface.locator('form.chat__form input[data-attach="composer"]').setInputFiles({ name: 'draft-note.txt', mimeType: 'text/plain', buffer: Buffer.from('draft attachment') })
   const attachment = surface.getByRole('button', { name: 'Remove draft-note.txt' })
   await expect(attachment).toBeVisible()
   return { surface, card, composer, attachment, attempts, mutations, answerWrites: () => answerWrites, releaseMessage: () => releaseMessage?.(), streams: () => streams }
@@ -122,7 +126,7 @@ test('quiet acknowledgement preserves draft and attachment without starting a st
   expect(f.attempts).toHaveLength(1)
   expect(f.attempts[0].selected_options).toEqual({ help: ['0'] })
   expect(f.streams()).toBe(beforeStreams)
-  await expect(f.composer).toHaveValue(draft)
+  await expectComposerValue(f.composer, draft)
   await expect(f.attachment).toBeVisible()
   await expect(f.surface.getByText('continue', { exact: true })).toHaveCount(0)
 })
@@ -132,7 +136,7 @@ test('quiet rejection keeps selected choice and draft retryable with its explana
   await f.card.getByRole('radio', { name: /No thanks/ }).click()
   await f.card.getByRole('button', { name: 'Submit', exact: true }).click()
   await expect(f.card.getByRole('status')).toContainText('unfinished Goal')
-  await expect(f.composer).toHaveValue(draft)
+  await expectComposerValue(f.composer, draft)
   await expect(f.attachment).toBeVisible()
   await f.card.getByRole('button', { name: 'Submit', exact: true }).click()
   await expect(f.card.getByRole('button', { name: 'Submitted', exact: true })).toBeVisible()
@@ -163,7 +167,7 @@ for (const acknowledgement of ['detail', 'replay']) {
     expect(f.attempts.length).toBeGreaterThanOrEqual(1)
     for (const attempt of f.attempts) expect(attempt).toEqual(f.attempts[0])
     expect(f.answerWrites()).toBe(1)
-    await expect(f.composer).toHaveValue(draft)
+    await expectComposerValue(f.composer, draft)
     await expect(f.attachment).toBeVisible()
   })
 }
@@ -182,7 +186,7 @@ for (const restartVersion of [1, 2]) {
     expect(f.attempts).toHaveLength(1)
     expect(f.attempts[0].selected_options).toEqual({ restart: ['restart-option'] })
     expect(f.streams()).toBe(beforeStreams)
-    await expect(f.composer).toHaveValue(draft)
+    await expectComposerValue(f.composer, draft)
     await expect(f.attachment).toBeVisible()
     await expect(f.surface.getByText('continue', { exact: true })).toHaveCount(0)
   })
@@ -198,7 +202,7 @@ test('writing Restart now does not grant option authority', async ({ page }) => 
   expect(f.attempts).toHaveLength(1)
   expect(f.attempts[0]).not.toHaveProperty('selected_options')
   expect(f.attempts[0].answers).toEqual({ [question]: 'Restart now' })
-  await expect(f.composer).toHaveValue(draft)
+  await expectComposerValue(f.composer, draft)
   await expect(f.attachment).toBeVisible()
 })
 
@@ -208,7 +212,7 @@ test('a legacy deferred Restart receipt remains settled without reviving its rem
   await expect(f.card.getByRole('radio')).toHaveCount(0)
   await expect(f.card.getByRole('button', { name: 'Continue', exact: true })).toHaveCount(0)
   expect(f.attempts).toHaveLength(0)
-  await expect(f.composer).toHaveValue(draft)
+  await expectComposerValue(f.composer, draft)
   await expect(f.attachment).toBeVisible()
 })
 
@@ -218,7 +222,7 @@ test('independent activation settles a Restart card without fabricating an owner
   await expect(f.card.locator('[aria-checked="true"]')).toHaveCount(0)
   await expect(f.card.getByRole('button', { name: 'Continue', exact: true })).toHaveCount(0)
   expect(f.attempts).toHaveLength(0)
-  await expect(f.composer).toHaveValue(draft)
+  await expectComposerValue(f.composer, draft)
   await expect(f.attachment).toBeVisible()
 })
 
@@ -244,7 +248,7 @@ test('known-offline fresh send stays in its local queue without POST or transcri
   const marker = 'OFFLINE-QUEUED-FOLLOWUP'
   await f.composer.focus()
   await f.composer.fill(marker)
-  await expect(f.composer).toHaveValue(marker)
+  await expectComposerValue(f.composer, marker)
   const network = await disconnectAnswerDelivery(page)
   await page.evaluate(marker => {
     window.__offlineTrace = []
@@ -264,7 +268,7 @@ test('known-offline fresh send stays in its local queue without POST or transcri
   await f.surface.getByRole('button', { name: 'Send', exact: true }).click()
   const row = f.surface.locator('.queued__row').filter({ hasText: marker })
   await expect(row).toBeVisible()
-  await expect(f.composer).toHaveValue('')
+  await expectComposerValue(f.composer, '')
   const queuedTop = await f.card.evaluate(element => element.getBoundingClientRect().top)
   expect(Math.abs(queuedTop - readingTop)).toBeLessThanOrEqual(2)
   expect(network.attempts()).toBe(0)
@@ -299,7 +303,7 @@ for (const mode of ['quiet', 'reply', 'restart']) {
     expect(f.attempts).toHaveLength(0)
     await expect(f.surface.locator('.queued__row')).toHaveCount(0)
     await expect(f.surface.getByText('continue', { exact: true })).toHaveCount(0)
-    await expect(f.composer).toHaveValue(draft)
+    await expectComposerValue(f.composer, draft)
     await expect(f.attachment).toBeVisible()
     if (mode === 'quiet') {
       // Durable local answer ownership survives a document replacement; it is
@@ -313,7 +317,7 @@ for (const mode of ['quiet', 'reply', 'restart']) {
     await expect.poll(() => f.attempts.length).toBe(1)
     if (mode === 'restart') await expect(f.card.getByRole('status')).toContainText('Restart requested')
     else await expect(f.card.getByRole('button', { name: 'Submitted', exact: true })).toBeDisabled()
-    await expect(f.composer).toHaveValue(draft)
+    await expectComposerValue(f.composer, draft)
     await expect(f.attachment).toBeVisible()
   })
 }
@@ -327,7 +331,7 @@ test('a follow-up can queue behind a locally saved answer without clearing its b
   await f.attachment.click()
   await f.composer.focus()
   await f.composer.fill('FOLLOWUP-B-AFTER-LOCAL-ANSWER')
-  await expect(f.composer).toHaveValue('FOLLOWUP-B-AFTER-LOCAL-ANSWER')
+  await expectComposerValue(f.composer, 'FOLLOWUP-B-AFTER-LOCAL-ANSWER')
   await f.surface.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(f.surface.locator('.queued__row')).toContainText('FOLLOWUP-B-AFTER-LOCAL-ANSWER')
   await expect(f.card.getByRole('button', { name: 'Queued on this device' })).toBeDisabled()
@@ -355,11 +359,13 @@ for (const action of ['edit', 'cancel']) {
     const row = f.surface.locator('.queued__row')
     await expect(row).toHaveCount(1)
     if (action === 'edit') {
+      // The pencil opens the queued message in the chat box.
       await row.getByRole('button', { name: 'Edit queued message' }).click()
-      await row.getByRole('textbox', { name: 'Edit queued message' }).fill('REVISED-LOCAL-MESSAGE')
-      await row.getByRole('button', { name: 'Save queued message edit' }).click()
+      await expectComposerValue(f.composer, marker)
+      await f.composer.fill('REVISED-LOCAL-MESSAGE')
+      await f.surface.getByRole('button', { name: 'Save queued message' }).click()
       await expect(row).toContainText('REVISED-LOCAL-MESSAGE')
-      await expect(row.getByRole('textbox')).toHaveCount(0)
+      await expect(f.surface.getByRole('button', { name: 'Save queued message' })).toHaveCount(0)
     } else {
       await row.getByRole('button', { name: 'Cancel queued message' }).click()
       await expect(row).toHaveCount(0)
@@ -430,11 +436,14 @@ for (const action of ['edit', 'cancel']) {
     }))
     try {
       if (action === 'edit') {
+        // The edit stays in the chat box while delivery is confirmed.
         await row.getByRole('button', { name: 'Edit queued message' }).click()
-        await row.getByRole('textbox', { name: 'Edit queued message' }).fill('UNCONFIRMED-EDIT')
-        await row.getByRole('button', { name: 'Save queued message edit' }).click()
-        await expect(row.getByRole('textbox', { name: 'Edit queued message' })).toHaveValue('UNCONFIRMED-EDIT')
-        await expect(row.getByRole('status')).toBeVisible()
+        await f.composer.fill('UNCONFIRMED-EDIT')
+        await f.surface.getByRole('button', { name: 'Save queued message' }).click()
+        await expect(f.surface.locator('.chat__history-strip'))
+          .toContainText('Delivery is being confirmed. Your edit is kept here.')
+        await expectComposerValue(f.composer, 'UNCONFIRMED-EDIT')
+        await expect(row).toContainText('CONFIRMED-QUEUE-MESSAGE')
       } else {
         await row.getByRole('button', { name: 'Cancel queued message' }).click()
         await expect(f.surface.getByText('Delivery is not confirmed yet. Try cancelling after delivery is confirmed.')).toBeVisible()

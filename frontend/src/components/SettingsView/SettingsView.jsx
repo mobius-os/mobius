@@ -1,86 +1,103 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ChevronDown, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowLeft, Credits, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
-import { api, clearQueryCache, clearToken } from '../../api/client.js'
+import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
+import { catalogDefault, catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.js'
 import { settleBackgroundAgentSave } from '../../lib/backgroundAgentSave.js'
+import { connectedProvidersFirst, disablesLastConnectedProvider, moveConnectedProvider, rowsAfterConnect } from '../../lib/backgroundProviderOrder.js'
 import { clearExplicitOwnerSession } from '../../lib/explicitLogout.js'
+import { forgetNativePush } from '../../lib/nativePush.js'
+import { stopLocationForSignOut } from '../../lib/nativeLocation.js'
+import { handOffExplicitSignOut } from '../../lib/nativeSession.js'
 import { stopShellInstallPassPreparation } from '../../lib/shellInstallPass.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import {
-  mobiusOutOfCredit,
   PROVIDER_AVAILABILITY_PHASE,
   resolveProviderAvailability,
 } from '../../lib/providerAvailability.js'
 import * as themeService from '../../lib/themeService.js'
 import ProviderAuth from '../ProviderAuth/ProviderAuth.jsx'
 import CodexAuth from '../ProviderAuth/CodexAuth.jsx'
-import ProviderRow from '../ProviderAuth/ProviderRow.jsx'
+import GeminiConnection, { geminiConnectionDetails } from '../ProviderAuth/GeminiConnection.jsx'
 import ProviderConnection from '../ProviderAuth/ProviderConnection.jsx'
-import StatusDot from '../ui/StatusDot.jsx'
-import ModelSheet from '../ui/ModelSheet.jsx'
-import { modelEfforts, validEffort } from '../ui/modelEfforts.js'
-import ManageModelsModal from '../ChatView/ManageModelsModal.jsx'
+import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import PlatformUpdates from './PlatformUpdates.jsx'
-import ProviderUsage from './ProviderUsage.jsx'
+import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
+import ProviderPage, { backgroundModelEffort } from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
-import {
-  formatPlanStatus,
-  formatTrialTimeLeft,
-  providerAllowance,
-  providerAllowanceSummary,
-} from './providerUsage.js'
+import GoogleConnection from './GoogleConnection.jsx'
+import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
+import SharedFoldersSummary from './SharedFoldersSummary.jsx'
+import AccountCredits from './AccountCredits.jsx'
+import { useWallet } from './useWallet.js'
+import SharedFoldersPage from './SharedFoldersPage.jsx'
+import { useSettingsFocus } from './useSettingsFocus.js'
+import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
+import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
+import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
 import { PROVIDER_INFO, PROVIDER_ORDER, providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
 import '../ui/StatusDot.css'
 import '../ui/ModelSheet.css'
+import './settingsButtons.css'
 import './SettingsView.css'
+import './SettingsPage.css'
+
+const MobiusLogo = PROVIDER_INFO.mobius?.Logo
+// The detail pages that are not providers; every other detailPage value is a provider id.
+const SHARED_FOLDERS_PAGE = 'shared-folders'
+// The key list; each key's page (`key:<name>`, '' for a new key) returns here.
+const KEYS_PAGE = 'keys'
+const MOBIUS_ACCOUNT_PAGE = 'mobius-account'
+// Opened from the account page; its back arrow returns there.
+const CREDITS_PAGE = 'credits'
 
 const PROVIDER_CHOICES = [
   { id: 'mobius', label: 'Möbius' },
   { id: 'claude', label: 'Claude Code' },
   { id: 'codex', label: 'OpenAI Codex' },
+  { id: 'gemini', label: 'Google Gemini' },
 ]
 const DEFAULT_BACKGROUND_MODELS = {
-  mobius: 'evolve',
   claude: 'claude-opus-4-8',
   codex: 'gpt-5.6-terra',
 }
 
-function defaultEffort(provider) {
-  const efforts = PROVIDER_INFO[provider]?.efforts || []
-  return efforts.find(e => e.value === 'medium')?.value || efforts[0]?.value || ''
+export function modelsForProvider(registry, provider) {
+  if (!provider) return []
+  const providerRows = catalogProviders(registry)?.[provider]
+  const rows = Array.isArray(providerRows) ? providerRows : null
+  if (!rows?.length) return []
+  return rows.map((m) => ({
+    id: m.id,
+    label: m.label || m.id,
+    available: m.available,
+    effort_levels: m.effort_levels,
+    default_effort: m.default_effort,
+  }))
 }
 
-function defaultBackgroundModel(provider) {
-  return DEFAULT_BACKGROUND_MODELS[provider] || ''
+// The effort a freshly selected background model should take: honour the
+// model's own declared default against its effort scale, not a synthetic
+// provider "medium". A model that takes no effort resolves to '' so nothing
+// is persisted, and an unavailable catalogue falls back to the provider scale.
+function defaultBackgroundEffort(provider, catalog, modelId) {
+  const efforts = PROVIDER_INFO[provider]?.efforts || []
+  const model = modelsForProvider(catalog, provider).find((m) => m.id === modelId)
+  return backgroundModelEffort(efforts, model, undefined) || ''
+}
+
+function defaultBackgroundModel(provider, catalog) {
+  return provider === 'mobius'
+    ? catalogDefault(catalog, provider)
+    : (DEFAULT_BACKGROUND_MODELS[provider] || '')
 }
 
 function isKnownProvider(provider) {
   return PROVIDER_CHOICES.some(p => p.id === provider) || /^app-\d+$/.test(provider || '')
-}
-
-function PlanUsageToggle({ provider, label, expanded, onToggle }) {
-  return (
-    <button
-      type="button"
-      className="provider-plan-toggle"
-      onClick={onToggle}
-      aria-expanded={expanded}
-      aria-controls={`provider-usage-${provider}`}
-      aria-label={`${label}, ${expanded ? 'hide' : 'show'} usage`}
-    >
-      <span>{label}</span>
-      <ChevronDown
-        className="provider-plan-toggle__chevron"
-        width={13}
-        height={13}
-        aria-hidden="true"
-      />
-    </button>
-  )
 }
 
 function providerFromSettings(settings) {
@@ -88,7 +105,7 @@ function providerFromSettings(settings) {
 }
 
 
-function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude') {
+export function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude', catalog = null) {
   const rows = []
   const seen = new Set()
   const resolvedDefaultProvider = isKnownProvider(defaultProvider)
@@ -98,10 +115,11 @@ function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude')
   const addChoice = (choice, enabledDefault) => {
     const provider = isKnownProvider(choice?.provider) ? choice.provider : null
     if (!provider || seen.has(provider)) return
+    const model = choice?.model || defaultBackgroundModel(provider, catalog)
     rows.push({
       provider,
-      model: choice?.model || defaultBackgroundModel(provider),
-      effort: choice?.effort || defaultEffort(provider),
+      model,
+      effort: choice?.effort || defaultBackgroundEffort(provider, catalog, model),
       enabled: Object.prototype.hasOwnProperty.call(choice || {}, 'enabled')
         ? choice.enabled !== false
         : enabledDefault,
@@ -119,74 +137,64 @@ function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude')
   return rows
 }
 
+// Why a provider that cannot run is unavailable: the owner turned it off (its
+// status reports `available: false`, whatever its sign-in state), or it still
+// needs connecting or, for Möbius, signing in.
+function providerOffLabel(provider, status) {
+  if (status?.available === false) return 'Turned off'
+  return provider === 'mobius' ? 'Not signed in' : 'Not connected'
+}
+
 function BackgroundProviderRow({
   row,
+  defaultModel,
+  status,
   providerInfo,
   index,
   models,
+  usage,
   dragging,
   dropTarget,
   dragStyle,
-  reorderMode,
   rowRef,
-  onModelChange,
-  onEffortChange,
   onMove,
   onReorderStart,
   configuredProviders,
+  connectPrompt,
+  signInNotice,
+  onOpen,
 }) {
   const info = providerInfo || providerInfoFor(row.provider)
   const Logo = info?.Logo
+  const label = info?.label || row.provider
   const configured = configuredProviders.has(row.provider)
+  const offLabel = configured ? '' : providerOffLabel(row.provider, status)
   const enabled = configured && row.enabled !== false
   const selectedModel = enabled
-    ? (row.model || defaultBackgroundModel(row.provider))
+    ? (row.model || defaultModel)
     : ''
   const selectedRow = models.find((m) => m.id === selectedModel)
-  const efforts = info?.efforts || []
-  const selectedEfforts = modelEfforts(efforts, selectedRow)
-  const effortLabel = enabled
-    ? (selectedEfforts.find((e) => e.value === row.effort)?.label || '')
-    : ''
-  const selectedEffortIndex = Math.max(
-    0,
-    selectedEfforts.findIndex((effort) => effort.value === row.effort),
-  )
-  const [sheetOpen, setSheetOpen] = useState(false)
-
-  // This row is a fixed provider, so the sheet shows only that
-  // provider's models plus a "None" row that disables the background
-  // agent. Effort lives inside the sheet, under the selected model:
-  // providers expose different effort scales, so it belongs with the
-  // model choice (mirrors the chat composer's picker).
-  const groups = [{
-    key: row.provider,
-    label: info?.label || row.provider,
-    Logo,
-    models: configured ? models : [],
-  }]
-  const triggerLabel = enabled
+  const modelLabel = enabled
     ? (selectedRow?.label || selectedModel || 'Choose model')
     : 'None'
   return (
     <div
       ref={rowRef}
       className={
-        'settings-bg-row'
+        'settings-bg-row settings-bg-row--reordering'
         + (enabled ? '' : ' settings-bg-row--off')
         + (configured ? '' : ' settings-bg-row--disconnected')
-        + (reorderMode ? ' settings-bg-row--reordering' : '')
         + (dragging ? ' settings-bg-row--dragging' : '')
         + (dropTarget ? ' settings-bg-row--drop-target' : '')
       }
       style={dragStyle}
-      aria-label={`${info?.label || row.provider} background priority ${index + 1}`}
+      aria-label={configured ? `${label} background priority ${index + 1}` : `${label}, ${offLabel.toLowerCase()}`}
     >
-      {reorderMode && (
+      {configured ? (
         <button
           type="button"
           className="settings-bg-row__drag-handle"
-          aria-label={`Move ${info?.label || row.provider} background priority`}
+          aria-label={`Move ${label} background priority`}
           onPointerDown={(event) => {
             if (event.button !== undefined && event.button !== 0) return
             event.preventDefault()
@@ -198,7 +206,6 @@ function BackgroundProviderRow({
             })
           }}
           onClick={(event) => event.preventDefault()}
-          disabled={!configured}
           onKeyDown={(event) => {
             if (event.key === 'ArrowUp') {
               event.preventDefault()
@@ -212,69 +219,50 @@ function BackgroundProviderRow({
           {/* The SDK has no drag/reorder glyph; DotsVertical is a menu action. */}
           <GripVertical size={18} strokeWidth={2} aria-hidden="true" />
         </button>
-      )}
+      ) : <span className="settings-bg-row__drag-spacer" aria-hidden="true" />}
       <div className="settings-bg-row__body">
+        {/* The row opens the provider's own page, so it carries no arrow:
+            arrows in Settings mean "expands here". */}
         <button
           type="button"
-          className={`model-trigger${enabled ? '' : ' model-trigger--off'}`}
-          title={selectedModel || triggerLabel}
-          onClick={() => setSheetOpen(true)}
-          disabled={!configured}
-          aria-haspopup="dialog"
-          aria-label={`${info?.label || row.provider} background model${effortLabel ? `, ${effortLabel} effort` : ''}`}
+          className="settings-provider-summary"
+          onClick={onOpen}
+          aria-label={`${label} provider settings`}
         >
-          <span className="model-trigger__icon">
-            {Logo ? <Logo /> : (row.provider[0] || '?').toUpperCase()}
+          <span className="settings-provider-summary__icon">{Logo ? <Logo /> : (row.provider[0] || '?').toUpperCase()}</span>
+          <span className="settings-provider-summary__copy">
+            <span>{label}</span>
+            {configured && signInNotice
+              ? <small className="settings-provider-summary__notice">{signInNotice.label}</small>
+              : <small>{configured ? `Background: ${modelLabel}` : offLabel}</small>}
           </span>
-          <span className="model-trigger__main">
-            <span className="model-trigger__name">{triggerLabel}</span>
-            {enabled && selectedModel && (
-              <span className="model-trigger__id">{selectedModel}</span>
-            )}
-          </span>
-          {enabled && effortLabel && (
-            <span className="settings-bg-row__effort-visual" aria-hidden="true">
-              {selectedEfforts.map((effort, effortIndex) => (
-                <span
-                  key={effort.value}
-                  className={
-                    'settings-bg-row__effort-dot'
-                    + (effortIndex <= selectedEffortIndex ? ' settings-bg-row__effort-dot--filled' : '')
-                    + (effortIndex === selectedEffortIndex ? ' settings-bg-row__effort-dot--on' : '')
-                  }
-                />
-              ))}
-            </span>
-          )}
+          {configured
+            ? <UsageMeter usage={usage} />
+            : status?.available !== false && connectPrompt && <span className="settings-badge settings-badge--accent settings-badge--plain">{connectPrompt}</span>}
         </button>
       </div>
-      <ModelSheet
-        open={sheetOpen}
-        onClose={() => setSheetOpen(false)}
-        title={`${info?.label || row.provider} model`}
-        groups={groups}
-        provider={enabled ? row.provider : ''}
-        model={selectedModel}
-        efforts={efforts}
-        effort={row.effort}
-        configuredProviders={configuredProviders}
-        onEffortChange={onEffortChange}
-        onPick={(pid, id, pickedModel) => {
-          const nextEfforts = modelEfforts(efforts, pickedModel)
-          onModelChange(id, validEffort(nextEfforts, row.effort))
-        }}
-        allowNone
-        noneLabel="None (disable)"
-        onNone={() => onModelChange('')}
-      />
     </div>
+  )
+}
+
+function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLabel = 'Back to Settings' }) {
+  return (
+    <header className="settings-subhead">
+      <button type="button" className="settings-subhead__back" aria-label={backLabel} onClick={onBack}>
+        <ArrowLeft width={18} height={18} aria-hidden="true" />
+      </button>
+      {mark && <span className={`settings-subhead__mark${round ? ' settings-subhead__mark--round' : ''}`} aria-hidden="true">{mark}</span>}
+      <div className="settings-subhead__copy">
+        <h1 className="settings-subhead__title">{title}</h1>
+        {subtitle && <div className="settings-subhead__sub">{subtitle}</div>}
+      </div>
+    </header>
   )
 }
 
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
-  onOpenApp,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -286,6 +274,10 @@ export default function SettingsView({
   const settingsQuery = settingsQueries.owner.useQuery()
   const providerStatusQuery = authQueries.provider.statuses.useQuery()
   const themeModeQuery = themeQueries.mode.useQuery()
+  const mobiusAccount = useMobiusAccountSummary()
+  // The owner's own accounts (Möbius with its model credit, and GitHub) are
+  // never shown to a shared-browser guest, and their reads never run.
+  const showOwnerAccounts = !isSharedBrowserAuth()
   const [themeMode, setThemeMode] = useState(() => (
     typeof document !== 'undefined'
     && document.documentElement.getAttribute('data-theme') === 'light'
@@ -293,20 +285,31 @@ export default function SettingsView({
       : 'dark'
   ))
   const [themeSwitching, setThemeSwitching] = useState(false)
-  // Which provider has its inline auth panel expanded. null = none.
-  const [expandedAuth, setExpandedAuth] = useState(null)
-  // Usage is deliberately on demand. Only the disclosed provider fetches,
-  // and keeping this separate from auth preserves the row's two clear actions.
-  const [expandedUsage, setExpandedUsage] = useState({
-    codex: false,
-    claude: false,
-  })
+  // Bumped when a provider connects or disconnects, so its connection panel
+  // starts again from its summary instead of a finished sign-in flow.
+  const [connectionEpoch, setConnectionEpoch] = useState(0)
   // Surface failures from the dark-mode toggle: a failed theme
   // persist would otherwise bounce the knob without telling the user
   // why.
   const [themeError, setThemeError] = useState('')
   const [signOutConfirm, setSignOutConfirm] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
+  const [githubAccountOpen, setGithubAccountOpen] = useState(false)
+  const [googleAccountOpen, setGoogleAccountOpen] = useState(false)
+  // null shows the overview; a provider id shows that provider's page, and
+  // `key:<name>` a vault key's page (`key:` alone adds a key). A page is one
+  // Back-stack entry, so the phone's back gesture returns to Settings.
+  const [detailPage, setDetailPage] = useState(null)
+  const keyPage = typeof detailPage === 'string' && detailPage.startsWith('key:') ? detailPage.slice(4) : null
+  const sharedFoldersOpen = detailPage === SHARED_FOLDERS_PAGE
+  const mobiusAccountOpen = detailPage === MOBIUS_ACCOUNT_PAGE
+  const creditsOpen = detailPage === CREDITS_PAGE
+  const keysOpen = detailPage === KEYS_PAGE
+  const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
+  // One wallet for the account page's Credits row and the Credits page: read
+  // once per visit, and a checkout keeps being watched across the two pages.
+  const wallet = useWallet({ active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
+  const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
 
   useEffect(() => {
     // Mirror the full query value so a cache invalidation that
@@ -321,22 +324,12 @@ export default function SettingsView({
   const providerAvailability = resolveProviderAvailability(providerStatusQuery)
   const configuredProviders = providerAvailability.configuredProviders
   const codexAuthenticated = configuredProviders.has('codex')
-  const mobiusAvailable = providerStatusQuery.data?.mobius?.available === true
-  const mobiusAuthenticated = configuredProviders.has('mobius')
-  const mobiusTrial = providerStatusQuery.data?.mobius?.trial
-  const mobiusExpiryRaw = mobiusTrial?.trial_expires_at
-    || mobiusTrial?.account?.trial_expires_at
-    || mobiusTrial?.balance?.grants?.find(grant => grant?.kind === 'trial')?.expires_at
-  const mobiusExpiryTime = Date.parse(mobiusExpiryRaw || '')
-  const mobiusHasExpiry = Number.isFinite(mobiusExpiryTime)
-  const mobiusExpired = mobiusHasExpiry && mobiusExpiryTime <= Date.now()
-  const mobiusNoCredit = mobiusOutOfCredit(providerStatusQuery.data?.mobius)
+  const geminiAuthenticated = configuredProviders.has('gemini')
   // Live-probed CLI versions (null when the CLI isn't installed or
   // didn't respond). Read-only — updates happen via the agent, not here.
   const claudeVersion = settingsQuery.data?.claude_version
   const codexVersion = settingsQuery.data?.codex_version
   const claudeAuthenticated = configuredProviders.has('claude')
-  const hasConfiguredProvider = configuredProviders.size > 0
   // Three-state gate for the AI-providers section, in priority order:
   //
   //   READY   — at least the cached data is present (data !== undefined).
@@ -354,11 +347,21 @@ export default function SettingsView({
   //   LOADING — no data yet and no error: the initial in-flight fetch.
   const providerReady = settingsQuery.data !== undefined
     && providerAvailability.phase === PROVIDER_AVAILABILITY_PHASE.READY
+  // A connected sign-in near its end, for the overview row and the provider page.
+  const signInNoticeFor = provider => (
+    configuredProviders.has(provider)
+      ? signInExpiryNotice(providerStatusQuery.data?.[provider]?.login_expires_at)
+      : null
+  )
+  // The overview shows each connected provider's allowance on its row, so
+  // usage is read for every connected provider while Settings is open; a
+  // provider page reads only its own. The server coalesces these probes.
+  const usageWanted = provider => (
+    active && providerReady && configuredProviders.has(provider)
+    && (!detailPage || selectedProvider === provider)
+  )
   const codexUsageQuery = settingsQueries.providerUsage.useQuery('codex', {
-    enabled: (
-      active && providerReady && codexAuthenticated
-      && expandedUsage.codex
-    ),
+    enabled: usageWanted('codex'),
   })
   const [codexRedeem, setCodexRedeem] = useState({ busy: false, result: null })
   const handleRedeemCodexReset = useCallback(async (creditId = null) => {
@@ -375,11 +378,12 @@ export default function SettingsView({
     }
   }, [queryClient])
   const claudeUsageQuery = settingsQueries.providerUsage.useQuery('claude', {
-    enabled: (
-      active && providerReady && claudeAuthenticated
-      && expandedUsage.claude
-    ),
+    enabled: usageWanted('claude'),
   })
+  const mobiusUsageQuery = settingsQueries.providerUsage.useQuery('mobius', {
+    enabled: usageWanted('mobius'),
+  })
+  const usageQueries = { claude: claudeUsageQuery, codex: codexUsageQuery, mobius: mobiusUsageQuery }
   const [claudeExtraUsage, setClaudeExtraUsage] = useState({ busy: false, result: null })
   const [claudeResetRedeem, setClaudeResetRedeem] = useState({ busy: false, result: null })
   const handleRedeemClaudeReset = useCallback(async (creditId, expectedResetsLeft) => {
@@ -415,21 +419,6 @@ export default function SettingsView({
       setClaudeExtraUsage({ busy: false, result: { error: true } })
     }
   }, [queryClient])
-  const mobiusUsageQuery = settingsQueries.providerUsage.useQuery('mobius', {
-    enabled: active && providerReady && mobiusAvailable && mobiusAuthenticated,
-  })
-  const mobiusAllowance = providerAllowance('mobius', mobiusUsageQuery.data)
-  const mobiusTrialSubtitle = mobiusAuthenticated
-    ? (
-        mobiusNoCredit
-          ? 'No credit. Activate your trial or see your options in Möbius · You.'
-          : mobiusExpired ? 'Trial expired' : (
-              typeof mobiusAllowance.usedPercent === 'number'
-                ? providerAllowanceSummary('mobius', mobiusAllowance)
-                : formatTrialTimeLeft(mobiusExpiryRaw) || 'Trial usage unavailable'
-            )
-      )
-    : 'Sign in from Möbius · You to activate your trial.'
   // Registry and provider/settings probes are independent. Starting them
   // together avoids an unnecessary request waterfall on a first open.
   const modelRegistryQuery = modelQueries.registry.useQuery()
@@ -460,7 +449,6 @@ export default function SettingsView({
   // pointermove so the held row can follow the pointer 1:1 without a
   // React re-render per frame; render reads it for the same transform.
   const backgroundPointerYRef = useRef(0)
-  const [manageModelsOpen, setManageModelsOpen] = useState(false)
   const setupFocusRefs = useRef({})
   const [attentionSection, setAttentionSection] = useState('')
   const configuredProvidersRef = useRef(configuredProviders)
@@ -468,7 +456,7 @@ export default function SettingsView({
   configuredProvidersRef.current = configuredProviders
 
   const setSetupFocusRef = useCallback((section, node) => {
-    if (node) setupFocusRefs.current[section] = node
+    setupFocusRefs.current[section] = node
   }, [])
 
   useEffect(() => {
@@ -476,48 +464,53 @@ export default function SettingsView({
     const next = normalizeBackgroundAgents(
       settingsQuery.data.background_agents,
       providerFromSettings(settingsQuery.data),
+      modelRegistryQuery.data,
     )
     backgroundDraftRef.current = next
     setBackgroundDraft(next)
   }, [settingsQuery.data])
 
-  useEffect(() => {
-    const requested = focusTarget?.section
-    if (!requested) return undefined
-    const section = requested === 'models' ? 'ai-providers' : requested
-    if (requested === 'models') setManageModelsOpen(true)
-    let clearTimer = null
-    const raf = requestAnimationFrame(() => {
-      const node = setupFocusRefs.current[section]
-      if (!node) return
-      node.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      node.focus({ preventScroll: true })
-      setAttentionSection(section)
-      clearTimer = setTimeout(() => {
-        setAttentionSection((current) => current === section ? '' : current)
-      }, 1800)
-    })
-    return () => {
-      cancelAnimationFrame(raf)
-      if (clearTimer) clearTimeout(clearTimer)
-    }
-  }, [focusTarget, providerReady])
+  const openDetailPage = useCallback((page) => {
+    if ((page === MOBIUS_ACCOUNT_PAGE || page === CREDITS_PAGE) && !showOwnerAccounts) return
+    // Remember who was connected when the page opened, so a provider that
+    // connects from its page gets the curated first-connection defaults.
+    authProvidersAtStartRef.current = new Set(configuredProvidersRef.current)
+    setDetailPage(page)
+    openDetailHistory()
+    settingsBoundaryRef.current?.scrollTo({ top: 0 })
+  }, [openDetailHistory, showOwnerAccounts])
+  const closeDetailPage = closeDetailHistory
+  // Settings requests (deep links, focus) arrive as a page id or null.
+  const navigateDetail = useCallback((page) => {
+    if (page) openDetailPage(page)
+    else closeDetailPage()
+  }, [openDetailPage, closeDetailPage])
 
-  const modelsForProvider = useCallback((provider) => {
-    if (!provider) return []
-    const rows = Array.isArray(modelRegistryQuery.data?.[provider])
-      ? modelRegistryQuery.data[provider]
-      : null
-    if (rows && rows.length) {
-      return rows.map((m) => ({
-        id: m.id,
-        label: m.label || m.id,
-        available: m.available,
-        effort_levels: m.effort_levels,
-      }))
-    }
-    return []
-  }, [modelRegistryQuery.data])
+  // Display order only: connected providers lead, disconnected ones sit below
+  // outside the reorderable priority. Row indexes below are display positions.
+  const effectiveBackgroundDraft = connectedProvidersFirst(backgroundDraft ||
+    normalizeBackgroundAgents(
+      settingsQuery.data?.background_agents,
+      providerFromSettings(settingsQuery.data),
+      modelRegistryQuery.data,
+    ), configuredProviders)
+
+  useSettingsFocus({
+    focusTarget,
+    providerReady,
+    providersFailed: providerError,
+    // Chat models open on the provider that leads background work.
+    modelsProvider: effectiveBackgroundDraft.find(row => configuredProviders.has(row.provider))?.provider || null,
+    detailPage,
+    setDetailPage: navigateDetail,
+    setupFocusRefs,
+    setAttentionSection,
+  })
+
+  const providerModels = useCallback(
+    (provider) => modelsForProvider(modelRegistryQuery.data, provider),
+    [modelRegistryQuery.data],
+  )
 
   const persistBackgroundAgents = useCallback((draft, companionSettings = {}) => {
     const rows = Array.isArray(draft) ? draft : []
@@ -535,7 +528,13 @@ export default function SettingsView({
           const isEnabled = row.enabled !== false
           const choice = {
             provider: row.provider,
-            model: isEnabled ? (row.model || null) : null,
+            model: isEnabled ? (
+              selectedCatalogModel(
+                modelRegistryQuery.data,
+                row.provider,
+                row.model || defaultBackgroundModel(row.provider, modelRegistryQuery.data),
+              ) || null
+            ) : null,
             effort: isEnabled ? (row.effort || null) : null,
           }
           if (includeEnabled) choice.enabled = isEnabled
@@ -567,19 +566,26 @@ export default function SettingsView({
     })
     backgroundSaveChainRef.current = save
     return save
-  }, [queryClient])
+  }, [queryClient, modelRegistryQuery.data])
 
+  // The draft is the owner's saved order. Connected-first grouping is applied
+  // only when rendering (see effectiveBackgroundDraft), never persisted.
   const updateBackgroundDraft = useCallback((updater) => {
     const current = backgroundDraftRef.current ||
       normalizeBackgroundAgents(
         settingsQuery.data?.background_agents,
         providerFromSettings(settingsQuery.data),
+        modelRegistryQuery.data,
       )
     const next = typeof updater === 'function' ? updater(current) : updater
+    if (disablesLastConnectedProvider(current, next, configuredProvidersRef.current)) {
+      setBackgroundError('Keep at least one connected background provider active.')
+      return
+    }
     backgroundDraftRef.current = next
     setBackgroundDraft(next)
     persistBackgroundAgents(next)
-  }, [persistBackgroundAgents, settingsQuery.data])
+  }, [persistBackgroundAgents, settingsQuery.data, modelRegistryQuery.data])
 
   const setBackgroundProviderChoice = useCallback((provider, patch) => {
     updateBackgroundDraft((current) => current.map((row) => {
@@ -588,20 +594,17 @@ export default function SettingsView({
     }))
   }, [updateBackgroundDraft])
 
+  // Indexes are display positions within the connected group.
   const moveBackgroundProvider = useCallback((fromIndex, toIndex) => {
-    const total = (backgroundDraftRef.current ||
+    const current = backgroundDraftRef.current ||
       normalizeBackgroundAgents(
         settingsQuery.data?.background_agents,
         providerFromSettings(settingsQuery.data),
-      )).length
-    if (toIndex < 0 || toIndex >= total || fromIndex === toIndex) return
-    updateBackgroundDraft((current) => {
-      const next = [...current]
-      const [row] = next.splice(fromIndex, 1)
-      next.splice(toIndex, 0, row)
-      return next
-    })
-  }, [settingsQuery.data, updateBackgroundDraft])
+        modelRegistryQuery.data,
+      )
+    const next = moveConnectedProvider(current, fromIndex, toIndex, configuredProvidersRef.current)
+    if (next) updateBackgroundDraft(next)
+  }, [settingsQuery.data, modelRegistryQuery.data, updateBackgroundDraft])
 
   useEffect(() => {
     backgroundDragRef.current = backgroundDrag
@@ -639,6 +642,9 @@ export default function SettingsView({
   // the captured hold position/id (the original pointerdown event is
   // long gone by the time the hold timer fires).
   const startBackgroundReorder = useCallback((index, pointer) => {
+    const current = backgroundDraftRef.current || []
+    const connectedCount = current.filter(row => configuredProvidersRef.current.has(row.provider)).length
+    if (index >= connectedCount) return
     const node = backgroundRowRefs.current[index] || pointer?.node
     if (!node) return
     const layoutSpace = captureLayoutSpace(node)
@@ -647,7 +653,7 @@ export default function SettingsView({
       layoutSpace,
     )
     const rowRect = node.getBoundingClientRect()
-    const rows = backgroundRowRefs.current
+    const rows = backgroundRowRefs.current.slice(0, connectedCount)
     const slots = rows.map((rowNode) => {
       if (!rowNode) return null
       const rect = rowNode.getBoundingClientRect()
@@ -759,67 +765,40 @@ export default function SettingsView({
     }
   }, [])
 
-  // Stable identity-preserving callbacks: passing fresh arrow
-  // functions in JSX re-mounted ProviderRow's event handlers every
-  // render, which combined with the row's CSS transitions made the
-  // panel feel jittery. With the updater form, deps are empty.
-  const toggleClaudeAuth = useCallback(
-    () => {
-      setExpandedUsage(prev => (
-        prev.claude ? { ...prev, claude: false } : prev
-      ))
-      setExpandedAuth(prev => {
-        if (prev !== 'claude') {
-          authProvidersAtStartRef.current = new Set(configuredProvidersRef.current)
-        }
-        return prev === 'claude' ? null : 'claude'
-      })
-    },
-    [],
-  )
-  const toggleCodexAuth = useCallback(
-    () => {
-      setExpandedUsage(prev => (
-        prev.codex ? { ...prev, codex: false } : prev
-      ))
-      setExpandedAuth(prev => {
-        if (prev !== 'codex') {
-          authProvidersAtStartRef.current = new Set(configuredProvidersRef.current)
-        }
-        return prev === 'codex' ? null : 'codex'
-      })
-    },
-    [],
-  )
-  const openMobiusYou = useCallback(() => {
-    onOpenApp?.('identity')
-  }, [onOpenApp])
-  const toggleClaudeUsage = useCallback(() => {
-    setExpandedAuth(prev => prev === 'claude' ? null : prev)
-    setExpandedUsage(prev => ({ ...prev, claude: !prev.claude }))
+  const toggleGithub = useCallback(() => {
+    setGithubAccountOpen(value => !value)
   }, [])
-  const toggleCodexUsage = useCallback(() => {
-    setExpandedAuth(prev => prev === 'codex' ? null : prev)
-    setExpandedUsage(prev => ({ ...prev, codex: !prev.codex }))
-  }, [])
+  const expandGithub = useCallback(() => setGithubAccountOpen(true), [])
+  const toggleGoogle = useCallback(() => setGoogleAccountOpen(value => !value), [])
+  const expandGoogle = useCallback(() => setGoogleAccountOpen(true), [])
   const onProviderConnected = useCallback(async (provider) => {
     const providersBefore = authProvidersAtStartRef.current || configuredProviders
     const newlyConnected = !providersBefore.has(provider)
     if (newlyConnected) {
+      // Account linking may change the service catalogue. Do not persist a
+      // retired hard-coded model when the connection establishes its default.
+      let connectedCatalog = modelRegistryQuery.data
+      if (provider === 'mobius' && !catalogDefault(connectedCatalog, provider)) {
+        try {
+          connectedCatalog = await queryClient.fetchQuery({
+            ...modelQueries.registry.options(), staleTime: 0,
+          })
+        } catch {
+          // An unavailable registry leaves the model unselected; the backend
+          // owns execution fallback and the picker can retry discovery.
+        }
+      }
       const current = backgroundDraftRef.current || normalizeBackgroundAgents(
         settingsQuery.data?.background_agents,
         providerFromSettings(settingsQuery.data),
+        connectedCatalog,
       )
-      const connectedRow = {
+      const connectedModel = defaultBackgroundModel(provider, connectedCatalog)
+      const next = rowsAfterConnect(current, {
         ...(current.find(row => row.provider === provider) || { provider }),
-        enabled: true,
-        model: defaultBackgroundModel(provider),
-        effort: defaultEffort(provider),
-      }
-      const rest = current.filter(row => row.provider !== provider)
-      const next = providersBefore.size === 0
-        ? [connectedRow, ...rest.map(row => ({ ...row, enabled: false }))]
-        : current.map(row => row.provider === provider ? connectedRow : row)
+        model: connectedModel,
+        effort: defaultBackgroundEffort(provider, connectedCatalog, connectedModel),
+      }, { first: providersBefore.size === 0 })
       backgroundDraftRef.current = next
       setBackgroundDraft(next)
       const saved = await persistBackgroundAgents(
@@ -833,17 +812,23 @@ export default function SettingsView({
     authProvidersAtStartRef.current = null
     settingsQueries.owner.invalidate(queryClient)
     settingsQueries.providerUsage.invalidate(queryClient, provider)
-    setExpandedAuth(null)
-  }, [configuredProviders, persistBackgroundAgents, queryClient, settingsQuery.data])
-  const onProviderDisconnected = useCallback(() => {
-    authProvidersAtStartRef.current = null
-    setExpandedAuth(null)
+    setConnectionEpoch(epoch => epoch + 1)
+  }, [configuredProviders, persistBackgroundAgents, queryClient, settingsQuery.data, modelRegistryQuery.data])
+  const onProviderDisconnected = useCallback((provider) => {
+    // A later reconnect from this page counts as a first connection again.
+    const remaining = new Set(configuredProvidersRef.current)
+    remaining.delete(provider)
+    authProvidersAtStartRef.current = remaining
+    setConnectionEpoch(epoch => epoch + 1)
   }, [])
   const onClaudeAuthDone = useCallback(() => {
     onProviderConnected('claude')
   }, [onProviderConnected])
   const onCodexAuthDone = useCallback(() => {
     onProviderConnected('codex')
+  }, [onProviderConnected])
+  const onGeminiAuthDone = useCallback(() => {
+    onProviderConnected('gemini')
   }, [onProviderConnected])
 
   async function toggleTheme() {
@@ -888,10 +873,10 @@ export default function SettingsView({
         save: () => themeService.toggleTheme(queryClient, currentMode, api),
         reload: onStatusBarThemeReload,
       })
-    } catch {
+    } catch (err) {
       setThemeMode(currentMode)
       setThemeError(
-        'Could not save theme. Check your connection and try again.',
+        err?.detail || 'Could not save theme. Check your connection and try again.',
       )
       // Force the mode query to resync with the server. Covers the
       // write-succeeded-but-response-lost case: refetching reads
@@ -911,23 +896,24 @@ export default function SettingsView({
       return
     }
     setSigningOut(true)
+    let appTookOver = false
     try {
       await clearExplicitOwnerSession({
         stopInstallHandoffPreparation: stopShellInstallPassPreparation,
         revokeInstallHandoffs: () => api.auth.shellInstallPass.revoke(),
+        forgetPushDevice: forgetNativePush,
+        stopLocationTracking: stopLocationForSignOut,
         dropCredential: clearToken,
         clearOwnerCache: clearQueryCache,
       })
+      // Only after the workspace sign-out is complete: the Möbius phone app
+      // closes this page as soon as it is told.
+      appTookOver = await handOffExplicitSignOut()
     } finally {
-      window.location.reload()
+      if (!appTookOver) window.location.reload()
     }
   }
 
-  const effectiveBackgroundDraft = backgroundDraft ||
-    normalizeBackgroundAgents(
-      settingsQuery.data?.background_agents,
-      providerFromSettings(settingsQuery.data),
-    )
   useEffect(() => {
     backgroundRowRefs.current.length = effectiveBackgroundDraft.length
   }, [effectiveBackgroundDraft.length])
@@ -972,346 +958,367 @@ export default function SettingsView({
     }
     return undefined
   }
-  // The chat model row's status line shows the current default rather
-  // than a connection dot ("Last model: Opus 4.8"). Resolve the label
-  // from the live registry so it reads the friendly name, falling back
-  // to the raw id, then to nothing when no default is set yet.
-  const defaultChatProvider = providerFromSettings(settingsQuery.data)
-  const defaultChatModelId = settingsQuery.data?.agent_settings?.model || ''
-  const lastModelLabel = defaultChatModelId
-    ? (modelsForProvider(defaultChatProvider).find(m => m.id === defaultChatModelId)?.label
-        || defaultChatModelId)
-    : ''
-  const codexPlanLabel = (
-    codexUsageQuery.data?.plan_label
-    || settingsQuery.data?.provider_plans?.codex
-    || ''
-  )
-  const claudePlanLabel = (
-    claudeUsageQuery.data?.plan_label
-    || settingsQuery.data?.provider_plans?.claude
-    || ''
-  )
+  const planLabels = {
+    codex: codexUsageQuery.data?.plan_label || settingsQuery.data?.provider_plans?.codex || '',
+    claude: claudeUsageQuery.data?.plan_label || settingsQuery.data?.provider_plans?.claude || '',
+    mobius: mobiusUsageQuery.data?.plan_label || '',
+  }
+  const mobiusAccountMark = mobiusAccount.avatarUrl
+    ? <img src={mobiusAccount.avatarUrl} alt="" />
+    : mobiusAccount.avatarPending ? null : MobiusLogo && <MobiusLogo />
+  const mobiusAccountLine = mobiusAccount.handle
+    ? `@${mobiusAccount.handle}`
+    : mobiusAccount.status === 'signed_out'
+      ? 'Not signed in'
+      : mobiusAccount.status === 'loading' ? 'Checking…' : 'Account and deployments'
+
+  let subhead = null
+  let detailBody = null
+  if (mobiusAccountOpen) {
+    // The page's own Photo row shows the avatar, so the header carries the
+    // Möbius mark and the account's state rather than a second copy of it.
+    const accountState = mobiusAccount.status === 'linked'
+      ? 'Linked to mobius.you'
+      : mobiusAccount.status === 'managed'
+        ? 'Managed by mobius.you'
+        : mobiusAccount.status === 'signed_out'
+          ? 'Not signed in'
+          : mobiusAccount.status === 'loading' ? 'Checking…' : 'Account unavailable'
+    subhead = (
+      <SettingsSubhead
+        title="Möbius"
+        mark={MobiusLogo && <MobiusLogo />}
+        subtitle={<span>{accountState}</span>}
+        onBack={closeDetailPage}
+      />
+    )
+    // Credits are the owner's money: a guest neither sees nor reads them.
+    detailBody = (
+      <MobiusAccountPage
+        active={active}
+        creditsSummary={wallet.summary}
+        onOpenCredits={showOwnerAccounts ? () => openDetailPage(CREDITS_PAGE) : null}
+        onOpenModels={() => openDetailPage('mobius')}
+      />
+    )
+  } else if (creditsOpen) {
+    subhead = (
+      <SettingsSubhead
+        title="Credits"
+        mark={<Credits width={20} height={20} />}
+        subtitle={<span>Balance and activity</span>}
+        backLabel="Back to Möbius"
+        onBack={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
+      />
+    )
+    detailBody = <AccountCredits wallet={wallet} />
+  } else if (keysOpen) {
+    subhead = <SettingsSubhead title="Keys" mark={<Key width={20} height={20} />} onBack={closeDetailPage} />
+    detailBody = (
+      <KeysGate>
+        <KeysPage
+          onOpenKey={(name) => openDetailPage(`key:${name}`)}
+          onAddKey={() => openDetailPage('key:')}
+          onOpenChat={onOpenChat}
+        />
+      </KeysGate>
+    )
+  } else if (keyPage !== null) {
+    subhead = <SettingsSubhead title={keyPage || 'New key'} mark={<Key width={20} height={20} />} subtitle={<KeyPageSubtitle name={keyPage} />} backLabel="Back to Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
+    detailBody = (
+      <KeysGate>
+        <KeyPage
+          name={keyPage}
+          onOpenKey={(name) => openDetailPage(`key:${name}`)}
+          onClose={() => openDetailPage(KEYS_PAGE)}
+        />
+      </KeysGate>
+    )
+  } else if (sharedFoldersOpen) {
+    subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
+    detailBody = <SharedFoldersPage />
+  } else if (selectedProvider) {
+    const row = effectiveBackgroundDraft.find(candidate => candidate.provider === selectedProvider)
+    const info = modelProviderInfo[selectedProvider] || providerInfoFor(selectedProvider)
+    const Logo = info?.Logo
+    const configured = configuredProviders.has(selectedProvider)
+    const planName = configured ? formatPlanName(planLabels[selectedProvider]) : ''
+    subhead = (
+      <SettingsSubhead
+        title={info?.label || selectedProvider}
+        mark={Logo ? <Logo /> : (selectedProvider[0] || '?').toUpperCase()}
+        subtitle={configured
+          ? (planName ? <span>{planName}</span> : null)
+          : <span className="settings-badge">{providerOffLabel(selectedProvider, providerStatusQuery.data?.[selectedProvider])}</span>}
+        onBack={closeDetailPage}
+      />
+    )
+    const usageQuery = usageQueries[selectedProvider]
+    const usageExtras = selectedProvider === 'codex' ? {
+      onRedeemReset: handleRedeemCodexReset,
+      redeeming: codexRedeem.busy,
+      redeemResult: codexRedeem.result,
+    } : selectedProvider === 'claude' ? {
+      onRedeemClaudeReset: handleRedeemClaudeReset,
+      claudeResetRedeeming: claudeResetRedeem.busy,
+      claudeResetResult: claudeResetRedeem.result,
+      onToggleExtraUsage: handleClaudeExtraUsage,
+      extraUsageBusy: claudeExtraUsage.busy,
+      extraUsageResult: claudeExtraUsage.result,
+    } : {}
+    const connection = selectedProvider === 'codex' ? (
+      <ProviderConnection key={connectionEpoch} provider="codex" name="OpenAI Codex" connected={codexAuthenticated} onDisconnected={() => onProviderDisconnected('codex')}>
+        <CodexAuth onConnected={onCodexAuthDone} />
+      </ProviderConnection>
+    ) : selectedProvider === 'claude' ? (
+      <ProviderConnection key={connectionEpoch} provider="claude" name="Claude Code" connected={claudeAuthenticated} onDisconnected={() => onProviderDisconnected('claude')}>
+        <ProviderAuth authenticated={claudeAuthenticated} compact onDone={onClaudeAuthDone} />
+      </ProviderConnection>
+    ) : selectedProvider === 'gemini' ? (
+      <GeminiConnection
+        key={connectionEpoch}
+        connected={geminiAuthenticated}
+        onConnected={onGeminiAuthDone}
+        onDisconnected={() => onProviderDisconnected('gemini')}
+      />
+    ) : null
+    const version = selectedProvider === 'codex' ? codexVersion : selectedProvider === 'claude' ? claudeVersion : null
+    // The Möbius account and its credit are the owner's: a guest sees neither.
+    const ownerAccountProvider = selectedProvider === 'mobius'
+    detailBody = row ? (
+      <div
+        className={`settings-provider-page${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
+      >
+        <ProviderPage
+          provider={selectedProvider}
+          info={info}
+          models={providerModels(selectedProvider)}
+          configured={configured}
+          enabled={configured && row.enabled !== false}
+          model={selectedCatalogModel(modelRegistryQuery.data, selectedProvider, row.model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data))}
+          effort={row.effort}
+          onModelChange={(model, effort) => setBackgroundProviderChoice(selectedProvider, {
+            enabled: !!model,
+            model: model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data),
+            // Picking a model always writes its resolved effort, so a model
+            // that takes no effort clears the previous one instead of keeping
+            // it. "None" leaves effort alone; the disabled row nulls it anyway.
+            ...(model ? { effort: effort ?? null } : {}),
+          })}
+          onEffortChange={(effort) => setBackgroundProviderChoice(selectedProvider, { effort })}
+          usage={usageQuery && (showOwnerAccounts || !ownerAccountProvider) ? (
+            <ProviderUsage
+              id={`provider-usage-${selectedProvider}`}
+              snapshot={usageQuery.data}
+              loading={usageQuery.isPending}
+              failed={usageQuery.isError}
+              refreshing={usageQuery.isFetching}
+              onRefresh={() => usageQuery.refetch()}
+              {...usageExtras}
+            />
+          ) : null}
+          access={!ownerAccountProvider ? null : showOwnerAccounts ? (
+            <MobiusModelAccess onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} />
+          ) : !configured ? (
+            <p className="settings__notice">Möbius models use the owner’s Möbius account, which only the owner can sign in to.</p>
+          ) : null}
+          connection={connection}
+          signInNotice={signInNoticeFor(selectedProvider)}
+          connectionDetails={selectedProvider === 'gemini'
+            ? geminiConnectionDetails(providerStatusQuery.data?.gemini)
+            : configured && version ? [{ label: 'Version', value: version }] : []}
+          chatModelsRef={(node) => setSetupFocusRef('chat-models', node)}
+          chatModelsAttention={attentionSection === 'chat-models'}
+        />
+        {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
+      </div>
+    ) : (
+      <div className="settings__notice" role="status">Loading provider…</div>
+    )
+  }
 
   return (
     <div ref={settingsBoundaryRef} className="settings">
       <div className="settings__content">
-        <h1 className="settings__title">Settings</h1>
+        {subhead || <header className="settings__header">
+          <h1 className="settings__title">Settings</h1>
+          <button
+            type="button"
+            className="settings__appearance-toggle"
+            role="switch"
+            aria-label="Dark mode"
+            aria-checked={themeMode === 'dark'}
+            aria-busy={themeSwitching}
+            disabled={themeSwitching}
+            onClick={toggleTheme}
+          >
+            <span className={`settings__appearance-option${themeMode === 'light' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
+              <Sun width={17} height={17} />
+            </span>
+            <span className={`settings__appearance-option${themeMode === 'dark' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
+              <Moon width={17} height={17} />
+            </span>
+          </button>
+        </header>}
+        {themeError && <Alert color="danger" variant="soft" description={themeError} />}
 
-        <section
-          className={`settings__section${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
-          id="settings-ai-providers"
-          ref={(node) => setSetupFocusRef('ai-providers', node)}
-          tabIndex={-1}
-        >
-          <h2 className="settings__section-title">Accounts</h2>
+        {detailBody}
 
-          {providerReady ? (
-            <>
-              <div className="settings__providers">
-                <ProviderRow
-                  name="OpenAI Codex"
-                  connected={codexAuthenticated}
-                  actionLabel={codexAuthenticated ? 'Manage' : 'Connect'}
-                  version={codexVersion}
-                  statusNode={codexAuthenticated ? (
-                    <PlanUsageToggle
-                      provider="codex"
-                      label={formatPlanStatus(codexPlanLabel)}
-                      expanded={expandedUsage.codex}
-                      onToggle={toggleCodexUsage}
-                    />
-                  ) : undefined}
-                  detailNode={codexAuthenticated && expandedUsage.codex ? (
-                    <ProviderUsage
-                      id="provider-usage-codex"
-                      snapshot={codexUsageQuery.data}
-                      loading={codexUsageQuery.isPending}
-                      failed={codexUsageQuery.isError}
-                      onRedeemReset={handleRedeemCodexReset}
-                      redeeming={codexRedeem.busy}
-                      redeemResult={codexRedeem.result}
-                    />
-                  ) : null}
-                  expanded={expandedAuth === 'codex'}
-                  onToggleExpand={toggleCodexAuth}
-                >
-                  <ProviderConnection provider="codex" name="OpenAI Codex" connected={codexAuthenticated} onDisconnected={onProviderDisconnected}>
-                    <CodexAuth onConnected={onCodexAuthDone} />
-                  </ProviderConnection>
-                </ProviderRow>
-
-                <ProviderRow
-                  name="Claude Code"
-                  connected={claudeAuthenticated}
-                  actionLabel={claudeAuthenticated ? 'Manage' : 'Connect'}
-                  version={claudeVersion}
-                  statusNode={claudeAuthenticated ? (
-                    <PlanUsageToggle
-                      provider="claude"
-                      label={formatPlanStatus(claudePlanLabel)}
-                      expanded={expandedUsage.claude}
-                      onToggle={toggleClaudeUsage}
-                    />
-                  ) : undefined}
-                  detailNode={claudeAuthenticated && expandedUsage.claude ? (
-                    <ProviderUsage
-                      id="provider-usage-claude"
-                      snapshot={claudeUsageQuery.data}
-                      loading={claudeUsageQuery.isPending}
-                      failed={claudeUsageQuery.isError}
-                      onRedeemClaudeReset={handleRedeemClaudeReset}
-                      claudeResetRedeeming={claudeResetRedeem.busy}
-                      claudeResetResult={claudeResetRedeem.result}
-                      onToggleExtraUsage={handleClaudeExtraUsage}
-                      extraUsageBusy={claudeExtraUsage.busy}
-                      extraUsageResult={claudeExtraUsage.result}
-                    />
-                  ) : null}
-                  expanded={expandedAuth === 'claude'}
-                  onToggleExpand={toggleClaudeAuth}
-                >
-                  <ProviderConnection provider="claude" name="Claude Code" connected={claudeAuthenticated} onDisconnected={onProviderDisconnected}>
-                    <ProviderAuth
-                      authenticated={claudeAuthenticated}
-                      compact
-                      onDone={onClaudeAuthDone}
-                    />
-                  </ProviderConnection>
-                </ProviderRow>
-
-                {mobiusAvailable && (
-                  <ProviderRow
-                    name="Möbius"
-                    connected={mobiusAuthenticated}
-                    subtitle={mobiusTrialSubtitle}
-                    statusNode={(
-                      <StatusDot color={mobiusAuthenticated && !mobiusExpired && !mobiusNoCredit ? '--green' : '--muted'}>
-                        {mobiusAuthenticated
-                          ? (mobiusNoCredit ? 'No credit' : mobiusExpired ? 'Trial expired' : 'Trial active')
-                          : 'Sign in from Möbius · You'}
-                      </StatusDot>
-                    )}
-                    expanded={false}
-                    actionLabel="Open Möbius · You"
-                    onToggleExpand={openMobiusYou}
-                  />
-                )}
-              </div>
-            </>
-          ) : providerError ? (
-            // First-ever open with no persisted cache and the fetch
-            // failed. Surface the error + a retry rather than rendering
-            // the section blank — a silent empty section reads as "no
-            // providers", which is wrong.
-            <Alert
-              color="danger"
-              variant="soft"
-              description={providerErrorMsg}
-              actions={
-                <button
-                  className="settings__btn settings__btn--outline settings__btn--sm"
-                  type="button"
-                  onClick={retryProviders}
-                >
-                  Retry
-                </button>
-              }
-            />
-          ) : (
-            // Loading: no cached data yet and no error — the initial
-            // in-flight fetch. Show a neutral notice instead of nothing.
-            <div className="settings__notice" role="status">
-              Loading providers…
+        {!detailPage && <>
+        {showOwnerAccounts && <section className="settings-group" aria-labelledby="settings-accounts-title">
+          <div className="settings-group__head">
+            <div className="settings-group__heading">
+              <h2 className="settings-group__title" id="settings-accounts-title">Accounts</h2>
             </div>
-          )}
-          <div className="settings__providers">
+          </div>
+          <div className="settings-list">
+            <button type="button" className="settings-item" onClick={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} aria-label={`Möbius account: ${mobiusAccountLine}`}>
+              <span className={`settings-item__icon${mobiusAccount.avatarUrl || mobiusAccount.avatarPending ? ' settings-item__icon--round' : ''}`} aria-hidden="true">{mobiusAccountMark}</span>
+              <span className="settings-item__body">
+                <span className="settings-item__title">Möbius</span>
+                <span className="settings-item__sub">{mobiusAccountLine}</span>
+              </span>
+              {mobiusAccount.status === 'unavailable' && <span className="settings-badge settings-badge--warning">Unavailable</span>}
+              {mobiusAccount.status === 'signed_out' && <span className="settings-badge settings-badge--accent settings-badge--plain">Sign in</span>}
+            </button>
             <GithubConnection
               active={active}
+              expanded={githubAccountOpen}
+              onToggle={toggleGithub}
+              onExpand={expandGithub}
               focusRef={(node) => setSetupFocusRef('github', node)}
               attention={attentionSection === 'github'}
             />
+            <GoogleConnection
+              active={active}
+              expanded={googleAccountOpen}
+              onToggle={toggleGoogle}
+              onExpand={expandGoogle}
+              onOpenKey={name => openDetailPage(`key:${name}`)}
+              focusRef={(node) => setSetupFocusRef('google', node)}
+              attention={attentionSection === 'google'}
+            />
           </div>
-        </section>
+        </section>}
 
-        {providerReady && (
-          <section className="settings__section" aria-labelledby="settings-models-title">
-            <h2 className="settings__section-title" id="settings-models-title">AI models</h2>
-            <div className="settings__providers">
-              <ProviderRow
-                name="Chat model"
-                connected={hasConfiguredProvider}
-                disabled={!hasConfiguredProvider}
-                subtitle={hasConfiguredProvider
-                  ? 'Choose which models appear. New chats use your last pick.'
-                  : 'Connect an AI provider to choose chat models.'}
-                statusNode={
-                  <span className="provider-row__status-text settings__last-model">
-                    {!hasConfiguredProvider ? 'No provider connected' : lastModelLabel ? (
-                      <>
-                        Last model: <span className="settings__standard-highlight">{lastModelLabel}</span>
-                      </>
-                    ) : 'No default yet'}
-                  </span>
-                }
-                actionLabel="Configure"
-                expanded={false}
-                onToggleExpand={() => setManageModelsOpen(true)}
-              />
+        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
+
+        <section
+          className={`settings-group settings-ai${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
+          id="settings-ai-providers"
+          ref={(node) => setSetupFocusRef('ai-providers', node)}
+          tabIndex={-1}
+          aria-labelledby="settings-ai-title"
+        >
+          <div className="settings-group__head">
+            <div className="settings-group__heading">
+              <h2 className="settings-group__title" id="settings-ai-title">AI providers</h2>
+              <p className="settings-group__desc">Drag to set background-task priority.</p>
             </div>
-
+          </div>
+          {providerReady ? (
             <div
-              className={
-                `settings-agent-group${hasConfiguredProvider ? '' : ' settings-agent-group--disabled'}`
-                + (attentionSection === 'background-agents' ? ' settings-setup-target' : '')
-              }
+              className={`settings-list settings-bg-list${backgroundCommitting ? ' settings-bg-list--committing' : ''}`}
               id="settings-background-agents"
               ref={(node) => setSetupFocusRef('background-agents', node)}
               tabIndex={-1}
             >
-              <div className="settings-agent-group__head">
-                <div className="settings-agent-group__title-row">
-                  <h3 className="settings__agent-title">Background agents</h3>
-                </div>
-                <p className="settings__subtext settings__subtext--tight">
-                  {hasConfiguredProvider
-                    ? 'Used for memory, reflection, and other automatic tasks. Tried in order.'
-                    : 'Connect an AI provider to configure automatic tasks.'}
-                </p>
-              </div>
-              <div
-                className={`settings-bg-list${backgroundCommitting ? ' settings-bg-list--committing' : ''}`}
-              >
-                {effectiveBackgroundDraft.map((row, index) => (
-                  <BackgroundProviderRow
-                    key={row.provider}
-                    row={row}
-                    providerInfo={modelProviderInfo[row.provider]}
-                    index={index}
-                    models={modelsForProvider(row.provider)}
-                    dragging={backgroundDrag?.fromIndex === index}
-                    dropTarget={
-                      backgroundDrag?.toIndex === index
-                      && backgroundDrag?.fromIndex !== index
-                    }
-                    dragStyle={backgroundDragStyleForIndex(index)}
-                    reorderMode
-                    rowRef={(node) => {
-                      backgroundRowRefs.current[index] = node
-                    }}
-                    onModelChange={(model, effort) => setBackgroundProviderChoice(row.provider, {
-                      enabled: !!model,
-                      model: model || defaultBackgroundModel(row.provider),
-                      ...(effort ? { effort } : {}),
-                    })}
-                    onEffortChange={(effort) => setBackgroundProviderChoice(row.provider, { effort })}
-                    onMove={(delta) => {
-                      // Keyboard reorder is disabled while a pointer drag
-                      // is live, so the two reorder paths can't interleave
-                      // and mutate the list from under each other.
-                      if (backgroundDrag) return
-                      moveBackgroundProvider(index, index + delta)
-                    }}
-                    configuredProviders={configuredProviders}
-                    onReorderStart={startBackgroundReorder}
-                  />
-                ))}
-              </div>
-              {backgroundError && (
-                <Alert
-                  color="info"
-                  variant="soft"
-                  description={backgroundError}
+              {effectiveBackgroundDraft.map((row, index) => (
+                <BackgroundProviderRow
+                  status={providerStatusQuery.data?.[row.provider]}
+                  key={row.provider}
+                  row={{ ...row, model: selectedCatalogModel(modelRegistryQuery.data, row.provider, row.model) }}
+                  defaultModel={defaultBackgroundModel(row.provider, modelRegistryQuery.data)}
+                  providerInfo={modelProviderInfo[row.provider]}
+                  index={index}
+                  models={providerModels(row.provider)}
+                  usage={rowUsage(usageQueries[row.provider]?.data)}
+                  dragging={backgroundDrag?.fromIndex === index}
+                  dropTarget={
+                    backgroundDrag?.toIndex === index
+                    && backgroundDrag?.fromIndex !== index
+                  }
+                  dragStyle={backgroundDragStyleForIndex(index)}
+                  rowRef={(node) => {
+                    backgroundRowRefs.current[index] = node
+                  }}
+                  onMove={(delta) => {
+                    // Keyboard reorder is disabled while a pointer drag
+                    // is live, so the two reorder paths can't interleave
+                    // and mutate the list from under each other.
+                    if (backgroundDrag) return
+                    moveBackgroundProvider(index, index + delta)
+                  }}
+                  configuredProviders={configuredProviders}
+                  connectPrompt={row.provider !== 'mobius' ? 'Connect' : showOwnerAccounts ? 'Sign in' : null}
+                  signInNotice={signInNoticeFor(row.provider)}
+                  onReorderStart={startBackgroundReorder}
+                  onOpen={() => openDetailPage(row.provider)}
                 />
-              )}
+              ))}
             </div>
-            {manageModelsOpen && (
-              <ManageModelsModal
-                onClose={() => setManageModelsOpen(false)}
-                providerOrder={modelProviderOrder}
-                providerInfo={modelProviderInfo}
-                configuredProviders={configuredProviders}
-              />
-            )}
-          </section>
-        )}
-
-        <section className="settings__section settings__section--compact settings__section--appearance">
-          <div className="settings__appearance">
-            <span className="settings__label">Appearance</span>
-            <button
-              type="button"
-              className="settings__appearance-toggle"
-              role="switch"
-              aria-label="Dark mode"
-              aria-checked={themeMode === 'dark'}
-              aria-busy={themeSwitching}
-              disabled={themeSwitching}
-              onClick={toggleTheme}
-            >
-              <span
-                className={`settings__appearance-option${themeMode === 'light' ? ' settings__appearance-option--active' : ''}`}
-                aria-hidden="true"
-              >
-                <Sun width={17} height={17} />
-              </span>
-              <span
-                className={`settings__appearance-option${themeMode === 'dark' ? ' settings__appearance-option--active' : ''}`}
-                aria-hidden="true"
-              >
-                <Moon width={17} height={17} />
-              </span>
-            </button>
-          </div>
-          {themeError && (
-            <Alert
-              color="danger"
-              variant="soft"
-              description={themeError}
-            />
+          ) : providerError ? (
+            <Alert color="danger" variant="soft" description={providerErrorMsg} actions={<button className="settings__btn settings__btn--outline settings__btn--sm" type="button" onClick={retryProviders}>Retry</button>} />
+          ) : (
+            <div className="settings__notice" role="status">Loading providers…</div>
           )}
+          {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
+
+        <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat} inertBoundaryRef={settingsBoundaryRef} />
 
-        <section className="settings__section settings__section--compact">
-          <div className="settings__row">
-            <span className="settings__label">Session</span>
-            {signOutConfirm ? (
-              <div className="settings__confirm">
-                <button
-                  className="settings__btn settings__btn--outline settings__btn--sm"
-                  type="button"
-                  onClick={() => setSignOutConfirm(false)}
-                  disabled={signingOut}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="settings__btn settings__btn--sm settings__btn--nowrap"
-                  type="button"
-                  onClick={signOut}
-                  disabled={signingOut}
-                >
-                  {signingOut ? 'Leaving…' : onLeaveSharedAccess ? 'Leave shared access' : 'Sign out'}
-                </button>
-              </div>
-            ) : (
-              <button
-                className="settings__btn settings__btn--outline settings__btn--sm"
-                type="button"
-                onClick={() => setSignOutConfirm(true)}
-              >
-                {onLeaveSharedAccess ? 'Leave shared access' : 'Sign out'}
-              </button>
-            )}
+        <section className="settings-group" aria-labelledby="settings-session-title">
+          <div className="settings-group__head">
+            <div className="settings-group__heading">
+              <h2 className="settings-group__title" id="settings-session-title">Session</h2>
+            </div>
           </div>
-          {signOutConfirm && !signingOut && (
-            <p className="settings__subtext settings__subtext--tight">
-              This clears chats, drafts, and app sessions cached on this device.
-            </p>
-          )}
+          <div className="settings-list">
+            <div className="settings-item">
+              <span className="settings-item__body">
+                <span className="settings-item__title">{onLeaveSharedAccess ? 'Shared access' : 'This device'}</span>
+                {signOutConfirm && !signingOut && (
+                  <span className="settings-item__sub settings-item__sub--wrap">
+                    This clears chats, drafts, and app sessions cached on this device.
+                  </span>
+                )}
+              </span>
+              {signOutConfirm ? (
+                <span className="settings-item__trail settings__confirm">
+                  <button
+                    className="settings__btn settings__btn--outline settings__btn--sm"
+                    type="button"
+                    onClick={() => setSignOutConfirm(false)}
+                    disabled={signingOut}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    className="settings__btn settings__btn--sm settings__btn--nowrap"
+                    type="button"
+                    onClick={signOut}
+                    disabled={signingOut}
+                  >
+                    {signingOut ? 'Leaving…' : onLeaveSharedAccess ? 'Leave shared access' : 'Sign out'}
+                  </button>
+                </span>
+              ) : (
+                <span className="settings-item__trail">
+                  <button
+                    className="settings__btn settings__btn--outline settings__btn--sm"
+                    type="button"
+                    onClick={() => setSignOutConfirm(true)}
+                  >
+                    {onLeaveSharedAccess ? 'Leave shared access' : 'Sign out'}
+                  </button>
+                </span>
+              )}
+            </div>
+          </div>
         </section>
+        </>}
       </div>
     </div>
   )

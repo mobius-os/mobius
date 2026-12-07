@@ -54,6 +54,7 @@ test('runtime publishes additive feature markers for version-skew-safe app fallb
   const { runtimeFeatures } = await runtimeExports()
   assert.equal(runtimeFeatures.authoritativeVersionedReads, true)
   assert.equal(runtimeFeatures.idleDocument, true)
+  assert.equal(runtimeFeatures.frameVisibility, true)
   assert.equal(Object.isFrozen(runtimeFeatures), true)
 })
 
@@ -1844,4 +1845,46 @@ test('useDocument serializes updates and reconciles item ids by content identity
   assert.deepEqual(server.serverValue('doc.json').map((item) => item.text), ['server', 'a', 'b'])
   assert.equal(server.serverValue('doc.json')[0].id, 'local-stable')
   doc.cleanup()
+})
+
+test('storage names keep the server file they name today and refused names fail at the call', async () => {
+  const { server } = freshEnv()
+  // A browser resolves a root-relative fetch() URL first (`\` becomes `/`, `#`
+  // starts a fragment that is never sent, `?` starts the query), then the
+  // server decodes the path once and refuses names outside its rule
+  // (backend/app/routes/storage.py _SAFE_RE).
+  const requested = []
+  globalThis.fetch = (url, init) => {
+    const parsed = new URL(url, 'https://mobius.test')
+    const name = decodeURIComponent(parsed.pathname.replace(/^\/api\/storage\/apps\/[^/]+\//, ''))
+    requested.push(name)
+    if (parsed.pathname.startsWith('/api/storage/apps/') && !/^[\p{L}\p{N}_.\-/]+$/u.test(name)) {
+      return Promise.resolve(new Response(JSON.stringify({ detail: 'Invalid path.' }), { status: 400 }))
+    }
+    return server.fetch(parsed.pathname + parsed.search, init)
+  }
+  const s = await newStorage()
+  await s.set('langs/C', { name: 'C' })
+  // An app that escapes its own names still reaches the decoded file.
+  await s.set('notes/Caf%C3%A9.json', { title: 'Café' })
+  await s.set('notes/Café-2.json', { title: 'raw' })
+  await s.set('a\\b.json', { slash: true })
+  assert.deepEqual(server.serverValue('notes/Café.json'), { title: 'Café' })
+  assert.deepEqual(server.serverValue('notes/Café-2.json'), { title: 'raw' })
+  assert.deepEqual(server.serverValue('a/b.json'), { slash: true })
+
+  for (const name of ['langs/C#.json', 'faq/why?.json', 'stats/50%.json', 'has space.json']) {
+    await assert.rejects(s.set(name, { lost: true }), /not a valid storage name/)
+    await assert.rejects(s.remove(name), /not a valid storage name/)
+  }
+  assert.deepEqual(server.serverValue('langs/C'), { name: 'C' })
+
+  // A device without the local mirror reads the same files, and a `#` name
+  // never reads another file.
+  globalThis.indexedDB = new IDBFactory()
+  const other = await newStorage()
+  assert.deepEqual(await other.get('notes/Caf%C3%A9.json'), { title: 'Café' })
+  requested.length = 0
+  await other.get('langs/C#.json').catch(() => null)
+  assert.deepEqual(requested, ['langs/C#.json'])
 })

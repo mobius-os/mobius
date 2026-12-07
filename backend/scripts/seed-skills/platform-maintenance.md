@@ -23,8 +23,9 @@ sudo -n true
 Use `sudo` deliberately when the task needs it. If that check fails, stop: the
 operator disabled root with `MOBIUS_AGENT_SUDO=0`, and bypassing that choice is
 not part of the agent's authority. Package changes made only in a running
-container are lost when the container is replaced; see the dependency steps
-below for making them durable.
+container survive an in-app Restart, which reruns the boot in the same
+container, but are lost when the container is replaced; see the dependency
+steps below for making them durable.
 
 ---
 
@@ -41,12 +42,30 @@ Review the exact changed paths and use the smallest matching action:
 | `backend/app/*.py` | After compile checks, tests, and commit, one server restart loads the settled backend revision. |
 | `skill/core.md` | A server restart refreshes the cached constitution for new agent sessions only; existing sessions keep their immutable prompt snapshot. Unless new sessions need the rule immediately, leave it pending for the next separately approved restart. |
 | `backend/scripts/entrypoint.sh`, the exact `/app/scripts/*` bootstrap files it invokes, or `backend/runtime/` | Image-owned. Container replacement installs the official image for the release, which carries no local edit to these files: the edit stays in the checkout, inactive, and the update reports it without waiting on it. Batch and test the change, then prepare it as an upstream contribution; it takes effect with the release that contains it. |
+| `backend/app/platform_boot.py` and the modules it imports (`platform_update.py`, `platform_activation.py`, `app_git.py`, `config.py`, and the rest of its import closure) | The pre-import update transaction runs from the image's baked copy, so a fix to it is not active at boot until an image containing it is installed. A restart loads only the served copy the running server uses. Do not substitute repeated restarts or bypass the image-owned startup and rollback checks. |
 | `backend/runtime/identity_broker.py` | The one served privileged runtime file: one server restart activates a valid edit; an invalid one falls back to the baked platform for that boot. |
 | `backend/scripts/pm-commit` | One server restart refreshes the installed launcher from the served checkout; no image rebuild. |
 | `backend/scripts/seed-skills/` | One server restart applies the served templates to installed skills; untouched copies advance and edited ones stay for review. No image rebuild once the container runs an image that hands this job to the server. To use an edit immediately, write identical bytes to `/data/shared/skills/<name>.md`. |
-| Other `backend/scripts/`, tests, docs, and shared skill content | Takes effect on its next invocation or read. No server restart or image rebuild. An agent that already read old instructions cannot be rewritten in place. |
+| A skill an installed app ships (listed under `skills` in its `mobius.json`) | Edit the app's own file, `/data/apps/<slug>/<skill>.md`, then call `apply_app`. The copy in `/data/shared/skills/` is replaced from that file on the app's next apply or update; an edit made only there is overwritten (a "pre-install snapshot" commit in `/data` keeps the old bytes). |
+| Other `backend/scripts/`, tests, docs, and platform-owned shared skill content | Takes effect on its next invocation or read. No server restart or image rebuild. An agent that already read old instructions cannot be rewritten in place. |
 | A package needed by the current task | Install it into the running container first when safe. A new process can use it immediately; restart only when the already-running backend must load it. |
 | `backend/requirements.txt`, lockfiles, `frontend/package.json`, or `Dockerfile` | These declarations do not activate a live install and do not require an immediate rebuild. They survive container replacement only through the release that contains them; see Dependencies below. |
+
+### Verify activation without confusing image and source versions
+
+`mapi /api/platform/status` names the remaining activation in
+`activation.required_actions`, `needs_restart`, and `unfinished_update`.
+Its `current_build_sha` is the immutable image revision, not the source the
+running server imported. `served_sha` identifies that served source; local
+reconciliation normally makes these revisions different. A server restart
+cannot change the image revision, so never request one just to make these
+values match. `image_build_applied` says whether the served source, including
+committed changes that need no restart, contains the image revision (`null`
+for an unstamped image); status and `mapi /api/version` report the same
+answer. `false` with no update offered after a check means the image was built
+outside the official releases; nothing needs doing. `/api/version` also reports
+`serving_source` and frontend freshness. Use those owning facts to verify a
+ready boot.
 
 ### Dependencies — live first, durable second
 
@@ -92,9 +111,13 @@ Review the exact changed paths and use the smallest matching action:
 2. Map every path through the table above. Do not propose an unnecessary
    restart for routine activation or substitute one for hot reload, app apply,
    shell rebuild, live dependency install, or container rebuild. An explicit
-   partner request may still create a Restart card without pending changes.
+   partner request may still record a restart request without pending changes.
 3. Batch every restart-requiring edit, test it, and commit it before asking.
    Do not restart between iterations or request a speculative restart.
+   A restart loads the whole working tree, not only your commits: check
+   `git -C /data/platform status` for uncommitted backend edits you do not own
+   and, before asking, tell the partner which chat's unfinished work would go
+   live with it.
 4. For activation, name the exact change that remains inactive and why only a
    restart can activate it. If no change is pending, say so. For a
    constitution-only change, default to leaving it pending unless the partner
@@ -122,9 +145,42 @@ payload totals; its `runtime_memory.payload_sizing` field points to the detailed
 optional allocation tracing. Add `deep=true` only when a GC object-type walk is
 actually needed.
 
+`logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
+the platform's own warnings, such as slow database checkouts. The container's
+raw stdout is not stored anywhere an agent can read.
+
 When the backend is slow or CPU-bound, `profile` samples every thread in-process
 (py-spy cannot attach inside the container) and ranks the busy app frames and
 stacks. It occupies one worker for the window, and one profile runs at a time.
+
+Slowness is often bursty and gone before a profile starts. For that, turn on
+the stall log: add `"stall_log": true` to `/data/tracing.json` (the opt-in
+tracing file; it needs no collector or extra packages and works without
+`"enabled"`) and restart. It then writes `/data/logs/stalls.jsonl` (one
+rotation to `.jsonl.1`): requests slower to start responding than a long
+database hold (`DB_CHECKOUT_WARN_SECONDS`, 2 s by default, counted from
+arrival so a slow upload counts), event-loop stalls past asyncio's
+slow-callback threshold (0.1 s), and long database holds. Routes that wait on
+purpose (long-polls, waits) also appear as slow requests. An event that caught
+busy threads links by `snapshot` to a line showing what they were doing at
+that moment. `no_busy_threads: true` marks a late request while no thread was
+busy: it was waiting, on an upstream, the client, or a lock, queue or future
+inside the server, not on CPU or a blocked event loop. `false` only means some
+thread was not in a known wait; it is not proof of CPU work. Records name route templates and
+code locations, never concrete paths or query strings; `<unmatched>` means no
+API route matched or routing had not run yet. Read it before reproducing a
+reported slowdown.
+
+Exercising owner requests programmatically (for a test, never to answer for
+the owner): open requests never hold the chat, and each settles on its own by
+id and the revision shown (`owner_requests` on chat detail): question and
+approval answers go to `POST /api/chats/{id}/input-requests/answers` (option
+ids in `selected`, typed text in `text`); **Restart now** is
+`POST /api/chats/{id}/input-requests/{request id}/restart`; a secret's values
+go only to its secure-input submit endpoint. Only a barring card saved by an
+earlier release (an old chat's approval, Restart, secure-input or question
+card) or a key card still holds the chat (409 `pending_question_open`); settle
+it the way the card itself offers.
 
 ---
 
@@ -138,6 +194,9 @@ because `/data/platform` is the persistent served clone. The baked
 - A bad import keeps the edited tree from serving. Boot import-probes the
   persistent clone and falls back to the baked backend, leaving the local tree
   intact for repair. Always run `python3 -m py_compile <file>` before a restart.
+  A commit that imports but crashes or hangs while the server starts is set
+  aside the same way after two such boots in a row; `/data/logs/platform-boot.jsonl`
+  records an `admit` refusal. A new commit or an approved restart tries it again.
 - A local fix is persistent but not upstream. Startup preserves installed source and local changes without fetching newer
   code. Explicit updates reconcile local changes onto the reviewed release;
   they can still conflict, and another installation will not receive a local fix. Ask
@@ -155,47 +214,53 @@ because `/data/platform` is the persistent served clone. The baked
    pm-commit --from <starting-sha> '<what and why>' -- <paths>`.
 3. Run the activation preflight. For routine activation, ask only when the
    settled backend change is not live; an explicit partner request may create
-   the card without a pending change. Explain that the restart interrupts active
-   turns and may make service unavailable for tens of seconds, then call
-   `request_restart` as the final action.
+   the request without a pending change. Explain that the restart interrupts active
+   turns and may make service unavailable for tens of seconds, then record
+   `owner_input` with `op: "add"`, `kind: "restart"` and a key.
 
-   `request_restart` takes no action arguments. The platform derives the exact
-   committed, restart-loadable source and saves its own card with one exact
-   **Restart now** action plus a written-response path. Its receipt confirms
-   only that the card was saved: end the turn with no further text or tools.
-   Any authenticated participant that can read the card may answer it, just as
-   with ordinary Q&A. A **Restart now** selection is dispatched by the platform;
+   A restart request takes no other arguments, and recording it does not end
+   your turn: finish your closing message (what is inactive and why only a
+   restart loads it) and end normally. When the turn ends, the platform derives
+   the exact committed, restart-loadable source and shows the owner the
+   request beside every other open one, with one exact **Restart now** button
+   plus a written reply. It never holds the chat and stays open until it is
+   answered.
+   Recording the request is not consent: never restart on your own, and never
+   resolve the request yourself.
+   Only the owner presses **Restart now**, which the platform dispatches;
    the answering agent never issues or replays a shell command. A written
-   response continues the conversation without restarting. Do not use
-   `request_approval` or Codex's
+   response continues the conversation without restarting. Do not use an
+   approval request (`kind: "approval"`) or Codex's
    `request_user_input` for platform restart permission.
 
-   Every chat that still owes activation and verification calls
-   `request_restart` itself, even if another chat already has a Restart card.
-   Each card saves that chat's visible owner decision and post-restart
+   Every chat that still owes activation and verification records its own
+   restart request, even if another chat already shows one.
+   Each request saves that chat's visible owner decision and post-restart
    continuation. These are separate chat handoffs, not duplicate restart
-   executors: selecting any card requests one platform-owned restart, and a
-   later ready boot resumes every still-registered chat independently. Each
-   agent then verifies its own changes before completing its Goal. Do not
-   substitute a peer note, shared work claim, or monitor of the owner's
-   decision for your own card. Stop or a written response cancels only that
+   executors: pressing any chat's **Restart now** requests one platform-owned
+   restart (the platform admits one restart per worker), and a later ready
+   boot resumes every still-registered chat independently. Each agent then
+   verifies its own changes before completing its Goal. Record your own
+   request, never a peer handoff instead: do not substitute a peer note,
+   shared work claim, or monitor of the owner's decision for it. Stop or a written response cancels only that
    chat's activation wait; unrelated owner-input and recovery holds still apply.
 
-   If the tool is absent, the same saved-card operation is available through:
+   If the tool is absent, the same request is available through:
 
    ```bash
-   python3 /data/platform/backend/scripts/mobius_control_mcp.py call request_restart
+   python3 /data/platform/backend/scripts/mobius_control_mcp.py call owner_input --args-json '{"op":"add","kind":"restart","key":"restart"}'
    ```
 
-   A failed save is not a waiting card and not consent. Retry only the
-   identical request to recover its receipt. If the running backend predates
-   this operation, ask plainly and leave activation pending; never fabricate
-   a card or park a process waiting for an answer.
+   A refused request records nothing and is not consent; retrying the
+   identical request is safe. If the running backend predates this operation,
+   ask plainly and leave activation pending; never fabricate a card or park a
+   process waiting for an answer.
 
    Never replay a restart after a lost response or uncertain outcome; that
    needs a fresh, specific selection. After the restart, the chat resumes on
-   its own: verify that your changes loaded. A scheduled/background agent
-   cannot open a live card, but may answer an existing one it can access.
+   its own: verify that your changes loaded. A scheduled or background run may
+   record a restart request but never waits on it, and may answer an existing
+   card it can access.
 4. If the edited tree fails to import, the baked shell stays available. Refresh
    and repair `/data/platform` there, or use external Recovery (see
    `platform-reference`) if the interface itself is unavailable.

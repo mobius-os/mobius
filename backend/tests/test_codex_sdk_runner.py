@@ -20,6 +20,42 @@ from app.database import SessionLocal
 from app.runner_registry import RunnerKind, registry
 
 
+@pytest.fixture(autouse=True)
+def platform_hook_discovery(monkeypatch):
+  """Supply hook discovery for lifecycle fakes without skipping trust checks.
+
+  These tests fake threads and turns, not the app-server discovery transport.
+  The dedicated hook modules exercise missing, foreign and untrusted hooks.
+  """
+  import tomllib
+  original = codex_sdk_runner._codex_platform_hook_thread_config
+
+  async def discover(codex, sdk, cwd, config, required, *, optional=()):
+    hooks = []
+    for override in [*required, *optional]:
+      ((event, groups),) = tomllib.loads(override)["hooks"].items()
+      group = groups[0]
+      hooks.append(SimpleNamespace(
+        source="sessionFlags", handler_type="command",
+        event_name=event[0].lower() + event[1:],
+        command=group["hooks"][0]["command"], matcher=group["matcher"],
+        timeout_sec=group["hooks"][0]["timeout"],
+        key=event, current_hash=f"test-{event}",
+      ))
+
+    class Client:
+      async def request(self, method, params, response_model):
+        assert method == "hooks/list" and params == {"cwds": [cwd]}
+        return SimpleNamespace(data=[SimpleNamespace(hooks=hooks)])
+
+    return await original(
+      SimpleNamespace(_client=Client()), {"HooksListResponse": object},
+      cwd, config, required, optional=optional,
+    )
+
+  monkeypatch.setattr(codex_sdk_runner, "_codex_platform_hook_thread_config", discover)
+
+
 def test_codex_home_fallback_follows_data_dir_without_overriding_provider_env():
   missing = {}
   codex_sdk_runner._ensure_codex_home(missing, "/srv/mobius-data")
@@ -247,7 +283,11 @@ class _FakeTurnHandle:
     steer_exc: Exception | None = None,
     interrupt_exc: Exception | None = None,
     stream_exc: Exception | None = None,
+    turn_id: str | None = None,
   ):
+    if turn_id is not None:
+      # The SDK's AsyncTurnHandle carries the accepted turn's stable id.
+      self.id = turn_id
     self._notifications = notifications or []
     self._steer_exc = steer_exc
     self._interrupt_exc = interrupt_exc
@@ -977,28 +1017,6 @@ def test_active_codex_turn_interrupt_logs_and_still_waits(caplog):
     asyncio.run(_scenario())
 
   assert "codex interrupt() raised: interrupt failed" in caplog.text
-
-
-def test_active_codex_turn_interrupt_times_out_if_runner_never_finishes(caplog):
-  turn = _FakeTurnHandle()
-
-  async def _scenario() -> float:
-    active_turn = codex_sdk_runner.ActiveCodexTurn(
-      object(), turn, chat_id="chat-1"
-    )
-    start = asyncio.get_running_loop().time()
-    await asyncio.wait_for(active_turn.interrupt(), timeout=5.5)
-    return asyncio.get_running_loop().time() - start
-
-  with caplog.at_level("WARNING", logger="moebius.chat"):
-    elapsed = asyncio.run(_scenario())
-
-  assert 4.8 <= elapsed < 5.5
-  assert turn.interrupt_calls == 1
-  assert (
-    "codex active_turn._finished never resolved within 5s; runner is wedged"
-    in caplog.text
-  )
 
 
 def test_active_codex_stop_timeout_preserves_runner_completion_future():
@@ -2445,6 +2463,7 @@ def _run_turn_whose_stream_dies(
   notifications=None,
   sdk_patch=None,
   helper_host_key=None,
+  turn_id=None,
 ):
   """Runs one turn whose stream raises `exc`, optionally mid-teardown.
 
@@ -2455,7 +2474,7 @@ def _run_turn_whose_stream_dies(
   turn something to have spent; `sdk_patch` supplies the payload classes
   those notifications need to be recognized as.
   """
-  turn_handle = _FakeTurnHandle(notifications, stream_exc=exc)
+  turn_handle = _FakeTurnHandle(notifications, stream_exc=exc, turn_id=turn_id)
   thread = _FakeThread("thread-1", turn_handle)
 
   class FakeAsyncCodex:
@@ -2802,6 +2821,160 @@ def test_run_codex_sdk_turn_self_requested_kill_still_reports_usage(
   assert len(result["usage_metrics"]["model_calls"]) == 1
 
 
+class _ResponseDelta:
+  def __init__(self, delta, item_id="item-1"):
+    self.delta = delta
+    self.item_id = item_id
+
+
+class _ResponseItemStarted:
+  def __init__(self, item):
+    self.item = item
+
+
+class _ResponseMcpToolCall:
+  def __init__(self):
+    self.id = "call-request-question"
+    self.server = "mobius_control"
+    self.tool = "request_question"
+    self.arguments = {"question": "Which branch?"}
+
+
+class _ResponseUserMessage:
+  id = "user-echo"
+
+
+class _ResponseTokenUsage:
+  def __init__(self, turn_id):
+    self.turn_id = turn_id
+    self.token_usage = SimpleNamespace(
+      last=SimpleNamespace(
+        input_tokens=200, cached_input_tokens=100, output_tokens=100,
+        reasoning_output_tokens=50, total_tokens=300,
+      ),
+      total=SimpleNamespace(
+        input_tokens=200, cached_input_tokens=100, output_tokens=100,
+        reasoning_output_tokens=50, total_tokens=300,
+      ),
+      model_context_window=200_000,
+      model_dump=lambda **_kwargs: {},
+    )
+
+
+_RESPONSE_SDK = {
+  "AgentMessageDeltaNotification": _ResponseDelta,
+  "ReasoningTextDeltaNotification": type("_ReasoningDelta", (_ResponseDelta,), {}),
+  "ItemStartedNotification": _ResponseItemStarted,
+  "McpToolCallThreadItem": _ResponseMcpToolCall,
+  "ThreadTokenUsageUpdatedNotification": _ResponseTokenUsage,
+}
+
+
+_STABLE_TURN_ID = "turn-stable-1"
+
+
+@pytest.mark.parametrize("evidence", [
+  "agent_text_delta", "reasoning_delta", "model_tool_call",
+])
+def test_codex_stop_after_model_output_reports_a_provider_response(
+  monkeypatch, evidence,
+):
+  """A Stop can cut a turn the provider was already answering; that partial
+  output (an owner card's tool call included) still proves availability."""
+  payload = {
+    "agent_text_delta": lambda: _ResponseDelta("Looking"),
+    "reasoning_delta": lambda: _RESPONSE_SDK["ReasoningTextDeltaNotification"]("Plan"),
+    "model_tool_call": lambda: _ResponseItemStarted(_ResponseMcpToolCall()),
+  }[evidence]()
+  result, _bc = _run_turn_whose_stream_dies(
+    monkeypatch,
+    _KilledTransportError("Codex process closed stdout. stderr_tail="),
+    on_register=_mark_interrupted,
+    notifications=[SimpleNamespace(method="item", payload=payload)],
+    sdk_patch=_RESPONSE_SDK,
+    turn_id=_STABLE_TURN_ID,
+  )
+
+  assert result["error"] is None
+  assert result["terminal_status"] == "interrupted"
+  assert result["provider_responded"] is True
+
+
+@pytest.mark.parametrize("local_frames", [
+  "none", "this_turn_usage", "replayed_earlier_turn_usage", "unknown_turn_usage",
+  "empty_delta", "user_message_echo",
+])
+def test_codex_stop_before_model_output_reports_no_provider_response(
+  monkeypatch, local_frames,
+):
+  """Submitted input that the provider never answered must not read as proof
+  that an older quota limit is stale, whatever preceded Stop. Token usage is
+  accounting, even when stamped with this turn's id: it keeps its metrics
+  attribution but is not model output."""
+  notifications = {
+    "none": [],
+    "this_turn_usage": [_ResponseTokenUsage(_STABLE_TURN_ID)],
+    "replayed_earlier_turn_usage": [_ResponseTokenUsage("earlier-turn")],
+    "unknown_turn_usage": [_ResponseTokenUsage("")],
+    "empty_delta": [_ResponseDelta("")],
+    "user_message_echo": [_ResponseItemStarted(_ResponseUserMessage())],
+  }[local_frames]
+  result, _bc = _run_turn_whose_stream_dies(
+    monkeypatch,
+    _KilledTransportError("Codex process closed stdout. stderr_tail="),
+    on_register=_mark_interrupted,
+    notifications=[SimpleNamespace(method="item", payload=p) for p in notifications],
+    sdk_patch=_RESPONSE_SDK,
+    turn_id=_STABLE_TURN_ID,
+  )
+
+  assert result["error"] is None
+  assert result["terminal_status"] == "interrupted"
+  assert "provider_responded" not in result
+  if local_frames == "this_turn_usage":
+    # Metrics attribution for this turn's own model call is unchanged.
+    assert len(result["usage_metrics"]["model_calls"]) == 1
+
+
+def test_codex_completed_turn_with_model_output_reports_a_provider_response(
+  monkeypatch,
+):
+  completed_turn = SimpleNamespace(id=_STABLE_TURN_ID, usage=None, error=None)
+  thread = _FakeThread("thread-1", _FakeTurnHandle([
+    SimpleNamespace(method="item", payload=_ResponseDelta("Done.")),
+    SimpleNamespace(method="item", payload=_ResponseTokenUsage(_STABLE_TURN_ID)),
+    SimpleNamespace(
+      method="turn/completed",
+      payload=_FakeTurnCompletedNotification(completed_turn),
+    ),
+  ], turn_id=_STABLE_TURN_ID))
+
+  class FakeAsyncCodex:
+    def __init__(self, config=None):
+      self.config = config
+
+    async def __aenter__(self):
+      return self
+
+    async def __aexit__(self, _exc_type, _exc, _tb):
+      return None
+
+    async def thread_start(self, *_args, **_kwargs):
+      return thread
+
+  sdk = _fake_sdk(FakeAsyncCodex)
+  sdk.update(_RESPONSE_SDK)
+  monkeypatch.setattr(codex_sdk_runner, "_sdk_imports", lambda: sdk)
+  result = asyncio.run(codex_sdk_runner.run_codex_sdk_turn(
+    user_message="hello", session_id=None, base_env={}, cwd="/tmp",
+    chat_id="chat-response-complete", bc=_FakeBroadcast(),
+    pending_questions={}, db=None,
+  ))
+
+  assert result["error"] is None
+  assert result["provider_responded"] is True
+
+
 def test_codex_turn_model_call_publishes_live_context_occupancy(monkeypatch):
   """Each of this turn's model calls updates the composer's context gauge
   with the same figure the settled run records for its last call."""
@@ -3043,10 +3216,12 @@ def test_run_codex_sdk_turn_error_notification_will_retry_continues(monkeypatch)
     )
   )
 
+  # The provider answered after its own retry, so the turn reports a response.
   assert result == {
     "session_id": "thread-1",
     "cost_usd": None,
     "error": None,
+    "provider_responded": True,
   }
   assert bc.events == [
     {"type": "session_init", "session_id": "thread-1"},
@@ -3411,7 +3586,7 @@ def test_mobius_gateway_max_request_cost_points_to_mobius_you():
   message = codex_sdk_runner._codex_user_error(error)
 
   assert message == MOBIUS_MAX_REQUEST_COST_MESSAGE
-  assert "[Open Möbius · You](/shell/?app=identity)" in message
+  assert "[Open Settings](/shell/?settings=mobius-models)" in message
 
 
 def test_unknown_codex_error_stays_verbatim():
@@ -3589,7 +3764,7 @@ def test_skill_names_in_command_extracts_and_dedupes():
     "sed -n 1,40p /data/shared/skills/building-apps.md; "
     "cat /data/shared/skills/memory.md"
   )
-  names = codex_sdk_runner._skill_names_in_command(cmd, "/data")
+  names = codex_events._skill_names_in_command(cmd, "/data")
   assert names == ["memory", "building-apps"]
 
 
@@ -3601,12 +3776,12 @@ def test_skill_names_in_command_counts_entry_documents_not_resources():
     "cat /data/.codex/skills/impeccable/reference/optimize.md && "
     "cat .codex/skills/impeccable/reference/craft-floor.md"
   )
-  names = codex_sdk_runner._skill_names_in_command(cmd, "/data")
+  names = codex_events._skill_names_in_command(cmd, "/data")
   assert names == ["theming"]
 
 
 def test_skill_names_in_command_ignores_other_paths():
-  fn = codex_sdk_runner._skill_names_in_command
+  fn = codex_events._skill_names_in_command
   assert fn("cat /data/shared/memory/index.md", "/data") == []
   assert fn("cat /elsewhere/shared/skills/memory.md", "/data") == []
   assert fn("cat /elsewhere/.codex/skills/theming/SKILL.md", "/data") == []
@@ -4519,6 +4694,190 @@ def test_run_codex_sdk_turn_waits_for_sdk_exit_before_reap_and_return(
   assert order == ["close", "reap"]
 
 
+class _CancelledTurnHarness:
+  """A Codex turn that blocks in its body, its teardown steps recorded."""
+
+  def __init__(self, monkeypatch):
+    self.order = []
+    self.body_ready = None
+    harness = self
+
+    class FakeAsyncCodex:
+      def __init__(self, config=None):
+        self.config = config
+        self._client = SimpleNamespace(
+          _sync=SimpleNamespace(
+            _proc=SimpleNamespace(pid=4321),
+            _approval_handler=None,
+          ),
+        )
+
+      async def __aenter__(self):
+        return self
+
+      async def __aexit__(self, _exc_type, _exc, _tb):
+        return None
+
+      async def thread_start(self, *_args, **_kwargs):
+        return await harness.thread_start()
+
+    monkeypatch.setattr(
+      codex_sdk_runner, "_sdk_imports", lambda: _fake_sdk(FakeAsyncCodex),
+    )
+    monkeypatch.setattr(codex_sdk_runner.shutil, "which", lambda name: {
+      "codex": "/usr/local/bin/codex",
+      "setsid": "/usr/bin/setsid",
+    }.get(name))
+    monkeypatch.setattr(codex_sdk_runner.os, "getpgid", lambda _pid: 4321)
+    monkeypatch.setattr(codex_sdk_runner.os, "getpgrp", lambda: 9999)
+    monkeypatch.setattr(
+      codex_sdk_runner, "_terminate_codex_processes",
+      lambda *_args: self.order.append("reap") or True,
+    )
+    monkeypatch.setattr(
+      codex_sdk_runner, "_install_codex_call_executor",
+      lambda *_args: SimpleNamespace(close=lambda: self.order.append("executor close")),
+    )
+
+  async def thread_start(self):
+    """By default the turn blocks before it has a thread."""
+    self.body_ready.set()
+    await asyncio.Future()
+
+  async def start(self, chat_id):
+    """Start the turn and return its task once its body is running."""
+    self.body_ready = asyncio.Event()
+    task = asyncio.create_task(codex_sdk_runner.run_codex_sdk_turn(
+      user_message="hello",
+      session_id=None,
+      base_env={},
+      cwd="/tmp",
+      chat_id=chat_id,
+      bc=_FakeBroadcast(),
+      pending_questions={},
+      db=None,
+    ))
+    await self.body_ready.wait()
+    return task
+
+
+@pytest.fixture
+def cancelled_turn(monkeypatch):
+  return _CancelledTurnHarness(monkeypatch)
+
+
+def test_cancelled_turn_reap_finishes_then_closes_executor_and_cancel_wins(
+  monkeypatch, caplog, cancelled_turn,
+):
+  """A failing reap during a cancelled turn neither skips the executor close
+  nor replaces the cancellation; the cancel lands only after the reap."""
+  from tests.cancel_helpers import BlockedWorker
+
+  order = cancelled_turn.order
+
+  def reap_fails():
+    order.append("reap")
+    raise RuntimeError("kill failed")
+
+  reap = BlockedWorker(reap_fails)
+  monkeypatch.setattr(codex_sdk_runner, "_terminate_codex_processes", reap)
+
+  async def scenario():
+    task = await cancelled_turn.start("chat-cancel-failed-reap")
+    task.cancel("turn stopped")
+    assert await asyncio.to_thread(reap.entered.wait, 5)
+    task.cancel("turn stopped again")
+    await asyncio.sleep(.02)
+    assert not task.done() and order == []
+    reap.release.set()
+    with pytest.raises(asyncio.CancelledError, match="^turn stopped$"):
+      await task
+
+  asyncio.run(scenario())
+  assert order == ["reap", "executor close"]
+  assert "process reap failed" in caplog.text and "kill failed" in caplog.text
+
+
+def test_cancel_during_generated_file_capture_still_reaps_and_closes(
+  monkeypatch, cancelled_turn,
+):
+  """A second cancellation in the first teardown await skips nothing after it."""
+  order = cancelled_turn.order
+  publish_started = finish_publish = None
+
+  async def publish(*_args, **_kwargs):
+    publish_started.set()
+    await finish_publish.wait()
+    order.append("publish")
+
+  monkeypatch.setattr(codex_sdk_runner.generated_files, "publish_inbox_files", publish)
+
+  async def scenario():
+    nonlocal publish_started, finish_publish
+    publish_started, finish_publish = asyncio.Event(), asyncio.Event()
+    task = await cancelled_turn.start("chat-cancel-during-capture")
+    task.cancel("turn stopped")
+    await asyncio.wait_for(publish_started.wait(), 5)
+    task.cancel("turn stopped again")
+    await asyncio.sleep(.02)
+    assert not task.done() and order == []
+    finish_publish.set()
+    with pytest.raises(asyncio.CancelledError, match="^turn stopped$"):
+      await task
+
+  asyncio.run(scenario())
+  assert order == ["publish", "reap", "executor close"]
+
+
+def test_cancel_during_steer_settlement_still_unregisters_reaps_and_closes(
+  monkeypatch, cancelled_turn,
+):
+  """A second cancellation in the steer settlement skips nothing after it."""
+  order = cancelled_turn.order
+  settle_started = finish_settle = None
+
+  class BlockedTurn(_FakeTurnHandle):
+    async def stream(self):
+      cancelled_turn.body_ready.set()
+      await asyncio.Future()
+      yield  # pragma: no cover
+
+  async def thread_start():
+    return _FakeThread("thread-steer", BlockedTurn())
+
+  async def finish_steer(self):
+    settle_started.set()
+    await finish_settle.wait()
+    order.append("steer settled")
+
+  cancelled_turn.thread_start = thread_start
+  monkeypatch.setattr(
+    codex_sdk_runner.ActiveCodexTurn, "finish_steer_before_turn_end", finish_steer,
+  )
+  monkeypatch.setattr(
+    codex_sdk_runner, "_persist_session_id", lambda *_args, **_kwargs: asyncio.sleep(0),
+  )
+
+  async def scenario():
+    nonlocal settle_started, finish_settle
+    settle_started, finish_settle = asyncio.Event(), asyncio.Event()
+    task = await cancelled_turn.start("chat-cancel-during-steer-settlement")
+    task.cancel("turn stopped")
+    await asyncio.wait_for(settle_started.wait(), 5)
+    task.cancel("turn stopped again")
+    await asyncio.sleep(.02)
+    assert not task.done() and order == []
+    finish_settle.set()
+    with pytest.raises(asyncio.CancelledError, match="^turn stopped$"):
+      await task
+
+  asyncio.run(scenario())
+  assert order == ["steer settled", "reap", "executor close"]
+  assert registry.get_handle(
+    "chat-cancel-during-steer-settlement", RunnerKind.CODEX_SDK,
+  ) is None
+
+
 def test_run_codex_sdk_turn_fallback_does_not_start_capture_poller(
   monkeypatch,
 ):
@@ -4965,6 +5324,105 @@ def test_run_codex_sdk_turn_reseeds_lost_session_and_records_event(monkeypatch):
   )
 
 
+def _missing_rollout_codex(fresh_thread, sdk_holder, *, message):
+  class FakeAsyncCodex:
+    def __init__(self, config=None):
+      self.config = config
+      self.started = False
+
+    async def __aenter__(self):
+      return self
+
+    async def __aexit__(self, *_a):
+      return None
+
+    async def thread_resume(self, session_id, **kwargs):
+      # The shape current Codex returns when the rollout file is gone.
+      raise sdk_holder["sdk"]["InvalidRequestError"](-32600, message)
+
+    async def thread_start(self, *_a, **_k):
+      return fresh_thread
+
+  return FakeAsyncCodex
+
+
+def test_run_codex_sdk_turn_reseeds_when_rollout_file_is_gone(monkeypatch):
+  # Codex rejects resuming a thread whose rollout was deleted instead of
+  # handing back a different thread. That is still a lost session: start a
+  # fresh thread and reseed it from the chat's transcript, recording the event.
+  completed_turn = SimpleNamespace(id="turn-x", usage=None, error=None)
+  fresh_thread = _FakeThread("fresh-thread-123", _FakeTurnHandle([
+    SimpleNamespace(
+      method="turn/completed",
+      payload=_FakeTurnCompletedNotification(completed_turn),
+    ),
+  ]))
+  sdk_holder: dict = {}
+  fake = _missing_rollout_codex(
+    fresh_thread, sdk_holder,
+    message="no rollout found for thread id lost-thread-1",
+  )
+  sdk_holder["sdk"] = _fake_sdk(fake)
+  monkeypatch.setattr(codex_sdk_runner, "_sdk_imports", lambda: sdk_holder["sdk"])
+  events: list = []
+  from app import activity
+  monkeypatch.setattr(
+    activity, "log_event", lambda ev, **f: events.append((ev, f)) or True,
+  )
+
+  bc = _FakeBroadcast()
+  result = asyncio.run(codex_sdk_runner.run_codex_sdk_turn(
+    user_message="please continue",
+    session_id="lost-thread-1",
+    base_env={},
+    cwd="/tmp",
+    chat_id="chat-missing-rollout",
+    bc=bc,
+    pending_questions={},
+    db=None,
+    resumed_context="<resumed_context>earlier chat</resumed_context>",
+  ))
+
+  assert result["error"] is None
+  assert result["session_id"] == "fresh-thread-123"
+  assert "<resumed_context>earlier chat</resumed_context>" in fresh_thread.turn_args[0]
+  assert any(
+    ev == "codex_session_reseed"
+    and f.get("requested_session") == "lost-thread-1"
+    and f.get("replacement_session") == "fresh-thread-123"
+    for ev, f in events
+  )
+
+
+def test_run_codex_sdk_turn_other_resume_rejection_still_fails(monkeypatch):
+  # Only a missing thread reseeds; any other rejected resume is a real error.
+  fresh_thread = _FakeThread("unused", _FakeTurnHandle([]))
+  sdk_holder: dict = {}
+  fake = _missing_rollout_codex(
+    fresh_thread, sdk_holder, message="model is not supported",
+  )
+  sdk_holder["sdk"] = _fake_sdk(fake)
+  monkeypatch.setattr(codex_sdk_runner, "_sdk_imports", lambda: sdk_holder["sdk"])
+
+  bc = _FakeBroadcast()
+  result = asyncio.run(codex_sdk_runner.run_codex_sdk_turn(
+    user_message="continue",
+    session_id="requested-thread",
+    base_env={},
+    cwd="/tmp",
+    chat_id="chat-1",
+    bc=bc,
+    pending_questions={},
+    db=None,
+    resumed_context="<resumed_context>earlier chat</resumed_context>",
+  ))
+
+  assert result["error"] is not None
+  assert "model is not supported" in result["error"]
+  assert fresh_thread.turn_args is None
+  assert not any(e.get("type") == "session_init" for e in bc.events)
+
+
 def test_running_codex_helper_row_shows_what_its_child_is_doing(monkeypatch):
   """The parent stream never carries a child's tool calls; its rollout does."""
   import json as _json
@@ -5078,6 +5536,7 @@ def test_a_stop_before_the_codex_turn_starts_reports_the_prompt_unsent(
   assert thread.turn_args is None
   assert result["error"] is None
   assert result["prompt_sent"] is False
+  assert "provider_responded" not in result
 
 
 @pytest.mark.parametrize("delivery", ["notification", "completed"])
@@ -5216,3 +5675,488 @@ def test_own_stop_does_not_turn_stale_size_details_into_recovery(monkeypatch):
   assert result["error"] is None
   assert result["terminal_status"] == "interrupted"
   assert not result.get("context_window_exceeded")
+
+
+_IMAGE_RESULT = (
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4'
+  '////fwAJ+wP9KobjigAAAABJRU5ErkJggg=='
+)
+
+
+@pytest.mark.parametrize('result', [None, 'not-base64!', '', 'c2VjcmV0'])
+def test_generated_image_rejects_invalid_bytes_without_leaving_files(tmp_path, result):
+  from app import generated_files
+
+  with pytest.raises(ValueError):
+    codex_sdk_runner._stage_codex_generated_image(str(tmp_path), 'chat', result)
+  assert generated_files._inbox_names(str(tmp_path), 'chat') == []
+
+
+@pytest.mark.parametrize('damage', [
+  'signature', 'truncated', 'checksum', 'pixels', 'zero', 'oversized', 'animated',
+])
+def test_generated_image_rejects_malformed_png_before_staging(tmp_path, monkeypatch, damage):
+  import base64
+  import io
+  import struct
+  import zlib
+  from PIL import Image
+  from app import generated_files
+
+  monkeypatch.setattr(Image, 'MAX_IMAGE_PIXELS', None)
+  content = base64.b64decode(_IMAGE_RESULT)
+  if damage == 'signature':
+    content = content[:8]
+  elif damage == 'truncated':
+    content = content[:-12]
+  elif damage == 'checksum':
+    content = content[:29] + b'\0\0\0\0' + content[33:]
+  elif damage == 'pixels':
+    # Keep chunk framing/checksums valid but make the pixel stream undecodable.
+    payload = b'not a zlib stream'
+    chunk = b'IDAT' + payload
+    content = content[:33] + struct.pack('>I', len(payload)) + chunk + struct.pack('>I', zlib.crc32(chunk)) + content[-12:]
+  elif damage == 'animated':
+    # Only the first frame would be decoded, so later frames stay unproven.
+    buffer = io.BytesIO()
+    Image.new('RGB', (2, 2)).save(
+      buffer, 'PNG', save_all=True, append_images=[Image.new('RGB', (2, 2), 'red')],
+    )
+    content = buffer.getvalue()
+  else:
+    width = 0 if damage == 'zero' else 32_000_001
+    header = content[12:16] + struct.pack('>II', width, 1) + content[24:29]
+    content = content[:12] + header + struct.pack('>I', zlib.crc32(header)) + content[33:]
+
+  with pytest.raises(ValueError):
+    codex_sdk_runner._stage_codex_generated_image(
+      str(tmp_path), 'chat', base64.b64encode(content).decode(),
+    )
+  assert generated_files._inbox_names(str(tmp_path), 'chat') == []
+
+
+def test_generated_image_obeys_existing_deliverable_size_limit(tmp_path, monkeypatch):
+  from app import generated_files
+
+  monkeypatch.setattr(generated_files, 'MAX_RECORDED_BYTES', 8)
+  with pytest.raises(ValueError, match='size limit'):
+    codex_sdk_runner._stage_codex_generated_image(str(tmp_path), 'chat', _IMAGE_RESULT)
+
+
+def test_generated_image_preserves_bytes_and_uses_unique_names(tmp_path):
+  import base64
+  from app import generated_files
+
+  staged = [codex_sdk_runner._stage_codex_generated_image(
+    str(tmp_path), 'chat', _IMAGE_RESULT,
+  ) for _ in range(2)]
+  names = [name for name, _size in staged]
+  # The size proven while decoding travels with the capture.
+  assert staged[0][1] == staged[1][1] == {'width': 1, 'height': 1}
+  inbox = generated_files.output_dir(str(tmp_path), 'chat')
+  assert names[0] != names[1]
+  assert all((inbox / name).read_bytes() == base64.b64decode(_IMAGE_RESULT) for name in names)
+  assert sorted(path.name for path in inbox.iterdir()) == sorted(names)
+
+
+class _ImagePublicationSink:
+  def __init__(self):
+    self.events = []
+
+  async def generated_file_capacity(self):
+    return 500
+
+  async def publish_generated_file(self, event):
+    self.events.append(event)
+    return event['name']
+
+  def generated_file_commit_unresolved(self):
+    return False
+
+
+def test_native_image_capture_does_not_publish_unfinished_inbox_files(tmp_path):
+  from app import generated_files
+
+  inbox = generated_files.output_dir(str(tmp_path), 'chat', create=True)
+  # The agent may still be writing its own deliverable when an image completes.
+  (inbox / 'report.pdf').write_bytes(b'%PDF-partial')
+  sink = _ImagePublicationSink()
+  staged = {}
+  assert asyncio.run(codex_sdk_runner._deliver_codex_generated_image(
+    sink, str(tmp_path), 'chat', _IMAGE_RESULT, tool_use_id='ig_1', staged=staged,
+  )) is codex_sdk_runner.ImageDelivery.SHOWN
+  assert [event['mime_type'] for event in sink.events] == ['image/png']
+  # The published picture names its step and size; nothing private leaks.
+  assert {key: sink.events[0][key] for key in ('source_tool_use_id', 'width', 'height')} == {
+    'source_tool_use_id': 'ig_1', 'width': 1, 'height': 1,
+  }
+  assert list(staged.values()) == [{'source_tool_use_id': 'ig_1', 'width': 1, 'height': 1}]
+  assert (inbox / 'report.pdf').read_bytes() == b'%PDF-partial'
+
+
+class _UnresolvedCommitSink:
+  """A sink whose only file commit timed out and may still land."""
+
+  def __init__(self, data_dir):
+    self.data_dir = data_dir
+    self.unresolved = True
+    self.events = []
+    self.commit_lands = True
+
+  async def generated_file_capacity(self):
+    return 0  # The real sink reports no room while a commit is unresolved.
+
+  def generated_file_commit_unresolved(self):
+    return self.unresolved
+
+  async def publish_generated_file(self, event):
+    raise AssertionError('no publication is admitted behind an unresolved commit')
+
+  async def settle_uncertain_generated_files(self):
+    from app import generated_files
+    if self.commit_lands:
+      for name in generated_files._inbox_names(self.data_dir, 'chat'):
+        generated_files.discard_inbox_file(self.data_dir, 'chat', name)  # consumed
+      self.unresolved = False
+
+  def publish(self, event):
+    self.events.append(event)
+
+
+@pytest.mark.parametrize('commit_lands', [True, False])
+def test_image_behind_a_timed_out_commit_stays_pending_until_that_commit_settles(
+  tmp_path, commit_lands,
+):
+  from app import generated_files
+
+  sink = _UnresolvedCommitSink(str(tmp_path))
+  sink.commit_lands = commit_lands
+  staged = {}
+  delivery = asyncio.run(codex_sdk_runner._deliver_codex_generated_image(
+    sink, str(tmp_path), 'chat', _IMAGE_RESULT, tool_use_id='ig_1', staged=staged,
+  ))
+  # A "full" reading behind a timed-out commit is not final: stage and wait.
+  assert delivery is codex_sdk_runner.ImageDelivery.PENDING
+  assert len(generated_files._inbox_names(str(tmp_path), 'chat')) == 1
+
+  asyncio.run(codex_sdk_runner._settle_pending_codex_images(
+    sink, str(tmp_path), 'chat', staged=staged, pending_steps={'ig_1'},
+  ))
+  if commit_lands:
+    assert sink.events == [{
+      'type': 'tool_output', 'tool_use_id': 'ig_1', 'content': 'Image generated.',
+      'output_complete': True, 'output_exit_code': 0,
+    }]
+  else:
+    # The writer is still unavailable: Finalize settles it, so no rewrite yet.
+    assert sink.events == []
+    assert len(generated_files._inbox_names(str(tmp_path), 'chat')) == 1
+
+
+def test_generated_image_cancelled_capture_never_publishes_partial_bytes(tmp_path, monkeypatch):
+  import base64
+  import os
+  import threading
+  from app import generated_files
+
+  entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+  original_fdopen = os.fdopen
+
+  class BlockedWrite:
+    def __init__(self, fd, *args, **kwargs):
+      self.stream = original_fdopen(fd, *args, **kwargs)
+
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *args):
+      return self.stream.__exit__(*args)
+
+    def write(self, content):
+      self.stream.write(content[:8])
+      self.stream.flush()
+      entered.set()
+      assert release.wait(5), 'capture was not released'
+      self.stream.write(content[8:])
+
+  def capture():
+    try:
+      return codex_sdk_runner._stage_codex_generated_image(str(tmp_path), 'chat', _IMAGE_RESULT)
+    finally:
+      finished.set()
+
+  async def cancel_and_publish():
+    sink = _ImagePublicationSink()
+    task = asyncio.create_task(asyncio.to_thread(capture))
+    try:
+      assert await asyncio.to_thread(entered.wait, 5)
+      task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await task
+      # Match the runner's final inbox publication while its worker still writes.
+      assert await generated_files.publish_inbox_files(
+        sink, data_dir=str(tmp_path), chat_id='chat',
+      ) == set()
+      assert sink.events == []
+    finally:
+      release.set()
+      assert await asyncio.to_thread(finished.wait, 5)
+    # The completed capture is recovered whole by the next publication.
+    names = generated_files._inbox_names(str(tmp_path), 'chat')
+    assert len(names) == 1
+    assert (generated_files.output_dir(str(tmp_path), 'chat') / names[0]).read_bytes() == base64.b64decode(_IMAGE_RESULT)
+    assert await generated_files.publish_inbox_files(
+      sink, data_dir=str(tmp_path), chat_id='chat',
+    ) == set(names)
+    assert len(sink.events) == 1
+    assert generated_files._inbox_names(str(tmp_path), 'chat') == []
+
+  def blocked_fdopen(fd, *args, **kwargs):
+    if not entered.is_set():
+      return BlockedWrite(fd, *args, **kwargs)
+    return original_fdopen(fd, *args, **kwargs)
+
+  monkeypatch.setattr(os, 'fdopen', blocked_fdopen)
+  asyncio.run(cancel_and_publish())
+
+
+@pytest.mark.parametrize('status,result,expected_files,capacity,publication', [
+  ('completed', _IMAGE_RESULT, 1, 500, 'accepted'),
+  ('completed', 'invalid!', 0, 500, 'accepted'),
+  ('completed', 'iVBORw0KGgo=', 0, 500, 'accepted'),
+  ('completed', '', 0, 500, 'accepted'),
+  ('failed', _IMAGE_RESULT, 0, 500, 'accepted'),
+  ('completed', _IMAGE_RESULT, 0, 0, 'accepted'),
+  ('completed', _IMAGE_RESULT, 0, 499, 'capacity_race'),
+  ('completed', _IMAGE_RESULT, 0, 500, 'capacity_after_staging'),
+  ('completed', _IMAGE_RESULT, 0, 500, 'raises'),
+  ('completed', _IMAGE_RESULT, 1, 500, 'raises_once'),
+  ('completed', _IMAGE_RESULT, 0, 500, 'uncertain'),
+  ('completed', _IMAGE_RESULT, 1, 500, 'committed_uncertain'),
+])
+def test_native_generated_image_reaches_durable_chat_and_authenticated_preview(
+  client, db, auth, chat, monkeypatch, tmp_path, status, result, expected_files, capacity, publication,
+):
+  import base64
+  import json
+  v = pytest.importorskip('openai_codex.generated.v2_all')
+  from app import generated_files
+  from app.agent_activity import EMPTY_AGENT_ACTIVITY_BINDING
+  from app.broadcast import ChatBroadcast
+  from app.chat_event_sink import ChatEventSink
+  from app.config import get_settings
+
+  # savedPath is intentionally outside the generator tree and contains unrelated
+  # bytes: delivery must use the typed result, never open that supplied path.
+  private_path = tmp_path / 'not-an-image'
+  private_path.write_bytes(b'do not read this')
+  started = v.ImageGenerationThreadItem(
+    id='image-call', type='imageGeneration', status='in_progress', result='',
+  )
+  # The provider may name the revised prompt only on completion.
+  completed = v.ImageGenerationThreadItem(
+    id='image-call', type='imageGeneration', status=status, result=result,
+    savedPath=str(private_path), transparentBackground=True,
+    revisedPrompt='A red fox in snow',
+  )
+  notifications = [
+    SimpleNamespace(method='item/started', payload=v.ItemStartedNotification(
+      item=started, threadId='thread-1', turnId='turn-1', startedAtMs=1,
+    )),
+    SimpleNamespace(method='item/completed', payload=v.ItemCompletedNotification(
+      item=completed, threadId='thread-1', turnId='turn-1', completedAtMs=2,
+    )),
+    *_goal_completion_notifications(),
+  ]
+  notifications.insert(2, notifications[1])  # Replay even without a delivery receipt.
+  if capacity == 0:
+    for index in range(8):
+      another = v.ImageGenerationThreadItem(
+        id=f'image-call-{index}', type='imageGeneration', status='completed', result=result,
+      )
+      event = SimpleNamespace(method='item/completed', payload=v.ItemCompletedNotification(
+        item=another, threadId='thread-1', turnId='turn-1', completedAtMs=3 + index,
+      ))
+      notifications[3:3] = [
+        SimpleNamespace(method='item/started', payload=v.ItemStartedNotification(
+          item=another, threadId='thread-1', turnId='turn-1', startedAtMs=2 + index,
+        )), event, event,
+      ]
+  thread = _FakeThread('thread-1', _FakeTurnHandle(notifications))
+
+  class FakeAsyncCodex:
+    def __init__(self, config=None):
+      self.config = config
+
+    async def __aenter__(self):
+      return self
+
+    async def __aexit__(self, *_args):
+      return None
+
+    async def thread_start(self, *_args, **_kwargs):
+      return thread
+
+  sdk = _fake_sdk(FakeAsyncCodex)
+  sdk.update({
+    'ImageGenerationThreadItem': v.ImageGenerationThreadItem,
+    'ItemStartedNotification': v.ItemStartedNotification,
+    'ItemCompletedNotification': v.ItemCompletedNotification,
+  })
+  monkeypatch.setattr(codex_sdk_runner, '_sdk_imports', lambda: sdk)
+  sink = ChatEventSink(
+    ChatBroadcast(chat.id), chat.id, run_token='rt-image',
+    agent_activity_binding=EMPTY_AGENT_ACTIVITY_BINDING,
+  )
+  if capacity in (0, 499):
+    db.add_all([models.GeneratedFile(
+      chat_id=chat.id, name=f'existing-{index}.png', path=f'existing-{index}',
+      size=1, mime_type='image/png',
+    ) for index in range(500 if capacity == 0 else 499)])
+    db.commit()
+  publish_generated_file = sink.publish_generated_file
+  if publication == 'capacity_after_staging':
+    capacity_reads = 0
+
+    async def capacity_lost_after_staging():
+      # The pre-staging check passes; every later read finds the chat full.
+      nonlocal capacity_reads
+      capacity_reads += 1
+      return 1 if capacity_reads == 1 else 0
+
+    monkeypatch.setattr(sink, 'generated_file_capacity', capacity_lost_after_staging)
+  if publication != 'accepted':
+    publication_attempts = 0
+
+    async def uncertain_publication(event):
+      nonlocal publication_attempts
+      publication_attempts += 1
+      assert publication != 'capacity_after_staging', 'a full chat admits no commit'
+      if publication == 'raises_once' and publication_attempts > 1:
+        return await publish_generated_file(event)
+      if publication in ('raises', 'raises_once'):
+        raise OSError('simulated post-stage settlement failure')
+      if publication == 'capacity_race':
+        db.add(models.GeneratedFile(
+          chat_id=chat.id, name='last-slot.png', path='last-slot',
+          size=1, mime_type='image/png',
+        ))
+        db.commit()
+        return await publish_generated_file(event)
+      if publication == 'committed_uncertain':
+        await publish_generated_file(event)
+        # Model late commit settlement after its acknowledgement was lost.
+        generated_files._settle_capture(
+          get_settings().data_dir, chat.id, event, accepted=True,
+        )
+      return generated_files.PUBLICATION_UNCERTAIN
+    monkeypatch.setattr(sink, 'publish_generated_file', uncertain_publication)
+  outcome = asyncio.run(codex_sdk_runner.run_codex_sdk_turn(
+    user_message='Create an image', session_id=None, base_env={}, cwd=str(tmp_path),
+    chat_id=chat.id, bc=sink, pending_questions={}, db=None,
+  ))
+  assert outcome['error'] is None
+  tools = [block for block in sink.assistant_blocks if block.get('tool') == 'ImageGen']
+  assert len(tools) == (9 if capacity == 0 else 1)
+  assert tools[0]['tool_use_id'] == 'image-call'
+  assert tools[0]['input'] == 'A red fox in snow'
+  # The step ends with the truth about its picture. A pending promise is
+  # always kept: the turn-end settlement rewrites it as shown or not attached.
+  if status == 'failed':
+    step = ('Image generation failed.', 1)
+  elif expected_files:
+    step = ('Image generated.', 0)
+  else:
+    step = ('The image was generated, but Möbius could not attach it.', 1)
+  assert all((tool['output'], tool['output_exit_code']) == step for tool in tools)
+  assert private_path.read_bytes() == b'do not read this'
+  rows = db.query(models.GeneratedFile).filter_by(chat_id=chat.id).all()
+  assert len(rows) == expected_files + (500 if capacity in (0, 499) else 0)
+  serialized = json.dumps(sink.assistant_blocks)
+  assert str(private_path) not in serialized
+  assert _IMAGE_RESULT not in serialized
+  # Nothing is left queued that this chat could never attach.
+  assert generated_files._inbox_names(get_settings().data_dir, chat.id) == []
+  if expected_files:
+    row = rows[0]
+    res = client.get(
+      f'/api/chats/{chat.id}/generated-files/{row.name}',
+      headers=auth, params={'preview': True},
+    )
+    assert res.status_code == 200
+    assert res.content == base64.b64decode(_IMAGE_RESULT)
+    assert res.headers['content-type'] == 'image/png'
+    # Reopening the chat must retain the attachment even with no final prose.
+    reopened = client.get(f'/api/chats/{chat.id}?limit=10', headers=auth).json()
+    attachment_blocks = [
+      b for m in reopened['messages'] for b in m.get('blocks', [])
+      if b.get('type') == 'generated_files'
+    ]
+    assert attachment_blocks[0]['files'][0]['name'] == row.name
+    # A late-resolved commit still lands beside its step, sized up front.
+    assert {key: attachment_blocks[0]['files'][0].get(key) for key in (
+      'source_tool_use_id', 'width', 'height',
+    )} == {'source_tool_use_id': 'image-call', 'width': 1, 'height': 1}
+
+
+def test_wedged_codex_turn_is_reported_not_stopped():
+  """stop(timeout) is the only drain budget; a wedged turn reports False."""
+  async def _scenario() -> bool:
+    active = codex_sdk_runner.ActiveCodexTurn(
+      object(), _FakeTurnHandle(), chat_id="wedged-turn",
+    )
+    return await active.stop(timeout=0.2)
+
+  assert asyncio.run(_scenario()) is False
+
+
+def test_command_output_deltas_are_marked_as_pieces(monkeypatch):
+  """Only CommandExecutionOutputDelta pieces carry output_delta, so reducers
+  append them while every other tool_output keeps replacing."""
+  class CommandExecutionOutputDeltaNotification:
+    def __init__(self, item_id: str, delta: str):
+      self.item_id = item_id
+      self.delta = delta
+
+  turn_handle = _FakeTurnHandle(
+    notifications=[
+      SimpleNamespace(
+        method="item/commandExecution/outputDelta",
+        payload=CommandExecutionOutputDeltaNotification("cmd-1", chunk),
+      )
+      for chunk in ("first\n", "second\n")
+    ],
+    stream_exc=RuntimeError("stream ended"),
+  )
+  thread = _FakeThread("thread-1", turn_handle)
+
+  class FakeAsyncCodex:
+    def __init__(self, config=None):
+      self.config = config
+
+    async def __aenter__(self):
+      return self
+
+    async def __aexit__(self, _exc_type, _exc, _tb):
+      return None
+
+    async def thread_start(self, *_args, **_kwargs):
+      return thread
+
+  sdk = _fake_sdk(FakeAsyncCodex)
+  sdk["CommandExecutionOutputDeltaNotification"] = (
+    CommandExecutionOutputDeltaNotification
+  )
+  monkeypatch.setattr(codex_sdk_runner, "_sdk_imports", lambda: sdk)
+  bc = _FakeBroadcast()
+  asyncio.run(codex_sdk_runner.run_codex_sdk_turn(
+    user_message="run tests", session_id=None, base_env={}, cwd="/tmp",
+    chat_id="chat-1", bc=bc, pending_questions={}, db=None,
+  ))
+
+  assert [e for e in bc.events if e.get("type") == "tool_output"] == [
+    {"type": "tool_output", "content": "first\n", "tool_use_id": "cmd-1",
+     "output_delta": True},
+    {"type": "tool_output", "content": "second\n", "tool_use_id": "cmd-1",
+     "output_delta": True},
+  ]

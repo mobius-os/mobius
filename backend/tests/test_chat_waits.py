@@ -5,6 +5,7 @@ from app.chat_writer import create_chat
 import asyncio
 from datetime import UTC, datetime, timedelta
 import hashlib
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,7 @@ from app.continuations import WAIT_RESULT_MESSAGE_KIND
 from app.delegations import RunPolicy, delegation_execution_token
 from app.run_state import goal_identity_for_run_start
 from app.timeutil import now_naive_utc
+from tests.goal_fixtures import goal_run as make_goal_run
 
 
 def _owner_chat(client, owner_token):
@@ -111,7 +113,13 @@ def _command_wait(db, **kwargs):
 
 def _a_turn_carrying_it_succeeds(db, chat_id, wait_id):
   """What a successful provider call records for the Wait result it carried."""
-  assert chat_waits_mod.stage_wait_results_delivered(db, chat_id, (wait_id,)) == 1
+  wait = db.get(models.ChatWait, wait_id)
+  run_id = "receipt-" + wait_id
+  db.add(models.ChatRun(id=run_id, chat_id=chat_id, goal_id=wait.goal_id,
+    status="completed", provider_execution_admitted=True,
+    admitted_wait_results_json=[wait_id]))
+  db.flush()
+  assert chat_waits_mod.stage_wait_results_delivered(db, chat_id, (wait_id,), run_id=run_id) == 1
   db.commit()
   db.expire_all()
 
@@ -170,6 +178,156 @@ def test_declare_caps_armed_waits_per_chat(client, owner_token, db):
                   command="true")
 
 
+def test_identical_retry_after_a_lost_reply_returns_the_armed_wait_instead_of_a_duplicate(
+  client, owner_token, db,
+):
+  chat_id = _owner_chat(client, owner_token)
+  run_id = _seed_declaring_run(db, chat_id)
+  first = _command_wait(db, chat_id=chat_id, description="PR merged",
+                        command="true", created_by_run_id=run_id)
+  retried = _command_wait(db, chat_id=chat_id, description="PR merged",
+                          command="true", created_by_run_id=run_id)
+  timer = declare_wait(db, chat_id=chat_id, description="check back",
+                       kind="timer", delay_secs=600, created_by_run_id=run_id)
+  timer_retry = declare_wait(db, chat_id=chat_id, description="check back",
+                             kind="timer", delay_secs=600, created_by_run_id=run_id)
+
+  assert retried.id == first.id and timer_retry.id == timer.id
+  assert db.query(models.ChatWait).filter_by(chat_id=chat_id).count() == 2
+
+
+def test_a_different_declaration_or_another_run_still_arms_its_own_wait(
+  client, owner_token, db,
+):
+  chat_id = _owner_chat(client, owner_token)
+  run_id = _seed_declaring_run(db, chat_id)
+  other_run = _seed_declaring_run(db, chat_id, run_id="later-run")
+  first = _command_wait(db, chat_id=chat_id, description="PR merged",
+                        command="true", created_by_run_id=run_id)
+  changed = [
+    _command_wait(db, chat_id=chat_id, description="PR merged",
+                  command="false", created_by_run_id=run_id),
+    _command_wait(db, chat_id=chat_id, description="PR merged",
+                  command="true", deadline_secs=7200, created_by_run_id=run_id),
+    _command_wait(db, chat_id=chat_id, description="PR merged",
+                  command="true", created_by_run_id=other_run),
+  ]
+  assert len({first.id, *(row.id for row in changed)}) == 4
+
+
+def test_an_identical_retry_keeps_the_callers_unsaved_changes(
+  client, owner_token, db,
+):
+  chat_id = _owner_chat(client, owner_token)
+  run_id = _seed_declaring_run(db, chat_id)
+  settled = _command_wait(db, chat_id=chat_id, description="checks pass",
+                          command="true", created_by_run_id=run_id)
+  first = _command_wait(db, chat_id=chat_id, description="PR merged",
+                        command="true", created_by_run_id=run_id)
+  settled.status = "met"
+  retried = _command_wait(db, chat_id=chat_id, description="PR merged",
+                          command="true", created_by_run_id=run_id)
+
+  assert retried.id == first.id
+  db.expire_all()
+  assert db.get(models.ChatWait, settled.id).status == "met"
+
+
+def test_an_identical_retry_at_the_armed_wait_cap_returns_the_armed_wait(
+  client, owner_token, db,
+):
+  chat_id = _owner_chat(client, owner_token)
+  run_id = _seed_declaring_run(db, chat_id)
+  waits = [
+    _command_wait(db, chat_id=chat_id, description=f"wait {index}",
+                  command="true", created_by_run_id=run_id)
+    for index in range(chat_waits_mod.MAX_ARMED_WAITS_PER_CHAT)
+  ]
+  retried = _command_wait(db, chat_id=chat_id, description="wait 0",
+                          command="true", created_by_run_id=run_id)
+
+  assert retried.id == waits[0].id
+  assert db.query(models.ChatWait).filter_by(chat_id=chat_id).count() == len(waits)
+
+
+def test_an_identical_retry_after_the_wait_fired_returns_it_instead_of_waking_twice(
+  client, owner_token, db,
+):
+  # Command waits are probed on the next sweep, so an already-true condition
+  # has usually fired before a lost-reply retry arrives.
+  chat_id = _owner_chat(client, owner_token)
+  run_id = _seed_declaring_run(db, chat_id)
+  fired = {}
+  for status in ("met", "expired", "failed"):
+    row = _command_wait(db, chat_id=chat_id, description=f"{status} gate",
+                        command="true", created_by_run_id=run_id)
+    row.status = status
+    fired[status] = row.id
+  db.commit()
+
+  retried = {
+    status: _command_wait(db, chat_id=chat_id, description=f"{status} gate",
+                          command="true", created_by_run_id=run_id)
+    for status in fired
+  }
+
+  assert {status: row.id for status, row in retried.items()} == fired
+  assert {status: row.status for status, row in retried.items()} == {
+    status: status for status in fired
+  }
+  assert db.query(models.ChatWait).filter_by(chat_id=chat_id).count() == 3
+
+
+def test_the_declare_route_reports_a_retry_that_finds_its_fired_wait_truthfully(
+  client, owner_token, db,
+):
+  chat_id = _owner_chat(client, owner_token)
+  db.add(models.ChatRun(id="declaring-run", root_run_id="declaring-run",
+                        chat_id=chat_id, status="running", provider="claude"))
+  db.commit()
+  auth = _agent_run_auth(db, chat_id, "declaring-run")
+  payload = {"description": "PR merged", "condition_owner": "Maintainers",
+             "kind": "command", "command": "true", "deadline_secs": 3600}
+  first = client.post("/api/chat-waits", json=payload, headers=auth)
+  assert first.status_code == 200, first.text
+  db.get(models.ChatWait, first.json()["id"]).status = "met"
+  db.commit()
+
+  retried = client.post("/api/chat-waits", json=payload, headers=auth)
+
+  assert retried.status_code == 200, retried.text
+  body = retried.json()
+  assert body["id"] == first.json()["id"]
+  assert body["status"] == "met" and body["delivery_pending"] is True
+  assert db.query(models.ChatWait).filter_by(chat_id=chat_id).count() == 1
+
+
+def test_an_identical_declaration_rearms_a_wait_that_was_withdrawn(
+  client, owner_token, db,
+):
+  chat_id = _owner_chat(client, owner_token)
+  run_id = _seed_declaring_run(db, chat_id)
+  cancelled = _command_wait(db, chat_id=chat_id, description="armed gate",
+                            command="true", created_by_run_id=run_id)
+  withdrawn = _command_wait(db, chat_id=chat_id, description="fired gate",
+                            command="true", created_by_run_id=run_id)
+  withdrawn.status = "met"
+  db.commit()
+  cancel_wait(db, cancelled)
+  cancel_wait(db, withdrawn)
+  assert (cancelled.status, withdrawn.status) == ("cancelled", "met")
+  assert withdrawn.result_disposition == "withdrawn"
+
+  rearmed = [
+    _command_wait(db, chat_id=chat_id, description=description,
+                  command="true", created_by_run_id=run_id)
+    for description in ("armed gate", "fired gate")
+  ]
+
+  assert {row.id for row in rearmed}.isdisjoint({cancelled.id, withdrawn.id})
+  assert [row.status for row in rearmed] == ["armed", "armed"]
+
+
 def test_active_wait_context_is_compact_safe_lifecycle_data(
   client, owner_token, db,
 ):
@@ -196,6 +354,59 @@ def test_active_wait_context_is_compact_safe_lifecycle_data(
 
   cancel_wait(db, row)
   assert build_active_waits_context(db, chat_id) == ""
+
+
+def test_wait_cancelled_from_its_chip_between_turns_is_named_on_the_next_turn(
+  client, owner_token, db,
+):
+  chat_id = _owner_chat(client, owner_token)
+  base = now_naive_utc() - timedelta(minutes=5)
+  db.add(models.ChatRun(id="turn-armed", root_run_id="turn-armed", chat_id=chat_id,
+                        status="completed", provider="claude", started_at=base))
+  db.commit()
+  row = _command_wait(
+    db, chat_id=chat_id, description="https://site.example/ loads the plan page",
+    condition_owner="Owner adds the DNS records", kind="command",
+    command="false", deadline_secs=3600,
+  )
+  cancel_wait(db, row)
+  db.add(models.ChatRun(id="turn-next", root_run_id="turn-next", chat_id=chat_id,
+                        status="running", provider="claude",
+                        started_at=now_naive_utc()))
+  db.commit()
+
+  context = build_active_waits_context(db, chat_id, "turn-next")
+
+  assert "<active_waits>" not in context
+  assert f'"id":"{row.id}"' in context
+  assert "never describe them as still checking" in context
+  # Only the turn right after the cancellation is told; later turns are not.
+  db.add(models.ChatRun(id="turn-later", root_run_id="turn-later", chat_id=chat_id,
+                        status="running", provider="claude",
+                        started_at=now_naive_utc() + timedelta(seconds=1)))
+  db.commit()
+  assert build_active_waits_context(db, chat_id, "turn-later") == ""
+
+
+def test_cancelled_waits_sit_beside_armed_waits_without_hiding_them(
+  client, owner_token, db,
+):
+  chat_id = _owner_chat(client, owner_token)
+  db.add(models.ChatRun(id="turn-a", root_run_id="turn-a", chat_id=chat_id,
+                        status="completed", provider="claude",
+                        started_at=now_naive_utc() - timedelta(minutes=1)))
+  db.commit()
+  kwargs = dict(chat_id=chat_id, condition_owner="CI", kind="command",
+                command="false", deadline_secs=3600)
+  kept = _command_wait(db, description="checks finish", **kwargs)
+  dropped = _command_wait(db, description="old domain loads", **kwargs)
+  cancel_wait(db, dropped)
+
+  context = build_active_waits_context(db, chat_id, "turn-b")
+
+  active, cancelled = context.split("</active_waits>")
+  assert f'"id":"{kept.id}"' in active and dropped.id not in active
+  assert f'"id":"{dropped.id}"' in cancelled
 
 
 def test_active_wait_context_cannot_close_its_platform_envelope(
@@ -613,11 +824,9 @@ def test_met_command_wait_resumes_idle_chat(client, owner_token, db, monkeypatch
   assert len(starts) == 1
 
 
-def test_met_wait_resumes_only_after_late_update_edits_are_back(
+def test_met_wait_resumes_while_late_update_edits_are_pending(
   client, owner_token, db, monkeypatch,
 ):
-  """A wait woken while an update's late edits are still being merged back
-  records its result but resumes the chat only once those edits land."""
   from app import platform_update
 
   chat_id = _owner_chat(client, owner_token)
@@ -628,18 +837,53 @@ def test_met_wait_resumes_only_after_late_update_edits_are_back(
   row.next_check_at = now_naive_utc() - timedelta(seconds=1)
   db.commit()
   starts = _capture_starts(monkeypatch, running=False)
-  pending = [True]
-  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: pending[0])
+  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: True)
 
-  assert asyncio.run(sweep_due_waits()) == 0
-  assert starts == []
-  db.expire_all()
-  held = db.get(models.ChatWait, row.id)
-  assert held.status == "met" and held.resume_delivered_at is None
-
-  pending[0] = False
   assert asyncio.run(sweep_due_waits()) == 1
   assert len(starts) == 1 and starts[0]["chat_id"] == chat_id
+  db.expire_all()
+  assert db.get(models.ChatWait, row.id).status == "met"
+
+
+def test_resolver_and_unrelated_met_waits_both_deliver_during_merge_back(
+  client, owner_token, db, monkeypatch,
+):
+  from app import platform_update
+
+  chats = [_owner_chat(client, owner_token) for _ in range(2)]
+  rows = []
+  for chat_id in chats:
+    row = _command_wait(
+      db, chat_id=chat_id, description="finish observed", kind="command",
+      command="true", created_by_run_id=_seed_declaring_run(db, chat_id, f"declaring-{chat_id}"),
+    )
+    row.next_check_at = now_naive_utc() - timedelta(seconds=1)
+    rows.append(row)
+  db.commit()
+  starts = _capture_starts(monkeypatch, running=False)
+  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: True)
+
+  assert asyncio.run(sweep_due_waits()) == 2
+  assert {start["chat_id"] for start in starts} == set(chats)
+  db.expire_all()
+  assert all(db.get(models.ChatWait, row.id).status == "met" for row in rows)
+
+
+def test_open_owner_question_still_blocks_wait_during_merge_back(
+  client, owner_token, db, monkeypatch,
+):
+  from app import platform_update
+
+  chat_id = _owner_chat(client, owner_token)
+  row = _command_wait(db, chat_id=chat_id, description="finished",
+    command="true", created_by_run_id=_seed_declaring_run(db, chat_id))
+  row.status = "met"
+  row.met_at = now_naive_utc()
+  db.get(models.Chat, chat_id).pending_question_id = "owner-question"
+  db.commit()
+  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: True)
+
+  assert chat_waits_mod.wait_resume_blocker(db, row) == "owner_input"
 
 
 def test_unmet_command_wait_reschedules(client, owner_token, db, monkeypatch):
@@ -1101,7 +1345,7 @@ def test_owner_turn_adopts_committed_wait_wake_after_schedule_failure(
   db.expire_all()
   assert db.get(models.ChatWait, row.id).resume_delivered_at is None
   text, carried = chat_waits_mod.owed_wait_results(
-    db, chat_id, "Owner work takes priority",
+    db, chat_id, "Owner work takes priority", run_id=owner_run_id,
   )
   assert carried == (row.id,) and "owner wins scheduling race" in text
   _a_turn_carrying_it_succeeds(db, chat_id, row.id)
@@ -1162,7 +1406,7 @@ def test_owner_turn_adopts_wait_wake_closed_by_stop(
   # the owner's turn carries the result instead.
   assert asyncio.run(chat_waits_mod._deliver_resume(row.id)) is False
   assert chat_waits_mod.owed_wait_results(
-    db, chat_id, "Use the finished wait result",
+    db, chat_id, "Use the finished wait result", run_id=owner_run_id,
   )[1] == (row.id,)
   _a_turn_carrying_it_succeeds(db, chat_id, row.id)
   get_writer().submit(FinishRun(
@@ -1465,7 +1709,7 @@ def test_legacy_wait_orphan_preservation_requires_exact_empty_carrier(
   db.flush()
   physical = SimpleNamespace(
     id=resume_run_id, root_run_id=resume_run_id, chat_id=chat_id,
-    status="running", initiated_by_app_id=None,
+    status="running", initiated_by_app_id=None, goal_id=None,
     provider_execution_admitted=False,
   )
 
@@ -1750,7 +1994,7 @@ def test_cancelling_wait_kills_its_running_check(client, owner_token, db):
     else:
       raise AssertionError("check process did not start")
 
-    cancel_wait(db, row)
+    await asyncio.to_thread(cancel_wait, db, row)
     exit_code, output = await asyncio.wait_for(task, timeout=2)
     assert exit_code != 0
     assert output == ""
@@ -1776,11 +2020,16 @@ def test_wait_resume_reconnects_declaring_runs_goal(client, owner_token, db):
     goal_id="goal-wait-1",
   ))
   db.commit()
+  wait = _command_wait(
+    db, chat_id=chat_id, description="Gate", command="true",
+    created_by_run_id="wait-goal-run",
+  )
 
   objective, goal_id = goal_identity_for_run_start(db, chat_id, {
     "role": "user",
     "content": "wait done",
     "kind": WAIT_RESULT_MESSAGE_KIND,
+    "cid": f"wait-result-{wait.id}",
     "source_work_id": "wait-goal-run",
   })
   assert objective == "Land the gate PR"
@@ -1915,7 +2164,10 @@ def test_a_resume_whose_start_fails_is_re_woken_once_then_rides_the_next_turn(
 
 def test_a_stopped_resume_is_not_re_woken(client, owner_token, db, monkeypatch):
   """Stop is the owner's decision: the Wait rides the next turn instead."""
+  from app import platform_update
   from app.chat_writer import FinishRun
+
+  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: True)
 
   chat_id = _owner_chat(client, owner_token)
   row = _command_wait(
@@ -2038,10 +2290,12 @@ def test_finished_wait_stays_visible_until_result_delivery_not_just_check_succes
   assert runtime["waits"] == waits
   assert waits[0]["status"] == outcome
   assert waits[0]["delivery_pending"] is True
-  assert waits[0]["resume_blocker"] == "platform_restart"
+  assert waits[0]["resume_blocker"] is None
   assert waits[0]["resume_delivered_at"] is None
   assert build_active_waits_context(db, chat_id) == ""  # Do not repeat finished checks.
-  assert asyncio.run(sweep_due_waits()) == 0
+  starts = _capture_starts(monkeypatch, running=False)
+  assert asyncio.run(sweep_due_waits()) == 0  # No declaring run owns this synthetic wait.
+  assert starts == []
   db.expire_all()
   assert db.get(models.ChatWait, row.id).checks_count == 0
   _a_turn_carrying_it_succeeds(db, chat_id, row.id)
@@ -2050,7 +2304,7 @@ def test_finished_wait_stays_visible_until_result_delivery_not_just_check_succes
   assert listed["waiting"] is False
 
 
-def test_loaded_restart_releases_visible_wait_once_without_rechecking_ci(
+def test_late_edits_do_not_delay_visible_wait_or_recheck_ci(
   client, owner_token, db, monkeypatch,
 ):
   from app import platform_update
@@ -2061,17 +2315,10 @@ def test_loaded_restart_releases_visible_wait_once_without_rechecking_ci(
     created_by_run_id=_seed_declaring_run(db, chat_id),
   )
   starts = _capture_starts(monkeypatch, running=False)
-  hold = [True]
-  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: hold[0])
-  monkeypatch.setattr(platform_update, "read_prepared_update", lambda: {"replayed": "restored-sha"})
-  assert asyncio.run(sweep_due_waits()) == 0
+  monkeypatch.setattr(platform_update, "late_edits_pending", lambda: True)
+  assert asyncio.run(sweep_due_waits()) == 1
   db.expire_all()
   row = db.get(models.ChatWait, row.id)
-  assert chat_waits_mod.serialize_wait(row, db=db)["resume_blocker"] == "platform_restart"
-  # The receipt is persisted, not owned by a monitor in the old turn.
-  db.expire_all()
-  hold[0] = False
-  assert asyncio.run(sweep_due_waits()) == 1
   assert len(starts) == 1
   _a_turn_carrying_it_succeeds(db, chat_id, row.id)
   assert asyncio.run(sweep_due_waits()) == 0
@@ -2347,3 +2594,134 @@ def test_wait_route_accepts_typed_check_but_rejects_mixed_execution(client, owne
   for extra in ({'command': 'true'}, {'delay_secs': 60}, {'deadline_secs': None},
                 {'github_checks': {'repository': 'owner/repo', 'pull_request': 7}}):
     assert client.post('/api/chat-waits', json={**payload, **extra}, headers=auth).status_code == 422
+
+
+@pytest.mark.parametrize("closed_status", ["completed", "cancelled", "cannot_complete"])
+def test_wait_snapshot_cannot_follow_rebound_run_to_new_goal(
+  client, owner_token, db, monkeypatch,
+  closed_status,
+):
+  chat_id = _owner_chat(client, owner_token)
+  goal_a = models.ChatGoal(
+    id="wait-snapshot-a", chat_id=chat_id, objective="A", status="open",
+  )
+  run = models.ChatRun(
+    id="wait-snapshot-run", root_run_id="wait-snapshot-root",
+    chat_id=chat_id, status="completed", provider="claude",
+    goal_id=goal_a.id, goal_objective="A",
+  )
+  db.add_all([goal_a, run])
+  db.commit()
+  row = _command_wait(
+    db, chat_id=chat_id, description="A's gate", command="true",
+    created_by_run_id=run.id,
+  )
+  assert (row.goal_id, row.root_run_id) == (goal_a.id, "wait-snapshot-root")
+
+  goal_a.status = closed_status
+  goal_b = models.ChatGoal(
+    id="wait-snapshot-b", chat_id=chat_id, objective="B", status="open",
+  )
+  db.add(goal_b)
+  run.goal_id = goal_b.id
+  run.goal_objective = "B"
+  row.status = "met"
+  row.met_at = now_naive_utc()
+  db.commit()
+  starts = _capture_starts(monkeypatch, running=False)
+
+  assert chat_waits_mod._goal_waits(db, chat_id, goal_a.id).count() == 1
+  assert chat_waits_mod._goal_waits(db, chat_id, goal_b.id).count() == 0
+  assert asyncio.run(chat_waits_mod._deliver_resume(row.id)) is False
+  assert starts == []
+  db.expire_all()
+  assert db.get(models.ChatWait, row.id).resume_delivered_at is None
+  assert db.get(models.ChatWait, row.id).result_disposition == "retired_by_goal_outcome"
+  text, ids = chat_waits_mod.owed_wait_results(db, chat_id, "", run_id=None)
+  assert text == "" and ids == ()
+
+
+def test_wait_fired_during_owner_stopped_goal_stays_owed_until_continue(
+  client, owner_token, db, monkeypatch,
+):
+  chat_id = _owner_chat(client, owner_token)
+  run = make_goal_run(db, id="held-wait-run", root_run_id="held-wait-run",
+    chat_id=chat_id, status="completed", provider="claude", goal_id="held-wait-goal")
+  db.add(run)
+  db.commit()
+  row = _command_wait(db, chat_id=chat_id, description="held timer",
+    kind="timer", delay_secs=60, created_by_run_id=run.id)
+  assert row.goal_id == "held-wait-goal"
+  goal = db.get(models.ChatGoal, row.goal_id)
+  goal.status = "stopped"
+  db.add(models.ChatGoal(id="held-wait-other-goal", chat_id=chat_id,
+    objective="Other work", status="open"))
+  run.goal_id = "held-wait-other-goal"
+  row.status = "met"
+  row.met_at = now_naive_utc()
+  db.commit()
+  starts = _capture_starts(monkeypatch, running=False)
+
+  assert asyncio.run(chat_waits_mod._deliver_resume(row.id)) is False
+  assert starts == []
+  db.expire_all()
+  assert db.get(models.ChatWait, row.id).resume_delivered_at is None
+  assert db.get(models.ChatWait, row.id).goal_id == "held-wait-goal"
+  assert chat_waits_mod.owed_wait_results(db, chat_id, "", run_id=None)[1] == ()
+
+  db.get(models.ChatGoal, row.goal_id).status = "open"
+  db.commit()
+  # Reopening the Goal is not chat-wide delivery authority: the unrelated
+  # turn (or a Goal-less one) must not consume its durable result.
+  assert chat_waits_mod.owed_wait_results(db, chat_id, "", run_id=None)[1] == ()
+  assert chat_waits_mod.owed_wait_results(db, chat_id, "", run_id=run.id)[1] == ()
+  receiver = models.ChatRun(id="held-wait-owner-continue", chat_id=chat_id,
+    goal_id=row.goal_id, status="running")
+  db.add(receiver)
+  db.commit()
+  assert chat_waits_mod.owed_wait_results(db, chat_id, "", run_id=receiver.id)[1] == (row.id,)
+
+
+def test_unowned_wait_never_counts_toward_creators_later_goal(db, chat):
+  from datetime import timedelta
+  goal = models.ChatGoal(id="later-goal", chat_id=chat.id, objective="Later",
+    created_at=chat.created_at - timedelta(seconds=1))
+  run = models.ChatRun(id="plain-creator", root_run_id="plain-creator", chat_id=chat.id,
+    goal_id=goal.id, status="completed")
+  db.add_all([goal, run]); db.commit()
+  # An explicitly Goal-less snapshot stays Goal-less even when both its time
+  # and mutable creator link would have made the old fallback select B.
+  row = models.ChatWait(id="plain-snapshot", chat_id=chat.id, created_by_run_id=run.id,
+    goal_id=None, root_run_id=run.id, kind="timer", status="armed", description="Plain work",
+    deadline_at=now_naive_utc(), next_check_at=now_naive_utc())
+  db.add(row); db.commit()
+  assert chat_waits_mod._goal_waits(db, chat.id, goal.id).count() == 0
+
+
+def test_a_restart_wait_says_whether_the_owner_has_asked_for_the_restart(client, owner_token, db):
+  """Offered and requested look different to the owner; other waits carry no such flag."""
+  from app.chat_waits import serialize_wait
+
+  chat_id = _owner_chat(client, owner_token)
+  now = now_naive_utc()
+  row = models.ChatWait(
+    id="offered-platform-activation", chat_id=chat_id,
+    description="Load the exact committed platform changes",
+    condition_owner="Möbius startup", kind="platform_activation",
+    condition_json={"version": 1}, interval_secs=60,
+    deadline_at=now + timedelta(days=1), next_check_at=now + timedelta(minutes=1),
+    status="armed", created_at=now,
+  )
+  db.add(row)
+  db.commit()
+
+  assert serialize_wait(row, db=db)["restart_requested"] is False
+  # Still listed: the chat's restart hand-off stays visible.
+  assert [wait.id for wait in chat_waits_mod.outstanding_waits_for_chat(db, chat_id)] == [row.id]
+
+  row.action_approved_at = now
+  db.commit()
+  assert serialize_wait(row, db=db)["restart_requested"] is True
+
+  timer = declare_wait(db, chat_id=chat_id, description="later", kind="timer", delay_secs=120)
+  assert "restart_requested" not in serialize_wait(timer, db=db)

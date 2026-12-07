@@ -1,3 +1,4 @@
+import { openChatWithAppDraft, openExistingChat } from '../../lib/appChatNavigation.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
@@ -9,19 +10,20 @@ import { stageComposerHandoff } from '../ChatView/composerDraft.js'
 import RecoveryPanel from '../ErrorBoundary/RecoveryPanel.jsx'
 import useAgentRepair from '../../hooks/useAgentRepair.js'
 import { buildAgentRepairPrompt, errorRecoveryFingerprint } from '../../lib/errorRecovery.js'
-import {
-  isVisualContentOnly,
-  standaloneAppVersion,
-} from '../../lib/standaloneBoot.js'
+import { isVisualContentOnly } from '../../lib/standaloneBoot.js'
+import { appFrameVersion } from '../../lib/appVersion.js'
 import { readableAppDiagnostic } from '../../lib/appDiagnostic.js'
 import { makeAppChatController } from '../../lib/appChatControl.js'
 import { handleAppProjectsRequest } from '../../lib/appProjectControl.js'
 import {
-  MAX_STANDALONE_HISTORY_ENTRIES,
+  pushStandaloneHistoryEntry,
   readStandaloneHistoryEntries,
   reconcileStandaloneHistory,
   standaloneHistoryState,
 } from '../../lib/standaloneHistory.js'
+import { retireAppEntries } from '../../lib/navHistory.js'
+import { settingsDeepLink } from '../../lib/settingsSections.js'
+import { hostEdgeSwipeBack } from '../../utils/installPlatform.js'
 import StandaloneInstallCard from './StandaloneInstallCard.jsx'
 import './StandaloneApp.css'
 
@@ -60,6 +62,9 @@ export default function StandaloneApp({ initialApp }) {
     catch { return false }
   })
   const navEntriesRef = useRef(readStandaloneHistoryEntries(history.state))
+  // History survives a host reload; document-local ownership deliberately does
+  // not. Share the shell's retirement rule rather than adopting dead requests.
+  const navOwnersRef = useRef(new Map())
   const localPopRef = useRef(false)
   const appChatControllerRef = useRef(null)
   if (!appChatControllerRef.current) {
@@ -81,10 +86,11 @@ export default function StandaloneApp({ initialApp }) {
       return null
     }
     setRemoved(false)
-    if (apply) {
+    // A settings write keeps the frame version, so it applies in place.
+    if (apply || appFrameVersion(current) === appFrameVersion(app)) {
       setApp(current)
       setUpdateAvailable(false)
-    } else if (standaloneAppVersion(current) !== standaloneAppVersion(app)) {
+    } else {
       setUpdateAvailable(true)
     }
     return current
@@ -106,10 +112,10 @@ export default function StandaloneApp({ initialApp }) {
     if (event.type === 'app_deleted') {
       setRemoved(true)
     } else if (['app_updated', 'app_recovered', 'app_preview_ready'].includes(event.type)) {
-      setRemoved(false)
-      setUpdateAvailable(true)
+      void appQueries.consent.invalidate(queryClient, initialApp.id)
+      void refreshApp().catch(() => {})
     }
-  }, [initialApp.id]), {
+  }, [initialApp.id, queryClient, refreshApp]), {
     // Reconnect reconciliation is best-effort; the next system event or
     // explicit update tap retries it without leaking a rejected promise.
     onOpen: () => { void refreshApp().catch(() => {}) },
@@ -131,36 +137,31 @@ export default function StandaloneApp({ initialApp }) {
       const result = reconcileStandaloneHistory(
         navEntriesRef.current,
         event.state,
-        { localPopPending: localPopRef.current },
+        { localPopPending: localPopRef.current, registry: navOwnersRef.current },
       )
       navEntriesRef.current = result.entries
       if (result.consumedLocalPop) localPopRef.current = false
       for (const command of result.commands) {
         canvasRef.current?.sendNavigation(command.direction, command.requestId)
       }
+      if (result.skipRetired) history.go(result.direction === 'forward' ? 1 : -1)
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
   }, [])
 
-  const onNavPush = useCallback((_appId, meta = {}) => {
-    if (navEntriesRef.current.length >= MAX_STANDALONE_HISTORY_ENTRIES) return false
-    const entry = {
-      requestId: typeof meta.requestId === 'string' ? meta.requestId : null,
-      reversible: meta.reversible === true,
-    }
-    navEntriesRef.current.push(entry)
-    try {
-      history.pushState(
-        standaloneHistoryState(history.state, navEntriesRef.current),
-        '',
-        window.location.href,
-      )
-      return true
-    } catch {
-      navEntriesRef.current.pop()
-      return false
-    }
+  const onNavPush = useCallback((appId, meta = {}) => {
+    const next = pushStandaloneHistoryEntry(
+      history, navEntriesRef.current, navOwnersRef.current, appId, meta, window.location.href,
+    )
+    if (!next) return false
+    navEntriesRef.current = next
+    return true
+  }, [])
+
+  const onNavReset = useCallback((appId) => {
+    retireAppEntries(navOwnersRef.current, appId)
+    localPopRef.current = false
   }, [])
 
   const onNavPop = useCallback(() => {
@@ -193,24 +194,30 @@ export default function StandaloneApp({ initialApp }) {
       }
       if (request.type === 'moebius:open-settings') {
         // Settings focus is a workspace concern. Leave this PWA scope and open
-        // the trusted workspace rather than growing a second settings router.
-        window.location.href = shellUrl()
+        // the trusted workspace's Settings deep link rather than growing a
+        // second settings router.
+        window.location.href = settingsDeepLink(request.section)
         return
       }
       if (request.type === 'moebius:open-chat') {
-        stageComposerHandoff(request.chatId, request.draft)
-        if (request.view === 'changes') requestChatChanges(request.chatId)
-        window.location.href = shellUrl({ chat: request.chatId })
+        // The workspace restores the staged draft from storage after this load.
+        const open = () => {
+          if (request.view === 'changes') requestChatChanges(request.chatId)
+          window.location.href = shellUrl({ chat: request.chatId })
+        }
+        if (request.requireExisting) return openExistingChat(request, open)
+        await openChatWithAppDraft(request.chatId, request.draft, { open, openNew: openNewChat })
         return
       }
-      if (request.type === 'moebius:new-chat') {
-        const response = await api.chats.create({})
-        if (!response.ok) throw new Error(`chat create ${response.status}`)
-        const chat = await response.json()
-        stageComposerHandoff(chat.id, request.draft, { autoSend: request.autoSend })
-        window.location.href = shellUrl({ chat: chat.id })
-      }
+      if (request.type === 'moebius:new-chat') await openNewChat(request.draft)
       return null
+    }
+    async function openNewChat(draft) {
+      const response = await api.chats.create({})
+      if (!response.ok) throw new Error(`chat create ${response.status}`)
+      const chat = await response.json()
+      stageComposerHandoff(chat.id, draft)
+      window.location.href = shellUrl({ chat: chat.id })
     }
     const outcome = run()
     if (request.requestId) return outcome
@@ -246,17 +253,21 @@ export default function StandaloneApp({ initialApp }) {
         ref={canvasRef}
         appId={app.id}
         appName={app.name}
+        themeColor={app.theme_color}
         appSlug={app.slug}
-        version={standaloneAppVersion(app)}
+        version={appFrameVersion(app)}
+        storageGeneration={app.storage_generation}
         offlineCapable={app.offline_capable === true}
         capabilityContract={app.capability_contract || null}
         active
         visible
         interactive={!crash}
         immersive={immersive}
+        edgeSwipeBack={hostEdgeSwipeBack()}
         onImmersive={(_id, value) => setImmersive(value)}
         onNavPush={onNavPush}
         onNavPop={onNavPop}
+        onNavReset={onNavReset}
         onHostRequest={onHostRequest}
         onAppError={captureCrash}
       />
