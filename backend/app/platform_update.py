@@ -3100,7 +3100,7 @@ def _reconcile_pass(
       overlay_summary = outcome.overlay
       candidate = outcome.tip
     result = _finalize_update(
-      repo, local, pre=pre, tip=candidate, target=target,
+      repo, local, pre=pre, tip=candidate, target=target, release=target,
       progress=progress, reconciliation=reconciliation,
       overlay=overlay_summary,
     )
@@ -3152,12 +3152,19 @@ def _finalize_update(
   pre: str,
   tip: str,
   target: str,
+  release: str | None,
   progress: Callable[[PlatformUpdatePhase], None] | None,
   reconciliation: app_git.ReconciliationReceipt,
   overlay: dict | None,
   keep_candidate: Callable[[], object] | None = None,
 ) -> ReconcileResult:
   """Move the served branch to a complete candidate and run every gate.
+
+  ``target`` is the incoming commit the candidate was merged onto. ``release``
+  is the official release the candidate installs, or None when late edits
+  merge back onto a swapped-in update: ``target`` is then that update's local
+  commit, the swap already recorded its release, and contribution provenance
+  waits for the swap's confirmation (``_retire_swap``).
 
   ``keep_candidate`` runs just before the resolver candidate is removed, so a
   finish can set aside edits made there while its tests ran.
@@ -3181,7 +3188,10 @@ def _finalize_update(
   local_report = _check_local_tests(
     repo, snapshot=pre, prepared=tip, target=target,
     requires_image=(platform_activation.ActivationLevel.IMAGE_REBUILD.value
-                    in _owed_activation(repo, pre, tip, release=target)["required_actions"]),
+                    in _owed_activation(
+                      repo, pre, tip,
+                      release=release or recorded_upstream_sha(repo),
+                    )["required_actions"]),
   )
 
   # Before anything moves, so a failure to keep them changes nothing live.
@@ -3241,13 +3251,15 @@ def _finalize_update(
   # provenance and the upstream marker must describe the previous generation.
   try:
     app_git.carry_equivalent_change_sources(repo, pre, tip)
-    app_git.retire_landed_equivalent_changes(repo, target)
+    if release:
+      app_git.retire_landed_equivalent_changes(repo, release)
   except Exception:
     # The target is already committed and validated.  A stale provenance ref is
     # harmless and can be retired by the next update; never turn housekeeping
     # into a false failed-update report after source has moved.
     log.warning("platform: could not update contribution provenance", exc_info=True)
-  _set_upstream(repo, target)
+  if release:
+    _set_upstream(repo, release)
   CONFLICT_FLAG.unlink(missing_ok=True)
   ROLLED_BACK_FLAG.unlink(missing_ok=True)
   _clear_reconcile_pre()
@@ -5297,6 +5309,7 @@ def _continue_parked_resolution(
       return outcome.status, None
     result = _finalize_update(
       repo, local, pre=carried.pre, tip=outcome.tip, target=target,
+      release=None if parked.get("replay") else target,
       progress=progress, reconciliation=outcome.reconciliation,
       # A late-edit merge replaces no local chain; the swap recorded it.
       overlay=None if parked.get("replay") else outcome.overlay,
@@ -5306,20 +5319,21 @@ def _continue_parked_resolution(
     _restore_working_edits(repo, local)
   if result.status != "updated":
     return result.status, result.error
+  # A late-edit merge's ``target`` is local; the swap recorded the release.
+  release = recorded_upstream_sha(repo) if parked.get("replay") else target
   if flag.get("chat_id"):
     _atomic_write_text(_completed_resolver_path(repo), json.dumps({
-      "target": target, "chat_id": flag["chat_id"],
+      "target": release, "chat_id": flag["chat_id"],
     }))
   # Record what the checkout holds once transient edit commits are unwound.
   head = _rev(repo, local)
+  _record_update_activation(repo, head, release)
   if not parked.get("replay"):
-    _record_update_activation(repo, head, target)
     return result.status, None
   # The server booted before these edits returned, so it still owes the
   # restart that loads them. The swap stays until a later boot serves them
   # (``confirm_platform_swap_loaded``) or its bound replacement confirms it,
   # so that boot can still return a merged tree that cannot start.
-  _record_update_activation(repo, head, recorded_upstream_sha(repo))
   record = read_prepared_update()
   if record is not None:
     _write_prepared_update(PreparedUpdate(**{
