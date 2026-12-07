@@ -34,6 +34,52 @@ afterEach(() => {
 
 const QUESTIONS = [{ header: 'Pick', question: 'Which one?', options: [{ label: 'A', description: 'First' }] }]
 
+test('a late picker result cannot attach to a replacement draft with equal question text', async t => {
+  let posts = 0
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1024 }) })
+    if (options.method === 'POST') {
+      posts++
+      return Promise.resolve({ ok: true, json: async () => [{ name: 'current.txt', size: 3, mime_type: 'text/plain' }] })
+    }
+    return Promise.resolve({ ok: true })
+  })
+  const card = questionId => h(QuestionCard, { chatId: 'picker-chat', questionId, questions: QUESTIONS })
+  const view = mount(card('old'))
+  const input = view.container.querySelector('input')
+  input.click = () => {}
+  click(view.container.querySelector('.qcard__attach'))
+  view.rerender(card('new'))
+  selectFiles(input, [textFile('stale.txt')])
+  await flush()
+  assert.equal(posts, 0, 'old picker result starts no upload on the replacement draft')
+  assert.doesNotMatch(view.container.textContent, /stale\.txt/)
+  click(view.container.querySelector('.qcard__attach'))
+  selectFiles(view.container.querySelector('input'), [textFile('current.txt')])
+  await flush()
+  assert.equal(posts, 1, 'a picker opened by the current draft still routes normally')
+  assert.match(view.container.textContent, /current/)
+})
+
+test('a same-draft picker selection routes to the answer that opened it', async t => {
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1024 }) })
+    if (options.method === 'POST') return Promise.resolve({ ok: true, json: async () => [{ name: 'second.txt', size: 3, mime_type: 'text/plain' }] })
+    return Promise.resolve({ ok: true })
+  })
+  const grouped = [...QUESTIONS, { question: 'Another?', options: [{ label: 'B' }] }]
+  const view = mount(h(QuestionCard, { chatId: 'route-chat', questionId: 'grouped', questions: grouped }))
+  const input = view.container.querySelector('input')
+  input.click = () => {}
+  click(view.container.querySelectorAll('.qcard__attach')[1])
+  selectFiles(input, [textFile('second.txt')])
+  await flush()
+  const trays = view.container.querySelectorAll('[aria-label="Files for this answer"]')
+  assert.equal(trays.length, 2)
+  assert.doesNotMatch(trays[0].textContent, /second/)
+  assert.match(trays[1].textContent, /second/)
+})
+
 function worlds({ standardHidden, answeredMap = null }) {
   const card = hidden => h(ChatSurfaceHiddenContext.Provider, { value: hidden },
     h('section', { 'data-world': hidden ? 'hidden' : 'shown' },
@@ -194,6 +240,36 @@ test('a shared image preview survives a pending remount and is revoked once when
   assert.ok(view.container.querySelector('[aria-label="Preview shot-server.png"]'))
   view.rerender(null)
   assert.deepEqual(revoked, ['blob:shared-preview'], 'the final idle owner revokes exactly once')
+})
+
+test('oversize shared image preflight releases the idle store after its last owner leaves', async t => {
+  let resolveLimit
+  const revoked = []
+  let posts = 0
+  t.mock.method(URL, 'createObjectURL', () => 'blob:oversize-preview')
+  t.mock.method(URL, 'revokeObjectURL', url => revoked.push(url))
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return new Promise(resolve => { resolveLimit = resolve })
+    if (options.method === 'POST') posts++
+    return Promise.resolve({ ok: true })
+  })
+  const view = mount(worlds({ standardHidden: false }))
+  const image = new File(['abc'], 'oversize.png', { type: 'image/png' })
+  Object.defineProperty(image, 'size', { value: 1025 })
+  selectFiles(view.container.querySelector('input'), [image])
+  view.rerender(null)
+  assert.deepEqual(revoked, [], 'pending shared preview survives the last unmount')
+  await act(async () => {
+    resolveLimit({ ok: true, json: async () => ({ max_bytes: 1024 }) })
+    await new Promise(resolve => setImmediate(resolve))
+  })
+  assert.equal(posts, 0)
+  assert.deepEqual(revoked, ['blob:oversize-preview'], 'idle preflight revokes exactly once')
+  view.rerender(worlds({ standardHidden: false }))
+  assert.equal(view.container.querySelector('[aria-label="Preview oversize.png"]'), null,
+    'a remount starts from the durable draft, not the retired error store')
+  view.rerender(null)
+  assert.deepEqual(revoked, ['blob:oversize-preview'])
 })
 
 const flush = () => act(async () => { await new Promise(resolve => setImmediate(resolve)) })

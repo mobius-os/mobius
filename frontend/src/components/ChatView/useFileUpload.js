@@ -155,7 +155,10 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   // `group` is an opaque caller label kept on each chip, so one upload list
   // can serve several targets (a Question Box keeps each answer's files).
   const addFiles = useCallback(async (fileList, group) => {
-    if (!fileList.length) return
+    if (!fileList.length) {
+      releaseIdleStore(store, shareKey)
+      return
+    }
     // The card may be reused for another question before this request lands.
     // Bind persistence to the draft that admitted the file, not its later ref.
     const persistSettled = onUploadSettledRef.current
@@ -168,7 +171,10 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     if (maxFiles != null) {
       const room = Math.max(0, maxFiles - store.files.length)
       if (admitted.length > room) onCapExceededRef.current?.()
-      if (room <= 0) return
+      if (room <= 0) {
+        releaseIdleStore(store, shareKey)
+        return
+      }
       admitted = admitted.slice(0, room)
     }
 
@@ -216,12 +222,16 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     for (let i = 0; i < newChips.length; i++) {
       const chip = newChips[i]
       // Removal during limit discovery happens before any upload has started.
-      if (store.discardedIds.delete(chip.id)) continue
+      if (store.discardedIds.delete(chip.id)) {
+        releaseIdleStore(store, shareKey)
+        continue
+      }
       if (admitted[i].size > maxBytes) {
         commitFiles(prev => prev.map(c => c.id === chip.id ? {
           ...c, status: 'error',
           error: `${chip.name} exceeds the ${Math.floor(maxBytes / (1024 * 1024))} MiB upload limit.`,
         } : c))
+        releaseIdleStore(store, shareKey)
         continue
       }
       try {

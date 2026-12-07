@@ -762,7 +762,7 @@ export default function QuestionCard({
                     aria-label={grouped ? 'Attach a photo or file to your answer to:' : 'Attach a photo or file'}
                     aria-labelledby={grouped ? `${attachId} ${questionTextId}` : undefined}
                     title="Attach a photo or file" disabled={attachLocked} onClick={() => {
-                      attachTargetRef.current = q.question
+                      attachTargetRef.current = { draftKey, question: q.question }
                       fileInputRef.current?.click()
                     }}>
                     <Paperclip width={18} height={18} aria-hidden="true" />
@@ -806,7 +806,13 @@ export default function QuestionCard({
           onChange={e => {
             const selected = Array.from(e.target.files || [])
             e.target.value = ''
-            if (!attachLocked) addAnswerFiles(selected, attachTargetRef.current)
+            const origin = attachTargetRef.current
+            attachTargetRef.current = null
+            // A native picker may finish after this mounted card is reused
+            // for another draft. Its question text can even be identical.
+            if (!attachLocked && (!origin || origin.draftKey === draftKey)) {
+              addAnswerFiles(selected, origin?.question ?? null)
+            }
           }} />
       )}
       {!completedAction && showsAnswerControls && (
