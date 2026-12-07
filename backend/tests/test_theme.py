@@ -935,6 +935,66 @@ def test_an_escaped_duplicate_name_makes_the_palette_ambiguous(tmp_path):
     path.unlink()
 
 
+_DARK_TEXT = (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
+              "  --surface-2: #212121;\n  --text: #ececec;\n}\n")
+
+
+def test_an_escaped_brace_valued_duplicate_text_is_not_rewritten(tmp_path):
+  """Regression (reviewer counterexample): the genuine dark set plus an escaped
+  second `--text` whose value is a `{...}` block. The escaped `--te\\78 t:`
+  prelude does not match the plain value-brace regex, so the parser reads it as
+  a RULE; a leaf-only escaped-name guard missed it and the dark text default
+  was rewritten #ececec -> #f5f5f5 with a snapshot left behind. The owner chose
+  --text (a second spelling of it), so the escape makes the whole file
+  ambiguous and it stays byte-for-byte alone -- --text intact, no backup. Both
+  hex-escape spellings (with and without the terminating space) are covered."""
+  from app.theme import migrate_retired_default_palette
+
+  for second in (r"--te\78 t", r"--te\78t"):
+    css = _DARK_TEXT + ":root { " + second + ": {owner:yes}; }\n"
+    path = _write_theme(tmp_path, css)
+    assert migrate_retired_default_palette(str(tmp_path)) is False, second
+    assert path.read_text(encoding="utf-8") == css, second
+    assert "#f5f5f5" not in path.read_text(encoding="utf-8"), second
+    assert list((tmp_path / "shared").glob("theme.css.bak-*")) == [], second
+    path.unlink()
+
+
+def test_escaped_and_literal_brace_valued_duplicates_are_caught_alike(tmp_path):
+  """Paired: a second declaration of a PAGE base with a `{...}` value, written
+  literally and in three escaped spellings. The literal one (`--bg: {..}`) is a
+  plain duplicate the count catches; the escaped ones (`--b\\67`, and the
+  hyphen-escaped `\\2d-bg`, `-\\2d bg`, which do not literally start with `--`)
+  are each parsed as a rule and caught only once the guard reads a rule's
+  prelude. All make the page set ambiguous, so the file -- the page colours
+  included -- stays byte-for-byte alone with no backup."""
+  from app.theme import migrate_retired_default_palette
+
+  for second in ("--bg", r"--b\67", r"\2d-bg", r"-\2d bg"):
+    css = _DARK_TEXT + ":root { " + second + ": {owner:yes}; }\n"
+    path = _write_theme(tmp_path, css)
+    assert migrate_retired_default_palette(str(tmp_path)) is False, second
+    assert path.read_text(encoding="utf-8") == css, second
+    assert list((tmp_path / "shared").glob("theme.css.bak-*")) == [], second
+    path.unlink()
+
+
+def test_a_genuine_default_migrates_beside_ordinary_rules_and_values(tmp_path):
+  """Control for the rule-prelude escaped-name guard: ordinary selectors (a
+  pseudo-class, an attribute selector), a nested at-rule, and brace/paren
+  values that carry NO escaped name must not be read as ambiguous -- the
+  genuine dark page default still moves to black, and only --bg changes."""
+  from app.theme import migrate_retired_default_palette
+
+  css = (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n  --surface-2: #212121;\n"
+         "  --mix: fn({a; b});\n  @media (min-width: 1px) { color-scheme: dark; }\n}\n"
+         ".btn:hover { color: red; }\na[data-x='y'] { color: blue; }\n")
+  path = _write_theme(tmp_path, css)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  assert path.read_text(encoding="utf-8") == css.replace(
+    "--bg: #0d0d0d", "--bg: #000000")
+
+
 def test_an_unescaped_duplicate_custom_name_still_migrates_the_genuine_default(tmp_path):
   """Control: a second custom property with an ordinary (unescaped) name that
   is NOT a retired base does not make the file ambiguous -- the genuine dark
@@ -964,6 +1024,122 @@ def test_a_genuine_default_still_migrates_beside_the_new_guards(tmp_path):
   assert migrate_retired_default_palette(str(tmp_path)) is True
   assert path.read_text(encoding="utf-8") == _SAVED_DARK.replace(
     "--bg: #0d0d0d", "--bg: #000000")
+
+
+# A `;`, `{`, `}`, `)` or `]` inside a value's (), [] or {} is value text, not
+# a declaration terminator or nested rule. The parser first tracked only brace
+# depth inside a custom property value (so `color-mix(in srgb, red; blue)` was
+# split at the inner `;`), then counted () and [] on a SEPARATE model from the
+# braces -- which desynced: a `{` opened inside `()` went untracked, so `fn({a)`
+# let the `)` "close" with the `{` still open and the rest of the file leaked
+# out as structure. The fix tracks (), [] and value {} on ONE matched stack.
+# These pin the parser contract and the migration's byte-safety on the
+# originally reported bracket/paren inputs, on the cross-kind desync, on
+# mismatched/stray/unbalanced delimiters, and on valid nested values, and
+# confirm a genuine default still migrates beside them.
+_DARK_HEAD = (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
+              "  --surface-2: #212121;\n")
+
+
+def test_a_semicolon_inside_parentheses_is_not_a_declaration_boundary():
+  """A `;` inside `()` stays in the value: the declaration is read whole and
+  the scanner resolves the one custom property, not two broken fragments."""
+  from app.theme import scan_root_declarations, _parse_css
+
+  css = (":root {\n  --bg: #0d0d0d;\n  --chip: color-mix(in srgb, red; blue);\n"
+         "  --list: var(--a, fn(1; 2));\n  --accent: #00ffff;\n}\n")
+  nodes, exact = _parse_css(css)
+  assert exact and [n.head for n in nodes] == [":root"]
+  assert scan_root_declarations(css) == {
+    "--bg": "#0d0d0d", "--chip": "color-mix(in srgb, red; blue)",
+    "--list": "var(--a, fn(1; 2))", "--accent": "#00ffff"}
+
+
+def test_a_semicolon_inside_brackets_is_not_a_declaration_boundary():
+  """The same guard covers `[]`, including `()`/`[]` nested together."""
+  from app.theme import scan_root_declarations, _parse_css
+
+  css = ":root { --bg: #ffffff; --sel: fn([a; b], (c; d)); --bar: 1px; }\n"
+  _nodes, exact = _parse_css(css)
+  assert exact
+  assert scan_root_declarations(css) == {
+    "--bg": "#ffffff", "--sel": "fn([a; b], (c; d))", "--bar": "1px"}
+
+
+def test_one_matched_stack_tracks_every_bracket_kind_together():
+  """A single matched stack across (), [] and value {}, not independent
+  per-kind models: a `{` opened inside `()` must close before that `)`. A
+  closer that does not match the innermost opener (`[a)` or `fn({a)`), a stray
+  closer (`fn(a))`), or any bracket left open makes the parse inexact, so the
+  ambiguous input is refused rather than split on a `;` that leaked past a
+  closer the other model never saw. Valid nested values and balanced selectors
+  stay exact."""
+  from app.theme import _parse_css
+
+  for bad in (":root { --x: [a); b]; --bg: #0d0d0d; }\n",   # ] vs ) mismatch
+              ":root { --x: (a; b]; }\n",                     # ) vs ] mismatch
+              ":root { --x: fn({a); --text: #ececec; }",      # { still open at )
+              ":root { --x: fn(a)) ; --bg: #000; }\n",        # stray closer
+              ":root { --x: fn(a; --bg: #0d0d0d; }\n"):       # unclosed (
+    assert _parse_css(bad)[1] is False, bad
+  for good in (":root { --x: fn({a; b}); --y: 1; }\n",        # {} nested in ()
+               ":root { --x: calc(fn[{a; b}]); --y: 1; }\n",  # all three nested
+               "a:not(.x) { color: red; }\n:root { --bg: #000; }\n",
+               "a[data-x='y'] { color: red; }\n:root { --bg: #000; }\n"):
+    assert _parse_css(good)[1] is True, good
+
+
+def test_a_parenthesised_semicolon_value_keeps_whole_while_a_default_migrates(tmp_path):
+  """Regression: the inner `;` of a function or bracket value must not be read
+  as a second `--bg` declaration -- a false duplicate that would hide the
+  genuine dark page default and skip the migration. The default still moves to
+  black and the parenthesised/bracketed value survives byte-for-byte."""
+  from app.theme import migrate_retired_default_palette
+
+  # A function value, a bracket value, and a {} block nested inside a function
+  # value (the cross-kind case) -- each kept byte-for-byte while --bg migrates.
+  for value in ("fn(a; --bg: #999999)", "fn([a; b], (c; d))", "fn({a; b}, [c; d])"):
+    css = _DARK_HEAD + f"  --note: {value};\n}}\n"
+    path = _write_theme(tmp_path, css)
+    assert migrate_retired_default_palette(str(tmp_path)) is True, value
+    assert path.read_text(encoding="utf-8") == css.replace(
+      "--bg: #0d0d0d", "--bg: #000000"), value
+    for p in (tmp_path / "shared").glob("theme.css.bak-*"):
+      p.unlink()
+    path.unlink()
+
+
+def test_a_palette_only_inside_a_value_or_malformed_css_never_migrates(tmp_path):
+  """Regression + no-backup: a retired palette that appears only inside a
+  function value is value text, and malformed delimiters are ambiguous -- both
+  leave the file byte-for-byte alone and write NO snapshot.
+
+  Two independent delimiter models desynced: a `{` opened inside `()` went
+  untracked, so `fn({a)` let the `)` close with the `{` still open and the
+  rest of the rule leaked out as real declarations -- `--text: #ececec` was
+  then rewritten to #f5f5f5 inside the owner's value, with a theme.css.bak-*
+  left behind. With one matched stack that value is unterminated (inexact), the
+  palette-in-value holds no declarations, and the mismatched/stray/unclosed
+  cases are inexact too, so the migration is a pure no-op."""
+  from app.theme import migrate_retired_default_palette
+
+  cases = (
+    # whole dark set only inside one function value: not a top-level default
+    ":root {\n  --wrap: fn(x; --bg: #0d0d0d; --surface: #171717;"
+    " --surface-2: #212121; );\n}\n",
+    # cross-kind desync: a `{` opened inside `()` that never closes before `)`
+    ":root { --bg: #0d0d0d; --surface: #171717; --surface-2: #212121; "
+    "--payload: fn({a); --text: #ececec; tail; }",
+    _DARK_HEAD + "  --x: [a); b];\n}\n",       # mismatched ] vs )
+    _DARK_HEAD + "  --x: fn(a)) ;\n}\n",        # stray closer
+    _DARK_HEAD + "  --x: fn(a; --bg: #000;\n}\n",  # unclosed (
+  )
+  for css in cases:
+    path = _write_theme(tmp_path, css)
+    assert migrate_retired_default_palette(str(tmp_path)) is False, css
+    assert path.read_text(encoding="utf-8") == css, css
+    assert list((tmp_path / "shared").glob("theme.css.bak-*")) == [], css
+    path.unlink()
 
 
 def test_migrate_theme_surface2_preserves_crlf_line_endings_byte_for_byte(tmp_path):

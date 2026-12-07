@@ -395,24 +395,35 @@ def _head_is_escaped_custom(head: str) -> bool:
 
   Only the name is inspected. The first `:` ends it; a head with no `:` is not
   a declaration (an `@import`/`@charset` statement), and an escape in the
-  value or a comment is never scanned."""
+  value or a comment is never scanned.
+
+  The head is checked whatever node shape the parser gave it: an escaped name
+  whose value starts with `{` (`--te\\78 t: {a}`) does not match the plain-name
+  value-brace regex, so the parser reads it as a RULE whose prelude is that
+  escaped `name:`. The ambiguity is the same -- the head is still a backslash
+  spelling of a custom property -- so a selector carrying a backslash before
+  its colon is conservatively treated as ambiguous too, rather than decoded."""
   colon = head.find(":")
   return colon >= 0 and "\\" in head[:colon]
 
 
 def _has_escaped_custom_name(nodes: "list[_CssNode]") -> bool:
-  """True when any declaration at any depth has an escape in its name. Decoding
-  the escape to learn which property it spells would be a CSS parser; instead
-  the migration treats the whole file as ambiguous -- an escaped `\\2d-bg`,
-  `-\\2d bg` or `--b\\67` could be a second declaration of a `--bg` the counts
-  show as unique -- and leaves it byte-for-byte alone."""
+  """True when any node's head -- at any depth, a declaration OR a rule's
+  prelude -- carries an escape before its `:`. Decoding the escape to learn
+  which property it spells would be a CSS parser; instead the migration treats
+  the whole file as ambiguous -- an escaped `\\2d-bg`, `-\\2d bg` or `--b\\67`
+  could be a second declaration of a `--bg` the counts show as unique -- and
+  leaves it byte-for-byte alone.
+
+  Every node's head is inspected, not only leaf declarations': an escaped name
+  with a `{`-value (`--te\\78 t: {owner:yes}`) is parsed as a rule, so a
+  leaf-only walk would miss that second spelling of a retired base."""
   pending = [nodes]
   while pending:
     for node in pending.pop():
-      if node.body is None:
-        if _head_is_escaped_custom(node.head):
-          return True
-      else:
+      if _head_is_escaped_custom(node.head):
+        return True
+      if node.body is not None:
         pending.append(node.body)
   return False
 
@@ -942,12 +953,24 @@ def _parse_css(css: str) -> tuple[list["_CssNode"], bool]:
   is dropped, a stray `}` ends a node of its own), which only the
   leading-statement reader relies on.  Text after the last `;` or `}` at a
   level is not a node.  A `{}` block in a custom property's value
-  (`--x: {a: b};`) belongs to that declaration, not a nested rule."""
+  (`--x: {a: b};`) belongs to that declaration, not a nested rule.  A `;`,
+  `{`, `}`, `)` or `]` inside a value's `()`, `[]` or `{}` -- a function,
+  attribute or block value such as `--x: color-mix(in srgb, red; blue)` or
+  `--x: fn({a; b})` -- is part of that value, never a declaration terminator
+  or nested rule.  All three bracket kinds are tracked on ONE matched stack
+  (ordinary stylesheet rule braces stay structural), so a `{` opened inside
+  `()` must close before that `)`: a closer that does not match the innermost
+  opener, a stray closer, or any bracket left open makes the parse inexact
+  (like an unclosed brace), so ambiguous input is skipped, not part-rewritten."""
   text, mask, ok = _lex_theme_css(css)
   levels: list[list[_CssNode]] = [[]]
   opened: list[tuple[str, int]] = []
   segment = 0
-  value_depth = 0  # brace depth inside a custom property's value
+  # Expected closers for the value delimiters currently open -- (), [] and a
+  # `{}` block in a custom property's value -- as one stack, so the kinds
+  # cannot desync (a `)` cannot close while a `{` is still open inside it).
+  value: list[str] = []
+  _closer = {"(": ")", "[": "]", "{": "}"}
 
   def head_at(end: int) -> tuple[str, int]:
     raw = text[segment:end]
@@ -955,11 +978,23 @@ def _parse_css(css: str) -> tuple[list["_CssNode"], bool]:
     return head, segment + len(raw) - len(raw.lstrip(_CSS_WS))
 
   for i, ch in enumerate(mask):
-    if value_depth:
-      value_depth += {"{": 1, "}": -1}.get(ch, 0)
+    if value:
+      if ch in "([{":
+        value.append(_closer[ch])
+      elif ch in ")]}":
+        if ch == value[-1]:
+          value.pop()
+        else:
+          ok = False  # mismatched closer: keep suppressing, but refuse the file
+      continue
+    if ch in "([":
+      value.append(_closer[ch])
+      continue
+    if ch in ")]":
+      ok = False  # stray closer with no matching opener
       continue
     if ch == "{" and _CUSTOM_VALUE_HEAD_RE.match(head_at(i)[0]):
-      value_depth = 1
+      value.append("}")
       continue
     if ch == "{":
       opened.append(head_at(i))
@@ -984,7 +1019,7 @@ def _parse_css(css: str) -> tuple[list["_CssNode"], bool]:
     else:
       continue
     segment = i + 1
-  return levels[0], ok and not opened and not value_depth
+  return levels[0], ok and not opened and not value
 
 
 def _declaration(node: "_CssNode") -> tuple[str, str] | None:
