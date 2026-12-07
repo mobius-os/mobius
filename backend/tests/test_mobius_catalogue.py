@@ -71,8 +71,26 @@ def test_one_snapshot_updates_runtime_picker_without_replacing_removed_id(discov
   assert runtime['context_window'] == 200000
   assert runtime['input_modalities'] == ['text', 'image']
   assert runtime['default_reasoning_level'] == 'low'
+  assert providers._fallback_models('mobius')[0]['default_effort'] == 'low'
   assert runtime['supports_search_tool'] is True
   assert providers._fallback_models('mobius')[0]['context_window'] == 180000
+
+
+@pytest.mark.parametrize('levels', [
+  ['low', 'high', 'max'], ['none', 'low', 'high', 'max'],
+])
+def test_declared_efforts_reach_picker_and_runtime_without_aliasing(discovery, tmp_path, levels):
+  from app.schemas import ModelEntry
+  provider, state = discovery
+  state['catalogue']['data'][0].update(effort_levels=levels, default_effort='low')
+  provider._refresh_catalogue(str(tmp_path))
+  entry = providers._fallback_models('mobius')[0]
+  assert ModelEntry.model_validate(entry).model_dump()['default_effort'] == 'low'
+  assert entry['effort_levels'] == levels
+  provider.build_env({}, str(tmp_path))
+  runtime = json.loads((tmp_path / 'cli-auth/mobius/catalog.json').read_text())['models'][0]
+  assert [row['effort'] for row in runtime['supported_reasoning_levels']] == levels
+  assert runtime['default_reasoning_level'] == 'low'
 
 
 def test_removed_model_does_not_inherit_service_default_or_rewrite_saved_choice(discovery, tmp_path):
