@@ -132,7 +132,9 @@ def test_runner_update_command_pins_the_selected_mobius_instance():
   )
 
 
-def test_windows_machine_gets_a_powershell_install_and_update(client, auth):
+def test_windows_machine_gets_a_powershell_install_and_update(
+  client, auth, monkeypatch,
+):
   created = client.post(
     "/api/connect/hosts", headers=auth, json={"name": "Desktop"},
   )
@@ -153,24 +155,35 @@ def test_windows_machine_gets_a_powershell_install_and_update(client, auth):
   assert "/api/connect/runner" in body
   assert "--pair $code --url $base --install" in body
   # It runs inside the owner's own PowerShell session: `exit` would close it.
-  assert "exit" not in body.lower()
+  assert not any(
+    line.strip().lower().startswith("exit") for line in body.splitlines()
+  )
   assert client.get("/api/connect/w/nope").status_code == 404
 
   update = connect_routes._update_command("https://railway.example", "Windows 11")
   # The app runs it through cmd.exe and the owner may paste it into
-  # PowerShell: one encoded command, with nothing either shell would reparse.
-  prefix = "powershell -NoProfile -NonInteractive -EncodedCommand "
-  assert update.startswith(prefix)
-  assert " " not in update[len(prefix):]
-  update = base64.b64decode(update[len(prefix):]).decode("utf-16-le")
+  # PowerShell: one readable form that neither shell reparses.
+  assert update == (
+    "powershell -NoProfile -NonInteractive -Command "
+    "\"irm 'https://railway.example/api/connect/windows-update' | iex\""
+  )
+  monkeypatch.setattr(connect_routes, "_base_url", lambda: "https://railway.example")
+  served = client.get("/api/connect/windows-update")
+  assert served.status_code == 200
+  update = served.text
   assert "| python3" not in update
-  assert "--url 'https://railway.example' --install" in update
+  assert "--url $base --install" in update
+  assert "$base = 'https://railway.example'" in update
   # A failed or partial download must stop the update, never run a truncated
   # or stale runner left in a shared temporary path.
   assert "$ErrorActionPreference = 'Stop'" in update
   assert "Invoke-WebRequest" in update and "curl.exe" not in update
   assert "NewGuid()" in update and "finally" in update
   assert update.index("Invoke-WebRequest") < update.index("--install")
+  # It runs in its own PowerShell process, so it reports the installer's
+  # result rather than the cleanup's: a failed update must not look fine.
+  assert update.count("$status = $LASTEXITCODE") == 2
+  assert update.rstrip().endswith("exit $status\n}")
   assert connect_routes._update_command("https://railway.example", "Linux 6.1") == (
     connect_routes._update_command("https://railway.example")
   )

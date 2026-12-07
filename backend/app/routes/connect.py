@@ -53,7 +53,6 @@ in a hidden queue. Capabilities, not release numbers, decide this.
 from __future__ import annotations
 
 import asyncio
-import base64
 import io
 import logging
 import math
@@ -850,23 +849,12 @@ def _update_command(base: str, platform: str | None = None) -> str:
   # supply a different (older) release. The command runs in the machine's own
   # shell, so a Windows machine gets the PowerShell form.
   if _is_windows_platform(platform):
-    # Same shape as the pairing bootstrap: a failed or partial download stops
-    # the command instead of running a truncated or stale runner. The Connect
-    # app runs this through the runner's plain command path, which is cmd.exe
-    # on Windows, while the owner may paste it into PowerShell. An encoded
-    # PowerShell command runs identically from both, with no quoting to differ.
-    script = (
-      "& { $ErrorActionPreference = 'Stop'; "
-      "$r = Join-Path ([IO.Path]::GetTempPath()) "
-      "('mobius-connect-' + [guid]::NewGuid().ToString('N') + '.py'); "
-      f"try {{ Invoke-WebRequest -UseBasicParsing -Uri '{_powershell_literal(base)}/api/connect/runner' -OutFile $r; "
-      "if (Get-Command py -ErrorAction SilentlyContinue) "
-      f"{{ & py -3 $r --url '{_powershell_literal(base)}' --install }} "
-      f"else {{ & python $r --url '{_powershell_literal(base)}' --install }} }} "
-      "finally { Remove-Item -Force -ErrorAction SilentlyContinue $r } }"
-    )
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    return f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
+    # The Connect app runs this through the runner's plain command path,
+    # which is cmd.exe on Windows, while the owner may paste it into
+    # PowerShell. This one form reads the same in both: nothing in the
+    # double-quoted argument is special to either shell.
+    url = _powershell_literal(f"{base}/api/connect/windows-update")
+    return f"powershell -NoProfile -NonInteractive -Command \"irm '{url}' | iex\""
   return (
     f'curl -fsSL "{base}/api/connect/runner" '
     f'| python3 - --url "{base}" --install'
@@ -1658,32 +1646,49 @@ python3 "$runner" --pair "$code" --url "$base" --install
 """
 
 
-# The Windows twin of the POSIX bootstrap, served for `irm .../w/<code> | iex`.
-# It runs inside the owner's own PowerShell session, so it never calls `exit`
-# (that would close their window) and keeps its variables in a script block.
-_WINDOWS_INSTALL_SCRIPT_TEMPLATE = """\
-# Mobius Connect installer for Windows -- pairs this machine and installs the
-# background runner. It only makes outbound HTTPS requests and runs commands
-# as you.
-& {{
+# The Windows twin of the POSIX bootstrap. Pairing (`irm .../w/<code> | iex`)
+# runs inside the owner's own PowerShell session, so that script never calls
+# `exit`, which would close their window; it keeps its variables in a script
+# block. The update script runs in its own `powershell -Command` process and
+# exits with the installer's status, so a failed update is reported as one.
+_WINDOWS_RUNNER_SCRIPT_TEMPLATE = """\
+# Mobius Connect for Windows: {purpose}.
+# It only makes outbound HTTPS requests and runs commands as you.
+& {{{{
   $ErrorActionPreference = 'Stop'
-  $base = '{base}'
-  $code = '{code}'
+  $base = '{{base}}'
+{setup}  $status = 1
   $runner = Join-Path ([IO.Path]::GetTempPath()) ('mobius-connect-' + [guid]::NewGuid().ToString('N') + '.py')
-  try {{
+  try {{{{
     Invoke-WebRequest -UseBasicParsing -Uri "$base/api/connect/runner" -OutFile $runner
-    if (Get-Command py -ErrorAction SilentlyContinue) {{
-      & py -3 $runner --pair $code --url $base --install
-    }} elseif (Get-Command python -ErrorAction SilentlyContinue) {{
-      & python $runner --pair $code --url $base --install
-    }} else {{
+    if (Get-Command py -ErrorAction SilentlyContinue) {{{{
+      & py -3 $runner {args}
+      $status = $LASTEXITCODE
+    }}}} elseif (Get-Command python -ErrorAction SilentlyContinue) {{{{
+      & python $runner {args}
+      $status = $LASTEXITCODE
+    }}}} else {{{{
       Write-Host 'Connect needs Python 3. Install it from https://www.python.org/downloads/ and run this command again.'
-    }}
-  }} finally {{
+    }}}}
+  }}}} finally {{{{
     Remove-Item -Force -ErrorAction SilentlyContinue $runner
-  }}
-}}
+  }}}}
+{finish}}}}}
 """
+
+_WINDOWS_INSTALL_SCRIPT_TEMPLATE = _WINDOWS_RUNNER_SCRIPT_TEMPLATE.format(
+  purpose="pairs this machine and installs the background runner",
+  setup="  $code = '{code}'\n",
+  args="--pair $code --url $base --install",
+  finish="",
+)
+
+_WINDOWS_UPDATE_SCRIPT_TEMPLATE = _WINDOWS_RUNNER_SCRIPT_TEMPLATE.format(
+  purpose="updates the background runner",
+  setup="",
+  args="--url $base --install",
+  finish="  exit $status\n",
+)
 
 
 def _powershell_literal(value: str) -> str:
@@ -1699,6 +1704,15 @@ async def windows_install_script(code: str) -> PlainTextResponse:
     raise HTTPException(status_code=404, detail="Unknown pairing code.")
   script = _WINDOWS_INSTALL_SCRIPT_TEMPLATE.format(
     base=_powershell_literal(_base_url()), code=normalized,
+  )
+  return PlainTextResponse(script, media_type="text/plain")
+
+
+@router.get("/windows-update")
+async def windows_update_script() -> PlainTextResponse:
+  """Serve the PowerShell runner update run by a Windows `update_command`."""
+  script = _WINDOWS_UPDATE_SCRIPT_TEMPLATE.format(
+    base=_powershell_literal(_base_url()),
   )
   return PlainTextResponse(script, media_type="text/plain")
 
