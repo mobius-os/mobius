@@ -475,6 +475,69 @@ test('Space scrolls on a link but activates on a button, while editing moves not
   })
 })
 
+test('navigation keys in a focused field move the caret, not the reader scroll', () => {
+  // In a QuestionCard textarea (or any field/contenteditable) ArrowUp moves
+  // the caret and never scrolls the transcript; the same holds for ArrowDown,
+  // Home/End and Page. Counting such a key as reader scrolling opened a
+  // gesture window, so a position repair right after it moved the hidden rows
+  // (the Goal rail, helpers, waits). The editor owns the key first.
+  const field = { tagName: 'TEXTAREA' }
+  const editable = { isContentEditable: true }
+  for (const target of [field, editable]) {
+    for (const key of ['ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']) {
+      withWindow(({ flush, advance }) => {
+        const foot = fakeEl()
+        const layer = fakeEl()
+        const scroller = fakeScroller({ scrollTop: BOTTOM })
+        renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+        scroller.emit('wheel')
+        scroller.move(BOTTOM - 100)
+        flush()
+        assert.equal(foot.v('--foot-hide'), '100px')
+        // The wheel window has lapsed: only a fresh reader gesture could move
+        // the rows, and a caret key is not one.
+        advance(READER_SCROLL_WINDOW_MS + 1)
+        scroller.emit('keydown', { key, target })
+        scroller.move(BOTTOM - 60)
+        flush()
+        assert.equal(foot.v('--foot-hide'), '100px', `${key} in a field is caret motion, not scrolling`)
+      })
+    }
+  }
+
+  // A caret key neither opens a window nor cancels one, so wheel momentum
+  // already in flight still counts (unlike a control activation, which cancels
+  // it). It leaves any gesture window exactly as it is.
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    advance(100)
+    scroller.emit('keydown', { key: 'ArrowUp', target: field })
+    scroller.move(BOTTOM - 130)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '130px', 'a caret key leaves the live gesture window as it is')
+  })
+
+  // Outside an editor a navigation key still scrolls the transcript: on a
+  // focused link (or any element that does not consume it) ArrowUp is native
+  // reader scrolling and the rows follow it.
+  withWindow(({ flush }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('keydown', { key: 'ArrowUp', target: { tagName: 'A', href: '#' } })
+    scroller.move(BOTTOM - 40)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '40px', 'a navigation key on a focused link is native scrolling')
+  })
+})
+
 test('with no transcript the rows show and nothing listens', () => {
   withWindow(() => {
     const foot = fakeEl()

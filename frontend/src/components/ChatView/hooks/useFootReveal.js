@@ -22,7 +22,8 @@
      the conversation's end. While following they stay as they are, so a
      streamed reply running a frame ahead of the follow never moves them.
    - Only the reader's own scrolling moves them. A scroll counts as the
-     reader's while a wheel, scroll key, touch or scrollbar drag is in
+     reader's while a wheel, a scroll key the browser spends on the
+     transcript, touch or scrollbar drag is in
      progress or happened within READER_SCROLL_WINDOW_MS, and each such
      scroll extends the window so momentum after a lift still counts. Space
      or Shift+Space that the browser spends scrolling the reader (focus on a
@@ -219,16 +220,18 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
       else if (event.type === 'touchmove') dragged = true
       if (dragged) noteInput()
     }
-    // The scroll keys always scroll the transcript. For Space and Enter it
-    // depends on focus: typing into a field edits (leave the window as is);
-    // a control fires a click and the browser does not scroll (cancel the
-    // window, as a position repair may follow); otherwise Space (and
-    // Shift+Space) scrolls the reader, e.g. on a focused link or the
-    // scroller itself. Enter never scrolls.
+    // A field or contenteditable owns its keys first: a navigation key (an
+    // arrow, Home/End, Page) moves the caret and Space/Enter types, so none
+    // scroll the transcript or activate a control — leave any gesture window
+    // as it is. Outside an editor the scroll keys scroll the transcript. For
+    // Space and Enter it then depends on focus: a control fires a click and
+    // the browser does not scroll (cancel the window, as a position repair
+    // may follow); otherwise Space (and Shift+Space) scrolls the reader, e.g.
+    // on a focused link or the scroller itself. Enter never scrolls.
     const noteKey = (event) => {
+      if (editsText(event.target)) return
       if (SCROLL_KEYS.has(event.key)) { noteInput(); return }
       if (event.key !== ' ' && event.key !== 'Enter') return
-      if (editsText(event.target)) return
       if (event.key === 'Enter' || activatesOnSpace(event.target)) cancelInput()
       else noteInput()
     }
