@@ -1378,8 +1378,13 @@ def _ensure_core_vars(css: str) -> str:
   lead = _leading_statements(_parse_css(owner)[0])
   prelude_end = lead[-1].end if lead else 0
   charset_end = lead[0].end if lead and lead[0].head[:8].lower() == "@charset" else 0
-  return (owner[:charset_end] + f"@layer {DEFAULTS_LAYER};\n" + owner[charset_end:prelude_end]
-          + block + owner[prelude_end:])
+  # A UTF-8 signature is only a signature at byte zero. Keep it ahead of our
+  # generated prefix; placing @layer before it turns the owner's first :root
+  # into a nonmatching FEFF-prefixed selector in the browser. The disk CSS and
+  # all non-leading FEFF characters remain untouched.
+  prefix_end = max(charset_end, 1 if owner.startswith("\ufeff") else 0)
+  return (owner[:prefix_end] + f"@layer {DEFAULTS_LAYER};\n" + owner[prefix_end:prelude_end]
+          + block + owner[max(prelude_end, prefix_end):])
 
 
 def _theme_bg(effective_css: str) -> str:

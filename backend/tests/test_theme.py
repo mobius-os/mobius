@@ -1231,6 +1231,79 @@ def test_combined_startup_migrates_leading_utf8_bom_and_restores_exact_snapshot(
   assert {p.name: p.read_bytes() for p in shared.glob("theme.css.bak-*")} == backups
 
 
+def test_bom_migration_serves_owner_accent_and_toggle_in_chromium(tmp_path, monkeypatch):
+  """The disk signature must stay at the start of generated CSS as well as
+  surviving both boot migrations. Assert the browser's cascade, not a string
+  match: an interior FEFF turns :root into a nonmatching selector."""
+  import json
+  import logging
+  import shutil
+  import subprocess
+  import types
+
+  from app.startup import _migrate_saved_theme
+  from app.theme import load_effective_theme, set_theme_mode
+
+  chromium = os.environ.get("CHROMIUM_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
+  if not chromium:
+    pytest.skip("Chromium unavailable (set CHROMIUM_BIN to run computed-style regression)")
+
+  shared = tmp_path / "shared"
+  shared.mkdir()
+  path = shared / "theme.css"
+  original = ("\ufeff:root {\r\n  --bg: #0d0d0d;\r\n  --surface: #171717;\r\n"
+              "  --surface2: #212121;\r\n  --text: #ececec;\r\n"
+              "  --accent: #ff00aa;\r\n}\r\n"
+              ".badge { content: '\ufeff'; }\r\n")
+  path.write_bytes(original.encode("utf-8"))
+  seconds = iter((1000, 1001, 1002, 1003))
+  monkeypatch.setattr("app.theme.time", types.SimpleNamespace(time=lambda: next(seconds)))
+  context = types.SimpleNamespace(
+    settings=types.SimpleNamespace(data_dir=str(tmp_path)),
+    logger=logging.getLogger("test_bom_browser_migration"),
+  )
+  _migrate_saved_theme(context)
+  expected = (original.replace("--surface2", "--surface-2")
+              .replace("--bg: #0d0d0d", "--bg: #000000")
+              .replace("--text: #ececec", "--text: #f5f5f5"))
+  assert path.read_bytes() == expected.encode("utf-8")
+  assert (shared / "theme.css.bak-1000").read_bytes() == original.encode("utf-8")
+  assert (shared / "theme.css.bak-1001").read_bytes() == original.replace(
+    "--surface2", "--surface-2").encode("utf-8")
+
+  def computed():
+    css = load_effective_theme(str(tmp_path)).css
+    assert css.startswith("\ufeff")
+    assert css.count("\ufeff") == 2  # signature + owner's interior string
+    served = tmp_path / "served.css"
+    served.write_bytes(css.encode("utf-8"))
+    page = tmp_path / "computed.html"
+    page.write_text(
+      "<!doctype html><meta charset=utf-8><link rel=stylesheet href=served.css>"
+      "<script>document.addEventListener('DOMContentLoaded',()=>{"
+      "let s=getComputedStyle(document.documentElement);"
+      "document.body.textContent=JSON.stringify({accent:s.getPropertyValue('--accent').trim(),"
+      "bg:s.getPropertyValue('--bg').trim(),scheme:s.colorScheme})"
+      "})</script><body></body>", encoding="utf-8")
+    result = subprocess.run(
+      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
+       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
+      capture_output=True, text=True, timeout=30, check=True,
+    )
+    match = re.search(r"<body>(\{.*?\})</body>", result.stdout)
+    assert match, result.stdout
+    return json.loads(match.group(1))
+
+  assert computed() == {"accent": "#ff00aa", "bg": "#000000", "scheme": "normal"}
+  assert set_theme_mode(str(tmp_path), "light") is True
+  assert (shared / "theme.css.bak-1002").read_bytes() == expected.encode("utf-8")
+  assert path.read_bytes().count(b"\xef\xbb\xbf") == 2
+  assert computed() == {"accent": "#ff00aa", "bg": "#ffffff", "scheme": "light"}
+  assert set_theme_mode(str(tmp_path), "dark") is True
+  assert path.read_bytes().count(b"\xef\xbb\xbf") == 2
+  assert computed() == {"accent": "#ff00aa", "bg": "#000000", "scheme": "dark"}
+
+
 def test_interior_feff_is_not_treated_as_a_file_signature(tmp_path):
   from app.theme import migrate_retired_default_palette
 
