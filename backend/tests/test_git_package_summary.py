@@ -168,7 +168,7 @@ def test_real_update_route_streams_source_or_rereads_exact_legacy_commit(
   })
 
   from app.routes import apps as apps_routes
-  async def fetched(repo, url):
+  async def fetched(repo, url, source_identity):
     return commit
   monkeypatch.setattr(apps_routes, '_fetch_update_commit', fetched)
   original_reader = install.read_git_install_candidate

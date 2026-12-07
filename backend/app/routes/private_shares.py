@@ -598,8 +598,10 @@ async def invite_person(
       added = await github.call(
         # Shares live on the sharer's personal account, where GitHub gives
         # every collaborator write access and refuses any narrower permission
-        # (422 "Cannot assign ... permission of read"). The Store says so, and
-        # the next Send update replaces anything an invitee pushed.
+        # (422 "Cannot assign ... permission of read"). An invitee's push never
+        # reaches anyone: installs and updates take only a head the sharer
+        # pushed (``private_shares.confirm_sharer_pushed``), and the next Send
+        # update replaces it.
         "PUT", f"{path}/collaborators/{quote(login, safe='')}",
         allow=(404, 422),
       )
@@ -760,7 +762,8 @@ async def accept_private_invite(
   """Accept one app invitation; the Store then previews and installs it.
 
   ``manifest_url`` is the root manifest on the repository's default branch,
-  which install and update checks now read signed in as the owner.
+  which install and update checks read signed in as the owner, taking only a
+  head the sharer pushed.
   """
   token, _state = _private_access_token()
   async with _session(token) as client:

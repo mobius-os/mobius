@@ -1353,15 +1353,31 @@ async def _start_conflict_resolver_turn(
   )
 
 
-async def _fetch_update_commit(repo: Path, manifest_url: str) -> str:
-  """Fetch one Git candidate before any lock; Store updates have no HTTP path."""
+async def _fetch_update_commit(
+  repo: Path, manifest_url: str, source_identity: str | None,
+) -> str:
+  """Fetch one Git candidate before any lock; Store updates have no HTTP path.
+
+  An app installed from someone's private share takes only a new head the
+  sharer pushed: anyone they invited can write to that repository. Otherwise
+  this raises ``private_shares.UnconfirmedSharedSource``. The head already
+  installed needs no confirmation.
+  """
   from app import install
 
   repo_ref = install._derive_repo_ref(manifest_url)
   if repo_ref is None:
     raise ValueError("app has no root Git update source")
   origin, ref = repo_ref
-  return await install.fetch_app_commit(repo, ref, expected_origin=origin)
+  commit = await install.fetch_app_commit(repo, ref, expected_origin=origin)
+  if commit == await asyncio.to_thread(app_git.head_sha, repo, app_git.UPSTREAM_BRANCH):
+    return commit
+  shared = await asyncio.to_thread(
+    private_shares.received_for_source, manifest_url, source_identity,
+  )
+  if shared is not None:
+    await private_shares.confirm_sharer_pushed(shared, ref, commit)
+  return commit
 
 
 # Update discovery's reuse window. The Store checks every installed app on
@@ -1373,7 +1389,9 @@ _DISCOVERY_FETCH_REUSE_SECONDS = 300.0
 _discovered_commits: dict[tuple[str, str, str], tuple[float, str]] = {}
 
 
-async def _discover_update_commit(repo: Path, manifest_url: str) -> str:
+async def _discover_update_commit(
+  repo: Path, manifest_url: str, source_identity: str | None,
+) -> str:
   """The upstream candidate for update-check, fetched at most once per window.
 
   The key includes the recorded ``upstream`` commit, so an install, update
@@ -1388,7 +1406,7 @@ async def _discover_update_commit(repo: Path, manifest_url: str) -> str:
   reusable = _discovered_commits.get(key)
   if reusable is not None and now - reusable[0] < _DISCOVERY_FETCH_REUSE_SECONDS:
     return reusable[1]
-  commit = await _fetch_update_commit(repo, manifest_url)
+  commit = await _fetch_update_commit(repo, manifest_url, source_identity)
   for stale in [
     k for k, (fetched_at, _) in _discovered_commits.items()
     if now - fetched_at >= _DISCOVERY_FETCH_REUSE_SECONDS
@@ -1542,6 +1560,16 @@ def _update_candidate_rejection(
     ),
   }
 
+
+# An invitee's push to a private share is not the sharer's version
+# (``private_shares.confirm_sharer_pushed``).
+_SHARED_UPDATE_UNCONFIRMED = {
+  "code": "shared_update_unconfirmed",
+  "message": (
+    "The latest version of this shared app was not sent by the person who "
+    "shared it, so it is not offered as an update until they send one."
+  ),
+}
 
 # Discovery reads a candidate only from the app's own Git origin, so a Store
 # listing at another repository is reported, not fetched. Install follows a
@@ -1698,9 +1726,15 @@ async def update_check(
     installed_manifest_url, manifest_url,
   )
   try:
-    commit = await _discover_update_commit(repo, fetch_manifest_url)
+    commit = await _discover_update_commit(
+      repo, fetch_manifest_url, installed_source_identity,
+    )
   except git_transfers.OriginMismatch:
     return _unknown(dict(_REPOSITORY_MOVED))
+  except private_shares.UnconfirmedSharedSource:
+    # Someone the sharer invited moved the branch: not an update until the
+    # sharer sends one.
+    return _unknown()
   except app_git.GitTransferFailed as exc:
     # GitHub refusing a privately shared app's source means the sharer took
     # the owner's access away, not that the network failed.
@@ -1866,9 +1900,13 @@ async def update_candidate_preview(
     installed_manifest_url, manifest_url,
   )
   try:
-    commit = await _fetch_update_commit(repo, fetch_manifest_url)
+    commit = await _fetch_update_commit(
+      repo, fetch_manifest_url, installed_source_identity,
+    )
   except git_transfers.OriginMismatch:
     raise HTTPException(409, detail=dict(_REPOSITORY_MOVED)) from None
+  except private_shares.UnconfirmedSharedSource:
+    raise HTTPException(409, detail=dict(_SHARED_UPDATE_UNCONFIRMED)) from None
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
     raise install.git_source_error(
       "The installed version was left unchanged.",

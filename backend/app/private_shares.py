@@ -11,6 +11,10 @@ GitHub cannot answer:
   ``private-shares/received``, so an installed shared app can say who it came
   from and tell lost access apart from a network failure.
 
+GitHub gives every collaborator on a personal repository write access, so an
+invitee could push to a share. An app installed from a share therefore takes
+only a branch head the sharer pushed (``confirm_sharer_pushed``).
+
 An invitee recognises an app invitation before they can read the repository
 by its description, which starts with ``DESCRIPTION_PREFIX``.
 """
@@ -24,8 +28,13 @@ import logging
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import quote
 
+import httpx
+
+from app import github_auth
 from app.config import get_settings
+from app.github_app_source import github_api_client
 from app.manifest_identity import parse_root_manifest, requested_manifest_source
 from app.storage_io import atomic_write
 
@@ -378,3 +387,56 @@ def received_for_source(
     (record for record in candidates if record.repository.casefold() == wanted),
     None,
   )
+
+
+# --- Sharer-pushed heads (invitee) --------------------------------------------
+
+
+class UnconfirmedSharedSource(Exception):
+  """GitHub does not confirm that the sharer pushed a shared app's branch head.
+
+  Someone else the sharer invited may have pushed it, or GitHub could not be
+  asked. Either way it is not the sharer's version, so it is neither offered
+  as an update nor installed.
+  """
+
+
+async def confirm_sharer_pushed(record: ReceivedRecord, ref: str, commit: str) -> None:
+  """Raise ``UnconfirmedSharedSource`` unless the sharer pushed ``commit`` to ``ref``.
+
+  GitHub's activity log records who moved each branch, whatever a commit's
+  author fields claim. The branch's latest change must have set it to
+  ``commit``, and its actor must be the repository's owner. Comparing account
+  ids, not logins, keeps a renamed account or repository working.
+  """
+  token = github_auth.get_token()
+  if not token:
+    raise UnconfirmedSharedSource("GitHub is not connected.")
+  branch = ref if ref.startswith("refs/") else f"refs/heads/{ref}"
+  try:
+    async with github_api_client(token, timeout=20) as github:
+      repository = await github.get(f"/repositories/{record.repository_id}")
+      repository.raise_for_status()
+      details = repository.json()
+      full_name = str(details.get("full_name") or "")
+      owner_id = (details.get("owner") or {}).get("id")
+      if not REPOSITORY.fullmatch(full_name) or not isinstance(owner_id, int):
+        raise UnconfirmedSharedSource("GitHub did not describe the repository.")
+      activity = await github.get(
+        f"/repos/{quote(full_name, safe='/')}/activity",
+        params={"ref": branch, "direction": "desc", "per_page": 1},
+      )
+      activity.raise_for_status()
+      latest = activity.json()
+  except (httpx.HTTPError, ValueError, AttributeError) as exc:
+    raise UnconfirmedSharedSource("GitHub could not confirm who pushed it.") from exc
+  entry = latest[0] if isinstance(latest, list) and latest else None
+  actor = entry.get("actor") if isinstance(entry, dict) else None
+  if (
+    not isinstance(actor, dict)
+    or actor.get("id") != owner_id
+    or str(entry.get("after") or "").lower() != commit.lower()
+  ):
+    raise UnconfirmedSharedSource(
+      "The sharer did not push this version of the shared app.",
+    )

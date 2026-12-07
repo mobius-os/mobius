@@ -59,6 +59,7 @@ from app import (
   icon_assets,
   managed_paths,
   models,
+  private_shares,
   settled,
 )
 from app import app_consent, app_cron
@@ -2525,12 +2526,36 @@ async def prepare_package(
       retry_hint="Retry when its source is available.",
     ) from exc
   try:
+    await _require_sharer_pushed(manifest_url, repo_ref[1], staged.sha)
     return PreparedPackage(
       await _staged_clone_candidate(manifest_url, staged, db=db), staged,
     )
   except BaseException:
     await asyncio.to_thread(discard_staged, staged)
     raise
+
+
+async def _require_sharer_pushed(manifest_url: str, ref: str, commit: str) -> None:
+  """Install a privately shared app only at a head its sharer pushed.
+
+  Everyone a share invites can write to its repository, so a head someone
+  else pushed is not the sharer's version (``private_shares``).
+  """
+  shared = await asyncio.to_thread(
+    private_shares.received_for_source, manifest_url, None,
+  )
+  if shared is None:
+    return
+  try:
+    await private_shares.confirm_sharer_pushed(shared, ref, commit)
+  except private_shares.UnconfirmedSharedSource as exc:
+    raise HTTPException(409, detail={
+      "code": "shared_install_unconfirmed",
+      "message": (
+        "The latest version of this shared app was not sent by the person "
+        "who shared it. Nothing was installed; ask them to send an update."
+      ),
+    }) from exc
 
 
 def _read_staged_manifest(staged: app_git.Staged) -> dict | None:

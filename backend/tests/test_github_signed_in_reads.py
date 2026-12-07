@@ -388,3 +388,186 @@ def test_update_check_says_when_a_shared_apps_access_was_removed(
   assert response.status_code == 200, response.text
   assert response.json()["update_available"] is None
   assert response.json()["source_access"] == ("removed" if received else None)
+
+
+# --- Only the sharer's pushes reach the people they invited --------------------
+
+SHARER_ID = 7
+SHARED = "sharer/mobius-pocket-list"
+SENT = "c" * 40
+
+
+@pytest.fixture
+def github_activity(signed_in, monkeypatch):
+  """GitHub's repository and activity answers; set ``latest`` to the branch's last change."""
+  state = {
+    "latest": {"actor": {"login": "sharer", "id": SHARER_ID}, "after": SENT},
+    "status": 200,
+    "seen": [],
+  }
+
+  def handle(request: httpx.Request) -> httpx.Response:
+    state["seen"].append(request)
+    if state["status"] != 200:
+      return httpx.Response(state["status"], json={"message": "Unavailable"})
+    if request.url.path == "/repositories/77":
+      # Renamed since the invitation: the owner id still matches.
+      return httpx.Response(200, json={
+        "full_name": "Sharer-Renamed/mobius-pocket-list",
+        "owner": {"login": "Sharer-Renamed", "id": SHARER_ID},
+      })
+    if request.url.path == "/repos/Sharer-Renamed/mobius-pocket-list/activity":
+      return httpx.Response(200, json=[state["latest"]] if state["latest"] else [])
+    return httpx.Response(404, json={"message": "Not Found"})
+
+  def client(token, *, timeout=30):
+    assert token == TOKEN
+    return httpx.AsyncClient(
+      base_url="https://api.github.com", transport=httpx.MockTransport(handle),
+    )
+
+  monkeypatch.setattr(private_shares, "github_api_client", client)
+  shutil.rmtree(private_shares._root(), ignore_errors=True)
+  private_shares.write_received(private_shares.new_received(
+    repository=SHARED, repository_id=77, from_login="sharer", from_avatar_url="",
+  ))
+  yield state
+  shutil.rmtree(private_shares._root(), ignore_errors=True)
+
+
+def _received() -> private_shares.ReceivedRecord:
+  return private_shares.find_received(SHARED)
+
+
+def test_a_head_the_sharer_pushed_is_confirmed_from_githubs_activity_log(github_activity):
+  asyncio.run(private_shares.confirm_sharer_pushed(_received(), "main", SENT))
+
+  assert github_activity["seen"][-1].url.params["ref"] == "refs/heads/main"
+
+
+@pytest.mark.parametrize("latest", [
+  # An invitee pushed it, whatever its commit claims about its author.
+  {"actor": {"login": "friend", "id": 8}, "after": SENT},
+  # The sharer's push is not the branch's latest change.
+  {"actor": {"login": "sharer", "id": SHARER_ID}, "after": "d" * 40},
+  # A login alone is not the owner: someone could take a released name.
+  {"actor": {"login": "Sharer-Renamed", "id": 99}, "after": SENT},
+  {"actor": None, "after": SENT},
+  None,
+])
+def test_a_head_the_sharer_did_not_push_is_not_confirmed(github_activity, latest):
+  github_activity["latest"] = latest
+  with pytest.raises(private_shares.UnconfirmedSharedSource):
+    asyncio.run(private_shares.confirm_sharer_pushed(_received(), "main", SENT))
+
+
+def test_an_unanswered_github_confirms_nothing(github_activity):
+  github_activity["status"] = 502
+  with pytest.raises(private_shares.UnconfirmedSharedSource):
+    asyncio.run(private_shares.confirm_sharer_pushed(_received(), "main", SENT))
+
+
+def _upstream_repo(tmp_path) -> tuple:
+  """An installed app's checkout with its recorded ``upstream`` commit."""
+  repo = tmp_path / "checkout"
+  repo.mkdir()
+  for args in (
+    ("init", "-q", "-b", "main"),
+    ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one"),
+    ("branch", app_git.UPSTREAM_BRANCH),
+  ):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+  return repo, app_git.head_sha(repo, app_git.UPSTREAM_BRANCH)
+
+
+def _fetched(monkeypatch, commit: str = SENT) -> None:
+  async def fetch(_repo, _ref, *, expected_origin=None):
+    return commit
+
+  monkeypatch.setattr(install, "fetch_app_commit", fetch)
+
+
+@pytest.mark.parametrize("pusher", ["sharer", "invitee"])
+def test_a_shared_apps_update_source_is_only_what_the_sharer_pushed(
+  github_activity, monkeypatch, tmp_path, pusher,
+):
+  from app.routes import apps
+
+  _fetched(monkeypatch)
+  if pusher == "invitee":
+    github_activity["latest"] = {"actor": {"login": "friend", "id": 8}, "after": SENT}
+  repo, _ = _upstream_repo(tmp_path)
+  fetch = apps._fetch_update_commit(
+    repo, f"https://raw.githubusercontent.com/{SHARED}/main/mobius.json", None,
+  )
+
+  if pusher == "sharer":
+    assert asyncio.run(fetch) == SENT
+  else:
+    with pytest.raises(private_shares.UnconfirmedSharedSource):
+      asyncio.run(fetch)
+
+
+def test_other_apps_update_sources_never_ask_who_pushed(github_activity, monkeypatch, tmp_path):
+  from app.routes import apps
+
+  _fetched(monkeypatch)
+  repo, _ = _upstream_repo(tmp_path)
+  commit = asyncio.run(apps._fetch_update_commit(
+    repo, "https://raw.githubusercontent.com/octo/public-app/main/mobius.json", None,
+  ))
+
+  assert commit == SENT
+  assert github_activity["seen"] == []
+
+
+def test_the_installed_head_of_a_shared_app_needs_no_confirmation(
+  github_activity, monkeypatch, tmp_path,
+):
+  from app.routes import apps
+
+  repo, installed = _upstream_repo(tmp_path)
+  _fetched(monkeypatch, installed)
+  github_activity["latest"] = None
+  commit = asyncio.run(apps._fetch_update_commit(
+    repo, f"https://raw.githubusercontent.com/{SHARED}/main/mobius.json", None,
+  ))
+
+  assert commit == installed
+  assert github_activity["seen"] == []
+
+
+def test_an_invitees_push_is_neither_offered_nor_previewed_as_an_update(
+  client, auth, db, tmp_path, monkeypatch, github_activity,
+):
+  row = _installed_shared_app(db, tmp_path, SHARED)
+  _fetched(monkeypatch)
+  github_activity["latest"] = {"actor": {"login": "friend", "id": 8}, "after": SENT}
+
+  checked = client.get(f"/api/apps/{row.id}/update-check", headers=auth)
+  previewed = client.get(f"/api/apps/{row.id}/update-candidate-preview", headers=auth)
+
+  assert checked.status_code == 200, checked.text
+  assert checked.json()["update_available"] is None
+  assert checked.json()["candidate_rejected"] is None
+  assert previewed.status_code == 409
+  assert previewed.json()["detail"]["code"] == "shared_update_unconfirmed"
+
+
+@pytest.mark.parametrize("pusher", ["sharer", "invitee"])
+def test_a_shared_app_installs_only_at_a_head_the_sharer_pushed(
+  github_activity, pusher,
+):
+  if pusher == "invitee":
+    github_activity["latest"] = {"actor": {"login": "friend", "id": 8}, "after": SENT}
+  check = install._require_sharer_pushed(
+    f"https://raw.githubusercontent.com/{SHARED}/main/mobius.json", "main", SENT,
+  )
+
+  if pusher == "sharer":
+    asyncio.run(check)
+  else:
+    with pytest.raises(HTTPException) as refused:
+      asyncio.run(check)
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "shared_install_unconfirmed"
