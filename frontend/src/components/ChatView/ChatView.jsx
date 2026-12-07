@@ -6553,7 +6553,6 @@ export default function ChatView({
       attachRef={ownerAnswerFiles.attachRef}
       attachClosedAtOnce={ownerAnswerFiles.closedAtOnce}
       rowNodeRef={ownerRequestRef}
-      collapsed={ownerAside}
       presentation={ownerPresentation}
       holdFootprint={ownerSubmitFootprint}
       recordedRestarts={ownerRecordedRestarts}
@@ -6835,7 +6834,7 @@ export default function ChatView({
               // without answers leaves only its trace (ownerTraceRows).
               return isAnswerRecord(projectedMsg) && projectedMsg.owner_answers?.length && !ownerBlockHeldCids.includes(projectedMsg.cid) ? [...peerRows, (
                 <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className="chat__msg chat__msg--assistant owner-requests-record" data-key={messageKey(msg, offset + i)}>
-                  <AnsweredBlock answers={projectedMsg.owner_answers} unanswered={projectedMsg.owner_unanswered}
+                  <AnsweredBlock answers={projectedMsg.owner_answers}
                     attachments={projectedMsg.attachments} chatId={chatId} onInternalNav={internalNav} />
                 </li>
               )] : [...peerRows]

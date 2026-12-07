@@ -4,6 +4,7 @@ import {
   AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
   option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
 } from './ownerCardHarness.js'
+import { ownerBlockPresentation } from '../ownerRequests.js'
 
 // The owner-requests block: the chat's open requests as one block in the
 // conversation, where they were asked.
@@ -23,6 +24,10 @@ const secret = {
   id: 'r-secret', key: 'mail', kind: 'secret', revision: 1, prompt: 'Mail key', state: { status: 'pending' },
   secure_input: { title: 'Mail key', description: 'Goes to the mail connector.', fields: [{ name: 'api_key', label: 'API key', type: 'password' }] },
 }
+
+// The chat's presentation while its block steps aside, and while it is live.
+const ASIDE = ownerBlockPresentation({ aside: true })
+const LIVE = ownerBlockPresentation({})
 
 // A panel whose server is a recorder: `sent` lists every answers body and
 // `presses` every Restart now; `answer` decides each submission's outcome.
@@ -873,12 +878,12 @@ test('stepped aside for a chat message, the block keeps every pick, typed reply 
     editor(view.tree(), 'Publish the notes?').props.onPasteFiles([new File(['abc'], 'notes.pdf', { type: 'application/pdf' })])
     await tick(); await tick()
     // The owner sent a chat message instead: the turn it started runs.
-    view.show({ collapsed: true, phase: { kind: 'running' } })
+    view.show({ presentation: ASIDE, phase: { kind: 'running' } })
     assert.equal(view.tree(), null, 'nothing answerable is drawn; the chat draws the folded line')
     assert.deepEqual(view.sent, [], 'nothing is settled')
     // The agent worked; the requests stay open and the turn ends.
     view.show({ requests: [regions, tone, publish] })
-    view.show({ collapsed: false, phase: { kind: 'idle' } })
+    view.show({ presentation: LIVE, phase: { kind: 'idle' } })
     assert.equal(entryNode(view, 'r-regions').props['data-state'], 'drafted')
     assert.equal(option(view.tree(), 'US').props['aria-checked'], true)
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
@@ -892,10 +897,10 @@ test('stepped aside for a chat message, the block keeps every pick, typed reply 
 test('a request the agent resolved from the chat message is simply not offered again', () => {
   const view = mount([regions, tone])
   try {
-    view.show({ collapsed: true, phase: { kind: 'running' } })
+    view.show({ presentation: ASIDE, phase: { kind: 'running' } })
     view.show({ requests: [tone] })
     view.show({ requests: [tone] })
-    view.show({ collapsed: false, phase: { kind: 'idle' } })
+    view.show({ presentation: LIVE, phase: { kind: 'idle' } })
     assert.equal(entryNode(view, 'r-regions'), undefined)
     assert.ok(entryNode(view, 'r-tone'))
   } finally { view.panel.unmount() }
@@ -908,7 +913,7 @@ test('stepped aside, sent answers stay read-only with only a quiet Submitted foo
     click(submit(view.tree()))
     await tick()
     view.show({ requests: [regions], phase: { kind: 'running' } })
-    view.show({ collapsed: true })
+    view.show({ presentation: ASIDE })
     assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
     assert.equal(entryNode(view, 'r-regions'), undefined, 'the open one is folded')
     assert.equal(submit(view.tree())?.props?.children, 'Submitted')
@@ -951,7 +956,7 @@ test('chooser opened, page hidden and shown, list refreshed, block stepped aside
     const target = view.picks[0]
     assert.deepEqual(target, { requestId: 'r-tone', revision: 1 })
     // The list read again on return, the block stepped aside, then drawn anew.
-    view.show({ requests: [{ ...tone }, { ...publish }], collapsed: true })
+    view.show({ requests: [{ ...tone }, { ...publish }], presentation: ASIDE })
     view.panel.unmount()
     view = mount([{ ...tone }, { ...publish }], { attachRef })
     assert.equal(deliverAnswerFiles(target, [pdf('scan.pdf')], attachRef.current, files => unplaced.push(...files)), 'entry')
@@ -966,10 +971,10 @@ test('a file chosen for a block stepped aside is kept on its entry for when the 
   server.release()
   const view = mount([tone, publish])
   try {
-    view.show({ collapsed: true })
+    view.show({ presentation: ASIDE })
     assert.equal(view.attachRef.current({ requestId: 'r-tone', revision: 1 }, [pdf('aside.pdf')]), true)
     await tick(); await tick()
-    view.show({ collapsed: false })
+    view.show({ presentation: LIVE })
     assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['aside.pdf'])
   } finally { view.panel.unmount(); server.restore() }
 })
@@ -1022,7 +1027,7 @@ test('stepped aside, files beyond what one submission takes go to the message bo
   const unplaced = []
   const toBox = files => unplaced.push(...files.map(file => file.name))
   try {
-    view.show({ collapsed: true })
+    view.show({ presentation: ASIDE })
     const many = Array.from({ length: 22 }, (_, i) => pdf(`f${i}.pdf`))
     assert.equal(deliverAnswerFiles({ requestId: 'r-tone', revision: 1 }, many, view.attachRef.current, toBox), 'composer')
     assert.equal(unplaced.length, 22, 'nothing dropped where no note could say so')

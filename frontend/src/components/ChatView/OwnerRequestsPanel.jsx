@@ -100,13 +100,24 @@ function newCid() {
  * `attachClosedAtOnce`, the `{ requestId, revision }` whose chooser the
  * browser closed by itself (ownerAnswerFiles), shows that entry a hint.
  *
- * `collapsed`: the block has stepped aside because the owner wrote a chat
- * message instead (ownerBlockAside); the chat draws the line that stands for
- * its open entries, and the panel shows only what this tab already sent or
- * pressed. Drafts, picks and files stay as they were for when it is live again.
+ * `presentation` (ownerBlockPresentation) is the chat's one decision about
+ * what the block draws: `aside` while a turn runs or the owner's own message
+ * waits (ownerBlockAside), when the owner is not counted as in the block;
+ * `sentOnly` when only what this tab already sent or pressed is drawn, with
+ * Submit reading "Submitted"; `reserveOpenSlots` while the owner's own partial
+ * answer waits for the reply's first text, when each hidden entry keeps its
+ * measured height. Drafts, picks and files stay as they were for when the
+ * block is live again. `holdFootprint` keeps the block's measured height
+ * through that answer turn. `placementHidden` draws nothing (a detached older
+ * history window) while keeping the panel's state.
+ *
+ * `onSubmitAccepted(focusedUnanswered)` reports an accepted Submit and whether
+ * the owner is still in an unanswered entry; `onHandoffMeasure(height)`
+ * reports, at Submit, the list's content height the chat holds as its floor
+ * until the reply's first text, and `null` when Submit is refused.
  */
 export default function OwnerRequestsPanel({
-  chatId, requests, requestsVersion = 0, projectionSerial = 0, confirmedClosed = null, hidden = false, placementHidden = false, phase, collapsed = false, presentation = null, holdFootprint = false, onHandoffMeasure, onSubmitAnswers, onPressRestart, onInternalNav,
+  chatId, requests, requestsVersion = 0, projectionSerial = 0, confirmedClosed = null, hidden = false, placementHidden = false, phase, presentation = null, holdFootprint = false, onHandoffMeasure, onSubmitAnswers, onPressRestart, onInternalNav,
   onEngagedChange, onSubmitAccepted, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recordedRestarts = [],
@@ -142,16 +153,17 @@ export default function OwnerRequestsPanel({
   const deferredBlurRef = useRef(null)
   const engagedRef = useRef(false)
   const focusedEntryRef = useRef(null)
-  const collapsedRef = useRef(collapsed)
-  collapsedRef.current = collapsed
+  const aside = Boolean(presentation?.aside)
+  const asideRef = useRef(aside)
+  asideRef.current = aside
   // A block stepped aside holds nothing the owner is in.
   const reportEngaged = () => {
-    const engaged = !collapsedRef.current && (pressRef.current || Boolean(rowRef.current?.contains?.(document.activeElement)))
+    const engaged = !asideRef.current && (pressRef.current || Boolean(rowRef.current?.contains?.(document.activeElement)))
     if (engaged === engagedRef.current) return
     engagedRef.current = engaged
     onEngagedChange?.(engaged)
   }
-  useLayoutEffect(() => { reportEngaged() }, [collapsed]) // eslint-disable-line react-hooks/exhaustive-deps -- re-judged when it steps aside or back
+  useLayoutEffect(() => { reportEngaged() }, [aside]) // eslint-disable-line react-hooks/exhaustive-deps -- re-judged when it steps aside or back
   useEffect(() => () => {
     if (deferredBlurRef.current) clearTimeout(deferredBlurRef.current)
     releasePressRef.current?.()
@@ -319,7 +331,7 @@ export default function OwnerRequestsPanel({
     const deliver = ({ requestId, revision }, list) => {
       const entry = view.entries.find(item => item.id === requestId)
       if (!entry || entry.request.revision !== revision || !isEditable(entry.state) || !takesFiles(entry.request)
-        || local.submitting || (collapsed && list.length > fileRoom())) return false
+        || local.submitting || (aside && list.length > fileRoom())) return false
       attach(list, entry.request)
       // Focus the chooser took comes back to the paperclip that opened it, so
       // the owner is still in the block and it does not fold away under them.
@@ -336,7 +348,7 @@ export default function OwnerRequestsPanel({
   // ChatView owns which entries remain live and which are hidden by this
   // answer turn. A hidden middle entry keeps only its measured, inert slot
   // until first text, so answered entries below it cannot jump upward.
-  const sentOnly = presentation?.sentOnly ?? collapsed
+  const sentOnly = Boolean(presentation?.sentOnly)
   const reserveOpenSlots = Boolean(presentation?.reserveOpenSlots)
   const entries = sentOnly ? view.entries.filter(entry => !foldsAside(entry)
     || (reserveOpenSlots && Number.isFinite(submittedHeight?.entries?.[entry.id]))) : view.entries
@@ -355,7 +367,7 @@ export default function OwnerRequestsPanel({
 
   async function sendAnswers(sending) {
     // Keep the entire old row slot until the continuing reply has text.
-    onHandoffMeasure?.(rowRef.current?.closest('.chat__list')?.getBoundingClientRect().height || null)
+    onHandoffMeasure?.(listContentHeight(rowRef.current?.closest('.chat__list')))
     setSubmittedHeight({
       row: rowRef.current?.getBoundingClientRect().height || 0,
       card: rowRef.current?.querySelector('.owner-requests')?.getBoundingClientRect().height || 0,
@@ -474,6 +486,16 @@ const sentFileChips = files => (files || []).map((file, index) => ({
 }))
 
 /** An entry still open, which a block stepped aside folds into its line. */
+// The list's content height: the floor is applied as its min-height, which
+// sizes the content box, so its padding and border are not part of it.
+function listContentHeight(list) {
+  if (!list) return null
+  const style = getComputedStyle(list)
+  const edges = ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth']
+    .reduce((sum, name) => sum + (parseFloat(style[name]) || 0), 0)
+  return Math.max(0, list.getBoundingClientRect().height - edges) || null
+}
+
 const foldsAside = entry => isEditable(entry.state) || entry.state === SECRET_OPEN || entry.state === SECRET_CONSUMING
 
 function entryHead(entry) {
@@ -679,13 +701,13 @@ export function SecretEntry({ chatId, entry, onDone }) {
  * entries as they were sent, read-only, in the block's own layout (the picks
  * marked, the typed reply in its box, the files under it). The rest of the
  * block is not drawn here; each unanswered question keeps its one trace at the
- * reply that first asked it. `answers` and `unanswered` are a hidden request
- * continuation's `owner_answers` and `owner_unanswered`.
+ * reply that first asked it. `answers` and `attachments` are a hidden request
+ * continuation's `owner_answers` and `attachments`.
  */
-export function AnsweredBlock({ answers, unanswered = [], attachments = [], chatId, onInternalNav }) {
+export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav }) {
   const baseId = useId()
   const selectionRef = useRef(null)
-  const view = answeredBlockView(answers, unanswered, attachments)
+  const view = answeredBlockView(answers, attachments)
   // A record saved before answers carried the question as it was asked has
   // no option rows and was never this block greyed in place: it is drawn
   // compactly, the question and the reply, with no foot to hold a size.
@@ -744,7 +766,7 @@ export function AsideTrace({ rowKey, asked, nativeHeader = false }) {
   if (!asked?.length) return null
   return (
     <li className={`chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside${nativeHeader ? ' owner-requests-row--detail' : ''}`} data-key={rowKey}>
-      <div className="chat__tool chat__tool--done chat__tool--compact owner-requests__unanswered">
+      <div className="chat__tool chat__tool--done chat__tool--compact">
         {!nativeHeader && <div className="chat__tool-header">
           <span className="chat__tool-icon" data-tool-kind={toolActivityIcon('AskControl')} aria-hidden="true"><ActivityTypeIcon kind={toolActivityIcon('AskControl')} /></span>
           <span className="chat__tool-name">{asked.length === 1 ? 'Asked a question' : `Asked ${asked.length} questions`}</span>

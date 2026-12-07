@@ -5122,7 +5122,7 @@ class ChatWriterActor:
     wait.action_approved_at = now
     if not requests.stage_answered(
       db, row, requests.press_answer(requests.press_record_cid(db, chat, row.id),
-                                    block_run_id=chat.owner_block_run_id),
+                                    block_run_id=requests.validated_answer_site(db, chat, None)),
       revision=cmd.revision,
     ):
       # Reworded or withdrawn after the read above: the writer rolls back.

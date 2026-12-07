@@ -17,6 +17,7 @@ test('server snapshot with completed assistant beats stale user-only cache', () 
 
   assert.equal(serverSnapshotBehindLocal(server, local), false)
 })
+
 test('shorter server snapshot is still behind local active turn', () => {
   const local = [
     { role: 'user', content: 'old', ts: 1 },

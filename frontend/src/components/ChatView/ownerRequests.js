@@ -384,12 +384,13 @@ function plainOptions(options) {
 
 /**
  * An answer continuation's record as its block shows it: `entries` (each an
- * answered request, its `answer` and `files`, in the block's entry shape) and
- * the requests of the block not answered there. A record saved before answers
+ * answered request, its `answer` and `files`, in the block's entry shape). The
+ * requests of the block not answered there are drawn as their traces at the
+ * replies that asked them (questionTracePlaces). A record saved before answers
  * kept their request (no `asked`) shows what it can: its picks as the chosen
  * options, its typed text.
  */
-export function answeredBlockView(answers, unanswered = [], attachments = []) {
+export function answeredBlockView(answers, attachments = []) {
   const items = (Array.isArray(answers) ? answers : []).filter(item => item && typeof item === 'object')
   const entries = items.map((item, index) => {
     const asked = item.asked && typeof item.asked === 'object' ? item.asked : null
@@ -422,17 +423,7 @@ export function answeredBlockView(answers, unanswered = [], attachments = []) {
         && (!file.request_id || !asked?.id || file.request_id === asked.id)),
     }
   })
-  const answered = new Set(entries.map(entry => entry.id))
-  const rest = (Array.isArray(unanswered) ? unanswered : [])
-    .filter(item => item && typeof item === 'object' && !answered.has(item.id))
-    .map((item, index) => ({
-      id: String(item.id || `asked-${index}`),
-      kind: typeof item.kind === 'string' ? item.kind : 'question',
-      prompt: String(item.prompt || ''),
-      context: typeof item.context === 'string' ? item.context : '',
-      options: plainOptions(item.options),
-    }))
-  return { entries, unanswered: rest }
+  return { entries }
 }
 
 /** Whether a transcript row is an answer's record (a hidden continuation
@@ -510,6 +501,7 @@ export function ownerBlockPresentation({ aside = false, hidden = false, detached
   hasOwnSubmission = false, hasReplyText = false }) {
   const sentOnly = aside || hasOwnSubmission
   return {
+    aside,
     sentOnly,
     showOpenEntries: !sentOnly && !hidden && !detached,
     reserveOpenSlots: hasOwnSubmission && !hasReplyText && !hidden && !detached,

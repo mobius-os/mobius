@@ -43,10 +43,6 @@ test('an answer leaves the block read-only with no duplicate unanswered trace', 
       { key: 'publish', kind: 'approval', prompt: 'Publish the notes?', selected: ['Not now'], chosen: ['1'],
         asked: { id: 'r-publish', kind: 'approval', prompt: 'Publish the notes?', options: [{ id: '0', label: 'Publish' }, { id: '1', label: 'Not now' }] } },
     ],
-    unanswered: [
-      { id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] },
-      { id: 'r-tone', kind: 'question', prompt: 'How formal?', options: [{ id: '0', label: 'Plain' }] },
-    ],
   }))
   assert.doesNotMatch(html, /You answered/)
   // Every option is still there, the picked ones marked, like the block drew them.
@@ -182,11 +178,10 @@ test('the owner_input tool row expands to what the agent asked', () => {
 
 test('a request closed without an answer uses the same quiet trace, not an empty block', () => {
   const closed = { id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] }
-  const one = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [], unanswered: [closed] }))
-  assert.equal(one, '')
+  // Its record draws nothing where it was closed; its trace stands for it.
+  assert.equal(renderToStaticMarkup(createElement(AnsweredBlock, { answers: [] })), '')
   const trace = renderToStaticMarkup(createElement(AsideTrace, { asked: [closed, { ...closed, id: 'r-tone' }] }))
   assert.match(trace, /What is it called\?/)
   assert.equal((trace.match(/<li title="What is it called\?"/g) || []).length, 2)
   assert.doesNotMatch(trace, /<button|aria-expanded|qcard|Submitted/)
-  assert.equal(renderToStaticMarkup(createElement(AnsweredBlock, { answers: [], unanswered: [] })), '')
 })

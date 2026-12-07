@@ -503,7 +503,7 @@ async def test_answer_site_can_remain_at_earlier_pinned_reply_after_later_finish
 
 
 @pytest.mark.asyncio
-async def test_answer_site_rejects_parked_and_resume_pending_except_the_saved_block_site(
+async def test_answer_site_falls_back_from_parked_and_resume_pending_except_the_saved_block_site(
   client, chat, db, run_auth, monkeypatch,
 ):
   assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
@@ -516,13 +516,56 @@ async def test_answer_site_rejects_parked_and_resume_pending_except_the_saved_bl
     for status in ("parked", "resume_pending"):
       later.status = status
       session.flush()
-      with pytest.raises(requests.AnswerInvalid):
-        requests.validated_answer_site(session, current, "rt-b")
+      # Not finished: placement metadata never blocks an answer.
+      assert requests.validated_answer_site(session, current, "rt-b") == f"input-{chat.id}"
       assert requests.validated_answer_site(session, current, None) == f"input-{chat.id}"
       current.owner_block_run_id = "rt-b"
       session.flush()
       assert requests.validated_answer_site(session, current, "rt-b") == "rt-b"
       current.owner_block_run_id = f"input-{chat.id}"
+
+
+@pytest.mark.asyncio
+async def test_answer_after_a_later_parked_reply_is_recorded_at_the_finished_reply(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert inputs.start_turn(chat_id, "rt-b")
+  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
+  with SessionLocal() as session:
+    session.get(models.ChatRun, "rt-b").status = "parked"
+    session.commit()
+  # The client draws the block after the parked reply and names it.
+  answer = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"), answer_site_run_id="rt-b")
+  assert answer.status_code == 202, answer.text
+  with SessionLocal() as session:
+    row = session.get(models.Chat, chat_id)
+    records = [msg for msg in [*inputs.transcript(chat_id)[1], *(row.pending_messages or [])] if msg.get("owner_answers")]
+  assert len(records) == 1 and records[0]["owner_block_run_id"] == f"input-{chat.id}"
+
+
+@pytest.mark.asyncio
+async def test_answer_site_still_refuses_a_reply_of_another_chat(
+  client, chat, db, run_auth, monkeypatch,
+):
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert inputs.start_turn(chat_id, "rt-b")
+  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
+  with SessionLocal() as session:
+    current = session.get(models.Chat, chat_id)
+    from app import chat_writer
+    other = chat_writer.create_chat(id="other-chat", title="Other", messages=[])
+    session.add(other)
+    session.flush()
+    session.get(models.ChatRun, "rt-b").chat_id = other.id
+    session.flush()
+    with pytest.raises(requests.AnswerInvalid):
+      requests.validated_answer_site(session, current, "rt-b")
+    with pytest.raises(requests.AnswerInvalid):
+      requests.validated_answer_site(session, current, "never-saved")
+    session.rollback()
 
 
 @pytest.mark.asyncio

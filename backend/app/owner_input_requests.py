@@ -1347,9 +1347,10 @@ def secure_settlement_snapshot(db: Session, chat: models.Chat, *, owner_input: b
   """Freeze only safe shown-block metadata at the submitter's claim or Cancel.
 
   A consumer may complete after later turns move/revise the live block. The
-  receipt, never the future chat projection, owns its settlement's place.
+  receipt, never the future chat projection, owns its settlement's place:
+  the reply an answer without a claimed site is recorded at.
   """
-  return {"block_run_id": chat.owner_block_run_id,
+  return {"block_run_id": validated_answer_site(db, chat, None),
           "shown": [asked_entry(entry) for entry in owner_requests(db, chat)],
           "by": "owner" if owner_input else "participant"}
 
@@ -1417,9 +1418,12 @@ def _last_reply_root(db: Session, chat: models.Chat) -> str | None:
 def validated_answer_site(db: Session, chat: models.Chat, claimed: str | None) -> str | None:
   """The reply that displayed the answered block, checked against saved history.
 
-  Older clients omit the site and use the latest finished reply. A parked or
-  resume-pending reply is not finished; only a claimed site at the block's
-  saved anchor may use it while the client keeps that block pinned.
+  A claimed site must be a saved assistant reply of this chat; anything else
+  is refused. A valid site that is not finished (a parked or resume-pending
+  reply, unless it is the block's saved anchor and the client keeps the block
+  pinned there) never blocks the answer: like an older client that omits the
+  site, the answer is recorded at the latest finished reply, else at the
+  block's saved anchor.
   """
   from app import transcript_rows
   from app.chat_message_identity import assistant_message_run_id
@@ -1458,9 +1462,11 @@ def validated_answer_site(db: Session, chat: models.Chat, claimed: str | None) -
             models.ChatMessage.message_key < prefix + "\uffff")),
       )).scalars()
       saved = any(assistant_message_run_id(message_id) == claimed for message_id in ids)
-    if not saved or not eligible(claimed, run_states([claimed]), pinned=True):
+    states = run_states([claimed])
+    if not saved or states.get(claimed, (chat.id, None))[0] != chat.id:
       raise AnswerInvalid("That answer place changed; try again.")
-    return claimed
+    if eligible(claimed, states, pinned=True):
+      return claimed
 
   # One reverse transcript stream; run status is fetched in small batches,
   # never with a query for each saved assistant row or segment.
@@ -1482,7 +1488,7 @@ def validated_answer_site(db: Session, chat: models.Chat, claimed: str | None) -
     if len(batch) == 32:
       if found := first_finished(batch): return found
       batch.clear()
-  return first_finished(batch) if batch else None
+  return (first_finished(batch) if batch else None) or chat.owner_block_run_id
 
 
 def restart_requirement_for_recovery(

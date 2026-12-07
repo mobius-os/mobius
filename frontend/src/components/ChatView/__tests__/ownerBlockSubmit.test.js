@@ -332,11 +332,18 @@ for (const [device, viewport, mobile] of SIZES) {
     try {
       const page = await context.newPage()
       await openAndAnswer(page, 'delay=150&start=300&script=text@1200&persistDelay=1000', { every: false, follow: true })
+      await shot(page, `plain-before-${device}.png`)
       await page.evaluate(() => window.blockFrames.start())
       await page.evaluate(() => document.querySelector('.owner-requests-row .qcard__submit').click())
       await page.waitForFunction(() => window.blockFrames.frames.some(frame => frame.replyTextVisible), null, { timeout: 60000 })
-      await page.waitForTimeout(100)
-      const firstText = await page.evaluate(() => window.blockFrames.frames.findIndex(frame => frame.replyTextVisible))
+      // Long enough for the follow-bottom controller to settle after the
+      // reply's first text: a floor taller than the list's content showed up
+      // as a scroll step about 0.3 s later.
+      await page.waitForTimeout(800)
+      // First text is the first DOM text (the stream reveals it a character
+      // per frame); the full phrase only marks the reply as painted.
+      const firstText = await page.evaluate(() => window.blockFrames.frames.findIndex(frame => frame.text))
+      const firstVisible = await page.evaluate(() => window.blockFrames.frames.findIndex(frame => frame.replyTextVisible))
       const endAt = await page.evaluate(() => window.blockFrames.frames.length)
       const compactBefore = await page.evaluate(() => window.compactReads)
       const staleBefore = await page.evaluate(() => window.staleCompactReads)
@@ -344,9 +351,14 @@ for (const [device, viewport, mobile] of SIZES) {
       await page.waitForTimeout(2000)
       await page.waitForTimeout(30500)
       const frames = await page.evaluate(() => window.blockFrames.stop())
-      const answerFrames = frames.slice(0, firstText + 1)
-      assert.ok(answerFrames.length > 1)
-      assert.ok(frames.slice(firstText).every(frame => frame.replyTextVisible), 'the painted reply never disappears at turn end')
+      await shot(page, `plain-end-${device}.png`)
+      // From Submit until the turn ends, this reply is shorter than the room
+      // its hidden entries released, so nothing on screen moves.
+      const answerFrames = frames.slice(0, endAt)
+      assert.ok(firstText > 0 && answerFrames.length > firstText + 1)
+      assert.ok(frames.slice(firstVisible).every(frame => frame.replyTextVisible), 'the painted reply never disappears at turn end')
+      assert.deepEqual([...new Set(answerFrames.slice(firstText).map(frame => frame.scrollTop))], [frames[firstText].scrollTop],
+        `following the bottom, the view does not scroll after first text: ${JSON.stringify(answerFrames.slice(firstText).filter((f, i, all) => i && f.scrollTop !== all[i - 1].scrollTop).slice(0, 3).map(f => ({ t: f.t, scrollTop: f.scrollTop, scrollHeight: f.scrollHeight, publishTop: f.publishTop })))}`)
       // The partial answer's list floor ends in the commit that places the
       // reopened block: releasing it a commit earlier let the browser clamp
       // the scroll position, a one-frame step the wrong way.
@@ -360,7 +372,7 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.ok(idleFrames.every(frame => frame.openBlockAfterReply),
         `every frame that reopens the block places it after the finished reply, including past 30 seconds: ${JSON.stringify(idleFrames.filter(f => !f.openBlockAfterReply).slice(0,5).map(f => ({t:f.t,tail:f.tail,replyTextVisible:f.replyTextVisible,thinking:f.thinking,scrollTop:f.scrollTop})))}`)
       assert.deepEqual([...new Set(answerFrames.map(frame => frame.publishTop))], [frames[0].publishTop],
-        `the answered entry keeps its position even when following the bottom at first text: ${JSON.stringify([answerFrames[0],answerFrames[firstText-2],answerFrames[firstText-1],answerFrames[firstText]].map(f=>({top:f.top,publishTop:f.publishTop,scrollTop:f.scrollTop,scrollHeight:f.scrollHeight,tail:f.tail,marks:f.marks,footer:f.footer,thinking:f.thinking,mode:f.mode,text:f.text,streamText:f.streamText,replyTextVisible:f.replyTextVisible})))}`)
+        `the answered entry keeps its position from Submit until the turn ends, even when following the bottom: ${JSON.stringify([answerFrames[0],answerFrames[firstText-2],answerFrames[firstText-1],answerFrames[firstText]].map(f=>({top:f.top,publishTop:f.publishTop,scrollTop:f.scrollTop,scrollHeight:f.scrollHeight,tail:f.tail,marks:f.marks,footer:f.footer,thinking:f.thinking,mode:f.mode,text:f.text,streamText:f.streamText,replyTextVisible:f.replyTextVisible})))}`)
       assert.ok(frames.filter(frame => frame.answeredDocTop != null)
         .every(frame => Math.abs(frame.answeredDocTop - frames[0].answeredDocTop) <= 2),
       'the answered entry remains at one document coordinate through turn end; only follow scrolling moves it on screen')

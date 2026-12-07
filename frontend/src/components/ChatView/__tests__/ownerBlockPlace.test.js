@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  answeredBlockView, askedItem, assistantReplyPaintsText, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord,
+  askedItem, assistantReplyPaintsText, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord,
   isOwnerPendingMessage, ownerBlockAside, ownerBlockIdentity, ownerBlockIdentityIndex, ownerBlockPlace, questionTracePlaces,
   ownerRequestsReducer, recordPlaces, replyHostAt,
   rescuedDrafts, withOwnerBlock, withRecordsInPlace,
@@ -100,11 +100,9 @@ test('a reply footer follows the record, folded line and block placed at its tai
   assert.deepEqual(replyHostAt(messages, 2, groups), { group: groups.get(1), tail: 2 })
 })
 
-test('the folded line uses only safe request labels and options', () => {
+test('a trace uses only safe request labels and options', () => {
   const secret = { id: 'secret', kind: 'secret', prompt: 'ignored', secure_input: { title: 'Mail key', description: 'For mail', fields: [{ value: 'never' }] } }
   assert.deepEqual(askedItem(secret), { id: 'secret', kind: 'secret', prompt: 'Mail key', context: 'For mail', options: [] })
-  const view = answeredBlockView([], [{ id: 'secret', kind: 'secret', prompt: 'Mail key', options: [] }])
-  assert.equal(view.unanswered[0].prompt, 'Mail key')
 })
 
 test('a sent entry stays held until its turn ends; its record then takes over', () => {
