@@ -178,3 +178,36 @@ test('a sent full-page capture crops from its top once it loads', async () => {
     assert.equal(img.dataset.fit, 'top')
   } finally { button.unmount() }
 })
+
+test('a late thumbnail re-asks for the media token instead of reusing an expired one', async t => {
+  let minted = 0
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.match(String(url), /\/chats\/stale-token-chat\/media-token$/)
+    minted += 1
+    return { ok: true, status: 200, json: async () => ({ token: `T${minted}` }) }
+  })
+  let now = 1_000_000
+  t.mock.method(Date, 'now', () => now)
+  const message = renderHook(Attachments, {
+    attachments: [{ name: 'late.png', mime_type: 'image/png' }],
+    chatId: 'stale-token-chat',
+  })
+  const tile = () => find(
+    message.result.current,
+    node => typeof node.type === 'function' && node.props?.alt === 'late.png',
+    'sent image tile',
+  )
+  try {
+    await tick()
+    assert.match(tile().props.src, /late\.png\?token=T1$/)
+
+    // A lazy thumbnail that first loads after the 15-minute token lifetime
+    // fails once, then retries with a fresh token.
+    now += 16 * 60 * 1000
+    tile().props.onError()
+    await tick()
+    assert.match(tile().props.src, /late\.png\?token=T2$/)
+  } finally {
+    message.unmount()
+  }
+})

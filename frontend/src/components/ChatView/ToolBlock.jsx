@@ -12,6 +12,7 @@ import {
   toolActivityIcon,
   toolCallLabel,
   effectiveToolName,
+  ownerInputAsked,
 } from './toolActivityLabel.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { elapsedLabel, runningBackgroundTask } from './toolTasks.js'
@@ -33,6 +34,7 @@ import {
 } from '../../lib/selectableTextControl.js'
 import { useStableImageReference, useToolImagePreview } from './useToolImagePreview.js'
 import ToolEditPreview from './ToolEditPreview.jsx'
+import OwnerInputActivity from './OwnerInputActivity.jsx'
 import { toolEditPreview } from './toolEditPreview.js'
 
 const EMPTY_GENERATED_FILES = []
@@ -676,6 +678,19 @@ export default function ToolBlock({
       <AppActivityCard
         t={t}
         chatId={chatId}
+        disclosureKey={disclosureKey}
+        onInternalNav={onInternalNav}
+      />
+    )
+  }
+  const ownerAsk = ownerInputAsked(t)
+  if (ownerAsk) {
+    return (
+      <OwnerInputActivity
+        t={t}
+        asked={ownerAsk}
+        chatId={chatId}
+        compact={compact}
         disclosureKey={disclosureKey}
         onInternalNav={onInternalNav}
       />

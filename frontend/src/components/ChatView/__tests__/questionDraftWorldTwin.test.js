@@ -4,8 +4,8 @@
    stale state must never overwrite that draft. */
 import { after, afterEach, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { act } from 'react'
-import { h, mount, unmountAll } from './mountedRender.js'
+import { act, StrictMode } from 'react'
+import { click, h, mount, unmountAll } from './mountedRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
@@ -67,6 +67,16 @@ test('text typed in one world shows in the other after a flip', () => {
     'returning shows the edit made in the other world')
 })
 
+test('StrictMode double-invoke keeps both worlds on one shared draft', () => {
+  // StrictMode mounts, tears down and remounts effects in dev. The shared
+  // record must survive that cycle as one store, not split so each copy keeps
+  // its own draft or drop a sibling's in-flight work.
+  const view = mount(worlds({ standardHidden: false }), { wrap: node => h(StrictMode, null, node) })
+  type(answerField(view, 0), 'shared under strict mode')
+  assert.equal(answerField(view, 1).value, 'shared under strict mode',
+    'both copies render the one record after the effects were re-invoked')
+})
+
 test('a hidden copy re-rendering never overwrites the draft', () => {
   const view = mount(worlds({ standardHidden: false }))
   type(answerField(view, 0), 'keep me')
@@ -102,6 +112,247 @@ test('an upload in flight when its copy is hidden stays with that copy', async t
   view.rerender(worlds({ standardHidden: false }))
   const shown = view.container.querySelectorAll('section')[0]
   assert.match(shown.textContent, /notes/, 'back in its own world, the attachment is still there')
+})
+
+const flush = () => act(async () => { await new Promise(resolve => setImmediate(resolve)) })
+function selectFiles(input, files) {
+  const propsKey = Object.keys(input).find(key => key.startsWith('__reactProps$'))
+  act(() => { input[propsKey].onChange({ target: { files, value: '' } }) })
+}
+const textFile = name => new File(['abc'], name, { type: 'text/plain' })
+
+test('the file cap counts both worlds, not one copy', async t => {
+  let posts = 0
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1 << 20 }) })
+    if (options.method === 'POST') { posts += 1; const n = posts; return Promise.resolve({ ok: true, json: async () => [{ name: `up${n}.txt`, size: 3, mime_type: 'text/plain' }] }) }
+    return Promise.resolve({ ok: true })
+  })
+  // Restore the shared draft one short of the 20-file card cap, as a reload would.
+  const seeded = Array.from({ length: 19 }, (_, i) => ({ name: `seed${i}.txt`, size: 3, mime_type: 'text/plain', status: 'done' }))
+  globalThis.localStorage.setItem('qa-draft:chat-1:q-1', JSON.stringify({ version: 1, answers: {}, otherTexts: {}, files: seeded }))
+  const view = mount(worlds({ standardHidden: false }))
+
+  // One world takes the last slot; its upload is shared with the hidden twin.
+  selectFiles(view.container.querySelectorAll('input')[0], [textFile('twentieth.txt')])
+  await flush()
+  assert.equal(posts, 1, 'the twentieth file uploads')
+
+  // The other world now sees a full card and refuses, counting both worlds.
+  selectFiles(view.container.querySelectorAll('input')[1], [textFile('twenty-first.txt')])
+  await flush()
+  assert.equal(posts, 1, 'the other world starts no upload past the shared cap')
+  const errorB = view.container.querySelectorAll('section')[1].querySelector('.qcard__submit-error')
+  assert.match(errorB.textContent, /at most 20 files/, 'the full-card message shows in the world that tried to add')
+})
+
+test('two worlds adding in the same turn never both take the last slot', async t => {
+  let posts = 0
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1 << 20 }) })
+    if (options.method === 'POST') { posts += 1; const n = posts; return Promise.resolve({ ok: true, json: async () => [{ name: `up${n}.txt`, size: 3, mime_type: 'text/plain' }] }) }
+    return Promise.resolve({ ok: true })
+  })
+  // One slot left, as a reload would restore it.
+  const seeded = Array.from({ length: 19 }, (_, i) => ({ name: `seed${i}.txt`, size: 3, mime_type: 'text/plain', status: 'done' }))
+  globalThis.localStorage.setItem('qa-draft:chat-1:q-1', JSON.stringify({ version: 1, answers: {}, otherTexts: {}, files: seeded }))
+  const view = mount(worlds({ standardHidden: false }))
+
+  // Both copies add their file before any re-render. The shared list admits
+  // against its live count, so the first commit already fills the slot the
+  // second one would read — only one upload is admitted.
+  const inputs = view.container.querySelectorAll('input')
+  const propsOf = input => input[Object.keys(input).find(key => key.startsWith('__reactProps$'))]
+  act(() => {
+    propsOf(inputs[0]).onChange({ target: { files: [textFile('world-a.txt')], value: '' } })
+    propsOf(inputs[1]).onChange({ target: { files: [textFile('world-b.txt')], value: '' } })
+  })
+  await flush()
+  assert.equal(posts, 1, 'only one concurrent pick is admitted to the last slot')
+  const errors = Array.from(view.container.querySelectorAll('.qcard__submit-error'))
+    .filter(node => /at most 20 files/.test(node.textContent))
+  assert.equal(errors.length, 1, 'the world that was turned away shows the full-card notice')
+})
+
+test('a submit in one world waits for an upload the other world started', async t => {
+  const posts = []
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1 << 20 }) })
+    if (options.method === 'POST') return new Promise(resolve => posts.push(resolve))
+    return Promise.resolve({ ok: true })
+  })
+  const view = mount(worlds({ standardHidden: false }))
+  // Start an upload in the world on screen, then flip before it finishes.
+  selectFiles(view.container.querySelectorAll('input')[0], [textFile('deferred.txt')])
+  await flush()
+  assert.equal(posts.length, 1, 'the upload is in flight')
+
+  view.rerender(worlds({ standardHidden: true }))
+  const sectionB = view.container.querySelectorAll('section')[1]
+  click(sectionB.querySelector('[role="radio"]'))
+  const submitDisabled = () => {
+    const button = sectionB.querySelector('.qcard__submit')
+    const propsKey = Object.keys(button).find(key => key.startsWith('__reactProps$'))
+    return button[propsKey].disabled
+  }
+  assert.equal(submitDisabled(), true, 'submit waits for the pending upload the other world started')
+
+  await act(async () => {
+    posts[0]({ ok: true, json: async () => [{ name: 'deferred.txt', size: 3, mime_type: 'text/plain' }] })
+    await new Promise(resolve => setImmediate(resolve))
+  })
+  assert.equal(submitDisabled(), false, 'submit is allowed once the shared upload finishes')
+})
+
+test('typed text survives a world flip even when both storage backends refuse writes', () => {
+  const refuse = () => { throw new Error('storage is full') }
+  const local = new MemoryStorage(); local.setItem = refuse
+  const session = new MemoryStorage(); session.setItem = refuse
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: local })
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: session })
+  try {
+    const view = mount(worlds({ standardHidden: false }))
+    type(answerField(view, 0), 'kept in memory')
+    view.rerender(worlds({ standardHidden: true }))
+    assert.equal(answerField(view, 1).value, 'kept in memory',
+      'the shared in-memory draft carries the text with no storage write to lean on')
+  } finally {
+    delete globalThis.sessionStorage
+  }
+})
+
+test('re-rendering a card as a different question switches its whole draft identity', () => {
+  // The transcript keys a card's wrapper by block position, so the same card
+  // can be handed a different question without remounting. Every draft-owned
+  // value must switch together: the new question's own file shows and its
+  // durable draft is never written with the previous question's file.
+  const draftFile = name => ({ name, size: 3, mime_type: 'text/plain', status: 'done' })
+  globalThis.localStorage.setItem('qa-draft:chat-1:q-1', JSON.stringify({ version: 1, answers: {}, otherTexts: {}, files: [draftFile('alpha-only.txt')] }))
+  globalThis.localStorage.setItem('qa-draft:chat-1:q-2', JSON.stringify({ version: 1, answers: {}, otherTexts: {}, files: [draftFile('beta-only.txt')] }))
+  const card = (questionId, label) => h(QuestionCard, {
+    chatId: 'chat-1', questionId, onAnswer: () => {},
+    questions: [{ header: label, question: `${label}?`, options: [{ label }] }],
+  })
+
+  const view = mount(card('q-1', 'One'))
+  assert.match(view.container.textContent, /alpha-only/, 'the first question shows its own file')
+
+  const writes = []
+  const store = globalThis.localStorage
+  const setItem = store.setItem.bind(store)
+  store.setItem = (key, value) => { writes.push([key, value]); setItem(key, value) }
+
+  view.rerender(card('q-2', 'Two'))
+  assert.match(view.container.textContent, /beta-only/, 'the new question shows its own file')
+  assert.doesNotMatch(view.container.textContent, /alpha-only/, 'the previous file is gone')
+
+  const q2 = JSON.parse(globalThis.localStorage.getItem('qa-draft:chat-1:q-2'))
+  assert.deepEqual(q2.files.map(file => file.name), ['beta-only.txt'], 'the new question keeps its own durable draft')
+  assert.ok(!writes.some(([key, value]) => key.endsWith(':q-2') && value.includes('alpha-only')),
+    'no transient write of the previous file under the new key')
+  assert.ok(!writes.some(([key, value]) => key.endsWith(':q-1') && value.includes('beta-only')),
+    'no transient write of the new file under the previous key')
+})
+
+test('a delayed submit after the card became another question leaves the new one untouched', async t => {
+  const deletes = []
+  let resolveAnswer
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1 << 20 }) })
+    if (options.method === 'DELETE') { deletes.push(url); return Promise.resolve({ ok: true }) }
+    return Promise.resolve({ ok: true })
+  })
+  const done = name => ({ name, size: 3, mime_type: 'text/plain', status: 'done' })
+  globalThis.localStorage.setItem('qa-draft:chat-1:q-1', JSON.stringify({ version: 1, answers: {}, otherTexts: {}, files: [done('alpha-only.txt')] }))
+  globalThis.localStorage.setItem('qa-draft:chat-1:q-2', JSON.stringify({ version: 1, answers: {}, otherTexts: {}, files: [done('beta-only.txt')] }))
+  const onAnswer = () => new Promise(resolve => { resolveAnswer = resolve })
+  const card = (questionId, label) => h(QuestionCard, {
+    chatId: 'chat-1', questionId, onAnswer,
+    questions: [{ header: label, question: `${label}?`, options: [{ label }] }],
+  })
+
+  const view = mount(card('q-1', 'One'))
+  click(view.container.querySelector('.qcard__submit'))
+  await flush()
+  assert.ok(resolveAnswer, 'the submit reached the answer endpoint')
+
+  // The same card becomes a different question before the submit lands.
+  view.rerender(card('q-2', 'Two'))
+  assert.match(view.container.textContent, /beta-only/, 'the new question shows its own file')
+
+  // The first question's submit now succeeds, after the switch.
+  await act(async () => { resolveAnswer({ ok: true }); await new Promise(resolve => setImmediate(resolve)) })
+
+  const q2 = JSON.parse(globalThis.localStorage.getItem('qa-draft:chat-1:q-2'))
+  assert.deepEqual(q2.files.map(file => file.name), ['beta-only.txt'], 'the new question keeps its durable draft')
+  assert.ok(!deletes.some(url => url.includes('beta-only')), 'the new question file is never discarded')
+  assert.match(view.container.textContent, /beta-only/, 'the new question still shows its file')
+  // The answered question cleaned up its own durable draft, not the new one's.
+  assert.equal(globalThis.localStorage.getItem('qa-draft:chat-1:q-1'), null, 'the answered question cleared its own draft')
+})
+
+test('a delayed key-card settlement does not put the next question into submitting state', async () => {
+  let settleKey
+  const recorded = []
+  const keyCard = {
+    state: 'denied', ready: () => true,
+    guard: { active: true, early: null, counts: () => true },
+    settle: () => new Promise(resolve => { settleKey = resolve }),
+  }
+  const onAnswer = (_text, answers, questionId) => { recorded.push({ answers, questionId }) }
+  const card = (questionId, label, key) => h(QuestionCard, {
+    chatId: 'chat-1', questionId, onAnswer, keyCard: key,
+    questions: [{ header: label, question: `${label}?`, options: [{ id: label, label }] }],
+  })
+
+  const view = mount(card('q-1', 'One', keyCard))
+  click(view.container.querySelector('[role="radio"]'))
+  click(view.container.querySelector('.qcard__submit'))
+  assert.ok(settleKey, 'the first question is waiting for its inert settlement')
+
+  view.rerender(card('q-2', 'Two', null))
+  click(view.container.querySelector('[role="radio"]'))
+  const submitDisabled = () => {
+    const button = view.container.querySelector('.qcard__submit')
+    return Boolean(button[Object.keys(button).find(key => key.startsWith('__reactProps$'))].disabled)
+  }
+  assert.equal(submitDisabled(), false, 'the new question can submit')
+  const q2Before = globalThis.localStorage.getItem('qa-draft:chat-1:q-2')
+
+  await act(async () => { settleKey(); await new Promise(resolve => setImmediate(resolve)) })
+  assert.deepEqual(recorded, [{ answers: { 'One?': 'One' }, questionId: 'q-1' }],
+    'the settled answer is recorded against the original question')
+  assert.equal(submitDisabled(), false,
+    'the old submit continuation cannot disable the next question')
+  assert.equal(globalThis.localStorage.getItem('qa-draft:chat-1:q-2'), q2Before,
+    'the next question keeps its selected draft')
+
+  click(view.container.querySelector('.qcard__submit'))
+  await flush()
+  assert.deepEqual(recorded.map(answer => answer.questionId), ['q-1', 'q-2'],
+    'the next question remains usable')
+})
+
+test('a keyless card does not resurrect a retired private chip', async t => {
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1 << 20 }) })
+    if (options.method === 'POST') return Promise.resolve({ ok: true, json: async () => [{ name: 'private.txt', size: 3, mime_type: 'text/plain' }] })
+    return Promise.resolve({ ok: true })
+  })
+  const card = chatId => h(QuestionCard, {
+    chatId, questionId: 'q', onAnswer: () => {},
+    questions: [{ header: 'Q', question: 'Q?', options: [{ label: 'A' }] }],
+  })
+  // No chat id yet: the card's draft and upload list are private to this copy.
+  const view = mount(card(''))
+  selectFiles(view.container.querySelector('input'), [textFile('private.txt')])
+  await flush()
+  assert.match(view.container.textContent, /private/, 'the keyless card holds its own chip')
+
+  view.rerender(card('chat-x'))
+  view.rerender(card(''))
+  assert.doesNotMatch(view.container.textContent, /private/,
+    'a later keyless card starts empty rather than resurrecting the retired chip')
 })
 
 test('revealing a copy never saves its stale input, even briefly', () => {

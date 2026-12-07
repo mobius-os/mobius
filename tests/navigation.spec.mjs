@@ -10,6 +10,7 @@ import { composerValue, composerSelection, expectComposerValue } from './_compos
 import { test, expect } from '@playwright/test'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { installMockProviderUsage, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const NAV_CHATS = [
@@ -217,12 +218,7 @@ async function setup(
   )
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page, { painted: false })
 }
 
 for (const mode of ['single', 'panes']) {
@@ -350,6 +346,7 @@ async function navigateToChat(page, index = 0) {
       && !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
         || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         || document.querySelector('[data-chat-surface="painted"] .chat__form')),
+    undefined,
     { timeout: 8000 }
   )
 }
@@ -454,7 +451,7 @@ async function traverseHistory(page, direction) {
     if (dir === 'back') history.back()
     else history.forward()
   }, direction)
-  await page.waitForFunction(() => window.__navPopstateSeen === true, { timeout: 5000 })
+  await page.waitForFunction(() => window.__navPopstateSeen === true, undefined, { timeout: 5000 })
   await page.evaluate(() => new Promise(r =>
     requestAnimationFrame(() => requestAnimationFrame(r))
   ))
@@ -1882,7 +1879,7 @@ test.describe('Desktop sidebar navigation', () => {
     ])
   })
 
-  test('desktop web keeps 90% density while tablet and phone stay native', async ({ page }) => {
+  test('desktop web, tablet and phone render without a document zoom (desktop density is built in)', async ({ page }) => {
     await setupDesktop(page)
 
     const readDensity = () => page.evaluate(() => {
@@ -1902,7 +1899,7 @@ test.describe('Desktop sidebar navigation', () => {
     })
 
     for (const { label, size, ratio } of [
-      { label: 'desktop boundary', size: { width: 1024, height: 800 }, ratio: 0.9 },
+      { label: 'desktop boundary', size: { width: 1024, height: 800 }, ratio: 1 },
       { label: 'below desktop', size: { width: 1023, height: 800 }, ratio: 1 },
       { label: 'phone', size: { width: 390, height: 844 }, ratio: 1 },
     ]) {
@@ -1916,6 +1913,13 @@ test.describe('Desktop sidebar navigation', () => {
         expect(density.shell.bottom).toBeCloseTo(density.viewport.height, 1)
       })
     }
+
+    // Desktop density is built in: whole-pixel 0.9 sizes inside the shell.
+    await page.setViewportSize({ width: 1024, height: 800 })
+    await expect.poll(() => page.evaluate(() => ({
+      gated: document.documentElement.classList.contains('mobius-desktop-density'),
+      rail: getComputedStyle(document.querySelector('.shell')).getPropertyValue('--desktop-rail-width').trim(),
+    }))).toEqual({ gated: true, rail: '52px' })
   })
 
   test('rename stays focused after the action menu leaves browser history', async ({ page }) => {
@@ -1969,7 +1973,8 @@ test.describe('Desktop sidebar navigation', () => {
     ))).toBe('false')
     await expect.poll(() => page.locator('.shell__content').evaluate(
       element => element.getBoundingClientRect().left,
-    )).toBeCloseTo(58 * paintScale, 1)
+    // The collapsed rail: 58px written, 52px at the shell's desktop density.
+    )).toBeCloseTo(52 * paintScale, 1)
 
     await page.reload({ waitUntil: 'domcontentloaded' })
     await expect(toggle).toHaveAttribute('aria-expanded', 'false')
@@ -2687,7 +2692,7 @@ test.describe('Drawer state machine — extended invariants', () => {
     await page.waitForFunction(() => history.state?.kind === 'app')
     await goBack(page)
     await goForward(page)
-    await page.waitForFunction(() => history.state?.kind === 'nav', null, { timeout: 2000 })
+    await page.waitForFunction(() => history.state?.kind === 'nav', undefined, { timeout: 2000 })
 
     await goBack(page)
     expect((await getNavState(page)).hasChat).toBe(true)
@@ -3165,7 +3170,7 @@ test.describe('Drawer close paths converge through handleBack', () => {
     await expect(drawer).not.toHaveClass(/drawer--resizing/)
     const settledWidth = await drawer.evaluate(element => ({
       client: element.getBoundingClientRect().width,
-      stored: Number(localStorage.getItem('mobius:desktop-sidebar-width:v1')),
+      stored: Number(localStorage.getItem('mobius:desktop-sidebar-width:v2')),
     }))
     const paintScale = startWidth.client / startWidth.layout
     expect(settledWidth.client).toBeCloseTo(startWidth.client + 48, 0)

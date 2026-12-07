@@ -7,7 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 import { TEST_MODEL_REGISTRY } from './modelRegistryRender.js'
 
-// The dialog's contents fetch the helper's conversation; only its lifetime and
+// The preview's contents fetch the helper's conversation; only its lifetime and
 // the status it is given matter here.
 const DIALOG_STUB = '\0helper-conversation-stub'
 const dialogEvents = []
@@ -16,10 +16,10 @@ const vite = await createSsrRenderServer({
   plugins: [{
     name: 'stub-helper-conversation',
     enforce: 'pre',
-    resolveId: source => source.endsWith('/HelperConversation.jsx') ? DIALOG_STUB : null,
+    resolveId: source => source.endsWith('/HelperPreview.jsx') ? DIALOG_STUB : null,
     load: id => id === DIALOG_STUB ? `
       import { createElement, useEffect } from 'react'
-      export default function HelperConversation({ taskId, status, onClose }) {
+      export default function HelperPreview({ target: { taskId, status }, onClose }) {
         useEffect(() => {
           globalThis.__helperDialogEvents.push('open ' + taskId)
           return () => globalThis.__helperDialogEvents.push('close ' + taskId)
@@ -30,6 +30,7 @@ const vite = await createSsrRenderServer({
 })
 after(() => vite.close())
 const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
+const { default: HelperPanelHost } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
 
 const client = new QueryClient()
 client.setQueryData(['models', 'registry'], TEST_MODEL_REGISTRY)
@@ -47,9 +48,12 @@ const summaryButton = container => container.querySelector('.chat__handoff-summa
 let chat = 0
 function mountTray(props) {
   // A fresh chat id each time: the summarized list's open state is per chat.
+  // The chat owns the open preview (HelperPanelHost), above the regrouping stack.
   const chatId = `transition-chat-${++chat}`
-  const view = mount(h(WaitingChip, { chatId, onCancel: async () => ({}), ...props }), { wrap: withModels })
-  return { ...view, rerender: next => view.rerender(h(WaitingChip, { chatId, onCancel: async () => ({}), ...props, ...next })) }
+  const tray = next => h(HelperPanelHost, { chatId: next.chatId || chatId, hostRef: { current: null } },
+    h(WaitingChip, { chatId, onCancel: async () => ({}), ...props, ...next }))
+  const view = mount(tray({}), { wrap: withModels })
+  return { ...view, rerender: next => view.rerender(tray(next)) }
 }
 
 beforeEach(() => { dialogEvents.length = 0 })
@@ -76,8 +80,7 @@ test('an open helper conversation stays open while its helper moves from Working
   view.rerender({ helpers: [helper(0, 'needs_input'), ...[1, 2, 3].map(i => helper(i))] })
   const group = helperButton(view.container, 0).closest('[role="group"]')
   assert.match(group.getAttribute('aria-label'), /^Waiting/)
-  // Still the same conversation, now saying its helper waits on its coordinator.
-  assert.equal(dialogs(view.container)[0]?.getAttribute('data-status'), 'needs_input')
+  // Still the same conversation; it reads its helper's status itself.
   assert.deepEqual(dialogEvents, ['open del-0'])
   view.unmount()
 })
@@ -98,10 +101,8 @@ test('a departing helper keeps its preview until the reader closes it, and retur
   const view = mountTray({ helpers: [helper(0), helper(1)] })
   click(helperButton(view.container, 1))
   view.rerender({ helpers: [helper(1, 'completed')] })
-  assert.equal(dialogs(view.container)[0]?.getAttribute('data-status'), 'completed')
   view.rerender({ helpers: [] })
   assert.equal(dialogs(view.container)[0]?.getAttribute('data-task'), 'del-1')
-  assert.equal(dialogs(view.container)[0]?.getAttribute('data-status'), 'completed')
   assert.deepEqual(dialogEvents, ['open del-1'])
   view.rerender({ helpers: [], hidden: true })
   assert.equal(dialogs(view.container).length, 1, 'owner input may hide rows, not the open preview')
@@ -141,8 +142,12 @@ test('a wait being stopped stays stopping, and a refused stop keeps its reason, 
   let settle
   const onCancel = () => new Promise(resolve => { settle = resolve })
   const view = mountTray({ helpers: [helper(0)], waits: [commandWait], onCancel })
-  click(waitToggle(view.container))
-  click(button(view.container, 'Stop waiting'))
+  // Stop is the row's two-tap ×: the first tap arms it, the second stops.
+  const stopX = view.container.querySelectorAll('button')
+    .find(el => el.getAttribute('aria-label')?.startsWith('Stop waiting'))
+  click(stopX)
+  assert.equal(button(view.container, 'Stopping…'), undefined, 'the first tap only arms')
+  click(stopX)
   assert.equal(button(view.container, 'Stopping…')?.hasAttribute('disabled'), true)
 
   view.rerender({ helpers: [0, 1, 2].map(i => helper(i)), onCancel })

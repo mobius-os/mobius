@@ -1,10 +1,9 @@
 import DependencyBacklinks from './DependencyBacklinks.jsx'
 import { InlineMarkdown, StandardMarkdown } from './markdown/BlockRenderer.jsx'
-import { INTERACTIVE_TARGET } from '../../lib/interactiveTarget.js'
 import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
-import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import './QuestionCard.css'
 import {
   clearQuestionDraft,
@@ -21,10 +20,6 @@ import {
   queueClipboardTextUndoably,
 } from './markdownClipboard.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
-import {
-  pointerSelectionChangedWithin,
-  textSelectionSnapshot,
-} from '../../lib/selectableTextControl.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
 import useFileUpload from './useFileUpload.js'
 import FileChips from './FileChips.jsx'
@@ -42,7 +37,10 @@ import { questionActionCompleted } from './questionOpen.js'
 import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import KeyRequestDetails from './KeyRequestDetails.jsx'
+import { optionRow } from './optionRow.jsx'
+import { KeyUnlockDetails, KeyUnlockField } from './KeyUnlockDetails.jsx'
 import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
+import { dpx } from '../../lib/desktopDensity.js'
 
 
 const CUSTOM_ANSWER_MAX_HEIGHT = 180
@@ -51,8 +49,53 @@ const CUSTOM_ANSWER_MAX_HEIGHT = 180
 const MAX_ANSWER_FILES = 20
 
 
+// The workspace keeps a chat mounted in both worlds (Standard and Builder), so
+// one question card can have a live twin. The owner's in-progress answers and
+// typed text are one record shared by both copies in memory, keyed by draft:
+// a selection or keystroke in the copy on screen is already in the hidden
+// twin, with no round-trip through storage (storage is only the durable
+// backup, and may refuse writes). The twin's files are shared the same way,
+// through useFileUpload's shareKey. The record is dropped once its last copy
+// unmounts, so a later mount restores from the durable draft afresh.
+const answerDrafts = new Map()
+
+function answerDraft(draftKey, seed) {
+  let draft = answerDrafts.get(draftKey)
+  if (!draft) {
+    const initial = seed()
+    draft = {
+      answers: initial.answers,
+      otherTexts: initial.otherTexts,
+      listeners: new Set(),
+      mounts: 0,
+    }
+    answerDrafts.set(draftKey, draft)
+  }
+  return draft
+}
+
+
 function resizeCustomAnswer(textarea) {
-  autoGrowTextarea(textarea, CUSTOM_ANSWER_MAX_HEIGHT)
+  // Mirrors the CSS max-height, so read it as rendered.
+  autoGrowTextarea(textarea, dpx(CUSTOM_ANSWER_MAX_HEIGHT))
+}
+
+
+/**
+ * A touch tap on an option while the owner is typing (in this card's reply box
+ * or the composer) must not close the phone keyboard. Taking focus is what
+ * dismisses it, so the press leaves focus where it is; the click still picks.
+ * Mouse presses keep their default so description text stays selectable. The
+ * same rule as the shell's logo tap and composer buttons. This stays with the
+ * card: it is a capture-phase guard on the card's own options group, not a
+ * change to the shared option renderer.
+ */
+function keepTypingFocusOnOptions(event) {
+  if (event.pointerType === 'mouse') return
+  const active = document.activeElement
+  if (active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.isContentEditable) {
+    event.preventDefault()
+  }
 }
 
 
@@ -65,6 +108,7 @@ export function CustomAnswerArea({
   onSubmitShortcut,
   onPasteFiles,
   questionTextId,
+  description,
   value,
 }) {
   const id = useId()
@@ -80,7 +124,8 @@ export function CustomAnswerArea({
     if (caret !== null) {
       try { textarea?.setSelectionRange(caret, caret) } catch { /* detached */ }
     }
-  }, [value])
+    // A description marks a reply set aside, drawn on one line: re-measured.
+  }, [value, description])
 
   // Paste behaves as in the message composer: files attach, copied Möbius
   // text keeps its Markdown (plain with Cmd/Ctrl+Shift+V), and the insertion
@@ -136,6 +181,7 @@ export function CustomAnswerArea({
       id={id}
       aria-label="Custom answer for:"
       aria-labelledby={`${id} ${questionTextId}`}
+      aria-description={description}
       placeholder={answered ? 'No custom answer' : (placeholder || 'Or type your own answer…')}
       autoComplete="off"
       rows={1}
@@ -162,21 +208,6 @@ export function CustomAnswerArea({
 }
 
 
-/**
- * A touch tap on an answer while the owner is typing (in this card's reply
- * box or the composer) must not close the phone keyboard. Taking focus is
- * what dismisses it, so the press leaves focus where it is; the click still
- * picks. Mouse presses keep their default so description text stays
- * selectable. The same rule as the shell's logo tap and composer buttons.
- */
-function keepTypingFocus(event) {
-  if (event.pointerType === 'mouse') return
-  const active = document.activeElement
-  if (active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.isContentEditable) {
-    event.preventDefault()
-  }
-}
-
 export default function QuestionCard({
   chatId,
   questions,
@@ -187,6 +218,8 @@ export default function QuestionCard({
   platformAction,
   // An agent's key ask (KeyQuestionCard.jsx): the card answers the vault first.
   keyCard = null,
+  // Fixed choices only: no typed reply and no files.
+  choicesOnly: onlyChoices = false,
   submittedOptions,
   attachments,
   onAnswer,
@@ -204,62 +237,108 @@ export default function QuestionCard({
 }) {
   const draftKey = questionDraftKey(chatId, questionId, questions)
   const cardId = useId()
-  const [answers, setAnswers] = useState(
-    () => readQuestionDraft(draftKey).answers,
-  )
-  const [otherTexts, setOtherTexts] = useState(
-    () => readQuestionDraft(draftKey).otherTexts,
-  )
+  // The owner's answers and typed text are one in-memory record shared with
+  // this card's twin in the other world. Resolve it from the draft key every
+  // time, never a once-captured object, so a StrictMode remount or a changed
+  // key converges both copies on the same record instead of splitting or
+  // crossing. Without a key (no chat yet) the record is private to this copy.
+  const privateDraftRef = useRef(null)
+  const resolveDraft = useCallback(() => {
+    if (draftKey == null) {
+      if (!privateDraftRef.current) privateDraftRef.current = { answers: {}, otherTexts: {}, listeners: new Set(), mounts: 0 }
+      return privateDraftRef.current
+    }
+    // Leaving a keyless identity retires its private record, so a later
+    // keyless identity starts empty rather than resurrecting old input.
+    privateDraftRef.current = null
+    return answerDraft(draftKey, () => {
+      const saved = readQuestionDraft(draftKey)
+      return { answers: saved.answers, otherTexts: saved.otherTexts }
+    })
+  }, [draftKey])
+  const subscribeDraft = useCallback((notify) => {
+    const live = resolveDraft()
+    live.listeners.add(notify)
+    return () => live.listeners.delete(notify)
+  }, [resolveDraft])
+  const answers = useSyncExternalStore(subscribeDraft, () => resolveDraft().answers, () => resolveDraft().answers)
+  const otherTexts = useSyncExternalStore(subscribeDraft, () => resolveDraft().otherTexts, () => resolveDraft().otherTexts)
+  const setAnswers = useCallback((updater) => {
+    const live = resolveDraft()
+    live.answers = typeof updater === 'function' ? updater(live.answers) : updater
+    for (const notify of live.listeners) notify()
+  }, [resolveDraft])
+  const setOtherTexts = useCallback((updater) => {
+    const live = resolveDraft()
+    live.otherTexts = typeof updater === 'function' ? updater(live.otherTexts) : updater
+    for (const notify of live.listeners) notify()
+  }, [resolveDraft])
+  // Keep the shared record alive while either copy is mounted; drop it once the
+  // last one unmounts, so the next mount restores from the durable draft.
+  useEffect(() => {
+    const live = resolveDraft()
+    live.mounts += 1
+    return () => {
+      live.mounts -= 1
+      if (live.mounts <= 0 && draftKey != null) answerDrafts.delete(draftKey)
+    }
+  }, [resolveDraft, draftKey])
   const [submitting, setSubmitting] = useState(false)
   const [submitted, setSubmitted] = useState(null)
   const [submitError, setSubmitError] = useState('')
   // Set by a tap on Submit while answers are missing: the unanswered
   // questions' hints turn to the accent colour so the gap is easy to find.
   const [showMissing, setShowMissing] = useState(false)
+  // The submission lifecycle belongs to the draft identity. When the same card
+  // is handed a different question, the submit state starts fresh, and this
+  // live key lets an in-flight submit tell whether the card it started on is
+  // still on screen before it touches any card state.
+  const liveDraftKeyRef = useRef(draftKey)
+  if (liveDraftKeyRef.current !== draftKey) {
+    liveDraftKeyRef.current = draftKey
+    setSubmitting(false)
+    setSubmitted(null)
+    setSubmitError('')
+    setShowMissing(false)
+  }
   const submitHintId = `qcard-submit-hint-${encodeURIComponent(draftKey)}`
   const pointerSelectionRef = useRef(null)
   const preparedSubmissionRef = useRef(null)
   const fileInputRef = useRef(null)
+  // The restored seed belongs to the draft identity: when the same card is
+  // handed a different question (its wrapper is keyed by block position, not
+  // question id), re-read it for the new key so the new question's own files
+  // seed its shared list instead of the previous question's.
   const initialFilesRef = useRef(null)
-  if (initialFilesRef.current === null) initialFilesRef.current = restoredQuestionFiles(readQuestionDraft(draftKey).files, questions)
+  const seedDraftKeyRef = useRef(null)
+  if (initialFilesRef.current === null || seedDraftKeyRef.current !== draftKey) {
+    seedDraftKeyRef.current = draftKey
+    initialFilesRef.current = restoredQuestionFiles(readQuestionDraft(draftKey).files, questions)
+  }
   const attachTargetRef = useRef(null)
-  const { files, addFiles, removeFile, clearFiles, restoreFiles, discardFiles } = useFileUpload({ chatId, initialFiles: initialFilesRef.current })
+  // Both copies share one upload list per draft (shareKey): a file picked or
+  // in flight in the copy on screen is already counted, pending and shown in
+  // the hidden twin, so the per-card limit and the submit guard hold across
+  // the two worlds rather than per copy. The list is restored from the durable
+  // draft only when its first copy mounts. The shared list owns the per-card
+  // cap and admits each selection against its live count, so concurrent picks
+  // cannot both take the last slot; a full card shows this copy's own notice.
+  const { files, addFiles, removeFile, clearFiles, discardFiles } = useFileUpload({
+    chatId,
+    initialFiles: initialFilesRef.current,
+    shareKey: draftKey,
+    maxFiles: MAX_ANSWER_FILES,
+    onCapExceeded: () => setSubmitError(`Attach at most ${MAX_ANSWER_FILES} files to one card.`),
+  })
 
-  // The workspace keeps this chat mounted in both worlds (Standard and
-  // Builder), so this card may have a twin the owner is typing into while
-  // this copy is hidden. The saved draft is the one shared record: a hidden
-  // copy never writes it (its state is stale), and a copy coming into view
-  // adopts it before its first visible frame, the rule the composer follows.
-  // The draft records only finished files, so uploads this copy had in
-  // flight when it was hidden stay with it rather than being dropped.
+  // The owner always sees the same answers in both worlds, so only the copy on
+  // screen owns the durable write; the hidden twin's identical write is spared.
   const surfaceHidden = useContext(ChatSurfaceHiddenContext)
-  const wasHiddenRef = useRef(surfaceHidden)
-  const uploadsAtHideRef = useRef(new Set())
-  // The render that reveals this copy still holds its stale input; nothing
-  // from it may be saved before the adoption below has committed.
-  const draftStale = surfaceHidden || wasHiddenRef.current
-  useLayoutEffect(() => {
-    const wasHidden = wasHiddenRef.current
-    wasHiddenRef.current = surfaceHidden
-    if (surfaceHidden) {
-      if (!wasHidden) {
-        uploadsAtHideRef.current = new Set(files.filter(file => file.status === 'uploading').map(file => file.id))
-      }
-      return
-    }
-    if (!wasHidden) return
-    const saved = readQuestionDraft(draftKey)
-    setAnswers(saved.answers)
-    setOtherTexts(saved.otherTexts)
-    const ownUploads = files.filter(file => uploadsAtHideRef.current.has(file.id))
-    restoreFiles([...restoredQuestionFiles(saved.files, questions), ...ownUploads])
-  }, [surfaceHidden, files, draftKey, questions, restoreFiles])
   const readyFiles = files.filter(file => file.status === 'done')
-  // The limit covers the whole card, matching the server's per-submission cap.
+  // The cap (matching the server's per-submission limit) is enforced by the
+  // shared upload list against its live count, not this copy's rendered one.
   function addAnswerFiles(list, question) {
-    const room = MAX_ANSWER_FILES - files.length
-    if (list.length > room) setSubmitError(`Attach at most ${MAX_ANSWER_FILES} files to one card.`)
-    return room > 0 ? addFiles(list.slice(0, room), question) : Promise.resolve()
+    return addFiles(list, question)
   }
   // Like the composer: wait for uploads in flight; a failed one shows its
   // error on the chip and is simply not sent.
@@ -298,7 +377,7 @@ export default function QuestionCard({
     writtenRestartAction && platformAction?.status === 'responded'
   )
   // A key card takes only its choices: no typed reply and no files.
-  const choicesOnly = Boolean(platformAction || keyCard)
+  const choicesOnly = Boolean(onlyChoices || platformAction || keyCard)
   const chosenKeyOption = keyCard
     ? (questions[0]?.options || []).find(option => option.label === answers[questions[0]?.question])?.id
     : null
@@ -318,9 +397,9 @@ export default function QuestionCard({
       if (files.length) discardFiles()
       return
     }
-    if (draftStale) return
+    if (surfaceHidden) return
     writeQuestionDraft(draftKey, { answers, otherTexts, files })
-  }, [draftKey, answers, otherTexts, files, answered, discardFiles, draftStale])
+  }, [draftKey, answers, otherTexts, files, answered, discardFiles, surfaceHidden])
 
   const unanswered = unansweredQuestions(questions, answers, otherTexts, readyFiles)
   const allAnswered = unanswered.length === 0
@@ -415,6 +494,13 @@ export default function QuestionCard({
       return
     }
     preparedSubmissionRef.current = null
+    // Bind this submission to the card's identity at the moment it starts: its
+    // durable clear and server discards target this draft, and it only touches
+    // visible card state while the same question is still on screen, so a late
+    // success after the card has become a different question can neither show a
+    // stale state nor delete the new question's draft or files.
+    const submitDraftKey = draftKey
+    const stillThisCard = () => liveDraftKeyRef.current === submitDraftKey
     if (keyCard) {
       // The owner's answer reaches the vault first; the card only records it.
       setSubmitError('')
@@ -422,8 +508,10 @@ export default function QuestionCard({
       try {
         await keyCard.settle(chosenKeyOption)
       } catch (error) {
-        setSubmitError(error?.message || 'That answer didn’t save. Please try again.')
-        setSubmitting(false)
+        if (stillThisCard()) {
+          setSubmitError(error?.message || 'That answer didn’t save. Please try again.')
+          setSubmitting(false)
+        }
         if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
         return
       }
@@ -440,8 +528,13 @@ export default function QuestionCard({
     const answerAttachments = readyFiles.map(({ name, size, mime_type, group }) => ({
       name, size, mime_type, ...(fileQuestionTag(group) != null ? { question: group } : {}),
     }))
-    setSubmitError('')
-    setSubmitting(true)
+    // Key settlement may have awaited while this mounted card became a
+    // different question. Record the original answer below, but never start
+    // a visible submit lifecycle on the replacement card.
+    if (stillThisCard()) {
+      setSubmitError('')
+      setSubmitting(true)
+    }
     try {
       const accepted = await onAnswer?.(
         lines.join('\n'),
@@ -454,8 +547,12 @@ export default function QuestionCard({
       if (accepted === false || accepted?.status === 'locally_queued' || accepted?.status === 'locally_settled') {
         if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
       } else {
-        setSubmitted({ answers: resolved, attachments: answerAttachments })
+        // These act on the identity the submit began with: clearFiles was
+        // captured from that render's store, and the durable clear names its
+        // key, so neither reaches a question the card may have become.
         clearFiles()
+        clearQuestionDraft(submitDraftKey)
+        if (stillThisCard()) setSubmitted({ answers: resolved, attachments: answerAttachments })
       }
     } catch (error) {
       // Keep the choices and custom text intact so a transient failure is
@@ -468,14 +565,14 @@ export default function QuestionCard({
       const rejectionDetail = error?.status === 409 && typeof error?.detail === 'string'
         ? error.detail.trim()
         : ''
-      setSubmitError(
+      if (stillThisCard()) setSubmitError(
         !getOnlineSnapshot()
           ? 'You’re offline. Your choice is saved — submit it when you’re back online.'
           : rejectionDetail
             || 'That answer didn’t save. Your choice is still here — please try again.',
       )
     } finally {
-      setSubmitting(false)
+      if (stillThisCard()) setSubmitting(false)
     }
   }
 
@@ -589,7 +686,7 @@ export default function QuestionCard({
               <div className="qcard__header"><InlineMarkdown text={q.header} /></div>
             )}
             <div className="qcard__text" id={questionTextId}><StandardMarkdown text={q.question} literalTags onInternalNav={onInternalNav} /></div>
-            {keyCard && !answered && <KeyRequestDetails card={keyCard} />}
+            {keyCard && !answered && (keyCard.unlock ? <KeyUnlockDetails card={keyCard} /> : <KeyRequestDetails card={keyCard} />)}
             {/* Single- vs multi-select was indistinguishable until you tapped
                 and watched whether a prior pick cleared. Surface it up front:
                 a caption (with a live count for multi) plus a per-option glyph
@@ -612,6 +709,7 @@ export default function QuestionCard({
               className="qcard__opts"
               role={isMulti ? 'group' : 'radiogroup'}
               aria-labelledby={questionTextId}
+              onPointerDownCapture={keepTypingFocusOnOptions}
             >
               {/* For multi-select answered state, the comma-joined value is
                   parsed above so each chosen option highlights correctly. */}
@@ -622,73 +720,28 @@ export default function QuestionCard({
                 const isActive = selectionLocked
                   ? isChosen
                   : (isMulti ? selectedArr.includes(opt.label) : selected === opt.label)
-                const dimmed = answered && !isChosen
-                const descriptionId = opt.description ? `${questionTextId}-opt${oi}` : undefined
-                const pick = (event) => {
-                  const selectionBeforePointer = pointerSelectionRef.current
-                  pointerSelectionRef.current = null
-                  if (
-                    event.detail !== 0
-                    && pointerSelectionChangedWithin(selectionBeforePointer, event.currentTarget)
-                  ) return
-                  selectOption(q.question, opt.label)
-                }
-                return (
-                  <div
-                    key={oi}
-                    className={`qcard__opt${isActive ? ' qcard__opt--on' : ''}${dimmed ? ' qcard__opt--dim' : ''}${inactive ? ' qcard__opt--static' : ''}`}
-                    onPointerDown={inactive ? undefined : (event) => {
-                      pointerSelectionRef.current = textSelectionSnapshot()
-                      keepTypingFocus(event)
-                    }}
-                    // A tap on the explanation text picks the choice too.
-                    // Its links, image previews (including the portaled
-                    // lightbox) and copy buttons, and the choice itself, keep
-                    // their own clicks.
-                    onClick={inactive ? undefined : (event) => {
-                      if (!event.currentTarget.contains(event.target)) return
-                      if (event.target.closest(INTERACTIVE_TARGET)) return
-                      pick(event)
-                    }}
-                  >
-                    {/* The control holds only the formatted label, so it never
-                        nests links or buttons. The explanation stays visible
-                        on touch as its own content, described to assistive
-                        technology through aria-describedby. */}
-                    <div
-                      className="qcard__opt-choice"
-                      tabIndex={inactive ? undefined : 0}
-                      role={isMulti ? 'checkbox' : 'radio'}
-                      aria-checked={isActive}
-                      aria-disabled={inactive || undefined}
-                      aria-describedby={descriptionId}
-                      onClick={inactive ? undefined : pick}
-                      onKeyDown={inactive ? undefined : (event) => {
-                        if (event.repeat || (event.key !== 'Enter' && event.key !== ' ')) return
-                        event.preventDefault()
-                        selectOption(q.question, opt.label)
-                      }}
-                    >
-                      <span
-                        className={`qcard__mark qcard__mark--${isMulti ? 'box' : 'radio'}`}
-                        aria-hidden="true"
-                      />
-                      <span className="qcard__opt-label"><InlineMarkdown text={opt.label} /></span>
-                    </div>
-                    {opt.description && (
-                      <div className="qcard__opt-desc" id={descriptionId}>
-                        <StandardMarkdown text={opt.description} literalTags onInternalNav={onInternalNav} />
-                      </div>
-                    )}
-                  </div>
-                )
+                return optionRow({
+                  rowKey: oi,
+                  label: opt.label,
+                  description: opt.description,
+                  descriptionId: `${questionTextId}-opt${oi}`,
+                  role: isMulti ? 'checkbox' : 'radio',
+                  active: isActive,
+                  dimmed: answered && !isChosen,
+                  inactive,
+                  selectionRef: pointerSelectionRef,
+                  onPick: () => selectOption(q.question, opt.label),
+                  onInternalNav,
+                })
               })}
             </div>}
             {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW && (
-              <KeyPasteField answer={keyCard.answer} disabled={inactive} />
+              keyCard.unlock
+                ? <KeyUnlockField card={keyCard} disabled={inactive} />
+                : <KeyPasteField answer={keyCard.answer} disabled={inactive} />
             )}
             {(!completedAction || respondedRestartAction)
-              && !keyCard
+              && !keyCard && !onlyChoices
               && (!restartAction || writtenRestartAction) && (
               <div className="qcard__answer-row">
                 {/* Each answer has its own paperclip on the left of its box.

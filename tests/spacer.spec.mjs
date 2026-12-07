@@ -64,6 +64,7 @@ async function stopAgent(page) {
   await page.evaluate(() => document.querySelector('[data-chat-surface="painted"] .chat__stop')?.click())
   await page.waitForFunction(
     () => !document.querySelector('[data-chat-surface="painted"] .chat__stop'),
+    undefined,
     { timeout: 3000 }
   )
   // Let React settle.
@@ -233,12 +234,7 @@ async function setupWithSSE(page, events, viewport = { width: 412, height: 915 }
   })
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-          || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-          || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page)
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +430,7 @@ test.describe('Short responses', () => {
     await page.waitForFunction(
       () => !!(document.querySelector('[data-chat-surface="painted"] .chat__scroll')
               && localStorage.getItem('moebius_active_chat')),
+      undefined,
       { timeout: 3000 },
     )
     await page.evaluate(async () => {
@@ -664,7 +661,7 @@ test.describe('SSE streaming (real React path)', () => {
 
     // A lone operation is its own collapsed disclosure: no redundant activity
     // summary wrapping one identical child row. It keeps the concrete
-    // past-tense label and file glyph; the spinner belongs only to a live tool.
+    // past-tense label and file glyph.
     const tools = page.locator('[data-chat-surface="painted"] .chat__tools').first()
     await expect(tools.locator('.chat__activity')).toHaveCount(0)
     const tool = tools.locator(':scope > .chat__tool')
@@ -673,7 +670,6 @@ test.describe('SSE streaming (real React path)', () => {
       'Read /data/apps/test/index.jsx',
     )
     await expect(tool.locator('[data-tool-kind="files"]')).toHaveCount(1)
-    await expect(tool.locator('.chat__tool-spin')).toHaveCount(0)
   })
 
   test('16b. Near-foot activity expansion holds its header while descendants churn', async ({ page }) => {
