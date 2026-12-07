@@ -2,11 +2,17 @@
 human-only acceptance call."""
 
 import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, text
 
-from app import app_consent, auth, models
+from app import app_consent, app_jobs, auth, models
+from app.config import get_settings
 from app.schema_migrations import _add_app_accepted_consent
 from tests.test_apps_install import _stub_resolver_run_chat, bypass_url_validation  # noqa: F401
 
@@ -990,17 +996,12 @@ def test_rewording_never_changes_what_an_accepted_answer_covers():
 
 def _leased_job(app_id):
   """A running job process with the lease app-job-runner.py publishes."""
-  import subprocess
-  import sys
-  import time
-  from pathlib import Path
-
-  from app import app_jobs
-  from app.config import get_settings
-
   proc = subprocess.Popen(
     [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
   )
+  # Reap it as the job's real parent would, so a stopped job leaves no zombie
+  # that still looks alive to terminate_app_jobs for its whole grace period.
+  threading.Thread(target=proc.wait, daemon=True).start()
   for _ in range(100):
     ticks = app_jobs._start_ticks(proc.pid)
     if ticks is not None:
@@ -1013,8 +1014,6 @@ def _leased_job(app_id):
 
 
 def _stopped(proc):
-  import subprocess
-
   try:
     proc.wait(timeout=10)
     return True
