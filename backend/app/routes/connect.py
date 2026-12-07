@@ -1651,44 +1651,36 @@ python3 "$runner" --pair "$code" --url "$base" --install
 # `exit`, which would close their window; it keeps its variables in a script
 # block. The update script runs in its own `powershell -Command` process and
 # exits with the installer's status, so a failed update is reported as one.
-_WINDOWS_RUNNER_SCRIPT_TEMPLATE = """\
+def _windows_runner_script(*, purpose: str, setup: str, args: str, finish: str) -> str:
+  """One PowerShell script that downloads the runner and runs it with `args`.
+
+  `setup` and `finish` are whole lines (or empty). Values interpolated into
+  them must already be PowerShell-safe; see `_powershell_literal`.
+  """
+  return f"""\
 # Mobius Connect for Windows: {purpose}.
 # It only makes outbound HTTPS requests and runs commands as you.
-& {{{{
+& {{
   $ErrorActionPreference = 'Stop'
-  $base = '{{base}}'
+  $base = '{_powershell_literal(_base_url())}'
 {setup}  $status = 1
   $runner = Join-Path ([IO.Path]::GetTempPath()) ('mobius-connect-' + [guid]::NewGuid().ToString('N') + '.py')
-  try {{{{
+  try {{
     Invoke-WebRequest -UseBasicParsing -Uri "$base/api/connect/runner" -OutFile $runner
-    if (Get-Command py -ErrorAction SilentlyContinue) {{{{
+    if (Get-Command py -ErrorAction SilentlyContinue) {{
       & py -3 $runner {args}
       $status = $LASTEXITCODE
-    }}}} elseif (Get-Command python -ErrorAction SilentlyContinue) {{{{
+    }} elseif (Get-Command python -ErrorAction SilentlyContinue) {{
       & python $runner {args}
       $status = $LASTEXITCODE
-    }}}} else {{{{
+    }} else {{
       Write-Host 'Connect needs Python 3. Install it from https://www.python.org/downloads/ and run this command again.'
-    }}}}
-  }}}} finally {{{{
+    }}
+  }} finally {{
     Remove-Item -Force -ErrorAction SilentlyContinue $runner
-  }}}}
-{finish}}}}}
+  }}
+{finish}}}
 """
-
-_WINDOWS_INSTALL_SCRIPT_TEMPLATE = _WINDOWS_RUNNER_SCRIPT_TEMPLATE.format(
-  purpose="pairs this machine and installs the background runner",
-  setup="  $code = '{code}'\n",
-  args="--pair $code --url $base --install",
-  finish="",
-)
-
-_WINDOWS_UPDATE_SCRIPT_TEMPLATE = _WINDOWS_RUNNER_SCRIPT_TEMPLATE.format(
-  purpose="updates the background runner",
-  setup="",
-  args="--url $base --install",
-  finish="  exit $status\n",
-)
 
 
 def _powershell_literal(value: str) -> str:
@@ -1702,8 +1694,12 @@ async def windows_install_script(code: str) -> PlainTextResponse:
   normalized = _normalize_code(code)
   if normalized is None:
     raise HTTPException(status_code=404, detail="Unknown pairing code.")
-  script = _WINDOWS_INSTALL_SCRIPT_TEMPLATE.format(
-    base=_powershell_literal(_base_url()), code=normalized,
+  # The normalized code holds only letters, digits and one hyphen.
+  script = _windows_runner_script(
+    purpose="pairs this machine and installs the background runner",
+    setup=f"  $code = '{normalized}'\n",
+    args="--pair $code --url $base --install",
+    finish="",
   )
   return PlainTextResponse(script, media_type="text/plain")
 
@@ -1711,8 +1707,11 @@ async def windows_install_script(code: str) -> PlainTextResponse:
 @router.get("/windows-update")
 async def windows_update_script() -> PlainTextResponse:
   """Serve the PowerShell runner update run by a Windows `update_command`."""
-  script = _WINDOWS_UPDATE_SCRIPT_TEMPLATE.format(
-    base=_powershell_literal(_base_url()),
+  script = _windows_runner_script(
+    purpose="updates the background runner",
+    setup="",
+    args="--url $base --install",
+    finish="  exit $status\n",
   )
   return PlainTextResponse(script, media_type="text/plain")
 

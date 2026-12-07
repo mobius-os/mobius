@@ -607,7 +607,10 @@ def _uninstall_service(stop_running=True):
 
     if stop_cmd:
         _run_required(stop_cmd, "daemon stop")
-    elif stop_running and pid and pid != os.getpid():
+    elif stop_running and pid and pid != os.getpid() and os.name != "nt":
+        # On Windows os.kill force-terminates whatever process now holds the
+        # PID. A Windows runner stops by itself within seconds once its
+        # config is gone, so it is never signalled.
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
