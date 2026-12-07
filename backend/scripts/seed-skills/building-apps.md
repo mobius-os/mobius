@@ -1429,11 +1429,13 @@ since every listed site sees the viewer's device address:
 
 For live voice, video or screen sharing between people the app connects,
 declare `media.call`: the shell owns devices, connections and painted video,
-and the app relays `signal` payloads and steers `volume` and `tiles`. Open the
-call, and turn the microphone, camera or screen on, from a click or key
-handler; `connect` a peer before relaying its signals; and keep the top centre
-of the screen clear for the shell's own call indicator and End button. The
-`media.call` section of the platform `CAPABILITIES.md` has the contract.
+and the app relays `signal` payloads and steers `volume` and `tiles`. The
+call starts, and the microphone, camera or screen turns on (unmuting
+included), only after the owner presses Start or Allow on the shell's own
+prompt, so show a waiting state and handle a `denied` refusal. `connect` a
+peer before relaying its signals, and keep the top centre of the screen clear
+for that prompt and the shell's call indicator with End. The `media.call`
+section of the platform `CAPABILITIES.md` has the contract.
 
 ## Local zoom surfaces
 

@@ -438,9 +438,13 @@ def test_media_call_review_copy_names_screen_sharing_consent_and_network_exposur
   description = normalize_runtime_capabilities(
     _manifest(capabilities=_media_call()),
   )["media.call"]["description"]
-  # The owner reviews screen sharing, the click-to-start and End control the
-  # shell enforces, and that peers learn the device's network address.
-  for phrase in ("share a screen", "only when you click", "End button", "network address"):
+  # The owner reviews screen sharing; that the app picks the recipients and can
+  # be one itself, so it may receive the media and learn the network address;
+  # and the shell-owned Start/Allow and End controls.
+  for phrase in (
+    "share a screen", "app's own service", "receives what you send",
+    "network address", "Start or Allow in M\u00f6bius", "End button",
+  ):
     assert phrase in description
 
 

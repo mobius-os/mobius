@@ -463,8 +463,10 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
   },
   # The shell owns the devices, peer connections, playback, and painted video
   # tiles; the app only relays opaque signalling and steers volume and tile
-  # rectangles. A call starts, and a device turns on, only from the owner's
-  # click; the shell shows its own indicator with End while it runs.
+  # rectangles. The app chooses the peers and can be one itself, so the copy
+  # says what is sent may reach the app's own service. A call starts, and a
+  # device turns on, only from the owner's Start or Allow on the shell's own
+  # prompt; the shell shows its own indicator with End while it runs.
   # `max_peers` bounds the full-mesh fan-out of one participant and
   # `max_call_minutes` how long one call may run before it ends by itself.
   "media.call": {
@@ -473,9 +475,11 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "title": "Join live calls",
     "description": (
       "Use the microphone and camera, and share a screen you pick, in live "
-      "calls with people this app connects you to. A call starts only when "
-      "you click in the app, shows an End button while it runs, and ends when "
-      "you leave the app. The people you call can see your network address."
+      "calls this app sets up. Whoever the app connects you with, which can "
+      "be the app's own service, receives what you send and can see your "
+      "network address. Each call, and each device turned on during it, waits "
+      "for you to press Start or Allow in M\u00f6bius; an End button shows while "
+      "the call runs, and it ends when you leave the app."
     ),
     "risk": "device",
     "lifecycle": "active_frame",

@@ -30,7 +30,6 @@ import { createCapabilityHost } from '../../lib/capabilityHost.js'
 import { builtInCapabilityProviders } from '../../lib/capabilityProviders.js'
 import { clampCameraPreviewRect } from '../../lib/cameraPreview.js'
 import { createCallTileLayer } from '../../lib/callTileLayer.js'
-import { ownerActedIn } from '../../lib/callSession.js'
 import { requestAppCodeWarm } from '../../lib/appPrecache.js'
 import AppConsentPanel from './AppConsentPanel.jsx'
 import { AppCreditsPaymentDialog } from './AppCreditsDialogs.jsx'
@@ -68,6 +67,7 @@ import { answerRefusalSheet, paysWithCredits } from '../../lib/creditsPayment.js
 import { fileExportInk, finishAppFileExport } from '../../lib/appFileExport.js'
 import { closeAppOwnerGrant } from '../../lib/appOwnerGrant.js'
 import OwnerConfirmSheet from './OwnerConfirmSheet.jsx'
+import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import {
   initSwapState, reduceSwap, compareVersions, INCOMING_SWAP_TIMEOUT_MS,
 } from '../../lib/previewSwapState.js'
@@ -405,20 +405,58 @@ function CameraPreviewLayer({ preview }) {
   )
 }
 
-// The shell's own sign that a media.call is live, with what it captures and an
-// End control. It sits over the app frame in the shell's DOM, so the app can
-// neither hide nor restyle it; ending here settles the app's session with
-// reason `owner`.
-function CallIndicator({ call }) {
+const callDeviceWords = (kinds) => [kinds.audio && 'mic', kinds.video && 'camera', kinds.screen && 'screen'].filter(Boolean)
+
+// The owner's answer to a media.call question. Start or Allow wears the
+// shell's answer guard, as OwnerConfirmSheet does: it stays asleep until the
+// question has been seen, still and untouched for a moment, so a question an
+// app raises under the owner's pointer cannot catch a click meant for the app.
+// Asleep is aria-disabled only; guard.counts decides whether a click answers.
+// CallIndicator keys this by its wording, so a changed question waits again.
+function CallConsent({ ask, question }) {
+  const guard = useKeyAnswerGuard({ enabled: true })
+  const verb = ask.start ? 'Start' : 'Allow'
+  return (
+    <div className="canvas-call-indicator__ask" role="group" aria-label={question} {...guard.cardProps}>
+      <div className="canvas-call-indicator__row">
+        <span className="canvas-call-indicator__question">{question}</span>
+        <button type="button" className="canvas-call-indicator__deny" onClick={ask.deny}>Not now</button>
+        <button type="button" className="canvas-call-indicator__allow" aria-disabled={guard.active ? undefined : 'true'}
+          onClick={(event) => { if (guard.counts(event)) ask.allow() }}>
+          {verb}
+        </button>
+      </div>
+      {guard.early !== null && <p className="canvas-call-indicator__hint" role="status">{earlyAnswerHint(guard.early)}</p>}
+    </div>
+  )
+}
+
+// The shell's own part of a media.call: the owner's consent and the live
+// indicator. It sits over the app frame in the shell's DOM, so the app can
+// neither press, hide nor restyle it. Start or Allow is the only way a call
+// starts or a microphone, camera or screen turns on. End settles the app's
+// session with reason `owner`.
+export function CallIndicator({ call, appName }) {
   if (!call) return null
-  const captured = [call.audio && 'mic', call.video && 'camera', call.screen && 'screen'].filter(Boolean)
+  const { ask } = call
+  const captured = callDeviceWords(call)
+  const asked = ask ? callDeviceWords(ask) : []
+  const who = appName || 'This app'
+  const question = !ask ? null
+    : ask.start ? `${who} wants to start a call${asked.length ? ` with your ${asked.join(', ')}` : ' to listen'}`
+      : `${who} wants to turn on your ${asked.join(', ')}`
   return (
     <div className="canvas-call-indicator" role="status">
-      <span className="canvas-call-indicator__live" aria-hidden="true" />
-      <span className="canvas-call-indicator__label">
-        {captured.length ? `In a call: ${captured.join(', ')}` : 'In a call: listening'}
-      </span>
-      <button type="button" className="canvas-call-indicator__end" onClick={call.end}>End</button>
+      {call.live && (
+        <div className="canvas-call-indicator__row">
+          <span className="canvas-call-indicator__live" aria-hidden="true" />
+          <span className="canvas-call-indicator__label">
+            {captured.length ? `In a call: ${captured.join(', ')}` : 'In a call: listening'}
+          </span>
+          <button type="button" className="canvas-call-indicator__end" onClick={call.end}>End</button>
+        </div>
+      )}
+      {ask && <CallConsent key={question} ask={ask} question={question} />}
     </div>
   )
 }
@@ -902,11 +940,6 @@ const AppCanvas = forwardRef(function AppCanvas({
             getContainer: () => callLayerRef.current,
           }),
           onIndicator: setCallIndicator,
-          // Activation is window-wide, so typing in another pane or pressing
-          // the call's own End would also count. Only input inside this
-          // app's live frame (which then holds focus) may start a call or
-          // turn a device on.
-          isUserActivated: () => ownerActedIn(framesRef.current.get(liveVersionRef.current)),
         },
         screenControl: { appId },
       }),
@@ -2191,6 +2224,13 @@ const AppCanvas = forwardRef(function AppCanvas({
         )
       })}
       <CameraPreviewLayer preview={cameraPreview} />
+      {/* Host-painted media.call video. Covers exactly the frame's box, so tiles
+          given in the app's CSS pixels move, resize, and clip with the frame;
+          never interactive, and its children are owned by callTileLayer.js.
+          It comes before every shell dialog below, which share its layer, so
+          app-steered video can never paint over them. */}
+      <div className="canvas-call-layer" ref={callLayerRef} aria-hidden="true" />
+      <CallIndicator call={callIndicator} appName={appName} />
       {pendingFileExport && visible && (
         <AppFileExportDialog appName={appName} themeColor={themeColor} request={pendingFileExport}
           onCancel={cancelFileExport}
@@ -2213,11 +2253,6 @@ const AppCanvas = forwardRef(function AppCanvas({
             || covered || !swap.liveLoaded || intentHandoffPending)} />
         </Suspense>
       )}
-      {/* Host-painted media.call video. Covers exactly the frame's box, so tiles
-          given in the app's CSS pixels move, resize, and clip with the frame;
-          never interactive, and its children are owned by callTileLayer.js. */}
-      <div className="canvas-call-layer" ref={callLayerRef} aria-hidden="true" />
-      <CallIndicator call={callIndicator} />
       {/* One-shot "updated" shimmer on a successful swap. Keyed on the SWAP
           COUNT — not the live version and not gated on liveLoaded — so it
           remounts (replays) exactly when a promotion lands, and a live-frame
