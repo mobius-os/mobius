@@ -25,7 +25,7 @@ import ProviderConnection from '../ProviderAuth/ProviderConnection.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import PlatformUpdates from './PlatformUpdates.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
-import ProviderPage from './ProviderPage.jsx'
+import ProviderPage, { backgroundModelEffort } from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
@@ -77,9 +77,14 @@ export function modelsForProvider(registry, provider) {
   }))
 }
 
-function defaultEffort(provider) {
+// The effort a freshly selected background model should take: honour the
+// model's own declared default against its effort scale, not a synthetic
+// provider "medium". A model that takes no effort resolves to '' so nothing
+// is persisted, and an unavailable catalogue falls back to the provider scale.
+function defaultBackgroundEffort(provider, catalog, modelId) {
   const efforts = PROVIDER_INFO[provider]?.efforts || []
-  return efforts.find(e => e.value === 'medium')?.value || efforts[0]?.value || ''
+  const model = modelsForProvider(catalog, provider).find((m) => m.id === modelId)
+  return backgroundModelEffort(efforts, model, undefined) || ''
 }
 
 function defaultBackgroundModel(provider, catalog) {
@@ -97,7 +102,7 @@ function providerFromSettings(settings) {
 }
 
 
-function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude', catalog = null) {
+export function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude', catalog = null) {
   const rows = []
   const seen = new Set()
   const resolvedDefaultProvider = isKnownProvider(defaultProvider)
@@ -107,10 +112,11 @@ function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude',
   const addChoice = (choice, enabledDefault) => {
     const provider = isKnownProvider(choice?.provider) ? choice.provider : null
     if (!provider || seen.has(provider)) return
+    const model = choice?.model || defaultBackgroundModel(provider, catalog)
     rows.push({
       provider,
-      model: choice?.model || defaultBackgroundModel(provider, catalog),
-      effort: choice?.effort || defaultEffort(provider),
+      model,
+      effort: choice?.effort || defaultBackgroundEffort(provider, catalog, model),
       enabled: Object.prototype.hasOwnProperty.call(choice || {}, 'enabled')
         ? choice.enabled !== false
         : enabledDefault,
@@ -780,11 +786,12 @@ export default function SettingsView({
         providerFromSettings(settingsQuery.data),
         connectedCatalog,
       )
+      const connectedModel = defaultBackgroundModel(provider, connectedCatalog)
       const connectedRow = {
         ...(current.find(row => row.provider === provider) || { provider }),
         enabled: true,
-        model: defaultBackgroundModel(provider, connectedCatalog),
-        effort: defaultEffort(provider),
+        model: connectedModel,
+        effort: defaultBackgroundEffort(provider, connectedCatalog, connectedModel),
       }
       const rest = current.filter(row => row.provider !== provider)
       const next = providersBefore.size === 0
@@ -1077,7 +1084,10 @@ export default function SettingsView({
           onModelChange={(model, effort) => setBackgroundProviderChoice(selectedProvider, {
             enabled: !!model,
             model: model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data),
-            ...(effort ? { effort } : {}),
+            // Picking a model always writes its resolved effort, so a model
+            // that takes no effort clears the previous one instead of keeping
+            // it. "None" leaves effort alone; the disabled row nulls it anyway.
+            ...(model ? { effort: effort ?? null } : {}),
           })}
           onEffortChange={(effort) => setBackgroundProviderChoice(selectedProvider, { effort })}
           usage={usageQuery && (showOwnerAccounts || !ownerAccountProvider) ? (

@@ -17,7 +17,7 @@ import { providerExtraUsage, rowUsage, signInExpiryNotice } from '../../componen
 
 // Settings and its provider page rendered with real React and a seeded cache.
 const vite = await createSsrRenderServer()
-const { default: SettingsView, modelsForProvider } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
+const { default: SettingsView, modelsForProvider, normalizeBackgroundAgents } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
 const { default: ProviderPage, backgroundModelEffort } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderPage.jsx')
 const { default: ProviderUsage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderUsage.jsx')
 after(() => vite.close())
@@ -34,6 +34,24 @@ test('background model picker keeps the catalogue default through Settings proje
   assert.equal(backgroundModelEffort(providerEfforts, rows[1], 'none'), 'none')
   assert.equal(backgroundModelEffort(providerEfforts, rows[0], 'none'), 'low')
   assert.equal(backgroundModelEffort(providerEfforts, rows[1], 'max'), 'max')
+})
+
+test('reloading background agents honours the model effort default, never a synthetic medium', () => {
+  const registry = { defaults: { mobius: 'reflect' }, providers: { mobius: [
+    { id: 'reflect', label: 'Reflect', effort_levels: ['none', 'low', 'high', 'max'], default_effort: 'low' },
+    { id: 'quiet', label: 'Quiet', effort_levels: [] },
+  ] } }
+  // A low-default model saved without a stored effort resolves to its own
+  // default, not the synthetic provider "medium" the old picker injected.
+  const picked = row => normalizeBackgroundAgents(
+    { providers: [{ provider: 'mobius', ...row, enabled: true }] }, 'mobius', registry,
+  ).find(r => r.provider === 'mobius')
+  assert.equal(picked({ model: 'reflect' }).effort, 'low')
+  // An explicit saved effort survives a reload untouched.
+  assert.equal(picked({ model: 'reflect', effort: 'max' }).effort, 'max')
+  // A model that takes no effort stays cleared on reload: a previously
+  // persisted null is not resurrected into a provider default.
+  assert.equal(picked({ model: 'quiet', effort: null }).effort, '')
 })
 
 
