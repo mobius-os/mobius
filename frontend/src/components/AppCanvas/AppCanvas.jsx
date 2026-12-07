@@ -29,6 +29,7 @@ import { readSafeAreaInsets, zeroInsets } from '../../lib/safeAreaInsets.js'
 import { createCapabilityHost } from '../../lib/capabilityHost.js'
 import { builtInCapabilityProviders } from '../../lib/capabilityProviders.js'
 import { clampCameraPreviewRect } from '../../lib/cameraPreview.js'
+import { createCallTileLayer } from '../../lib/callTileLayer.js'
 import { requestAppCodeWarm } from '../../lib/appPrecache.js'
 import AppConsentPanel from './AppConsentPanel.jsx'
 import { AppCreditsPaymentDialog } from './AppCreditsDialogs.jsx'
@@ -66,6 +67,7 @@ import { answerRefusalSheet, paysWithCredits } from '../../lib/creditsPayment.js
 import { fileExportInk, finishAppFileExport } from '../../lib/appFileExport.js'
 import { closeAppOwnerGrant } from '../../lib/appOwnerGrant.js'
 import OwnerConfirmSheet from './OwnerConfirmSheet.jsx'
+import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import {
   initSwapState, reduceSwap, compareVersions, INCOMING_SWAP_TIMEOUT_MS,
 } from '../../lib/previewSwapState.js'
@@ -403,6 +405,79 @@ function CameraPreviewLayer({ preview }) {
   )
 }
 
+const callDeviceWords = (kinds) => [kinds.audio && 'mic', kinds.video && 'camera', kinds.screen && 'screen'].filter(Boolean)
+
+// What a live call holds, in the indicator's words: a muted device is still
+// open, so it shows as muted rather than disappearing.
+function callHeldWords(call) {
+  const words = []
+  if (call.audio !== 'off') words.push(call.audio === 'on' ? 'mic on' : 'mic muted')
+  if (call.video !== 'off') words.push(call.video === 'on' ? 'camera on' : 'camera paused')
+  if (call.screen) words.push('screen shared')
+  return words.length ? words.join(', ') : 'listening'
+}
+
+const callCountdown = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+
+// The owner's answer to a media.call question. Start or Allow wears the
+// shell's answer guard, as OwnerConfirmSheet does: it stays asleep until the
+// question has been seen, still and untouched for a moment, so a question an
+// app raises under the owner's pointer cannot catch a click meant for the app.
+// Asleep is aria-disabled only; guard.counts decides whether a click answers.
+// CallIndicator keys this by its wording and unmounts it while the shell
+// covers it, so a changed or newly revealed question waits again.
+function CallConsent({ ask, question }) {
+  const guard = useKeyAnswerGuard({ enabled: true })
+  const verb = ask.start ? 'Start' : 'Allow'
+  return (
+    <div className="canvas-call-indicator__ask" role="alertdialog" aria-label={question} {...guard.cardProps}>
+      <div className="canvas-call-indicator__row">
+        <span className="canvas-call-indicator__question">{question}</span>
+        <button type="button" className="canvas-call-indicator__deny" onClick={ask.deny}>Not now</button>
+        <button type="button" className="canvas-call-indicator__allow" aria-disabled={guard.active ? undefined : 'true'}
+          onClick={(event) => { if (guard.counts(event)) ask.allow() }}>
+          {verb}
+        </button>
+      </div>
+      {guard.early !== null && <p className="canvas-call-indicator__hint" role="status">{earlyAnswerHint(guard.early)}</p>}
+    </div>
+  )
+}
+
+// The shell's own part of a media.call: the owner's consent and the live
+// indicator. It sits over the app frame in the shell's DOM, so the app can
+// neither press, hide nor restyle it. Start or Allow is the only way a call
+// starts or a device the owner has not allowed in this call turns on. In the
+// last minute before the time limit it counts down. End settles the app's
+// session with reason `owner`. While `covered` (the shell's drawer or one of
+// its own dialogs is over the app) the question is not shown at all.
+export function CallIndicator({ call, appName, covered = false }) {
+  if (!call) return null
+  const { ask } = call
+  const asked = ask ? callDeviceWords(ask) : []
+  const who = appName || 'This app'
+  const question = !ask ? null
+    : ask.start ? `${who} wants to start a call${asked.length ? ` with your ${asked.join(', ')}` : ' to listen'}`
+      : `${who} wants to turn on your ${asked.join(', ')}`
+  const shownAsk = ask && !covered
+  if (!call.live && !shownAsk) return null
+  return (
+    <div className="canvas-call-indicator" role="group" aria-label="Call">
+      {call.live && (
+        <div className="canvas-call-indicator__row">
+          <span className="canvas-call-indicator__live" aria-hidden="true" />
+          <span className="canvas-call-indicator__label" aria-live="polite">In a call: {callHeldWords(call)}</span>
+          {call.endsIn != null && (
+            <span className="canvas-call-indicator__ends">Ends in {callCountdown(call.endsIn)}</span>
+          )}
+          <button type="button" className="canvas-call-indicator__end" onClick={call.end}>End</button>
+        </div>
+      )}
+      {shownAsk && <CallConsent key={question} ask={ask} question={question} />}
+    </div>
+  )
+}
+
 // `version` changes when Shell's refreshed app row carries a new frame_version:
 // a new compiled bundle, runtime declarations or storage generation, never a
 // mere settings write. Rather than remount the one iframe
@@ -492,6 +567,7 @@ const AppCanvas = forwardRef(function AppCanvas({
   const queryClient = useQueryClient()
   const [serviceSurface, setServiceSurface] = useState(null)
   const [cameraPreview, setCameraPreview] = useState(null)
+  const [callIndicator, setCallIndicator] = useState(null)
   const [pendingFileExport, setPendingFileExport] = useState(null)
   const pendingFileExportRef = useRef(null)
   const [pendingOwnerGrant, setPendingOwnerGrant] = useState(null)
@@ -536,6 +612,9 @@ const AppCanvas = forwardRef(function AppCanvas({
     }
   }
   const canvasWrapRef = useRef(null)
+  // media.call paints video tiles here imperatively, so per-frame tile moves
+  // never re-render this component.
+  const callLayerRef = useRef(null)
   const serviceRequestRef = useRef(0)
   const serviceFrameRef = useRef(null)
   // Fresh app tokens are persisted for their remaining short lifetime so a
@@ -873,6 +952,12 @@ const AppCanvas = forwardRef(function AppCanvas({
             const rect = clampCameraPreviewRect(next.rect, bounds)
             setCameraPreview(rect ? { ...next, rect } : null)
           },
+        },
+        call: {
+          createSurface: () => createCallTileLayer({
+            getContainer: () => callLayerRef.current,
+          }),
+          onIndicator: setCallIndicator,
         },
         screenControl: { appId },
       }),
@@ -2116,6 +2201,12 @@ const AppCanvas = forwardRef(function AppCanvas({
   if (swap.incomingVersion != null) frameVersions.push(swap.incomingVersion)
   frameVersions.sort(compareVersions)
   const intentHandoffPending = pendingIntent != null
+  // Something of the shell's own is over the app: the drawer, one of its
+  // dialogs, or a loading or intent cover. A shell question asked over the app
+  // (a key request, a call prompt) stays out of sight meanwhile and waits again
+  // once revealed.
+  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
+    || covered || !swap.liveLoaded || intentHandoffPending)
 
   // The iframe key OMITS `token` (a token refresh must not remount and drop
   // in-app state) — only appId+version identify a frame. During a swap the
@@ -2165,6 +2256,13 @@ const AppCanvas = forwardRef(function AppCanvas({
         )
       })}
       <CameraPreviewLayer preview={cameraPreview} />
+      {/* Host-painted media.call video. Covers exactly the frame's box, so tiles
+          given in the app's CSS pixels move, resize, and clip with the frame;
+          never interactive, and its children are owned by callTileLayer.js.
+          It comes before every shell dialog below, which share its layer, so
+          app-steered video can never paint over them. */}
+      <div className="canvas-call-layer" ref={callLayerRef} aria-hidden="true" />
+      <CallIndicator call={callIndicator} appName={appName} covered={shellCovers} />
       {pendingFileExport && visible && (
         <AppFileExportDialog appName={appName} themeColor={themeColor} request={pendingFileExport}
           onCancel={cancelFileExport}
@@ -2183,8 +2281,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       )}
       {keyRequests && visible && (
         <Suspense fallback={null}>
-          <AppKeyRequestCard appId={appId} covered={Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
-            || covered || !swap.liveLoaded || intentHandoffPending)} />
+          <AppKeyRequestCard appId={appId} covered={shellCovers} />
         </Suspense>
       )}
       {/* One-shot "updated" shimmer on a successful swap. Keyed on the SWAP
