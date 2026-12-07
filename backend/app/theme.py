@@ -857,15 +857,86 @@ def theme_role_vars(
 _DECLARATION_RE = re.compile(r"(--[\w-]+|-?[A-Za-z_][\w-]*)[ \t\n\r\f]*:(.*)", re.S)
 _CUSTOM_VALUE_HEAD_RE = re.compile(r"--[\w-]+[ \t\n\r\f]*:")
 _IMPORTANT_RE = re.compile(r"![ \t\n\r\f]*important$", re.I)
-_URL_OPEN_RE = re.compile(r"url\(\s*(?=[^\s\"'])", re.I)
-# A url() token only begins when `url` is its own identifier, never when it is
-# the tail of a longer name: `--asset-url(var(--x))` is a `--asset-url(`
-# function call, not a url() token, so its `(` must stay structural and its
-# contents must not be neutralised. `url` continues an identifier when the
-# character right before it is an identifier code point -- an ASCII
-# letter/digit, `_`, `-`, a non-ASCII char, or a `\` (the tail of an escape
-# sequence the lexer just consumed, e.g. the second byte of `\\`).
-_IDENT_TAIL_RE = re.compile(r"[A-Za-z0-9_\-\\\u0080-\U0010ffff]")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_ident_byte(c: str) -> bool:
+  """True for a CSS identifier code point: an ASCII letter or digit, `_`, `-`,
+  or any non-ASCII character. A digit cannot START an identifier, but it can
+  continue one, and recognising it here only ever extends a token the lexer is
+  already reading, so it never mis-splits one."""
+  return ("a" <= c <= "z" or "A" <= c <= "Z" or "0" <= c <= "9"
+          or c in "_-" or ord(c) >= 0x80)
+
+
+def _consume_escape(css: str, i: int, n: int) -> tuple[int, str] | None:
+  """`css[i]` is a backslash. Returns (end, decoded char) of the CSS escape it
+  begins, or None when it is not a valid escape (a trailing backslash, or a
+  backslash before a newline). A hex escape is 1-6 hex digits with ONE optional
+  trailing whitespace consumed (a CRLF counts as that one); any other
+  non-newline character is an identity escape of itself. The decoded character
+  is only ever compared case-insensitively to `url`, so an out-of-range or
+  surrogate code point collapses to U+FFFD rather than raising."""
+  if i + 1 >= n or css[i + 1] == "\n":
+    return None
+  nxt = css[i + 1]
+  if nxt in _HEX_DIGITS:
+    k = i + 1
+    while k < n and k - (i + 1) < 6 and css[k] in _HEX_DIGITS:
+      k += 1
+    j = k
+    if j < n:
+      if css[j] == "\r" and j + 1 < n and css[j + 1] == "\n":
+        j += 2
+      elif css[j] in _CSS_WS:
+        j += 1
+    cp = int(css[i + 1:k], 16)
+    valid = 0 < cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF
+    return j, (chr(cp) if valid else "�")
+  return i + 2, nxt
+
+
+def _consume_ident(css: str, i: int, n: int) -> tuple[int, str] | None:
+  """Consume the CSS identifier (ident code points and escapes) at `css[i]`,
+  returning (end, decoded identifier) or None when none begins there. Decoding
+  the escapes is what lets `url` be recognised by its WHOLE name regardless of
+  spelling -- `\\75 rl`, `--asset\\2d url` -- at the point CSS itself decides a
+  token's identity, instead of matching the literal bytes `url`."""
+  j = i
+  decoded: list[str] = []
+  while j < n:
+    c = css[j]
+    if c == "\\":
+      esc = _consume_escape(css, j, n)
+      if esc is None:
+        break
+      j, char = esc
+      decoded.append(char)
+    elif _is_ident_byte(c):
+      decoded.append(c)
+      j += 1
+    else:
+      break
+  return (j, "".join(decoded)) if j > i else None
+
+
+def _emit_ident(text: list[str], mask: list[str], css: str, i: int, end: int) -> None:
+  """Append the identifier `css[i:end]` to the lexer streams: its bytes verbatim
+  in the text, and in the mask with every escape sequence neutralised to `x`.
+  An escape can spell a structural byte (`\\7b` is `{`, `\\28` is `(`), so its
+  raw bytes must never read as structure."""
+  j = i
+  while j < end:
+    if css[j] == "\\":
+      esc = _consume_escape(css, j, end)
+      stop = esc[0] if esc else j + 1
+      text.append(css[j:stop])
+      mask.append("x" * (stop - j))
+      j = stop
+    else:
+      text.append(css[j])
+      mask.append(css[j])
+      j += 1
 
 
 def _lex_theme_css(css: str) -> tuple[str, str, bool]:
@@ -880,24 +951,7 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
   i, n = 0, len(css)
   while i < n:
     ch = css[i]
-    # Only start a url() token when `url` begins an identifier; a preceding
-    # identifier code point means it is a suffix (`--asset-url(`), so the `(`
-    # stays structural and the parser reads the value's own brackets.
-    url = (_URL_OPEN_RE.match(css, i)
-           if ch in "uU" and not (i and _IDENT_TAIL_RE.match(css[i - 1]))
-           else None)
-    if url:
-      # An unquoted url() ends at its first UNESCAPED `)`: `url(a\);b)` is one
-      # token, so its `;` must never read as structure.
-      j = url.end()
-      while j < n and css[j] != ")":
-        j += 2 if css[j] == "\\" else 1
-      if j >= n:
-        ok, j = False, n
-      text.append(css[i:j])
-      mask.append(css[i:url.end()] + "x" * (j - url.end()))
-      i = j
-    elif ch == "/" and css[i + 1:i + 2] == "*":
+    if ch == "/" and css[i + 1:i + 2] == "*":
       j = css.find("*/", i + 2)
       if j < 0:
         ok, j = False, n
@@ -932,11 +986,48 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
           i += 1
       if not closed:
         ok = False
-    elif ch == "\\":
-      pair = css[i:i + 2]
-      text.append(pair)
-      mask.append("x" * len(pair))
-      i += len(pair)
+    elif _is_ident_byte(ch) or ch == "\\":
+      # Consume a whole identifier (with escapes) and decide its identity the
+      # way CSS does: a url() token begins only when the DECODED name is `url`
+      # and `(` follows, so `--asset-url(`, `--asset\2d url(` and `\75 rl(` are
+      # resolved by their full name, not the literal bytes `url`.
+      consumed = _consume_ident(css, i, n)
+      if consumed is None:
+        # A lone backslash that begins no valid escape (trailing, or before a
+        # newline): neutralise just it, so a following byte still reads normally.
+        text.append(ch)
+        mask.append("x")
+        i += 1
+        continue
+      end, name = consumed
+      if name.lower() == "url" and end < n and css[end] == "(":
+        # Skip the optional whitespace CSS allows after `url(`; it stays literal
+        # in the mask as part of the token's structural `(`.
+        k = end + 1
+        while k < n and css[k] in _CSS_WS:
+          k += 1
+        if k >= n or css[k] in "\"'":
+          # A quoted `url("...")` is an ordinary function whose string the next
+          # pass neutralises; emit the name and `(` and let it run.
+          _emit_ident(text, mask, css, i, end)
+          text.append("(")
+          mask.append("(")
+          i = end + 1
+        else:
+          # An unquoted url() ends at its first UNESCAPED `)`: `url(a\);b)` is
+          # one token, so its `;`/`]` must never read as structure.
+          j = k
+          while j < n and css[j] != ")":
+            j += 2 if css[j] == "\\" else 1
+          if j >= n:
+            ok, j = False, n
+          _emit_ident(text, mask, css, i, end)
+          text.append(css[end:j])
+          mask.append(css[end:k] + "x" * (j - k))
+          i = j
+      else:
+        _emit_ident(text, mask, css, i, end)
+        i = end
     else:
       text.append(ch)
       mask.append(ch)

@@ -1,5 +1,7 @@
 import os
 import re
+
+import pytest
 os.environ.setdefault("SECRET_KEY", "test-secret-key-exactly-32-chars!!")
 os.environ.setdefault("DATABASE_URL", "sqlite:////tmp/mobius_test/test.db")
 os.environ.setdefault("DATA_DIR", "/tmp/mobius_test")
@@ -1237,6 +1239,83 @@ def test_lexer_url_suffix_name_is_not_a_url_token_but_a_real_url_is():
   close_at = m2.index(")", open_at)
   assert m2[open_at:close_at] == "x" * (close_at - open_at)
   assert "a\\);b.png" in _lex_theme_css(genuine)[0]
+
+
+@pytest.mark.parametrize("value", [
+  # `url` is spelled into a longer identifier by an escape, so the WHOLE
+  # decoded name is `--asset-url`/`--asset!url`/`--asset url`, not `url`: a
+  # function call on that custom property, its parens balanced.
+  r"--asset\2d url(var(--path))",   # hex escape -> `-`, one trailing space eaten
+  r"--asset\!url(var(--path))",     # identity escape of `!`
+  r"--asset\ url(var(--path))",     # identity escape of a space
+])
+def test_an_escaped_spelling_of_a_longer_name_is_not_a_url_token(value):
+  """Recognition happens at CSS identifier consumption: the escape is decoded
+  and the whole name compared to `url`, so a `-url`/`!url`/` url` tail spelled
+  with an escape stays a custom-property function call. Its `(` is structural,
+  so the parse stays exact and the switch can rewrite the file."""
+  from app.theme import _parse_css, scan_root_declarations, toggled_theme_css
+
+  css = ":root {\n  --bg: #000000;\n  --asset: " + value + ";\n}\n"
+  assert _parse_css(css)[1] is True
+  assert scan_root_declarations(css) is not None
+  # The switch rewrites rather than refusing, and the declaration survives.
+  assert value in toggled_theme_css(css, "dark", "light")
+
+
+def test_a_hex_escaped_url_identifier_is_a_genuine_url_token():
+  """The decode runs the other way too: `\\75 rl(` is `url(` once the hex
+  escape resolves, so it IS a url() token. Its unquoted contents -- here a `]`
+  and a `;` -- are neutralised, so they never read as structure and the parse
+  stays exact. On the old literal-byte matcher this url() went unrecognised and
+  its delimiters broke the parse."""
+  from app.theme import _lex_theme_css, _parse_css
+
+  css = ":root {\n  --bg: #000000;\n  background: \\75 rl(a];b);\n}\n"
+  text, mask, ok = _lex_theme_css(css)
+  assert ok and _parse_css(css)[1] is True
+  # The `]` and `;` inside the decoded url() are masked out.
+  open_paren = mask.index("(", mask.index("rl"))
+  close_paren = mask.index(")", open_paren)
+  assert ";" not in mask[open_paren:close_paren]
+  assert "]" not in mask[open_paren:close_paren]
+  # Byte preservation: the lexer's text reproduces every source byte.
+  assert len(text) == len(css) == len(mask)
+  assert "\\75 rl(a];b)" in text
+
+
+def test_one_vs_two_spaces_after_a_hex_escape_split_the_identifier():
+  """A hex escape eats exactly ONE trailing whitespace. With one space,
+  `--asset\\2d url` decodes to the single name `--asset-url` (a balanced
+  function call). With two spaces the escape eats one, the other ends the
+  name at `--asset-`, and `url(` begins a SEPARATE token -- so a clean
+  `url(foo.png)` is a real url() token, while a nested-paren `url(var(--x))`
+  is a CSS bad-url that is conservatively refused with the bytes left alone."""
+  from app.theme import _parse_css
+
+  one = ":root { --bg:#000000; --a: --asset\\2d url(var(--path)); }"
+  assert _parse_css(one)[1] is True  # single name --asset-url, parens balance
+
+  two_clean = ":root { --bg:#000000; --a: --asset\\2d  url(foo.png); }"
+  assert _parse_css(two_clean)[1] is True  # --asset- then a real url() token
+
+  two_nested = ":root { --bg:#000000; --a: --asset\\2d  url(var(--path)); }"
+  # A separate url() whose unquoted content has a `(` is a bad-url: refuse.
+  assert _parse_css(two_nested)[1] is False
+
+
+def test_an_escaped_structural_byte_in_a_name_is_not_read_as_structure():
+  """An identity escape can spell a structural byte -- `\\7b` is `{`, `\\3b`
+  is `;` -- whose RAW bytes must never read as a rule or a declaration
+  terminator. The lexer neutralises every escape in a name, so a `:root` with
+  such a name parses as one rule with its declarations intact."""
+  from app.theme import _parse_css, scan_root_declarations
+
+  css = ":root {\n  --a\\7b b: #123456;\n  --bg: #000000;\n}\n"
+  nodes, exact = _parse_css(css)
+  assert exact is True
+  assert len(nodes) == 1 and nodes[0].body is not None  # one :root rule
+  assert scan_root_declarations(css).get("--bg") == "#000000"
 
 
 def test_url_suffix_name_resolves_the_mode_preview_and_survives_a_switch():
