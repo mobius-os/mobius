@@ -10,6 +10,8 @@ import { renderHook } from './react-hook-shim.mjs'
 import useFootReveal, {
   FOOT_REVEAL_SHOWN,
   READER_SCROLL_WINDOW_MS,
+  activatesOnSpace,
+  editsText,
   footRevealFraction,
   footRevealStep,
   layerTravel,
@@ -335,6 +337,85 @@ test('a disclosure click or Enter cancels a recent scroll window', () => {
       assert.equal(foot.v('--foot-hide'), '100px', `${activate} correction is not reader movement`)
     })
   }
+})
+
+test('Space activation and editing are classified by the focused element', () => {
+  // Space fires a click on these, so the browser does not scroll.
+  assert.equal(activatesOnSpace({ tagName: 'button' }), true)
+  assert.equal(activatesOnSpace({ tagName: 'SUMMARY' }), true)
+  assert.equal(activatesOnSpace({ tagName: 'INPUT', type: 'checkbox' }), true)
+  assert.equal(activatesOnSpace({ tagName: 'DIV', getAttribute: () => 'button' }), true)
+  assert.equal(activatesOnSpace({ tagName: 'DIV', role: 'switch' }), true)
+  // A link is not activated by Space: the browser scrolls past it.
+  assert.equal(activatesOnSpace({ tagName: 'A', href: '#' }), false)
+  assert.equal(activatesOnSpace({ tagName: 'DIV' }), false)
+  assert.equal(activatesOnSpace({ tagName: 'INPUT', type: 'text' }), false)
+
+  // A key in these edits text: neither scrolling nor control activation.
+  assert.equal(editsText({ tagName: 'TEXTAREA' }), true)
+  assert.equal(editsText({ tagName: 'INPUT' }), true, 'a type-less input defaults to text')
+  assert.equal(editsText({ tagName: 'INPUT', type: 'search' }), true)
+  assert.equal(editsText({ isContentEditable: true }), true)
+  assert.equal(editsText({ tagName: 'INPUT', type: 'checkbox' }), false)
+  assert.equal(editsText({ tagName: 'INPUT', type: 'file' }), false)
+  assert.equal(editsText({ tagName: 'A', href: '#' }), false)
+  assert.equal(editsText({ tagName: 'BUTTON' }), false)
+})
+
+test('Space scrolls on a link but activates on a button, while editing moves nothing on its own', () => {
+  const link = { tagName: 'A', href: '#' }
+  const button = { tagName: 'BUTTON' }
+  const field = { tagName: 'TEXTAREA' }
+
+  // Chromium scrolls the reader on Shift+Space (and plain Space) with a link
+  // focused: the gesture window opens, so the rows follow the scroll.
+  for (const shiftKey of [true, false]) {
+    withWindow(({ flush }) => {
+      const foot = fakeEl()
+      const layer = fakeEl()
+      const scroller = fakeScroller({ scrollTop: BOTTOM })
+      renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+      scroller.emit('keydown', { key: ' ', shiftKey, target: link })
+      scroller.move(BOTTOM - 40)
+      flush()
+      assert.equal(foot.v('--foot-hide'), '40px', 'Space on a focused link is native scrolling')
+    })
+  }
+
+  // Space on a focused button activates it (opening a command group): not
+  // scrolling, and it closes a recent gesture window so the position repair
+  // that keeps the header still never moves the rows.
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px')
+    advance(100)
+    scroller.emit('keydown', { key: ' ', target: button })
+    scroller.move(BOTTOM - 60)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'Space activation is not reader movement')
+  })
+
+  // A space typed into a field edits: it neither opens a window nor cancels
+  // one, so wheel momentum already in flight still counts.
+  withWindow(({ flush }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    scroller.emit('keydown', { key: ' ', target: field })
+    scroller.move(BOTTOM - 130)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '130px', 'typing leaves the live gesture window as it is')
+  })
 })
 
 test('with no transcript the rows show and nothing listens', () => {

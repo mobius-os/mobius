@@ -24,12 +24,16 @@
    - Only the reader's own scrolling moves them. A scroll counts as the
      reader's while a wheel, scroll key, touch or scrollbar drag is in
      progress or happened within READER_SCROLL_WINDOW_MS, and each such
-     scroll extends the window so momentum after a lift still counts. A tap,
-     click or Enter that activates a control in the transcript (opening a
-     command group) is not scrolling: it opens no window, so the position
-     repair that keeps the tapped header still never moves the rows.
-     Activating a control closes any prior gesture window, even if a wheel or
-     drag happened just before the tap. Anything else (scroll to bottom,
+     scroll extends the window so momentum after a lift still counts. Space
+     or Shift+Space that the browser spends scrolling the reader (focus on a
+     link, the scroller, or other content that does not consume it) counts
+     too. A tap, click, Enter or Space that activates a control in the
+     transcript (opening a command group) is not scrolling: it opens no
+     window, so the position repair that keeps the tapped header still never
+     moves the rows. Activating a control closes any prior gesture window,
+     even if a wheel or drag happened just before the tap. A key that edits
+     text (a focused field or contenteditable) is neither scrolling nor
+     activation: it leaves any gesture window as it is. Anything else (scroll to bottom,
      anchor repairs, restores, the controller's follow writes) is programmatic
      and ignored. The controller
      does not expose its own gesture window, so this keeps its own read-only,
@@ -51,6 +55,35 @@ const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
 // Scroll-controller modes that hold the view at the conversation's live end.
 const LIVE_END_MODES = new Set(['FOLLOW_BOTTOM', 'PIN_USER_MSG'])
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'])
+// Roles whose elements fire a click on Space (and Enter), like a native button.
+const SPACE_ACTIVATED_ROLES = new Set([
+  'button', 'checkbox', 'radio', 'switch', 'tab',
+  'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option',
+])
+// <input> types that Space activates rather than typing into.
+const SPACE_ACTIVATED_INPUTS = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image'])
+const tagOf = el => (el && typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '')
+
+/** Space on this element fires a click (a button, summary, toggle input or
+ *  element with an activating role), so the browser does not scroll. A link
+ *  is deliberately excluded: Space (and Shift+Space) scrolls past it. */
+export function activatesOnSpace(el) {
+  const tag = tagOf(el)
+  if (tag === 'BUTTON' || tag === 'SUMMARY') return true
+  if (tag === 'INPUT') return SPACE_ACTIVATED_INPUTS.has((el.type || '').toLowerCase())
+  const role = (el && (el.getAttribute?.('role') ?? el.role)) || ''
+  return typeof role === 'string' && SPACE_ACTIVATED_ROLES.has(role.toLowerCase())
+}
+
+/** A key on this element edits text (a text field or contenteditable), so it
+ *  neither scrolls the reader nor activates a control. */
+export function editsText(el) {
+  const tag = tagOf(el)
+  if (tag === 'TEXTAREA') return true
+  if (tag === 'INPUT') return !SPACE_ACTIVATED_INPUTS.has((el.type || '').toLowerCase())
+    && !['range', 'color', 'file', 'hidden'].includes((el.type || '').toLowerCase())
+  return !!(el && el.isContentEditable)
+}
 
 // Shown, with no previous frame to measure motion from.
 export const FOOT_REVEAL_SHOWN = Object.freeze({
@@ -182,11 +215,18 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
       else if (event.type === 'touchmove') dragged = true
       if (dragged) noteInput()
     }
-    // Keys that scroll the transcript itself; Space or Enter on a focused
-    // control activates it instead.
+    // The scroll keys always scroll the transcript. For Space and Enter it
+    // depends on focus: typing into a field edits (leave the window as is);
+    // a control fires a click and the browser does not scroll (cancel the
+    // window, as a position repair may follow); otherwise Space (and
+    // Shift+Space) scrolls the reader, e.g. on a focused link or the
+    // scroller itself. Enter never scrolls.
     const noteKey = (event) => {
-      if (SCROLL_KEYS.has(event.key) || (event.key === ' ' && event.target === scroller)) noteInput()
-      else if (event.key === 'Enter' || event.key === ' ') cancelInput()
+      if (SCROLL_KEYS.has(event.key)) { noteInput(); return }
+      if (event.key !== ' ' && event.key !== 'Enter') return
+      if (editsText(event.target)) return
+      if (event.key === 'Enter' || activatesOnSpace(event.target)) cancelInput()
+      else noteInput()
     }
     // A mouse drag on the scrollbar, which targets the scroller itself; a
     // click on content inside it is not scrolling. Touch contact is tracked
