@@ -1,0 +1,135 @@
+/* New project: a centered card choosing name, type and collaborators together. */
+.project-new__overlay {
+  position: fixed; z-index: 330; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+  background: rgba(8, 9, 10, .55);
+  animation: project-new-fade 140ms ease-out both;
+}
+@keyframes project-new-fade { from { opacity: 0; } }
+.project-new {
+  width: min(640px, 100%);
+  max-height: calc(100dvh - 40px);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: 0 30px 80px -24px rgba(0, 0, 0, .6);
+  font-size: 14px;
+  animation: project-new-in 200ms cubic-bezier(.16, 1, .3, 1) both;
+}
+@keyframes project-new-in { from { transform: translateY(8px) scale(.985); opacity: 0; } }
+.project-new:focus { outline: none; }
+.project-new__head { display: flex; align-items: center; gap: 12px; padding: 18px 20px 6px; }
+.project-new__head h2 { flex: 1; margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -.01em; }
+.project-new__close {
+  width: 34px; height: 34px; display: grid; place-items: center; padding: 0;
+  border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer;
+}
+.project-new__close:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--text) 7%, transparent); }
+.project-new__body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 20px 20px; scrollbar-width: thin; }
+
+.project-new__form { display: grid; gap: 18px; }
+.project-new__field { display: grid; gap: 6px; }
+.project-new__field > span, .project-new__group > legend { color: var(--muted); font-size: 12px; font-weight: 600; }
+.project-new__field input,
+.project-new__link input {
+  min-width: 0; min-height: 42px; box-sizing: border-box; padding: 0 12px;
+  border: 1px solid var(--border); border-radius: 11px;
+  color: var(--text); background: transparent; font: inherit; font-size: 14px;
+}
+.project-new__field input:focus-visible { outline: none; border-color: color-mix(in srgb, var(--accent) 70%, var(--border)); box-shadow: 0 0 0 3px var(--accent-dim); }
+.project-new__group { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; gap: 8px; }
+.project-new__group > legend { margin-bottom: 8px; padding: 0; }
+
+.project-new__types { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+.project-new__type {
+  position: relative; min-width: 0; min-height: 60px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 12px 9px 10px;
+  border: 1px solid var(--border-light); border-radius: 12px;
+  color: var(--text); background: transparent; font: inherit; text-align: start; cursor: pointer;
+  transition: border-color .12s, background .12s;
+}
+.project-new__type:hover:not(:disabled) { border-color: color-mix(in srgb, var(--text) 22%, var(--border)); }
+.project-new__type[aria-checked="true"] { border-color: color-mix(in srgb, var(--text) 40%, var(--border)); background: var(--surface-2); }
+.project-new__type > span:nth-child(2) { min-width: 0; display: grid; gap: 2px; }
+.project-new__type strong, .project-new__sharing strong { font-size: 13.5px; font-weight: 600; }
+.project-new__type small, .project-new__sharing small {
+  display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  color: var(--muted); font-size: 12px; line-height: 1.35;
+}
+
+.project-new__sharing { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.project-new__sharing > button {
+  min-width: 0; display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px;
+  border: 1px solid var(--border-light); border-radius: 12px;
+  color: var(--text); background: transparent; font: inherit; text-align: start; cursor: pointer;
+}
+.project-new__sharing > button > svg { flex: 0 0 auto; margin-top: 1px; color: var(--muted); }
+.project-new__sharing > button > span { min-width: 0; display: grid; gap: 2px; }
+.project-new__sharing > button[aria-checked="true"] { border-color: color-mix(in srgb, var(--text) 40%, var(--border)); background: var(--surface-2); }
+.project-new__sharing > button[aria-checked="true"] > svg { color: var(--accent); }
+
+.project-new__invite { display: grid; gap: 10px; margin-top: 2px; }
+.project-new__handles {
+  min-height: 44px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px 10px; box-sizing: border-box;
+  border: 1px solid var(--border); border-radius: 11px; background: transparent; color: var(--muted); cursor: text;
+}
+.project-new__handles:focus-within { border-color: color-mix(in srgb, var(--accent) 70%, var(--border)); box-shadow: 0 0 0 3px var(--accent-dim); }
+.project-new__handles input { flex: 1; min-width: 140px; height: 30px; padding: 0; border: 0; outline: 0; color: var(--text); background: transparent; font: inherit; font-size: 14px; }
+.project-new__chip {
+  display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 0 4px 0 9px;
+  border-radius: 999px; color: var(--text); background: var(--surface-2); font-size: 13px; font-weight: 600;
+}
+.project-new__chip button { width: 20px; height: 20px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; color: inherit; background: transparent; cursor: pointer; }
+.project-new__chip button:hover { background: color-mix(in srgb, var(--text) 12%, transparent); }
+.project-new__check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13.5px; cursor: pointer; }
+.project-new__check input { appearance: auto; -webkit-appearance: checkbox; flex: 0 0 auto; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.project-new__check > svg { color: var(--muted); }
+.project-new__check small { color: var(--muted); font-size: 12px; }
+
+.project-new__actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; }
+.project-new__imports { display: flex; flex-wrap: wrap; gap: 4px; }
+.project-new__imports > button {
+  min-height: 36px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px;
+  border: 0; border-radius: 9px; color: var(--muted); background: transparent; font: inherit; font-size: 12.5px; cursor: pointer;
+}
+.project-new__imports > button:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); }
+.project-new__primary {
+  min-height: 42px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 18px;
+  border: 0; border-radius: 11px; color: var(--accent-fg); background: var(--accent);
+  font: inherit; font-size: 14px; font-weight: 650; cursor: pointer; margin-left: auto;
+}
+.project-new__primary:hover:not(:disabled) { background: var(--accent-hover, var(--accent)); }
+.project-new__primary:disabled { opacity: .5; cursor: default; }
+.project-new :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-new__handles input:focus-visible { outline: none; }
+
+.project-new__summary { display: grid; gap: 10px; justify-items: start; }
+.project-new__summary h3 { margin: 0; font-size: 16px; }
+.project-new__summary p { margin: 0; color: var(--text); line-height: 1.5; }
+.project-new__summary small { color: var(--muted); font-size: 12.5px; }
+.project-new__done { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
+.project-new__link { width: 100%; display: flex; gap: 8px; }
+.project-new__link input { flex: 1; font-family: var(--mono); font-size: 12.5px; }
+.project-new__link .project-new__primary { margin-left: 0; }
+.project-new__failed { color: var(--danger) !important; }
+.project-new__summary .project-new__actions { width: 100%; }
+
+/* The import screens keep their compact list styling inside the card. */
+.project-new__legacy.project-create-menu__popover {
+  position: static; width: auto; max-height: none; overflow: visible;
+  padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none;
+}
+
+@media (max-width: 560px) {
+  .project-new__overlay { align-items: flex-end; padding: 0; }
+  .project-new { max-height: 92dvh; border-radius: 18px 18px 0 0; }
+  .project-new__sharing { grid-template-columns: 1fr; }
+  .project-new__types { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) { .project-new, .project-new__overlay { animation: none; } }

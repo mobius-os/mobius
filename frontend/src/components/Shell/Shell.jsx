@@ -1984,10 +1984,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
   }
 
-  async function createProjectFromTemplate(template) {
+  async function createProjectFromTemplate(template, { name = null } = {}) {
     const templateId = template?.key || 'blank'
     const response = await api.projects.create({
-      name: defaultProjectName(template),
+      name: name || defaultProjectName(template),
       template_id: templateId,
       recovery_request_id: crypto.randomUUID(),
     })
@@ -1997,7 +1997,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
     ]
     queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
-    setProjectRenameId(String(project.id))
+    // A project named in the New project dialog opens ready; otherwise invite a rename.
+    if (!name) setProjectRenameId(String(project.id))
     enterProject(project)
     return project
   }
