@@ -30,10 +30,14 @@
      too. A tap, click, Enter or Space that activates a control in the
      transcript (opening a command group) is not scrolling: it opens no
      window, so the position repair that keeps the tapped header still never
-     moves the rows. Activating a control closes any prior gesture window,
-     even if a wheel or drag happened just before the tap. A key that edits
-     text (a focused field or contenteditable) is neither scrolling nor
-     activation: it leaves any gesture window as it is. Anything else (scroll to bottom,
+     moves the rows. Assistive technology activates such a control by
+     dispatching a click with no preceding pointerdown or keydown (a
+     synthetic click, detail 0); that click closes the window too, so the
+     repair is not read as the reader's motion. Activating a control closes
+     any prior gesture window, even if a wheel or drag happened just before
+     the tap. A key that edits text (a focused field or contenteditable) is
+     neither scrolling nor activation: it leaves any gesture window as it is.
+     Anything else (scroll to bottom,
      anchor repairs, restores, the controller's follow writes) is programmatic
      and ignored. The controller
      does not expose its own gesture window, so this keeps its own read-only,
@@ -245,6 +249,17 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
       pressing = false
       noteInput()
     }
+    // Assistive technology activates a transcript control (a command-group
+    // disclosure) by dispatching a click with no preceding pointerdown or
+    // keydown; such a synthetic click carries detail 0. A real click already
+    // closed the window on pointerdown and keyboard activation on keydown, so
+    // only this path is left: close the recent gesture window so the position
+    // repair that keeps the activated header still is not read as the reader
+    // scrolling. A click on the scroller itself is not a control activation.
+    const noteClick = (event) => {
+      if (event.detail !== 0 || event.target === scroller) return
+      cancelInput()
+    }
     const onScroll = () => {
       const t = now()
       if ((touches > 0 && dragged) || pressing || t < readerUntil) {
@@ -260,6 +275,7 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
     scroller.addEventListener('keydown', noteKey, passive)
     for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) scroller.addEventListener(type, noteTouch, passive)
     scroller.addEventListener('pointerdown', notePress, passive)
+    scroller.addEventListener('click', noteClick, passive)
     window.addEventListener('pointerup', noteRelease, passive)
     window.addEventListener('pointercancel', noteRelease, passive)
     motion?.addEventListener?.('change', schedule)
@@ -282,6 +298,7 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
       scroller.removeEventListener('keydown', noteKey)
       for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) scroller.removeEventListener(type, noteTouch)
       scroller.removeEventListener('pointerdown', notePress)
+      scroller.removeEventListener('click', noteClick)
       window.removeEventListener('pointerup', noteRelease)
       window.removeEventListener('pointercancel', noteRelease)
       motion?.removeEventListener?.('change', schedule)

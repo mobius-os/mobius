@@ -339,6 +339,63 @@ test('a disclosure click or Enter cancels a recent scroll window', () => {
   }
 })
 
+test('an assistive click with no pointerdown or keydown cancels a recent scroll window', () => {
+  // A screen reader activates a command-group disclosure by dispatching a
+  // click with no pointer or key event first; that synthetic click carries
+  // detail 0. A real click cancels the window on pointerdown and keyboard
+  // activation on keydown, so this is the only path those two miss. Counting
+  // the activation's position repair as the reader's own motion moved the
+  // hidden rows (the Goal rail, helpers, waits) whenever a group was opened.
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    const header = {}
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px')
+
+    // The correction lands within the old wheel window, not after its expiry.
+    advance(100)
+    scroller.emit('click', { detail: 0, target: header })
+    scroller.move(BOTTOM - 60)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'assistive activation is not reader movement')
+  })
+})
+
+test('a pointer click and a detail-0 click on the scroller do not kill genuine scrolling', () => {
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    const header = {}
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+
+    // A pointer-driven click (detail > 0) is handled on its pointerdown; the
+    // click itself must not close a live wheel window, so momentum keeps
+    // counting. (A real click's pointerdown closes it separately.)
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 40)
+    flush()
+    advance(100)
+    scroller.emit('click', { detail: 1, target: header })
+    scroller.move(BOTTOM - 70)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '70px', 'a pointer click leaves live wheel momentum counting')
+
+    // A detail-0 click whose target is the scroller itself is not a control
+    // activation and must not close the window either.
+    advance(100)
+    scroller.emit('click', { detail: 0, target: scroller })
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'a detail-0 click on the scroller is not an activation')
+  })
+})
+
 test('Space activation and editing are classified by the focused element', () => {
   // Space fires a click on these, so the browser does not scroll.
   assert.equal(activatesOnSpace({ tagName: 'button' }), true)
