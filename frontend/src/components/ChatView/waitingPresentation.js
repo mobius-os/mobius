@@ -59,10 +59,10 @@ function cadenceLabel(wait) {
 // override (the server's OWNER_OVERRIDABLE_RESOURCES); memory never does.
 export const RESOURCE_PAUSE_LABELS = {
   memory: {
-    summary: 'Waiting for memory to settle',
-    pressure: 'Memory reached its measured critical boundary',
-    paused: 'Paused while memory was low',
-    resumed: 'Memory freed up — continuing automatically',
+    summary: 'Waiting for free RAM',
+    pressure: 'RAM reached its measured critical boundary',
+    paused: 'Paused while RAM was full',
+    resumed: 'RAM freed up — continuing automatically',
   },
   storage: {
     summary: 'Waiting for storage headroom',

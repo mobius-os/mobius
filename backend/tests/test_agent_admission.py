@@ -162,6 +162,19 @@ def _memory_status(
 
 
 @pytest.mark.asyncio
+async def test_the_default_status_reader_is_looked_up_when_admission_runs(monkeypatch):
+  """Overrides the suite's roomy stub (tests/conftest.py): with no
+  ``status_reader``, admission reads the module's ``resource_status`` at call
+  time, so production measures and tests never read the host by accident."""
+  monkeypatch.setattr(
+    agent_admission, "resource_status",
+    lambda _path: _memory_status("critical", working_set_ratio=0.94),
+  )
+  with pytest.raises(AgentTurnDeferred, match="RAM is 94% full"):
+    await require_agent_turn_admission("/data")
+
+
+@pytest.mark.asyncio
 async def test_constrained_memory_still_admits_new_turns():
   await require_agent_turn_admission(
     "/data",
@@ -180,7 +193,7 @@ async def test_critical_memory_defers_new_turns_and_names_the_signal():
 
   with pytest.raises(
     AgentTurnDeferred,
-    match=r"memory headroom because unreclaimable footprint is 94% of the limit",
+    match=r"RAM is 94% full",
   ):
     await require_agent_turn_admission(
       "/data",
@@ -192,7 +205,7 @@ async def test_critical_memory_defers_new_turns_and_names_the_signal():
       scratch_sweeper=sweep,
     )
 
-  with pytest.raises(AgentTurnDeferred, match="continue automatically"):
+  with pytest.raises(AgentTurnDeferred, match="continues by itself"):
     await require_agent_turn_admission(
       "/data",
       status_reader=lambda _path: _memory_status(

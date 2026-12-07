@@ -252,6 +252,77 @@ def test_global_roster_unifies_top_level_and_arbitrarily_nested_peers(
   ).status_code == 422
 
 
+def test_roster_lists_the_idle_parent_of_a_running_helper(client, auth, db):
+  """A lead between turns is still addressable, so its running helpers never
+  stand in for it in another chat's roster."""
+  chats, runs = _network_fixture(db)
+  runs["outsider"].status = "completed"
+  registry.discard_starting(chats["outsider"].id)
+  db.commit()
+
+  snapshot = client.get(
+    "/api/agent-coordination/room",
+    headers=_delegated_auth(db, chats["scout"].id, "scout-run"),
+  ).json()
+  by_id = {row["id"]: row for row in snapshot["peers"]}
+
+  outsider = by_id[chats["outsider"].id]
+  assert (outsider["status"], outsider["online"]) == ("idle", False)
+  assert by_id[chats["outside_helper"].id]["parent_chat_id"] == chats["outsider"].id
+  # Running chats still come first.
+  online = [row["online"] for row in snapshot["peers"]]
+  assert online == sorted(online, reverse=True)
+
+
+def test_roster_lists_a_finished_helpers_parent_and_a_note_to_it_names_that_parent(
+  client, auth, db,
+):
+  chats, runs = _network_fixture(db)
+  helper = chats["outside_helper"]
+  runs["outside_helper"].status = "completed"
+  registry.discard_starting(helper.id)
+  db.commit()
+  scout_auth = _delegated_auth(db, chats["scout"].id, "scout-run")
+
+  peers = client.get("/api/agent-coordination/room", headers=scout_auth).json()["peers"]
+  ids = {row["id"] for row in peers}
+  # Another chat's finished helper would only crowd the roster; its parent,
+  # the one chat that can resume it, is listed instead.
+  assert helper.id not in ids
+  assert chats["outsider"].id in ids
+
+  response = client.post(
+    "/api/agent-coordination/messages", headers=scout_auth,
+    json={"recipients": [helper.id], "body": "Did the build pass?"},
+  )
+  assert response.status_code == 200, response.text
+  body = response.json()
+  assert (body["queued"], body["unreachable"]) == ([], [helper.id])
+  reason = body["unreachable_reasons"][helper.id]
+  assert reason.startswith("finished helper")
+  assert chats["outsider"].id in reason
+  assert "message_agent(helper='outside-builder')" in reason
+
+
+def test_roster_omits_idle_chats_that_last_ran_beyond_the_recent_window(
+  client, auth, db,
+):
+  chats, runs = _network_fixture(db)
+  for key in ("outsider", "outside_helper"):
+    runs[key].status = "completed"
+    runs[key].started_at = runs[key].started_at - timedelta(days=3)
+    registry.discard_starting(chats[key].id)
+  db.commit()
+
+  peers = client.get(
+    "/api/agent-coordination/room",
+    headers=_delegated_auth(db, chats["scout"].id, "scout-run"),
+  ).json()["peers"]
+
+  ids = {row["id"] for row in peers}
+  assert ids.isdisjoint({chats["outsider"].id, chats["outside_helper"].id})
+
+
 def test_agent_network_exposes_no_model_facing_inbox_read(client):
   assert client.get("/api/agent-coordination/messages").status_code == 404
 
