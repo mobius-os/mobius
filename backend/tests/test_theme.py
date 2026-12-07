@@ -1318,6 +1318,71 @@ def test_an_escaped_structural_byte_in_a_name_is_not_read_as_structure():
   assert scan_root_declarations(css).get("--bg") == "#000000"
 
 
+@pytest.mark.parametrize("prefix", ["#", "@"])
+def test_a_hash_or_at_keyword_absorbs_url_so_the_block_is_not_a_url_token(prefix):
+  """A hash-token (`#url`) and an at-keyword (`@url`) each consume their
+  trailing identifier, so the `url` belongs to that token and the following
+  `(var(--path))` is an ordinary simple block whose parens balance -- exactly
+  as Chromium and the base tokenize it. The old literal-byte url() matcher saw
+  `url(` and refused the toggle; recognition at identifier consumption keeps
+  the parse exact and lets the switch rewrite the file."""
+  from app.theme import _parse_css, scan_root_declarations, toggled_theme_css
+
+  value = prefix + "url(var(--path))"
+  css = ":root {\n  color-scheme: dark;\n  --bg: #000000;\n  --a: " + value + ";\n}\n"
+  assert _parse_css(css)[1] is True
+  assert scan_root_declarations(css) is not None
+  assert value in toggled_theme_css(css, "dark", "light")
+
+
+def test_at_import_url_is_still_a_url_token_after_the_at_keyword():
+  """The at-keyword ends at its whitespace, so a later standalone `url(...)`
+  -- the common `@import url(...)` -- is still a genuine url() token whose
+  contents are neutralised and whose statement stays whole."""
+  from app.theme import _lex_theme_css, _parse_css
+
+  css = "@import url(https://fonts.example.test/a.css);\n:root { --bg: #000000; }\n"
+  _text, mask, ok = _lex_theme_css(css)
+  assert ok and _parse_css(css)[1] is True
+  # The `:` and `/` inside the url() are neutralised, never read as structure.
+  open_paren = mask.index("url(") + 4
+  close_paren = mask.index(")", open_paren)
+  assert mask[open_paren:close_paren] == "x" * (close_paren - open_paren)
+
+
+@pytest.mark.parametrize("bad", [
+  'url(a"x)',    # an unescaped double quote
+  "url(a'x)",    # an unescaped single quote
+  "url(a(b)",    # a nested open paren
+  "url(a b)",    # interior whitespace
+])
+def test_a_malformed_unquoted_url_makes_the_parse_inexact(bad):
+  """A CSS bad-url -- an unquoted url() whose contents carry a `"`, `'`, `(`,
+  interior whitespace or a non-printable byte -- is recognised as malformed in
+  the owning lexer (not via a per-character string exception). The parse turns
+  inexact, so the file is treated as unreadable rather than rewritten."""
+  from app.theme import _parse_css
+
+  css = ":root { --bg:#000000; --a: " + bad + "; }"
+  assert _parse_css(css)[1] is False
+
+
+def test_a_malformed_url_leaves_the_file_alone_with_no_backup(tmp_path):
+  """Malformed no-op: a retired dark page palette beside a bad-url is NOT
+  migrated -- the file stays byte-for-byte and no recovery snapshot is made --
+  and the light/dark switch refuses it rather than rewrite broken CSS."""
+  from app.theme import migrate_retired_default_palette, toggled_theme_css, UnreadableThemeCss
+
+  css = (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
+         "  --surface-2: #212121;\n  --a: url(a\"x);\n}\n")
+  path = _write_theme(tmp_path, css)
+  assert migrate_retired_default_palette(str(tmp_path)) is False
+  assert path.read_text(encoding="utf-8") == css
+  assert list((tmp_path / "shared").glob("theme.css.bak-*")) == []
+  with pytest.raises(UnreadableThemeCss):
+    toggled_theme_css(css, "dark", "light")
+
+
 def test_url_suffix_name_resolves_the_mode_preview_and_survives_a_switch():
   """Preview/switch control: a theme with a `-url(` function call in :root is
   followed by the scanner (not refused as unreadable), its mode preview

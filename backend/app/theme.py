@@ -939,6 +939,49 @@ def _emit_ident(text: list[str], mask: list[str], css: str, i: int, end: int) ->
       j += 1
 
 
+def _is_url_non_printable(c: str) -> bool:
+  """A non-printable code point the CSS url-token grammar forbids unquoted
+  (U+0000-0008, U+000B, U+000E-001F, U+007F); its presence makes a bad-url."""
+  o = ord(c)
+  return o <= 0x08 or o == 0x0B or 0x0E <= o <= 0x1F or o == 0x7F
+
+
+def _scan_unquoted_url(css: str, i: int, n: int) -> tuple[int, bool]:
+  """Scan the contents of an UNQUOTED url() from `i` (the first byte after the
+  `(` and its optional leading whitespace). Returns (end, ok): `end` is the
+  index of the closing `)` (or `n` when unclosed), and `ok` is False for a
+  CSS bad-url -- one left unclosed, or whose contents hold a `"`, `'`, `(`,
+  interior whitespace followed by more content, an invalid escape, or a
+  non-printable byte. A bad-url is still consumed to its `)` so the brace
+  balance is unchanged, but `ok` tells the parser the file is malformed, so
+  the migration and toggle leave it alone rather than rewrite broken input."""
+  j = i
+  ok = True
+  while j < n and css[j] != ")":
+    c = css[j]
+    if c == "\\":
+      esc = _consume_escape(css, j, n)
+      if esc is None:  # a `\` before a newline/EOF is not a valid escape
+        ok = False
+        j += 1
+      else:
+        j = esc[0]
+    elif c in "\"'(":
+      ok = False
+      j += 1
+    elif c in _CSS_WS:
+      while j < n and css[j] in _CSS_WS:
+        j += 1
+      if j < n and css[j] != ")":  # whitespace is only allowed as trailing
+        ok = False
+    elif _is_url_non_printable(c):
+      ok = False
+      j += 1
+    else:
+      j += 1
+  return (n, False) if j >= n else (j, ok)
+
+
 def _lex_theme_css(css: str) -> tuple[str, str, bool]:
   """The comment-blanked text plus a same-length mask in which string and
   unquoted url() contents and escaped characters are neutralised, so
@@ -986,6 +1029,19 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
           i += 1
       if not closed:
         ok = False
+    elif ch in "#@":
+      # A hash-token (`#name`) or at-keyword (`@name`) consumes its trailing
+      # identifier, so a `url` spelled inside it (`#url(`, `@url(`) belongs to
+      # THAT token and the following `(` is an ordinary block, never a url()
+      # token. `@import url(...)` is unaffected: the at-keyword ends at the
+      # whitespace, so the later standalone `url(` is still a url() token.
+      text.append(ch)
+      mask.append(ch)
+      i += 1
+      consumed = _consume_ident(css, i, n)
+      if consumed is not None:
+        _emit_ident(text, mask, css, i, consumed[0])
+        i = consumed[0]
     elif _is_ident_byte(ch) or ch == "\\":
       # Consume a whole identifier (with escapes) and decide its identity the
       # way CSS does: a url() token begins only when the DECODED name is `url`
@@ -1014,13 +1070,14 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
           mask.append("(")
           i = end + 1
         else:
-          # An unquoted url() ends at its first UNESCAPED `)`: `url(a\);b)` is
-          # one token, so its `;`/`]` must never read as structure.
-          j = k
-          while j < n and css[j] != ")":
-            j += 2 if css[j] == "\\" else 1
-          if j >= n:
-            ok, j = False, n
+          # An unquoted url() ends at its first `)`: its `;`/`]` must never
+          # read as structure. `_scan_unquoted_url` also reports a CSS bad-url
+          # (an unclosed url, or one holding `"`, `'`, `(`, interior
+          # whitespace or a non-printable byte), so malformed input makes the
+          # parse inexact and the migration/toggle leave it alone.
+          j, url_ok = _scan_unquoted_url(css, k, n)
+          if not url_ok:
+            ok = False
           _emit_ident(text, mask, css, i, end)
           text.append(css[end:j])
           mask.append(css[end:k] + "x" * (j - k))
