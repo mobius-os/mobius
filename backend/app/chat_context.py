@@ -161,6 +161,23 @@ def _build_time_context(timezone: str | None, elapsed: str | None = None) -> str
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+def _app_chat_connections_line(app, chat) -> str:
+  """Which of the owner's MCP connections this app chat has (agent_roles)."""
+  from app.agent_roles import connections_for_chat
+  from app.connection_managers import manager_for, services_named
+
+  services = services_named(connections_for_chat(app, chat))
+  if not services:
+    return "Owner-managed MCP connections are not available in this chat."
+  places = dict.fromkeys(manager_for(service.url).name for service in services)
+  return (
+    "Owner-managed MCP connections this chat may use: "
+    + ", ".join(service.name for service in services)
+    + ", once the owner has connected them in " + " and ".join(places) + "."
+    + " The owner's other connections are not available here."
+  )
+
+
 def _build_app_context(
   db: Session,
   chat_id: str,
@@ -342,7 +359,7 @@ def _build_app_context(
     f"Registered chat id: {app.chat_id or ''}",
     f"Available app scripts: {', '.join(scripts) if scripts else 'none detected'}",
     "When changing this app, edit files under the source directory and use the existing register/build workflow.",
-    "Owner-managed MCP connections are not available in app-attributed chats.",
+    _app_chat_connections_line(app, chat),
     "</app_context>",
   ])
   env = {

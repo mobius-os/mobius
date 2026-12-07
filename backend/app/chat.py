@@ -6939,23 +6939,23 @@ async def _run_chat_impl_with_db(
   # only plain values; a registry/decryption failure degrades this turn to the
   # provider's native tools instead of breaking chat.
   try:
+    from app.agent_roles import owner_connection_urls
     from app.connectors import build_turn_plan
-    # A delegated child is an owner-authorized extension of the current agent,
-    # so it inherits the same detached connection snapshot. Other app-attributed
-    # chats (embedded panels and scheduled runs) remain isolated unless their
-    # app has its own grant. When attribution is unknown, fail closed.
-    include_owner_connectors = (
-      run_policy is not None
-      or (
-        not chat_id
-        or (chat_row is not None and chat_row.created_by_app_id is None)
-      )
+    # The owner's chats, and helpers acting for them, get every connection.
+    # An app's chats (embedded panels, bridges, scheduled runs) and their
+    # helpers get only what the app declares and the owner accepted, and none
+    # when the app runs confined or gave the chat narrower access. When
+    # attribution is unknown, fail closed.
+    only_urls = (
+      None if not chat_id
+      else frozenset() if chat_row is None
+      else owner_connection_urls(db, chat_row, run_policy)
     )
+    include_owner_connectors = only_urls != frozenset()
     if not include_owner_connectors:
       reason = (
-        "delegated run policy" if run_policy is not None
-        else "chat attribution unavailable" if chat_row is None
-        else "app-attributed chat"
+        "chat attribution unavailable" if chat_row is None
+        else "app chat without a connection grant"
       )
       log.info(
         "owner MCP connections withheld (%s) chat_id=%s", reason, chat_id,
@@ -6965,6 +6965,7 @@ async def _run_chat_impl_with_db(
       owner_id=owner.id, owner_epoch=owner.token_epoch,
       browser_grant_id=run_lineage.browser_grant_id,
       chat_id=chat_id or None,
+      only_urls=only_urls,
     )
   except Exception:
     log.warning(
