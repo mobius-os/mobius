@@ -215,6 +215,9 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   the steered message inline.
  * @param {(questionId: string|null) => void} [callbacks.onLiveQuestion]
  *   Fired when the stream shows the currently-live AskUserQuestion card.
+ * @param {(requests: Array<object>) => void} [callbacks.onOwnerRequests]
+ *   Fired with the chat's whole current `owner_requests` projection
+ *   (`owner_requests_changed`), once the reply text above it has revealed.
  * @param {(questionKey: string) => void} [callbacks.onQuestionResponseStart]
  *   Fired in the same React commit as the first renderable assistant activity
  *   after an answer. The answer patch itself is not response activity.
@@ -265,6 +268,7 @@ export default function useStreamConnection(chatId, {
   onSteeredIntoTurn,
   onSteerDeliveryFailed,
   onLiveQuestion,
+  onOwnerRequests,
   onQuestionResponseStart,
   onContextUsage,
   onOwnerSendAccepted,
@@ -765,6 +769,8 @@ export default function useStreamConnection(chatId, {
   onSteerDeliveryFailedRef.current = onSteerDeliveryFailed
   const onLiveQuestionRef = useRef(onLiveQuestion)
   onLiveQuestionRef.current = onLiveQuestion
+  const onOwnerRequestsRef = useRef(onOwnerRequests)
+  onOwnerRequestsRef.current = onOwnerRequests
   const onContextUsageRef = useRef(onContextUsage)
   onContextUsageRef.current = onContextUsage
   const queuedContinuationRef = useRef(false)
@@ -1337,6 +1343,16 @@ export default function useStreamConnection(chatId, {
                   ? { ...item, secure_input: { ...item.secure_input, status } }
                   : item
             )))
+          } else if (event.type === 'owner_requests_changed') {
+            // The panel under the reply appears only once the text above it
+            // has finished revealing; later events wait behind it in order,
+            // as they do behind done.
+            if (!isCatchUp) {
+              await finishTextReveal()
+              if (!isCurrent()) return
+            }
+            onOwnerRequestsRef.current?.(Array.isArray(event.requests) ? event.requests : [],
+              Boolean(event.hidden), event.block_run_id ?? null, event.requests_version)
           } else if (event.type === 'answers_applied') {
             // The question was answered (by this tab, another tab, or the
             // in-process answer delivery). Patch the in-flight card to
@@ -1651,6 +1667,29 @@ export default function useStreamConnection(chatId, {
     connectRef.current?.(true)
   }, [disconnect])
 
+  // An accepted answer started a new turn: its stream starts from nothing.
+  const resetForStartedTurn = useCallback(() => {
+    wantsReconnectRef.current = true
+    justSentAtRef.current = Date.now()
+    clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+    lastGoodItemsRef.current = []
+    setStreamItems([])
+    setStreamAssistantMessageId(null)
+    textBufferRef.current = ''
+    textBufferItemIdRef.current = null
+    forceNewTextBlockRef.current = false
+    setIsStreaming(true)
+    setConnectionError(null)
+  }, [setStreamAssistantMessageId, setStreamItems])
+
+  // Owner answers sent through their own endpoint (OwnerRequestsPanel) that
+  // started a turn attach to it as a recovered card answer's send does.
+  const attachStartedTurn = useCallback(() => {
+    resetForStartedTurn()
+    disconnect()
+    connectRef.current?.(true)
+  }, [disconnect, resetForStartedTurn])
+
   const sendMessage = useCallback(async (
     text,
     attachments,
@@ -1945,19 +1984,7 @@ export default function useStreamConnection(chatId, {
       // That is a NEW stream, unlike the in-process answer_delivered path
       // above, so initialize the same reconnect state a visible fresh send
       // would use.
-      if (isAnswerSubmission && data.status === 'started') {
-        wantsReconnectRef.current = true
-        justSentAtRef.current = Date.now()
-        clearStoredStreamSnapshot(activeStreamChatIdRef.current)
-        lastGoodItemsRef.current = []
-        setStreamItems([])
-        setStreamAssistantMessageId(null)
-        textBufferRef.current = ''
-        textBufferItemIdRef.current = null
-        forceNewTextBlockRef.current = false
-        setIsStreaming(true)
-        setConnectionError(null)
-      }
+      if (isAnswerSubmission && data.status === 'started') resetForStartedTurn()
       // Resume acknowledges an existing interrupted turn, not a new message.
       // Retain its visible answer until the successor catch-up can replace it.
       if (startsOnAcceptance && data.status === 'started') {
@@ -2044,6 +2071,7 @@ export default function useStreamConnection(chatId, {
     clearQuestionResponseTracking,
     disconnect,
     onOwnerSendAccepted,
+    resetForStartedTurn,
     setStreamAssistantMessageId,
     setStreamItems,
   ])
@@ -2208,6 +2236,7 @@ export default function useStreamConnection(chatId, {
     disconnect,
     clearStreamItems,
     patchQuestionAnswers,
+    attachStartedTurn,
     lastReadAtRef,
   }
 }

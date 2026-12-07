@@ -408,8 +408,8 @@ def create_chat_embed_media_token(
   *,
   owner_username: str,
   token_epoch: int,
-  app_id: int,
-  app_nonce: str,
+  app_id: int | None,
+  app_nonce: str | None,
   chat_id: str,
   session_id: str,
   expires_delta: timedelta = timedelta(minutes=15),
@@ -435,8 +435,8 @@ def create_chat_embed_session_token(
   *,
   owner_username: str,
   token_epoch: int,
-  app_id: int,
-  app_nonce: str,
+  app_id: int | None,
+  app_nonce: str | None,
   chat_id: str,
   instance_id: str,
   session_id: str,
@@ -450,8 +450,9 @@ def create_chat_embed_session_token(
   The one-time bootstrap grant is a random opaque secret stored hashed in the
   database; after exchange, this signed session is what ChatView presents on
   API requests. It is deliberately narrower than an app token: exact app
-  installation, chat, embed instance, role and operation set are claims, and
-  the dependency layer re-checks the live grant/app/chat rows on every use.
+  installation (none for a project member's grant), chat, embed instance,
+  role and operation set are claims, and the dependency layer re-checks the
+  live grant and its app or member and chat on every use.
   """
   return create_access_token(
     {

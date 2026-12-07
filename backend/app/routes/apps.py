@@ -82,6 +82,7 @@ from app.compiler import (
 )
 from app.chat_start import start_programmatic_chat_turn
 from app.config import get_settings
+from app.resource_access import get_active_chat_or_404
 from app.database import get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
@@ -802,12 +803,8 @@ def list_chat_app_artifacts(
   _: models.Owner = Depends(get_current_owner),
 ):
   """Return the live apps this chat successfully created or updated."""
-  chat_exists = db.query(models.Chat.id).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat_exists is None:
-    raise HTTPException(status_code=404, detail="Chat not found")
+  # 404s a missing chat, and a project member's own chat, which is theirs.
+  get_active_chat_or_404(db, chat_id)
   return [
     schemas.ChatAppArtifactOut(
       app=app,
@@ -830,12 +827,8 @@ def mark_chat_app_artifacts_seen(
   _: models.Owner = Depends(get_current_owner),
 ):
   """Acknowledge the exact app updates visible when this Brain was opened."""
-  chat_exists = db.query(models.Chat.id).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat_exists is None:
-    raise HTTPException(status_code=404, detail="Chat not found")
+  # 404s a missing chat, and a project member's own chat, which is theirs.
+  get_active_chat_or_404(db, chat_id)
   chat_app_artifacts.mark_chat_touches_seen(
     db,
     chat_id=chat_id,
@@ -3569,6 +3562,16 @@ async def delete_app(
         "App %s was deleted but its source cron could not be disabled",
         app_id,
       )
+
+  # The tombstone withdraws the app's agent grant; end turns started under it.
+  # Like the cleanups above, a failure here must not undo the committed
+  # uninstall's 204: a retry would only find the app already gone.
+  from app.agent_roles import stop_runs_outside_grant
+  try:
+    if not await stop_runs_outside_grant(db, app_id):
+      log.warning("App %s was deleted but some of its running agents did not stop", app_id)
+  except Exception:
+    log.exception("App %s was deleted but its running agents could not be stopped", app_id)
 
   return Response(status_code=204, headers={
     "X-Recovery-Notification-Id": recovery_notification_id,

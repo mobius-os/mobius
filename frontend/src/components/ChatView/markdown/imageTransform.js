@@ -1,3 +1,4 @@
+import { dpx } from '../../../lib/desktopDensity.js'
 /** Pure geometry helpers for the chat image lightbox. */
 
 export const MIN_IMAGE_SCALE = 1
@@ -68,14 +69,11 @@ export function zoomImageAround(transform, nextScale, point, baseCenter, metrics
   }, metrics)
 }
 
-/** True when a plain scroll should pan the image: it has pan room on the
- * scroll's dominant axis. A fully visible image, or one with no room that way
- * (a wide image scrolled vertically), falls through to zoom so wheel input is
- * never dead. Only the deltas' relative magnitude matters, so client- or
- * layout-space deltas both work. */
-export function wheelScrollPans(transform, deltaX, deltaY, metrics) {
+/** Plain scroll pans when there is room on its dominant axis, except when
+ * the vertical wheel already owns the zoom. Horizontal panning stays available. */
+export function wheelScrollPans(transform, deltaX, deltaY, metrics, { wheelZooming = false } = {}) {
   const { maxX, maxY } = panLimits(transform.scale, metrics)
-  return Math.abs(deltaY) >= Math.abs(deltaX) ? maxY > 0 : maxX > 0
+  return Math.abs(deltaY) >= Math.abs(deltaX) ? !wheelZooming && maxY > 0 : maxX > 0
 }
 
 /** Double-click target for a fitted image: ordinary images keep the classic
@@ -84,7 +82,7 @@ export function wheelScrollPans(transform, deltaX, deltaY, metrics) {
  * is not blown up into blur. */
 export function readingZoomScale(metrics) {
   if (!(metrics.baseWidth > 0)) return 2
-  const fitWidth = Math.max(0, metrics.viewportWidth - LIGHTBOX_GUTTER) / metrics.baseWidth
+  const fitWidth = Math.max(0, metrics.viewportWidth - dpx(LIGHTBOX_GUTTER)) / metrics.baseWidth
   const native = metrics.naturalWidth > 0
     ? metrics.naturalWidth / (metrics.baseWidth * (metrics.dpr || 1))
     : 2

@@ -10,7 +10,10 @@ for Projects, decided by whether the project is shared.
 Members' edits are files the owner's agent then reads, so in a shared
 project a hidden instruction in one could otherwise steer an agent that
 holds the owner's whole Möbius. A locked-down chat runs each turn in the app
-agent's room (``agent_roles.Room``) with the project's folder as its files,
+agent's room (``agent_roles.Room``, ``ProjectRoom``) with its own copy of the
+project as its files (``agent_workspaces``: what it changes there reaches the
+project through the write path after every tool call; a read-only room reads
+the project's folder),
 the Agent Gateway as its only way to its model, and a key
 (``agent_roles.AgentKey`` with ``project``) that is the owner's run-bound
 agent bearer narrowed to the room's allow-list. A project has no app
@@ -19,11 +22,12 @@ the project's access differs from its grant (``deps``). When a project
 becomes confined or is trusted again, its running agent turns that started
 under the other access are stopped.
 
-The room can write the project's ``.git`` folder, which members cannot reach
-through the file API. Möbius's own Git runs in that folder, so in a confined
-project it never starts a program the repository's settings name
-(``project_git``). What the room wrote stays after the last member leaves, so
-a project stays confined until its owner, with it private again, explicitly
+A room never writes the project's own ``.git`` folder: an editing agent
+commits only in its copy, and members cannot reach it through the file API.
+Rooms could write it before agents had copies, and what they wrote stays. So
+Möbius's own Git, which runs in that folder, never starts a program the
+repository's settings name in a confined project (``project_git``), and a
+project stays confined until its owner, with it private again, explicitly
 trusts its files and Git settings (``trust``).
 
 Not covered yet: the project's builds, and an app Apply from a linked app's
@@ -37,6 +41,8 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+
+from dataclasses import dataclass
 
 from app.agent_roles import AgentRole, Room, tools_prompt, web_sentence
 
@@ -128,7 +134,7 @@ async def stop_runs_outside_grant(db: Any, project_id: str) -> bool:
   from app import models
   from app.agent_roles import stop_runs_not_under
 
-  def current(state_db: Any) -> str | None:
+  def current(state_db: Any, _chat_id: str) -> str | None:
     return grant(state_db, state_db.get(models.Project, project_id))
 
   return await stop_runs_not_under(db, models.Chat.project_id == project_id, current)
@@ -155,11 +161,13 @@ def sharing_changed(project_id: str) -> None:
 
 
 def system_prompt(
-  role: AgentRole, *, project_name: str, room: Room, context: str, custom: str | None
+  role: AgentRole, *, project_name: str, room: Room, context: str, custom: str | None,
+  member: str | None = None,
 ) -> str:
   """The whole system prompt of a confined project agent. Like an app's room
   agent it gets no constitution, recent chats or Memory, only its reach and
-  the project's own context (instructions, knowledge)."""
+  the project's own context (instructions, knowledge). ``member`` names the
+  project member whose own chat this is (``project_guest_chats``)."""
   reach = {
     "read": f"You can read this project's files in {room.data}, but not change them.",
     "write": f"You can read and change this project's files in {room.data}.",
@@ -172,8 +180,63 @@ def system_prompt(
     "everything else are blocked by the system. You cannot install packages. "
     + tools_prompt(role, room)
   )
+  if member:
+    prompt += (
+      f"\n\nYou are talking with {member}, a member of this project, in their "
+      "own chat; the project's owner does not read it. Your questions and "
+      f"approval requests go to {member}."
+    )
   if context and role.spec.data is not None:
     prompt += "\n\n" + context.strip()
   if custom:
     prompt += "\n\nThis chat's own instructions follow.\n\n" + custom.strip()
   return prompt
+
+
+# Set in an editing project agent's room: it works in its own copy.
+PROJECT_COPY_ENV = "MOBIUS_PROJECT_COPY"
+
+
+@dataclass(frozen=True)
+class ProjectRoom(Room):
+  """An app room (``agent_roles.Room``) whose files are a project's. One that
+  may change them also asks the owner before its agent's copy removes many
+  files at once (``deletion_cards``)."""
+
+  @property
+  def control_tools(self) -> tuple[str, ...]:
+    tools = super().control_tools
+    if self.role.spec.data == "write":
+      from app.platform_tools import DELETION_TOOL_NAMES
+      tools = (*tools, *DELETION_TOOL_NAMES)
+    return tools
+
+  def fence_args(self) -> list[str]:
+    args = super().fence_args()
+    if self.role.spec.data != "write":
+      return args
+    return [*args[:-1], "--keep-env", PROJECT_COPY_ENV, "--"]
+
+  def env(self, key: str) -> dict[str, str]:
+    """An editing agent's own copy is marked, so Codex's tool hook asks for
+    what changed after each step (``routes/project_agent``) only there."""
+    env = super().env(key)
+    if self.role.spec.data == "write":
+      env[PROJECT_COPY_ENV] = "1"
+    return env
+
+
+def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
+  """What a project room's key (``agent_roles.AgentKey``) may call beyond an
+  app room's, given the run's own chat as a regex. An agent that may change
+  files works in its own copy: Codex's tool hook publishes it and hears of
+  others' changes (``routes/project_agent``), and the agent asks before the
+  copy removes many files at once (``deletion_cards``)."""
+  from app.agent_roles import ROLES
+  role = ROLES.get(key.role)
+  if role is None or role.data != "write":
+    return []
+  return [
+    (frozenset({"GET"}), rf"/api/project-agent/{chat}/notes"),
+    (frozenset({"POST"}), rf"/api/chats/{chat}/deletion-confirmation(/[^/]+/settle)?"),
+  ]

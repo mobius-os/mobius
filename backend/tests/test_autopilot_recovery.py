@@ -402,3 +402,55 @@ def test_failed_drawer_commit_rolls_back_recovery_and_can_retry(blocked, monkeyp
   assert _recover() == 1
   assert _row(blocked).state == "idle"
   assert blocked.db.get(models.Chat, blocked.chat_id).agent_settings_json["drawer_hidden"] is True
+
+
+def _policy_says(monkeypatch, verdict, seen=None):
+  async def policy(_app, _owner, _path, body):
+    if seen is not None:
+      seen.append(body)
+    return verdict
+  monkeypatch.setattr(recovery.app_services, "invoke_policy", policy)
+
+
+def test_a_hand_back_over_a_passing_check_is_released_and_says_so(blocked, monkeypatch):
+  blocked.record["needs_attention"] = True
+  blocked.record["attention"] = {"type": "human_required", "key": "human_required:x"}
+  blocked.record["last_ci_note"] = "kept"
+  write_record(blocked.record_path, blocked.record)
+  seen = []
+  _policy_says(monkeypatch, {"eligible": True, "resolution": "checks_passing"}, seen)
+  history = list(_row(blocked).rounds_json)
+
+  assert _recover() == 1
+
+  assert seen[0]["grant"]["blocked_attention_key"] == "review-needing-help"
+  row = _row(blocked)
+  assert row.state == "idle" and row.enabled is True
+  assert row.rounds_json[:-1] == history
+  assert row.rounds_json[-1]["outcome"] == "released"
+  assert row.rounds_json[-1]["summary"] == recovery.RELEASE_SUMMARIES["checks_passing"]
+  stored = read_record(blocked.record_path)
+  assert stored["attention"] is None and stored["needs_attention"] is False
+  assert stored["last_ci_note"] == "kept"
+  assert stored["autopilot"]["last_round"]["outcome"] == "released"
+
+
+def test_a_release_by_another_resolution_adds_no_round_and_keeps_waiting_flags(blocked, monkeypatch):
+  blocked.record["waiting_attention"] = [{"type": "merge_conflict", "key": "merge_conflict:x"}]
+  write_record(blocked.record_path, blocked.record)
+  _policy_says(monkeypatch, {"eligible": True, "resolution": "reviewed_repair"})
+  history = list(_row(blocked).rounds_json)
+
+  assert _recover() == 1
+
+  assert _row(blocked).rounds_json == history
+  assert read_record(blocked.record_path)["waiting_attention"][0]["type"] == "merge_conflict"
+
+
+def test_a_resolution_that_is_not_a_known_word_releases_without_a_round(blocked, monkeypatch):
+  _policy_says(monkeypatch, {"eligible": True, "resolution": ["checks_passing"]})
+  history = list(_row(blocked).rounds_json)
+
+  assert _recover() == 1
+
+  assert _row(blocked).rounds_json == history

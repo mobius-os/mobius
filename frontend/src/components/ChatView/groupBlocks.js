@@ -6,6 +6,8 @@ import {
   toolActivityPastSingular,
   effectiveToolName,
   isRoutineTool,
+  ownerInputAsked,
+  ownerInputGroupLabels,
 } from './toolActivityLabel.js'
 export { groupActivityRuns } from './activityGrouping.js'
 
@@ -82,11 +84,16 @@ export function toolGroupSummary(tools) {
   const seen = []
   const counts = new Map()
   const bump = label => counts.set(label, (counts.get(label) || 0) + 1)
-  if (running) seen.push(toolActivityLabel(effectiveToolName(running)))
+  const asks = ownerInputGroupLabels(tools, true)
+  if (running) seen.push(ownerInputAsked(running) ? asks[0] : toolActivityLabel(effectiveToolName(running)))
   for (const t of tools) {
-    const label = toolActivityLabel(effectiveToolName(t))
-    bump(label)
-    if (!seen.includes(label)) seen.push(label)
+    // What owner_input calls asked is already counted, per kind.
+    const labels = ownerInputAsked(t) ? asks : [toolActivityLabel(effectiveToolName(t))]
+    for (const label of labels) {
+      if (labels === asks && counts.has(label)) continue
+      bump(label)
+      if (!seen.includes(label)) seen.push(label)
+    }
   }
   const head = seen.slice(0, 3)
     .map(label => counts.get(label) === 1 ? toolActivitySingular(label) : label)
@@ -104,7 +111,15 @@ export function toolGroupSummary(tools) {
 export function toolGroupPastSummary(tools) {
   const seen = []
   const counts = new Map()
+  const asks = ownerInputGroupLabels(tools, false)
   for (const t of tools) {
+    if (ownerInputAsked(t)) {
+      // What owner_input calls asked is already counted, per kind.
+      for (const label of asks) {
+        if (!seen.some(s => s.label === label)) { counts.set(label, 1); seen.push({ label, known: true }) }
+      }
+      continue
+    }
     const name = effectiveToolName(t)
     const past = toolActivityPastLabel(name)
     const label = past || name || 'Tool'

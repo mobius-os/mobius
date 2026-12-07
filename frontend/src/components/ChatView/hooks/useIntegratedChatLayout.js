@@ -1,13 +1,14 @@
 /* Dock the integrated chat preview only when its chat pane has room for both
    columns; otherwise it is a sheet over that pane. */
 import { useLayoutEffect, useState } from 'react'
+import { dpx } from '../../../lib/desktopDensity.js'
 
 // Measured on the pane, not the window: a wide desktop can still hold a narrow
 // workspace pane, which reads better as a sheet than as two cramped columns.
 export const DOCK_MIN_HOST_WIDTH = 1000
 
 export function integratedChatLayout(hostWidth) {
-  return hostWidth >= DOCK_MIN_HOST_WIDTH ? 'dock' : 'sheet'
+  return hostWidth >= dpx(DOCK_MIN_HOST_WIDTH) ? 'dock' : 'sheet'
 }
 
 const layoutOf = host => integratedChatLayout(host?.clientWidth || 0)

@@ -890,6 +890,29 @@ class ChatProviderSwitch(BaseModel):
     return self
 
 
+class OwnerRequestAnswer(BaseModel):
+  """One answer to an open request: the revision the owner was shown, the
+  option ids picked (never labels) and any typed text, kept apart."""
+
+  model_config = ConfigDict(extra="forbid")
+  request_id: str = Field(min_length=1, max_length=64)
+  revision: int
+  selected: list[str] = Field(default_factory=list, max_length=8)
+  text: str | None = None
+
+
+class OwnerRequestAnswers(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  answers: list[OwnerRequestAnswer] = Field(min_length=1, max_length=20)
+  attachments: list[dict] | None = None
+  cid: str | None = Field(default=None, max_length=128)
+
+
+class RestartRequestPress(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  revision: int
+
+
 class SendMessage(BaseModel):
   content: str
   # Exact physical run shown by Resume; stale recovery controls cannot start

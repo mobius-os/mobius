@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -2351,6 +2352,29 @@ def _parse_pr_number(url: str) -> int | None:
   return int(m.group(1)) if m else None
 
 
+# What JavaScript's String.prototype.trim removes, so the backend and the
+# Contribute card agree on which labels are blank (Python's strip differs).
+_JS_TRIM_CHARS = (
+  "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+  "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+PR_LABEL_MAX_UTF16 = 50
+
+
+def pr_label_has_hidden_characters(label: str) -> bool:
+  """A control/format character or non-ASCII whitespace renders invisibly."""
+  return any(
+    unicodedata.category(char) in {"Cc", "Cf"}
+    or (char.isspace() and char != " ")
+    for char in label
+  )
+
+
+def _utf16_length(text: str) -> int:
+  # The card measures String.length: UTF-16 code units, not code points.
+  return len(text.encode("utf-16-le")) // 2
+
+
 def _reviewed_pr_labels(plan: dict) -> list[str]:
   """Return only the two labels the owner could see in Contribute review."""
   raw = plan.get("labels")
@@ -2364,7 +2388,7 @@ def _reviewed_pr_labels(plan: dict) -> list[str]:
   for value in raw:
     if not isinstance(value, str):
       continue
-    label = value.strip()
+    label = value.strip(_JS_TRIM_CHARS)
     if not label:
       continue
     visible.append(label)
@@ -2374,7 +2398,11 @@ def _reviewed_pr_labels(plan: dict) -> list[str]:
   seen = set()
   for label in visible:
     folded = label.casefold()
-    if len(label) > 50 or "\n" in label or folded in seen:
+    if (
+      _utf16_length(label) > PR_LABEL_MAX_UTF16
+      or pr_label_has_hidden_characters(label)
+      or folded in seen
+    ):
       continue
     seen.add(folded)
     labels.append(label)
