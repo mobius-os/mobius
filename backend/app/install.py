@@ -62,7 +62,7 @@ from app import (
 )
 from app import app_consent, app_cron
 from app.build_admission import BuildLeaseUnavailable
-from app.app_capabilities import contract_and_digest
+from app.app_capabilities import contract_and_digest, review_of_accepted_access_covers
 from app.app_compile_contract import RolldownStalled
 from app.app_source_check import SourceCheckResult, check_app_source, direct_hosts_from_manifest
 from app.compiler import (
@@ -2317,6 +2317,7 @@ async def _fetch_install_candidate(
   manifest: dict | None,
   raw_base: str | None,
   reviewed_capability_digest: str | None = None,
+  updating: models.App | None = None,
   db: Session | None = None,
 ) -> InstallCandidate:
   """Fetch every install input of a package over HTTP, once."""
@@ -2328,7 +2329,9 @@ async def _fetch_install_candidate(
       raw_base=raw_base,
       db=db,
     )
-    _require_reviewed_capabilities(manifest, reviewed_capability_digest)
+    _require_reviewed_capabilities(
+      manifest, reviewed_capability_digest, updating=updating,
+    )
     source_identity, predecessor_source_identity, canonical_source_url = (
       await _resolve_package_identity(
         cli,
@@ -2563,12 +2566,29 @@ async def _staged_clone_candidate(
 
 
 def _require_reviewed_capabilities(
-  manifest: dict, reviewed_capability_digest: str | None,
+  manifest: dict,
+  reviewed_capability_digest: str | None,
+  *,
+  updating: models.App | None = None,
 ) -> None:
+  """Refuse a package whose access is not the access the owner reviewed.
+
+  ``updating`` is the installed app an update applies to: a review of exactly
+  its accepted access, taken by an earlier release, still covers a package
+  granting that same access (``review_of_accepted_access_covers``).
+  """
   if reviewed_capability_digest is None:
     return
   capability_contract, capability_digest = contract_and_digest(manifest)
-  if capability_digest != reviewed_capability_digest:
+  if capability_digest != reviewed_capability_digest and not (
+    updating is not None and review_of_accepted_access_covers(
+      reviewed_capability_digest,
+      accepted=updating.capability_contract,
+      accepted_project_builders=bool(updating.project_templates_json),
+      candidate=capability_contract,
+      candidate_project_builders=bool(manifest.get("project_templates")),
+    )
+  ):
     raise HTTPException(409, detail={
       "code": "capability_changed",
       "message": (
@@ -2589,12 +2609,14 @@ def _require_reviewed_candidate(
   reviewed_capability_digest: str | None,
   reviewed_source_digest: str | None,
   expected_candidate_digest: str | None,
-  is_update: bool,
+  updating: models.App | None,
 ) -> None:
   """Refuse a candidate that is not the package the owner reviewed."""
   if manifest is not None and manifest != candidate.manifest:
     raise HTTPException(409, "Pending update manifest changed.")
-  _require_reviewed_capabilities(candidate.manifest, reviewed_capability_digest)
+  _require_reviewed_capabilities(
+    candidate.manifest, reviewed_capability_digest, updating=updating,
+  )
   if (
     reviewed_source_digest is not None
     and reviewed_source_digest != candidate.source_review_digest
@@ -2604,7 +2626,7 @@ def _require_reviewed_candidate(
       "message": (
         "The app source changed after it was reviewed. "
         + (
-          "Refresh the update preview and try again." if is_update
+          "Refresh the update preview and try again." if updating is not None
           else "Review the app again and try again."
         )
       ),
@@ -3833,6 +3855,7 @@ async def install_from_manifest(
   reviewed_id = reviewed_app_id or (
     expected_app_id if expected_upstream_commit is not None else None
   )
+  reviewed_app: models.App | None = None
   if reviewed_commit is not None and reviewed_id is not None:
     reviewed_app = db.get(models.App, reviewed_id)
     if reviewed_app is None or not app_git.is_repo(reviewed_app.source_dir):
@@ -3863,7 +3886,8 @@ async def install_from_manifest(
     if not has_manifest and expected_upstream_commit:
       candidate = await _fetch_install_candidate(
         manifest_url=manifest_url, manifest=manifest, raw_base=raw_base,
-        reviewed_capability_digest=reviewed_capability_digest, db=db,
+        reviewed_capability_digest=reviewed_capability_digest,
+        updating=reviewed_app, db=db,
       )
     else:
       try:
@@ -3901,7 +3925,7 @@ async def install_from_manifest(
     reviewed_capability_digest=reviewed_capability_digest,
     reviewed_source_digest=reviewed_source_digest,
     expected_candidate_digest=expected_candidate_digest,
-    is_update=reviewed_id is not None,
+    updating=reviewed_app,
   )
 
   # Phase 2: immutable identity/update decision. No writes occur here.

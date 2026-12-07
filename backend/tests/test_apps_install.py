@@ -5098,6 +5098,87 @@ def test_interrupted_or_legacy_finish_converges_by_rerunning(
   assert "LEGACY TITLE" in (app_dir / "index.jsx").read_text()
 
 
+def _park_review_from_an_earlier_release(
+  app_id, app_dir, *, accepted_overrides=None, reviewed_digest=None,
+):
+  """Rewind the app's accepted access and its parked review to how an earlier
+  release serialized them: before ``location_history_read`` existed, so the
+  contract omits it instead of spelling out ``false``. The access is unchanged;
+  only its hash differs from the one the current release computes."""
+  from app.app_capabilities import capability_digest
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    app = db.get(models.App, app_id)
+    earlier = json.loads(json.dumps(app.capability_contract))
+    del earlier["data"]["location_history_read"]
+    earlier.update(accepted_overrides or {})
+    app.capability_contract = earlier
+    db.commit()
+  receipt_path = pending_update.pending_update_receipt_file(app_dir)
+  receipt = json.loads(receipt_path.read_text())
+  receipt["capability_digest"] = reviewed_digest or capability_digest(earlier)
+  receipt_path.write_text(json.dumps(receipt))
+
+
+def test_review_from_an_earlier_release_still_finishes_the_same_access(
+  client, auth, bypass_url_validation,
+):
+  """A later release that spells out more no-grant capabilities changes the
+  review hash, not what the app may do, so the parked update still finishes."""
+  base = "https://earlier-review.test/repo/"
+  app_id, app_dir, replay = _conflicted_app(client, auth, base, "earlier-review")
+  _resolve_in(
+    pending_update.pending_update_worktree(app_dir),
+    {"index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE")},
+  )
+  _park_review_from_an_earlier_release(app_id, app_dir)
+
+  finished = _finish(client, auth, app_dir, replay)
+
+  assert finished.status_code == 200, finished.text
+  assert finished.json()["mode"] == "updated"
+  assert finished.json()["app"]["version"] == "2.0.0"
+  assert "RESOLVED TITLE" in (app_dir / "index.jsx").read_text()
+  assert not pending_update.pending_update_receipt_file(app_dir).exists()
+
+
+@pytest.mark.parametrize("review", ["granted_less", "not_the_accepted_access"])
+def test_review_from_an_earlier_release_never_covers_access_it_did_not_name(
+  client, auth, bypass_url_validation, review,
+):
+  """The earlier hash is only recognised as the app's accepted access, never
+  inverted: an update granting more than that access, or a review hash that is
+  not that access, still needs a fresh review and keeps the update parked."""
+  from app.app_capabilities import capability_digest
+  from app.database import SessionLocal
+
+  base = f"https://earlier-review-{review.replace('_', '-')}.test/repo/"
+  app_id, app_dir, replay = _conflicted_app(client, auth, base, f"earlier-{review}")
+  _resolve_in(
+    pending_update.pending_update_worktree(app_dir),
+    {"index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE")},
+  )
+  if review == "granted_less":
+    # Accepted and reviewed before the app had its scheduled job.
+    _park_review_from_an_earlier_release(
+      app_id, app_dir, accepted_overrides={"background": None},
+    )
+  else:
+    _park_review_from_an_earlier_release(
+      app_id, app_dir, reviewed_digest=capability_digest({"another": "review"}),
+    )
+
+  refused = _finish(client, auth, app_dir, replay)
+
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["code"] == "capability_changed"
+  with SessionLocal() as db:
+    assert db.get(models.App, app_id).version == "1.0.0"
+  assert pending_update.pending_update_receipt_file(app_dir).exists()
+  assert "LOCAL TITLE" in (app_dir / "index.jsx").read_text()
+
+
 def _conflicted_app_with_local_file(client, auth, base, slug):
   manifest = {**MANIFEST_NEWS, "id": slug}
   installed = _install_v1(client, auth, base, manifest, JSX_MULTI)
