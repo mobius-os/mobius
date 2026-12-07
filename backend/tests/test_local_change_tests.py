@@ -206,6 +206,17 @@ printf '<testsuites><testcase name="t" classname="test" file="%s"/>\
 <!-- skipped 0 --><!-- todo 0 --></testsuites>' "$file" > "$report"
 """
 
+_FAKE_NPM_FAIL = """#!/bin/bash
+for arg in "$@"; do
+  case "$arg" in --test-reporter-destination=*) report="${arg#*=}" ;; esac
+done
+file="$PWD/$(dirname "$0")/../frontend/${@: -1}"
+printf '<testsuites><testcase name="t" classname="test" file="%s"><failure type="x"/></testcase>\
+<!-- tests 1 --><!-- pass 0 --><!-- fail 1 --><!-- cancelled 0 -->\
+<!-- skipped 0 --><!-- todo 0 --></testsuites>' "$file" > "$report"
+exit 1
+"""
+
 
 def test_frontend_tests_run_with_their_own_suites_loader(tmp_path):
   (tmp_path / "scripts").mkdir()
@@ -271,9 +282,90 @@ def test_the_baseline_leaves_the_candidate_its_share_of_one_budget(tmp_path):
 
 def test_suites_left_out_of_a_rerun_are_reported_not_run(tmp_path):
   repo = _suite_checkout(tmp_path, "exit 1\n")
-  results = lt.run_suites(repo, _TESTS, deadline=time.monotonic() + 30, only={"test:lib"})
+  results = lt.run_suites(
+    repo, _TESTS, deadline=time.monotonic() + 30, only={"frontend/src/lib/a.test.js"},
+  )
   assert "not rerun" in results["backend"].unavailable
   assert results["test:lib"].passed
+
+
+def test_rerun_keys_carry_passing_files_and_the_backend_suite():
+  results = {
+    "backend": lt.LocalTestRun(passed=frozenset({"tests.test_a::test_a"})),
+    "test:lib": lt.LocalTestRun(
+      passed=frozenset({"frontend/src/lib/a.test.js::test::t"}),
+      failed=frozenset({"frontend/src/lib/b.test.js::test::u"}),
+    ),
+    "test:hooks": lt.LocalTestRun(unavailable="frontend tests produced no report (exit 3)"),
+  }
+  # The backend sentinel and only the files that passed; a suite that passed
+  # nothing (test:hooks) and a file that only failed (b.test.js) add nothing.
+  assert lt.rerun_keys(results) == {"backend", "frontend/src/lib/a.test.js"}
+
+
+def test_a_file_the_candidate_regroups_is_rerun_where_it_now_lives(tmp_path):
+  # The file passed under test:lib on the baseline; the candidate's package.json
+  # now groups it under test:hooks. Keying the rerun by passing file (not by
+  # suite name) reruns it there, so a failure cannot be silently skipped.
+  baseline = {"test:lib": lt.LocalTestRun(passed=frozenset({"frontend/src/lib/a.test.js::test::t"}))}
+  only = lt.rerun_keys(baseline)
+  assert only == {"frontend/src/lib/a.test.js"}
+
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  (repo / "frontend/package.json").write_text(json.dumps({"scripts": {
+    "test:lib": "node --loader=./lib-loader.mjs --test $(find src/lib -name '*.nomatch.js')",
+    "test:hooks": "node --loader=./hooks-loader.mjs --test $(find src/lib -name '*.test.js')",
+  }}))
+  results = lt.run_suites(
+    repo, ["frontend/src/lib/a.test.js"], deadline=time.monotonic() + 30, only=only,
+  )
+  assert results["test:hooks"].passed == {"frontend/src/lib/a.test.js::test::t"}
+
+
+def test_a_failing_regrouped_candidate_file_is_a_regression_not_incomplete(tmp_path):
+  # End to end: the file passed under test:lib on the baseline and the
+  # candidate regroups it under test:hooks, where it now FAILS. Keying the
+  # rerun by passing file reruns it there, so the comparison reports a
+  # regression instead of silently downgrading to incomplete.
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  (repo / "scripts/wt-npm.sh").write_text(_FAKE_NPM_FAIL)
+  (repo / "frontend/package.json").write_text(json.dumps({"scripts": {
+    "test:lib": "node --loader=./lib-loader.mjs --test $(find src/lib -name '*.nomatch.js')",
+    "test:hooks": "node --loader=./hooks-loader.mjs --test $(find src/lib -name '*.test.js')",
+  }}))
+  ident = "frontend/src/lib/a.test.js::test::t"
+  baseline = {"test:lib": lt.LocalTestRun(passed=frozenset({ident}))}
+  candidate = lt.run_suites(
+    repo, ["frontend/src/lib/a.test.js"], deadline=time.monotonic() + 30,
+    only=lt.rerun_keys(baseline),
+  )
+  assert candidate["test:hooks"].failed == {ident}
+  report = lt.compare(
+    ["frontend/src/lib/a.test.js"],
+    lt.combine(list(baseline.values())), lt.combine(list(candidate.values())),
+  )
+  assert report["status"] == "regression"
+  assert report["regressions"] == [ident]
+
+
+def test_suite_discovery_is_bounded_to_its_budget_share(tmp_path, monkeypatch):
+  # Discovery listings must share the one budget like the runs, not spend it
+  # all before the runs (and the candidate's reserved half) start. Rather than
+  # sleep in a real shell, capture the timeout each listing is actually given.
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  timeouts: list[float] = []
+  real_run = subprocess.run
+
+  def capture(argv, **kwargs):
+    if argv[:2] == ["sh", "-c"]:
+      timeouts.append(kwargs.get("timeout"))
+    return real_run(argv, **kwargs)
+
+  monkeypatch.setattr(lt.subprocess, "run", capture)
+  started = time.monotonic()
+  # backend plus two frontend suites, reserved for the candidate: six shares.
+  lt.run_suites(repo, _TESTS, deadline=started + 60, reserve=True)
+  assert timeouts and all(t is not None and t <= 60 / 6 + 1 for t in timeouts)
 
 
 def test_frontend_suite_discovery_counts_against_the_budget(tmp_path):

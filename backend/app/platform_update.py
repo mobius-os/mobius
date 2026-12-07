@@ -3688,8 +3688,10 @@ def _check_local_tests(
           baseline = sides.get("baseline")
           sides[label] = local_change_tests.run_suites(
             checkout, tests, deadline=deadline, reserve=baseline is None,
-            # A suite that passed nothing before cannot show a regression.
-            only=None if baseline is None else {name for name, run in baseline.items() if run.passed},
+            # A file that passed nothing before cannot show a regression; key
+            # the rerun by passing file so the candidate reruns it wherever it
+            # now groups it, not by the baseline suite name it may have left.
+            only=None if baseline is None else local_change_tests.rerun_keys(baseline),
           )
         finally:
           app_git.remove_overlay_worktree(repo, checkout)

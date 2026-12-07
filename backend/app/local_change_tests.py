@@ -433,8 +433,14 @@ def run_suites(
 
   Never silently drops missing test files. Each suite runs with a fair share
   of the time left before ``deadline``; ``reserve`` keeps an equal share per
-  suite for a later run (the candidate after the baseline). Suites outside
-  ``only`` are reported as not run.
+  suite for a later run (the candidate after the baseline).
+
+  ``only`` limits the rerun to what can show a regression, as the keys
+  ``rerun_keys`` carries from the baseline: the ``backend`` suite and the
+  frontend test FILES that passed. A suite runs when it owns one of those
+  files, so a file the candidate's ``package.json`` regroups into a different
+  npm suite is still rerun where it now lives rather than silently skipped.
+  Suites outside ``only`` are reported as not run.
   """
   if not tests:
     return {"selection": LocalTestRun(unavailable="no local tests selected for the changed files")}
@@ -444,13 +450,21 @@ def run_suites(
   backend = [test.removeprefix("backend/") for test in tests if test.startswith("backend/")]
   frontend = [test.removeprefix("frontend/") for test in tests if test.startswith("frontend/")]
   planned: dict[str, Callable[[float], LocalTestRun]] = {}
+  members: dict[str, set[str]] = {}
   results: dict[str, LocalTestRun] = {}
   if backend:
     planned["backend"] = lambda until: _run_backend(repo, backend, until)
-  if frontend and only is not None and not only & set(FRONTEND_SUITES):
+    members["backend"] = {"backend"}
+  frontend_files = None if only is None else only - {"backend"}
+  if frontend and frontend_files is not None and not frontend_files:
     results["frontend"] = LocalTestRun(unavailable="frontend not rerun: nothing in it passed on the baseline")
   elif frontend:
-    plan = _frontend_plan(repo, frontend, deadline)
+    # Discovery shares one budget with the runs: give its listings one suite's
+    # slot (the candidate's reserved share included) so a slow listing cannot
+    # spend the runs' time or the candidate's reserved half before they start.
+    now = time.monotonic()
+    shares = ((1 if backend else 0) + len(FRONTEND_SUITES)) * (2 if reserve else 1)
+    plan = _frontend_plan(repo, frontend, now + max(0.0, deadline - now) / shares)
     if isinstance(plan, str):
       results["frontend"] = LocalTestRun(unavailable=plan)
     else:
@@ -458,7 +472,8 @@ def run_suites(
         planned[name] = lambda until, loader=loader, files=files: _run_frontend_suite(
           repo, loader, files, until,
         )
-  runnable = [name for name in planned if only is None or name in only]
+        members[name] = {f"frontend/{file}" for file in files}
+  runnable = [name for name in planned if only is None or members[name] & only]
   for name in planned:
     if name not in runnable:
       results[name] = LocalTestRun(unavailable=f"{name} not rerun: nothing in it passed on the baseline")
@@ -468,6 +483,26 @@ def run_suites(
     outcome = planned[name](started + max(0.0, deadline - started) / slots)
     results[name] = replace(outcome, seconds=time.monotonic() - started)
   return results
+
+
+def rerun_keys(results: dict[str, LocalTestRun]) -> set[str]:
+  """Keys for the suites the candidate must rerun: those that passed a file.
+
+  Frontend npm-suite membership is recomputed from each revision's
+  ``package.json``, so a selected file that passed can land in a different
+  suite on the candidate. Keying the rerun by the passing FILE (and the stable
+  ``backend`` suite), not by the baseline suite name, reruns it wherever the
+  candidate now groups it, so a real failure there cannot be silently skipped.
+  """
+  keys: set[str] = set()
+  for name, run in results.items():
+    if not run.passed:
+      continue
+    if name == "backend":
+      keys.add("backend")
+    else:
+      keys.update(file for file in map(_frontend_file, run.passed) if file)
+  return keys
 
 
 def describe_timing(results: dict[str, LocalTestRun]) -> str:
