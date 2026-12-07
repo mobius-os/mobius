@@ -24,6 +24,8 @@ The lifecycle, per (app_id, record_id):
   it may carry choices for the owner, whose picks ride with Resume to the next
   round's brief once (contribution_choices.py)
   fresh reviewed repair + cleared warning ─▶ recovery returns the grant to idle
+  the check that stopped the round passes again ─▶ the same recovery returns it to idle and
+  records a "released" round (Contribute's policy decides; Resume or Pause by the owner also ends it)
   merged / closed ─▶ close_out, autopilot ends
 
 Round identity is the ``run_id`` (a fresh uuid per claim): every agent-called
