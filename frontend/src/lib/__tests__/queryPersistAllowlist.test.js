@@ -20,6 +20,7 @@ import { persistQueryClientRestore, persistQueryClientSave } from '@tanstack/rea
 import { indexedDB } from 'fake-indexeddb'
 import { del, get } from 'idb-keyval'
 import { accountSummary, avatarKey } from '../../hooks/mobiusAccountQueries.js'
+import { applyModelPrefsQueryDefaults, modelQueries } from '../../hooks/queries.js'
 import {
   awaitCacheFlushBeforeReload,
   compactPersistedChatDetails,
@@ -145,8 +146,13 @@ test('short-lived auth queries do NOT persist despite sharing the head', () => {
   )
 })
 
+test('the model picker\'s catalogue and the owner\'s model choices persist for offline opens', () => {
+  assert.equal(shouldPersistQueryKey(['models', 'registry']), true)
+  assert.equal(shouldPersistQueryKey(['owner', 'model-prefs']), true)
+})
+
 test('unrelated keys do not persist', () => {
-  assert.equal(shouldPersistQueryKey(['models', 'registry']), false)
+  assert.equal(shouldPersistQueryKey(['models', 'catalog-probe']), false)
   assert.equal(shouldPersistQueryKey(['app-token', 'some-app']), false)
   assert.equal(shouldPersistQueryKey(['owner', 'walkthrough']), false)
 })
@@ -163,7 +169,7 @@ test('explicit reload handoff preserves the complete loaded chat window', async 
         content: `line-${index}`,
       })),
     })
-    client.setQueryData(['models', 'registry'], { mustNotPersist: true })
+    client.setQueryData(['app-token', 'some-app'], { mustNotPersist: true })
 
     await flushPersistedQueryCache(client)
     const persisted = await get('mobius-query-cache')
@@ -176,6 +182,34 @@ test('explicit reload handoff preserves the complete loaded chat window', async 
     assert.equal(data.messages.length, 30)
     assert.equal(data.messages[0].content, 'line-0')
   } finally {
+    globalThis.indexedDB = previousIndexedDb
+  }
+})
+
+test('the explicit reload handoff persists confirmed prefs, never a pending edit', async () => {
+  const previousIndexedDb = globalThis.indexedDB
+  globalThis.indexedDB = indexedDB
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ detail: 'restarting' }, { status: 503 })
+  try {
+    await del('mobius-query-cache')
+    // Configured as production does, so the optimistic edit's confirmed base (a
+    // non-enumerable field) is not stripped by structural sharing.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    applyModelPrefsQueryDefaults(client)
+    const confirmed = { hidden_ids: ['kept'], recent_ids: [], selected_agent: null }
+    client.setQueryData(modelQueries.prefs.key, confirmed)
+    // The owner hides another model, but the save cannot reach the server.
+    assert.equal(await modelQueries.prefs.saveChanges(client, { pending: true }), false)
+
+    await flushPersistedQueryCache(client)
+    const persisted = await get('mobius-query-cache')
+    const entry = persisted.clientState.queries.find(
+      q => JSON.stringify(q.queryKey) === JSON.stringify(modelQueries.prefs.key))
+    assert.deepEqual(entry.state.data, confirmed,
+      'the terminal handoff writes only the confirmed choices, never the unsaved overlay')
+  } finally {
+    globalThis.fetch = originalFetch
     globalThis.indexedDB = previousIndexedDb
   }
 })
