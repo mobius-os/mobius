@@ -30,21 +30,29 @@ def recent_chat_summary_order(db: Session) -> list[str]:
   """Chat ids whose summaries new sessions may see, most recent activity first.
 
   Deleted chats are gone and archived chats are filed away; neither belongs in
-  another session's picture of current work. An archived chat's note stays
-  readable by its Location for anyone who needs it.
+  another session's picture of current work. Chats kept out of the owner's
+  chat list (app work, helpers, background runs an app chose not to show) are
+  left out too, so they cannot crowd the owner's own work out of the few
+  summaries a session receives; the drawer's own visibility rule decides. Any
+  left-out chat's note stays readable by its Location for anyone who needs it.
   """
   from sqlalchemy import func
 
-  return [
-    row[0]
-    for row in db.query(models.Chat.id).filter(
-      models.Chat.deleted_at.is_(None),
-      models.Chat.archived_at.is_(None),
-    ).order_by(
-      func.coalesce(models.Chat.activity_at, models.Chat.updated_at).desc(),
-      models.Chat.id.desc(),
-    ).all()
-  ]
+  from app.chat_visibility import visible_in_owner_drawer
+
+  # Only the columns the visibility rule reads: never load transcripts here.
+  rows = db.query(
+    models.Chat.id,
+    models.Chat.created_by_app_id,
+    models.Chat.agent_settings_json,
+  ).filter(
+    models.Chat.deleted_at.is_(None),
+    models.Chat.archived_at.is_(None),
+  ).order_by(
+    func.coalesce(models.Chat.activity_at, models.Chat.updated_at).desc(),
+    models.Chat.id.desc(),
+  ).all()
+  return [row.id for row in rows if visible_in_owner_drawer(row)]
 
 
 def _human_elapsed(seconds: float | None) -> str | None:

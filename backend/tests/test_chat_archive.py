@@ -299,6 +299,54 @@ def test_archived_chats_are_left_out_of_recent_chat_continuity(
   assert "Filed work" not in text
 
 
+def test_chats_kept_out_of_the_chat_list_are_left_out_of_recent_chat_continuity(
+  client, auth, chat, db, tmp_path,
+):
+  """Background app chats must not crowd the owner's own work out of the
+  recent summaries; an app chat the owner sees in the drawer still counts."""
+  from app import memory
+  from app.config import get_settings
+
+  app = models.App(
+    name="Bridge", description="", slug="continuity-bridge",
+    source_dir=str(tmp_path / "continuity-bridge"),
+    jsx_source="export default () => null", token_nonce="continuity-bridge-nonce",
+  )
+  db.add(app)
+  db.flush()
+  hidden = create_chat(id="hidden-app-work", title="Run", created_by_app_id=app.id)
+  shown = create_chat(
+    id="shown-app-work", title="Thread", created_by_app_id=app.id,
+    agent_settings_json={"owner_visible": True},
+  )
+  forced_hidden = create_chat(
+    id="drawer-hidden-owner-chat", title="Quiet",
+    agent_settings_json={"drawer_hidden": True},
+  )
+  db.add_all([hidden, shown, forced_hidden])
+  db.commit()
+  root = memory.memory_dir(get_settings().data_dir)
+  for chat_id, name in (
+    (chat.id, "Owner work"), (hidden.id, "Background run"),
+    (shown.id, "Shown thread"), (forced_hidden.id, "Drawer hidden"),
+  ):
+    note = root / "chats" / chat_id / "index.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(
+      f"---\ndescription: {name}\n---\n\n## Summary\n{name} summary.\n",
+      encoding="utf-8",
+    )
+
+  context = client.get(f"/api/chats/{chat.id}/agent-context", headers=auth)
+
+  assert context.status_code == 200, context.text
+  text = str(context.json())
+  assert "Owner work" in text
+  assert "Shown thread" in text
+  assert "Background run" not in text
+  assert "Drawer hidden" not in text
+
+
 # ── Lifecycle edge cases ───────────────────────────────────────────────────
 
 
