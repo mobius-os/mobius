@@ -168,6 +168,15 @@ def test_windows_machine_gets_a_powershell_install_and_update(client, auth):
     connect_routes._update_command("https://railway.example")
   )
 
+  # Removing Connect runs in the same shell, so Windows gets PowerShell too.
+  remove = connect_routes._disconnect_command("Windows 10")
+  assert "python3" not in remove and "~/" not in remove
+  assert "Join-Path $HOME '.mobius-connect\\runner.py'" in remove
+  assert remove.endswith("else { & python $r --uninstall } }")
+  assert connect_routes._disconnect_command("Darwin 23.1") == (
+    "python3 ~/.mobius-connect/runner.py --uninstall"
+  )
+
 
 def test_windows_install_registers_sign_in_start_and_uninstall_removes_it(
   monkeypatch, tmp_path,

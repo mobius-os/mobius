@@ -112,7 +112,6 @@ _MAX_EXEC_TIMEOUT = 365 * 24 * 60 * 60
 # caller's context. Preserve both ends because diagnostics commonly put the
 # error at the tail after a large body.
 _MAX_EXEC_STREAM = 60_000
-_DISCONNECT_COMMAND = "python3 ~/.mobius-connect/runner.py --uninstall"
 _DISCONNECT_ACK_TIMEOUT = 4
 _RUNNER_PROTOCOL_VERSION = connect_runner.RUNNER_PROTOCOL_VERSION
 _RUNNER_RELEASE = connect_runner.RUNNER_RELEASE
@@ -831,6 +830,18 @@ def _is_windows_platform(platform: str | None) -> bool:
   return bool(platform) and platform.split(" ", 1)[0].casefold() == "windows"
 
 
+def _disconnect_command(platform: str | None = None) -> str:
+  # Like the update command, this runs in the machine's own shell, and
+  # PowerShell has neither `python3` nor `~` expansion inside arguments.
+  if _is_windows_platform(platform):
+    return (
+      "& { $r = Join-Path $HOME '.mobius-connect\\runner.py'; "
+      "if (Get-Command py -ErrorAction SilentlyContinue) { & py -3 $r --uninstall } "
+      "else { & python $r --uninstall } }"
+    )
+  return "python3 ~/.mobius-connect/runner.py --uninstall"
+
+
 def _update_command(base: str, platform: str | None = None) -> str:
   # The target can be paired with several Möbius instances. Pin both the
   # download and the install source to the instance whose Connect UI generated
@@ -902,7 +913,7 @@ def _public_host(host: dict) -> dict:
     "last_seen": host.get("last_seen"),
     "created_at": host.get("created_at"),
     "platform": host.get("platform"),
-    "disconnect_command": _DISCONNECT_COMMAND,
+    "disconnect_command": _disconnect_command(host.get("platform")),
   }
 
 
@@ -1110,7 +1121,8 @@ async def delete_host(
           status_code=409,
           detail=(
             "This machine is offline, so Möbius cannot stop its daemon. "
-            f"Run `{_DISCONNECT_COMMAND}` on it, then remove the connection."
+            f"Run `{_disconnect_command(host.get('platform'))}` on it, then "
+            "remove the connection."
           ),
         )
       daemon = "offline-manual"
