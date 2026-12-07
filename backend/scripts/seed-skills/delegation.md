@@ -36,6 +36,10 @@ will do what. Avoid paid test calls unless the owner approved them.
 - Respect a provider paused in Subagents. Override it explicitly only when the
   owner asks; do not silently switch providers after failure.
 - With multiple running Goal tasks, set `plan_task` to the owning task.
+  Promote the Goal before spawning its helpers; helpers born in the promoting
+  turn attach automatically. To bring a live helper from an earlier turn under
+  the Goal, set `helper` to its name or helper_id on the owning task in
+  `promote_goal` or `update_goal` tasks.
 
 Start independent helpers together when their file scopes do not overlap.
 Serialize shared writes and integration. Helpers use the existing durable chat

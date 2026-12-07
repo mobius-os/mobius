@@ -808,6 +808,7 @@ class GoalPromotionRejected:
   """Expected refusal when a run cannot accept the requested Goal."""
 
   reason: str
+  detail: str | None = None
 
 
 @dataclass
@@ -1014,6 +1015,7 @@ class PromoteRunToGoal(_Command):
   chat_id: str = ""
   run_token: str = ""
   objective: str = ""
+  tasks: list[dict] | None = None
   resume_goal_id: str | None = None
 
 
@@ -4926,8 +4928,26 @@ class ChatWriterActor:
         models.ChatWait.resume_delivered_at.is_(None),
         (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
       ).update({models.ChatWait.goal_id: goal_id}, synchronize_session=False)
-      # A helper spawned before promotion has no Goal snapshot yet. Adopt only
-      # this physical attempt's helpers, never an earlier turn sharing its root.
+    if cmd.tasks is not None:
+      # The same plan contract as update_goal, in the promotion's transaction.
+      from app.goal_plans import staged_task_edits, GoalPlanError
+      from app.delegations import adopt_goal_helpers, without_helper_adoptions
+      from app.owner_input_requests import RequestError, require_tasks_not_waiting_on_owner
+      try:
+        db.flush()
+        goal = db.get(models.ChatGoal, goal_id)
+        require_tasks_not_waiting_on_owner(db, goal, cmd.tasks, completing=False)
+        document = staged_task_edits(goal, without_helper_adoptions(cmd.tasks))
+        adopt_goal_helpers(db, cmd.chat_id, goal_id, cmd.tasks)
+      except (GoalPlanError, RequestError) as exc:
+        db.rollback()
+        return GoalPromotionRejected("plan_invalid", str(exc))
+      goal.plan_json = document
+      goal.revision += 1
+    if was_goal_less:
+      # Helpers born in this physical attempt are already part of its work.
+      # Preserve the original same-turn adoption, including settled children;
+      # explicit task adoption above additionally covers earlier attempts.
       frontier = [cmd.chat_id]
       first = True
       while frontier:
@@ -4943,18 +4963,20 @@ class ChatWriterActor:
           row.goal_id = goal_id
         frontier = [row.child_chat_id for row in rows]
         first = False
-    if (identity_changed or goal_was_missing or reopening) and not _commit_or_rollback(db):
+    if (identity_changed or goal_was_missing or reopening or cmd.tasks is not None) and not _commit_or_rollback(db):
       raise _PersistFailed("PromoteRunToGoal did not persist")
-    if not identity_changed and not goal_was_missing and not reopening:
+    if not identity_changed and not goal_was_missing and not reopening and cmd.tasks is None:
       db.rollback()
     else:
       _publish_goal_runtime_changed(db, cmd.chat_id)
+    from app.delegations import uncounted_goal_helper_notice
     return {
       "objective": cmd.objective,
       "goal_id": goal_id,
       "root_run_id": root_id,
       "run_id": run.id,
       "state": "promoted" if identity_changed else "active",
+      **uncounted_goal_helper_notice(db, cmd.chat_id),
     }
 
   def _clear_presented_goal(
@@ -6189,6 +6211,20 @@ class ChatWriterActor:
       reason="goal_settlement", control_id=token, run_token=token,
       source_work_id=prior.id, goal_id=goal.id if goal else None,
     )
+    from app.delegations import uncounted_goal_helper_notice
+    notice = uncounted_goal_helper_notice(db, chat.id)
+    uncounted = notice["uncounted_helpers"]
+    if uncounted:
+      named = ", ".join(
+        f"{item['name']} ({item['title']}, helper_id {item['helper_id']}, {item['status']})"
+        for item in uncounted
+      )
+      source["content"] += (
+        "\n\nHelpers of this chat not owned by any Goal: " + named
+        + (f"; {notice['uncounted_helpers_omitted']} more" if notice.get("uncounted_helpers_omitted") else "")
+        + ". Adopt a live helper with helper on its task in update_goal tasks. "
+        "For a settled unconsumed result, read list_agents(helper=helper_id) and reconcile it manually; it is not Goal work."
+      )
     source["ts"] = _next_row_ts(db, chat)
     for key in ("viewport", "timezone"):
       for _seq, message in transcript_rows.reverse_iter(db, chat):
