@@ -986,3 +986,63 @@ def test_rewording_never_changes_what_an_accepted_answer_covers():
   rows = app_consent.rows_from_contract(contract)
   reworded = [{**row, "text": row["text"] + " (reworded)"} for row in rows]
   assert app_consent.request_digest(rows) == app_consent.request_digest(reworded)
+
+
+def _leased_job(app_id):
+  """A running job process with the lease app-job-runner.py publishes."""
+  import subprocess
+  import sys
+  import time
+  from pathlib import Path
+
+  from app import app_jobs
+  from app.config import get_settings
+
+  proc = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
+  )
+  for _ in range(100):
+    ticks = app_jobs._start_ticks(proc.pid)
+    if ticks is not None:
+      break
+    time.sleep(0.01)
+  leases = Path(get_settings().data_dir) / "run" / "app-jobs" / str(app_id)
+  leases.mkdir(parents=True, exist_ok=True)
+  (leases / "job.json").write_text(json.dumps({"pid": proc.pid, "start_ticks": ticks}))
+  return proc
+
+
+def _stopped(proc):
+  import subprocess
+
+  try:
+    proc.wait(timeout=10)
+    return True
+  except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    return False
+
+
+def test_accepting_a_widened_update_stops_the_job_running_on_the_old_answer(client, owner_token, db):
+  # The job's token names the previous acceptance, so the backend refuses it
+  # from now on; left running, it would hold the run lock and keep the next
+  # scheduled run (which gets a valid token) from starting.
+  headers = _owner_headers(client, owner_token)
+  old = _contract()
+  app = _app(db, "widened-job", contract=old, accepted=app_consent.platform_acceptance(old))
+  app.capability_contract = _contract(github_access=True)
+  db.commit()
+  job = _leased_job(app.id)
+  digest = client.get(f"/api/apps/{app.id}/consent", headers=headers).json()["digest"]
+  assert client.post(f"/api/apps/{app.id}/consent", json={"digest": digest}, headers=headers).status_code == 200
+  assert _stopped(job)
+
+
+def test_taking_access_back_stops_the_apps_running_job(client, owner_token, db):
+  headers = _owner_headers(client, owner_token)
+  contract = _contract(github_access=True)
+  app = _app(db, "revoked-job", contract=contract, accepted=app_consent.platform_acceptance(contract))
+  job = _leased_job(app.id)
+  assert client.delete(f"/api/apps/{app.id}/consent", headers=headers).status_code == 200
+  assert _stopped(job)

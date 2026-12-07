@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session, defer
 
 from app import chat_writer
 from app import (
-  activity, app_activity, app_apply, app_badge, app_capability_acceptance,
+  activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
   app_cron, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
   git_transfers, icon_cache, models, pending_update, project_git, providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
@@ -2299,6 +2299,9 @@ async def apply_app_source(
     warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
     )
+  # An apply that now awaits review ends the acceptance its jobs run under.
+  if app_consent.dormant(result.app):
+    await app_jobs.stop_jobs_with_revoked_credentials(result.app.id)
   return schemas.AppApplyOut(mode=result.mode, app=result.app, warnings=warnings)
 
 
@@ -3679,6 +3682,10 @@ async def delete_app_data(
     # against its now-empty storage; updated_at refreshes list consumers.
     app.updated_at = now_naive_utc()
     db.commit()
+
+  # The new nonce refuses every token a running job holds; end those jobs so
+  # the next run starts fresh against the empty storage.
+  await app_jobs.stop_jobs_with_revoked_credentials(app.id)
 
   # Refetch the drawer and bust any cached iframe so the app reloads against
   # its now-empty storage (Shell's app_updated handler refreshes the list).

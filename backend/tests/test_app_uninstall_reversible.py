@@ -595,6 +595,19 @@ def test_delete_app_data_wipes_storage_and_keeps_app(
   assert client.get(f"/api/apps/{app_id}", headers=auth).status_code == 200
 
 
+def test_delete_app_data_stops_the_job_holding_the_old_token(
+  client, auth, bypass_url_validation,
+):
+  """The wipe's new nonce refuses a running job's token, so the job is ended
+  instead of holding the app's run lock until its token expires."""
+  from tests.test_app_consent import _leased_job, _stopped
+
+  app_id = _install(client, auth)["id"]
+  job = _leased_job(app_id)
+  assert client.delete(f"/api/apps/{app_id}/data", headers=auth).status_code == 204
+  assert _stopped(job)
+
+
 def test_delete_app_data_404s_tombstoned(client, auth, db, bypass_url_validation):
   """A wipe on an uninstalled (tombstoned) app 404s — it resolves through the
   live-app filter, so a data wipe can't touch a soft-deleted app's preserved

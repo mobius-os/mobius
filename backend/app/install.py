@@ -3929,6 +3929,10 @@ async def install_from_manifest(
     result.warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
     )
+  # An update that now awaits review ends the acceptance its jobs run under.
+  if app_consent.dormant(result.app):
+    from app.app_jobs import stop_jobs_with_revoked_credentials
+    await stop_jobs_with_revoked_credentials(result.app.id)
   return result
 
 
