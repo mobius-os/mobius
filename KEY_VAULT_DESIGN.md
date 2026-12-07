@@ -709,17 +709,21 @@ The master key sits beside the store, so it protects a copy of `keys.json`
 but nothing from a process running as the server's user. A **locked** key
 is protected from that too, as long as it is locked.
 
-- **The lock.** `lock.json` holds an X25519 key pair: the public half in
-  plain text, the private half wrapped with AES-GCM under a key that
-  Argon2id derives from the owner's vault password (`LOCK_KDF`, about
-  0.2 s and 128 MiB per guess, one guess at a time). Changing the password
-  rewraps the same private half, so no locked key is resealed.
-- **Sealing.** A locked key's secret parts are sealed to the public half
-  (an ephemeral X25519 exchange, HKDF, AES-GCM, with the same associated
-  data as master-sealed parts). So any trusted caller, agents included, can
-  lock a key or replace a locked key's value without the password, and
-  nothing opens it without the password. Plain parts stay plain. A locked
-  key is always written as store version 4.
+- **The lock.** `lock.json` (version 2) holds a hybrid key pair, X25519
+  and ML-KEM-768: the public halves in plain text, the private halves
+  wrapped together with AES-GCM under a key that Argon2id derives from the
+  owner's vault password (`LOCK_KDF`, about 0.2 s and 128 MiB per guess, one
+  guess at a time). Changing the password rewraps the same private halves,
+  so no locked key is resealed.
+- **Sealing.** A locked key's secret parts are sealed to both public halves:
+  an ephemeral X25519 exchange and an ML-KEM-768 encapsulation feed one
+  HKDF key (bound to the X25519 exchange and the ML-KEM ciphertext, as
+  X-Wing combines them), then AES-GCM with the same associated data as
+  master-sealed parts. A copy of today's files therefore stays closed even
+  to a future quantum computer unless ML-KEM is broken too. Any trusted
+  caller, agents included, can lock a key or replace a locked key's value
+  without the password, and nothing opens it without the password. Plain
+  parts stay plain. A locked key is always written as store version 4.
 - **Unlocking.** `POST /keys/<name>/unlock` with the password opens the
   key's parts into vault memory for `UNLOCK_SECS` (one hour), keyed by each
   seal's nonce, so a replaced value or a deleted and recreated key never
@@ -755,6 +759,13 @@ is protected from that too, as long as it is locked.
   a screen lock against someone else at the owner's browser, not a server
   boundary: agents never use those pages, and locked keys are what keep values
   from them.
+- **Earlier locks.** A version 1 lock has only X25519 and keeps sealing as
+  it did. The first time its password is given (an unlock, opening the Keys
+  pages, a password change, or confirming a new key), it gains an ML-KEM-768
+  half wrapped under the same Argon2id key, and every part still sealed to
+  X25519 alone is resealed to the hybrid lock, still locked (audited as
+  `resealed`). A part that seal can't open is left for its own unlock to
+  report.
 - **Forgotten password.** It cannot be recovered. Without the current
   password, a new one can be set only while no key is locked: delete the
   locked keys, set a new password, add them again.

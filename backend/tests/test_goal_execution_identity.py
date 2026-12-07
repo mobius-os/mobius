@@ -153,7 +153,7 @@ def test_completed_goal_can_promote_successor_and_reuse_helper_name_without_old_
   }) == (None, None)
 
 
-def test_promotion_adopts_only_this_runs_unowned_helpers_and_nested_descendants(db, chat):
+def test_promotion_adopts_only_named_helper_and_keeps_nested_descendants_in_tree(db, chat):
   from app.delegations import DelegationIntent, create_or_attach_delegation, own_helper_statuses
   from app.goal_plans import _delegation_tree, active_goal_helpers, goal_helper_tree
 
@@ -181,10 +181,13 @@ def test_promotion_adopts_only_this_runs_unowned_helpers_and_nested_descendants(
   db.add(models.ChatRun(id="nested-run", chat_id=nested.child_chat_id, status="running"))
   db.commit()
 
-  promoted = promote(db, chat, run, "Explore")
+  promoted = promote(db, chat, run, "Explore", tasks=[
+    {"id": "scout", "title": "Scout", "status": "running", "helper": scout.id},
+  ])
   goal = db.get(models.ChatGoal, promoted["goal_id"])
   assert older.goal_id is None
   assert scout.goal_id == nested.goal_id == goal.id
+  assert scout.notify_parent_on_complete
   assert [item["id"] for item in own_helper_statuses(db, chat.id, run.id)] == [scout.id]
   assert [item["id"] for item in _delegation_tree(db, run, goal)] == [scout.id]
   assert active_goal_helpers(goal_helper_tree(db, run, goal))

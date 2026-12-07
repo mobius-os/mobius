@@ -37,6 +37,7 @@ class GoalPromotionRequest(BaseModel):
   # Like an owner's /goal objective, an agent's is not capped and is shown
   # whole; the tool asks for a short heading with the detail in tasks.
   objective: str = Field(min_length=1)
+  tasks: list[dict[str, Any]] | None = Field(default=None, min_length=1)
 
   @field_validator("objective")
   @classmethod
@@ -159,6 +160,7 @@ async def promote_current_run_to_goal(
       chat_id=chat_id,
       run_token=principal.run_id or "",
       objective=body.objective,
+      tasks=body.tasks,
     )))
   if isinstance(result, GoalPromotionRejected):
     messages = {
@@ -171,7 +173,7 @@ async def promote_current_run_to_goal(
     }
     raise HTTPException(
       status_code=409,
-      detail=messages.get(result.reason, "This turn cannot become a Goal."),
+      detail=result.detail or messages.get(result.reason, "This turn cannot become a Goal."),
     )
   if result["state"] == "promoted":
     broadcast = get_broadcast(chat_id)
@@ -279,10 +281,13 @@ class GoalUpdateRequest(BaseModel):
 def _goal_summary(db: Session, goal) -> dict[str, Any]:
   from app.agent_work_claims import completable_claim_keys, open_claim_keys
   from app.goals import goal_hold
+  from app.delegations import uncounted_goal_helper_notice
+  notice = uncounted_goal_helper_notice(db, goal.chat_id)
   return {
     "hold": goal_hold(goal) if goal.status == "stopped" else None,
     "id": goal.id, "status": goal.status, "revision": goal.revision,
     "objective": goal.objective, "next_action": goal.next_action,
+    **(notice if notice["uncounted_helpers"] else {}),
     "result": goal.result,
     "held_work_keys": sorted(open_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id)),
     "completable_work_keys": sorted(completable_claim_keys(
