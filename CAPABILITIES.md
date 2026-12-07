@@ -510,11 +510,13 @@ by setting `access` to `apps`, or additionally expose anonymous calls at
 `/api/app-services/{service_id}/{path}` by setting it to `public`. Anonymous
 requests are counted per public service, 60 a minute by default across all its
 visitors, and one visitor may use at most a quarter of that allowance (never
-less than 60). A visitor is the network client address; Möbius does not trust
-forwarded client addresses, so behind a hosting proxy every visitor arrives as
-the same caller and shares one visitor share. A public service whose product
-needs a faster cadence may declare `service.public_requests_per_minute`, from
-60 to 600, which the owner accepts with the rest of its capability contract;
+less than 60). A visitor is the client address the deployment's proxy reports
+(the rightmost `X-Forwarded-For` entry, read only from a peer on an internal
+network); a client reaching Möbius directly is its own network address. Two
+proxies in a row count every visitor of one outer proxy address together. A
+public service whose product needs a faster cadence may declare
+`service.public_requests_per_minute`, from 60 to 600, which the owner accepts
+with the rest of its capability contract;
 that reviewed number is the service's ceiling. Request polling suits
 turn-based or slow-changing state; it is not a real-time transport. `service.id`
 is the stable public contract and does not change when the app's display name,
@@ -839,10 +841,11 @@ every agent it starts can reach (manifest shape in the `building-apps` skill). S
   inside its room. `allow_tools` adds Möbius tools that reach beyond it. `web` is
   provider-hosted search through the gateway plus `open_page` through the
   guarded `/api/proxy`; each opened page is recorded as an `app_agent_web`
-  activity. `notify` is `notify_owner`. `ask` is `request_question` and
-  `request_approval` for the run's own chat (a confined key is an agent run of
-  that chat; an approval's work claim is namespaced to the app and chat; Codex
-  ends the turn through the owner-card hook inside the room).
+  activity. `notify` is `notify_owner`. `ask` is `owner_input` question and
+  approval requests on the run's own chat (a confined key is an agent run of
+  that chat; an approval's work claim is namespaced to the app and chat;
+  secret and restart requests are refused). Asking never ends the turn: the
+  open requests are shown on one card when it ends by itself.
   `screenshot` is `app_screenshot`: Möbius captures the app's own standalone
   page outside the room, with a sign-in bound to the run. That capture browser
   is signed in as the owner, so the app's page could navigate it; the popup's

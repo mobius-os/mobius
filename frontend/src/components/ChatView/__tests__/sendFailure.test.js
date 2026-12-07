@@ -245,7 +245,7 @@ test('a helper chat refusal says whose chat it is and never invites a retry', as
     detachedSendFailureMessage(error),
     queueSendFailureMessage(error),
   ]) {
-    assert.match(message, /^This is a helper’s chat\. Message it from its parent chat\./)
+    assert.match(message, /^This is a helper's chat\. Message it from its parent chat\./)
     assert.doesNotMatch(message, /try again|send it again|evaluator|workflow/i)
   }
   assert.match(queueSendFailureMessage(error), /queued messages are unchanged/)

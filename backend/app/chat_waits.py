@@ -643,6 +643,11 @@ def serialize_wait(
     ),
     "met_at": row.met_at.isoformat() if row.met_at else None,
     "created_at": row.created_at.isoformat() if row.created_at else None,
+    # A restart's monitor is armed from the moment the restart is offered, so
+    # a later ready boot can resume the chat; nothing is under way until the
+    # owner asks for it. Other waits have no such step.
+    **({"restart_requested": row.action_approved_at is not None}
+       if row.kind == "platform_activation" else {}),
   }
 
 
@@ -1497,6 +1502,11 @@ async def _check_one(row_id: str) -> bool:
       if kind != "platform_activation" and deadline_at is not None:
         next_check = min(next_check, deadline_at)
       row.next_check_at = next_check
+    if row.status in ("met", "failed") and kind == "platform_activation":
+      # The restart a pressed request asked for happened (or the self-heal
+      # gave up on confirming it): the press reads as restarted from now.
+      from app.owner_input_requests import stage_activation_settled
+      stage_activation_settled(db, row)
     chat_id = row.chat_id
     ready_to_deliver = row.status != "armed"
     db.commit()

@@ -199,7 +199,7 @@ async function mount(page, { rejectFirst = false, loseFirstAck = false, creditPa
   await expect(surface.getByRole('button', { name: helperRetry ? 'Try now' : 'Resume', exact: true })).toBeVisible({ timeout: 15000 })
   const composer = surface.getByRole('textbox', { name: 'Message Möbius…' })
   await composer.fill(draft)
-  await surface.locator('input[type="file"]').setInputFiles({ name: 'draft-note.txt', mimeType: 'text/plain', buffer: Buffer.from('draft attachment') })
+  await surface.locator('input[data-attach="composer"]').setInputFiles({ name: 'draft-note.txt', mimeType: 'text/plain', buffer: Buffer.from('draft attachment') })
   const attachment = surface.getByRole('button', { name: 'Remove draft-note.txt' })
   await expect(attachment).toBeVisible()
   await expect.poll(() => page.evaluate(id => {

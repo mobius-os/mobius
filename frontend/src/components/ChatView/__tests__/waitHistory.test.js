@@ -249,9 +249,8 @@ test('owed ordinary results expose Stop follow-up even behind a recovery hold', 
           wait: { id: 'owed-result', kind: 'timer', status, delivery_pending: true, resume_blocker, can_withdraw: true },
           expanded, onToggle: () => {}, onCancel: () => {}, onRevealRecovery: () => {},
         }))
-        // Stopping is chosen from the details; the collapsed line stays one row.
-        if (expanded) assert.match(html, /Stop follow-up/, `${status}: ${resume_blocker}`)
-        else assert.doesNotMatch(html, /Stop follow-up/, `${status}: ${resume_blocker}`)
+        // Stopping is the row's two-tap ×, collapsed or expanded.
+        assert.match(html, /class="chat__row-dismiss" aria-label="Stop follow-up: /, `${status}: ${resume_blocker}`)
         assert.doesNotMatch(html, /Stop waiting/)
         if (['manual_resume', 'resume_failed', 'restart'].includes(resume_blocker)) {
           assert.match(html, /View recovery/, 'withdrawal must not replace recovery access')

@@ -15,6 +15,7 @@ import { remoteSyncActions, remoteSyncPresentation } from '../../lib/projectGit.
 import { prepareProjectContribution } from '../../lib/projectContribution.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
+import Spinner from '../ui/Spinner.jsx'
 import './ProjectGitPanel.css'
 
 export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
@@ -39,7 +40,7 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
   const status = statusQuery.data || null
   const summary = remoteSyncPresentation(status)
   const actions = remoteSyncActions(status)
-  useEffect(() => { setPushReview(false) }, [status?.head, status?.push_branch, status?.ahead, status?.behind, status?.dirty])
+  useEffect(() => { setPushReview(false) }, [status?.repository, status?.head, status?.push_branch, status?.ahead, status?.behind, status?.dirty])
 
   async function prepare() {
     if (busy) return
@@ -96,7 +97,7 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
         ? await api.projects.fetchRemote(project.id)
         : action === 'pull'
           ? await api.projects.pullRemote(project.id, status.head)
-          : await api.projects.pushRemote(project.id, status.head, status.push_branch)
+          : await api.projects.pushRemote(project.id, status.head, status.push_branch, status.repository)
       const next = await jsonOrThrow(response, `${action} failed:`)
       await statusQuery.refetch()
       await Promise.all([
@@ -153,7 +154,7 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
                 </div>
                 <details><summary>Direct branch sync</summary>
                 <div className="project-git__actions">
-                  <button type="button" disabled={!!busy || !actions.fetch} onClick={() => void run('fetch')}><RefreshCw size={14} className={busy === 'fetch' ? 'is-spinning' : ''} />{busy === 'fetch' ? 'Fetching…' : 'Fetch'}</button>
+                  <button type="button" disabled={!!busy || !actions.fetch} onClick={() => void run('fetch')}>{busy === 'fetch' ? <Spinner size={14} /> : <RefreshCw size={14} />}{busy === 'fetch' ? 'Fetching…' : 'Fetch'}</button>
                   <button type="button" disabled={!!busy || !actions.pull} onClick={() => void run('pull')}><ArrowDown size={14} />{busy === 'pull' ? 'Pulling…' : 'Pull'}</button>
                   <button type="button" className="is-primary" disabled={!!busy || !actions.push} aria-expanded={pushReview} onClick={() => setPushReview(true)}><ArrowUp size={14} />{busy === 'push' ? 'Pushing…' : 'Review & push'}</button>
                 </div>

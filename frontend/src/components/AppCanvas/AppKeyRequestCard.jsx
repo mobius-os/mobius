@@ -49,6 +49,7 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
           key={requestFormKey(request)}
           // Only an app's request can be for a switched-off app; this is the one place it is asked.
           request={{ ...request, app_paused: requestAppPaused(keysQuery.data?.keys, request) }}
+          lockSet={Boolean(keysQuery.data?.lock?.password_set)}
           names={names}
           onAnswered={() => queryClient.invalidateQueries({ queryKey: KEYS_QUERY })}
           dialog

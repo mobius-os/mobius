@@ -39,16 +39,17 @@ function renderChatModels(provider) {
   )
 }
 
-test('the provider order lists Codex and Claude before Möbius', () => {
-  assert.deepEqual(PROVIDER_ORDER, ['codex', 'claude', 'mobius'])
+test('the provider order lists Codex, Claude and Gemini before Möbius', () => {
+  assert.deepEqual(PROVIDER_ORDER, ['codex', 'claude', 'gemini', 'mobius'])
+  assert.equal(PROVIDER_INFO.gemini.label, 'Google Gemini')
   assert.equal(PROVIDER_INFO.mobius.label, 'Möbius')
 })
 
 test('accepted app providers extend the same model order and metadata', () => {
-  const order = providerOrderFor({codex: [], claude: [], mobius: [], 'app-12': []})
-  assert.deepEqual(order, ['codex', 'claude', 'mobius', 'app-12'])
+  const order = providerOrderFor({codex: [], claude: [], gemini: [], mobius: [], 'app-12': []})
+  assert.deepEqual(order, ['codex', 'claude', 'gemini', 'mobius', 'app-12'])
   assert.deepEqual(providerOrderFor({
-    providers: { codex: [], claude: [], mobius: [], 'app-12': [] },
+    providers: { codex: [], claude: [], gemini: [], mobius: [], 'app-12': [] },
     defaults: { mobius: 'live' },
     replacements: { mobius: { retired: 'live' } },
   }), order)
@@ -74,6 +75,7 @@ test('shared provider metadata preserves each provider-specific effort sequence'
   ])), {
     codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
     claude: ['low', 'medium', 'high', 'xhigh', 'max', 'ultracode'],
+    gemini: ['minimal', 'low', 'medium', 'high', 'xhigh'],
     mobius: ['minimal', 'low', 'medium', 'high', 'max'],
   })
 })
@@ -136,4 +138,27 @@ test('real preference query degrades to show-all, marked unavailable, only after
     client.clear()
     globalThis.fetch = originalFetch
   }
+})
+
+test('the Claude mark keeps its brand orange in both modes; OpenAI stays monochrome', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../providerRegistry.jsx', import.meta.url), 'utf8')
+  const claude = src.slice(src.indexOf('function ClaudeLogo'), src.indexOf('function OpenAILogo'))
+  const openai = src.slice(src.indexOf('function OpenAILogo'), src.indexOf('function MobiusLogo'))
+  assert.match(claude, /fill="#d97757"/)
+  assert.match(openai, /fill="currentColor"/)
+})
+
+test('a near-limit usage bar is the same orange in dark and light', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync(new URL('../../SettingsView/SettingsPage.css', import.meta.url), 'utf8')
+  assert.match(css, /\.settings-meter--warning \.settings-meter__fill \{ background: var\(--warning-fill\); \}/)
+})
+
+test('the Möbius mark is its colour logo wherever provider marks appear', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync(new URL('../ChatSettingsPanel.css', import.meta.url), 'utf8')
+  const mark = css.match(/\n\.csp__mobius-logo \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(mark, /background: url\('\/moebius\.png'\)/)
+  assert.doesNotMatch(mark, /mask|currentColor/, 'not the one-colour silhouette')
 })

@@ -74,7 +74,9 @@
  */
 
 
+import { dpx } from '../../lib/desktopDensity.js'
 import { useState, useRef, useLayoutEffect, useCallback } from 'react'
+import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import { BEFORE_SHELL_RELOAD_EVENT } from '../../lib/shellReloadEvents.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import {
@@ -89,17 +91,22 @@ import {
   anchorModeFromScroll,
   applyMode,
   contentHoldModeFromScroll,
+  entryHoldAfterRemoval,
+  entryHoldOnWork,
+  followAfterEntryAnswer,
   isQuestionSubmissionMode,
   modeForInlineEditorGrowth,
   modeForInlineEditorReveal,
+  modeForInlineEditorTailResize,
   modeForQuestionEditingViewportChange,
   nextPinViewportHeight,
   physicalBottomAnchorModeFromScroll,
   topRevealAnchorMode,
 } from './scroll/geometry.js'
 import {
-  FOLLOW_STICK_BAND_PX,
+  followStickBand,
   composerTailIntentRequestsFollow,
+  isNearPhysicalBottom,
   delayedSendWillPin,
   gestureLayoutRetryDelay,
   handoffNeedsPhysicalFreeze,
@@ -325,6 +332,9 @@ export default function useScrollMode({
   // once a newer gesture lands, older work can never regain ownership merely
   // because the gesture timing window later closes.
   const readerIntentVersionRef = useRef(0)
+  // The reader generation at which an owner-requests entry hold replaced
+  // following (holdWorkedEntry), for resumeFollowAfterEntryAnswer.
+  const entryFollowedAtRef = useRef(null)
   // Every mode identity records the reader generation at which it took
   // authority. This orders semantic actions against later physical movement:
   // mode identity alone can say that Jump happened, but not that the reader
@@ -1019,6 +1029,31 @@ export default function useScrollMode({
       : modeRef.current
   }, [scrollRef, transitionMode])
 
+  // Every explicit reader request below (an attention nudge, jump-to-latest)
+  // is a programmatic scroll the reader asked for. Discard any pending settle
+  // and close the open gesture window so the resulting scroll event is not
+  // mistaken for a fresh human gesture that enables FOLLOW_BOTTOM, then adopt
+  // the mode under a newer reader intent. Closing that window means its own
+  // release will not run, so resume what the gesture held back (deferred
+  // layout, a hidden entry's reveal) here: whoever closes the window owns it.
+  const applyExplicitReaderMode = useCallback((
+    scrollEl,
+    proposedMode,
+    event,
+    writeEvent = event,
+  ) => {
+    discardPendingReaderSettleRef.current?.()
+    gestureWindowUntilRef.current = 0
+    readerIntentVersionRef.current += 1
+    const authorityVersion = readerIntentVersionRef.current
+    readerLocationExplicitRef.current = true
+    const mode = transitionMode(proposedMode, event)
+    writeMode(scrollEl, mode, writeEvent, authorityVersion)
+    lastAppliedModeRef.current = mode
+    persistMode()
+    resumeLayoutAfterGestureRef.current?.()
+  }, [persistMode, transitionMode, writeMode])
+
   // A sticky attention nudge (question or paused turn) is an explicit reader
   // request, but not a scroll gesture inside `.chat__scroll`. Route it through
   // the controller anyway:
@@ -1026,28 +1061,13 @@ export default function useScrollMode({
   // question/Resume card intersected the scroll viewport, even when the
   // absolutely positioned composer still covered its primary action. It also
   // left modeRef describing the old reading position. Anchor the true physical
-  // tail in hold mode instead, and close any gesture window from the scroll
-  // that exposed the nudge so the resulting programmatic scroll event cannot
-  // be mistaken for a second human gesture that enables FOLLOW_BOTTOM.
+  // tail in hold mode instead.
   const revealConversationTail = useCallback(() => {
     const scrollEl = scrollRef.current
     const nextMode = physicalBottomAnchorModeFromScroll(scrollEl)
     if (!scrollEl || !nextMode) return
-    discardPendingReaderSettleRef.current?.()
-    gestureWindowUntilRef.current = 0
-    readerIntentVersionRef.current += 1
-    const authorityVersion = readerIntentVersionRef.current
-    readerLocationExplicitRef.current = true
-    transitionMode(nextMode, 'reader:attention-nudge-tail')
-    writeMode(
-      scrollEl,
-      nextMode,
-      'reader:attention-nudge-tail',
-      authorityVersion,
-    )
-    lastAppliedModeRef.current = nextMode
-    persistMode()
-  }, [persistMode, scrollRef, transitionMode, writeMode])
+    applyExplicitReaderMode(scrollEl, nextMode, 'reader:attention-nudge-tail')
+  }, [applyExplicitReaderMode, scrollRef])
 
   // The question nudge is a stronger promise than the resume nudge: the reader
   // wants to READ the question, so land them at the TOP of the card (its
@@ -1055,52 +1075,34 @@ export default function useScrollMode({
   // action with the prompt scrolled off above. Anchor the card's top a small
   // gap below the usable viewport top; a card that fits stays fully visible,
   // and a taller one leaves its action one scroll down. Falls back to the tail
-  // reveal when the card node or its owning row can't be resolved. Same
-  // explicit-reader bookkeeping as revealConversationTail so the programmatic
-  // scroll is never mistaken for a fresh gesture that enables FOLLOW_BOTTOM.
+  // reveal when the card node or its owning row can't be resolved.
   const revealPendingQuestion = useCallback((cardEl) => {
     const scrollEl = scrollRef.current
     if (!scrollEl) return
-    const nextMode = topRevealAnchorMode(scrollEl, cardEl, QUESTION_REVEAL_TOP_GAP)
+    const nextMode = topRevealAnchorMode(scrollEl, cardEl, dpx(QUESTION_REVEAL_TOP_GAP))
     if (!nextMode) {
       revealConversationTail()
       return
     }
-    discardPendingReaderSettleRef.current?.()
-    gestureWindowUntilRef.current = 0
-    readerIntentVersionRef.current += 1
-    const authorityVersion = readerIntentVersionRef.current
-    readerLocationExplicitRef.current = true
-    transitionMode(nextMode, 'reader:attention-nudge-question-top')
-    writeMode(
-      scrollEl,
-      nextMode,
-      'reader:attention-nudge-question-top',
-      authorityVersion,
-    )
-    lastAppliedModeRef.current = nextMode
-    persistMode()
-  }, [persistMode, revealConversationTail, scrollRef, transitionMode, writeMode])
+    applyExplicitReaderMode(scrollEl, nextMode, 'reader:attention-nudge-question-top')
+  }, [applyExplicitReaderMode, revealConversationTail, scrollRef])
 
   // The jump-to-latest control: unlike the question/resume nudges (which only
   // reveal a card as a settled hold), tapping "jump to latest" is an explicit
   // request to RESUME following, matching use-stick-to-bottom's scrollToBottom.
   // It re-enters FOLLOW_BOTTOM so a live stream keeps glued afterward; on an
-  // idle chat it simply rests at the tail. Close any open gesture window so the
-  // resulting programmatic scroll is not mistaken for a fresh human gesture.
+  // idle chat it simply rests at the tail. 'reader:scroll-bottom' is the
+  // transition event that may enter FOLLOW_BOTTOM.
   const followLatest = useCallback(() => {
     const scrollEl = scrollRef.current
     if (!scrollEl) return
-    discardPendingReaderSettleRef.current?.()
-    gestureWindowUntilRef.current = 0
-    readerIntentVersionRef.current += 1
-    const authorityVersion = readerIntentVersionRef.current
-    readerLocationExplicitRef.current = true
-    const mode = transitionMode({ kind: 'FOLLOW_BOTTOM' }, 'reader:scroll-bottom')
-    writeMode(scrollEl, mode, 'reader:jump-to-latest', authorityVersion)
-    lastAppliedModeRef.current = mode
-    persistMode()
-  }, [persistMode, scrollRef, transitionMode, writeMode])
+    applyExplicitReaderMode(
+      scrollEl,
+      { kind: 'FOLLOW_BOTTOM' },
+      'reader:scroll-bottom',
+      'reader:jump-to-latest',
+    )
+  }, [applyExplicitReaderMode, scrollRef])
 
   useLayoutEffect(() => () => {
     clearTimeout(pendingGestureTimerRef.current)
@@ -1198,6 +1200,17 @@ export default function useScrollMode({
         width: scrollEl.clientWidth,
         pinHeight: scrollEl.clientHeight,
       }
+    }
+
+    // A mobile focus at the physical tail owns only the keyboard's resize,
+    // not future output. Keep the evidence across staged shrinks, unless
+    // a newer reading or writing action takes over.
+    let questionTailFocus = null
+    function captureQuestionTailFocus(editor) {
+      return isQuestionEditor(editor) && isTouchPrimary() && isNearPhysicalBottom(scrollEl)
+        ? { editor, height: scrollEl.clientHeight, width: scrollEl.clientWidth,
+            sequence: gestureSequenceRef.current, authority: readerIntentVersionRef.current }
+        : null
     }
 
     const listEl = scrollEl.querySelector('.chat__list')
@@ -1299,9 +1312,18 @@ export default function useScrollMode({
       syncLayout({ forceApply: true, authorityVersion })
       return true
     }
+    // The entry reveal (quiet edge or cap) yields to a reader who owns the
+    // viewport. Nothing else is guaranteed to ask again: a settled transcript
+    // produces no resize or mutation, and the cap fires once per mount. The
+    // reader yielding therefore resumes exactly the reveal it held back.
+    let revealAfterReaderYields = null
     const resumeLayoutAfterGesture = () => {
-      if (!deferredGestureLayoutPending) return
-      deferLayoutUntilReaderYields(currentAuthority())
+      if (deferredGestureLayoutPending) {
+        deferLayoutUntilReaderYields(currentAuthority())
+      }
+      const resumeReveal = revealAfterReaderYields
+      revealAfterReaderYields = null
+      resumeReveal?.()
     }
     resumeLayoutAfterGestureRef.current = resumeLayoutAfterGesture
 
@@ -1386,6 +1408,7 @@ export default function useScrollMode({
       nativePositionAlreadyApplied = false,
       authorityVersion = currentAuthority(),
       editorBottomBefore = null,
+      beforeTypingScrollTop = null,
     } = {}) {
       if (!editor
           || focusedQuestionEditor() !== editor
@@ -1403,20 +1426,26 @@ export default function useScrollMode({
         editorBottomBefore,
         visibleTop,
         visibleBottom,
-        bottomBand: FOLLOW_STICK_BAND_PX,
+        bottomBand: followStickBand(),
       })
       const revealAnchor = growthHold || modeForInlineEditorReveal({
         scrollEl,
         editor,
         visibleTop,
         visibleBottom,
+        beforeTypingScrollTop,
       })
       const nextMode = modeForQuestionEditingViewportChange(
         modeRef.current,
         revealAnchor || anchorModeFromScroll(scrollEl),
       )
       if (nextMode === modeRef.current) {
-        if (nativePositionAlreadyApplied
+        // The native scroll may have moved away from an otherwise unchanged
+        // hold; that is exactly the position the keystroke is meant to keep.
+        if (revealAnchor && beforeTypingScrollTop != null
+            && nextMode.kind === 'ANCHOR_AT' && !isQuestionSubmissionMode(nextMode)) {
+          applyLayoutMode(event, authorityVersion)
+        } else if (nativePositionAlreadyApplied
             && modeRef.current?.kind === 'ANCHOR_AT'
             && !isQuestionSubmissionMode(modeRef.current)) {
           rememberAppliedMode(scrollEl)
@@ -1432,6 +1461,32 @@ export default function useScrollMode({
         rememberAppliedMode(scrollEl)
       }
       return true
+    }
+
+    function questionFocusTailMode(authorityVersion) {
+      const intent = questionTailFocus
+      if (!intent) return null
+      const height = scrollEl.clientHeight
+      if (focusedQuestionEditor() !== intent.editor
+          || intent.sequence !== gestureSequenceRef.current
+          || intent.authority !== authorityVersion
+          || intent.width !== scrollEl.clientWidth
+          || height > intent.height) {
+        questionTailFocus = null
+        return null
+      }
+      if (height === intent.height) return null
+      intent.height = height
+      const mode = modeRef.current
+      if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
+      const rect = scrollEl.getBoundingClientRect()
+      return modeForInlineEditorTailResize({
+        scrollEl,
+        editor: intent.editor,
+        mode,
+        visibleTop: rect.top,
+        visibleBottom: Math.min(rect.bottom, footRef.current?.getBoundingClientRect().top ?? Infinity),
+      })
     }
 
     function applyLayoutMode(event, authorityVersion) {
@@ -1459,6 +1514,14 @@ export default function useScrollMode({
     // Re-applies only when _anchorReapplyNeeded says the anchor shifted or was
     // clamped (never every firing), so it does not fight the reader or jitter.
     function settleAnchoredMode(authorityVersion) {
+      // An entry hold whose entry was settled away holds the same place on
+      // the nearest entry still shown (geometry.entryHoldAfterRemoval).
+      const entryHold = entryHoldAfterRemoval(scrollEl, modeRef.current)
+      if (entryHold !== modeRef.current) {
+        transitionMode(entryHold, 'layout:entry-hold-moved')
+        applyLayoutMode('layout:repair-anchor', authorityVersion)
+        return
+      }
       if (!_anchorReapplyNeeded(scrollEl, modeRef.current, lastAnchorTopRef.current)) {
         return
       }
@@ -1483,7 +1546,12 @@ export default function useScrollMode({
         return false
       }
       sizeSpacer(authorityVersion)
-      if (viewportChange) {
+      const focusTailMode = questionFocusTailMode(authorityVersion)
+      if (focusTailMode) {
+        const event = 'layout:question-focus-tail'
+        transitionMode(focusTailMode, event)
+        applyLayoutMode(event, authorityVersion)
+      } else if (viewportChange) {
         if (!isQuestionSubmissionMode(modeRef.current)) {
           revealFocusedQuestionEditor('layout:question-edit-viewport', {
             nativePositionAlreadyApplied: true,
@@ -1524,6 +1592,7 @@ export default function useScrollMode({
     // The signal distinguishes a deliberate workspace reflow from a transient
     // visual-viewport change; the committed DOM is the geometry authority.
     function runPaneResize() {
+      questionTailFocus = null
       const authorityVersion = currentAuthority()
       // This committed pane change has its own explicit owner. Adopt the DOM's
       // resulting scroll-box height now so the ResizeObserver delivery that
@@ -1581,12 +1650,18 @@ export default function useScrollMode({
       revealTimer = setTimeout(() => {
         if (scrollRef.current !== scrollEl || !entryReady()) return
         // Authority-gate before resolving: if a reader gesture somehow owns the
-        // scroll, skip both the coordinate resolve and the reveal and let a
-        // later pass retry — a live gesture must never have its mode rewritten
-        // underneath it. (syncLayout re-checks the same gate; this only moves
-        // the skip ahead of the mode write, and the outcome when unowned — no
-        // reveal — is unchanged.)
-        if (!layoutOwnsScroll(authorityVersion)) return
+        // scroll, skip both the coordinate resolve and the reveal — a live
+        // gesture must never have its mode rewritten underneath it. (syncLayout
+        // re-checks the same gate; this only moves the skip ahead of the mode
+        // write.) The skipped reveal is still owed: a newer reader intent that
+        // has already yielded re-arms it under its own authority now, and an
+        // open gesture or touch resumes it when the reader yields.
+        if (!layoutOwnsScroll(authorityVersion)) {
+          if (layoutOwnsScroll()) requestRevealOnQuiet()
+          // A cap already owed keeps precedence over the quiet edge.
+          else revealAfterReaderYields ??= requestRevealOnQuiet
+          return
+        }
         // Rows may have finished painting only now; resolve the entry
         // coordinate from them so reveal never commits at the physical top.
         attemptEntryRestore()
@@ -1605,7 +1680,12 @@ export default function useScrollMode({
       // reveal with rows present still lands on the saved location, not the top.
       attemptEntryRestore()
       if (modeRef.current.kind === 'INITIAL') return
-      if (!syncLayout({ authorityVersion: currentAuthority() })) return
+      if (!syncLayout({ authorityVersion: currentAuthority() })) {
+        // The cap fires once per mount. A reader who owned the viewport at
+        // that moment must not leave the transcript hidden for good.
+        revealAfterReaderYields = forceReveal
+        return
+      }
       mountStabilizingRef.current = false
       revealedRef.current = true
       setRevealed(true)
@@ -1652,6 +1732,7 @@ export default function useScrollMode({
 
     const captureInlineEditorInput = (event) => {
       if (!isQuestionEditor(event.target)) return
+      questionTailFocus = null
       observeQuestionEditor(event.target)
       // Typing supersedes an unfinished gesture settlement, but is not itself
       // reader scroll intent. Several edits can land before one layout pass;
@@ -1665,6 +1746,8 @@ export default function useScrollMode({
         editor: event.target,
         scrollTop: scrollEl.scrollTop,
         editorBottom: event.target.getBoundingClientRect?.().bottom,
+        viewportHeight: observedScrollViewportRef.current.height,
+        viewportWidth: observedScrollViewportRef.current.width,
         authorityVersion,
       }
     }
@@ -1681,18 +1764,57 @@ export default function useScrollMode({
           inlineEditorRaf = 0
           // Any layout pass this edit caused has run; an edit that did not
           // resize the field must not lend its position to a later resize.
-          if (pendingInlineEditorInput === plan) pendingInlineEditorInput = null
+          const sameEditorSize = pendingInlineEditorInput === plan
+          if (sameEditorSize) pendingInlineEditorInput = null
           if (Math.abs(scrollEl.scrollTop - plan.scrollTop) <= 0.5) return
+          const viewport = observedScrollViewportRef.current
+          const sameViewport = viewport.height === plan.viewportHeight && viewport.width === plan.viewportWidth
           revealFocusedQuestionEditor('reader:inline-editor-caret', {
             editor: plan.editor,
             nativePositionAlreadyApplied: true,
             authorityVersion: plan.authorityVersion,
+            beforeTypingScrollTop: sameEditorSize && sameViewport ? plan.scrollTop : null,
           })
         })
       })
     }
-    const onInlineEditorFocus = (event) => observeQuestionEditor(event.target)
-    const onInlineEditorBlur = (event) => stopObservingQuestionEditor(event.target)
+    // Working in the owner-requests block (a press or focus on one of its
+    // entries) holds the reader's place on that entry, so text streamed above
+    // the block and entries added, reworded or settled around it never move
+    // it on screen (focusAnchorModeFromScroll). An ordinary hold is rebased in
+    // place, and so is following once they work in an entry's text box (a
+    // turn writing below the block would scroll it away); a press on a choice
+    // keeps following, so the reply the answers start is followed. A send pin
+    // and a question submission keep theirs.
+    const holdWorkedEntry = (event) => {
+      const following = modeRef.current?.kind === 'FOLLOW_BOTTOM'
+      const hold = entryHoldOnWork(scrollEl, modeRef.current, event.target)
+      if (!hold) return
+      transitionMode(hold, 'reader:hold-worked-entry')
+      rememberAppliedMode(scrollEl)
+      // The hold replaced following: an answer sent from here follows again.
+      if (following) entryFollowedAtRef.current = readerIntentVersionRef.current
+    }
+    const onInlineEditorFocus = (event) => {
+      const editor = event.target
+      observeQuestionEditor(editor)
+      holdWorkedEntry(event)
+      const intent = questionTailFocus?.editor === editor
+        && questionTailFocus.sequence === gestureSequenceRef.current
+        && questionTailFocus.authority === currentAuthority()
+        ? questionTailFocus : captureQuestionTailFocus(editor)
+      if (intent) {
+        // Native caret reveal is part of this focus, not a reader scroll.
+        // Physical contact still owns the glass until the finger lifts.
+        supersedePendingReaderGesture()
+        intent.sequence = gestureSequenceRef.current
+      }
+      questionTailFocus = intent
+    }
+    const onInlineEditorBlur = (event) => {
+      questionTailFocus = null
+      stopObservingQuestionEditor(event.target)
+    }
 
     // ResizeObserver — re-runs spacer sizing on content size changes.
     // Re-applies content-tracking modes:
@@ -2104,6 +2226,9 @@ export default function useScrollMode({
         gesture.touchEndChecked = false
       }
       onUserInput(event)
+      questionTailFocus = event.button === 0 ? captureQuestionTailFocus(event.target) : null
+      // A press inside the owner-requests block then holds its entry.
+      holdWorkedEntry(event)
     }
     // Pointerdown already owns an ordinary gesture. Client-coordinate math is
     // the only per-move work. Once per touch, a meaningful swipe toward the end
@@ -2124,6 +2249,7 @@ export default function useScrollMode({
         scrollEl,
         direction: touchDirection,
       })) return
+      if (touchDirection) questionTailFocus = null
       if (!gesture.touchEndChecked
           && !gesture.dirty
           && gesture.touchStartY != null
@@ -2315,7 +2441,7 @@ export default function useScrollMode({
         // Follow-stick band, not the pixel-exact clamp: reaching within 70px of
         // the tail during the gesture counts as "reached the bottom" so a fast
         // stream can't shake the reader out of engaging follow.
-        atBottom: distanceToBottom <= FOLLOW_STICK_BAND_PX,
+        atBottom: distanceToBottom <= followStickBand(),
       })
       gesture.claimedSequence = intent.claimedSequence
       gesture.reachedBottom = intent.reachedBottom
@@ -2557,6 +2683,19 @@ export default function useScrollMode({
     if (run) run()
   }, [])
 
+  // An answer from the owner-requests block was accepted (its turn started or
+  // queued): the conversation below is followed again if the entry hold only replaced following
+  // (followAfterEntryAnswer). Mode only: following moves with the reply.
+  const resumeFollowAfterEntryAnswer = useCallback(() => {
+    const next = followAfterEntryAnswer({
+      mode: modeRef.current,
+      followedAt: entryFollowedAtRef.current,
+      intentVersion: readerIntentVersionRef.current,
+    })
+    entryFollowedAtRef.current = null
+    if (next) transitionMode(next, 'reader:answer-follows-reply')
+  }, [transitionMode])
+
   const composerEdited = useCallback((event) => {
     composerEditRunRef.current?.(event)
   }, [])
@@ -2578,6 +2717,7 @@ export default function useScrollMode({
     freezeQuestionSubmission,
     freezeQueuedSubmission,
     resumeQuestionSubmissionOnResponse,
+    resumeFollowAfterEntryAnswer,
     revealConversationTail,
     revealPendingQuestion,
     revealAnchor,

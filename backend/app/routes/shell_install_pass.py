@@ -97,13 +97,26 @@ def revoke_shell_install_passes(
   owner: models.Owner = Depends(get_current_owner_for_lifecycle_control),
   db: Session = Depends(get_db),
 ):
-  """Revoke copied-but-unspent shell handoffs before explicit sign-out."""
+  """Revoke copied-but-unspent install handoffs before explicit sign-out.
+
+  Both kinds end here: the shell handoff cookie and the app install pass
+  carried in an installed app's start URL. Either would otherwise still
+  redeem into a fresh owner session after the owner signed out.
+  """
   now = now_naive_utc()
   db.query(ShellInstallPassGrant).filter(
     ShellInstallPassGrant.owner_id == owner.id,
     ShellInstallPassGrant.consumed_at.is_(None),
   ).update(
     {ShellInstallPassGrant.consumed_at: now},
+    synchronize_session=False,
+  )
+  # App install passes carry no owner id; the instance has one owner.
+  db.query(models.InstallPassGrant).filter(
+    models.InstallPassGrant.consumed_at.is_(None),
+    models.InstallPassGrant.expires_at > now,
+  ).update(
+    {models.InstallPassGrant.consumed_at: now},
     synchronize_session=False,
   )
   db.commit()

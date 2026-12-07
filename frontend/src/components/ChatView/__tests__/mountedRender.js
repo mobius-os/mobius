@@ -155,13 +155,17 @@ export function unmountAll() {
   for (const view of [...mounted]) view.unmount()
 }
 
-/** Run the element's React click handler, as a tap on it would. */
-export function click(element) {
+/** Run the element's React `handler` (onKeyDown, onFocus…) with `event`. */
+export function fire(element, handler, event) {
   const propsKey = Object.keys(element).find(key => key.startsWith('__reactProps$'))
-  const event = { currentTarget: element, target: element, button: 0, preventDefault() {}, stopPropagation() {} }
   // A handler may be async (a Stop request); its pending promise is the
   // component's business, so act flushes only the synchronous update.
-  act(() => { element[propsKey].onClick(event) })
+  act(() => { element[propsKey][handler]({ currentTarget: element, target: element, ...event }) })
+}
+
+/** Run the element's React click handler, as a tap on it would. */
+export function click(element) {
+  fire(element, 'onClick', { button: 0, preventDefault() {}, stopPropagation() {} })
 }
 
 export { createElement as h }

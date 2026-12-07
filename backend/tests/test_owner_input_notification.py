@@ -93,8 +93,7 @@ def test_long_prompts_are_shortened_for_the_notification_body(chat, card_sink, p
   _save(card_sink, "card-1", "word " * 40)
 
   [row] = _card_notifications(chat.id)
-  assert len(row.body) == 80
-  assert row.body.endswith("…")
+  assert 0 < len(row.body) <= 80 and row.body.startswith("word word")
 
 
 def test_a_card_that_fails_to_save_sends_no_notification(

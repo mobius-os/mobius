@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
-import { ExpandableImage } from './InlineContent.jsx'
+import { ExpandableImage, refreshedImageSrc } from './InlineContent.jsx'
 import ImageLightbox from './ImageLightbox.jsx'
 import ChatPanePortal from '../ChatPanePortal.jsx'
 import { projectResolvedGalleryItems } from './imageGallery.js'
@@ -30,7 +30,11 @@ export default function ImageGallery({ images, mediaDimensions }) {
   const [canPrevious, setCanPrevious] = useState(false)
   const [canNext, setCanNext] = useState(false)
   const [viewerKey, setViewerKey] = useState(null)
-  const historyDismiss = useHistoryDismiss(() => setViewerKey(null))
+  const viewerRequestRef = useRef(0)
+  const historyDismiss = useHistoryDismiss(() => {
+    viewerRequestRef.current += 1
+    setViewerKey(null)
+  })
   const [resolvedSources, setResolvedSources] = useState(() => new Map())
   const resolvedItems = useMemo(
     () => projectResolvedGalleryItems(images, resolvedSources),
@@ -92,11 +96,25 @@ export default function ImageGallery({ images, mediaDimensions }) {
     scrollByItem(event.key === 'ArrowLeft' ? -1 : 1)
   }, [scrollByItem])
 
+  // Each rail image registered the URL it resolved at mount, whose media token
+  // expires. The viewer re-resolves whichever image it is about to show, so
+  // opening or swiping to an image after expiry does not load a dead token.
+  // Only the latest open or swipe lands; closing first drops it.
+  const showViewerItem = useCallback((index, src = resolvedItems[index]?.src) => {
+    const item = resolvedItems[index]
+    if (!item) return
+    const request = ++viewerRequestRef.current
+    refreshedImageSrc(item.href, src).then(freshSrc => {
+      if (request !== viewerRequestRef.current) return
+      registerResolved(index, { href: item.href, src: freshSrc })
+      setViewerKey(item.key)
+    })
+  }, [registerResolved, resolvedItems])
+
   const openViewer = useCallback((index, item) => {
-    registerResolved(index, item)
     historyDismiss.open()
-    setViewerKey(resolvedItems[index]?.key || null)
-  }, [historyDismiss, registerResolved, resolvedItems])
+    showViewerItem(index, item.src)
+  }, [historyDismiss, showViewerItem])
 
   const viewerIndex = viewerKey === null
     ? -1
@@ -235,7 +253,7 @@ export default function ImageGallery({ images, mediaDimensions }) {
           alt={viewerItem.alt}
           items={resolvedItems}
           index={viewerIndex}
-          onNavigate={(nextIndex) => setViewerKey(resolvedItems[nextIndex]?.key || null)}
+          onNavigate={showViewerItem}
           onClose={historyDismiss.close}
         />
       </ChatPanePortal>}
