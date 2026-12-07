@@ -312,7 +312,12 @@ def migrate_theme_surface2_token(data_dir: str) -> bool:
   path = Path(data_dir) / "shared" / "theme.css"
   with THEME_CSS_LOCK:
     try:
-      content = path.read_text(encoding="utf-8")
+      # newline="" keeps CRLF (or lone CR) endings intact: universal-newline
+      # translation would read every one as LF and the atomic write would then
+      # change line endings the rename never meant to touch (the same contract
+      # migrate_retired_default_palette keeps).
+      with open(path, encoding="utf-8", newline="") as f:
+        content = f.read()
     except OSError:
       # Missing file (fresh install using DEFAULT_THEME) or unreadable — nothing
       # to migrate. Never a hard failure: the served theme is already canonical.
@@ -347,19 +352,68 @@ _HEX_VALUE_RE = re.compile(r"#[0-9a-fA-F]{3,8}")
 
 
 def _hex_value_span(css: str, node: "_CssNode") -> tuple[int, int] | None:
-  """The source span of the hex colour value of declaration `node`, located
-  from the lexer mask so a colon, `#` or hex sequence inside a comment,
-  string or url() is never matched, and so the span is found even when the
-  declaration is the rule's last and carries no trailing `;`. None when the
-  value is not a lone hex colour the mask can point at."""
+  """The source span of declaration `node`'s hex colour value, when the value
+  is one whole hex literal and nothing else. Read from the lexer mask so a
+  colon, `#` or hex sequence inside a comment, string or url() is never
+  matched, and found even when the declaration is the rule's last and carries
+  no trailing `;`.
+
+  Returns None unless the entire value -- the text between the `:` and the
+  declaration's terminator, with surrounding whitespace dropped -- is a single
+  hex token. A value a comment or whitespace splits (`#0d0/* */d0d`) is NOT
+  joined into one colour and part-rewritten: it is ambiguous, so the span is
+  withheld and the file is left byte-for-byte alone."""
   _text, mask, _ok = _lex_theme_css(css[node.start:node.end])
   colon = mask.find(":")
   if colon < 0:
     return None
-  m = _HEX_VALUE_RE.search(mask, colon + 1)
-  if m is None:
+  value = mask[colon + 1:]
+  # The only literal `;` left in the mask is the terminator -- a `;` in a
+  # string or url() is neutralised and one in a comment is blanked -- but a
+  # rule's last declaration may end at the `}` with no `;` at all.
+  semi = value.rfind(";")
+  core = value if semi < 0 else value[:semi]
+  token = core.strip(_CSS_WS)
+  if not _HEX_VALUE_RE.fullmatch(token):
     return None
-  return node.start + m.start(), node.start + m.end()
+  lead = len(core) - len(core.lstrip(_CSS_WS))
+  start = node.start + colon + 1 + lead
+  return start, start + len(token)
+
+
+def _head_is_escaped_custom(head: str) -> bool:
+  """True when `head` is a custom-property declaration whose NAME carries a CSS
+  escape (`--b\\67: ...`). The name runs from the leading `--` to the first
+  unescaped `:`; `_declaration`'s plain-name regex cannot see such a name, so
+  the uniqueness counts would miss it."""
+  if not head.startswith("--"):
+    return False
+  i = 0
+  while i < len(head):
+    if head[i] == "\\":
+      i += 2
+      continue
+    if head[i] == ":":
+      break
+    i += 1
+  return "\\" in head[:i]
+
+
+def _has_escaped_custom_name(nodes: "list[_CssNode]") -> bool:
+  """True when any declaration at any depth names a custom property with a CSS
+  escape. Decoding the escape to learn which property it spells would be a CSS
+  parser; instead the migration treats the whole file as ambiguous -- an
+  escaped `--b\\67` could be a second declaration of a `--bg` the counts show
+  as unique -- and leaves it byte-for-byte alone."""
+  pending = [nodes]
+  while pending:
+    for node in pending.pop():
+      if node.body is None:
+        if _head_is_escaped_custom(node.head):
+          return True
+      else:
+        pending.append(node.body)
+  return False
 
 
 def _apply_retired_palette(css: str, retired: dict[str, str], current: dict[str, str]) -> str:
@@ -373,11 +427,14 @@ def _apply_retired_palette(css: str, retired: dict[str, str], current: dict[str,
   a string or `content:` value, split across two `:root` rules, or declared a
   second time means the owner made that palette their own (or the match is
   ambiguous), so the file is left byte-for-byte alone. CSS the parser cannot
-  follow is left alone too. Only the matched declarations' value bytes are
+  follow is left alone too, as is a file that declares any custom property
+  with an escaped name (`--b\\67`), whose counts cannot be trusted. Each value
+  must be one whole hex literal token: a value a comment or whitespace splits
+  is ambiguous and skipped. Only the matched declarations' value bytes are
   rewritten; every other byte is preserved.
   """
   nodes, exact = _parse_css(css)
-  if not exact:
+  if not exact or _has_escaped_custom_name(nodes):
     return css
   counts: dict[str, int] = {}
   for name, _value, _node in _all_custom_declarations(nodes):

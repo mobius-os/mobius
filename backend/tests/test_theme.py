@@ -886,3 +886,109 @@ def test_the_migration_preserves_crlf_line_endings_byte_for_byte(tmp_path):
   # Exactly one newline style survives: no LF was introduced beside the CRLFs.
   raw = path.read_bytes()
   assert raw.count(b"\n") == raw.count(b"\r\n")
+
+
+def test_a_value_split_by_a_comment_is_never_joined_and_rewritten(tmp_path):
+  """Regression: the value must be ONE whole hex token, not the result of
+  joining fragments across a comment or whitespace.
+
+  `--bg: #0d0/* */d0d` reads, once the comment is blanked, as `#0d0d0d` -- the
+  retired dark page --bg. Confirming the set from that joined value but
+  rewriting only the first `#0d0` fragment would corrupt the declaration
+  (`#000000/* */d0d`). The split value is ambiguous, so the whole file is left
+  byte-for-byte alone and nothing migrates.
+  """
+  from app.theme import migrate_retired_default_palette
+
+  split = (":root {\n  --bg: #0d0/* */d0d;\n  --surface: #171717;\n"
+           "  --surface-2: #212121;\n}\n")
+  path = _write_theme(tmp_path, split)
+  assert migrate_retired_default_palette(str(tmp_path)) is False
+  assert path.read_text(encoding="utf-8") == split
+  assert list((tmp_path / "shared").glob("theme.css.bak-*")) == []
+
+
+def test_an_escaped_duplicate_name_makes_the_palette_ambiguous(tmp_path):
+  """Regression: a custom property named with a CSS escape is invisible to the
+  plain-name counts, so an escaped second declaration of a retired base could
+  slip past the "declared exactly once" guard.
+
+  Here `--b\\67` is another `--bg`: the owner set --bg twice, so the dark page
+  set is NOT a genuine default. The escape form cannot be counted without
+  decoding it (a CSS parser), so the file is treated as ambiguous and left
+  byte-for-byte alone rather than migrated on a false unique count.
+  """
+  from app.theme import migrate_retired_default_palette
+
+  escaped = (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
+             "  --surface-2: #212121;\n}\n"
+             ".x { --b\\67: #ff0000; }\n")  # --b\67 == --bg
+  path = _write_theme(tmp_path, escaped)
+  assert migrate_retired_default_palette(str(tmp_path)) is False
+  assert path.read_text(encoding="utf-8") == escaped
+  assert list((tmp_path / "shared").glob("theme.css.bak-*")) == []
+
+
+def test_a_genuine_default_still_migrates_beside_the_new_guards(tmp_path):
+  """The split-hex and escaped-name guards must not stop a clean, genuine
+  default: a plain dark page set with ordinary single-token hex values still
+  moves to the current colours."""
+  from app.theme import migrate_retired_default_palette
+
+  path = _write_theme(tmp_path, _SAVED_DARK)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  assert path.read_text(encoding="utf-8") == _SAVED_DARK.replace(
+    "--bg: #0d0d0d", "--bg: #000000")
+
+
+def test_migrate_theme_surface2_preserves_crlf_line_endings_byte_for_byte(tmp_path):
+  """Regression: the --surface2 rename must not normalise newlines either. A
+  CRLF file carrying the legacy token would otherwise be read with
+  universal-newline translation and rewritten LF-only, flattening every line
+  ending the rename never meant to touch. Compared on raw bytes."""
+  from app.theme import migrate_theme_surface2_token
+
+  shared = tmp_path / "shared"
+  shared.mkdir(exist_ok=True)
+  path = shared / "theme.css"
+  crlf = (":root {\r\n  --surface2: #2b2b33;\r\n}\r\n"
+          ".panel { background: var(--surface2); }\r\n")
+  path.write_bytes(crlf.encode("utf-8"))
+  assert migrate_theme_surface2_token(str(tmp_path)) is True
+  assert path.read_bytes() == crlf.replace(
+    "--surface2", "--surface-2").encode("utf-8")
+  raw = path.read_bytes()
+  assert raw.count(b"\n") == raw.count(b"\r\n")
+
+
+def test_combined_startup_migration_preserves_crlf_through_both_steps(tmp_path):
+  """The boot pipeline runs the --surface2 rename and then the retired-palette
+  move over the same file (`startup._migrate_saved_theme`). A CRLF file that
+  needs BOTH must come out with both applied and every CRLF intact -- no step
+  may flatten the newlines the other preserved."""
+  import logging
+  import types
+
+  from app.startup import _migrate_saved_theme
+
+  shared = tmp_path / "shared"
+  shared.mkdir(exist_ok=True)
+  path = shared / "theme.css"
+  # Legacy --surface2 token AND the retired dark page palette, so both steps fire.
+  crlf = (":root {\r\n  color-scheme: dark;\r\n  --bg: #0d0d0d;\r\n"
+          "  --surface: #171717;\r\n  --surface2: #212121;\r\n}\r\n")
+  path.write_bytes(crlf.encode("utf-8"))
+
+  context = types.SimpleNamespace(
+    settings=types.SimpleNamespace(data_dir=str(tmp_path)),
+    logger=logging.getLogger("test_combined_startup_migration"),
+  )
+  _migrate_saved_theme(context)
+
+  # After the rename, --surface-2 holds the retired default, which then moves:
+  # --surface2 -> --surface-2 (step 1), then --bg #0d0d0d -> #000000 (step 2).
+  expected = crlf.replace("--surface2", "--surface-2").replace(
+    "--bg: #0d0d0d", "--bg: #000000")
+  assert path.read_bytes() == expected.encode("utf-8")
+  raw = path.read_bytes()
+  assert raw.count(b"\n") == raw.count(b"\r\n")
