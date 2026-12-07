@@ -26,7 +26,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
 from app import (
-  app_consent, auth, chat_queue, drawer_pins, fs_locks, github_auth, models,
+  app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
+  github_auth, models,
   project_builders, project_mutations, project_versions, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
@@ -1583,6 +1584,11 @@ def _import_project_source(body: ProjectImport, db: Session):
       # Source pre-existed this operation and is never ours to clean up.
       raise
     db.refresh(project)
+    if body.kind == "app":
+      # The chats that already worked on this app belong with its Project.
+      if app_project_chats.file_app_chats(db, project, source_app):
+        db.commit()
+      return _project_response(project, _live_project_chat_rows(db, project.id))
     return _project_response(project)
 
 
@@ -2173,6 +2179,52 @@ async def create_project_chat(
     "chatId": str(chat.id),
   })
   return _project_chat_response(chat)
+
+
+@router.delete(
+  "/{project_id}/chats/{chat_id}/link", status_code=204,
+  dependencies=[Depends(reject_cross_site)],
+)
+async def unlink_project_chat(
+  project_id: str,
+  chat_id: str,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Take one of the owner's chats out of this project; the chat is kept.
+
+  It returns to her ordinary chats, its next turn runs without the project,
+  and deleting the project no longer deletes it. A chat filed by
+  ``app_project_chats`` is never filed again. A member's own chat is theirs,
+  so to the owner it is not in the project. A turn in progress keeps the
+  project it started with, so a running chat is refused until it stops. A
+  shared (confined) project keeps all its chats.
+  """
+  async with serialize_project_lifecycle(project_id):
+    db.rollback()
+    async with chat_queue.get_transition_lock(chat_id):
+      with PROJECT_LIFECYCLE_LOCK:
+        project = _live_project(db, project_id)
+        chat = _owner_project_chats(db).filter(
+          models.Chat.id == chat_id,
+          models.Chat.project_id == project.id,
+        ).first()
+        if chat is None:
+          raise HTTPException(404, "Chat is not in this project.")
+        # A shared project's chats run in its agent room, and their history
+        # holds what members wrote; taking one out would resume that history
+        # with the owner's full access. ``trust`` is the way out of the room.
+        from app import project_agent_access
+        if project_agent_access.is_confined(db, project):
+          raise HTTPException(409, "This project is shared, so its chats stay in it.")
+        if is_chat_running(chat_id):
+          raise HTTPException(
+            409, "The chat is working; stop it before taking it out of the project.",
+          )
+        chat.project_id = None
+        project.updated_at = now_naive_utc()
+        db.commit()
+  return Response(status_code=204)
 
 
 @router.get("/{project_id}")
