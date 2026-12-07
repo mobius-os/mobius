@@ -443,7 +443,8 @@ def test_media_call_review_copy_names_screen_sharing_consent_and_network_exposur
   # and the shell-owned Start/Allow and End controls.
   for phrase in (
     "share a screen", "app's own service", "receives what you send",
-    "network address", "Start or Allow in M\u00f6bius", "End button",
+    "network address", "Start or Allow in M\u00f6bius", "mute and unmute",
+    "End button",
   ):
     assert phrase in description
 

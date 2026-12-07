@@ -400,7 +400,9 @@ function recorder() {
 // Opens a call and, unless `start` is false, has the owner press Start.
 function openCall(env, input = {}, limits = { max_peers: 8 }, { start = true } = {}) {
   const session = recorder()
-  const handle = createCallProvider(env.deps).open({ input, declaration: { version: 1, limits }, channel: session.channel })
+  // One provider per app canvas, as in AppCanvas: a Not now outlives a call.
+  env.provider ??= createCallProvider(env.deps)
+  const handle = env.provider.open({ input, declaration: { version: 1, limits }, channel: session.channel })
   session.control = (action, value) => handle.control(action, value)
   if (start) env.answer(true)
   return session
@@ -502,6 +504,24 @@ test('the impolite side offers, the polite side answers, and media flows both wa
   assertAppSawOnlyJson(bob)
 })
 
+test('two polite sides are reported instead of both waiting forever', async () => {
+  const rtc = fakeRtc()
+  const a = openCall(environment({ rtc }))
+  const b = openCall(environment({ rtc }))
+  await a.ready
+  await b.ready
+  relay(a, 'a', b, 'b')
+  relay(b, 'b', a, 'a')
+  a.control('connect', { peer: 'b', polite: true })
+  await settle(4) // a's `waiting` reaches b before b connects, and is dropped
+  b.control('connect', { peer: 'a', polite: true })
+  await settle()
+  for (const side of [a, b]) {
+    assert.deepEqual(side.events('error').map((e) => e.code), ['invalid_request'], 'each side hears it once')
+    assert.match(side.events('error')[0].message, /polite: false/)
+  }
+})
+
 test('two impolite sides are reported instead of colliding', async () => {
   const rtc = fakeRtc()
   const a = openCall(environment({ rtc }))
@@ -528,8 +548,9 @@ test('muting and the camera switch what is sent without renegotiating', async ()
   assert.deepEqual(lastPeer(bob), { peer: 'alice', state: 'connected', audio: false, video: false, screen: false })
   assert.equal(bobEnv.layer.children.length, 0, 'a camera turned off clears its tile')
 
+  // Both were allowed at Start, so turning them back on asks nothing.
   alice.control('local', { video: true, audio: true })
-  aliceEnv.answer(true)
+  assert.equal(aliceEnv.ask, null)
   await settle(10)
   assert.deepEqual(lastPeer(bob), { peer: 'alice', state: 'connected', audio: true, video: true, screen: false })
   assert.equal(alicePc.offers, 1, 'no renegotiation')
@@ -615,7 +636,6 @@ test('a refused or late screen picker never ends the call or leaks a capture', a
   devices.plan.display = undefined
   devices.plan.deferDisplay = true
   session.control('screen', { share: true })
-  env.answer(true)
   session.control('finish')
   await session.result
   const late = new FakeTrack('video')
@@ -755,8 +775,9 @@ test('a microphone that ended (unplugged or revoked) is asked for again when tur
   assert.deepEqual(alice.events('local').at(-1), { audio: false, video: true, screen: false })
   assert.equal(lastPeer(bob).audio, false)
 
+  // The owner allowed the microphone at Start: getting it back asks only the browser.
   alice.control('local', { audio: true })
-  aliceEnv.answer(true)
+  assert.equal(aliceEnv.ask, null)
   await settle(20)
   assert.equal(aliceEnv.devices.requests.length, 2, 'a fresh microphone was requested')
   const [fresh] = aliceEnv.devices.granted[1].getAudioTracks()
@@ -803,50 +824,81 @@ test('a call starts only when the owner presses Start on the shell\'s own prompt
   assert.deepEqual(hidden.devices.requests, [])
 })
 
-test('unmuting, a new device and a screen each wait for the owner\'s Allow; turning off never asks', async () => {
+test('each device is asked about once per call: muting and unmuting it after that asks nothing', async () => {
   const { aliceEnv, alice, bob, alicePc } = await connectedPair({ aliceInput: { audio: true, video: false } })
+  // The microphone was allowed at Start, so the app mutes and unmutes freely
+  // while it stays open; the shell's indicator always shows which it is.
   alice.control('local', { audio: false })
+  await settle(10)
   assert.equal(aliceEnv.ask, null, 'muting asks nothing')
-  await settle(10)
+  assert.equal(aliceEnv.indicator.audio, 'muted')
   assert.equal(lastPeer(bob).audio, false)
-
-  // The app cannot unmute by itself; requests made meanwhile join one question,
-  // and an answer to the narrower wording cannot approve the wider one.
   alice.control('local', { audio: true })
-  const narrower = aliceEnv.ask
-  alice.control('local', { video: true })
-  narrower.allow()
-  assert.equal(aliceEnv.ask.video, true, 'the wider question is still open')
-  alice.control('screen', { share: true })
   await settle(10)
+  assert.equal(aliceEnv.ask, null, 'unmuting an allowed microphone asks nothing')
+  assert.equal(aliceEnv.indicator.audio, 'on')
+  assert.equal(lastPeer(bob).audio, true)
+  assert.equal(aliceEnv.devices.requests.length, 1, 'the open microphone is reused')
+
+  // A device not yet allowed asks; requests made meanwhile join one question,
+  // and an answer to the narrower wording cannot approve the wider one.
+  alice.control('local', { video: true })
+  const narrower = aliceEnv.ask
+  alice.control('screen', { share: true })
+  narrower.allow()
   assert.deepEqual({ ...aliceEnv.ask, allow: undefined, deny: undefined },
-    { start: false, audio: true, video: true, screen: true, allow: undefined, deny: undefined })
-  assert.equal(lastPeer(bob).audio, false)
-  assert.equal(aliceEnv.devices.requests.length, 1)
+    { start: false, audio: false, video: true, screen: true, allow: undefined, deny: undefined })
   assert.equal(aliceEnv.devices.displayRequests.length, 0)
 
-  // Not now refuses all of it and the call carries on.
-  aliceEnv.answer(false)
-  await settle(10)
-  assert.deepEqual(alice.events('error').map((e) => e.code), ['denied'])
-  assert.deepEqual(alice.events('local').at(-1), { audio: false, video: false, screen: false })
-  assert.deepEqual(alice.events('failure'), [])
-
   // An app that turns a device off again withdraws it from the question.
-  alice.control('local', { video: true })
-  alice.control('local', { audio: true })
   alice.control('local', { video: false })
-  assert.deepEqual([aliceEnv.ask.audio, aliceEnv.ask.video], [true, false])
+  assert.deepEqual([aliceEnv.ask.video, aliceEnv.ask.screen], [false, true])
   aliceEnv.answer(true)
   await settle(10)
-  assert.equal(lastPeer(bob).audio, true)
-  assert.equal(aliceEnv.devices.requests.length, 1, 'the muted microphone is reused')
+  assert.equal(aliceEnv.devices.displayRequests.length, 1)
+  assert.equal(aliceEnv.indicator.screen, true)
+  // Once allowed, sharing again goes straight to the browser's picker.
+  alice.control('screen', { share: false })
+  alice.control('screen', { share: true })
+  assert.equal(aliceEnv.ask, null)
+  assert.equal(aliceEnv.devices.displayRequests.length, 2)
   assert.equal(alicePc.offers, 1, 'no renegotiation')
 
-  alice.control('local', { audio: false })
-  alice.control('local', { audio: true })
-  alice.control('local', { audio: false })
+  alice.control('local', { video: true })
+  alice.control('local', { video: false })
   assert.equal(aliceEnv.ask, null, 'a withdrawn question disappears')
+  const events = alice.log.length
+  alice.control('local', { audio: true, video: false })
+  assert.equal(alice.log.length, events, 'a control that changes nothing reports nothing')
+})
+
+test('after Not now the app must wait before asking again, longer each time', async () => {
+  const env = environment()
+  const first = openCall(env, { audio: true }, undefined, { start: false })
+  env.answer(false)
+  assert.equal(first.log.find(([kind]) => kind === 'failure')?.[1].code, 'denied')
+  // A repeat open inside the back-off is refused without a prompt.
+  assert.throws(() => openCall(env, { audio: true }, undefined, { start: false }), (error) => error.code === 'retry_later')
+  assert.equal(env.indicator, null)
+  env.advance(10_000)
+  openCall(env, { audio: true }, undefined, { start: false })
+  env.elapse(60_000) // no answer counts as Not now: the wait doubles
+  env.advance(19_999)
+  assert.throws(() => openCall(env, { audio: true }, undefined, { start: false }), (error) => error.code === 'retry_later')
+  env.advance(1)
+  const call = openCall(env, { audio: true })
+  await call.ready
+
+  // Start forgave it; a refused device starts a new back-off for devices too.
+  call.control('local', { video: true })
+  env.answer(false)
+  call.control('local', { video: true })
+  assert.equal(env.ask, null)
+  assert.deepEqual(call.events('error').map((e) => e.code), ['denied', 'retry_later'])
+  env.advance(10_000)
+  call.control('local', { video: true })
+  assert.equal(env.ask.video, true)
+  assert.deepEqual(env.devices.requests.length, 1)
 })
 
 test('a call holds Safari\'s recording audio session only while it has a microphone', async () => {
@@ -879,12 +931,12 @@ test('a call holds Safari\'s recording audio session only while it has a microph
 test('the shell shows its own indicator while a call is live, and its End finishes the call', async () => {
   const { aliceEnv, alice, alicePc } = await connectedPair()
   assert.deepEqual({ ...aliceEnv.indicator, end: typeof aliceEnv.indicator.end },
-    { live: true, audio: true, video: true, screen: false, ask: null, end: 'function' })
+    { live: true, audio: 'on', video: 'on', screen: false, endsIn: null, ask: null, end: 'function' })
   alice.control('local', { audio: false })
   alice.control('screen', { share: true })
   aliceEnv.answer(true)
   await settle(10)
-  assert.deepEqual({ ...aliceEnv.indicator, end: undefined }, { live: true, audio: false, video: true, screen: true, ask: null, end: undefined })
+  assert.deepEqual({ ...aliceEnv.indicator, end: undefined }, { live: true, audio: 'muted', video: 'on', screen: true, endsIn: null, ask: null, end: undefined })
 
   aliceEnv.advance(1500)
   aliceEnv.indicator.end()
@@ -897,15 +949,22 @@ test('the shell shows its own indicator while a call is live, and its End finish
   // A listener is in a call too.
   const listener = environment()
   await openCall(listener, { audio: false }).ready
-  assert.deepEqual({ ...listener.indicator, end: undefined }, { live: true, audio: false, video: false, screen: false, ask: null, end: undefined })
+  assert.deepEqual({ ...listener.indicator, end: undefined }, { live: true, audio: 'off', video: 'off', screen: false, endsIn: null, ask: null, end: undefined })
 })
 
 test('a call ends by itself at its reviewed length', async () => {
   const env = environment()
   const session = openCall(env, { audio: true }, { max_peers: 2, max_call_minutes: 2 })
   await session.ready
-  env.advance(119_000)
+  env.advance(59_000)
   env.fireTimers()
+  assert.equal(env.indicator.endsIn, null, 'no countdown before the last minute')
+  env.advance(1_000)
+  env.fireTimers()
+  assert.equal(env.indicator.endsIn, 60, 'the shell warns a minute before the end')
+  env.advance(59_000)
+  env.fireTimers()
+  assert.equal(env.indicator.endsIn, 1)
   assert.equal(session.events('result').length, 0)
   env.advance(1_000)
   env.fireTimers()
@@ -1023,7 +1082,7 @@ test('the shell\'s call indicator names the app\'s question, keeps Start asleep 
   const noop = () => {}
   assert.equal(render(null), '')
 
-  const starting = render({ live: false, audio: false, video: false, screen: false, end: null,
+  const starting = render({ live: false, audio: 'off', video: 'off', screen: false, end: null,
     ask: { start: true, audio: true, video: true, screen: false, allow: noop, deny: noop } })
   assert.match(starting, /Party wants to start a call with your mic, camera/)
   assert.doesNotMatch(starting, />End</)
@@ -1032,12 +1091,27 @@ test('the shell\'s call indicator names the app\'s question, keeps Start asleep 
   assert.match(starting, /<button[^>]*aria-disabled="true"[^>]*>Start<\/button>/)
   assert.match(starting, /<button[^>]*>Not now<\/button>/)
 
-  const live = render({ live: true, audio: false, video: true, screen: true, end: noop,
+  const live = render({ live: true, audio: 'off', video: 'on', screen: true, end: noop,
     ask: { start: false, audio: true, video: false, screen: false, allow: noop, deny: noop } })
-  assert.match(live, /In a call: camera, screen/)
+  assert.match(live, /In a call: camera on, screen shared/)
   assert.match(live, /<button[^>]*>End<\/button>/)
   assert.match(live, /Party wants to turn on your mic/)
   assert.match(live, /<button[^>]*aria-disabled="true"[^>]*>Allow<\/button>/)
 
-  assert.match(render({ live: true, audio: false, video: false, screen: false, end: noop, ask: null }), /In a call: listening/)
+  assert.match(render({ live: true, audio: 'off', video: 'off', screen: false, end: noop, ask: null }), /In a call: listening/)
+  // A muted device is still open, and says so; the last minute counts down.
+  const muted = render({ live: true, audio: 'muted', video: 'on', screen: false, endsIn: 42, end: noop, ask: null })
+  assert.match(muted, /In a call: mic muted, camera on/)
+  assert.match(muted, /Ends in 0:42/)
+
+  // While the shell covers the app, the question is not shown at all, so it
+  // starts its wait afresh when revealed; End stays available.
+  const asking = { live: true, audio: 'on', video: 'off', screen: false, end: noop,
+    ask: { start: false, audio: false, video: true, screen: false, allow: noop, deny: noop } }
+  const covered = renderToStaticMarkup(createElement(CallIndicator, { call: asking, appName: 'Party', covered: true }))
+  assert.doesNotMatch(covered, /Allow|wants to/)
+  assert.match(covered, />End</)
+  assert.equal(renderToStaticMarkup(createElement(CallIndicator, {
+    call: { ...asking, live: false, end: null, ask: { ...asking.ask, start: true } }, appName: 'Party', covered: true,
+  })), '')
 })

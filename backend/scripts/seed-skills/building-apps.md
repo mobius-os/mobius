@@ -1430,9 +1430,10 @@ since every listed site sees the viewer's device address:
 For live voice, video or screen sharing between people the app connects,
 declare `media.call`: the shell owns devices, connections and painted video,
 and the app relays `signal` payloads and steers `volume` and `tiles`. The
-call starts, and the microphone, camera or screen turns on (unmuting
-included), only after the owner presses Start or Allow on the shell's own
-prompt, so show a waiting state and handle a `denied` refusal. `connect` a
+call starts, and each of the microphone, camera and screen first turns on,
+only after the owner presses Start or Allow on the shell's own prompt (once
+per device per call; muting and unmuting after that is free), so show a
+waiting state and handle `denied` and `retry_later` refusals. `connect` a
 peer before relaying its signals, and keep the top centre of the screen clear
 for that prompt and the shell's call indicator with End. The `media.call`
 section of the platform `CAPABILITIES.md` has the contract.

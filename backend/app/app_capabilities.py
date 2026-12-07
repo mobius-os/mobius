@@ -477,9 +477,10 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
       "Use the microphone and camera, and share a screen you pick, in live "
       "calls this app sets up. Whoever the app connects you with, which can "
       "be the app's own service, receives what you send and can see your "
-      "network address. Each call, and each device turned on during it, waits "
-      "for you to press Start or Allow in M\u00f6bius; an End button shows while "
-      "the call runs, and it ends when you leave the app."
+      "network address. A call, and the first use of each device in it, "
+      "waits for you to press Start or Allow in M\u00f6bius; after that the app "
+      "can mute and unmute that device. An End button shows while the call "
+      "runs, and it ends when you leave the app."
     ),
     "risk": "device",
     "lifecycle": "active_frame",

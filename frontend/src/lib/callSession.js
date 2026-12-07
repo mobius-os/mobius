@@ -44,6 +44,11 @@ const MAX_COORDINATE = 100_000
 const TICK_MS = 200
 // An unanswered question to the owner lapses, as Not now, after this long.
 const ASK_TIMEOUT_MS = 60_000
+// After Not now the app may not ask again for this long, doubling per refusal.
+const BACKOFF_FIRST_MS = 10_000
+const BACKOFF_MAX_MS = 5 * 60_000
+// The shell's indicator counts down this last stretch before the time limit.
+const WARN_BEFORE_END_MS = 60_000
 const STATE_CHANNEL_ID = 0
 const CONTROLS = new Set(['connect', 'signal', 'disconnect', 'volume', 'tiles', 'local', 'screen'])
 const CONNECTED = new Set(['connected', 'completed'])
@@ -64,6 +69,8 @@ function callError(code, message, name = 'CapabilityError') {
 }
 
 const invalid = (message) => callError('invalid_request', message, 'TypeError')
+const retryLater = (ms) => callError('retry_later',
+  `The owner chose Not now. The app can ask again in ${Math.ceil(ms / 1000)} seconds.`, 'NotAllowedError')
 const deviceWords = (kinds) => [kinds.audio && 'microphone', kinds.video && 'camera', kinds.screen && 'screen share'].filter(Boolean)
 const isNumber = (value) => typeof value === 'number' && Number.isFinite(value)
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value))
@@ -140,8 +147,12 @@ function hasOneSectionEach(sdp) {
 
 function readSignal(data) {
   const keys = isPlainObject(data) ? Object.keys(data) : []
-  if (keys.length !== 1 || !['description', 'candidate'].includes(keys[0])) {
-    throw invalid('Call signal `data` must contain exactly one `description` or `candidate`.')
+  if (keys.length !== 1 || !['description', 'candidate', 'waiting'].includes(keys[0])) {
+    throw invalid('Call signal `data` must contain exactly one `description`, `candidate` or `waiting`.')
+  }
+  if (keys[0] === 'waiting') {
+    if (data.waiting !== true) throw invalid('A call `waiting` signal must be true.')
+    return { waiting: true }
   }
   if (data.description) {
     const { type, sdp } = fields(data.description, ['type', 'sdp'], 'call description')
@@ -277,6 +288,8 @@ function startCall(request, channel, env) {
     || typeof onIndicator !== 'function') {
     throw callError('unavailable', 'Live calls are unavailable in this browser.', 'NotSupportedError')
   }
+  const wait = env.refusals.wait(now())
+  if (wait > 0) throw retryLater(wait)
   let audioContext
   try {
     audioContext = new AudioContextCtor()
@@ -292,6 +305,10 @@ function startCall(request, channel, env) {
   const asking = new Map() // kind -> the on/off the app wants once the device arrives
   let picking = null // the screen picker in flight
   let ownerAsk = null // the question the shell's indicator is putting to the owner
+  // What the owner has allowed in this call. Muting and unmuting an allowed
+  // device, or getting it back after it was unplugged, asks nothing more.
+  const allowed = { audio: false, video: false, screen: false }
+  let endsIn = null // whole seconds left, once inside WARN_BEFORE_END_MS
   let selfMeter = null
   let phase = 'starting'
   let startedAt = 0
@@ -360,11 +377,18 @@ function startCall(request, channel, env) {
     ownerAsk = null
   }
 
-  function settleAsk(ask, allowed, why = 'declined') {
+  function settleAsk(ask, yes, why = 'declined') {
     if (ownerAsk !== ask) return
     clearAsk()
-    if (allowed) ask.allow(devicesOf(ask))
-    else ask.deny(devicesOf(ask), why)
+    const kinds = devicesOf(ask)
+    if (yes) {
+      env.refusals.forgive()
+      for (const kind of Object.keys(kinds)) allowed[kind] ||= kinds[kind]
+      ask.allow(kinds)
+    } else {
+      env.refusals.note(now())
+      ask.deny(kinds, why)
+    }
     showIndicator()
   }
 
@@ -372,6 +396,11 @@ function startCall(request, channel, env) {
   // given to the narrower wording can never approve the wider, and the
   // indicator waits again before its Allow wakes.
   function askForDevices(kinds) {
+    const wait = env.refusals.wait(now())
+    if (wait > 0 && !ownerAsk) {
+      report(null, retryLater(wait))
+      return
+    }
     const joined = ownerAsk?.devices ? { ...devicesOf(ownerAsk), ...kinds } : kinds
     clearAsk()
     askOwner({ devices: true, ...joined, allow: turnOn, deny: refuseDevices })
@@ -402,9 +431,18 @@ function startCall(request, channel, env) {
       allow: () => settleAsk(asked, true),
       deny: () => settleAsk(asked, false),
     }
-    const live = phase === 'live'
-    if (!live && !ask) return onIndicator(null)
-    onIndicator({ live, ...localState(), ask: ask || null, end: live ? () => end('owner') : null })
+    const inCall = phase === 'live'
+    if (!inCall && !ask) return onIndicator(null)
+    const held = (track) => (!track ? 'off' : live(track) ? 'on' : 'muted')
+    onIndicator({
+      live: inCall,
+      audio: held(local.audio),
+      video: held(local.video),
+      screen: Boolean(local.screen),
+      endsIn,
+      ask: ask || null,
+      end: inCall ? () => end('owner') : null,
+    })
   }
 
   // --- local media
@@ -560,14 +598,17 @@ function startCall(request, channel, env) {
     localChanged()
   }
 
+  // Turning a device on that the owner has not allowed in this call asks
+  // first; muting and unmuting an allowed one does not.
   function setLocal(value) {
     fields(value, ['audio', 'video'], 'call local control')
+    const before = JSON.stringify(localState())
     const wanted = {}
     for (const kind of ['audio', 'video']) {
       const on = value[kind]
       if (on === undefined) continue
       if (typeof on !== 'boolean') throw invalid(`Call local \`${kind}\` must be true or false.`)
-      if (on && !local[kind]?.enabled && !asking.get(kind)) {
+      if (on && !allowed[kind] && !local[kind]?.enabled && !asking.get(kind)) {
         wanted[kind] = true
         continue
       }
@@ -576,7 +617,8 @@ function startCall(request, channel, env) {
       else askDevice(kind, on)
     }
     if (Object.keys(wanted).length) askForDevices(wanted)
-    localChanged()
+    if (JSON.stringify(localState()) !== before) localChanged()
+    else showIndicator()
   }
 
   function stopScreen() {
@@ -599,7 +641,10 @@ function startCall(request, channel, env) {
     if (typeof mediaDevices?.getDisplayMedia !== 'function') {
       throw callError('unavailable', 'Screen sharing is unavailable in this browser.', 'NotSupportedError')
     }
-    askForDevices({ screen: true })
+    // Once allowed, sharing again goes straight to the browser's own picker,
+    // which itself needs the click in the app that sent this control.
+    if (allowed.screen) pickScreen()
+    else askForDevices({ screen: true })
   }
 
   function pickScreen() {
@@ -748,9 +793,23 @@ function startCall(request, channel, env) {
         video: pc.addTransceiver('video', { direction: 'sendrecv' }).sender,
       }
       sendTracks(peer)
+    } else {
+      // The polite side says it is waiting for an offer, so two polite sides
+      // find out instead of both waiting forever.
+      channel.event('signal', { peer: id, data: { waiting: true } })
     }
     refreshPeer(peer)
     return peer
+  }
+
+  // A `waiting` reaching a polite side that has no offer yet means both sides
+  // passed `polite: true`. Each side reports it once and answers in kind, so
+  // the other side learns of it even if its own `waiting` arrived too early.
+  function noteWaiting(peer) {
+    if (!peer.polite || peer.described || peer.collided) return
+    peer.collided = true
+    report(peer.id, invalid('Both sides of a call connection passed `polite: true`; one side must pass `polite: false`.'))
+    channel.event('signal', { peer: peer.id, data: { waiting: true } })
   }
 
   function closePeer(peer) {
@@ -830,6 +889,7 @@ function startCall(request, channel, env) {
       }
       return
     }
+    if (data.waiting) return noteWaiting(peer)
     peer.queue = peer.queue.then(() => receiveSignal(peer, data)).catch((error) => {
       // Our own errors carry a string code; browser errors get a stable message.
       if (current(peer)) report(id, typeof error?.code === 'string' ? error : invalid('The browser rejected a call signal from this person.'))
@@ -888,8 +948,14 @@ function startCall(request, channel, env) {
   function tick() {
     // The reviewed ceiling ends a call nobody finished, such as one left
     // running in a visible app after its owner walked away.
-    if (now() - startedAt >= request.maxDurationMs) end('time_limit')
-    else emitLevels()
+    const left = request.maxDurationMs - (now() - startedAt)
+    if (left <= 0) return end('time_limit')
+    emitLevels()
+    const seconds = left <= WARN_BEFORE_END_MS ? Math.ceil(left / 1000) : null
+    if (seconds !== endsIn) {
+      endsIn = seconds
+      showIndicator()
+    }
   }
 
   function emitLevels() {
@@ -972,6 +1038,25 @@ function startCall(request, channel, env) {
   return { control }
 }
 
+// The owner's Not now holds for this app's provider, across calls: the app
+// cannot raise the prompt again until a back-off passes, 10 s doubling to five
+// minutes. A Start or Allow forgives it.
+function createRefusals() {
+  let count = 0
+  let until = -Infinity
+  return {
+    wait: (at) => Math.max(0, until - at),
+    note(at) {
+      count += 1
+      until = at + Math.min(BACKOFF_MAX_MS, BACKOFF_FIRST_MS * 2 ** (count - 1))
+    },
+    forgive() {
+      count = 0
+      until = -Infinity
+    },
+  }
+}
+
 /**
  * `media.call` v1 provider. `mediaDevices` supplies `getUserMedia` and
  * `getDisplayMedia`; `createSurface()` returns the tile painter for the frame;
@@ -995,12 +1080,12 @@ export function createCallProvider({
   setTimeout: startTimeout = (callback, ms) => globalThis.setTimeout(callback, ms),
   clearTimeout: stopTimeout = (id) => globalThis.clearTimeout(id),
 } = {}) {
-  const env = { mediaDevices, RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor, createElement, createSurface, onIndicator, now, startInterval, stopInterval, startTimeout, stopTimeout }
+  const env = { refusals: createRefusals(), mediaDevices, RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor, createElement, createSurface, onIndicator, now, startInterval, stopInterval, startTimeout, stopTimeout }
   return {
     version: 1,
-    // One call per app frame; a hidden app leaves the call.
+    // One call per app frame. Its `active_frame` lifecycle already cancels the
+    // call when the app is hidden.
     exclusive: true,
-    onDeactivate: 'cancel',
     open({ input, declaration, channel }) {
       return startCall(readRequest(input, declaration), channel, env)
     },

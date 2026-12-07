@@ -407,17 +407,30 @@ function CameraPreviewLayer({ preview }) {
 
 const callDeviceWords = (kinds) => [kinds.audio && 'mic', kinds.video && 'camera', kinds.screen && 'screen'].filter(Boolean)
 
+// What a live call holds, in the indicator's words: a muted device is still
+// open, so it shows as muted rather than disappearing.
+function callHeldWords(call) {
+  const words = []
+  if (call.audio !== 'off') words.push(call.audio === 'on' ? 'mic on' : 'mic muted')
+  if (call.video !== 'off') words.push(call.video === 'on' ? 'camera on' : 'camera paused')
+  if (call.screen) words.push('screen shared')
+  return words.length ? words.join(', ') : 'listening'
+}
+
+const callCountdown = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+
 // The owner's answer to a media.call question. Start or Allow wears the
 // shell's answer guard, as OwnerConfirmSheet does: it stays asleep until the
 // question has been seen, still and untouched for a moment, so a question an
 // app raises under the owner's pointer cannot catch a click meant for the app.
 // Asleep is aria-disabled only; guard.counts decides whether a click answers.
-// CallIndicator keys this by its wording, so a changed question waits again.
+// CallIndicator keys this by its wording and unmounts it while the shell
+// covers it, so a changed or newly revealed question waits again.
 function CallConsent({ ask, question }) {
   const guard = useKeyAnswerGuard({ enabled: true })
   const verb = ask.start ? 'Start' : 'Allow'
   return (
-    <div className="canvas-call-indicator__ask" role="group" aria-label={question} {...guard.cardProps}>
+    <div className="canvas-call-indicator__ask" role="alertdialog" aria-label={question} {...guard.cardProps}>
       <div className="canvas-call-indicator__row">
         <span className="canvas-call-indicator__question">{question}</span>
         <button type="button" className="canvas-call-indicator__deny" onClick={ask.deny}>Not now</button>
@@ -434,29 +447,33 @@ function CallConsent({ ask, question }) {
 // The shell's own part of a media.call: the owner's consent and the live
 // indicator. It sits over the app frame in the shell's DOM, so the app can
 // neither press, hide nor restyle it. Start or Allow is the only way a call
-// starts or a microphone, camera or screen turns on. End settles the app's
-// session with reason `owner`.
-export function CallIndicator({ call, appName }) {
+// starts or a device the owner has not allowed in this call turns on. In the
+// last minute before the time limit it counts down. End settles the app's
+// session with reason `owner`. While `covered` (the shell's drawer or one of
+// its own dialogs is over the app) the question is not shown at all.
+export function CallIndicator({ call, appName, covered = false }) {
   if (!call) return null
   const { ask } = call
-  const captured = callDeviceWords(call)
   const asked = ask ? callDeviceWords(ask) : []
   const who = appName || 'This app'
   const question = !ask ? null
     : ask.start ? `${who} wants to start a call${asked.length ? ` with your ${asked.join(', ')}` : ' to listen'}`
       : `${who} wants to turn on your ${asked.join(', ')}`
+  const shownAsk = ask && !covered
+  if (!call.live && !shownAsk) return null
   return (
-    <div className="canvas-call-indicator" role="status">
+    <div className="canvas-call-indicator" role="group" aria-label="Call">
       {call.live && (
         <div className="canvas-call-indicator__row">
           <span className="canvas-call-indicator__live" aria-hidden="true" />
-          <span className="canvas-call-indicator__label">
-            {captured.length ? `In a call: ${captured.join(', ')}` : 'In a call: listening'}
-          </span>
+          <span className="canvas-call-indicator__label" aria-live="polite">In a call: {callHeldWords(call)}</span>
+          {call.endsIn != null && (
+            <span className="canvas-call-indicator__ends">Ends in {callCountdown(call.endsIn)}</span>
+          )}
           <button type="button" className="canvas-call-indicator__end" onClick={call.end}>End</button>
         </div>
       )}
-      {ask && <CallConsent key={question} ask={ask} question={question} />}
+      {shownAsk && <CallConsent key={question} ask={ask} question={question} />}
     </div>
   )
 }
@@ -2230,7 +2247,9 @@ const AppCanvas = forwardRef(function AppCanvas({
           It comes before every shell dialog below, which share its layer, so
           app-steered video can never paint over them. */}
       <div className="canvas-call-layer" ref={callLayerRef} aria-hidden="true" />
-      <CallIndicator call={callIndicator} appName={appName} />
+      <CallIndicator call={callIndicator} appName={appName}
+        covered={Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
+          || covered || !swap.liveLoaded || intentHandoffPending)} />
       {pendingFileExport && visible && (
         <AppFileExportDialog appName={appName} themeColor={themeColor} request={pendingFileExport}
           onCancel={cancelFileExport}

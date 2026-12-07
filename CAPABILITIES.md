@@ -1171,20 +1171,29 @@ joinButton.onclick = async () => {
 the shell's own prompt, which sits over the top centre of the app frame in
 the shell's page, where the app can neither press, hide nor paint over it.
 `open` shows "<app> wants to start a call with your mic, camera" with
-**Start** and **Not now**; a `local` control that turns the microphone or
-camera on (unmuting included) and `screen {share: true}` show "<app> wants to
-turn on your …" with **Allow** and **Not now**. Requests made while a
-question is open join it; turning a device off again withdraws it. The
-buttons arm only after the question has been on screen about half a second,
-and a question that changes re-arms, so a prompt raised under the owner's
-pointer cannot catch a click meant for the app. Nothing reaches a device
-until the owner allows it. Not now, no answer within a minute, or the app
-being hidden refuses it: `open` fails with `denied` (or `aborted` when
-hidden), and a refused device raises a `denied` error event while the call
-carries on. Turning anything off never asks. While the call is live the same
-strip names what is captured (mic, camera, screen, or listening) with an
-**End** button; leave it clear. A call ends when the app is hidden or its
-frame is torn down, when the owner presses End, or after `max_call_minutes`.
+**Start** and **Not now**. Turning on a device the owner has not allowed in
+this call (a `local` control for the microphone or camera, or `screen
+{share: true}`) shows "<app> wants to turn on your …" with **Allow** and **Not
+now**. Each device is asked about once per call: after that the app mutes and
+unmutes it freely, a muted device stays open, sharing the screen again goes
+straight to the browser's picker, and a device that was unplugged or revoked
+is requested again from the browser alone. Requests made while a question is
+open join it as a new question, and turning a device off withdraws it. Start
+and Allow use the shell's answer guard: they wake only after the question has
+been seen, still and untouched for a moment, and a question that changes, or
+was hidden while the shell's drawer or one of its dialogs covered the app,
+waits again. Nothing reaches a device until the owner allows it. Not now, no
+answer within a minute, or the app being hidden refuses it: `open` fails with
+`denied` (or `aborted` when hidden), and a refused device raises a `denied`
+error event while the call carries on. After a refusal the app cannot ask
+again for 10 seconds, doubling with each further refusal up to five minutes
+and forgiven by the next Start or Allow; meanwhile `open` fails, and a device
+request raises an error event, with `retry_later`. Turning anything off never
+asks. While the call is live the same strip names what is held (mic on or
+muted, camera on or paused, screen shared, or listening) with an **End**
+button, and counts down the last minute before `max_call_minutes`; leave it
+clear. A call ends when the app is hidden or its frame is torn down, when the
+owner presses End, or at `max_call_minutes`.
 
 `audio` defaults to true and `video` to false; both false joins to listen,
 with no device prompt. A missing or refused camera continues audio-only
@@ -1199,17 +1208,17 @@ usable `ready` rejects with `denied` or `unavailable`. Up to 4 ICE servers with
 | `levels` | `{self, peers}`: 0–1 speaking levels about five times a second |
 | `local` | `{audio, video, screen}`: what this side sends |
 | `playback` | `{state}`: `running`, or `suspended` until `control('audio-resume')` from a gesture |
-| `error` | `{peer, code, message}`: non-fatal, such as `limit_exceeded`, `invalid_request`, or a refused device, screen or missing gesture (`denied`, `unavailable`) |
+| `error` | `{peer, code, message}`: non-fatal, such as `limit_exceeded`, `invalid_request` (including both sides passing the same `polite`), a refused or missing device or screen (`denied`, `unavailable`), or a request inside the Not now back-off (`retry_later`) |
 
 | Control | Value |
 |---|---|
-| `connect` | `{peer, polite}`. The two sides pass opposite `polite` values: the impolite side makes the offer, the polite side waits for it and answers. Connect a peer before relaying its signals |
+| `connect` | `{peer, polite}`. The two sides pass opposite `polite` values: the impolite side makes the offer, the polite side waits for it and answers (it sends a `waiting` signal, so two polite sides are reported to both instead of waiting forever). Connect a peer before relaying its signals |
 | `signal` | `{peer, data}` from a connected peer. A signal from a peer the app has not connected is dropped, offers included, so nobody receives media the app did not choose; a dropped offer raises `invalid_request`. Up to 32 candidates that arrive before their connection's description wait for it |
 | `disconnect` | `{peer}` |
 | `volume` | `{gains: {[peer]: 0..1}}`, kept for a peer whose audio has not arrived yet |
 | `tiles` | `{tiles: [{peer, x, y, width, height, radius?, mirror?, opacity?}]}`: replaces all tiles; `peer` may be `self`; at most `2 × (max_peers + 1)` tiles |
-| `local` | `{audio?, video?}`: mute, or ask the owner to unmute; once allowed, a device the call joined without, or one that was unplugged or revoked, is asked for then |
-| `screen` | `{share}`: `true` asks the owner, then opens the browser's picker from their Allow click (the Möbius tab itself is not offered); the screen replaces the camera until `false` or the browser's stop button |
+| `local` | `{audio?, video?}`: mute or unmute; a device not yet allowed in this call asks the owner first. A device the call joined without, or one that was unplugged or revoked, is then requested from the browser. A control that changes nothing raises no event |
+| `screen` | `{share}`: `true` asks the owner the first time in a call, then opens the browser's picker (the Möbius tab itself is not offered); the screen replaces the camera until `false` or the browser's stop button |
 | `audio-resume`, `finish` | resume audio output; end the call |
 
 The call settles with `{durationMs, reason}`, where `reason` is `finish` (the
