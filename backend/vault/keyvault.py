@@ -80,6 +80,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -238,6 +239,8 @@ MIN_LOCK_PASSWORD = 10
 MAX_LOCK_PASSWORD = 1024
 LOCK_KDF = {"name": "argon2id", "iterations": 8, "lanes": 4, "memory_kib": 128 * 1024}
 LOCK_INFO = b"mobius-vault-lock-v1"
+# Seals that need both halves of the hybrid lock (X25519 and ML-KEM-768).
+LOCK_HYBRID_INFO = b"mobius-vault-lock-v2-x25519-mlkem768"
 MAX_REASON = 300
 # The sites one ask may list, as stored: ten asks from one app stay small.
 MAX_ASK_SITES_BYTES = 8 * 1024
@@ -1695,17 +1698,44 @@ class KeyLocked(VaultError):
     super().__init__(423, f"{name} is locked. The owner unlocks it in Settings › Keys.")
 
 
+class LockKeys:
+  """The lock's private halves: X25519, and ML-KEM-768 once the lock is hybrid."""
+
+  def __init__(self, x25519: X25519PrivateKey, mlkem: MLKEM768PrivateKey) -> None:
+    self.x25519 = x25519
+    self.mlkem = mlkem
+
+  @classmethod
+  def generate(cls) -> "LockKeys":
+    return cls(X25519PrivateKey.generate(), MLKEM768PrivateKey.generate())
+
+  def raw(self) -> bytes:
+    return self.x25519.private_bytes_raw() + self.mlkem.private_bytes_raw()
+
+  @classmethod
+  def from_raw(cls, raw: bytes) -> "LockKeys":
+    return cls(X25519PrivateKey.from_private_bytes(raw[:32]), MLKEM768PrivateKey.from_seed_bytes(raw[32:]))
+
+
 class KeyLock:
   """The owner's vault password, and the lock it opens.
 
-  The lock is an X25519 key pair. Its public half is stored plainly, so any
-  trusted caller can lock a key or replace a locked key's value without the
-  password. Its private half is stored only wrapped under a key derived from
-  the password (Argon2id), so nothing on disk, and no one with the vault's
-  files or its master key, can open a locked key. The vault holds the
-  private half only while it opens what one unlock asks for, then drops it.
+  The lock is a hybrid key pair: X25519 and ML-KEM-768, so a value sealed to
+  it stays sealed unless both are broken, including by a future quantum
+  computer reading a copy of today's files. Its public halves are stored
+  plainly, so any trusted caller can lock a key or replace a locked key's
+  value without the password. Its private halves are stored only wrapped
+  under a key derived from the password (Argon2id), so nothing on disk, and
+  no one with the vault's files or its master key, can open a locked key.
+  The vault holds the private halves only while it opens what one unlock
+  asks for, then drops them.
 
-  Changing the password rewraps the same private half, so no locked key is
+  A lock made before the hybrid one has only X25519 (``version`` 1). The
+  first time its password is given, the lock gains an ML-KEM-768 half under
+  the same password, and the vault reseals what was locked with X25519 alone
+  (``Vault._reseal_to_hybrid``). Until then it seals as it always did.
+
+  Changing the password rewraps the same private halves, so no locked key is
   resealed. ``lock.json`` is absent until the owner sets a password.
   """
 
@@ -1720,32 +1750,58 @@ class KeyLock:
   def is_set(self) -> bool:
     return self._stored is not None
 
-  def _public(self) -> X25519PublicKey:
-    if self._stored is None:
+  @property
+  def is_hybrid(self) -> bool:
+    return self._stored is not None and "mlkem_public" in self._stored
+
+  def seal(self, value: bytes, bound_to: bytes) -> dict:
+    """``value`` sealed so only the password opens it."""
+    stored = self._stored
+    if stored is None:
       raise VaultError(409, "Set a vault password in Settings › Keys before locking a key.")
-    return X25519PublicKey.from_public_bytes(base64.b64decode(self._stored["public"]))
+    public = X25519PublicKey.from_public_bytes(base64.b64decode(stored["public"]))
+    public_bytes = public.public_bytes_raw()
+    ephemeral = X25519PrivateKey.generate()
+    ephemeral_bytes = ephemeral.public_key().public_bytes_raw()
+    shared = ephemeral.exchange(public)
+    sealed = {"locked": base64.b64encode(ephemeral_bytes).decode()}
+    if "mlkem_public" in stored:
+      kem_shared, kem = MLKEM768PublicKey.from_public_bytes(
+        base64.b64decode(stored["mlkem_public"])).encapsulate()
+      box = self._hybrid_box(shared, kem_shared, ephemeral_bytes, public_bytes, kem)
+      sealed["kem"] = base64.b64encode(kem).decode()
+    else:
+      box = self._box(shared, ephemeral_bytes, public_bytes)
+    nonce = secrets.token_bytes(12)
+    return {**sealed, "nonce": base64.b64encode(nonce).decode(),
+            "sealed": base64.b64encode(box.encrypt(nonce, value, bound_to)).decode()}
+
+  @staticmethod
+  def is_hybrid_seal(part: dict) -> bool:
+    return "kem" in part
 
   @staticmethod
   def _box(shared: bytes, ephemeral: bytes, public: bytes) -> AESGCM:
     return AESGCM(HKDF(hashes.SHA256(), 32, salt=None, info=LOCK_INFO + ephemeral + public).derive(shared))
 
-  def seal(self, value: bytes, bound_to: bytes) -> dict:
-    """``value`` sealed so only the password opens it."""
-    public = self._public()
-    ephemeral = X25519PrivateKey.generate()
-    ephemeral_bytes = ephemeral.public_key().public_bytes_raw()
-    nonce = secrets.token_bytes(12)
-    sealed = self._box(ephemeral.exchange(public), ephemeral_bytes, public.public_bytes_raw()).encrypt(
-      nonce, value, bound_to)
-    return {"locked": base64.b64encode(ephemeral_bytes).decode(),
-            "nonce": base64.b64encode(nonce).decode(), "sealed": base64.b64encode(sealed).decode()}
+  @staticmethod
+  def _hybrid_box(shared: bytes, kem_shared: bytes, ephemeral: bytes, public: bytes, kem: bytes) -> AESGCM:
+    # Both secrets feed one key, bound to the X25519 exchange it came from
+    # (ML-KEM binds its own ciphertext), as X-Wing combines them.
+    return AESGCM(HKDF(hashes.SHA256(), 32, salt=None,
+                       info=LOCK_HYBRID_INFO + ephemeral + public + kem).derive(kem_shared + shared))
 
   @classmethod
-  def open(cls, private: X25519PrivateKey, part: dict, bound_to: bytes) -> bytes:
+  def open(cls, private: LockKeys, part: dict, bound_to: bytes) -> bytes:
     try:
       ephemeral = base64.b64decode(part["locked"])
-      box = cls._box(private.exchange(X25519PublicKey.from_public_bytes(ephemeral)), ephemeral,
-                     private.public_key().public_bytes_raw())
+      shared = private.x25519.exchange(X25519PublicKey.from_public_bytes(ephemeral))
+      public = private.x25519.public_key().public_bytes_raw()
+      if cls.is_hybrid_seal(part):
+        kem = base64.b64decode(part["kem"])
+        box = cls._hybrid_box(shared, private.mlkem.decapsulate(kem), ephemeral, public, kem)
+      else:
+        box = cls._box(shared, ephemeral, public)
       return box.decrypt(base64.b64decode(part["nonce"]), base64.b64decode(part["sealed"]), bound_to)
     except (InvalidTag, binascii.Error, KeyError, TypeError, ValueError):
       raise VaultError(500, "This key can't be decrypted.")
@@ -1756,34 +1812,48 @@ class KeyLock:
                        lanes=kdf["lanes"], memory_cost=kdf["memory_kib"]).derive(password.encode())
     return AESGCM(derived)
 
-  def private_for(self, password) -> X25519PrivateKey:
-    """The lock's private half, or a refusal when ``password`` is not the vault password."""
+  def private_for(self, password) -> LockKeys:
+    """The lock's private halves, or a refusal when ``password`` is not the
+    vault password. A lock from before the hybrid one gains its ML-KEM half
+    here, wrapped under the same password."""
     if self._stored is None:
       raise VaultError(409, "No vault password is set.")
     if not isinstance(password, str) or not password:
       raise VaultError(400, "Give the vault password.")
-    stored = self._stored
     with self._deriving:
+      stored = self._stored
+      kek = self._kek(password[:MAX_LOCK_PASSWORD], stored["kdf"])
       try:
-        raw = self._kek(password[:MAX_LOCK_PASSWORD], stored["kdf"]).decrypt(
-          base64.b64decode(stored["nonce"]), base64.b64decode(stored["wrapped"]), LOCK_INFO)
+        raw = kek.decrypt(base64.b64decode(stored["nonce"]), base64.b64decode(stored["wrapped"]), LOCK_INFO)
       except InvalidTag:
         raise VaultError(403, "That isn't the vault password.")
-    return X25519PrivateKey.from_private_bytes(raw)
+      if "mlkem_public" in stored:
+        return LockKeys.from_raw(raw)
+      keys = LockKeys(X25519PrivateKey.from_private_bytes(raw), MLKEM768PrivateKey.generate())
+      # Same password, so the same derived key wraps both halves; a fresh nonce.
+      self._save(kek, stored["kdf"], keys)
+      return keys
 
-  def set_password(self, password, private: X25519PrivateKey | None) -> None:
+  def set_password(self, password, private: LockKeys | None) -> None:
     """Wrap ``private`` (a new lock when None) under ``password`` and save it."""
     if not isinstance(password, str) or len(password) < MIN_LOCK_PASSWORD:
       raise VaultError(400, f"Use a vault password of at least {MIN_LOCK_PASSWORD} characters.")
     if len(password) > MAX_LOCK_PASSWORD:
       raise VaultError(400, f"Use a vault password of at most {MAX_LOCK_PASSWORD} characters.")
-    private = private or X25519PrivateKey.generate()
+    private = private or LockKeys.generate()
     kdf = {**LOCK_KDF, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
-    nonce = secrets.token_bytes(12)
     with self._deriving:
-      wrapped = self._kek(password, kdf).encrypt(nonce, private.private_bytes_raw(), LOCK_INFO)
-    stored = {"version": 1, "kdf": kdf, "public": base64.b64encode(private.public_key().public_bytes_raw()).decode(),
-              "nonce": base64.b64encode(nonce).decode(), "wrapped": base64.b64encode(wrapped).decode()}
+      self._save(self._kek(password, kdf), kdf, private)
+
+  def _save(self, kek: AESGCM, kdf: dict, private: LockKeys) -> None:
+    """Write the lock: its public halves plainly, its private halves wrapped
+    under ``kek`` (with ``_deriving`` held)."""
+    nonce = secrets.token_bytes(12)
+    stored = {"version": 2, "kdf": kdf,
+              "public": base64.b64encode(private.x25519.public_key().public_bytes_raw()).decode(),
+              "mlkem_public": base64.b64encode(private.mlkem.public_key().public_bytes_raw()).decode(),
+              "nonce": base64.b64encode(nonce).decode(),
+              "wrapped": base64.b64encode(kek.encrypt(nonce, private.raw(), LOCK_INFO)).decode()}
     _atomic_write(self.path, json.dumps(stored, indent=1, sort_keys=True).encode())
     self._stored = stored
 
@@ -2119,7 +2189,7 @@ class Vault:
     if body.get("password") is not None:
       # The owner confirms a new key with the vault password (Settings); a
       # wrong one saves nothing. Checked before the store is held: it is slow.
-      self.lock.private_for(body["password"])
+      self._verified_lock(body["password"], actor=actor)
       open_unlock = True
     with self._lock:
       outer = self._fresh_seals is None
@@ -2470,7 +2540,7 @@ class Vault:
     """
     password, current = body.get("password"), body.get("current_password")
     if self.lock.is_set and current is not None:
-      self.lock.set_password(password, self.lock.private_for(current))
+      self.lock.set_password(password, self._verified_lock(current, actor=actor))
       outcome = "vault password changed"
     else:
       # Held so no key is locked under the old lock while it is replaced.
@@ -2487,13 +2557,53 @@ class Vault:
     """Whether ``password`` is the vault password, for ``purpose`` (audited),
     such as opening Settings › Keys."""
     try:
-      self.lock.private_for(password)
+      self._verified_lock(password, actor=actor)
     except VaultError as exc:
       if exc.status == 403:
         self.log_event("(vault)", actor, "denied", status=403, reason=f"wrong vault password ({purpose})")
       raise
     self.log_event("(vault)", actor, purpose)
     return {"ok": True}
+
+  def _verified_lock(self, password, *, actor: str) -> LockKeys:
+    """The lock's private halves for the vault password (slow: call it outside
+    the store's lock). Whatever is still locked with X25519 alone is resealed
+    to the hybrid lock while the password is at hand."""
+    private = self.lock.private_for(password)
+    self._reseal_to_hybrid(private, actor=actor)
+    return private
+
+  def _reseal_to_hybrid(self, private: LockKeys, *, actor: str) -> None:
+    """Reseal each locked part sealed before the lock was hybrid. A part that
+    no longer opens is left as it is: its key's own unlock reports it."""
+    if not self.lock.is_hybrid:
+      return
+    renamed: dict[str, dict[str, str]] = {}
+    with self._change():
+      for name, record in list(self._records.items()):
+        if not record.get("locked") or all(KeyLock.is_hybrid_seal(part)
+                                           for part in record["parts"] if part.get("locked")):
+          continue
+        try:
+          values = {part["nonce"]: KeyLock.open(private, part, self._sealed_for(name, part["name"])).decode()
+                    for part in record["parts"] if part.get("locked")}
+        except VaultError:
+          continue
+        parts, moves = [], {}
+        for part in record["parts"]:
+          if part.get("locked"):
+            resealed = self._seal_part(name, _part_meta(part, part), values[part["nonce"]], locked=True)
+            moves[part["nonce"]] = resealed["nonce"]
+            part = resealed
+          parts.append(part)
+        self._records[name] = {**record, "parts": parts}
+        renamed[name] = moves
+        self._audit_change(name, actor, "resealed", reason="quantum-resistant vault lock")
+    # Saved: an unlock that is running follows its values to their new seals.
+    for name, moves in renamed.items():
+      held = self._unlocked.get(name)
+      if held is not None:
+        held["values"] = {moves.get(nonce, nonce): value for nonce, value in held["values"].items()}
 
   def _unlocked_until(self, name: str, record: dict) -> str | None:
     """When a locked key locks again, while every locked part is unlocked."""
@@ -2516,7 +2626,7 @@ class Vault:
         raise VaultError(409, f"{name} isn't locked.")
     try:
       # Slow on purpose, so outside the store's lock.
-      private = self.lock.private_for(password)
+      private = self._verified_lock(password, actor=actor)
     except VaultError as exc:
       if exc.status == 403:
         self.log_event(name, actor, "denied", status=403, reason="wrong vault password")
@@ -2777,7 +2887,7 @@ class Vault:
       # one added in Settings. Checked before the store is held (it is slow).
       if not body.get("password"):
         raise VaultError(403, "Enter your vault password to save a new key.")
-      self.lock.private_for(body["password"])
+      self._verified_lock(body["password"], actor=actor)
       confirmed = True
     else:
       confirmed = False
