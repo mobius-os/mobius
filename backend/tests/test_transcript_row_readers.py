@@ -1,7 +1,5 @@
 """Materialized row reads retain legacy coordinates without loading full bodies."""
 
-import pytest
-
 from app import chat_writer, transcript_rows
 from app.chat_transcript import materialized_messages
 from app.routes.chats import _chat_detail_window

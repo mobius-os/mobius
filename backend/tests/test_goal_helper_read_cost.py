@@ -1,17 +1,14 @@
 """Goal trees preserve helper truth without one latest-run read per node."""
 
 from contextlib import contextmanager
-import json
 from datetime import datetime, timedelta
 
 from app.chat_writer import create_chat
 from app.transcript_rows import replace_all
 import pytest
-from sqlalchemy import create_engine, event, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import event
 
 from app import delegations, goal_plans, models, transcript_rows
-from app.database import Base
 from app.database import SessionLocal
 from tests.goal_fixtures import goal_run
 
