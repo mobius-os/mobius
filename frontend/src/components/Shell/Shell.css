@@ -311,7 +311,57 @@
 /* Full standalone look: hide the nav drawer/sidebar too while the bar is
    hidden (either mode), so the app owns the entire viewport with no Möbius
    chrome. The floating exit restores everything. */
-.shell--barhidden #navigation-drawer { display: none !important; }
+.shell--barhidden:not(.shell--compact-menu) #navigation-drawer { display: none !important; }
+
+/* In a compact app, the toolbar gives back its row but keeps the very same
+   drawer toggle (including its focus target and history-backed behavior).
+   The opting-in app owns the rest of the 52px row and leaves this slot clear. */
+.shell--compact-menu {
+  --drawer-top-offset: 52px;
+}
+
+.shell--compact-menu .shell__bar {
+  overflow: visible;
+}
+
+.shell--compact-menu .shell__bar > .shell__brand {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  top: calc(100% + 4px);
+  left: max(8px, env(safe-area-inset-left, 0px));
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.shell--compact-menu .shell__bar > .shell__sr-only {
+  display: block;
+}
+
+/* With navigation open, the slot becomes the ordinary Möbius header: a full
+   strip with the logo and wordmark above the drawer, as on every other page.
+   The logo keeps its place, so only the wordmark and strip appear. */
+.shell--compact-menu-open .shell__bar::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: var(--drawer-top-offset);
+  z-index: -1;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.shell--compact-menu-open .shell__bar > .shell__brand {
+  display: flex;
+  width: auto;
+  padding: 0 8px;
+  background: transparent;
+}
 
 /* Floating exit affordance, provided by the SHELL (never the app) so
    immersive mode can't trap the user — with the bar hidden this is the
