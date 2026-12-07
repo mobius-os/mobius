@@ -3,33 +3,28 @@
 #
 #   scripts/test-transcript-rollback.sh <previous-image> <candidate-image>
 #
-# The candidate keeps chats.messages as an exact mirror of its message rows,
-# so an earlier release may run on the same database at any time. Each round
-# rolls back to one of the two earlier releases an owner can return to:
+# The candidate (release 2) drops chats.messages, the whole-transcript copy the
+# previous release kept as a mirror of its message rows. The previous release,
+# the newest published one, stores rows itself and must keep working on the
+# candidate's database, so an owner can roll back to it at any time. (The
+# release before message rows refuses that database by its own schema check;
+# scripts/test-transcript-previous-code.py proves that, and the candidate's
+# refusal of a database that still holds an unconverted chat, without Docker.)
 #
-#   round 1, across the conversion: the conversion's parent, the newest
-#     release without message rows (named after the <previous-image>
-#     repository). It reads and writes chats.messages only.
-#   round 2, the release owners ran last: <previous-image>, the newest
-#     published release, which stores rows itself and writes through them.
-#
-# Each container gets a fresh /data (its own baked code) and shares only
-# /data/db, so every step reads and writes with that release's own code
+# Each container gets a fresh /data and shares only /data/db, so every step
+# reads and writes with that release's own code
 # (scripts/transcript_rollback_probe.py runs inside it).
 #
-# 1. the conversion's parent seeds typed, bulk, damaged and tombstoned chats.
-# 2. candidate: ready at once; converts in the background; every transcript is
-#    exact, the damaged bytes are kept; then writes through writer commands.
-# 3. the round's release reads every chat exactly as the candidate left it,
-#    then writes.
-# 4. before the candidate returns, exactly the chats a release without rows
-#    changed or created lack a conversion marker (none for a release with
-#    rows), and its purge left nothing; the candidate re-converts them.
-# 5. the candidate returns after both rounds and nothing is lost.
+# 1. the previous release seeds typed, bulk, damaged and tombstoned chats, then
+#    converts the damaged one: every chat is converted, as the candidate requires.
+# 2. candidate: ready; the column, its markers and its old search index are
+#    gone; every transcript is exact; then it writes through writer commands.
+# 3. the previous release reads every chat exactly as the candidate left it,
+#    then writes (an append, a new chat, a rename, a purge) leaving nothing behind.
+# 4. the candidate returns and nothing is lost.
 #
-# Transcripts are compared as canonical JSON text, and every converted chat's
-# legacy bytes must equal '[' + ', '.join(row bodies) + ']' exactly.
-# Waits poll observable state; the CI job's timeout is the only bound.
+# Transcripts are compared as canonical JSON text. Waits poll observable
+# state; the CI job's timeout is the only bound.
 
 set -euo pipefail
 
@@ -128,62 +123,47 @@ PY
 
 docker volume create "$db_volume" >/dev/null
 
-conversion=$(git -C "$ROOT" log --first-parent --diff-filter=A --format=%H -- backend/app/transcript_rows.py | tail -1)
-[ -n "$conversion" ] || fail "cannot find the release that introduced message rows"
-BEFORE_ROWS="${LATEST%%:*}:sha-$(git -C "$ROOT" rev-parse "$conversion^")"
-docker pull -q "$BEFORE_ROWS" >/dev/null || fail "cannot pull $BEFORE_ROWS"
-
-echo "1. the release before message rows ($BEFORE_ROWS) seeds history"
-start "$BEFORE_ROWS"
+echo "1. the previous release ($LATEST) seeds history and converts every chat"
+start "$LATEST"
 probe seed >/dev/null
+probe convert >/dev/null
+converge
 probe dump > "$work/seeded.json"
 docker stop "$name" >/dev/null
 
-for round in 1 2; do
-  if [ "$round" = 1 ]; then previous=$BEFORE_ROWS; else previous=$LATEST; fi
-  echo "2.$round candidate converts and writes"
-  start "$CANDIDATE"
-  converge
-  probe dump > "$work/converted.json"
-  python3 - "$work/seeded.json" "$work/converted.json" <<'PY' || fail "conversion changed a transcript"
-import json, sys
-seeded, converted = (json.load(open(p)) for p in sys.argv[1:])
-placeholder = converted.pop("damaged")["messages"]
-seeded.pop("damaged")
-assert placeholder and placeholder[0].get("transcript_damage") is True, placeholder
-text = lambda d: {k: json.dumps(v, sort_keys=True) for k, v in d.items()}
-seeded, converted = text(seeded), text(converted)
-assert seeded == converted, sorted(k for k in seeded if seeded[k] != converted.get(k))[:5]
-PY
-  [ "$(probe mirror-exact)" = '{"differ": []}' ] || fail "a converted chat's legacy bytes are not its rows"
-  probe write-new >/dev/null
-  [ "$(probe mirror-exact)" = '{"differ": []}' ] || fail "a mirror after candidate writes is not byte-exact"
-  probe dump > "$work/candidate.json"
-  docker stop "$name" >/dev/null
-
-  echo "3.$round $previous reads everything and writes"
-  start "$previous"
-  probe dump > "$work/previous-view.json"
-  same "previous release sees the candidate's transcripts" "$work/candidate.json" "$work/previous-view.json"
-  wrote=$(probe write-old)
-  probe dump > "$work/seeded.json"
-  docker stop "$name" >/dev/null
-
-  echo "4.$round only the changes of a release without rows are marked"
-  marks=$(offline_probe "$CANDIDATE" unconverted)
-  python3 - "$marks" "$wrote" <<'PY' || fail "the previous release's changes were not detected exactly: $marks (expected per $wrote)"
-import json, sys
-state = json.loads(sys.argv[1])
-expected = json.loads(sys.argv[2])["expect_unconverted"]
-assert state["unconverted"] == expected, state["unconverted"]
-assert set(state["purged_leftovers"].values()) == {0}, state["purged_leftovers"]
-PY
-done
-
-echo "5. the candidate returns and nothing is lost"
+echo "2. candidate migrates, keeps every transcript and writes"
 start "$CANDIDATE"
-converge
+probe schema > "$work/schema.json"
+python3 - "$work/schema.json" <<'PY' || fail "the candidate did not drop the whole-transcript copy: $(cat "$work/schema.json")"
+import json, sys
+schema = json.load(open(sys.argv[1]))
+assert schema["legacy_column"] is False, schema
+assert not {"chat_transcript_state", "chat_search_docs", "chat_search_state", "chat_search_fts"} & set(schema["tables"]), schema
+assert "chats_messages_written" not in schema["triggers"], schema
+PY
+probe dump > "$work/migrated.json"
+same "the candidate keeps every transcript" "$work/seeded.json" "$work/migrated.json"
+probe write-new >/dev/null
+probe dump > "$work/candidate.json"
+docker stop "$name" >/dev/null
+
+echo "3. $LATEST reads everything and writes"
+start "$LATEST"
+probe dump > "$work/previous-view.json"
+same "the previous release sees the candidate's transcripts" "$work/candidate.json" "$work/previous-view.json"
+wrote=$(probe write-old)
+probe dump > "$work/previous-wrote.json"
+docker stop "$name" >/dev/null
+leftovers=$(offline_probe "$CANDIDATE" unconverted)
+python3 - "$leftovers" "$wrote" <<'PY' || fail "the previous release's purge left rows behind: $leftovers"
+import json, sys
+state, wrote = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert set(state["purged_leftovers"].values()) == {0}, state["purged_leftovers"]
+assert wrote["expect_unconverted"] == [], wrote
+PY
+
+echo "4. the candidate returns and nothing is lost"
+start "$CANDIDATE"
 probe dump > "$work/final.json"
-[ "$(probe mirror-exact)" = '{"differ": []}' ] || fail "a re-converted chat's legacy bytes are not its rows"
-same "the candidate re-converted the previous release's writes" "$work/seeded.json" "$work/final.json"
+same "the candidate reads what the previous release left" "$work/previous-wrote.json" "$work/final.json"
 echo "transcript rollback: ok"
