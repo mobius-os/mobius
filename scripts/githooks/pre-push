@@ -299,7 +299,7 @@ if changed_match '^frontend/'; then
     : # The missing-support failure above already owns the diagnostic.
   elif [ "$MOBIUS_FRONTEND_STATUS" = "ready" ]; then
     warn "running frontend-unit…"
-    if bash "$FRONTEND_RUNNER" test >"$PP_TMP/fe" 2>&1; then
+    if MOBIUS_HEAVY_TEST_WAIT=900 bash "$FRONTEND_RUNNER" test >"$PP_TMP/fe" 2>&1; then
       ok "frontend-unit passed"
     else
       err "frontend-unit FAILED:"; tail -n 30 "$PP_TMP/fe" | sed 's/^/    /' >&2; fail_check frontend-unit
@@ -341,11 +341,11 @@ if backend_needs_pytest && [ "$RUN_FULL_BACKEND" -eq 0 ]; then
 elif backend_needs_pytest; then
   warn "running backend pytest (full suite currently ~10m)…"
   # Invoke the MAIN checkout's canonical runner so an older linked worktree
-  # cannot revive an older launcher. Opt into its best-effort full-suite lock
-  # because concurrent pre-push suites only add resource contention.
+  # cannot revive an older launcher. A push waits its turn for the heavy-run
+  # lock instead of being refused while another suite runs.
   backend_status=0
   (cd "$ROOT" \
-    && MOBIUS_PYTEST_SERIALIZE=1 \
+    && MOBIUS_HEAVY_TEST_WAIT=900 \
        "$MAIN/scripts/wt-pytest.sh" -q >"$PP_TMP/be" 2>&1) \
     || backend_status=$?
   case "$backend_status" in
