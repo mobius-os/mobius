@@ -129,7 +129,7 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
     revealComposerCaret(view)
     // The keyboard opening or closing, an attachment, or a split pane resizes
     // the box under the caret. Keep the caret in view when the owner was at
-    // it; a scroll they made away from it to read earlier text is respected.
+    // it; a scroll they made away from it, up or down, to read is respected.
     let boxHeight = view.scrollDOM.clientHeight
     let lastScrollTop = view.scrollDOM.scrollTop
     const caretIsVisible = () => {
@@ -140,10 +140,13 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
     }
     const onScroll = () => {
       const scroller = view.scrollDOM
-      // Resize can move the viewport without reader input. But an upward
-      // scroll and a resize can arrive in the same frame; do not discard that
-      // scroll merely because the box height changed too.
-      if (scroller.clientHeight === boxHeight || scroller.scrollTop < lastScrollTop - 1) {
+      // Resize can move the viewport without reader input, but a reader scroll
+      // and a resize can land in the same frame. A resize only clamps the
+      // scroller up as the box grows and never moves it on its own while the
+      // box shrinks, so treat any move past the 1px tolerance as the reader's
+      // whether they scrolled up to earlier text or down past the caret. The
+      // caret-visibility check below then keeps following only when it holds.
+      if (scroller.clientHeight === boxHeight || Math.abs(scroller.scrollTop - lastScrollTop) > 1) {
         followCaretRef.current = caretIsVisible()
       }
       lastScrollTop = scroller.scrollTop
@@ -154,8 +157,10 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
         syncComposerTallState(view.contentDOM, view.dom.offsetHeight)
         const height = view.scrollDOM.clientHeight
         // ResizeObserver may run before the queued scroll event. Check the
-        // position here as well so a deliberate same-frame scroll wins.
-        if (view.scrollDOM.scrollTop < lastScrollTop - 1 && !caretIsVisible()) {
+        // position here as well so a deliberate same-frame scroll in either
+        // direction wins; a grow that merely clamps the scroller leaves the
+        // caret in view, so that guard keeps the follow.
+        if (Math.abs(view.scrollDOM.scrollTop - lastScrollTop) > 1 && !caretIsVisible()) {
           followCaretRef.current = false
         }
         if (height === boxHeight && !followCaretRef.current) return

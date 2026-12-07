@@ -381,6 +381,28 @@ test('the caret at the end stays in view when the box shrinks or a draft is rest
   expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
 })
 
+test('a reader scroll down past a near-top caret survives a same-frame shrink', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  await page.keyboard.insertText('One line of a long draft.\n'.repeat(100))
+  // Put the caret on the first line; it is revealed at the top of the box.
+  await page.locator('.chat__markdown-input .cm-content').evaluate(element => element.blur())
+  await select(page, 0)
+  const scroller = page.locator('.chat__markdown-input .cm-scroller')
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeLessThan(10)
+  const height = await scroller.evaluate(element => element.clientHeight)
+  // The reader scrolls down past that caret to reread later lines while the
+  // keyboard opens, both before the browser delivers scroll/resize callbacks.
+  await page.evaluate(() => {
+    document.querySelector('.cm-scroller').scrollTop = 450
+    document.querySelector('.chat').style.setProperty('--composer-room', '300px')
+  })
+  await expect.poll(() => scroller.evaluate(element => element.clientHeight)).not.toBe(height)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  // The resize must not yank the reader back up to the caret at the top.
+  expect(await scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+})
+
 test('a caret placed far from the lines in view is scrolled into view', async ({ page }) => {
   await page.setViewportSize({ width: 412, height: 915 })
   await open(page)
