@@ -234,8 +234,10 @@
   flex-direction: column;
   gap: 6px;
   box-sizing: border-box;
-  width: max-content;
-  max-width: calc(100% - 16px);
+  /* A fixed width, not the content's: mute toggles and the countdown change
+     the live row's text, and a pending question below it must not move, or
+     its answer guard would start its wait again. */
+  width: min(380px, calc(100% - 16px));
   padding: 4px;
   border-radius: 18px;
   background: rgba(0, 0, 0, 0.82);

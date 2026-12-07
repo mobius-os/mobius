@@ -386,7 +386,9 @@ function startCall(request, channel, env) {
       for (const kind of Object.keys(kinds)) allowed[kind] ||= kinds[kind]
       ask.allow(kinds)
     } else {
-      env.refusals.note(now())
+      // Only the owner's own Not now backs the app off. A question that went
+      // unanswered may simply have been hidden under the shell's drawer.
+      if (why !== 'timeout') env.refusals.note(now())
       ask.deny(kinds, why)
     }
     showIndicator()
@@ -715,6 +717,7 @@ function startCall(request, channel, env) {
 
   function releaseAudio(audio) {
     if (!audio) return
+    audio.track.onmute = audio.track.onunmute = audio.track.onended = null
     disconnect(audio.source, audio.analyser, audio.gain)
     if (audio.sink) audio.sink.srcObject = null
   }
@@ -805,8 +808,20 @@ function startCall(request, channel, env) {
   // A `waiting` reaching a polite side that has no offer yet means both sides
   // passed `polite: true`. Each side reports it once and answers in kind, so
   // the other side learns of it even if its own `waiting` arrived too early.
+  //
+  // On the impolite side it means the polite side has only now connected, so
+  // an offer sent earlier may have been dropped as coming from a stranger.
+  // Until an answer arrives, the offer is sent again; by now it also carries
+  // the candidates gathered so far.
   function noteWaiting(peer) {
-    if (!peer.polite || peer.described || peer.collided) return
+    if (!peer.polite) {
+      const offer = peer.pc.localDescription
+      if (!peer.described && offer?.type === 'offer') {
+        channel.event('signal', { peer: peer.id, data: { description: { type: offer.type, sdp: offer.sdp } } })
+      }
+      return
+    }
+    if (peer.described || peer.collided) return
     peer.collided = true
     report(peer.id, invalid('Both sides of a call connection passed `polite: true`; one side must pass `polite: false`.'))
     channel.event('signal', { peer: peer.id, data: { waiting: true } })

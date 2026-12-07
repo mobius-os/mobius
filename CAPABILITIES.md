@@ -1157,12 +1157,15 @@ finished. Raising either asks the owner again.
 
 ```js
 joinButton.onclick = async () => {
-  // Resolves once the owner presses Start on the shell's own prompt.
+  // Returns at once; `ready` resolves after the owner presses Start on the
+  // shell's own prompt and the devices arrive.
   const call = caps.open('media.call', { audio: true, video: true, iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] })
+  // Connect before relaying: a peer's signals are dropped until it is
+  // connected. Controls sent before `ready` wait for it, in order.
+  call.control('connect', { peer: 'p7', polite: myId > 'p7' })
   call.on('signal', ({ peer, data }) => send(peer, data)) // deliver unchanged
   onMessage((peer, data) => call.control('signal', { peer, data }))
   await call.ready // { audio, video, playback, audioError?, videoError? }
-  call.control('connect', { peer: 'p7', polite: myId > 'p7' })
   call.control('tiles', { tiles: [{ peer: 'p7', x: 40, y: 60, width: 96, height: 72 }] })
 }
 ```
@@ -1185,8 +1188,8 @@ was hidden while the shell's drawer or one of its dialogs covered the app,
 waits again. Nothing reaches a device until the owner allows it. Not now, no
 answer within a minute, or the app being hidden refuses it: `open` fails with
 `denied` (or `aborted` when hidden), and a refused device raises a `denied`
-error event while the call carries on. After a refusal the app cannot ask
-again for 10 seconds, doubling with each further refusal up to five minutes
+error event while the call carries on. After the owner's Not now the app
+cannot ask again for 10 seconds, doubling with each further one up to five minutes
 and forgiven by the next Start or Allow; meanwhile `open` fails, and a device
 request raises an error event, with `retry_later`. Turning anything off never
 asks. While the call is live the same strip names what is held (mic on or
@@ -1212,7 +1215,7 @@ usable `ready` rejects with `denied` or `unavailable`. Up to 4 ICE servers with
 
 | Control | Value |
 |---|---|
-| `connect` | `{peer, polite}`. The two sides pass opposite `polite` values: the impolite side makes the offer, the polite side waits for it and answers (it sends a `waiting` signal, so two polite sides are reported to both instead of waiting forever). Connect a peer before relaying its signals |
+| `connect` | `{peer, polite}`. The two sides pass opposite `polite` values: the impolite side makes the offer, the polite side waits for it and answers (it sends a `waiting` signal: an impolite side that has no answer yet sends its offer again, in case the first arrived before this side connected, and two polite sides are reported to both instead of waiting forever). Connect a peer before relaying its signals |
 | `signal` | `{peer, data}` from a connected peer. A signal from a peer the app has not connected is dropped, offers included, so nobody receives media the app did not choose; a dropped offer raises `invalid_request`. Up to 32 candidates that arrive before their connection's description wait for it |
 | `disconnect` | `{peer}` |
 | `volume` | `{gains: {[peer]: 0..1}}`, kept for a peer whose audio has not arrived yet |

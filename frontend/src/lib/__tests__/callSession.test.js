@@ -504,6 +504,30 @@ test('the impolite side offers, the polite side answers, and media flows both wa
   assertAppSawOnlyJson(bob)
 })
 
+test('an offer that arrived before the polite side connected is sent again, so the call still connects', async () => {
+  const rtc = fakeRtc()
+  const aliceEnv = environment({ rtc })
+  const bobEnv = environment({ rtc })
+  const alice = openCall(aliceEnv, { audio: true, video: true })
+  const bob = openCall(bobEnv, { audio: true, video: true })
+  await alice.ready
+  await bob.ready
+  relay(alice, 'alice', bob, 'bob')
+  relay(bob, 'bob', alice, 'alice')
+  alice.control('connect', { peer: 'bob', polite: false })
+  await settle()
+  // Bob's app had not connected Alice yet, so her offer was dropped.
+  assert.equal(bob.events('error').at(-1)?.code, 'invalid_request')
+  assert.equal(rtc.instances.length, 1)
+  assert.equal(rtc.instances[0].offers, 1)
+
+  bob.control('connect', { peer: 'alice', polite: true })
+  await settle()
+  assert.deepEqual(lastPeer(alice), { peer: 'bob', state: 'connected', audio: true, video: true, screen: false })
+  assert.deepEqual(lastPeer(bob), { peer: 'alice', state: 'connected', audio: true, video: true, screen: false })
+  assert.equal(rtc.instances[0].offers, 1, 'the same offer was resent, not renegotiated')
+})
+
 test('two polite sides are reported instead of both waiting forever', async () => {
   const rtc = fakeRtc()
   const a = openCall(environment({ rtc }))
@@ -734,7 +758,10 @@ test('a description with extra audio or video sections is refused, and a replace
   // Should a browser ever swap the audio receiver, the old graph is released, so
   // one volume still governs everything this person plays.
   const oldGain = bobEnv.contexts[0].nodes.find((node) => node.gain)
+  const oldTrack = bobPc.transceivers[0].receiver.track
+  assert.equal(typeof oldTrack.onmute, 'function')
   bobPc.ontrack({ track: new FakeTrack('audio', { remote: true }) })
+  assert.deepEqual([oldTrack.onmute, oldTrack.onunmute, oldTrack.onended], [null, null, null], 'the old track is let go')
   bob.control('volume', { gains: { alice: 0 } })
   assert.ok(oldGain.disconnected)
   const live = bobEnv.contexts[0].nodes.filter((node) => node.gain && !node.disconnected)
@@ -881,8 +908,13 @@ test('after Not now the app must wait before asking again, longer each time', as
   assert.throws(() => openCall(env, { audio: true }, undefined, { start: false }), (error) => error.code === 'retry_later')
   assert.equal(env.indicator, null)
   env.advance(10_000)
+  // No answer is not a Not now (the prompt may have been hidden under the
+  // shell's drawer): the call is refused, but the app may ask again at once.
+  const unanswered = openCall(env, { audio: true }, undefined, { start: false })
+  env.elapse(60_000)
+  assert.equal(unanswered.log.find(([kind]) => kind === 'failure')?.[1].code, 'denied')
   openCall(env, { audio: true }, undefined, { start: false })
-  env.elapse(60_000) // no answer counts as Not now: the wait doubles
+  env.answer(false) // a second Not now: the wait doubles
   env.advance(19_999)
   assert.throws(() => openCall(env, { audio: true }, undefined, { start: false }), (error) => error.code === 'retry_later')
   env.advance(1)
