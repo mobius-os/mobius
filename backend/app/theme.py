@@ -1370,7 +1370,10 @@ def _ensure_core_vars(css: str) -> str:
   `bg` metadata matches a background set outside a plain :root -- it is a
   pre-paint hint only; the appliers read the background from the cascade.
   """
-  owner = _GENERATED_BLOCK_RE.sub("", css)
+  # This is the boundary between saved stylesheet bytes and the Unicode CSS
+  # inserted into a <style> element. A disk signature is never CSS content;
+  # only the byte-zero FEFF is omitted, never an interior one.
+  owner = _GENERATED_BLOCK_RE.sub("", css.removeprefix("\ufeff"))
   defaults = theme_defaults_for_css(owner)
   lines = "\n".join(f"  {name}: {defaults[name]};" for name in sorted(defaults))
   block = (f"/* {INJECTED_DEFAULTS_MARKER} */\n@layer {DEFAULTS_LAYER} {{\n"
@@ -1378,15 +1381,8 @@ def _ensure_core_vars(css: str) -> str:
   lead = _leading_statements(_parse_css(owner)[0])
   prelude_end = lead[-1].end if lead else 0
   charset_end = lead[0].end if lead and lead[0].head[:8].lower() == "@charset" else 0
-  # Parse with the signature in place so source spans stay valid, then drop
-  # only that first character from the effective Unicode CSS. The client
-  # assigns this string to style.textContent; unlike a stylesheet resource,
-  # its leading FEFF is not decoded as a byte-order signature by Chromium.
-  # Disk bytes and interior FEFF remain untouched.
-  prefix_end = max(charset_end, 1 if owner.startswith("\ufeff") else 0)
-  effective = (owner[:prefix_end] + f"@layer {DEFAULTS_LAYER};\n" + owner[prefix_end:prelude_end]
-               + block + owner[max(prelude_end, prefix_end):])
-  return effective.removeprefix("\ufeff")
+  return (owner[:charset_end] + f"@layer {DEFAULTS_LAYER};\n" + owner[charset_end:prelude_end]
+          + block + owner[prelude_end:])
 
 
 def _theme_bg(effective_css: str) -> str:
@@ -1460,7 +1456,12 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
   them; the generated block paints them, so a later base edit re-derives
   the roles.
   """
-  owner = _GENERATED_BLOCK_RE.sub("", css)
+  # A UTF-8 signature belongs to the saved file, not to its first selector.
+  # Keep it outside the rewrite: with no plain :root the rewrite inserts a
+  # new rule first, and moving the signature to the old first rule would make
+  # it an interior FEFF (and leave the new file without a signature).
+  signature = "\ufeff" if css.startswith("\ufeff") else ""
+  owner = _GENERATED_BLOCK_RE.sub("", css[len(signature):])
   nodes, exact = _parse_css(owner)
   if not exact:
     raise UnreadableThemeCss(
@@ -1517,7 +1518,7 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
     lines.append(f"  {source}" + ("" if node.body is not None or source.endswith(";") else ";"))
   rebuilt = f":root {{\n  /* Colors - {new_mode} theme */\n" + "\n".join(lines) + "\n}"
   prelude = owner[:prelude_end].strip()
-  return "\n\n".join(part for part in (prelude, before, rebuilt, after) if part) + "\n"
+  return signature + "\n\n".join(part for part in (prelude, before, rebuilt, after) if part) + "\n"
 
 
 def _other_mode(mode: str) -> str:

@@ -1326,6 +1326,71 @@ def test_bom_migration_serves_owner_accent_and_toggle_in_chromium(tmp_path, monk
   assert computed()["bg"] == "#000000"
 
 
+def test_rootless_signed_theme_preview_save_reload_restart_and_chromium(tmp_path, monkeypatch):
+  """The disk signature is not a selector prefix or an interior CSS token."""
+  import json
+  import shutil
+  import subprocess
+  import types
+
+  from app import theme
+
+  chromium = os.environ.get("CHROMIUM_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
+  if not chromium:
+    pytest.skip("Chromium unavailable (set CHROMIUM_BIN)")
+  shared = tmp_path / "shared"
+  shared.mkdir()
+  path = shared / "theme.css"
+  source = "\ufeff.badge { color: #123456; content: '\ufeff'; }\n"
+  path.write_bytes(source.encode())
+  seconds = iter((1000, 1001))
+  monkeypatch.setattr(theme, "time", types.SimpleNamespace(time=lambda: next(seconds)))
+
+  def computed(css):
+    assert not css.startswith("\ufeff") and css.count("\ufeff") == 1
+    page = tmp_path / "rootless.html"
+    page.write_text(
+      "<!doctype html><meta charset=utf-8><body>"
+      "<span class=badge>badge</span><script>document.addEventListener('DOMContentLoaded',()=>{"
+      "const style=document.createElement('style');"
+      f"style.textContent={json.dumps(css)};document.head.append(style);"
+      "const root=getComputedStyle(document.documentElement);"
+      "const badge=getComputedStyle(document.querySelector('.badge'));"
+      "document.body.textContent=JSON.stringify({"
+      "bg:root.getPropertyValue('--bg').trim(),"
+      "text:root.getPropertyValue('--text').trim(),"
+      "accent:root.getPropertyValue('--accent').trim(),"
+      "badge:badge.color})"
+      "})</script>", encoding="utf-8")
+    result = subprocess.run(
+      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
+       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
+      capture_output=True, text=True, timeout=30, check=True)
+    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
+    assert match, result.stdout
+    return json.loads(match.group(1))
+
+  data_dir = str(tmp_path)
+  dark = computed(theme.load_effective_theme(data_dir).css)
+  assert dark == {"bg": "#000000", "text": "#f5f5f5", "accent": "#8b6cf7",
+                  "badge": "rgb(18, 52, 86)"}
+  preview = theme.theme_with_toggle(data_dir)["toggle"]
+  assert preview["mode"] == "light"
+  light = computed(preview["css"])
+  assert light == {"bg": "#ffffff", "text": "#1c1b1a", "accent": "#8b6cf7",
+                   "badge": "rgb(18, 52, 86)"}
+  for mode, expected in (("light", light), ("dark", dark)):
+    assert theme.set_theme_mode(data_dir, mode)
+    saved = path.read_bytes()
+    assert saved.startswith(b"\xef\xbb\xbf") and saved.count(b"\xef\xbb\xbf") == 2
+    assert saved.decode().count("\ufeff") == 2
+    assert computed(theme.load_effective_theme(data_dir).css) == expected
+    theme._EFFECTIVE_THEME_MEMO.clear()  # process restart with the saved file
+    assert computed(theme.load_effective_theme(data_dir).css) == expected
+  assert (shared / "theme.css.bak-1000").read_bytes() == source.encode()
+  assert (shared / "theme.css.bak-1001").read_bytes().startswith(b"\xef\xbb\xbf")
+
+
 def test_interior_feff_is_not_treated_as_a_file_signature(tmp_path):
   from app.theme import migrate_retired_default_palette
 
