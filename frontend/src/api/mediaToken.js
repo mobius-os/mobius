@@ -24,6 +24,9 @@ import { closeAuthWindow, navigateAuthWindow } from '../utils/authWindow.js'
 // and the window between fetch and use).
 const _CACHE_MS = 10 * 60 * 1000
 const _cache = new Map()
+// Per-chat token request in flight: { authKey, promise }, so callers that ask
+// at once (a link press and its click) share one request.
+const _pending = new Map()
 
 function pruneExpiredMediaTokens(now) {
   for (const [chatId, entry] of _cache) {
@@ -51,6 +54,16 @@ export async function mediaTokenParam(chatId) {
   }
   // Never retain media authority from a previous embedded auth session.
   if (cached) _cache.delete(chatId)
+  const pending = _pending.get(chatId)
+  if (pending && pending.authKey === authKey) return pending.promise
+  const promise = mintMediaToken(chatId, authKey).finally(() => {
+    if (_pending.get(chatId)?.promise === promise) _pending.delete(chatId)
+  })
+  _pending.set(chatId, { authKey, promise })
+  return promise
+}
+
+async function mintMediaToken(chatId, authKey) {
   try {
     const res = await apiFetch(`${chatPath(chatId)}/media-token`, { method: 'POST' })
     if (!res.ok) return ''
@@ -88,7 +101,7 @@ export async function buildMediaUrl(path, chatId) {
  * @param {string} chatId
  * @returns {string}
  */
-export function cachedMediaTokenParam(chatId) {
+function cachedMediaTokenParam(chatId) {
   const cached = _cache.get(chatId)
   if (!cached || cached.expiresAt <= Date.now()) return ''
   if (cached.authKey !== getAuthSessionCacheKey()) return ''
@@ -162,4 +175,5 @@ export async function followFreshMediaLink(event, chatId, hrefFor, { download } 
  */
 export function clearMediaTokenCache() {
   _cache.clear()
+  _pending.clear()
 }

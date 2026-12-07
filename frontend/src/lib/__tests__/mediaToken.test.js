@@ -92,6 +92,37 @@ test('current media tokens remain reusable across a large working set', async ()
   )
 })
 
+test('callers asking at once share one token request', async () => {
+  clearMediaTokenCache()
+  setEphemeralAuthSession('session-shared', 'instance-1')
+  let mintCount = 0
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  globalThis.fetch = async () => {
+    mintCount += 1
+    await gate
+    return { ok: true, status: 200, async json() { return { token: `media-${mintCount}` } } }
+  }
+  const pressed = mediaTokenParam('chat-shared')
+  const clicked = mediaTokenParam('chat-shared')
+  release()
+  assert.deepEqual(await Promise.all([pressed, clicked]), ['?token=media-1', '?token=media-1'])
+  assert.equal(mintCount, 1)
+})
+
+test('a request from a replaced session is not shared with the new one', async () => {
+  clearMediaTokenCache()
+  let mintCount = 0
+  globalThis.fetch = async () => ({
+    ok: true, status: 200, async json() { return { token: `media-${++mintCount}` } },
+  })
+  setEphemeralAuthSession('session-before', 'instance-1')
+  const before = mediaTokenParam('chat-rotate')
+  setEphemeralAuthSession('session-after', 'instance-1')
+  const after = mediaTokenParam('chat-rotate')
+  assert.deepEqual(await Promise.all([before, after]), ['?token=media-1', '?token=media-2'])
+})
+
 async function withGlobals(overrides, fn) {
   const previous = Object.fromEntries(Object.keys(overrides).map(key => [key, globalThis[key]]))
   Object.assign(globalThis, overrides)

@@ -152,7 +152,7 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
 
 const FILE_LINK_NOTICES = {
   failed: 'Couldn’t open the file. Try again.',
-  refreshed: 'The link was refreshed. Tap it again to open the file.',
+  refreshed: 'The link was refreshed. Open it again to see the file.',
 }
 
 /** A file link whose token is renewed when it is followed, however long after
@@ -173,8 +173,9 @@ function FileLink({ chatId, hrefFor, tokenParam, download, children }) {
         download={download}
         target="_blank"
         rel="noopener noreferrer"
-        // Fetch a token as the press starts, so the click usually finds one
-        // ready and the browser can follow the link itself.
+        // Start fetching a token as the press begins: a slow click finds it
+        // ready and the browser follows the link itself; a quick one shares
+        // the request already under way.
         onPointerDown={() => { mediaTokenParam(chatId) }}
         onClick={onClick}
       >
