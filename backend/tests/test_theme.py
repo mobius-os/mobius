@@ -1197,9 +1197,12 @@ def test_combined_startup_migration_preserves_crlf_through_both_steps(tmp_path):
   assert raw.count(b"\n") == raw.count(b"\r\n")
 
 
-def test_combined_startup_migration_accepts_escaped_crlf_string(tmp_path):
+@pytest.mark.parametrize("snapshot_seconds", [(1000, 1000), (1000, 1001)])
+def test_combined_startup_migration_accepts_escaped_crlf_string(
+    tmp_path, monkeypatch, snapshot_seconds):
   """A string continuation consumes CRLF as one CSS newline, without changing
-  either byte or losing the old dark page/text migration after the rename."""
+  either byte or losing the old dark page/text migration after the rename.
+  Both writes may share a backup name or land in consecutive seconds."""
   import logging
   import types
 
@@ -1216,6 +1219,8 @@ def test_combined_startup_migration_accepts_escaped_crlf_string(tmp_path):
   text, mask, exact = _lex_theme_css(css)
   assert exact and len(text) == len(mask) == len(css)
   assert _parse_css(css.replace("--surface2", "--surface-2"))[1]
+  seconds = iter(snapshot_seconds)
+  monkeypatch.setattr("app.theme.time", types.SimpleNamespace(time=lambda: next(seconds)))
   context = types.SimpleNamespace(
     settings=types.SimpleNamespace(data_dir=str(tmp_path)),
     logger=logging.getLogger("test_escaped_crlf_startup_migration"),
@@ -1226,10 +1231,16 @@ def test_combined_startup_migration_accepts_escaped_crlf_string(tmp_path):
               .replace("--text: #ececec", "--text: #f5f5f5"))
   assert path.read_bytes() == expected.encode()
   assert path.read_bytes().count(b"\n") == path.read_bytes().count(b"\r\n")
-  backups = list(shared.glob("theme.css.bak-*"))
-  assert len(backups) == 1
-  assert backups[0].read_bytes() == css.replace("--surface2", "--surface-2").encode()
+  backups = {backup.name: backup.read_bytes()
+             for backup in shared.glob("theme.css.bak-*")}
+  assert backups[f"theme.css.bak-{snapshot_seconds[1]}"] == (
+    css.replace("--surface2", "--surface-2").encode())
+  if snapshot_seconds[0] != snapshot_seconds[1]:
+    assert backups[f"theme.css.bak-{snapshot_seconds[0]}"] == css.encode()
   assert migrate_retired_default_palette(str(tmp_path)) is False
+  assert path.read_bytes() == expected.encode()
+  assert {backup.name: backup.read_bytes()
+          for backup in shared.glob("theme.css.bak-*")} == backups
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\f", "\r\n"])
