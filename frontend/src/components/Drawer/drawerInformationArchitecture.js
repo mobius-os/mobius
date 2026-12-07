@@ -224,14 +224,12 @@ export function visibleStripCount({ width, tile, gap, fade = 0, padding = 0, ove
  *
  * A mouse pan captures the pointer only once it starts moving. Until then the
  * button can lift anywhere off the row, and that release never reaches the
- * row's own pointerup. A later buttonless move (a plain hover back over the
- * row) would otherwise be read against the old press point and scroll the row
- * with no button held. A move for a not-yet-moving mouse session that carries
- * no primary button is exactly that stale case, so the caller drops it.
+ * row's own pointerup. A later move without the primary button would otherwise
+ * scroll the row, including when secondary remains held after a captured pan.
+ * The caller drops either stale mouse session.
  */
 export function mouseDragWentStale(drag, event) {
   return !!drag
-    && !drag.moving
     && event?.pointerType === 'mouse'
     && (Number(event?.buttons) & 1) === 0
 }

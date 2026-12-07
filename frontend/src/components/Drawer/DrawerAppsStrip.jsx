@@ -54,6 +54,15 @@ export function endRowDragSession(dragRef, detachRelease, pointerId) {
   return drag
 }
 
+export function abandonStaleMouseRowDrag(dragRef, detachRelease, row, pointerId, swallowClickRef) {
+  const drag = endRowDragSession(dragRef, detachRelease, pointerId)
+  if (!drag?.moving) return
+  // A second button can keep capture alive after primary lifts. This is not a
+  // pointerup, so neither the browser's capture cleanup nor our glide runs.
+  try { row.releasePointerCapture?.(pointerId) } catch { /* capture optional */ }
+  swallowClickRef.current = true
+}
+
 // Read the shell's mouse decision only until this row has won a pan. Direction
 // changes after that point cannot transfer the gesture to workspace dragging.
 export function mouseRowMoveIntent(drag, dx, dy) {
@@ -293,11 +302,10 @@ export default function DrawerAppsStrip({
     const drag = dragRef.current
     const row = rowRef.current
     if (!drag || !row || event.pointerId !== drag.id) return
-    // A buttonless mouse move on a not-yet-captured session means the button
-    // was released off the row before the pan began: drop the stale session
-    // rather than scroll the row when no primary button is down.
+    // Primary can lift while secondary stays held, even after capture. Retire
+    // that pan without scrolling or gliding; a possible click is still ours.
     if (mouseDragWentStale(drag, event)) {
-      endRowDragSession(dragRef, detachRelease, event.pointerId)
+      abandonStaleMouseRowDrag(dragRef, detachRelease, row, event.pointerId, swallowClickRef)
       return
     }
     // The first lift may have left the row before its bubble handler saw that

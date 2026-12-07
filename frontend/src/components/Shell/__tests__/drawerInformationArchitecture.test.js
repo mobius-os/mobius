@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { endRowDragSession, mouseRowMoveIntent, workspaceOwnsMouseRowGesture } from '../../Drawer/DrawerAppsStrip.jsx'
+import { fileURLToPath } from 'node:url'
+import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
+import { abandonStaleMouseRowDrag, endRowDragSession, mouseRowMoveIntent, workspaceOwnsMouseRowGesture } from '../../Drawer/DrawerAppsStrip.jsx'
 
 import {
   appTileLabel,
@@ -281,17 +283,114 @@ test('the fade tracks actual overflow, including the row padding and the tile bo
 // A collapsed-row mouse pan captures the pointer only once it moves. If the
 // button lifts off the row first, a later buttonless hover must not be read as
 // a drag and scroll the row.
-test('a buttonless move on a pending mouse session is stale, a held one is not', () => {
+test('a move without primary ends pending and captured mouse pans, but not touch or pen', () => {
   const pending = { moving: false }
   assert.equal(mouseDragWentStale(pending, { pointerType: 'mouse', buttons: 0 }), true)
   assert.equal(mouseDragWentStale(pending, { pointerType: 'mouse', buttons: 1 }), false,
     'primary button still held: a real pan')
-  assert.equal(mouseDragWentStale({ moving: true }, { pointerType: 'mouse', buttons: 0 }), false,
-    'already panning (pointer captured): the real pointerup ends it')
+  assert.equal(mouseDragWentStale({ moving: true }, { pointerType: 'mouse', buttons: 2 }), true,
+    'secondary remaining held cannot keep the captured pan alive')
+  assert.equal(mouseDragWentStale({ moving: true }, { pointerType: 'mouse', buttons: 3 }), false)
   assert.equal(mouseDragWentStale(pending, { pointerType: 'touch', buttons: 0 }), false,
     'touch never reports buttons and uses the native path')
+  assert.equal(mouseDragWentStale(pending, { pointerType: 'pen', buttons: 2 }), false)
   assert.equal(mouseDragWentStale(null, { pointerType: 'mouse', buttons: 0 }), false,
     'no session, nothing to drop')
+})
+
+test('stale captured mouse pan releases capture and watch, suppresses click, then permits a new press', () => {
+  const dragRef = { current: { id: 8, moving: true } }
+  const swallowClickRef = { current: false }
+  let detached = 0
+  const released = []
+  const row = { releasePointerCapture: id => released.push(id) }
+  abandonStaleMouseRowDrag(dragRef, () => { detached++ }, row, 8, swallowClickRef)
+  assert.equal(dragRef.current, null)
+  assert.equal(detached, 1)
+  assert.deepEqual(released, [8])
+  assert.equal(swallowClickRef.current, true)
+  abandonStaleMouseRowDrag(dragRef, () => { detached++ }, row, 8, swallowClickRef)
+  assert.equal(detached, 1, 'continued movement cannot revive the old session')
+  assert.deepEqual(released, [8])
+
+  // The next primary pointerdown clears the one-shot click guard and owns a
+  // fresh session; its ordinary pointerup must remain the normal click path.
+  swallowClickRef.current = false
+  dragRef.current = { id: 9, moving: false }
+  assert.equal(endRowDragSession(dragRef, () => { detached++ }, 9).moving, false)
+  assert.equal(swallowClickRef.current, false)
+  assert.equal(detached, 2)
+})
+
+test('mounted Apps row ignores continued secondary-only motion and accepts the next mouse interaction', async t => {
+  const shimPath = fileURLToPath(new URL('../../ChatView/hooks/__tests__/react-hook-shim.mjs', import.meta.url))
+  const vite = await createSsrRenderServer({ plugins: [{
+    name: 'apps-strip-test-hooks', enforce: 'pre',
+    transform(code, id) {
+      if (id.endsWith('/DrawerAppsStrip.jsx')) return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+    },
+  }] })
+  t.after(() => vite.close())
+  const { renderHook } = await vite.ssrLoadModule(shimPath)
+  const { default: DrawerAppsStrip } = await vite.ssrLoadModule('/src/components/Drawer/DrawerAppsStrip.jsx')
+  const listeners = new Map()
+  const window = {
+    addEventListener(type, cb) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(cb) },
+    removeEventListener(type, cb) { listeners.get(type)?.delete(cb) },
+    matchMedia: () => ({ matches: false }),
+  }
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: window })
+  t.after(() => {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else delete globalThis.window
+  })
+  let frames = 0
+  const originalRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame')
+  const originalCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame')
+  globalThis.requestAnimationFrame = () => ++frames
+  globalThis.cancelAnimationFrame = () => {}
+  t.after(() => {
+    if (originalRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', originalRaf)
+    else delete globalThis.requestAnimationFrame
+    if (originalCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', originalCancelRaf)
+    else delete globalThis.cancelAnimationFrame
+  })
+  const props = {
+    apps: [{ id: 1, name: 'One' }], ownerInputSet: new Set(), streamingSet: new Set(),
+    newAppSet: new Set(), onApp() {},
+  }
+  const hook = renderHook(() => DrawerAppsStrip(props))
+  const rowElement = hook.result.current.props.children.find(child => child?.type === 'ul')
+  const released = []
+  const row = {
+    scrollLeft: 100, setPointerCapture() {}, releasePointerCapture: id => released.push(id),
+  }
+  rowElement.props.ref.current = row
+  const event = (x, buttons, pointerId = 4) => ({
+    pointerType: 'mouse', pointerId, button: 0, buttons, clientX: x, clientY: 0,
+    target: { closest: () => null },
+  })
+  rowElement.props.onPointerDown(event(100, 1))
+  rowElement.props.onPointerMove(event(80, 1))
+  const afterPan = row.scrollLeft
+  assert.notEqual(afterPan, 100)
+  rowElement.props.onPointerMove(event(60, 2))
+  assert.deepEqual(released, [4])
+  assert.equal(listeners.get('pointerup')?.size, 0)
+  rowElement.props.onPointerMove(event(40, 2))
+  assert.equal(row.scrollLeft, afterPan)
+  assert.equal(frames, 0, 'abandoned pan has no inertia')
+  const click = { detail: 1, stopped: false, prevented: false,
+    stopPropagation() { this.stopped = true }, preventDefault() { this.prevented = true } }
+  rowElement.props.onClickCapture(click)
+  assert.equal(click.prevented, true)
+  rowElement.props.onPointerDown(event(100, 1, 5))
+  const nextClick = { ...click, stopped: false, prevented: false }
+  rowElement.props.onPointerUp({ ...event(100, 0, 5), type: 'pointerup' })
+  rowElement.props.onClickCapture(nextClick)
+  assert.equal(nextClick.prevented, false)
+  hook.unmount()
 })
 
 // A plain mouse wheel scrolls the collapsed Apps row sideways, but never traps
