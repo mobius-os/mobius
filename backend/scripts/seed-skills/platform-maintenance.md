@@ -278,13 +278,16 @@ in-memory readiness verdict or try to start skipped owners piecemeal.
 
 `reason: transcript_conversion_incomplete` means a chat is still kept only in
 the older transcript format that this release drops, so it refused before
-changing the database. Nothing is lost and no repair is needed: return to the
-release that converts chats (it finishes in the background at its next boot),
-then update again. An update that would hit this fails its startup check with
-the same reason instead.
+changing the database. Nothing is lost and no repair is needed: update to
+release `f51eaad01b431ef59627c3b53d7621a77e22c65e` (the last release that converts chats; it finishes in the
+background at its next boot), then update again. An update that would hit this
+fails its startup check with the same reason instead.
 
 Dropping that older format leaves free pages in the database file, and only a
 `VACUUM` returns them to the volume. It blocks every writer and needs about
-twice the compacted database free, so it is never automatic: with the partner's
-approval and the service stopped, `python3 /data/platform/backend/scripts/compact-database.py`
-reports what it would return, and `--vacuum` does it.
+twice the compacted database free, so it is never automatic.
+`python3 /data/platform/backend/scripts/compact-database.py` only reports what
+it would return, which is safe for an agent to run. `--vacuum` is for the
+owner, from Recovery or a host shell with the service stopped: an agent runs as
+a child of the service, so it cannot stop it and the script refuses while the
+service holds the database.

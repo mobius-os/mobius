@@ -128,4 +128,7 @@ def test_the_installed_entry_point_exits_with_the_reason(tmp_path):
     env=env, capture_output=True, text=True, timeout=120,
   )
   assert completed.returncode != 0
+  assert completed.stderr.startswith(startup_selftest.DATABASE_NOT_READY)
   assert "are not converted to per-message storage yet" in completed.stderr
+  assert "f51eaad01b431ef59627c3b53d7621a77e22c65e" in completed.stderr
+  assert "Traceback" not in completed.stderr

@@ -19,6 +19,13 @@ downgrades those gates; that is accepted.
 """
 
 
+# Leads the failure text when the database, not the source, is why this tree
+# cannot start yet. The updater that runs this check frames every failure as a
+# source to repair, and it is the running release's code (restart_util is
+# image-owned, so this release cannot reword it), so the text says so itself.
+DATABASE_NOT_READY = "the source needs no repair, but the database cannot take this release yet"
+
+
 def require_database_can_take_this_release() -> None:
   """Refuse a database that boot would refuse; read-only.
 
@@ -45,7 +52,12 @@ def main() -> None:
   from app.config import get_settings
   from app import providers
 
-  require_database_can_take_this_release()
+  from app.schema_migrations import TranscriptConversionIncomplete
+
+  try:
+    require_database_can_take_this_release()
+  except TranscriptConversionIncomplete as exc:
+    raise SystemExit(f"{DATABASE_NOT_READY}: {exc}") from None
   data_dir = get_settings().data_dir
   providers.sync_app_model_providers(data_dir)
   for provider_id in tuple(providers.PROVIDERS):

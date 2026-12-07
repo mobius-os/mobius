@@ -6354,8 +6354,13 @@ def _add_transcript_rows(eng, *, reconvert_all: bool = False) -> None:
 
 
 class TranscriptConversionIncomplete(RuntimeError):
-  """Release 1's conversion has not finished, so ``chats.messages`` is still
-  the only copy of at least one chat's transcript."""
+  """The database cannot lose ``chats.messages`` yet: release 1's conversion
+  has not finished, or the two copies of a chat disagree."""
+
+
+# The last release before this one that converts chats (release 1). Every
+# refusal that release can cure names it, so the owner knows what to run.
+_CHECKPOINT_RELEASE = "f51eaad01b431ef59627c3b53d7621a77e22c65e"
 
 
 def require_converted_transcripts(conn) -> None:
@@ -6388,7 +6393,8 @@ def require_converted_transcripts(conn) -> None:
     raise TranscriptConversionIncomplete(
       f"{pending} chat(s) are not converted to per-message storage yet, and this "
       "release drops the whole-transcript column they are still stored in. "
-      "Nothing was changed. Run the previous release until it has converted "
+      f"Nothing was changed. Update to release {_CHECKPOINT_RELEASE}, the last "
+      "release that converts chats, and keep it running until it has converted "
       "every chat (it does so in the background when it starts, and its "
       "/api/debug/status names any chat that failed), then update again."
     )
@@ -6400,8 +6406,37 @@ def require_converted_transcripts(conn) -> None:
       "The trigger that notices the previous release writing a chat is missing, "
       "so no chat's conversion can be trusted, and this release drops the "
       "column that holds anything that release wrote since. Nothing was "
-      "changed. Run the previous release once (it reinstalls the trigger and "
-      "converts every chat again when it starts), then update again."
+      f"changed. Run release {_CHECKPOINT_RELEASE} once (it reinstalls the "
+      "trigger and converts every chat again when it starts), then update again."
+    )
+
+
+def _require_matching_copies(conn) -> None:
+  """Refuse while a chat's rows and its ``chats.messages`` value disagree on
+  how many messages it holds; writes nothing.
+
+  A converted chat's two copies are written in one commit, so they only differ
+  after something outside the platform changed one of them, and this release
+  cannot know which is right. An empty chat has no rows and ``'[]'``. A value
+  that is not a JSON array counts as different, whatever it holds. Validity is
+  asked as RFC 8259 or JSON5 text (``json_valid(x, 3)``), because Python's
+  ``json.dumps`` writes ``NaN`` and ``Infinity``, which a transcript can hold
+  and only the JSON5 reading accepts.
+  """
+  differing = conn.exec_driver_sql(
+    "SELECT COUNT(*) FROM chats c WHERE "
+    "CASE WHEN json_valid(c.messages, 3) AND json_type(c.messages) = 'array' "
+    "THEN json_array_length(c.messages) END "
+    "IS NOT (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id)"
+  ).scalar()
+  if differing:
+    raise TranscriptConversionIncomplete(
+      f"{differing} chat(s) hold a different number of messages in their rows "
+      "than in the whole-transcript column, and this release will not choose "
+      "between the two copies. Nothing was changed. Compare them and repair "
+      "the one that is wrong (deleting a chat's chat_transcript_state row "
+      f"makes release {_CHECKPOINT_RELEASE} convert it again from the "
+      "column), then update again."
     )
 
 
@@ -6412,7 +6447,9 @@ def _drop_transcript_mirror(eng) -> None:
   One atomic transaction, started with the write lock so the precondition and
   the drop see the same database. It first refuses
   (``require_converted_transcripts``) while any chat still lives only in
-  ``chats.messages``; nothing is changed then. Otherwise it drops
+  ``chats.messages``, or while a chat's rows and that value disagree on how
+  many messages it holds (``_require_matching_copies``); nothing is changed
+  then. Otherwise it drops
 
   * trigger ``chats_messages_written`` (detected the previous release's
     writes to the column) and table ``chat_transcript_state`` (its markers);
@@ -6443,6 +6480,9 @@ def _drop_transcript_mirror(eng) -> None:
     try:
       conn.exec_driver_sql("BEGIN IMMEDIATE")
       require_converted_transcripts(conn)
+      legacy = "messages" in {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}
+      if legacy:
+        _require_matching_copies(conn)
       for statement in (
         "DROP TRIGGER IF EXISTS chats_messages_written",
         "DROP TRIGGER IF EXISTS chats_deleted",
@@ -6456,11 +6496,19 @@ def _drop_transcript_mirror(eng) -> None:
         "DROP TABLE IF EXISTS chat_search_state",
       ):
         conn.exec_driver_sql(statement)
-      if "messages" in {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}:
+      if legacy:
         conn.exec_driver_sql("ALTER TABLE chats DROP COLUMN messages")
       conn.commit()
-    except BaseException:
+    except BaseException as exc:
       conn.rollback()
+      if any(full in str(exc).lower() for full in ("disk is full", "disk i/o error")):
+        logging.getLogger(__name__).critical(
+          "dropping chats.messages failed for lack of disk space or an I/O "
+          "error, and nothing was changed: the drop writes to the WAL about as "
+          "many bytes as the column holds (roughly the size of every "
+          "transcript), so free at least that much on the data volume and "
+          "restart: %s", exc,
+        )
       raise
 
 

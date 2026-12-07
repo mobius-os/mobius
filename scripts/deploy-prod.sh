@@ -892,7 +892,7 @@ report_readiness_failure() {
       fail "database initialization failed; run Recovery, then restart cleanly."
       ;;
     *'"reason":"transcript_conversion_incomplete"'*)
-      fail "this release needs every chat converted to per-message storage first; the database was not changed. Deploy the previous release, let it convert (it does so in the background), then deploy this one."
+      fail "this release needs every chat converted to per-message storage first; the database was not changed. Deploy release f51eaad01b431ef59627c3b53d7621a77e22c65e (the last release that converts chats), let it convert (it does so in the background), then deploy this one."
       ;;
     *'"reason":'*)
       fail "the persistence service is not ready."

@@ -26,7 +26,9 @@ DROP = "0119_drop_transcript_mirror"
 TYPED = [
   {"role": "user", "content": "héllo ☃ searchable", "ts": 1, "cid": "c-1"},
   {"role": "assistant", "id": "a-1", "content": "floats", "ts": 2,
-   "blocks": [{"type": "text", "content": "x"}], "values": [1.0, -0.0, 1e308, 0.1]},
+   "blocks": [{"type": "text", "content": "x"}],
+   # json.dumps writes NaN and Infinity, which only a JSON5 reading accepts.
+   "values": [1.0, -0.0, 1e308, 0.1, float("nan"), float("inf"), float("-inf")]},
   {"role": "user", "content": "big", "ts": 3, "n": 2**63 + 1, "lone": "\ud800"},
   "a bare string item", 7, None,
   {"role": "assistant", "hidden": True, "content": "hidden reminder", "ts": 4},
@@ -239,7 +241,8 @@ def test_the_drop_is_all_or_nothing(tmp_path):
 
   assert _schema(eng) == before
   with eng.connect() as conn:
-    assert json.loads(conn.execute(text("SELECT messages FROM chats WHERE id = 'typed'")).scalar()) == TYPED
+    assert canonical(json.loads(conn.execute(text(
+      "SELECT messages FROM chats WHERE id = 'typed'")).scalar())) == canonical(TYPED)
     assert conn.execute(text("SELECT COUNT(*) FROM chat_transcript_state")).scalar() == 1
   assert DROP not in {row["version"] for row in migrations.schema_migration_history(eng)}
   with eng.begin() as conn:
@@ -334,6 +337,118 @@ def test_a_failed_conversion_holds_the_drop_back(tmp_path, monkeypatch):
     assert "messages" in {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}
 
 
+def test_a_soft_deleted_unconverted_chat_still_holds_the_drop_back(tmp_path):
+  """A tombstoned chat is kept until purge, and its legacy value is its only
+  copy of whatever the release before wrote, so it counts."""
+  eng = _release_one_database(tmp_path / "release1.db", {"typed": TYPED, "other": TYPED})
+  with eng.begin() as conn:
+    conn.execute(text("UPDATE chats SET messages = :m, deleted_at = CURRENT_TIMESTAMP WHERE id = 'typed'"),
+                 {"m": json.dumps([{"role": "user", "content": "written, then deleted"}])})
+  with eng.connect() as conn:
+    assert conn.execute(text("SELECT COUNT(*) FROM chat_transcript_state WHERE chat_id = 'typed'")).scalar() == 0
+    with pytest.raises(TranscriptConversionIncomplete, match="1 chat"):
+      migrations.require_converted_transcripts(conn)
+
+
+def test_a_marked_chat_whose_rows_were_lost_holds_the_drop_back(tmp_path, monkeypatch):
+  path = tmp_path / "release1.db"
+  eng = _release_one_database(path, {"typed": TYPED, "other": [{"role": "user", "content": "kept"}]})
+  with eng.begin() as conn:
+    conn.execute(text("DELETE FROM chat_messages WHERE chat_id = 'typed'"))  # The marker stays.
+  before = _snapshot(path)
+
+  with pytest.raises(TranscriptConversionIncomplete, match="1 chat") as refused:
+    migrations.run_migrations(eng)
+
+  assert migrations._CHECKPOINT_RELEASE in str(refused.value)
+  assert _snapshot(path) == before
+  assert DROP not in {row["version"] for row in migrations.schema_migration_history(eng)}
+  assert _boot(monkeypatch, eng).reason == "transcript_conversion_incomplete"
+  assert _snapshot(path) == before
+
+
+@pytest.mark.parametrize("legacy", ["{broken", "{}", "null", "[1, 2]"])
+def test_a_marked_chat_whose_copies_disagree_in_any_way_holds_the_drop_back(tmp_path, legacy):
+  """Not valid JSON, not an array, or a different length: the release will not
+  choose between the copies, and a malformed value is a refusal, not a crash."""
+  path = tmp_path / "release1.db"
+  eng = _release_one_database(path, {"typed": TYPED})
+  with eng.begin() as conn:
+    conn.execute(text("UPDATE chats SET messages = :m WHERE id = 'typed'"), {"m": legacy})
+    conn.execute(text("INSERT OR IGNORE INTO chat_transcript_state (chat_id) VALUES ('typed')"))
+  before = _snapshot(path)
+
+  with pytest.raises(TranscriptConversionIncomplete, match="1 chat"):
+    migrations.run_migrations(eng)
+
+  assert _snapshot(path) == before
+
+
+def test_the_copies_of_every_chat_are_counted_not_only_the_first(tmp_path):
+  eng = _release_one_database(tmp_path / "release1.db", {f"c{i}": TYPED for i in range(5)})
+  with eng.begin() as conn:
+    conn.execute(text("DELETE FROM chat_messages WHERE chat_id IN ('c1', 'c3', 'c4')"))
+  with pytest.raises(TranscriptConversionIncomplete, match="3 chat"):
+    migrations.run_migrations(eng)
+
+
+def test_a_failed_drop_for_lack_of_disk_rolls_back_and_says_how_much_to_free(tmp_path, caplog):
+  from sqlalchemy import event
+  from sqlalchemy.exc import OperationalError
+  path = tmp_path / "release1.db"
+  eng = _release_one_database(path, {"typed": TYPED})
+  before = _snapshot(path)
+
+  @event.listens_for(eng, "before_cursor_execute")
+  def disk_fills_up(_conn, _cursor, statement, *_rest):
+    if statement.startswith("ALTER TABLE chats DROP COLUMN"):
+      raise OperationalError(statement, {}, Exception("database or disk is full"))
+
+  with caplog.at_level("CRITICAL"):
+    with pytest.raises(OperationalError):
+      migrations.run_migrations(eng)
+
+  assert "free at least that much on the data volume" in caplog.text
+  assert _snapshot(path) == before
+  event.remove(eng, "before_cursor_execute", disk_fills_up)
+  migrations.run_migrations(eng)  # Once there is room.
+  assert "messages" not in {c["name"] for c in inspect(eng).get_columns("chats")}
+
+
+def test_a_failure_that_is_not_about_disk_logs_no_disk_hint(tmp_path, caplog):
+  from sqlalchemy import event
+  eng = _release_one_database(tmp_path / "release1.db", {"typed": TYPED})
+
+  @event.listens_for(eng, "before_cursor_execute")
+  def broken(_conn, _cursor, statement, *_rest):
+    if statement.startswith("ALTER TABLE chats DROP COLUMN"):
+      raise RuntimeError("something else broke")
+
+  with caplog.at_level("CRITICAL"):
+    with pytest.raises(RuntimeError):
+      migrations.run_migrations(eng)
+  assert "free at least" not in caplog.text
+
+
+def test_every_refusal_names_the_checkpoint_release_and_so_do_the_docs(tmp_path):
+  """One release is named wherever an owner is told what to run."""
+  from pathlib import Path
+  sha = migrations._CHECKPOINT_RELEASE
+  assert re.fullmatch(r"[0-9a-f]{40}", sha)
+  root = Path(__file__).resolve().parents[2]
+  for relative in ("COMPATIBILITY.md", "TRANSCRIPT_STORAGE_DESIGN.md", "scripts/deploy-prod.sh",
+                   "backend/scripts/seed-skills/platform-maintenance.md"):
+    assert sha in (root / relative).read_text(encoding="utf-8"), relative
+  eng = create_engine(f"sqlite:///{tmp_path / 'release0.db'}")
+  with eng.begin() as conn:
+    conn.exec_driver_sql("CREATE TABLE chats (id VARCHAR(64) PRIMARY KEY, messages JSON NOT NULL)")
+    conn.exec_driver_sql("INSERT INTO chats VALUES ('only-in-the-column', '[1]')")
+  with eng.connect() as conn:
+    with pytest.raises(TranscriptConversionIncomplete) as unconverted:
+      migrations.require_converted_transcripts(conn)
+  assert sha in str(unconverted.value)
+
+
 def test_a_missing_detection_trigger_holds_the_drop_back(tmp_path, monkeypatch, caplog):
   """Without chats_messages_written a write by the release before could have
   gone unnoticed, so a marker proves nothing; release 1's boot repairs it."""
@@ -348,6 +463,7 @@ def test_a_missing_detection_trigger_holds_the_drop_back(tmp_path, monkeypatch, 
 
   assert boot.reason == "transcript_conversion_incomplete"
   assert "trigger that notices the previous release writing a chat is missing" in caplog.text
+  assert migrations._CHECKPOINT_RELEASE in caplog.text
   assert _snapshot(path) == before
 
 

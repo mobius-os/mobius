@@ -5,9 +5,10 @@ Chat transcripts are stored as one `chat_messages` row per item, keyed by
 (`chats.messages`). The change shipped over two releases (expand/contract) so
 that at every committed state the previous release could be rolled back to and
 saw every chat completely: release 1 stored rows and kept the old value as their
-mirror, release 2 (this one) removed it. No updater, deployment controller or
-database "floor" takes part. This document describes the storage as it is, then
-how it got here.
+mirror, release 2 (this one) removed it. No deployment controller or database
+"floor" takes part; the updater's only part is its startup check, which refuses
+release 2 until release 1 has converted every chat (below). This document
+describes the storage as it is, then how it got here.
 
 ## Rows are the only copy
 
@@ -75,18 +76,30 @@ committed state. Release 1 also left the release before's own search tables
   `create_all` or any migration (`main._init_db`,
   `schema_migrations.require_converted_transcripts`), logs the reason, and
   reports `transcript_conversion_incomplete` through `/api/ready`; the
-  database is left exactly as it was, so release 1 can be run again and
-  finishes converting at its next boot. A chat whose conversion failed has no
-  marker either, so it holds the drop back until its failure (named in release
-  1's `/api/debug/status`) is fixed. It also refuses while trigger
-  `chats_messages_written` is missing, because then a write by the release
-  before could have gone unnoticed and no marker can be trusted; release 1's
-  boot reinstalls the trigger and converts every chat again. The updater's startup check asks the same
-  read-only question (`startup_selftest`), so an in-container update that boot
-  would refuse fails its check with the reason, and the running release keeps
-  converting, instead of booting into a degraded service. Migration 0119
-  repeats the check inside its own transaction, since the migrations can run
-  without boot.
+  database is left exactly as it was. The text names the checkpoint release to
+  traverse, `f51eaad01b431ef59627c3b53d7621a77e22c65e`, the last release that
+  converts chats: update to it, let it convert in the background at its next
+  boot, then update again. A chat whose conversion failed has no marker
+  either, so it holds the drop back until its failure (named in release 1's
+  `/api/debug/status`) is fixed. Deleted chats count too. It also refuses
+  while trigger `chats_messages_written` is missing, because then a write by
+  the release before could have gone unnoticed and no marker can be trusted;
+  release 1's boot reinstalls the trigger and converts every chat again.
+  The updater's startup check asks the same read-only question
+  (`startup_selftest`), so an in-container update that boot would refuse fails
+  its check with the reason, and the running release keeps converting,
+  instead of booting into a degraded service. The updater frames every failed
+  check as a source to repair, and it is the running release's code
+  (`restart_util` is image-owned, so editing it would make this release
+  require an image rebuild), so the refusal text itself begins "the source
+  needs no repair, but the database cannot take this release yet". Migration 0119 repeats the check inside
+  its own transaction, since the migrations can run without boot, and adds one
+  more: each chat's rows must number what its `chats.messages` value holds
+  (`json_array_length`; empty chats are no rows and `'[]'`; anything that is
+  not a JSON array differs). The two copies are written in one commit, so they
+  only differ after something outside the platform changed one of them, and
+  the release will not choose between them: it refuses, naming how many chats
+  differ.
 - **Migration `0119_drop_transcript_mirror`.** One atomic transaction, taken
   with the write lock: drop trigger `chats_messages_written` and table
   `chat_transcript_state`; recreate `chats_deleted` without the marker and old
@@ -95,7 +108,9 @@ committed state. Release 1 also left the release before's own search tables
   messages`. Any failure rolls all of it back. Rerunning changes nothing. The
   design's "clear, then drop" is one step: `DROP COLUMN` rewrites each `chats`
   row without the column, which discards the value (a separate `UPDATE` first
-  measured no faster and wrote the same WAL).
+  measured no faster and wrote the same WAL). If the drop fails for lack of
+  disk or an I/O error, it is rolled back and a critical log says to free at
+  least the column's size.
 - **Removed code.** `legacy_present` and every legacy branch of the readers
   (`legacy_messages`), the mirror clause of the commit hook (the scalar refresh
   stays), `convert`, `ConvertNextTranscript` and the background task with its
@@ -114,11 +129,17 @@ committed state. Release 1 also left the release before's own search tables
   `VACUUM`, which blocks every writer for its whole run and, in WAL mode,
   needs about twice the compacted database free (measured 2.00x: the rewritten
   copy in the WAL, plus SQLite's temporary copy of the same size). Boot never
-  runs it. The explicit step
-  is `python3 backend/scripts/compact-database.py` (report only) and `--vacuum`,
-  with the service stopped, free space checked first, and nothing done when
-  less than 64 MiB and 5% of the file would be returned. On the same database
-  it took 6.4 s and returned 302 MB (29%).
+  runs it. The explicit step is `python3 backend/scripts/compact-database.py`:
+  report-only by default (safe for an agent), and `--vacuum` for the owner with
+  the service stopped. It refuses unless both a health probe finds nothing
+  listening and its own connection can take SQLite's exclusive lock (which
+  fails while any other connection is open, the service's idle one included,
+  and is then held to the end, so a service starting meanwhile waits); the
+  volume must hold the rewrite, with the temporary copy placed beside the
+  database by pragma (the `SQLITE_TMPDIR` variable is read when SQLite loads,
+  too early for a script); and nothing is done when less than 64 MiB and 5% of
+  the file would be returned. On the synthetic database it took 6.4 s and
+  returned 302 MB (29%).
 - **Rollback.** To release 1: safe. It maps the dropped column as optional
   (column info `legacy_transcript`, skipped by `mapped_schema_gaps`), sees
   `legacy_present` false, and reads and writes rows only; its `create_all`
