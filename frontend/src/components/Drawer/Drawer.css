@@ -52,6 +52,14 @@
   width: min(360px, 90vw);
 }
 
+/* Opening focuses the panel itself (tabIndex=-1) so keyboard users start
+   inside it. It is a focus target, not a control: after typing, Chrome treats
+   that programmatic focus as keyboard focus and would ring the whole panel.
+   Its rows and buttons keep their own focus-visible rings. */
+.drawer:focus {
+  outline: none;
+}
+
 .drawer-close-shield {
   z-index: 94;
   pointer-events: none;
@@ -531,7 +539,7 @@
   padding: 0 6px;
   border-radius: 999px;
   background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg, #fff);
+  color: var(--accent-fg);
   font-size: 11px;
   font-weight: 700;
   line-height: 19px;
@@ -867,6 +875,13 @@
    the same readable 15px scale at every width; section labels retain their own
    desktop treatment below. */
 @media (min-width: 1024px) {
+  /* Selection gains ink without changing glyph advances or row geometry. */
+  .drawer__item.drawer__item--active { font-weight: 400; }
+  .drawer__item--active .drawer__item-text,
+  .drawer__row--active .drawer__item-text {
+    -webkit-text-stroke: 0.38px currentColor;
+  }
+  .drawer__row .drawer__item-text { line-height: calc(20 / 14); }
   /* 58px drawer header + 8px body inset matches the collapsed rail's 66px
      action start; the shared 40px row height keeps Apps aligned too. */
   .drawer__body {
@@ -880,8 +895,12 @@
   }
 
   .drawer__label {
-    font-size: 15px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 18px;
+    letter-spacing: -0.015em;
   }
+  .drawer__tab { letter-spacing: inherit; }
   .drawer__item-icon {
     width: 20px;
     height: 20px;
@@ -949,7 +968,7 @@
    in both built-in themes without adding a second custom-theme token. */
 .drawer__owner-input-dot {
   margin-right: 2px;
-  color: color-mix(in srgb, var(--owner-input, #f59e0b) 60%, var(--text));
+  color: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
 
 /* "The latest background run FINISHED while you were elsewhere" — a
@@ -1138,16 +1157,15 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, 48px);
   grid-auto-rows: 48px;
-  /* Fixed grid: same spacing at every sidebar width. */
-  gap: 10px;
-  justify-content: start;
+  /* Keep the tap targets whole and spread complete rows across the drawer. */
+  gap: 8px;
+  justify-content: space-between;
   padding: 0 4px;
 }
 
 /* Collapsed: one sideways-scrolling row of every app. */
 .drawer__apps-card-grid--row {
   display: flex;
-  gap: 10px;
   justify-content: flex-start;
   overflow-x: auto;
   overflow-y: hidden;
@@ -1217,7 +1235,7 @@
 }
 .drawer__apps-card-dot--needs,
 .drawer__apps-card-dot--new { background: var(--accent); }
-.drawer__apps-card-dot--building { left: 2px; right: auto; background: var(--green, #3fb950); }
+.drawer__apps-card-dot--building { left: 2px; right: auto; background: var(--green); }
 
 /* App name label above the hovered / keyboard-focused icon. It lives in the
    section, outside the scrolling row, so the row is never clipped around it

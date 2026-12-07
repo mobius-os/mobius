@@ -108,6 +108,7 @@ export const persistOptions = {
 //   - ['settings','provider-usage',<id>]    → each provider's usage snapshot
 //   - ['auth','providers','status']         → canonical provider state
 //   - ['platform','status']                 → last-known release identity
+//   - ['platform','auto-update']            → the automatic update schedule
 //   - ['github','status']                   → GitHub login and scope flags
 //   - ['identity-summary']                  → Möbius handle, avatar fingerprint, mode
 // Everything else under ['auth'] and ['identity'] stays in memory: the
@@ -119,6 +120,7 @@ const PERSISTED_FULL_KEYS = new Set([
   JSON.stringify(['settings']),
   JSON.stringify(['auth', 'providers', 'status']),
   JSON.stringify(['platform', 'status']),
+  JSON.stringify(['platform', 'auto-update']),
   JSON.stringify(['github', 'status']),
   JSON.stringify(['identity-summary']),
 ])

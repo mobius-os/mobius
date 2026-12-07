@@ -2,7 +2,8 @@
 
 The navigated document is intentionally inert and carries no URL credential.
 An app-scoped caller mints a random one-time grant for one app-owned chat and
-embed instance. The nested frame receives that grant only through postMessage,
+embed instance; a project member mints one for their own or a shared member
+chat (``routes/project_guest_chats``). The nested frame receives that grant only through postMessage,
 exchanges it once, and uses the returned short-lived ``chat_embed`` JWT from
 memory. Browser frame metadata is never an authorization input.
 """
@@ -20,8 +21,8 @@ from app.browser_access import BrowserLineage
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
-  Principal, chat_embed_grant_is_latest_consumed, get_principal,
-  reject_cross_site,
+  Principal, chat_embed_embedder_live, chat_embed_grant_is_latest_consumed,
+  get_principal, reject_cross_site,
 )
 from app.resource_access import require_active_chat_access
 from app.timeutil import now_naive_utc
@@ -43,6 +44,8 @@ PARTICIPANT_OPERATIONS = (
   "chat:media",
   "models:read",
 )
+# Someone else's shared project member chat: read and follow it, no more.
+READER_OPERATIONS = ("chat:read", "chat:stream", "chat:media")
 
 
 class EmbedInstanceBody(BaseModel):
@@ -92,25 +95,10 @@ def mint_embed_capability(
   if app is None or not app.token_nonce:
     raise HTTPException(status_code=401, detail="App installation is not valid.")
 
-  now = now_naive_utc()
-  db.query(models.ChatEmbedGrant).filter(
-    models.ChatEmbedGrant.session_expires_at.isnot(None),
-    models.ChatEmbedGrant.session_expires_at < now - timedelta(days=1),
-  ).delete(synchronize_session=False)
-  db.query(models.ChatEmbedGrant).filter(
-    models.ChatEmbedGrant.session_id.is_(None),
-    models.ChatEmbedGrant.expires_at < now - timedelta(days=1),
-  ).delete(synchronize_session=False)
-
-  secret = secrets.token_urlsafe(32)
-  expires_at = now + BOOTSTRAP_TTL
-  db.add(models.ChatEmbedGrant(
-    token_hash=_secret_hash(secret),
-    app_id=principal.app_id,
-    app_nonce=app.token_nonce,
-    chat_id=chat_id,
-    instance_id=body.instance_id,
-    owner_epoch=principal.owner.token_epoch,
+  return mint_grant(
+    db, chat_id=chat_id, instance_id=body.instance_id,
+    owner_epoch=principal.owner.token_epoch, role="participant",
+    app_id=principal.app_id, app_nonce=app.token_nonce,
     browser_grant_id=principal.browser_grant_id,
     browser_session_id=principal.browser.session_id if principal.browser else None,
     # Keep the minting token's agent lineage (auth.create_app_token): the
@@ -120,16 +108,51 @@ def mint_embed_capability(
     via_agent_chat=principal.via_agent_chat,
     # The app token was already matched to this acceptance (_enforce_app_scope).
     consent_id=app_consent.session_id(app),
-    role="participant",
-    operations_json=list(PARTICIPANT_OPERATIONS),
+  )
+
+
+def mint_grant(
+  db: Session, *, chat_id: str, instance_id: str, owner_epoch: int, role: str,
+  app_id: int | None = None, app_nonce: str | None = None,
+  project_member_id: str | None = None,
+  browser_grant_id: str | None = None, browser_session_id: str | None = None,
+  delegation_id: str | None = None, delegation_chat: str | None = None,
+  via_agent_chat: str | None = None, consent_id: str | None = None,
+) -> dict:
+  """Store one one-use grant for an app's or a project member's embedded
+  chat, prune day-old ones, commit, and return what the opener hands the
+  frame. A ``participant`` may drive the chat; a ``reader`` only follows it."""
+  now = now_naive_utc()
+  db.query(models.ChatEmbedGrant).filter(
+    models.ChatEmbedGrant.session_expires_at.isnot(None),
+    models.ChatEmbedGrant.session_expires_at < now - timedelta(days=1),
+  ).delete(synchronize_session=False)
+  db.query(models.ChatEmbedGrant).filter(
+    models.ChatEmbedGrant.session_id.is_(None),
+    models.ChatEmbedGrant.expires_at < now - timedelta(days=1),
+  ).delete(synchronize_session=False)
+  secret = secrets.token_urlsafe(32)
+  expires_at = now + BOOTSTRAP_TTL
+  db.add(models.ChatEmbedGrant(
+    token_hash=_secret_hash(secret),
+    app_id=app_id,
+    app_nonce=app_nonce,
+    project_member_id=project_member_id,
+    chat_id=chat_id,
+    instance_id=instance_id,
+    owner_epoch=owner_epoch,
+    browser_grant_id=browser_grant_id,
+    browser_session_id=browser_session_id,
+    delegation_id=delegation_id,
+    delegation_chat=delegation_chat,
+    via_agent_chat=via_agent_chat,
+    consent_id=consent_id,
+    role=role,
+    operations_json=list(PARTICIPANT_OPERATIONS if role == "participant" else READER_OPERATIONS),
     expires_at=expires_at,
   ))
   db.commit()
-  return {
-    "capability": secret,
-    "expires_at": expires_at.isoformat() + "Z",
-    "role": "participant",
-  }
+  return {"capability": secret, "expires_at": expires_at.isoformat() + "Z", "role": role}
 
 
 @session_router.post(
@@ -156,22 +179,10 @@ def exchange_embed_capability(
   ):
     raise HTTPException(status_code=401, detail="Embed bootstrap grant is invalid.")
   owner = db.query(models.Owner).first()
-  app = db.query(models.App).filter(
-    models.App.id == grant.app_id,
-    models.App.deleted_at.is_(None),
-  ).first()
-  chat = db.query(models.Chat).filter(
-    models.Chat.id == grant.chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
   if (
     owner is None
     or owner.token_epoch != grant.owner_epoch
-    or app is None
-    or app.token_nonce != grant.app_nonce
-    or not app_consent.session_valid(app, grant.consent_id)
-    or chat is None
-    or chat.created_by_app_id != grant.app_id
+    or not chat_embed_embedder_live(db, grant)
   ):
     raise HTTPException(status_code=401, detail="Embed bootstrap grant was revoked.")
 
@@ -218,7 +229,9 @@ def exchange_embed_capability(
   # instance. The old session remains valid until this atomic handoff succeeds,
   # then becomes unusable on its very next server request.
   db.query(models.ChatEmbedGrant).filter(
-    models.ChatEmbedGrant.app_id == grant.app_id,
+    models.ChatEmbedGrant.app_id == grant.app_id
+    if grant.project_member_id is None
+    else models.ChatEmbedGrant.project_member_id == grant.project_member_id,
     models.ChatEmbedGrant.chat_id == grant.chat_id,
     models.ChatEmbedGrant.instance_id == grant.instance_id,
     models.ChatEmbedGrant.session_id.isnot(None),

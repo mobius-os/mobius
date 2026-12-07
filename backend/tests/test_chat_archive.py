@@ -299,6 +299,73 @@ def test_archived_chats_are_left_out_of_recent_chat_continuity(
   assert "Filed work" not in text
 
 
+def test_only_opted_out_and_project_guest_chats_leave_recent_chat_continuity(
+  client, auth, chat, db, tmp_path,
+):
+  """An integration's opted-out chats must not crowd the owner's own work out
+  of the recent summaries, but drawer visibility does not decide: an app chat
+  the owner started inside its app, and a drawer-hidden follow-up, still
+  count. A project guest's chat is a member's work and is left out."""
+  from app import memory
+  from app.config import get_settings
+
+  app = models.App(
+    name="Bridge", description="", slug="continuity-bridge",
+    source_dir=str(tmp_path / "continuity-bridge"),
+    jsx_source="export default () => null", token_nonce="continuity-bridge-nonce",
+  )
+  project = models.Project(
+    id="continuity-shared", name="Shared", root_path=str(tmp_path / "shared"),
+  )
+  member = models.ProjectMember(
+    id="continuity-member", project_id=project.id, display_name="Guest",
+    role="editor",
+  )
+  db.add_all([app, project, member])
+  db.flush()
+  opted_out = create_chat(
+    id="opted-out-app-work", title="Run", created_by_app_id=app.id,
+    agent_settings_json={"recent_context": False},
+  )
+  in_app = create_chat(id="in-app-owner-work", title="Review", created_by_app_id=app.id)
+  shown = create_chat(
+    id="shown-app-work", title="Thread", created_by_app_id=app.id,
+    agent_settings_json={"owner_visible": True},
+  )
+  follow_up = create_chat(
+    id="drawer-hidden-follow-up", title="Follow-up",
+    agent_settings_json={"drawer_hidden": True},
+  )
+  guest = create_chat(id="guest-chat", title="Guest", project_id=project.id)
+  db.add_all([opted_out, in_app, shown, follow_up, guest])
+  db.flush()
+  db.add(models.ProjectGuestChat(chat_id=guest.id, member_id=member.id))
+  db.commit()
+  root = memory.memory_dir(get_settings().data_dir)
+  for chat_id, name in (
+    (chat.id, "Owner work"), (opted_out.id, "Background run"),
+    (in_app.id, "In-app review"), (shown.id, "Shown thread"),
+    (follow_up.id, "Hidden follow-up"), (guest.id, "Guest work"),
+  ):
+    note = root / "chats" / chat_id / "index.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(
+      f"---\ndescription: {name}\n---\n\n## Summary\n{name} summary.\n",
+      encoding="utf-8",
+    )
+
+  context = client.get(f"/api/chats/{chat.id}/agent-context", headers=auth)
+
+  assert context.status_code == 200, context.text
+  text = str(context.json())
+  assert "Owner work" in text
+  assert "In-app review" in text
+  assert "Shown thread" in text
+  assert "Hidden follow-up" in text
+  assert "Background run" not in text
+  assert "Guest work" not in text
+
+
 # ── Lifecycle edge cases ───────────────────────────────────────────────────
 
 

@@ -159,8 +159,8 @@ def _pkey(role, *tools):
     (_pkey("read"), "GET", "/api/proxy", False),
     (_pkey("read", "web"), "GET", "/api/proxy", True),
     (_pkey("read", "notify"), "POST", "/api/notifications/send", True),
-    (_pkey("read", "ask"), "POST", "/api/chats/c/question", True),
-    (_pkey("read", "ask"), "POST", "/api/chats/other/question", False),
+    (_pkey("read", "ask"), "POST", "/api/chats/c/input-requests", True),
+    (_pkey("read", "ask"), "POST", "/api/chats/other/input-requests", False),
     (_pkey("edit", "web", "notify", "ask"), "GET", "/api/apps/", False),
   ],
 )
@@ -182,16 +182,16 @@ def test_only_a_bearer_naming_its_project_is_a_room_key():
 def test_the_project_prompt_states_its_reach_and_carries_the_project_context(tmp_path):
   from app.agent_roles import Room
   role = AgentRole("read", ("ask",), "")
-  room = Room.for_run(role, chat_dir=tmp_path / "chat", scratch=tmp_path / "s", storage_dir=tmp_path / "files")
+  room = Room.for_run(role, chat_dir=tmp_path / "chat", scratch=tmp_path / "s", storage_dir=tmp_path / "files", outbox=tmp_path / "out")
   prompt = project_agent_access.system_prompt(
     role, project_name="Game", room=room, context="<project_context>x</project_context>", custom=None,
   )
   assert "Read access" in prompt and str(tmp_path / "files") in prompt
   assert "not change them" in prompt and "no internet access" in prompt
-  assert "<project_context>" in prompt and "request_approval" in prompt
+  assert "<project_context>" in prompt and "owner_input" in prompt
   empty = project_agent_access.system_prompt(
     AgentRole("tools", (), ""), project_name="Game",
-    room=Room.for_run(AgentRole("tools", (), ""), chat_dir=tmp_path / "c2", scratch=tmp_path / "s2", storage_dir=tmp_path / "f2"),
+    room=Room.for_run(AgentRole("tools", (), ""), chat_dir=tmp_path / "c2", scratch=tmp_path / "s2", storage_dir=tmp_path / "f2", outbox=tmp_path / "o2"),
     context="<project_context>secret</project_context>", custom=None,
   )
   assert "secret" not in empty and "empty folder" in empty
@@ -309,7 +309,7 @@ def test_only_an_editing_project_room_offers_the_removal_tools(tmp_path):
   def room(role):
     return ProjectRoom.for_run(
       AgentRole(role, ("ask",), ""), chat_dir=tmp_path / role, scratch=tmp_path / f"s-{role}",
-      storage_dir=tmp_path / f"files-{role}",
+      storage_dir=tmp_path / f"files-{role}", outbox=tmp_path / f"out-{role}",
     )
 
   assert set(DELETION_TOOL_NAMES) <= set(room("edit").control_tools)

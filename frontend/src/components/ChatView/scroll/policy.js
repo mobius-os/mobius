@@ -245,6 +245,9 @@ export function composerTailIntentRequestsFollow(event, scrollEl) {
 const FOLLOW_ENTRY_EVENTS = new Set([
   'reader:scroll-bottom',
   'reader:composer-bottom',
+  // An answer typed in the owner-requests block hands back the following its
+  // entry hold replaced (followAfterEntryAnswer).
+  'reader:answer-follows-reply',
   'layout:reservation-filled',
   'terminal:reservation-filled',
 ])

@@ -31,9 +31,6 @@ from app import connectors as core
 from app.config import get_settings
 from app.timeutil import now_naive_utc
 
-# The scope that lets a client keep a refresh token past the browser session.
-# We request it only when advertised; MCP servers SHOULD NOT gate on it.
-_OFFLINE_SCOPE = "offline_access"
 _MAX_SCOPES_CHARS = 4096
 # Refresh this far before the access token actually expires, so a token handed
 # to a provider turn stays valid for the whole exchange.
@@ -347,9 +344,7 @@ async def ensure_client(db, discovery: Discovery) -> tuple[str, str | None]:
     .first()
   )
   if existing is not None:
-    secret = (core.decrypt_oauth(existing.client_secret_encrypted)
-              if existing.client_secret_encrypted else None)
-    return existing.client_id, secret
+    return existing.client_id, await registration_identity(existing).secret()
 
   if not discovery.registration_endpoint:
     # No self-registration and no stored owner credentials for this issuer.
@@ -442,18 +437,25 @@ def open_flow(state: str) -> dict | None:
     return None
 
 
-def _requested_scopes(discovery: Discovery) -> str:
-  scopes = list(discovery.scopes)
-  if _OFFLINE_SCOPE in scopes:
-    # Keep it; helps public clients keep a refresh token.
-    pass
-  joined = " ".join(scopes)
+def _requested_scopes(discovery: Discovery, scopes: list[str] | None) -> str:
+  # An explicit list is the owner's chosen access (Settings › Google asks for
+  # exactly what each access level needs); otherwise ask for everything the
+  # resource advertises, the generic Integrations behaviour.
+  chosen = list(scopes) if scopes is not None else list(discovery.scopes)
+  joined = " ".join(chosen)
   return joined[:_MAX_SCOPES_CHARS]
 
 
 def authorization_url(
   discovery: Discovery, client_id: str, challenge: str, state: str,
+  scopes: list[str] | None = None,
+  resources: list[str] | None = None,
+  incremental: bool = False,
 ) -> str:
+  """``resources`` names every MCP server one shared sign-in is for (RFC 8707
+  allows several); by default the sign-in is for the discovered one alone.
+  ``incremental`` adds ``scopes`` to what the account already granted
+  (Google's incremental authorization) instead of replacing the grant."""
   params = {
     "response_type": "code",
     "client_id": client_id,
@@ -461,9 +463,9 @@ def authorization_url(
     "state": state,
     "code_challenge": challenge,
     "code_challenge_method": "S256",
-    "resource": discovery.resource,
+    "resource": resources or discovery.resource,
   }
-  scope = _requested_scopes(discovery)
+  scope = _requested_scopes(discovery, scopes)
   if scope:
     params["scope"] = scope
   # Google issues a refresh token ONLY when the authorize request carries
@@ -475,8 +477,10 @@ def authorization_url(
   if urlparse(discovery.issuer).hostname == "accounts.google.com":
     params["access_type"] = "offline"
     params["prompt"] = "consent"
+    if incremental:
+      params["include_granted_scopes"] = "true"
   sep = "&" if "?" in discovery.authorization_endpoint else "?"
-  return discovery.authorization_endpoint + sep + urlencode(params)
+  return discovery.authorization_endpoint + sep + urlencode(params, doseq=True)
 
 
 async def exchange_code(
@@ -505,7 +509,7 @@ async def exchange_code(
   return body
 
 
-def _client_for_refresh(db, oauth_row):
+def _client_for_refresh(db, oauth_row) -> "ClientIdentity":
   """Resolve stored client identity for an existing connection's refresh.
 
   A signed-in connection already has its client identity, resolved in this
@@ -513,13 +517,13 @@ def _client_for_refresh(db, oauth_row):
   installed-app client — kept off the issuer-shared table so a later
   bring-your-own Google client cannot collide), then a stored DCR/BYO
   registration keyed by issuer, then (implicitly) this instance's CIMD URL.
+  Its secret is read separately (``ClientIdentity.secret``), after the caller
+  has released its database session.
   """
   from app import models
 
   if oauth_row.client_id:
-    secret = (core.decrypt_oauth(oauth_row.client_secret_encrypted)
-              if oauth_row.client_secret_encrypted else None)
-    return oauth_row.client_id, secret
+    return ClientIdentity(oauth_row.client_id, sealed_secret=oauth_row.client_secret_encrypted)
 
   reg = (
     db.query(models.OAuthClientRegistration)
@@ -527,10 +531,69 @@ def _client_for_refresh(db, oauth_row):
     .first()
   )
   if reg is not None:
-    secret = (core.decrypt_oauth(reg.client_secret_encrypted)
-              if reg.client_secret_encrypted else None)
-    return reg.client_id, secret
-  return client_metadata_url(), None
+    return registration_identity(reg)
+  return ClientIdentity(client_metadata_url())
+
+
+VAULT_MODE_PREFIX = "vault:"
+VAULT_SECRET_PART = "client_secret"
+
+
+class ClientUnavailable(core.ConnectorError):
+  """The owner's sign-in client was removed where it is kept: signing in
+  again needs it set up again."""
+
+
+class ClientBlocked(core.ConnectorError):
+  """The key vault holds the client but will not give it out right now (a
+  locked key, say). The owner can undo that, so the grant is kept."""
+
+
+@dataclass(frozen=True)
+class ClientIdentity:
+  """A client id and where its secret is kept (sealed here, or in the key vault)."""
+
+  client_id: str
+  sealed_secret: str | None = None
+  vault_key: str | None = None
+
+  async def secret(self) -> str | None:
+    """The client secret, read for each exchange or refresh.
+
+    A vault secret is read then, so a rotation or removal in Settings › Keys
+    takes effect at once. A vault that is down or slow is transient. Only a
+    missing key or part means the client is gone (``ClientUnavailable``); any
+    other refusal, such as a locked key, is the owner's to undo
+    (``ClientBlocked``, with the vault's reason).
+    """
+    if self.vault_key is None:
+      return core.decrypt_oauth(self.sealed_secret) if self.sealed_secret else None
+    from urllib.parse import quote
+
+    from app import key_vault
+    try:
+      return (await key_vault.vault_call(
+        "GET", f"/keys/{quote(self.vault_key, safe='')}/value?part={VAULT_SECRET_PART}",
+        caller="platform:oauth-client",
+      ))["value"]
+    except key_vault.VaultRefused as exc:
+      if exc.status == 404:
+        raise ClientUnavailable(
+          f"The sign-in client “{self.vault_key}” in Settings › Keys is unavailable.",
+        ) from exc
+      raise ClientBlocked(exc.reason) from exc
+    except (key_vault.VaultUnavailable, key_vault.VaultTimeout) as exc:
+      raise core.ConnectorError("The key vault is unavailable.", transient=True) from exc
+
+
+def registration_identity(reg) -> ClientIdentity:
+  """The client of an issuer registration: ``mode="vault:<key>"`` keeps its
+  secret in the owner's key vault (part ``client_secret`` of that key); other
+  modes seal it here."""
+  mode = str(reg.mode or "")
+  if mode.startswith(VAULT_MODE_PREFIX):
+    return ClientIdentity(reg.client_id, vault_key=mode[len(VAULT_MODE_PREFIX):])
+  return ClientIdentity(reg.client_id, sealed_secret=reg.client_secret_encrypted)
 
 
 def _store_tokens(oauth_row, tokens: dict) -> None:
@@ -638,7 +701,7 @@ async def usable_access_token(
       if not oauth_row.refresh_token_encrypted:
         return core.decrypt_oauth(oauth_row.access_token_encrypted)
       discovery = Discovery.from_row(oauth_row)
-      client_id, client_secret = _client_for_refresh(snapshot, oauth_row)
+      client = _client_for_refresh(snapshot, oauth_row)
       credential_fingerprint = (
         oauth_row.access_token_encrypted,
         oauth_row.refresh_token_encrypted,
@@ -648,13 +711,22 @@ async def usable_access_token(
       snapshot.close()
 
     outcome = "success"
+    signed_out_detail = "Sign in again to reconnect."
     tokens: dict | None = None
     try:
       tokens = await refresh_tokens(
-        discovery, client_id, client_secret, refresh_token,
+        discovery, client.client_id, await client.secret(), refresh_token,
       )
     except OAuthError:
       outcome = "revoked"
+    except ClientUnavailable as exc:
+      # The owner removed the client: no refresh can succeed until it is set
+      # up again, so sign out with that reason.
+      outcome, signed_out_detail = "revoked", str(exc)
+    except ClientBlocked:
+      # Kept but not given out now (locked): the grant stays for when the
+      # owner unlocks it, and this call fails with the vault's reason.
+      raise
     except core.ConnectorError:
       outcome = "transient"
 
@@ -685,7 +757,7 @@ async def usable_access_token(
         oauth_row.access_expires_at = None
         oauth_row.scopes_granted = []
         connector.status = "oauth_required"
-        connector.status_detail = "Sign in again to reconnect."
+        connector.status_detail = signed_out_detail
         final.commit()
         return None
       assert tokens is not None

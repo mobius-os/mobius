@@ -729,6 +729,8 @@ class RuntimeSupervisors:
       self._spawn("live-copy-sync", supervise_live_copies())
     self._spawn("repair-checkout-gc", self._repair_checkout_gc_loop())
     self._spawn("platform-update-watch", platform_update_watch_loop())
+    from app.platform_auto_runner import run_forever as run_automatic_updates
+    self._spawn("platform-auto-update", run_automatic_updates(SessionLocal))
 
   async def stop(self) -> None:
     """Cancel and observe every task, then stop external watcher resources."""

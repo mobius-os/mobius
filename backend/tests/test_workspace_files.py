@@ -1,3 +1,4 @@
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -63,6 +64,27 @@ def test_revisioned_write_is_compare_and_set(tmp_path):
   assert target.read_bytes() == b"three"
   assert replaced["revision"] != forced["revision"]
   assert [p.name for p in target.parent.iterdir()] == ["todo.md"]
+
+
+def test_save_keeps_an_existing_files_permission_bits(tmp_path):
+  script = tmp_path / "build.sh"
+  script.write_bytes(b"#!/bin/sh\necho hi\n")
+  script.chmod(0o755)
+  private = tmp_path / ".env"
+  private.write_bytes(b"A=1\n")
+  private.chmod(0o600)
+
+  workspace_files.write_file(
+    tmp_path, script, b"#!/bin/sh\necho hello\n",
+    workspace_files.file_revision(script),
+  )
+  workspace_files.write_file(tmp_path, private, b"A=2\n", None, force=True)
+  created = tmp_path / "new.txt"
+  workspace_files.write_file(tmp_path, created, b"new", None)
+
+  assert stat.S_IMODE(script.stat().st_mode) == 0o755
+  assert stat.S_IMODE(private.stat().st_mode) == 0o600
+  assert stat.S_IMODE(created.stat().st_mode) == 0o644
 
 
 def test_revision_precondition_decodes_save_headers():

@@ -145,6 +145,8 @@ def _candidate_rows(db: Session, fts_query: str):
       "JOIN chat_search_entries e ON e.id = chat_search_entries_fts.rowid "
       "JOIN chats chat ON chat.id = e.chat_id "
       "WHERE chat.deleted_at IS NULL AND chat_search_entries_fts MATCH :query "
+      # A project member's own chats are theirs alone (project_guest_chats).
+      "AND chat.id NOT IN (SELECT chat_id FROM project_guest_chats) "
       "AND (e.seq < 0 OR :rows_authoritative OR EXISTS "
       "(SELECT 1 FROM chat_transcript_state s WHERE s.chat_id = e.chat_id)) "
       "ORDER BY e.chat_id, e.seq"

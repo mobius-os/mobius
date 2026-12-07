@@ -12,8 +12,8 @@ import { dpx } from '../../lib/desktopDensity.js'
 const STORAGE_KEY = 'mobius.drawer.appsExpanded'
 const ORDER_KEY = 'mobius.drawer.appsOrder'
 const TILE = 48
-// Fixed spacing between icons; it never stretches with the sidebar width.
-const GAP = 10
+// Minimum grid gap, and fixed spacing in the collapsed strip.
+const GAP = 8
 
 function readOrder() {
   try {
