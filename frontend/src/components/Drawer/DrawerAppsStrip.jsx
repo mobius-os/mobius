@@ -403,6 +403,12 @@ export default function DrawerAppsStrip({
       glideRef.current = requestAnimationFrame(step)
     }
     const onWheel = (event) => {
+      // Sideways trackpad and Shift+wheel belong to the browser. A pending
+      // vertical notch must not paint over the native scroll on its next frame.
+      if (event.shiftKey || (event.deltaX && Math.abs(event.deltaX) >= Math.abs(event.deltaY || 0))) {
+        stopGlide()
+        return
+      }
       const delta = wheelRowScrollDelta(event, row)
       if (!delta) return
       event.preventDefault()
@@ -430,7 +436,7 @@ export default function DrawerAppsStrip({
       }
     }
     row.addEventListener('wheel', onWheel, { passive: false })
-    return () => row.removeEventListener('wheel', onWheel)
+    return () => { row.removeEventListener('wheel', onWheel); stopGlide() }
   }, [expanded, hasApps])
 
   // Opening an app found by scrolling moves it to the front at once, and the

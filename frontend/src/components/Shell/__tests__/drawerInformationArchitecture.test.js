@@ -450,3 +450,85 @@ test('a mouse wheel scrolls the Apps row sideways until it reaches an end', () =
   assert.equal(wheelRowScrollDelta({ deltaY: 40, shiftKey: true }, row), 0, 'Shift+wheel stays native')
   assert.equal(wheelRowScrollDelta({ deltaY: 40, ctrlKey: true }, row), 0, 'pinch zoom stays native')
 })
+
+test('mounted Apps wheel handler retires pending glide before native sideways scroll and on cleanup', async t => {
+  const shimPath = fileURLToPath(new URL('../../ChatView/hooks/__tests__/react-hook-shim.mjs', import.meta.url))
+  const vite = await createSsrRenderServer({ plugins: [{
+    name: 'apps-wheel-hooks', enforce: 'pre',
+    transform(code, id) {
+      if (id.endsWith('/DrawerAppsStrip.jsx')) return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+    },
+  }] })
+  t.after(() => vite.close())
+  const { renderHook } = await vite.ssrLoadModule(shimPath)
+  const { default: DrawerAppsStrip } = await vite.ssrLoadModule('/src/components/Drawer/DrawerAppsStrip.jsx')
+  const originals = ['window', 'requestAnimationFrame', 'cancelAnimationFrame']
+    .map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
+  t.after(() => {
+    for (const [key, descriptor] of originals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else delete globalThis[key]
+    }
+  })
+  globalThis.window = { matchMedia: () => ({ matches: false }) }
+  const frames = new Map()
+  let nextFrame = 0
+  globalThis.requestAnimationFrame = callback => { frames.set(++nextFrame, callback); return nextFrame }
+  globalThis.cancelAnimationFrame = id => frames.delete(id)
+  const rowListeners = new Map()
+  const row = {
+    clientWidth: 200, scrollWidth: 500, scrollLeft: 100,
+    style: { setProperty() {} },
+    addEventListener(type, handler) { rowListeners.set(type, handler) },
+    removeEventListener(type, handler) {
+      if (rowListeners.get(type) === handler) rowListeners.delete(type)
+    },
+  }
+  const props = { apps: Array.from({ length: 7 }, (_, id) => ({ id, name: `App ${id}` })),
+    ownerInputSet: new Set(), streamingSet: new Set(), newAppSet: new Set() }
+  const hook = renderHook(() => DrawerAppsStrip(props))
+  t.after(() => hook.unmount())
+  const children = () => hook.result.current.props.children
+  children().find(child => child?.type === 'ul').props.ref.current = row
+  // Re-enter collapsed mode after the ref is attached so the real effect
+  // installs its native wheel handler (the hook shim does not mount DOM refs).
+  const toggle = () => children().find(child => child?.props?.className === 'drawer__apps-card-toggle')
+  toggle().props.onClick()
+  toggle().props.onClick()
+  assert.equal(typeof rowListeners.get('wheel'), 'function')
+  const wheel = (deltaY, extra = {}) => {
+    let prevented = false
+    rowListeners.get('wheel')({ deltaY, preventDefault() { prevented = true }, ...extra })
+    return prevented
+  }
+  const flush = now => {
+    const pending = [...frames.values()]
+    frames.clear()
+    pending.forEach(callback => callback(now))
+  }
+  assert.equal(wheel(120), true, 'vertical notch is owned by the row')
+  assert.equal(frames.size, 1, 'notch has a pending animation frame')
+  assert.equal(wheel(10, { deltaX: 40 }), false, 'horizontal input stays native')
+  assert.equal(frames.size, 0, 'horizontal handoff cancels that frame')
+  row.scrollLeft = 145 // browser applies its native scroll after the wheel event
+  flush(performance.now() + 60)
+  assert.equal(row.scrollLeft, 145, 'old glide cannot overwrite native scroll')
+
+  assert.equal(wheel(120), true)
+  assert.equal(frames.size, 1)
+  assert.equal(wheel(40, { shiftKey: true }), false, 'Shift+wheel stays native')
+  assert.equal(frames.size, 0)
+  row.scrollLeft = 175
+  flush(performance.now() + 60)
+  assert.equal(row.scrollLeft, 175)
+
+  assert.equal(wheel(120), true, 'vertical wheel still starts a fresh glide')
+  flush(performance.now() + 60)
+  assert.ok(row.scrollLeft > 175, 'vertical glide still advances')
+  assert.equal(wheel(12), true, 'continuous vertical input remains owned')
+  assert.ok(row.scrollLeft > 175, 'continuous input applies immediately')
+  assert.equal(frames.size, 1)
+  hook.unmount()
+  assert.equal(rowListeners.has('wheel'), false, 'cleanup removes the listener')
+  assert.equal(frames.size, 0, 'cleanup cancels the pending frame')
+})
