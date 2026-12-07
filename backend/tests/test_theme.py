@@ -1193,3 +1193,102 @@ def test_combined_startup_migration_preserves_crlf_through_both_steps(tmp_path):
   assert path.read_bytes() == expected.encode("utf-8")
   raw = path.read_bytes()
   assert raw.count(b"\n") == raw.count(b"\r\n")
+
+
+# =============================================================
+# url() TOKEN BOUNDARY (core #2386)
+# =============================================================
+# `url` only opens a url() token when it is its own identifier. A longer name
+# ending in `url` -- `--asset-url(var(--path))` -- is a function call on that
+# custom property, not a url() token: its `(` is structural and its contents
+# are ordinary value syntax. The shared lexer used to match `url(` anywhere,
+# neutralising the call's bytes and unbalancing the mask's parentheses, so the
+# parse turned inexact and the mode preview, switch and role scan all fell
+# back to defaults on a theme the base had accepted. These controls pin the
+# fix across the preview/switch, save and migration surfaces, and confirm a
+# genuine url() token (even mixed-delimiter, with an escaped `)`) still
+# suppresses its contents.
+
+# A :root declaration whose value is a function call on a `-url`-suffixed
+# custom property -- the construct the base accepted but the candidate broke.
+_URL_SUFFIX_DECL = "  --asset: --asset-url(var(--path));\n"
+
+
+def test_lexer_url_suffix_name_is_not_a_url_token_but_a_real_url_is():
+  """The lexer must open a url() token only when `url` is its own identifier.
+  A `-url(` suffix stays structural (its parens balance, nothing neutralised),
+  while a genuine `url(...)` -- here with an escaped `)` and a `;` inside --
+  is still one token whose contents are masked out."""
+  from app.theme import _lex_theme_css, _parse_css
+
+  suffix = ":root {\n" + _URL_SUFFIX_DECL + "  --bg: #000000;\n}\n"
+  _text, mask, ok = _lex_theme_css(suffix)
+  assert ok and _parse_css(suffix)[1] is True
+  # The call's own bytes survive in the mask: nothing was neutralised to 'x'.
+  assert "--asset-url(var(--path))" in mask
+
+  genuine = ':root {\n  --bg: #000000;\n  background: url(a\\);b.png);\n}\n'
+  _t2, m2, ok2 = _lex_theme_css(genuine)
+  assert ok2 and _parse_css(genuine)[1] is True
+  # The url() contents are neutralised to 'x': the token spans from `url(` to
+  # the first UNescaped `)`, so the escaped `)` and the `;` inside never read
+  # as structure (the real page bytes are still in the lexer's text output).
+  open_at = m2.index("url(") + 4
+  close_at = m2.index(")", open_at)
+  assert m2[open_at:close_at] == "x" * (close_at - open_at)
+  assert "a\\);b.png" in _lex_theme_css(genuine)[0]
+
+
+def test_url_suffix_name_resolves_the_mode_preview_and_survives_a_switch():
+  """Preview/switch control: a theme with a `-url(` function call in :root is
+  followed by the scanner (not refused as unreadable), its mode preview
+  resolves, and a light/dark toggle keeps the owner's declaration verbatim
+  rather than raising `UnreadableThemeCss`."""
+  from app.theme import (
+    scan_root_declarations,
+    theme_defaults_for_css,
+    toggled_theme_css,
+  )
+
+  css = (":root {\n  color-scheme: dark;\n  --bg: #000000;\n"
+         + _URL_SUFFIX_DECL + "  --accent: #ff00aa;\n}\n")
+  root = scan_root_declarations(css)
+  assert root is not None
+  assert root["--asset"] == "--asset-url(var(--path))"
+  assert root["--accent"] == "#ff00aa"
+  # The role/mode preview resolves a complete palette instead of defaulting.
+  defaults = theme_defaults_for_css(css)
+  assert defaults["--bg"] == "#000000"
+  # The switch rewrites the file instead of refusing, and the call survives.
+  toggled = toggled_theme_css(css, "dark", "light")
+  assert _URL_SUFFIX_DECL.strip() in toggled
+  assert "--accent: #ff00aa;" in toggled
+
+
+def test_url_suffix_name_is_served_verbatim_with_defaults_injected(tmp_path):
+  """Save control: a saved theme with a `-url(` function call round-trips
+  through the effective-theme getter -- the declaration is kept verbatim and
+  the generated defaults block is still injected (the parse stayed exact)."""
+  from app.theme import save_theme_css, get_theme_css, INJECTED_DEFAULTS_MARKER
+
+  css = ":root {\n  --bg: #000000;\n" + _URL_SUFFIX_DECL + "}\n"
+  (tmp_path / "shared").mkdir()
+  save_theme_css(str(tmp_path), css)
+  served = get_theme_css(str(tmp_path))
+  assert _URL_SUFFIX_DECL.strip() in served
+  assert served.count(INJECTED_DEFAULTS_MARKER) == 1
+
+
+def test_a_genuine_default_migrates_beside_a_url_suffix_function_call(tmp_path):
+  """Migration control: a `-url(` function call in the plain :root is ordinary
+  value syntax, not a url() token, so it does not turn the parse inexact. The
+  genuine dark page default still moves to black and every other byte,
+  the call included, is preserved."""
+  from app.theme import migrate_retired_default_palette
+
+  css = (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
+         "  --surface-2: #212121;\n" + _URL_SUFFIX_DECL + "}\n")
+  path = _write_theme(tmp_path, css)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  assert path.read_text(encoding="utf-8") == css.replace(
+    "--bg: #0d0d0d", "--bg: #000000")

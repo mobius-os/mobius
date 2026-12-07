@@ -858,6 +858,14 @@ _DECLARATION_RE = re.compile(r"(--[\w-]+|-?[A-Za-z_][\w-]*)[ \t\n\r\f]*:(.*)", r
 _CUSTOM_VALUE_HEAD_RE = re.compile(r"--[\w-]+[ \t\n\r\f]*:")
 _IMPORTANT_RE = re.compile(r"![ \t\n\r\f]*important$", re.I)
 _URL_OPEN_RE = re.compile(r"url\(\s*(?=[^\s\"'])", re.I)
+# A url() token only begins when `url` is its own identifier, never when it is
+# the tail of a longer name: `--asset-url(var(--x))` is a `--asset-url(`
+# function call, not a url() token, so its `(` must stay structural and its
+# contents must not be neutralised. `url` continues an identifier when the
+# character right before it is an identifier code point -- an ASCII
+# letter/digit, `_`, `-`, a non-ASCII char, or a `\` (the tail of an escape
+# sequence the lexer just consumed, e.g. the second byte of `\\`).
+_IDENT_TAIL_RE = re.compile(r"[A-Za-z0-9_\-\\\u0080-\U0010ffff]")
 
 
 def _lex_theme_css(css: str) -> tuple[str, str, bool]:
@@ -872,7 +880,12 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
   i, n = 0, len(css)
   while i < n:
     ch = css[i]
-    url = _URL_OPEN_RE.match(css, i) if ch in "uU" else None
+    # Only start a url() token when `url` begins an identifier; a preceding
+    # identifier code point means it is a suffix (`--asset-url(`), so the `(`
+    # stays structural and the parser reads the value's own brackets.
+    url = (_URL_OPEN_RE.match(css, i)
+           if ch in "uU" and not (i and _IDENT_TAIL_RE.match(css[i - 1]))
+           else None)
     if url:
       # An unquoted url() ends at its first UNESCAPED `)`: `url(a\);b)` is one
       # token, so its `;` must never read as structure.
