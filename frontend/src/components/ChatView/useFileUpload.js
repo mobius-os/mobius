@@ -113,8 +113,13 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
       // result, so keep their original orphan-discard behavior.
       if (!live.subscribers.size && shareKey == null) {
         for (const file of live.files) {
-          if (file.status === 'uploading') live.discardedIds.add(file.id)
+          if (file.status !== 'uploading') continue
+          live.discardedIds.add(file.id)
+          if (file.objectUrl) URL.revokeObjectURL(file.objectUrl)
         }
+        // No copy can show these pending chips now. Removing them makes the
+        // private list idle and prevents a late settlement revoking twice.
+        live.files = live.files.filter(file => file.status !== 'uploading')
       }
       // An in-flight upload still belongs to this draft after navigation.
       // Keep its store until settlement so a reopening copy can rejoin it.

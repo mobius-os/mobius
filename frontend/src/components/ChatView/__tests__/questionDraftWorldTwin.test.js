@@ -170,6 +170,32 @@ test('a late upload survives both copies unmounting and reopens in its original 
   assert.match(view.container.textContent, /late-server/)
 })
 
+test('a shared image preview survives a pending remount and is revoked once when idle', async t => {
+  const posts = []
+  const revoked = []
+  t.mock.method(URL, 'createObjectURL', () => 'blob:shared-preview')
+  t.mock.method(URL, 'revokeObjectURL', url => revoked.push(url))
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1 << 20 }) })
+    if (options.method === 'POST') return new Promise(resolve => posts.push(resolve))
+    return Promise.resolve({ ok: true })
+  })
+  const view = mount(worlds({ standardHidden: false }))
+  selectFiles(view.container.querySelectorAll('input')[0], [new File(['abc'], 'shot.png', { type: 'image/png' })])
+  await flush()
+  view.rerender(null)
+  assert.deepEqual(revoked, [], 'a shared pending preview stays available across navigation')
+  view.rerender(worlds({ standardHidden: false }))
+  assert.ok(view.container.querySelector('[aria-label="Preview shot.png"]'))
+  await act(async () => {
+    posts[0]({ ok: true, json: async () => [{ name: 'shot-server.png', size: 3, mime_type: 'image/png' }] })
+    await new Promise(resolve => setImmediate(resolve))
+  })
+  assert.ok(view.container.querySelector('[aria-label="Preview shot-server.png"]'))
+  view.rerender(null)
+  assert.deepEqual(revoked, ['blob:shared-preview'], 'the final idle owner revokes exactly once')
+})
+
 const flush = () => act(async () => { await new Promise(resolve => setImmediate(resolve)) })
 function selectFiles(input, files) {
   const propsKey = Object.keys(input).find(key => key.startsWith('__reactProps$'))
