@@ -1,12 +1,16 @@
 /* Mounted markup contracts for quiet handoffs, source context and recovery. */
-import { after, test } from 'node:test'
+import { after, afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createElement as h } from 'react'
+import { act, createElement as h } from 'react'
 import { renderToStaticMarkup as render } from 'react-dom/server'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
+// mountedRender installs the fake window/document react-dom needs and must keep
+// them; preserve its globals while adding the location the static renders read.
+import { click, mount, unmountAll } from './mountedRender.js'
 const previousWindow = globalThis.window
-globalThis.window = { location: { href: 'http://localhost/' } }
+globalThis.window = { ...globalThis.window, location: { href: 'http://localhost/' } }
 after(() => { globalThis.window = previousWindow })
+afterEach(() => unmountAll())
 const vite = await createSsrRenderServer()
 after(() => vite.close())
 const load = async path => (await vite.ssrLoadModule('/src/components/' + path + '.jsx')).default
@@ -16,6 +20,8 @@ const Details = await load('ChatView/GoalPlanDetails')
 const Recovery = await load('ChatView/ErrorCard')
 const History = await load('ChatView/WaitHistoryCard')
 const Question = await load('ChatView/QuestionCard')
+const { DependencyRowTexts } = await vite.ssrLoadModule('/src/components/ChatView/DependencyFullText.jsx')
+const apiClient = await vite.ssrLoadModule('/src/api/client.js')
 const goal = { chat_id: 'dependent', title: 'Finish blocked update' }
 
 test('hold has its own square shape and name without changing marker precedence', () => {
@@ -211,4 +217,43 @@ test('released failed stopped and withdrawn shared work never say completed', ()
     outcome: { kind: 'completed', outcome: 'Source completed after withdrawal' } } }))
   assert.match(html, /You stopped following this/)
   assert.doesNotMatch(html, /Work completed/)
+})
+
+// Driving the real click (not a static render) is the only way to see that
+// "Show full text" reveals the exact texts it loads instead of hiding them in
+// a collapsed disclosure. Only the text reader's HTTP boundary is stubbed.
+const showFullButton = container => container.querySelectorAll('button').find(node => /Show full text/.test(node.textContent))
+
+test('Show full text opens the Technical handoff so the exact texts it loads are revealed, not hidden in a closed disclosure', async () => {
+  const fullCondition = 'Exact technical condition kept whole for the reader'
+  const fullOutcome = 'Exact technical outcome kept whole for the reader'
+  const dependency = {
+    id: 'reported', target_kind: 'claim_acquisition', disposition: 'delivered', truncated: true,
+    condition: 'Exact technical cond…',
+    outcome: {
+      kind: 'completed', outcome: 'Exact technical out…',
+      work_report: { purpose: 'Make saved work reliable', result: 'Verified in isolation.', next_step: 'Review before activation.' },
+    },
+  }
+  const originalReader = apiClient.api.chatWaits.dependencyText
+  apiClient.api.chatWaits.dependencyText = async () => ({ ok: true, json: async () => ({ condition: fullCondition, outcome: fullOutcome }) })
+  try {
+    const view = mount(h(DependencyRowTexts, { dependency }))
+    const collapsed = view.container.querySelector('details')
+    assert.ok(collapsed, 'the Technical handoff disclosure is present')
+    assert.equal(collapsed.hasAttribute('open'), false, 'the handoff starts collapsed')
+    const button = showFullButton(view.container)
+    assert.ok(button, '"Show full text" is offered while the text is truncated')
+
+    click(button)
+    await act(async () => {})
+
+    const revealed = view.container.querySelector('details')
+    assert.equal(revealed.hasAttribute('open'), true, 'the handoff opens so the revealed text is actually shown')
+    assert.match(revealed.textContent, new RegExp(fullCondition), 'the exact condition is now disclosed')
+    assert.match(revealed.textContent, new RegExp(fullOutcome), 'the exact outcome is now disclosed')
+    assert.equal(showFullButton(view.container), undefined, 'the action is gone once the full text is shown')
+  } finally {
+    apiClient.api.chatWaits.dependencyText = originalReader
+  }
 })
