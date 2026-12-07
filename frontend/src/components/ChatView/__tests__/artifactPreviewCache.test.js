@@ -82,6 +82,44 @@ test('a later denial invalidates mounted cards and rejects an older same-key com
   afterDenial.finish()
 })
 
+test('a slower older success cannot replace a newer same-key success', t => {
+  stubGlobal(t, 'localStorage', { getItem: () => 'session-success-order' })
+  const cache = getArtifactPreviewCache()
+  const key = 'duplicate-page'
+  const older = trackArtifactPreviewRead(cache, key, () => {})
+  const newer = trackArtifactPreviewRead(cache, key, () => {})
+  const first = { version: 1, html: '<p>old</p>' }
+  const latest = { version: 2, html: '<p>new</p>' }
+  assert.equal(rememberArtifactPreview(cache, key, latest, newer), true)
+  newer.finish()
+  // A later temporary failure does not invalidate the successful result.
+  const failedLater = trackArtifactPreviewRead(cache, key, () => {})
+  failedLater.finish()
+  assert.equal(rememberArtifactPreview(cache, key, first, older), false)
+  assert.equal(readArtifactPreview(cache, key), latest)
+  invalidateArtifactPreview(cache, key)
+  assert.equal(older.invalidated, true)
+  assert.equal(readArtifactPreview(cache, key), undefined)
+  older.finish()
+})
+
+test('temporary failures do not supersede an older success, and read ordering cleans up', t => {
+  stubGlobal(t, 'localStorage', { getItem: () => 'session-temporary-order' })
+  const cache = getArtifactPreviewCache()
+  const key = 'duplicate-page'
+  const older = trackArtifactPreviewRead(cache, key, () => {})
+  const failedNewer = trackArtifactPreviewRead(cache, key, () => {})
+  // The newer request failed temporarily, so it never calls remember.
+  failedNewer.finish()
+  assert.equal(rememberArtifactPreview(cache, key, sample, older), true)
+  older.finish()
+  const next = trackArtifactPreviewRead(cache, key, () => {})
+  const refreshed = { version: 2, html: '<p>refreshed</p>' }
+  assert.equal(rememberArtifactPreview(cache, key, refreshed, next), true)
+  assert.equal(readArtifactPreview(cache, key), refreshed)
+  next.finish()
+})
+
 test('an embedded chat has no owner preview cache', () => {
   beginEphemeralAuth()
   setEphemeralAuthSession('embed-session', 'embed-instance')

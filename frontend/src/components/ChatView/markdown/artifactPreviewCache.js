@@ -41,11 +41,17 @@ export function readArtifactPreview(cache, key) {
 }
 
 export function rememberArtifactPreview(cache, key, preview, read) {
-  if (!cache || cache !== getArtifactPreviewCache() || read?.invalidated) return
+  if (!cache || cache !== getArtifactPreviewCache() || read?.invalidated) return false
+  const keyReads = activeReads.get(cache)?.get(key)
+  // Only a successful newer read supersedes an older one. A temporary failure
+  // must leave an older in-flight read free to populate the cache.
+  if (read && keyReads && read.order < keyReads.latestSuccess) return false
   cache.delete(key)
-  if (preview.html.length > MAX_PREVIEW_CHARS) return
+  if (preview.html.length > MAX_PREVIEW_CHARS) return false
   cache.set(key, preview)
   if (cache.size > MAX_PREVIEWS) cache.delete(cache.keys().next().value)
+  if (read && keyReads) keyReads.latestSuccess = read.order
+  return true
 }
 
 // A definitive denial wins over every older same-key read, including cards
@@ -57,27 +63,28 @@ export function trackArtifactPreviewRead(cache, key, onUnavailable) {
     keys = new Map()
     activeReads.set(cache, keys)
   }
-  let reads = keys.get(key)
-  if (!reads) {
-    reads = new Set()
-    keys.set(key, reads)
+  let keyReads = keys.get(key)
+  if (!keyReads) {
+    keyReads = { reads: new Set(), nextOrder: 0, latestSuccess: 0 }
+    keys.set(key, keyReads)
   }
   const read = {
+    order: ++keyReads.nextOrder,
     invalidated: false,
     finish() {
-      reads.delete(read)
-      if (!reads.size) keys.delete(key)
+      keyReads.reads.delete(read)
+      if (!keyReads.reads.size) keys.delete(key)
     },
     onUnavailable,
   }
-  reads.add(read)
+  keyReads.reads.add(read)
   return read
 }
 
 export function invalidateArtifactPreview(cache, key) {
   if (!cache || cache !== getArtifactPreviewCache()) return
   cache.delete(key)
-  for (const read of activeReads.get(cache)?.get(key) || []) {
+  for (const read of activeReads.get(cache)?.get(key)?.reads || []) {
     read.invalidated = true
     read.onUnavailable()
   }

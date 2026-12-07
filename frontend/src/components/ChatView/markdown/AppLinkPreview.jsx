@@ -153,8 +153,7 @@ function ArtifactPreview({ appId, appMissing, itemId, near, visible, fallbackIco
         setPainted(null)
         setRequest({ cache, failed: true })
       } else {
-        rememberArtifactPreview(cache, key, preview, read)
-        setRequest({ cache, preview })
+        if (rememberArtifactPreview(cache, key, preview, read)) setRequest({ cache, preview })
       }
     }).catch(() => {
       if (!signal.aborted && !read.invalidated && !cached) setRequest({ cache, failed: true })
