@@ -883,7 +883,7 @@ const labels = await fetch('/api/keys/use/google/gmail.googleapis.com/gmail/v1/u
 
 A service or job does the same with its `APP_TOKEN` against `$API_BASE_URL`. The app's Möbius token never travels to the third party; send any other headers the site needs, and choose a key slot other than `Authorization` only when the site authenticates that way. Answers are served with a sandboxing policy, so treat them as data, never as a page. Keep request bodies under 10 MiB and responses under 20 MiB.
 
-An agent setting an app up saves a key the owner provides through a sealed card (`python3 /data/platform/backend/scripts/store-key.py NAME` as the consumer, saved without sites: the first borrow asks the owner for its site with `request_key`, and you add `--site HOST:METHODS:PATHS` only when the owner already said where the key goes; it refuses to replace a key that already has that name unless you add `--replace`, which you do only when the owner asked to replace it; a failed receipt does not say why, so check `mapi /api/keys` for the name before opening the card) and tests it by borrowing it the same way (`mapi /api/keys/use/NAME/<host>/<path>`). Read the value (`GET /api/keys/<name>/value`) only when a tool needs the raw key, and never print it: command output stays in the chat log. Only the owner's own input can approve an app's request, add an app to a key, give an app or the agents more sites, or switch a paused app back on; the server refuses agents. When you need a key on a site it does not list, or a key the owner has not saved yet, your borrow is refused with an `ask` hint: ask the owner with the `request_key` tool (`key`, a one-sentence `reason`, exact `sites`, optional `inject` for a new key or one nothing sends yet, and your closing `message`). If you may already use the key there, or the owner already said no, it answers at once with no card (`answered_without_card` and the vault's `granted`, `paused` or `denied`) and your turn continues. The same happens when a request for that key is already waiting: the note says where the owner answers it (Settings › Keys, which lists every waiting request, and the asking chat's card while it shows one). Otherwise it saves a key card in this chat and ends your turn like any other owner card: the chat shows that it is waiting for the owner, who answers on that card (pasting a new key there, never into chat), and the answer resumes you as **Allow** or **Not now**, so do not poll. No notification is sent: the card is the ask. An agent that replaces a key's value or changes how it is sent through `/api/keys` notifies the owner; `store-key.py` writes to the vault directly and notifies no one, so tell the owner when you replace a key with it. To change one thing, send only that field with the key's `revision` (from the list): an omitted `inject` or `grants` keeps the current one. A key whose Agents switch is off can be neither borrowed nor read by agents, and only the owner can turn it back on. Delegated helpers may borrow a key but never read its value.
+An agent setting an app up saves a key the owner provides through a sealed secret request (`owner_input`, kind `secret`; `python3 /data/platform/backend/scripts/store-key.py NAME` as the consumer, saved without sites: the first borrow asks the owner for its site with `request_key`, and you add `--site HOST:METHODS:PATHS` only when the owner already said where the key goes; it refuses to replace a key that already has that name unless you add `--replace`, which you do only when the owner asked to replace it; a failed receipt does not say why, so check `mapi /api/keys` for the name before recording the request) and tests it by borrowing it the same way (`mapi /api/keys/use/NAME/<host>/<path>`). Read the value (`GET /api/keys/<name>/value`) only when a tool needs the raw key, and never print it: command output stays in the chat log. Only the owner's own input can approve an app's request, add an app to a key, give an app or the agents more sites, or switch a paused app back on; the server refuses agents. When you need a key on a site it does not list, or a key the owner has not saved yet, your borrow is refused with an `ask` hint: ask the owner with the `request_key` tool (`key`, a one-sentence `reason`, exact `sites`, optional `inject` for a new key or one nothing sends yet, and your closing `message`). If you may already use the key there, or the owner already said no, it answers at once with no card (`answered_without_card` and the vault's `granted`, `paused` or `denied`) and your turn continues. The same happens when a request for that key is already waiting: the note says where the owner answers it (Settings › Keys, which lists every waiting request, and the asking chat's card while it shows one). Otherwise it saves a key card in this chat and ends your turn, the one owner card that does (everything else is asked with `owner_input` and shown after your turn ends): the chat shows that it is waiting for the owner, who answers on that card (pasting a new key there, never into chat), and the answer resumes you as **Allow** or **Not now**, so do not poll. No notification is sent: the card is the ask. An agent that replaces a key's value or changes how it is sent through `/api/keys` notifies the owner; `store-key.py` writes to the vault directly and notifies no one, so tell the owner when you replace a key with it. To change one thing, send only that field with the key's `revision` (from the list): an omitted `inject` or `grants` keeps the current one. A key whose Agents switch is off can be neither borrowed nor read by agents, and only the owner can turn it back on. Delegated helpers may borrow a key but never read its value.
 
 The vault sends a key only as one of the recipes above. A secret used any other way has no borrow path, so an app cannot use it: a webhook signing secret, HMAC request signing other than S3-compatible storage's SigV4, a private key used other than as a token the vault signs. Do not work around that by asking the owner to paste it into the app.
 
@@ -1548,8 +1548,9 @@ the app's permission popup, and Möbius enforces it outside the agent:
   tools that reach beyond the room:
   - `web`: search the web and open public pages;
   - `notify`: send the owner push notifications;
-  - `ask`: ask the owner a question or for approval before a key step (the
-    card ends the turn; the answer starts the next);
+  - `ask`: ask the owner a question or for approval before a key step with
+    `owner_input` (the request is shown when the turn ends; the answer starts
+    the next);
   - `screenshot`: see this app's own screens; Möbius opens the app's page as
     the owner, outside the room;
   - `helpers`: start helper agents; they run in a room with the same scope
@@ -1577,6 +1578,29 @@ the app's permission popup, and Möbius enforces it outside the agent:
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.
+- **One chat with less reach.** `POST /api/app-chats` and
+  `POST /api/app-chats/start` take an optional
+  `agent_access: {"scope": "tools|read|edit", "allow_tools": [...]}` that
+  confines that one chat, and its helpers, to less than the app's own scope.
+  An app with several kinds of requester uses it, for example a chat bridge
+  giving a colleague web access only while the owner's threads keep Admin.
+  It may only narrow what the owner accepted (otherwise 422), it is fixed when
+  the chat is created, and a reused scope asked for different access answers
+  409 `access_mismatch`. Use a new scope for new access: a narrower agent
+  never inherits a wider chat's transcript.
+- **Start a confined chat in two steps.** A Möbius older than this feature
+  ignores `agent_access` and runs the chat with the app's own access, and an
+  app can be installed on any Möbius version. So `/start` with
+  `agent_access` alone would send the first turn at full access there. This
+  sequence is required whenever the app may run on an older Möbius:
+  1. `POST /api/app-chats` with the `scope` and `agent_access`, and no message.
+  2. Check that the response's `agent_access` has the `scope` you asked for.
+     **If it is missing or `null`, do not send the turn**: this Möbius cannot
+     confine the chat. Tell the requester it needs a Möbius update; never fall
+     back to an unconfined chat.
+  3. `POST /api/app-chats/start` with the same `scope`, `agent_access` and the
+     first message. It sends the turn into that chat and echoes its
+     `agent_access` too.
 
 ---
 

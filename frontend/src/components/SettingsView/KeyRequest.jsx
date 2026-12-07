@@ -22,30 +22,39 @@ import './KeysSection.css'
  * when the vault refuses. A new key of several parts (``parts``) is pasted
  * one field per part (``partValues``); ``filled`` says every field it needs
  * has text. ``request`` is null while there is nothing to answer, and the
- * guard then sleeps.
+ * guard then sleeps. Once a vault password is set (``lockSet``), a new key is
+ * confirmed with it (``password``), as in Settings: the vault checks it and
+ * saves the key locked.
  */
-export function useKeyAnswer(request, names) {
+export function useKeyAnswer(request, names, { lockSet = false } = {}) {
   const [value, setValue] = useState('')
   const [partValues, setPartValues] = useState({})
+  const [password, setPassword] = useState('')
+  const needsPassword = Boolean(lockSet && request && !request.key_exists)
   const guard = useKeyAnswerGuard({ enabled: Boolean(request) })
   const parts = request ? newKeyParts(request) : null
   async function send(kind) {
     // Only this request's parts: a request replaced under the same id must
     // never carry values typed for the one before.
     const pasted = parts && Object.fromEntries(parts.map(part => [part.name, partValues[part.name] || '']))
+    const body = approvalBody(request, parts ? pasted : value)
     const response = kind === 'allow'
-      ? await api.keys.approve(request.id, approvalBody(request, parts ? pasted : value))
+      ? await api.keys.approve(request.id, needsPassword ? { ...body, password } : body)
       : await api.keys.deny(request.id, request.ticket)
     await jsonOrThrow(response, kind === 'allow' ? 'Allow' : 'Not now')
     setValue('')
     setPartValues({})
+    setPassword('')
   }
   return {
-    words: request ? requestWording(request, names) : null, guard, value, setValue, send,
+    words: request ? requestWording(request, names, { lockSet }) : null, guard, value, setValue, send,
     parts,
     partValues,
     setPartValue: (name, text) => setPartValues(current => ({ ...current, [name]: text })),
-    filled: parts ? partsFilled(parts, partValues) : Boolean(value),
+    needsPassword,
+    password,
+    setPassword,
+    filled: (parts ? partsFilled(parts, partValues) : Boolean(value)) && (!needsPassword || Boolean(password)),
   }
 }
 
@@ -150,6 +159,7 @@ export function KeyPasteField({ answer, disabled, autoFocus = false }) {
         {dropError && <p className="settings-keys__muted" role="alert">{dropError}</p>}
         {plainNote && <Alert color="warning" variant="soft" description={plainNote} />}
         <p className="settings-keys__muted" id={`${id}-note`}>{answer.words.pasteNote}</p>
+        <VaultPasswordConfirm answer={answer} disabled={disabled} />
       </div>
     )
   }
@@ -170,7 +180,32 @@ export function KeyPasteField({ answer, disabled, autoFocus = false }) {
         autoFocus={autoFocus}
       />
       <p className="settings-keys__muted" id={`${id}-note`}>{answer.words.pasteNote}</p>
+      <VaultPasswordConfirm answer={answer} disabled={disabled} />
     </div>
+  )
+}
+
+/** The vault password a new key is confirmed with, once one is set; it goes only to the approve route. */
+function VaultPasswordConfirm({ answer, disabled }) {
+  const id = useId()
+  if (!answer.needsPassword) return null
+  return (
+    <>
+      <label className="settings-keys__request-lead" htmlFor={id}><strong>Vault password</strong></label>
+      <input
+        id={id}
+        className="settings-keys__input"
+        type="password"
+        value={answer.password}
+        onChange={event => answer.setPassword(event.target.value)}
+        placeholder="Your vault password"
+        aria-describedby={`${id}-note`}
+        autoComplete="current-password"
+        spellCheck={false}
+        disabled={disabled}
+      />
+      <p className="settings-keys__muted" id={`${id}-note`}>The key is saved locked and opens for the next hour. Agents can use it only while it's unlocked, and never read it.</p>
+    </>
   )
 }
 
@@ -191,8 +226,8 @@ function Lead({ segments }) {
  * keyboard from the app's frame, starting on Not now, and Escape is Not now.
  * ``children`` follow the answers.
  */
-export default function KeyRequest({ request, names, onAnswered, dialog = false, children }) {
-  const answer = useKeyAnswer(request, names)
+export default function KeyRequest({ request, names, onAnswered, lockSet = false, dialog = false, children }) {
+  const answer = useKeyAnswer(request, names, { lockSet })
   const { words, guard } = answer
   const [pasting, setPasting] = useState(false)
   const [busy, setBusy] = useState('')

@@ -108,8 +108,12 @@ export default defineConfig({
             },
           }
         : { channel: 'chrome' }),
-    // Capture diagnostics for failure analysis on CI.
-    trace: isCI ? 'on-first-retry' : 'off',
+    // Capture diagnostics for failure analysis on CI. Trace every first
+    // attempt and keep it only when that attempt fails. 'on-first-retry'
+    // left retries-0 projects (tests-timing, tests-unauthenticated) with no
+    // trace at all, and for retried specs it traced the attempt that usually
+    // passed rather than the one that flaked.
+    trace: isCI ? 'retain-on-first-failure' : 'off',
     screenshot: isCI ? 'only-on-failure' : 'off',
   },
   projects: [

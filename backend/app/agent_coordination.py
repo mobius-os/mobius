@@ -244,10 +244,11 @@ def scope_for_project(
 ) -> CoordinationScope:
   """Build an already-authorized Project affinity scope."""
   if not root_chat_id:
-    row = db.query(models.Chat.id).filter(
+    from app import project_guest_chats
+    row = project_guest_chats.exclude(db.query(models.Chat.id).filter(
       models.Chat.project_id == project_id,
       models.Chat.deleted_at.is_(None),
-    ).order_by(
+    )).order_by(
       models.Chat.activity_at.desc(), models.Chat.id.asc(),
     ).first()
     root_chat_id = str(row[0]) if row is not None else ""
@@ -291,10 +292,12 @@ def _scope_membership(
   """Return scope members; ``limit=None`` is the authorization path."""
   delegation_by_chat: dict[str, models.Delegation] = {}
   if scope.kind == "project":
-    query = db.query(models.Chat.id).filter(
+    # Members' own chats are private to them: never the owner's agents' peers.
+    from app import project_guest_chats
+    query = project_guest_chats.exclude(db.query(models.Chat.id).filter(
       models.Chat.project_id == scope.id,
       models.Chat.deleted_at.is_(None),
-    ).order_by(models.Chat.id.asc())
+    )).order_by(models.Chat.id.asc())
     if limit is not None:
       query = query.limit(limit)
     base_ids = [str(value) for (value,) in query.all()]
@@ -1776,6 +1779,42 @@ def send_owner_scope_message(
     delivery=delivery,
     body=body,
     send_id=None,
+  )
+
+
+OWNER_HELPER_NOTE_RUN_PREFIX = "owner-message:"
+
+
+def note_owner_message_to_parent(
+  db: Session,
+  *,
+  owner_id: int,
+  helper_chat_id: str,
+  parent_chat_id: str,
+  body: str,
+  send_id: str,
+) -> list[dict[str, Any]]:
+  """Tell a parent agent, quietly, that the owner messaged its helper.
+
+  Direct mail from the helper's chat with next-turn delivery: the parent's
+  next turn reads it in <agent_coordination> and nothing wakes or steers the
+  parent for it. The sender run id marks it as the owner's action, and
+  ``send_id`` makes a retried send one note.
+  """
+  network = CoordinationScope(
+    kind="workspace", id=str(owner_id), root_chat_id=helper_chat_id,
+  )
+  return _persist_send(
+    db,
+    network,
+    sender_chat_id=helper_chat_id,
+    sender_run_id=f"{OWNER_HELPER_NOTE_RUN_PREFIX}{helper_chat_id}",
+    recipients=[parent_chat_id],
+    broadcast=False,
+    kind="note",
+    delivery=DELIVERY_NEXT_TURN,
+    body=body,
+    send_id=send_id,
   )
 
 

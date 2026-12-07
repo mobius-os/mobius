@@ -13,6 +13,11 @@
   the vault adds the key on the way out. This route attests which app is
   calling from that token (its id and installation), so an app cannot borrow
   another app's grant, nor one given to an earlier app with the same id.
+- A key can be locked with the owner's vault password, and once one is set
+  every new key starts locked. Anyone who manages keys may lock one; only the
+  owner's own session unlocks it (for an hour, or for good, in Settings or on
+  an agent's Unlock card) or sets the password, and agents never read a
+  locked key.
 - A top-level agent that needs a key on a new site asks with the
   ``request_key`` control, which saves an owner card in its chat; the owner
   answers there or in Settings › Keys, which lists every waiting request.
@@ -176,13 +181,15 @@ async def list_keys(db: Session = Depends(get_db)) -> dict:
   try:
     keys = (await key_vault.vault_call("GET", "/keys"))["keys"]
     requests = (await key_vault.vault_call("GET", "/requests"))["requests"]
+    lock = await key_vault.vault_call("GET", "/lock")
     available = True
   except (key_vault.VaultUnavailable, key_vault.VaultTimeout):
-    keys, requests, available = [], [], False
+    keys, requests, lock, available = [], [], None, False
   except key_vault.VaultRefused as exc:
     raise HTTPException(exc.status, exc.reason) from exc
   _name_request_chats(db, requests)
-  return {"available": available, "keys": keys, "requests": requests}
+  # ``lock``: whether a vault password is set and how long one unlock lasts.
+  return {"available": available, "keys": keys, "requests": requests, "lock": lock}
 
 
 def _name_request_chats(db: Session, requests: list[dict]) -> None:
@@ -207,6 +214,38 @@ async def key_usage(
   return await _relay("GET", f"/usage?{urlencode(params)}")
 
 
+@router.put("/lock/password", dependencies=[*owner_only, Depends(reject_cross_site)])
+async def set_lock_password(body: dict = Body(...), principal: Principal = Depends(get_principal)) -> dict:
+  """Set or change the vault password: the owner's own input only, so the
+  password is typed nowhere an agent wrote."""
+  _refuse_unless_owners_own_input(principal, _ONLY_YOU_UNLOCK)
+  allowed = {k: body[k] for k in ("password", "current_password") if k in body}
+  return await _relay("PUT", "/lock/password", allowed, caller=_caller(principal))
+
+
+@router.post("/lock/check", dependencies=[*owner_only, Depends(reject_cross_site)])
+async def check_lock_password(body: dict = Body(...), principal: Principal = Depends(get_principal)) -> dict:
+  """Check the vault password before Settings › Keys opens. A screen lock for
+  the owner's own session: agents never use those pages, and locked keys are
+  what keeps values from them."""
+  _refuse_unless_owners_own_input(principal, _ONLY_YOU_UNLOCK)
+  return await _relay("POST", "/lock/check", {"password": body.get("password")}, caller=_caller(principal))
+
+
+@router.post("/{name}/unlock", dependencies=[*owner_only, Depends(reject_cross_site)])
+async def unlock_key(name: str, body: dict = Body(...), principal: Principal = Depends(get_principal)) -> dict:
+  """Open a locked key with the vault password, for an hour or ``for_good``."""
+  _refuse_unless_owners_own_input(principal, _ONLY_YOU_UNLOCK)
+  allowed = {k: body[k] for k in ("password", "for_good") if k in body}
+  return await _relay("POST", f"/keys/{quote(name, safe='')}/unlock", allowed, caller=_caller(principal))
+
+
+@router.post("/{name}/relock", dependencies=[*owner_only, Depends(reject_cross_site)])
+async def relock_key(name: str, principal: Principal = Depends(get_principal)) -> dict:
+  """Lock an unlocked key again now; anyone who manages keys may tighten."""
+  return await _relay("POST", f"/keys/{quote(name, safe='')}/relock", caller=_caller(principal))
+
+
 @router.put("/{name}", dependencies=[*owner_only, Depends(reject_cross_site)])
 async def put_key(
   name: str, body: dict = Body(...),
@@ -217,9 +256,13 @@ async def put_key(
   # list), and the vault matches app callers by it, so a page loaded before
   # an app was removed and its id reused can only write a grant no app can use.
   allowed = {
-    k: body[k] for k in ("value", "parts", "remove_parts", "inject", "grants", "revision", "create_only")
+    k: body[k] for k in ("value", "parts", "remove_parts", "inject", "grants", "revision", "create_only",
+                         "locked", "password")
     if k in body
   }
+  if "password" in allowed:
+    # Typed only in the owner's own session, as everywhere the vault password is.
+    _refuse_unless_owners_own_input(principal, _ONLY_YOU_UNLOCK)
   caller = _caller(principal)
   existing = next(
     (key for key in (await _relay("GET", "/keys"))["keys"] if key["name"] == name), None,
@@ -367,7 +410,7 @@ async def approve_request(
   Letting an app use a key is the owner's own decision, so agents are refused.
   """
   _refuse_unless_owners_own_input(principal)
-  allowed = {k: body[k] for k in ("value", "parts", "inject", "sites", "ticket") if k in body}
+  allowed = {k: body[k] for k in ("value", "parts", "inject", "sites", "ticket", "password") if k in body}
   return await _relay("POST", f"/requests/{quote(request_id, safe='')}/approve", allowed,
                       caller=_caller(principal))
 
@@ -395,12 +438,17 @@ async def forget_request(request_id: str, principal: Principal = Depends(get_pri
   return await _relay("DELETE", f"/requests/{quote(request_id, safe='')}", caller=_caller(principal))
 
 
-def _refuse_unless_owners_own_input(principal: Principal) -> None:
-  """Answering or removing a key request is the owner's own decision: an
-  agent could otherwise refuse another chat's request, close its card, or
-  undo the owner's refusal of an app."""
+_ONLY_YOU_ANSWER = "Only you can answer or remove a key request, from Settings › Keys."
+_ONLY_YOU_UNLOCK = "Only you can unlock keys or set the vault password, from Settings › Keys."
+
+
+def _refuse_unless_owners_own_input(principal: Principal, refusal: str = _ONLY_YOU_ANSWER) -> None:
+  """Some answers are the owner's own decision. Answering or removing a key
+  request: an agent could otherwise refuse another chat's request, close its
+  card, or undo the owner's refusal of an app. The vault password: typed only
+  in the owner's own session, never on anything an agent made."""
   if not is_owner_input_principal(principal):
-    raise HTTPException(403, "Only you can answer or remove a key request, from Settings › Keys.")
+    raise HTTPException(403, refusal)
 
 
 # -- the app handshake --------------------------------------------------------
@@ -522,6 +570,9 @@ async def use_key(
   except key_vault.VaultTimeout as exc:
     raise HTTPException(504, str(exc)) from exc
   upstream = answer[0]
+  # The vault's own refusal: a site's 423 arrives marked as sent (x-vault-key).
+  if principal.app_id is not None and upstream.status_code == 423 and "x-vault-key" not in upstream.headers:
+    await key_vault.tell_owner_an_app_needs_an_unlock(name)
   if "x-vault-key" in upstream.headers:
     # The vault sets this on every answer once the request had left with the
     # key: the site's own answer, or a failure after sending (the site hung

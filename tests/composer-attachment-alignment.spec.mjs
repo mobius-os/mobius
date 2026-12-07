@@ -42,7 +42,7 @@ for (const viewport of [{ width: 1512, height: 911 }, { width: 390, height: 844 
         return stable
       }).toBe(true)
 
-      await painted.locator('input[type="file"]').setInputFiles({
+      await painted.locator('input[data-attach="composer"]').setInputFiles({
         name: 'alignment.svg',
         mimeType: 'image/svg+xml',
         buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="#8364f0"/></svg>'),
@@ -72,7 +72,7 @@ for (const viewport of [{ width: 1512, height: 911 }, { width: 390, height: 844 
     const painted = page.locator('[data-chat-surface="painted"]')
     const composer = painted.getByRole('textbox', { name: 'Message Möbius…' })
     await expect(composer).toBeVisible()
-    await painted.locator('input[type="file"]').setInputFiles({
+    await painted.locator('input[data-attach="composer"]').setInputFiles({
       name: 'alignment.svg',
       mimeType: 'image/svg+xml',
       buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="#8364f0"/></svg>'),

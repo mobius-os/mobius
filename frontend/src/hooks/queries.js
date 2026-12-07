@@ -48,6 +48,7 @@ const modelPrefsKey = ['owner', 'model-prefs']
 const walkthroughKey = ['owner', 'walkthrough']
 const versionKey = ['version']
 const platformStatusKey = ['platform', 'status']
+const platformAutoUpdateKey = ['platform', 'auto-update']
 
 async function fetchTheme() {
   const res = await api.theme.get()
@@ -613,6 +614,21 @@ export const versionQueries = {
     useQuery: useVersionQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: versionKey }),
   },
+}
+
+async function fetchPlatformAutoUpdate() {
+  const res = await api.platform.autoUpdate()
+  return jsonOrThrow(res, 'automatic update schedule fetch failed:')
+}
+
+function usePlatformAutoUpdateQuery({ enabled = true } = {}) {
+  // Persisted like the status above: the row paints its last-known schedule
+  // at once and refreshes on every Settings visit.
+  return useQuery({ queryKey: platformAutoUpdateKey, queryFn: fetchPlatformAutoUpdate, enabled, staleTime: 0 })
+}
+
+export const platformAutoUpdateQueries = {
+  current: { key: platformAutoUpdateKey, useQuery: usePlatformAutoUpdateQuery },
 }
 
 export const platformStatusQueries = {

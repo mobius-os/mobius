@@ -2,11 +2,11 @@
 /* Every screen is built from the shared Settings blocks (SettingsPage.css):
    titled groups above grouped lists of rows, outline buttons in a row's
    trailing slot, and a chevron row that opens a panel beneath itself. */
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import {
-  ChevronDown, EditPencil, Eye, EyeOff, Globe, Key, Plus, Sparkles, Trash, X,
+  ChevronDown, EditPencil, Eye, EyeOff, Globe, Key, Lock, Plus, ShieldLock, Sparkles, Trash, X,
 } from '@openai/apps-sdk-ui/components/Icon'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { api, isSharedBrowserAuth, jsonOrThrow } from '../../api/client.js'
@@ -26,6 +26,20 @@ const ACTIVITY_SHOWN = 8
 const GUEST_LINE = 'Only the owner of this Möbius can see and manage keys.'
 const ICON = { width: 18, height: 18, 'aria-hidden': true }
 const BUTTON_ICON = { width: 15, height: 15, 'aria-hidden': true }
+// Möbius asks for the vault password only on these pages, never in a chat,
+// so a card a tricked agent writes can never collect it.
+const PASSWORD_ONLY_HERE = 'Type it only here or on an Unlock card that Möbius shows in a chat, never anywhere an agent asks for it.'
+
+/** When an unlocked key locks itself again, as a time of day. */
+function lockTime(iso) {
+  return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+/** A key's lock, in a few words: '' for a key that isn't locked. */
+function lockLine(key) {
+  if (!key.locked) return ''
+  return key.unlocked_until ? `Unlocked until ${lockTime(key.unlocked_until)}` : 'Locked'
+}
 
 /**
  * One PUT carrying the key's current record with ``changes`` applied.
@@ -168,7 +182,7 @@ export function KeysPage({ onOpenKey, onAddKey, onOpenChat }) {
   return (
     <div className="settings-keys-page">
       <p className="settings-group__desc settings-keys-page__lede">
-        Apps borrow a key without ever seeing it, and only on websites you allow. You and your agents can read them.
+        Apps borrow a key without ever seeing it, and only on websites you allow. You and your agents can read them, unless you lock them with your vault password.
       </p>
       {keysQuery.error && <Alert color="danger" variant="soft" description={keysQuery.error.message} />}
       {data && !data.available && (
@@ -183,6 +197,7 @@ export function KeysPage({ onOpenKey, onAddKey, onOpenChat }) {
                 <KeyRequest
                   request={{ ...request, app_paused: requestAppPaused(keys, request) }}
                   names={names}
+                  lockSet={Boolean(data?.lock?.password_set)}
                   onAnswered={refresh}
                 />
                 <RequestChat request={request} onOpenChat={onOpenChat} />
@@ -219,10 +234,11 @@ export function KeysPage({ onOpenKey, onAddKey, onOpenChat }) {
             {keys.map(key => (
               // Opens its own page, so no arrow: arrows in Settings mean "expands here".
               <button key={key.name} type="button" className="settings-item" onClick={() => onOpenKey(key.name)}>
-                <span className="settings-item__icon" aria-hidden="true"><Key {...ICON} /></span>
+                <span className="settings-item__icon" aria-hidden="true">{key.locked ? <Lock {...ICON} /> : <Key {...ICON} />}</span>
                 <span className="settings-item__body">
                   <span className="settings-item__title">{key.name}</span>
                   <span className="settings-item__sub settings-item__sub--wrap">
+                    {lockLine(key) ? `${lockLine(key)} · ` : ''}
                     {savedByApp(key, names) ? `Saved by ${savedByApp(key, names)} · ` : ''}
                     {usedByLine(key, names)}
                     {key.last_used ? ` · used ${relativeTime(key.last_used)}` : ''}
@@ -233,6 +249,8 @@ export function KeysPage({ onOpenKey, onAddKey, onOpenChat }) {
           </div>
         </Group>
       )}
+
+      {data?.available && data.lock && <VaultPassword lock={data.lock} anyLocked={keys.some(key => key.locked)} onSaved={refresh} />}
 
       {data?.available && denied.length > 0 && (
         <Group title="You said no" desc="These can't ask for the key again until you let them.">
@@ -279,6 +297,8 @@ export function KeyPageSubtitle({ name }) {
   const keysQuery = useKeys()
   if (isSharedBrowserAuth()) return null
   if (name === '') return <span>Saved encrypted on this Möbius</span>
+  // Where a key goes stays behind the Keys pages' password too.
+  if (!keysPagesOpen(keysQuery.data)) return null
   const key = (keysQuery.data?.keys || []).find(item => item.name === name)
   return key ? <span>{sentToLine(key)}</span> : null
 }
@@ -287,7 +307,15 @@ export function KeyPageSubtitle({ name }) {
 export function KeyPage({ name, onOpenKey, onClose }) {
   const keysQuery = useKeys()
   if (isSharedBrowserAuth()) return <div className="settings-keys-page"><p className="settings-group__desc">{GUEST_LINE}</p></div>
-  if (name === '') return <NewKey existingNames={(keysQuery.data?.keys || []).map(key => key.name)} onCreated={onOpenKey} />
+  if (name === '') {
+    return (
+      <NewKey
+        existingNames={(keysQuery.data?.keys || []).map(key => key.name)}
+        canLock={Boolean(keysQuery.data?.lock?.password_set)}
+        onCreated={onOpenKey}
+      />
+    )
+  }
   const key = (keysQuery.data?.keys || []).find(item => item.name === name)
   if (keysQuery.isPending) return null
   if (!key) {
@@ -300,7 +328,7 @@ export function KeyPage({ name, onOpenKey, onClose }) {
       </div>
     )
   }
-  return <KeyDetail key={key.name} keyRecord={key} onDeleted={onClose} />
+  return <KeyDetail key={key.name} keyRecord={key} lock={keysQuery.data?.lock} onDeleted={onClose} />
 }
 
 function useSaveKey(name) {
@@ -325,7 +353,7 @@ function useSaveKey(name) {
   return { save, error, busy }
 }
 
-function KeyDetail({ keyRecord: key, onDeleted }) {
+function KeyDetail({ keyRecord: key, lock, onDeleted }) {
   const { names } = useAppNames()
   const { save, error, busy } = useSaveKey(key.name)
   const usageQuery = useKeyUsage(key.name)
@@ -351,6 +379,8 @@ function KeyDetail({ keyRecord: key, onDeleted }) {
           {signIn && <SignInRow name={key.name} state={signIn} />}
         </div>
       </Group>
+
+      {lock && <KeyLockGroup keyRecord={key} lock={lock} save={save} busy={busy} />}
 
       <Group title="Used by" desc="Switch one off to pause it. Nothing is deleted.">
         <div className="settings-list">
@@ -590,11 +620,13 @@ function ValueRow({ keyRecord: key, part, names, save, busy }) {
             ? <span className="settings-item__title settings-keys-value__mask" aria-label="Hidden">••••••••••••</span>
             : <code className="settings-keys__value">{shown}</code>}
           <span className="settings-item__sub">
-            {!part.secret ? 'Not secret: shown as typed' : savedBy ? `Saved by ${savedBy}` : 'Encrypted on this Möbius'}
+            {!part.secret ? 'Not secret: shown as typed'
+              : key.locked ? 'Locked with your vault password'
+                : savedBy ? `Saved by ${savedBy}` : 'Encrypted on this Möbius'}
           </span>
         </span>
         <span className="settings-actions settings-keys-value__actions">
-          {part.secret && (
+          {part.secret && !(key.locked && !key.unlocked_until) && (
             <button
               type="button"
               className="settings__btn settings__btn--outline settings__btn--sm"
@@ -786,16 +818,18 @@ function DeleteKey({ name, onDeleted }) {
  * app or the owner's agent first needs it: that ask sets where it goes and how,
  * and the owner approves it on the ask's card.
  */
-function NewKey({ existingNames, onCreated }) {
+function NewKey({ existingNames, canLock, onCreated }) {
   const queryClient = useQueryClient()
   const [typedName, setTypedName] = useState('')
   const [value, setValue] = useState('')
   const [multiline, setMultiline] = useState(false)
+  const [password, setPassword] = useState('')
   const [agents, setAgents] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const valueId = useId()
   const nameId = useId()
+  const passwordId = useId()
   const chosen = newKeyName(typedName, value, existingNames)
   const nameProblem = typedName.trim() !== '' && !chosen.valid
     ? 'Use letters, numbers, - or _, starting with a letter.'
@@ -813,6 +847,8 @@ function NewKey({ existingNames, onCreated }) {
         grants: { apps: [], agents, sites: [] },
         // Never overwrite a key that took this name meanwhile.
         create_only: true,
+        // Once a vault password is set every new key starts locked; you confirm it with the password.
+        ...(canLock ? { password } : {}),
       }), 'Save key')
       await queryClient.invalidateQueries({ queryKey: KEYS_QUERY })
       onCreated(chosen.name)
@@ -849,17 +885,336 @@ function NewKey({ existingNames, onCreated }) {
         </label>
 
         <div className="settings-keys-form__switches">
-          <SwitchRow title="Your agents may use it" sub="They can read it, and send it to websites you approve." checked={agents} onChange={setAgents} />
+          <SwitchRow
+            title="Your agents may use it"
+            sub={canLock ? 'They can send it to websites you approve while it is unlocked, never read it.' : 'They can read it, and send it to websites you approve.'}
+            checked={agents}
+            onChange={setAgents}
+          />
           <SwitchRow title="It has several lines" sub="A certificate or key file" checked={multiline} onChange={setMultiline} />
         </div>
+
+        {canLock && (
+          <label className="settings-field" htmlFor={passwordId}>
+            <span className="settings-field__label">Vault password</span>
+            <PasswordInput id={passwordId} value={password} onChange={setPassword} label="Vault password" />
+            <span className="settings-field__hint">The key is saved locked and, since you just typed the password, opens for the next hour. Agents never read it.</span>
+          </label>
+        )}
 
         <p className="settings-field__hint">
           Saved encrypted and sent nowhere yet. The first time an app or your agent needs it, you'll be asked where it may go.
         </p>
         {error && <Alert color="danger" variant="soft" description={error} />}
         <div className="settings-actions">
-          <button type="submit" className="settings__btn" disabled={busy || !value || !chosen.valid || chosen.taken}>
+          <button type="submit" className="settings__btn" disabled={busy || !value || !chosen.valid || chosen.taken || (canLock && !password)}>
             {busy ? 'Saving…' : 'Save key'}
+          </button>
+        </div>
+      </div>
+    </form>
+  )
+}
+
+// -- the vault password and locked keys -------------------------------------
+
+/** A password field that never autofills a site login. */
+function PasswordInput({ id, value, onChange, label, autoFocus, autoComplete = 'current-password' }) {
+  return (
+    <input
+      id={id}
+      className="settings-input"
+      type="password"
+      value={value}
+      onChange={e => onChange(e.target.value)}
+      aria-label={label}
+      placeholder={label}
+      autoComplete={autoComplete}
+      spellCheck={false}
+      autoFocus={autoFocus}
+    />
+  )
+}
+
+/**
+ * The Keys page's vault password row: set it once, change it with the
+ * current one. Without the current one it can be replaced only while no key
+ * is locked (the vault refuses otherwise), which is how a forgotten password
+ * is reset after deleting the locked keys.
+ */
+function VaultPassword({ lock, anyLocked, onSaved }) {
+  const [open, setOpen] = useState(false)
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+  const [again, setAgain] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const needsCurrent = lock.password_set && anyLocked
+  const short = next.length > 0 && next.length < lock.min_password
+  const mismatch = again.length > 0 && again !== next
+
+  function close() {
+    setOpen(false)
+    setCurrent('')
+    setNext('')
+    setAgain('')
+    setError('')
+  }
+
+  async function submit(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      await jsonOrThrow(await api.keys.setPassword({
+        password: next, ...(lock.password_set && current ? { current_password: current } : {}),
+      }), 'Vault password')
+      close()
+      onSaved()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Group title="Vault password" desc="Lock a key with it and nothing can use the key until you unlock it here. Agents never read a locked key.">
+      <div className="settings-list">
+        <div className="settings-item">
+          <span className="settings-item__icon" aria-hidden="true"><ShieldLock {...ICON} /></span>
+          <span className="settings-item__body">
+            <span className="settings-item__title">{lock.password_set ? 'Password set' : 'No password yet'}</span>
+            <span className="settings-item__sub settings-item__sub--wrap">
+              {lock.password_set
+                ? `New keys start locked. One unlock lasts ${lock.unlock_minutes} minutes. ${PASSWORD_ONLY_HERE}`
+                : 'Set one and every new key starts locked.'}
+            </span>
+          </span>
+          {!open && (
+            <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => setOpen(true)}>
+              {lock.password_set ? 'Change' : 'Set password'}
+            </button>
+          )}
+        </div>
+        {open && (
+          <form className="settings-item-panel settings-keys-form" onSubmit={submit} autoComplete="off">
+            {lock.password_set && (
+              <PasswordInput value={current} onChange={setCurrent} label="Current password" autoFocus />
+            )}
+            <PasswordInput value={next} onChange={setNext} label="New password" autoComplete="new-password" autoFocus={!lock.password_set} />
+            <PasswordInput value={again} onChange={setAgain} label="New password again" autoComplete="new-password" />
+            <p className="settings-field__hint" role="note">
+              At least {lock.min_password} characters; a few unrelated words work well.
+              If you forget it, locked keys can't be opened again: you'd delete them and add them anew.
+            </p>
+            {short && <p className="settings-field__hint settings-field__hint--error">Use at least {lock.min_password} characters.</p>}
+            {mismatch && <p className="settings-field__hint settings-field__hint--error">The two passwords don't match.</p>}
+            {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
+            <div className="settings-actions">
+              <button
+                type="submit"
+                className="settings__btn settings__btn--sm"
+                disabled={busy || short || !next || again !== next || (needsCurrent && !current)}
+              >
+                {busy ? 'Saving…' : 'Save password'}
+              </button>
+              <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={close} disabled={busy}>Cancel</button>
+            </div>
+          </form>
+        )}
+      </div>
+    </Group>
+  )
+}
+
+/**
+ * A key's lock: lock it (no password needed: anyone may tighten), unlock it
+ * for the vault's unlock time or take the lock off, both with the password,
+ * or lock it again early.
+ */
+function KeyLockGroup({ keyRecord: key, lock, save, busy: saving }) {
+  const queryClient = useQueryClient()
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const passwordId = useId()
+
+  async function act(call, label) {
+    setBusy(true)
+    setError('')
+    try {
+      await jsonOrThrow(await call(), label)
+      setPassword('')
+      await queryClient.invalidateQueries({ queryKey: KEYS_QUERY })
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const unlock = (event, forGood = false) => {
+    event?.preventDefault()
+    return act(() => api.keys.unlock(key.name, password, forGood), forGood ? 'Remove lock' : 'Unlock')
+  }
+
+  let body
+  if (!key.locked) {
+    body = (
+      <div className="settings-item">
+        <span className="settings-item__icon" aria-hidden="true"><Lock {...ICON} /></span>
+        <span className="settings-item__body">
+          <span className="settings-item__title">Not locked</span>
+          <span className="settings-item__sub settings-item__sub--wrap">
+            {lock.password_set
+              ? 'Lock it and nothing can use it until you unlock it with your vault password.'
+              : 'Set a vault password on the Keys page to lock it.'}
+          </span>
+        </span>
+        {lock.password_set && (
+          <button
+            type="button"
+            className="settings__btn settings__btn--outline settings__btn--sm"
+            onClick={() => save({ locked: true, revision: key.revision })}
+            disabled={saving || busy}
+          >
+            <Lock {...BUTTON_ICON} /> Lock
+          </button>
+        )}
+      </div>
+    )
+  } else if (key.unlocked_until) {
+    body = (
+      <div className="settings-item">
+        <span className="settings-item__icon" aria-hidden="true"><Lock {...ICON} /></span>
+        <span className="settings-item__body">
+          <span className="settings-item__title">Unlocked until {lockTime(key.unlocked_until)}</span>
+          <span className="settings-item__sub settings-item__sub--wrap">Apps and agents you allowed can use it until then. Agents still can't read it.</span>
+        </span>
+        <button
+          type="button"
+          className="settings__btn settings__btn--outline settings__btn--sm"
+          onClick={() => act(() => api.keys.relock(key.name), 'Lock now')}
+          disabled={busy}
+        >
+          Lock now
+        </button>
+      </div>
+    )
+  } else {
+    body = (
+      <>
+        <div className="settings-item">
+          <span className="settings-item__icon" aria-hidden="true"><Lock {...ICON} /></span>
+          <span className="settings-item__body">
+            <span className="settings-item__title">Locked</span>
+            <span className="settings-item__sub settings-item__sub--wrap">Nothing can use it until you unlock it. {PASSWORD_ONLY_HERE}</span>
+          </span>
+        </div>
+        <form className="settings-item-panel settings-keys-form" onSubmit={unlock} autoComplete="off">
+          <label className="settings-field" htmlFor={passwordId}>
+            <span className="settings-field__label">Vault password</span>
+            <PasswordInput id={passwordId} value={password} onChange={setPassword} label="Vault password" />
+          </label>
+          <div className="settings-actions">
+            <button type="submit" className="settings__btn settings__btn--sm" disabled={busy || !password}>
+              {busy ? 'Checking…' : `Unlock for ${lock.unlock_minutes} minutes`}
+            </button>
+            <button
+              type="button"
+              className="settings__btn settings__btn--outline settings__btn--sm"
+              onClick={() => unlock(null, true)}
+              disabled={busy || !password}
+            >
+              Remove the lock
+            </button>
+          </div>
+        </form>
+      </>
+    )
+  }
+  return (
+    <Group title="Lock">
+      <div className="settings-list">{body}</div>
+      {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
+    </Group>
+  )
+}
+
+// -- the Keys pages' password gate ------------------------------------------
+
+// How long the Keys pages stay open after the vault password. Kept in this
+// tab's memory only: a reload asks again.
+const KEYS_OPEN_MS = 10 * 60 * 1000
+let keysOpenUntil = 0
+
+/** Whether the Keys pages show now: no password set, or entered within the last 10 minutes. */
+function keysPagesOpen(data) {
+  return !data?.lock?.password_set || Date.now() < keysOpenUntil
+}
+
+/** For tests: close the Keys pages again. */
+export function closeKeysPages() {
+  keysOpenUntil = 0
+}
+
+/**
+ * Once a vault password is set, the Keys pages open only after it. A screen
+ * lock against someone else at this browser; agents never use these pages,
+ * and locked keys are what keep values from them. Chat cards are not gated:
+ * each asks for the password itself where it matters.
+ */
+export function KeysGate({ children }) {
+  const keysQuery = useKeys()
+  const [, setOpenedAt] = useState(0)
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const passwordId = useId()
+  const gated = Boolean(keysQuery.data?.lock?.password_set)
+  const open = keysPagesOpen(keysQuery.data)
+
+  useEffect(() => {
+    if (!gated || !open) return undefined
+    // Close on screen when the time runs out, not only on the next page.
+    const timer = setTimeout(() => setOpenedAt(Date.now()), Math.max(0, keysOpenUntil - Date.now()) + 50)
+    return () => clearTimeout(timer)
+  })
+
+  if (isSharedBrowserAuth() || open) return children
+  if (keysQuery.isPending) return null
+
+  async function submit(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      await jsonOrThrow(await api.keys.checkPassword(password), 'Vault password')
+      keysOpenUntil = Date.now() + KEYS_OPEN_MS
+      setPassword('')
+      setOpenedAt(Date.now())
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <form className="settings-keys-page" onSubmit={submit} autoComplete="off">
+      <div className="settings-card settings-keys-form settings-keys-form--card">
+        <p className="settings-group__desc settings-keys-gate__lede">
+          <ShieldLock {...BUTTON_ICON} /> Enter your vault password to see and manage your keys. They stay open here for 10 minutes.
+        </p>
+        <label className="settings-field" htmlFor={passwordId}>
+          <span className="settings-field__label">Vault password</span>
+          <PasswordInput id={passwordId} value={password} onChange={setPassword} label="Vault password" autoFocus />
+        </label>
+        {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
+        <div className="settings-actions">
+          <button type="submit" className="settings__btn" disabled={busy || !password}>
+            {busy ? 'Checking…' : 'Open Keys'}
           </button>
         </div>
       </div>

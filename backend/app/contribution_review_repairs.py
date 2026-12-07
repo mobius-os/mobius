@@ -29,7 +29,7 @@ from app import app_git
 from app.config import get_settings
 from app.contribution_errors import ContributionSubmitError
 from app.contribution_review_effects import DispatchResult, NotDispatched
-from app.github_contribution_contract import COAUTHOR_TRAILER, coauthor_trailer_required
+from app.github_contribution_contract import COAUTHOR_TRAILER, can_push_pull_head, coauthor_trailer_required
 from app.github_contribution_git import (
   _NETWORK_GIT, _SUBMIT_TIMEOUT, _git_env, _network_git, _run_cmd, _scratch_home,
   _validate_branch, _validate_repo_slug,
@@ -142,7 +142,7 @@ def _live_head(gh, cwd: Path, target: dict) -> tuple[dict, dict]:
   return repo, pull
 
 
-def _head_destination(gh, cwd: Path, pull: dict) -> tuple[str, int, str]:
+def _head_destination(gh, cwd: Path, pull: dict, base_repo: dict) -> tuple[str, int, str]:
   head = pull.get("head") or {}
   head_repo = head.get("repo") or {}
   slug = _validate_repo_slug(head_repo.get("full_name"))
@@ -150,9 +150,8 @@ def _head_destination(gh, cwd: Path, pull: dict) -> tuple[str, int, str]:
   repo = _read(gh, cwd, f"repos/{slug}")
   if (not isinstance(repo, dict) or not isinstance(repo.get("id"), int)
       or repo["id"] != head_repo.get("id")
-      or repo.get("archived") or repo.get("disabled")
-      or (repo.get("permissions") or {}).get("push") is not True):
-    _fail("The connected owner cannot push to this PR's exact head repository.", 403)
+      or not can_push_pull_head(repo, pull, base_repo)):
+    _fail("The connected owner cannot push to this PR's exact head branch.", 403)
   return slug, repo["id"], branch
 
 
@@ -273,8 +272,8 @@ def prepare_checkout(gh, cwd: Path, row, target: dict, allowed_files: list[str])
   nonempty intersection with current PR files may be edited. The snapshot belongs in the outcome
   repair_attempts receipt, not in the immutable selection target.
   """
-  _repo, pull = _live_head(gh, cwd, target)
-  slug, repo_id, branch = _head_destination(gh, cwd, pull)
+  base_repo, pull = _live_head(gh, cwd, target)
+  slug, repo_id, branch = _head_destination(gh, cwd, pull, base_repo)
   current = _changed_files(gh, cwd, target)
   frozen = set(allowed_files) if isinstance(allowed_files, list) else set()
   if (not frozen or len(frozen) != len(allowed_files)
@@ -411,8 +410,8 @@ def validate_repair(gh, cwd: Path, row, target: dict, checkout: dict,
   scope-checked; the merge itself is checked against the base it imports, so
   everything outside the frozen file scope must equal the public base.
   """
-  _repo, pull = _live_head(gh, cwd, target)
-  slug, repo_id, branch = _head_destination(gh, cwd, pull)
+  base_repo, pull = _live_head(gh, cwd, target)
+  slug, repo_id, branch = _head_destination(gh, cwd, pull, base_repo)
   if (slug != checkout.get("head_repo") or repo_id != checkout.get("head_repo_id")
       or branch != checkout.get("head_ref")
       or checkout.get("initial_head_sha") != target.get("head_sha")):

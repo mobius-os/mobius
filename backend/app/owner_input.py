@@ -6,7 +6,9 @@ Secure field metadata and values stay on the chat-scoped secure-input channel.
 
 A saved owner-input card is also the single source of its owner notification:
 the platform sends it once when the card is committed, so agents never send
-their own "needs your answer" push.
+their own "needs your answer" push. Open requests are pushed when a turn end
+shows them, and only for a request revision the owner has not been shown
+(`owner_input_requests.stage_shown`).
 """
 
 from __future__ import annotations
@@ -33,6 +35,9 @@ def publish_owner_input_changed(
   ``questionId`` is optional rather than always nullable. Question producers
   include it so the shell can patch the durable question projection; secure
   inputs omit it so they never overwrite an unrelated question lifecycle.
+  Open requests publish ``inputKind`` alone: they never travel as
+  ``questionId``, which the shell treats as the barring card that locks the
+  composer.
   """
   event = {
     "type": "chat_owner_input_changed",
@@ -41,6 +46,9 @@ def publish_owner_input_changed(
   }
   if question_id is not _QUESTION_ID_UNSET:
     event["questionId"] = question_id
+  from app import project_guest_chats
+  if project_guest_chats.is_member_chat(chat_id):
+    return  # a project member answers in their own chat; the owner never sees it
   get_system_broadcast().publish(event)
 
 
@@ -60,6 +68,17 @@ def _card_summary(questions: Sequence[dict[str, Any]]) -> str | None:
   return None
 
 
+async def notify_owner_requests(chat_id: str, shown: Sequence[dict[str, Any]]) -> None:
+  """Push the requests a turn end showed the owner for the first time at
+  their revision. The notification id names exactly those revisions, so a
+  repeated turn end never pushes them twice."""
+  identity = ",".join(sorted(f"{item['id']}@{item['revision']}" for item in shown))
+  await notify_owner_input_card(
+    chat_id, f"requests:{chat_id}:{identity}",
+    [{"question": item["prompt"]} for item in shown],
+  )
+
+
 async def notify_owner_input_card(
   chat_id: str, question_id: str, questions: Sequence[dict[str, Any]],
 ) -> None:
@@ -76,8 +95,8 @@ async def notify_owner_input_card(
 
   with SessionLocal() as db:
     owner_id = db.query(models.Owner.id).scalar()
-    if owner_id is None:
-      return
+    if owner_id is None or db.get(models.ProjectGuestChat, chat_id) is not None:
+      return  # a project member's own chat is not the owner's to answer
     await push.notify_owner_async(
       db,
       owner_id,

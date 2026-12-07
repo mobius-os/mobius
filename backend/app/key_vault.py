@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import tempfile
+import fnmatch
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -352,6 +353,8 @@ def grant_widening(before: dict | None, grants) -> GrantWidening:
 PROVIDER_ENDPOINTS: dict[str, tuple[str, ...]] = {
   "responses": ("/responses",),
   "anthropic_messages": ("/v1/messages", "/v1/messages/count_tokens"),
+  # The model is part of a Gemini path; the relay calls one declared model.
+  "gemini": ("/models/*:streamGenerateContent",),
 }
 
 
@@ -403,7 +406,8 @@ def model_provider_key_in(
   endpoint = endpoint if endpoint is not None else next(iter(endpoints), None)
   key = resolve_key_in(keys, app_id, install, name)
   site = provider_site(base_url, protocol)
-  if key is None or site is None or endpoint not in endpoints:
+  path = _provider_call_path(base_url, endpoint, endpoints)
+  if key is None or site is None or path is None:
     return None
   record = next(k for k in keys if k["name"] == key)
   grant = _grant_of(record, app_id, install)
@@ -414,11 +418,25 @@ def model_provider_key_in(
   plain_recipe = (record.get("inject") or {}).get("type") in ("header", "query")
   if not has_value or not plain_recipe or record.get("multiline") or grant.get("paused"):
     return None
-  allowed = _vault_rules().site_allows(
-    grant["sites"], site["host"], "POST",
-    site["paths"][endpoints.index(endpoint)],
-  ) is None
+  allowed = _vault_rules().site_allows(grant["sites"], site["host"], "POST", path) is None
   return key if allowed else None
+
+
+def _provider_call_path(base_url: str, endpoint: str | None, endpoints: tuple[str, ...]) -> str | None:
+  """The concrete path a relay call reaches, if the protocol allows it.
+
+  ``endpoint`` must match one of the protocol's endpoint patterns, and the
+  resulting path meets the same rules a use through the vault does, so a
+  model id cannot step outside the declared base path.
+  """
+  if endpoint is None or not any(fnmatch.fnmatchcase(endpoint, e) for e in endpoints):
+    return None
+  path = urllib.parse.urlsplit(str(base_url or "")).path.rstrip("/") + endpoint
+  rules = _vault_rules()
+  try:
+    return rules.normalized_request_path(path)
+  except rules.VaultError:
+    return None
 
 
 def model_provider_key_sync(
@@ -431,6 +449,24 @@ def model_provider_key_sync(
   except (VaultUnavailable, VaultRefused):
     return None
   return model_provider_key_in(keys, app_id, install, name, base_url, protocol, endpoint)
+
+
+def platform_key_sync(name: str, *, reveal: bool, caller: str) -> str | None:
+  """A built-in provider's key, saved by the owner under ``name``.
+
+  The platform fixes where a built-in provider sends it, so only presence is
+  checked; with ``reveal`` the value is read (and logged) as ``caller``.
+  """
+  try:
+    keys = vault_call_sync("GET", "/keys")["keys"]
+    record = next((k for k in keys if k["name"] == name), None)
+    if record is None or record.get("multiline"):
+      return None
+    if not reveal:
+      return name
+    return vault_call_sync("GET", f"/keys/{name}/value", caller=caller)["value"]
+  except (VaultUnavailable, VaultRefused):
+    return None
 
 
 def reveal_model_provider_key(
@@ -450,8 +486,68 @@ def reveal_model_provider_key(
     return vault_call_sync(
       "GET", f"/keys/{key}/value", caller=f"platform:app-{app_id}",
     )["value"]
-  except (VaultUnavailable, VaultRefused):
+  except VaultRefused as exc:
+    if exc.status == 423:
+      raise KeyIsLocked(key) from None
     return None
+  except VaultUnavailable:
+    return None
+
+
+class KeyIsLocked(RuntimeError):
+  """A key the owner locked with the vault password, not unlocked now."""
+
+  def __init__(self, key: str) -> None:
+    super().__init__(f"{key} is locked.")
+    self.key = key
+
+
+# When each locked key last told the owner an app needs it (process memory):
+# a background app retrying every minute must not push every minute.
+_LOCKED_KEY_NOTICES: dict[str, float] = {}
+_LOCKED_KEY_NOTICE_SECS = 3600
+
+
+def _locked_key_notice(name: str) -> dict | None:
+  """The owner's notice that an app waits on locked key ``name``, at most
+  once an hour per key; None when one went out within the hour."""
+  import time
+
+  now = time.monotonic()
+  if now - _LOCKED_KEY_NOTICES.get(name, -_LOCKED_KEY_NOTICE_SECS) < _LOCKED_KEY_NOTICE_SECS:
+    return None
+  _LOCKED_KEY_NOTICES[name] = now
+  return {
+    "title": "An app needs a locked key",
+    "body": f"An app tried to use “{name}”, which is locked. Unlock it in Settings › Keys.",
+    "source_type": "system", "target": "/shell/?settings=keys", "tag": f"key-locked-{name}",
+  }
+
+
+async def tell_owner_an_app_needs_an_unlock(name: str) -> None:
+  """Apps have no Unlock card of their own, so the owner hears it instead."""
+  notice = _locked_key_notice(name)
+  if notice is None:
+    return
+  from app import models, push
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).first()
+    if owner is not None:
+      await push.notify_owner_async(db, owner.id, **notice)
+
+
+def tell_owner_an_app_needs_an_unlock_sync(name: str) -> None:
+  """``tell_owner_an_app_needs_an_unlock`` for a blocking worker."""
+  notice = _locked_key_notice(name)
+  if notice is None:
+    return
+  from app import models, push
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).first()
+    if owner is not None:
+      push.notify_owner(db, owner.id, **notice)
 
 
 class AppGone(LookupError):
