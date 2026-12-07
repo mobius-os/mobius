@@ -1036,6 +1036,17 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/runtime`,
       options,
     ),
+    // Answer some of the chat's open owner requests:
+    // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
+    ownerAnswers: (chatId, body) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/answers`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+    // Restart now on one restart request, at the revision shown.
+    ownerRestart: (chatId, requestId, revision) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,
+      { method: 'POST', body: JSON.stringify({ revision }) },
+    ),
     activity: (chatId, { before, limit = 50, ...options } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/activity?${new URLSearchParams({ limit, ...(before ? { before } : {}) })}`,
       options,
@@ -1151,9 +1162,11 @@ export const api = {
       `/secure-inputs/${encodeURIComponent(chatId)}/${encodeURIComponent(requestId)}/submit`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
-    cancel: (chatId, requestId) => apiFetch(
+    // A request names the revision the owner was shown (`{ request_revision }`),
+    // so a stale tab cancels nothing.
+    cancel: (chatId, requestId, shown = {}) => apiFetch(
       `/secure-inputs/${encodeURIComponent(chatId)}/${encodeURIComponent(requestId)}/cancel`,
-      { method: 'POST', body: JSON.stringify({}) },
+      { method: 'POST', body: JSON.stringify(shown) },
     ),
   },
   // Settings › Keys. Only reveal (the owner's Show) ever returns a value.
@@ -1164,6 +1177,8 @@ export const api = {
       body: JSON.stringify(body),
     }),
     revoke: (name) => apiFetch(`/keys/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+    // Signs a sign-in key out: the vault revokes its refresh token and forgets it.
+    signOut: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/oauth2/disconnect`, { method: 'POST' }),
     reveal: (name, part) => apiFetch(`/keys/${encodeURIComponent(name)}/value${part && part !== 'value' ? `?part=${encodeURIComponent(part)}` : ''}`),
     // Sends one request with the key added by the vault (`host/path?query`).
     use: (name, destination, init = {}) => apiFetch(`/keys/use/${encodeURIComponent(name)}/${destination}`, init),
@@ -1375,6 +1390,19 @@ export const api = {
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),
+    // A member's own assistant chats (routes/project_guest_chats).
+    guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
+    startGuestChat: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+      method: 'POST',
+    }),
+    updateGuestChat: (projectId, chatId, patch) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    ),
+    deleteGuestChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
+      { method: 'DELETE' },
+    ),
     trust: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/trust`, { method: 'POST' },
     ),
@@ -1457,6 +1485,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // Takes the chat out of the project, back to the owner's ordinary chats; the chat is kept.
+    unlinkChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
+      { method: 'DELETE' },
+    ),
     files: (projectId, path = '', { signal, recursive = false } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/files?path=${encodeURIComponent(path)}${recursive ? '&recursive=true' : ''}`,
       { signal },
@@ -1666,6 +1699,24 @@ export const api = {
     }),
     disconnect: (options = {}) => apiFetch('/github/connect', { ...options, method: 'DELETE' }),
   },
+  // The sign-in behind a connection's permission card (Allow opens it).
+  connectorConfirmations: {
+    signIn: (id, options = {}) => apiFetch(`/connector-confirmations/sign-in/${encodeURIComponent(id)}`, {
+      ...options, method: 'POST',
+    }),
+    // The sign-in window closed: the waiting call stops waiting for it.
+    signInClosed: (id, options = {}) => apiFetch(`/connector-confirmations/sign-in/${encodeURIComponent(id)}/closed`, {
+      ...options, method: 'POST',
+    }),
+  },
+  // Settings › Google: Gmail, Calendar and Drive through the owner's personal-mode client.
+  googleConnection: {
+    status: (options = {}) => apiFetch('/google-connection', options),
+    connect: (choice, options = {}) => apiFetch('/google-connection', {
+      ...options, method: 'POST', body: JSON.stringify(choice),
+    }),
+    disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
+  },
   settings: {
     get: () => apiFetch('/settings'),
     providerUsage: (provider) => apiFetch(
@@ -1872,6 +1923,21 @@ export const api = {
       'Could not dismiss notification:',
     ),
   },
+  // What uses memory, by chat (owner only); Stop ends one chat's work and
+  // keeps the chat.
+  memory: {
+    consumers: async () => jsonOrThrow(
+      await apiFetch('/memory/consumers'),
+      'Could not read memory use:',
+    ),
+    stop: async (chatId) => jsonOrThrow(
+      await apiFetch(
+        `/memory/consumers/${encodeURIComponent(chatId)}/stop`,
+        { method: 'POST' },
+      ),
+      'Could not stop that work:',
+    ),
+  },
   admin: {
     restart: () => apiFetch('/admin/restart', { method: 'POST' }),
     rebuildStatus: () => apiFetch('/admin/rebuild'),
@@ -1903,6 +1969,12 @@ export const api = {
       ...(body ? { body: JSON.stringify(body) } : {}),
     }),
     restart: () => apiFetch('/platform/restart', { method: 'POST' }),
+    // The owner's automatic update schedule, its next and last run.
+    autoUpdate: () => apiFetch('/platform/auto-update'),
+    saveAutoUpdate: (schedule) => apiFetch('/platform/auto-update', {
+      method: 'PUT',
+      body: JSON.stringify(schedule),
+    }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',

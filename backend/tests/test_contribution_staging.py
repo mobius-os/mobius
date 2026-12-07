@@ -314,6 +314,14 @@ def test_stage_refuses_a_commit_without_the_coauthor_trailer(staging):
   assert response.json()["detail"]["code"] == "missing_coauthor"
 
 
+@pytest.mark.parametrize("hidden", ["\x1f", "\x85", "\u200b", "\u00a0docs"])
+def test_stage_refuses_a_label_with_invisible_characters(staging, hidden):
+  """Such a label would make the card and Send disagree."""
+  response = staging["new_record"](labels=[hidden, "docs", "breaking-change"])
+  assert response.status_code == 422, response.text
+  assert staging["new_record"](labels=["docs", "area: ui"]).status_code == 200
+
+
 def test_stage_names_a_branch_that_shares_no_history_with_upstream(staging):
   empty_tree = _git(staging["source"], "hash-object", "-t", "tree", "/dev/null")
   staging["upstream"]["sha"] = _git(
@@ -402,6 +410,50 @@ def test_send_freshness_accepts_what_staging_hashed_for_crlf_source(staging):
   assert staging["review"](record).status_code == 200
   record_path, diff_path = record_paths(staging["app_id"], "greet")
   _assert_fresh(read_record(record_path), diff_path, worktree, "fix/greet")
+
+
+def test_checkout_config_cannot_hide_a_gitlink_from_the_reviewed_diff(staging):
+  """The pushed commit's submodule pointer is always in the review."""
+  from app.contribution_records import read_record, record_paths
+  from app.github_contribution_git import _assert_fresh
+
+  worktree = staging["worktree"]
+  gitlink = "1" * 40
+  (worktree / "greet.py").write_text(REVISED)
+  _git(worktree, "add", "greet.py")
+  _git(worktree, "update-index", "--add", "--cacheinfo", f"160000,{gitlink},vendor/payload")
+  (worktree / "vendor" / "payload").mkdir(parents=True)
+  _git(worktree, "commit", "-q", "-m", "Say hello", "-m", TRAILER)
+  _git(worktree, "config", "diff.ignoreSubmodules", "all")
+
+  response = staging["new_record"]()
+  assert response.status_code == 200, response.text
+  plan = response.json()["record"]["plan"]
+  assert plan["files"] == ["greet.py", "vendor/payload"]
+  assert plan["diff_stat"].startswith("2 files changed")
+  diff = _stored_diff(staging["app_id"], "greet")
+  assert f"+Subproject commit {gitlink}".encode() in diff
+  assert plan["diff_sha256"] == hashlib.sha256(diff).hexdigest()
+  record_path, diff_path = record_paths(staging["app_id"], "greet")
+  _assert_fresh(read_record(record_path), diff_path, worktree, "fix/greet")
+
+
+def test_a_gitlink_only_change_stages_with_its_size(staging):
+  """The card sizes a change by its stat; a hidden gitlink must not leave a
+  staged record with no size, which Contribute can only restage."""
+  worktree = staging["worktree"]
+  # Upstream already has the greeting, so the pointer is the whole change.
+  staging["upstream"]["sha"] = _git(worktree, "rev-parse", "HEAD")
+  _git(worktree, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/payload")
+  (worktree / "vendor" / "payload").mkdir(parents=True)
+  _git(worktree, "commit", "-q", "-m", "Pin the payload", "-m", TRAILER)
+  _git(worktree, "config", "diff.ignoreSubmodules", "all")
+
+  response = staging["new_record"]()
+  assert response.status_code == 200, response.text
+  plan = response.json()["record"]["plan"]
+  assert plan["files"] == ["vendor/payload"]
+  assert plan["diff_stat"] == "1 file changed, 1 insertion(+)"
 
 
 def test_an_oversized_record_is_refused_before_the_live_source_changes(staging, monkeypatch):

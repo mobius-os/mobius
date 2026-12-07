@@ -251,7 +251,9 @@ test('new provider connections use the curated unattended defaults', () => {
   assert.match(view, /await settleBackgroundAgentSave\([\s\S]*if \(stale\) return true/)
   assert.match(view, /if \(!saved\) return[\s\S]*setConnectionEpoch\(epoch => epoch \+ 1\)/)
   assert.doesNotMatch(view, /api\.settings\.save\(\{ provider \}\)/)
-  assert.match(view, /effort: defaultEffort\(provider\)/)
+  // A connected provider's effort follows its default model's declared default,
+  // not a synthetic provider "medium".
+  assert.match(view, /effort: defaultBackgroundEffort\(provider, connectedCatalog, connectedModel\)/)
 })
 
 test('appearance indicator waits for the same seeded theme repaint as the palette', () => {

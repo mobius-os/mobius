@@ -6,6 +6,8 @@
  * takes, kept here so they are tested rather than eyeballed.
  */
 
+import { openerThemeToken } from '../utils/authWindow.js'
+
 /** Statuses after which a purchase will not change again on its own. */
 const SETTLED = new Set(['paid', 'rejected', 'expired', 'needs_review'])
 
@@ -65,8 +67,13 @@ export function openStripeWindow() {
   }
   try {
     popup.document.title = 'Opening Stripe…'
-    popup.document.body.innerHTML =
-      '<p style="font:16px system-ui,sans-serif;padding:28px;color:#555">Opening Stripe…</p>'
+    // A blank page outside Möbius: borrow the opener's live theme tokens.
+    popup.document.body.style.margin = '0'
+    popup.document.body.style.background = openerThemeToken('--bg')
+    popup.document.body.style.color = openerThemeToken('--muted')
+    popup.document.body.style.fontFamily = openerThemeToken('--font')
+    popup.document.body.style.fontSize = '16px'
+    popup.document.body.innerHTML = '<p style="padding:28px;margin:0">Opening Stripe…</p>'
   } catch {
     // A browser may forbid writing into it; the window still works.
   }
@@ -144,9 +151,11 @@ export function walletGlance(summary) {
   const balance = summary?.mode === 'customer' ? summary.balance : null
   if (!balance) return null
   if (typeof balance.balance === 'string' && balance.balance.startsWith('-')) {
-    return { kind: 'owed', figure: balance.balance.slice(1) }
+    return { kind: 'owed', figure: creditsMoney(balance.balance.slice(1), balance.currency) }
   }
-  return typeof balance.available === 'string' ? { kind: 'balance', figure: balance.available } : null
+  return typeof balance.available === 'string'
+    ? { kind: 'balance', figure: creditsMoney(balance.available, balance.currency) }
+    : null
 }
 
 /** The time of day a line of activity happened, for rows under a day heading. */
@@ -204,7 +213,22 @@ export function activityLabel(entry) {
 
 /** Minor units in the currency the service sells in, e.g. 500 usd -> "$5". */
 export function money(minorUnits, currency) {
-  const symbol = { GBP: '£', USD: '$', EUR: '€' }[String(currency || '').toUpperCase()] || ''
+  const symbol = currencySymbol(currency)
   const amount = (Number(minorUnits) / 100).toFixed(2).replace(/\.00$/, '')
   return symbol ? `${symbol}${amount}` : `${amount} ${currency || ''}`.trim()
+}
+
+/** A service-formatted credits figure in the balance's currency. */
+export function creditsMoney(value, currency) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return ''
+  const negative = raw.startsWith('-')
+  const amount = negative ? raw.slice(1) : raw
+  const symbol = currencySymbol(currency)
+  const shown = symbol ? `${symbol}${amount}` : `${amount} ${currency || ''}`.trim()
+  return negative ? `-${shown}` : shown
+}
+
+function currencySymbol(currency) {
+  return { GBP: '£', USD: '$', EUR: '€' }[String(currency || '').toUpperCase()] || ''
 }

@@ -5,21 +5,10 @@ import {
   shouldDismissComposerKeyboardOnSubmit,
 } from '../composerKeyboardPolicy.js'
 
-test('mobile queue-only send keeps the composer keyboard open', () => {
+test('mobile Send keeps the composer focused unless it is an explicit steer', () => {
+  assert.equal(shouldDismissComposerKeyboardOnSubmit({ isTouchPrimary: true }), false)
   assert.equal(shouldDismissComposerKeyboardOnSubmit({
     isTouchPrimary: true,
-    queuesBehindActiveTurn: true,
-  }), false)
-})
-
-test('mobile fresh send and explicit steer dismiss the composer keyboard', () => {
-  assert.equal(shouldDismissComposerKeyboardOnSubmit({
-    isTouchPrimary: true,
-    queuesBehindActiveTurn: false,
-  }), true)
-  assert.equal(shouldDismissComposerKeyboardOnSubmit({
-    isTouchPrimary: true,
-    queuesBehindActiveTurn: true,
     directSteer: true,
   }), true)
 })
@@ -27,11 +16,9 @@ test('mobile fresh send and explicit steer dismiss the composer keyboard', () =>
 test('desktop submits retain composer focus', () => {
   assert.equal(shouldDismissComposerKeyboardOnSubmit({
     isTouchPrimary: false,
-    queuesBehindActiveTurn: false,
   }), false)
   assert.equal(shouldDismissComposerKeyboardOnSubmit({
     isTouchPrimary: false,
-    queuesBehindActiveTurn: true,
     directSteer: true,
   }), false)
 })

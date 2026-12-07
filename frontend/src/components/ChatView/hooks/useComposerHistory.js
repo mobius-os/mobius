@@ -3,6 +3,7 @@
  * queued-message saves, and bringing the draft back after a save or resend.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { blocksAttachmentSubmission } from '../chatAttachmentPayload.js'
 import {
   COMPOSER_DRAFT_STATE,
   composerHistoryEntries,
@@ -22,6 +23,7 @@ export const QUEUED_SAVE_NOTES = Object.freeze({
   waiting: 'Reconnect to save this edit. Your changes are kept here.',
   context_pending: 'This message includes app context. It can be edited after delivery is confirmed.',
   error: 'Couldn’t save this edit. Try again.',
+  attachment_error: 'Couldn’t add the attachments. They’re still here; try again or remove them.',
 })
 
 /**
@@ -31,7 +33,7 @@ export const QUEUED_SAVE_NOTES = Object.freeze({
  * @param {Array}  options.sentHistory  composerHistoryFromMessages() entries
  * @param {Array}  options.queuedMessages visible pending rows, in queue order
  * @param {(value: string) => void} options.showValue  puts text in the box
- * @param {(cid: string, text: string) => Promise<string>} options.saveQueued
+ * @param {(cid: string, text: string, chips?: Array) => Promise<string>} options.saveQueued
  *        the queue's save; resolves to 'saved', 'gone', 'confirming',
  *        'waiting', 'context_pending', or 'error'
  * @param {{ set: (draft: string) => void, take: () => (string|null) }} [options.draftAside]
@@ -143,21 +145,23 @@ export default function useComposerHistory({
     if (current.note) commit({ ...current, note: null })
   }, [commit])
 
-  const saveCurrentQueued = useCallback(async (entry, text) => {
+  const saveCurrentQueued = useCallback(async (entry, text, chips) => {
     const key = entry.key
     commit({ ...browseRef.current, saving: true, note: null })
     let outcome = 'error'
     try {
-      outcome = await saveQueuedRef.current?.(key, text.trim())
+      outcome = chips.length
+        ? await saveQueuedRef.current?.(key, text.trim(), chips)
+        : await saveQueuedRef.current?.(key, text.trim())
     } catch {}
     const current = browseRef.current
     if (current.key !== key) {
       if (current.saving) commit({ ...current, saving: false })
       return
     }
-    if (outcome === 'saved') {
+    if (outcome === 'saved' || outcome === 'saved_more') {
       // Further typing during the save is a new edit of the saved text.
-      if (valueRef.current === text) apply(returnToComposerDraft(current))
+      if (outcome === 'saved' && valueRef.current === text) apply(returnToComposerDraft(current))
       else commit({ ...current, saving: false })
       return
     }
@@ -177,22 +181,22 @@ export default function useComposerHistory({
    * saved (or the save explained why not), otherwise 'send': the caller sends
    * the box as a new message, and the draft returns once that send clears it.
    */
-  const submit = useCallback(() => {
+  const submit = useCallback((chips = []) => {
     const current = browseRef.current
     const position = composerHistoryPosition(current, entriesRef.current)
     if (!position) return 'send'
     if (position.kind === 'queued' && position.entry) {
-      if (current.saving) return 'handled'
+      if (current.saving || blocksAttachmentSubmission(chips)) return 'handled'
       const text = valueRef.current
-      if (!text.trim()) {
+      if (!text.trim() && !chips.length && !position.entry.hasAttachments) {
         commit({ ...current, note: QUEUED_SAVE_NOTES.empty })
         return 'handled'
       }
-      if (text.trim() === position.entry.text.trim()) {
+      if (!chips.length && text.trim() === position.entry.text.trim()) {
         apply(returnToComposerDraft(current))
         return 'handled'
       }
-      void saveCurrentQueued(position.entry, text)
+      void saveCurrentQueued(position.entry, text, chips)
       return 'handled'
     }
     draftReturnRef.current = chatId
@@ -206,6 +210,7 @@ export default function useComposerHistory({
     note: browse.note || null,
     saving: !!browse.saving,
     queuedKey: position?.kind === 'queued' ? browse.key : null,
+    openedQueuedKey: browse.openedAs === 'queued' ? browse.key : null,
     hasEntries: entries.length > 0,
     move,
     open,

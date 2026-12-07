@@ -106,10 +106,10 @@ def project_goal(goal, task_id=None, *, role="coordinator"):
     payload["outcome_contract"] = (
       "Preserve the original objective. Complete only verified success; if it seems "
       "unreachable, first seek an actionable owner decision. A temporary dependency "
-      "keeps this Goal open with an exact durable handoff: request_restart for this "
-      "chat's activation; a saved card for owner action; wait_for_decision or a "
+      "keeps this Goal open with an exact durable handoff: owner_input restart for this "
+      "chat's activation; owner_input for owner action; wait_for_decision or a "
       "confirmed claim dependency for peers; declare_wait for an external "
-      "condition; a helper's result. Finish independent work first. A blocked "
+      "condition; a Goal-owned helper's result. Finish independent work first. A blocked "
       "task or peer promise is not a handoff. defer records a manual hold on the "
       "owner's choice, never waiting for an event. "
       "Cannot complete records the specific reason, efforts and partial results, "
@@ -200,6 +200,18 @@ def fit_brief(payload, task_id, *, role="coordinator"):
       holder[key] = excerpt(holder[key], limit, read_full)
 
   shortened_titles = []
+
+  if payload.get("uncounted_helpers"):
+    helpers = payload["uncounted_helpers"]
+    payload["uncounted_helpers"] = [
+      {**item, "title": (item["title"][:TITLE_CHARS - 1] + "…"
+                         if len(item["title"]) > TITLE_CHARS else item["title"])}
+      for item in helpers[:5]
+    ]
+    payload["uncounted_helpers_omitted"] = (
+      payload.get("uncounted_helpers_omitted", 0) + max(0, len(helpers) - 5))
+    if not payload["uncounted_helpers_omitted"]:
+      del payload["uncounted_helpers_omitted"]
 
   def clip_task(entry):
     title = entry.get("title")

@@ -2252,6 +2252,19 @@ def test_reviewed_pr_labels_are_bounded_to_the_visible_two():
   assert github_routes._reviewed_pr_labels({"labels": "bug"}) == []
 
 
+def test_reviewed_pr_labels_never_reach_past_what_the_card_shows():
+  """The card (JS trim, UTF-16 length) shows ["\\x1f", "docs"],
+  ["\\x85", "docs"] and ["docs"]; Send must not apply an unseen third label
+  or one the card dropped as too long."""
+  rocket_label = "\U0001F680" * 26  # 26 code points, 52 UTF-16 units
+  for labels in (
+    ["\x1f", "docs", "breaking-change"],
+    ["\x85", "docs", "breaking-change"],
+    [rocket_label, "docs"],
+  ):
+    assert github_routes._reviewed_pr_labels({"labels": labels}) == ["docs"]
+
+
 def test_pr_labels_apply_only_existing_names_and_preserve_missing(
   monkeypatch, tmp_path,
 ):

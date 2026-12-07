@@ -93,7 +93,7 @@ test('the shell is the one persistent connection owner while send failures stay 
   assert.match(shell, /\{connectionStatusLabel && \([\s\S]*?className="shell__connection-status"[\s\S]*?data-state=\{connectionStatusState\}[\s\S]*?tabIndex=\{0\}[\s\S]*?shell__sr-only">\{connectionStatusLabel\}/)
   assert.match(
     shellCss,
-    /\.shell__connection-status\s*\{[\s\S]*?width:\s*28px;[\s\S]*?flex:\s*0 0 28px;[\s\S]*?\}[\s\S]*?\.shell__connection-status-icon\s*\{[\s\S]*?background:\s*var\(--accent,[\s\S]*?animation:\s*shell-connection-pulse 1\.4s ease-in-out infinite;/,
+    /\.shell__connection-status\s*\{[\s\S]*?width:\s*28px;[\s\S]*?flex:\s*0 0 28px;[\s\S]*?\}[\s\S]*?\.shell__connection-status-icon\s*\{[\s\S]*?background:\s*var\(--accent\)[\s\S]*?animation:\s*shell-connection-pulse 1\.4s ease-in-out infinite;/,
     'every connection interruption uses the same compact pulsing accent dot',
   )
   assert.match(
@@ -119,7 +119,7 @@ test('the composer accepts an offline send so it can queue in the durable outbox
   // offline). Gating it on offline silently swallowed offline taps.
   assert.match(
     chatInputBar,
-    /aria-label=\{holdsQueuedEdit \? 'Save queued message' : 'Send'\}[\s\S]{0,700}?disabled=\{!holdsQueuedEdit && \(\(hasUploading && !resendsHistory\) \|\| submissionBlocked\)\}/,
+    /aria-label=\{holdsQueuedEdit \? 'Save queued message' : 'Send'\}[\s\S]{0,700}?disabled=\{holdsQueuedEdit \? queuedEditBlocked : \(\(hasUploading && !resendsHistory\) \|\| submissionBlocked\)\}/,
     'the Send button must gate only on uploads the send would take / provider-switch, not offline',
   )
   assert.doesNotMatch(

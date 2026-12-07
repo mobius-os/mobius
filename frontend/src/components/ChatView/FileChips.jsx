@@ -42,8 +42,10 @@ function stripExt(name) {
  *   - file (PDF/DOC/code): 168px-wide rectangle with a colored
  *     type badge and the filename below.
  *  The remove `×` is a 20×20 button floating at the card's top-
- *  right corner (half-overlapping outside). */
-export default function FileChips({ files, onRemove, chatId, disabled = false }) {
+ *  right corner (half-overlapping outside). `readOnly` draws the
+ *  same cards without it: files already sent, kept at the size they
+ *  took while attached. */
+export default function FileChips({ files, onRemove, chatId, disabled = false, readOnly = false }) {
   const trayRef = useRef(null)
   const [tokenState, setTokenState] = useState({
     chatId: null,
@@ -165,7 +167,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false })
             {chip.status === 'uploading' && (
               <Spinner size={12} tone="accent" className="chat__attach-card-spin" />
             )}
-            <button
+            {!readOnly && <button
               type="button"
               className="chat__attach-card-remove"
               disabled={disabled}
@@ -177,7 +179,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false })
               onPointerDown={(e) => e.preventDefault()}
               onClick={() => onRemove(chip.id)}
               aria-label={`Remove ${chip.name}`}
-            >×</button>
+            >×</button>}
           </div>
         )
       })}

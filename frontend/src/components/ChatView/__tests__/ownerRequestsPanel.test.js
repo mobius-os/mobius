@@ -1,0 +1,1133 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
+  option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
+} from './ownerCardHarness.js'
+import { ownerBlockPresentation } from '../ownerRequests.js'
+
+// The owner-requests block: the chat's open requests as one block in the
+// conversation, where they were asked.
+// The harness drives the real component's handlers (ownerCardHarness.js).
+
+const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal?', options: [] }
+const regions = {
+  id: 'r-regions', key: 'regions', kind: 'question', revision: 1, prompt: 'Which regions?', multiple: true,
+  options: [{ id: '0', label: 'EU' }, { id: '1', label: 'US' }],
+}
+const publish = {
+  id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, prompt: 'Publish the notes?', action_key: 'notes:publish',
+  options: [{ id: '0', label: 'Publish' }, { id: '1', label: 'Not now' }],
+}
+const restart = { id: 'r-restart', key: 'restart', kind: 'restart', revision: 1, prompt: 'Restart Möbius now?', options: [] }
+const secret = {
+  id: 'r-secret', key: 'mail', kind: 'secret', revision: 1, prompt: 'Mail key', state: { status: 'pending' },
+  secure_input: { title: 'Mail key', description: 'Goes to the mail connector.', fields: [{ name: 'api_key', label: 'API key', type: 'password' }] },
+}
+
+// The chat's presentation while its block steps aside, and while it is live.
+const ASIDE = ownerBlockPresentation({ aside: true })
+const LIVE = ownerBlockPresentation({})
+
+// A panel whose server is a recorder: `sent` lists every answers body and
+// `presses` every Restart now; `answer` decides each submission's outcome.
+// `picks` lists every chooser the block opened, through the chat's real
+// paperclip control (ownerAnswerFiles.jsx); `attachRef` is the chat's, kept
+// across mounts as the chat view keeps it.
+function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }), attachRef = { current: null } } = {}) {
+  const sent = []
+  const picks = []
+  const chooser = renderHook(useOwnerAnswerFiles, { onUnplaced: () => {} })
+  const attachControl = (target, options) => {
+    const control = chooser.result.current.attachControl(target, options)
+    if (!control.onClick) return control
+    return { ...control, onClick: event => { picks.push(target); control.onClick(event) } }
+  }
+  const presses = []
+  const rescued = []
+  const held = []
+  const confirms = { count: 0 }
+  const props = {
+    chatId: 'panel-chat', requests, requestsVersion: 1, phase: { kind: 'idle' },
+    onSubmitAnswers: async body => { sent.push(structuredClone(body)); return answer(body) },
+    onPressRestart: async entry => { presses.push(entry.id); return press(entry) },
+    onRescue: rescue => rescued.push({ ...rescue, files: rescue.files.map(file => file.name) }),
+    onHeldAnswers: cids => held.push(cids),
+    onConfirmClosed: () => { confirms.count += 1 },
+    attachControl,
+    attachRef,
+  }
+  const panel = renderHook(OwnerRequestsPanel, props)
+  return {
+    panel, sent, presses, rescued, held, confirms, picks, attachRef,
+    tree: () => panel.result.current,
+    show: next => { Object.assign(props, next); panel.rerender(props) },
+  }
+}
+const type = (view, prompt, value) => editor(view.tree(), prompt).props.onChange(value)
+const entryNode = (view, id) => elements(view.tree()).find(node => node.props?.['data-request-id'] === id)
+// Restart now is the restart entry's one option; the shared Submit presses it.
+const restartOption = view => option(view.tree(), 'Restart now')
+const pressRestart = view => { click(restartOption(view)); click(submit(view.tree())) }
+
+test('answering some leaves the rest answerable on the same panel, again and again', async () => {
+  const view = mount([tone, regions, publish])
+  try {
+    type(view, 'How formal?', 'Casual')
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 3 answers')
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-tone', revision: 1, text: 'Casual' }])
+    assert.deepEqual(view.sent[0].attachments, [])
+    assert.ok(view.sent[0].cid)
+    // The server's list no longer holds the answered request.
+    view.show({ requests: [regions, publish] })
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent', 'the answer stays where it was')
+    click(option(view.tree(), 'US'))
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers')
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[1].answers, [{ request_id: 'r-regions', revision: 1, selected: ['1'] }])
+    assert.notEqual(view.sent[1].cid, view.sent[0].cid)
+    view.show({ requests: [publish] })
+    click(option(view.tree(), 'Not now'))
+    assert.equal(submit(view.tree()).props.children, 'Submit')
+    click(submit(view.tree()))
+    await tick()
+    assert.equal(view.sent.length, 3)
+    view.show({ requests: [] })
+    assert.equal(submit(view.tree()).props.children, 'Submitted', 'the Submit slot stays where it was')
+    assert.equal(byClass(view.tree(), 'qcard__q').length, 3)
+  } finally { view.panel.unmount() }
+})
+
+test('a typed reply stays in its box, read-only, after it was sent, and leaves when its turn ends', async () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual, but precise')
+    click(submit(view.tree()))
+    const sending = editor(view.tree(), 'How formal?')
+    assert.equal(sending.props.answered, true, 'read-only while it is sent')
+    assert.equal(sending.props.value, 'Casual, but precise')
+    await tick()
+    view.show({ requests: [regions] })
+    const sent = editor(view.tree(), 'How formal?')
+    assert.equal(sent.props.answered, true)
+    assert.equal(sent.props.value, 'Casual, but precise')
+    view.show({ phase: { kind: 'running' } })
+    assert.ok(entryNode(view, 'r-tone'), 'kept while the turn the answer started runs')
+    view.show({ phase: { kind: 'idle' } })
+    assert.equal(entryNode(view, 'r-tone'), undefined, 'then the history row alone shows it')
+    assert.ok(entryNode(view, 'r-regions'))
+  } finally { view.panel.unmount() }
+})
+
+test('a reply typed on an approval is sent as text and never picks an option', async () => {
+  const view = mount([publish])
+  try {
+    type(view, 'Publish the notes?', 'Publish')
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], false)
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-publish', revision: 1, text: 'Publish' }])
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], false, 'not shown as approved either')
+  } finally { view.panel.unmount() }
+})
+
+// A pick and the owner's reply exclude each other on an approval, a restart
+// and a one-choice question: a reply typed beside a pick never travels with
+// it (on an approval it would grant it), and is never lost either.
+const replyRow = (view, id) => byClass(entryNode(view, id), 'qcard__answer-row')[0]
+const replyMark = (view, id) => byClass(replyRow(view, id), 'qcard__mark--num')[0]
+
+test('on an approval, typing clears the pick, picking sets the reply aside, and only the pick is sent', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([publish])
+  try {
+    click(option(view.tree(), 'Publish'))
+    type(view, 'Publish the notes?', 'what does this mean?')
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], false, 'typing a reply clears the pick')
+    assert.ok(replyRow(view, 'r-publish').props.className.includes('owner-requests__own--on'))
+    editor(view.tree(), 'Publish the notes?').props.onPasteFiles([new File(['abc'], 'notes.txt', { type: 'text/plain' })])
+    await tick(); await tick()
+    click(option(view.tree(), 'Publish'))
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], true)
+    const row = replyRow(view, 'r-publish')
+    assert.ok(row.props.className.includes('owner-requests__own--aside'), 'the reply is set aside, shown muted')
+    assert.ok(!row.props.className.includes('owner-requests__own--on'))
+    assert.ok(!replyMark(view, 'r-publish').props.className.includes('active'), 'only the pick is marked as the answer')
+    assert.equal(editor(view.tree(), 'Publish the notes?').props.value, 'what does this mean?', 'kept, not cleared')
+    assert.match(editor(view.tree(), 'Publish the notes?').props.description, /Not sent/)
+    assert.equal(submit(view.tree()).props.disabled, false)
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-publish', revision: 1, selected: ['0'] }])
+    assert.deepEqual(view.sent[0].attachments, [], 'the reply\'s files were not sent with the pick')
+    assert.deepEqual(view.rescued, [{ text: 'what does this mean?', files: ['notes.txt'], focus: false }],
+      'the reply set aside moves to the message box')
+    assert.equal(editor(view.tree(), 'Publish the notes?').props.value, '', 'shown sent as what was sent')
+    assert.deepEqual(filesOf(view, 'r-publish').props.files, [])
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('on a one-choice question a pick and a reply exclude each other; with several choices both are sent', async () => {
+  const tier = {
+    id: 'r-tier', key: 'tier', kind: 'question', revision: 1, prompt: 'Which tier?',
+    options: [{ id: 'a', label: 'Basic' }, { id: 'b', label: 'Pro' }],
+  }
+  const view = mount([tier, regions])
+  try {
+    type(view, 'Which tier?', 'Enterprise')
+    click(option(view.tree(), 'Pro'))
+    assert.ok(replyRow(view, 'r-tier').props.className.includes('owner-requests__own--aside'))
+    click(option(view.tree(), 'Pro'))
+    assert.ok(replyRow(view, 'r-tier').props.className.includes('owner-requests__own--on'), 'unpicking takes the reply back')
+    click(option(view.tree(), 'Basic'))
+    type(view, 'Which tier?', 'Enterprise, please')
+    assert.equal(option(view.tree(), 'Basic').props['aria-checked'], false, 'typing takes the answer back')
+    click(option(view.tree(), 'EU'))
+    type(view, 'Which regions?', 'and APAC')
+    assert.equal(option(view.tree(), 'EU').props['aria-checked'], true, 'several choices keep their picks beside the reply')
+    assert.ok(!replyRow(view, 'r-regions').props.className.includes('owner-requests__own--aside'))
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [
+      { request_id: 'r-tier', revision: 1, text: 'Enterprise, please' },
+      { request_id: 'r-regions', revision: 1, selected: ['0'], text: 'and APAC' },
+    ])
+    assert.deepEqual(view.rescued, [])
+  } finally { view.panel.unmount() }
+})
+
+test('a reply set aside by a pick is still set aside after the panel goes away and comes back', () => {
+  let view = mount([publish])
+  try {
+    type(view, 'Publish the notes?', 'why now?')
+    click(option(view.tree(), 'Not now'))
+    view.panel.unmount()
+    view = mount([publish])
+    assert.equal(option(view.tree(), 'Not now').props['aria-checked'], true)
+    assert.equal(editor(view.tree(), 'Publish the notes?').props.value, 'why now?')
+    assert.ok(replyRow(view, 'r-publish').props.className.includes('owner-requests__own--aside'))
+  } finally { view.panel.unmount() }
+})
+
+test('Restart now picked beside a typed reply presses the restart alone; the reply moves to the message box', async () => {
+  const view = mount([restart])
+  try {
+    type(view, 'Restart Möbius now?', 'after lunch?')
+    click(restartOption(view))
+    assert.ok(replyRow(view, 'r-restart').props.className.includes('owner-requests__own--aside'))
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.presses, ['r-restart'])
+    assert.deepEqual(view.sent, [], 'nothing is sent as an answer')
+    assert.deepEqual(view.rescued, [{ text: 'after lunch?', files: [], focus: false }])
+  } finally { view.panel.unmount() }
+})
+
+test('a refusal as changed keeps every draft and says Updated', async () => {
+  const refused = Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-publish'] } })
+  const view = mount([tone, publish], { answer: () => { throw refused } })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(option(view.tree(), 'Publish'))
+    const button = submit(view.tree())
+    click(button)
+    await tick()
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    assert.equal(editor(view.tree(), 'How formal?').props.answered, false, 'still editable')
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], true)
+    assert.equal(entryNode(view, 'r-publish').props['data-state'], 'changed')
+    assert.match(text(entryNode(view, 'r-publish')), /Updated/)
+    assert.match(text(view.tree()), /Nothing was sent; your answers are kept/)
+    assert.equal(submit(view.tree()).props.className, button.props.className, 'the button pressed stays put')
+    // The fresh list shows the reworded approval: the kept draft is marked Updated.
+    view.show({ requests: [tone, { ...publish, revision: 2, prompt: 'Publish the notes today?' }] })
+    assert.match(text(entryNode(view, 'r-publish')), /Updated/)
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], false, 'a pick for the old wording is not an answer now')
+  } finally { view.panel.unmount() }
+})
+
+test('Restart now and a secret stay usable after a partial answer', async () => {
+  const view = mount([tone, restart, secret])
+  try {
+    type(view, 'How formal?', 'Casual')
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers', 'a secret acts on its own')
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [restart, secret] })
+    assert.equal(restartOption(view).props['aria-disabled'], undefined)
+    const secretEntry = elements(view.tree()).find(node => node.props?.entry?.id === 'r-secret')
+    assert.equal(secretEntry.props.entry.state, 'secret_open')
+    pressRestart(view)
+    await tick()
+    assert.deepEqual(view.presses, ['r-restart'])
+    assert.deepEqual(view.sent.length, 1, 'a press is not an answer')
+    view.show({ requests: [secret] })
+    assert.equal(entryNode(view, 'r-restart').props['data-state'], 'restart_requested')
+    assert.match(text(entryNode(view, 'r-restart')), /Requested. Restarts once work finishes/)
+    assert.equal(restartOption(view).props['aria-checked'], true, 'shown as chosen, in place')
+
+    // The secret's own form sends its values to the secure endpoint only,
+    // bound to the revision shown, and clears them before the request.
+    const done = []
+    const form = fakeForm('sk-live-value')
+    const entry = renderHook(SecretEntry, { chatId: 'panel-chat', entry: secretEntry.props.entry, onDone: status => done.push(status) })
+    try {
+      const formNode = elements(entry.result.current).find(node => node.type === 'form')
+      formNode.ref.current = form.form
+      const sending = formNode.props.onSubmit({ preventDefault() {} })
+      assert.equal(form.input.value, '', 'cleared before the network call')
+      await sending
+      await tick()
+      const [name, args, body] = apiCalls.find(call => call[0] === 'submit')
+      assert.equal(name, 'submit')
+      assert.deepEqual(args.slice(0, 2), ['panel-chat', 'r-secret'])
+      assert.deepEqual(body, { request_revision: 1, fields: { api_key: 'sk-live-value' } })
+      assert.equal(args[2].fields.api_key, '', 'the sent copy is dropped too')
+      assert.deepEqual(done, ['consuming'])
+    } finally { entry.unmount() }
+    assert.doesNotMatch(JSON.stringify(view.sent), /sk-live-value/, 'never through the answers endpoint')
+  } finally { view.panel.unmount() }
+})
+
+for (const [outcome, says] of [
+  ['offered', /didn’t confirm that press/],
+  ['unavailable', /can’t restart right now/],
+  ['gone', /changed before your press reached it/],
+]) {
+  test(`a failed Restart now press is never resent: the chat read once says ${outcome}`, async () => {
+    const failure = Object.assign(new Error('lost'), { pressOutcome: outcome })
+    const view = mount([restart], { press: () => { throw failure } })
+    try {
+      pressRestart(view)
+      assert.match(text(entryNode(view, 'r-restart')), /Requesting the restart/)
+      await tick()
+      await tick()
+      assert.deepEqual(view.presses, ['r-restart'], 'one press, no retry')
+      assert.match(text(entryNode(view, 'r-restart')), says)
+      assert.equal(submit(view.tree()).props.disabled, false, 'a deliberate press is still possible')
+    } finally { view.panel.unmount() }
+  })
+}
+
+test('a failed press the chat recorded reads as requested', async () => {
+  const view = mount([restart], { press: () => { throw Object.assign(new Error('lost'), { pressOutcome: 'recorded' }) } })
+  try {
+    pressRestart(view)
+    await tick()
+    view.show({ requests: [] })
+    assert.equal(entryNode(view, 'r-restart').props['data-state'], 'restart_requested')
+    assert.deepEqual(view.presses, ['r-restart'])
+  } finally { view.panel.unmount() }
+})
+
+test('drafts survive the panel going away and coming back', () => {
+  let view = mount([tone])
+  type(view, 'How formal?', 'Casual')
+  view.panel.unmount()
+  view = mount([tone])
+  try {
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+  } finally { view.panel.unmount() }
+})
+
+test('an empty projection draws nothing', () => {
+  const view = mount([])
+  try { assert.equal(view.tree(), null) } finally { view.panel.unmount() }
+})
+
+// The upload routes as the panel's upload hook calls them; `release` lets a
+// test hold an upload in flight.
+function uploadServer() {
+  const saved = globalThis.fetch
+  let release = () => {}
+  const held = new Promise(resolve => { release = resolve })
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/upload-limits')) return { ok: true, json: async () => ({ max_bytes: 1 << 20 }) }
+    await held
+    const file = init.body.get('files')
+    return { ok: true, json: async () => [{ name: file.name, size: file.size, mime_type: file.type }] }
+  }
+  return { release, restore: () => { globalThis.fetch = saved } }
+}
+const filesOf = (view, id) => elements(entryNode(view, id))
+  .find(node => node.props?.className === 'qcard__answer-files')?.props.children
+
+test('a file attached to one answer travels with it, tagged by its request, and stays shown there', async () => {
+  const server = uploadServer()
+  const view = mount([tone, publish, restart])
+  try {
+    assert.equal(byClass(entryNode(view, 'r-restart'), 'qcard__attach').length, 0, 'a restart takes no files')
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick()
+    assert.equal(submit(view.tree()).props.disabled, true, 'held while the file uploads')
+    server.release()
+    await tick(); await tick()
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'drafted', 'a file alone answers a question')
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 3 answers')
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-tone', revision: 1 }])
+    assert.deepEqual(view.sent[0].attachments, [{ name: 'brief.pdf', size: 3, mime_type: 'application/pdf', request_id: 'r-tone' }])
+    view.show({ requests: [publish, restart] })
+    // In place and read-only: the chip became the sent attachment.
+    const shown = filesOf(view, 'r-tone')
+    assert.deepEqual(shown.props.files.map(file => file.name), ['brief.pdf'])
+    assert.equal(shown.props.readOnly, true, 'the same card it was attached as, without its remove, so nothing moves')
+    const sentClip = byClass(entryNode(view, 'r-tone'), 'qcard__attach')[0]
+    const inert = sentClip.props
+    assert.equal(inert['aria-disabled'], 'true', 'the paperclip stays, inert')
+    assert.equal(inert.htmlFor, undefined, 'a label for nothing: it opens no chooser')
+    assert.equal(inert.tabIndex, undefined, 'and is not a stop for the keyboard, as a disabled button')
+    assert.ok(!inert.className.includes('qcard__attach--spent'), 'beside a sent file it is still drawn')
+    assert.deepEqual(filesOf(view, 'r-publish').props.files, [], 'no other answer holds it')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('attached files survive the panel going away and coming back', async () => {
+  const server = uploadServer()
+  server.release()
+  let view = mount([tone])
+  try {
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick(); await tick()
+    view.panel.unmount()
+    view = mount([tone])
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['brief.pdf'])
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'drafted')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('an entry answered by a pick alone keeps its reply box, read-only, so nothing below moves', async () => {
+  const view = mount([regions, restart])
+  try {
+    click(option(view.tree(), 'US'))
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [restart] })
+    const box = editor(view.tree(), 'Which regions?')
+    assert.ok(box, 'the box stays')
+    assert.equal(box.props.answered, true)
+    pressRestart(view)
+    await tick()
+    view.show({ requests: [] })
+    assert.ok(editor(view.tree(), 'Restart Möbius now?'), 'a pressed restart keeps its box too')
+  } finally { view.panel.unmount() }
+})
+
+test('a hidden request keeps its draft and files; one closed elsewhere moves what was typed to the message box', async () => {
+  const server = uploadServer()
+  server.release()
+  const deleted = []
+  const fetchUpload = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'DELETE') { deleted.push(String(url)); return { ok: true } }
+    return fetchUpload(url, init)
+  }
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual')
+    editor(view.tree(), 'How formal?').props.onPasteFiles(
+      Array.from({ length: 20 }, (_, i) => new File(['abc'], `page-${i}.pdf`, { type: 'application/pdf' })))
+    click(option(view.tree(), 'US'))
+    await tick(); await tick()
+    // Hidden while a barring card is pending, then shown again: all kept.
+    view.show({ requests: [], hidden: true })
+    view.show({ requests: [tone, regions], hidden: false })
+    assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    assert.deepEqual(view.rescued, [])
+    // One late or racing list without it (or an unflagged empty list): the
+    // entry stays, still editable, and the chat confirms with one read.
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [])
+    assert.equal(view.confirms.count, 1)
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual', 'still shown where it was')
+    view.show({ requests: [tone, regions] })
+    assert.deepEqual(view.rescued, [])
+    view.show({ requests: [] })
+    view.show({ requests: [], hidden: true })
+    view.show({ requests: [tone, regions], hidden: false })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    // A newer authoritative projection, not a second possibly stale list,
+    // confirms closure; the typed draft and files move to the message box.
+    view.show({ requests: [regions], requestsVersion: 2 })
+    assert.deepEqual(view.rescued, [])
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: ['r-regions'] } })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: Array.from({ length: 20 }, (_, i) => `page-${i}.pdf`), focus: false }])
+    assert.equal(entryNode(view, 'r-tone'), undefined)
+    // Moved, not dropped: no upload is deleted, and new files fit.
+    view.show({ requests: [tone, regions] })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, '', 'its draft moved out')
+    assert.deepEqual(filesOf(view, 'r-tone').props.files, [])
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['x'], 'map.pdf', { type: 'application/pdf' })])
+    await tick(); await tick()
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['map.pdf'])
+    assert.deepEqual(deleted, [], 'the server discards unsent uploads itself')
+    // A pick alone survives a late or racing list without its request,
+    // and an unflagged empty list before a hidden one. Only a newer
+    // authoritative confirmation drops it; only text or files are rescued.
+    const count = view.rescued.length
+    view.show({ requests: [tone] })
+    view.show({ requests: [tone, regions] })
+    view.show({ requests: [], hidden: true })
+    view.show({ requests: [tone, regions], hidden: false })
+    assert.equal(option(view.tree(), 'US').props['aria-checked'], true)
+    view.show({ requests: [tone] })
+    view.show({ requests: [tone, { ...tone, id: 'r-other', key: 'other', prompt: 'Other?' }], requestsVersion: 3 })
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 3, ids: ['r-tone', 'r-other'] } })
+    view.show({ requests: [tone, regions] })
+    assert.equal(option(view.tree(), 'US').props['aria-checked'], false)
+    assert.equal(view.rescued.length, count, 'a pick is not typed text')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('returning to a chat rescues closed restored text and completed files before clearing their drafts', () => {
+  localStorage.setItem('qa-draft:panel-chat:owner-requests', JSON.stringify({ version: 1,
+    drafts: {
+      'r-tone': { revision: 1, text: 'Never lose this', selected: [] },
+      'r-pick-only': { revision: 1, text: '', selected: ['0'] },
+      'r-regions': { revision: 1, text: '', selected: ['1'] },
+    },
+    files: [{ name: 'brief.pdf', size: 5, mime_type: 'application/pdf', group: 'r-file-only', status: 'done' }],
+  }))
+  const view = mount([regions])
+  try {
+    view.show({ projectionSerial: 1 }) // first authoritative projection after reload/chat return
+    assert.deepEqual(view.rescued, [{ text: 'Never lose this', files: ['brief.pdf'], focus: false }])
+    assert.equal(option(view.tree(), 'US').props['aria-checked'], true, 'the still-open request keeps its pick')
+    const saved = JSON.parse(localStorage.getItem('qa-draft:panel-chat:owner-requests'))
+    assert.deepEqual(Object.keys(saved.drafts), ['r-regions'])
+    assert.deepEqual(saved.files, [])
+  } finally { view.panel.unmount() }
+})
+
+test('a permission refusal never invites another try', async () => {
+  const forbidden = Object.assign(new Error('no'), { status: 403 })
+  const view = mount([tone], { answer: () => { throw forbidden } })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    assert.match(text(view.tree()), /You can’t send these answers here/)
+    assert.doesNotMatch(text(view.tree()), /Try again|again/)
+  } finally { view.panel.unmount() }
+})
+
+test('an answer marked Updated is named by Submit instead of silently left out', () => {
+  const view = mount([tone])
+  try {
+    type(view, 'How formal?', 'Casual')
+    view.show({ requests: [{ ...tone, revision: 2, prompt: 'How formal, for customers?' }] })
+    assert.match(text(entryNode(view, 'r-tone')), /Updated/)
+    assert.equal(submit(view.tree()).props.children, 'Edit the updated answer to send it')
+    assert.equal(submit(view.tree()).props.disabled, true)
+  } finally { view.panel.unmount() }
+})
+
+test('a Restart now picked beside answers is pressed only once those answers are accepted', async () => {
+  const refused = Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-tone'] } })
+  let refuse = true
+  const view = mount([tone, restart], { answer: () => { if (refuse) throw refused; return { status: 'started' } } })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(restartOption(view))
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.presses, [], 'refused answers press nothing')
+    refuse = false
+    type(view, 'How formal?', 'Casual again')
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.presses, ['r-restart'])
+  } finally { view.panel.unmount() }
+})
+
+test('a tap on the paperclip opens the chooser for that entry, and the chosen file is sent with its answer', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone, publish])
+  try {
+    const clip = () => byClass(entryNode(view, 'r-publish'), 'qcard__attach')[0]
+    // The tap opens the chat's chooser for this entry, through the label's
+    // own activation; the chosen file is attached to it and sent with its
+    // answer.
+    let prevented = false
+    clip().props.onClick({ detail: 1, currentTarget: {}, preventDefault() { prevented = true } })
+    assert.equal(prevented, false, 'the label opens the chooser natively')
+    assert.deepEqual(view.picks, [{ requestId: 'r-publish', revision: 1 }], 'the chooser opens for this entry')
+    assert.equal(view.attachRef.current(view.picks[0], [new File(['png'], 'shot.png', { type: 'image/png' })]), true)
+    await tick(); await tick()
+    assert.deepEqual(filesOf(view, 'r-publish').props.files.map(file => file.name), ['shot.png'])
+    assert.deepEqual(filesOf(view, 'r-tone').props.files, [])
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.sent[0].attachments, [{ name: 'shot.png', size: 3, mime_type: 'image/png', request_id: 'r-publish' }])
+  } finally {
+    view.panel.unmount(); server.restore()
+  }
+})
+
+// New rows can be inserted above the block (a turn that ends moves it to the
+// new end). Keyed as a row of entries, the scroll controller holds the
+// reader's place on an entry (the one worked in first) rather than on a row
+// above the block, which pushed the entry being typed in off the screen.
+test('the panel is a keyed row of entries the scroll controller can hold by key', () => {
+  const view = mount([tone, regions])
+  try {
+    const row = elements(view.tree()).find(node => node.type === 'li')
+    assert.equal(row.props['data-key'], 'owner-requests')
+    assert.ok('data-anchor-entries' in row.props)
+    assert.deepEqual(
+      elements(view.tree()).filter(node => node.props?.['data-request-id']).map(node => node.props['data-scroll-anchor-key']),
+      ['request:r-tone', 'request:r-regions'],
+    )
+  } finally { view.panel.unmount() }
+})
+
+// What a record keeps of an entry: the same element tree the block drew once
+// the answer was sent, so the entry keeps its height when the block leaves.
+// The block's scroll hold key is its own, not layout.
+const entryTree = node => text(node).replace(/"data-scroll-anchor-key":"[^"]*",/, '')
+const asked = request => Object.fromEntries(Object.entries(request).filter(([name]) => ['id', 'kind', 'prompt', 'context', 'options', 'multiple'].includes(name)))
+
+test('an answered entry looks the same sent in the block and in the record it leaves', async () => {
+  const view = mount([tone, regions, publish])
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(option(view.tree(), 'US'))
+    type(view, 'Which regions?', 'and APAC')
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [publish], phase: { kind: 'running' } })
+    const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
+      { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Casual', asked: asked(tone) },
+      { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], text: 'and APAC', asked: asked(regions) },
+    ], unanswered: [asked(publish)] })
+    try {
+      const inRecord = id => elements(record.result.current).find(node => node.props?.['data-request-id'] === id)
+      for (const id of ['r-tone', 'r-regions']) {
+        assert.equal(entryNode(view, id).props['data-state'], 'sent')
+        assert.equal(entryTree(inRecord(id)), entryTree(entryNode(view, id)), `${id} keeps its layout`)
+      }
+      // The unanswered question is traced once at its original asking reply,
+      // not repeated inside this answer record.
+      assert.equal(inRecord('r-publish'), undefined)
+      assert.doesNotMatch(text(record.result.current), /Publish the notes\?|You answered/)
+    } finally { record.unmount() }
+  } finally { view.panel.unmount() }
+})
+
+// "I answer, it grays out but stays the same as is": once every entry is
+// sent the block and the record it leaves at the turn's end are the same
+// block, its foot included, so nothing changes size where it was asked.
+test('a block answered in full and the record it leaves are the same, foot included', async () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(option(view.tree(), 'US'))
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [], phase: { kind: 'running' } })
+    const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
+      { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Casual', asked: asked(tone) },
+      { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], asked: asked(regions) },
+    ] })
+    try {
+      const section = tree => elements(tree).find(node => String(node.props?.className || '').split(' ').includes('owner-requests'))
+      // Drawn boxes only: the block's hidden file input takes no room.
+      const shape = node => elements(node.props.children).filter(child => typeof child?.type === 'string' && child.props.type !== 'file')
+        .map(child => `${child.type}.${String(child.props.className || '').split(' ')[0]}:${child.props['data-state'] || ''}`)
+      assert.deepEqual(shape(section(record.result.current)), shape(section(view.tree())))
+      const foot = tree => byClass(tree, 'owner-requests__foot')[0]
+      assert.equal(text(foot(record.result.current)), text(foot(view.tree())))
+      assert.equal(submit(record.result.current).props.children, 'Submitted')
+      assert.equal(submit(record.result.current).props.disabled, true)
+      // Sent with no file, the paperclip keeps its place but is not drawn,
+      // focused or announced, in the block and in its record alike.
+      for (const tree of [view.tree(), record.result.current]) {
+        const clips = byClass(tree, 'qcard__attach')
+        assert.equal(clips.length, 2, 'each row keeps its paperclip box')
+        for (const clip of clips) {
+          assert.ok(clip.props.className.split(' ').includes('qcard__attach--spent'))
+          assert.equal(clip.props.tabIndex, undefined, 'not a keyboard stop')
+          assert.equal(clip.props['aria-hidden'], true)
+        }
+      }
+    } finally { record.unmount() }
+  } finally { view.panel.unmount() }
+})
+
+test('the block reports which submissions it still shows as sent, until their turn ends', async () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    const cid = view.sent[0].cid
+    assert.deepEqual(view.held.at(-1), [cid])
+    view.show({ requests: [regions], phase: { kind: 'running' } })
+    assert.deepEqual(view.held.at(-1), [cid])
+    view.show({ phase: { kind: 'idle' } })
+    assert.deepEqual(view.held.at(-1), [])
+    assert.deepEqual(view.rescued, [], 'an answer sent from here is never rescued')
+  } finally { view.panel.unmount() }
+})
+
+test('delayed acknowledgement and a closed projection keep the sent entry through its named running phase', async () => {
+  let release
+  const ack = new Promise(resolve => { release = resolve })
+  const view = mount([tone, regions], { answer: () => ack })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    const cid = view.sent[0].cid
+    view.show({ requests: [regions], requestsVersion: 2, phase: { kind: 'running' } })
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sending')
+    assert.deepEqual(view.held.at(-1), [cid])
+    release({ status: 'started' })
+    await tick()
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
+    assert.deepEqual(view.held.at(-1), [cid])
+    view.show({ phase: { kind: 'idle' } })
+    assert.equal(entryNode(view, 'r-tone'), undefined)
+    assert.deepEqual(view.held.at(-1), [])
+  } finally { view.panel.unmount() }
+})
+
+test('a press held on the block keeps the owner in it until it is released', () => {
+  const listeners = new Map()
+  globalThis.window = { addEventListener: (type, fn) => listeners.set(type, fn), removeEventListener: type => listeners.delete(type) }
+  const engaged = []
+  const view = mount([tone])
+  try {
+    view.show({ onEngagedChange: value => engaged.push(value) })
+    const row = elements(view.tree()).find(node => node.props?.['data-key'] === 'owner-requests')
+    row.props.onPointerDown({})
+    assert.deepEqual(engaged, [true])
+    listeners.get('pointerup')()
+    assert.deepEqual(engaged, [true, false])
+    assert.equal(listeners.size, 0)
+  } finally { view.panel.unmount(); delete globalThis.window }
+})
+
+test('focus follows rescued text to the message box only from the entry the owner was in', () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual')
+    type(view, 'Which regions?', 'Europe first')
+    const row = () => elements(view.tree()).find(node => node.props?.['data-key'] === 'owner-requests')
+    row().props.onFocus({ target: { closest: () => ({ dataset: { requestId: 'r-regions' } }) } })
+    // Withdrawn by the agent: not the entry the owner was in.
+    view.show({ requests: [regions], requestsVersion: 2 })
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: ['r-regions'] } })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+    // Resolved under the owner's caret.
+    view.show({ requests: [], requestsVersion: 3 })
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 3, ids: [] } })
+    assert.deepEqual(view.rescued.at(-1), { text: 'Europe first', files: [], focus: true })
+  } finally { view.panel.unmount() }
+})
+
+test('an answer whose response was lost is not moved to the message box when its request closes', async () => {
+  const view = mount([tone, regions], { answer: () => { throw new Error('network') } })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    // It most likely landed: the request closes, nothing is moved.
+    view.show({ requests: [regions] })
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [])
+    assert.equal(view.confirms.count, 0)
+  } finally { view.panel.unmount() }
+})
+
+test('an agent’s "(Recommended)" shows as a tag beside the label; the answer sent keeps the option as asked', async () => {
+  const pick = {
+    id: 'r-pick', key: 'pick', kind: 'question', revision: 1, prompt: 'Which path?',
+    options: [{ id: '0', label: 'Copy first (Recommended)' }, { id: '1', label: 'Rewrite lazily ( recommended ) ' }, { id: '2', label: 'Recommended reading' }],
+  }
+  const view = mount([pick])
+  try {
+    const first = option(view.tree(), 'Copy first')
+    assert.ok(first, 'the label is shown without the suffix')
+    assert.equal(byClass(first, 'qcard__opt-tag')[0]?.props.children, 'Recommended')
+    assert.ok(option(view.tree(), 'Rewrite lazily'), 'any case, inner and trailing spaces')
+    const plain = option(view.tree(), 'Recommended reading')
+    assert.equal(byClass(plain, 'qcard__opt-tag').length, 0, 'only a trailing "(Recommended)" is a tag')
+    assert.doesNotMatch(text(view.tree()), /\(Recommended\)/i)
+    click(first)
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-pick', revision: 1, selected: ['0'] }])
+    // The record matches the stored label to the option and shows it the same way.
+    const record = renderHook(AnsweredBlock, {
+      chatId: 'panel-chat',
+      answers: [{ key: 'pick', kind: 'question', prompt: 'Which path?', selected: ['Copy first (Recommended)'], asked: { id: 'r-pick', kind: 'question', prompt: 'Which path?', options: pick.options } }],
+    })
+    try {
+      const chosen = option(record.result.current, 'Copy first')
+      assert.equal(chosen.props['aria-checked'], true)
+      assert.equal(byClass(chosen, 'qcard__opt-tag')[0]?.props.children, 'Recommended')
+    } finally { record.unmount() }
+  } finally { view.panel.unmount() }
+})
+
+test('the owner’s own reply is the last row of an entry, numbered after the options', () => {
+  const view = mount([regions, publish, tone])
+  try {
+    for (const id of ['r-regions', 'r-publish']) {
+      const node = entryNode(view, id)
+      const children = elements(node.props.children).filter(child => child.props?.className && /qcard__(opts|answer-row)/.test(child.props.className))
+      assert.deepEqual(children.map(child => child.props.className.split(' ')[0]), ['qcard__opts', 'qcard__answer-row'], `${id}: options, then the reply row`)
+      const options = byClass(children[0], 'qcard__opt').length
+      const marks = byClass(node, 'qcard__mark--num').map(mark => mark.props.children)
+      assert.deepEqual(marks, [...Array.from({ length: options }, (_, i) => i + 1), options + 1], `${id}: the reply row takes the next number`)
+    }
+    assert.equal(editor(view.tree(), 'Which regions?').props.placeholder, 'Something else…')
+    // A free-text question's reply row stands alone, unnumbered.
+    assert.equal(byClass(entryNode(view, 'r-tone'), 'qcard__mark--num').length, 0)
+    assert.equal(editor(view.tree(), 'How formal?').props.placeholder, 'Type your answer…')
+    // The paperclip sits at the end of the reply row.
+    const row = byClass(entryNode(view, 'r-regions'), 'qcard__answer-row')[0]
+    const parts = elements(row.props.children).filter(child => child !== row && /qcard__(composer|attach)/.test(child.props?.className || ''))
+    assert.deepEqual(parts.map(child => child.props.className.split(' ')[0]), ['qcard__composer', 'qcard__attach'])
+  } finally { view.panel.unmount() }
+})
+
+// "it's not clear ... what is multiple choice and what is multi selection":
+// round number chips for one choice (radio), square ones for several
+// (checkbox) that show a tick once chosen, and a quiet "Select all that
+// apply" under a multiple-selection question only, in the record too.
+test('one choice reads as round chips, several as square ones with a tick and a hint', async () => {
+  const view = mount([regions, publish, restart, tone])
+  const shapes = node => byClass(node, 'qcard__mark--num').map(mark => mark.props.className.split(' ').filter(name => /^qcard__mark--num-/.test(name)).join())
+  const hints = node => byClass(node, 'owner-requests__hint').map(hint => hint.props.children)
+  try {
+    assert.deepEqual(shapes(entryNode(view, 'r-regions')), ['qcard__mark--num-box', 'qcard__mark--num-box', 'qcard__mark--num-box'],
+      'several: square, the own reply row too')
+    assert.deepEqual(shapes(entryNode(view, 'r-publish')), ['qcard__mark--num-round', 'qcard__mark--num-round', 'qcard__mark--num-round'],
+      'an approval is one choice: round')
+    assert.deepEqual(shapes(entryNode(view, 'r-restart')), ['qcard__mark--num-round', 'qcard__mark--num-round'], 'a restart is one choice: round')
+    assert.deepEqual(hints(entryNode(view, 'r-regions')), ['Select all that apply'])
+    for (const id of ['r-publish', 'r-restart', 'r-tone']) assert.deepEqual(hints(entryNode(view, id)), [], `${id}: no hint`)
+    // The hint is plain text in reading order, named by nothing, so it is read once.
+    assert.doesNotMatch(text(entryNode(view, 'r-regions')), /aria-describedby":"[^"]*hint/)
+    // The roles stay: a radio group and a group of checkboxes.
+    assert.equal(byClass(entryNode(view, 'r-regions'), 'qcard__opts')[0].props.role, 'group')
+    assert.equal(option(view.tree(), 'EU').props.role, 'checkbox')
+    assert.equal(option(view.tree(), 'Publish').props.role, 'radio')
+
+    const marks = id => byClass(entryNode(view, id), 'qcard__mark--num')
+    const ticked = mark => elements(mark.props.children).some(child => child?.props?.className === 'qcard__mark-tick')
+    click(option(view.tree(), 'US'))
+    click(option(view.tree(), 'Publish'))
+    assert.deepEqual(marks('r-regions').map(ticked), [false, true, false], 'a chosen square chip shows a tick in place of its number')
+    assert.deepEqual(marks('r-regions').map(mark => (ticked(mark) ? 'tick' : mark.props.children)), [1, 'tick', 3])
+    assert.deepEqual(marks('r-publish').map(mark => mark.props.children), [1, 2, 3], 'a chosen round chip keeps its number')
+    type(view, 'Which regions?', 'and APAC')
+    assert.equal(ticked(marks('r-regions')[2]), true, 'the own reply row, once typed in, is chosen too')
+
+    // Sent, and in the record the block leaves, the hint and the shapes stay.
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(hints(entryNode(view, 'r-regions')), ['Select all that apply'])
+    const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
+      { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], text: 'and APAC', asked: asked(regions) },
+      { key: 'publish', kind: 'approval', prompt: 'Publish the notes?', selected: ['Publish'], chosen: ['0'], asked: asked(publish) },
+    ] })
+    try {
+      const inRecord = id => elements(record.result.current).find(node => node.props?.['data-request-id'] === id)
+      assert.deepEqual(hints(inRecord('r-regions')), ['Select all that apply'])
+      assert.deepEqual(shapes(inRecord('r-regions')), ['qcard__mark--num-box', 'qcard__mark--num-box', 'qcard__mark--num-box'])
+      assert.deepEqual(byClass(inRecord('r-regions'), 'qcard__mark--num').map(ticked), [false, true, true])
+      assert.deepEqual(hints(inRecord('r-publish')), [])
+      assert.deepEqual(shapes(inRecord('r-publish')), ['qcard__mark--num-round', 'qcard__mark--num-round', 'qcard__mark--num-round'])
+    } finally { record.unmount() }
+  } finally { view.panel.unmount() }
+})
+
+// "submit to be a button like other buttons, and to be at the bottom right":
+// the Submit button alone in the block's foot, which the stylesheet ends at
+// the right.
+test('Submit is alone in the block’s foot and says what it sends', () => {
+  const view = mount([tone, regions])
+  try {
+    const foot = byClass(view.tree(), 'owner-requests__foot')[0]
+    const parts = elements(foot.props.children).filter(child => child !== foot && typeof child?.type === 'string')
+    assert.deepEqual(parts.map(child => child.props.className), ['qcard__submit'], 'no count beside it')
+    assert.equal(byClass(view.tree(), 'owner-requests__count').length, 0)
+    assert.equal(submit(view.tree()).props.disabled, true, 'nothing answered: clearly disabled')
+    type(view, 'How formal?', 'Casual')
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers', 'the label keeps its wording')
+    assert.equal(submit(view.tree()).props.disabled, false)
+  } finally { view.panel.unmount() }
+})
+
+test('stepped aside for a chat message, the block keeps every pick, typed reply and file for when it is offered again', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([regions, tone, publish])
+  try {
+    click(option(view.tree(), 'US'))
+    type(view, 'How formal?', 'Casual')
+    editor(view.tree(), 'Publish the notes?').props.onPasteFiles([new File(['abc'], 'notes.pdf', { type: 'application/pdf' })])
+    await tick(); await tick()
+    // The owner sent a chat message instead: the turn it started runs.
+    view.show({ presentation: ASIDE, phase: { kind: 'running' } })
+    assert.equal(view.tree(), null, 'nothing answerable is drawn; the chat draws the folded line')
+    assert.deepEqual(view.sent, [], 'nothing is settled')
+    // The agent worked; the requests stay open and the turn ends.
+    view.show({ requests: [regions, tone, publish] })
+    view.show({ presentation: LIVE, phase: { kind: 'idle' } })
+    assert.equal(entryNode(view, 'r-regions').props['data-state'], 'drafted')
+    assert.equal(option(view.tree(), 'US').props['aria-checked'], true)
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    assert.deepEqual(filesOf(view, 'r-publish').props.files.map(file => file.name), ['notes.pdf'])
+    assert.equal(submit(view.tree()).props.children, 'Submit', 'all three answered, ready to send')
+    assert.equal(submit(view.tree()).props.disabled, false)
+    assert.deepEqual(view.rescued, [], 'nothing was moved to the message box')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('a request the agent resolved from the chat message is simply not offered again', () => {
+  const view = mount([regions, tone])
+  try {
+    view.show({ presentation: ASIDE, phase: { kind: 'running' } })
+    view.show({ requests: [tone] })
+    view.show({ requests: [tone] })
+    view.show({ presentation: LIVE, phase: { kind: 'idle' } })
+    assert.equal(entryNode(view, 'r-regions'), undefined)
+    assert.ok(entryNode(view, 'r-tone'))
+  } finally { view.panel.unmount() }
+})
+
+test('stepped aside, sent answers stay read-only with only a quiet Submitted foot', async () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [regions], phase: { kind: 'running' } })
+    view.show({ presentation: ASIDE })
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
+    assert.equal(entryNode(view, 'r-regions'), undefined, 'the open one is folded')
+    assert.equal(submit(view.tree())?.props?.children, 'Submitted')
+    assert.equal(submit(view.tree())?.props?.disabled, true)
+  } finally { view.panel.unmount() }
+})
+
+test('the historical line quietly says what happened without an action or arrow', () => {
+  const asked = [
+    { id: 'r-p', kind: 'approval', prompt: 'Publish the notes?', context: '', options: [{ id: '0', label: 'Publish (Recommended)' }] },
+    { id: 'r-r', kind: 'restart', prompt: 'Restart Möbius now?', context: '', options: [] },
+  ]
+  const line = renderHook(AsideTrace, { rowKey: 'owner-aside:1', asked })
+  try {
+    const row = line.result.current
+    assert.equal(row.props['data-key'], 'owner-aside:1')
+    const header = byClass(row, 'chat__tool-header')[0]
+    assert.match(text(header), /Asked 2 questions/)
+    assert.equal(header.type, 'div')
+    assert.equal(elements(row).some(node => node.type === 'button'), false)
+  } finally { line.unmount() }
+  assert.equal(renderHook(AsideTrace, { rowKey: 'k', asked: [] }).result.current, null)
+})
+
+// On a phone the chooser sends the page to the background; meanwhile the
+// list is read again, the block steps aside or moves, or is drawn again from
+// scratch. The chooser belongs to the chat (ownerAnswerFiles.jsx), so the
+// file still lands: on its entry wherever the block now is, or in the message
+// box when that entry can no longer take it. Never lost.
+const pdf = name => new File(['pdf'], name, { type: 'application/pdf' })
+
+test('chooser opened, page hidden and shown, list refreshed, block stepped aside and drawn again: the file lands on its entry', async () => {
+  const server = uploadServer()
+  server.release()
+  const attachRef = { current: null }
+  let view = mount([tone, publish], { attachRef })
+  const unplaced = []
+  try {
+    click(byClass(entryNode(view, 'r-tone'), 'qcard__attach')[0])
+    const target = view.picks[0]
+    assert.deepEqual(target, { requestId: 'r-tone', revision: 1 })
+    // The list read again on return, the block stepped aside, then drawn anew.
+    view.show({ requests: [{ ...tone }, { ...publish }], presentation: ASIDE })
+    view.panel.unmount()
+    view = mount([{ ...tone }, { ...publish }], { attachRef })
+    assert.equal(deliverAnswerFiles(target, [pdf('scan.pdf')], attachRef.current, files => unplaced.push(...files)), 'entry')
+    await tick(); await tick()
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['scan.pdf'])
+    assert.deepEqual(unplaced, [])
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('a file chosen for a block stepped aside is kept on its entry for when the block is offered again', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone, publish])
+  try {
+    view.show({ presentation: ASIDE })
+    assert.equal(view.attachRef.current({ requestId: 'r-tone', revision: 1 }, [pdf('aside.pdf')]), true)
+    await tick(); await tick()
+    view.show({ presentation: LIVE })
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['aside.pdf'])
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('a file for an entry closed, sent or gone while the chooser was open moves to the message box', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone, publish])
+  const unplaced = []
+  const toBox = files => unplaced.push(...files.map(file => file.name))
+  try {
+    // Closed elsewhere: two lists in a row lack it.
+    view.show({ requests: [publish] })
+    view.show({ requests: [{ ...publish }] })
+    assert.equal(deliverAnswerFiles({ requestId: 'r-tone', revision: 1 }, [pdf('late.pdf')], view.attachRef.current, toBox), 'composer')
+    // Sent from this tab: read-only now.
+    click(option(view.tree(), 'Publish'))
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.equal(deliverAnswerFiles({ requestId: 'r-publish', revision: 1 }, [pdf('after.pdf')], view.attachRef.current, toBox), 'composer')
+    // No block at all (the transcript is being drawn again).
+    view.panel.unmount()
+    assert.equal(view.attachRef.current, null, 'an unmounted block takes nothing')
+    assert.equal(deliverAnswerFiles({ requestId: 'r-publish', revision: 1 }, [pdf('none.pdf')], view.attachRef.current, toBox), 'composer')
+    assert.deepEqual(unplaced, ['late.pdf', 'after.pdf', 'none.pdf'])
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('a file chosen before its request was reworded goes to the message box, not the new wording', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone])
+  const unplaced = []
+  const toBox = files => unplaced.push(...files.map(file => file.name))
+  try {
+    type(view, 'How formal?', 'Formal, but warm')
+    view.show({ requests: [{ ...tone, revision: 2, prompt: 'How formal, for the newsletter?' }] })
+    assert.equal(deliverAnswerFiles({ requestId: 'r-tone', revision: 1 }, [pdf('old.pdf')], view.attachRef.current, toBox), 'composer')
+    await tick(); await tick()
+    assert.deepEqual(unplaced, ['old.pdf'])
+    assert.deepEqual(filesOf(view, 'r-tone').props.files, [], 'the reworded entry takes no file chosen for the old wording')
+    assert.equal(submit(view.tree()).props.disabled, true, 'and its draft is still held back until edited')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('stepped aside, files beyond what one submission takes go to the message box whole', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone])
+  const unplaced = []
+  const toBox = files => unplaced.push(...files.map(file => file.name))
+  try {
+    view.show({ presentation: ASIDE })
+    const many = Array.from({ length: 22 }, (_, i) => pdf(`f${i}.pdf`))
+    assert.equal(deliverAnswerFiles({ requestId: 'r-tone', revision: 1 }, many, view.attachRef.current, toBox), 'composer')
+    assert.equal(unplaced.length, 22, 'nothing dropped where no note could say so')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('files beyond what one submission takes are not dropped silently', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone])
+  try {
+    view.attachRef.current({ requestId: 'r-tone', revision: 1 }, Array.from({ length: 22 }, (_, i) => pdf(`f${i}.pdf`)))
+    await tick(); await tick()
+    assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
+    assert.match(byClass(view.tree(), 'owner-requests__error')[0].props.children, /2 files weren’t attached/)
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('the chat owns the chooser: it opens inside the tap, holds the block while open, and never drops a file', () => {
+  const unplaced = []
+  const hook = renderHook(useOwnerAnswerFiles, { onUnplaced: files => unplaced.push(...files.map(file => file.name)) })
+  try {
+    const { input } = hook.result.current
+    let clicks = 0
+    input.ref({ click: () => { clicks += 1 }, addEventListener() {}, removeEventListener() {} })
+    hook.result.current.pick({ requestId: 'r-tone', revision: 1 })
+    assert.equal(clicks, 1, 'opened synchronously, within the tap')
+    assert.equal(hook.result.current.picking, true, 'the owner is still in the block while the chooser is open')
+    const delivered = []
+    hook.result.current.attachRef.current = (target, files) => { delivered.push([target.requestId, files.map(file => file.name)]); return true }
+    const event = { target: { files: [pdf('a.pdf')], value: 'C:\\fakepath\\a.pdf' } }
+    hook.result.current.input.props.onChange(event)
+    assert.deepEqual(delivered, [['r-tone', ['a.pdf']]])
+    assert.equal(event.target.value, '', 'the same file can be chosen again')
+    assert.equal(hook.result.current.picking, false)
+    // The block refuses (entry gone) or is not there at all: the message box.
+    hook.result.current.pick({ requestId: 'r-gone', revision: 2 })
+    hook.result.current.attachRef.current = () => false
+    hook.result.current.input.props.onChange({ target: { files: [pdf('b.pdf')], value: 'x' } })
+    hook.result.current.pick({ requestId: 'r-tone', revision: 1 })
+    hook.result.current.attachRef.current = null
+    hook.result.current.input.props.onChange({ target: { files: [pdf('c.pdf')], value: 'x' } })
+    assert.deepEqual(unplaced, ['b.pdf', 'c.pdf'])
+  } finally { hook.unmount() }
+})
+
+// The browser closed an entry's chooser by itself (ownerAnswerFiles.jsx):
+// that entry, at that revision and while open, says so in the block's muted
+// status line, and offers paste, which attaches to the entry.
+test('a chooser the browser closed at once shows its entry a hint, until it is answered', async () => {
+  const view = mount([tone, publish])
+  const notes = () => byClass(view.tree(), 'owner-requests__attach-note')
+  try {
+    assert.equal(notes().length, 0)
+    view.show({ attachClosedAtOnce: { requestId: 'r-tone', revision: 1 } })
+    assert.equal(notes().length, 1)
+    assert.equal(byClass(entryNode(view, 'r-tone'), 'owner-requests__attach-note').length, 1, 'on the entry it was opened for')
+    assert.equal(notes()[0].props.children, PICKER_CLOSED_NOTE)
+    assert.match(notes()[0].props.className, /qcard__action-status/)
+    assert.equal(notes()[0].props.role, 'status')
+    assert.match(PICKER_CLOSED_NOTE, /paste the file into your reply/)
+    view.show({ attachClosedAtOnce: { requestId: 'r-tone', revision: 2 } })
+    assert.equal(notes().length, 0, 'not for another revision of it')
+    view.show({ attachClosedAtOnce: { requestId: 'r-tone', revision: 1 } })
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
+    assert.equal(notes().length, 0, 'gone once the entry is submitted')
+  } finally { view.panel.unmount() }
+})
+
+test('an older closure confirmation cannot rescue a newer shown draft', () => {
+  const view = mount([tone])
+  try {
+    type(view, 'How formal?', 'Casual')
+    view.show({ requests: [], requestsVersion: 2 })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 1, ids: [] } })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual', 'older server response cannot close it')
+    assert.deepEqual(view.rescued, [])
+    view.show({ confirmedClosed: { chatId: 'other-chat', version: 99, ids: [] } })
+    assert.deepEqual(view.rescued, [], 'another chat cannot close it')
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: [] } })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount() }
+})
+
+test('failed closure read returns to open and retries only after a new authoritative envelope', () => {
+  const view = mount([tone])
+  try {
+    type(view, 'How formal?', 'Casual')
+    view.show({ requests: [], requestsVersion: 2, projectionSerial: 1 })
+    assert.equal(view.confirms.count, 1)
+    view.show({ confirmedClosed: { chatId: 'panel-chat', failed: true, serial: 1 } })
+    assert.equal(view.confirms.count, 1, 'failure does not start a timer or loop')
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    view.show({ projectionSerial: 2 })
+    assert.equal(view.confirms.count, 2, 'reconnect or an accepted envelope permits one re-check')
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: [] } })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount() }
+})

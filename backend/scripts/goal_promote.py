@@ -33,7 +33,7 @@ def _settings() -> tuple[str, str, str, str]:
   return base, token, chat_id, run_id
 
 
-def promote_goal(objective: str) -> dict:
+def promote_goal(objective: str, tasks: list[dict] | None = None) -> dict:
   objective = objective.strip()
   if not objective:
     raise SystemExit("goal promotion failed: objective is empty")
@@ -41,7 +41,7 @@ def promote_goal(objective: str) -> dict:
   base, token, chat_id, run_id = _settings()
   request = Request(
     f"{base}/api/chats/{quote(chat_id)}/goal",
-    data=json.dumps({"objective": objective}).encode("utf-8"),
+    data=json.dumps({"objective": objective, **({"tasks": tasks} if tasks is not None else {})}).encode("utf-8"),
     method="POST",
     headers={
       "Authorization": f"Bearer {token}",

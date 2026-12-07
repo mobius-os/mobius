@@ -76,6 +76,20 @@ test('an app sharing the screen with side-by-side panes keeps its pane', () => {
   assert.equal(isImmersiveActive(request, 'canvas', 7, { sharesScreen: false }), true)
 })
 
+test('a compact menu lease covers its own single app up through 768px', () => {
+  const request = immersiveReducer(null, { type: 'request', appId: 7, value: true, mode: 'menu' })
+  assert.deepEqual(request, { appId: 7, mode: 'menu' })
+  assert.equal(isImmersiveActive(request, 'canvas', 7), false)
+  for (const width of [390, 680, 768]) {
+    assert.equal(isImmersiveActive(request, 'canvas', 7, { compactMenuViewportWidth: width }), true)
+  }
+  assert.equal(isImmersiveActive(request, 'canvas', 7, { compactMenuViewportWidth: 769 }), false)
+  assert.equal(isImmersiveActive(request, 'canvas', 3, { compactMenuViewportWidth: 768 }), false)
+  assert.equal(isImmersiveActive(request, 'canvas', 7, {
+    compactMenuViewportWidth: 768, sharesScreen: true,
+  }), false)
+})
+
 test('immersive application tolerates numeric/string id mismatch', () => {
   assert.equal(isImmersiveActive({ appId: '7', mode: 'full' }, 'canvas', 7), true)
 })
