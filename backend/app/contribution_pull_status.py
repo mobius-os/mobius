@@ -276,10 +276,15 @@ def _read_pull_facts(gh, cwd, body) -> tuple[dict, dict, dict]:
     raise HTTPException(409, CHANGED)
   # GitHub's own spelling: a renamed repository's old name cannot take a write.
   target = {"repo": repo.get("full_name") or body.repo, "number": body.number,
-            "head_sha": body.head_sha, "pr_id": pr_id}
+            "head_sha": body.head_sha, "pr_id": pr_id, "actor_id": actor["id"], "actor_login": actor.get("login")}
   facts = pr_facts.read_facts(gh, cwd, target, repo, pull, actor_id=actor["id"],
                               actor_login=str(actor.get("login") or ""), job=None)
   return target, pull, facts
+
+
+def status_identity(target) -> dict:
+  """Stable target and connected account for an approval spent on a later turn."""
+  return {key: target[key] for key in ("repo", "pr_id", "actor_id")}
 
 
 async def _prepare(change: StatusChange, gh, cwd, target, body) -> None:
@@ -315,10 +320,12 @@ def _answer(result: DispatchResult, change: StatusChange, body) -> dict:
           "repo": body.repo, "number": body.number, "head_sha": body.head_sha}
 
 
-async def _change(gh, cwd, change: StatusChange, body, authorize, pr_job) -> dict:
+async def _change(gh, cwd, change: StatusChange, body, authorize, pr_job, expected_identity=None) -> dict:
   authorize()
   async with _github_connection_transaction():
     target, pull, facts = await asyncio.to_thread(_read_pull_facts, gh, cwd, body)  # unsettled: read-only (GitHub account, pull request, reviews and checks)
+    if expected_identity is not None and status_identity(target) != expected_identity:
+      raise HTTPException(409, "The repository, pull request or connected GitHub account changed. Nothing was sent.")
     # The write's own GitHub read waits too, so it comes before the job is asked for.
     await _prepare(change, gh, cwd, target, body)
     # The agent job is local, so GitHub's reads cannot show it change: ask for it now, after every wait,
@@ -338,7 +345,7 @@ async def _change(gh, cwd, change: StatusChange, body, authorize, pr_job) -> dic
   return _answer(result, change, body)
 
 
-async def change_pull_status(gh, cwd, name: str, body, authorize, pr_job) -> dict:
+async def change_pull_status(gh, cwd, name: str, body, authorize, pr_job, *, expected_identity=None) -> dict:
   """Apply one owner status change (a key of CHANGES) to the exact pull request named, once.
 
   `body` carries repo, number and head_sha (and reviewers for
@@ -354,7 +361,7 @@ async def change_pull_status(gh, cwd, name: str, body, authorize, pr_job) -> dic
   """
   outcome = "ended without an answer; GitHub may or may not have applied it"
   try:
-    answer = await _change(gh, cwd, CHANGES[name], body, authorize, pr_job)
+    answer = await _change(gh, cwd, CHANGES[name], body, authorize, pr_job, expected_identity)
     moved = "" if answer["observed_head_sha"] == body.head_sha else f" at head {answer['observed_head_sha']}"
     outcome = answer["state"] + moved
     return answer
