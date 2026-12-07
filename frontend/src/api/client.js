@@ -1697,6 +1697,24 @@ export const api = {
     }),
     disconnect: (options = {}) => apiFetch('/github/connect', { ...options, method: 'DELETE' }),
   },
+  // The sign-in behind a connection's permission card (Allow opens it).
+  connectorConfirmations: {
+    signIn: (id, options = {}) => apiFetch(`/connector-confirmations/sign-in/${encodeURIComponent(id)}`, {
+      ...options, method: 'POST',
+    }),
+    // The sign-in window closed: the waiting call stops waiting for it.
+    signInClosed: (id, options = {}) => apiFetch(`/connector-confirmations/sign-in/${encodeURIComponent(id)}/closed`, {
+      ...options, method: 'POST',
+    }),
+  },
+  // Settings › Google: Gmail, Calendar and Drive through the owner's personal-mode client.
+  googleConnection: {
+    status: (options = {}) => apiFetch('/google-connection', options),
+    connect: (choice, options = {}) => apiFetch('/google-connection', {
+      ...options, method: 'POST', body: JSON.stringify(choice),
+    }),
+    disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
+  },
   settings: {
     get: () => apiFetch('/settings'),
     providerUsage: (provider) => apiFetch(

@@ -32,6 +32,7 @@ import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 
+from app import connection_managers
 from app import models
 from app.config import get_settings
 from app.net_utils import validate_url_safe
@@ -222,8 +223,13 @@ def mint_broker_capability(
   connector_id: int, capability_id: str, *,
   owner_id: int | None = None, owner_epoch: int | None = None,
   browser_grant_id: str | None = None,
+  chat_id: str | None = None,
 ) -> str:
-  """Mint one short-lived, connector-scoped credential for a provider turn."""
+  """Mint one short-lived, connector-scoped credential for a provider turn.
+
+  ``chat_id`` is informational, not authority: it names the chat an owner
+  confirmation came from.
+  """
   if not isinstance(capability_id, str) or len(capability_id) < 32:
     raise ConnectorError("The MCP connection has no broker identity.")
   if (owner_id is None) != (owner_epoch is None):
@@ -239,6 +245,8 @@ def mint_broker_capability(
     if not isinstance(browser_grant_id, str) or not browser_grant_id:
       raise ConnectorError("Invalid broker browser lineage.")
     payload_dict.update(browser_grant_id=browser_grant_id)
+  if isinstance(chat_id, str) and chat_id:
+    payload_dict.update(chat_id=chat_id[:128])
   payload = json.dumps(payload_dict, separators=(",", ":")).encode()
   return _broker_fernet().encrypt(payload).decode()
 
@@ -782,6 +790,15 @@ async def handshake(
 # ── Per-turn provider plan ───────────────────────────────────────────────
 
 
+# Per-call limit both agent runtimes give a managed connection
+# (connection_managers), whose calls can wait for the owner: long enough to
+# grant a missing permission on the provider's consent screen
+# (routes.connectors._STEP_UP_SECONDS), then answer a held action's
+# confirmation (connector_confirmations.CONFIRMATION_TIMEOUT_SECONDS), plus
+# the calls themselves. Other connections keep each runtime's own default.
+_OWNER_WAIT_TOOL_TIMEOUT_SECONDS = 840
+
+
 def _broker_url(connector_id: int) -> str:
   from app.config import loopback_listener_url
   try:
@@ -797,6 +814,7 @@ def build_turn_plan(
   owner_id: int | None,
   owner_epoch: int | None,
   browser_grant_id: str | None,
+  chat_id: str | None = None,
 ) -> ConnectorTurnPlan | None:
   """Snapshot allowed, enabled rows while ``db`` is still live.
 
@@ -830,7 +848,7 @@ def build_turn_plan(
       capability = mint_broker_capability(
         row.id, row.capability_id,
         owner_id=owner_id, owner_epoch=owner_epoch,
-        browser_grant_id=browser_grant_id,
+        browser_grant_id=browser_grant_id, chat_id=chat_id,
       )
       env_var = f"MOBIUS_CONNECTOR_CAPABILITY_{row.id}_{slugify(row.slug).upper()}"
 
@@ -844,6 +862,10 @@ def build_turn_plan(
         "startup_timeout_sec": 30,
         "bearer_token_env_var": env_var,
       }
+      if connection_managers.manager_for(str(row.url)) is not None:
+        # Claude Code's per-server tool-call limit is in ms (its default is 60 s).
+        claude_servers[server_key]["timeout"] = _OWNER_WAIT_TOOL_TIMEOUT_SECONDS * 1000
+        codex_servers[server_key]["tool_timeout_sec"] = _OWNER_WAIT_TOOL_TIMEOUT_SECONDS
       codex_env[env_var] = capability
     except ConnectorError:
       log.warning("connection %s skipped because its broker plan is invalid", row.slug)

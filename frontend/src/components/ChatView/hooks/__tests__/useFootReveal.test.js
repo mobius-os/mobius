@@ -10,6 +10,8 @@ import { renderHook } from './react-hook-shim.mjs'
 import useFootReveal, {
   FOOT_REVEAL_SHOWN,
   READER_SCROLL_WINDOW_MS,
+  activatesOnSpace,
+  editsText,
   footRevealFraction,
   footRevealStep,
   layerTravel,
@@ -201,13 +203,14 @@ test('the hook moves the rows per frame from reader scrolls only, and restores t
     assert.equal(foot.v('--foot-hide'), '110px')
 
     // A finger on the glass makes it the reader's again; down raises them.
-    scroller.emit('touchstart', { touches: [{}] })
+    scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
+    scroller.emit('touchmove', { type: 'touchmove', touches: [{}] })
     advance(5000)
     scroller.move(1230)
     flush()
     assert.equal(foot.v('--foot-hide'), '80px')
     assert.equal(layer.inert, false)
-    scroller.emit('touchend', { touches: [] })
+    scroller.emit('touchend', { type: 'touchend', touches: [] })
 
     // The controller re-engaging follow (the jump to latest) shows them.
     advance(5000)
@@ -224,6 +227,314 @@ test('the hook moves the rows per frame from reader scrolls only, and restores t
     assert.equal(windowListening(), false)
     assert.equal(foot.v('--foot-hide'), '0px', 'a torn-down hook never leaves rows hidden')
     assert.equal(layer.inert, false)
+  })
+})
+
+test('opening a command group by tap, click or Enter never moves hidden rows', () => {
+  // The tapped header is held still by a scroll repair right after the tap.
+  // Counting a tap as scrolling read that repair as the reader's own motion:
+  // the hidden rows (the Goal, helpers, waits) rose or sank whenever a group
+  // was opened or closed.
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    const header = {}
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 600)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '142px')
+    advance(READER_SCROLL_WINDOW_MS + 1)
+
+    scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
+    scroller.emit('touchend', { type: 'touchend', touches: [] })
+    scroller.move(BOTTOM - 400)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '142px', 'a tap is not scrolling')
+
+    scroller.emit('pointerdown', { pointerType: 'mouse', target: header })
+    scroller.move(BOTTOM - 300)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '142px', 'a click on content is not scrolling')
+
+    scroller.emit('keydown', { key: 'Enter', target: header })
+    scroller.move(BOTTOM - 250)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '142px', 'activating a control is not scrolling')
+
+    // A real drag still counts, through its momentum after the lift.
+    scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
+    scroller.emit('touchmove', { type: 'touchmove', touches: [{}] })
+    scroller.emit('touchend', { type: 'touchend', touches: [] })
+    advance(100)
+    scroller.move(BOTTOM - 200)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '92px')
+
+    // So do the scroll keys and a drag on the scrollbar itself.
+    advance(READER_SCROLL_WINDOW_MS + 1)
+    scroller.emit('keydown', { key: 'PageDown', target: header })
+    scroller.move(BOTTOM - 150)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '42px')
+  })
+})
+
+test('a disclosure tap cancels a recent scroll window without cancelling a later drag', () => {
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px')
+
+    // The correction lands within the old wheel window, not after its expiry.
+    advance(100)
+    scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
+    scroller.move(BOTTOM - 80)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'stationary contact is not a drag')
+    scroller.emit('touchend', { type: 'touchend', touches: [] })
+    scroller.move(BOTTOM - 60)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'tap correction is not wheel momentum')
+
+    // A real drag still opens a fresh window and keeps momentum after lift.
+    scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
+    scroller.emit('touchmove', { type: 'touchmove', touches: [{}] })
+    scroller.move(BOTTOM - 80)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '120px')
+    scroller.emit('touchend', { type: 'touchend', touches: [] })
+    advance(100)
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '140px', 'drag momentum still counts')
+  })
+})
+
+test('a disclosure click or Enter cancels a recent scroll window', () => {
+  for (const activate of ['click', 'Enter']) {
+    withWindow(({ flush, advance }) => {
+      const foot = fakeEl()
+      const layer = fakeEl()
+      const scroller = fakeScroller({ scrollTop: BOTTOM })
+      const header = {}
+      renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+      scroller.emit('wheel')
+      scroller.move(BOTTOM - 100)
+      flush()
+      advance(100)
+      if (activate === 'click') scroller.emit('pointerdown', { pointerType: 'mouse', target: header })
+      else scroller.emit('keydown', { key: 'Enter', target: header })
+      scroller.move(BOTTOM - 60)
+      flush()
+      assert.equal(foot.v('--foot-hide'), '100px', `${activate} correction is not reader movement`)
+    })
+  }
+})
+
+test('an assistive click with no pointerdown or keydown cancels a recent scroll window', () => {
+  // A screen reader activates a command-group disclosure by dispatching a
+  // click with no pointer or key event first; that synthetic click carries
+  // detail 0. A real click cancels the window on pointerdown and keyboard
+  // activation on keydown, so this is the only path those two miss. Counting
+  // the activation's position repair as the reader's own motion moved the
+  // hidden rows (the Goal rail, helpers, waits) whenever a group was opened.
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    const header = {}
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px')
+
+    // The correction lands within the old wheel window, not after its expiry.
+    advance(100)
+    scroller.emit('click', { detail: 0, target: header })
+    scroller.move(BOTTOM - 60)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'assistive activation is not reader movement')
+  })
+})
+
+test('a pointer click and a detail-0 click on the scroller do not kill genuine scrolling', () => {
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    const header = {}
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+
+    // A pointer-driven click (detail > 0) is handled on its pointerdown; the
+    // click itself must not close a live wheel window, so momentum keeps
+    // counting. (A real click's pointerdown closes it separately.)
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 40)
+    flush()
+    advance(100)
+    scroller.emit('click', { detail: 1, target: header })
+    scroller.move(BOTTOM - 70)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '70px', 'a pointer click leaves live wheel momentum counting')
+
+    // A detail-0 click whose target is the scroller itself is not a control
+    // activation and must not close the window either.
+    advance(100)
+    scroller.emit('click', { detail: 0, target: scroller })
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'a detail-0 click on the scroller is not an activation')
+  })
+})
+
+test('Space activation and editing are classified by the focused element', () => {
+  // Space fires a click on these, so the browser does not scroll.
+  assert.equal(activatesOnSpace({ tagName: 'button' }), true)
+  assert.equal(activatesOnSpace({ tagName: 'SUMMARY' }), true)
+  assert.equal(activatesOnSpace({ tagName: 'INPUT', type: 'checkbox' }), true)
+  assert.equal(activatesOnSpace({ tagName: 'DIV', getAttribute: () => 'button' }), true)
+  assert.equal(activatesOnSpace({ tagName: 'DIV', role: 'switch' }), true)
+  // A link is not activated by Space: the browser scrolls past it.
+  assert.equal(activatesOnSpace({ tagName: 'A', href: '#' }), false)
+  assert.equal(activatesOnSpace({ tagName: 'DIV' }), false)
+  assert.equal(activatesOnSpace({ tagName: 'INPUT', type: 'text' }), false)
+
+  // A key in these edits text: neither scrolling nor control activation.
+  assert.equal(editsText({ tagName: 'TEXTAREA' }), true)
+  assert.equal(editsText({ tagName: 'INPUT' }), true, 'a type-less input defaults to text')
+  assert.equal(editsText({ tagName: 'INPUT', type: 'search' }), true)
+  assert.equal(editsText({ isContentEditable: true }), true)
+  assert.equal(editsText({ tagName: 'INPUT', type: 'checkbox' }), false)
+  assert.equal(editsText({ tagName: 'INPUT', type: 'file' }), false)
+  assert.equal(editsText({ tagName: 'A', href: '#' }), false)
+  assert.equal(editsText({ tagName: 'BUTTON' }), false)
+})
+
+test('Space scrolls on a link but activates on a button, while editing moves nothing on its own', () => {
+  const link = { tagName: 'A', href: '#' }
+  const button = { tagName: 'BUTTON' }
+  const field = { tagName: 'TEXTAREA' }
+
+  // Chromium scrolls the reader on Shift+Space (and plain Space) with a link
+  // focused: the gesture window opens, so the rows follow the scroll.
+  for (const shiftKey of [true, false]) {
+    withWindow(({ flush }) => {
+      const foot = fakeEl()
+      const layer = fakeEl()
+      const scroller = fakeScroller({ scrollTop: BOTTOM })
+      renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+      scroller.emit('keydown', { key: ' ', shiftKey, target: link })
+      scroller.move(BOTTOM - 40)
+      flush()
+      assert.equal(foot.v('--foot-hide'), '40px', 'Space on a focused link is native scrolling')
+    })
+  }
+
+  // Space on a focused button activates it (opening a command group): not
+  // scrolling, and it closes a recent gesture window so the position repair
+  // that keeps the header still never moves the rows.
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px')
+    advance(100)
+    scroller.emit('keydown', { key: ' ', target: button })
+    scroller.move(BOTTOM - 60)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'Space activation is not reader movement')
+  })
+
+  // A space typed into a field edits: it neither opens a window nor cancels
+  // one, so wheel momentum already in flight still counts.
+  withWindow(({ flush }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    scroller.emit('keydown', { key: ' ', target: field })
+    scroller.move(BOTTOM - 130)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '130px', 'typing leaves the live gesture window as it is')
+  })
+})
+
+test('navigation keys in a focused field move the caret, not the reader scroll', () => {
+  // In a QuestionCard textarea (or any field/contenteditable) ArrowUp moves
+  // the caret and never scrolls the transcript; the same holds for ArrowDown,
+  // Home/End and Page. Counting such a key as reader scrolling opened a
+  // gesture window, so a position repair right after it moved the hidden rows
+  // (the Goal rail, helpers, waits). The editor owns the key first.
+  const field = { tagName: 'TEXTAREA' }
+  const editable = { isContentEditable: true }
+  for (const target of [field, editable]) {
+    for (const key of ['ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']) {
+      withWindow(({ flush, advance }) => {
+        const foot = fakeEl()
+        const layer = fakeEl()
+        const scroller = fakeScroller({ scrollTop: BOTTOM })
+        renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+        scroller.emit('wheel')
+        scroller.move(BOTTOM - 100)
+        flush()
+        assert.equal(foot.v('--foot-hide'), '100px')
+        // The wheel window has lapsed: only a fresh reader gesture could move
+        // the rows, and a caret key is not one.
+        advance(READER_SCROLL_WINDOW_MS + 1)
+        scroller.emit('keydown', { key, target })
+        scroller.move(BOTTOM - 60)
+        flush()
+        assert.equal(foot.v('--foot-hide'), '100px', `${key} in a field is caret motion, not scrolling`)
+      })
+    }
+  }
+
+  // A caret key neither opens a window nor cancels one, so wheel momentum
+  // already in flight still counts (unlike a control activation, which cancels
+  // it). It leaves any gesture window exactly as it is.
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    advance(100)
+    scroller.emit('keydown', { key: 'ArrowUp', target: field })
+    scroller.move(BOTTOM - 130)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '130px', 'a caret key leaves the live gesture window as it is')
+  })
+
+  // Outside an editor a navigation key still scrolls the transcript: on a
+  // focused link (or any element that does not consume it) ArrowUp is native
+  // reader scrolling and the rows follow it.
+  withWindow(({ flush }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+    scroller.emit('keydown', { key: 'ArrowUp', target: { tagName: 'A', href: '#' } })
+    scroller.move(BOTTOM - 40)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '40px', 'a navigation key on a focused link is native scrolling')
   })
 })
 
