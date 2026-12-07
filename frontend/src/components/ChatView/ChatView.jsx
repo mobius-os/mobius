@@ -274,7 +274,6 @@ import {
 import {
   clearFailedSendAttempt,
   coordinateFailedSendRecovery,
-  sendAttemptIsDurable,
   settleFailedSendConfirmation,
 } from './sendAttemptRecovery.js'
 import {

@@ -475,6 +475,32 @@ def test_branch_copies_only_bare_upload_file_names(client, auth, db):
   assert sorted(p.name for p in (data_dir / "chats" / branch_id / "uploads").iterdir()) == ["ok.txt"]
 
 
+def test_branch_never_turns_a_linked_upload_into_a_file_it_serves(client, auth, db):
+  # The upload route refuses a symlink that leaves the chat's folder; copying
+  # it would hand the branch an ordinary file holding the link's target.
+  data_dir = Path(get_settings().data_dir)
+  outside = data_dir / "elsewhere.txt"
+  outside.write_text("not this chat's")
+  messages = [
+    {"role": "user", "content": "Read these", "cid": "u1", "ts": 1,
+     "attachments": [{"name": "link.txt"}, {"name": "ok.txt"}]},
+    {"id": "a1", "role": "assistant", "content": "Done", "ts": 2},
+  ]
+  source_id = _chat(client, auth, db, messages, uploads=[
+    {"name": "link.txt", "claimed": True}, {"name": "ok.txt", "claimed": True},
+  ])
+  uploads = data_dir / "chats" / source_id / "uploads"
+  uploads.mkdir(parents=True, exist_ok=True)
+  (uploads / "ok.txt").write_text("ok")
+  (uploads / "link.txt").symlink_to(outside)
+
+  branch_id = client.post(f"/api/chats/{source_id}/branch", json={"through_id": "a1"}, headers=auth).json()["id"]
+
+  db.expire_all()
+  assert db.get(models.Chat, branch_id).uploads == [{"name": "ok.txt", "claimed": True}]
+  assert sorted(p.name for p in (data_dir / "chats" / branch_id / "uploads").iterdir()) == ["ok.txt"]
+
+
 def test_failed_upload_copy_leaves_no_branch_folder(client, auth, db, monkeypatch):
   data_dir = Path(get_settings().data_dir)
   messages = [
