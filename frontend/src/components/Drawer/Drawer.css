@@ -1123,6 +1123,10 @@
   mask-image: linear-gradient(to right, transparent, #000 var(--apps-fade), #000 calc(100% - var(--apps-fade)), transparent);
 }
 
+/* Expanded, keep the collapsed row's fixed gaps so the icons already on the
+   first row stay put and new ones only add rows below. */
+.drawer__apps-card .icon-strip__grid--expanded { justify-content: start; }
+
 .drawer__apps-card .icon-strip__tile--active { background: var(--surface); }
 
 .drawer__apps-card-dot {
