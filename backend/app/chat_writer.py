@@ -1063,6 +1063,7 @@ class AppendPending(_Command):
   # Answers to open requests (`owner_input_requests.stage_owner_answers`),
   # recorded in the same commit that queues this continuation.
   owner_answers: list | None = None
+  answer_site_run_id: str | None = None
 
 
 @dataclass
@@ -5153,7 +5154,7 @@ class ChatWriterActor:
     wait.action_approved_at = now
     if not requests.stage_answered(
       db, row, requests.press_answer(requests.press_record_cid(db, chat, row.id),
-                                    block_run_id=chat.owner_block_run_id),
+                                    block_run_id=requests.validated_answer_site(db, chat, None)),
       revision=cmd.revision,
     ):
       # Reworded or withdrawn after the read above: the writer rolls back.
@@ -7897,17 +7898,19 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   and keeps any upload note the route added (each attached file is named
   under the answer it belongs to); `owner_answers`, with
   `owner_unanswered` (the rest of the block answered on), is what the
-  transcript keeps as the answered block, where it was asked. Its Goal and
+  transcript keeps as the answered block, where it was answered. Its Goal and
   source are the answered requests' own when they share one.
   """
-  from app.owner_input_requests import answers_message, asked_entry, owner_requests, stage_owner_answers, owner_record_fields
+  from app.owner_input_requests import answers_message, asked_entry, owner_requests, stage_owner_answers, owner_record_fields, validated_answer_site
 
   files: dict[str, list[str]] = {}
   for attachment in new_msg.get("attachments") or []:
     files.setdefault(attachment["request_id"], []).append(attachment["name"])
   # The block as the owner was shown it, read before the answers settle it.
   shown = {entry["id"]: asked_entry(entry) for entry in owner_requests(db, chat)}
-  # Freeze the one server-owned aggregate anchor before any answers settle.
+  # A saved answer belongs at the reply where its live block sat, not at the
+  # aggregate asking anchor. Validate within this same transcript transaction.
+  answer_site = validated_answer_site(db, chat, cmd.answer_site_run_id)
   reports = stage_owner_answers(
     db, chat, cmd.owner_answers, owner=cmd.owner_input, files=files,
   )
@@ -7921,7 +7924,7 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   # The rest of that block, still open: kept folded under the answers.
   unanswered = [entry for request_id, entry in shown.items()
                 if request_id not in {row.id for row in rows}]
-  new_msg.update(owner_record_fields(chat.owner_block_run_id, answers=answers, unanswered=unanswered))
+  new_msg.update(owner_record_fields(answer_site, answers=answers, unanswered=unanswered))
   new_msg["content"] = "\n\n".join(part for part in (
     answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
   ) if part)

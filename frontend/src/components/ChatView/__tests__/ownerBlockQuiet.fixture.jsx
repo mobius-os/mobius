@@ -20,12 +20,15 @@ const iso = offset => new Date(now - offset).toISOString()
 const chats = [{
   id: CHAT, title: 'Release notes', created_at: iso(3600000), updated_at: iso(60000),
   running: false, has_messages: true, provider: 'claude', model: null,
+}, {
+  id: 'other', title: 'Other chat', created_at: iso(3500000), updated_at: iso(120000),
+  running: false, has_messages: false, provider: 'claude', model: null,
 }]
 const para = 'The changelog lists every merged change since the winter release, grouped by area, and the style guide asks for short sentences, plain words and product names in full. '
-const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
+const tone = { asking_run_id: 'a-ask', id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
-const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
+const publish = { asking_run_id: 'a-ask', id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
@@ -48,15 +51,17 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
       { idx: 2, item: { type: 'tool', tool: 'mcp__mobius_control__owner_input', status: 'done', tool_use_id: 'ask-tone' } }],
     tool_count: 1 },
 ] })
-let open = mixed ? [{ ...tone, created_by_run_id: 'a5' }, { ...publish, created_by_run_id: 'a-ask' }] : [tone]
+let open = params.get('onlyPublish') === '1' ? [publish]
+  : mixed ? [{ ...tone, asking_run_id: 'a5' }, publish] : [tone]
 let pendingOpen = null
 let blockRunId = 'a-ask'
-let requestsVersion = 1
+let requestsVersion = params.get('onlyPublish') === '1' ? 2 : 1
 let running = false
 let runId = null
 let reply = ''
 let tools = []
 let turns = 0
+let startedAt = 0
 
 const nativeFetch = window.fetch.bind(window)
 const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
@@ -73,8 +78,10 @@ const runStream = () => new Response(new ReadableStream({ start(controller) {
 } }), { headers: { 'Content-Type': 'text/event-stream' } })
 
 const detail = () => ({
-  ...chats[0], running, messages, offset: 0, total: messages.length,
-  run_id: running ? runId : null, run_status: running ? 'running' : null, runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
+  ...chats[0], running, messages: params.get('detached') === '1' ? messages.slice(0, 10) : messages,
+  offset: 0, total: messages.length,
+  run_id: running ? runId : null, run_status: running ? 'running' : null,
+  runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
   active_assistant_message_id: running ? runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
   owner_requests_version: requestsVersion,
@@ -94,8 +101,18 @@ const tool = (input, result) => {
 }
 
 window.turn = {
-  // A run nobody typed for starts: a helper's result, say.
-  start(id = `helper-activity-${turns + 1}`) {
+  prepend() {
+    messages.unshift({ role: 'user', id: 'u-older', cid: 'older', ts: now - 4000000, content: 'Earlier draft.' },
+      { role: 'assistant', id: 'a-older', ts: now - 3990000, run_ended_ts: now - 3980000,
+        blocks: [{ type: 'text', content: 'Earlier answer.' }] })
+    announce({ type: 'chat_updated', chatId: CHAT, chat_id: CHAT })
+  },
+  // A run nobody typed for starts: a helper's result, say. With `ownerText`,
+  // the owner typed it in another tab or on another device: its saved row is
+  // in the next read, but this tab never sent it.
+  start(id = `helper-activity-${turns + 1}`, ownerText = null) {
+    startedAt = Date.now()
+    if (ownerText) messages.push({ role: 'user', id: `u-${id}`, cid: `c-${id}`, ts: startedAt - 1, content: ownerText })
     runId = id
     reply = ''
     tools = []
@@ -110,7 +127,8 @@ window.turn = {
     send({ type: 'text', content, text_item_id: `t-${runId}` })
   },
   ask() {
-    pendingOpen = [...(pendingOpen || open).filter(entry => entry.id !== publish.id), publish]
+    pendingOpen = [...(pendingOpen || open).filter(entry => entry.id !== publish.id),
+      { ...publish, asking_run_id: runId }]
     tool({ op: 'add', key: 'publish', kind: 'approval', prompt: publish.prompt, options: publish.options }, 'created')
   },
   revise() {
@@ -124,15 +142,21 @@ window.turn = {
     requestsVersion += 1
     messages.push({ role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'owner_request_closed',
       cid: 'owner-request-closed:r-tone', ts: Date.now(), content: '', owner_answers: [],
-      owner_unanswered: [{ id: tone.id, kind: tone.kind, prompt: tone.prompt, options: tone.options }],
+      owner_unanswered: [{ id: tone.id, kind: tone.kind, prompt: tone.prompt, options: tone.options, asking_run_id: tone.asking_run_id }],
       owner_block_run_id: blockRunId })
     tool({ op: 'withdraw', key: 'tone', reason: 'The helper found the house style.' }, 'withdrawn')
     changed()
   },
   // The run ends: its reply is saved, then the stream says done and closes.
-  end() {
-    messages.push({ role: 'assistant', id: runId, ts: Date.now() - 1000, run_ended_ts: Date.now(), blocks: [
-      ...(reply ? [{ type: 'text', content: reply }] : []), ...tools] })
+  // `finishedFirst`: the system stream's run-finished signal reaches this tab
+  // before the chat stream's done, as it can over two connections; `doneAfter`
+  // (ms) lets this tab's detail read finish before done arrives.
+  end({ finishedFirst = false, doneAfter = 0 } = {}) {
+    const endedAt = Date.now()
+    const savedReply = { role: 'assistant', id: runId, ts: Math.max(endedAt - 1000, startedAt), run_ended_ts: endedAt, blocks: [
+      ...(reply ? [{ type: 'text', content: reply }] : []), ...tools] }
+    if (params.get('delayedEnd') === '1') setTimeout(() => messages.push(savedReply), 1000)
+    else messages.push(savedReply)
     if (pendingOpen) {
       open = pendingOpen
       pendingOpen = null
@@ -143,11 +167,20 @@ window.turn = {
     running = false
     chats[0].running = false
     chats[0].updated_at = new Date().toISOString()
-    if (reply) send({ type: 'text_final', content: reply, text_item_id: `t-${runId}` })
-    send({ type: 'done', run_ended_ts: Date.now() })
-    live?.close()
+    const endedRun = runId
+    const finished = () => announce({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: endedRun })
+    if (finishedFirst) finished()
+    const stream = live
+    const done = () => {
+      const emit = event => stream?.enqueue(encode({ assistant_message_id: savedReply.id, ...event }))
+      if (savedReply.blocks[0]?.type === 'text') emit({ type: 'text_final', content: savedReply.blocks[0].content, text_item_id: `t-${savedReply.id}` })
+      emit({ type: 'done', run_ended_ts: endedAt })
+      stream?.close()
+      if (!finishedFirst) finished()
+    }
     live = null
-    announce({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: runId })
+    if (doneAfter) setTimeout(done, doneAfter)
+    else done()
   },
 }
 // `?ended=<n>`: n such turns already ran (a reload, or another tab, after them).
@@ -155,6 +188,16 @@ for (let i = 0; i < Number(params.get('ended') || 0); i += 1) {
   turns += 1
   messages.push({ role: 'assistant', id: `helper-activity-${turns}`, ts: now - 300000 + i * 1000, run_ended_ts: now - 299000 + i * 1000,
     blocks: [{ type: 'text', content: `Helper ${turns} reported: every link resolves.` }] })
+}
+if (params.get('persist') === '1') {
+  const saved = JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')
+  if (saved) {
+    messages.splice(0, messages.length, ...saved.messages)
+    open = saved.open
+    requestsVersion = saved.requestsVersion
+    blockRunId = saved.blockRunId
+    turns = saved.turns
+  }
 }
 if (params.get('running') === '1') {
   window.turn.start()
@@ -178,12 +221,12 @@ window.fetch = async (input, options = {}) => {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, asking_run_id: request.asking_run_id },
       }
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
       ts: Date.now(), cid: body.cid, owner_answers: answers,
-      owner_block_run_id: blockRunId }
+      owner_block_run_id: body.answer_site_run_id || blockRunId }
     messages.push(row)
     open = open.filter(entry => !ids.has(entry.id))
     requestsVersion += 1
@@ -193,6 +236,7 @@ window.fetch = async (input, options = {}) => {
     running = true
     turns += 1
     chats[0].running = true
+    if (params.get('persist') === '1') localStorage.setItem('quiet-fixture-state', JSON.stringify({ messages, open, requestsVersion, blockRunId, turns }))
     return json({ status: 'started', answer_turn: 'new', message: row, requests: open,
       block_run_id: blockRunId, requests_version: requestsVersion }, 202)
   }
@@ -203,6 +247,10 @@ window.fetch = async (input, options = {}) => {
     } }), { headers: { 'Content-Type': 'text/event-stream' } })
   }
   if (path === '/api/chats') return json(chats.map(chat => ({ ...chat })))
+  if (path === '/api/chats/other') return json({ ...chats[1], messages: [], offset: 0, total: 0,
+    pending_messages: [], owner_requests: [], owner_requests_version: 0, running: false })
+  if (path === '/api/chats/other/runtime') return json({ ...chats[1], pending_messages: [],
+    owner_requests: [], owner_requests_version: 0, running: false })
   if (path === `/api/chats/${CHAT}`) return json(detail())
   if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
   if (path === `/api/chats/${CHAT}/stream`) return running ? runStream() : new Response(null, { status: 204 })
