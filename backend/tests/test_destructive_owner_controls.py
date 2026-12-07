@@ -370,7 +370,7 @@ def test_project_push_does_not_reach_git_for_delegated_bearer(
   monkeypatch.setattr(
     project_routes,
     "_live_project",
-    lambda _db, project_id: SimpleNamespace(id=project_id),
+    lambda _db, project_id: SimpleNamespace(id=project_id, trusted_at=None, github_repository=None),
   )
   monkeypatch.setattr(project_routes, "_project_root", lambda _project: tmp_path)
   monkeypatch.setattr(
@@ -381,7 +381,7 @@ def test_project_push_does_not_reach_git_for_delegated_bearer(
   monkeypatch.setattr(
     project_routes.project_git,
     "push_project",
-    lambda _root, expected, _expected_push_branch: pushed.append(expected) or {"head": "pushed"},
+    lambda _root, expected, _push_branch, _repository: pushed.append(expected) or {"head": "pushed"},
   )
 
   delegated = client.post(

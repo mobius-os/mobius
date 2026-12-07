@@ -181,6 +181,6 @@ test('replies in one agent stretch sit as close as rows within a reply', () => {
     'calc(8px - var(--chat-list-gap))', 'adjacent replies cancel the list gap down to 8px')
   // The Thinking row a new turn shows first sits where its reply will, so
   // the swap does not move the transcript.
-  assert.match(chatView, /<li className="chat__msg chat__msg--assistant chat__msg--pending-reply">/)
+  assert.match(chatView, /<li key="pending-reply" className="chat__msg chat__msg--assistant chat__msg--pending-reply">/)
   assert.match(css, /\.chat__reply-rows > \.chat__msg \+ \.chat__msg[^{]*\{\s*margin-top: 8px;/)
 })

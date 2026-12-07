@@ -1772,6 +1772,21 @@ def test_run_migrations_adds_read_at_and_backfills_notifications(tmp_path):
     ("n-legacy", "agent", "Old", "2026-01-02 03:04:05", "2026-01-02 03:04:05", "2026-01-02 03:04:05"),
     ("n-legacy-2", "app", "Older", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "2026-01-01 00:00:00"),
   ]
+def test_owner_block_projection_upgrades_existing_chats_idempotently(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'owner-block.db'}")
+  models.Base.metadata.create_all(eng)
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE chats DROP COLUMN owner_block_run_id"))
+    conn.execute(text("ALTER TABLE chats DROP COLUMN owner_requests_version"))
+    conn.execute(text("ALTER TABLE saved_secure_inputs DROP COLUMN settlement_json"))
+  migrations._add_owner_block_projection(eng)
+  migrations._add_owner_block_projection(eng)
+  columns = {column["name"] for column in inspect(eng).get_columns("chats")}
+  assert {"owner_block_run_id", "owner_requests_version"} <= columns
+  receipt_columns = {column["name"] for column in inspect(eng).get_columns("saved_secure_inputs")}
+  assert "settlement_json" in receipt_columns
+
+
 def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
   eng = create_engine(f"sqlite:///{tmp_path / 'migration-ledger.db'}")
   with eng.begin() as conn:
@@ -1907,6 +1922,13 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0108_chat_pending_revision",
     "0109_channel_feeds",
     "0110_schedule_state_out_of_app_data",
+    "0111_project_trust_and_repository",
+    "0112_project_change_base_revision",
+    "0113_live_copy_columns",
+    "0114_autopilot_owner_choices",
+    "0115_owner_block_projection",
+    "0116_chat_embed_member_grants",
+    "0117_chat_agent_access",
   ]
   assert second == first
 
@@ -2039,6 +2061,41 @@ def test_autopilot_push_mode_exists_after_fresh_and_frozen_upgrade(tmp_path, sta
     )).all())
   assert set(modes.values()) == {"auto"}
   assert ("sent-earlier" in modes) is (start == "schema_0013")
+  eng.dispose()
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_autopilot_owner_choices_exist_after_fresh_and_frozen_upgrade(tmp_path, start):
+  """A grant stamped before hand-backs carried choices starts with no owner picks."""
+  db_path = tmp_path / "owner-choices-boot.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+      connection.execute(
+        "INSERT INTO contribution_autopilot "
+        "(app_id, record_id, enabled, state, rounds_used, max_rounds, consecutive_failures) "
+        "VALUES (1, 'sent-earlier', 1, 'idle', 0, 5, 0)"
+      )
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  migrations._add_autopilot_owner_choices(eng)  # Idempotent on a crash retry.
+
+  assert "0114_autopilot_owner_choices" in {
+    row["version"] for row in schema_migration_history(eng)
+  }
+  assert migrations.mapped_schema_gaps(eng) == []
+  with eng.begin() as conn:
+    conn.execute(text(
+      "INSERT INTO contribution_autopilot "
+      "(app_id, record_id, enabled, state, rounds_used, max_rounds, consecutive_failures) "
+      "VALUES (1, 'sent-now', 1, 'idle', 0, 5, 0)"
+    ))
+    picks = dict(conn.execute(text(
+      "SELECT record_id, owner_choices_json FROM contribution_autopilot"
+    )).all())
+  assert set(picks.values()) == {None}
+  assert ("sent-earlier" in picks) is (start == "schema_0013")
   eng.dispose()
 
 
@@ -5062,3 +5119,34 @@ def test_existing_channels_keep_copying_notifications_after_the_feeds_upgrade(tm
     )).one()
   assert tuple(row) == (1, 0)
   eng.dispose()
+
+
+def test_project_trust_upgrade_pins_imported_repositories_and_trusts_none(tmp_path):
+  """Every project with a past member stays confined after the upgrade, and a
+  repository imported from GitHub keeps the owner/name it was imported from
+  as its pinned repository; a crash retry changes nothing."""
+  eng = create_engine(f"sqlite:///{tmp_path / 'project-trust.db'}")
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE projects (id VARCHAR(64) PRIMARY KEY, name VARCHAR(256) NOT NULL, "
+      "project_type VARCHAR(128) NOT NULL, root_path VARCHAR(1024) NOT NULL, "
+      "template_snapshot_json JSON NOT NULL)"
+    ))
+    for project_id, kind, template in (
+      ("imported", "github:repository", {"repository": {"slug": "owner/app"}}),
+      ("odd", "github:repository", {"repository": {"slug": "not a repository"}}),
+      ("blank", "blank", {"repository": {"slug": "owner/ignored"}}),
+    ):
+      conn.execute(text(
+        "INSERT INTO projects (id, name, project_type, root_path, template_snapshot_json) "
+        "VALUES (:id, :id, :kind, :id, :template)"
+      ), {"id": project_id, "kind": kind, "template": json.dumps(template)})
+
+  migrations._add_project_trust_and_repository(eng)
+  migrations._add_project_trust_and_repository(eng)
+
+  with eng.connect() as conn:
+    rows = dict(conn.execute(text(
+      "SELECT id, github_repository FROM projects WHERE trusted_at IS NULL"
+    )).all())
+  assert rows == {"imported": "owner/app", "odd": None, "blank": None}

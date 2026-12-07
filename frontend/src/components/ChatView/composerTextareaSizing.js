@@ -1,4 +1,5 @@
 import { markdownEditorView } from './textEditor.js'
+import { dpx } from '../../lib/desktopDensity.js'
 
 export const COMPOSER_TEXTAREA_MAX_HEIGHT = 280
 export const COMPOSER_TEXTAREA_TALL_THRESHOLD = 45
@@ -61,7 +62,8 @@ export function syncComposerTallState(
   const measured = Number(height) || 0
   composerPill(textarea)?.toggleAttribute(
     'data-composer-tall',
-    measured > COMPOSER_TEXTAREA_TALL_THRESHOLD,
+    // Both mirror ChatView.css lengths, so read them as rendered.
+    measured > dpx(COMPOSER_TEXTAREA_TALL_THRESHOLD),
   )
   return measured
 }
@@ -103,7 +105,7 @@ export function resizeComposerTextarea(textarea, value = textarea?.value) {
   // intrinsic one-row height in place and reconcile when the pane is visible.
   if (measured <= 0) return 0
 
-  const height = Math.min(measured, COMPOSER_TEXTAREA_MAX_HEIGHT)
+  const height = Math.min(measured, dpx(COMPOSER_TEXTAREA_MAX_HEIGHT))
   textarea.style.height = `${height}px`
   syncComposerTallState(textarea, height)
   return height

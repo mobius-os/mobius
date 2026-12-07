@@ -6,15 +6,18 @@ import { renderWithModels } from './modelRegistryRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 const vite = await createSsrRenderServer()
 const { default: Card } = await vite.ssrLoadModule('/src/components/ChatView/HelperResultCard.jsx')
+const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
 const priorWindow = globalThis.window
 globalThis.window = { location: new URL('https://mobius.test/shell') }
 after(() => { globalThis.window = priorWindow; return vite.close() })
 function render(extra = {}) {
-  return renderWithModels(React.createElement(Card, { chatId: 'chat', event: {
-    id: 'delegation:one:running', type: 'helper_result', status: 'completed', task_key: 'Review',
-    delegation_id: 'one', provider: 'claude', model: 'claude-opus-4-8', duration_ms: 98_000,
-    consumption: 'incorporated', body: '<script>untrusted result</script>', ...extra,
-  } }))
+  // Rows open only under a chat's preview owner (HelperPanelHost).
+  return renderWithModels(React.createElement(HelperPanelContext.Provider, { value: { open() {}, sync() {} } },
+    React.createElement(Card, { chatId: 'chat', event: {
+      id: 'delegation:one:running', type: 'helper_result', status: 'completed', task_key: 'Review',
+      delegation_id: 'one', provider: 'claude', model: 'claude-opus-4-8', duration_ms: 98_000,
+      consumption: 'incorporated', body: '<script>untrusted result</script>', ...extra,
+    } })))
 }
 
 test('a settled helper is one quiet row with how it ended and how long it took', () => {

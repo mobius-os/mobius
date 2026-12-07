@@ -20,6 +20,7 @@ import {
 import { foldAppActivityOperations, joinRoutineToActivity } from './activityGrouping.js'
 import QuestionCard from './QuestionCard.jsx'
 import KeyQuestionCard from './KeyQuestionCard.jsx'
+import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
 import { questionCardOpen } from './questionOpen.js'
 import SecureInputCard from './SecureInputCard.jsx'
 import Attachments, { attachmentIsGalleryImage, generatedImageHref } from './Attachments.jsx'
@@ -503,7 +504,6 @@ function MsgContentInner({
             <HelperResultCard
               event={block}
               chatId={chatId}
-              onInternalNav={onInternalNav}
             />
           </div>
         )
@@ -588,6 +588,10 @@ function MsgContentInner({
           )
         }
         const Card = block.key_request ? KeyQuestionCard : QuestionCard
+        const signInId = permissionSignIn(block.questions)
+        const answerHandler = answerable && signInId
+          ? withPermissionSignIn(onQuestionAnswer, signInId, block.questions)
+          : onQuestionAnswer
         return (
           <div key={assistantBlockKey(block, i)} className="chat__owner-card">
             <Card
@@ -601,7 +605,9 @@ function MsgContentInner({
               {...(block.key_request ? { keyRequest: block.key_request } : {})}
               submittedOptions={block.selected_options}
               attachments={block.attachments}
-              onAnswer={answerable ? onQuestionAnswer : undefined}
+              // A connected service's card takes only its listed choices.
+              choicesOnly={Boolean(block.questions?.[0]?.owner_only)}
+              onAnswer={answerable ? answerHandler : undefined}
               onPrepareAnswer={answerable ? onQuestionSubmitIntent : undefined}
               onCancelAnswer={answerable ? onQuestionSubmitCancel : undefined}
               disabled={!answerable && !answers}
