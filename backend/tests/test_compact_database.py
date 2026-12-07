@@ -102,3 +102,69 @@ def test_it_leaves_a_database_with_little_to_reclaim_alone(database, capsys):
   assert run(database, "--vacuum") == 0
   assert database.read_bytes() == before
   assert "nothing worth reclaiming" in capsys.readouterr().out
+
+
+def test_it_refuses_while_any_other_connection_holds_the_database(database, monkeypatch, capsys):
+  """The health probe knows only one port; the lock gate needs no port and also
+  fails for the service's idle connection."""
+  small_thresholds(monkeypatch)
+  monkeypatch.setattr(compact, "LOCK_WAIT_MS", 100)
+  idle = sqlite3.connect(database, isolation_level=None)
+  idle.execute("PRAGMA journal_mode=WAL")
+  idle.execute("SELECT COUNT(*) FROM chats").fetchall()
+  try:
+    before = database.read_bytes()
+    assert run(database, "--vacuum") == 2  # The health probe finds nothing listening.
+  finally:
+    idle.close()
+  assert database.read_bytes() == before
+  assert "another process has the database open" in capsys.readouterr().err
+
+
+def test_the_lock_is_held_for_the_whole_vacuum_and_released_after(database, monkeypatch):
+  small_thresholds(monkeypatch)
+  monkeypatch.setattr(compact, "LOCK_WAIT_MS", 100)
+  seen = []
+  real = compact.hold_the_database
+
+  def hold_then_probe(connection):
+    held = real(connection)
+    other = sqlite3.connect(database, timeout=0.1, isolation_level=None)
+    try:
+      other.execute("SELECT COUNT(*) FROM chats").fetchall()
+      seen.append("a second connection could read")
+    except sqlite3.OperationalError:
+      seen.append("a second connection was locked out")
+    finally:
+      other.close()
+    return held
+
+  monkeypatch.setattr(compact, "hold_the_database", hold_then_probe)
+  assert run(database, "--vacuum") == 0
+  assert seen == ["a second connection was locked out"]
+  with sqlite3.connect(database, timeout=0.1) as after:
+    assert after.execute("SELECT COUNT(*) FROM chats").fetchone()[0] == 10
+
+
+def test_the_temporary_copy_goes_beside_the_database(database, monkeypatch):
+  """SQLITE_TMPDIR is read when SQLite loads, too early for the script, so the
+  process-wide temporary directory is what must change."""
+  small_thresholds(monkeypatch)
+  other = sqlite3.connect(":memory:")
+  try:
+    assert run(database, "--vacuum") == 0
+    assert other.execute("PRAGMA temp_store_directory").fetchall() == [(str(database.parent),)]
+  finally:
+    other.execute("PRAGMA temp_store_directory=''")  # Do not leak it into other tests.
+    other.close()
+
+
+def test_it_refuses_when_the_temporary_copy_cannot_be_placed_beside_the_database(
+  database, monkeypatch, capsys,
+):
+  small_thresholds(monkeypatch)
+  monkeypatch.setattr(compact, "keep_temporary_copy_beside", lambda _connection, _path: False)
+  before = database.read_bytes()
+  assert run(database, "--vacuum") == 3
+  assert database.read_bytes() == before
+  assert "temporary copy" in capsys.readouterr().err
