@@ -1,12 +1,12 @@
 .project-clashes { display: grid; gap: 8px; padding: 8px 12px 0; }
 .project-clashes__note {
   display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 10px; align-items: center;
-  padding: 10px 12px; border: 1px solid var(--border, rgba(127,127,127,.25)); border-radius: 12px;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px;
   background: var(--surface, transparent);
 }
 .project-clashes__icon {
   display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px;
-  background: color-mix(in srgb, var(--muted, #888) 14%, transparent); color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 14%, transparent); color: var(--muted);
 }
 .project-clashes__copy { min-width: 0; display: grid; gap: 2px; }
 .project-clashes__copy strong { font-weight: 600; overflow-wrap: anywhere; }

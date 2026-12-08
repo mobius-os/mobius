@@ -7,11 +7,11 @@
 .project-copy > section + section { border-top:1px solid var(--border-light); }
 .project-copy small { display:block; margin-top:5px; color:var(--muted); font-size:11px; }
 .project-copy button { min-height:40px; display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:8px 12px; border:1px solid var(--border-light); border-radius:9px; background:var(--surface); color:var(--text); font:inherit; font-weight:650; cursor:pointer; }
-.project-copy button:hover:not(:disabled) { background:var(--bg); border-color:var(--accent); }
+.project-copy button:hover:not(:disabled) { background:var(--surface-2); border-color:color-mix(in srgb, var(--text) 22%, var(--border)); }
 .project-copy button:disabled { opacity:.5; cursor:default; }
 .project-copy button.project-copy__primary { background:var(--accent-fill,var(--accent)); color:var(--accent-fg); border-color:var(--accent-fill,var(--accent)); }
 .project-copy button.project-copy__primary:hover:not(:disabled) { background:var(--accent-fill-hover,var(--accent-hover)); border-color:var(--accent-fill-hover,var(--accent-hover)); }
-.project-copy input:not([type=checkbox]) { width:100%; min-height:42px; box-sizing:border-box; padding:9px 11px; border:1px solid var(--border-light); border-radius:9px; background:var(--bg); color:var(--text); font:inherit; font-size:16px; }
+.project-copy input:not([type=checkbox]) { width:100%; min-height:42px; box-sizing:border-box; padding:9px 11px; border:1px solid var(--border-light); border-radius:9px; background:transparent; color:var(--text); font:inherit; font-size:16px; }
 .project-copy :is(button,input,summary,a):focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
 .project-copy label { display:block; font-weight:600; }
 .project-copy details { margin:14px 0; border-top:1px solid var(--border-light); border-bottom:1px solid var(--border-light); }
@@ -36,7 +36,7 @@
 .project-copy form p { margin:0; }
 .project-copy form details { margin:5px 0; }
 .project-copy-overlay { position:fixed; inset:0; z-index:330; display:flex; align-items:center; justify-content:center; padding:20px; background:rgba(10,12,11,.34); }
-.project-copy-dialog { width:min(520px,100%); max-height:calc(100dvh - 40px); overflow:auto; overscroll-behavior:contain; box-sizing:border-box; padding:24px; border-radius:14px; background:var(--bg); box-shadow:0 18px 60px rgba(0,0,0,.2); }
+.project-copy-dialog { width:min(520px,100%); max-height:calc(100dvh - 40px); overflow:auto; overscroll-behavior:contain; box-sizing:border-box; padding:24px; border:1px solid var(--border); border-radius:14px; background:var(--surface); box-shadow:0 18px 60px rgba(0,0,0,.2); }
 .project-copy-dialog > header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .project-copy-dialog > header h2 { margin:0; }
 .project-copy-dialog > header button { padding:8px; flex:0 0 auto; border:0; background:transparent; }
