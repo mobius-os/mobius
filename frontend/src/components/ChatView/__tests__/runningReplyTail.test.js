@@ -23,6 +23,9 @@ test('a new turn, prose tail, or a carrier that does not join keeps the Thinking
   assert.equal(runningReplyAtTail([reply([tool('a')]), { ...helper, kind: 'peer_message' }], 0, 'run'), false)
   assert.equal(runningReplyAtTail([reply([tool('a')]), { role: 'user', content: 'owner' }], 0, 'run'), false)
   assert.equal(runningReplyAtTail([{ role: 'user', content: 'go' }], 0, 'run'), false)
+  // A finished Goal or Wait outcome ends the stretch: the next segment opens a
+  // new one below it, so the Thinking row stays.
+  assert.equal(runningReplyAtTail([{ ...reply([tool('a')]), goal_summaries: [{ id: 'g' }] }, helper], 0, 'run'), false)
 })
 
 test('the waiting stretch and the first event of the next segment are one live stretch', () => {
