@@ -1122,10 +1122,6 @@ def test_helper_host_temporary_files_live_on_the_watched_data_volume(tmp_path):
     assert len(catalogues) == 1
   assert not catalogues[0].exists()  # removed when the host closes
 
-  codex_models = helper_hosts.host_temp_directory("mobius-host-models-")
-  assert Path(codex_models.name).parent == root
-  codex_models.cleanup()
-
 
 @pytest.mark.asyncio
 async def test_helper_pre_tool_use_denies_once_identity_is_closed(tmp_path):

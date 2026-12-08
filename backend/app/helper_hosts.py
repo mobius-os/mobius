@@ -109,7 +109,8 @@ def host_temp_directory(prefix: str) -> tempfile.TemporaryDirectory:
   guard does not admit against, so a full system disk failed every new host
   at startup while /data still had room. The data volume is the disk admission
   and the storage guard watch. Removed when the host closes; one left by a
-  crashed server holds only small catalogue files.
+  crashed server holds only small catalogue files. Nothing sweeps them at
+  start, since an old and a new server can briefly run side by side.
   """
   from app.config import get_settings
   root = Path(get_settings().data_dir) / "run" / "helper-hosts" / "tmp"
