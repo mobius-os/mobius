@@ -19,6 +19,11 @@ This module adds, WITHOUT forking the resource_pressure seam:
   content read. This does not relax the file explorer's privacy deny-list;
 * an absolute 8 / 5 / 2 GiB free ALERT LADDER on ``/data``, layered on the same
   disk fact, for early operator warning before the turn-workspace reserve;
+* the same ladder on the system disk (``/``) when it is a separate filesystem.
+  Temporary files, provider CLIs and tools write there, and a full one fails
+  them while ``/data`` still looks healthy. It only warns: admission and the
+  storage guard read the data volume alone, so a full system disk never pauses
+  chats or deletes anything;
 
 Sizing is bounded (time budget, no symlink follow) and best-effort;
 it is for the periodic monitor / deploy preflight / operator status, NOT the hot
@@ -81,6 +86,14 @@ def data_alert_tier(
     if free_bytes < threshold:
       tier = label
   return tier
+
+
+def _same_filesystem(first: str | Path, second: str | Path) -> bool:
+  """Whether two paths live on one filesystem, so one alert covers both."""
+  try:
+    return os.stat(first).st_dev == os.stat(second).st_dev
+  except OSError:
+    return False
 
 
 def _db_paths() -> list[Path]:
@@ -291,6 +304,15 @@ def capacity_snapshot(
   tier = data_alert_tier(
     data_free if isinstance(data_free, int) else None, data_total,
   )
+  # A system disk shared with /data is already covered by the data tier.
+  system_tier = None
+  if not _same_filesystem("/", data_dir):
+    root = mounts["host_root"]
+    root_free, root_total = root.get("free_bytes"), root.get("total_bytes")
+    system_tier = data_alert_tier(
+      root_free if isinstance(root_free, int) else None,
+      root_total if isinstance(root_total, int) else None,
+    )
   snapshot: dict[str, Any] = {
     "captured_at": datetime.now(UTC).isoformat(),
     "mounts": mounts,
@@ -298,6 +320,7 @@ def capacity_snapshot(
     "data_total_bytes": mounts["data"].get("total_bytes"),
     "alert_tier": tier,
     "alert_ladder": data_alert_ladder(data_total),
+    "system_alert_tier": system_tier,
   }
   from app.storage_guard import reserve_report
   snapshot["recovery_reserve"] = reserve_report(data_dir)

@@ -203,6 +203,25 @@ def test_capacity_snapshot_include_domains_uses_injected_reader():
   assert snap["alert_tier"] is None  # 40 GiB free
 
 
+def test_capacity_snapshot_tiers_a_separate_full_system_disk(monkeypatch):
+  # A system disk at 0 bytes free failed helper startup while /data looked
+  # healthy; the snapshot must name that, not just the data volume.
+  monkeypatch.setattr(capacity, "_same_filesystem", lambda *_a: False)
+  reader = _fake_status({"/": 0, "/data": 40 * GIB})
+  snap = capacity.capacity_snapshot("/data", status_reader=reader)
+  assert snap["alert_tier"] is None
+  assert snap["system_alert_tier"] == "critical"
+
+
+def test_capacity_snapshot_leaves_a_system_disk_shared_with_data_to_the_data_tier(
+  monkeypatch,
+):
+  monkeypatch.setattr(capacity, "_same_filesystem", lambda *_a: True)
+  reader = _fake_status({"/": 0, "/data": 40 * GIB})
+  snap = capacity.capacity_snapshot("/data", status_reader=reader)
+  assert snap["system_alert_tier"] is None
+
+
 # --- capacity_history.py: ring ----------------------------------------------
 
 
@@ -329,13 +348,17 @@ def test_alert_state_roundtrip(tmp_path):
 # --- capacity_monitor.py: one full tick, storm-suppressed --------------------
 
 
-def _snap(free):
+def _snap(free, system_free=20 * GIB):
   return {
     "captured_at": "t",
-    "mounts": {"host_root": {"free_bytes": 20 * GIB}, "data": {"free_bytes": free}},
+    "mounts": {
+      "host_root": {"free_bytes": system_free, "total_bytes": 150 * GIB},
+      "data": {"free_bytes": free},
+    },
     "data_free_bytes": free,
     "data_total_bytes": 45 * GIB,
     "alert_tier": capacity.data_alert_tier(free),
+    "system_alert_tier": capacity.data_alert_tier(system_free, 150 * GIB),
     "alert_ladder": {},
     "domains": {"provider_telemetry_codex": {"bytes": 3 * GIB}},
   }
@@ -434,7 +457,7 @@ def test_async_alert_stays_pending_until_durable_delivery_is_acknowledged(tmp_pa
   assert second["alerted"] is True
   assert first["delivered"] is second["delivered"] is False
 
-  capacity_monitor.record_alert_delivery(str(tmp_path), "warning")
+  capacity_monitor.record_alert_delivery(str(tmp_path), second["tiers"])
   after_ack = capacity_monitor.run_capacity_tick(
     str(tmp_path),
     snapshot_fn=lambda _dd, include_domains=True: _snap(int(3 * GIB)),
@@ -442,6 +465,84 @@ def test_async_alert_stays_pending_until_durable_delivery_is_acknowledged(tmp_pa
     day="20260901",
   )
   assert after_ack["alerted"] is False
+
+
+def test_system_disk_escalation_warns_even_when_data_already_announced_that_tier(
+  tmp_path,
+):
+  from app import capacity_monitor
+
+  calls = []
+
+  def tick(free, system_free):
+    return capacity_monitor.run_capacity_tick(
+      str(tmp_path),
+      snapshot_fn=lambda _dd, include_domains=True: _snap(free, system_free),
+      notify=lambda **kw: calls.append(kw),
+      day="20261207",
+    )
+
+  assert tick(3 * GIB, 20 * GIB)["alerted"] is True   # data warning
+  system = tick(3 * GIB, 3 * GIB)                      # system reaches warning too
+  assert system["alerted"] is True
+  assert calls[-1]["notification_id"] == "capacity-system-warning-20261207"
+  assert calls[-1]["notification_id"] != calls[0]["notification_id"]
+  body = calls[-1]["body"]
+  assert "system disk" in body
+  assert "chats are not paused and nothing is deleted" in body
+
+  assert tick(3 * GIB, int(2.9 * GIB))["alerted"] is False  # same tiers: quiet
+  assert len(calls) == 2
+
+
+def test_system_disk_alone_low_does_not_claim_data_storage_is_low(tmp_path):
+  from app import capacity_monitor
+
+  result = capacity_monitor.run_capacity_tick(
+    str(tmp_path),
+    snapshot_fn=lambda _dd, include_domains=True: _snap(40 * GIB, 0),
+    notify=None,
+    day="20261207",
+  )
+  assert result["alerted"] is True
+  assert result["notification_id"] == "capacity-system-critical-20261207"
+  assert result["body"].startswith("The system disk")
+  assert "Chats pause automatically" not in result["body"]
+
+
+def test_alert_state_written_before_system_disk_watching_still_suppresses(tmp_path):
+  from app import capacity_monitor
+
+  capacity_history.save_alert_state(tmp_path, {"tier": "warning"})
+  result = capacity_monitor.run_capacity_tick(
+    str(tmp_path),
+    snapshot_fn=lambda _dd, include_domains=True: _snap(3 * GIB),
+    notify=None,
+    day="20261207",
+  )
+  assert result["alerted"] is False
+
+
+def test_data_recovery_does_not_hide_a_pending_system_disk_alert(tmp_path):
+  from app import capacity_monitor
+
+  capacity_history.save_alert_state(tmp_path, {"tier": "critical"})
+  pending = capacity_monitor.run_capacity_tick(
+    str(tmp_path),
+    snapshot_fn=lambda _dd, include_domains=True: _snap(40 * GIB, 0),
+    notify=None,
+    day="20261207",
+  )
+  again = capacity_monitor.run_capacity_tick(
+    str(tmp_path),
+    snapshot_fn=lambda _dd, include_domains=True: _snap(40 * GIB, 0),
+    notify=None,
+    day="20261207",
+  )
+  assert pending["alerted"] is again["alerted"] is True
+  state = capacity_history.load_alert_state(tmp_path)
+  assert state["tier"] is None  # data recovery re-armed
+  assert state.get("system_tier") is None  # undelivered system alert still pending
 
 
 # --- operator endpoint ------------------------------------------------------
