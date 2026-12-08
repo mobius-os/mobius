@@ -109,22 +109,33 @@ def test_repeated_stop_keeps_the_stopped_turns_reply(
   assert cid not in chat_mod._clear_after_terminal_generation
 
 
-def test_stop_after_a_newer_turn_claimed_the_chat_fences_that_turn():
+
+@pytest.mark.parametrize("successor_phase", ["starting", "running", "finishing"])
+def test_stop_after_a_newer_turn_claimed_the_chat_fences_that_turn(
+  successor_phase,
+):
   """The earlier Stop's turn may still be saving when a fresh send claims the
-  now-idle chat. A Stop then addresses the newer turn: it must bump past it
-  and hand that turn its own save, not mistake it for a repeated Stop."""
+  now-idle chat. A Stop then addresses the newer turn, whether it is still
+  starting, running, or already past its provider: it must bump past it, not
+  mistake it for a repeated Stop of the earlier turn."""
   cid = "repeat-stop-successor"
-  stopped = _DrainingHandle(cid, stops=True)
-  registry.register(stopped)
+  create_broadcast(cid)
+  registry.register(_DrainingHandle(cid, stops=True))
   gen = chat_mod.current_run_generation(cid)
   assert asyncio.run(chat_mod.stop_chat_for(cid)).stopped is True
   assert chat_mod._clear_after_terminal_generation[cid] == gen
 
   successor = _DrainingHandle(cid, stops=False)
   assert registry.mark_starting(cid) is True
-  registry.register(successor)
+  if successor_phase != "starting":
+    create_broadcast(cid)
+    registry.register(successor)
+  if successor_phase == "finishing":
+    registry.unregister(cid, successor.kind)
   asyncio.run(chat_mod.stop_chat_for(cid))
 
   assert chat_mod.current_run_generation(cid) == gen + 2
-  assert chat_mod._clear_after_terminal_generation[cid] == gen + 1
+  if successor_phase == "running":
+    assert chat_mod._clear_after_terminal_generation[cid] == gen + 1
   registry.unregister(cid, successor.kind)
+  registry.discard_starting(cid)

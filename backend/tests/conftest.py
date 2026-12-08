@@ -428,7 +428,7 @@ def fresh_db():
   restart_util_mod._RESTART_ADMITTED = False
   chat_mod._clear_after_terminal_generation.clear()
   chat_mod._clear_after_terminal_status.clear()
-  chat_mod._clear_after_terminal_handles.clear()
+  chat_mod._clear_after_terminal_broadcast.clear()
   chat_mod._park_handoffs.clear()
   chat_mod._next_limit_auto_resume_at = 0.0
   bc_mod._broadcasts.clear() if hasattr(bc_mod, "_broadcasts") else None
