@@ -382,7 +382,13 @@ export default function DrawerAppsStrip({
         stopGlide()
         return
       }
-      const delta = wheelRowScrollDelta(event, row)
+      // An unpainted notch still reserves travel. Decide edge handoff from
+      // that target, not the current pixel, so its reversal cancels the glide.
+      const delta = wheelRowScrollDelta(event, {
+        clientWidth: row.clientWidth,
+        scrollWidth: row.scrollWidth,
+        scrollLeft: wheelGlideRef.current?.target ?? row.scrollLeft,
+      })
       if (!delta) return
       event.preventDefault()
       const max = row.scrollWidth - row.clientWidth

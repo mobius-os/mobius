@@ -454,7 +454,7 @@ test('a mouse wheel scrolls the Apps row sideways until it reaches an end', () =
   assert.equal(wheelRowScrollDelta({ deltaY: 40, ctrlKey: true }, row), 0, 'pinch zoom stays native')
 })
 
-test('mounted Apps wheel handler retires pending glide before native sideways scroll and on cleanup', async t => {
+test('mounted Apps wheel handler reverses pending travel at either edge and hands off native input', async t => {
   const shimPath = fileURLToPath(new URL('../../ChatView/hooks/__tests__/react-hook-shim.mjs', import.meta.url))
   const vite = await createSsrRenderServer({ plugins: [{
     name: 'apps-wheel-hooks', enforce: 'pre',
@@ -513,6 +513,25 @@ test('mounted Apps wheel handler retires pending glide before native sideways sc
     frames.clear()
     pending.forEach(callback => callback(now))
   }
+  row.scrollLeft = 0
+  assert.equal(wheel(-120), false, 'at the start, outward wheel without pending travel is native')
+  assert.equal(wheel(120), true, 'inward notch at the start is owned')
+  assert.equal(wheel(-120), true, 'reversal cancels pending inward travel, not the sidebar')
+  assert.equal(row.scrollLeft, 0, 'exact reversal leaves the row at the start')
+  assert.equal(frames.size, 0, 'exact reversal retires the idle glide')
+  flush(performance.now() + 60)
+  assert.equal(row.scrollLeft, 0, 'no late frame moves a reversed row')
+
+  row.scrollLeft = 300
+  assert.equal(wheel(120), false, 'at the end, outward wheel without pending travel is native')
+  assert.equal(wheel(-120), true, 'inward notch at the end is owned')
+  assert.equal(wheel(120), true, 'reversal cancels pending inward travel, not the sidebar')
+  assert.equal(row.scrollLeft, 300, 'exact reversal leaves the row at the end')
+  assert.equal(frames.size, 0, 'exact reversal retires the idle glide')
+  flush(performance.now() + 60)
+  assert.equal(row.scrollLeft, 300, 'no late frame moves a reversed row')
+
+  row.scrollLeft = 100
   assert.equal(wheel(120), true, 'vertical notch is owned by the row')
   assert.equal(frames.size, 1, 'notch has a pending animation frame')
   assert.equal(wheel(10, { deltaX: 40 }), false, 'horizontal input stays native')
