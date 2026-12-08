@@ -654,7 +654,7 @@ def _normalize_direct_origins(capability_id: str, raw: Any) -> list[str]:
 
 
 def _normalize_ice_servers(capability_id: str, raw: Any) -> list[str]:
-  """Exact, distinct STUN/TURN server URLs on public host names.
+  """Exact, distinct STUN/TURN server URLs, checked for their shape only.
 
   Each is ``scheme:host[:port]``, with ``?transport=udp|tcp`` allowed on a TURN
   server, in the lower-case form the shell compares an app's runtime
@@ -872,13 +872,14 @@ def runtime_declaration_from_contract(
     }
     if isinstance(value.get("origins"), list):
       origins = list(value["origins"])
-      if capability_id == NETWORK_DIRECT_CAPABILITY:
-        # A grant stored before a site was refused narrows on rebuild rather
-        # than failing every later edit of the app; none left means no grant.
-        origins = [origin for origin in origins if _accepted_direct_origin(origin)]
-        if not origins:
-          del declaration[capability_id]
-          continue
+      if capability_id == NETWORK_DIRECT_CAPABILITY and not all(
+        _accepted_direct_origin(origin) for origin in origins
+      ):
+        # A grant stored before one of its sites was refused already reaches no
+        # header (direct_network_origins). Rebuilding drops it the same way
+        # rather than failing every later edit; re-applying restores it.
+        del declaration[capability_id]
+        continue
       declaration[capability_id]["origins"] = origins
   return declaration
 
