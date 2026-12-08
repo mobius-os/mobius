@@ -2807,6 +2807,7 @@ async def resolve_app_update(
         raw_base=receipt["raw_base"],
         source="store",
         reviewed_capability_digest=receipt["capability_digest"],
+        reviewed_capability_contract=receipt["capability_contract"],
         expected_app_id=app_id,
         expected_upstream_commit=replay_upstream_commit,
         expected_candidate_digest=receipt["candidate_digest"],

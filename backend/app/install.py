@@ -64,7 +64,7 @@ from app import (
 )
 from app import app_consent, app_cron
 from app.build_admission import BuildLeaseUnavailable
-from app.app_capabilities import contract_and_digest
+from app.app_capabilities import contract_and_digest, earlier_review_covers
 from app.app_compile_contract import RolldownStalled
 from app.app_source_check import SourceCheckResult, check_app_source, direct_hosts_from_manifest
 from app.compiler import (
@@ -2410,6 +2410,8 @@ async def _fetch_install_candidate(
   manifest: dict | None,
   raw_base: str | None,
   reviewed_capability_digest: str | None = None,
+  updating: models.App | None = None,
+  reviewed_capability_contract: dict | None = None,
   db: Session | None = None,
   github_sign_in: bool = False,
 ) -> InstallCandidate:
@@ -2423,7 +2425,10 @@ async def _fetch_install_candidate(
       db=db,
       github_sign_in=github_sign_in,
     )
-    _require_reviewed_capabilities(manifest, reviewed_capability_digest)
+    _require_reviewed_capabilities(
+      manifest, reviewed_capability_digest, updating=updating,
+      reviewed_contract=reviewed_capability_contract,
+    )
     source_identity, predecessor_source_identity, canonical_source_url = (
       await _resolve_package_identity(
         cli,
@@ -2899,12 +2904,42 @@ async def _staged_clone_candidate(
 
 
 def _require_reviewed_capabilities(
-  manifest: dict, reviewed_capability_digest: str | None,
+  manifest: dict,
+  reviewed_capability_digest: str | None,
+  *,
+  updating: models.App | None = None,
+  reviewed_contract: dict | None = None,
 ) -> None:
+  """Refuse a package whose access is not the access the owner reviewed.
+
+  A review taken by an earlier release still covers a package granting the
+  same access when its digest is exactly that of the contract the review
+  showed (``earlier_review_covers``). The evidence is ``reviewed_contract``,
+  the contract a pending-update receipt saved beside its digest, which holds
+  across any number of later format changes; or, for receipts parked before
+  they saved it, the accepted contract of ``updating``, the installed app an
+  update applies to, which matches only while the app was installed in the
+  same format the review was taken in.
+  """
   if reviewed_capability_digest is None:
     return
   capability_contract, capability_digest = contract_and_digest(manifest)
-  if capability_digest != reviewed_capability_digest:
+  candidate_builders = bool(manifest.get("project_templates"))
+  evidence = [(reviewed_contract, candidate_builders)]
+  if updating is not None:
+    evidence.append(
+      (updating.capability_contract, bool(updating.project_templates_json)),
+    )
+  if capability_digest != reviewed_capability_digest and not any(
+    earlier_review_covers(
+      reviewed_capability_digest,
+      reviewed=reviewed,
+      reviewed_project_builders=reviewed_builders,
+      candidate=capability_contract,
+      candidate_project_builders=candidate_builders,
+    )
+    for reviewed, reviewed_builders in evidence
+  ):
     raise HTTPException(409, detail={
       "code": "capability_changed",
       "message": (
@@ -2925,12 +2960,16 @@ def _require_reviewed_candidate(
   reviewed_capability_digest: str | None,
   reviewed_source_digest: str | None,
   expected_candidate_digest: str | None,
-  is_update: bool,
+  updating: models.App | None,
+  reviewed_capability_contract: dict | None = None,
 ) -> None:
   """Refuse a candidate that is not the package the owner reviewed."""
   if manifest is not None and manifest != candidate.manifest:
     raise HTTPException(409, "Pending update manifest changed.")
-  _require_reviewed_capabilities(candidate.manifest, reviewed_capability_digest)
+  _require_reviewed_capabilities(
+    candidate.manifest, reviewed_capability_digest, updating=updating,
+    reviewed_contract=reviewed_capability_contract,
+  )
   if (
     reviewed_source_digest is not None
     and reviewed_source_digest != candidate.source_review_digest
@@ -2940,7 +2979,7 @@ def _require_reviewed_candidate(
       "message": (
         "The app source changed after it was reviewed. "
         + (
-          "Refresh the update preview and try again." if is_update
+          "Refresh the update preview and try again." if updating is not None
           else "Review the app again and try again."
         )
       ),
@@ -4126,6 +4165,7 @@ async def install_from_manifest(
   raw_base: str | None,
   source: str = "url",
   reviewed_capability_digest: str | None = None,
+  reviewed_capability_contract: dict | None = None,
   reviewed_source_digest: str | None = None,
   reviewed_app_id: int | None = None,
   reviewed_upstream_commit: str | None = None,
@@ -4215,6 +4255,7 @@ async def install_from_manifest(
   reviewed_id = reviewed_app_id or (
     expected_app_id if expected_upstream_commit is not None else None
   )
+  reviewed_app: models.App | None = None
   if reviewed_commit is not None and reviewed_id is not None:
     reviewed_app = db.get(models.App, reviewed_id)
     if reviewed_app is None or not app_git.is_repo(reviewed_app.source_dir):
@@ -4245,7 +4286,9 @@ async def install_from_manifest(
     if not has_manifest and expected_upstream_commit:
       candidate = await _fetch_install_candidate(
         manifest_url=manifest_url, manifest=manifest, raw_base=raw_base,
-        reviewed_capability_digest=reviewed_capability_digest, db=db,
+        reviewed_capability_digest=reviewed_capability_digest,
+        reviewed_capability_contract=reviewed_capability_contract,
+        updating=reviewed_app, db=db,
       )
     else:
       try:
@@ -4283,7 +4326,8 @@ async def install_from_manifest(
     reviewed_capability_digest=reviewed_capability_digest,
     reviewed_source_digest=reviewed_source_digest,
     expected_candidate_digest=expected_candidate_digest,
-    is_update=reviewed_id is not None,
+    updating=reviewed_app,
+    reviewed_capability_contract=reviewed_capability_contract,
   )
 
   # Phase 2: immutable identity/update decision. No writes occur here.
@@ -4979,6 +5023,7 @@ async def _install_candidate(
           manifest=manifest,
           raw_base=raw_base,
           capability_digest=fetched_capability_digest,
+          capability_contract=capability_contract,
           candidate_digest=candidate_digest,
           merge_base_override=git_merge_base_override,
         )
