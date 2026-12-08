@@ -24,6 +24,15 @@ export async function failedSettingsSave(tailRef, chatId) {
     ? outcome : null
 }
 
+/** Settle a failed save that can no longer be retried, unless a newer one owns the tail. */
+export async function discardFailedSettingsSave(tailRef, chatId) {
+  const pending = tailRef.current
+  const outcome = await pending
+  if (tailRef.current === pending && outcome?.ok === false && outcome.chatId === chatId) {
+    tailRef.current = Promise.resolve({ ok: true, error: '', chatId })
+  }
+}
+
 export async function afterSettingsSaved(tailRef, onFailed, handoff, { retryFailed = false, chatId } = {}) {
   let retried = false
   while (true) {

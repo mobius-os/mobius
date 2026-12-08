@@ -100,7 +100,9 @@ import { providerInfoFor, providerOrderFor } from './providerRegistry.jsx'
 import ModelPickerRow, { providerSetupLink } from './ModelPickerRow.jsx'
 import Spinner from '../ui/Spinner.jsx'
 import './ChatSettingsPanel.css'
-import { afterSettingsSaved, failedSettingsSave, queueSettingsSave } from './settingsSaveQueue.js'
+import {
+  afterSettingsSaved, discardFailedSettingsSave, failedSettingsSave, queueSettingsSave,
+} from './settingsSaveQueue.js'
 
 /** Resolves the displayed model list for `providerId` from the live
  *  registry + owner prefs.
@@ -154,7 +156,8 @@ export default function ChatSettingsPanel({
   providerUsage = null,
 }) {
   const [saving, setSaving] = useState(false)
-  const [failedSaveChatId, setFailedSaveChatId] = useState(null)
+  // The chat and provider of a failed picker save still offered for Retry.
+  const [failedSave, setFailedSave] = useState(null)
   const [localError, setLocalError] = useState('')
   const pendingSwitchPreviousRef = useRef(null)
   // Synchronous guard for the atomic handoff. Routine picker writes use
@@ -222,11 +225,25 @@ export default function ChatSettingsPanel({
       if (settings?.effort !== undefined) setDraftEffort(settings.effort)
       if (settings?.effort_by_provider) setDraftEffortByProvider(settings.effort_by_provider)
       if (outcome.draft.provider) setDraftProvider(outcome.draft.provider)
-      setFailedSaveChatId(chatId)
+      setFailedSave({ chatId, provider: outcome.draft.provider })
       setLocalError(outcome.error)
     })
     return () => { mounted = false }
   }, [chatId, settingsSaveTailRef])
+
+  // A failed choice of another provider can only be saved by a plain write
+  // until the chat has replies; after that the only way there is a handoff.
+  // Stop holding it then, so the picker shows the chat's real settings again.
+  const failedSaveStale = failedSave?.chatId === chatId && hasAssistantTurns
+    && !!failedSave.provider && failedSave.provider !== (provider || 'claude')
+  const holdingFailedSave = failedSave?.chatId === chatId && !failedSaveStale
+
+  useEffect(() => {
+    if (!failedSaveStale) return
+    discardFailedSettingsSave(settingsSaveTailRef, chatId)
+    setFailedSave(null)
+    setLocalError('')
+  }, [chatId, failedSaveStale, settingsSaveTailRef])
 
   useEffect(() => {
     // Successful writes are published to the parent in serialized server
@@ -235,7 +252,7 @@ export default function ChatSettingsPanel({
     // then reconciles from the last value the server actually accepted. A
     // failed choice stays visible for explicit Retry; reverting it would make
     // the handoff payload disagree with the write being retried.
-    if (saving || failedSaveChatId === chatId) return
+    if (saving || holdingFailedSave) return
     setDraftModel(effective?.model || '')
     setDraftEffort(effective?.effort || '')
     setDraftEffortByProvider(effective?.effort_by_provider || {})
@@ -245,11 +262,12 @@ export default function ChatSettingsPanel({
     effective?.effort_by_provider,
     chatId,
     saving,
-    failedSaveChatId,
+    failedSave,
+    holdingFailedSave,
   ])
 
   useEffect(() => {
-    if (saving || failedSaveChatId === chatId) return
+    if (saving || holdingFailedSave) return
     const sourceProvider = provider || 'claude'
     setDraftProvider(sourceProvider)
     const restored = restorableProviderSwitch(
@@ -269,7 +287,8 @@ export default function ChatSettingsPanel({
     providerSwitchState?.request,
     providerSwitchState?.status,
     saving,
-    failedSaveChatId,
+    failedSave,
+    holdingFailedSave,
   ])
 
   const patchChat = useCallback((body) => {
@@ -293,7 +312,7 @@ export default function ChatSettingsPanel({
     operation.then(outcome => {
       if (settingsSaveTailRef.current !== operation) return
       setLocalError(outcome.error)
-      setFailedSaveChatId(outcome.ok ? null : chatId)
+      setFailedSave(outcome.ok ? null : { chatId, provider: body.provider })
       setSaving(false)
     })
     return operation
@@ -328,7 +347,7 @@ export default function ChatSettingsPanel({
           `${saveError} Retry to save the source chat settings before switching.`,
         )
       }, async () => {
-        setFailedSaveChatId(null)
+        setFailedSave(null)
         const res = await apiFetch(`${chatPath(chatId)}/provider-switch`, {
           method: 'POST',
           body: JSON.stringify(providerSwitchPayload({

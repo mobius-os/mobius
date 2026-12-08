@@ -1,7 +1,9 @@
 /* A failed picker save blocks handoff until an explicit, successful retry. */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { afterSettingsSaved, failedSettingsSave, queueSettingsSave } from '../settingsSaveQueue.js'
+import {
+  afterSettingsSaved, discardFailedSettingsSave, failedSettingsSave, queueSettingsSave,
+} from '../settingsSaveQueue.js'
 
 for (const failure of ['HTTP', 'network']) {
   test(`${failure} failure blocks handoff; explicit Retry saves before POST`, async () => {
@@ -106,16 +108,31 @@ test('a reopened picker recovers its exact failed choice and error from the tail
 
 test('reopen never restores a failed choice superseded by a newer pending edit', async () => {
   const tail = { current: Promise.resolve() }
-  await queueSettingsSave(tail, async () => 'Could not save.', 'chat-a', {
+  queueSettingsSave(tail, async () => 'Could not save.', 'chat-a', {
     agent_settings_json: { model: 'old-failed' },
   })
-  let finishNewer
-  const newer = queueSettingsSave(tail, () => new Promise(resolve => { finishNewer = resolve }), 'chat-a', {
+  // The popover reads the tail while the failed save is still its last write;
+  // a newer edit is queued before that read settles.
+  const read = failedSettingsSave(tail, 'chat-a')
+  const newer = queueSettingsSave(tail, async () => '', 'chat-a', {
     agent_settings_json: { model: 'newer' },
   })
-  const read = failedSettingsSave(tail, 'chat-a')
-  await Promise.resolve()
-  finishNewer('Could not save.')
-  await newer
-  assert.equal((await read).draft.agent_settings_json.model, 'newer')
+  assert.equal(await read, null)
+  assert.equal((await newer).ok, true)
+})
+
+test('discarding a failed save frees the handoff, but never a newer save', async () => {
+  const tail = { current: Promise.resolve() }
+  await queueSettingsSave(tail, async () => 'Could not save.', 'chat-a', {})
+  await discardFailedSettingsSave(tail, 'chat-a')
+  assert.equal(await failedSettingsSave(tail, 'chat-a'), null)
+  assert.equal(await afterSettingsSaved(tail, () => assert.fail('blocked'), async () => true,
+    { chatId: 'chat-a' }), true)
+
+  queueSettingsSave(tail, async () => 'Could not save.', 'chat-a', {})
+  const discarding = discardFailedSettingsSave(tail, 'chat-a')
+  const newer = queueSettingsSave(tail, async () => 'Still failing.', 'chat-a', {})
+  await discarding
+  assert.equal(tail.current, newer)
+  assert.equal((await failedSettingsSave(tail, 'chat-a')).error, 'Still failing.')
 })

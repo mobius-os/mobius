@@ -54,7 +54,7 @@ async function settle() {
   })
 }
 
-function setup(patchStatuses) {
+function setup(patchStatuses, { hasTurns = true } = {}) {
   const chatId = `settings-render-${++nextChat}`
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(modelQueries.registry.key, registry)
@@ -85,6 +85,7 @@ function setup(patchStatuses) {
 
   function Harness() {
     const [open, setOpen] = useState(true)
+    const [turns, setTurns] = useState(hasTurns)
     const [accepted, setAccepted] = useState({ provider: 'claude', effective: initialEffective })
     const tail = useRef(Promise.resolve())
     const switchState = useSyncExternalStore(
@@ -94,9 +95,10 @@ function setup(patchStatuses) {
     return createElement('div', null,
       createElement('button', { onClick: () => setOpen(value => !value) },
         open ? 'Close picker' : 'Open picker'),
+      createElement('button', { onClick: () => setTurns(true) }, 'Reply lands'),
       open && createElement(ChatSettingsPanel, {
         chatId, chat: {}, provider: accepted.provider, effective: accepted.effective,
-        hasAssistantTurns: true, settingsSaveTailRef: tail,
+        hasAssistantTurns: turns, settingsSaveTailRef: tail,
         providerSwitchState: switchState,
         onChange: change => setAccepted(previous => ({ ...previous, ...change })),
       }),
@@ -110,6 +112,7 @@ function setup(patchStatuses) {
     close: () => click(button(view.container, 'Close picker')),
     open: () => click(button(view.container, 'Open picker')),
     pick: label => click(button(view.container, label)),
+    reply: () => click(button(view.container, 'Reply lands')),
     confirm: () => click(button(view.container, 'Switch provider')),
     retry: () => click(button(view.container, 'Switch provider')),
     finish: () => { view.unmount(); clearProviderSwitch(chatId); client.clear() },
@@ -202,5 +205,29 @@ test('a failed no-effort model choice retains null through reopen and explicit r
     await settle()
     assert.deepEqual(f.requests.map(request => request.kind), ['PATCH', 'PATCH', 'POST'])
     assert.deepEqual(f.requests[1].body.agent_settings_json, choice)
+  } finally { f.finish() }
+})
+
+test('a failed other-provider choice is released once the chat has replies on its own provider', async () => {
+  const f = setup([500, 200], { hasTurns: false })
+  try {
+    f.pick('Codex New')
+    await settle()
+    assert.equal(f.requests[0].body.provider, 'codex')
+    assert.match(selectedModel(f.view.container), /Codex New/)
+    f.reply()
+    await settle()
+    assert.match(selectedModel(f.view.container), /Claude Old/)
+    assert.equal(f.view.container.querySelector('[role="alert"]'), null)
+    f.close()
+    f.open()
+    await settle()
+    assert.match(selectedModel(f.view.container), /Claude Old/, 'reopen does not restore the released choice')
+    f.pick('Claude New')
+    await settle()
+    assert.deepEqual(f.requests.map(request => request.kind), ['PATCH', 'PATCH'])
+    assert.equal(f.requests[1].body.agent_settings_json.model, 'claude-new')
+    assert.equal(getProviderSwitchState(f.chatId)?.request ?? null, null)
+    assert.match(selectedModel(f.view.container), /Claude New/)
   } finally { f.finish() }
 })
