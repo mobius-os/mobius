@@ -2785,3 +2785,43 @@ def test_finish_route_persists_authored_work_report_without_rewriting_evidence(c
   assert claim.work_report == report
   assert claim.outcome == "Detailed comparison evidence"
   assert db.query(models.GoalDependency).one().outcome_json["work_report"] == report
+
+
+def test_send_refusing_a_helper_reference_names_its_peer_chat_id(
+  client, auth, db,
+):
+  # Agents pass their own helper's helper_id or name to send_agent_message;
+  # the refusal points at the chat id that addresses that helper.
+  chats, _ = _network_fixture(db)
+  root_auth = _top_level_auth(db, chats["root"].id, "root-run")
+
+  for reference in ("scout-delegation", "scout"):
+    refused = client.post(
+      "/api/agent-coordination/messages", headers=root_auth,
+      json={"recipients": [reference], "kind": "note", "body": "Steer."},
+    )
+    assert refused.status_code == 422, refused.text
+    detail = refused.json()["detail"]
+    assert detail.startswith("A recipient is not an addressable Möbius peer.")
+    assert f"{reference} -> {chats['scout'].id}" in detail
+
+  unknown = client.post(
+    "/api/agent-coordination/messages", headers=root_auth,
+    json={"recipients": ["no-such-peer"], "kind": "note", "body": "Steer."},
+  )
+  assert unknown.json()["detail"] == "A recipient is not an addressable Möbius peer."
+
+
+def test_another_parents_helper_reference_gets_no_peer_chat_id_hint(
+  client, auth, db,
+):
+  chats, _ = _network_fixture(db)
+  root_auth = _top_level_auth(db, chats["root"].id, "root-run")
+
+  refused = client.post(
+    "/api/agent-coordination/messages", headers=root_auth,
+    json={"recipients": ["outside-helper-delegation"], "kind": "note",
+          "body": "Steer."},
+  )
+  assert refused.status_code == 422
+  assert chats["outside_helper"].id not in refused.json()["detail"]

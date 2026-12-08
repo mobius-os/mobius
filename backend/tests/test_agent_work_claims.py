@@ -2229,3 +2229,72 @@ def test_goal_report_cannot_mark_an_unnamed_or_unfinished_claim_successful(db):
     assert _claim_row(db).completed_at is None
     assert _claim_row(db).work_report is None
   assert db.get(models.ChatGoal, goal.id).status == "open"
+
+
+def _outsider(db):
+  chat = create_chat(id="claim-outsider", title="Unrelated", messages=[])
+  db.add(chat)
+  db.commit()
+  return chat
+
+
+def test_a_followed_claim_durably_links_both_chats_until_it_settles(db):
+  # A resumed chat with no live peer still keeps its peer tools while a claim
+  # it contends with another chat is open.
+  from app.agent_work_claims import contends_open_claim
+
+  owner, first, second = _fixture(db)
+  outsider = _outsider(db)
+  key = "github:mobius-os/mobius:pr:1079:3134e050:merge"
+  claim_work(
+    db, owner_id=owner.id, chat_id=first.id, run_id="claim-run-first",
+    work_key=key, summary="Merge the reviewed PR",
+  )
+  assert not contends_open_claim(db, first.id)
+
+  claim_work(
+    db, owner_id=owner.id, chat_id=second.id, run_id="claim-run-second",
+    work_key=key, summary="Merge the same reviewed PR",
+  )
+  assert contends_open_claim(db, first.id)
+  assert contends_open_claim(db, second.id)
+  assert not contends_open_claim(db, outsider.id)
+
+  finish_work(
+    db, owner_id=owner.id, chat_id=first.id, work_key=key,
+    outcome="Merged.", release=False,
+  )
+  assert not contends_open_claim(db, first.id)
+  assert not contends_open_claim(db, second.id)
+
+
+def test_a_transferred_claim_durably_links_its_former_and_new_owner(db):
+  from app.agent_work_claims import contends_open_claim
+
+  owner, first, second = _fixture(db)
+  outsider = _outsider(db)
+  key = "github:mobius-os/mobius:pr:1080:3134e050:merge"
+  claim_work(
+    db, owner_id=owner.id, chat_id=first.id, run_id="claim-run-first",
+    work_key=key, summary="Merge the reviewed PR",
+  )
+  claim_work(
+    db, owner_id=owner.id, chat_id=second.id, run_id="claim-run-second",
+    work_key=key, summary="Finish the broader authored integration",
+    takeover_reason="I authored the current PR head and the first owner is blocked.",
+    expected_owner_chat_id=first.id,
+  )
+  # Withdraw any follow so only the transfer record links the chats.
+  db.query(models.GoalDependency).delete()
+  db.commit()
+
+  assert contends_open_claim(db, first.id)
+  assert contends_open_claim(db, second.id)
+  assert not contends_open_claim(db, outsider.id)
+
+  finish_work(
+    db, owner_id=owner.id, chat_id=second.id, work_key=key,
+    outcome="Not needed.", release=True,
+  )
+  assert not contends_open_claim(db, first.id)
+  assert not contends_open_claim(db, second.id)

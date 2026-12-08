@@ -687,6 +687,44 @@ def open_claim_keys(
   return {key for (key,) in query.all()}
 
 
+def contends_open_claim(db: Session, chat_id: str) -> bool:
+  """Whether an open claim durably links this chat with another chat.
+
+  The link is the claim's recorded ownership history (a transfer either way)
+  or a pending Goal follow either way. A Goal-less collision leaves no record,
+  so it links the chats only for the turn that saw it.
+  """
+  claim = models.AgentWorkClaim
+  open_claim = and_(claim.completed_at.is_(None), claim.released_at.is_(None))
+  transferred = db.query(claim.id).filter(
+    open_claim,
+    or_(
+      and_(claim.owner_chat_id == chat_id,
+           claim.previous_owner_chat_id.is_not(None),
+           claim.previous_owner_chat_id != chat_id),
+      and_(claim.previous_owner_chat_id == chat_id,
+           claim.owner_chat_id.is_not(None),
+           claim.owner_chat_id != chat_id),
+    ),
+  ).exists()
+  dependency = models.GoalDependency
+  followed = db.query(dependency.id).join(
+    claim, claim.id == dependency.target_claim_id,
+  ).filter(
+    open_claim,
+    pending_follow_predicate(),
+    dependency.target_kind == "claim_acquisition",
+    or_(
+      and_(dependency.waiting_chat_id == chat_id,
+           claim.owner_chat_id.is_not(None),
+           claim.owner_chat_id != chat_id),
+      and_(claim.owner_chat_id == chat_id,
+           dependency.waiting_chat_id != chat_id),
+    ),
+  ).exists()
+  return bool(db.query(or_(transferred, followed)).scalar())
+
+
 def completable_claim_keys(db: Session, *, chat_id: str, goal_id: str) -> set[str]:
   """Open keys a completing Goal may name: its own and the chat's Goal-less ones."""
   query = db.query(models.AgentWorkClaim.work_key).filter(

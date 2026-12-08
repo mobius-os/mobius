@@ -6186,6 +6186,7 @@ class _TurnContextReads:
   helper_context: str
   last_user_elapsed: str | None
   activity_binding: "AgentActivityBinding"
+  durable_peer_link: bool
 
 
 def _read_turn_context(
@@ -6197,7 +6198,9 @@ def _read_turn_context(
   runner registry captured on the loop, which the worker never reads.
   """
   from app.agent_activity_provider import resolve_agent_activity_binding
-  from app.agent_coordination import build_coordination_context_delivery
+  from app.agent_coordination import (
+    build_coordination_context_delivery, has_durable_peer_link,
+  )
   from app.database import SessionLocal
   from app.delegations import active_parent_context
 
@@ -6214,6 +6217,7 @@ def _read_turn_context(
       ),
       last_user_elapsed=_last_user_message_elapsed(db, chat_id),
       activity_binding=resolve_agent_activity_binding(db),
+      durable_peer_link=bool(chat_id) and has_durable_peer_link(db, chat_id),
     )
 
 
@@ -6224,17 +6228,21 @@ def _should_enable_coordination_tools(
   project_id: str | None,
   coordination_context: str,
   alive_chat_ids: set[str],
+  durable_peer_link: bool,
 ) -> bool:
   """Offer peer tools only when this turn has a peer it can use them with.
 
   Delegations and Projects retain their coordination surface even while peers
-  are temporarily idle. Ordinary isolated chats regain it automatically when
-  another agent is live or a durable peer event is injected.
+  are temporarily idle, and so does a chat with a durable peer link (an
+  unfinished helper or an open work claim shared with another chat; see
+  agent_coordination.has_durable_peer_link). Ordinary isolated chats regain it
+  automatically when another agent is live or a durable peer event is injected.
   """
   return bool(
     delegated
     or project_id
     or coordination_context
+    or durable_peer_link
     or (alive_chat_ids - {chat_id})
   )
 
@@ -6537,6 +6545,7 @@ async def _run_chat_impl_with_db(
     project_id=(chat_row.project_id if chat_row is not None else None),
     coordination_context=coordination_context,
     alive_chat_ids=registry.all_alive_chat_ids(),
+    durable_peer_link=turn_reads.durable_peer_link,
   )
 
   # Helper completion is durable activity, not human conversation. Ordinary
