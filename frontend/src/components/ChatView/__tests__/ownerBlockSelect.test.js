@@ -14,6 +14,9 @@ import { join, resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '../../../..')
 const FIXTURE = '/src/components/ChatView/__tests__/ownerBlockQuiet.fixture.jsx'
+// Its `?oldMark=1` opens with the line a block left for a question asked at
+// an earlier reply and never shown there.
+const SUBMIT_FIXTURE = '/src/components/ChatView/__tests__/ownerBlockSubmit.fixture.jsx'
 let vite, http, browser, viteCache, origin
 
 async function findChromium() {
@@ -38,7 +41,7 @@ before(async () => {
   http = createHttpServer(async (req, res) => {
     if (req.url.startsWith('/shell/')) {
       res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
+      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${req.url.includes('chat=asks') ? SUBMIT_FIXTURE : FIXTURE}"></script></body></html>`))
     } else vite.middlewares(req, res)
   })
   await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
@@ -63,12 +66,12 @@ const DARK = `:root { color-scheme: dark; --bg: #000; --surface: #171717; --surf
   --border-light: #1f1f1f; --text: #f5f5f5; --muted: #a8a8a8; --accent: #8b6cf7; --accent-dim: rgba(139, 108, 247, .14); }
   body { background: var(--bg); }`
 
-async function withPage({ viewport, mobile, scale = 1 }, run) {
+async function withPage({ viewport, mobile, scale = 1, query = 'chat=quiet&readable=1' }, run) {
   const context = await browser.newContext({ viewport, deviceScaleFactor: scale, isMobile: mobile, hasTouch: mobile })
   try {
     const page = await context.newPage()
     page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-    await page.goto(`${origin}/shell/?chat=quiet&readable=1`)
+    await page.goto(`${origin}/shell/?${query}`)
     await page.waitForSelector('.owner-requests-row [data-request-id]', { timeout: 60000 })
     await page.addStyleTag({ url: '/src/index.css?direct' })
     await page.addStyleTag({ url: '/vendor/fonts/mobius-fonts.css' })
@@ -120,6 +123,13 @@ for (const [device, viewport, mobile] of SIZES) {
         for (const row of rows.filter(row => row.entry !== 'r-note')) {
           assert.equal(row.stroke, row.on ? '0.38px' : '0px', `${row.entry}: only a chosen answer is inked`)
         }
+      }
+      // One choice and an approval's choice carry the same ink as one of several.
+      const picked = await rowFacts(page)
+      for (const [id, n] of [['r-tone', 1], ['r-publish', 0], ['r-channels', 0]]) {
+        const row = picked.filter(row => row.entry === id)[n]
+        assert.ok(row.on, `${id} #${n} is picked`)
+        assert.equal(row.stroke, '0.38px', `${id} #${n}: a picked ${id === 'r-channels' ? 'multi-select' : id === 'r-publish' ? 'approval' : 'single-choice'} answer is inked`)
       }
       // A different choice moves the ink, and nothing else.
       const rows = await at('r-tone', 0)
@@ -245,6 +255,73 @@ for (const [device, viewport, mobile] of SIZES) {
           assert.notEqual(frame.focus, 'TEXTAREA', `${where}: a reply took focus`)
         }
       }
+    })
+  })
+}
+
+// Pointing at an answer with a mouse inks it as a pick does, and moves nothing.
+test('a hovered answer reads bolder without moving (desktop)', { skip }, async () => {
+  await withPage({ viewport: SIZES[1][1], mobile: false }, async page => {
+    assert.equal(await page.evaluate(() => matchMedia('(hover: hover) and (pointer: fine)').matches), true)
+    await page.mouse.move(0, 0)
+    const rest = await rowFacts(page)
+    assert.ok(rest.every(row => row.stroke === '0px'), 'nothing is inked at rest')
+    const strip = rows => rows.map(({ stroke: _stroke, ...box }) => box)
+    for (const [id, index] of [['r-tone', 0], ['r-tone', 1], ['r-publish', 1], ['r-channels', 1]]) {
+      const target = option(page, id, index)
+      await target.scrollIntoViewIfNeeded()
+      await page.mouse.move(0, 0)
+      const before = await rowFacts(page)
+      await target.locator('.qcard__opt-label').hover()
+      const hovered = await rowFacts(page)
+      assert.deepEqual(strip(hovered), strip(before), `hovering ${id} #${index} moved something`)
+      const at = hovered.findIndex((row, n, rows) => row.entry === id && rows.slice(0, n).filter(other => other.entry === id).length === index)
+      hovered.forEach((row, n) => assert.equal(row.stroke, n === at ? '0.38px' : '0px', `${id} #${index}: only the hovered answer is inked (row ${n})`))
+    }
+  })
+})
+
+// The line a block leaves for questions asked at a reply but not shown there:
+// its prompts read in the UI font, grey and on one line, inside the tool row
+// (whose "Asked a question" header this does not restyle).
+for (const [device, viewport, mobile] of SIZES) {
+  test(`a question trace reads in the UI font (${device})`, { skip }, async () => {
+    await withPage({ viewport, mobile, scale: mobile ? 3 : 1, query: 'chat=asks&oldMark=1' }, async page => {
+      const trace = page.locator('.owner-requests-row--aside').first()
+      await trace.waitFor()
+      // Captured first, so a build without the change still leaves its picture.
+      if (process.env.QA_SHOTS_DIR) {
+        await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
+        await trace.evaluate(node => {
+          const scroller = node.closest('.chat__scroll')
+          scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -600, bubbles: true }))
+          scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 160
+        })
+        await page.mouse.move(0, 0)
+        await page.waitForTimeout(300)
+        await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${process.env.QA_SHOTS_PREFIX || 'trace'}-${device}.png`) })
+      }
+      const facts = await trace.evaluate(row => {
+        const item = row.querySelector('.owner-requests__trace-list li')
+        const style = getComputedStyle(item)
+        const root = getComputedStyle(document.documentElement)
+        return {
+          text: item.textContent, family: style.fontFamily, size: style.fontSize, color: style.color,
+          whiteSpace: style.whiteSpace, overflow: style.textOverflow,
+          font: root.getPropertyValue('--font').trim(), mono: root.getPropertyValue('--mono').trim(),
+          muted: getComputedStyle(row).getPropertyValue('--muted').trim(),
+        }
+      })
+      assert.match(facts.text, /Who is the audience\?/)
+      const family = value => value.replaceAll("'", '"').replace(/\s*,\s*/g, ',')
+      assert.equal(family(facts.family), family(facts.font), 'the prompts use the UI font, not the tool font')
+      assert.notEqual(family(facts.family), family(facts.mono))
+      // The context's reading size: 14px, 13px at desktop density.
+      assert.equal(facts.size, mobile ? '14px' : '13px')
+      assert.equal(facts.whiteSpace, 'nowrap')
+      assert.equal(facts.overflow, 'ellipsis')
+      const muted = await page.evaluate(value => { const probe = document.createElement('i'); probe.style.color = value; document.body.append(probe); const rgb = getComputedStyle(probe).color; probe.remove(); return rgb }, facts.muted)
+      assert.equal(facts.color, muted, 'the prompts are grey')
     })
   })
 }

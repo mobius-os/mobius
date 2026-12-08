@@ -156,24 +156,26 @@
   color: var(--muted);
   font-weight: 400;
 }
-@media (hover: hover) {
+/* Pointing at an answer with a real pointer inks it as a pick does (below):
+   the full text colour and a hairline of stroke, never any width. Never on
+   touch, where a tap would leave it marked. */
+@media (hover: hover) and (pointer: fine) {
   .qcard.owner-requests .qcard__opt:hover:not(.qcard__opt--static) .qcard__opt-label {
     color: var(--text);
+    -webkit-text-stroke: 0.38px currentColor;
   }
 }
 .qcard.owner-requests .qcard__opt--on .qcard__opt-label {
   color: var(--text);
 }
-/* A chosen answer reads bolder without moving, as the drawer marks the
-   current destination: a weight change can change glyph advances (or pick a
-   wider fallback face) and reflow the label, so it adds ink, not width. The
-   same for the owner's own reply when its text is the answer. A quiet tag
-   after the label ("Recommended") keeps its weight. */
-.qcard.owner-requests .qcard__opt--on .qcard__opt-label,
+/* A chosen answer reads bolder without moving (QuestionCard.css inks every
+   picked option's label); the owner's own reply reads the same when its text
+   is the answer. A quiet tag after the label ("Recommended") keeps its weight,
+   picked or pointed at. */
 .qcard.owner-requests .owner-requests__own--on .qcard__input {
   -webkit-text-stroke: 0.38px currentColor;
 }
-.qcard.owner-requests .qcard__opt--on .qcard__opt-tag {
+.qcard.owner-requests .qcard__opt .qcard__opt-tag {
   -webkit-text-stroke: 0;
 }
 .qcard.owner-requests .qcard__opt-tag {
@@ -666,7 +668,13 @@
 }
 
 /* A durable, non-interactive trace: each prompt is one short line. */
-.owner-requests__trace-list { list-style: none; margin: 0 0 0 30px; padding: 0; color: var(--muted); }
+/* Its prompts are prose, not tool output: the UI font at the block's reading
+   size, in grey, inside the tool row's monospace frame (whose header keeps
+   its own style). */
+.owner-requests__trace-list {
+  list-style: none; margin: 0 0 0 30px; padding: 0;
+  color: var(--muted); font-family: var(--font); font-size: 14px; line-height: 1.5;
+}
 .owner-requests__trace-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .owner-requests__trace-kind { font-weight: 600; }
 .owner-requests-row--detail { list-style: none; }
