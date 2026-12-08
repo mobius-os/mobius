@@ -352,6 +352,11 @@ function shiftListItem(outdent) {
       if (shift > 0) changes.push({ from: below.from, insert: ' '.repeat(shift) })
       else if (shift < 0) changes.push({ from: below.from, to: below.from + Math.min(-shift, indent) })
     }
+    // Outdenting turns the item's later siblings into its own nested list,
+    // which starts again at 1.
+    const siblingMark = outdent && item.parent.name === 'OrderedList' && item.nextSibling?.getChild('ListMark')
+    const siblingNumber = siblingMark && /^\d+([.)])$/.exec(state.sliceDoc(siblingMark.from, siblingMark.to))
+    if (siblingNumber) changes.push({ from: siblingMark.from, to: siblingMark.to, insert: `1${siblingNumber[1]}` })
     const moved = state.changes(changes)
     const next = state.update({ changes: moved }).state
     const touched = [moved.mapPos(line.from, 1)]
@@ -399,7 +404,7 @@ function emptiedConstruct(state, from, to) {
   let whole = null
   for (let node = syntaxTree(state).resolveInner(from, 1); node; node = node.parent) {
     if (node.from > from || node.to < to) continue
-    if (!(node.name in inlineClasses)) {
+    if (!inlineConstructs.has(node.name)) {
       if (whole || node.name === 'Paragraph' || /Heading|ListItem|Blockquote|Document/.test(node.name)) break
       continue
     }
@@ -413,21 +418,24 @@ function emptiedConstruct(state, from, to) {
  * visible character, never a concealed mark: deleting one hidden `*` of a
  * just-closed `**bold**` would silently turn it into italics. Removing the
  * construct's last visible character removes its marks with it, as familiar
- * editors drop the formatting, rather than leaving bare `****` behind. */
+ * editors drop the formatting, rather than leaving bare `****` behind. An
+ * escaped character goes with its hidden backslash, so none is exposed. */
 function deleteVisibleCharacter(forward) {
   return ({ state, dispatch }) => {
     const range = state.selection.main
     if (state.selection.ranges.length > 1 || !range.empty) return false
-    const edge = hiddenSyntaxAt(state, range.head, forward)
-    if (edge === null) return false
+    const hiddenEdge = hiddenSyntaxAt(state, range.head, forward)
+    // An escaped character's hidden backslash sits before it, not beside the
+    // caret, so a deletion that only reaches the character still checks below.
+    const edge = hiddenEdge ?? range.head
     const line = state.doc.lineAt(edge)
     let from, to
     if (forward) {
-      if (edge >= state.doc.length) return true
+      if (edge >= state.doc.length) return hiddenEdge !== null
       from = edge
       to = edge === line.to ? edge + 1 : line.from + findClusterBreak(line.text, edge - line.from, true)
     } else {
-      if (edge <= 0) return true
+      if (edge <= 0) return hiddenEdge !== null
       to = edge
       from = edge === line.from ? edge - 1 : line.from + findClusterBreak(line.text, edge - line.from, false)
     }
@@ -435,6 +443,7 @@ function deleteVisibleCharacter(forward) {
     // construct wrapping only it), remove that construct whole.
     const whole = emptiedConstruct(state, from, to)
     if (whole) ({ from, to } = whole)
+    else if (hiddenEdge === null) return false
     const removed = to - from
     dispatch(state.update({
       changes: { from, to },

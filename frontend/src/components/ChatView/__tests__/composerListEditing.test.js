@@ -99,6 +99,8 @@ test('Tab is claimed inside a list even when the item cannot move, and declines 
 test('Tab and Shift+Tab renumber the numbered lists the item leaves and joins', () => {
   assert.equal(press(tab, '1. one\n2. two|\n3. three'), '1. one\n   1. two|\n2. three')
   assert.equal(press(shiftTab, '1. one\n   1. a|\n2. b'), '1. one\n2. a|\n3. b')
+  assert.equal(press(shiftTab, '1. a\n   1. b|\n   2. c\n   3. d'), '1. a\n2. b|\n   1. c\n   2. d', 'later siblings become its own sublist, starting at 1')
+  assert.equal(press(shiftTab, '1. a\n   3) b|\n   4) c'), '1. a\n2) b|\n   1) c')
 })
 
 test('Tab and Shift+Tab move an item together with its nested items', () => {
@@ -124,5 +126,13 @@ test('Backspace and Delete beside rendered formatting remove visible text, never
   assert.equal(press(backspace, '**_ab_**|'), '**_a_**|')
   assert.equal(press(backspace, 'plain|'), null, 'away from formatting the default deletion runs')
   assert.equal(press(deleteKey, '|plain'), null)
+})
+
+test('deleting an escaped character removes its hidden backslash with it', () => {
+  assert.equal(press(backspace, '\\-| one'), '| one', 'a pasted escaped list marker')
+  assert.equal(press(deleteKey, '|\\*x'), '|x')
+  assert.equal(press(backspace, 'a \\*|b'), 'a |b')
+  assert.equal(press(deleteKey, 'a|\\*'), 'a|')
+  assert.equal(press(backspace, '\\*x|'), null, 'other characters delete normally')
 })
 
