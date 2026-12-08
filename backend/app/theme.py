@@ -136,24 +136,43 @@ def get_theme_css(data_dir: str) -> str:
   un-augmented override is still available verbatim at
   /api/storage/shared/theme.css for editors that want the source.
   """
-  source = _theme_source(data_dir)
+  return _effective_css(_theme_source(data_dir))
+
+
+def _effective_css(source: str | None) -> str:
+  """The served CSS for a `_theme_source` result."""
   return _ensure_core_vars(source) if source is not None else DEFAULT_THEME
 
 
-def _theme_source(data_dir: str) -> str | None:
+def _read_theme_source(data_dir: str) -> str | None:
   """Saved stylesheet, or None for an absent/empty override.
 
   Only a byte-zero BOM is a file signature. CSS whitespace is deliberately
   narrower than Unicode whitespace: NBSP and an interior FEFF are content.
+  Raw-bytes writes and shell edits can store a file that is not UTF-8, which
+  raises `UnicodeDecodeError`; `_theme_source` is the serving form.
   """
   theme_path = Path(data_dir) / "shared" / "theme.css"
-  if theme_path.exists():
+  try:
     # A mode switch must not silently normalize CRLF/lone CR in owner CSS.
     with open(theme_path, encoding="utf-8", newline="") as f:
       source = f.read()
-    if source.removeprefix("\ufeff").strip(_CSS_WS):
-      return source
+  except FileNotFoundError:
+    return None
+  if source.removeprefix("\ufeff").strip(_CSS_WS):
+    return source
   return None
+
+
+def _theme_source(data_dir: str) -> str | None:
+  """The owner's theme.css as served, or None when DEFAULT_THEME paints
+  instead: no file, an empty one, or one that is not UTF-8.  Serving the
+  default for the last keeps the shell (and `?reset-theme=1`) reachable."""
+  try:
+    return _read_theme_source(data_dir)
+  except UnicodeDecodeError:
+    _log.warning("theme.css is not valid UTF-8; serving the default theme")
+    return None
 
 
 def _served_theme(owner_css: str) -> dict:
@@ -170,18 +189,25 @@ def get_bg_color(data_dir: str) -> str:
 def get_theme_mode(data_dir: str) -> str:
   """Returns the active theme mode ("dark" or "light").
 
-  Sourced from `/data/shared/theme-mode` (a JSON-encoded string),
-  written by `set_theme_mode` on every light/dark switch. Falls
-  back to "dark" — the historical default — when the file is
-  missing, unreadable, or contains an unrecognized value. The dark
-  fallback is intentional and CORRECT: DEFAULT_THEME (served when
-  theme.css is also absent) is the dark palette, so an absent
-  theme-mode yields a dark theme AND a dark injected color-scheme —
-  they agree. Returning "light" here would mismatch the dark default
-  palette. Used by any server-rendered
-  surface that needs to mirror the SPA's theme without re-parsing the
-  CSS.
+  Used by any server-rendered surface that needs to mirror the SPA's theme
+  without re-parsing the CSS.  See `_theme_mode_for`.
   """
+  return _theme_mode_for(data_dir, _theme_source(data_dir))
+
+
+def _theme_mode_for(data_dir: str, source: str | None) -> str:
+  """The mode of the theme served for `source` (`_theme_source`).
+
+  While DEFAULT_THEME paints (no usable theme.css) it is "dark", the mode
+  of that palette, whatever an earlier switch saved: a reset, a removed or
+  emptied file, or one that is not UTF-8 must not label the dark default
+  light.  Otherwise it is `/data/shared/theme-mode` (a JSON-encoded string),
+  written by `set_theme_mode` on every light/dark switch, falling back to
+  "dark" -- the historical default -- when that file is missing, unreadable,
+  or holds an unrecognized value.
+  """
+  if source is None:
+    return "dark"
   path = Path(data_dir) / "shared" / "theme-mode"
   if not path.exists():
     return "dark"
@@ -198,7 +224,7 @@ def get_theme_mode(data_dir: str) -> str:
       mode = raw
     if mode in ("dark", "light"):
       return mode
-  except OSError:
+  except (OSError, UnicodeDecodeError):
     pass
   return "dark"
 
@@ -330,7 +356,7 @@ def migrate_theme_surface2_token(data_dir: str) -> bool:
       # migrate_retired_default_palette keeps).
       with open(path, encoding="utf-8", newline="") as f:
         content = f.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
       # Missing file (fresh install using DEFAULT_THEME) or unreadable — nothing
       # to migrate. Never a hard failure: the served theme is already canonical.
       return False
@@ -521,7 +547,7 @@ def migrate_retired_default_palette(data_dir: str) -> bool:
       # write would then change bytes the owner never touched.
       with open(path, encoding="utf-8", newline="") as f:
         content = f.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
       return False
     migrated = content
     for retired, current in _RETIRED_PAGE_PALETTES:
@@ -1589,13 +1615,21 @@ def set_theme_mode(data_dir: str, mode: str) -> bool:
   from app.storage_io import atomic_write
 
   with THEME_CSS_LOCK:
-    old_mode = get_theme_mode(data_dir)
+    try:
+      source = _read_theme_source(data_dir)
+    except UnicodeDecodeError:
+      # The shell serves the default for it, but rewriting from that default
+      # would replace the owner's file.
+      raise UnreadableThemeCss(
+        "theme.css is not UTF-8 text, so the light/dark switch cannot "
+        "rewrite it. Fix the file, then switch again.") from None
+    old_mode = _theme_mode_for(data_dir, source)
     if mode == old_mode:
       return False
     # Toggle from the saved source, not the served Unicode string: the latter
     # deliberately omits a leading UTF-8 signature and must not erase it on
     # the next disk write. The toggle itself ignores any generated block.
-    _write_theme_css(data_dir, toggled_theme_css(_theme_source(data_dir) or DEFAULT_THEME,
+    _write_theme_css(data_dir, toggled_theme_css(source if source is not None else DEFAULT_THEME,
                                                old_mode, mode))
     atomic_write(Path(data_dir) / "shared" / "theme-mode", json.dumps(mode))
     return True
@@ -1684,9 +1718,9 @@ def load_effective_theme(data_dir: str) -> EffectiveTheme:
 
   saved_source = _theme_source(data_dir)
   source = saved_source if saved_source is not None else DEFAULT_THEME
-  css = _ensure_core_vars(saved_source) if saved_source is not None else DEFAULT_THEME
+  css = _effective_css(saved_source)
   bg = _theme_bg(css)
-  mode = get_theme_mode(data_dir)
+  mode = _theme_mode_for(data_dir, saved_source)
   rev = (
     hashlib.sha256(frame_path.read_bytes()).hexdigest()[:16]
     if frame_path else ""

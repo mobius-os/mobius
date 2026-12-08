@@ -44,6 +44,10 @@
   white-space: nowrap;
 }
 
+.csp__usage-key-item--provider {
+  white-space: normal;
+}
+
 .csp__usage-key-line {
   width: 18px;
   height: 3px;
