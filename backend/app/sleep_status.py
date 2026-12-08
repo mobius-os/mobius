@@ -9,8 +9,8 @@ Two verdicts come from one look. ``could_sleep`` is the rule as stated:
 nothing busy, no open connection, idle for ``IDLE_BEFORE_SLEEP``, nothing due
 within ``DUE_HORIZON``. ``could_sleep_ignoring_schedules`` is the same rule
 with scheduled app jobs set aside, as if every app declared that it need not
-wake the instance. Today's crontab (jobs every one to fifteen minutes) keeps the
-first false all day; the second shows what owners and agents alone leave.
+wake the instance. A crontab with jobs every few minutes keeps the first false
+all day; the second shows what owners and agents alone leave.
 """
 
 from __future__ import annotations
