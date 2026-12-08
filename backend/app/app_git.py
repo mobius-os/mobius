@@ -2983,7 +2983,7 @@ def _github_transfer_config(url: str) -> dict[str, str]:
 
 
 def _transfer(
-  stage: Path, url: str, ref: str, *, unshallow: bool, github_sign_in: bool = True,
+  stage: Path, url: str, ref: str, *, unshallow: bool, github_sign_in: bool = False,
 ) -> tuple[str, str | None]:
   """Fetch ``ref`` from ``url`` into ``stage``; Git's only network command.
 
@@ -3068,8 +3068,14 @@ def _staging_dir(root: Path, prefix: str) -> Path:
   return Path(tempfile.mkdtemp(prefix=prefix, dir=root))
 
 
-def stage_fetch(source_dir: str | Path, url: str, ref: str, root: Path) -> Staged:
+def stage_fetch(
+  source_dir: str | Path, url: str, ref: str, root: Path, *, github_sign_in: bool = False,
+) -> Staged:
   """Transfer ``ref`` for an existing app repo without touching that repo.
+
+  ``github_sign_in`` fetches from GitHub as the owner, for a caller that may
+  read the owner's repositories; otherwise the fetch is anonymous, so a
+  private source answers it as missing.
 
   The bare staging repository borrows the live objects through alternates, so
   Git negotiates with everything the app already has and downloads only new
@@ -3093,7 +3099,9 @@ def stage_fetch(source_dir: str | Path, url: str, ref: str, root: Path) -> Stage
     unshallow = (git_dir / "shallow").is_file()
     if unshallow:
       shutil.copyfile(git_dir / "shallow", stage / "shallow")
-    sha, branch = _transfer(stage, url, ref, unshallow=unshallow)
+    sha, branch = _transfer(
+      stage, url, ref, unshallow=unshallow, github_sign_in=github_sign_in,
+    )
     return Staged(stage, sha, url, branch)
   except BaseException:
     shutil.rmtree(stage, ignore_errors=True)

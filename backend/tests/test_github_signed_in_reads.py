@@ -564,7 +564,7 @@ def _upstream_repo(tmp_path) -> tuple:
 
 
 def _fetched(monkeypatch, commit: str = SENT) -> None:
-  async def fetch(_repo, _ref, *, expected_origin=None):
+  async def fetch(_repo, _ref, *, expected_origin=None, github_sign_in=False):
     return commit
 
   monkeypatch.setattr(install, "fetch_app_commit", fetch)
@@ -582,6 +582,7 @@ def test_a_shared_apps_update_source_is_only_what_the_sharer_pushed(
   repo, _ = _upstream_repo(tmp_path)
   fetch = apps._fetch_update_commit(
     repo, f"https://raw.githubusercontent.com/{SHARED}/main/mobius.json", None,
+    github_sign_in=True,
   )
 
   if pusher == "sharer":
@@ -600,6 +601,7 @@ def test_other_apps_update_sources_never_ask_who_pushed(
   repo, _ = _upstream_repo(tmp_path)
   commit = asyncio.run(apps._fetch_update_commit(
     repo, "https://raw.githubusercontent.com/octo/public-app/main/mobius.json", None,
+    github_sign_in=True,
   ))
 
   assert commit == SENT
@@ -616,6 +618,7 @@ def test_the_installed_head_of_a_shared_app_needs_no_confirmation(
   github_activity["latest"] = None
   commit = asyncio.run(apps._fetch_update_commit(
     repo, f"https://raw.githubusercontent.com/{SHARED}/main/mobius.json", None,
+    github_sign_in=True,
   ))
 
   assert commit == installed
@@ -766,7 +769,9 @@ def test_unreadable_records_refuse_an_update_instead_of_skipping_the_check(
   _unreadable_records()
   try:
     with pytest.raises(private_shares.PrivateShareStateError):
-      asyncio.run(apps._fetch_update_commit(Path(row.source_dir), SHARED_URL, None))
+      asyncio.run(apps._fetch_update_commit(
+        Path(row.source_dir), SHARED_URL, None, github_sign_in=True,
+      ))
     checked = client.get(f"/api/apps/{row.id}/update-check", headers=auth)
     previewed = client.get(f"/api/apps/{row.id}/update-candidate-preview", headers=auth)
   finally:
@@ -794,7 +799,7 @@ def test_a_repository_github_cannot_describe_is_neither_installed_nor_updated(
   _fetched(monkeypatch)
   repo, _ = _upstream_repo(tmp_path)
   with pytest.raises(private_shares.UnconfirmedSharedSource):
-    asyncio.run(apps._fetch_update_commit(repo, SHARED_URL, None))
+    asyncio.run(apps._fetch_update_commit(repo, SHARED_URL, None, github_sign_in=True))
 
 
 @pytest.mark.parametrize("pusher", ["sharer", "invitee"])
@@ -808,7 +813,7 @@ def test_an_update_checks_a_share_nobody_recorded(
   if pusher == "invitee":
     github_activity["latest"] = {"actor": {"login": "friend", "id": 8}, "after": SENT}
   repo, _ = _upstream_repo(tmp_path)
-  fetch = apps._fetch_update_commit(repo, SHARED_URL, None)
+  fetch = apps._fetch_update_commit(repo, SHARED_URL, None, github_sign_in=True)
 
   if pusher == "sharer":
     assert asyncio.run(fetch) == SENT
@@ -945,3 +950,290 @@ def test_an_install_clones_signed_in_only_for_a_caller_with_the_github_grant(
   assert {_authorization(request) for request in owner_github} == {
     f"Bearer {TOKEN}" if signed else None,
   }
+
+
+# --- A shared app installs only from its root address ---------------------------
+
+SHARED_INLINE_MANIFEST = {**APP_MANIFEST, "id": "pocket-list"}
+
+
+@pytest.mark.parametrize("manifest_url, manifest, raw_base", [
+  # A manifest in a subdirectory of the shared repository.
+  (f"https://raw.githubusercontent.com/{SHARED}/main/x/mobius.json", None, None),
+  # A branch whose name has a slash, which someone invited could push.
+  (f"https://raw.githubusercontent.com/{SHARED}/fix/x/mobius.json", None, None),
+  # An inline manifest whose files come from the shared repository.
+  (None, SHARED_INLINE_MANIFEST, f"https://raw.githubusercontent.com/{SHARED}/fix/x/"),
+  # A github.com address GitHub redirects, signed in, to the same files.
+  (f"https://github.com/{SHARED}/raw/fix/x/mobius.json", None, None),
+])
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_shared_repository_never_installs_over_http(
+  github_activity, repository_metadata, monkeypatch, manifest_url, manifest, raw_base,
+  recorded,
+):
+  if not recorded:
+    _no_records()
+
+  async def read(**_kwargs):
+    return "what an invitee pushed"
+
+  monkeypatch.setattr(install, "_fetch_install_candidate", read)
+  with pytest.raises(HTTPException) as refused:
+    asyncio.run(install.prepare_package(
+      manifest_url, manifest, raw_base, github_sign_in=True,
+    ))
+
+  assert refused.value.status_code == 409
+  assert refused.value.detail["code"] == "shared_install_unconfirmed"
+  assert "root address" in refused.value.detail["message"]
+  assert repository_metadata["asked"] == ([] if recorded else [(SHARED, True)])
+
+
+@pytest.mark.parametrize("github_sign_in, asked", [
+  (True, [("octo/public-app", True)]),
+  # Read anonymously, a private share answers as missing: nothing to check.
+  (False, []),
+])
+def test_other_http_installs_are_not_refused(
+  signed_in, repository_metadata, monkeypatch, github_sign_in, asked,
+):
+  _no_records()
+  fetched = []
+
+  async def fetch(**kwargs):
+    fetched.append(kwargs["manifest_url"])
+    return "candidate"
+
+  monkeypatch.setattr(install, "_fetch_install_candidate", fetch)
+  url = "https://raw.githubusercontent.com/octo/public-app/main/x/mobius.json"
+  prepared = asyncio.run(install.prepare_package(url, github_sign_in=github_sign_in))
+
+  assert prepared.candidate == "candidate"
+  assert fetched == [url]
+  assert repository_metadata["asked"] == asked
+
+
+def test_unreadable_records_refuse_an_http_install_of_a_github_repository(
+  signed_in, repository_metadata, monkeypatch,
+):
+  async def read(**_kwargs):
+    return "candidate"
+
+  monkeypatch.setattr(install, "_fetch_install_candidate", read)
+  _unreadable_records()
+  try:
+    with pytest.raises(HTTPException) as refused:
+      asyncio.run(install.prepare_package(
+        f"https://raw.githubusercontent.com/{SHARED}/main/x/mobius.json",
+        github_sign_in=True,
+      ))
+  finally:
+    _no_records()
+
+  assert refused.value.status_code == 409
+  assert refused.value.detail["code"] == "private_share_state_invalid"
+
+
+# --- A reviewed update applies only a head the sharer pushed ---------------------
+
+
+@pytest.mark.parametrize("pusher", ["sharer", "invitee"])
+def test_a_reviewed_update_of_a_shared_app_checks_who_pushed_it(
+  db, tmp_path, monkeypatch, github_activity, pusher,
+):
+  row = _installed_shared_app(db, tmp_path, SHARED)
+  if pusher == "invitee":
+    github_activity["latest"] = {"actor": {"login": "friend", "id": 8}, "after": SENT}
+  fetched, installed = [], []
+
+  async def fetch(_repo, ref, *, expected_origin=None, github_sign_in=False):
+    fetched.append((ref, github_sign_in))
+    return ref
+
+  async def apply(_db, **kwargs):
+    installed.append(kwargs["reviewed_upstream_commit"])
+    return "updated"
+
+  monkeypatch.setattr(install, "fetch_app_commit", fetch)
+  monkeypatch.setattr(install, "install_from_manifest", apply)
+  update = install.install_requested_app(
+    db, manifest_url=SHARED_URL, update_app_id=row.id,
+    reviewed_upstream_commit=SENT, github_sign_in=True,
+  )
+
+  if pusher == "sharer":
+    assert asyncio.run(update) == "updated"
+    assert installed == [SENT]
+  else:
+    with pytest.raises(HTTPException) as refused:
+      asyncio.run(update)
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "shared_update_unconfirmed"
+    assert installed == []
+  assert fetched == [(SENT, True)]
+  assert any(r.url.path.endswith("/activity") for r in github_activity["seen"])
+
+
+def test_a_reviewed_update_to_the_installed_head_needs_no_confirmation(
+  db, tmp_path, monkeypatch, github_activity,
+):
+  row = _installed_shared_app(db, tmp_path, SHARED)
+  installed_head = app_git.head_sha(row.source_dir, app_git.UPSTREAM_BRANCH)
+  github_activity["latest"] = None
+
+  async def fetch(_repo, ref, **_kwargs):
+    return ref
+
+  async def apply(_db, **_kwargs):
+    return "updated"
+
+  monkeypatch.setattr(install, "fetch_app_commit", fetch)
+  monkeypatch.setattr(install, "install_from_manifest", apply)
+  assert asyncio.run(install.install_requested_app(
+    db, manifest_url=SHARED_URL, update_app_id=row.id,
+    reviewed_upstream_commit=installed_head, github_sign_in=True,
+  )) == "updated"
+  assert github_activity["seen"] == []
+
+
+# --- Update fetches sign in only for callers that may read the owner's repos -----
+
+
+def _app_token(app_id: int) -> dict[str, str]:
+  from app.auth import create_access_token
+
+  return {"Authorization": "Bearer " + create_access_token({
+    "sub": "test", "scope": "app", "app_id": app_id,
+  })}
+
+
+@pytest.mark.parametrize("route", ["update-check", "update-candidate-preview"])
+@pytest.mark.parametrize("caller, signed", [
+  ("owner", True), ("store", True), ("manage_apps_only", False), ("itself", True),
+])
+def test_update_fetches_sign_in_only_for_a_caller_that_may_read_private_sources(
+  client, auth, db, tmp_path, monkeypatch, route, caller, signed,
+):
+  from app.routes import apps
+
+  _no_records()
+  row = _installed_shared_app(db, tmp_path, "octo/public-app")
+  headers = {
+    "owner": lambda: auth,
+    "store": lambda: _caller(db, github_access=True),
+    "manage_apps_only": lambda: _caller(db, github_access=False),
+    "itself": lambda: _app_token(row.id),
+  }[caller]()
+  monkeypatch.setattr(apps, "_discovered_commits", {})
+  fetched = []
+
+  async def fetch(_repo, _ref, *, expected_origin=None, github_sign_in=False):
+    fetched.append(github_sign_in)
+    raise app_git.GitTransferFailed("stop here", transient=False)
+
+  monkeypatch.setattr(install, "fetch_app_commit", fetch)
+  client.get(f"/api/apps/{row.id}/{route}", headers=headers)
+
+  assert fetched == [signed]
+
+
+def test_an_anonymous_update_check_never_reuses_a_signed_in_discovery(
+  tmp_path, monkeypatch,
+):
+  from app.routes import apps
+
+  repo, _ = _upstream_repo(tmp_path)
+  monkeypatch.setattr(apps, "_discovered_commits", {})
+  fetched = []
+
+  async def fetch(_repo, _ref, *, expected_origin=None, github_sign_in=False):
+    fetched.append(github_sign_in)
+    return SENT
+
+  monkeypatch.setattr(install, "fetch_app_commit", fetch)
+  monkeypatch.setattr(install, "confirm_shared_update", _confirmed)
+  url = "https://raw.githubusercontent.com/octo/private-app/main/mobius.json"
+  for github_sign_in in (True, False, False):
+    asyncio.run(apps._discover_update_commit(
+      repo, url, None, github_sign_in=github_sign_in,
+    ))
+
+  assert fetched == [True, False]
+
+
+async def _confirmed(*_args, **_kwargs) -> None:
+  return None
+
+
+def test_signed_in_and_anonymous_fetches_never_share_one_transfer(tmp_path, monkeypatch):
+  from app import git_transfers
+
+  repo, _ = _upstream_repo(tmp_path)
+  subprocess.run(
+    ["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/octo/app.git"],
+    check=True, capture_output=True,
+  )
+  started = []
+
+  async def transfer(_repo, _url, _ref, *, github_sign_in):
+    started.append(github_sign_in)
+    await asyncio.sleep(0.01)
+    return SENT
+
+  monkeypatch.setattr(git_transfers, "_fetch_and_import", transfer)
+
+  async def both():
+    return await asyncio.gather(
+      git_transfers.fetch_app_commit(repo, "main", github_sign_in=True),
+      git_transfers.fetch_app_commit(repo, "main"),
+    )
+
+  assert asyncio.run(both()) == [SENT, SENT]
+  assert sorted(started) == [False, True]
+
+
+@pytest.mark.parametrize("github_sign_in", [True, False])
+def test_an_update_fetch_signs_in_only_when_asked(
+  signed_in, tmp_path, monkeypatch, github_sign_in,
+):
+  repo, _ = _upstream_repo(tmp_path)
+  transfers = []
+
+  def transfer(stage, url, ref, *, unshallow, github_sign_in=False):
+    transfers.append(github_sign_in)
+    raise app_git.GitTransferFailed("stop here", transient=False)
+
+  monkeypatch.setattr(app_git, "_transfer", transfer)
+  kwargs = {"github_sign_in": True} if github_sign_in else {}
+  with pytest.raises(app_git.GitTransferFailed):
+    app_git.stage_fetch(
+      repo, "https://github.com/octo/app.git", "main", tmp_path / "t", **kwargs,
+    )
+
+  assert transfers == [github_sign_in]
+
+
+def test_a_transfer_reads_anonymously_unless_asked():
+  import inspect
+
+  assert inspect.signature(app_git._transfer).parameters["github_sign_in"].default is False
+
+
+def test_the_owner_reviewed_update_batch_reads_signed_in(monkeypatch):
+  from app import app_update_batches
+  from types import SimpleNamespace
+
+  seen = []
+
+  async def requested(_db, **kwargs):
+    seen.append(kwargs["github_sign_in"])
+    return SimpleNamespace(mode="update", app=SimpleNamespace(version="2"), warnings=[])
+
+  monkeypatch.setattr(install, "install_requested_app", requested)
+  asyncio.run(app_update_batches.install_reviewed_update({
+    "manifest_url": PUBLIC_MANIFEST, "capability_digest": "c" * 64,
+    "source_digest": "b" * 64, "app_id": 1, "upstream_commit": SENT,
+  }))
+
+  assert seen == [True]

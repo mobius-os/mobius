@@ -4783,7 +4783,7 @@ def test_cancelled_resolver_batch_drains_worker_before_releasing_source(
   db.add(app)
   db.commit()
 
-  async def history_complete(source_dir):
+  async def history_complete(source_dir, **_):
     return None
 
   monkeypatch.setattr(routes, "_complete_history", history_complete)
@@ -9329,6 +9329,7 @@ def test_known_origin_check_never_falls_back_to_http(tmp_path):
     with pytest.raises(RuntimeError, match="offline"):
       asyncio.run(_fetch_update_commit(
         tmp_path, "https://raw.githubusercontent.com/acme/source/main/mobius.json", None,
+        github_sign_in=True,
       ))
   http_get.assert_not_called()
 
@@ -9571,7 +9572,7 @@ def test_update_check_final_fence_preserves_concurrent_pending_conflict(
   upstream_v2 = JSX_MULTI.replace("ORIGINAL TITLE", "UPSTREAM TITLE")
   manifest_v2 = {**manifest_v1, "version": "2.0.0"}
 
-  def advance_during_fetch(_repo, _manifest_url, _source_identity):
+  def advance_during_fetch(_repo, _manifest_url, _source_identity, **_):
     recorded_tree = {"index.jsx": upstream_v2.encode()}
     if recorded_manifest is not None:
       recorded_tree["mobius.json"] = recorded_manifest
@@ -9914,7 +9915,7 @@ def test_update_check_releases_db_connection_before_remote_fetch(
 
   entered = []
 
-  def _slow_remote_fetch(_repo, _url, _source_identity):
+  def _slow_remote_fetch(_repo, _url, _source_identity, **_):
     entered.append(True)
     assert checked_out_connections() <= baseline, (
       "update-check kept its request DB connection checked out while "

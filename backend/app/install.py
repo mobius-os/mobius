@@ -40,7 +40,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Callable, Mapping, Sequence
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import httpx
 from fastapi import HTTPException
@@ -2555,6 +2555,10 @@ async def prepare_package(
     )
     if db is not None:
       db.rollback()  # No connection is held while the caller waits for a lock.
+    # After the read, so a missing or unreadable package reports itself.
+    await _refuse_shared_http_install(
+      manifest_url, raw_base, github_sign_in=github_sign_in,
+    )
     return PreparedPackage(candidate)
   if db is not None:
     previewed, *_ = await preview_manifest_capabilities(
@@ -2612,19 +2616,103 @@ async def shared_source(
   if record is not None:
     return record
   root = parse_root_manifest(requested_manifest_source(manifest_url)[0])
+  if root is None:
+    return None
+  return await _described_share(root.owner, root.repo, github_sign_in=github_sign_in)
+
+
+async def _described_share(
+  owner: str, repo: str, *, github_sign_in: bool,
+) -> private_shares.ReceivedRecord | None:
+  """The share GitHub's description of ``owner/repo`` makes it, adopted, or None.
+
+  See ``shared_source``; the received records were already consulted.
+  """
   if (
-    root is None or root.repository in _TRUSTED_CATALOG_REPOSITORY_IDS
+    (owner.lower(), repo.lower()) in _TRUSTED_CATALOG_REPOSITORY_IDS
     or not github_sign_in or not github_auth.get_token()
   ):
     return None
   async with pinned_client(timeout=_HTTP_TIMEOUT) as cli:
     metadata = await _fetch_github_repository_metadata(
-      cli, root.owner, root.repo, github_sign_in=True,
+      cli, owner, repo, github_sign_in=True,
     )
   share = private_shares.shared_with_owner(metadata, account=github_auth.read_state())
   if share is None:
     return None
   return await asyncio.to_thread(private_shares.adopt_received, share)
+
+
+def _github_repository_of(url: str | None) -> tuple[str, str] | None:
+  """The GitHub ``owner/repo`` a signed-in read of ``url`` would reach, or None.
+
+  Covers every host a signed-in read sends the owner's token to
+  (``_GITHUB_HOSTS``): ``raw.githubusercontent.com`` and ``github.com`` name
+  the repository in their first two path segments, and ``api.github.com``
+  under ``/repos/``.
+  """
+  if not url:
+    return None
+  parsed = urlparse(url)
+  host = (parsed.hostname or "").lower()
+  if host not in _GITHUB_HOSTS:
+    return None
+  parts = [unquote(part) for part in parsed.path.split("/") if part]
+  if host == "api.github.com":
+    if not parts or parts[0] != "repos":
+      return None
+    parts = parts[1:]
+  if len(parts) < 2 or not parts[0] or not parts[1]:
+    return None
+  return parts[0], parts[1]
+
+
+async def _refuse_shared_http_install(
+  manifest_url: str | None, raw_base: str | None, *, github_sign_in: bool,
+) -> None:
+  """Refuse a signed-in HTTP install of a privately shared repository.
+
+  Only a root Git package is cloned and checked for the sharer's push
+  (``_require_sharer_pushed``). A manifest in a subdirectory, at a ref with
+  a slash, or inline with a ``raw_base`` would otherwise be read from
+  whatever anyone the sharer invited pushed there. A share always places
+  its app at the repository root, and accepting one returns that root
+  address, so no share is installed this way.
+  """
+  if not github_sign_in:
+    return
+  source = requested_manifest_source(manifest_url)[0] if manifest_url else raw_base
+  repository = _github_repository_of(source)
+  if repository is None:
+    return
+  owner, repo = repository
+  try:
+    wanted = f"{owner}/{repo}".casefold()
+    shared = next(
+      (
+        record for record in await asyncio.to_thread(private_shares.list_received)
+        if record.repository.casefold() == wanted
+      ),
+      None,
+    ) or await _described_share(owner, repo, github_sign_in=True)
+  except private_shares.PrivateShareStateError as exc:
+    raise HTTPException(409, detail={
+      "code": "private_share_state_invalid",
+      "message": (
+        "The saved private-sharing records are unreadable, so this app's "
+        "source could not be checked. Nothing was installed."
+      ),
+    }) from exc
+  if shared is not None:
+    raise HTTPException(409, detail={
+      "code": "shared_install_unconfirmed",
+      "message": (
+        "This app was shared with you privately, so it installs only from "
+        "its shared repository's root address, where the sharer's version "
+        "is checked. Nothing was installed; install it from the Store's "
+        "shared apps instead."
+      ),
+    })
 
 
 async def _require_sharer_pushed(
@@ -2658,6 +2746,46 @@ async def _require_sharer_pushed(
         "who shared it. Nothing was installed; ask them to send an update."
       ),
     }) from exc
+
+
+async def confirm_shared_update(
+  repo: str | Path, manifest_url: str, source_identity: str | None, commit: str,
+  *, github_sign_in: bool,
+) -> None:
+  """Take ``commit`` as a Git update of the app in ``repo`` only if allowed.
+
+  An app installed from someone's private share takes only a new head the
+  sharer pushed: anyone they invited can write to that repository. Otherwise
+  this raises ``private_shares.UnconfirmedSharedSource``, also when GitHub
+  can't say whether the source is a share (``shared_source``), and
+  ``PrivateShareStateError`` when the saved records are unreadable. The head
+  already installed needs no confirmation. Update discovery, update preview
+  and the reviewed apply all run this one check after ``fetch_app_commit``.
+  """
+  try:
+    installed = await asyncio.to_thread(
+      app_git.head_sha, Path(repo), app_git.UPSTREAM_BRANCH,
+    )
+  except (OSError, subprocess.SubprocessError):
+    installed = None  # Unknown: check the commit as a new head.
+  if commit == installed:
+    return
+  try:
+    shared = await shared_source(
+      manifest_url, source_identity, github_sign_in=github_sign_in,
+    )
+  except HTTPException as exc:
+    raise private_shares.UnconfirmedSharedSource(
+      "GitHub could not describe the app's repository.",
+    ) from exc
+  if shared is None:
+    return
+  repo_ref = _derive_repo_ref(manifest_url)
+  if repo_ref is None:
+    raise private_shares.UnconfirmedSharedSource(
+      "A shared app updates only from its repository's root.",
+    )
+  await private_shares.confirm_sharer_pushed(shared, repo_ref[1], commit)
 
 
 def _read_staged_manifest(staged: app_git.Staged) -> dict | None:
@@ -3861,6 +3989,37 @@ async def _activate_install_source(
   return equivalence_target
 
 
+async def _require_shared_update_sent(
+  repo: str, manifest_url: str, source_identity: str | None, commit: str,
+  *, github_sign_in: bool,
+) -> None:
+  """Apply a reviewed update of a shared app only at a head its sharer pushed.
+
+  The caller names the reviewed commit, so the server checks it again rather
+  than trust that update preview did (``confirm_shared_update``).
+  """
+  try:
+    await confirm_shared_update(
+      repo, manifest_url, source_identity, commit, github_sign_in=github_sign_in,
+    )
+  except private_shares.UnconfirmedSharedSource as exc:
+    raise HTTPException(409, detail={
+      "code": "shared_update_unconfirmed",
+      "message": (
+        "This version of the shared app was not sent by the person who "
+        "shared it. The installed version was left unchanged."
+      ),
+    }) from exc
+  except private_shares.PrivateShareStateError as exc:
+    raise HTTPException(409, detail={
+      "code": "private_share_state_invalid",
+      "message": (
+        "The saved private-sharing records are unreadable, so this app's "
+        "update could not be checked. The installed version was left unchanged."
+      ),
+    }) from exc
+
+
 async def install_requested_app(
   db: Session,
   *,
@@ -3882,17 +4041,25 @@ async def install_requested_app(
   uninstalls. The local install then runs under that lock
   (``fs_locks.install_uninstall_lock`` has the full rationale), and its
   passes settle before a cancellation.
+
+  ``github_sign_in`` reads GitHub as the owner for the install's package or
+  the reviewed update's commit (``deps.install_reads_signed_in``; the
+  owner-reviewed update batch passes True).
   """
   prepared = None
   try:
     if update_app_id is not None and reviewed_upstream_commit is not None:
       reviewed = db.get(models.App, update_app_id)
       reviewed_source = reviewed.source_dir if reviewed is not None else None
+      reviewed_manifest_url = reviewed.manifest_url if reviewed is not None else None
+      reviewed_identity = reviewed.source_identity if reviewed is not None else None
       # Release the connection for the transfer, as update-check does.
       db.rollback()
       if reviewed_source is not None and app_git.is_repo(reviewed_source):
         try:
-          await fetch_app_commit(reviewed_source, reviewed_upstream_commit)
+          commit = await fetch_app_commit(
+            reviewed_source, reviewed_upstream_commit, github_sign_in=github_sign_in,
+          )
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
           raise git_source_error(
             "Refresh the update and try again.",
@@ -3900,6 +4067,11 @@ async def install_requested_app(
             code="update_changed",
             failure="The reviewed Git update is no longer available.",
           ) from exc
+        if reviewed_manifest_url:
+          await _require_shared_update_sent(
+            reviewed_source, reviewed_manifest_url, reviewed_identity, commit,
+            github_sign_in=github_sign_in,
+          )
     elif update_app_id is None:
       prepared = await prepare_package(
         manifest_url, manifest, raw_base,
