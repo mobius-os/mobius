@@ -10,7 +10,7 @@ import sys
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -186,31 +186,173 @@ def _load_runner():
   return module
 
 
-def test_wall_clock_claim_is_once_per_identity_and_local_date(
-  monkeypatch, tmp_path,
-):
+def _utc(*moment):
+  return datetime(*moment, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def wall_clock_gate(monkeypatch, tmp_path):
+  """The runner's claim, at an injected instant, with state kept in tmp_path."""
   runner = _load_runner()
-  monkeypatch.setattr(runner, "WALL_CLOCK_STATE_DIR", tmp_path / "state")
-  monkeypatch.setattr(
-    runner.cron_tz, "due_wall_clock_date",
-    lambda zone_cron, tz_name: date(2026, 10, 25),
-  )
+  state_dir = tmp_path / "state"
+  monkeypatch.setattr(runner, "WALL_CLOCK_STATE_DIR", state_dir)
   job = tmp_path / "memory" / "fetch.sh"
 
-  def claim():
-    return runner._claim_wall_clock_run(
-      57, job, "Europe/Belgrade", "30 2 * * *",
+  def gate(now, zone_cron="0 9 * * *", tz_name="Europe/Sarajevo"):
+    return runner._claim_wall_clock_run(57, job, tz_name, zone_cron, now=now)
+
+  gate.state_path = state_dir / "57.json"
+  gate.state = lambda: json.loads(gate.state_path.read_text())
+  gate.seed = lambda local_date, zone_cron="0 9 * * *": (
+    state_dir.mkdir(parents=True, exist_ok=True),
+    gate.state_path.write_text(json.dumps({
+      "app_id": 57, "job": str(job), "local_date": local_date,
+      "schema": 1, "timezone": "Europe/Sarajevo", "zone_cron": zone_cron,
+    })),
+  )
+  return gate
+
+
+def test_wall_clock_claim_is_once_per_identity_and_local_date(
+  wall_clock_gate,
+):
+  # 02:30 on the fall-back day is 00:30 UTC; the repeated 02:30 is 01:30 UTC.
+  first_pass = _utc(2026, 10, 25, 0, 30)
+
+  def claim(_index):
+    return wall_clock_gate(
+      first_pass, "30 2 * * *", "Europe/Belgrade",
     )
 
   with ThreadPoolExecutor(max_workers=8) as pool:
-    claims = list(pool.map(lambda _index: claim(), range(8)))
+    claims = list(pool.map(claim, range(8)))
 
   assert claims.count(True) == 1
   assert claims.count(False) == 7
-  # An explicit schedule change is a new identity, not a duplicate tick.
-  assert runner._claim_wall_clock_run(
-    57, job, "Europe/Belgrade", "45 2 * * *",
+  # An explicit schedule change is a new identity, not a duplicate tick: its
+  # own occurrence minute runs.
+  assert wall_clock_gate(
+    _utc(2026, 10, 25, 0, 45), "45 2 * * *", "Europe/Belgrade",
   ) is True
+
+
+def test_restart_that_covers_the_occurrence_minute_still_runs_the_day_once(
+  wall_clock_gate,
+):
+  # The state is a live file written before catch-up existed: it must still
+  # count as "yesterday's run is done".
+  wall_clock_gate.seed("2026-12-07")
+  covered = _utc(2026, 12, 8, 8, 0)  # 09:00 Sarajevo, inside the restart
+
+  assert wall_clock_gate(covered + timedelta(minutes=20)) is True
+  assert wall_clock_gate(covered + timedelta(minutes=21)) is False
+  assert wall_clock_gate(covered + timedelta(hours=4)) is False
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
+
+
+def test_on_time_run_is_not_repeated_by_the_catch_up_window(wall_clock_gate):
+  wall_clock_gate.seed("2026-12-07")
+  on_time = _utc(2026, 12, 8, 8, 0)
+
+  assert wall_clock_gate(on_time) is True
+  assert not any(
+    wall_clock_gate(on_time + timedelta(minutes=minute))
+    for minute in range(1, 361)
+  )
+
+
+@pytest.mark.parametrize("late_minutes, runs", [(360, True), (361, False)])
+def test_a_run_later_than_the_catch_up_limit_is_skipped_not_run_late(
+  wall_clock_gate, late_minutes, runs,
+):
+  wall_clock_gate.seed("2026-12-07")
+  due = _utc(2026, 12, 8, 8, 0)
+
+  assert wall_clock_gate(due + timedelta(minutes=late_minutes)) is runs
+  assert wall_clock_gate.state()["local_date"] == (
+    "2026-12-08" if runs else "2026-12-07"
+  )
+  # The skipped day never makes the next one late.
+  assert wall_clock_gate(due + timedelta(days=1)) is True
+
+
+def test_catch_up_after_midnight_claims_the_date_that_was_missed(
+  wall_clock_gate,
+):
+  wall_clock_gate.seed("2026-12-07", "30 23 * * *")
+
+  assert wall_clock_gate(
+    _utc(2026, 12, 9, 1, 0), "30 23 * * *",
+  ) is True  # 02:00 Sarajevo: the 23:30 run of the 8th
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
+  assert wall_clock_gate(
+    _utc(2026, 12, 9, 22, 30), "30 23 * * *",
+  ) is True  # and the 9th still runs on its own day
+
+
+def test_spring_forward_day_runs_once_when_the_minute_is_covered(
+  wall_clock_gate,
+):
+  # 02:30 does not exist on 2026-03-29; the run moves to 03:00 CEST (01:00 UTC).
+  wall_clock_gate.seed("2026-03-28", "30 2 * * *")
+
+  assert wall_clock_gate(_utc(2026, 3, 29, 0, 59), "30 2 * * *") is False
+  assert wall_clock_gate(_utc(2026, 3, 29, 1, 40), "30 2 * * *") is True
+  assert wall_clock_gate(_utc(2026, 3, 29, 1, 41), "30 2 * * *") is False
+  assert wall_clock_gate(_utc(2026, 3, 30, 0, 30), "30 2 * * *") is True
+
+
+def test_fall_back_repeated_hour_does_not_run_a_second_time(wall_clock_gate):
+  wall_clock_gate.seed("2026-10-24", "30 2 * * *")
+
+  assert wall_clock_gate(_utc(2026, 10, 25, 0, 30), "30 2 * * *") is True
+  assert wall_clock_gate(_utc(2026, 10, 25, 1, 30), "30 2 * * *") is False
+
+
+def test_fall_back_catch_up_inside_the_repeated_hour_runs_once(wall_clock_gate):
+  wall_clock_gate.seed("2026-10-24", "30 2 * * *")
+
+  # A restart covered 00:30 UTC; the first gate afterwards is 02:10 CET.
+  assert wall_clock_gate(_utc(2026, 10, 25, 1, 10), "30 2 * * *") is True
+  assert wall_clock_gate(_utc(2026, 10, 25, 1, 30), "30 2 * * *") is False
+
+
+def test_fresh_schedule_does_not_run_an_occurrence_that_predates_it(
+  wall_clock_gate,
+):
+  installed_after_nine = _utc(2026, 12, 8, 10, 0)
+
+  assert wall_clock_gate(installed_after_nine) is False
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
+  assert wall_clock_gate(installed_after_nine + timedelta(minutes=1)) is False
+  # The settled day only covers itself: tomorrow's covered minute runs.
+  assert wall_clock_gate(_utc(2026, 12, 9, 8, 20)) is True
+
+
+def test_fresh_schedule_runs_at_its_own_first_occurrence_minute(
+  wall_clock_gate,
+):
+  assert wall_clock_gate(_utc(2026, 12, 8, 7, 0)) is False
+  assert not wall_clock_gate.state_path.exists()
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 0)) is True
+
+
+def test_edited_schedule_does_not_rerun_an_occurrence_it_already_passed(
+  wall_clock_gate,
+):
+  wall_clock_gate.seed("2026-12-08")  # today's 09:00 run is done
+
+  # Moved to 08:00 at 09:30: that 08:00 predates the edit.
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 30), "0 8 * * *") is False
+  assert wall_clock_gate(_utc(2026, 12, 9, 7, 20), "0 8 * * *") is True
+
+
+def test_unreadable_wall_clock_state_is_settled_not_burst_run(wall_clock_gate):
+  wall_clock_gate.state_path.parent.mkdir(parents=True)
+  wall_clock_gate.state_path.write_text("{not json")
+
+  assert wall_clock_gate(_utc(2026, 12, 8, 10, 0)) is False
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
 
 
 def test_wall_clock_tick_that_is_not_due_stops_before_job_launch(

@@ -1,6 +1,6 @@
 """IANA wall-clock scheduling, including DST gaps and folds."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -104,6 +104,104 @@ def test_ambiguous_wall_time_runs_once_at_first_fold():
     "30 2 * * *", "Europe/Belgrade",
     now=datetime(2026, 10, 25, 1, 30, tzinfo=UTC),
   ) is None
+
+
+def _late_due(zone_cron, tz_name, now):
+  return cron_tz.due_wall_clock_date(
+    zone_cron, tz_name, now=now, late_limit=cron_tz.CATCH_UP_LIMIT,
+  )
+
+
+def test_catch_up_limit_matches_the_automatic_update_late_start_limit():
+  from app import platform_auto_schedule
+
+  assert cron_tz.CATCH_UP_LIMIT == platform_auto_schedule.LATE_START_LIMIT
+
+
+def test_occurrence_is_due_from_its_minute_until_the_catch_up_limit():
+  # 09:00 Sarajevo in winter (UTC+1) is 08:00 UTC.
+  due = datetime(2026, 12, 8, 8, 0, tzinfo=UTC)
+  zone = "Europe/Sarajevo"
+  assert _late_due("0 9 * * *", zone, due - timedelta(minutes=1)) is None
+  assert _late_due("0 9 * * *", zone, due) == date(2026, 12, 8)
+  assert _late_due("0 9 * * *", zone, due + timedelta(hours=6)) == date(2026, 12, 8)
+  assert _late_due(
+    "0 9 * * *", zone, due + timedelta(hours=6, minutes=1),
+  ) is None
+  # Without a late limit only the exact minute is due, as before.
+  assert cron_tz.due_wall_clock_date(
+    "0 9 * * *", zone, now=due + timedelta(minutes=1),
+  ) is None
+
+
+def test_catch_up_reaches_the_previous_local_date_after_midnight():
+  # 23:30 Sarajevo (22:30 UTC) missed by a restart that ends at 02:00 local.
+  assert _late_due(
+    "30 23 * * *", "Europe/Sarajevo", datetime(2026, 12, 9, 1, 0, tzinfo=UTC),
+  ) == date(2026, 12, 8)
+  assert _late_due(
+    "30 23 * * *", "Europe/Sarajevo", datetime(2026, 12, 9, 4, 30, tzinfo=UTC),
+  ) == date(2026, 12, 8)
+  assert _late_due(
+    "30 23 * * *", "Europe/Sarajevo", datetime(2026, 12, 9, 4, 31, tzinfo=UTC),
+  ) is None
+
+
+def test_catch_up_does_not_run_a_day_the_weekday_schedule_skips():
+  # Monday-only 09:00 Sarajevo: Tuesday morning is inside no Monday window.
+  assert _late_due(
+    "0 9 * * 1", "Europe/Sarajevo", datetime(2026, 12, 8, 8, 30, tzinfo=UTC),
+  ) is None
+  assert _late_due(
+    "0 9 * * 1", "Europe/Sarajevo", datetime(2026, 12, 7, 8, 30, tzinfo=UTC),
+  ) == date(2026, 12, 7)
+
+
+def test_catch_up_on_the_spring_forward_day_follows_the_selected_instant():
+  # 02:30 does not exist on 2026-03-29; the occurrence is 03:00 CEST (01:00 UTC).
+  zone = "Europe/Sarajevo"
+  assert _late_due(
+    "30 2 * * *", zone, datetime(2026, 3, 29, 0, 59, tzinfo=UTC),
+  ) is None
+  assert _late_due(
+    "30 2 * * *", zone, datetime(2026, 3, 29, 7, 0, tzinfo=UTC),
+  ) == date(2026, 3, 29)
+  assert _late_due(
+    "30 2 * * *", zone, datetime(2026, 3, 29, 7, 1, tzinfo=UTC),
+  ) is None
+
+
+def test_catch_up_limit_is_real_elapsed_time_across_a_dst_change():
+  zone = "Europe/Sarajevo"
+  # Spring forward: 00:00 CET (23:00 UTC) to 07:00 CEST is six real hours,
+  # although the wall clock moved seven.
+  assert _late_due(
+    "0 0 * * *", zone, datetime(2026, 3, 29, 5, 0, tzinfo=UTC),
+  ) == date(2026, 3, 29)
+  assert _late_due(
+    "0 0 * * *", zone, datetime(2026, 3, 29, 5, 1, tzinfo=UTC),
+  ) is None
+  # Fall back: 00:00 CEST (22:00 UTC) to 05:00 CET is six real hours,
+  # although the wall clock moved five.
+  assert _late_due(
+    "0 0 * * *", zone, datetime(2026, 10, 25, 4, 0, tzinfo=UTC),
+  ) == date(2026, 10, 25)
+  assert _late_due(
+    "0 0 * * *", zone, datetime(2026, 10, 25, 4, 1, tzinfo=UTC),
+  ) is None
+
+
+def test_catch_up_on_the_fall_back_day_keeps_the_first_occurrence():
+  # 02:30 occurs at 00:30 UTC (CEST) and again at 01:30 UTC (CET). Both
+  # instants map to the one local date; per-date state, not this function,
+  # stops the second pass from running again.
+  zone = "Europe/Sarajevo"
+  assert _late_due(
+    "30 2 * * *", zone, datetime(2026, 10, 25, 0, 30, tzinfo=UTC),
+  ) == date(2026, 10, 25)
+  assert _late_due(
+    "30 2 * * *", zone, datetime(2026, 10, 25, 1, 30, tzinfo=UTC),
+  ) == date(2026, 10, 25)
 
 
 def test_occurrence_can_cross_the_utc_day_boundary():

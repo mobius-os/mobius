@@ -8,7 +8,9 @@ The durable schedule identity is therefore an IANA timezone name plus a
 zone-local wall-time cron expression, declared in the app's ``init-cron.sh``
 (``SCHEDULE_TZ`` / ``SCHEDULE_SOURCE``). Its live crontab materialization runs
 the supervised job gate every minute; the gate compares real instants with the
-declared zone clock and claims at most one run per local date.
+declared zone clock and claims at most one run per local date. An occurrence
+is claimable from its own minute until ``CATCH_UP_LIMIT`` later, so a restart
+or a late wake that covers the minute does not lose the day's run.
 
 Only fixed wall times may carry a timezone: numeric minute and hour, ``*``
 day-of-month and month, and every weekday or a weekday list (``0 9 * * 1-5``).
@@ -40,6 +42,11 @@ _WALL_CLOCK_CRON_RE = re.compile(
 _DECL_TZ_RE = re.compile(r'^SCHEDULE_TZ="([A-Za-z0-9_+/-]+)"\s*$', re.M)
 _DECL_SOURCE_RE = re.compile(r'^SCHEDULE_SOURCE="([^"\n]+)"\s*$', re.M)
 WALL_CLOCK_CRON = "* * * * *"
+# How late a missed occurrence may still run. It mirrors the automatic platform
+# update's LATE_START_LIMIT (platform_auto_schedule.py), which cannot be
+# imported here: that module loads pydantic, and this one must stay light
+# enough for the every-minute gate that runs it.
+CATCH_UP_LIMIT = timedelta(hours=6)
 
 
 def valid_timezone(name: str) -> bool:
@@ -153,8 +160,14 @@ def due_wall_clock_date(
   tz_name: str,
   *,
   now: datetime | None = None,
+  late_limit: timedelta = timedelta(0),
 ) -> date | None:
-  """The local date due at ``now``'s UTC minute, otherwise ``None``."""
+  """The local date whose occurrence is due at ``now``'s UTC minute, else ``None``.
+
+  An occurrence is due from its own minute until ``late_limit`` later,
+  measured in real elapsed time, so the limit means the same across a DST
+  change. The default is that exact minute only; the latest due date wins.
+  """
   moment = now or datetime.now(timezone.utc)
   if moment.tzinfo is None:
     raise ValueError("now must be timezone-aware")
@@ -162,9 +175,16 @@ def due_wall_clock_date(
   tz = ZoneInfo(tz_name) if valid_timezone(tz_name) else None
   if tz is None:
     raise ValueError(f"Unknown IANA timezone: {tz_name!r}")
-  local_date = moment.astimezone(tz).date()
-  occurrence = wall_clock_occurrence(local_date, zone_cron, tz_name)
-  return local_date if occurrence == moment else None
+  # A late limit under a day reaches back to at most the previous local date.
+  candidates = {
+    moment.astimezone(tz).date(),
+    (moment - late_limit).astimezone(tz).date(),
+  }
+  for local_date in sorted(candidates, reverse=True):
+    occurrence = wall_clock_occurrence(local_date, zone_cron, tz_name)
+    if occurrence is not None and timedelta(0) <= moment - occurrence <= late_limit:
+      return local_date
+  return None
 
 
 def parse_zone_declaration(init_cron_text: str) -> tuple[str, str] | None:
