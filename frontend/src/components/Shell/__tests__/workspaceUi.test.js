@@ -1167,6 +1167,8 @@ test('a selected Recent is a full-contrast title on the selected-tab fill, with 
   const row = drawerCss.match(/\n\.drawer__item \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(row, /color: var\(--drawer-row\);/, 'unselected titles sit one step below the selected title')
   assert.match(drawerCss, /--drawer-row: var\(--shell-secondary-ink\);/)
+  assert.match(drawerCss, /\.drawer__row--project-owned:hover \.drawer__item \{[^}]*color: var\(--text\);/,
+    'a hovered project-owned row brightens its title like any hovered row')
   // It is declared after the pointer hover rule with the same specificity, so
   // hovering the selected row never swaps its fill for the lighter hover.
   assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active {') > drawerCss.indexOf('.drawer__item:hover {'))

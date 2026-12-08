@@ -53,12 +53,12 @@ test('the expanded desktop drawer edge continues through its header', () => {
 
 test('drawer rows sit a step above the section-title scale at every width', () => {
   const desktop = drawerCss.slice(drawerCss.indexOf("/* Desktop's collapsed rail"))
-  assert.match(ruleBody(drawerCss, '.drawer__item'), /font-size: var\(--drawer-nav-size\);/)
-  // Occurrence 0 is the shared .drawer-close-shield, .drawer placement rule.
-  assert.equal(px(ruleBody(drawerCss, '.drawer', 1), '--drawer-nav-size'), 15)
-  assert.equal(px(ruleBody(desktop, '.drawer'), '--drawer-nav-size'), 16)
+  assert.equal(px(ruleBody(drawerCss, '.drawer__item'), 'font-size'), 15)
   assert.equal(px(ruleBody(drawerCss, '.drawer__label'), 'font-size'), 13)
   assert.equal(px(ruleBody(desktop, '.drawer__label'), 'font-size'), 13)
+  assert.match(ruleBody(drawerCss, '.drawer__label'), /color: var\(--drawer-heading\);/)
+  assert.match(ruleBody(drawerCss, '.drawer__section-count'), /color: var\(--drawer-heading\);/,
+    'the Pinned count follows its heading ink')
 })
 
 test('now-playing actions keep full touch targets', () => {
