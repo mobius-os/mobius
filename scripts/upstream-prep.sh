@@ -66,11 +66,14 @@ if [ -n "$from" ] && [ "$mode" != "paths" ]; then
   err "--from applies only with --paths"
   exit 2
 fi
+# Every later use (git -C, cp, the cleanup) must agree on one directory.
+case "$dest" in /*|"") ;; *) dest="$PWD/$dest" ;; esac
 
 if [ -z "$remote" ]; then
   if git -C "$ROOT" remote get-url upstream >/dev/null 2>&1; then remote=upstream; else remote=origin; fi
 fi
-remote_url="$(git -C "$ROOT" remote get-url "$remote" 2>/dev/null)" || { err "no remote named $remote"; exit 2; }
+# The configured URL, not its insteadOf expansion.
+remote_url="$(git -C "$ROOT" config --get "remote.$remote.url")" || { err "no remote named $remote"; exit 2; }
 
 # Resolve everything before any side effect, so a typo creates nothing.
 commits=()
@@ -131,10 +134,12 @@ if [ "$mode" = "commits" ]; then
     # A commit whose change upstream already has becomes empty; keep it so the
     # empty result below reports "nothing to prepare" rather than a conflict.
     if ! git -C "$dest" cherry-pick --keep-redundant-commits "$sha" >/dev/null 2>&1; then
-      conflicts="$(git -C "$dest" diff --name-only --diff-filter=U)"
+      conflicts="$(git -C "$dest" -c core.quotePath=false diff --name-only --diff-filter=U)"
       git -C "$dest" cherry-pick --abort >/dev/null 2>&1
       err "$(git -C "$ROOT" log -1 --format='%h %s' "$sha") does not apply to $remote/$base (${base_sha:0:12})."
-      [ -n "$conflicts" ] && printf '    conflicts: %s\n' $conflicts >&2
+      while IFS= read -r f; do
+        [ -n "$f" ] && printf '    conflicts: %s\n' "$f" >&2
+      done <<< "$conflicts"
       err "the change depends on local history or overlaps newer upstream work; nothing was kept"
       exit 1
     fi
@@ -168,7 +173,7 @@ else
   fi
 fi
 
-mapfile -t changed < <(git -C "$dest" diff --name-only "$base_sha" HEAD)
+mapfile -t changed < <(git -C "$dest" -c core.quotePath=false diff --name-only "$base_sha" HEAD)
 if [ "${#changed[@]}" -eq 0 ]; then
   info "nothing to prepare: $remote/$base (${base_sha:0:12}) already has this change"
   exit 3
@@ -191,12 +196,14 @@ for f in "${changed[@]}"; do
   done
 done
 # Name only the file: never echo a credential, even partly.
-secret_scan="$(git -C "$dest" diff -U0 "$base_sha" HEAD | python3 -I -c '
+secret_scan="$(git -C "$dest" -c core.quotePath=false diff -U0 "$base_sha" HEAD | python3 -I -c '
 import re, sys
 pattern, path, found = re.compile(sys.argv[1]), None, []
 for line in sys.stdin:
   if line.startswith("+++ "):
-    path = line[6:].rstrip("\n") if line.startswith("+++ b/") else None
+    # Git still quotes a name with quotes or control characters.
+    name = line[4:].rstrip("\n")
+    path = name[2:] if name.startswith("b/") else name[3:-1] if name.startswith("\"b/") else None
   elif line.startswith("+") and path and pattern.search(line) and path not in found:
     found.append(path)
 print("\n".join(found))
@@ -206,8 +213,15 @@ while IFS= read -r f; do
 done <<< "$secret_scan"
 
 # --- Open upstream pull requests touching the same files ----------------------
-slug="$(printf '%s' "$remote_url" | sed -E 's#^(https?://|ssh://)?([^@/]+@)?github\.com[:/]##; s#\.git$##; s#/+$##')"
-overlaps="$(gh pr list --repo "$slug" --state open --limit 200 --json number,title,url,files 2>/dev/null \
+# Only a GitHub remote is listed, by owner/name: a URL can carry credentials.
+slug=""
+if [[ "$remote_url" =~ ^(https?://|ssh://)?([^@/]+@)?github\.com[:/](.+)$ ]]; then
+  slug="${BASH_REMATCH[3]%/}"
+  slug="${slug%.git}"
+fi
+overlaps="" overlap_status=2
+if [ -n "$slug" ]; then
+  overlaps="$(gh pr list --repo "$slug" --state open --limit 200 --json number,title,url,files 2>/dev/null \
   | python3 -I -c '
 import json, sys
 changed = set(sys.argv[1:])
@@ -220,8 +234,8 @@ for pull in pulls:
   if shared:
     print("  #%s %s  %s" % (pull.get("number"), pull.get("title"), pull.get("url")))
     print("      shares: " + ", ".join(shared))
-' "${changed[@]}")"
-overlap_status=$?
+' "${changed[@]}")" && overlap_status=0 || overlap_status=1
+fi
 
 # --- Summary --------------------------------------------------------------------
 echo
@@ -230,8 +244,10 @@ echo "Commits:"
 git -C "$dest" log --format='  %h %s' "$base_sha..HEAD"
 echo "Files changed:"
 git -C "$dest" diff --stat=100 "$base_sha" HEAD | sed 's/^/ /'
-echo "Open upstream PRs touching these files ($slug):"
-if [ "$overlap_status" -ne 0 ]; then
+echo "Open upstream PRs touching these files${slug:+ ($slug)}:"
+if [ "$overlap_status" -eq 2 ]; then
+  echo "  not listed: $remote is not a GitHub remote; check its open changes before opening a PR"
+elif [ "$overlap_status" -ne 0 ]; then
   echo "  could not list them (gh unavailable, signed out or offline); check before opening a PR"
 elif [ -n "$overlaps" ]; then
   printf '%s\n' "$overlaps"

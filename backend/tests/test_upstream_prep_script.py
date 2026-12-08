@@ -46,6 +46,9 @@ def repos(tmp_path, monkeypatch):
   commit(upstream, {"feature.py": "one\n", "shared.py": "base\n", "gone.py": "old\n"}, "Initial")
   local = tmp_path / "local"
   subprocess.run(["git", "clone", "-q", str(upstream), str(local)], check=True)
+  # A GitHub-looking remote whose fetches reach the throwaway upstream.
+  git(local, "remote", "set-url", "origin", "https://github.com/up/repo.git")
+  git(local, "config", f"url.{upstream}.insteadOf", "https://github.com/up/repo.git")
   (local / "scripts").mkdir()
   for name in ("upstream-prep.sh", "check-private-paths.sh"):
     shutil.copy2(ROOT / "scripts" / name, local / "scripts" / name)
@@ -66,9 +69,9 @@ def repos(tmp_path, monkeypatch):
   return {"upstream": upstream, "local": local, "calls": calls, "dest": tmp_path / "prep" / "checkout"}
 
 
-def prep(repos, *args, env=None):
-  return subprocess.run([str(repos["local"] / "scripts" / "upstream-prep.sh"), "--dest", str(repos["dest"]), *args],
-                        capture_output=True, text=True, env={**os.environ, **(env or {})})
+def prep(repos, *args, env=None, dest=None, cwd=None):
+  return subprocess.run([str(repos["local"] / "scripts" / "upstream-prep.sh"), "--dest", str(dest or repos["dest"]), *args],
+                        capture_output=True, text=True, env={**os.environ, **(env or {})}, cwd=cwd)
 
 
 def test_only_the_named_commit_lands_on_the_fresh_upstream_tip(repos):
@@ -163,3 +166,33 @@ def test_from_ref_carries_its_file_modes(repos):
   result = prep(repos, "--from", "HEAD", "--paths", "run.sh")
   assert result.returncode == 0, result.stderr
   assert git(repos["dest"], "diff", "--summary", "HEAD~1", "HEAD") == "mode change 100755 => 100644 run.sh"
+
+
+def test_a_relative_dest_is_taken_from_the_callers_directory(repos):
+  local = repos["local"]
+  (local / "sub").mkdir()
+  (local / "feature.py").write_text("uncommitted edit\n")
+  head, branch = git(local, "rev-parse", "HEAD"), git(local, "branch", "--show-current")
+  result = prep(repos, "--paths", "feature.py", dest="prepared", cwd=local / "sub")
+  assert result.returncode == 0, result.stderr
+  dest = local / "sub" / "prepared"
+  assert (dest / "feature.py").read_text() == "uncommitted edit\n"
+  assert git(dest, "diff", "--name-only", "HEAD~1", "HEAD") == "feature.py"
+  # The invoking checkout keeps its HEAD, branch, index and edit.
+  assert git(local, "rev-parse", "HEAD") == head and git(local, "branch", "--show-current") == branch
+  assert git(local, "diff", "--cached", "--name-only") == ""
+  assert git(local, "status", "--porcelain", "--untracked-files=no") == "M feature.py"
+  git(local, "worktree", "remove", "--force", str(dest))
+
+
+def test_a_non_github_remote_is_not_listed_or_printed(repos):
+  local, token = repos["local"], "FAKE-URL-TOKEN"
+  git(local, "remote", "set-url", "origin", f"https://user:{token}@git.example/up/repo.git")
+  git(local, "config", f"url.{repos['upstream']}.insteadOf", "https://user:" + token + "@git.example/up/repo.git")
+  wanted = commit(local, {"feature.py": "two\n"}, "Improve the feature")
+  result = prep(repos, wanted)
+  assert result.returncode == 0, result.stderr
+  assert "not a GitHub remote" in result.stdout
+  assert token not in result.stdout + result.stderr
+  assert not repos["calls"].exists()
+
