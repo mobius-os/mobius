@@ -74,6 +74,8 @@ def moving_base(monkeypatch, live, *, status="ahead", base_files=None, pr_files=
       return {"base": {"ref": ITEM["base_ref"]}, "head": {"sha": SHA}}
     return {"id": 42}
   monkeypatch.setattr(domain, "read", read)
+  # The PR's file list goes through the repair module's paginated reader.
+  monkeypatch.setattr(repairs, "_read", read)
   return state
 
 

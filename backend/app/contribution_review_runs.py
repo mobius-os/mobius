@@ -1127,23 +1127,10 @@ def base_advance_review_context(gh, cwd, target, live, compare, previous) -> dic
 
 def pull_files(gh, cwd, target) -> set[str] | None:
   """The PR's changed paths (both sides of a rename), or None when GitHub cannot say."""
-  files: set[str] = set()
   try:
-    for page in range(1, 11):
-      batch = read(gh, cwd, f"repos/{target['repo']}/pulls/{target['number']}/files?per_page=100&page={page}")
-      if not isinstance(batch, list):
-        return None
-      for item in batch:
-        if not isinstance(item, dict) or not isinstance(item.get("filename"), str):
-          return None
-        files.add(item["filename"])
-        if isinstance(item.get("previous_filename"), str):
-          files.add(item["previous_filename"])
-      if len(batch) < 100:
-        return files
+    return set(repair_file_scope(gh, cwd, target))
   except _CONTEXT_READ_ERRORS:
     return None
-  return None
 
 
 def require_independent_clear(row, target, body):
