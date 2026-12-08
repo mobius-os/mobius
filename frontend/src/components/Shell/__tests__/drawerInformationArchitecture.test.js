@@ -383,6 +383,88 @@ test('stale captured mouse pan releases capture and watch, suppresses click, the
   assert.equal(detached, 2)
 })
 
+test('mounted Apps row owns a cancelled non-pannable drag until release, but not the next click', async t => {
+  const shimPath = fileURLToPath(new URL('../../ChatView/hooks/__tests__/react-hook-shim.mjs', import.meta.url))
+  const vite = await createSsrRenderServer({ plugins: [{
+    name: 'apps-row-cancel-hooks', enforce: 'pre',
+    transform(code, id) {
+      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx')) {
+        return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+      }
+    },
+  }] })
+  t.after(() => vite.close())
+  const { renderHook } = await vite.ssrLoadModule(shimPath)
+  const { default: DrawerAppsStrip } = await vite.ssrLoadModule('/src/components/Drawer/DrawerAppsStrip.jsx')
+  const listeners = new Map()
+  let hook
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    addEventListener(type, cb) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(cb) },
+    removeEventListener(type, cb) { listeners.get(type)?.delete(cb) },
+  } })
+  t.after(() => {
+    hook?.unmount()
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else delete globalThis.window
+  })
+  const originalCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame')
+  const originalRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame')
+  globalThis.cancelAnimationFrame = () => {}
+  globalThis.requestAnimationFrame = () => 1
+  t.after(() => {
+    if (originalCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', originalCancelRaf)
+    else delete globalThis.cancelAnimationFrame
+    if (originalRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', originalRaf)
+    else delete globalThis.requestAnimationFrame
+  })
+  let releaseKind = null
+  hook = renderHook(() => DrawerAppsStrip({
+    apps: [{ id: 1, name: 'One' }], ownerInputSet: new Set(), streamingSet: new Set(), newAppSet: new Set(),
+    onApp() {}, suppressReleaseClick(type) { releaseKind = type },
+  }))
+  const rowElement = hook.result.current.props.children.find(child => child?.type === 'ul')
+  const row = { scrollLeft: 0, scrollWidth: 200, clientWidth: 200, setPointerCapture() {} }
+  rowElement.props.ref.current = row
+  const event = (type, x, id = 4) => ({
+    type, pointerType: 'mouse', pointerId: id, button: 0, buttons: type === 'pointerup' ? 0 : 1,
+    clientX: x, clientY: 0, target: { closest: () => null },
+  })
+  for (const [width, left, x] of [[200, 0, 88], [400, 200, 88]]) {
+    row.scrollWidth = width
+    row.scrollLeft = left
+    releaseKind = null
+    rowElement.props.onPointerDown(event('pointerdown', 100))
+    rowElement.props.onPointerMove(event('pointermove', x))
+    assert.equal(row.scrollLeft, left, 'non-pannable drag does not scroll')
+    assert.equal(listeners.get('pointerup')?.size, 1, 'release watch stays owned')
+    assert.equal(releaseKind, null, 'guard arms only at release')
+    rowElement.props.onPointerUp(event('pointerup', x))
+    assert.equal(releaseKind, 'mouse', 'the drag release click is suppressed')
+    assert.equal(listeners.get('pointerup')?.size, 0)
+    releaseKind = null // drawer clears the guard on the next pointerdown
+    rowElement.props.onPointerDown(event('pointerdown', 100, 5))
+    rowElement.props.onPointerUp(event('pointerup', 100, 5))
+    assert.equal(releaseKind, null, 'next ordinary click is not suppressed')
+  }
+  row.scrollWidth = 400
+  row.scrollLeft = 0
+  rowElement.props.onPointerDown(event('pointerdown', 100, 8))
+  rowElement.props.onPointerMove(event('pointermove', 88, 8))
+  assert.equal(row.scrollLeft, 12, 'at the left edge, an inward drag still pans')
+  rowElement.props.onPointerUp(event('pointerup', 88, 8))
+  // An outside pointerup has no click; the drawer's next down clears its guard.
+  row.scrollWidth = 200
+  rowElement.props.onPointerDown(event('pointerdown', 100, 6))
+  rowElement.props.onPointerMove(event('pointermove', 88, 6))
+  for (const cb of [...listeners.get('pointerup')]) cb(event('pointerup', 88, 6))
+  assert.equal(releaseKind, 'mouse')
+  releaseKind = null
+  rowElement.props.onPointerDown(event('pointerdown', 100, 7))
+  rowElement.props.onPointerUp(event('pointerup', 100, 7))
+  assert.equal(releaseKind, null)
+})
+
 test('mounted Apps row ignores continued secondary-only motion and accepts the next mouse interaction', async t => {
   const shimPath = fileURLToPath(new URL('../../ChatView/hooks/__tests__/react-hook-shim.mjs', import.meta.url))
   const vite = await createSsrRenderServer({ plugins: [{

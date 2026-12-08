@@ -275,6 +275,10 @@ export default function DrawerAppsStrip({
     const drag = dragRef.current
     const row = rowRef.current
     if (!drag || !row || event.pointerId !== drag.id) return
+    // A sideways move past a non-pannable edge is still a drag, not a tap.
+    // Keep its release watch until pointerup so that release owns the click,
+    // even though neither the row nor the workspace owns any scrolling.
+    if (drag.cancelled) return
     // Primary can lift while secondary stays held, even after capture. Retire
     // that pan without scrolling or gliding; a possible click is still ours.
     if (mouseDragWentStale(drag, event)) {
@@ -294,7 +298,11 @@ export default function DrawerAppsStrip({
     // The shell's capture-phase move and this row must agree on the first
     // owner. A row pan remains row-owned even if the pointer later turns.
     const mouseIntent = event.pointerType === 'mouse' ? mouseRowMoveIntent(drag, dx, dy, row) : null
-    if (mouseIntent === 'workspace' || mouseIntent === 'cancel') {
+    if (mouseIntent === 'cancel') {
+      drag.cancelled = true
+      return
+    }
+    if (mouseIntent === 'workspace') {
       endRowDragSession(dragRef, detachRelease, event.pointerId)
       return
     }
@@ -330,8 +338,12 @@ export default function DrawerAppsStrip({
     const drag = endRowDragSession(dragRef, detachRelease, event.pointerId)
     const row = rowRef.current
     if (!drag) return
-    if (!drag.moving || !row) return
     if (event.type === 'pointercancel') return
+    if (drag.cancelled) {
+      suppressReleaseClick?.('mouse')
+      return
+    }
+    if (!drag.moving || !row) return
     // The lifted finger or released button must not also open the app under
     // it. The drawer owns this one-shot guard for both mouse and touch.
     if (event.pointerType === 'mouse') suppressReleaseClick?.('mouse')
