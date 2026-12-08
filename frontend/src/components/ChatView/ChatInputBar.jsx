@@ -51,10 +51,10 @@
  * ║      paths.                                                       ║
  * ║                                                                  ║
  * ║   5. ATTACH CARD CLASSIFIER (`classifyFile`) drives the badge    ║
- * ║      colour (PDF red, DOC blue, others muted). `stripExt`        ║
- * ║      removes the trailing .ext for DISPLAY ONLY — the agent      ║
- * ║      receives the full original filename via the attachment      ║
- * ║      metadata. Card is uniform 96×96 (square, matching image).   ║
+ * ║      colour (PDF red, DOC blue, others muted). The card shows    ║
+ * ║      the full filename, extension included. Full-size cards      ║
+ * ║      are 96×96 (square, matching images); compact file cards     ║
+ * ║      widen and show the name on one line instead.                ║
  * ║                                                                  ║
  * ║   6. SEND BUTTON has both onClick AND onTouchEnd; touchend       ║
  * ║      preventDefault is what makes "tap-and-go" send instantly    ║

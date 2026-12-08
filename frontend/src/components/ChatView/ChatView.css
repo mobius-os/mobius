@@ -3641,7 +3641,7 @@
    enough for six phone lines. */
 @media (min-width: 1024px) {
   .chat:not(.chat-embed *) .chat__pill--with-attach {
-    --composer-text-floor: calc(6 * 27.43px + 8px);
+    --composer-text-floor: calc(6 * 16px * 24 / 14 + 8px);
   }
 }
 /* Keep the text row's alignment independent of the attachment tray;
