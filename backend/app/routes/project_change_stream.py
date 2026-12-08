@@ -64,6 +64,11 @@ CLOSE_TOO_MANY = 4429
 _open: dict[tuple[str, str], int] = {}
 
 
+def open_stream_count() -> int:
+  """How many change-stream WebSockets are open right now, across everyone."""
+  return sum(_open.values())
+
+
 def _origin_allowed(websocket: WebSocket) -> bool:
   origin = websocket.headers.get("origin")
   if not origin:
