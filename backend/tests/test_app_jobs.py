@@ -198,7 +198,7 @@ def wall_clock_gate(monkeypatch, tmp_path):
   monkeypatch.setattr(runner, "WALL_CLOCK_STATE_DIR", state_dir)
   job = tmp_path / "memory" / "fetch.sh"
 
-  def gate(now, zone_cron="0 9 * * *", tz_name="Europe/Sarajevo"):
+  def gate(now, zone_cron="0 9 * * *", tz_name="Europe/Berlin"):
     return runner._claim_wall_clock_run(57, job, tz_name, zone_cron, now=now)
 
   gate.state_path = state_dir / "57.json"
@@ -207,7 +207,7 @@ def wall_clock_gate(monkeypatch, tmp_path):
     state_dir.mkdir(parents=True, exist_ok=True),
     gate.state_path.write_text(json.dumps({
       "app_id": 57, "job": str(job), "local_date": local_date,
-      "schema": 1, "timezone": "Europe/Sarajevo", "zone_cron": zone_cron,
+      "schema": 1, "timezone": "Europe/Berlin", "zone_cron": zone_cron,
     })),
   )
   return gate
@@ -242,7 +242,7 @@ def test_restart_that_covers_the_occurrence_minute_still_runs_the_day_once(
   # The state is a live file written before catch-up existed: it must still
   # count as "yesterday's run is done".
   wall_clock_gate.seed("2026-12-07")
-  covered = _utc(2026, 12, 8, 8, 0)  # 09:00 Sarajevo, inside the restart
+  covered = _utc(2026, 12, 8, 8, 0)  # 09:00 Berlin, inside the restart
 
   assert wall_clock_gate(covered + timedelta(minutes=20)) is True
   assert wall_clock_gate(covered + timedelta(minutes=21)) is False
@@ -283,7 +283,7 @@ def test_catch_up_after_midnight_claims_the_date_that_was_missed(
 
   assert wall_clock_gate(
     _utc(2026, 12, 9, 1, 0), "30 23 * * *",
-  ) is True  # 02:00 Sarajevo: the 23:30 run of the 8th
+  ) is True  # 02:00 Berlin: the 23:30 run of the 8th
   assert wall_clock_gate.state()["local_date"] == "2026-12-08"
   assert wall_clock_gate(
     _utc(2026, 12, 9, 22, 30), "30 23 * * *",

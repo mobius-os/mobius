@@ -119,9 +119,9 @@ def test_catch_up_limit_matches_the_automatic_update_late_start_limit():
 
 
 def test_occurrence_is_due_from_its_minute_until_the_catch_up_limit():
-  # 09:00 Sarajevo in winter (UTC+1) is 08:00 UTC.
+  # 09:00 Berlin in winter (UTC+1) is 08:00 UTC.
   due = datetime(2026, 12, 8, 8, 0, tzinfo=UTC)
-  zone = "Europe/Sarajevo"
+  zone = "Europe/Berlin"
   assert _late_due("0 9 * * *", zone, due - timedelta(minutes=1)) is None
   assert _late_due("0 9 * * *", zone, due) == date(2026, 12, 8)
   assert _late_due("0 9 * * *", zone, due + timedelta(hours=6)) == date(2026, 12, 8)
@@ -135,31 +135,31 @@ def test_occurrence_is_due_from_its_minute_until_the_catch_up_limit():
 
 
 def test_catch_up_reaches_the_previous_local_date_after_midnight():
-  # 23:30 Sarajevo (22:30 UTC) missed by a restart that ends at 02:00 local.
+  # 23:30 Berlin (22:30 UTC) missed by a restart that ends at 02:00 local.
   assert _late_due(
-    "30 23 * * *", "Europe/Sarajevo", datetime(2026, 12, 9, 1, 0, tzinfo=UTC),
+    "30 23 * * *", "Europe/Berlin", datetime(2026, 12, 9, 1, 0, tzinfo=UTC),
   ) == date(2026, 12, 8)
   assert _late_due(
-    "30 23 * * *", "Europe/Sarajevo", datetime(2026, 12, 9, 4, 30, tzinfo=UTC),
+    "30 23 * * *", "Europe/Berlin", datetime(2026, 12, 9, 4, 30, tzinfo=UTC),
   ) == date(2026, 12, 8)
   assert _late_due(
-    "30 23 * * *", "Europe/Sarajevo", datetime(2026, 12, 9, 4, 31, tzinfo=UTC),
+    "30 23 * * *", "Europe/Berlin", datetime(2026, 12, 9, 4, 31, tzinfo=UTC),
   ) is None
 
 
 def test_catch_up_does_not_run_a_day_the_weekday_schedule_skips():
-  # Monday-only 09:00 Sarajevo: Tuesday morning is inside no Monday window.
+  # Monday-only 09:00 Berlin: Tuesday morning is inside no Monday window.
   assert _late_due(
-    "0 9 * * 1", "Europe/Sarajevo", datetime(2026, 12, 8, 8, 30, tzinfo=UTC),
+    "0 9 * * 1", "Europe/Berlin", datetime(2026, 12, 8, 8, 30, tzinfo=UTC),
   ) is None
   assert _late_due(
-    "0 9 * * 1", "Europe/Sarajevo", datetime(2026, 12, 7, 8, 30, tzinfo=UTC),
+    "0 9 * * 1", "Europe/Berlin", datetime(2026, 12, 7, 8, 30, tzinfo=UTC),
   ) == date(2026, 12, 7)
 
 
 def test_catch_up_on_the_spring_forward_day_follows_the_selected_instant():
   # 02:30 does not exist on 2026-03-29; the occurrence is 03:00 CEST (01:00 UTC).
-  zone = "Europe/Sarajevo"
+  zone = "Europe/Berlin"
   assert _late_due(
     "30 2 * * *", zone, datetime(2026, 3, 29, 0, 59, tzinfo=UTC),
   ) is None
@@ -172,7 +172,7 @@ def test_catch_up_on_the_spring_forward_day_follows_the_selected_instant():
 
 
 def test_catch_up_limit_is_real_elapsed_time_across_a_dst_change():
-  zone = "Europe/Sarajevo"
+  zone = "Europe/Berlin"
   # Spring forward: 00:00 CET (23:00 UTC) to 07:00 CEST is six real hours,
   # although the wall clock moved seven.
   assert _late_due(
@@ -195,7 +195,7 @@ def test_catch_up_on_the_fall_back_day_keeps_the_first_occurrence():
   # 02:30 occurs at 00:30 UTC (CEST) and again at 01:30 UTC (CET). Both
   # instants map to the one local date; per-date state, not this function,
   # stops the second pass from running again.
-  zone = "Europe/Sarajevo"
+  zone = "Europe/Berlin"
   assert _late_due(
     "30 2 * * *", zone, datetime(2026, 10, 25, 0, 30, tzinfo=UTC),
   ) == date(2026, 10, 25)
