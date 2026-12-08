@@ -328,7 +328,8 @@ export default function DrawerAppsStrip({
     if (event.type === 'pointercancel') return
     // The lifted finger or released button must not also open the app under
     // it. The drawer owns this one-shot guard for both mouse and touch.
-    suppressReleaseClick?.(event.pointerType)
+    if (event.pointerType === 'mouse') suppressReleaseClick?.('mouse')
+    else suppressReleaseClick?.()
     // A wheel may have arrived while the pointer was down. The release takes
     // over the same animation slot rather than leaving its wheel frame alive.
     stopGlide()
