@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from starlette.requests import HTTPConnection
 
 from app import access_signal, app_consent, auth, browser_access, connect_outbound, models
-from app.agent_roles import PROJECT_CLAIM, AgentKey, confined_role_for_app
+from app.agent_roles import PROJECT_CLAIM, AgentKey, confined_role_for_chat
 from app.app_capabilities import storage_grant
 from app.browser_access import BrowserLineage
 from app.config import get_settings
@@ -206,13 +206,63 @@ def chat_embed_grant_is_latest_consumed(
   if grant is None:
     return False
   newer_consumed = db.query(models.ChatEmbedGrant.token_hash).filter(
-    models.ChatEmbedGrant.app_id == grant.app_id,
+    models.ChatEmbedGrant.app_id == grant.app_id
+    if grant.project_member_id is None
+    else models.ChatEmbedGrant.project_member_id == grant.project_member_id,
     models.ChatEmbedGrant.chat_id == grant.chat_id,
     models.ChatEmbedGrant.instance_id == grant.instance_id,
     models.ChatEmbedGrant.id > grant.id,
     models.ChatEmbedGrant.consumed_at.isnot(None),
   ).first()
   return newer_consumed is None
+
+
+def chat_embed_embedder_live(db: Session, grant: models.ChatEmbedGrant) -> bool:
+  """Whether whoever a grant names may still embed its chat: the app, still
+  installed as the same installation and owning the chat; or the project
+  member, still in the project, and the chat still
+  theirs (``participant``) or shared in their project (``reader``)."""
+  chat = db.query(models.Chat).filter(
+    models.Chat.id == grant.chat_id, models.Chat.deleted_at.is_(None),
+  ).first()
+  if chat is None:
+    return False
+  if grant.project_member_id is None:
+    app = db.query(models.App).filter(
+      models.App.id == grant.app_id, models.App.deleted_at.is_(None),
+    ).first()
+    return (
+      app is not None and app.token_nonce == grant.app_nonce
+      # The app acceptance the embed was opened under: a revoke ends it, and
+      # accepting again never revives it (``app_consent.session_valid``).
+      and app_consent.session_valid(app, grant.consent_id)
+      and chat.created_by_app_id == grant.app_id
+    )
+  from app import project_guest_chats
+  member = db.get(models.ProjectMember, grant.project_member_id)
+  project = db.get(models.Project, member.project_id) if member is not None else None
+  if (
+    member is None or member.revoked_at is not None
+    or project is None or project.deleted_at is not None
+  ):
+    return False
+  standing = project_guest_chats.readable_by(db, chat.id, member)
+  if grant.role == "participant":
+    return standing == "author" and project_guest_chats.may_write(member)
+  return standing is not None
+
+
+def _embedder_claims_match(payload: dict, grant: models.ChatEmbedGrant) -> bool:
+  """An embed token names the same app (or none, for a member's grant) as
+  the session row it points at."""
+  app_id = payload.get("app_id")
+  app_nonce = payload.get("app_nonce")
+  if grant.project_member_id is not None:
+    return app_id is None and app_nonce is None
+  return (
+    isinstance(app_id, int) and isinstance(app_nonce, str)
+    and grant.app_id == app_id and grant.app_nonce == app_nonce
+  )
 
 
 def _resolve_owner(
@@ -325,12 +375,18 @@ def resolve_media_or_header_owner(
   browser history, and Referer headers. A media token is 15 minutes, scoped
   to one chat, and only appears in URLs for that chat's own resources.
 
-  Genuine unscoped owner tokens remain broad when carried in the header. Media
+  Genuine unscoped owner tokens remain broad when carried in the header,
+  except for a project member's own chat, which they never reach. Media
   and embedded-media tokens are accepted from either transport only for their
   exact ``media_chat``. Every other scoped principal is rejected centrally.
   """
   owner, payload = _resolve_owner(token, db)
   scope = payload.get("scope")
+  if scope != "chat_embed_media" and db.get(models.ProjectGuestChat, chat_id) is not None:
+    # A project member's own chat (``project_guest_chats``): its files are
+    # reached only through that member's embedded session; to the owner, as
+    # in ``resource_access.get_active_chat_or_404``, the chat is not there.
+    raise HTTPException(status_code=404, detail="Chat not found.")
   if scope is None:
     if from_query:
       raise HTTPException(
@@ -349,37 +405,20 @@ def resolve_media_or_header_owner(
       detail="Media token is not valid for this chat.",
     )
   if scope == "chat_embed_media":
-    app_id = payload.get("app_id")
-    app_nonce = payload.get("app_nonce")
     session_id = payload.get("embed_session")
     now = now_naive_utc()
     grant = db.query(models.ChatEmbedGrant).filter(
       models.ChatEmbedGrant.session_id == session_id,
-    ).first()
-    app = db.query(models.App).filter(
-      models.App.id == app_id,
-      models.App.deleted_at.is_(None),
-    ).first() if isinstance(app_id, int) else None
-    chat = db.query(models.Chat).filter(
-      models.Chat.id == chat_id,
-      models.Chat.deleted_at.is_(None),
-    ).first()
+    ).first() if isinstance(session_id, str) else None
     if (
-      not isinstance(app_id, int)
-      or not isinstance(app_nonce, str)
-      or not isinstance(session_id, str)
-      or grant is None
+      grant is None
+      or not _embedder_claims_match(payload, grant)
       or grant.revoked_at is not None
       or grant.session_expires_at is None
       or grant.session_expires_at <= now
-      or grant.app_id != app_id
-      or grant.app_nonce != app_nonce
       or grant.chat_id != chat_id
       or grant.owner_epoch != owner.token_epoch
-      or app is None
-      or app.token_nonce != app_nonce
-      or chat is None
-      or chat.created_by_app_id != app_id
+      or not chat_embed_embedder_live(db, grant)
       or not chat_embed_grant_is_latest_consumed(db, grant)
     ):
       raise HTTPException(
@@ -566,7 +605,9 @@ def _enforce_app_scope(payload: dict, db: Session) -> models.App | None:
   if not app_consent.session_valid(app, payload.get("consent")):
     raise HTTPException(status_code=401, detail="App has not been approved.")
   key = AgentKey.from_claims(payload)
-  if key is not None and not key.matches(confined_role_for_app(app)):
+  if key is not None and not key.matches(confined_role_for_chat(
+    app, db.get(models.Chat, key.chat) if key.chat else None,
+  )):
     # A narrower role (or none) applies from the next request of a run that
     # started under a wider one, not from its next run.
     raise HTTPException(status_code=401, detail="This app's agent access has changed.")
@@ -595,9 +636,7 @@ def _enforce_chat_embed_scope(
   role = payload.get("embed_role")
   operations = payload.get("embed_ops")
   if (
-    not isinstance(app_id, int)
-    or not isinstance(app_nonce, str)
-    or not isinstance(chat_id, str)
+    not isinstance(chat_id, str)
     or not isinstance(instance_id, str)
     or not isinstance(session_id, str)
     or not isinstance(role, str)
@@ -608,37 +647,40 @@ def _enforce_chat_embed_scope(
   if request_instance_id != instance_id:
     raise HTTPException(status_code=401, detail="Chat embed instance mismatch.")
 
-  app = db.query(models.App).filter(
-    models.App.id == app_id,
-    models.App.deleted_at.is_(None),
-  ).first()
-  if app is None or app.token_nonce != app_nonce:
-    raise HTTPException(status_code=401, detail="Chat embed app is no longer valid.")
   grant = db.query(models.ChatEmbedGrant).filter(
     models.ChatEmbedGrant.session_id == session_id,
   ).first()
   now = now_naive_utc()
   if (
     grant is None
+    or not _embedder_claims_match(payload, grant)
     or grant.revoked_at is not None
     or grant.consumed_at is None
     or grant.session_expires_at is None
     or grant.session_expires_at <= now
-    or grant.app_id != app_id
-    or grant.app_nonce != app_nonce
     or grant.chat_id != chat_id
     or grant.instance_id != instance_id
     or grant.role != role
     or grant.owner_epoch != payload.get("epoch", 0)
     or frozenset(grant.operations_json or []) != frozenset(operations)
+    or grant.delegation_id != payload.get("delegation_id")
+    or grant.delegation_chat != payload.get("delegation_chat")
+    or grant.via_agent_chat != payload.get("via_agent_chat")
     or not chat_embed_grant_is_latest_consumed(db, grant)
   ):
     raise HTTPException(status_code=401, detail="Chat embed session is invalid.")
-  chat = db.query(models.Chat).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat is None or chat.created_by_app_id != app_id:
+  if grant.project_member_id is None:
+    app = db.query(models.App).filter(
+      models.App.id == app_id, models.App.deleted_at.is_(None),
+    ).first()
+    if (
+      app is None or app.token_nonce != app_nonce
+      # Like an app token, the session holds only under the acceptance it was
+      # opened with: a dormant app or a later acceptance ends it.
+      or not app_consent.session_valid(app, grant.consent_id)
+    ):
+      raise HTTPException(status_code=401, detail="Chat embed session is invalid.")
+  if not chat_embed_embedder_live(db, grant):
     raise HTTPException(status_code=403, detail="Chat embed no longer owns this chat.")
   return {
     "app_id": app_id,
@@ -648,6 +690,9 @@ def _enforce_chat_embed_scope(
     "session_id": session_id,
     "role": role,
     "operations": frozenset(operations),
+    "delegation_id": grant.delegation_id,
+    "delegation_chat": grant.delegation_chat,
+    "via_agent_chat": grant.via_agent_chat,
   }
 
 
@@ -963,8 +1008,9 @@ def get_owner_or_delegated_owner_for_app_token(
 
 def is_owner_input_principal(principal: Principal) -> bool:
   """Whether this principal represents direct human/browser owner input."""
-  if principal.scope == "chat_embed" and principal.delegation_id is None:
-    return True
+  if principal.scope == "chat_embed":
+    # An embed opened from a helper's or agent's app token keeps that lineage.
+    return principal.delegation_id is None and principal.via_agent_chat is None
   return not (
     principal.scope != "owner"
     or principal.app_id is not None
@@ -1101,6 +1147,9 @@ def get_chat_view_principal(
     embed_session_id=embed["session_id"],
     embed_role=embed["role"],
     operations=embed["operations"],
+    delegation_id=embed["delegation_id"],
+    delegation_chat=embed["delegation_chat"],
+    via_agent_chat=embed["via_agent_chat"],
     browser=BrowserLineage.from_claims(payload),
   )
 
@@ -1137,14 +1186,6 @@ def chat_embed_session_is_active(session_id: str | None) -> bool:
     grant = db.query(models.ChatEmbedGrant).filter(
       models.ChatEmbedGrant.session_id == session_id,
     ).first()
-    app = db.query(models.App).filter(
-      models.App.id == grant.app_id,
-      models.App.deleted_at.is_(None),
-    ).first() if grant is not None else None
-    chat = db.query(models.Chat).filter(
-      models.Chat.id == grant.chat_id,
-      models.Chat.deleted_at.is_(None),
-    ).first() if grant is not None else None
     owner = db.query(models.Owner).first()
     return bool(
       grant is not None
@@ -1152,10 +1193,7 @@ def chat_embed_session_is_active(session_id: str | None) -> bool:
       and grant.consumed_at is not None
       and grant.session_expires_at is not None
       and grant.session_expires_at > now_naive_utc()
-      and app is not None
-      and app.token_nonce == grant.app_nonce
-      and chat is not None
-      and chat.created_by_app_id == grant.app_id
+      and chat_embed_embedder_live(db, grant)
       and owner is not None
       and owner.token_epoch == grant.owner_epoch
       and chat_embed_grant_is_latest_consumed(db, grant)
@@ -1265,6 +1303,43 @@ def get_owner_or_app_with_manage_apps(
       "to install or uninstall apps on your behalf."
     ),
   )
+
+
+def install_reads_signed_in(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> bool:
+  """Whether this caller's app previews and installs read GitHub as the owner.
+
+  Signing in lets a manifest, its files and its clone come from a private
+  repository the owner can read, such as an app shared with them. Only the
+  owner, or an app that also holds the GitHub data grant (``github_access``,
+  as the Store does), may read those; ``manage_apps`` alone reads anonymously,
+  so the owner's private repositories answer it exactly as missing ones do.
+  Run after the route's own authorization dependency.
+  """
+  if principal.app_id is None:
+    return True
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  return bool(app is not None and app.github_access)
+
+
+def update_reads_signed_in(
+  app_id: int,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> bool:
+  """Whether an update check or preview of app ``app_id`` reads GitHub as the owner.
+
+  The same boundary as ``install_reads_signed_in``, plus an app reading its
+  own source: the owner, the app itself, or an app with ``github_access``
+  fetch signed in. An app holding only ``manage_apps`` fetches another app's
+  update anonymously, so commits in a private source the owner has not
+  installed stay out of its reach.
+  """
+  if principal.app_id is None or principal.app_id == app_id:
+    return True
+  return install_reads_signed_in(principal, db)
 
 
 def get_owner_or_app_with_manage_skills(

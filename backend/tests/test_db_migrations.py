@@ -1772,6 +1772,21 @@ def test_run_migrations_adds_read_at_and_backfills_notifications(tmp_path):
     ("n-legacy", "agent", "Old", "2026-01-02 03:04:05", "2026-01-02 03:04:05", "2026-01-02 03:04:05"),
     ("n-legacy-2", "app", "Older", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "2026-01-01 00:00:00"),
   ]
+def test_owner_block_projection_upgrades_existing_chats_idempotently(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'owner-block.db'}")
+  models.Base.metadata.create_all(eng)
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE chats DROP COLUMN owner_block_run_id"))
+    conn.execute(text("ALTER TABLE chats DROP COLUMN owner_requests_version"))
+    conn.execute(text("ALTER TABLE saved_secure_inputs DROP COLUMN settlement_json"))
+  migrations._add_owner_block_projection(eng)
+  migrations._add_owner_block_projection(eng)
+  columns = {column["name"] for column in inspect(eng).get_columns("chats")}
+  assert {"owner_block_run_id", "owner_requests_version"} <= columns
+  receipt_columns = {column["name"] for column in inspect(eng).get_columns("saved_secure_inputs")}
+  assert "settlement_json" in receipt_columns
+
+
 def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
   eng = create_engine(f"sqlite:///{tmp_path / 'migration-ledger.db'}")
   with eng.begin() as conn:
@@ -1911,7 +1926,14 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0112_project_change_base_revision",
     "0113_live_copy_columns",
     "0114_autopilot_owner_choices",
-    "0115_app_chat_list_covering_index",
+    "0115_owner_block_projection",
+    "0116_chat_embed_member_grants",
+    "0117_chat_agent_access",
+    "0118_claim_work_report",
+    "0120_seed_historical_session_links",
+    "0121_chat_unsnapshotted_prompt_index",
+    "0122_embed_delegation_lineage",
+    "0123_app_chat_list_covering_index",
   ]
   assert second == first
 
@@ -2096,7 +2118,7 @@ def test_app_chat_list_index_covers_the_list_after_fresh_and_frozen_upgrade(
   run_migrations(eng)
   migrations._add_app_chat_list_covering_index(eng)  # Idempotent on a crash retry.
 
-  assert "0115_app_chat_list_covering_index" in {
+  assert "0123_app_chat_list_covering_index" in {
     row["version"] for row in schema_migration_history(eng)
   }
   assert migrations.mapped_schema_gaps(eng) == []
@@ -2104,7 +2126,7 @@ def test_app_chat_list_index_covers_the_list_after_fresh_and_frozen_upgrade(
     plan = conn.execute(text(
       "EXPLAIN QUERY PLAN SELECT id, title, title_locked, created_by_app_id, "
       "created_at, updated_at, activity_at, has_messages, pending_question_id, "
-      "provider, agent_settings_json FROM chats "
+      "provider, agent_settings_json, agent_access FROM chats "
       "WHERE created_by_app_id = 7 AND deleted_at IS NULL"
     )).all()
   assert any("COVERING INDEX ix_chats_app_list" in row[-1] for row in plan), plan
@@ -5162,3 +5184,26 @@ def test_project_trust_upgrade_pins_imported_repositories_and_trusts_none(tmp_pa
       "SELECT id, github_repository FROM projects WHERE trusted_at IS NULL"
     )).all())
   assert rows == {"imported": "owner/app", "odd": None, "blank": None}
+
+
+def test_embed_delegation_lineage_columns_added_idempotently(tmp_path):
+  """An existing chat_embed_grants table gains the nullable agent-lineage and
+  acceptance columns; old rows read as owner-opened with no acceptance, and a
+  crash retry changes nothing."""
+  eng = create_engine(f"sqlite:///{tmp_path / 'embed-lineage.db'}")
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE chat_embed_grants (id INTEGER PRIMARY KEY, token_hash VARCHAR(64), "
+      "browser_grant_id VARCHAR(64), browser_session_id VARCHAR(64))"
+    ))
+    conn.execute(text("INSERT INTO chat_embed_grants (id, token_hash) VALUES (1, 'old')"))
+  migrations._add_embed_delegation_lineage(eng)
+  migrations._add_embed_delegation_lineage(eng)
+  columns = {c["name"] for c in inspect(eng).get_columns("chat_embed_grants")}
+  assert {"delegation_id", "delegation_chat", "via_agent_chat", "consent_id"} <= columns
+  with eng.connect() as conn:
+    row = conn.execute(text(
+      "SELECT delegation_id, delegation_chat, via_agent_chat, consent_id FROM chat_embed_grants"
+    )).one()
+  assert tuple(row) == (None, None, None, None)
+  eng.dispose()

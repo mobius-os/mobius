@@ -95,6 +95,10 @@ try {
     path.join(frontendDir, 'scripts', 'check-offline-build.mjs'),
     plan.outDir,
   ])
+  run(process.execPath, [
+    path.join(frontendDir, 'scripts', 'check-bundle-budget.mjs'),
+    plan.outDir,
+  ])
 } catch (error) {
   if (!Number.isInteger(error?.exitCode)) console.error(error)
   process.exitCode = error?.exitCode || 1

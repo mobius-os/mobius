@@ -197,6 +197,7 @@ const CONTROL_TOOLS = new Map([
   ['update_goal', 'GoalControl'],
   ['declare_wait', 'WaitControl'],
   ['cancel_wait', 'WaitControl'],
+  ['owner_input', 'AskControl'],
   ['request_question', 'AskControl'],
   ['request_approval', 'AskControl'],
   ['claim_agent_work', 'WorkClaim'],
@@ -276,6 +277,86 @@ function controlInputValue(input, key) {
   } catch { /* A provider's plain-text summary is not JSON. */ }
   const match = input.match(new RegExp(`(?:^|, )${key}=([\\s\\S]*?)(?=, [a-z_]+=|$)`))
   return match ? match[1].trim() : undefined
+}
+
+/**
+ * What an `owner_input` call asked, read from its input for the row's
+ * detail: `{ op, key, kind, prompt, context, options: [{ label,
+ * description }] }`, or null for any other tool.
+ */
+export function ownerInputAsked(tool) {
+  if (bareControlName(tool?.tool) !== 'owner_input') return null
+  const text = key => {
+    const value = controlInputValue(tool.input, key)
+    return typeof value === 'string' ? value.trim() : ''
+  }
+  let options = controlInputValue(tool.input, 'options')
+  if (typeof options === 'string') {
+    try { options = JSON.parse(options) } catch { options = [{ label: options }] }
+  }
+  return {
+    op: text('op'), key: text('key'), kind: text('kind'), prompt: text('prompt'), context: text('context'),
+    options: (Array.isArray(options) ? options : [])
+      .map(option => (typeof option === 'string' ? { label: option } : option))
+      .filter(option => typeof option?.label === 'string')
+      .map(option => ({ label: option.label, description: typeof option.description === 'string' ? option.description : '' })),
+  }
+}
+
+// What an owner_input call did, in the owner's terms: by its op and the kind
+// of request, never its op name or key. A call records one request; rows a
+// stretch groups are counted per kind (ownerInputGroupLabels).
+const OWNER_INPUT_KINDS = ['question', 'approval', 'restart', 'secret']
+const OWNER_ASKS = {
+  question: [['Asking a question', 'Asked a question'], ['Asking {n} questions', 'Asked {n} questions']],
+  approval: [['Asking for approval', 'Asked for approval'], ['Asking for {n} approvals', 'Asked for {n} approvals']],
+  restart: [['Asking for a restart', 'Asked for a restart'], ['Asking for {n} restarts', 'Asked for {n} restarts']],
+  secret: [['Asking for a secure input', 'Asked for a secure input'], ['Asking for {n} secure inputs', 'Asked for {n} secure inputs']],
+}
+const OWNER_NOUNS = {
+  question: ['a question', 'questions'],
+  approval: ['an approval request', 'approval requests'],
+  restart: ['a restart request', 'restart requests'],
+  secret: ['a secure input request', 'secure input requests'],
+}
+const OWNER_EDITS = {
+  update: ['Updating', 'Updated', ''],
+  withdraw: ['Withdrawing', 'Withdrew', ''],
+  resolve: ['Marking', 'Marked', ' answered'],
+}
+
+function ownerInputPhrase(op, kind, count, running) {
+  const k = OWNER_INPUT_KINDS.includes(kind) ? kind : 'question'
+  const tense = running ? 0 : 1
+  if (op === 'list') return running ? 'Checking open questions' : 'Checked open questions'
+  const edit = OWNER_EDITS[op]
+  if (!edit) return OWNER_ASKS[k][count > 1 ? 1 : 0][tense].replace('{n}', count)
+  const noun = count > 1 ? `${count} ${OWNER_NOUNS[k][1]}` : OWNER_NOUNS[k][0]
+  return `${edit[tense]} ${noun}${edit[2]}`
+}
+
+/** One owner_input call's row label: "Asked a question", "Asked for approval",
+ * "Withdrew a question", "Marked a question answered". */
+export function ownerInputLabel(tool) {
+  const asked = ownerInputAsked(tool)
+  return asked && ownerInputPhrase(asked.op, asked.kind, 1, tool?.status === 'running')
+}
+
+/** The labels a stretch's owner_input calls add to its summary, counted per
+ * op and kind in first-seen order: "Asked 2 questions", "Asked for approval". */
+export function ownerInputGroupLabels(tools, running) {
+  const groups = new Map()
+  for (const tool of tools) {
+    const asked = ownerInputAsked(tool)
+    if (!asked) continue
+    const kind = OWNER_INPUT_KINDS.includes(asked.kind) ? asked.kind : 'question'
+    const op = OWNER_EDITS[asked.op] || asked.op === 'list' ? asked.op : 'add'
+    const key = op === 'list' ? 'list' : `${op}:${kind}`
+    const group = groups.get(key) || { op, kind, count: 0 }
+    group.count += 1
+    groups.set(key, group)
+  }
+  return [...groups.values()].map(({ op, kind, count }) => ownerInputPhrase(op, kind, count, running))
 }
 
 function summaryValue(input, key) {
@@ -391,6 +472,8 @@ export function toolCallLabel(tool) {
   if (name === 'AppActivity') return appActivityLabel(tool)
   if (name === 'MemoryRecall') return memoryRecallLabel(tool)
   if (name === 'PeerMessage') return peerMessageLabel(tool)
+  const ownerInput = ownerInputLabel(tool)
+  if (ownerInput) return ownerInput
   const controlCall = controlCallLabel(tool)
   if (controlCall) return controlCall
   if (CATEGORY_ONLY.has(name)) {

@@ -858,7 +858,12 @@ def _goal_handoff(db: Session, physical: models.ChatRun, goal: models.ChatGoal, 
     return none
   native = native if native is not None else goal_handoffs(db, goal)
   if native.owner_input:
-    return {"kind": "owner_input", "reason": "saved_card"}
+    # The owner muted every request this Goal waits on: it still waits on
+    # the owner, but its label says so quietly ("Waiting (muted)").
+    from app.owner_input_requests import goal_waits_only_on_muted
+    muted = (native.card.kind == "owner_requests"
+             and goal_waits_only_on_muted(db, goal.chat_id, goal.id))
+    return {"kind": "owner_input", "reason": "saved_card", **({"muted": True} if muted else {})}
   if native.running:
     return {"kind": "working", "reason": None}
   if native.queued:

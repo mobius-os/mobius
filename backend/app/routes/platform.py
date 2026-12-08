@@ -10,7 +10,8 @@ and merge it with local edits, or record a conflict),
 ``POST /overlay-finish`` (the backend-owned finish of a staged resolution),
 ``POST /conflict-resolver-chat`` (owner-clicked resolver chat), and
 ``POST /restart`` (owner-confirmed self-restart through the same drained,
-supervisor-handled path as the normal Settings restart). Read failures are
+supervisor-handled path as the normal Settings restart), and
+``GET``/``PUT /auto-update`` (the owner's automatic update schedule). Read failures are
 explicit so Settings cannot mistake an unavailable update source for an
 up-to-date installation. Conflict resolution
 is a separate owner-clicked endpoint so applying an update never silently starts an agent turn.
@@ -31,12 +32,14 @@ from starlette.background import BackgroundTask
 
 from app import (
   auth, deployment_control, launcher_side, models, platform_activation,
-  platform_update,
+  platform_auto_update, platform_update,
 )
+from app.platform_auto_schedule import AutoUpdateSchedule
 from app.config import get_settings
 from app.update_chat import UpdateAgentChoice
 from app.database import SessionLocal, get_db
 from app.deps import (
+  authorize_current_owner_detached,
   get_current_owner, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control,
   reject_cross_site,
@@ -149,12 +152,15 @@ async def _owner_status(read_status, *, stall: bool = True, **kwargs) -> Platfor
 
 @router.get("/status")
 async def get_platform_status(
-  _: models.Owner = Depends(get_current_owner),
+  _: str = Depends(authorize_current_owner_detached),
 ) -> PlatformStatus:
   """Read-only update availability for Settings. Railway resolves its published
-  GHCR release identity; self-hosting remains a cheap local read. A managed
-  release lookup failure is explicit so Settings never calls an unknown release
-  current. Local Git diagnostic failures are equally explicit.
+  GHCR release identity, reusing one verified within
+  ``RECENT_RELEASE_MAX_AGE_SECONDS`` (``POST /check`` always looks it up
+  live); self-hosting remains a cheap local read. A managed release lookup
+  failure is explicit so Settings never calls an unknown release current.
+  Local Git diagnostic failures are equally explicit. Authentication releases
+  its database session before the release lookup and Git reads begin.
 
   Does NOT clear the restart flag here: a restart-needed set by an owner Apply
   must persist (the running uvicorn still has the old code) until an actual boot
@@ -162,7 +168,7 @@ async def get_platform_status(
   process the moment the on-disk tree looks reconciled."""
   try:
     if platform_activation.deployment_kind() == "railway":
-      release = await deployment_control.latest_official_release()
+      release = await deployment_control.recent_official_release()
       return await _owner_status(
         platform_update.platform_status, target_sha=release["build_sha"],
       )
@@ -185,12 +191,14 @@ async def get_platform_status(
 
 @router.post("/check", dependencies=[Depends(reject_cross_site)])
 async def check_platform_updates(
-  _: models.Owner = Depends(get_current_owner),
+  _: str = Depends(authorize_current_owner_detached),
 ) -> PlatformStatus:
   """Owner-triggered "Check for updates": fetch origin, then return the fresh
   availability. `GET /status` is fetch-free (cheap), so this is the on-demand
-  refresh. A failed check is a 503 so Settings cannot mistake stale tracking
-  data for an authoritative "No updates found" result."""
+  refresh: it always asks the account service live, which also refreshes the
+  release passive status reads reuse. A failed check is a 503 so Settings
+  cannot mistake stale tracking data for an authoritative "No updates found"
+  result."""
   try:
     if platform_activation.deployment_kind() == "railway":
       release = await deployment_control.latest_official_release()
@@ -501,6 +509,28 @@ def _restarting_response() -> JSONResponse:
     {"status": "restarting"},
     background=BackgroundTask(restart_this_worker),
   )
+
+
+@router.get("/auto-update")
+async def get_automatic_updates(
+  db: Session = Depends(get_db),
+  _: models.Owner = Depends(get_current_owner),
+) -> platform_auto_update.AutoUpdateView:
+  """The automatic update schedule, its next and last run, and chat activity
+  by hour for choosing a quiet time."""
+  return await asyncio.to_thread(platform_auto_update.view, db)
+
+
+@router.put("/auto-update", dependencies=[Depends(reject_cross_site)])
+async def save_automatic_updates(
+  schedule: AutoUpdateSchedule,
+  db: Session = Depends(get_db),
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+) -> platform_auto_update.AutoUpdateView:
+  """Save the schedule. Turning it on lets Möbius apply updates by itself, so
+  it needs the same access as Apply."""
+  await asyncio.to_thread(platform_auto_update.save_schedule, schedule)
+  return await asyncio.to_thread(platform_auto_update.view, db)
 
 
 class LauncherSideOut(BaseModel):

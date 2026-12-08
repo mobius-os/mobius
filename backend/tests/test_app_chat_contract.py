@@ -127,6 +127,7 @@ def test_scoped_app_chat_start_reuses_one_exact_first_turn(
     "chat_id": first.json()["chat_id"],
     "outcome": "reused",
     "response": None,
+    "agent_access": None,
   }
   rows = db.query(models.Chat).filter(
     models.Chat.created_by_app_id == app_id,
@@ -737,6 +738,21 @@ def test_an_app_chat_keeps_the_name_its_app_gave_it(client, owner_token, db):
     )
   }
   assert locked == {named.json()["id"]: True, unnamed.json()["id"]: False}
+
+
+def test_an_app_can_keep_a_chat_out_of_recent_chat_context(client, owner_token, db):
+  _app_id, app_token = _make_app(client, owner_token, "quiet-chat")
+  auth = {"Authorization": f"Bearer {app_token}"}
+  quiet = client.post(
+    "/api/app-chats", json={"title": "Run", "recent_context": False}, headers=auth,
+  ).json()["id"]
+  default = client.post("/api/app-chats", json={"title": "Review"}, headers=auth).json()["id"]
+
+  settings = {
+    row.id: (row.agent_settings_json or {}).get("recent_context")
+    for row in db.query(models.Chat).filter(models.Chat.id.in_([quiet, default]))
+  }
+  assert settings == {quiet: False, default: None}
 
 
 def test_app_chat_list_shows_when_a_chat_awaits_the_owner(client, owner_token, db):

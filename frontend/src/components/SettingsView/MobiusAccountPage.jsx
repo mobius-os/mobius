@@ -409,8 +409,7 @@ function ModelVisibilityRow() {
         ...current,
         mobius: { ...current.mobius, available: result.enabled === true },
       }))
-      authQueries.provider.statuses.invalidate(queryClient)
-      modelQueries.registry.invalidate(queryClient)
+      modelQueries.providersChanged(queryClient, 'mobius')
     } catch (changeError) {
       setError(changeError.message)
     } finally {
@@ -600,13 +599,16 @@ export function MobiusModelAccess({ onSignIn = null }) {
   return <ModelAccessSection account={account} onSignIn={onSignIn} />
 }
 
-/* The account page points to its own Credits page, with the balance on the row. */
-function CreditsLink({ summary, onOpen }) {
+/*
+ * The account page points to its own Credits page, with the balance on the
+ * row. Figures read like the wallet headline: "£2.25 in credits available".
+ */
+export function CreditsLink({ summary, onOpen }) {
   if (!onOpen || !showsCreditsRow(summary)) return null
   const glance = walletGlance(summary)
   const label = glance?.kind === 'balance'
-    ? `, ${glance.figure} credits available`
-    : glance?.kind === 'owed' ? `, ${glance.figure} credits owed`
+    ? `, ${glance.figure} in credits available`
+    : glance?.kind === 'owed' ? `, you owe ${glance.figure} in credits`
       : glance?.kind === 'unconnected' ? ', not connected' : ''
   return (
     <section className="settings-group" aria-labelledby="mobius-account-credits-link">
@@ -621,7 +623,7 @@ function CreditsLink({ summary, onOpen }) {
           {(glance?.kind === 'balance' || glance?.kind === 'owed') && (
             <span className={`mobius-account__balance${glance.kind === 'owed' ? ' mobius-account__balance--owed' : ''}`} aria-hidden="true">
               <span className="mobius-account__balance-figure">{glance.figure}</span>
-              <span className="mobius-account__balance-unit">{glance.kind === 'owed' ? 'credits owed' : 'credits'}</span>
+              <span className="mobius-account__balance-unit">{glance.kind === 'owed' ? 'owed in credits' : 'in credits'}</span>
             </span>
           )}
           {glance?.kind === 'unconnected' && (

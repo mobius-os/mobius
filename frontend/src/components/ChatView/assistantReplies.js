@@ -65,6 +65,20 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
   return groups
 }
 
+/** Whether a reply has shown only the turn's opening rows so far: activity
+ *  (thinking, tools, helper results) and compaction notices, and none of its
+ *  prose or any other block yet. While its turn runs, such a reply directly
+ *  below the block of open requests is drawn in the slot the asking message's
+ *  footer held (OwnerRequestsPanel.css, --owner-block-slot), so the turn's
+ *  first rows replace that footer without moving the block; its first text
+ *  ends this. A row with no blocks is read by its content, as it renders. */
+export function replyOpening(messages) {
+  return messages.some(msg => !msg.hidden) && messages.every(msg => msg.hidden || (
+    Array.isArray(msg.blocks) && msg.blocks.length
+      ? msg.blocks.every(block => isActivityBlock(block) || block?.type === 'context_compaction')
+      : !String(msg.content || '').trim()))
+}
+
 /** The selected source already paints its question; only parallel saved rows dedup it. */
 export function replyQuestionSuppression(questionKeys, activeRowIndex, rowIndex) {
   return rowIndex === activeRowIndex ? null : questionKeys

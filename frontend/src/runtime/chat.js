@@ -283,7 +283,17 @@ export function makeEmbedAuthorizationHandoff({
 // Overridable per mount via opts.bootstrapTimeoutMs (tests, unusual hosts).
 const EMBED_BOOTSTRAP_TIMEOUT_MS = 15000
 
-export function makeChat({ appId, getToken, storage }) {
+// `embedUrls` lets a host other than an app open existing chats in the same
+// embedded chat: a project member's page mints its grants from the project
+// (``routes/project_guest_chats``). Defaults to the app's own chat routes.
+const APP_EMBED_URLS = {
+  capability: chatId => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+  sessions: (chatId, instanceId) => (
+    `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`
+  ),
+}
+
+export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
   const CONTROL_TIMEOUT_MS = 20_000
   let controlSequence = 0
   const pendingControls = new Map()
@@ -406,7 +416,7 @@ export function makeChat({ appId, getToken, storage }) {
 
   async function mintEmbedCapability(chatId, instanceId) {
     const res = await appChatFetch(
-      `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+      embedUrls.capability(chatId),
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -427,7 +437,7 @@ export function makeChat({ appId, getToken, storage }) {
     if (!chatId || !instanceId) return
     try {
       await appChatFetch(
-        `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`,
+        embedUrls.sessions(chatId, instanceId),
         { method: 'DELETE' },
       )
     } catch (e) {}

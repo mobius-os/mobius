@@ -5,7 +5,7 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
 import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
-import { liveProjectChat } from '../../lib/projectChats.js'
+import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
 import ProjectThemeResource, { ProjectThemeSourceView } from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import ProjectArtifacts from './ProjectArtifacts.jsx'
@@ -75,6 +75,14 @@ export default function ProjectWorkspace({
     refetchInterval: 10_000,
   })
   const activeWorkCount = claimsQuery.data?.claims?.length || 0
+  const collaborationQuery = useQuery({
+    queryKey: ['projects', 'collaboration', project.id],
+    queryFn: async () => jsonOrThrow(
+      await api.projects.collaboration(project.id), 'Project access failed:',
+    ),
+    enabled: Boolean(chatActions?.onRemoveFromProject),
+  })
+  const projectChatActions = projectChatActionsFor(chatActions, collaborationQuery.data)
 
   useEffect(() => {
     setError('')
@@ -272,7 +280,7 @@ export default function ProjectWorkspace({
                   <ProjectChatList
                     chats={chats.map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))}
                     pinnedChatIds={pinnedChatIds}
-                    chatActions={chatActions}
+                    chatActions={projectChatActions}
                     onOpenChat={chat => onOpenChat?.(chat)}
                     onError={setError}
                   />
