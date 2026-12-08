@@ -3,14 +3,14 @@
 Only ``DATA_DIR`` is isolated per test run. On a Möbius host the real ``/data``
 is writable, so code that writes a hardcoded ``/data/...`` path (rather than one
 derived from ``settings.data_dir``) passes locally while CI, which has no
-writable ``/data``, silently degrades. This guard makes the local run behave
-like CI and names the offender.
+``/data``, fails that write or silently degrades. This guard fails it locally
+too, a little more strictly than CI, and names the offender.
 
 A Python audit hook denies write-shaped filesystem operations on ``/data`` and
-anything beneath it with ``PermissionError`` (what CI would raise), and records
-each denial so the owning test fails even when the code swallows the error.
-Subprocess writes (git, shell) are outside an in-process audit hook and remain
-unguarded.
+anything beneath it with ``PermissionError``, and records each denial so the
+owning test fails even when the code swallows the error. Subprocess writes
+(git, shell), metadata changes (chmod, utime, chown) and SQLite opening a
+database file are outside it and remain unguarded.
 
 Allowed beneath ``/data``: the checkout under test (a worktree may live there),
 the test ``DATA_DIR`` and temp dir, and bytecode caches.
@@ -27,16 +27,17 @@ DATA_ROOT = "/data"
 _WRITE_FLAGS = (
   os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 )
-# Audit events whose listed argument positions name a path being changed.
+# Audit events: (argument position of a path being changed, position of the
+# dir_fd it is relative to, or None).
 _MUTATING_EVENTS = {
-  "os.mkdir": (0,),
-  "os.remove": (0,),
-  "os.rmdir": (0,),
-  "os.rename": (0, 1),
-  "os.symlink": (1,),
-  "os.link": (1,),
-  "os.truncate": (0,),
-  "shutil.rmtree": (0,),
+  "os.mkdir": ((0, 2),),
+  "os.remove": ((0, 1),),
+  "os.rmdir": ((0, 1),),
+  "os.rename": ((0, 2), (1, 3)),
+  "os.symlink": ((1, 2),),
+  "os.link": ((1, 3),),
+  "os.truncate": ((0, None),),
+  "shutil.rmtree": ((0, 1),),
 }
 
 _state = threading.local()
@@ -52,11 +53,11 @@ def _literal_data_path(value) -> str | None:
     if isinstance(value, bytes):
       value = os.fsdecode(value)
   if not isinstance(value, str):
-    return None  # file descriptors and dir_fd-relative calls
+    return None  # a file descriptor
   path = os.path.abspath(value)
   if path != DATA_ROOT and not path.startswith(DATA_ROOT + "/"):
     return None
-  if "/__pycache__/" in path:
+  if "__pycache__" in path.split("/"):
     return None
   for root in _allowed_roots:
     if path == root or path.startswith(root + "/"):
@@ -78,7 +79,16 @@ def _hook(event: str, args: tuple) -> None:
     positions = _MUTATING_EVENTS.get(event)
     if positions is None:
       return
-    targets = tuple(args[i] for i in positions if i < len(args))
+    # A relative name under a dir_fd resolves against that directory, which
+    # the hook cannot see; only absolute names are checked there.
+    targets = tuple(
+      args[path_at] for path_at, dir_fd_at in positions
+      if path_at < len(args) and not (
+        dir_fd_at is not None and dir_fd_at < len(args)
+        and args[dir_fd_at] is not None
+        and not os.path.isabs(os.fsdecode(os.fspath(args[path_at])))
+      )
+    )
   _state.inside = True
   try:
     for target in targets:
