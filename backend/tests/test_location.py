@@ -309,29 +309,24 @@ def _guest_bearers(client, auth, db):
   return {who: {"Authorization": f"Bearer {token}"} for who, token in bearers.items()}
 
 
-@pytest.mark.parametrize("relaxed", [False, True], ids=["upstream", "guest-full-access"])
-def test_a_guest_and_work_it_started_never_reach_the_owners_location(
-  client, auth, db, monkeypatch, relaxed,
-):
+_LOCATION_REQUESTS = (
+  ("POST", "/api/location/batch", {"positions": [_pos(1_700_000_050_000, lat=1.0)]}),
+  ("GET", "/api/location/positions", None),
+  ("DELETE", "/api/location/positions", None),
+  ("GET", "/api/location/tracking", None),
+  ("PUT", "/api/location/tracking",
+   {"device_id": "phone-a", "enabled": False, "options": {}, "reported_at": 2_000}),
+)
+
+
+def test_a_guest_and_work_it_started_never_reach_the_owners_location(client, auth, db):
   from app import deps, models
 
   client.post("/api/location/batch", headers=auth, json={"positions": [_pos(1_700_000_000_000)]})
   assert _report(client, auth, "phone-a", True, 1_000).status_code == 200
   bearers = _guest_bearers(client, auth, db)
-  if relaxed:
-    # Per-person access that lifts installation controls for a guest still
-    # never lends them the owner's phone.
-    monkeypatch.setattr(deps, "is_installation_owner_control", lambda p: p.delegation_id is None)
-  requests = (
-    ("POST", "/api/location/batch", {"positions": [_pos(1_700_000_050_000, lat=1.0)]}),
-    ("GET", "/api/location/positions", None),
-    ("DELETE", "/api/location/positions", None),
-    ("GET", "/api/location/tracking", None),
-    ("PUT", "/api/location/tracking",
-     {"device_id": "phone-a", "enabled": False, "options": {}, "reported_at": 2_000}),
-  )
   for who, headers in bearers.items():
-    for method, path, body in requests:
+    for method, path, body in _LOCATION_REQUESTS:
       response = client.request(method, path, headers=headers, json=body)
       if who == "guest_app" and method in ("POST", "PUT", "DELETE"):
         # An app never writes location; the owner-only gate refuses it first.
@@ -348,3 +343,30 @@ def test_a_guest_and_work_it_started_never_reach_the_owners_location(
   granted = _app_headers(client, auth, history_read=True)
   assert client.get("/api/location/positions", headers=granted).json()["count"] == 1
   assert client.get("/api/location/tracking", headers=granted).status_code == 200
+
+
+
+def test_full_access_never_lends_a_guest_the_owners_location(client, auth, db, monkeypatch):
+  """Full access lifts installation controls for one account guest, never the
+  owner's own phone trail."""
+  from app import browser_access as access, deps, models
+  from app.config import get_settings
+  from tests.test_browser_access_routes import account_guest
+
+  monkeypatch.setattr(get_settings(), "frontend_origin", "https://shared.example")
+  client.post("/api/location/batch", headers=auth, json={"positions": [_pos(1_700_000_000_000)]})
+  assert _report(client, auth, "phone-a", True, 1_000).status_code == 200
+  grant_id, bearer = account_guest("alice")
+  grant = db.get(access.BrowserAccessGrant, grant_id)
+  grant.full_access = True
+  db.commit()
+  session = db.query(access.BrowserAccessSession).filter_by(grant_id=grant_id).one()
+  owner = db.query(models.Owner).one()
+  assert access.has_full_access(db, access.BrowserLineage(grant_id, session.id), owner.id)
+  headers = {"Authorization": f"Bearer {bearer}"}
+  for method, path, body in _LOCATION_REQUESTS:
+    response = client.request(method, path, headers=headers, json=body)
+    assert response.status_code == 403, (method, path, response.text)
+    assert response.json()["detail"] == deps.LOCATION_OWNER_ONLY, (method, path)
+  db.expire_all()
+  assert [p.device_timestamp_ms for p in db.query(models.LocationPosition)] == [1_700_000_000_000]

@@ -10,7 +10,8 @@ idempotent on ``(owner, device, device-fix timestamp)`` and the endpoint returns
 Writes take the owner session only; reads also accept an app that declares
 ``permissions.location_history_read``. The trail is the installation owner's
 own device data, so a shared-browser guest, and any app, service or agent
-working for one, is refused on every route (deps.get_location_owner).
+working for one, is refused on every route (deps.get_location_owner for
+writes, deps.get_owner_or_app_with_location_history_read for reads).
 
 Endpoints:
   POST /api/location/batch       store a batch of positions
