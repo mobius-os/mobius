@@ -271,6 +271,19 @@ def test_codex_control_merges_without_mutating_remote_connector_snapshot():
   ) is None
 
 
+def test_codex_waits_for_the_control_server_so_listed_controls_are_callable():
+  """Without `required`, Codex ran a resumed turn's first code-mode exec before
+  this server listed its tools, so `tools.mcp__mobius_control__*` was not a
+  function (reproduced on Codex 0.167.2 with a slow tools/list). Connectors
+  stay optional: an unreachable remote must not block the turn."""
+  plan = SimpleNamespace(codex_config={"mcp_servers": {"search": {"url": "https://mcp.example/mcp"}}})
+
+  servers = platform_tools.codex_turn_mcp_config(plan, control_enabled=True)["mcp_servers"]
+
+  assert servers[platform_tools.CONTROL_SERVER_NAME]["required"] is True
+  assert "required" not in servers["search"]
+
+
 def test_isolated_owner_control_omits_peer_messaging_tools(monkeypatch):
   expected = platform_tools.OWNER_CONTROL_TOOL_NAMES
   assert platform_tools.expected_control_tool_names(

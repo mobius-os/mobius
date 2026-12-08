@@ -223,6 +223,14 @@ def codex_turn_mcp_config(
       # out of thread configuration and process arguments.
       "env_vars": list(CONTROL_ENV_VARS),
       "startup_timeout_sec": 30,
+      # Codex otherwise starts a turn without waiting for this server, and a
+      # code-mode `exec` run before it answers tools/list finds no Möbius
+      # controls (`tools.mcp__mobius_control__* is not a function`). That
+      # window is widest on the runs a restart resumes together. Required
+      # makes thread start wait for the listing, and fail with Codex's
+      # "required MCP servers failed to initialize" rather than silently
+      # running without controls when it never comes.
+      "required": True,
       # Codex otherwise abandons any MCP call after 60 seconds; installed-app
       # tools may legitimately run for minutes (app_tools.TOOL_TIMEOUT_SECONDS).
       "tool_timeout_sec": CONTROL_TOOL_TIMEOUT_SECONDS,

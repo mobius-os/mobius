@@ -1492,3 +1492,99 @@ async def test_hosted_claude_script_question_stops_only_at_its_own_successful_re
   else:
     assert output == {}
   assert stopped == []
+
+
+# ------------------------------------------------- reported failure cause
+
+
+def test_a_dispatch_that_never_starts_reports_claudes_reason_scrubbed(tmp_path):
+  """A bare "could not start" left the parent unable to judge a retry: the
+  dispatcher's own last reply reaches the result, with secrets scrubbed."""
+  host = _claude_host(tmp_path)
+  secret = "sk-ant-" + "a" * 40
+
+  class _OverloadedDispatcher:
+    async def query(self, line):
+      host.dispatcher_last = f"server_error: API Error: 529 Overloaded key={secret}"
+      from claude_agent_sdk.types import UserMessage
+      host._on_dispatcher_user_message(UserMessage(content=line, origin=None))
+      host._dispatcher_replied()
+
+  host._client = _OverloadedDispatcher()
+  turn = _turn(tmp_path)
+  asyncio.run(host.run_turn(turn))
+
+  assert turn.dispatch_error == "not_called"
+  assert "No work was launched" in turn.summary
+  assert "Claude reported: server_error: API Error: 529 Overloaded" in turn.summary
+  assert secret not in turn.summary
+
+
+def test_a_failed_dispatch_never_reports_a_previous_requests_reply(tmp_path):
+  host = _claude_host(tmp_path)
+  host.dispatcher_last = "a sibling helper's earlier reply"
+
+  class _SilentDispatcher:
+    async def query(self, line):
+      from claude_agent_sdk.types import UserMessage
+      host._on_dispatcher_user_message(UserMessage(content=line, origin=None))
+      host._dispatcher_replied()
+
+  host._client = _SilentDispatcher()
+  turn = _turn(tmp_path)
+  asyncio.run(host.run_turn(turn))
+
+  assert turn.dispatch_error == "not_called"
+  assert "Claude reported" not in turn.summary
+
+
+def test_a_host_that_dies_reports_the_tail_of_its_stderr(tmp_path):
+  host = _claude_host(tmp_path)
+  host.stderr_tail = ["noise " * 200, "Error: ENOSPC: no space left on device"]
+  turn = _turn(tmp_path)
+  host._turn_by_dispatch = {"d1": turn}
+  host._fail_open_turns()
+
+  assert turn.summary.startswith("The helper host stopped unexpectedly.")
+  assert turn.summary.endswith("ENOSPC: no space left on device")
+  assert len(turn.summary) < 600
+
+
+def test_a_helper_host_that_cannot_start_returns_claudes_reason(tmp_path, monkeypatch):
+  """A start failure used to escape as a bare exception with no stderr."""
+  import claude_agent_sdk
+  from contextlib import asynccontextmanager
+  from app import process_groups
+
+  class _FailingClient:
+    def __init__(self, options):
+      self.host = options
+
+    async def connect(self):
+      self.host.stderr_tail.append("Error: Invalid API key · Please run /login")
+      raise RuntimeError("Command failed with exit code 1")
+
+  @asynccontextmanager
+  async def lease(_key, factory):
+    host = factory()
+    await host.start()
+    yield host
+
+  monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", _FailingClient)
+  monkeypatch.setattr(
+    claude_host, "_host_options", lambda **_kw: lambda host, _resume, _stack: host,
+  )
+  monkeypatch.setattr(helper_hosts.MANAGER, "lease", lease)
+  monkeypatch.setattr(process_groups, "terminate_run_processes", lambda *a, **k: 0)
+
+  result = asyncio.run(claude_host.run_claude_host_turn(
+    user_message="task", session_id=None,
+    base_env={"CHAT_ID": "child", "TMPDIR": str(tmp_path)},
+    chat_id="child", skill_text="helper", bc=None, agent_settings=None,
+    skills_enabled=False, run_policy=None, connector_plan=None,
+    helper_host_key=_key(), data_dir=str(tmp_path),
+  ))
+
+  assert result["error"].startswith("The helper host could not start this helper.")
+  assert "exit code 1" in result["error"]
+  assert "Invalid API key" in result["error"]
