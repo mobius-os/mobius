@@ -164,3 +164,16 @@ def test_late_result_cannot_replace_another_or_settled_receipt(monkeypatch, save
   monkeypatch.setattr(actions.reviews, 'save_effect_outcome', save)
   actions._persist_public_result(None, row, 'item', MARKER, public.DispatchResult.confirmed({'id': 123}))
   assert row.outcomes_json['item'] == {'state': 'needs_you', 'public_review': saved}
+
+
+def test_late_answer_replaces_an_observers_unconfirmed_summary(monkeypatch):
+  saved = {'state': 'unknown', 'marker': MARKER,
+           'summary': 'The exact public review is not confirmed; no write was repeated.'}
+  row = SimpleNamespace(outcomes_json={'item': {'state': 'needs_you', 'public_review': saved}})
+  def save(_db, _row, key, build):
+    value = build(row.outcomes_json[key])
+    if value is not None:
+      row.outcomes_json[key] = value
+  monkeypatch.setattr(actions.reviews, 'save_effect_outcome', save)
+  actions._persist_public_result(None, row, 'item', MARKER, public.DispatchResult.confirmed({'id': 123}))
+  assert row.outcomes_json['item']['public_review'] == {'marker': MARKER, 'state': 'posted', 'id': 123}

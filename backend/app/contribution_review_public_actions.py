@@ -138,6 +138,8 @@ def _persist_public_result(db, row, item_key, marker, result):
     saved = current.get("public_review") or {}
     if saved.get("marker") != marker or saved.get("state") not in {"posting", "unknown"}:
       return None
-    return {**current, "public_review": {**saved, **_receipt(marker, result)}}
+    # The answer replaces the receipt whole: an observer may have saved a
+    # "not confirmed" summary meanwhile, which a confirmed answer must not keep.
+    return {**current, "public_review": _receipt(marker, result)}
   reviews.save_effect_outcome(db, row, item_key, apply)
 
