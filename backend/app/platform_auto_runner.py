@@ -189,13 +189,10 @@ async def _finish_prepared(
 ) -> RunResult:
   """An update already prepared (by an update agent, or before a postponed
   restart) is finished instead of skipped: its restart when quiet, or its
-  container replacement when the owner chose automatic (otherwise the owner
-  finishes it from Settings)."""
+  container replacement."""
   target = unfinished["target_sha"]
   if unfinished["action"] == "restart":
     return RunResult(None, pending=pending_step("restart", target, chat_id))
-  if schedule.container == "ask":
-    return RunResult("container_ready", target, chat_id)
   release, digest = await _release_target()
   preview = await asyncio.to_thread(
     platform_update.platform_update_preview, target_sha=release or target, image_digest=digest,
@@ -222,15 +219,13 @@ async def _after_apply(session_factory, schedule, plan: dict, result: dict) -> R
 
 async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) -> RunResult:
   """Overlapping local changes: an update agent merges them on a frozen copy,
-  exactly as Fix with an agent does, or the run stops for the owner."""
+  exactly as Fix with an agent does, on the background agent."""
   target = plan["target_sha"]
-  if schedule.on_conflict == "stop":
-    return RunResult("stopped_overlap", target)
   if park:
     await asyncio.to_thread(platform_update.park_update_for_agent, **plan)
   with session_factory() as db:
     chat = await platform_update.create_platform_conflict_resolver_chat(
-      db, agent=schedule.agent, automatic=True,
+      db, agent=None, automatic=True,
     )
   chat_id = chat["chat_id"]
   return RunResult("agent_fixing", target, chat_id, pending=pending_step("agent", target, chat_id))
@@ -239,11 +234,9 @@ async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) ->
 async def _hand_container(
   session_factory, schedule, plan: dict, chat_id: str | None = None,
 ) -> RunResult:
-  """A new container is needed. By default the update waits for the owner's
-  review: nothing is prepared, so Settings offers Review update."""
+  """A new container is needed: replace it. A server that cannot do that
+  leaves the update waiting for the owner's review."""
   target = plan["target_sha"]
-  if schedule.container == "ask":
-    return RunResult("needs_review", target, chat_id)
   try:
     with session_factory() as db:
       owner = db.query(models.Owner).first()
@@ -326,7 +319,7 @@ async def _await_quiet(session_factory, schedule, pending: PendingStep, status: 
     return _ended(pending, status)
   with session_factory() as db:
     busy = bool(running_chat_ids(db))
-  if schedule.restart == "when_idle" and busy:
+  if busy:
     if now() - parse_time(pending["since"]) > QUIET_RESTART_WAIT:
       return RunResult("restart_postponed", target, chat_id)
     return RunResult(None, pending=pending)
@@ -339,7 +332,7 @@ async def _await_quiet(session_factory, schedule, pending: PendingStep, status: 
 
 async def _await_agent(session_factory, schedule, pending: PendingStep, status: dict) -> RunResult:
   """The agent prepares the update; this run then finishes it: a restart when
-  quiet, or the container replacement the owner chose to leave automatic."""
+  quiet, or the container replacement."""
   target, chat_id = pending["target_sha"], pending["chat_id"]
   unfinished = status["unfinished_update"]
   if unfinished and unfinished["stage"] == "finish":

@@ -507,24 +507,21 @@ def _restarting_response() -> JSONResponse:
 
 @router.get("/auto-update")
 async def get_automatic_updates(
-  db: Session = Depends(get_db),
   _: models.Owner = Depends(get_current_owner),
 ) -> platform_auto_update.AutoUpdateView:
-  """The automatic update schedule, its next and last run, and chat activity
-  by hour for choosing a quiet time."""
-  return await asyncio.to_thread(platform_auto_update.view, db)
+  """The automatic update schedule, and its next and last run."""
+  return await asyncio.to_thread(platform_auto_update.view)
 
 
 @router.put("/auto-update", dependencies=[Depends(reject_cross_site)])
 async def save_automatic_updates(
   schedule: AutoUpdateSchedule,
-  db: Session = Depends(get_db),
   _: models.Owner = Depends(get_current_owner_for_full_access_control),
 ) -> platform_auto_update.AutoUpdateView:
   """Save the schedule. Turning it on lets Möbius apply updates by itself, so
   it needs the same access as Apply."""
   await asyncio.to_thread(platform_auto_update.save_schedule, schedule)
-  return await asyncio.to_thread(platform_auto_update.view, db)
+  return await asyncio.to_thread(platform_auto_update.view)
 
 
 class LauncherSideOut(BaseModel):

@@ -1,4 +1,4 @@
-/** The folded Automatic updates row at the bottom of the Updates card: its rule, next and last run, and the choices. */
+/** The folded Automatic updates row at the bottom of the Updates card: its rule, next and last run, and the schedule. */
 import { useState } from 'react'
 import { ChevronDown, Clock } from '@openai/apps-sdk-ui/components/Icon'
 import { lastRunSummary, runTimeLabel, scheduleRule } from '../../lib/platformAutoUpdate.js'
@@ -25,7 +25,7 @@ function Summary({ view, error }) {
   )
 }
 
-export default function AutomaticUpdatesRow({ active, chooseAgent }) {
+export default function AutomaticUpdatesRow({ active }) {
   const [open, setOpen] = useState(false)
   const { view, error, savedAt, save } = useAutomaticUpdates({ active })
   const next = view?.schedule.enabled && view.next_run ? ` Next run: ${runTimeLabel(view.next_run, view.schedule.timezone)}.` : ''
@@ -41,7 +41,7 @@ export default function AutomaticUpdatesRow({ active, chooseAgent }) {
         <span className="auto-update__chevron" aria-hidden="true"><ChevronDown className="settings-item__chevron" width={18} height={18} /></span>
       </button>
       {open && view && <section className="settings-item-panel auto-update__panel" id="auto-update-panel" aria-label="Automatic updates">
-        <AutomaticUpdatesForm view={view} save={save} chooseAgent={chooseAgent} />
+        <AutomaticUpdatesForm view={view} save={save} />
         <p className="auto-update__saved" role="status">{error
           || (savedAt ? `Saved.${view.schedule.enabled ? next : ' Automatic updates are off.'}` : '')}</p>
       </section>}

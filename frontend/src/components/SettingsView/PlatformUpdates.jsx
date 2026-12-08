@@ -18,7 +18,7 @@ const RESTART_CONFIRM_MIN_MS = 500
 export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
-  const automatic = <AutomaticUpdatesRow active={active} chooseAgent={chooseAgent} />
+  const automatic = <AutomaticUpdatesRow active={active} />
   return <><PlatformUpdatesView update={update} onOpenChat={onOpenChat} inertBoundaryRef={inertBoundaryRef} automatic={automatic} />{agentPicker}</>
 }
 

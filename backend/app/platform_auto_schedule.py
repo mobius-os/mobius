@@ -15,7 +15,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.update_chat import UpdateAgentChoice
 
 # A run missed while the server was down still runs if the server returns
 # within this window; later than that, the next scheduled time is kept, so an
@@ -26,10 +25,15 @@ _SEARCH_DAYS = 62
 
 
 class AutoUpdateSchedule(BaseModel):
-  """The owner's saved choices. Off by default: updating stays the owner's
-  decision until they turn it on."""
+  """The owner's saved choices: when to run. Off by default: updating stays
+  the owner's decision until they turn it on. What a run does on overlap, restart
+  and container is fixed: an agent (the background agent) merges overlaps, the
+  restart waits until no chat is working, and container updates run too.
 
-  model_config = ConfigDict(extra="forbid")
+  Earlier versions also saved choices for those three and a chosen agent;
+  they are ignored when read, so a saved schedule stays on."""
+
+  model_config = ConfigDict(extra="ignore")
 
   enabled: bool = False
   frequency: Literal["daily", "weekly", "monthly"] = "weekly"
@@ -40,11 +44,6 @@ class AutoUpdateSchedule(BaseModel):
   day_of_month: int = Field(default=1, ge=1, le=31)
   time: str = Field(default="03:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
   timezone: str = Field(default="UTC", min_length=1, max_length=64)
-  on_conflict: Literal["agent", "stop"] = "agent"
-  # None uses the background agent, as an update agent does by default.
-  agent: UpdateAgentChoice | None = None
-  restart: Literal["when_idle", "at_time"] = "when_idle"
-  container: Literal["ask", "automatic"] = "automatic"
 
   @field_validator("weekdays")
   @classmethod

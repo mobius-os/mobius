@@ -16,26 +16,21 @@ repeats a scheduled run.
 
 from __future__ import annotations
 
-from collections import Counter
 from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
 import threading
 from typing import Literal, NamedTuple, TypedDict
-from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from app import models
 from app.platform_auto_schedule import AutoUpdateSchedule, latest_slot, next_slot
 from app.storage_io import atomic_write
 
 log = logging.getLogger("mobius.platform.auto_update")
 
 STATE_PATH = Path("/data/.platform-auto-update.json")
-# Settings shows chat activity by hour from this many recent chats.
-ACTIVITY_SAMPLE = 500
 
 
 class OutcomeText(NamedTuple):
@@ -123,7 +118,6 @@ class AutoUpdateView(TypedDict):
   # Each carries its Settings wording ("tone", "text") from OUTCOMES.
   last_run: dict | None
   pending: dict | None
-  activity_by_hour: list[int]
 
 
 # ── record ────────────────────────────────────────────────────────────────
@@ -225,21 +219,6 @@ def pending_step(stage: str, target_sha: str | None, chat_id: str | None = None)
 
 # ── Settings view ─────────────────────────────────────────────────────────
 
-def chat_activity_by_hour(db, timezone: str) -> list[int]:
-  """How many recent chats started in each local hour, for picking a quiet time."""
-  rows = (
-    db.query(models.Chat.created_at)
-    .order_by(models.Chat.created_at.desc())
-    .limit(ACTIVITY_SAMPLE)
-    .all()
-  )
-  zone = ZoneInfo(timezone)
-  hours = Counter(
-    row[0].replace(tzinfo=UTC).astimezone(zone).hour for row in rows if row[0]
-  )
-  return [hours.get(hour, 0) for hour in range(24)]
-
-
 def _with_text(run: RunRecord | None) -> dict | None:
   if not run:
     return None
@@ -251,7 +230,7 @@ def _pending_with_text(pending: PendingStep | None) -> dict | None:
   return {**pending, "text": PENDING_TEXT.get(pending["stage"], "")} if pending else None
 
 
-def view(db, path: Path | None = None) -> AutoUpdateView:
+def view(path: Path | None = None) -> AutoUpdateView:
   state = read_state(path)
   schedule: AutoUpdateSchedule = state["schedule"]
   return AutoUpdateView(
@@ -259,5 +238,4 @@ def view(db, path: Path | None = None) -> AutoUpdateView:
     next_run=iso(next_slot(schedule, now())),
     last_run=_with_text(state.get("last_run")),
     pending=_pending_with_text(state.get("pending")),
-    activity_by_hour=chat_activity_by_hour(db, schedule.timezone),
   )

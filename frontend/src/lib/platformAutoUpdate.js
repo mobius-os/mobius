@@ -34,32 +34,6 @@ export function lastRunSummary(view) {
   return { tone: step.tone || '', when: runTimeLabel(step.since || step.at, view.schedule?.timezone), text: step.text || '' }
 }
 
-/** One sentence for the closed More settings: what happens on overlap, restart and container. */
-export function moreSummary(schedule) {
-  return [
-    schedule.on_conflict === 'agent' ? 'An agent fixes overlaps' : 'Overlaps stop the update',
-    schedule.restart === 'when_idle' ? 'restarts when no chat is working' : 'restarts at the set time',
-    schedule.container === 'ask' ? 'container updates wait for you' : 'container updates run too',
-  ].join(', ') + '.'
-}
-
-/** The hour with the longest run of quiet hours around it, for "Use my quietest hour". */
-export function quietestHour(activity) {
-  if (!Array.isArray(activity) || activity.length !== 24) return 3
-  const floor = Math.min(...activity)
-  let best = { start: 0, length: 0 }
-  let start = -1
-  for (let hour = 0; hour <= 48; hour += 1) {
-    const quiet = hour < 48 && activity[hour % 24] === floor
-    if (quiet && start < 0) start = hour
-    if (!quiet && start >= 0) {
-      if (hour - start > best.length) best = { start, length: Math.min(hour - start, 24) }
-      start = -1
-    }
-  }
-  return (best.start + Math.floor(best.length / 2)) % 24
-}
-
 /** This device's IANA time zone, saved with the schedule. */
 export function deviceTimeZone() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' } catch { return 'UTC' }

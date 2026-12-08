@@ -647,7 +647,7 @@ def test_automatic_updates_are_off_until_the_owner_saves_a_schedule(
   first = client.get("/api/platform/auto-update", headers=auth).json()
   assert first["schedule"]["enabled"] is False
   assert first["next_run"] is None
-  assert len(first["activity_by_hour"]) == 24
+  assert "activity_by_hour" not in first
 
   saved = client.put("/api/platform/auto-update", headers=auth, json={
     **first["schedule"], "enabled": True, "timezone": "Europe/Berlin",
