@@ -129,8 +129,8 @@ def checked_scope_extension(target: dict) -> list[str]:
       or not all(isinstance(name, str) for name in files) or len(set(files)) != len(files)):
     _fail("The additional test-file scope is invalid.", 422)
   for name in files:
-    if (not isinstance(name, str) or not name or "\\" in name
-        or any(ord(char) < 32 or ord(char) == 127 for char in name)
+    if (not name or "\\" in name
+        or any(ord(char) < 32 or 127 <= ord(char) <= 159 or char in "\u2028\u2029" for char in name)
         or Path(name).as_posix() != name):
       _fail("Name each additional test file by its canonical source path.", 422)
     parts = Path(name).parts

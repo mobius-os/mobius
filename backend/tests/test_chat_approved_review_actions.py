@@ -230,11 +230,12 @@ def test_no_agent_bearer_can_press_the_scope_tap(removed):
   assert "repair_scope_amendments" not in row.outcomes_json[reviews.key(ITEM)]
 
 
-def test_a_scope_reason_is_one_line_so_it_cannot_forge_card_facts(removed):
+@pytest.mark.parametrize("brk", ["\n", "\r", "\x85", "\u2028", "\u2029"])
+def test_a_scope_reason_is_one_line_so_it_cannot_forge_card_facts(removed, brk):
   db, row, _principal = removed
   item = row.outcomes_json[reviews.key(ITEM)]
   with pytest.raises(ValueError):
-    routes.RepairScopeAmendment(**scope_body(item, reason="Needed.\nResult: nothing changes"))
+    routes.RepairScopeAmendment(**scope_body(item, reason=f"Needed.{brk}Result: nothing changes"))
 
 
 def test_scope_is_an_owner_grant_action_with_its_own_sheet():
@@ -287,7 +288,7 @@ def test_pending_or_proposed_public_effect_blocks_scope_change(removed, receipt)
 
 @pytest.mark.parametrize("name", ["../tests/escape.spec.mjs", "/tests/escape.spec.mjs",
   "tests/../private.spec.mjs", "backend/app/routes/github.py", "tests\\escape.spec.mjs",
-  ".secret/test.py", "tests", "tests/bad\nname.py"])
+  ".secret/test.py", "tests", "tests/bad\nname.py", "tests/bad\u2028name.py", "tests/bad\x85name.py"])
 def test_extension_rejects_unsafe_or_non_test_paths(removed, name):
   db, row, principal = removed
   with pytest.raises(HTTPException):

@@ -296,7 +296,7 @@ the frozen scope, the owner may add up to 20 test paths (under `tests/` or
 <run>/repair-scope` with `{repo, number, head_sha, base_sha, removal_sha256,
 request_id, files, reason}` from their own session or Contribute's confirm
 sheet, or a `repair-scope` card. `removal_sha256` is the SHA-256 of the item's
-saved `queue_removal`, canonical JSON with sorted keys. The amendment is
+saved `queue_removal` as compact JSON with sorted keys (separators `,` and `:`). The amendment is
 history: a successor head or another base never inherits it.
 
 An all-clear takeover item is recorded as ready for the owner's own Merge.
