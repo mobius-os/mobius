@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -20,12 +19,6 @@ _RUNNER = (
   "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env=env)\n"
   "time.sleep(60)\n"
 )
-
-
-# How long a freshly started process may take to show up in /proc. A loaded
-# CI runner can take well over 5 s to exec one; the tests still fail if it
-# never appears.
-_START_TIMEOUT = 30
 
 
 def _environ(pid):
@@ -50,7 +43,7 @@ def _spawn(chat_id, argv, *, detached=False):
   if chat_id:
     env["CHAT_ID"] = chat_id
   proc = subprocess.Popen(argv, env=env, start_new_session=detached)
-  deadline = time.monotonic() + _START_TIMEOUT
+  deadline = time.monotonic() + 5
   while not (_environ(proc.pid) and b"CHAT_ID" in _environ(proc.pid)
              or not chat_id and _environ(proc.pid)):
     assert time.monotonic() < deadline, "process never showed its environment"
@@ -66,7 +59,7 @@ def _orphan(argv):
     capture_output=True, text=True, check=True,
   )
   pid = int(started.stdout)
-  deadline = time.monotonic() + _START_TIMEOUT
+  deadline = time.monotonic() + 5
   while True:
     try:
       with open(f"/proc/{pid}/cmdline", "rb") as handle:
@@ -81,7 +74,7 @@ def _orphan(argv):
 def _test_run(chat_id, *, detached=False):
   """A pytest-like tree: a runner and one worker without CHAT_ID."""
   runner = _spawn(chat_id, [sys.executable, "-c", _RUNNER, "pytest"], detached=detached)
-  deadline = time.monotonic() + _START_TIMEOUT
+  deadline = time.monotonic() + 5
   while not _children(runner.pid) or not _environ(_children(runner.pid)[0]):
     assert time.monotonic() < deadline, "worker never started"
     time.sleep(0.01)
@@ -277,8 +270,10 @@ def test_stop_spares_the_chats_agent_browser_daemon(chat, tmp_path):
   """The daemon's truncated comm once read as an ordinary command, so Stop
   killed a running turn's browser; the browser has its own exact cleanup."""
   daemon = tmp_path / "agent-browser-linux-x64"
-  daemon.symlink_to(shutil.which("sleep"))
-  proc = _spawn(chat.id, [str(daemon), "60"])
+  # A Python symlink, not coreutils `sleep`: Ubuntu's Rust coreutils refuses
+  # to run under another name and exits at once (as in test_process_groups).
+  daemon.symlink_to(sys.executable)
+  proc = _spawn(chat.id, [str(daemon), "-c", "import time; time.sleep(60)"])
   try:
     with open(f"/proc/{proc.pid}/comm") as handle:
       assert handle.read().strip() == "agent-browser-l"
