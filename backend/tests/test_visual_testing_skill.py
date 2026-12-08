@@ -22,7 +22,8 @@ def _safe_har_recipe() -> str:
 
 def test_har_summary_recipe_shows_requests_without_printing_credentials(tmp_path):
   secrets = ["FAKE-HEADER-SECRET", "FAKE-COOKIE-SECRET", "FAKE-QUERY-SECRET",
-             "FAKE-SETCOOKIE-SECRET"]
+             "FAKE-SETCOOKIE-SECRET", "FAKE-REQUEST-BODY-SECRET",
+             "FAKE-RESPONSE-BODY-SECRET"]
   har = {"log": {"entries": [{
     "startedDateTime": "2026-12-08T00:00:00Z",
     "time": 42.6,
@@ -33,10 +34,14 @@ def test_har_summary_recipe_shows_requests_without_printing_credentials(tmp_path
         {"name": "Authorization", "value": f"Bearer {secrets[0]}"},
         {"name": "Cookie", "value": f"session={secrets[1]}"},
       ],
+      "postData": {"mimeType": "application/json",
+                   "text": json.dumps({"password": secrets[4]})},
     },
     "response": {
       "status": 200,
       "headers": [{"name": "Set-Cookie", "value": f"s={secrets[3]}"}],
+      "content": {"mimeType": "application/json",
+                  "text": json.dumps({"token": secrets[5]})},
     },
   }]}}
   (tmp_path / "app.har").write_text(json.dumps(har), encoding="utf-8")
