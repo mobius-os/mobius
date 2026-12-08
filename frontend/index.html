@@ -46,11 +46,9 @@
     <!-- No font preloads: the default --font is the platform's own UI font,
          which needs no download. The @font-face rules above stay for owner
          themes that name Inter or JetBrains Mono; those load on demand. -->
-    <!-- KaTeX CSS is self-hosted under the stable /vendor/katex/ alias (built
-         into the image by the Dockerfile), so a KaTeX bump never edits this
-         file. Its JS is an on-demand application chunk, loaded only when a
-         chat actually contains mathematical content. -->
-    <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+    <!-- KaTeX's stylesheet and script both load on demand with the first
+         mathematical content (src/components/ChatView/markdown/math.js), so
+         a chat without math never blocks first paint on them. -->
     <title>Möbius</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <!-- The exact embedded-chat route is intentionally frameable below an
@@ -470,9 +468,17 @@
         // `in` only proves the property EXISTS. A sandboxed frame without
         // allow-same-origin still throws from its getter, so the read itself
         // needs guarding for any framed route, not just the embed path above.
-        try {
-          navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {})
-        } catch { /* sandboxed: no worker is possible or wanted here */ }
+        // Register after the page has loaded: a first install precaches the
+        // whole shell, and an update check fetches sw.js, and neither should
+        // compete with the boot download for bandwidth or the main thread.
+        // An installed worker already controls this page either way.
+        var registerShellWorker = function () {
+          try {
+            navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {})
+          } catch { /* sandboxed: no worker is possible or wanted here */ }
+        }
+        if (document.readyState === 'complete') registerShellWorker()
+        else window.addEventListener('load', registerShellWorker, { once: true })
       }
       // Request persistent storage so cached app modules and offline
       // state aren't evicted under storage pressure. Best-effort —
