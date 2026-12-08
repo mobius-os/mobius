@@ -73,6 +73,7 @@ chat_logs_router = _load("chat_logs")
 connectors_router = _load("connectors")
 connectors_public_router = _load("connectors", "public_router")
 google_connection_router = _load("google_connection")
+google_email_style_router = _load("google_email_style")
 connector_confirmations_router = _load("connector_confirmations")
 proxy_router = _load("proxy")
 public_apps_router = _load("public_apps")
@@ -158,6 +159,7 @@ __all__ = [
   "connectors_router",
   "connectors_public_router",
   "google_connection_router",
+  "google_email_style_router",
   "connector_confirmations_router",
   "proxy_router",
   "public_apps_router",

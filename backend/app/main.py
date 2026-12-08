@@ -99,6 +99,7 @@ from app.routes import (
   model_relay_router,
   connectors_router, connectors_public_router,
   google_connection_router,
+  google_email_style_router,
   connector_confirmations_router,
   community_router,
   private_shares_router,
@@ -1217,6 +1218,7 @@ app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)
 app.include_router(google_connection_router)
+app.include_router(google_email_style_router)
 app.include_router(connector_confirmations_router)
 app.include_router(app_chat_router)
 app.include_router(notify_router)
