@@ -336,6 +336,9 @@ export default function DrawerAppsStrip({
     // row swallows a mouse click itself. Any new press retires either.
     if (event.pointerType === 'mouse') swallowClickRef.current = true
     else suppressReleaseClick?.()
+    // A wheel may have arrived while the pointer was down. The release takes
+    // over the same animation slot rather than leaving its wheel frame alive.
+    stopGlide()
     let velocity = -drag.velocity * 16 // px per frame
     const step = () => {
       velocity *= 0.94

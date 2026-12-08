@@ -476,7 +476,14 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
       else delete globalThis[key]
     }
   })
-  globalThis.window = { matchMedia: () => ({ matches: false }) }
+  const windowListeners = new Map()
+  globalThis.window = {
+    matchMedia: () => ({ matches: false }),
+    addEventListener(type, handler) { windowListeners.set(type, handler) },
+    removeEventListener(type, handler) {
+      if (windowListeners.get(type) === handler) windowListeners.delete(type)
+    },
+  }
   const frames = new Map()
   let nextFrame = 0
   globalThis.requestAnimationFrame = callback => { frames.set(++nextFrame, callback); return nextFrame }
@@ -485,6 +492,7 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
   const row = {
     clientWidth: 200, scrollWidth: 500, scrollLeft: 100,
     style: { setProperty() {} },
+    setPointerCapture() {}, releasePointerCapture() {},
     addEventListener(type, handler) { rowListeners.set(type, handler) },
     removeEventListener(type, handler) {
       if (rowListeners.get(type) === handler) rowListeners.delete(type)
@@ -554,6 +562,33 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
   assert.equal(wheel(12), true, 'continuous vertical input remains owned')
   assert.ok(row.scrollLeft > 175, 'continuous input applies immediately')
   assert.equal(frames.size, 1)
+
+  // Wheel input can arrive during a mouse pan. Releasing that pan must retire
+  // the wheel frame before scheduling inertia, or two callbacks write the row
+  // in one frame and only the second frame remains cancellable.
+  wheel(0, { shiftKey: true })
+  row.scrollLeft = 100
+  const rowHandlers = children().find(child => child?.type === 'ul').props
+  const pointer = (x, buttons) => ({
+    pointerType: 'mouse', pointerId: 7, button: 0, buttons,
+    clientX: x, clientY: 0, target: { closest: () => null },
+  })
+  rowHandlers.onPointerDown(pointer(100, 1))
+  rowHandlers.onPointerMove(pointer(80, 1))
+  assert.equal(wheel(-120), true, 'wheel input during pan is owned')
+  assert.equal(frames.size, 1)
+  rowHandlers.onPointerUp({ ...pointer(80, 0), type: 'pointerup' })
+  assert.equal(frames.size, 1, 'release replaces rather than doubles the pending frame')
+  assert.equal(windowListeners.has('pointerup'), false, 'release detaches its global watcher')
+  assert.equal(wheel(120), true, 'a later wheel replaces pointer inertia')
+  assert.equal(frames.size, 1)
+  assert.equal(wheel(10, { deltaX: 40 }), false, 'native handoff cancels the mixed-input frame')
+  assert.equal(frames.size, 0)
+  const afterHandoff = row.scrollLeft
+  flush(performance.now() + 60)
+  assert.equal(row.scrollLeft, afterHandoff, 'no late frame overwrites native handoff')
+  assert.equal(wheel(120), true)
+  assert.equal(frames.size, 1, 'cleanup starts with a pending frame')
   hook.unmount()
   assert.equal(rowListeners.has('wheel'), false, 'cleanup removes the listener')
   assert.equal(frames.size, 0, 'cleanup cancels the pending frame')
