@@ -22,6 +22,27 @@ export const UNPRECACHED_WORKERS = Object.freeze([
   SPEECH_PITCH_WORKLET_PATH,
 ])
 
+// Files a fresh install would otherwise download into the precache although no
+// page ever needs them offline: developer test and repro pages, and icons the
+// operating system fetches only when the app is installed (manifest icons and
+// the iOS home-screen icon). They are still served; they are just not
+// installed with every shell generation. `check-offline-build.mjs` asserts the
+// built manifest honours this list.
+export const PRECACHE_EXCLUDED = Object.freeze([
+  'tests/**',
+  'gesture-repros/**',
+  'icons/icon-512.png',
+  'apple-touch-icon.png',
+])
+
+/** Whether a precache manifest URL falls under PRECACHE_EXCLUDED. */
+export function isPrecacheExcluded(url) {
+  const path = String(url).replace(/^\//, '')
+  return PRECACHE_EXCLUDED.some(pattern => (pattern.endsWith('/**')
+    ? path.startsWith(pattern.slice(0, -2))
+    : path === pattern))
+}
+
 // Marks a stamped revision. `check-offline-build.mjs` asserts documents carry
 // one, so a future manifest change cannot silently re-freeze document headers.
 export const DOCUMENT_REVISION_MARK = '~b'

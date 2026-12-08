@@ -43,12 +43,15 @@
   padding-top: 0;
   border-top: 0;
 }
+.qcard.owner-requests .owner-requests__entry--reserved {
+  visibility: hidden;
+}
 
 /* Only an approval or a secure input is labelled, in small capitals. */
 .qcard.owner-requests .qcard__header {
   margin-bottom: 4px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: .06em;
   line-height: 1.4;
@@ -56,16 +59,16 @@
 }
 .qcard.owner-requests .qcard__text {
   margin-bottom: 2px;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 .owner-requests__context {
   margin: 2px 0 0;
   color: var(--muted);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 14px;
+  line-height: 1.5;
   white-space: pre-line;
 }
 
@@ -119,7 +122,7 @@
   background: none;
   color: var(--text);
   font-size: 15px;
-  line-height: 1.4;
+  line-height: 1.45;
 }
 .qcard.owner-requests .qcard__opt:last-child {
   border-bottom: 0;
@@ -127,6 +130,16 @@
 .qcard.owner-requests .qcard__opt:hover:not(.qcard__opt--static),
 .qcard.owner-requests .qcard__opt--on:hover:not(.qcard__opt--static) {
   background: none;
+}
+/* A pick changes only its row's chip and label weight, at once. The chip
+   cards' press dip (opacity on :active) is not used here: a phone applies
+   :active with the tap itself, in the very frame the chip fills, so the new
+   pick showed greyed for a moment and then snapped to full strength. */
+.qcard.owner-requests .qcard__opt {
+  transition: none;
+}
+.qcard.owner-requests .qcard__opt:active:not(.qcard__opt--static) {
+  opacity: 1;
 }
 .qcard.owner-requests .qcard__opt:focus-visible,
 .qcard.owner-requests .qcard__opt:has(> .qcard__opt-choice:focus-visible) {
@@ -143,18 +156,31 @@
   color: var(--muted);
   font-weight: 400;
 }
-@media (hover: hover) {
+/* Pointing at an answer with a real pointer inks it as a pick does (below):
+   the full text colour and a hairline of stroke, never any width. Never on
+   touch, where a tap would leave it marked. */
+@media (hover: hover) and (pointer: fine) {
   .qcard.owner-requests .qcard__opt:hover:not(.qcard__opt--static) .qcard__opt-label {
     color: var(--text);
+    -webkit-text-stroke: 0.38px currentColor;
   }
 }
 .qcard.owner-requests .qcard__opt--on .qcard__opt-label {
   color: var(--text);
-  font-weight: 600;
+}
+/* A chosen answer reads bolder without moving (QuestionCard.css inks every
+   picked option's label); the owner's own reply reads the same when its text
+   is the answer. A quiet tag after the label ("Recommended") keeps its weight,
+   picked or pointed at. */
+.qcard.owner-requests .owner-requests__own--on .qcard__input {
+  -webkit-text-stroke: 0.38px currentColor;
+}
+.qcard.owner-requests .qcard__opt .qcard__opt-tag {
+  -webkit-text-stroke: 0;
 }
 .qcard.owner-requests .qcard__opt-tag {
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 400;
   white-space: nowrap;
 }
@@ -166,8 +192,30 @@
 .qcard.owner-requests .qcard__opt > .qcard__opt-desc {
   padding-left: 32px; /* number + gap */
   color: var(--muted);
-  font-size: 13px;
-  line-height: 1.4;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+/* Open questions read at full strength: the prompt and every choice in the
+   text colour, and what explains them (context, "Select all that apply", a
+   choice's description, the typed-answer placeholder) in a grey that leans
+   toward the text rather than the background. Only open, unanswered
+   entries: sizes above are shared with the record an answer leaves, so the
+   two still replace each other at one size, and an answered entry greys as
+   it always has. */
+.qcard.owner-requests:not(.owner-requests--record) {
+  --owner-readable-grey: color-mix(in srgb, var(--muted) 72%, var(--text));
+}
+.qcard.owner-requests:not(.owner-requests--record) .owner-requests__entry:not([data-state="sent"], [data-state="sending"]) :is(.qcard__text, .qcard__opt-label) {
+  color: var(--text);
+}
+.qcard.owner-requests:not(.owner-requests--record) .owner-requests__entry:not([data-state="sent"], [data-state="sending"]) :is(
+  .owner-requests__context, .qcard__opt-desc, .qcard__opt-tag
+) {
+  color: var(--owner-readable-grey);
+}
+.qcard.owner-requests:not(.owner-requests--record) .owner-requests__entry:not([data-state="sent"], [data-state="sending"]) .qcard__input:not([readonly])::placeholder {
+  color: var(--owner-readable-grey);
 }
 
 /* The number: a small chip in its question's shape, as radio buttons and
@@ -312,7 +360,73 @@
 .owner-requests__foot {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
   margin-top: 12px;
+}
+/* "Not now": a quiet grey text button left of Submit, never louder than it.
+   Muted questions stay exactly as they are and stop needing the owner; then
+   the foot reads "Set aside · Undo", Undo being the same button. */
+.owner-requests__mute-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.owner-requests__set-aside {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+}
+.qcard.owner-requests .owner-requests__mute {
+  position: relative;
+  flex: none;
+  min-height: 36px;
+  margin: 0;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+}
+.qcard.owner-requests .owner-requests__mute--undo {
+  padding: 0 6px;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.qcard.owner-requests .owner-requests__mute:hover:not(:disabled) {
+  background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
+  color: var(--text);
+}
+.qcard.owner-requests .owner-requests__mute:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.qcard.owner-requests .owner-requests__mute:disabled {
+  cursor: default;
+  opacity: .6;
+}
+@media (any-pointer: coarse) {
+  .qcard.owner-requests .owner-requests__mute::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+}
+/* A partial Submit hides unanswered rows, but keeps both the card edge and
+   its Submitted button in their old slots until the reply has text. */
+.owner-requests--held {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+.owner-requests--held .owner-requests__foot {
+  margin-top: auto;
+  padding-top: 12px;
 }
 .qcard.owner-requests .qcard__submit {
   position: relative;
@@ -461,21 +575,6 @@
   opacity: .7;
 }
 
-/* The record an answer leaves where its block was asked: the block, read-only. */
-.owner-requests__by {
-  padding: 0 0 8px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
-}
-/* The rest of the block, folded into one tool-call style line. */
-.qcard.owner-requests .owner-requests__unanswered {
-  margin: 14px 0 0;
-}
-.chat__asked-tag {
-  color: var(--muted);
-}
-
 /* The block, an answered block and the line one left belong to the message
    that asked: close under its text, its footer (time, Copy, Branch,
    References) close under them, and the reply that carries on after an
@@ -567,3 +666,16 @@
 .qcard.owner-requests.owner-requests--record-bare .qcard__q + .qcard__q {
   margin-top: 14px;
 }
+
+/* A durable, non-interactive trace: each prompt is one short line. */
+/* Its prompts are prose, not tool output: the UI font at the block's reading
+   size, in grey, inside the tool row's monospace frame (whose header keeps
+   its own style). */
+.owner-requests__trace-list {
+  list-style: none; margin: 0 0 0 30px; padding: 0;
+  color: var(--muted); font-family: var(--font); font-size: 14px; line-height: 1.5;
+}
+.owner-requests__trace-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.owner-requests__trace-kind { font-weight: 600; }
+.owner-requests-row--detail { list-style: none; }
+.owner-requests-row--detail .owner-requests__trace-list { margin-left: 18px; }

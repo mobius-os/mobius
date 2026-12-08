@@ -122,6 +122,15 @@ def scoped_goal_context(db, goal, task_id=None, *, role="coordinator", brief=Fal
   from app.goal_context import fit_brief, project_goal
   payload = project_goal(goal, task_id, role=role)
   if role == "coordinator":
+    from app.delegations import uncounted_goal_helper_notice
+    notice = uncounted_goal_helper_notice(db, goal.chat_id)
+    if notice["uncounted_helpers"]:
+      payload.update(notice)
+      payload["uncounted_helper_instruction"] = (
+        "Helpers of this chat not owned by any Goal. Adopt a live helper with "
+        "helper on its task in update_goal tasks. For a settled unconsumed result, "
+        "read list_agents(helper=helper_id) and reconcile it manually; it is not Goal work."
+      )
     others = db.query(models.ChatGoal).filter(
       models.ChatGoal.chat_id == goal.chat_id, models.ChatGoal.id != goal.id,
       models.ChatGoal.status == "open",
@@ -444,7 +453,8 @@ def _unseen_goal_result_queries(db, run, goal):
 
 def update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
                        next_action=None, complete=None, cannot_complete=None,
-                       cancel=None, defer=None, tasks=None, finished_claims=()):
+                       cancel=None, defer=None, tasks=None, finished_claims=(),
+                       claim_reports=None):
   # Completion may also file the chat. Take the drawer lock before the first
   # Goal write, in the same order as an owner's archive transaction.
   if complete is not None:
@@ -454,19 +464,20 @@ def update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
         db, run, goal, expected_revision, checkpoint=checkpoint,
         next_action=next_action, complete=complete,
         cannot_complete=cannot_complete, cancel=cancel, defer=defer,
-        tasks=tasks, finished_claims=finished_claims,
+        tasks=tasks, finished_claims=finished_claims, claim_reports=claim_reports,
       )
   return _update_goal_record(
     db, run, goal, expected_revision, checkpoint=checkpoint,
     next_action=next_action, complete=complete,
     cannot_complete=cannot_complete, cancel=cancel, defer=defer,
-    tasks=tasks, finished_claims=finished_claims,
+    tasks=tasks, finished_claims=finished_claims, claim_reports=claim_reports,
   )
 
 
 def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
                        next_action=None, complete=None, cannot_complete=None,
-                       cancel=None, defer=None, tasks=None, finished_claims=()):
+                       cancel=None, defer=None, tasks=None, finished_claims=(),
+                       claim_reports=None):
   from app.goal_plans import (
     GoalPlanConflict, GoalPlanError, named_ids, normalize_tasks, staged_task_edits,
   )
@@ -478,6 +489,11 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
   outcomes = [complete is not None, cannot_complete is not None, cancel is not None]
   if sum(outcomes + [defer is not None, next_action is not None]) > 1:
     raise GoalPlanError("Choose one Goal outcome, deferral, or next action")
+  from app.agent_work_claims import WorkReport
+  reports = {key: WorkReport.model_validate(report).model_dump(exclude_none=True)
+             for key, report in (claim_reports or {}).items()}
+  if reports.keys() - set(finished_claims):
+    raise GoalPlanError("Claim reports must name only finished_claims")
   if finished_claims and complete is None:
     raise GoalPlanError("Only verified completion may name finished claims")
   status = ("completed" if complete is not None else
@@ -521,6 +537,13 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
       ).all()}
       if set(finished_claims) - completed_keys:
         raise GoalPlanError("A replay cannot finish new work claims")
+    if reports:
+      saved_reports = {row.work_key: row.work_report for row in db.query(models.AgentWorkClaim).filter(
+        models.AgentWorkClaim.owner_chat_id == goal.chat_id,
+        models.AgentWorkClaim.work_key.in_(reports),
+      ).all()}
+      if any(saved_reports.get(key) != report for key, report in reports.items()):
+        raise GoalPlanConflict("A settled work report cannot change")
     return {"goal_id": goal.id, "status": goal.status, "revision": goal.revision}
   if goal.status != "open":
     raise GoalPlanConflict("Goal is not open")
@@ -534,13 +557,15 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
   except RequestError as exc:
     raise GoalPlanError(str(exc)) from exc
   if tasks is not None:
-    document = staged_task_edits(goal, tasks)
+    from app.delegations import adopt_goal_helpers, without_helper_adoptions
+    document = staged_task_edits(goal, without_helper_adoptions(tasks))
+    adopt_goal_helpers(db, goal.chat_id, goal.id, tasks)
     if status is None and defer is None and next_action is None and checkpoint is None:
       try:
         saved = normalize_tasks(goal.plan_json["tasks"])
       except (GoalPlanError, KeyError, TypeError):
         saved = None
-      if saved == document["tasks"]:
+      if saved == document["tasks"] and not any("helper" in task for task in tasks):
         unchanged = db.execute(update(models.ChatGoal).where(
           models.ChatGoal.id == goal.id, models.ChatGoal.revision == expected_revision,
           models.ChatGoal.status == "open",
@@ -648,6 +673,7 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
     stage_settle_goal_claims(
       db, chat_id=goal.chat_id, goal_id=goal.id, status=values["status"],
       result=outcome_text or defer_reason, finished_keys=finished_claims,
+      claim_reports=reports,
     )
   if status is not None:
     from app.activity_position import record_activity_position

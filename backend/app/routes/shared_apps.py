@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import mimetypes
+import os
 import secrets
 import shutil
+import stat
 import uuid
 from datetime import timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import FileResponse
@@ -106,6 +109,11 @@ def _instance_for(
 
 
 def _built_artifact(project: models.Project, artifact_id: str) -> tuple[dict, Path, str]:
+  """The artifact entry, its project root and its entry path inside ``output``.
+
+  Nothing here reads ``output``: ``_copy_built_output`` copies it through
+  held descriptors, so the paths are only parsed, never resolved.
+  """
   artifact = next(
     (item for item in project_builders.read_artifacts(project) if item.get("id") == artifact_id),
     None,
@@ -115,24 +123,71 @@ def _built_artifact(project: models.Project, artifact_id: str) -> tuple[dict, Pa
   output_rel = artifact.get("output_rel")
   if not isinstance(output_rel, str) or not output_rel:
     raise HTTPException(422, "Artifact output is invalid.")
+  parts = PurePosixPath(output_rel.lstrip("/")).parts
+  if (
+    parts[:3] != ("artifacts", artifact_id, "output")
+    or len(parts) < 4
+    or any(part in ("", ".", "..") for part in parts[3:])
+  ):
+    raise HTTPException(422, "Artifact output is invalid.")
   project_root = (Path(get_settings().data_dir) / project.root_path).resolve()
-  output_root = (project_root / "artifacts" / artifact_id / "output").resolve()
+  return artifact, project_root, PurePosixPath(*parts[3:]).as_posix()
+
+
+_LINK_REFUSAL = "Shared builds cannot contain symbolic links."
+
+
+def _copy_built_output(project_root: Path, artifact_id: str, entry_rel: str, dest: Path) -> None:
+  """Copy ``artifacts/<id>/output`` into the new folder ``dest`` without following links.
+
+  Every member's agent can rename anything in the project, so a path checked
+  first and copied later could be a link by then. The walk holds each folder
+  open, opens every name ``O_NOFOLLOW`` relative to it, and counts the size
+  limit on the bytes it actually copies.
+  """
   try:
-    entry = (project_root / output_rel.lstrip("/")).resolve()
-    entry_rel = entry.relative_to(output_root).as_posix()
-  except (ValueError, OSError) as exc:
-    raise HTTPException(422, "Artifact output is invalid.") from exc
-  if not entry.is_file():
+    output_fd = project_builders.open_project_dir(project_root, "artifacts", artifact_id, "output")
+  except OSError as exc:
+    if exc.errno == errno.ELOOP:
+      raise HTTPException(422, _LINK_REFUSAL) from exc
+    raise HTTPException(409, "Build the artifact before sharing it.") from exc
+  copied = 0
+
+  def copy_dir(dir_fd: int, target: Path) -> None:
+    nonlocal copied
+    target.mkdir()
+    for name in os.listdir(dir_fd):
+      try:
+        fd = os.open(
+          name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd,
+        )
+      except OSError as exc:
+        if exc.errno == errno.ELOOP:
+          raise HTTPException(422, _LINK_REFUSAL) from exc
+        raise
+      try:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+          copy_dir(fd, target / name)
+        elif stat.S_ISREG(mode):
+          with open(target / name, "xb") as out:
+            while chunk := os.read(fd, 1024 * 1024):
+              copied += len(chunk)
+              if copied > _SNAPSHOT_MAX:
+                raise HTTPException(413, "This build is too large to share as an app.")
+              out.write(chunk)
+        else:
+          raise HTTPException(422, "Shared builds can contain only files and folders.")
+      finally:
+        os.close(fd)
+
+  try:
+    copy_dir(output_fd, dest)
+  finally:
+    os.close(output_fd)
+  entry = dest / entry_rel
+  if entry.is_symlink() or not entry.is_file():
     raise HTTPException(409, "Build the artifact before sharing it.")
-  total = 0
-  for candidate in output_root.rglob("*"):
-    if candidate.is_symlink():
-      raise HTTPException(422, "Shared builds cannot contain symbolic links.")
-    if candidate.is_file():
-      total += candidate.stat().st_size
-      if total > _SNAPSHOT_MAX:
-        raise HTTPException(413, "This build is too large to share as an app.")
-  return artifact, output_root, entry_rel
 
 
 def _view(row: models.SharedAppInstance, principal: SharedAppPrincipal) -> dict:
@@ -190,13 +245,13 @@ def _create_shared_app(
   if existing is not None:
     response.status_code = 200
     return _view(existing, principal)
-  artifact, output_root, entry_rel = _built_artifact(project, body.artifact_id)
+  artifact, project_root, entry_rel = _built_artifact(project, body.artifact_id)
   instance_id = str(uuid.uuid4())
   snapshot_rel = (Path("shared") / "app-instances" / instance_id / "build").as_posix()
   instance_root = (Path(get_settings().data_dir) / snapshot_rel).resolve().parent
   with creation_staging_root(instance_root) as staging:
     try:
-      shutil.copytree(output_root, staging / "build")
+      _copy_built_output(project_root, body.artifact_id, entry_rel, staging / "build")
       row = models.SharedAppInstance(
         id=instance_id,
         project_id=project.id,
@@ -315,12 +370,12 @@ def _publish_shared_app_release(
   ).first()
   if project is None:
     raise HTTPException(409, "The source project is no longer available.")
-  artifact, output_root, entry_rel = _built_artifact(project, row.artifact_id)
+  artifact, project_root, entry_rel = _built_artifact(project, row.artifact_id)
   target = _snapshot_build_root(row)
   staging = target.parent / f".{target.name}.next-{uuid.uuid4().hex}"
   backup = target.parent / f".{target.name}.previous-{uuid.uuid4().hex}"
   try:
-    shutil.copytree(output_root, staging)
+    _copy_built_output(project_root, row.artifact_id, entry_rel, staging)
     if target.exists():
       target.rename(backup)
     staging.rename(target)

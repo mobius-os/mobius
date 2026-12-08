@@ -22,7 +22,8 @@ export function apiDate(value) {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
-function ordinal(day) {
+/** 1 → "1st", 22 → "22nd", 13 → "13th". */
+export function ordinal(day) {
   const lastTwo = day % 100
   if (lastTwo >= 11 && lastTwo <= 13) return `${day}th`
   switch (day % 10) {

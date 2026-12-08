@@ -33,8 +33,8 @@
 import { useId } from 'react'
 import { Brain } from '@openai/apps-sdk-ui/components/Icon'
 
-const PROVIDER_COLOR = 'var(--accent)'
-const CONTEXT_COLOR = '#d97757'
+const PROVIDER_COLOR = 'var(--brain-provider)'
+const CONTEXT_COLOR = 'var(--brain-context)'
 const DEFAULT_SIZE = 38
 // The SDK glyph draws the boundary as 2-unit bands; the fill inset meets their
 // inner edge without letting color escape the brain. The glyph is drawn as is:
@@ -84,7 +84,7 @@ export default function BrainUsageIcon({
   rightPercent = null,
   width = DEFAULT_SIZE,
   height = DEFAULT_SIZE,
-  color = 'var(--muted)',
+  color = 'currentColor',
 }) {
   // Unique per rendered icon — see the id-collision note above. Multiple
   // mounted chat panes must never resolve this fill to another icon's mask.

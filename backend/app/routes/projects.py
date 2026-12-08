@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -14,7 +15,7 @@ import shutil
 import subprocess
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -26,7 +27,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
 from app import (
-  app_consent, auth, chat_queue, drawer_pins, fs_locks, github_auth, models,
+  app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
+  github_auth, models,
   project_builders, project_mutations, project_versions, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
@@ -56,6 +58,7 @@ from app.deps import (
 )
 from app.path_utils import validate_path_within_base
 from app.storage_io import make_parent_folders, require_parent_folders
+from app.streaming import AnchoredFileResponse
 from app.project_activity import append_project_change, project_change_view
 from app.project_templates import LINKED_APP_GUIDANCE, linked_app_id
 from app.theme import DEFAULT_THEME, shipped_palettes_css, theme_data
@@ -460,10 +463,20 @@ def _project_agent_response(db: Session, chat: models.Chat) -> dict[str, Any]:
   }
 
 
+def _owner_project_chats(db: Session):
+  """Live project chats as the owner sees them: a member's chats are theirs
+  alone (``project_guest_chats``), so to her they do not exist. Every
+  owner-facing project-chat query starts here."""
+  from app import project_guest_chats
+  return project_guest_chats.exclude(
+    db.query(models.Chat).filter(models.Chat.deleted_at.is_(None))
+  )
+
+
 def _live_project_chat_rows(db: Session, project_id: str) -> list[models.Chat]:
-  return db.query(models.Chat).filter(
+  """The owner's own chats of the project, newest activity first."""
+  return _owner_project_chats(db).filter(
     models.Chat.project_id == project_id,
-    models.Chat.deleted_at.is_(None),
   ).order_by(
     models.Chat.activity_at.desc(),
     models.Chat.updated_at.desc(),
@@ -738,13 +751,22 @@ def _publish_change_rows(db: Session, project_id: str, ids: list[int]) -> None:
 
 
 def _artifacts_root(root: Path) -> Path:
-  """The reserved build-output area under a project root."""
-  return (root / "artifacts").resolve()
+  """The reserved build-output area under a project root.
+
+  Never resolved: a symlinked ``artifacts`` must not move the containment base
+  along with the paths checked against it.
+  """
+  return root.resolve() / "artifacts"
 
 
 def _within_artifacts(root: Path, path: Path) -> bool:
   """Whether a resolved path is the reserved artifacts area or inside it."""
   return path.resolve().is_relative_to(_artifacts_root(root))
+
+
+def _refuse_artifact_symlink(root: Path, artifact_id: str, *parts: str) -> None:
+  if project_builders.artifact_path_has_symlink(root, artifact_id, *parts):
+    raise HTTPException(409, "Symbolic links are not available in the artifacts area.")
 
 
 def _artifact_view(
@@ -1236,9 +1258,8 @@ def list_projects(
     project_id: [] for project_id in project_ids
   }
   if project_ids:
-    chat_rows = db.query(models.Chat).filter(
+    chat_rows = _owner_project_chats(db).filter(
       models.Chat.project_id.in_(project_ids),
-      models.Chat.deleted_at.is_(None),
     ).order_by(
       models.Chat.activity_at.desc(),
       models.Chat.updated_at.desc(),
@@ -1574,6 +1595,11 @@ def _import_project_source(body: ProjectImport, db: Session):
       # Source pre-existed this operation and is never ours to clean up.
       raise
     db.refresh(project)
+    if body.kind == "app":
+      # The chats that already worked on this app belong with its Project.
+      if app_project_chats.file_app_chats(db, project, source_app):
+        db.commit()
+      return _project_response(project, _live_project_chat_rows(db, project.id))
     return _project_response(project)
 
 
@@ -1719,10 +1745,9 @@ def put_project_work_claim(
   if body.chat_id is not None:
     if not principal.is_owner:
       raise HTTPException(403, "Only the owner can claim work for an agent.")
-    chat = db.query(models.Chat).filter(
+    chat = _owner_project_chats(db).filter(
       models.Chat.id == body.chat_id,
       models.Chat.project_id == project.id,
-      models.Chat.deleted_at.is_(None),
     ).first()
     if chat is None:
       raise HTTPException(404, "Project agent not found.")
@@ -1919,7 +1944,34 @@ def update_project_member(
     raise HTTPException(404, "Project member not found.")
   member.role = body.role
   db.commit()
+  if body.role == "viewer":
+    # A viewer's chats stop and turn read-only (project_guest_chats).
+    _retire_member_chats(member_id, removed=False)
   return {"id": member.id, "display_name": member.display_name, "role": member.role}
+
+
+def _retire_member_chats(member_id: str, *, removed: bool) -> None:
+  """From a synchronous route: stop a member's running chats, whose agents
+  edit the project. A removed member's private chats are deleted (nobody
+  can reach them any more); the ones they shared stay readable."""
+  from anyio import from_thread
+  from app import project_guest_chats
+  from app.database import SessionLocal
+  from app.routes.chats import soft_delete_chat
+
+  async def retire() -> None:
+    with SessionLocal() as db:
+      owner = db.query(models.Owner).first()
+      for row in project_guest_chats.chats_of(db, member_id):
+        if removed and row.shared_at is None:
+          await soft_delete_chat(row.chat_id, owner, db)
+        elif is_chat_running(row.chat_id):
+          await stop_chat_for(row.chat_id)
+
+  try:
+    from_thread.run(retire)
+  except Exception:
+    log.exception("retiring member %s's chats failed", member_id)
 
 
 @router.delete(
@@ -1946,6 +1998,8 @@ def revoke_project_member(
   # Their open change streams check access when woken, and close now.
   from app import project_feed
   project_feed.wake(project_id)
+  # Their open chats end with their membership (deps.chat_embed_embedder_live).
+  _retire_member_chats(member_id, removed=True)
   # The project may have just become private. It stays confined until the
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
@@ -2007,10 +2061,9 @@ def list_project_agent_messages(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  chat = db.query(models.Chat).filter(
+  chat = _owner_project_chats(db).filter(
     models.Chat.id == chat_id,
     models.Chat.project_id == project.id,
-    models.Chat.deleted_at.is_(None),
   ).first()
   if chat is None:
     raise HTTPException(404, "Project chat not found.")
@@ -2137,6 +2190,52 @@ async def create_project_chat(
     "chatId": str(chat.id),
   })
   return _project_chat_response(chat)
+
+
+@router.delete(
+  "/{project_id}/chats/{chat_id}/link", status_code=204,
+  dependencies=[Depends(reject_cross_site)],
+)
+async def unlink_project_chat(
+  project_id: str,
+  chat_id: str,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Take one of the owner's chats out of this project; the chat is kept.
+
+  It returns to her ordinary chats, its next turn runs without the project,
+  and deleting the project no longer deletes it. A chat filed by
+  ``app_project_chats`` is never filed again. A member's own chat is theirs,
+  so to the owner it is not in the project. A turn in progress keeps the
+  project it started with, so a running chat is refused until it stops. A
+  shared (confined) project keeps all its chats.
+  """
+  async with serialize_project_lifecycle(project_id):
+    db.rollback()
+    async with chat_queue.get_transition_lock(chat_id):
+      with PROJECT_LIFECYCLE_LOCK:
+        project = _live_project(db, project_id)
+        chat = _owner_project_chats(db).filter(
+          models.Chat.id == chat_id,
+          models.Chat.project_id == project.id,
+        ).first()
+        if chat is None:
+          raise HTTPException(404, "Chat is not in this project.")
+        # A shared project's chats run in its agent room, and their history
+        # holds what members wrote; taking one out would resume that history
+        # with the owner's full access. ``trust`` is the way out of the room.
+        from app import project_agent_access
+        if project_agent_access.is_confined(db, project):
+          raise HTTPException(409, "This project is shared, so its chats stay in it.")
+        if is_chat_running(chat_id):
+          raise HTTPException(
+            409, "The chat is working; stop it before taking it out of the project.",
+          )
+        chat.project_id = None
+        project.updated_at = now_naive_utc()
+        db.commit()
+  return Response(status_code=204)
 
 
 @router.get("/{project_id}")
@@ -2426,7 +2525,9 @@ async def recover_project(
       "projectId": str(project.id),
       "chatIds": [str(chat.id) for chat in chats],
     })
-    response = _project_response(project, chats)
+    # Members' chats come back with the project, but the owner is told only
+    # of her own (the system stream leaves theirs out of the events too).
+    response = _project_response(project, _live_project_chat_rows(db, project.id))
     if completed_at is not None:
       response["completed_at"] = completed_at
     return response
@@ -2914,6 +3015,8 @@ async def apply_project_changeset(
     raise HTTPException(status_code=409, detail={
       "code": "move_blocked", "message": f"{exc.path} already exists. Nothing was changed.", "path": exc.path,
     }) from None
+  except project_mutations.AuthorMayNotWrite:
+    raise HTTPException(403, "You can no longer edit this project. Nothing was changed.") from None
   _publish_landed(db, project.id, outcomes)
   return {"txn_id": txn_id, "outcomes": [{
     "path": o.path, "result": o.result, "revision": o.revision,
@@ -2996,9 +3099,11 @@ async def delete_project_file(
     # files that no longer exist, and a dependency tree would only cost time
     # under the lock and disk.
     shutil.rmtree(target)
-  project.updated_at = now_naive_utc()
-  change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
-  db.commit()
+    # Recorded under the lock, so the direct-edit watcher
+    # (``project_direct_edits``) never sees the removal unrecorded.
+    project.updated_at = now_naive_utc()
+    change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
+    db.commit()
   _publish_project_change(project.id, change)
   return {"ok": True}
 
@@ -3043,14 +3148,16 @@ async def move_project_path(
       revision = workspace_files.file_revision(dest)
     except OSError:
       revision = None  # moved, but unreadable: recorded with no known revision
-  project.updated_at = now_naive_utc()
-  change = _record_project_change(
-    db, project, principal, kind="path_moved",
-    path=dest.relative_to(root).as_posix(),
-    prior_path=source.relative_to(root).as_posix(),
-    revision=revision,
-  )
-  db.commit()
+    # Recorded under the lock, so the direct-edit watcher
+    # (``project_direct_edits``) never sees the move unrecorded.
+    project.updated_at = now_naive_utc()
+    change = _record_project_change(
+      db, project, principal, kind="path_moved",
+      path=dest.relative_to(root).as_posix(),
+      prior_path=source.relative_to(root).as_posix(),
+      revision=revision,
+    )
+    db.commit()
   _publish_project_change(project.id, change)
   return {
     "ok": True,
@@ -3193,6 +3300,7 @@ async def create_project_artifact(
       suffix_number += 1
   elif artifact_id in by_id:
     raise HTTPException(409, "An artifact with that id already exists.")
+  _refuse_artifact_symlink(root, artifact_id, "output")
   entry = project_builders.new_artifact_entry(
     artifact_id, body.name, body.builder, source_rel, artifact_type,
   )
@@ -3225,9 +3333,24 @@ async def delete_project_artifact(
   remaining = [entry for entry in entries if entry.get("id") != artifact_id]
   if len(remaining) == len(entries):
     raise HTTPException(404, "Artifact not found.")
-  artifact_dir = (root / "artifacts" / artifact_id).resolve()
-  if _within_artifacts(root, artifact_dir) and artifact_dir != _artifacts_root(root):
-    shutil.rmtree(artifact_dir, ignore_errors=True)
+  # Only a linked ``artifacts`` makes removal unsafe. Inside it, a linked
+  # ``<id>`` or any link below it is removed as the link, never followed.
+  try:
+    artifacts_fd = project_builders.open_project_dir(root, "artifacts")
+  except FileNotFoundError:
+    artifacts_fd = None
+  except OSError as exc:
+    raise HTTPException(
+      409, "The project's artifacts folder is a link to another place. "
+      "Remove that link from the project, then delete this artifact again.",
+    ) from exc
+  if artifacts_fd is not None:
+    try:
+      project_builders.remove_entry(artifacts_fd, artifact_id)
+    except OSError:
+      log.warning("Could not remove artifact files for %s/%s", project.id, artifact_id)
+    finally:
+      os.close(artifacts_fd)
   project.artifacts_json = remaining or None
   flag_modified(project, "artifacts_json")
   project.updated_at = now_naive_utc()
@@ -3276,6 +3399,7 @@ async def build_project_artifact(
     raise HTTPException(422, "The artifact source file is missing.")
   if project_builders.is_build_live(project.id, artifact_id):
     raise HTTPException(409, "A build is already in progress.")
+  _refuse_artifact_symlink(root, artifact_id, "output")
   project_builders.start_build(project.id, artifact_id)
   return _artifact_view(project, root, entry)
 
@@ -3292,15 +3416,24 @@ def read_project_artifact_log(
   root = _project_root(project)
   if not project_builders.ARTIFACT_ID_RE.match(artifact_id):
     raise HTTPException(400, "Invalid artifact id.")
-  log_path = (root / "artifacts" / artifact_id / "build.log").resolve()
-  if not _within_artifacts(root, log_path):
-    raise HTTPException(400, "Invalid artifact path.")
-  if not log_path.is_file():
+  try:
+    log_fd = project_builders.open_project_file(
+      root, "artifacts", artifact_id, "build.log",
+    )
+  except OSError as exc:
+    if exc.errno == errno.ELOOP:
+      raise HTTPException(
+        403, "Symbolic links are not available in the artifacts area.",
+      ) from exc
     return {"log": "", "truncated": False}
-  data = log_path.read_bytes()
-  truncated = len(data) > _LOG_TAIL_MAX
-  tail = data[-_LOG_TAIL_MAX:]
-  return {"log": tail.decode("utf-8", errors="replace"), "truncated": truncated}
+  try:
+    size = os.fstat(log_fd).st_size
+    tail = os.pread(log_fd, _LOG_TAIL_MAX, max(0, size - _LOG_TAIL_MAX))
+  finally:
+    os.close(log_fd)
+  return {
+    "log": tail.decode("utf-8", errors="replace"), "truncated": size > _LOG_TAIL_MAX,
+  }
 
 
 @router.get("/{project_id}/artifacts/{artifact_id}/output/{path:path}")
@@ -3325,21 +3458,28 @@ def serve_project_artifact_output(
   if (artifact_id in (project.template_snapshot_json or {}).get("retired_app_previews", [])
       and not any(entry.get("id") == artifact_id for entry in project_builders.read_artifacts(project))):
     raise HTTPException(410, "This preview was replaced by the installed app. Open the app from its Project.")
-  output_root = (root / "artifacts" / artifact_id / "output")
   rel = (path or "").lstrip("/")
   if "\x00" in rel:
     raise HTTPException(400, "Invalid path.")
+  parts = PurePosixPath(rel).parts
+  if ".." in parts:
+    raise HTTPException(400, "Invalid artifact output path.")
+  # Walk without following links and serve the opened file: a path checked
+  # first and opened later could be swapped for a link in between.
   try:
-    target = validate_path_within_base(rel, output_root)
-  except ValueError as exc:
-    raise HTTPException(400, "Invalid artifact output path.") from exc
-  candidate = output_root / rel
-  if candidate.is_symlink():
-    raise HTTPException(403, "Symbolic links are not available in output.")
-  if not target.is_file():
-    raise HTTPException(404, "Artifact output not found.")
-  media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    file_fd = project_builders.open_project_file(
+      root, "artifacts", artifact_id, "output", *parts,
+    )
+  except OSError as exc:
+    if exc.errno == errno.ELOOP:
+      raise HTTPException(403, "Symbolic links are not available in output.") from exc
+    raise HTTPException(404, "Artifact output not found.") from exc
+  media_type = mimetypes.guess_type(parts[-1])[0] or "application/octet-stream"
   # The per-response CSP for this namespace (the exact policy the spec gives) is
   # applied authoritatively by main._SecurityHeadersMiddleware — it strips any
   # CSP a route sets, so setting it here would be dead. See _ARTIFACT_OUTPUT_CSP.
-  return FileResponse(target, media_type=media_type)
+  try:
+    return AnchoredFileResponse(file_fd, media_type=media_type)
+  except Exception:
+    os.close(file_fd)
+    raise

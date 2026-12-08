@@ -111,8 +111,13 @@ def take_expired_drafts(chat, keep: set[str] = frozenset()) -> list[pathlib.Path
   return [pathlib.Path(e.get("path") or "") for e in expired]
 
 
+def chat_uploads(chat_dir: pathlib.Path) -> pathlib.Path:
+  """The uploads folder inside one chat's folder (a confined room mounts it)."""
+  return chat_dir / "uploads"
+
+
 def upload_dir(chat_id: str) -> pathlib.Path:
-  return pathlib.Path(get_settings().data_dir) / "chats" / chat_id / "uploads"
+  return chat_uploads(pathlib.Path(get_settings().data_dir) / "chats" / chat_id)
 
 
 def upload_file(chat_id: str, name: object) -> pathlib.Path | None:

@@ -1,4 +1,6 @@
 /* The owner-requests panel's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
+import { questionKey } from './questionKey.js'
+import { renderedBlockEntries, repairInterleavedQuestionText } from './streamReducers.js'
 
 // The chat's open requests (`owner_requests`) are the server's projection;
 // `local` is this tab's part: drafts, the files attached to them (`files`,
@@ -382,12 +384,13 @@ function plainOptions(options) {
 
 /**
  * An answer continuation's record as its block shows it: `entries` (each an
- * answered request, its `answer` and `files`, in the block's entry shape) and
- * the requests of the block not answered there. A record saved before answers
+ * answered request, its `answer` and `files`, in the block's entry shape). The
+ * requests of the block not answered there are drawn as their traces at the
+ * replies that asked them (questionTracePlaces). A record saved before answers
  * kept their request (no `asked`) shows what it can: its picks as the chosen
  * options, its typed text.
  */
-export function answeredBlockView(answers, unanswered = [], attachments = []) {
+export function answeredBlockView(answers, attachments = []) {
   const items = (Array.isArray(answers) ? answers : []).filter(item => item && typeof item === 'object')
   const entries = items.map((item, index) => {
     const asked = item.asked && typeof item.asked === 'object' ? item.asked : null
@@ -420,17 +423,7 @@ export function answeredBlockView(answers, unanswered = [], attachments = []) {
         && (!file.request_id || !asked?.id || file.request_id === asked.id)),
     }
   })
-  const answered = new Set(entries.map(entry => entry.id))
-  const rest = (Array.isArray(unanswered) ? unanswered : [])
-    .filter(item => item && typeof item === 'object' && !answered.has(item.id))
-    .map((item, index) => ({
-      id: String(item.id || `asked-${index}`),
-      kind: typeof item.kind === 'string' ? item.kind : 'question',
-      prompt: String(item.prompt || ''),
-      context: typeof item.context === 'string' ? item.context : '',
-      options: plainOptions(item.options),
-    }))
-  return { entries, unanswered: rest, byParticipant: items.some(item => item.by === 'participant') }
+  return { entries }
 }
 
 /** Whether a transcript row is an answer's record (a hidden continuation
@@ -468,49 +461,63 @@ function pastRecords(messages, after) {
   return after
 }
 
-/** Last loaded segment of the server's one anchor reply. */
-export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = () => null, askingRun = null }) {
-  for (let i = upTo; i >= 0; i -= 1) if (askingRun && rootOf(messages[i]) === askingRun) return i
-  return upTo
+/** The active panel belongs after the latest saved, finished reply, never
+ * after a user message or a currently running reply. The server anchor still
+ * owns answer records, not this at-rest placement. */
+export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null }) {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]
+    if (msg?.role !== 'assistant' || !rootOf(msg)) continue
+    if (turnStarting && rootOf(msg) === runningRoot) continue
+    return { after: i }
+  }
+  return { after: null }
 }
 
-/** The server's block anchor is stable across open-list changes. Before the
- * show step, a running run's rows cannot become its anchor. Once shown, its
- * already-saved reply is eligible even if the client has not heard done. */
-export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null, askingRun = null }) {
-  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, askingRun })
-  if (!turnStarting) return { after: messages.length ? home(messages.length - 1) : null }
-  if (runningRoot && askingRun === runningRoot) return { after: messages.length ? home(messages.length - 1) : null }
-  const first = runningRoot ? messages.findIndex(msg => rootOf(msg) === runningRoot) : -1
-  // A fresh tab may know a run is starting before it knows its first row.
-  // The ask anchor does not need to guess which earlier owner row started it.
-  const upTo = first >= 0 ? beforeTurn(messages, first) : messages.length - 1
-  return { after: messages.length ? pastRecords(messages, home(upTo)) : null }
+/** A pin names a saved reply, never its mutable index in a history window. */
+export function ownerBlockIdentity(messages, after, rootOf) {
+  if (after == null) return { kind: 'before-first-reply' }
+  const message = messages[after]
+  return message?.id ? { kind: 'reply', id: message.id, runId: rootOf(message) } : { kind: 'before-first-reply' }
 }
 
-/**
- * Fold only for the current owner's pending work or a run whose own bounded
- * input/steer rows were the owner's. Focus postpones folding, never placement.
- */
-export function ownerBlockAside({ ownerQueued = false, startedByOwner = false, engaged = false }) {
+export function ownerBlockIdentityIndex(messages, identity) {
+  if (identity?.kind === 'before-first-reply') return null
+  const index = messages.findIndex(message => message?.id === identity?.id)
+  return index < 0 ? null : index
+}
+
+/** A resumed turn hides old open requests unless the owner is still working in the panel. */
+export function ownerBlockAside({ ownerQueued = false, running = false, engaged = false }) {
   if (engaged) return false
-  return ownerQueued || startedByOwner
+  return ownerQueued || running
 }
 
-/** Owner input/steer rows immediately before or between this run's segments,
- * never a historical owner row merely after the block's anchor. */
-export function ownerRunStartedByOwner(messages, runningRoot, rootOf, isOwnerMessage) {
-  if (!runningRoot) return false
-  const first = messages.findIndex(message => rootOf(message) === runningRoot)
-  if (first < 0) return false
-  for (let i = first - 1; i >= 0 && messages[i]?.role === 'user'; i -= 1) {
-    if (isOwnerMessage(messages[i])) return true
+/** One chat-owned decision for the open entries and their saved-origin trace.
+ * A submitted answer can stay pinned during blur grace, but its unanswered
+ * neighbours do not remain interactive. Their measured slots last only until
+ * first reply text, when a same-origin trace may take their place. */
+export function ownerBlockPresentation({ aside = false, hidden = false, detached = false,
+  hasOwnSubmission = false, hasReplyText = false }) {
+  const sentOnly = aside || hasOwnSubmission
+  return {
+    aside,
+    sentOnly,
+    showOpenEntries: !sentOnly && !hidden && !detached,
+    reserveOpenSlots: hasOwnSubmission && !hasReplyText && !hidden && !detached,
   }
-  for (let i = first + 1; i < messages.length; i += 1) {
-    if (isOwnerMessage(messages[i])) return true
-    if (rootOf(messages[i]) && rootOf(messages[i]) !== runningRoot) break
-  }
-  return false
+}
+
+/** Use MsgContent's own rendered-block projection (including a question's
+ * closing message), not raw block types or the SSE buffer, to decide whether
+ * the selected assistant payload paints its first text this render. */
+export function assistantReplyPaintsText(message, suppressedQuestionKeys = null) {
+  if (!message) return false
+  const blocks = Array.isArray(message.blocks) && message.blocks.length ? message.blocks
+    : message.content ? [{ type: 'text', content: message.content }] : []
+  return renderedBlockEntries(repairInterleavedQuestionText(blocks)).some(({ item }) =>
+    item?.type === 'text' && Boolean(item.content)
+      && !(item.ownerCard && suppressedQuestionKeys?.has(questionKey(item.ownerCard))))
 }
 
 /** A pending (queued or steering) row that is the owner's own message and
@@ -520,7 +527,7 @@ export const isOwnerPendingMessage = msg => Boolean(msg) && !msg.hidden && !msg.
   && msg.kind !== 'continuation' && msg.kind !== 'auto_continuation' && msg.kind !== 'side_question'
   && msg._initiated_by_app_id == null && msg._browser_grant_id == null
 
-/** Safe read-only shape for the temporary folded line; no secret fields. */
+/** Safe read-only shape for a saved-origin historical mark; no secret fields. */
 export function askedItem(request) {
   const secure = request?.kind === 'secret' ? request.secure_input || {} : null
   return {
@@ -534,7 +541,7 @@ export function askedItem(request) {
 
 /**
  * Where each answer record is drawn (index of the row it follows). A record
- * carries the asking run of its block. Its saved position
+ * carries the reply site where the block was answered. Its saved position
  * is the fallback for older records or when that reply is outside this page.
  */
 export function recordPlaces(messages, { rootOf }) {
@@ -565,6 +572,59 @@ export function recordPlaces(messages, { rootOf }) {
     if (target < i - 1) places.set(i, places.get(target) ?? target)
   })
   return places
+}
+
+/** One saved-origin trace per question. Open projections and answer/closure
+ * records carry the original asking run; a record drawn at that same reply
+ * replaces its trace. No tab memory decides historical placement. */
+export function questionTracePlaces(messages, requests, panelAfter, presentation, { rootOf, places, heldCids = new Set() }) {
+  const panelVisible = typeof presentation === 'boolean' ? presentation : presentation.showOpenEntries
+  const reservedAtPanel = typeof presentation === 'object' && presentation.reserveOpenSlots
+  const lastByRoot = new Map()
+  messages.forEach((msg, i) => { if (msg?.role === 'assistant' && rootOf(msg)) lastByRoot.set(rootOf(msg), i) })
+  const answeredAtOrigin = new Set()
+  messages.forEach((msg, i) => {
+    if (!isAnswerRecord(msg)) return
+    const recordAt = places.get(i) ?? i
+    for (const answer of msg.owner_answers || []) {
+      const asked = answer?.asked
+      if (asked?.id && lastByRoot.get(asked.asking_run_id || msg.owner_block_run_id) === recordAt) answeredAtOrigin.add(asked.id)
+    }
+  })
+  const items = new Map()
+  messages.forEach((msg, i) => {
+    if (!isAnswerRecord(msg)) return
+    const recordAt = places.get(i) ?? i
+    for (const answer of msg.owner_answers || []) {
+      const asked = answer?.asked
+      if (!asked?.id) continue
+      const root = asked.asking_run_id || msg.owner_block_run_id
+      const at = lastByRoot.get(root)
+      if (at != null && recordAt !== at) items.set(asked.id, { at, asked: askedItem(asked) })
+    }
+    for (const asked of msg.owner_unanswered || []) {
+      if (!asked?.id) continue
+      const root = asked.asking_run_id || msg.owner_block_run_id
+      const at = lastByRoot.get(root)
+      if (at != null && !(heldCids.has(msg.cid) && at === recordAt)) {
+        items.set(asked.id, { at, asked: askedItem(asked) })
+      }
+    }
+  })
+  for (const request of requests || []) {
+    const at = lastByRoot.get(request.asking_run_id)
+    if (at == null) continue
+    if ((panelVisible || reservedAtPanel) && panelAfter === at) items.delete(request.id)
+    else items.set(request.id, { at, asked: askedItem(request) })
+  }
+  for (const id of answeredAtOrigin) items.delete(id)
+  const byPlace = new Map()
+  for (const { at, asked } of items.values()) {
+    const list = byPlace.get(at) || []
+    list.push(asked)
+    byPlace.set(at, list)
+  }
+  return byPlace
 }
 
 /** The transcript's rows (one array per message) with each answer record

@@ -217,6 +217,12 @@ class Chat(Base):
         "deleted_at IS NULL AND CAST(pending_messages AS TEXT) != '[]'"
       ),
     ).ddl_if(dialect="sqlite"),
+    # Boot's prompt-snapshot backfill reads only these rows (migration 0121
+    # adds it to existing databases, create_all to fresh ones).
+    Index(
+      "ix_chats_prompt_unsnapshotted", "created_at", "id",
+      sqlite_where=text("system_prompt_snapshot_id IS NULL"),
+    ).ddl_if(dialect="sqlite"),
   )
 
   id = Column(String(64), primary_key=True)
@@ -293,6 +299,10 @@ class Chat(Base):
   # carries the queue, so a browser can ignore a list older than one it has
   # already seen.
   pending_revision = Column(Integer, nullable=False, default=0, server_default="0")
+  # An app chat started with less reach than its app's role
+  # ({"scope", "allow_tools"}; agent_roles.confined_role_for_chat). Set once
+  # at creation and never changed; None runs with the app's own access.
+  agent_access = Column(JSON, nullable=True, default=None)
   uploads = Column(JSON, nullable=False, default=list)
   deleted_at = Column(DateTime, nullable=True, default=None)
   session_id = Column(String(128), nullable=True, default=None)
@@ -570,11 +580,11 @@ class ChatFailureActivity(Base):
 
 
 class Delegation(Base):
-  """Immutable control plane for one durable delegated task.
+  """Durable control plane for one delegated task.
 
   The child conversation is an ordinary hidden ``Chat`` and its
   physical execution state remains authoritative in ``ChatRun``. This row
-  stores the immutable intent/policy needed to attach retries, constrain the
+  stores the persisted intent/policy needed to attach retries, constrain the
   SDK runner, and relate the child back to its parent logical run. Ordinary
   status is derived from the child run; retired source-attached work rows
   keep only their stored pre-run outcome.
@@ -601,7 +611,7 @@ class Delegation(Base):
   # audit history can outlive an unusual run-row repair without orphaning the
   # child chat or weakening the idempotency key.
   parent_root_run_id = Column(String(64), nullable=False, index=True)
-  # Immutable ownership snapshot at spawn; nested helpers inherit this ID.
+  # Ownership at spawn, or an explicit same-chat Goal/task adoption while live.
   # NULL legacy ambiguity must never attach to a later Goal.
   goal_id = Column(String(64), nullable=True, index=True)
   # Snapshot the spawning physical run's browser initiator. A logical Goal can
@@ -1011,8 +1021,8 @@ class ChatEmbedGrant(Base):
   so revocation/expiry and the live app/chat bindings are enforced on every
   request instead of trusting browser frame metadata.
 
-  This is a new table, so ``create_all`` creates it on existing installations
-  without an ALTER migration.
+  Migration ``0116`` rebuilt it when project members became embedders; its
+  rows only ever hold short-lived sessions.
   """
 
   __tablename__ = "chat_embed_grants"
@@ -1021,8 +1031,16 @@ class ChatEmbedGrant(Base):
   # older exchange must never supersede a newer successfully exchanged grant.
   id = Column(Integer, primary_key=True, autoincrement=True)
   token_hash = Column(String(64), nullable=False, unique=True, index=True)
-  app_id = Column(Integer, ForeignKey("apps.id"), nullable=False, index=True)
-  app_nonce = Column(String(64), nullable=False)
+  # Who embeds the chat: an app (``app_id`` with its install nonce), or a
+  # project member opening their own or a shared member chat
+  # (``project_member_id``; ``project_guest_chats``). Exactly one is set; a
+  # removed member's row is revoked, so it never needs an epoch of its own.
+  app_id = Column(Integer, ForeignKey("apps.id"), nullable=True, index=True)
+  app_nonce = Column(String(64), nullable=True)
+  project_member_id = Column(
+    String(64), ForeignKey("project_members.id", ondelete="CASCADE"),
+    nullable=True, index=True,
+  )
   chat_id = Column(
     String(64), ForeignKey("chats.id"), nullable=False, index=True
   )
@@ -1636,6 +1654,30 @@ class ProjectMember(Base):
   handle = Column(String(32), nullable=True, default=None)
 
 
+class ProjectGuestChat(Base):
+  """A project chat that belongs to a member, not to the owner.
+
+  The chat is an ordinary ``chats`` row of the project, reached only through
+  its member's embedded chat (``project_guest_chats``), and it runs in the
+  project's agent room like every chat of a shared project, so a member's
+  words never reach an agent holding the owner's whole Möbius. It is private
+  to them until they share it (``shared_at``); everyone else in the project
+  may then read it, and only its author writes in it. A new table, so
+  ``create_all`` adds it.
+  """
+
+  __tablename__ = "project_guest_chats"
+
+  chat_id = Column(
+    String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True,
+  )
+  member_id = Column(
+    String(64), ForeignKey("project_members.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  shared_at = Column(DateTime, nullable=True, default=None)
+
+
 class ProjectInvite(Base):
   """A one-use invitation; only its secret digest is stored."""
 
@@ -1833,6 +1875,7 @@ class AgentWorkClaim(Base):
   released_at = Column(DateTime, nullable=True)
   completed_at = Column(DateTime, nullable=True)
   outcome = Column(Text, nullable=True)
+  work_report = Column(JSON, nullable=True)
 
 
 class AgentWorkClaimRevocation(Base):
@@ -2529,7 +2572,10 @@ class OAuthClientRegistration(Base):
   The spec requires client credentials to be keyed by AS issuer and never
   reused across servers. ``mode`` records how the identity was obtained:
   ``cimd`` (the instance's client-metadata URL — no stored secret) or
-  ``dcr`` (RFC 7591 registration; secret encrypted when one was issued).
+  ``dcr`` (RFC 7591 registration; secret encrypted when one was issued),
+  ``byo`` (the owner's own client; secret encrypted here) or ``vault:<key>``
+  (the owner's own client, its secret part ``client_secret`` of that key in
+  the key vault; see ``connector_oauth.registration_identity``).
   """
 
   __tablename__ = "oauth_client_registrations"

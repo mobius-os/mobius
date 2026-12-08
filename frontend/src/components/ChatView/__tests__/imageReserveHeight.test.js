@@ -139,8 +139,12 @@ describe('ExpandableImage reserves the frame BEFORE the token resolves (lever 3)
       'the <img> must render only once previewSrc is ready, inside an always-present frame')
     assert.match(src, /src=\{previewSrc\}/,
       'the transcript must fetch the derivative rather than the full original')
-    assert.match(src, /<ImageLightbox\s+src=\{resolvedSrc\}/,
+    // The viewer has its own address (a fresh token for the full original), so
+    // opening never rewrites the preview's URL behind it.
+    assert.match(src, /<ImageLightbox\s+src=\{viewerSrc\}/,
       'opening an image must still hand the full original to the lightbox')
+    assert.match(src, /refreshedImageSrc\(\s*href\s*,\s*resolvedSrc\s*\)[\s\S]{0,120}setViewerSrc\(\s*src\s*\)/,
+      'the viewer address is the refreshed full original, never the derived preview')
   })
 
   test('seeds first-paint aspect ratio from response metadata', () => {

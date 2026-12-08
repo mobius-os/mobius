@@ -102,6 +102,7 @@ from app.platform_tools import (
 )
 from app.process_groups import (
   isolated_process_group_id,
+  agent_oom_score_adj,
   lower_process_group_priority,
   RUN_MARKER_ENV,
   terminate_agent_processes,
@@ -1171,6 +1172,7 @@ async def run_claude_sdk_turn(
   fork_from: dict | None = None,
   run_generation: int | None = None,
   app_room=None,
+  owner_turn: bool = False,
 ) -> RunnerResult:
   """Runs one Claude SDK turn and translates SDK messages to Möbius events.
 
@@ -1666,10 +1668,9 @@ async def run_claude_sdk_turn(
         stderr_tail.append(line.rstrip("\n")[:500])
 
     options_kwargs = {
-      # A room cannot reach the chat's deliverables folder.
+      # A room reaches the chat's deliverables inbox too (Room.outbox).
       "system_prompt": (
-        _system_prompt_with_register(skill_text).rstrip() + "\n" if app_room is not None
-        else _system_prompt_with_register(skill_text).rstrip()
+        _system_prompt_with_register(skill_text).rstrip()
         + "\n\n" + generated_files.delivery_instruction(generated_dir) + "\n"
       ),
       "resume": session_id if session_id is not None else None,
@@ -1910,6 +1911,7 @@ async def run_claude_sdk_turn(
         process_group_id,
         logger=log,
         label="Claude CLI",
+        oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
       )
       active_client.set_process_group_id(process_group_id)
       if not active_client.accepts_native_prompt:

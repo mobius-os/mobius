@@ -87,6 +87,7 @@ from app.codex_events import (
 )
 from app.process_groups import (
   RUN_MARKER_ENV,
+  agent_oom_score_adj,
   lower_process_group_priority,
   terminate_agent_processes,
 )
@@ -1715,6 +1716,7 @@ async def _run_codex_sdk_turn(
   helper_host_key=None,
   compaction_refresh=None,
   app_room=None,
+  owner_turn: bool = False,
 ) -> RunnerResult:
   """Runs one Codex SDK turn and publishes Möbius-shaped events.
 
@@ -1815,15 +1817,12 @@ async def _run_codex_sdk_turn(
         base_instructions = skill.read_text(encoding="utf-8")
       except OSError:
         base_instructions = None
-  if app_room is not None:
-    # A confined app agent's room cannot reach the chat's deliverables folder.
-    base_instructions = f"{(base_instructions or '').rstrip()}\n"
-  else:
-    deliverable_instruction = generated_files.delivery_instruction(generated_dir)
-    base_instructions = (
-      f"{base_instructions.rstrip()}\n\n{deliverable_instruction}\n"
-      if base_instructions else deliverable_instruction + "\n"
-    )
+  # A confined app agent's room reaches the deliverables inbox too (Room.outbox).
+  deliverable_instruction = generated_files.delivery_instruction(generated_dir)
+  base_instructions = (
+    f"{base_instructions.rstrip()}\n\n{deliverable_instruction}\n"
+    if base_instructions else deliverable_instruction + "\n"
+  )
 
   env = dict(base_env)
   env["MOBIUS_COORDINATION_ENABLED"] = (
@@ -2051,6 +2050,7 @@ async def _run_codex_sdk_turn(
           process_group_id,
           logger=log,
           label="Codex app-server",
+          oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
         )
       if process_group_capture_stop is not None:
         process_group_capture_stop.set()
@@ -2828,6 +2828,7 @@ async def _run_codex_sdk_turn(
             process_group_id,
             logger=log,
             label="Codex app-server",
+            oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
           )
       except asyncio.CancelledError:
         # A task owned only by this runner should not be cancelled, but a
@@ -2906,6 +2907,7 @@ async def run_codex_sdk_turn(
   helper_host_key=None,
   compaction_refresh=None,
   app_room=None,
+  owner_turn: bool = False,
 ) -> RunnerResult:
   """Hold cross-process rollout ownership around one strict Codex call.
 
@@ -2964,6 +2966,7 @@ async def run_codex_sdk_turn(
         helper_host_key=helper_host_key,
         compaction_refresh=compaction_refresh,
         app_room=app_room,
+        owner_turn=owner_turn,
       )
   finally:
     ownership.release()

@@ -29,11 +29,19 @@ Tools agent starts with no data, and ``web`` beside Read or Edit data is shown
 to the owner as such. Admin apps declare no tools: their agents keep the full
 access every app agent had before scopes existed, as do apps that declare
 none at all.
+
+The owner's own MCP connections (Gmail, Calendar, ...) stay out of app chats
+except the ones an Admin app names in ``connections``
+(``"connections": ["google/calendar"]``, names from ``connection_managers``):
+its own chats, and their helpers, get exactly those
+(``owner_connection_urls``). A confined scope cannot name any: its room and
+gateway have no path to them.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
 import sys
@@ -49,6 +57,9 @@ from app.platform_tools import (
   OPEN_PAGE_TOOL_NAME,
   OWNER_INPUT_TOOL_NAME,
 )
+from app.upload_lifecycle import chat_uploads
+
+_log = logging.getLogger(__name__)
 
 FENCE_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "mobius_fence.py"
 _BACKEND = FENCE_SCRIPT.parent.parent
@@ -193,6 +204,7 @@ class AgentRole:
   role: str  # the manifest's agent.scope
   tools: tuple[str, ...]  # agent.allow_tools
   reason: str
+  connections: tuple[str, ...] = ()  # agent.connections (Admin only)
 
   @property
   def spec(self) -> Role:
@@ -217,15 +229,26 @@ class AgentRole:
     )
 
   def covers(self, other: AgentRole) -> bool:
-    """Whether this role reaches everything ``other`` does (Admin reaches all)."""
+    """Whether this role reaches everything ``other`` does. Admin reaches all
+    but the owner connections it does not name."""
     if not self.confined:
-      return True
-    data = (None, "read", "write")
+      return set(other.connections) <= set(self.connections)
     return (
       other.confined
-      and data.index(other.spec.data) <= data.index(self.spec.data)
+      and _DATA_REACH.index(other.spec.data) <= _DATA_REACH.index(self.spec.data)
       and set(other.tools) <= set(self.tools)
     )
+
+  def narrowed_to(self, other: AgentRole) -> AgentRole:
+    """What two confined roles both reach: the lesser data reach and the
+    shared tools."""
+    data = min(
+      _DATA_REACH.index(self.spec.data), _DATA_REACH.index(other.spec.data)
+    )
+    role = next(name for name, spec in ROLES.items()
+                if spec.confined and spec.data == _DATA_REACH[data])
+    tools = tuple(tool for tool in self.tools if tool in other.tools)
+    return AgentRole(role, tools, self.reason)
 
   @property
   def grant(self) -> str:
@@ -233,11 +256,66 @@ class AgentRole:
     return "+".join((self.role, *self.tools))
 
 
-def normalize_declaration(value: Any) -> dict[str, Any]:
-  """Validate a manifest ``agent`` declaration and return its contract form."""
-  if not isinstance(value, dict) or set(value) - {"scope", "allow_tools", "reason"}:
+_DATA_REACH = (None, "read", "write")
+
+
+def _checked_tools(tools: Any, where: str) -> list[str]:
+  if (
+    not isinstance(tools, list)
+    or not all(
+      isinstance(tool, str) and (tool in TOOLS or is_app_tool(tool)) for tool in tools
+    )
+    or len(set(tools)) != len(tools)
+  ):
     raise ValueError(
-      "mobius.json `agent` must be an object with scope, allow_tools and reason."
+      f"{where}.allow_tools` may list "
+      + ", ".join(TOOLS)
+      + ", or another app's tool as <app>.<tool>."
+    )
+  return sorted(tools)
+
+
+# What a stored contract's connection names must look like: ``<manager>/<service>``.
+_CONNECTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*$")
+
+
+def _checked_connections(connections: Any, scope: str, *, registered: bool) -> list[str]:
+  """``registered`` checks each name against the live registry (a manifest
+  being validated). A stored contract only needs well-formed names: a service
+  that is no longer registered is simply skipped where names become URLs or
+  labels, rather than voiding the whole declaration."""
+  from app import connection_managers
+
+  known = connection_managers.service_names()
+  if not isinstance(connections, list) or not all(
+    isinstance(name, str)
+    and (name in known if registered else bool(_CONNECTION_NAME_RE.match(name)))
+    for name in connections
+  ):
+    raise ValueError(
+      "mobius.json `agent.connections` may list " + ", ".join(known) + "."
+    )
+  if len(set(connections)) != len(connections):
+    raise ValueError("mobius.json `agent.connections` lists a connection twice.")
+  if connections and ROLES[scope].confined:
+    raise ValueError(
+      "mobius.json `agent.connections` needs the admin scope: confined agents "
+      "cannot reach your connections."
+    )
+  return sorted(connections)
+
+
+def normalize_declaration(value: Any, *, registered: bool = True) -> dict[str, Any]:
+  """Validate a manifest ``agent`` declaration and return its contract form.
+
+  ``registered=False`` reads an already accepted contract: connection names
+  need only be well formed (``_checked_connections``)."""
+  if not isinstance(value, dict) or set(value) - {
+    "scope", "allow_tools", "reason", "connections",
+  }:
+    raise ValueError(
+      "mobius.json `agent` must be an object with scope, allow_tools, reason "
+      "and connections."
     )
   scope = value.get("scope")
   if not isinstance(scope, str) or scope not in ROLES:
@@ -249,19 +327,7 @@ def normalize_declaration(value: Any) -> dict[str, Any]:
       "mobius.json `agent.allow_tools`: the admin scope omits it; "
       "its agents have full access."
     )
-  tools = value.get("allow_tools", [])
-  if (
-    not isinstance(tools, list)
-    or not all(
-      isinstance(tool, str) and (tool in TOOLS or is_app_tool(tool)) for tool in tools
-    )
-    or len(set(tools)) != len(tools)
-  ):
-    raise ValueError(
-      "mobius.json `agent.allow_tools` may list "
-      + ", ".join(TOOLS)
-      + ", or another app's tool as <app>.<tool>."
-    )
+  tools = _checked_tools(value.get("allow_tools", []), "mobius.json `agent")
   reason = value.get("reason")
   if (
     not isinstance(reason, str)
@@ -269,9 +335,15 @@ def normalize_declaration(value: Any) -> dict[str, Any]:
     or len(reason.strip()) > REASON_MAX
   ):
     raise ValueError(f"mobius.json `agent.reason` must be 1-{REASON_MAX} characters.")
-  declared = {"scope": scope, "allow_tools": sorted(tools), "reason": reason.strip()}
+  connections = _checked_connections(
+    value.get("connections", []), scope, registered=registered
+  )
+  declared = {"scope": scope, "allow_tools": tools, "reason": reason.strip()}
   if scope == "admin":
     del declared["allow_tools"]
+  if connections:
+    # Present only when named, so other declarations' contracts are unchanged.
+    declared["connections"] = connections
   return declared
 
 
@@ -289,16 +361,112 @@ def role_from_contract(contract: Any) -> AgentRole | None:
   if value is None:
     return _NARROWEST if agent.get("role") is not None else None
   try:
-    norm = normalize_declaration(value)
+    norm = normalize_declaration(value, registered=False)
   except ValueError:
     return _NARROWEST
-  return AgentRole(norm["scope"], tuple(norm.get("allow_tools", ())), norm["reason"])
+  return AgentRole(
+    norm["scope"], tuple(norm.get("allow_tools", ())), norm["reason"],
+    tuple(norm.get("connections", ())),
+  )
 
 
 def confined_role_for_app(app: Any) -> AgentRole | None:
   """The role an app's agents run confined by, or None when they do not."""
   role = role_from_contract(getattr(app, "capability_contract", None))
   return role if role is not None and role.confined else None
+
+
+# --- one chat's narrower access ------------------------------------------------
+#
+# An app may start one chat with less reach than its own role: a Slack bridge
+# gives a colleague's thread Tools+web while the owner's threads keep Admin.
+# The access is fixed when the chat is created (``Chat.agent_access``) and
+# every run of that chat, its helpers included, is confined to what both the
+# chat's access and the app's current role reach. It never widens: a chat that
+# needs more reach is a new chat, so a narrower agent never inherits a wider
+# one's transcript.
+
+
+def normalize_chat_access(value: Any) -> dict[str, Any]:
+  """Validate one chat's requested ``agent_access`` and return its stored form."""
+  if not isinstance(value, dict) or set(value) - {"scope", "allow_tools"}:
+    raise ValueError("agent_access must be an object with scope and allow_tools.")
+  scope = value.get("scope")
+  if not isinstance(scope, str) or scope not in ROLES or not ROLES[scope].confined:
+    raise ValueError(
+      "agent_access.scope must be one of "
+      + ", ".join(name for name, spec in ROLES.items() if spec.confined)
+      + "; omit agent_access for the app's own access."
+    )
+  return {
+    "scope": scope,
+    "allow_tools": _checked_tools(value.get("allow_tools", []), "`agent_access"),
+  }
+
+
+def chat_access_role(app: Any, access: Any) -> AgentRole | None:
+  """The confined role a chat with this stored access runs by, or None for
+  the app's own unconfined access."""
+  app_role = confined_role_for_app(app)
+  if access is None:
+    return app_role
+  try:
+    norm = normalize_chat_access(access)
+  except ValueError:
+    return _NARROWEST
+  declared = role_from_contract(getattr(app, "capability_contract", None))
+  chat_role = AgentRole(
+    norm["scope"], tuple(norm["allow_tools"]), declared.reason if declared else ""
+  )
+  return app_role.narrowed_to(chat_role) if app_role is not None else chat_role
+
+
+def confined_role_for_chat(app: Any, chat: Any) -> AgentRole | None:
+  """The role one app chat's agents run confined by, or None when they do not."""
+  return chat_access_role(app, getattr(chat, "agent_access", None))
+
+
+# --- the owner's connections ----------------------------------------------------
+
+
+def connections_for_chat(app: Any, chat: Any) -> tuple[str, ...]:
+  """The owner connections one of an app's chats may use, by name.
+
+  Only an unconfined (Admin) app's own chats, while the app is installed and
+  its current declaration is accepted, and never a chat the app started with
+  narrower access (a colleague's thread): that chat runs confined."""
+  from app import app_consent
+
+  if app is None or getattr(app, "deleted_at", None) is not None:
+    return ()
+  if getattr(chat, "agent_access", None) is not None or app_consent.dormant(app):
+    return ()
+  role = role_from_contract(getattr(app, "capability_contract", None))
+  return role.connections if role is not None and not role.confined else ()
+
+
+def owner_connection_urls(db: Any, chat: Any, run_policy: Any) -> frozenset[str] | None:
+  """The owner MCP connections one turn of ``chat`` may use, by server URL:
+  None for all of them (the owner's own chats), else only these.
+
+  A helper acts for the chat that started its helper tree, so it is held to
+  what that chat gets and never more. Anything unreadable gets none."""
+  from app import connection_managers, models
+  from app.delegations import top_level_chat_id
+
+  origin = chat
+  if run_policy is not None:
+    delegation = db.get(models.Delegation, run_policy.delegation_id)
+    origin = db.get(models.Chat, top_level_chat_id(db, delegation)) if delegation else None
+  if origin is None:
+    return frozenset()
+  if origin.created_by_app_id is None:
+    return None
+  app = db.get(models.App, origin.created_by_app_id)
+  return frozenset(
+    service.url
+    for service in connection_managers.services_named(connections_for_chat(app, origin))
+  )
 
 
 # --- the agent key -------------------------------------------------------------
@@ -503,6 +671,8 @@ ROOM_ENV = (
   "CHAT_ID",
   "MOBIUS_RUN_TOKEN",
   "MOBIUS_RUN_MARKER",
+  # The chat's deliverables inbox, the one place a room hands over files.
+  "MOBIUS_GENERATED_DIR",
   # A helper defaults to its parent's provider and model (spawn_agent).
   "MOBIUS_AGENT_PROVIDER",
   "MOBIUS_AGENT_MODEL",
@@ -559,6 +729,14 @@ class Room:
   config: Path  # settings Möbius writes for the runtime; read-only inside
   data: Path | None  # the app's files, read-only or writable by role
   url: str  # this server as the room reaches it (room_url)
+  # The chat's deliverables inbox ($MOBIUS_GENERATED_DIR), writable. Safe to
+  # open: the room may leave only ordinary files there, and Möbius copies
+  # out only flat regular files, never following a link
+  # (generated_files._freeze_file).
+  outbox: Path
+  # The chat's own uploads (the files its messages attach), read-only, so a
+  # confined agent can open what it was sent and nothing else of the chat's.
+  uploads: Path
 
   @classmethod
   def for_run(
@@ -568,6 +746,7 @@ class Room:
     chat_dir: Path,
     scratch: Path,
     storage_dir: Path,
+    outbox: Path,
   ) -> "Room":
     home = chat_dir / "agent-rooms" / role.grant
     for sub in (".claude", ".codex"):
@@ -580,7 +759,9 @@ class Room:
     if role.spec.data is not None:
       storage_dir.mkdir(parents=True, exist_ok=True)
       data = storage_dir
-    return cls(role, home, tmp, config, data, room_url())
+    uploads = chat_uploads(chat_dir)
+    uploads.mkdir(parents=True, exist_ok=True)
+    return cls(role, home, tmp, config, data, room_url(), outbox, uploads)
 
   @property
   def cwd(self) -> Path:
@@ -636,6 +817,7 @@ class Room:
     ]
     if self.data is not None:
       args += ["--rw" if self.role.spec.data == "write" else "--ro", str(self.data)]
+    args += ["--rw", str(self.outbox), "--ro", str(self.uploads)]
     for name in ROOM_ENV:
       args += ["--keep-env", name]
     return [*args, "--"]
@@ -747,6 +929,10 @@ def system_prompt(
       f" Its stored data is at $API_BASE_URL/api/storage/apps/{app_id}/<key>, "
       "with the bearer in $AGENT_TOKEN."
     )
+  reach += (
+    f" Files attached to this chat's messages are in {room.uploads}, which "
+    "you can read but not change."
+  )
   prompt = (
     f'You are an AI agent of the Möbius app "{app_name}", with '
     f"{role.spec.label} access. {reach} {web_sentence(room)} Other apps, the "
@@ -796,17 +982,18 @@ def tools_prompt(role: AgentRole, room: Room) -> str:
 _run_grants: dict[str, str | None] = {}
 
 
-def effective_grant(app: Any) -> str | None:
-  """What an app's agents may run with now: a confined grant or ``admin``,
-  under one consent acceptance, or None when they may not run at all."""
+def effective_grant(app: Any, chat: Any = None) -> str | None:
+  """What one of an app's chats may run with now: a confined grant or
+  ``admin``, under one consent acceptance, or None when it may not run at all."""
   from app import app_consent
 
   if app is None or getattr(app, "deleted_at", None) is not None:
     return None
   if app_consent.dormant(app):
     return None
-  role = confined_role_for_app(app)
-  return f"{role.grant if role else 'admin'}@{app_consent.session_id(app) or ''}"
+  role = confined_role_for_chat(app, chat)
+  grant = role.grant if role else "+".join(("admin", *connections_for_chat(app, chat)))
+  return f"{grant}@{app_consent.session_id(app) or ''}"
 
 
 def record_run_grant(chat_id: str, grant: str | None) -> None:
@@ -829,8 +1016,9 @@ async def stop_runs_outside_grant(db: Any, app_id: int) -> bool:
   """
   from app import models
 
-  def current(state_db: Any) -> str | None:
-    return effective_grant(state_db.get(models.App, app_id))
+  def current(state_db: Any, chat_id: str) -> str | None:
+    # A chat started with narrower access keeps it, so its grant is its own.
+    return effective_grant(state_db.get(models.App, app_id), state_db.get(models.Chat, chat_id))
 
   return await stop_runs_not_under(
     db, models.Chat.created_by_app_id == app_id, current
@@ -839,8 +1027,12 @@ async def stop_runs_outside_grant(db: Any, app_id: int) -> bool:
 
 async def stop_runs_not_under(db: Any, chats: Any, current: Any) -> bool:
   """Stop the running agent turns of the ``chats`` (a filter on chats) whose
-  recorded grant is not ``current(db)``'s (None: none may run), through the
-  ordinary chat Stop. Returns False when a turn could not be stopped."""
+  recorded grant is not ``current(db, chat_id)``'s (None: none may run), through the
+  ordinary chat Stop. Returns False when a turn could not be stopped.
+
+  A Stop that raises (a chat writer that does not acknowledge in time) counts
+  as not stopped, and the sweep goes on: one stuck chat must not leave the
+  others running with a reach they no longer have."""
   from app import chat_queue, models
   from app.chat import _stop_chat_for_locked
   from app.database import SessionLocal
@@ -859,12 +1051,16 @@ async def stop_runs_not_under(db: Any, chats: Any, current: Any) -> bool:
       # Re-read under the lock: a replacement run admitted meanwhile started
       # under the current grant and must keep running.
       with SessionLocal() as state_db:
-        grant = current(state_db)
+        grant = current(state_db, chat_id)
       if grant is not None and _run_grants.get(chat_id) == grant:
         continue
-      # Queued messages are the owner's intent, not this run's reach.
-      stopped, _receipt = await _stop_chat_for_locked(
-        chat_id, db=db, preserve_pending=True
-      )
+      try:
+        # Queued messages are the owner's intent, not this run's reach.
+        stopped, _receipt = await _stop_chat_for_locked(
+          chat_id, db=db, preserve_pending=True
+        )
+      except Exception:
+        _log.exception("Could not stop chat %s after its agent grant changed", chat_id)
+        stopped = False
     stopped_all = stopped_all and stopped
   return stopped_all

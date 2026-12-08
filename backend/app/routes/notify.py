@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, project_guest_chats
 from app.streaming import ClosingStreamingResponse
 from app.broadcast import get_broadcast, get_system_broadcast, publish_system_event
 from app.database import get_db
@@ -59,7 +59,7 @@ _OPEN_ITEM_KINDS = frozenset({"app", "chat"})
 # The ids mirror frontend/src/lib/settingsSections.js (pinned by
 # tests/test_notify_open_item.py).
 _SETTINGS_SECTIONS = frozenset({
-  "ai-providers", "background-agents", "github", "keys", "models",
+  "ai-providers", "background-agents", "github", "google", "keys", "models",
   "mobius-account", "mobius-models",
 })
 _OPEN_ITEM_PLACEMENTS = frozenset({"beside-source", "with-source", "with-focus"})
@@ -369,6 +369,10 @@ async def stream_system_events(
       last_embed_auth_check = now_mono
       return chat_embed_session_is_active(embed_session_id)
 
+    # Whether a chat is a member's is fixed when it is created, so each
+    # stream asks once per chat it hears about, off the event loop.
+    member_chats: dict[str, bool] = {}
+
     try:
       # Hello so the client knows the connection is live before any
       # real event arrives. EventSource clients ignore unknown types
@@ -388,8 +392,17 @@ async def stream_system_events(
         except asyncio.TimeoutError:
           yield ": keepalive\n\n"
           continue
-        if embedded_chat_id is not None and str(event.get("chatId") or "") != embedded_chat_id:
-          continue
+        if embedded_chat_id is not None:
+          if str(event.get("chatId") or "") != embedded_chat_id:
+            continue
+        else:
+          unknown = project_guest_chats.event_chat_ids(event) - member_chats.keys()
+          if unknown:
+            members = await asyncio.to_thread(project_guest_chats.member_chat_ids, unknown)
+            member_chats.update({chat_id: chat_id in members for chat_id in unknown})
+          event = project_guest_chats.owner_event(event, member_chats.__getitem__)
+          if event is None:
+            continue
         yield f"data: {json.dumps(event)}\n\n"
     finally:
       broadcast.unsubscribe(queue)

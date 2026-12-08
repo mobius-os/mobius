@@ -20,10 +20,13 @@ import { persistQueryClientRestore, persistQueryClientSave } from '@tanstack/rea
 import { indexedDB } from 'fake-indexeddb'
 import { del, get } from 'idb-keyval'
 import { accountSummary, avatarKey } from '../../hooks/mobiusAccountQueries.js'
+import { applyModelPrefsQueryDefaults, modelQueries } from '../../hooks/queries.js'
 import {
   awaitCacheFlushBeforeReload,
   compactPersistedChatDetails,
   flushPersistedQueryCache,
+  PERSISTED_CHAT_DETAIL_LIMIT,
+  waitForQuietIdle,
   persistOptions,
   restorePersistedClient,
   shouldPersistQueryKey,
@@ -92,6 +95,7 @@ test('settings + owner status queries persist by full key', () => {
     true,
   )
   assert.equal(shouldPersistQueryKey(['platform', 'status']), true)
+  assert.equal(shouldPersistQueryKey(['platform', 'auto-update']), true)
 })
 
 test('Settings opens filled: usage, GitHub and the Möbius summary persist', () => {
@@ -144,8 +148,13 @@ test('short-lived auth queries do NOT persist despite sharing the head', () => {
   )
 })
 
+test('the model picker\'s catalogue and the owner\'s model choices persist for offline opens', () => {
+  assert.equal(shouldPersistQueryKey(['models', 'registry']), true)
+  assert.equal(shouldPersistQueryKey(['owner', 'model-prefs']), true)
+})
+
 test('unrelated keys do not persist', () => {
-  assert.equal(shouldPersistQueryKey(['models', 'registry']), false)
+  assert.equal(shouldPersistQueryKey(['models', 'catalog-probe']), false)
   assert.equal(shouldPersistQueryKey(['app-token', 'some-app']), false)
   assert.equal(shouldPersistQueryKey(['owner', 'walkthrough']), false)
 })
@@ -162,7 +171,7 @@ test('explicit reload handoff preserves the complete loaded chat window', async 
         content: `line-${index}`,
       })),
     })
-    client.setQueryData(['models', 'registry'], { mustNotPersist: true })
+    client.setQueryData(['app-token', 'some-app'], { mustNotPersist: true })
 
     await flushPersistedQueryCache(client)
     const persisted = await get('mobius-query-cache')
@@ -175,6 +184,34 @@ test('explicit reload handoff preserves the complete loaded chat window', async 
     assert.equal(data.messages.length, 30)
     assert.equal(data.messages[0].content, 'line-0')
   } finally {
+    globalThis.indexedDB = previousIndexedDb
+  }
+})
+
+test('the explicit reload handoff persists confirmed prefs, never a pending edit', async () => {
+  const previousIndexedDb = globalThis.indexedDB
+  globalThis.indexedDB = indexedDB
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ detail: 'restarting' }, { status: 503 })
+  try {
+    await del('mobius-query-cache')
+    // Configured as production does, so the optimistic edit's confirmed base (a
+    // non-enumerable field) is not stripped by structural sharing.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    applyModelPrefsQueryDefaults(client)
+    const confirmed = { hidden_ids: ['kept'], recent_ids: [], selected_agent: null }
+    client.setQueryData(modelQueries.prefs.key, confirmed)
+    // The owner hides another model, but the save cannot reach the server.
+    assert.equal(await modelQueries.prefs.saveChanges(client, { pending: true }), false)
+
+    await flushPersistedQueryCache(client)
+    const persisted = await get('mobius-query-cache')
+    const entry = persisted.clientState.queries.find(
+      q => JSON.stringify(q.queryKey) === JSON.stringify(modelQueries.prefs.key))
+    assert.deepEqual(entry.state.data, confirmed,
+      'the terminal handoff writes only the confirmed choices, never the unsaved overlay')
+  } finally {
+    globalThis.fetch = originalFetch
     globalThis.indexedDB = previousIndexedDb
   }
 })
@@ -232,6 +269,26 @@ test('the background save still writes after usage readings are reset while Sett
   assert.deepEqual(persisted?.clientState.queries.map(q => q.queryKey), [['chats']])
 })
 
+test('a background save still waiting for quiet never overwrites a reload hand-off flush', async t => {
+  const previousIndexedDb = globalThis.indexedDB
+  globalThis.indexedDB = indexedDB
+  t.after(() => { globalThis.indexedDB = previousIndexedDb })
+  // Let an earlier test's throttled save interval lapse, so this save starts at once.
+  await new Promise(resolve => setTimeout(resolve, 1_100))
+  await del('mobius-query-cache')
+  const client = new QueryClient()
+  client.setQueryData(['chat-messages', 'chat-1'], { offset: 0, messages: [{ content: 'partial' }] })
+  // A streamed frame starts a background save, which waits for the cache to go quiet.
+  void persistQueryClientSave({ queryClient: client, ...persistOptions })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  // The turn finishes and the shell reloads before that save wakes.
+  client.setQueryData(['chat-messages', 'chat-1'], { offset: 0, messages: [{ content: 'final reply' }] })
+  await flushPersistedQueryCache(client)
+  await new Promise(resolve => setTimeout(resolve, 600))
+  const persisted = await get('mobius-query-cache')
+  assert.equal(persisted.clientState.queries[0].state.data.messages[0].content, 'final reply')
+})
+
 test('persisted cache restore accepts both structured and legacy JSON values', () => {
   const persisted = {
     buster: 'v1',
@@ -264,4 +321,49 @@ test('reload handoff cannot be stranded by a blocked cache write', async () => {
   await handoff
   assert.equal(completed, true)
   assert.equal(clearedTimer, 17)
+})
+
+test('background persistence keeps history only for the most recently updated chats', () => {
+  const chats = Array.from({ length: PERSISTED_CHAT_DETAIL_LIMIT + 6 }, (_, index) => ({
+    queryKey: ['chat-messages', `chat-${index}`],
+    // Shuffled update times: chat-N was updated at N.
+    state: { dataUpdatedAt: (index * 7) % 30, data: { offset: 0, messages: [{ content: 'x' }] } },
+  }))
+  const persisted = compactPersistedChatDetails({
+    clientState: { queries: [{ queryKey: ['chats'], state: { data: [] } }, ...chats] },
+  })
+  const kept = persisted.clientState.queries
+  assert.deepEqual(kept[0].queryKey, ['chats'], 'other domains are untouched')
+  const keptChats = kept.slice(1)
+  assert.equal(keptChats.length, PERSISTED_CHAT_DETAIL_LIMIT)
+  const oldestKept = Math.min(...keptChats.map(query => query.state.dataUpdatedAt))
+  const dropped = chats.filter(query => !keptChats.some(kept => kept.queryKey[1] === query.queryKey[1]))
+  assert.equal(dropped.length, 6)
+  for (const query of dropped) assert.ok(query.state.dataUpdatedAt <= oldestKept)
+})
+
+test('a background save waits for the cache to go quiet, but never longer than its bound', async () => {
+  let clock = 0
+  let lastChange = 0
+  const sleep = async ms => { clock += ms; if (clock < 1_000) lastChange = clock }
+  // A turn streaming until t=1000: the save waits for 400 ms of quiet after it.
+  await waitForQuietIdle({ quietMs: 400, maxDeferMs: 5_000, now: () => clock, lastChangeAt: () => lastChange, sleep, requestIdle: null })
+  assert.ok(lastChange >= 600, 'the turn was still changing the cache')
+  assert.ok(clock - lastChange >= 400, `saved ${clock - lastChange} ms after the last change`)
+  assert.ok(clock < 5_000, 'a turn that ends is saved without waiting for the bound')
+
+  // A cache that never goes quiet is still saved at the bound.
+  clock = 0
+  const busy = async ms => { clock += ms; lastChange = clock }
+  await waitForQuietIdle({ quietMs: 400, maxDeferMs: 5_000, now: () => clock, lastChangeAt: () => lastChange, sleep: busy, requestIdle: null })
+  assert.equal(clock, 5_000)
+})
+
+test('a background save runs in an idle period when the browser offers one', async () => {
+  let idleRequested = null
+  const waiting = waitForQuietIdle({
+    now: () => 10_000, lastChangeAt: () => 0, requestIdle: (callback, options) => { idleRequested = options; callback() },
+  })
+  await waiting
+  assert.deepEqual(idleRequested, { timeout: 1_000 })
 })

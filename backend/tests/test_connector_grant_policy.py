@@ -1,4 +1,5 @@
-"""Owner MCP connections must follow the owner's own chats only."""
+"""Owner MCP connections follow the owner's own chats, and an app's chats get
+only the connections its app declares (agent_roles.owner_connection_urls)."""
 from app.chat_writer import create_chat
 
 import asyncio
@@ -13,13 +14,25 @@ from app.chat_writer import StartTurn, alloc_run_token, get_writer
 from app.connectors import ConnectorTurnPlan
 
 
-def _app_row(db, marker):
+CALENDAR_URL = "https://calendarmcp.googleapis.com/mcp/v1"
+
+
+def _app_row(db, marker, *, connections=None):
+  """A local app; ``connections`` declares an Admin role naming them."""
+  contract = None
+  if connections is not None:
+    from app.app_capabilities import contract_from_manifest
+    contract = contract_from_manifest({"agent": {
+      "scope": "admin", "reason": "Answers Slack requests.",
+      "connections": connections,
+    }})
   row = models.App(
     slug=f"grant-policy-{marker}",
     source_dir=f"/tmp/mobius-tests/grant-policy-{marker}",
     name="grant-policy app",
     description="test",
     jsx_source="export default () => null",
+    capability_contract=contract,
   )
   db.add(row)
   db.commit()
@@ -28,17 +41,22 @@ def _app_row(db, marker):
 
 
 async def _drive_turn(chat_id, monkeypatch, *, expected_include):
-  """Run one codex turn with fakes; return the connector plans the runner saw."""
+  """Run one codex turn with fakes; return the connector plans the runner saw,
+  the granted plan and the connection URL filter the turn asked for."""
   observed = []
+  filters = []
   granted_plan = ConnectorTurnPlan()
 
   def fake_connector_plan(
     _db, *, include_owner_connectors, owner_id, owner_epoch,
-    browser_grant_id,
+    browser_grant_id, chat_id, only_urls,
   ):
     observed.append(include_owner_connectors)
+    filters.append(only_urls)
     assert type(owner_id) is int and type(owner_epoch) is int
     assert browser_grant_id is None
+    # The chat names where an owner confirmation for a held action came from.
+    assert isinstance(chat_id, str) and chat_id
     return granted_plan if include_owner_connectors else None
 
   monkeypatch.setattr("app.connectors.build_turn_plan", fake_connector_plan)
@@ -83,7 +101,7 @@ async def _drive_turn(chat_id, monkeypatch, *, expected_include):
   finally:
     remove_broadcast(chat_id)
   assert observed == [expected_include]
-  return plans, granted_plan
+  return plans, granted_plan, filters[0]
 
 
 @pytest.mark.asyncio
@@ -96,7 +114,7 @@ async def test_app_attributed_chat_does_not_inherit_owner_connections(
   chat.created_by_app_id = app_row.id
   db.commit()
 
-  plans, _granted = await _drive_turn(chat.id, monkeypatch, expected_include=False)
+  plans, _granted, _only = await _drive_turn(chat.id, monkeypatch, expected_include=False)
   assert plans == [None]
 
 
@@ -106,8 +124,10 @@ async def test_owner_chat_keeps_owner_connections(chat, db, monkeypatch):
   chat.agent_settings_json = {"model": "gpt-5.4"}
   db.commit()
 
-  plans, granted = await _drive_turn(chat.id, monkeypatch, expected_include=True)
-  assert plans == [granted]
+  plans, granted, only_urls = await _drive_turn(
+    chat.id, monkeypatch, expected_include=True,
+  )
+  assert plans == [granted] and only_urls is None
 
 
 @pytest.mark.asyncio
@@ -136,8 +156,80 @@ async def test_delegated_chat_inherits_owner_connections(chat, db, monkeypatch):
   ))
   db.commit()
 
-  plans, granted = await _drive_turn(chat.id, monkeypatch, expected_include=True)
-  assert plans == [granted]
+  plans, granted, only_urls = await _drive_turn(
+    chat.id, monkeypatch, expected_include=True,
+  )
+  assert plans == [granted] and only_urls is None
+
+
+@pytest.mark.asyncio
+async def test_app_chat_with_a_calendar_grant_gets_only_calendar(chat, db, monkeypatch):
+  app_row = _app_row(db, "calendar", connections=["google/calendar"])
+  chat.provider = "codex"
+  chat.agent_settings_json = {"model": "gpt-5.4"}
+  chat.created_by_app_id = app_row.id
+  db.commit()
+
+  plans, granted, only_urls = await _drive_turn(
+    chat.id, monkeypatch, expected_include=True,
+  )
+  assert plans == [granted] and only_urls == frozenset({CALENDAR_URL})
+
+
+def _helper_of(db, chat, parent, *, app_id=None, marker):
+  """Make ``chat`` a helper started from ``parent`` (spawn_agent sends no app)."""
+  chat.provider = "codex"
+  chat.agent_settings_json = {"model": "gpt-5.4"}
+  chat.created_by_app_id = app_id
+  db.add(models.Delegation(
+    id=f"grant-policy-{marker}",
+    app_id=app_id,
+    parent_chat_id=parent.id,
+    parent_root_run_id=f"grant-policy-root-{marker}",
+    task_key=marker,
+    child_chat_id=chat.id,
+    provider="codex",
+    model="gpt-5.4",
+    effort=None,
+    scope="write",
+    cwd="/data",
+    prompt_sha256=hashlib.sha256(b"hi").hexdigest(),
+  ))
+  db.commit()
+
+
+@pytest.mark.asyncio
+async def test_helper_of_an_app_chat_gets_no_more_connections_than_its_parent(
+  chat, db, monkeypatch,
+):
+  # An Admin app's chat starts helpers as an ordinary owner helper (no app
+  # on the delegation), which used to hand them every owner connection.
+  app_row = _app_row(db, "helper-ungranted")
+  parent = create_chat(
+    id="grant-policy-app-parent", title="App chat", messages=[], provider="codex",
+    created_by_app_id=app_row.id,
+  )
+  db.add(parent)
+  _helper_of(db, chat, parent, marker="ungranted-helper")
+
+  plans, _granted, _only = await _drive_turn(chat.id, monkeypatch, expected_include=False)
+  assert plans == [None]
+
+
+@pytest.mark.asyncio
+async def test_helper_of_a_granted_app_chat_gets_only_that_grant(chat, db, monkeypatch):
+  app_row = _app_row(db, "helper-granted", connections=["google/calendar"])
+  parent = create_chat(
+    id="grant-policy-granted-parent", title="App chat", messages=[],
+    provider="codex", created_by_app_id=app_row.id,
+  )
+  db.add(parent)
+  _helper_of(db, chat, parent, marker="granted-helper")
+
+  plans, granted, only_urls = await _drive_turn(
+    chat.id, monkeypatch, expected_include=True,
+  )
+  assert plans == [granted] and only_urls == frozenset({CALENDAR_URL})
 
 
 def test_delegated_prompt_allows_relevant_connected_tools():
@@ -172,3 +264,26 @@ def test_app_chat_context_states_connections_unavailable(db):
     db, "grant-policy-context-chat", "/tmp/mobius-tests",
   )
   assert "Owner-managed MCP connections are not available" in block
+
+
+def test_app_chat_context_names_the_connections_it_may_use(db):
+  app_row = _app_row(db, "context-granted", connections=["google/calendar"])
+  row = create_chat(
+    id="grant-policy-context-granted",
+    title="app chat",
+    messages=[],
+    created_by_app_id=app_row.id,
+  )
+  db.add(row)
+  db.commit()
+
+  from app.chat_context import _build_app_context
+
+  block, _env = _build_app_context(
+    db, "grant-policy-context-granted", "/tmp/mobius-tests",
+  )
+  assert (
+    "Owner-managed MCP connections this chat may use: Google Calendar, once the "
+    "owner has connected them in Settings › Google." in block
+  )
+  assert "not available in this chat" not in block

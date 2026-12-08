@@ -658,7 +658,7 @@ test('a change size is drawn as +a −r with a spoken name in an app row, after 
     { title: 'Second change', lines: { added: 1, removed: 0 } },
     { title: 'Third change', meta: 'owner/c · +5 −1' }] })
   const [first, second, third] = html.split('<li>').slice(1)
-  assert.match(first, new RegExp(`<p class="md-app-block__item-meta">owner/a · Layer 1 of 2 · ${LINES.source}</p>`))
+  assert.match(first, new RegExp(`<p class="md-app-block__item-meta">owner/a · Layer 1 of 2<span class="md-app-block__item-meta-divider" aria-hidden="true">·</span>${LINES.source}</p>`))
   assert.match(second, /<p class="md-app-block__item-meta"><span class="md-app-block__lines"><span class="md-app-block__sr-only">1 line added, 0 removed<\/span>/)
   assert.match(third, /<p class="md-app-block__item-meta">owner\/c · \+5 −1<\/p>/, 'a row without lines keeps its plain text')
   assert.doesNotMatch(third, /is-added|is-removed/)

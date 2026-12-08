@@ -386,6 +386,7 @@ export function modeForInlineEditorReveal({
   visibleTop,
   visibleBottom,
   gap = 8,
+  beforeTypingScrollTop = null,
 }) {
   if (!scrollEl || !editor
       || !Number.isFinite(visibleTop)
@@ -398,6 +399,20 @@ export function modeForInlineEditorReveal({
   const topLimit = visibleTop + gap
   const bottomLimit = visibleBottom - gap
   const usableHeight = Math.max(0, bottomLimit - topLimit)
+  const maxScrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+  const space = captureLayoutSpace(scrollEl)
+  // A native caret scroll is not a request to move the card. If the editor
+  // still fits at the pre-keystroke position, keep that position. Focus and
+  // keyboard-driven viewport changes do not supply a pre-keystroke position.
+  if (Number.isFinite(beforeTypingScrollTop) && beforeTypingScrollTop <= maxScrollTop) {
+    const shift = (scrollEl.scrollTop - beforeTypingScrollTop) * space.zoom
+    // Hold the field itself there, not the topmost row: a row above it that
+    // grows later must not push the field the owner is typing in.
+    if (rect.top + shift >= topLimit && rect.bottom + shift <= bottomLimit) {
+      return _editorHoldAt(scrollEl, editor, beforeTypingScrollTop, { ownField: true })
+    }
+  }
+
   const editorHeight = rect.bottom - rect.top
   let clientDelta = 0
   if (rect.bottom > bottomLimit) {
@@ -407,15 +422,8 @@ export function modeForInlineEditorReveal({
   }
   if (Math.abs(clientDelta) <= 0.5) return null
 
-  const layoutDelta = clientLengthToLayout(
-    clientDelta,
-    captureLayoutSpace(scrollEl),
-  )
+  const layoutDelta = clientLengthToLayout(clientDelta, space)
   if (!Number.isFinite(layoutDelta)) return null
-  const maxScrollTop = Math.max(
-    0,
-    scrollEl.scrollHeight - scrollEl.clientHeight,
-  )
   const targetScrollTop = Math.min(
     maxScrollTop,
     Math.max(0, scrollEl.scrollTop + layoutDelta),
@@ -428,9 +436,11 @@ export function modeForInlineEditorReveal({
 /** The hold for a focused editor's view at `targetScrollTop`: on its entry
  * when it is in a row of entries (the owner-requests block), so a reply
  * streamed above the block after the keyboard opened does not push it down;
- * otherwise on the topmost row in view. */
-function _editorHoldAt(scrollEl, editor, targetScrollTop) {
+ * with `ownField`, on the field's own keyed card (or the field) wherever it
+ * is; otherwise on the topmost row in view. */
+function _editorHoldAt(scrollEl, editor, targetScrollTop, { ownField = false } = {}) {
   const entry = editor?.closest?.('[data-anchor-entries] [data-scroll-anchor-key]')
+    || (ownField ? editor?.closest?.('[data-scroll-anchor-key]') || editor : null)
   const mode = entry && scrollEl.contains?.(entry) ? anchorModeForElement(scrollEl, entry) : null
   if (mode) {
     const shift = scrollEl.scrollTop - targetScrollTop
@@ -445,6 +455,33 @@ function _editorHoldAt(scrollEl, editor, targetScrollTop) {
     _topmostVisibleMsg(scrollEl, targetScrollTop),
     targetScrollTop,
   )
+}
+
+
+/** When opening the keyboard from the physical tail, keep the Submit end of
+ * the card in reach if the focused editor still fits there. Do not follow new
+ * output or scroll away from an earlier entry in a tall panel. An
+ * owner-requests entry hold (entryHoldOnWork) stays on its entry, only moved
+ * to the tail, so removal repair and following after its answer still apply. */
+export function modeForInlineEditorTailResize({ scrollEl, editor, visibleTop, visibleBottom, mode = null }) {
+  const rect = editor.getBoundingClientRect?.()
+  if (!Number.isFinite(rect?.top) || !Number.isFinite(rect?.bottom)) return null
+  const scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+  const shift = (scrollEl.scrollTop - scrollTop) * captureLayoutSpace(scrollEl).zoom
+  if (rect.top + shift < visibleTop || rect.bottom + shift > visibleBottom) return null
+  const row = mode?.targetKey ? _anchorRow(scrollEl, mode.key) : null
+  const entry = row?.hasAttribute?.('data-anchor-entries') ? _rowPartTarget(row, mode) : null
+  if (entry) {
+    const measurement = typeof scrollEl.getBoundingClientRect === 'function'
+      ? _captureScrollMeasurement(scrollEl)
+      : null
+    return {
+      ...mode,
+      offset: _scrollTopOf(scrollEl, entry, measurement) - scrollTop,
+      neighbours: _entryNeighbours(scrollEl, row, entry, scrollTop, measurement),
+    }
+  }
+  return physicalBottomAnchorModeFromScroll(scrollEl)
 }
 
 
@@ -779,7 +816,7 @@ export function modeForQuestionEditingViewportChange(mode, caretAnchor = null) {
   if (mode?.kind !== 'ANCHOR_AT'
       || isQuestionSubmissionMode(mode)
       || !caretAnchor) return mode
-  if (mode.key === caretAnchor.key
+  if (mode.key === caretAnchor.key && mode.targetKey === caretAnchor.targetKey
       && Math.abs(mode.offset - caretAnchor.offset) <= 0.5) return mode
   return caretAnchor
 }

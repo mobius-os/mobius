@@ -52,6 +52,14 @@
   width: min(360px, 90vw);
 }
 
+/* Opening focuses the panel itself (tabIndex=-1) so keyboard users start
+   inside it. It is a focus target, not a control: after typing, Chrome treats
+   that programmatic focus as keyboard focus and would ring the whole panel.
+   Its rows and buttons keep their own focus-visible rings. */
+.drawer:focus {
+  outline: none;
+}
+
 .drawer-close-shield {
   z-index: 94;
   pointer-events: none;
@@ -875,6 +883,13 @@
    the same readable 15px scale at every width; section labels retain their own
    desktop treatment below. */
 @media (min-width: 1024px) {
+  /* Selection gains ink without changing glyph advances or row geometry. */
+  .drawer__item.drawer__item--active { font-weight: 400; }
+  .drawer__item--active .drawer__item-text,
+  .drawer__row--active .drawer__item-text {
+    -webkit-text-stroke: 0.38px currentColor;
+  }
+  .drawer__row .drawer__item-text { line-height: calc(20 / 14); }
   /* 58px drawer header + 8px body inset matches the collapsed rail's 66px
      action start; the shared 40px row height keeps Apps aligned too. */
   .drawer__body {
@@ -888,8 +903,12 @@
   }
 
   .drawer__label {
-    font-size: 15px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 18px;
+    letter-spacing: -0.015em;
   }
+  .drawer__tab { letter-spacing: inherit; }
   .drawer__item-icon {
     width: 20px;
     height: 20px;
@@ -1098,120 +1117,25 @@
   padding: 0;
 }
 
-.drawer__apps-card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px 6px 12px;
-  margin-bottom: 4px;
-}
-
-.drawer__apps-card-title {
-  margin: 0;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.drawer__apps-card-count {
-  margin-left: 6px;
-  font-weight: 500;
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.drawer__apps-card-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 4px;
-  border: none;
-  background: none;
-  color: var(--muted);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-}
-
-.drawer__apps-card-chevron { transition: transform 0.22s cubic-bezier(0.2, 0, 0, 1); }
-.drawer__apps-card-chevron--open { transform: rotate(180deg); }
-
-.drawer__apps-card-grid {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, 48px);
-  grid-auto-rows: 48px;
-  /* Fixed grid: same spacing at every sidebar width. */
-  gap: 10px;
-  justify-content: start;
-  padding: 0 4px;
-}
-
-/* Collapsed: one sideways-scrolling row of every app. */
-.drawer__apps-card-grid--row {
-  display: flex;
-  gap: 10px;
-  justify-content: flex-start;
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  /* Sideways finger pans scroll this row natively. */
-  touch-action: pan-x pan-y;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-  --apps-fade: 40px;
-}
-.drawer__apps-card-grid--row::-webkit-scrollbar { display: none; }
-.drawer__apps-card-grid--row > li {
-  flex: 0 0 auto;
-}
-.drawer__apps-card-grid--fade-end {
+.drawer__apps-card .icon-strip__grid--row { --apps-fade: 40px; }
+.drawer__apps-card .icon-strip__grid--fade-end {
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--apps-fade)), transparent);
   mask-image: linear-gradient(to right, #000 calc(100% - var(--apps-fade)), transparent);
 }
-.drawer__apps-card-grid--fade-start {
+.drawer__apps-card .icon-strip__grid--fade-start {
   -webkit-mask-image: linear-gradient(to left, #000 calc(100% - var(--apps-fade)), transparent);
   mask-image: linear-gradient(to left, #000 calc(100% - var(--apps-fade)), transparent);
 }
-.drawer__apps-card-grid--fade-start.drawer__apps-card-grid--fade-end {
+.drawer__apps-card .icon-strip__grid--fade-start.icon-strip__grid--fade-end {
   -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--apps-fade), #000 calc(100% - var(--apps-fade)), transparent);
   mask-image: linear-gradient(to right, transparent, #000 var(--apps-fade), #000 calc(100% - var(--apps-fade)), transparent);
 }
 
-.drawer__apps-card-tile {
-  position: relative;
-  user-select: none;
-  width: 48px;
-  height: 48px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: none;
-  border-radius: 12px;
-  background: none;
-  color: var(--muted);
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-  transition: background-color 0.12s;
-}
+/* Expanded, keep the collapsed row's fixed gaps so the icons already on the
+   first row stay put and new ones only add rows below. */
+.drawer__apps-card .icon-strip__grid--expanded { justify-content: start; }
 
-.drawer__apps-card-tile--active { background: var(--surface); }
-
-/* The image itself never receives the press, so a long hold opens the app
-   menu rather than the OS image callout. */
-.drawer__apps-card-tile .app-icon { pointer-events: none; }
-
-.drawer__apps-card-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  font-size: 15px;
-}
+.drawer__apps-card .icon-strip__tile--active { background: var(--surface); }
 
 .drawer__apps-card-dot {
   position: absolute;
@@ -1226,32 +1150,6 @@
 .drawer__apps-card-dot--needs,
 .drawer__apps-card-dot--new { background: var(--accent); }
 .drawer__apps-card-dot--building { left: 2px; right: auto; background: var(--green); }
-
-/* App name label above the hovered / keyboard-focused icon. It lives in the
-   section, outside the scrolling row, so the row is never clipped around it
-   and every pixel of the row (gaps included) still scrolls. */
-.drawer__apps-tip {
-  position: absolute;
-  z-index: 3;
-  padding: 4px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  font-size: 12px;
-  line-height: 16px;
-  white-space: nowrap;
-  pointer-events: none;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .drawer__apps-card-tile:hover { background: var(--surface); }
-  .drawer__apps-card-toggle:hover { color: var(--text); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .drawer__apps-card-chevron { transition: none; }
-}
 
 .drawer__apps-card-rename {
   display: flex;

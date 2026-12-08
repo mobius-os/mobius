@@ -7,7 +7,19 @@
    processes its @theme blocks as part of the same input chain.
    Importing as a JS module kept the SDK CSS outside Tailwind's
    pipeline and SDK design tokens silently resolved to empty. */
-@import "@openai/apps-sdk-ui/css";
+/* The SDK's own index.css (`@openai/apps-sdk-ui/css`) also bundles a KaTeX
+   stylesheet whose fonts come from a third-party CDN. The shell renders no SDK
+   math and loads its own KaTeX stylesheet with the KaTeX chunk
+   (ChatView/markdown/math.js), so import the SDK's layers without that copy.
+   The package exports only that bundled entry, hence the file paths; keep this
+   list in step with the SDK's dist/es/styles/index.css on an SDK bump
+   (scripts/check-bundle-budget.mjs fails a build that bundles KaTeX). */
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/base.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-primitive.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-semantic.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-components.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/tailwind-utilities.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/globals.css";
 
 /* Tailwind v4 custom variant: lets us write `light:` utility
    prefixes that compile to `[data-theme="light"]` scoped rules.
@@ -100,6 +112,11 @@ body,
      define everything else we consume — radius, motion, switch
      defaults — so we only set what we want to OVERRIDE.) */
   --color-ring: var(--accent);
+  --shell-secondary-ink: color-mix(in srgb, var(--text) 92%, var(--bg));
+}
+
+@media (min-width: 1024px) {
+  :root { --shell-secondary-ink: light-dark(color-mix(in srgb, var(--text) 78%, var(--bg)), #bcbdc6); }
 }
 
 :root[data-theme="light"] {
@@ -295,6 +312,15 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   font-feature-settings: 'cv01', 'ss01';
+}
+
+/* The SDK's grayscale smoothing thins light-on-dark text. Use native
+   desktop rendering for dark prose; keep the existing phone treatment. */
+@media (min-width: 1024px) {
+  :root[data-theme="dark"] body {
+    -webkit-font-smoothing: auto;
+    -moz-osx-font-smoothing: auto;
+  }
 }
 
 button {
