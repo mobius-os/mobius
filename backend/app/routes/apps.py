@@ -2757,7 +2757,7 @@ def review_local_runtime_capabilities(
   "/{app_id}/runtime-capabilities/accept",
   dependencies=[Depends(reject_cross_site)],
 )
-def accept_local_runtime_capabilities(
+async def accept_local_runtime_capabilities(
   app_id: int,
   body: RuntimeCapabilityAcceptanceRequest,
   db: Session = Depends(get_db),
@@ -2765,11 +2765,14 @@ def accept_local_runtime_capabilities(
 ):
   """Accept one reviewed declaration through the live server lifecycle."""
   try:
-    return app_capability_acceptance.accept_local_runtime_capabilities(
+    report = app_capability_acceptance.accept_local_runtime_capabilities(
       db, app_id, body.accept_digest,
     )
   except app_capability_acceptance.CapabilityAcceptanceError as exc:
     raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+  # A wider declaration leaves a Store app awaiting review, like an update.
+  await _enforce_current_grant(db, db.get(models.App, app_id))
+  return report
 
 
 @router.get("/{app_id}", response_model=schemas.AppOut)
@@ -3076,8 +3079,14 @@ async def update_app(
   # A wider chat-log grant leaves a Store app awaiting review, which refuses
   # its running jobs' credentials, like any other change to what it may reach.
   if app.capability_contract != contract_before:
-    await app_consent.enforce_current_grant(db, app)
+    await _enforce_current_grant(db, app)
   return app
+
+
+async def _enforce_current_grant(db: Session, app: models.App) -> None:
+  """Enforce a grant change whose response has no warnings to carry."""
+  if not await app_consent.enforce_current_grant(db, app):
+    log.warning("Some of app %s's running agents did not stop after its access changed", app.id)
 
 
 @router.put(
@@ -3651,7 +3660,8 @@ async def delete_app_data(
     )
     # A running job writes its job-state folder inside this tree directly, not
     # through the locked storage routes, so end it before erasing or it could
-    # recreate files that outlive the wipe.
+    # recreate files that outlive the wipe. A run starting now waits on this
+    # lock to mint its token, so it starts only after the new nonce commits.
     await app_jobs.stop_jobs_with_revoked_credentials(app.id)
     storage_dir = apps_root / str(app.id)
     # Drop the id-keyed runtime tree and its mirrored content-type sidecars.
@@ -3687,11 +3697,6 @@ async def delete_app_data(
     # against its now-empty storage; updated_at refreshes list consumers.
     app.updated_at = now_naive_utc()
     db.commit()
-
-  # Minting a job credential does not take the storage lock, so a run could
-  # start between the stop above and the new nonce. That nonce refuses its
-  # token; end it so the next run starts fresh against the empty storage.
-  await app_jobs.stop_jobs_with_revoked_credentials(app.id)
 
   # Refetch the drawer and bust any cached iframe so the app reloads against
   # its now-empty storage (Shell's app_updated handler refreshes the list).

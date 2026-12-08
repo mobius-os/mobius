@@ -632,6 +632,37 @@ def test_delete_app_data_stops_a_running_job_before_erasing(
   assert alive_at_erase == [False]
 
 
+def test_a_job_token_minted_during_a_data_wipe_waits_for_the_new_nonce(
+  client, auth, db, bypass_url_validation,
+):
+  """A run starting while a wipe holds the app's storage lock gets its token
+  only after the new nonce commits, so it cannot write into the tree while it
+  is being erased or keep a token the wipe refuses."""
+  import asyncio
+  from types import SimpleNamespace
+
+  from app import auth as app_auth, fs_locks, models, schemas
+  from app.routes.auth import create_app_job_token_endpoint
+
+  app_id = _install(client, auth)["id"]
+  owner = db.query(models.Owner).one()
+  app = db.get(models.App, app_id)
+
+  async def mint_during_wipe():
+    async with fs_locks.app_storage_lock(app_id):  # held by the wipe
+      mint = asyncio.create_task(create_app_job_token_endpoint(
+        schemas.AppTokenRequest(app_id=app_id), owner, SimpleNamespace(chat_id=None), db,
+      ))
+      await asyncio.sleep(0.05)
+      assert not mint.done()
+      app.token_nonce = "rotated-by-the-wipe"
+      db.commit()
+    return await mint
+
+  token = asyncio.run(mint_during_wipe())["token"]
+  assert app_auth.decode_access_token(token)["app_nonce"] == "rotated-by-the-wipe"
+
+
 def test_delete_app_data_404s_tombstoned(client, auth, db, bypass_url_validation):
   """A wipe on an uninstalled (tombstoned) app 404s — it resolves through the
   live-app filter, so a data wipe can't touch a soft-deleted app's preserved
