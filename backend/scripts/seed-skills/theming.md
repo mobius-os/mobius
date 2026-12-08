@@ -41,7 +41,7 @@ form, so do not hand-escape a CSS document into a JSON `-d` argument.
 mapi /api/storage/shared/theme.css
 ```
 
-Check `/data/shared/theme-mode` for `"light"` / `"dark"`. Make CSS work in both modes by using the standard variables (`--bg`, `--surface`, `--text`, `--accent`, `--border`, `--danger`, `--green`, `--font`, `--mono`, …) rather than hardcoded colors. Text and links use `--text` (or `--muted`), never `--accent`/`--accent-text`; links are marked by an underline. Buttons and selection use the neutral roles (`--btn-fill`, `--sel-fill`); accent is for small marks: dots, count badges, progress, focus rings and status icons.
+Check `/data/shared/theme-mode` for `"light"` / `"dark"`. Make CSS work in both modes by using the standard variables (`--bg`, `--surface`, `--text`, `--accent`, `--border`, `--danger`, `--green`, `--font`, `--mono`, …) rather than hardcoded colors. Text and links use `--text` (or `--muted`), never `--accent`/`--accent-text`; links are marked by an underline. Buttons and selection use the neutral roles with a base fallback (`var(--btn-fill, var(--surface-2))`, `var(--sel-fill, var(--surface-2))`); accent is for small marks: dots, count badges, progress, focus rings and status icons.
 
 **Before overwriting `theme.css`, snapshot for a named undo.** The server auto-snapshots the prior `theme.css` to `theme.css.bak-<unix-ts>` on every overwrite, and `?reset-theme=1` rolls back a theme that breaks the UI — so a revert path always exists. Still snapshot first for your own undo, and keep that backup under persistent `/data/shared`; `/tmp` is cleared on restart:
 

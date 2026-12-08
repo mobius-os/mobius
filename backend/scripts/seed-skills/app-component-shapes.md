@@ -491,13 +491,13 @@ generic "featured" or "latest" decoration.
 ```
 
 The highest-value shared shape. Primary is the neutral `--btn-fill` with a
-bold `--text` label and a faint edge; secondary is an outline at regular
-weight, so the pair differs without colour. Ghost or link text uses `--text`
+bold `--text` label and a faint edge; secondary is an outline at medium
+weight (500), so the pair differs without colour. Ghost or link text uses `--text`
 (links underlined), never an accent colour. Danger keeps `--danger-fill` with
 `--accent-fg` as its label; never put `--accent-fg` on a base colour or use a
 base colour as small text. Theme the roles once at the token, not per app.
 Where a view has one clear main task, give that action the filled primary and
-keep repeated row actions tonal or ghost.
+keep repeated row actions secondary (outline) or ghost.
 A full-width form-submit adds `width: 100%` via a `.ma-btn-block` modifier.
 
 ---
