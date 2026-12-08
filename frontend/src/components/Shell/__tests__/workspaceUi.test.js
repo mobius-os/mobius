@@ -1175,6 +1175,19 @@ test('a selected Recent is a bold title on the composer pigment with a one-pixel
   // hovered neighbour keep a gap while the whole row stays the tap target.
   const row = drawerCss.match(/\n\.drawer__item \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(row, /border: 0 solid transparent;\s*border-block-width: 2px;\s*background-clip: padding-box;/)
+  // The gutters come out of the padding, not on top of it: a pinned row's
+  // 28px icon plus the vertical inset still fits the fixed 40px row slot, and
+  // the desktop override keeps no vertical padding.
+  const px = (re, source = drawerCss) => Number(source.match(re)?.[1])
+  const padBlock = px(/padding: (\d+)px \d+px;/, row)
+  const edge = px(/border-block-width: (\d+)px;/, row)
+  const slot = px(/\n\.drawer__row \{[^}]*height: (\d+)px;/)
+  const icon = px(/\.drawer__app-icon \{[^}]*height: (\d+)px;/)
+  assert.equal(slot, 40)
+  assert.equal(px(/\.drawer__pin-chat-icon \{[^}]*height: (\d+)px;/), icon)
+  assert.equal(padBlock + edge, 6, 'the fill keeps main\'s 6px inset')
+  assert.ok(icon + 2 * (padBlock + edge) <= slot, `a ${icon}px pinned icon row fits ${slot}px`)
+  assert.match(drawerCss, /@media \(min-width: 1024px\) \{[\s\S]*?\.drawer__item,\s*\.drawer__item--new \{\s*min-height: 40px;\s*padding: 0 11px;/)
   // Hover fills set only the colour: the background shorthand would reset the
   // clip and paint over the gutters.
   for (const selector of ['.drawer__item:hover', '.drawer__item--new:hover', '.drawer__row--project-owned:not(.drawer__row--active):hover']) {

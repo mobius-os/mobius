@@ -440,7 +440,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
+  /* 4px padding inside the 2px edges below keeps a 6px inset, so a row with
+     a 28px pinned icon still fits its 40px slot. */
+  padding: 4px 12px;
   background: none;
   /* A transparent top and bottom edge insets the fill, so two highlighted
      rows (selected and hovered) keep a gap between them while the whole
@@ -633,7 +635,6 @@
   background-clip: padding-box;
   border-radius: 10px;
 }
-.drawer__row--project-owned .drawer__item { border-block-width: 0; }
 
 .drawer__row--project-owned.drawer__row--active {
   color: var(--text);
