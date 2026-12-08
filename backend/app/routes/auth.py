@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from datetime import UTC, datetime, timedelta
@@ -465,14 +466,27 @@ def redeem_install_pass(
   )
 
 
-# Bcrypt-verifying against this dummy hash when the username is unknown makes the
+# Bcrypt-verifying against a dummy hash when the username is unknown makes the
 # missing-user path cost the same as a wrong-password path (anti-enumeration —
 # the old short-circuit skipped bcrypt entirely for unknown users, leaking
-# existence by timing). Computed at import with the real hasher so the cost
-# factor matches stored hashes.
-_DUMMY_PASSWORD_HASH = auth.hash_password(
-  "login-timing-equalizer-not-a-real-credential"
-)
+# existence by timing). It is hashed with the real hasher so the cost factor
+# matches stored hashes, but on first use rather than at import: hashing costs
+# about 0.2 s, and a restart imports this module twice. `login` asks for it
+# before it looks at the username, so the first login attempt after a restart
+# pays that cost whether or not the user exists: no unknown name ever answers
+# more slowly than a known one.
+_dummy_password_hash_lock = threading.Lock()
+_dummy_password_hash: str | None = None
+
+
+def _login_timing_equalizer_hash() -> str:
+  global _dummy_password_hash
+  with _dummy_password_hash_lock:
+    if _dummy_password_hash is None:
+      _dummy_password_hash = auth.hash_password(
+        "login-timing-equalizer-not-a-real-credential"
+      )
+    return _dummy_password_hash
 
 
 @router.post("/token", response_model=schemas.TokenResponse)
@@ -506,8 +520,9 @@ def login(
   # Constant-time: always run bcrypt so a missing username can't be told from a
   # wrong password by response timing. Verifying against a dummy hash when the
   # owner is absent keeps the cost identical; the boolean is then discarded.
+  equalizer_hash = _login_timing_equalizer_hash()
   password_ok = auth.verify_password(
-    form.password, owner.hashed_password if owner else _DUMMY_PASSWORD_HASH
+    form.password, owner.hashed_password if owner else equalizer_hash
   )
   if not owner or not password_ok:
     _record_login_failure(login_key)
