@@ -2155,7 +2155,14 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
       raise HTTPException(422, "Independent all-clear requires full-diff scope and passing test evidence.")
     cwd = Path(get_settings().data_dir) / "platform"
     await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
-    await asyncio.to_thread(reviews.assert_current_base, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
+    # A receipt is evidence about the exact (head, base) its reviewer was given,
+    # so a target branch that moved meanwhile does not refuse it: refusing left
+    # no base this reviewer could ever name, because only the owning review may
+    # adopt the new one. It cannot authorize a merge of the new base: the
+    # all-clear and merge paths still prove the live tip equals the receipt's
+    # base, and an observed advance requires a fresh reviewer (given this
+    # verdict as context) before any merge.
+    moved_to = await asyncio.to_thread(reviews.moved_base_tip, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
     # Serialize the final admission with Stop, not the remote preflight. A
     # reviewer can finish after a successful parent turn, but not after Stop.
     async with chat_queue.get_transition_lock(row.chat_id):
@@ -2195,7 +2202,11 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
       receipts.append(receipt)
       reviews.save_outcome(db, row, reviews.key(target), {**previous,
         "state": previous.get("state", "reviewing"), "independent_reviews": receipts})
-      return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row)}
+      moved = {} if moved_to is None else {"base_moved": (
+        f"Recorded for head {target['head_sha']} against base {target['base_sha']} only. The target branch "
+        f"has since moved to {moved_to}, so this verdict cannot authorize a merge. The owning review starts "
+        "a fresh independent reviewer for the new base, which receives this verdict as context.")}
+      return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row), **moved}
 
 
 class RepairCheckout(PullIdentity):

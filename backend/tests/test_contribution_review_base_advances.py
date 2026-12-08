@@ -48,17 +48,28 @@ NEW_HEAD = "c" * 40
 REAL_ASSERT_CURRENT_BASE = domain.assert_current_base
 
 
-def moving_base(monkeypatch, live, *, status="ahead"):
-  """GitHub reads: the live target tip and a compare from the reviewed base."""
+REAL_MOVED_BASE_TIP = domain.moved_base_tip
+
+
+def moving_base(monkeypatch, live, *, status="ahead", base_files=None, pr_files=None):
+  """GitHub reads: the live target tip and a compare from the reviewed base.
+
+  base_files and pr_files, when given, are what the compare and the PR's file
+  list report; otherwise those reads carry no file list.
+  """
   state = {"live": live, "status": status, "compares": []}
   monkeypatch.setattr(domain, "assert_current_base", REAL_ASSERT_CURRENT_BASE)
+  monkeypatch.setattr(domain, "moved_base_tip", REAL_MOVED_BASE_TIP)
   monkeypatch.setattr(domain, "base_head", lambda *a: state["live"])
   def read(_gh, _cwd, endpoint):
     if "/compare/" in endpoint:
       old, new = endpoint.rsplit("/", 1)[1].split("...")
       state["compares"].append((old, new))
       return {"status": state["status"], "base_commit": {"sha": old},
-              "merge_base_commit": {"sha": old if state["status"] == "ahead" else "0" * 40}}
+              "merge_base_commit": {"sha": old if state["status"] == "ahead" else "0" * 40},
+              **({"total_commits": 2, "files": [{"filename": f} for f in base_files]} if base_files is not None else {})}
+    if "/files?" in endpoint and pr_files is not None:
+      return [{"filename": f} for f in pr_files]
     if "/pulls/" in endpoint:
       return {"base": {"ref": ITEM["base_ref"]}, "head": {"sha": SHA}}
     return {"id": 42}
@@ -325,3 +336,92 @@ def test_model_drift_flags_unfinished_runs_but_not_completed_ones(setup):
   chat.agent_settings_json = {"model": "gpt-5", "effort": "low"}
   db.commit()
   assert routes._run_view(db, row)["state"] == "complete"
+
+
+def test_re_reviewer_is_briefed_with_the_earlier_verdict_and_what_the_base_gained(setup, monkeypatch):
+  """A moved base still needs a fresh independent verdict, but not a review from nothing.
+
+  The new reviewer is told the earlier verdict, the exact compare range and
+  which of the base's changed files this PR also changes, and that it alone
+  remains responsible for its verdict.
+  """
+  from app import delegations
+  db, row, principal = clear_takeover(setup, monkeypatch, [{**receipt(), "state": "all_clear",
+    "summary": "Earlier: the parser change is sound."}])
+  moving_base(monkeypatch, NEW_BASE, base_files=["owned.py", "elsewhere.py"], pr_files=["owned.py", "tests/test_owned.py"])
+  prompts = []
+  async def fake_start(db, child, prompt, **kwargs):
+    prompts.append(prompt)
+    return True
+  monkeypatch.setattr(delegations, "ensure_delegation_started", fake_start)
+  result = asyncio.run(routes.start_independent_reviewer(1, row.id, routes.PullIdentity(**ITEM), db, principal))
+  advanced = item(result)
+  assert advanced["current_base_sha"] == NEW_BASE and "independent_receipt_id" not in advanced
+  context = advanced["base_advance"]["review_context"]
+  assert context["compare"] == f"{BASE}...{NEW_BASE}" and context["overlap"] == ["owned.py"]
+  brief = prompts[0]
+  assert "Earlier: the parser change is sound." in brief
+  assert f"compare {BASE}...{NEW_BASE} (2 commits)" in brief
+  assert "Files changed on the base: elsewhere.py, owned.py." in brief
+  assert "files this PR also changes: owned.py." in brief
+  assert "you alone are responsible for this\nverdict" in brief
+  # The reviewer's frozen prompt is what the receipt check recomputes.
+  step = advanced["reviewer_steps"][-1]
+  target = domain.effective_target(row, row.targets_json[0])
+  assert step["prompt_sha256"] == hashlib.sha256(domain.independent_brief(row, target).encode()).hexdigest()
+  # The earlier verdict is context only: it never authorizes the new base.
+  with pytest.raises(HTTPException) as stale:
+    clear(setup, base=NEW_BASE)
+  assert stale.value.status_code == 422
+
+
+def test_unreadable_base_delta_still_advances_and_says_so(setup, monkeypatch):
+  from app import delegations
+  db, row, principal = clear_takeover(setup, monkeypatch)
+  moving_base(monkeypatch, NEW_BASE)
+  prompts = []
+  async def fake_start(db, child, prompt, **kwargs):
+    prompts.append(prompt)
+    return True
+  monkeypatch.setattr(delegations, "ensure_delegation_started", fake_start)
+  advanced = item(asyncio.run(routes.start_independent_reviewer(1, row.id, routes.PullIdentity(**ITEM), db, principal)))
+  assert advanced["current_base_sha"] == NEW_BASE
+  assert "could not be listed; inspect the whole compare range" in prompts[0]
+
+
+def test_a_reviewer_finishing_after_the_base_moved_still_records_its_verdict(setup, monkeypatch):
+  """Receipts must stay possible when main moves mid-review.
+
+  The reviewer may only name the base it was given, and only the owning review
+  may adopt a newer one, so refusing its verdict for a moved tip left no base
+  it could ever report against. The verdict is recorded for its exact base,
+  cannot authorize the new one, and briefs the next reviewer.
+  """
+  db, row, parent = takeover(setup, monkeypatch)
+  child_chat = create_chat(id="mid-review-child", title="Independent")
+  db.add(child_chat)
+  db.add(models.ChatRun(id="mid-review-run", chat_id=child_chat.id, status="running"))
+  target = row.targets_json[0]
+  child = models.Delegation(id="mid-review", parent_chat_id=row.chat_id,
+    parent_root_run_id=parent.run_id, task_key="mid-review", child_chat_id=child_chat.id,
+    provider="codex", model="gpt-5", effort="xhigh", scope="write", cwd="/tmp",
+    prompt_sha256=hashlib.sha256(domain.independent_brief(row, target).encode()).hexdigest())
+  db.add(child)
+  db.commit()
+  from tests.test_contribution_review_workflows import register_reviewer
+  register_reviewer(db, row, child, target)
+  moving_base(monkeypatch, NEW_BASE)
+  monkeypatch.setattr(domain, "perform_merge", lambda *a: pytest.fail("stale base"))
+  reviewer = Principal(owner=parent.owner, app_id=None, chat_id=child_chat.id,
+                       run_id="mid-review-run", delegation_id=child.id)
+  body = routes.ReviewOutcome(**ITEM, state="all_clear", summary="Reviewed against the base I was given",
+                              scope=sorted(routes.SCOPE), tests="passed", tests_passed=True, reviewed_base_sha=BASE)
+  recorded = asyncio.run(routes.independent_review(1, row.id, body, db, reviewer))
+  assert NEW_BASE in recorded["base_moved"]
+  saved = row.outcomes_json[domain.key(ITEM)]["independent_reviews"][-1]
+  assert (saved["head_sha"], saved["base_sha"]) == (SHA, BASE)
+  # The owning review's all-clear observes the advance instead of merging.
+  advanced = item(clear(setup, recorded["independent_receipt_id"]))
+  assert advanced["state"] == "reviewing" and advanced["current_base_sha"] == NEW_BASE
+  previous = advanced["base_advance"]["review_context"]["previous_review"]
+  assert previous == {"base_sha": BASE, "state": "all_clear", "summary": "Reviewed against the base I was given"}
