@@ -11,6 +11,7 @@ import {
   Play,
   Stop,
 } from '@openai/apps-sdk-ui/components/Icon'
+import { itemDisplayName } from '../../lib/itemDisplayName.js'
 import { projectSourceAction } from '../../lib/projectSourceAction.js'
 import { api, reservePinnedIntent } from '../../api/client.js'
 import { appQueries, chatQueries, projectQueries } from '../../hooks/queries.js'
@@ -90,10 +91,6 @@ function readListTab() {
 
 function writeListTab(tab) {
   try { globalThis.localStorage?.setItem(LIST_TAB_KEY, tab) } catch {}
-}
-
-function drawerItemLabel(kind, name) {
-  return name?.trim() || (kind === 'chat' ? 'Untitled chat' : 'Unnamed app')
 }
 
 // Module-level constant so default Set props are stable across renders.
@@ -1544,7 +1541,7 @@ const DrawerRow = memo(function DrawerRow({
 }) {
   const id = item.id
   const name = kind === 'chat' ? item.title : item.name
-  const label = drawerItemLabel(kind, name)
+  const label = itemDisplayName(kind, name)
   const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
   const { badgeLabel, attentionDot } = drawerRowUnread(kind, item, attention)
@@ -1967,7 +1964,8 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const surface = menu?.surface || 'drawer'
   const pinned = !!item?.pinned_at
   const archived = kind === 'chat' && !!item?.archived_at
-  const label = item ? drawerItemLabel(kind, kind === 'chat' ? item.title : item.name) : ''
+  const name = item ? (kind === 'chat' ? item.title : item.name) : ''
+  const label = item ? itemDisplayName(kind, name) : ''
 
   return (
     <DrawerItemActionMenu
@@ -1988,7 +1986,7 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       onClose={actions.closeMenu}
       onPin={() => actions.pin(kind, id, !pinned)}
       onArchive={kind === 'chat' ? () => actions.archive(id, !archived) : undefined}
-      onCopy={() => actions.copyName(label)}
+      onCopy={() => actions.copyName(name)}
       onRename={() => actions.startRename(kind, id, surface)}
       onInstall={() => actions.install(item)}
       onShare={() => actions.share(item)}

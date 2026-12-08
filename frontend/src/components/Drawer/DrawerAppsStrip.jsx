@@ -12,6 +12,7 @@ import { drawerNameMaxLength } from './drawerRename.js'
 import { appTileLabel, reconcileStripOrder, wheelRowScrollDelta } from './drawerInformationArchitecture.js'
 import { PRESS_DRAG_HOLD_MS } from '../Shell/dragController.js'
 import { dpx } from '../../lib/desktopDensity.js'
+import { itemDisplayName } from '../../lib/itemDisplayName.js'
 
 const STORAGE_KEY = 'mobius.drawer.appsExpanded'
 const ORDER_KEY = 'mobius.drawer.appsOrder'
@@ -52,7 +53,7 @@ function DrawerAppTile({
   showTip,
   hideTip,
 }) {
-  const name = app.name?.trim() || 'Unnamed app'
+  const name = itemDisplayName('app', app.name)
   const buttonRef = useRef(null)
   function openMenuAt(point, trigger = buttonRef.current, { focusFirstAction = false } = {}) {
     actions?.openMenu({
@@ -384,13 +385,14 @@ export default function DrawerAppsStrip({
           <IconStripToggle
             expanded={expanded}
             controls="drawer-installed-apps"
+            itemsLabel="installed apps"
             onToggle={() => setExpanded(value => !value)}
           />
         )}
       </div>
       {renamingApp && (
         <div key={renamingApp.id} className="drawer__apps-card-rename">
-          <AppIcon item={renamingApp} label={renamingApp.name || 'App'} className="icon-strip__icon" />
+          <AppIcon item={renamingApp} label={itemDisplayName('app', renamingApp.name)} className="icon-strip__icon" />
           <InlineRenameInput
             className="drawer__rename-input"
             initialValue={renamingApp.name || ''}

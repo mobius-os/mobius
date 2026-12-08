@@ -1,4 +1,5 @@
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
+import { itemDisplayName } from '../../lib/itemDisplayName.js'
 
 // Normalize to a bare UTC wall-clock string so values from different sources
 // compare consistently: optimistic client stamps are ISO-with-`Z`, while the
@@ -215,7 +216,7 @@ export function findDrawerMenuItem(menu, chats = [], apps = []) {
 // What a screen reader hears for an Apps-row icon: its name plus the same
 // status its dot shows ("Needs you" outranks "New", as on screen).
 export function appTileLabel(name, { needsYou = false, fresh = false, building = false } = {}) {
-  const parts = [name || 'App']
+  const parts = [itemDisplayName('app', name)]
   if (needsYou) parts.push('needs you')
   else if (fresh) parts.push('new')
   if (building) parts.push('building')

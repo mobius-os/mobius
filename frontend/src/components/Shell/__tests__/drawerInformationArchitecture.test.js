@@ -151,7 +151,7 @@ test('an Apps-row icon is announced with the status its dot shows', () => {
   assert.equal(appTileLabel('Notes', { needsYou: true, fresh: true }), 'Notes, needs you')
   assert.equal(appTileLabel('Notes', { fresh: true }), 'Notes, new')
   assert.equal(appTileLabel('Notes', { needsYou: true, building: true }), 'Notes, needs you, building')
-  assert.equal(appTileLabel(''), 'App')
+  assert.equal(appTileLabel(''), 'Unnamed app')
 })
 
 // A plain mouse wheel scrolls the collapsed Apps row sideways, but never traps
