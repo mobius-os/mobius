@@ -2665,10 +2665,12 @@ def _call_tool(params: Any) -> dict[str, Any]:
 # helpers mid-turn still has no peer tools; say so instead of leaving it to
 # discovery calls.
 _PEER_TOOLS_ABSENT_MESSAGE = (
-  "Peer tools are offered only while another agent is live, in a Project, or "
-  "as a delegated helper, and this turn started without one. No peer is "
-  "reachable now; use message_agent for a finished or asking helper, and "
-  "record hand-offs in the chat note."
+  "Peer tools are offered only while another agent is live, in a Project, as "
+  "a delegated helper, or while this chat has an unfinished helper or shares "
+  "an open work claim, and this turn started without one. No peer is "
+  "reachable now; a helper started this turn brings them back next turn. Use "
+  "message_agent for a finished or asking helper, and record hand-offs in the "
+  "chat note."
 )
 
 
