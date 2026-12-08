@@ -1,4 +1,4 @@
-function appTokenClaims(token) {
+export function appTokenClaims(token) {
   try {
     const encoded = String(token || '').split('.')[1]
     if (!encoded) return null

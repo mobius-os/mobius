@@ -94,7 +94,7 @@ test('the modified-Enter submit uses one direct request and presents it inline',
   )
   assert.match(
     source,
-    /directSteer\s*\? \{ directSteer: true, cid \}\s*: \{ queueOnly: true, cid, deferDelivery: queuesBehindLocalAnswer \}/,
+    /directSteer\s*\? \{ directSteer: true, cid \}\s*: \{ queueOnly: true, cid, deferDelivery: queuesBehindLocalAnswer, stagedFiles \}/,
     'Cmd/Ctrl+Enter must make one direct-steer POST instead of queue then force-steer',
   )
   assert.match(
@@ -119,7 +119,7 @@ test('ChatView routes queued edits, cancels, and Send now through one per-messag
   // hooks/__tests__/queuedEditOrder.test.js; this pins only the wiring.
   assert.match(
     source,
-    /const handleUpdatePending = useCallback\(\(cid, content\) => \(\s*queuedEditOrder\.run\(cid, \(\) => updateQueuedContent\(cid, content\)\)/,
+    /const handleUpdatePending = useCallback\(\(cid, content, chips = \[\]\) => \(\s*queuedEditOrder\.run\(cid, async \(\) => \{\s*const result = await updateQueuedContent\(cid, content, chips\)/,
   )
   assert.match(
     source,

@@ -329,6 +329,7 @@ def test_promote_goal_tool_returns_goal_identity_not_execution_root(monkeypatch,
     "goal_id": "goal-1",
     "run_id": "run-1",
     "next_action": control._GOALS.PLAN_NEXT_ACTION,
+    "uncounted_helpers": [],
   }
 
 
@@ -341,16 +342,27 @@ def test_promote_goal_result_names_the_real_plan_tool():
   assert control.UPDATE_GOAL_TOOL not in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
 
 
+def test_helper_adoption_field_is_only_on_coordinator_task_schemas():
+  control = _control_module()
+  tools = control._TOOL_DEFINITIONS
+  for name in ("promote_goal", "update_goal"):
+    assert tools[name]["inputSchema"]["properties"]["tasks"]["items"]["properties"]["helper"]["type"] == "string"
+  assert "helper" not in tools["update_goal_tasks"]["inputSchema"]["properties"]["tasks"]["items"]["properties"]
+
+
 def test_promote_goal_with_tasks_publishes_the_plan_in_the_same_call(monkeypatch):
   control = _control_module()
-  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective: {
+  sent = []
+  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks: (
+    sent.append((objective, tasks)) or {
     "state": "promoted", "objective": objective,
     "goal_id": "goal-1", "root_run_id": "root-1", "run_id": "run-1",
-  })
-  sent = []
+  }))
+
+  read = []
   monkeypatch.setenv("CHAT_ID", "chat-1")
   monkeypatch.setattr(control, "_agent_api_call", lambda method, path, body: (
-    sent.append((method, path, body)) or {
+    read.append((method, path, body)) or {
       "goal": {"id": "goal-1", "status": "open", "revision": 1},
       "plan": {"tasks": [], "summary": {"completed": 0, "total": 2, "ready": ["a"]}},
     }
@@ -360,9 +372,8 @@ def test_promote_goal_with_tasks_publishes_the_plan_in_the_same_call(monkeypatch
     "objective": "Ship", "tasks": [{"id": "a", "title": "A"}],
   })
 
-  assert sent == [("POST", "/api/chats/chat-1/goal/update", {
-    "tasks": [{"id": "a", "title": "A"}],
-  })]
+  assert sent == [("Ship", [{"id": "a", "title": "A"}])]
+  assert read == [("POST", "/api/chats/chat-1/goal/update", {})]
   assert text.startswith("Goal promoted. Goal open, revision 1: 0/2 tasks complete.")
   assert "Ready: a." in text
 
@@ -1031,7 +1042,8 @@ def test_send_agent_message_reports_wrong_keys_and_target_shape_without_echoing_
 
   send = control._TOOL_DEFINITIONS["send_agent_message"]
   followup = control._TOOL_DEFINITIONS["message_agent"]
-  assert "finished helper's follow-up" in send["description"]
+  assert "A finished helper is unreachable: send to its parent" in send["description"]
+  assert "follow up with message_agent" in send["description"]
   assert "live helper" in followup["description"]
 
 
@@ -2021,6 +2033,41 @@ def test_helper_uses_service_retirement_mapping_only_for_its_provider(monkeypatc
     'replacements': {'mobius': {'retired': 'active'}},
   })
   assert control._helper_selection({}) == ('mobius', 'active', 'low')
+
+
+def test_work_report_tool_keeps_reader_summary_separate_from_uncapped_evidence(monkeypatch):
+  control = _control_module()
+  definition = control._TOOL_DEFINITIONS["finish_agent_work"]
+  properties = definition["inputSchema"]["properties"]
+  assert "maxLength" not in properties["outcome"]
+  report_schema = properties["work_report"]
+  assert report_schema["required"] == ["purpose", "result"]
+  assert set(report_schema["properties"]) == {"purpose", "result", "next_step"}
+  assert "does not imply installed" in definition["description"]
+  calls = []
+  monkeypatch.setattr(control, "_agent_api_call",
+    lambda method, path, body: calls.append((method, path, body)) or {"state": "completed"})
+  payload = {"work_key": "test:report", "outcome": "Technical evidence" * 1000,
+             "work_report": {"purpose": "Compare options", "result": "Three options compared."}}
+  control._call_finish_agent_work(payload)
+  assert calls == [("POST", "/api/agent-coordination/work-claims/finish", payload)]
+
+
+def test_goal_completion_exposes_the_same_exact_work_report_contract(monkeypatch):
+  control = _control_module()
+  properties = control._TOOL_DEFINITIONS['update_goal']['inputSchema']['properties']
+  report_schema = properties['claim_reports']['additionalProperties']
+  assert report_schema == control._TOOL_DEFINITIONS['finish_agent_work']['inputSchema']['properties']['work_report']
+  calls = []
+  monkeypatch.setattr(control, '_update_goal', lambda arguments: calls.append(arguments) or 'Saved')
+  payload = {'complete': True, 'finished_claims': ['test:report'],
+             'claim_reports': {'test:report': {'purpose': 'Compare routes', 'result': 'Compared.'}}}
+  control._call_update_goal(payload)
+  assert calls == [payload]
+  from app.routes.goal_plans import GoalUpdateRequest
+  assert GoalUpdateRequest.model_validate(payload).claim_reports['test:report'].result == 'Compared.'
+  with pytest.raises(ValueError):
+    GoalUpdateRequest.model_validate({**payload, 'finished_claims': []})
 
 
 @pytest.mark.parametrize("name, kind", [

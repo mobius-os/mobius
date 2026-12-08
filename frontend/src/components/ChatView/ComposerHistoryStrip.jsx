@@ -26,7 +26,7 @@ export function composerHistoryStripCopy(position, { touch = false, saving = fal
   if (position.kind === 'started') {
     return {
       title: 'This message already started.',
-      hint: 'Your text is kept, so you can send it as a new message.',
+      hint: note || 'Your text is kept, so you can send it as a new message.',
       warn: true,
     }
   }

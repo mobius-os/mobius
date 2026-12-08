@@ -227,9 +227,9 @@ test('unanswered question cards do not have a stale gray state', () => {
     'multi-select options should compose with a written custom answer')
   assert.match(component, /if \(!q\?\.multiSelect\) \{\s*setOtherTexts\(prev => \(\{ \.\.\.prev, \[question\]: '' \}\)\)/,
     'choosing a single option should clear custom text that is no longer active')
-  assert.match(component, /writeQuestionDraft\(draftKey, \{ answers, otherTexts, files \}\)/,
+  assert.match(component, /writeQuestionDraft\(durableDraftKey, \{ answers, otherTexts, files \}\)/,
     'unsubmitted selections, custom text, and files should be cached')
-  assert.match(component, /if \(answered\) \{\s*clearQuestionDraft\(draftKey\)/,
+  assert.match(component, /if \(answered\) \{\s*clearQuestionDraft\(durableDraftKey\)/,
     'committed answers should clear their cached draft')
   assert.doesNotMatch(component, /if \(answered \|\| disabled\) \{\s*clearQuestionDraft/,
     'a transient disabled handoff must not erase an offline choice')

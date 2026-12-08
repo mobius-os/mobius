@@ -102,7 +102,11 @@ def test_sites_widen_only_images_and_requests_never_code():
   plain = app_frame_csp(ORIGIN)
   policy = app_frame_csp(ORIGIN, direct_origins=("https://media.example.com",))
   assert _directive(policy, "img-src") == [ORIGIN, "https://media.example.com", "data:", "blob:"]
-  assert _directive(policy, "connect-src") == [ORIGIN, "https://media.example.com"]
+  # wss://<origin> is the frame's own live-room socket (routes/live_rooms.py);
+  # a direct site widens fetches only and never gains a WebSocket form.
+  assert _directive(policy, "connect-src") == [
+    ORIGIN, "wss://app.example.test", "https://media.example.com",
+  ]
   for name in ("default-src", "script-src", "style-src", "font-src", "frame-src"):
     assert _directive(policy, name) == _directive(plain, name)
   hostile = app_frame_csp(ORIGIN, direct_origins=(

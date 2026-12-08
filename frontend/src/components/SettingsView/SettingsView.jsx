@@ -26,7 +26,7 @@ import ProviderConnection from '../ProviderAuth/ProviderConnection.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import PlatformUpdates from './PlatformUpdates.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
-import ProviderPage from './ProviderPage.jsx'
+import ProviderPage, { backgroundModelEffort } from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
@@ -67,9 +67,28 @@ const DEFAULT_BACKGROUND_MODELS = {
   codex: 'gpt-5.6-terra',
 }
 
-function defaultEffort(provider) {
+export function modelsForProvider(registry, provider) {
+  if (!provider) return []
+  const providerRows = catalogProviders(registry)?.[provider]
+  const rows = Array.isArray(providerRows) ? providerRows : null
+  if (!rows?.length) return []
+  return rows.map((m) => ({
+    id: m.id,
+    label: m.label || m.id,
+    available: m.available,
+    effort_levels: m.effort_levels,
+    default_effort: m.default_effort,
+  }))
+}
+
+// The effort a freshly selected background model should take: honour the
+// model's own declared default against its effort scale, not a synthetic
+// provider "medium". A model that takes no effort resolves to '' so nothing
+// is persisted, and an unavailable catalogue falls back to the provider scale.
+function defaultBackgroundEffort(provider, catalog, modelId) {
   const efforts = PROVIDER_INFO[provider]?.efforts || []
-  return efforts.find(e => e.value === 'medium')?.value || efforts[0]?.value || ''
+  const model = modelsForProvider(catalog, provider).find((m) => m.id === modelId)
+  return backgroundModelEffort(efforts, model, undefined) || ''
 }
 
 function defaultBackgroundModel(provider, catalog) {
@@ -87,7 +106,7 @@ function providerFromSettings(settings) {
 }
 
 
-function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude', catalog = null) {
+export function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude', catalog = null) {
   const rows = []
   const seen = new Set()
   const resolvedDefaultProvider = isKnownProvider(defaultProvider)
@@ -97,10 +116,11 @@ function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude',
   const addChoice = (choice, enabledDefault) => {
     const provider = isKnownProvider(choice?.provider) ? choice.provider : null
     if (!provider || seen.has(provider)) return
+    const model = choice?.model || defaultBackgroundModel(provider, catalog)
     rows.push({
       provider,
-      model: choice?.model || defaultBackgroundModel(provider, catalog),
-      effort: choice?.effort || defaultEffort(provider),
+      model,
+      effort: choice?.effort || defaultBackgroundEffort(provider, catalog, model),
       enabled: Object.prototype.hasOwnProperty.call(choice || {}, 'enabled')
         ? choice.enabled !== false
         : enabledDefault,
@@ -488,20 +508,10 @@ export default function SettingsView({
     setAttentionSection,
   })
 
-  const modelsForProvider = useCallback((provider) => {
-    if (!provider) return []
-    const providerRows = catalogProviders(modelRegistryQuery.data)?.[provider]
-    const rows = Array.isArray(providerRows) ? providerRows : null
-    if (rows && rows.length) {
-      return rows.map((m) => ({
-        id: m.id,
-        label: m.label || m.id,
-        available: m.available,
-        effort_levels: m.effort_levels,
-      }))
-    }
-    return []
-  }, [modelRegistryQuery.data])
+  const providerModels = useCallback(
+    (provider) => modelsForProvider(modelRegistryQuery.data, provider),
+    [modelRegistryQuery.data],
+  )
 
   const persistBackgroundAgents = useCallback((draft, companionSettings = {}) => {
     const rows = Array.isArray(draft) ? draft : []
@@ -784,10 +794,11 @@ export default function SettingsView({
         providerFromSettings(settingsQuery.data),
         connectedCatalog,
       )
+      const connectedModel = defaultBackgroundModel(provider, connectedCatalog)
       const next = rowsAfterConnect(current, {
         ...(current.find(row => row.provider === provider) || { provider }),
-        model: defaultBackgroundModel(provider, connectedCatalog),
-        effort: defaultEffort(provider),
+        model: connectedModel,
+        effort: defaultBackgroundEffort(provider, connectedCatalog, connectedModel),
       }, { first: providersBefore.size === 0 })
       backgroundDraftRef.current = next
       setBackgroundDraft(next)
@@ -1082,7 +1093,7 @@ export default function SettingsView({
         <ProviderPage
           provider={selectedProvider}
           info={info}
-          models={modelsForProvider(selectedProvider)}
+          models={providerModels(selectedProvider)}
           configured={configured}
           enabled={configured && row.enabled !== false}
           model={selectedCatalogModel(modelRegistryQuery.data, selectedProvider, row.model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data))}
@@ -1090,7 +1101,10 @@ export default function SettingsView({
           onModelChange={(model, effort) => setBackgroundProviderChoice(selectedProvider, {
             enabled: !!model,
             model: model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data),
-            ...(effort ? { effort } : {}),
+            // Picking a model always writes its resolved effort, so a model
+            // that takes no effort clears the previous one instead of keeping
+            // it. "None" leaves effort alone; the disabled row nulls it anyway.
+            ...(model ? { effort: effort ?? null } : {}),
           })}
           onEffortChange={(effort) => setBackgroundProviderChoice(selectedProvider, { effort })}
           usage={usageQuery && (showOwnerAccounts || !ownerAccountProvider) ? (
@@ -1218,7 +1232,7 @@ export default function SettingsView({
                   defaultModel={defaultBackgroundModel(row.provider, modelRegistryQuery.data)}
                   providerInfo={modelProviderInfo[row.provider]}
                   index={index}
-                  models={modelsForProvider(row.provider)}
+                  models={providerModels(row.provider)}
                   usage={rowUsage(usageQueries[row.provider]?.data)}
                   dragging={backgroundDrag?.fromIndex === index}
                   dropTarget={

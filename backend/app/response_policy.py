@@ -73,6 +73,14 @@ def app_frame_csp(
   api = absolute_csp_origin(api_origin)
   if api is not None and api != origin:
     connect_sources.append(api)
+  # An http(s) source does not authorise ws(s) in Chrome. The live-room
+  # socket (routes/live_rooms.py) goes to the origin that served this frame,
+  # so name the ws(s) form of these origins. Direct origins, added below,
+  # widen fetches only and never get a WebSocket form.
+  connect_sources.extend(
+    "ws" + source[len("http"):] for source in list(connect_sources)
+    if source.startswith(("http://", "https://"))
+  )
   gateway = absolute_csp_origin(gateway_origin)
   if gateway is not None and gateway != origin:
     frame_sources.append(gateway)

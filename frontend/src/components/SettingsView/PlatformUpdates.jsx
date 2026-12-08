@@ -229,6 +229,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
               : 'The page will refresh when Möbius is ready.'}</p>
           )}
           {update.checkResult && <p className="platform-updates__description" role="status">{update.checkResult}</p>}
+          {!review && update.notice && <p className="platform-updates__description" role="status">{update.notice}</p>}
           {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
         </div>
         <div className="settings-item platform-updates__row">
@@ -253,7 +254,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
           onResolve={update.resolve} onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
-          resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
+          resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} applyNotice={update.notice} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
       {repair.agentPicker}
     </section>
