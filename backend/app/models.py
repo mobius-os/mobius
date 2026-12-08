@@ -1064,6 +1064,15 @@ class ChatEmbedGrant(Base):
   # databases may also keep a retired, unused browser_grant_epoch.
   browser_grant_id = Column(String(64), nullable=True)
   browser_session_id = Column(String(64), nullable=True)
+  # The minting app token's agent lineage (deps.Principal), carried into the
+  # session so an embed opened by a helper or agent never becomes owner input.
+  # All NULL for an embed the owner opened.
+  delegation_id = Column(String(64), nullable=True)
+  delegation_chat = Column(String(64), nullable=True)
+  via_agent_chat = Column(String(64), nullable=True)
+  # The app acceptance (app_consent.session_id) the embed was opened under. As
+  # with an app token's claim, a later acceptance never revives this session.
+  consent_id = Column(String(64), nullable=True)
   role = Column(String(32), nullable=False, default="participant")
   operations_json = Column(JSON, nullable=False, default=list)
   created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(UTC))

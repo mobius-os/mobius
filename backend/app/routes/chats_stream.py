@@ -43,6 +43,7 @@ from app.chat_writer import (
   ensure_user_cid,
   get_writer,
   PressRestartRequest,
+  MuteOwnerRequests,
   RestartCardActionConflict,
   ResolvePlatformRestartCard,
   RestartCardStateChanged,
@@ -2417,6 +2418,46 @@ async def press_restart_request(
     "block_run_id": db.get(models.Chat, chat_id).owner_block_run_id,
     "requests_version": db.get(models.Chat, chat_id).owner_requests_version,
   }, background=background)
+
+
+@router.post(
+  "/{chat_id}/input-requests/mute",
+  dependencies=[Depends(reject_cross_site)],
+)
+async def mute_owner_requests(
+  body: schemas.OwnerRequestsMute,
+  chat_id: str,
+  principal: Principal = Depends(get_chat_view_principal),
+  db: Session = Depends(get_db),
+):
+  """Mute or unmute the open requests shown, by id and revision.
+
+  Only whether they need the owner changes (the drawer's marker, a waiting
+  status): they stay open and answerable as they are, and the agent is not
+  told. A request since closed or reworded is left as it is. Only the owner
+  mutes, never a shared browser guest: it is the owner's attention.
+  """
+  require_chat_embed_operation(principal, "chat:send")
+  if not is_owner_input_principal(principal) or principal.browser is not None:
+    raise HTTPException(403, detail="Only the owner can mute these questions.")
+  get_active_chat_for_principal(db, chat_id, principal)
+  try:
+    changed = await await_ack(get_writer().submit(MuteOwnerRequests(
+      chat_id=chat_id, muted=body.muted,
+      requests=tuple((item.request_id, item.revision) for item in body.requests),
+    )))
+  except Exception as exc:
+    log.exception("Mute failed chat_id=%s", chat_id)
+    raise HTTPException(status_code=503, detail="Möbius could not save that. Please try again.") from exc
+  if changed:
+    from app.chat import publish_owner_requests_changed
+    publish_owner_requests_changed(chat_id)
+  chat = db.get(models.Chat, chat_id)
+  return {
+    "requests": _owner_requests_now(db, chat_id),
+    "block_run_id": chat.owner_block_run_id,
+    "requests_version": chat.owner_requests_version,
+  }
 
 
 @router.delete(

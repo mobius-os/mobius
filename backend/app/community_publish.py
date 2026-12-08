@@ -142,6 +142,11 @@ class CommunityPublicationJournal:
   updated_at: str
 
 
+def local_app_id(app: models.App) -> str:
+  """The publication identity of one installed app: its row and its slug."""
+  return f"app:{app.id}:{app.slug}"
+
+
 def _journal_root() -> Path:
   return Path(get_settings().data_dir) / "community-publications"
 
@@ -1306,11 +1311,14 @@ def read_public_snapshot(
   return commit, files, problems
 
 
-def build_public_snapshot(app: models.App) -> tuple[str, list[dict[str, str]]]:
-  """Return the exact accepted commit and every regular tracked file.
+def check_source_snapshot(
+  app: models.App,
+) -> tuple[str, list[dict[str, str]], list[CommunityPublicationError]]:
+  """The accepted commit, its files, and every problem sending them would hit.
 
-  Raises the first problem publication would hit: the same ones the listing
-  review reports, so a ready listing always passes here.
+  These are the source's own safety checks (paths, credentials, size, a
+  valid manifest and icon), not the Store listing's: a private share sends
+  the same accepted tree without a listing, so it applies exactly these.
   """
   commit, files, problems = read_public_snapshot(app)
   by_path = {item["path"]: item for item in files}
@@ -1320,6 +1328,27 @@ def build_public_snapshot(app: models.App) -> tuple[str, list[dict[str, str]]]:
     problems.append(exc)
   else:
     problems.extend(_manifest_problems(manifest, by_path))
+  return commit, files, problems
+
+
+def build_public_snapshot(app: models.App) -> tuple[str, list[dict[str, str]]]:
+  """Return the exact accepted commit and every regular tracked file.
+
+  Raises the first problem publication would hit: the same ones the listing
+  review reports, so a ready listing always passes here.
+  """
+  commit, files, problems = check_source_snapshot(app)
   if problems:
     raise problems[0]
   return commit, files
+
+
+def read_accepted_commit(app: models.App) -> str | None:
+  """The app's accepted source revision, or None when it has none readable."""
+  repo = Path(app.source_dir)
+  if not repo.is_dir() or not app_git.is_repo(repo):
+    return None
+  try:
+    return _accepted_commit(app, repo)
+  except CommunityPublicationError:
+    return None

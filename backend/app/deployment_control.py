@@ -385,11 +385,49 @@ async def latest_official_release() -> OfficialImageRelease:
       "controller_invalid_response",
       "The account service returned an invalid official image identity.",
     )
-  return OfficialImageRelease(
+  release = OfficialImageRelease(
     build_sha=build_sha,
     image_digest=image_digest,
     image_ref=image_ref,
   )
+  global _recent_release
+  _recent_release = (time.monotonic(), release)
+  return release
+
+
+# Passive Settings reads (``GET /api/platform/status``) reuse a release the
+# account service verified this recently instead of repeating the network
+# lookup on every Settings visit. Every live lookup refreshes it, and the
+# explicit "Check for updates" and update review always look up live, so a new
+# release is never hidden from the owner's own check; a passive read sees it at
+# most this much later. Failures are never stored: the next read asks again.
+RECENT_RELEASE_MAX_AGE_SECONDS = 180.0
+_recent_release: tuple[float, OfficialImageRelease] | None = None
+_release_lookup: tuple[asyncio.AbstractEventLoop, asyncio.Task[OfficialImageRelease]] | None = None
+
+
+async def recent_official_release() -> OfficialImageRelease:
+  """The official release a live lookup verified recently, else a live lookup.
+
+  Concurrent misses share one lookup (and its failure). A shared lookup is
+  shielded so one disconnected reader cannot cancel it for the others; it is
+  bound to its own event loop, which a test client may replace.
+  """
+  global _release_lookup
+  recent = _recent_release
+  if recent and time.monotonic() - recent[0] < RECENT_RELEASE_MAX_AGE_SECONDS:
+    return recent[1]
+  loop = asyncio.get_running_loop()
+  lookup = _release_lookup
+  if lookup is None or lookup[0] is not loop or lookup[1].done():
+    lookup = _release_lookup = (loop, loop.create_task(latest_official_release()))
+  return await asyncio.shield(lookup[1])
+
+
+def _reset_release_cache_for_tests() -> None:
+  global _recent_release, _release_lookup
+  _recent_release = None
+  _release_lookup = None
 
 
 def applied_release_sha() -> str:

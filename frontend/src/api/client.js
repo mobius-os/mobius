@@ -1042,6 +1042,12 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/input-requests/answers`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
+    // Mute or unmute the open requests shown: `{ muted, requests: [{ request_id, revision }] }`.
+    // Only whether they need the owner changes; they stay open as they are.
+    ownerMute: (chatId, body) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/mute`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
     // Restart now on one restart request, at the revision shown.
     ownerRestart: (chatId, requestId, revision) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,

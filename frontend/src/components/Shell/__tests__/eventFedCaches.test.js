@@ -7,7 +7,7 @@ import { invalidateEventFedCachesAfterReconnect } from '../eventFedCaches.js'
 const KEY = ['auth', 'providers', 'status']
 
 for (const queryKey of [
-  ['theme'], ['models', 'registry'], KEY, ['app-source', '1'],
+  ['theme'], ['models', 'registry'], KEY, ['settings'], ['app-source', '1'],
   ['chat-app-artifacts', 'chat'], ['chat-activity', 'chat'],
   ['projects', 'files', 'project'], ['projects', 'git', 'project'],
 ]) {

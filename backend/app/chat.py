@@ -3255,7 +3255,10 @@ def publish_owner_requests_changed(chat_id: str) -> None:
     block_run_id = chat.owner_block_run_id
     requests_version = chat.owner_requests_version
   if pending is None:
-    publish_owner_input_changed(chat_id, "question" if requests else None)
+    # A muted request is still open but no longer needs the owner.
+    publish_owner_input_changed(
+      chat_id, "question" if any(not entry.get("muted") for entry in requests) else None,
+    )
   get_system_broadcast().publish({
     "type": "chat_wait_changed", "chatId": chat_id, "chat_id": chat_id,
     "source": "owner_requests",

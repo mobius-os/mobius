@@ -17,6 +17,8 @@
  * that window), while gcTime 24h bounds inactive queries during a live
  * session. The last persisted snapshot itself does not expire by age: it is
  * the shell's durable offline fallback and is explicitly erased on logout.
+ * Background saves keep only the most recently used chats' history and wait
+ * for the cache to settle and the main thread to idle (waitForQuietIdle).
  * Tweak per-query via the queryKey/queryFn config.
  */
 import { QueryClient, dehydrate } from '@tanstack/react-query'
@@ -51,6 +53,27 @@ const idbStorage = {
   removeItem: (key) => del(key),
 }
 
+// A background save holds the snapshot taken when it started, then waits for
+// quiet. A reload hand-off flush written meanwhile is newer, so that save is
+// dropped rather than overwriting it while the old page is still navigating.
+let reloadFlushes = 0
+
+const backgroundSaveStorage = {
+  ...idbStorage,
+  setItem: async (key, value) => {
+    const flushesBefore = reloadFlushes
+    await waitForQuietIdle()
+    if (reloadFlushes !== flushesBefore) return undefined
+    return idbStorage.setItem(key, value)
+  },
+}
+
+// Chats whose recent history the background save keeps for a cold or offline
+// start. Every save clones the persisted cache on the main thread and every
+// boot waits for it to be read back, so a day of browsing must not grow it
+// without bound. Older chats still list and load from the server.
+export const PERSISTED_CHAT_DETAIL_LIMIT = 24
+
 const MODEL_PREFS_PERSIST_KEY = JSON.stringify(['owner', 'model-prefs'])
 
 /** Model preferences persist only their server-confirmed set, so a pending,
@@ -76,8 +99,7 @@ function mapPersistedQueries(persistedClient, mapEntry) {
 
 /** Normalise one cache entry before the throttled save writes it to IndexedDB,
  * without touching the live query cache. Chat transcripts are compacted to
- * bound steady-state growth; model preferences keep only their confirmed set.
- * An explicit shell reload writes the full current window separately below. */
+ * bound steady-state growth; model preferences keep only their confirmed set. */
 function persistedCacheEntry(query) {
   if (query?.queryKey?.[0] === 'chat-messages') {
     return {
@@ -88,8 +110,58 @@ function persistedCacheEntry(query) {
   return confirmedModelPrefsEntry(query)
 }
 
+/** Bound steady-state IndexedDB growth without changing the live query cache:
+ * the most recently updated chats keep their last page of history, older
+ * chats' history is left out, and every kept entry is normalised as above.
+ * An explicit shell reload writes the full current window separately below. */
 export function compactPersistedChatDetails(persistedClient) {
-  return mapPersistedQueries(persistedClient, persistedCacheEntry)
+  const queries = persistedClient?.clientState?.queries
+  if (!Array.isArray(queries)) return persistedClient
+  const keptChats = new Set(queries
+    .filter(query => query?.queryKey?.[0] === 'chat-messages')
+    .sort((a, b) => (b.state?.dataUpdatedAt || 0) - (a.state?.dataUpdatedAt || 0))
+    .slice(0, PERSISTED_CHAT_DETAIL_LIMIT))
+  return {
+    ...persistedClient,
+    clientState: {
+      ...persistedClient.clientState,
+      queries: queries.flatMap(query => {
+        if (query?.queryKey?.[0] === 'chat-messages' && !keptChats.has(query)) return []
+        return [persistedCacheEntry(query)]
+      }),
+    },
+  }
+}
+
+const SAVE_QUIET_MS = 400
+const SAVE_MAX_DEFER_MS = 5_000
+let lastCacheChangeAt = 0
+
+/**
+ * Resolve when the cache has been still for `quietMs` (or `maxDeferMs` has
+ * passed) and the main thread is idle. A streaming reply changes the cache on
+ * every token; writing then would structured-clone the whole persisted cache
+ * once a second in the middle of rendering. Waiting here also spaces the
+ * throttled saves out for the rest of the turn, because the persister never
+ * starts a save while one is still waiting.
+ */
+export async function waitForQuietIdle({
+  quietMs = SAVE_QUIET_MS,
+  maxDeferMs = SAVE_MAX_DEFER_MS,
+  now = Date.now,
+  lastChangeAt = () => lastCacheChangeAt,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  requestIdle = globalThis.requestIdleCallback,
+} = {}) {
+  const deadline = now() + maxDeferMs
+  for (;;) {
+    const quietFor = now() - lastChangeAt()
+    if (quietFor >= quietMs || now() >= deadline) break
+    await sleep(Math.min(quietMs - quietFor, deadline - now()))
+  }
+  if (typeof requestIdle === 'function') {
+    await new Promise(resolve => requestIdle(resolve, { timeout: 1_000 }))
+  }
 }
 
 // Earlier releases stored this value as one large JSON string. Keep restore
@@ -103,13 +175,22 @@ export function restorePersistedClient(storedClient) {
     : storedClient
 }
 
-export const queryPersister = createAsyncStoragePersister({
-  storage: idbStorage,
+const throttledPersister = createAsyncStoragePersister({
+  storage: backgroundSaveStorage,
   key: QUERY_CACHE_KEY,
   throttleTime: 1000,
   serialize: compactPersistedChatDetails,
   deserialize: restorePersistedClient,
 })
+
+export const queryPersister = {
+  ...throttledPersister,
+  // Called for every cache change; the save itself stays throttled.
+  persistClient: (persistedClient) => {
+    lastCacheChangeAt = Date.now()
+    return throttledPersister.persistClient(persistedClient)
+  },
+}
 
 export const persistOptions = {
   persister: queryPersister,
@@ -176,6 +257,7 @@ export function shouldPersistQuery(query) {
  * handoff snapshots the same allowlisted cache without changing steady-state
  * throttling. */
 export async function flushPersistedQueryCache(client = queryClient) {
+  reloadFlushes += 1
   // Preserve the complete loaded chat window (no transcript compaction) but
   // still keep an unsaved preference edit from being written as the owner's
   // confirmed choice, exactly as the throttled save does.

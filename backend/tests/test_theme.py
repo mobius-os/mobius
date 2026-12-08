@@ -1,5 +1,6 @@
 import os
 import re
+from pathlib import Path
 
 import pytest
 os.environ.setdefault("SECRET_KEY", "test-secret-key-exactly-32-chars!!")
@@ -440,6 +441,79 @@ def test_reset_theme_idempotent_when_no_override(tmp_path):
   (tmp_path / "shared").mkdir()
   result = reset_theme_override(str(tmp_path))
   assert result == {"reset": False, "reason": "no override"}
+
+
+def test_reset_after_a_light_switch_serves_dark_mode(tmp_path):
+  """The reset theme is DEFAULT_THEME, the dark palette, so its mode must be
+  dark too rather than the light mode the switch saved."""
+  from app.theme import set_theme_mode, theme_with_toggle
+  (tmp_path / "shared").mkdir()
+  assert set_theme_mode(str(tmp_path), "light") is True
+  assert reset_theme_override(str(tmp_path))["reset"] is True
+  data = theme_with_toggle(str(tmp_path))
+  assert (data["bg"], data["mode"]) == ("#000000", "dark")
+  assert data["toggle"]["mode"] == "light"
+
+
+@pytest.mark.parametrize("unusable", [
+  pytest.param(None, id="removed"),
+  pytest.param(b"", id="empty"),
+  pytest.param(b"\xef\xbb\xbf \r\n", id="bom-and-whitespace-only"),
+  pytest.param(b"/* \xa9 */ :root { --bg: #ffffff; }", id="not-utf8"),
+])
+def test_default_theme_is_served_as_dark_after_a_light_switch(tmp_path, unusable):
+  """Whenever DEFAULT_THEME paints in place of theme.css, its mode is dark,
+  whatever an earlier light switch saved, so the toggle offers light."""
+  from app.theme import get_theme_mode, set_theme_mode, theme_with_toggle
+  (tmp_path / "shared").mkdir()
+  assert set_theme_mode(str(tmp_path), "light") is True
+  theme_css = tmp_path / "shared" / "theme.css"
+  if unusable is None:
+    theme_css.unlink()
+  else:
+    theme_css.write_bytes(unusable)
+  data = theme_with_toggle(str(tmp_path))
+  assert (data["bg"], data["mode"]) == ("#000000", "dark")
+  assert data["toggle"]["mode"] == "light"
+  assert get_theme_mode(str(tmp_path)) == "dark"
+
+
+def test_switch_refuses_a_non_utf8_theme_css_and_keeps_it(tmp_path):
+  """The switch cannot read a theme.css that is not UTF-8, so, as for other
+  unreadable CSS, it refuses instead of replacing the owner's file."""
+  from app.theme import UnreadableThemeCss, set_theme_mode
+  (tmp_path / "shared").mkdir()
+  latin1 = b"/* \xa9 */\n:root { --bg: #ffffff; --accent: #ff0066; }\n"
+  theme_css = tmp_path / "shared" / "theme.css"
+  theme_css.write_bytes(latin1)
+  with pytest.raises(UnreadableThemeCss, match="not UTF-8"):
+    set_theme_mode(str(tmp_path), "light")
+  assert theme_css.read_bytes() == latin1
+  assert not (tmp_path / "shared" / "theme-mode").exists()
+  assert not list((tmp_path / "shared").glob("theme.css.bak-*"))
+
+
+def test_theme_migrations_skip_a_non_utf8_theme_css(tmp_path):
+  """Boot migrations leave a theme.css that is not UTF-8 alone, not crash."""
+  from app.theme import migrate_retired_default_palette, migrate_theme_surface2_token
+  (tmp_path / "shared").mkdir()
+  latin1 = b"/* \xa9 */ :root { --bg: #0d0d0d; --surface: #171717; --surface-2: #212121; --surface2: #111; }"
+  (tmp_path / "shared" / "theme.css").write_bytes(latin1)
+  assert migrate_theme_surface2_token(str(tmp_path)) is False
+  assert migrate_retired_default_palette(str(tmp_path)) is False
+  assert (tmp_path / "shared" / "theme.css").read_bytes() == latin1
+
+
+def test_delete_after_a_light_switch_serves_dark_mode(client, auth):
+  """DELETE of the storage theme.css serves the dark default as dark."""
+  assert client.post("/api/theme/mode", headers=auth, json={"mode": "light"}).status_code == 200
+  try:
+    assert client.delete("/api/storage/shared/theme.css", headers=auth).status_code == 204
+    body = client.get("/api/theme", headers=auth).json()
+    assert (body["bg"], body["mode"]) == ("#000000", "dark")
+  finally:
+    from app.config import get_settings
+    (Path(get_settings().data_dir) / "shared" / "theme-mode").unlink(missing_ok=True)
 
 
 def test_api_theme_reset_endpoint_idempotent(client, auth):

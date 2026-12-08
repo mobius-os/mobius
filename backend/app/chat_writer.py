@@ -365,6 +365,21 @@ class PressRestartRequest(_Command):
 
 
 @dataclass
+class MuteOwnerRequests(_Command):
+  """Mute or unmute open requests at the revisions the owner was shown.
+
+  Changes only whether they need the owner (`owner_input_requests.set_muted`):
+  nothing is answered, closed or reworded, and the agent is not told.
+  ``requests`` holds ``(request_id, revision)`` pairs.
+  """
+
+  chat_id: str = ""
+  run_token: str = ""
+  requests: tuple = ()
+  muted: bool = True
+
+
+@dataclass
 class ClaimSecureInput(_Command):
   """Irreversibly claim a sealed operation before any side effect begins.
 
@@ -2388,6 +2403,8 @@ class ChatWriterActor:
       return self._show_owner_requests(db, cmd)
     if isinstance(cmd, PressRestartRequest):
       return self._press_restart_request(db, cmd)
+    if isinstance(cmd, MuteOwnerRequests):
+      return self._mute_owner_requests(db, cmd)
     if isinstance(cmd, ClaimSecureInput):
       chat = _active_chat(db, cmd.chat_id)
       row = db.get(models.SavedSecureInput, cmd.request_id)
@@ -5121,6 +5138,19 @@ class ChatWriterActor:
     if not _commit_or_rollback(db):
       raise _PersistFailed("ShowOwnerRequests did not persist")
     return shown
+
+  def _mute_owner_requests(self, db, cmd: MuteOwnerRequests) -> bool:
+    """See `MuteOwnerRequests`: whether the projection changed."""
+    from app.owner_input_requests import bump_owner_requests_version, set_muted
+
+    chat = _active_chat(db, cmd.chat_id)
+    if chat is None or not set_muted(db, chat.id, list(cmd.requests), cmd.muted):
+      db.rollback()
+      return False
+    bump_owner_requests_version(db, chat.id)
+    if not _commit_or_rollback(db):
+      raise _PersistFailed("MuteOwnerRequests did not persist")
+    return True
 
   def _press_restart_request(self, db, cmd: PressRestartRequest) -> dict:
     """Restart now, at most once (see `PressRestartRequest`).
