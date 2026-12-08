@@ -154,6 +154,76 @@ class HistoryIncomplete(RuntimeError):
   """A shallow app repository hides the merge base an update needs."""
 
 
+# A Store publisher may deliberately restart an app's history (for example to
+# purge leaked personal data). The publish step then writes this marker line,
+# followed by one ``Reason:`` line, into the release proof commit message
+# (routes/community.py, ``_prepare_existing_github_revision``); installs read it
+# back with ``declared_history_restart`` to explain the restart to the owner.
+HISTORY_RESTART_MARKER = "[mobius-store-history-restart]"
+_HISTORY_RESTART_REASON = "Reason: "
+HISTORY_RESTART_REASON_MAX = 500
+
+
+def history_restart_message(reason: str) -> str:
+  """The proof-message block that declares a history restart and its reason.
+
+  The reason is the publisher's own text, so it is folded to one line of
+  printable characters: a newline must not forge further message lines.
+  """
+  line = " ".join(
+    "".join(ch if ch.isprintable() else " " for ch in reason).split()
+  )[:HISTORY_RESTART_REASON_MAX]
+  return f"{HISTORY_RESTART_MARKER}\n{_HISTORY_RESTART_REASON}{line}"
+
+
+@dataclass(frozen=True)
+class HistoryRestart:
+  """A release that does not continue the recorded upstream history.
+
+  ``declared`` is true when the publisher marked the release as a deliberate
+  restart; ``reason`` is the reason they gave, when they gave one.
+  """
+
+  declared: bool
+  reason: str | None = None
+
+
+def declared_history_restart(message: str) -> HistoryRestart:
+  """Parse the restart declaration (if any) from one commit message."""
+  lines = message.splitlines()
+  for index, line in enumerate(lines):
+    if line.strip() != HISTORY_RESTART_MARKER:
+      continue
+    following = lines[index + 1].strip() if index + 1 < len(lines) else ""
+    reason = (
+      following[len(_HISTORY_RESTART_REASON):].strip()
+      if following.startswith(_HISTORY_RESTART_REASON) else ""
+    )
+    return HistoryRestart(
+      declared=True, reason=reason[:HISTORY_RESTART_REASON_MAX] or None,
+    )
+  return HistoryRestart(declared=False)
+
+
+class UpstreamHistoryRestarted(RuntimeError):
+  """A reviewed release does not continue the recorded upstream.
+
+  Raised by ``promote_upstream`` without moving any ref. The installer turns
+  it into an owner choice: keep the installed version, or adopt the new
+  history with the old upstream as the explicit merge base.
+  """
+
+  def __init__(
+    self, previous_sha: str, fetched_sha: str, restart: HistoryRestart,
+  ) -> None:
+    super().__init__(
+      f"reviewed commit is unrelated to recorded upstream {previous_sha}"
+    )
+    self.previous_sha = previous_sha
+    self.fetched_sha = fetched_sha
+    self.restart = restart
+
+
 # Contribute records a reviewed change as a Git object in the repository that
 # owns the live source.  The pending ref proves the reviewed diff came from a
 # specific local commit; terminal contribution cleanup promotes it to landed
@@ -3292,13 +3362,36 @@ def _release_continues(repo: Path, previous: str, fetched: str) -> bool:
   return ref_is_ancestor(repo, shape[1], fetched) is True
 
 
+def upstream_history_restart(
+  source_dir: str | Path, previous: str, fetched: str,
+) -> HistoryRestart | None:
+  """None when ``fetched`` continues ``previous``, else the restart it is.
+
+  Read-only. A restart's declaration comes from ``fetched``'s own message:
+  the Store's release proof carries it.
+  """
+  repo = Path(source_dir)
+  if not previous or previous == fetched or _release_continues(
+    repo, previous, fetched,
+  ):
+    return None
+  message = _run(
+    repo, "log", "-1", "--format=%B", fetched, check=False, read_only=True,
+  ).stdout
+  return declared_history_restart(message)
+
+
 def promote_upstream(
   source_dir: str | Path,
   commit: str,
   *,
   trusted_origin_adoption: bool = False,
 ) -> FetchUpstreamResult:
-  """Advance managed upstream to one already-fetched immutable commit."""
+  """Advance managed upstream to one already-fetched immutable commit.
+
+  A commit that does not continue the recorded upstream raises
+  ``UpstreamHistoryRestarted`` and moves nothing.
+  """
   repo = Path(source_dir)
   fetched_ref = _resolve_commit(repo, str(commit).lower())
   if fetched_ref is None or fetched_ref != str(commit).lower():
@@ -3312,14 +3405,10 @@ def promote_upstream(
     trusted_origin_adoption
     and ref_trees_equal(repo, LOCAL_BRANCH, fetched_ref)
   )
-  if previous_sha and previous_sha != fetched_ref:
-    if (
-      not _release_continues(repo, previous_sha, fetched_ref)
-      and not equal_local_adoption
-    ):
-      raise RuntimeError(
-        f"reviewed commit is unrelated to recorded upstream {previous_sha}"
-      )
+  if not equal_local_adoption:
+    restart = upstream_history_restart(repo, previous_sha, fetched_ref)
+    if restart is not None:
+      raise UpstreamHistoryRestarted(previous_sha, fetched_ref, restart)
   _run(repo, "branch", "-f", UPSTREAM_BRANCH, fetched_ref)
   return FetchUpstreamResult(
     sha=fetched_ref,

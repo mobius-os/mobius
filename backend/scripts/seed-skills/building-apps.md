@@ -224,6 +224,15 @@ of the app's source, so it is reviewed, versioned and published with the code:
   needs an agent to create one first, preserving its existing permissions,
   capabilities, and any schedule; a listing save will not guess that contract.
 - Publishing itself stays the owner's action in the Store.
+- Never rewrite or force-push the history of an app the Store already lists:
+  every install updates only along that history, so a rewritten one stops
+  all their updates. When a rewrite is genuinely required (leaked personal
+  data or a secret), publish the next release declaring a history restart
+  with a short, plain reason (`history_restart_reason`); the Store refuses an
+  undeclared one (`release_history_restarted`), and each install then shows
+  the owner that reason and lets them choose to update. Also delete the
+  repository's old `mobius-release-*` branches that still hold the removed
+  data, and treat a leaked secret as compromised: rotate it.
 
 **Don't hand-bump a version constant in app source.** If an app carries its released version inline (e.g. `const APP_VERSION = '1.2.0'`), leave that line alone — the catalog/installer sets it per release, not your edits. Bumping it locally guarantees a merge conflict on the *next* update: your bump and the new release's bump land on the same line, so every update stops to ask the owner to reconcile a version number. Git already tracks your edits — you never need a version bump to record them. (This is the single most common avoidable update conflict.)
 

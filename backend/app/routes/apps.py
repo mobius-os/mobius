@@ -952,6 +952,7 @@ async def install_app(
     update_app_id=body.update_app_id,
     reviewed_upstream_commit=body.reviewed_upstream_commit,
     github_sign_in=github_sign_in,
+    accept_history_restart=body.accept_history_restart,
   )
   app = result.app
   mode = result.mode
@@ -1963,6 +1964,16 @@ async def update_candidate_preview(
       _, pending_state = await settled.run_settled(
         _read_pending_update, repo, app_id,
       )
+      history_restart = await settled.run_settled(
+        install.candidate_history_restart,
+        repo,
+        candidate.commit,
+        trusted_origin=await settled.run_settled(
+          install.trusted_catalog_checkout,
+          installed_manifest_url, repo, fetch_manifest_url,
+          candidate.manifest.get("id"),
+        ),
+      )
     except HTTPException:
       raise
     except install.PackageTooLarge as exc:
@@ -1996,6 +2007,7 @@ async def update_candidate_preview(
     upstream_diff=upstream_diff,
     source_digest=candidate.source_digest,
     pending_update_state=pending_state or "none",
+    history_restart=install.history_restart_out(history_restart),
   )
 
 
