@@ -503,7 +503,7 @@ export default function ChatInputBar({
     if (!slashTriggerRef) return
     slashTriggerRef.current = () => {
       setSlashDismissed(false)
-      if (!input) onInputChange('/')
+      if (!input) handleComposerChange('/')
       else if (matchSlashCommands(input).length === 0) setSlashPrefixDraft(input)
       focusComposerElement(inputRef?.current)
     }
@@ -516,6 +516,8 @@ export default function ChatInputBar({
   // draft or a browsed message — without leaving history (contract 8).
   function noteComposerEdit() {
     pendingComposerCaretRef.current = null
+    // A Slash commands menu opened over the draft belongs to that exact draft.
+    setSlashPrefixDraft(null)
     composerHistory.noteEdit()
   }
 
@@ -714,7 +716,6 @@ export default function ChatInputBar({
     const value = slashPrefixing
       ? `${applySlashCommand(command)}${input.replace(/^\s+/, '')}`
       : applySlashCommand(command)
-    setSlashPrefixDraft(null)
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)

@@ -1,7 +1,7 @@
 /* SlashMenu — the command picker that floats above the composer while typing "/". */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { measurePopoverMaxHeight } from './composerPopoverHeight.js'
+import { useEffect, useRef } from 'react'
+import { usePopoverMaxHeight } from './composerPopoverHeight.js'
 import './SlashMenu.css'
 
 /**
@@ -50,26 +50,7 @@ export default function SlashMenu({
   // part of the screen, so the first commands slid under the header where
   // they could be neither seen nor tapped. Measure the room actually left
   // above the composer, the way the Brain menu does.
-  const [maxHeight, setMaxHeight] = useState(null)
-  useLayoutEffect(() => {
-    if (!open) return
-    const measure = () => {
-      if (anchorRef.current) setMaxHeight(measurePopoverMaxHeight(anchorRef.current))
-    }
-    measure()
-    window.addEventListener('resize', measure)
-    window.visualViewport?.addEventListener('resize', measure)
-    const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
-    const form = anchorRef.current?.closest('.chat__form')
-    if (form) resizeObserver?.observe(form)
-    const chat = anchorRef.current?.closest('.chat')
-    if (chat) resizeObserver?.observe(chat)
-    return () => {
-      window.removeEventListener('resize', measure)
-      window.visualViewport?.removeEventListener('resize', measure)
-      resizeObserver?.disconnect()
-    }
-  }, [open])
+  const maxHeight = usePopoverMaxHeight(anchorRef, open)
 
   if (!open) return null
 

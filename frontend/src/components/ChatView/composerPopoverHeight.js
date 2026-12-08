@@ -1,3 +1,4 @@
+import { useLayoutEffect, useState } from 'react'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import { dpx } from '../../lib/desktopDensity.js'
 
@@ -163,4 +164,46 @@ export function measurePopoverMaxHeight(trigger) {
     viewportTop: normalize(window.visualViewport?.offsetTop || 0),
     viewportHeight: normalize(window.visualViewport?.height || 0),
   })
+}
+
+/**
+ * The measured height cap for a panel that rises from `anchorRef` above the
+ * composer, kept current while `open`: null until the first measurement.
+ */
+export function usePopoverMaxHeight(anchorRef, open) {
+  const [maxHeight, setMaxHeight] = useState(null)
+  useLayoutEffect(() => {
+    if (!open) return
+    const measure = () => {
+      const anchor = anchorRef.current
+      if (!anchor) return
+      setMaxHeight(measurePopoverMaxHeight(anchor))
+    }
+    measure()
+    // The keyboard animates in/out, and iOS scrolls the layout viewport during
+    // that animation, so re-measure on every viewport event for as long as the
+    // panel is open rather than trusting the open-time measurement.
+    window.addEventListener('resize', measure)
+    window.visualViewport?.addEventListener('resize', measure)
+    window.visualViewport?.addEventListener('scroll', measure)
+    // Observe BOTH owners of the available room. The form can grow, while the
+    // chat pane can shrink without changing the form's size. In particular,
+    // useShellVisualViewport fits the shell on the next animation frame, after
+    // this viewport listener has measured the old layout. Observing only the
+    // form leaves the old cap in place and clips the panel's first controls.
+    const resizeObserver = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(measure)
+      : null
+    const form = anchorRef.current?.closest('.chat__form')
+    if (form) resizeObserver?.observe(form)
+    const chat = anchorRef.current?.closest('.chat')
+    if (chat) resizeObserver?.observe(chat)
+    return () => {
+      window.removeEventListener('resize', measure)
+      window.visualViewport?.removeEventListener('resize', measure)
+      window.visualViewport?.removeEventListener('scroll', measure)
+      resizeObserver?.disconnect()
+    }
+  }, [anchorRef, open])
+  return maxHeight
 }

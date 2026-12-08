@@ -488,4 +488,8 @@ test('the Slash commands entry opens the menu over a draft and puts the command 
   await page.keyboard.insertText('!')
   await expect(menu).toHaveCount(0)
   await expect.poll(() => text(page)).toBe('another draft!')
+  // Undoing that edit back to the same text does not bring the menu back.
+  await page.keyboard.press('Backspace')
+  await expect.poll(() => text(page)).toBe('another draft')
+  await expect(menu).toHaveCount(0)
 })

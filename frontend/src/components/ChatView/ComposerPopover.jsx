@@ -35,7 +35,7 @@
  * the defensive next-frame blur for Android's occasional focus restoration.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Code,
@@ -55,7 +55,7 @@ import {
 } from './chatArtifacts.js'
 import { api, apiFetch } from '../../api/client.js'
 import { chatAppArtifactQueries, chatQueries } from '../../hooks/queries.js'
-import { measurePopoverMaxHeight } from './composerPopoverHeight.js'
+import { usePopoverMaxHeight } from './composerPopoverHeight.js'
 import { focusComposerElement } from './composerFocusPolicy.js'
 import useModelSelectionPopover from './hooks/useModelSelectionPopover.js'
 import useComposerPopoverClose from './hooks/useComposerPopoverClose.js'
@@ -206,47 +206,13 @@ export default function ComposerPopover({
   // the chat pane (which clips with `overflow: hidden`) and the keyboard-shrunk
   // visible viewport. See composerPopoverHeight.js for why CSS viewport units
   // can't express either boundary.
-  const [maxHeight, setMaxHeight] = useState(null)
+  const maxHeight = usePopoverMaxHeight(triggerRef, open)
 
   function preservePickerInputFocus(event) {
     event.preventDefault()
     if (!wasInputFocusedRef.current) return
     requestAnimationFrame(() => focusComposerElement(composerInputRef?.current))
   }
-
-  useLayoutEffect(() => {
-    if (!open) return
-    const measure = () => {
-      const trigger = triggerRef.current
-      if (!trigger) return
-      setMaxHeight(measurePopoverMaxHeight(trigger))
-    }
-    measure()
-    // The keyboard animates in/out, and iOS scrolls the layout viewport during
-    // that animation, so re-measure on every viewport event for as long as the
-    // panel is open rather than trusting the open-time measurement.
-    window.addEventListener('resize', measure)
-    window.visualViewport?.addEventListener('resize', measure)
-    window.visualViewport?.addEventListener('scroll', measure)
-    // Observe BOTH owners of the available room. The form can grow, while the
-    // chat pane can shrink without changing the form's size. In particular,
-    // useShellVisualViewport fits the shell on the next animation frame, after
-    // this viewport listener has measured the old layout. Observing only the
-    // form leaves the old cap in place and clips the panel's first controls.
-    const resizeObserver = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(measure)
-      : null
-    const form = triggerRef.current?.closest('.chat__form')
-    if (form) resizeObserver?.observe(form)
-    const chat = triggerRef.current?.closest('.chat')
-    if (chat) resizeObserver?.observe(chat)
-    return () => {
-      window.removeEventListener('resize', measure)
-      window.visualViewport?.removeEventListener('resize', measure)
-      window.visualViewport?.removeEventListener('scroll', measure)
-      resizeObserver?.disconnect()
-    }
-  }, [open])
 
   useEffect(() => {
     if (!open) return
