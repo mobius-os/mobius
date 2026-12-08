@@ -14,7 +14,7 @@ from app.sleep_history import (
 )
 from app.sleep_status import DueItem, SleepVerdict
 
-SARAJEVO = ZoneInfo("Europe/Sarajevo")  # UTC+1 in winter
+BERLIN = ZoneInfo("Europe/Berlin")  # UTC+1 in winter
 
 
 def utc(*parts: int) -> datetime:
@@ -104,14 +104,14 @@ def test_the_last_recorded_state_is_the_newest_line_or_nothing(tmp_path):
 # --- the summary ---
 
 def test_a_stretch_over_local_midnight_is_split_between_the_two_days():
-  # 23:30 to 01:30 Sarajevo time is 22:30 to 00:30 UTC.
+  # 23:30 to 01:30 Berlin time is 22:30 to 00:30 UTC.
   records = [
     line(utc(2026, 12, 7, 12, 0), False),
     line(utc(2026, 12, 7, 22, 30), True),
     line(utc(2026, 12, 8, 0, 30), False),
   ]
 
-  summary = summarize(records, utc(2026, 12, 8, 12, 0), SARAJEVO, days=14)
+  summary = summarize(records, utc(2026, 12, 8, 12, 0), BERLIN, days=14)
 
   minutes = {day["date"]: day["could_sleep"]["minutes"] for day in summary["days"]}
   assert minutes == {"2026-12-07": 30.0, "2026-12-08": 90.0}

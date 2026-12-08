@@ -264,11 +264,11 @@ def test_the_history_route_sums_the_recorded_transitions_in_the_requested_zone(
       "ts": at.timestamp(), "could_sleep": strict, "could_sleep_ignoring_schedules": strict,
     })
 
-  response = client.get("/api/debug/sleep-history?days=3&tz=Europe/Sarajevo", headers=auth)
+  response = client.get("/api/debug/sleep-history?days=3&tz=Europe/Berlin", headers=auth)
 
   assert response.status_code == 200
   body = response.json()
-  assert body["timezone"] == "Europe/Sarajevo"
+  assert body["timezone"] == "Europe/Berlin"
   assert body["totals"]["could_sleep"]["minutes"] == pytest.approx(240.0, abs=1.0)
   assert body["longest_stretches"]["could_sleep"][0]["ongoing"] is True
   json.dumps(body)

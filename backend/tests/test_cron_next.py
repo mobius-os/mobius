@@ -163,10 +163,10 @@ def test_the_zone_decides_the_calendar_day_not_utc():
 # --- zone-local wall-clock declarations (the platform's job gates) ---
 
 def test_a_wall_clock_job_is_due_at_its_zone_time_every_day():
-  sarajevo = "Europe/Sarajevo"
-  assert next_wall_clock_fire("30 5 * * *", sarajevo, utc(2026, 12, 8, 4, 29)) == utc(2026, 12, 8, 4, 30)
-  assert next_wall_clock_fire("30 5 * * *", sarajevo, utc(2026, 12, 8, 4, 30)) == utc(2026, 12, 9, 4, 30)
-  assert next_wall_clock_fire("30 5 * * *", sarajevo, utc(2026, 12, 8, 4, 30, 40)) == utc(2026, 12, 9, 4, 30)
+  berlin = "Europe/Berlin"
+  assert next_wall_clock_fire("30 5 * * *", berlin, utc(2026, 12, 8, 4, 29)) == utc(2026, 12, 8, 4, 30)
+  assert next_wall_clock_fire("30 5 * * *", berlin, utc(2026, 12, 8, 4, 30)) == utc(2026, 12, 9, 4, 30)
+  assert next_wall_clock_fire("30 5 * * *", berlin, utc(2026, 12, 8, 4, 30, 40)) == utc(2026, 12, 9, 4, 30)
 
 
 def test_a_wall_clock_job_keeps_its_local_time_when_summer_time_starts():
@@ -194,7 +194,7 @@ def test_an_ambiguous_wall_time_is_due_once_at_its_first_occurrence():
 
 def test_a_wall_clock_weekday_list_skips_days_in_the_zones_calendar():
   friday_noon = utc(2026, 12, 4, 12, 0)
-  assert next_wall_clock_fire("0 9 * * 1-5", "Europe/Sarajevo", friday_noon) == utc(2026, 12, 7, 8, 0)
+  assert next_wall_clock_fire("0 9 * * 1-5", "Europe/Berlin", friday_noon) == utc(2026, 12, 7, 8, 0)
   # 09:00 Tokyo on Monday is Sunday 00:00 UTC.
   assert next_wall_clock_fire("0 9 * * 1", "Asia/Tokyo", utc(2026, 12, 6, 0, 0)) == utc(2026, 12, 7, 0, 0)
 
@@ -211,7 +211,7 @@ def test_a_declaration_cron_tz_would_reject_is_refused():
 GATE = (
   "* * * * * API_BASE_URL=http://localhost:8080 python3 "
   "/data/platform/backend/scripts/app-job-runner.py --scheduled --wall-clock "
-  r"Europe/Sarajevo 30\ 5\ \*\ \*\ \* 3 /data/apps/memory/job.sh"
+  r"Europe/Berlin 30\ 5\ \*\ \*\ \* 3 /data/apps/memory/job.sh"
 )
 SUPERVISED = (
   "*/15 * * * * API_BASE_URL=http://localhost:8080 python3 "
@@ -263,7 +263,7 @@ def test_plain_and_supervised_lines_report_their_own_cadence():
 def test_a_wall_clock_gate_reports_its_zone_time_not_its_every_minute_cadence():
   gate = next(line for line in crontab_lines(CRONTAB) if line.label == "memory/job.sh")
 
-  assert gate.wall_clock == ("Europe/Sarajevo", "30 5 * * *")
+  assert gate.wall_clock == ("Europe/Berlin", "30 5 * * *")
   assert gate.next_fire(utc(2026, 12, 8, 12, 0)) == utc(2026, 12, 9, 4, 30)
 
 

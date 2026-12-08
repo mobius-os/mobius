@@ -157,7 +157,7 @@ due next?" without sleeping or stopping anything: the verdict, what blocks it
 cron jobs, an update step), the soonest chat wait, park, automatic update or cron
 fire, and how long the instance has been idle. The shell reports the apps it
 shows, not whether its page is visible, so any open tab counts. `sleep-history`
-(`?days=14&tz=Europe/Sarajevo`) sums the recorded changes in
+(`?days=14&tz=Europe/Berlin`) sums the recorded changes in
 `/data/logs/sleep-transitions.jsonl` into minutes per day that it could have
 slept; the server's once-a-minute wedged-run sweep writes a line only when a
 verdict changes.
