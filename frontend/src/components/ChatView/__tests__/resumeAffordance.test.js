@@ -361,3 +361,13 @@ test('runtime-only refresh waits for Resume acknowledgement without blocking tra
   )
   assert.doesNotMatch(transcriptRead, /resumeRequestRef/)
 })
+
+test('Resume from a window detached from the latest message installs that message first', () => {
+  const sendResume = chatView.match(/const sendResume = useCallback\(async[\s\S]*?\n  \]\)/)?.[0] || ''
+  assert.match(sendResume,
+    /if \(hasUnloadedNewerRef\.current && !\(await followLatestIncludingUnloaded\(\)\)\) \{\s*throw /,
+    'the transcript card and the Goal rail resume through sendResume, so its started rows '
+    + 'and stream must land at the real tail, as a composer send does')
+  assert.ok(sendResume.indexOf('followLatestIncludingUnloaded()') < sendResume.indexOf('sendRecoveryResume('),
+    'the latest message is installed before the resume request is sent')
+})

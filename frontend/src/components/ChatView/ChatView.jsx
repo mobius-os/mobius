@@ -2536,11 +2536,15 @@ export default function ChatView({
           authoritative: true,
         })
         if (externalSignalRef.current.seq !== target.seq) continue
-        const running = snapshot?.running
+        // A detached window defers the detail read (no snapshot), but the
+        // signal alone still settles a finish for the embedding app.
+        const running = snapshot === undefined && hasUnloadedNewerRef.current
+          ? (delta.finished ? false : undefined)
+          : snapshot?.running
         if (running === false) {
           externalClaimedRunRef.current = false
           if (embedded) setEmbeddedRunActive(false)
-          if (!snapshot.pendingLimitResume) {
+          if (!snapshot?.pendingLimitResume) {
             onExternalRunEventRef.current?.('chat_run_finished')
           }
         } else if (running === true && embedded) {
@@ -2566,6 +2570,7 @@ export default function ChatView({
     connectToStream,
     embedded,
     fetchMessages,
+    hasUnloadedNewerRef,
     isStreamingRef,
     reconcileRuntimeState,
     refreshRuntimeState,
@@ -5117,6 +5122,11 @@ export default function ChatView({
   const helperDelegationId = chatInfo?.helper_delegation_id || null
   const helperParentChatId = chatInfo?.helper_parent_chat_id || null
   const sendResume = useCallback(async (text, attachments, options) => {
+    // Like doSend: the resumed turn's rows and stream belong at the real
+    // tail, so a window detached from the latest message installs it first.
+    if (hasUnloadedNewerRef.current && !(await followLatestIncludingUnloaded())) {
+      throw new Error('The latest messages could not be loaded.')
+    }
     const request = { chatId: String(chatId) }
     resumeRequestRef.current = request
     try {
@@ -5126,7 +5136,10 @@ export default function ChatView({
     } finally {
       if (resumeRequestRef.current === request) resumeRequestRef.current = null
     }
-  }, [chatId, helperDelegationId, sendAfterSettingsSaved, settingsSaved])
+  }, [
+    chatId, helperDelegationId, sendAfterSettingsSaved, settingsSaved,
+    hasUnloadedNewerRef, followLatestIncludingUnloaded,
+  ])
   const { resume: handleResume, state: resumeState } = useResume({
     chatId,
     runId: recoveryRunId,
