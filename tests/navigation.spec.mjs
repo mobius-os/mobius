@@ -1633,7 +1633,7 @@ test.describe('Touch navigation', () => {
     page.on('request', observeRead)
     await pendingOptions.click()
     const options = page.getByRole('dialog', { name: 'Chat options', exact: true })
-    await expect(options.getByRole('button', { name: /Attach files/ })).toBeEnabled()
+    await expect(options.getByRole('button', { name: /Files or photos/ })).toBeEnabled()
     await pendingOptions.click()
     await expect(options).toHaveCount(0)
     page.off('request', observeRead)

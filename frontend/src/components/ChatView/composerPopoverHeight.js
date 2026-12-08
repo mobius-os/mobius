@@ -20,7 +20,7 @@ import { dpx } from '../../lib/desktopDensity.js'
  * not `dvh`/`vh` — when the soft keyboard opens; `interactive-widget` is a
  * Chromium feature. So `max-height: min(50dvh, 420px)` measured ~420px of
  * FULL-screen height while the keyboard had pushed the trigger up to ~1/3 of
- * the screen. The panel's top rows — Attach files first — landed outside the
+ * the screen. The panel's top rows — Files or photos first — landed outside the
  * pane and were unreachable: scrolling the panel moves content further up, and
  * the page behind it can't scroll to them either.
  *

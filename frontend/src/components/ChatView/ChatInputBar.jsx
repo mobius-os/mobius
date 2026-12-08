@@ -369,6 +369,7 @@ export default function ChatInputBar({
   leftButtons,
   rightButtons,
   attachTriggerRef,
+  slashTriggerRef,
   attachmentsDisabled = false,
   messageHistory = [],
   queuedMessages = [],
@@ -397,9 +398,20 @@ export default function ChatInputBar({
   const [slashIndex, setSlashIndex] = useState(0)
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashInputFocused, setSlashInputFocused] = useState(false)
-  const slashCandidates = matchSlashCommands(input)
+  // Focus events are the usual signal, but text arriving in the focused
+  // editor proves focus too: a focus handoff that never reaches the editor's
+  // focus handler must not leave the menus silently closed while typing.
+  const composerFocused = slashInputFocused || (
+    !!inputRef?.current && inputRef.current.ownerDocument?.activeElement === inputRef.current
+  )
+  // The Brain menu's Slash commands entry with a draft in the box: the menu
+  // lists every command, and accepting one puts it in front of the draft.
+  // It belongs to that exact draft, so any edit closes it.
+  const [slashPrefixDraft, setSlashPrefixDraft] = useState(null)
+  const slashPrefixing = slashPrefixDraft !== null && slashPrefixDraft === input && input !== ''
+  const slashCandidates = slashPrefixing ? matchSlashCommands('/') : matchSlashCommands(input)
   const slashMatches = visibleSlashCommands(slashCandidates, {
-    focused: slashInputFocused,
+    focused: composerFocused,
     dismissed: slashDismissed,
   })
   // Clamped rather than trusted: the list shrinks as the query narrows, and a
@@ -437,7 +449,7 @@ export default function ChatInputBar({
     enabled: !!projectRef && mention !== null,
     staleTime: 15_000,
   })
-  const mentionMatches = (mention !== null && slashInputFocused && !mentionDismissed)
+  const mentionMatches = (mention !== null && composerFocused && !mentionDismissed)
     ? matchMentionFiles(mention.query, mentionFilesQuery.data?.entries)
     : []
   const mentionActiveIndex = Math.min(mentionIndex, Math.max(mentionMatches.length - 1, 0))
@@ -482,6 +494,23 @@ export default function ChatInputBar({
       if (attachTriggerRef.current) attachTriggerRef.current = null
     }
   }, [attachTriggerRef, attachmentsDisabled, inputRef])
+
+  // The Brain menu's Slash commands entry starts an empty message with "/",
+  // which opens the slash menu the same way typing it does. A draft is never
+  // replaced: with one in the box the menu opens over it, and the chosen
+  // command goes in front of the draft (a long message becomes `/goal …`).
+  useLayoutEffect(() => {
+    if (!slashTriggerRef) return
+    slashTriggerRef.current = () => {
+      setSlashDismissed(false)
+      if (!input) onInputChange('/')
+      else if (matchSlashCommands(input).length === 0) setSlashPrefixDraft(input)
+      focusComposerElement(inputRef?.current)
+    }
+    return () => {
+      if (slashTriggerRef.current) slashTriggerRef.current = null
+    }
+  })
 
   // Typing, dictation, paste, and the menus edit whatever the box holds — the
   // draft or a browsed message — without leaving history (contract 8).
@@ -682,7 +711,10 @@ export default function ChatInputBar({
 
   function acceptSlashCommand(command) {
     if (!command || !slashCommandIsAvailable(command, provider)) return
-    const value = applySlashCommand(command)
+    const value = slashPrefixing
+      ? `${applySlashCommand(command)}${input.replace(/^\s+/, '')}`
+      : applySlashCommand(command)
+    setSlashPrefixDraft(null)
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
@@ -735,7 +767,10 @@ export default function ChatInputBar({
     if (slashAction) {
       e.preventDefault()
       const total = slashMatches.length
-      if (slashAction === 'dismiss') setSlashDismissed(true)
+      if (slashAction === 'dismiss') {
+        setSlashDismissed(true)
+        setSlashPrefixDraft(null)
+      }
       else if (slashAction === 'next') setSlashIndex((i) => (i + 1) % total)
       else if (slashAction === 'previous') setSlashIndex((i) => (i - 1 + total) % total)
       else if (slashAction === 'accept') acceptSlashCommand(slashMatches[slashActiveIndex])
@@ -922,7 +957,10 @@ export default function ChatInputBar({
               // Native editing owns selection; explicit app-driven focus
               // still places the caret through focusComposerElement.
               onFocus={() => setSlashInputFocused(true)}
-              onBlur={() => setSlashInputFocused(false)}
+              onBlur={() => {
+                setSlashInputFocused(false)
+                setSlashPrefixDraft(null)
+              }}
               placeholder="Message Möbius…"
               aria-label="Message Möbius…"
               aria-describedby={historyKeyHint ? historyKeyHintId : undefined}

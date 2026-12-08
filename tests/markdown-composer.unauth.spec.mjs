@@ -454,3 +454,38 @@ test('attachments compact before the text drops below six lines when the keyboar
   expect(layout.pill).toBeLessThanOrEqual(474 / 2 + 1)
   await expect(editor).toBeVisible()
 })
+
+test('the Slash commands entry opens the menu over a draft and puts the command in front of it', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  // In the app the composer sits at the bottom of the chat pane, and the menu
+  // rises above it inside that pane.
+  await page.evaluate(() => {
+    Object.assign(document.querySelector('.chat').style, {
+      height: '860px', display: 'flex', flexDirection: 'column', justifyContent: 'flex-end',
+    })
+  })
+  // Empty box: the entry starts a command, as typing "/" does.
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(page.getByRole('listbox', { name: 'Commands' })).toBeVisible()
+  await expect.poll(() => text(page)).toBe('/')
+  await page.evaluate(() => window.composerFixture.replace(''))
+
+  // With a draft the draft is never replaced; the chosen command leads it.
+  await page.keyboard.insertText('keep working on this')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  const menu = page.getByRole('listbox', { name: 'Commands' })
+  await expect(menu).toBeVisible()
+  await expect(menu.getByRole('option')).toHaveCount(5)
+  await menu.getByRole('option', { name: /\/goal/ }).click()
+  await expect.poll(() => text(page)).toBe('/goal keep working on this')
+  await expect(menu).toHaveCount(0)
+
+  // Any edit closes the menu without touching the draft.
+  await page.evaluate(() => window.composerFixture.replace('another draft'))
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toBeVisible()
+  await page.keyboard.insertText('!')
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => text(page)).toBe('another draft!')
+})

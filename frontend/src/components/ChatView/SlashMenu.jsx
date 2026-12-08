@@ -1,6 +1,7 @@
 /* SlashMenu — the command picker that floats above the composer while typing "/". */
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { measurePopoverMaxHeight } from './composerPopoverHeight.js'
 import './SlashMenu.css'
 
 /**
@@ -36,17 +37,51 @@ export default function SlashMenu({
   optionId,
 }) {
   const activeRef = useRef(null)
+  const anchorRef = useRef(null)
+  const open = commands.length > 0
 
   // Keep the highlighted row in view when arrowing past the visible window.
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: 'nearest' })
   }, [activeIndex])
 
-  if (!commands.length) return null
+  // The menu rises from the top of the composer. With the keyboard up and a
+  // tall composer (a long draft, attachments) `vh` still counts the hidden
+  // part of the screen, so the first commands slid under the header where
+  // they could be neither seen nor tapped. Measure the room actually left
+  // above the composer, the way the Brain menu does.
+  const [maxHeight, setMaxHeight] = useState(null)
+  useLayoutEffect(() => {
+    if (!open) return
+    const measure = () => {
+      if (anchorRef.current) setMaxHeight(measurePopoverMaxHeight(anchorRef.current))
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    window.visualViewport?.addEventListener('resize', measure)
+    const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    const form = anchorRef.current?.closest('.chat__form')
+    if (form) resizeObserver?.observe(form)
+    const chat = anchorRef.current?.closest('.chat')
+    if (chat) resizeObserver?.observe(chat)
+    return () => {
+      window.removeEventListener('resize', measure)
+      window.visualViewport?.removeEventListener('resize', measure)
+      resizeObserver?.disconnect()
+    }
+  }, [open])
+
+  if (!open) return null
 
   return (
-    <div className="slash-menu-anchor">
-      <ul className="slash-menu" id={listId} role="listbox" aria-label="Commands">
+    <div className="slash-menu-anchor" ref={anchorRef}>
+      <ul
+        className="slash-menu"
+        id={listId}
+        role="listbox"
+        aria-label="Commands"
+        style={maxHeight !== null ? { maxHeight: `min(46vh, 410px, ${maxHeight}px)` } : undefined}
+      >
         {commands.map((command, index) => {
           const active = index === activeIndex
           const available = isAvailable(command)

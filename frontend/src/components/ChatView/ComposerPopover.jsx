@@ -2,8 +2,9 @@
  * ComposerPopover — the brain button in the chat composer and the popover
  * it opens. Four sections in one popover:
  *
- *   1. Attach files — calls `onAttachClick` (parent owns the hidden
- *      <input type="file"> so it can clear .value after each pick).
+ *   1. Files or photos — calls `onAttachClick` (parent owns the hidden
+ *      <input type="file"> so it can clear .value after each pick); beside
+ *      it, Slash commands (`onSlashCommandsClick`) opens the command menu.
  *   2. Apps built here and artifacts touched by this chat.
  *   3. Model / effort / summary / automation — renders
  *      <ChatSettingsPanel> when a chatInfo is available; omitted on a fresh
@@ -21,7 +22,7 @@
  *
  * A draft-first New Chat mounts this canonical control immediately. Actions
  * that need the row defer their reads through `chatReady`; local draft actions
- * such as Attach files remain available throughout allocation.
+ * such as Files or photos remain available throughout allocation.
  *
  * Soft-keyboard contract: opening or using this popover preserves whether the
  * owning textarea was focused. The brain trigger suppresses native button focus
@@ -78,6 +79,7 @@ export default function ComposerPopover({
   chatId,
   chatReady = true,
   onAttachClick,
+  onSlashCommandsClick,
   onChangeChatInfo,
   onOpenProviderSettings,
   // Live-derived in the parent: `chatInfo.has_assistant_turns` is
@@ -295,6 +297,12 @@ export default function ComposerPopover({
     onAttachClick()
   }
 
+  function handleSlashCommands() {
+    if (!onSlashCommandsClick) return
+    setOpen(false)
+    onSlashCommandsClick()
+  }
+
   function handleOpenInspector() {
     setOpen(false)
     onOpenInspector?.()
@@ -434,20 +442,29 @@ export default function ComposerPopover({
           style={maxHeight !== null ? { maxHeight: `${maxHeight}px` } : undefined}
         >
           <div className="composer-popover__section">
-            {onAttachClick && (
-              <button
-                type="button"
-                className="composer-popover__row"
-                onClick={handleAttach}
-              >
-                <span className="composer-popover__row-icon"><Paperclip width={20} height={20} /></span>
-                <span className="composer-popover__row-main">
-                  <span className="composer-popover__row-title">Attach files</span>
-                  <span className="composer-popover__row-sub">
-                    Images, PDFs, code
-                  </span>
-                </span>
-              </button>
+            {(onAttachClick || onSlashCommandsClick) && (
+              <div className="composer-popover__quick-row">
+                {onAttachClick && (
+                  <button
+                    type="button"
+                    className="composer-popover__row composer-popover__quick"
+                    onClick={handleAttach}
+                  >
+                    <span className="composer-popover__row-icon"><Paperclip width={20} height={20} /></span>
+                    <span className="composer-popover__row-title">Files or photos</span>
+                  </button>
+                )}
+                {onSlashCommandsClick && (
+                  <button
+                    type="button"
+                    className="composer-popover__row composer-popover__quick"
+                    onClick={handleSlashCommands}
+                  >
+                    <span className="composer-popover__row-icon composer-popover__slash-glyph" aria-hidden="true">/</span>
+                    <span className="composer-popover__row-title">Slash commands</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
           {!embedded && artifactsAppId && artifactsQuery.isError && !artifactItems.length && (
