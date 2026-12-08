@@ -2234,7 +2234,7 @@ async def test_package_download_encodes_literal_declared_names(monkeypatch):
   """Declared names are literal paths; HTTP installs must request them encoded."""
   requested = []
 
-  async def fake_get(_client, url, _max_bytes, _hops=0):
+  async def fake_get(_client, url, _max_bytes, **_kwargs):
     requested.append(url)
     return b"x"
 
@@ -4783,7 +4783,7 @@ def test_cancelled_resolver_batch_drains_worker_before_releasing_source(
   db.add(app)
   db.commit()
 
-  async def history_complete(source_dir):
+  async def history_complete(source_dir, **_):
     return None
 
   monkeypatch.setattr(routes, "_complete_history", history_complete)
@@ -9328,7 +9328,8 @@ def test_known_origin_check_never_falls_back_to_http(tmp_path):
   ) as http_get:
     with pytest.raises(RuntimeError, match="offline"):
       asyncio.run(_fetch_update_commit(
-        tmp_path, "https://raw.githubusercontent.com/acme/source/main/mobius.json",
+        tmp_path, "https://raw.githubusercontent.com/acme/source/main/mobius.json", None,
+        github_sign_in=True,
       ))
   http_get.assert_not_called()
 
@@ -9571,7 +9572,7 @@ def test_update_check_final_fence_preserves_concurrent_pending_conflict(
   upstream_v2 = JSX_MULTI.replace("ORIGINAL TITLE", "UPSTREAM TITLE")
   manifest_v2 = {**manifest_v1, "version": "2.0.0"}
 
-  def advance_during_fetch(_repo, _manifest_url):
+  def advance_during_fetch(_repo, _manifest_url, _source_identity, **_):
     recorded_tree = {"index.jsx": upstream_v2.encode()}
     if recorded_manifest is not None:
       recorded_tree["mobius.json"] = recorded_manifest
@@ -9914,7 +9915,7 @@ def test_update_check_releases_db_connection_before_remote_fetch(
 
   entered = []
 
-  def _slow_remote_fetch(_repo, _url):
+  def _slow_remote_fetch(_repo, _url, _source_identity, **_):
     entered.append(True)
     assert checked_out_connections() <= baseline, (
       "update-check kept its request DB connection checked out while "
@@ -11657,7 +11658,7 @@ def test_install_preview_sizes_files_while_reading_the_installed_contract(
   manifest = {**_MANIFEST_WITHOUT_FILES, "id": "preview-size-overlap"}
   sizing_started = threading.Event()
 
-  async def sizing(_manifest, _raw_base):
+  async def sizing(_manifest, _raw_base, *, github_sign_in=False):
     sizing_started.set()
     return 1234
 
@@ -11715,8 +11716,8 @@ def test_file_size_cache_forgets_the_oldest_size_past_its_bound(
 ):
   monkeypatch.setattr(install, "_FILE_SIZE_CACHE_MAX", 2)
   for name, size in (("a", 1), ("b", 2), ("a", 3), ("c", 4)):
-    install._remember_file_size(f"https://x.test/{name}", size)
-  assert {url.rsplit("/", 1)[1]: size for url, (_t, size) in install._FILE_SIZE_CACHE.items()} == {
+    install._remember_file_size((f"https://x.test/{name}", False), size)
+  assert {url.rsplit("/", 1)[1]: size for (url, _), (_t, size) in install._FILE_SIZE_CACHE.items()} == {
     "a": 3, "c": 4,
   }
 
@@ -11735,7 +11736,7 @@ def test_staged_clone_binds_identity_before_its_one_package_read(
   work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
   _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
 
-  async def resolve(_client, resolved_manifest, source_url):
+  async def resolve(_client, resolved_manifest, source_url, *, github_sign_in=False):
     assert resolved_manifest["package_id"] == manifest["package_id"]
     return "github:42", None, source_url
 
@@ -11794,7 +11795,7 @@ def test_staged_clone_binds_identity_when_only_the_bounded_read_fails(
   _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
   resolved = []
 
-  async def resolve(_client, resolved_manifest, source_url):
+  async def resolve(_client, resolved_manifest, source_url, *, github_sign_in=False):
     resolved.append(resolved_manifest["package_id"])
     return "github:42", None, source_url
 

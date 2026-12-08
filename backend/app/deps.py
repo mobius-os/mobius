@@ -1305,6 +1305,43 @@ def get_owner_or_app_with_manage_apps(
   )
 
 
+def install_reads_signed_in(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> bool:
+  """Whether this caller's app previews and installs read GitHub as the owner.
+
+  Signing in lets a manifest, its files and its clone come from a private
+  repository the owner can read, such as an app shared with them. Only the
+  owner, or an app that also holds the GitHub data grant (``github_access``,
+  as the Store does), may read those; ``manage_apps`` alone reads anonymously,
+  so the owner's private repositories answer it exactly as missing ones do.
+  Run after the route's own authorization dependency.
+  """
+  if principal.app_id is None:
+    return True
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  return bool(app is not None and app.github_access)
+
+
+def update_reads_signed_in(
+  app_id: int,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> bool:
+  """Whether an update check or preview of app ``app_id`` reads GitHub as the owner.
+
+  The same boundary as ``install_reads_signed_in``, plus an app reading its
+  own source: the owner, the app itself, or an app with ``github_access``
+  fetch signed in. An app holding only ``manage_apps`` fetches another app's
+  update anonymously, so commits in a private source the owner has not
+  installed stay out of its reach.
+  """
+  if principal.app_id is None or principal.app_id == app_id:
+    return True
+  return install_reads_signed_in(principal, db)
+
+
 def get_owner_or_app_with_manage_skills(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
