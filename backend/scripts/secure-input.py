@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Request transient input and consume it without exposing submitted values."""
+"""Reveal input to this turn, or submit a saved local value, without echoing it.
+
+A sealed secret request is recorded with the owner_input tool (kind secret);
+this script only reveals on explicit approval and submits saved values.
+"""
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
@@ -93,50 +96,20 @@ def _submit_saved(args) -> int:
     status, result = _post(
       f"{base}/api/secure-inputs/{quote(args.chat_id, safe='')}/"
       f"{quote(args.request_id, safe='')}/submit",
-      {"fields": values}, token,
+      {"fields": values,
+       **({"request_revision": args.revision} if args.revision is not None else {})},
+      token,
     )
     if (status != 200 or not isinstance(result, dict)
         or result.get("status") != "consuming"):
       raise ValueError("Secure input not accepted")
-    print("Secure input accepted; check the card for its final outcome.")
+    print("Secure input accepted; check the request for its final outcome.")
     return 0
   except (OSError, ValueError):
-    print("Secure input submission failed; check the card status.")
+    print("Secure input submission failed; check the request's status.")
     return 1
   finally:
     values.clear()
-
-
-def _save_refusal(status: int, body: dict) -> str:
-  """Name the server's reason: the saved-card route returns static texts only."""
-  detail = _safe_error(body, "The server refused the request.")
-  message = f"Could not save secure input; no values were requested. {detail}"
-  # A refused request fails the same way again; only a server fault can pass.
-  return message + (" Retry the identical request." if status >= 500 else "")
-
-
-def _request_saved(
-  spec: dict, command: list[str], action: str, cwd: str | None = None,
-  *, env: Mapping[str, str] = os.environ,
-) -> dict:
-  """Commit a sealed request, without retaining a waiting helper or values."""
-  base = env.get("API_BASE_URL", "").rstrip("/")
-  token = env.get("AGENT_TOKEN", "")
-  chat_id = env.get("CHAT_ID", "")
-  if not base or not token or not chat_id:
-    raise RuntimeError("Secure input is unavailable: chat environment is incomplete.")
-  if not command:
-    raise RuntimeError("A sealed consumer command is required.")
-  status, receipt = _post(
-    f"{base}/api/secure-inputs/{chat_id}/saved",
-    {**spec, "command": command, "cwd": cwd or os.getcwd(), "action": action}, token,
-  )
-  if status >= 300:
-    raise RuntimeError(_save_refusal(status, receipt))
-  if (receipt.get("state") not in {"waiting_for_owner", "answered"}
-      or not receipt.get("question_id") or not receipt.get("next_action")):
-    raise RuntimeError("Secure input save was not confirmed. Retry the identical request.")
-  return receipt
 
 
 def _request_and_consume(spec: dict) -> tuple[str, str, dict[str, str]]:
@@ -197,44 +170,11 @@ def _settle(request_id: str, capability: str, *, ok: bool, message: str) -> None
   )
 
 
-def _owner_credentials_consumer() -> list[str]:
-  return [
-    sys.executable,
-    str(Path(__file__).with_name("update-owner-credentials.py")),
-  ]
-
-
-# The sign-in change card; the request_secret control tool offers the same one.
-OWNER_CREDENTIALS_SPEC = {
-  "mode": "sealed",
-  "title": "Update sign-in",
-  "description": (
-    "Values go directly to a local credential updater and are not sent to "
-    "the AI provider."
-  ),
-  "fields": [
-    {"name": "current_password", "type": "password", "label": "Current password", "autocomplete": "current-password"},
-    {"name": "new_username", "type": "text", "label": "New username", "autocomplete": "username"},
-    {"name": "new_password", "type": "password", "label": "New password", "autocomplete": "new-password"},
-    {"name": "confirm_password", "type": "password", "label": "Confirm new password", "autocomplete": "new-password"},
-  ],
-}
-
-
 def main() -> int:
   parser = argparse.ArgumentParser(
     description="Request secure input without adding values to model context.",
   )
   sub = parser.add_subparsers(dest="action", required=True)
-
-  owner = sub.add_parser("owner-credentials")
-  owner.set_defaults(**OWNER_CREDENTIALS_SPEC, command=_owner_credentials_consumer())
-
-  run = sub.add_parser("run")
-  run.add_argument("--title", required=True)
-  run.add_argument("--description", default="")
-  run.add_argument("--field", action="append", required=True, type=_field)
-  run.add_argument("command", nargs=argparse.REMAINDER)
 
   reveal = sub.add_parser("reveal")
   reveal.add_argument("--title", required=True)
@@ -244,6 +184,8 @@ def main() -> int:
   submit = sub.add_parser("submit-saved")
   submit.add_argument("--chat-id", required=True)
   submit.add_argument("--request-id", required=True)
+  # A secret request is accepted only at the revision the owner is shown.
+  submit.add_argument("--revision", type=int, default=None)
   submit.add_argument("--field-file", action="append", type=_named_source, default=[])
   submit.add_argument("--field-env", action="append", type=_named_source, default=[])
 
@@ -252,28 +194,12 @@ def main() -> int:
     if not args.field_file and not args.field_env:
       parser.error("submit-saved needs --field-file or --field-env")
     return _submit_saved(args)
-  if args.action == "run":
-    args.mode = "sealed"
-    args.fields = args.field
-    args.command = args.command[1:] if args.command[:1] == ["--"] else args.command
-  elif args.action == "reveal":
-    args.mode = "reveal"
-    args.fields = args.field
-    args.command = None
-
   spec = {
-    "mode": args.mode,
+    "mode": "reveal",
     "title": args.title,
     "description": args.description,
-    "fields": args.fields,
+    "fields": args.field,
   }
-  if args.action != "reveal":
-    try:
-      print(json.dumps(_request_saved(spec, args.command, args.action)))
-      return 0
-    except Exception:
-      print("Secure input save was not confirmed. Retry the identical request; do not continue as if values were provided.")
-      return 1
 
   request_id = capability = None
   values: dict[str, str] = {}

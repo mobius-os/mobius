@@ -18,6 +18,7 @@ import {
   outboxPrincipalKey,
   outboxRequestPath,
   resetOutboxReplaySessionForTests,
+  resolveOutboxFiles,
   retireIntent,
   storedIntentOwnership,
   subscribeOutboxSettlement,
@@ -1214,5 +1215,40 @@ test('late acceptance retirement cannot cross a renewed owner partition', async 
   await retireIntent('same-cid', { chatId: 'chat', principalKey: '["old-owner",0,"owner","",""]', outcome: 'delivered' })
   assert.equal((await list())[0].body.content, 'new owner text')
   await retireIntent('same-cid', { chatId: 'chat', principalKey: currentOwner, outcome: 'delivered' })
+  assert.deepEqual(await list(), [])
+})
+
+test('a queued photo edit keeps bytes until upload and reuses the saved upload after a lost message response', async () => {
+  const photo = { name: 'photo.png', blob: new Blob(['pixels'], { type: 'image/png' }) }
+  await enqueue(queuedRecord('q', { content: 'same caption' }))
+  assert.equal((await editLocalIntent('q', {
+    ...localOwner(), content: 'same caption', files: [photo],
+  })).status, 'saved')
+  const [stored] = await list()
+  assert.equal(stored.files[0].name, 'photo.png')
+  assert.equal(await stored.files[0].blob.text(), 'pixels')
+  assert.deepEqual(stored.body.attachments, ['awaiting-upload'],
+    'a stale tab cannot POST this as a text-only message')
+
+  let attempts = 0
+  let uploads = 0
+  const projected = { name: 'photo-1.png', size: 6, mime_type: 'image/png' }
+  const request = async record => {
+    let body = record.body
+    if (record.files?.length) {
+      uploads += 1
+      body = await resolveOutboxFiles(record, [projected])
+    }
+    assert.equal(body.cid, 'q')
+    assert.equal(body.content, 'same caption')
+    assert.deepEqual(body.attachments, [projected])
+    if (++attempts === 1) throw new TypeError('Connection lost after POST')
+    return new Response(null, { status: 202 })
+  }
+  await drain(request)
+  assert.equal((await list())[0].files, undefined)
+  await drain(request)
+  assert.equal(uploads, 1)
+  assert.equal(attempts, 2)
   assert.deepEqual(await list(), [])
 })

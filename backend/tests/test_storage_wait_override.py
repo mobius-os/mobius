@@ -176,16 +176,18 @@ def test_malformed_permission_is_no_permission(db, chat, control):
   assert runtime._run_allows_continue_anyway(chat.id, "odd-run") is False
 
 
-def _low_storage(data_dir, *, owner_overrides=frozenset()):
+def _low_storage(data_dir, *, owner_overrides=frozenset(), owner_turn=False):
   return require_agent_turn_admission(
     data_dir, owner_overrides=owner_overrides, scratch_sweeper=_no_sweep,
     status_reader=lambda _: {"facts": {"disk": {"free_bytes": 945 * 1024**2}},
       "pressure": {"disk": {"state": "critical", "critical_below_bytes": 1024**3}}},
-    holds=TurnStartHolds(),
+    holds=TurnStartHolds(), owner_turn=owner_turn,
   )
 
 
-def _near_task_cap(data_dir, *, owner_overrides=frozenset(), low_storage=False):
+def _near_task_cap(
+  data_dir, *, owner_overrides=frozenset(), low_storage=False, owner_turn=False,
+):
   facts = {
     "disk": {"free_bytes": (945 if low_storage else 8192) * 1024**2},
     "processes": {"available": True, "current_tasks": 900, "limit_tasks": 1000},
@@ -196,7 +198,7 @@ def _near_task_cap(data_dir, *, owner_overrides=frozenset(), low_storage=False):
   return require_agent_turn_admission(
     data_dir, owner_overrides=owner_overrides, scratch_sweeper=_no_sweep,
     status_reader=lambda _: {"facts": facts, "pressure": pressure},
-    holds=TurnStartHolds(),
+    holds=TurnStartHolds(), owner_turn=owner_turn,
   )
 
 

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
+from app.agent_work_claims import WorkReport
 from app.broadcast import get_broadcast
 from app.database import get_db
 from app.deps import (
@@ -36,6 +37,7 @@ class GoalPromotionRequest(BaseModel):
   # Like an owner's /goal objective, an agent's is not capped and is shown
   # whole; the tool asks for a short heading with the detail in tasks.
   objective: str = Field(min_length=1)
+  tasks: list[dict[str, Any]] | None = Field(default=None, min_length=1)
 
   @field_validator("objective")
   @classmethod
@@ -158,6 +160,7 @@ async def promote_current_run_to_goal(
       chat_id=chat_id,
       run_token=principal.run_id or "",
       objective=body.objective,
+      tasks=body.tasks,
     )))
   if isinstance(result, GoalPromotionRejected):
     messages = {
@@ -170,7 +173,7 @@ async def promote_current_run_to_goal(
     }
     raise HTTPException(
       status_code=409,
-      detail=messages.get(result.reason, "This turn cannot become a Goal."),
+      detail=result.detail or messages.get(result.reason, "This turn cannot become a Goal."),
     )
   if result["state"] == "promoted":
     broadcast = get_broadcast(chat_id)
@@ -243,6 +246,7 @@ class GoalUpdateRequest(BaseModel):
   cancel: str | None = Field(default=None, min_length=1)
   defer: str | None = Field(default=None, min_length=1)
   finished_claims: list[str] = Field(default_factory=list)
+  claim_reports: dict[str, WorkReport] = Field(default_factory=dict)
 
   @field_validator("complete", mode="before")
   @classmethod
@@ -259,6 +263,8 @@ class GoalUpdateRequest(BaseModel):
       self.complete, self.cannot_complete, self.cancel, self.defer, self.next_action,
     )) > 1:
       raise ValueError("Choose one outcome, deferral, or next action.")
+    if self.claim_reports.keys() - set(self.finished_claims):
+      raise ValueError("Claim reports must name only finished_claims.")
     if self.finished_claims and self.complete is None:
       raise ValueError("Only a completion can name finished claims.")
     return self
@@ -275,10 +281,13 @@ class GoalUpdateRequest(BaseModel):
 def _goal_summary(db: Session, goal) -> dict[str, Any]:
   from app.agent_work_claims import completable_claim_keys, open_claim_keys
   from app.goals import goal_hold
+  from app.delegations import uncounted_goal_helper_notice
+  notice = uncounted_goal_helper_notice(db, goal.chat_id)
   return {
     "hold": goal_hold(goal) if goal.status == "stopped" else None,
     "id": goal.id, "status": goal.status, "revision": goal.revision,
     "objective": goal.objective, "next_action": goal.next_action,
+    **(notice if notice["uncounted_helpers"] else {}),
     "result": goal.result,
     "held_work_keys": sorted(open_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id)),
     "completable_work_keys": sorted(completable_claim_keys(
@@ -387,18 +396,20 @@ class CompactionBriefRequest(BaseModel):
 
 
 @router.post("/{chat_id}/goal-brief/compaction", dependencies=[Depends(reject_cross_site)])
-async def take_goal_brief_after_compaction(
+async def take_context_after_compaction(
   chat_id: str,
   body: CompactionBriefRequest,
   principal: Principal = Depends(get_agent_run_principal),
   db: Session = Depends(get_db),
 ):
-  """Codex's post-compaction hook: this live turn's fresh brief, once.
+  """Codex's post-compaction hook: this live turn's fresh context, once.
 
-  Codex runs this hook only after it compacts, so the call itself marks the
-  need. Only the run that owns the streaming turn on that exact Codex thread
-  may take it, never a finished or stopping one. Empty context means no Goal
-  or a failed read; the next turn's brief and read_goal then cover it.
+  The context is the Goal brief and, for a top-level turn, the open owner
+  requests (app/compaction_context.py). Codex runs this hook only after it
+  compacts, so the call itself marks the need. Only the run that owns the
+  streaming turn on that exact Codex thread may take it, never a finished or
+  stopping one. Empty context means nothing to restore or a failed read; the
+  next turn's context, read_goal and owner_input list then cover it.
   """
   from app.chat_event_sink import get_active_sink
   from app.runner_registry import RunnerKind, registry
@@ -410,9 +421,9 @@ async def take_goal_brief_after_compaction(
   handle = registry.get_handle(chat_id, RunnerKind.CODEX_SDK)
   if sink is None or sink.run_token != principal.run_id or handle is None:
     raise HTTPException(status_code=409, detail="This run has no live Codex turn.")
-  db.close()  # The brief loads in its own short session; hold no connection.
+  db.close()  # The context loads in its own short session; hold no connection.
   try:
-    context = await handle.goal_brief_after_compaction(body.thread_id)
+    context = await handle.context_after_compaction(body.thread_id)
   except LookupError as exc:
     raise HTTPException(status_code=409, detail=str(exc)) from exc
   return {"context": context}
@@ -456,6 +467,7 @@ async def update_goal(
           cannot_complete=(body.cannot_complete.model_dump() if body.cannot_complete else None),
           cancel=body.cancel, defer=body.defer,
           finished_claims=body.finished_claims,
+          claim_reports={key: report.model_dump(exclude_none=True) for key, report in body.claim_reports.items()},
         )
         db.refresh(goal)
     except (GoalPlanError, GoalPlanConflict) as exc:

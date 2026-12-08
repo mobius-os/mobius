@@ -6,6 +6,7 @@ mounted last as a catch-all so that client-side routing works.
 """
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -97,23 +98,29 @@ from app.routes import (
   secure_inputs_router,
   model_relay_router,
   connectors_router, connectors_public_router,
+  google_connection_router,
+  connector_confirmations_router,
   community_router,
+  private_shares_router,
+  private_invites_router,
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
   chat_waits_router,
-  debug_router, delegations_router, fs_router, goal_plans_router, github_router,
+  debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
   reviewer_router,
   identity_router,
   credits_router,
-  owner_approvals_router,
+  turn_end_router,
+  key_requests_router,
+  owner_input_requests_router,
   media_router,
   local_services_router, notifications_router, notify_router, proxy_router, push_router,
   channels_router, location_router,
   screen_control_router,
   shared_folders_router,
   public_apps_router,
-  public_storage_router,
+  public_storage_router, live_rooms_router,
   self_reminders_router, settings_router, skills_router,
   client_error_router, client_signal_router, standalone_router, storage_router,
   theme_router, uploads_router, generated_files_router, platform_router,
@@ -128,7 +135,9 @@ from app.routes import (
   project_agent_router,
   live_copy_source_router,
   project_change_stream_router,
+  project_guest_chats_router,
   live_copies_router,
+  connect_offers_router,
   shared_apps_router,
   router_import_failures,
 )
@@ -904,6 +913,16 @@ class _RequestErrorTelemetryMiddleware:
         )
 
 
+async def _decline_websocket(receive, send) -> None:
+  """Refuse a WebSocket handshake; the server answers it with HTTP 403.
+
+  HTTP-only guards must not let WebSocket routes (live rooms, the project
+  change stream) through, so each guard below declines both kinds.
+  """
+  await receive()  # websocket.connect
+  await send({"type": "websocket.close", "code": 1008})
+
+
 class _ServiceSurfaceHostMiddleware:
   """Prevent the service gateway host from becoming another Möbius origin."""
 
@@ -911,9 +930,11 @@ class _ServiceSurfaceHostMiddleware:
     self.app = app
 
   async def __call__(self, scope, receive, send):
-    if scope["type"] == "http":
+    if scope["type"] in ("http", "websocket"):
       from app.routes.local_services import service_surface_host_allows_path
       if not service_surface_host_allows_path(scope):
+        if scope["type"] == "websocket":
+          return await _decline_websocket(receive, send)
         await send({
           "type": "http.response.start",
           "status": 404,
@@ -954,11 +975,13 @@ class _DatabaseServiceabilityMiddleware:
     path = scope.get("path", "")
     degraded = _database_degraded_payload()
     if (
-      scope["type"] == "http"
+      scope["type"] in ("http", "websocket")
       and degraded
       and path.startswith("/api/")
       and path not in _DATABASE_DEGRADED_API_PATHS
     ):
+      if scope["type"] == "websocket":
+        return await _decline_websocket(receive, send)
       body = json.dumps({
         "detail": "database is not serviceable; use Recovery, then restart",
         **degraded,
@@ -1169,7 +1192,9 @@ app.include_router(project_clashes_router)
 app.include_router(project_agent_router)
 app.include_router(live_copy_source_router)
 app.include_router(project_change_stream_router)
+app.include_router(project_guest_chats_router)
 app.include_router(live_copies_router)
+app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
 app.include_router(chat_continuity_router)
@@ -1185,16 +1210,21 @@ app.include_router(app_agent_router)
 app.include_router(delegations_router)
 app.include_router(chat_waits_router)
 app.include_router(goal_plans_router)
-app.include_router(owner_approvals_router)
+app.include_router(turn_end_router)
+app.include_router(key_requests_router)
+app.include_router(owner_input_requests_router)
 app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)
+app.include_router(google_connection_router)
+app.include_router(connector_confirmations_router)
 app.include_router(app_chat_router)
 app.include_router(notify_router)
 app.include_router(screen_control_router)
 app.include_router(shared_folders_router)
 app.include_router(proxy_router)
 app.include_router(public_storage_router)
+app.include_router(live_rooms_router)
 app.include_router(public_apps_router)
 app.include_router(local_services_router)
 app.include_router(location_router)
@@ -1205,6 +1235,8 @@ app.include_router(browser_access_router)
 app.include_router(client_error_router)
 app.include_router(client_signal_router)
 app.include_router(community_router)
+app.include_router(private_shares_router)
+app.include_router(private_invites_router)
 app.include_router(contribution_relay_router)
 app.include_router(settings_router)
 app.include_router(platform_router)
@@ -1224,6 +1256,7 @@ app.include_router(push_router)
 app.include_router(channels_router)
 app.include_router(notifications_router)
 app.include_router(debug_router)
+app.include_router(memory_router)
 app.include_router(theme_router)
 app.include_router(admin_router)
 app.include_router(self_reminders_router)
@@ -1878,6 +1911,24 @@ _HASHED_ASSET_NAME = re.compile(
 )
 
 
+def _shell_document_etag(html: str) -> str:
+  """Strong validator for the served shell document's exact bytes."""
+  digest = hashlib.sha256(html.encode("utf-8")).hexdigest()[:32]
+  return f'"shell-{digest}"'
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+  """True when If-None-Match names `etag` (or `*`)."""
+  if_none_match = request.headers.get("if-none-match")
+  if if_none_match is None:
+    return False
+  if if_none_match.strip() == "*":
+    return True
+  return etag in (
+    tag.strip().removeprefix("W/") for tag in if_none_match.split(",")
+  )
+
+
 def _client_copy_is_fresh(request: Request, etag: str, mtime: float) -> bool:
   """True when conditional headers prove the client's copy is current.
 
@@ -1885,14 +1936,8 @@ def _client_copy_is_fresh(request: Request, etag: str, mtime: float) -> bool:
   present (RFC 7232 section 6); the date check is the fallback for
   clients that dropped the ETag.
   """
-  if_none_match = request.headers.get("if-none-match")
-  if if_none_match is not None:
-    if if_none_match.strip() == "*":
-      return True
-    candidates = [
-      tag.strip().removeprefix("W/") for tag in if_none_match.split(",")
-    ]
-    return etag in candidates
+  if request.headers.get("if-none-match") is not None:
+    return _etag_matches(request, etag)
   if_modified_since = request.headers.get("if-modified-since")
   if if_modified_since is not None:
     try:
@@ -2207,7 +2252,13 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
     # ETag the body usually comes back as 304. Paired with the
     # equivalent header on /sw.js (above) so neither side of the
     # shell-entry can pin the user to a stale build.
-    return HTMLResponse(
-      html,
-      headers={"Cache-Control": "no-cache, must-revalidate"},
-    )
+    #
+    # The ETag hashes the bytes actually sent — build AND injected theme —
+    # so a new build or a theme change can never be answered with a 304.
+    headers = {
+      "Cache-Control": "no-cache, must-revalidate",
+      "ETag": _shell_document_etag(html),
+    }
+    if _etag_matches(request, headers["ETag"]):
+      return Response(status_code=304, headers=headers)
+    return HTMLResponse(html, headers=headers)

@@ -23,8 +23,8 @@ function mountComposer({ value = '', saveOutcome = 'saved', queue = QUEUE } = {}
     sentHistory: SENT,
     queuedMessages: queue,
     showValue: next => { props.value = next; hook.rerender() },
-    saveQueued: (cid, text) => {
-      saves.push({ cid, text })
+    saveQueued: (cid, text, chips) => {
+      saves.push({ cid, text, ...(chips ? { chips } : {}) })
       return new Promise(resolve => { resolveSave = resolve })
     },
   }
@@ -178,4 +178,22 @@ test('Stop editing drops the edit, saves nothing, and frees the row', () => {
   assert.equal(box.current.queuedKey, null, 'the tray marks no row as open')
   box.current.open('q2')
   assert.equal(box.props.value, 'Also update the changelog', 'reopening shows the saved text, not the dropped edit')
+})
+
+test('adding a photo saves an edit even when the queued text has not changed', async () => {
+  const box = mountComposer({ value: 'unrelated draft' })
+  box.current.open('q1')
+  const chips = [{ name: 'photo.png', status: 'deferred', sourceFile: new Blob(['image']) }]
+  assert.equal(box.current.submit(chips), 'handled')
+  assert.deepEqual(box.saves, [{ cid: 'q1', text: QUEUE[0].content, chips }])
+  await box.settleSave()
+  assert.equal(box.props.value, 'unrelated draft')
+})
+
+test('Enter cannot save just the text while a photo edit is still uploading', () => {
+  const box = mountComposer()
+  box.current.open('q1')
+  box.type('changed')
+  assert.equal(box.current.submit([{ name: 'photo.png', status: 'uploading' }]), 'handled')
+  assert.deepEqual(box.saves, [])
 })

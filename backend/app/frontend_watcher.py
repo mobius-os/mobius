@@ -23,6 +23,7 @@ import logging
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -214,37 +215,73 @@ def _stop_observers(observers: list[BaseObserver]) -> None:
       pass
 
 
+def _source_files() -> list[tuple[tuple[str, ...], Path, os.stat_result]]:
+  """Every file that can affect a frontend build, with its stat, in path order.
+
+  Each entry is ``(parts relative to the frontend dir, path, stat)``. One
+  ``os.scandir`` pass reads each entry's type and stat once: ``/api/version``
+  takes this snapshot on every poll, and a pathlib walk with a stat per test
+  cost several times as much. The set matches ``Path.rglob("*")`` filtered by
+  ``is_file()``: symlinked files count (with their target's stat), symlinked
+  directories are not entered, and a dot-named or ``node_modules`` entry is
+  skipped with everything beneath it. The order matches sorted ``Path``s.
+  """
+  found: list[tuple[tuple[str, ...], Path, os.stat_result]] = []
+  for name in _ROOT_SOURCE_FILES:
+    path = _FRONTEND_DIR / name
+    try:
+      current = path.stat()
+    except OSError:
+      continue
+    if stat.S_ISREG(current.st_mode):
+      found.append(((name,), path, current))
+  for dirname in _SOURCE_DIRS:
+    root = _FRONTEND_DIR / dirname
+    if root.is_dir():
+      _scan_source_dir(root, (dirname,), found)
+  found.sort(key=lambda item: item[0])
+  return found
+
+
+def _scan_source_dir(
+  directory: Path,
+  parts: tuple[str, ...],
+  found: list[tuple[tuple[str, ...], Path, os.stat_result]],
+) -> None:
+  try:
+    with os.scandir(directory) as entries:
+      listing = list(entries)
+  except OSError:
+    return
+  for entry in listing:
+    name = entry.name
+    if name.startswith(".") or name == "node_modules":
+      continue
+    try:
+      if entry.is_dir(follow_symlinks=False):
+        _scan_source_dir(directory / name, (*parts, name), found)
+        continue
+      if not entry.is_file():
+        continue
+      current = entry.stat()
+    except OSError:
+      continue
+    found.append(((*parts, name), directory / name, current))
+
+
 def _source_paths() -> list[Path]:
   """Return the files that can affect a frontend build."""
-  paths = [
-    _FRONTEND_DIR / name for name in sorted(_ROOT_SOURCE_FILES)
-    if (_FRONTEND_DIR / name).is_file()
-  ]
-  for dirname in sorted(_SOURCE_DIRS):
-    root = _FRONTEND_DIR / dirname
-    if not root.is_dir():
-      continue
-    paths.extend(
-      path for path in root.rglob("*")
-      if path.is_file()
-      and not any(part.startswith(".") or part == "node_modules"
-                  for part in path.relative_to(root).parts)
-    )
-  return sorted(paths)
+  return [path for _parts, path, _stat in _source_files()]
 
 
 def _source_snapshot() -> tuple[str, int]:
   """Return a cheap source identity and newest input mtime."""
   digest = hashlib.sha256()
   newest_ns = 0
-  for path in _source_paths():
-    try:
-      stat = path.stat()
-      rel = path.relative_to(_FRONTEND_DIR).as_posix()
-    except (OSError, ValueError):
-      continue
-    newest_ns = max(newest_ns, stat.st_mtime_ns)
-    digest.update(f"{rel}\0{stat.st_size}\0{stat.st_mtime_ns}\n".encode())
+  for parts, _path, current in _source_files():
+    newest_ns = max(newest_ns, current.st_mtime_ns)
+    rel = "/".join(parts)
+    digest.update(f"{rel}\0{current.st_size}\0{current.st_mtime_ns}\n".encode())
   return digest.hexdigest(), newest_ns
 
 
