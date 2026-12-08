@@ -29,8 +29,8 @@
    ║      padding would drift the logo every keystroke.         ║
    ║                                                            ║
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
-   ║        - Same background: the page colour at 60%           ║
-   ║          (--composer-backdrop-color).                      ║
+   ║        - Same background: --composer-fill (index.css),     ║
+   ║          the selected drawer row's pigment.                ║
    ║        - Same backdrop-filter: blur(16px), none from       ║
    ║          1024px (desktop: tint only).                      ║
    ║          Write only the standard property: the build       ║
@@ -38,26 +38,20 @@
    ║          after it would replace the standard one (Chrome   ║
    ║          ignores it).                                      ║
    ║        - Pill min-height 48px === + button 48×48.          ║
-   ║        - Same hairline border-color.                       ║
+   ║        - Same transparent border; the rim is the lift's    ║
+   ║          inset edge (--lift-edge).                         ║
    ║      Touching one without the other breaks the visual      ║
    ║      pairing — they read as one composer surface.          ║
    ║      The material is the same for an empty field, a        ║
    ║      draft and an expanded multi-line draft.               ║
    ║                                                            ║
-   ║   5. Active `+` (popover open) is PURPLE FROSTED GLASS:    ║
-   ║      `color-mix(srgb, --accent 75%, transparent)` — not    ║
-   ║      a flat solid. The 75% lets the backdrop-blur still    ║
-   ║      show through, so the active state is the same         ║
-   ║      material as the resting state, just tinted. The       ║
-   ║      `!important` on background-color is belt-and-         ║
-   ║      suspenders against `:hover` lingering on touch tap.   ║
+   ║   5. Both float on ONE lift: --lift-edge plus one soft     ║
+   ║      exterior shadow of one colour, neutral at rest.       ║
    ║                                                            ║
-   ║   6. ONE focus halo, on `.chat__pill:focus-within` only:   ║
-   ║      `box-shadow: 0 0 0 3px var(--accent-dim)`. The +      ║
-   ║      button gets NO halo. Two halos read as a broken       ║
-   ║      double outline. (Restored exactly from commit         ║
-   ║      be32e58 after two iterations adding overcomplicated   ║
-   ║      multi-layer glows.)                                   ║
+   ║   6. Focus tints only that shadow, never the fill or the   ║
+   ║      border: the focused field, or Brain while its         ║
+   ║      picker is open or keyboard-focused. Never both.       ║
+   ║      Buttons keep a separate keyboard-only outline.        ║
    ║                                                            ║
    ║   7. `data-composer-tall` marks heights above 45px.        ║
    ║      (not 30, not 50). 31 ≈ single line, 55 ≈ two lines,   ║
@@ -741,8 +735,8 @@
 }
 
 /* Bubble layout only — background/color/box-shadow live in index.css
-   (gradient + accent-dim halo) so the visual treatment is owned in
-   one place. Do NOT re-declare those here. */
+   so the visual treatment is owned in one place. Do NOT re-declare
+   those here. */
 .chat__text--user {
   padding: 11px 16px;
   border-radius: 18px 18px 5px 18px;
@@ -2874,19 +2868,35 @@
 
 /* The pill: a frosted surface over the chat. ~48px tall to match a
    WhatsApp-style composer; send/mic buttons live INSIDE at 32×32. */
-/* One material for the field and Brain button: the page colour at 60% over a
-   16px blur, in both themes, the same when the field is empty and while typing.
-   The blur must be strong enough to dissolve the chat text behind into an even
-   wash: a light blur leaves that text as a smeared ghost that makes the Brain
-   glyph, the placeholder and typed words look blurred themselves. */
+/* One material for the field and Brain button: the shared --composer-fill
+   (index.css) over a 16px blur, in both themes, the same when the field is
+   empty and while typing. The blur must be strong enough to dissolve the chat
+   text behind into an even wash: a light blur leaves that text as a smeared
+   ghost that makes the Brain glyph, the placeholder and typed words look
+   blurred themselves.
+   Both float on one lift: the shared raised edge plus one exterior shadow.
+   Focus changes only the shadow's pigment, from a neutral tone to a soft
+   accent at the same perceptual lightness, so the lift does not sink when
+   the hue changes. */
 .chat__input-row {
-  --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
   --composer-backdrop-blur: 16px;
+  --composer-shadow-tone: color-mix(in oklab, var(--text) 87%, var(--bg));
+  --composer-focus-color: color-mix(in srgb, var(--composer-shadow-tone), var(--accent) 25%);
+}
+@supports (color: oklch(from white l 0.087 295)) {
+  .chat__input-row {
+    /* The tone is neutral, so a small oklab mix takes the accent's hue while
+       keeping the tone's lightness; the chroma is then set to a soft tint. */
+    --composer-focus-color: oklch(from color-mix(in oklab, var(--composer-shadow-tone) 95%, var(--accent)) l 0.087 h);
+  }
 }
 .chat__pill,
 .chat__plus {
-  background-color: var(--composer-backdrop-color);
+  --composer-shadow-color: var(--composer-shadow-tone);
+  background-color: var(--composer-fill);
   backdrop-filter: blur(var(--composer-backdrop-blur));
+  border-color: transparent;
+  box-shadow: var(--lift-edge), 0 2px 14px color-mix(in srgb, var(--composer-shadow-color) 21%, transparent);
 }
 /* Desktop (from 1024px): the see-through tint only, no backdrop blur. The
    owner found the blur too opaque on desktop, and Chrome painted blurred
@@ -2919,7 +2929,9 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  border: var(--pill-border) solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
+  /* Keep the old hairline's geometry; the lift's inset edge draws the rim. */
+  border-width: var(--pill-border);
+  border-style: solid;
   border-radius: 24px;
   padding: var(--pill-pad);
   min-height: 48px;
@@ -2935,13 +2947,17 @@
 [data-composer-tall] .chat__steer,
 [data-composer-tall] .chat__mic { align-self: flex-end; }
 
-/* Focus halo — exact restore of the be32e58 rule that was on the
-   old `.chat__form`: a single 3px translucent-accent ring around
-   the focused composer. Same shape, just now on `.chat__pill`
-   since the form is transparent in this redesign. */
-.chat__pill:focus-within {
-  border-color: var(--accent); /* CONTRACT: vivid accent line */
-  box-shadow: 0 0 0 3px var(--accent-dim); /* CONTRACT: translucent accent glow — focus ring */
+/* Opening Brain can leave the editor focused to keep the mobile keyboard.
+   Give the tint to Brain only while it is open or has keyboard focus, so
+   the field and Brain are never tinted together. */
+.chat__input-row:not(:has(.chat__plus:is(.chat__plus--active, :focus-visible))) .chat__pill:focus-within,
+.chat__plus:is(.chat__plus--active, :focus-visible) {
+  --composer-shadow-color: var(--composer-focus-color);
+}
+
+@media (forced-colors: active) {
+  .chat__pill:focus-within { outline: 1px solid Highlight; }
+  .chat__plus.chat__plus--active { border-color: Highlight; }
 }
 
 .chat__input {
@@ -2982,7 +2998,7 @@
      which makes the highlight render as a sharp square INSIDE
      the rounded pill — looks like a "faint square background"
      against the pill surface. The pill itself already provides
-     the focus ring via :focus-within. */
+     the focus treatment via :focus-within. */
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -3002,10 +3018,10 @@
 .chat__input:disabled { opacity: 0.5; }
 
 /* Suppress the global textarea:focus-visible outline (index.css) on
-   the chat input specifically. The .chat__pill:focus-within box-shadow
-   already provides a fully-visible, theme-aware keyboard focus ring
-   around the pill; the inner 2px outline draws a sharp rectangle
-   inside the rounded pill glow and looks like a purple square. Keep
+   the chat input specifically. The .chat__pill:focus-within shadow
+   already tints the whole pill with the accent while it is focused;
+   the inner 2px outline draws a sharp rectangle inside the rounded
+   pill and looks like a purple square. Keep
    the global rule for Setup/Login/Settings inputs that don't have
    their own focus-within container. */
 .chat__input:focus-visible { outline: none; }
@@ -3013,6 +3029,13 @@
 /* Send / Stop / Steer / Mic all live in one stable action slot. The modifiers
    below change semantic color, but the circular shell never changes size or
    box model, so Send→Stop→Steer swaps don't feel like a different control. */
+/* In dark mode the Brain, the mic and the send arrow share one soft light
+   grey, so the composer's three controls read as one set. Light mode keeps
+   each control's own role colour. */
+.chat__input-row {
+  --composer-ink: color-mix(in srgb, var(--text) 84%, var(--bg));
+}
+
 .chat__action {
   flex-shrink: 0;
   width: 40px;
@@ -3094,7 +3117,7 @@
 
 .chat__send {
   background: var(--accent); /* CONTRACT: vivid opaque accent fill */
-  color: var(--accent-fg);
+  color: light-dark(var(--accent-fg), var(--composer-ink));
 }
 
 .chat__send:hover:not(:disabled) {
@@ -3231,7 +3254,7 @@
 /* ── Voice input ──────────────────────────────────── */
 .chat__mic {
   background: transparent;
-  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+  color: light-dark(var(--muted), var(--composer-ink)); /* CONTRACT: low-contrast text on opaque fill */
 }
 .chat__mic:hover { color: var(--text); /* CONTRACT: high-contrast text on opaque fill */ }
 
@@ -3351,71 +3374,53 @@
   }
 }
 
-/* Brain button: 48×48, matched 1:1 to the pill's min-height — same
-   surface, blur and hairline border so
-   the two read as a unified pair. When the popover opens, the
-   accent border marks the active state without obscuring the gauge. */
+/* Brain button: 48×48, matched 1:1 to the pill's min-height, with the
+   pill's fill, blur and lift so the two read as a unified pair. While the
+   popover is open only the lift's pigment changes (see .chat__pill above),
+   so the gauge stays legible on the same quiet surface. */
 .chat__plus {
   width: 48px;
   height: 48px;
   border-radius: 50%;
-  border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
+  border-width: 1px;
+  border-style: solid;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
   display: grid;
   place-items: center;
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
+  transition: background-color 0.15s, box-shadow 0.15s;
   flex-shrink: 0;
 }
-
-.chat__plus:hover {
-  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
-  color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
+@media (hover: hover) {
+  .chat__plus:not(.chat__plus--active):hover {
+    background-color: color-mix(in srgb, var(--composer-fill), var(--text) 6%);
+  }
 }
 
-/* Keyboard-only focus ring on the brain button. No :focus rule (pointer
-   focus must not show a ring — the one-halo invariant). :focus-visible
-   fires only for keyboard navigation. When the popover is active the
-   accent fill already signals the state, so we suppress the ring on
-   --active to avoid a second concentric halo on top of the accent fill. */
+/* Keyboard-only focus ring on the brain button. No :focus rule: pointer
+   focus must not show a ring. :focus-visible fires only for keyboard
+   navigation. */
 .chat__plus:focus { outline: none; }
 .chat__plus:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.chat__plus.chat__plus--active:focus-visible { outline: none; }
 
-/* Active state: PURPLE FROSTED GLASS — translucent accent fill so
-   the same backdrop-blur the pill uses shows through, but tinted
-   the platform accent. The double `.chat__plus.chat__plus--active`
-   selector bumps specificity so this wins over any :hover state
-   lingering from a touch tap; `!important` on background-color is
-   belt-and-suspenders against any cascade additions. */
-.chat__plus.chat__plus--active {
-  background-color: color-mix(in srgb, var(--accent) 75%, transparent) !important;
-  background-image: none;
-  border-color: var(--accent);
-  color: var(--accent-fg);
-  /* Keep the .chat__plus see-through background (frosted on phones)
-     instead of a flat opaque purple disc. */
-  box-shadow: none;
-}
-
-/* Keep the solid gauge fills legible while the popover is open. A purple
-   active disc would swallow the left half, so the brain uses a quieter
-   selected surface and the existing accent border for open state. */
+/* The Brain's two gauges: provider allowance used (left), context used (right). */
 :root {
   --brain-provider: light-dark(var(--accent), color-mix(in srgb, var(--accent) 78%, white));
   --brain-context: light-dark(#c65e43, #ff9879);
 }
 
-.chat__plus.chat__brain-usage {
+.chat__brain-usage {
   align-self: flex-end;
-  color: var(--shell-secondary-ink);
+  color: light-dark(var(--text), var(--composer-ink));
 }
-.chat__brain-usage:focus { outline: none; }
-.chat__brain-usage:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.chat__plus.chat__brain-usage.chat__plus--active {
-  background-color: color-mix(in srgb, var(--surface-2) 82%, transparent) !important;
-  border-color: var(--accent);
-  color: var(--shell-secondary-ink);
+
+/* A finer Brain on phones without shrinking its 48px button or changing
+   the relationship between the outline and its inset gauges. */
+@media (max-width: 620px) {
+  .chat__brain-usage > svg {
+    width: 32px;
+    height: 32px;
+  }
 }
 
 /* ── Composer popover (Attach + Model picker) ────────── */

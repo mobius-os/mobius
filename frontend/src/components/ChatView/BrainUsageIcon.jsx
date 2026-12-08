@@ -1,52 +1,17 @@
-/**
- * BrainUsageIcon — the canonical OpenAI Apps SDK brain outline with two
- * bottom-up gauges behind its transparent lobes: selected-provider allowance
- * consumed on the left and current context consumed on the right.
- *
- * The visible boundary is the actual installed SDK <Brain>, not a redrawn
- * approximation. Only its outer contour is repeated locally as an inset mask
- * for the colored liquid beneath it. The mask ends at the visible outline's
- * inner edge, so the SDK's transparent lobe spaces reveal the fill without a
- * purple/orange halo escaping around the outside of the brain.
- *
- * Left hemisphere = selected provider's allowance used (purple).
- * Right hemisphere = context window used (orange).
- *
- * Each hemisphere fills bottom-up: `leftPercent`/`rightPercent` (0-100) is
- * the consumed fraction. 100 = fully colored, 0 = transparent, 50 = half
- * transparent/half colored. `null` (not loaded / unavailable) stays
- * transparent instead of guessing.
- *
- * Mask ids MUST be unique per rendered instance (via `useId()`), not a
- * static string. Möbius routinely keeps more than one chat pane mounted at
- * once (background/companion panes), so a static id collided across
- * instances — the browser resolves `url(#id)` to the FIRST matching element
- * in the whole document, and when that first element lived in a
- * `display:none` background pane, Chromium silently failed the reference
- * for every instance, clipping the colored fill to nothing everywhere and
- * leaving only the grey base visible. Caught by comparing computed styles
- * (fill + visibility both correct) against actual painted pixels (grey
- * only) in a live screenshot — the mismatch only makes sense as an SVG
- * resource-id collision.
- */
-
+/** Chat Brain: one filter-free contour and two independent bottom-up usage gauges. */
 import { useId } from 'react'
-import { Brain } from '@openai/apps-sdk-ui/components/Icon'
 
-const PROVIDER_COLOR = 'var(--brain-provider)'
-const CONTEXT_COLOR = 'var(--brain-context)'
 const DEFAULT_SIZE = 38
-// The SDK glyph draws the boundary as 2-unit bands; the fill inset meets their
-// inner edge without letting color escape the brain. The glyph is drawn as is:
-// an SVG filter on it (the earlier erosion) inside the frosted composer button
-// made Chrome paint the filter's square region as a blurred patch.
-const NOMINAL_BOUNDARY_WIDTH = 2
-const FILL_INSET = NOMINAL_BOUNDARY_WIDTH
+const STROKE = 1.4
+// The outline is drawn inward from the silhouette. Use the same inner
+// top and bottom for both gauges, so even small readings start at the foot.
+const GAUGE_TOP = 2.3 + STROKE
+const GAUGE_BOTTOM = 21.7 - STROKE
 
-// Full brain silhouette, both lobes in one contour. Bounding box is roughly
-// x:[2.3, 21.7] y:[2.3, 21.7] in the 24x24 viewBox — centered, so the two
-// fill rectangles split it evenly at x=12.
-const BRAIN_SILHOUETTE_PATH = 'M14.8974 2.29998C15.8303 2.29013 16.802 2.58194 17.5566 3.22577'
+// Keep the familiar brain silhouette as the shared geometry for the outline
+// and the liquid. The folds are strokes, not bands eroded with an SVG filter:
+// the latter can paint a blurred rectangle inside the frosted composer.
+const CONTOUR = 'M14.8974 2.29998C15.8303 2.29013 16.802 2.58194 17.5566 3.22577'
   + 'C18.1589 3.73967 18.5845 4.44761 18.7451 5.31073C20.0159 5.68745 21.0027 6.50113 21.4482 7.6037'
   + 'C21.8952 8.70995 21.7263 9.93091 20.9902 10.9914C21.5775 11.9456 21.7666 13.1257 21.6757 14.2189'
   + 'C21.6886 14.283 21.6962 14.3493 21.6962 14.4172C21.6961 16.0908 20.757 17.5402 19.3808 18.2785'
@@ -59,24 +24,15 @@ const BRAIN_SILHOUETTE_PATH = 'M14.8974 2.29998C15.8303 2.29013 16.802 2.58194 1
   + 'C10.0348 2.30984 11.0025 2.62141 11.7509 3.2785C11.8376 3.35461 11.9199 3.43566 11.999 3.51971'
   + 'C12.0783 3.43538 12.162 3.35484 12.249 3.2785C12.9972 2.62161 13.9643 2.3099 14.8974 2.29998Z'
 
-// Fill grows bottom-up across the path's actual ink, not the full viewBox.
-const TOP = 2.3
-const BOTTOM = 21.7
-// The mask removes FILL_INSET from the silhouette's edge. Percentages must map
-// to the remaining visible interior, not to the now-invisible outer contour;
-// otherwise the last ~8% paints above every visible lobe and looks identical.
-const VISIBLE_TOP = TOP + FILL_INSET
-const VISIBLE_BOTTOM = BOTTOM - FILL_INSET
+const FOLDS = 'M12 3.52V20.2'
+  + 'M3.3 11.6C4.1 10.55 5.2 10.02 6.62 10.02'
+  + 'M17.9 5.8C17.9 7.07 17.22 8.27 16.15 8.8'
+  + 'M19.2 17.1C18.12 17.91 16.99 17.99 15.86 17.47'
 
-function HemisphereFill({ percent, side, color }) {
-  const clamped = Math.min(100, Math.max(0, percent))
-  const fillHeight = ((VISIBLE_BOTTOM - VISIBLE_TOP) * clamped) / 100
-  const fillY = VISIBLE_BOTTOM - fillHeight
-  const x = side === 'left' ? 0 : 12
-
-  return (
-    <rect x={x} y={fillY} width="12" height={fillHeight} fill={color} />
-  )
+function Gauge({ percent, x, fill }) {
+  if (!Number.isFinite(percent) || percent <= 0) return null
+  const height = (GAUGE_BOTTOM - GAUGE_TOP) * Math.min(100, percent) / 100
+  return <rect x={x} y={GAUGE_BOTTOM - height} width="12" height={height} fill={fill} />
 }
 
 export default function BrainUsageIcon({
@@ -86,57 +42,30 @@ export default function BrainUsageIcon({
   height = DEFAULT_SIZE,
   color = 'currentColor',
 }) {
-  // Unique per rendered icon — see the id-collision note above. Multiple
-  // mounted chat panes must never resolve this fill to another icon's mask.
-  const uid = useId()
-  const fillMaskId = `${uid}-fill-mask`
-  const leftKnown = typeof leftPercent === 'number' && Number.isFinite(leftPercent)
-  const rightKnown = typeof rightPercent === 'number' && Number.isFinite(rightPercent)
+  // Workspace panes can remain mounted while hidden; every icon needs its
+  // own SVG references or a background pane can steal the foreground clip.
+  const id = useId()
+  const outlineId = `${id}-brain-outline`
+  const clipId = `${id}-brain-clip`
 
   return (
-    <svg
-      width={width}
-      height={height}
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-    >
-      <mask
-        id={fillMaskId}
-        maskUnits="userSpaceOnUse"
-        x="0"
-        y="0"
-        width="24"
-        height="24"
-      >
-        <rect width="24" height="24" fill="black" />
-        <path
-          d={BRAIN_SILHOUETTE_PATH}
-          fill="white"
-          stroke="black"
-          strokeWidth={FILL_INSET * 2}
+    <svg width={width} height={height} viewBox="0 0 24 24" aria-hidden="true">
+      <defs>
+        <path id={outlineId} d={CONTOUR} />
+        <clipPath id={clipId}><use href={`#${outlineId}`} /></clipPath>
+      </defs>
+      <g clipPath={`url(#${clipId})`}>
+        <Gauge percent={leftPercent} x={0} fill="var(--brain-provider)" />
+        <Gauge percent={rightPercent} x={12} fill="var(--brain-context)" />
+        <use
+          href={`#${outlineId}`}
+          fill="none"
+          stroke={color}
+          strokeWidth={STROKE * 2}
           strokeLinejoin="round"
         />
-      </mask>
-      <g mask={`url(#${fillMaskId})`}>
-        {leftKnown && (
-          <HemisphereFill
-            percent={leftPercent}
-            side="left"
-            color={PROVIDER_COLOR}
-          />
-        )}
-        {rightKnown && (
-          <HemisphereFill
-            percent={rightPercent}
-            side="right"
-            color={CONTEXT_COLOR}
-          />
-        )}
+        <path d={FOLDS} fill="none" stroke={color} strokeWidth={STROKE} strokeLinecap="round" />
       </g>
-
-      {/* Canonical visible boundary. The SDK path supplies every lobe/fold;
-          the fill above only shows through its transparent spaces. */}
-      <Brain width="24" height="24" color={color} />
     </svg>
   )
 }

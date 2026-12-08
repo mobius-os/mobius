@@ -569,7 +569,7 @@ test('completion feedback (SINGLE PULSE): one completion haptic, NO mid-hold ram
 
 test('ShellBrand shows the Staging badge only on the staging launcher side', () => {
   assert.match(shellBrand, /api\.platform\.launcherSide\(\)[\s\S]*?setOnStaging\(value\?\.side === 'staging'\)/)
-  assert.match(shellBrand, /\{onStaging && \(\s*<span className="shell__launcher-badge"/)
+  assert.match(shellBrand, /\{showWordmark && onStaging && \(\s*<span className="shell__launcher-badge"/)
   // The bar is the size container; with no room for the label (the 58px rail, or a
   // sidebar of 304px or less that would meet search and bell) the pill shrinks to a dot.
   // The query measures the bar's content box (sidebar width minus 25px), so 279px is a 304px sidebar.
@@ -691,6 +691,14 @@ test('the brand logo img is pointer-inert so a hold never raises the native imag
   assert.match(logoGestureSrc, /\(\(pt === 'touch' \|\| pt === 'pen'\) && fresh\) \|\| pressRef\.current\) e\.preventDefault\(\)/)
 })
 
+test('drawer taps pulse the logo and wordmark as one without scaling the button', () => {
+  assert.match(shellBrand, /<span className="shell__brand-mark">\s*<span className="shell__logo-wrap">[\s\S]*?<\/span>\s*(\{\/\*[\s\S]*?\*\/\}\s*)?\{showWordmark && <span className="shell__wordmark">Möbius<\/span>\}\s*<\/span>/)
+  const pulseRules = shellCss.match(/\.shell__brand\.is-tap-pulse-[ab][^{]+\{/g) || []
+  assert.equal(pulseRules.length, 2, 'both keyframes can restart the shared tap pulse')
+  for (const selector of pulseRules) assert.match(selector, / \.shell__brand-mark \{$/)
+  assert.match(shellBrand, /if \(\/\^shell-brand-tap-\/\.test\(e\.animationName \|\| ''\)\) \{\s*setTapPulse\(''\)/)
+})
+
 test('logo pointer provenance EXPIRES so a keyboard context menu reaches the native menu (finding 5)', () => {
   // The touch/pen provenance justifies suppression only within a short window of the
   // pointerdown that stamped it (POINTER_PROVENANCE_MS) — otherwise a keyboard
@@ -725,7 +733,7 @@ test('the Builder flame is compositor-only and has no perpetual frame loop', () 
   assert.doesNotMatch(shellCss.match(/\.shell__flame[\s\S]*?@keyframes shell-flame-kindle/)?.[0] || '', /filter:|blur\(/)
   // Reduced motion keeps a still flame.
   // !important: the pulse :not() guards and per-tongue nth-child rules outrank it.
-  assert.match(shellCss, /prefers-reduced-motion[\s\S]*?\.shell__brand \.shell__logo,\s*\.shell__brand \.shell__wordmark,\s*\.shell__flame,\s*\.shell__flame::before,\s*\.shell__flame-tongue \{ animation: none !important; \}/)
+  assert.match(shellCss, /prefers-reduced-motion[\s\S]*?\.shell__brand \.shell__brand-mark,\s*\.shell__flame,\s*\.shell__flame::before,\s*\.shell__flame-tongue \{ animation: none !important; \}/)
   assert.match(shellCss, /\.shell__brand--builder \.shell__wordmark\s*\{[\s\S]*?text-shadow:/)
 })
 
@@ -1141,7 +1149,7 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   assert.match(drawer, /projectChip \? ' drawer__row--project-owned'/)
   assert.match(
     drawerCss,
-    /\.drawer__row--project-owned\.drawer__row--active\s*\{[\s\S]*?background:\s*var\(--surface-2\)/,
+    /\.drawer__row--project-owned\.drawer__row--active::before\s*\{[^}]*background:\s*var\(--drawer-selected\)/,
   )
   assert.match(
     drawerCss,
@@ -1149,15 +1157,30 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   )
 })
 
-test('a selected Recent is a bold title on the selected-tab fill, with no accent', () => {
+test('a selected Recent is a bold title on the composer pigment with a one-pixel rim, with no accent', () => {
   const active = drawerCss.match(/\n\.drawer__item\.drawer__item--active \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(active, /color: var\(--text\);/)
   assert.match(active, /font-weight: 600;/)
-  assert.match(active, /background: var\(--surface-2\);/, 'the selected row is visible at a glance')
+  const surface = drawerCss.match(/\n\.drawer__item\.drawer__item--active,\n\.drawer__row--project-owned\.drawer__row--active \{[^}]*\}/)?.[0] || ''
+  assert.match(surface, /background: transparent;/)
+  // The pigment and its rim are one rounded shape inside the row's padding box.
+  const paint = drawerCss.match(/\.drawer__row--project-owned\.drawer__row--active::before \{([^}]+)\}/)?.[1] || ''
+  assert.match(paint, /inset: 0;/)
+  assert.match(paint, /border-radius: inherit;/)
+  assert.match(paint, /background: var\(--drawer-selected\);/, 'the selected row is visible at a glance')
+  assert.match(paint, /border: 1px solid var\(--surface-rim\);/)
+  assert.match(paint, /border-top-color: var\(--surface-rim-light\);/)
+  assert.match(drawerCss, /--drawer-selected: var\(--composer-fill\);/)
+  // Transparent top and bottom edges inset every fill, so a selected and a
+  // hovered neighbour keep a gap while the whole row stays the tap target.
+  const row = drawerCss.match(/\n\.drawer__item \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(row, /border: 0 solid transparent;\s*border-block-width: 2px;\s*background-clip: padding-box;/)
   // It is declared after the pointer hover rule with the same specificity, so
   // hovering the selected row never swaps its fill for the lighter hover.
-  assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active {') > drawerCss.indexOf('.drawer__item:hover {'))
+  assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active,') > drawerCss.indexOf('.drawer__item:hover {'))
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
+  assert.match(drawerCss, /@media \(forced-colors: active\) \{[^}]*\.drawer__row--project-owned\.drawer__row--active \{\s*outline: 1px solid CanvasText;/,
+    'forced colours, which drop the pigment, still show the selection')
 })
 
 test('the Pinned heading is styled by its own modifier, not by excluding the switch', () => {

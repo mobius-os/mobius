@@ -153,12 +153,15 @@ test('the handoff stack respects measured keyboard room and owns the only helper
   assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
 })
 
-test('the field and Brain share one see-through frost while empty and while typing', () => {
+test('the field and Brain share one see-through frost and one lift that only its pigment changes on focus', () => {
   const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
+  const indexCss = readFileSync(join(dir, '..', '..', '..', 'index.css'), 'utf8')
   assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/, 'typing keeps the see-through field')
   assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/, 'an expanded multi-line draft keeps the same material')
   assert.doesNotMatch(css, /\.chat__pill::before/, 'the field border and focus line stay on top')
-  assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
+  assert.match(shared, /background-color: var\(--composer-fill\);/)
+  assert.match(indexCss, /\.drawer, \.chat__input-row \{\s*--composer-fill: color-mix\(in srgb, var\(--surface-2\) \d+%, transparent\);/,
+    'the composer and a selected drawer row share one frosted pigment')
   assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
   // Strong enough to dissolve chat text behind into a wash; a light blur leaves
   // a smeared ghost that makes the glyph and typed words look blurred.
@@ -166,15 +169,42 @@ test('the field and Brain share one see-through frost while empty and while typi
   assert.ok(blur >= 12, `composer blur ${blur}px is too light`)
   // Desktop pointers carry the tint only: under the shell zoom Chrome drew
   // ghost copies of nearby buttons with a backdrop filter on.
-  const sharedAt = css.indexOf('.chat__pill,\n.chat__plus {\n  background-color: var(--composer-backdrop-color);')
+  const sharedAt = css.indexOf('.chat__pill,\n.chat__plus {\n  --composer-shadow-color:')
   const desktopAt = css.search(/@media \(min-width: 1024px\) \{\s*\.chat__pill,\s*\.chat__plus \{ backdrop-filter: none; \}\s*\}/)
   assert.ok(sharedAt >= 0 && desktopAt > sharedAt, 'the desktop no-blur override follows the shared rule, so it wins')
   assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
-  assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
+  // One lift: the shared raised edge plus one exterior shadow, neutral at rest.
+  assert.match(shared, /border-color: transparent;/)
+  assert.match(shared, /--composer-shadow-color: var\(--composer-shadow-tone\);/)
+  assert.match(shared, /box-shadow: var\(--lift-edge\), 0 2px 14px color-mix\(in srgb, var\(--composer-shadow-color\) \d+%, transparent\);/,
+    'both float at rest with one exterior shadow')
+  assert.match(indexCss, /--lift-edge: inset 0 1px 0 var\(--surface-rim-light\), inset 0 0 0 1px var\(--surface-rim\);/)
+  // Focus changes only that shadow's pigment, at the neutral tone's lightness,
+  // and on the field or Brain, never both.
+  assert.match(css, /--composer-focus-color: oklch\(from color-mix\(in oklab, var\(--composer-shadow-tone\) \d+%, var\(--accent\)\) l [\d.]+ h\);/,
+    'focus keeps the neutral shadow’s perceptual lightness and takes the accent hue')
+  const brainOwnsFocus = String.raw`\.chat__plus:is\(\.chat__plus--active, :focus-visible\)`
+  assert.match(css, new RegExp(
+    String.raw`\.chat__input-row:not\(:has\(${brainOwnsFocus}\)\) \.chat__pill:focus-within,\s*${brainOwnsFocus} \{\s*--composer-shadow-color: var\(--composer-focus-color\);\s*\}`,
+  ))
+  assert.doesNotMatch(css, /\.chat__pill:focus-within \{[^}]*(border-color|box-shadow):/,
+    'focus never adds a ring or recolours the border')
+  assert.doesNotMatch(css, /\.chat__plus\.chat__plus--active \{[^}]*background/,
+    'an open Brain keeps the composer fill so its gauges stay legible')
   assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
-    'both themes take the tint from the page colour, with no separate dark value')
+    'both themes derive the material from theme tokens, with no separate dark value')
   assert.doesNotMatch(css, /\.chat__input-row:has\(\.chat__pill:focus-within/,
     'focusing the editor must not switch the Brain surface')
+})
+
+test('in dark mode the Brain, mic and send arrow share one light grey', () => {
+  assert.match(css, /\.chat__input-row \{\s*--composer-ink: color-mix\(in srgb, var\(--text\) \d+%, var\(--bg\)\);\s*\}/)
+  assert.match(ruleBody('.chat__send'), /color: light-dark\(var\(--accent-fg\), var\(--composer-ink\)\);/)
+  assert.match(ruleBody('.chat__mic'), /color: light-dark\(var\(--muted\), var\(--composer-ink\)\);/)
+  assert.match(ruleBody('.chat__brain-usage'), /color: light-dark\(var\(--text\), var\(--composer-ink\)\);/)
+  // A finer phone glyph inside the unchanged 48px target.
+  assert.match(css, /@media \(max-width: 620px\) \{\s*\.chat__brain-usage > svg \{\s*width: 32px;\s*height: 32px;\s*\}\s*\}/)
+  assert.match(css, /\n\.chat__plus \{\s*width: 48px;\s*height: 48px;/)
 })
 
 test('every error card keeps its icon on the title line', () => {
