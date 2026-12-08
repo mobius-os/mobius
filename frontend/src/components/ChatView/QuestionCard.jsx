@@ -173,6 +173,8 @@ export default function QuestionCard({
   platformAction,
   // An agent's key ask (KeyQuestionCard.jsx): the card answers the vault first.
   keyCard = null,
+  // Fixed choices only: no typed reply and no files.
+  choicesOnly: onlyChoices = false,
   submittedOptions,
   attachments,
   onAnswer,
@@ -254,7 +256,7 @@ export default function QuestionCard({
     writtenRestartAction && platformAction?.status === 'responded'
   )
   // A key card takes only its choices: no typed reply and no files.
-  const choicesOnly = Boolean(platformAction || keyCard)
+  const choicesOnly = Boolean(onlyChoices || platformAction || keyCard)
   const chosenKeyOption = keyCard
     ? (questions[0]?.options || []).find(option => option.label === answers[questions[0]?.question])?.id
     : null
@@ -598,7 +600,7 @@ export default function QuestionCard({
                 : <KeyPasteField answer={keyCard.answer} disabled={inactive} />
             )}
             {(!completedAction || respondedRestartAction)
-              && !keyCard
+              && !keyCard && !onlyChoices
               && (!restartAction || writtenRestartAction) && (
               <div className="qcard__answer-row">
                 {/* Each answer has its own paperclip on the left of its box.

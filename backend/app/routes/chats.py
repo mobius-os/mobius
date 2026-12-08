@@ -111,7 +111,6 @@ from app.run_state import (
 )
 from app.schemas import ChatCompactRequest, ChatPatch, ChatProviderSwitch
 from app.timeutil import now_naive_utc, SOFT_DELETE_TTL
-from app.platform_restart import continuation_hold
 from app.tool_output_storage import (
   TOOL_OUTPUT_STORAGE_PREFIX,
   decode_tool_output,
@@ -230,8 +229,6 @@ def _lifecycle_projection_key(
     runtime_revision,
     *([list(row) for row in rows] for rows in (waits, goals, dependencies, helpers)),
     helper_runs,
-    # A restart receipt shows update state that lives on disk, not in a row.
-    continuation_hold(waits),
   ]
   if include_foreign_context:
     # Dependency cards name their source chat, and question cards name the
@@ -1838,6 +1835,7 @@ async def patch_chat(
       existing = _coerce_agent_settings(chat.agent_settings_json)
       lifecycle = {key: existing[key] for key in (
         "_app_update_resolver_batch", "archive_on_goal_complete", "drawer_hidden",
+        "recent_context",
       ) if key in existing}
       snapshot = providers.snapshot_chat_agent_settings(
         data_dir,
@@ -3602,6 +3600,10 @@ class AppChatCreate(BaseModel):
   scope: AppChatScope = None
   scope_label: str | None = Field(default=None, max_length=_CHAT_SCOPE_LABEL_MAX)
   owner_visible: bool = False
+  # False keeps this chat's summary out of the recent-chat context new
+  # sessions receive: for an integration's per-thread or scheduled chats,
+  # which would otherwise crowd the owner's own work out of it.
+  recent_context: bool = True
   archive_on_goal_complete: bool = False
   # Narrower reach for this one chat's agents than the app's own role, fixed
   # at creation (agent_roles.normalize_chat_access); None keeps the app's.
@@ -3690,6 +3692,7 @@ def _merge_app_chat_settings(
   scope: str | None = None,
   scope_label: str | None = None,
   owner_visible: bool | None = None,
+  recent_context: bool = True,
   archive_on_goal_complete: bool = False,
 ) -> None:
   """Merge app-supplied runtime metadata into Chat.agent_settings_json."""
@@ -3746,6 +3749,8 @@ def _merge_app_chat_settings(
       settings["chat_scope_label"] = value
   if archive_on_goal_complete:
     settings["archive_on_goal_complete"] = True
+  if not recent_context:
+    settings["recent_context"] = False
   if owner_visible is not None:
     if owner_visible:
       settings["owner_visible"] = True
@@ -4051,6 +4056,7 @@ def _add_app_chat(
     scope=body.scope,
     scope_label=body.scope_label,
     owner_visible=body.owner_visible,
+    recent_context=body.recent_context,
     archive_on_goal_complete=body.archive_on_goal_complete,
   )
   db.add(chat)

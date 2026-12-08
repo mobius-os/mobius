@@ -112,14 +112,24 @@ This uses the existing GitHub connection, follows the checks GitHub shows on
 the pull request at that exact published head (manual workflow dispatches on
 the same commit are not included), and records a bounded progress summary
 that the wake-up result carries. **Finished does not mean passed**: failed,
-cancelled, or skipped checks still wake the chat for review. A replaced head or unreadable result is
+cancelled, or skipped checks still wake the chat for review, so on waking read
+each check's conclusion (`gh pr checks 123 --repo owner/repo`) before
+reporting success. A replaced head or unreadable result is
 a failed monitor, not an ordinary pending check. No checks yet stays pending.
 The existing `/data/platform/scripts/pr-checks.sh owner/repo PR SHA` entry point uses the same
 checker while preserving its 0/1/error contract for previously saved commands.
 
+To wait for a merge, use
+`/data/platform/scripts/pr-merged.sh --queued owner/repo PR [SHA]` as the
+command. It exits 0 once merged, directly or through the merge queue, and stays
+silently pending while the pull request is queued or set to auto-merge. It
+fails with a reason when the pull request closes unmerged, leaves the merge
+queue without merging (for example after a failed check), or merges at a head
+other than SHA, instead of waiting silently until the deadline (`gh pr view`
+has no merge-queue field). Drop `--queued` when someone will merge it by hand.
+
 A custom command remains the escape hatch for other observable conditions.
-For example, `gh pr view 123 --repo owner/repo --json state -q .state |
-grep -qx MERGED` observes a merge. It cannot report normal pending progress
+It cannot report normal pending progress
 through stdout: the silent-unmet/error contract below remains unchanged.
 
 - The check command must be **read-only** and exit **0 exactly when the
