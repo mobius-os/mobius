@@ -726,6 +726,20 @@
   word-break: break-word;
 }
 
+/* Keep desktop drafting and reading at one regular type size. The desktop
+   density transform renders 16px source text at 14px; phone and embeds keep
+   their existing metrics. */
+@media (min-width: 1024px) {
+  .chat:not(.chat-embed *) :is(.chat__text--assistant, .chat__text--user, .chat__input) {
+    --reading-leading: 1.625;
+    font-size: 16px;
+    line-height: var(--reading-leading);
+    font-weight: 400;
+  }
+  .chat:not(.chat-embed *) .chat__text--user { --reading-leading: calc(20 / 14); }
+  .chat:not(.chat-embed *) .chat__input { --reading-leading: calc(24 / 14); }
+}
+
 /* Bubble layout only — background/color/box-shadow live in index.css
    (gradient + accent-dim halo) so the visual treatment is owned in
    one place. Do NOT re-declare those here. */
@@ -1159,7 +1173,8 @@
 }
 
 .chat__tool-detail.chat__memory-detail,
-.chat__tool-detail.chat__app-activity-detail {
+.chat__tool-detail.chat__app-activity-detail,
+.chat__tool-detail.chat__asked-detail {
   box-sizing: border-box;
   gap: 10px;
   max-height: min(320px, 50vh);
@@ -1582,6 +1597,24 @@
 
 .chat__skill-list li {
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* An owner_input row's detail: what the agent asked, read like the skill list above. */
+.chat__asked-prompt {
+  color: var(--text);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.chat__asked-prompt .md-paragraph { margin: 0; padding: 0; line-height: inherit; }
+.chat__asked-context {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: pre-line;
+}
+.chat__asked-options {
+  margin: 2px 0 0;
+  padding-left: 1.2em;
   overflow-wrap: anywhere;
 }
 
@@ -2388,6 +2421,22 @@
 .chat__activity-timeline .chat__tool-header {
   min-height: 28px;
   padding: var(--activity-row-gap, 4px) 0;
+}
+
+@media (min-width: 1024px) {
+  /* The prose gutter, not a wider transcript, sets command-row alignment. */
+  .chat:not(.chat-embed *) .chat__tools { padding-left: 8px; }
+  .chat:not(.chat-embed *) :is(.chat__activity-header, .chat__tool--compact .chat__tool-header) {
+    min-height: 36px;
+    gap: 8px;
+  }
+  .chat:not(.chat-embed *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
+    position: relative;
+    top: 1px;
+  }
+  .chat:not(.chat-embed *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
+    font: 400 16px/1.5 var(--font);
+  }
 }
 
 /* Full-size touch targets belong to explicit actions. Full-width activity
@@ -3352,15 +3401,21 @@
 /* Keep the solid gauge fills legible while the popover is open. A purple
    active disc would swallow the left half, so the brain uses a quieter
    selected surface and the existing accent border for open state. */
-.chat__brain-usage {
+:root {
+  --brain-provider: light-dark(var(--accent), color-mix(in srgb, var(--accent) 78%, white));
+  --brain-context: light-dark(#c65e43, #ff9879);
+}
+
+.chat__plus.chat__brain-usage {
   align-self: flex-end;
+  color: var(--shell-secondary-ink);
 }
 .chat__brain-usage:focus { outline: none; }
 .chat__brain-usage:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat__plus.chat__brain-usage.chat__plus--active {
   background-color: color-mix(in srgb, var(--surface-2) 82%, transparent) !important;
   border-color: var(--accent);
-  color: var(--text);
+  color: var(--shell-secondary-ink);
 }
 
 /* ── Composer popover (Attach + Model picker) ────────── */
@@ -3547,13 +3602,15 @@
   /* The tray, not the pill, takes the extra side inset, so cards keep their
      10px edge gap while the text row stays exactly where it was. */
   --tray-pad-inline: 6px;
-  /* In a short keyboard viewport a fixed 96px card can exceed the pill's
-     entire half-room budget before the input row is counted. Spend that budget
-     in one place: preserve the row's 40px action target, then compact the
-     pending card to its 24px remove-control badge before taking space from the
-     conversation. */
+  /* With the keyboard open, half the visible room is ~230px on a phone: a
+     full 96px card plus its chrome left the text ~4 lines. The words are what
+     the owner is writing, so they are paid first: the pending card gives back
+     height until the text area can show six lines (16px × 1.45 plus its 8px
+     padding), and only once the card is down to its 24px remove-control badge
+     does the text shrink below that. The pill's total stays inside the same
+     half-room budget, so the conversation keeps the larger share. */
   --composer-input-floor: 24px;
-  --composer-row-floor: 40px;
+  --composer-text-floor: calc(6 * 16px * 1.45 + 8px);
   --composer-stack-chrome: calc(
     var(--tray-pad-top) + var(--tray-pad-bottom)
     + var(--pill-gap)
@@ -3565,7 +3622,7 @@
     calc(
       var(--composer-room, 100dvh) * 0.5
       - var(--composer-stack-chrome)
-      - var(--composer-row-floor)
+      - var(--composer-text-floor)
     ),
     var(--attach-card)
   );

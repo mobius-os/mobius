@@ -18,11 +18,12 @@ from sqlalchemy.orm import Session
 
 from app import models, notification_channels
 from app.database import get_db
+from app.decision_cards import fence_owner
 from app.deps import get_owner_or_app_with_channels_manage, reject_cross_site
 from app.push import tap_url
 
 router = APIRouter(prefix="/api/channels", tags=["channels"])
-_MAX_CHANNELS = 10
+_MAX_CHANNELS = notification_channels.MAX_CHANNELS
 _LINK_MAX = 2000
 
 
@@ -135,6 +136,9 @@ def create_channel(
   """Add a channel; the link must be a public https address."""
   kind = body.kind or notification_channels.detect_kind(body.url.strip())
   url = notification_channels.check_url(body.url, kind)
+  # Count and insert are one admission: without the owner fence, two requests
+  # (the owner, an agent, the Channels app) can each count nine and each add one.
+  fence_owner(db, owner.id)
   if db.query(models.NotificationChannel).filter(
     models.NotificationChannel.owner_id == owner.id,
   ).count() >= _MAX_CHANNELS:

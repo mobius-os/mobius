@@ -17,6 +17,9 @@
 #   scripts/wt-pytest.sh backend/tests/test_foo.py -q  # repo-relative also works
 #   scripts/wt-pytest.sh -k name -x            # any pytest args
 #
+# A full or multi-worker run is admitted by measured memory headroom and runs
+# one at a time across the container; see the admission block below.
+#
 # An exported SECRET_KEY is kept; this script only fills it in when unset. It
 # does not skip the Node dependency check: a checkout that locks different
 # rolldown, acorn or eslint-scope versions is refused. For tests that never
@@ -222,19 +225,27 @@ else
   exit 78
 fi
 
-# Full pre-push suites opt into serialization because sibling sessions normally
-# share one venv and running two broad suites together only makes both slower.
-# Focused developer runs remain concurrent. This is best-effort performance
-# protection, never a correctness boundary.
-if [ "${MOBIUS_PYTEST_SERIALIZE:-0}" = "1" ] \
-    && command -v flock >/dev/null 2>&1 \
-    && exec 9>"$MAIN/backend/.venv/.suite.lock" 2>/dev/null; then
-  if ! flock -n 9; then
-    echo "wt-pytest: shared venv busy; waiting up to 15m for the full-suite lock" >&2
-    flock -w 900 9 \
-      || echo "wt-pytest: lock wait timed out; running anyway (may contend)" >&2
-  fi
-fi
+# Test-run admission, always on. A focused run (named test files, no -n) keeps
+# its arguments and takes no lock, but starts only when one worker fits under
+# the background memory line (else it waits, then exits 75). A full or
+# multi-worker run takes the container-wide heavy-run lock and gets its xdist
+# worker count from the memory actually free minus the owner's reserve: `-n
+# auto` and `-n N` are translated into that cap, never passed through. The
+# admission tool belongs to this runner's checkout, like the runner itself; it
+# reads the tested checkout only to classify args.
+# Descriptor 8 holds the lock until this wrapper and pytest exit (xdist
+# workers do not inherit it). Exit 75 means "not now": retry, run focused
+# files, or use hosted CI. See backend/scripts/heavy_test_admission.py.
+HEAVY_TEST_LOCK="${MOBIUS_HEAVY_TEST_LOCK:-/tmp/mobius-heavy-tests.lock}"
+RUNNER_CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec 8>>"$HEAVY_TEST_LOCK" || {
+  echo "wt-pytest: cannot open the heavy-run lock $HEAVY_TEST_LOCK" >&2; exit 1; }
+ADMITTED_ARGS="$TEST_RUNTIME_ROOT/admitted-args"
+"$PYTHON" "$RUNNER_CHECKOUT/backend/scripts/heavy_test_admission.py" pytest \
+  --lock-fd 8 --backend-dir "$ROOT/backend" -- ${PYTEST_ARGS[@]+"${PYTEST_ARGS[@]}"} \
+  >"$ADMITTED_ARGS" || exit $?
+PYTEST_ARGS=()
+while IFS= read -r -d '' arg; do PYTEST_ARGS+=("$arg"); done <"$ADMITTED_ARGS"
 
 mkdir -p "$TEST_RUNTIME_ROOT/tmp" || exit 1
 cd "$ROOT/backend" || exit 1

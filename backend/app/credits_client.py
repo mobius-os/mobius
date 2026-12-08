@@ -496,10 +496,18 @@ def fund_models(amount_micro: int, idempotency_key: str) -> dict:
 
 
 def prices(seller: str, app: str | None = None) -> dict:
+  credentials = _paired()
   path = f"prices/{_path_piece(seller, _HANDLE)}"
   if app is not None:
     path += f"?app_slug={_path_piece(app, _SLUG)}"
-  return _call("GET", path, _paired())
+  # A displayed price is one unit of this ledger's currency. Include the
+  # balance's pin so apps and the owner's confirmation sheet never guess USD.
+  currency = _call("GET", "balance", credentials).get("currency")
+  if not isinstance(currency, str) or re.fullmatch(r"[a-z]{3}", currency) is None:
+    raise CreditsUnavailable(
+      "The credits service sent a price without a readable currency.",
+      code="currency_unreadable")
+  return {**_call("GET", path, credentials), "currency": currency}
 
 
 def publish_price(app: str, action: str, price_micro: int,

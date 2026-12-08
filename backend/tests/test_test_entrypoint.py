@@ -90,7 +90,7 @@ def test_pre_push_delegates_backend_pytest_to_the_canonical_runner():
   hook = (
     Path(__file__).parents[2] / "scripts" / "githooks" / "pre-push"
   ).read_text()
-  assert "MOBIUS_PYTEST_SERIALIZE=1" in hook
+  assert "MOBIUS_HEAVY_TEST_WAIT=900" in hook
   assert '"$MAIN/scripts/wt-pytest.sh" -q' in hook
   assert '"$VENV" -m pytest' not in hook
   assert "flock" not in hook
@@ -98,8 +98,7 @@ def test_pre_push_delegates_backend_pytest_to_the_canonical_runner():
   assert "no Python test runtime" in hook
 
   runner = HOST_RUNNER.read_text()
-  assert '"${MOBIUS_PYTEST_SERIALIZE:-0}" = "1"' in runner
-  assert '"$MAIN/backend/.venv/.suite.lock"' in runner
+  assert "heavy_test_admission.py\" pytest" in runner
   assert "exit 78" in runner
 
 

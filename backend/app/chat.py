@@ -80,6 +80,7 @@ from app.chat_branches import (
 from app.chat_context import (
   _build_app_context,
   _build_app_report_block,
+  _build_platform_update_context,
   _build_resumed_context,
   _build_time_context,
   _chat_has_goal_intent,
@@ -496,12 +497,6 @@ def continuation_handoff_for_chat(db: Session, chat_id: str) -> dict:
       nonce = None
     if not nonce or not run.restart_nonce or nonce != run.restart_nonce:
       return {"kind": "recovery", "reason": "restart_manual"}
-  from app.platform_update import late_edits_pending, read_prepared_update
-  if late_edits_pending():
-    update = read_prepared_update()
-    if update and update["replayed"]:
-      return {"kind": "recovery", "reason": "restart_required"}
-    return {"kind": "automatic", "reason": "restoring_edits"}
   return {"kind": "automatic", "reason": reason}
 
 
@@ -515,13 +510,6 @@ def continuation_wait_for_chat(db: Session, chat_id: str) -> str | None:
   run = _latest_continuation_park(db, chat_id)
   if run is None or run.park_reason not in {"restart", "model_capacity"}:
     return None
-  from app.platform_update import late_edits_pending, read_prepared_update
-
-  if late_edits_pending():
-    update = read_prepared_update()
-    if update and update["replayed"]:
-      return "restart_required"
-    return "restoring_edits"
   return "restart" if run.park_reason == "restart" else None
 
 
@@ -761,6 +749,8 @@ async def _finish_run_strict(
   run_token: str = "",
   terminal_status: str = "completed",
   end_reason: str | None = None,
+  *,
+  only_if_running: bool = False,
 ) -> None:
   """Strict terminal variant of `_finish_run`: surfaces a failed ack.
 
@@ -777,7 +767,8 @@ async def _finish_run_strict(
   No-op (no raise) when there's no chat_id — nothing to finish.
 
   `run_token` (when given) is the ending run's identity. Tokenless finishes are
-  reserved for lifecycle cleanup.
+  reserved for lifecycle cleanup. ``only_if_running`` closes the run only
+  while its row is still running (see `FinishRun`).
   """
   if not chat_id:
     return
@@ -787,6 +778,7 @@ async def _finish_run_strict(
       run_token=run_token,
       terminal_status=terminal_status,
       end_reason=end_reason,
+      only_if_running=only_if_running,
     )
   )
   await _await_ack(ack)
@@ -801,6 +793,7 @@ async def _recover_wedged_run_strict(
   kind: str | None = None,
   resumable: bool = True,
   terminal_status: str = "interrupted",
+  saved_reply_message: str | None = None,
 ) -> bool:
   """Atomically leave a durable interruption marker and close a wedged run.
 
@@ -815,6 +808,10 @@ async def _recover_wedged_run_strict(
       chat_id=chat_id,
       run_token=run_token,
       interruption_block=_pause_note(message, kind=kind, resumable=resumable),
+      saved_reply_block=(
+        _pause_note(saved_reply_message, kind=kind, resumable=resumable)
+        if saved_reply_message is not None else None
+      ),
       terminal_status=terminal_status,
     )
   )
@@ -1333,6 +1330,11 @@ def notify_after_reconcile(db: Session, reconciled: list[str]) -> str | None:
   (the resumable note is already durable in the transcript regardless). Returns
   the notification id, or None when there was nothing to notify.
   """
+  # A project member's own chat is theirs to resume, not the owner's.
+  member_chats = {chat_id for (chat_id,) in db.query(models.ProjectGuestChat.chat_id).filter(
+    models.ProjectGuestChat.chat_id.in_(reconciled),
+  )} if reconciled else set()
+  reconciled = [chat_id for chat_id in reconciled if chat_id not in member_chats]
   if not reconciled:
     return None
   owner = db.query(models.Owner).first()
@@ -1362,6 +1364,12 @@ def notify_after_reconcile(db: Session, reconciled: list[str]) -> str | None:
 # broadcast + registry state below; the floor is only belt-and-suspenders
 # against a just-started turn whose registry/broadcast state hasn't settled.
 _WEDGED_RUN_MIN_AGE = timedelta(seconds=120)
+# A swept run whose reply is already saved lost only its ending (the step that
+# closes the turn or starts what follows), not its response.
+WEDGED_SAVED_REPLY_MESSAGE = (
+  "This reply was saved, but what should have followed it could not start. "
+  "You can resume the turn."
+)
 
 
 def _runner_alive(chat_id: str) -> bool:
@@ -1466,7 +1474,9 @@ async def sweep_wedged_runs(db: Session) -> list[str]:
           # Identity-keyed on the wedged run's token: a fresh turn that raced in
           # owns a different token, so the actor no-ops.
           # Strict variant so a failed ack RAISES and is retried later.
-          await _recover_wedged_run_strict(chat_id, run.id)
+          await _recover_wedged_run_strict(
+            chat_id, run.id, saved_reply_message=WEDGED_SAVED_REPLY_MESSAGE,
+          )
           # Publish inside the queue lock so a fresh run cannot start between
           # the run close and its terminal signal — a finish event must never
           # be observable after a newer running turn has already begun.
@@ -2034,7 +2044,7 @@ async def drain_all_for_restart(
 async def prepare_restart_intents(
   restart_nonce: str,
 ) -> list[dict[str, str]]:
-  """Durably bind a planned restart to every exact live run before stopping.
+  """Bind live runs and this boot's pending restart parks to the next boot.
 
   The writer actor revalidates the registry snapshot and commits all accepted
   ChatRun nonce stamps atomically. This operation intentionally does not touch
@@ -2055,12 +2065,15 @@ async def prepare_restart_intents(
         "chat_id": chat_id,
         "run_token": run_token,
       })
-  if not candidates:
+  from app.restart_ledger import authorized_restart_nonce
+  previous_restart_nonce = authorized_restart_nonce() or ""
+  if not candidates and not previous_restart_nonce:
     return []
   prepared = await _await_ack(get_writer().submit(
     PrepareRestartIntents(
       restart_nonce=restart_nonce,
       runs=candidates,
+      previous_restart_nonce=previous_restart_nonce,
     )
   ))
   return list(prepared or [])
@@ -2071,7 +2084,6 @@ async def prepare_restart_intents(
 LIMIT_RETRY_NOTIFY_TITLE = "Your paused chat is ready to retry"
 LIMIT_RETRY_NOTIFY_BODY = "The retry check is due. The provider may still be limited."
 CONTINUATION_SWEEP_BATCH_SIZE = 100
-_RESOURCE_HOLD_UNCHECKED = object()
 # Start due provider-limit continuations gradually. Unrelated live work must
 # not delay an opted-in chat after its retry check, but a bad/early timestamp
 # also must not launch a whole parked batch in one burst.
@@ -2618,11 +2630,6 @@ async def sweep_reset_parks(
   restart_deferred = False
   if draining:
     return ContinuationSweepResult()
-  from app.platform_update import late_edits_pending
-  if late_edits_pending():
-    # Chats resume only once edits made on the previous platform source are
-    # back; a resolver chat started meanwhile is not a park and runs normally.
-    return ContinuationSweepResult()
   now = datetime.now(UTC).replace(tzinfo=None)
   limit_resume_started = False
   restart_resume_started = 0
@@ -2803,8 +2810,9 @@ async def sweep_reset_parks(
   def wants_auto_resume(chat, run) -> bool:
     return auto_resume_rejection(chat, run) is None
 
-  # Measured at most once per pass: every resource park asks the same question.
-  resource_hold: AgentTurnDeferred | None | object = _RESOURCE_HOLD_UNCHECKED
+  # Measured at most once per pass for each memory line: every resource park
+  # of the same kind (an owner turn, or background work) asks the same question.
+  resource_holds: dict[bool, AgentTurnDeferred | None] = {}
 
   for run in due:
     chat_id = run.chat_id
@@ -2816,16 +2824,19 @@ async def sweep_reset_parks(
       # re-parks and saves another identical waiting card (dozens per chat
       # during one low-disk episode). Keep the one parked run and its one card,
       # and check again later; the turn resumes once admission would succeed.
-      if resource_hold is _RESOURCE_HOLD_UNCHECKED:
+      owner_turn = owner_started_run(db, run)
+      if owner_turn not in resource_holds:
         try:
-          resource_hold = await agent_turn_deferral(get_settings().data_dir)
+          resource_holds[owner_turn] = await agent_turn_deferral(
+            get_settings().data_dir, owner_turn=owner_turn,
+          )
         except Exception:
           log.warning(
             "sweep_reset_parks: resource check failed; resuming normally",
             exc_info=True,
           )
-          resource_hold = None
-      if resource_hold is not None:
+          resource_holds[owner_turn] = None
+      if resource_holds[owner_turn] is not None:
         try:
           await _await_ack(get_writer().submit(PostponeResourcePark(
             chat_id=chat_id,
@@ -2983,6 +2994,8 @@ async def sweep_reset_parks(
       ) -> None:
         try:
           with SessionLocal() as notification_db:
+            if notification_db.get(models.ProjectGuestChat, chat_id) is not None:
+              return  # a project member's own chat; not the owner's to resume
             await push.notify_owner_async(
               notification_db,
               owner_id,
@@ -3142,6 +3155,110 @@ async def _admit_provider_execution(
   return not _run_generation_superseded(chat_id, run_gen)
 
 
+async def _show_open_owner_requests(chat_id: str, sink, run_gen: int | None = None) -> None:
+  """Show the owner what this chat still needs, now that the turn has ended.
+
+  Asking never ends a turn; a turn that ends by itself is what shows the
+  owner its open requests (`owner_input_requests.stage_shown`, through the
+  writer so a Stop is ordered against it). Nothing is added to the
+  transcript: the owner's block reads the rows. A restart request that can no
+  longer be shown (no restart-loadable boot) is withdrawn with its reason
+  first; one that can is bound to this run and the boot current now. Only a
+  revision the owner has not been shown pushes a notification. Nothing is
+  shown over a barring card of an earlier release or a key card.
+  """
+  from app import owner_input_cards, owner_input_requests, restart_ledger
+  from app.chat_writer import ShowOwnerRequests
+  from app.database import SessionLocal
+
+  # A fresh read: the turn's own session loaded these rows at turn start and
+  # the agent has revised them through other requests since.
+  with SessionLocal() as read_db:
+    rows = owner_input_requests.open_requests(read_db, chat_id)
+    for row in rows:
+      reason = owner_input_cards.unshowable_reason(row)
+      if reason is not None:
+        # Withdrawn with its reason, never silently dropped; the agent's
+        # next turn start reports it as settled by the platform.
+        owner_input_requests.withdraw(
+          read_db, chat_id=chat_id, ref=row.key, reason=reason, by="platform",
+        )
+    if not rows:
+      return
+  boot_id = restart_ledger.current_boot_id()
+  requirement = (
+    owner_input_cards.restart_requirement(sink.run_token or "", boot_id)
+    if boot_id and any(owner_input_requests.request_kind(row) == owner_input_requests.RESTART
+                       for row in rows) else None
+  )
+  shown = await _await_ack(get_writer().submit(ShowOwnerRequests(
+    chat_id=chat_id, run_token=sink.run_token or "", run_generation=run_gen,
+    restart_requirement=requirement,
+  )))
+  if shown is None:
+    return
+  publish_owner_requests_changed(chat_id)
+  if shown:
+    from app.owner_input import notify_owner_requests
+    sink._start_side_task(
+      notify_owner_requests(chat_id, shown),
+      failure_message="owner-input notification failed chat_id=%s", warn=True,
+    )
+
+
+def publish_owner_requests_changed(chat_id: str) -> None:
+  """Tell every view that the chat's requests changed, after the commit.
+
+  Called after every committed change to what the owner is shown: a turn end,
+  an agent's edit, an owner's settlement. From any thread, the shell's
+  system channel gets the waiting state and a runtime reconcile (whose read
+  carries `owner_requests`); on the event loop the chat's stream also gets
+  the whole projection (`owner_requests_changed`), so an open view never
+  patches a list.
+  """
+  import asyncio
+
+  from app.broadcast import get_system_broadcast
+  from app.chat_event_sink import get_active_sink
+  from app.database import SessionLocal
+  from app.owner_input import publish_owner_input_changed
+  from app.owner_input_requests import owner_requests
+
+  with SessionLocal() as read_db:
+    chat = read_db.get(models.Chat, chat_id)
+    if chat is None:
+      return
+    requests = owner_requests(read_db, chat)
+    pending = chat.pending_question_id
+    block_run_id = chat.owner_block_run_id
+    requests_version = chat.owner_requests_version
+  if pending is None:
+    # A muted request is still open but no longer needs the owner.
+    publish_owner_input_changed(
+      chat_id, "question" if any(not entry.get("muted") for entry in requests) else None,
+    )
+  get_system_broadcast().publish({
+    "type": "chat_wait_changed", "chatId": chat_id, "chat_id": chat_id,
+    "source": "owner_requests",
+  })
+  try:
+    asyncio.get_running_loop()
+  except RuntimeError:
+    return
+  # `hidden`: the list is empty only because a barring card is pending, so a
+  # view keeps what it holds for those requests until they return.
+  event = {"type": "owner_requests_changed", "requests": requests,
+           "block_run_id": block_run_id, "requests_version": requests_version,
+           "hidden": pending is not None}
+  sink = get_active_sink(chat_id)
+  if sink is not None:
+    sink.publish(event)
+  else:
+    bc = get_broadcast(chat_id)
+    if bc is not None:
+      bc.publish(event)
+
+
 def _selected_result_context(db, chat_id: str, run_token: str, raw_message: str):
   """Rebuild only the result-bearing prompt segment for this exact run."""
   from app.goal_dependencies import owed_dependency_results
@@ -3154,7 +3271,44 @@ def _selected_result_context(db, chat_id: str, run_token: str, raw_message: str)
     db, chat_id, raw_message, run_id=run_token,
   )
   active_text = build_active_waits_context(db, chat_id, run_token)
-  return "\n\n".join(part for part in (active_text, wait_text, dependency_text) if part), wait_ids, dependency_ids
+  return "\n\n".join(
+    part for part in (active_text, wait_text, dependency_text) if part
+  ), wait_ids, dependency_ids
+
+
+def _open_requests_context(db, chat_id: str, run_token: str, *, fresh_context: bool) -> str:
+  """The chat's owner requests as this turn's provider context needs them.
+
+  A new provider context (no session, a retired one, one reseeded because it
+  cannot be resumed, a branch's first turn) has lost the list and gets it
+  whole, as does a session that compacted during the previous turn. A
+  resumed session still holds what it asked, so it gets only what was
+  settled since and the open keys.
+  """
+  from app.owner_input_requests import (
+    build_open_requests_context, compacted_since_last_turn,
+    owner_wrote_past_open_card,
+  )
+  return build_open_requests_context(
+    db, chat_id,
+    full=fresh_context or compacted_since_last_turn(db, chat_id, run_token),
+    owner_wrote_instead=owner_wrote_past_open_card(db, chat_id, run_token),
+  )
+
+
+def _reseed_context(chat_id: str, resumed_context: str | None,
+                    *, resumed: bool) -> str | None:
+  """The history a resumed Codex thread is reseeded with if the runner finds
+  it gone, and then the whole open request list too: the prompt carries only
+  the open keys, chosen for a session that turned out not to exist."""
+  if not resumed:
+    return resumed_context
+  from app.database import SessionLocal
+  from app.owner_input_requests import build_open_requests_context
+  # The prompt's own copy carries any "the owner wrote" framing.
+  with SessionLocal() as read_db:
+    requests_text = build_open_requests_context(read_db, chat_id)
+  return "\n\n".join(part for part in (resumed_context, requests_text) if part) or None
 
 
 async def _admit_with_selected_results(
@@ -3162,9 +3316,14 @@ async def _admit_with_selected_results(
   *, raw_message: str, user_message: str, context_marker: str | None,
   selected_context: str, wait_results: tuple[str, ...],
   dependency_results: tuple[str, ...], has_peer_context_delivery: bool,
-  activity_results: tuple[tuple[str, str], ...],
+  activity_results: tuple[tuple[str, str], ...], fresh_context: bool = True,
 ):
-  """Retry stale selections, never a stale direct continuation or Stop."""
+  """Retry stale selections, never a stale direct continuation or Stop.
+
+  ``fresh_context``: the provider starts a new context for this turn
+  rather than resuming its session (`_open_requests_context`); a caller
+  that cannot say gets the whole list.
+  """
   for attempt in range(3):
     try:
       admitted = await _admit_provider_execution(
@@ -3175,9 +3334,17 @@ async def _admit_with_selected_results(
       )
       if not admitted:
         return False, user_message, (), ()
-      rendered = user_message.replace(
-        context_marker, f"{selected_context}\n\n" if selected_context else "", 1,
-      ) if context_marker else user_message
+      if not context_marker:
+        return True, user_message, wait_results, dependency_results
+      # Its own short session: the turn's session already returned its
+      # connection, and must not hold one while the provider runs.
+      from app.database import SessionLocal
+      with SessionLocal() as read_db:
+        requests_text = _open_requests_context(
+          read_db, chat_id, run_token, fresh_context=fresh_context,
+        )
+      context = "\n\n".join(part for part in (requests_text, selected_context) if part)
+      rendered = user_message.replace(context_marker, f"{context}\n\n" if context else "", 1)
       return True, rendered, wait_results, dependency_results
     except _SelectedResultUnavailable:
       if context_marker is None or attempt == 2 or _run_generation_superseded(chat_id, run_gen):
@@ -4229,6 +4396,56 @@ RESOURCE_PARK_REASONS = models.RESOURCE_PARK_REASONS
 # preference. Compaction is admitted only after one bounded synthesis succeeds;
 # the saved attempt flag prevents repeated synthesis/retry on the same root.
 AUTO_RETRY_PARK_REASONS = RESOURCE_PARK_REASONS | frozenset({"model_capacity", "compaction"})
+def owner_started_run(db, run: "models.ChatRun | None") -> bool:
+  """Whether the owner started this run directly in a top-level chat.
+
+  Such a turn keeps the owner's memory reserve at admission and is the last
+  agent work the kernel kills when memory runs out. Everything else (helpers,
+  delegated, app, scheduled and automatic turns, and the owner's own message
+  in a helper chat) is background work.
+
+  ``owner_input_at`` is stamped by the owner's send, but every superseding
+  retry copies it, including retries of generated continuations such as a
+  Goal settlement. So a run counts only when it is the owner's send itself, a
+  Continue the owner pressed, or an automatic retry (resource, provider
+  capacity, compaction) whose superseded run counts by the same rule.
+  """
+  if run is None:
+    return False
+  chat_id, seen = run.chat_id, set()
+  while True:
+    if run is None or run.chat_id != chat_id or run.id in seen:
+      return False
+    seen.add(run.id)
+    if run.owner_input_at is None:
+      return False
+    control = run.continuation_json if isinstance(run.continuation_json, dict) else {}
+    reason = control.get("reason")
+    if reason is None or reason == "manual":
+      break
+    if reason not in AUTO_RETRY_PARK_REASONS:
+      return False
+    predecessor = control.get("supersedes_run_token")
+    run = db.get(models.ChatRun, predecessor) if predecessor else None
+  return db.query(models.Delegation.id).filter(
+    models.Delegation.child_chat_id == chat_id,
+  ).first() is None
+
+
+def _run_is_owner_started(chat_id: str, run_token: str | None) -> bool:
+  """:func:`owner_started_run` for one run token; unreadable means background."""
+  if not (chat_id and run_token):
+    return False
+  from app.database import SessionLocal
+  try:
+    with SessionLocal() as db:
+      run = db.get(models.ChatRun, run_token)
+      return run is not None and run.chat_id == chat_id and owner_started_run(db, run)
+  except Exception:
+    _get_logger().warning(
+      "could not read turn origin chat_id=%s", chat_id, exc_info=True,
+    )
+    return False
 
 
 def _park_continues_automatically(chat, park) -> bool:
@@ -4333,6 +4550,31 @@ def turn_failure_block(error_text: str) -> dict:
     _get_logger().warning("agent process ended unexpectedly: %s", text[-2000:])
     return {"type": "error", "message": PROCESS_DIED_MESSAGE, "resumable": True}
   return {"type": "error", "message": error_text}
+
+
+def _run_parked_for(chat_id: str, run_token: str, park_reason: str) -> bool:
+  """True only when this exact run's row is durably parked for ``park_reason``.
+
+  Read failures count as not parked, so a caller never promises a recheck it
+  cannot confirm.
+  """
+  if not run_token:
+    return False
+  from app.database import SessionLocal
+  try:
+    with SessionLocal() as db:
+      run = db.get(models.ChatRun, run_token)
+      return bool(
+        run is not None
+        and run.chat_id == chat_id
+        and run.status == "parked"
+        and run.park_reason == park_reason
+      )
+  except Exception:
+    _get_logger().warning(
+      "could not confirm park chat_id=%s", chat_id, exc_info=True,
+    )
+    return False
 
 
 def _park_event(
@@ -4834,6 +5076,15 @@ async def _complete_turn(
   incorporate_activity_delivery = (
     ending_status == "completed" and bool(activity_results)
   )
+  if we_own_gen and not parked:
+    try:
+      await _show_open_owner_requests(chat_id, sink, run_gen)
+    except Exception:
+      # Showing the requests is never worth the turn itself: they stay open
+      # and unshown for the next turn end, and the turn is still saved.
+      _get_logger().warning(
+        "open owner requests were not shown chat_id=%s", chat_id, exc_info=True,
+      )
   try:
     await sink.finalize(
       incorporate_activity_delivery=incorporate_activity_delivery,
@@ -5048,6 +5299,13 @@ async def _complete_turn(
       "type": "error", "code": "goal_settlement_unfinished", "resumable": True,
       "message": GOAL_SETTLEMENT_UNFINISHED_MESSAGE,
     })
+  if next_user and next_user.pop("_post_commit_notification_failed", False):
+    # Promotion is durable and must still be scheduled. Report the unrelated
+    # Goal-runtime notification failure without claiming persistence failed.
+    bc.publish({
+      "type": "error", "code": "goal_runtime_notification_failed",
+      "message": "The queued turn started, but its Goal update could not be announced.",
+    })
   if next_user:
     get_system_broadcast().publish({
       "type": "chat_run_started",
@@ -5105,8 +5363,13 @@ def _run_allows_continue_anyway(chat_id: str, run_token: str) -> bool:
     return False
 
 
-async def _admit_run(chat_id: str, run_token: str | None) -> tuple[TurnStartHold, list[str]]:
+async def _admit_run(
+  chat_id: str, run_token: str | None, *, owner_turn: bool,
+) -> tuple[TurnStartHold, list[str]]:
   """Admit this physical run, lifting the floors its Continue anyway covers.
+
+  ``owner_turn`` admits a turn the owner started up to the critical memory
+  line; other turns wait earlier and leave the owner's reserve.
 
   Returns the start hold and the resources lifted, in the order admission
   reported them. Only a storage or process wait consults the committed
@@ -5118,6 +5381,7 @@ async def _admit_run(chat_id: str, run_token: str | None) -> tuple[TurnStartHold
     try:
       hold = await require_agent_turn_admission(
         get_settings().data_dir, owner_overrides=frozenset(lifted),
+        owner_turn=owner_turn,
       )
       return hold, lifted
     except AgentTurnDeferred as deferred:
@@ -5180,7 +5444,8 @@ async def run_chat(
   setup_failure_settled = False
   start_hold = None
   try:
-    start_hold, lifted = await _admit_run(chat_id, run_token)
+    owner_turn = await asyncio.to_thread(_run_is_owner_started, chat_id, run_token)
+    start_hold, lifted = await _admit_run(chat_id, run_token, owner_turn=owner_turn)
     if "storage" in lifted:
       # The storage guard pauses work that keeps filling a critical volume;
       # this turn is the owner's explicit choice to free space, so it stays.
@@ -5205,7 +5470,7 @@ async def run_chat(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
         attachments=attachments, timezone=timezone, viewport=viewport,
-        run_token=run_token,
+        run_token=run_token, owner_turn=owner_turn,
       )
     runtime_settled = True
   except asyncio.CancelledError:
@@ -5254,38 +5519,57 @@ async def run_chat(
             parked_until=parked_until,
             park_reason=park_reason,
           ))
-          await _await_ack(ack)
-          recovered = True
-        except Exception:
+          # False without raising: the writer found the run no longer
+          # current and closed only its own row, so nothing was parked.
+          recovered = bool(await _await_ack(ack))
+        except Exception as recovery_error:
+          # A timed-out ack does not mean the park failed: the writer may still
+          # commit it, ahead of the fallback below in its FIFO queue.
           _get_logger().warning(
-            "admission-deferral recovery did not persist chat_id=%s "
-            "(reconciliation will repair)", chat_id, exc_info=True,
+            "admission-deferral recovery %s chat_id=%s",
+            "outcome unknown (writer may still commit)"
+            if isinstance(recovery_error, TimeoutError)
+            else "did not persist (reconciliation will repair)",
+            chat_id, exc_info=True,
           )
-      # Only THIS run may settle the chat's live broadcast. A Stop during the
-      # admission await may have handed the chat to a fresh turn; an unfenced
-      # error/done/mark_completed would cut the successor's stream short — the
-      # stale-terminal-write class fenced in _complete_turn (888551497) but
-      # previously unapplied on this path.
-      still_ours = run_gen is None or current_run_generation(chat_id) == run_gen
-      bc = get_broadcast(chat_id) if chat_id else None
-      if bc is not None and still_ours:
-        bc.publish(dict(pause))
-        _publish_done(bc, chat_id, run_token)
-        bc.mark_completed()
-      if chat_id and still_ours:
-        _publish_chat_run_finished(chat_id)
       if chat_id and not recovered:
         # The durable resumable pause could not persist; fall back to durably
-        # failing the run so it is never stranded 'running'.
+        # failing the run so it is never stranded 'running'. Fail it only while
+        # its row is still running: a park committed after its ack timed out
+        # must stay parked. When a successor already owns the chat, only this
+        # run's own row closes; the successor's chat state is left alone.
         try:
           await _finish_run_strict(
             chat_id, run_token or "", terminal_status="failed",
+            only_if_running=True,
           )
         except Exception:
           _get_logger().warning(
             "admission-deferral FinishRun fallback did not persist chat_id=%s "
             "(reconciliation will repair)", chat_id, exc_info=True,
           )
+        else:
+          # The writer applies commands in order, so once the fallback is
+          # acknowledged the row shows whether a timed-out park committed.
+          recovered = _run_parked_for(chat_id, run_token or "", park_reason)
+      # Only THIS run may settle the chat's live broadcast. A Stop during the
+      # admission await may have handed the chat to a fresh turn; an unfenced
+      # error/done/mark_completed would cut the successor's stream short — the
+      # stale-terminal-write class fenced in _complete_turn (888551497) but
+      # previously unapplied on this path. Promise the scheduled recheck only
+      # for a confirmed park; otherwise nothing will recheck the turn.
+      still_ours = run_gen is None or current_run_generation(chat_id) == run_gen
+      bc = get_broadcast(chat_id) if chat_id else None
+      if bc is not None and still_ours:
+        bc.publish(dict(pause) if recovered else _pause_note(
+          f"This turn could not start because Möbius is short on {park_reason}, "
+          "and its automatic continuation could not be confirmed. Your message "
+          f"is saved; resume it once {park_reason} is available.",
+        ))
+        _publish_done(bc, chat_id, run_token)
+        bc.mark_completed()
+      if chat_id and still_ours:
+        _publish_chat_run_finished(chat_id)
     else:
       # The failure is saved into the transcript, not only broadcast: a live
       # event alone flashes past and reloads as an unanswered message, leaving
@@ -5820,6 +6104,7 @@ async def _run_chat_impl(
   timezone: str | None = None,
   viewport: dict | None = None,
   run_token: str | None = None,
+  owner_turn: bool = False,
 ) -> chat_queue.TerminalDisposition:
   """Inner implementation of run_chat; see wrapper for lifecycle notes.
 
@@ -5883,6 +6168,7 @@ async def _run_chat_impl(
         db=db,
         turn_reads=turn_reads,
         provider=provider,
+        owner_turn=owner_turn,
       )
       tracing.annotate(turn_span, {"mobius.disposition": str(disposition)})
       return disposition
@@ -6038,6 +6324,7 @@ async def _run_chat_impl_with_db(
   db: Session,
   turn_reads: _TurnContextReads,
   provider: BaseProvider,
+  owner_turn: bool = False,
 ) -> chat_queue.TerminalDisposition:
   """Run a turn with a session whose lifetime is owned by the wrapper."""
   log = _get_logger()
@@ -6095,11 +6382,12 @@ async def _run_chat_impl_with_db(
   # A shared project's chats run in the same room (app.project_agent_access).
   room_app = room_role = room_project = None
   if chat_row is not None and chat_row.created_by_app_id is not None:
-    from app.agent_roles import confined_role_for_app, effective_grant, record_run_grant
+    from app.agent_roles import confined_role_for_chat, effective_grant, record_run_grant
     room_app = db.get(models.App, chat_row.created_by_app_id)
-    room_role = confined_role_for_app(room_app)
+    # The chat's own narrower access, if the app started it with one.
+    room_role = confined_role_for_chat(room_app, chat_row)
     # A change of the app's grant stops this run (stop_runs_outside_grant).
-    record_run_grant(chat_id, effective_grant(room_app))
+    record_run_grant(chat_id, effective_grant(room_app, chat_row))
   elif chat_row is not None and chat_row.project_id is not None and run_policy is None:
     from app import project_agent_access
     from app.agent_roles import record_run_grant
@@ -6365,14 +6653,19 @@ async def _run_chat_impl_with_db(
     if typed_reply:
       user_message = f"{typed_reply}\n\n{user_message}"
 
-  goal_brief_refresh = None
+  # What in-turn compaction may summarize away is restored, read fresh, at the
+  # provider's post-compaction boundary (app/compaction_context.py). A
+  # top-level turn may gain a Goal or open requests mid-turn, so it always
+  # carries a refresher; a helper has only its assignment brief to restore.
+  compaction_refresh = None
   if chat_id:
-    from app.goals import compaction_brief_refresh, turn_goal_brief
+    from app.compaction_context import compaction_context_refresh
+    from app.goals import turn_goal_brief
     goal_context = turn_goal_brief(db, chat_id, run_token, delegated=run_policy is not None)
     if goal_context:
       user_message = f"{user_message}\n\n{goal_context}"
     if goal_context or (run_policy is None and run_token):
-      goal_brief_refresh = compaction_brief_refresh(
+      compaction_refresh = compaction_context_refresh(
         chat_id, run_token, delegated=run_policy is not None,
       )
 
@@ -6381,6 +6674,11 @@ async def _run_chat_impl_with_db(
   # last so it leads the message the agent sees; only the agent's copy is
   # touched here, never the persisted/displayed user text.
   time_context = _build_time_context(timezone, turn_reads.last_user_elapsed)
+  # The update record and conflict flag are files (and may ask Git), so the
+  # bounded state block is read off the event loop.
+  update_context = await asyncio.to_thread(_build_platform_update_context)
+  if update_context:
+    user_message = f"{update_context}\n\n{user_message}"
   user_message = f"{time_context}\n\n{user_message}"
 
   bc = get_broadcast(chat_id)
@@ -6420,6 +6718,16 @@ async def _run_chat_impl_with_db(
   from app.browser_access import BrowserLineage, require_live
   run_browser = BrowserLineage.of(run_lineage.browser_grant_id)
   require_live(db, run_browser, owner.id)
+
+  from app import project_guest_chats
+  may_start, room_member = project_guest_chats.turn_author(
+    db, chat_id, confined=room_role is not None,
+  )
+  if not may_start:
+    return await _end_turn_before_start(
+      bc, chat_id, run_token, run_gen, db,
+      error_message="This chat can no longer run: its author no longer works in this project.",
+    )
 
   if run_policy is not None and room_role is None:
     # A shared project's agents run in its room (project_agent_access),
@@ -6530,11 +6838,12 @@ async def _run_chat_impl_with_db(
   app_room = None
   if room_role is not None:
     from app.agent_roles import Room
-    from app.generated_files import chat_folder
+    from app.generated_files import chat_folder, output_dir
     from app.project_agent_access import ProjectRoom
     app_room = (ProjectRoom if room_project is not None else Room).for_run(
       room_role, chat_dir=chat_folder(settings.data_dir, chat_id),
       scratch=scratch,
+      outbox=output_dir(settings.data_dir, chat_id, create=True),
       # A project's room works on the project's folder.
       storage_dir=Path(app_context_env["PROJECT_ROOT"]) if room_project is not None
       else Path(app_context_env.get("APP_STORAGE_DIR")
@@ -6591,6 +6900,8 @@ async def _run_chat_impl_with_db(
   if provider_id == "mobius":
     if not agent_settings["model"] or not provider.declaration["models"]:
       raise ValueError("This Möbius model is unavailable. Refresh models and choose a current model.")
+  elif isinstance(provider, AppModelProvider) and not agent_settings["model"]:
+    raise ValueError("This app model is unavailable. Refresh models and choose a current model.")
 
   # Helpers inherit this admission's resolved selection, not mutable global
   # preferences or another turn using the same provider host.
@@ -6649,6 +6960,7 @@ async def _run_chat_impl_with_db(
       system_prompt = project_agent_access.system_prompt(
         room_role, project_name=room_project.name, room=app_room,
         context=app_context_block, custom=custom_prompt,
+        member=room_member.display_name if room_member is not None else None,
       )
     elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner
@@ -6703,23 +7015,23 @@ async def _run_chat_impl_with_db(
   # only plain values; a registry/decryption failure degrades this turn to the
   # provider's native tools instead of breaking chat.
   try:
+    from app.agent_roles import owner_connection_urls
     from app.connectors import build_turn_plan
-    # A delegated child is an owner-authorized extension of the current agent,
-    # so it inherits the same detached connection snapshot. Other app-attributed
-    # chats (embedded panels and scheduled runs) remain isolated unless their
-    # app has its own grant. When attribution is unknown, fail closed.
-    include_owner_connectors = (
-      run_policy is not None
-      or (
-        not chat_id
-        or (chat_row is not None and chat_row.created_by_app_id is None)
-      )
+    # The owner's chats, and helpers acting for them, get every connection.
+    # An app's chats (embedded panels, bridges, scheduled runs) and their
+    # helpers get only what the app declares and the owner accepted, and none
+    # when the app runs confined or gave the chat narrower access. When
+    # attribution is unknown, fail closed.
+    only_urls = (
+      None if not chat_id
+      else frozenset() if chat_row is None
+      else owner_connection_urls(db, chat_row, run_policy)
     )
+    include_owner_connectors = only_urls != frozenset()
     if not include_owner_connectors:
       reason = (
-        "delegated run policy" if run_policy is not None
-        else "chat attribution unavailable" if chat_row is None
-        else "app-attributed chat"
+        "chat attribution unavailable" if chat_row is None
+        else "app chat without a connection grant"
       )
       log.info(
         "owner MCP connections withheld (%s) chat_id=%s", reason, chat_id,
@@ -6728,6 +7040,8 @@ async def _run_chat_impl_with_db(
       db, include_owner_connectors=include_owner_connectors,
       owner_id=owner.id, owner_epoch=owner.token_epoch,
       browser_grant_id=run_lineage.browser_grant_id,
+      chat_id=chat_id or None,
+      only_urls=only_urls,
     )
   except Exception:
     log.warning(
@@ -6743,9 +7057,16 @@ async def _run_chat_impl_with_db(
     system_prompt = f"{system_prompt}\n\n{startup_context}"
 
   # A trusted delegated task may already have changed state. If it has history
-  # but no resumable provider session, refuse replay for parent review.
+  # but no resumable provider session, refuse replay for parent review, unless
+  # the run ledger proves its history is one turn held at admission before any
+  # provider ran, which makes this continuation the helper's first start.
+  from app.delegations import held_helper_may_start_fresh
   fresh_delegated_session = (
     run_policy is not None and not session_id and len(messages) > 1
+    and not (
+      chat_row is not None
+      and held_helper_may_start_fresh(db, chat_row, run_token)
+    )
   )
   # A close() below detaches chat_row. Precompute the only provider-time value
   # that still reads it (the bounded fallback for a session that cannot be
@@ -6911,6 +7232,7 @@ async def _run_chat_impl_with_db(
     try:
       from app.codex_sdk_runner import run_codex_sdk_turn
 
+      codex_session_id = None if session_retired else session_id
       admitted, user_message, wait_results, dependency_results = await _admit_with_selected_results(
         db, chat_id, run_token or "", run_gen,
         raw_message=raw_user_message, user_message=user_message,
@@ -6919,19 +7241,18 @@ async def _run_chat_impl_with_db(
         wait_results=wait_results, dependency_results=dependency_results,
         has_peer_context_delivery=coordination_message_through is not None,
         activity_results=activity_results,
+        fresh_context=codex_session_id is None,
       )
       if not admitted:
         return await _complete_turn(
           bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,
           provider_id=provider_id, cost_usd=0, close_browser=False,
         )
-      codex_session_id = session_id
       if session_retired:
         log.warning(
           "codex session %s for chat %s is retired; "
           "starting fresh and reseeding from DB transcript", session_id, chat_id,
         )
-        codex_session_id = None
         user_message = with_resumed_context(user_message, resumed_context_fallback)
       runner_result = await run_codex_sdk_turn(
         user_message=user_message,
@@ -6944,7 +7265,10 @@ async def _run_chat_impl_with_db(
         db=db,
         agent_settings=runner_agent_settings,
         system_prompt=system_prompt,
-        resumed_context=resumed_context_fallback,
+        resumed_context=_reseed_context(
+          chat_id, resumed_context_fallback,
+          resumed=codex_session_id is not None and result_context_marker is not None,
+        ),
         fork_from=branch_fork,
         should_abort=lambda: _run_generation_superseded(chat_id, run_gen),
         retire_native_goal=historical_goal_mode,
@@ -6953,8 +7277,9 @@ async def _run_chat_impl_with_db(
         connector_plan=connector_turn_plan,
         coordination_enabled=coordination_tools_enabled,
         helper_host_key=helper_host_key,
-        goal_brief_refresh=goal_brief_refresh,
+        compaction_refresh=compaction_refresh,
         app_room=app_room,
+        owner_turn=owner_turn,
       )
       new_session_id = runner_result.get("session_id")
       err = runner_result.get("error")
@@ -7131,6 +7456,7 @@ async def _run_chat_impl_with_db(
         wait_results=wait_results, dependency_results=dependency_results,
         has_peer_context_delivery=coordination_message_through is not None,
         activity_results=activity_results,
+        fresh_context=claude_session_id is None,
       )
       if not admitted:
         return await _complete_turn(
@@ -7152,7 +7478,7 @@ async def _run_chat_impl_with_db(
           connector_plan=connector_turn_plan,
           helper_host_key=helper_host_key,
           data_dir=settings.data_dir,
-          goal_brief_refresh=goal_brief_refresh,
+          compaction_refresh=compaction_refresh,
           run_generation=run_gen,
         )
       else:
@@ -7171,10 +7497,11 @@ async def _run_chat_impl_with_db(
             connector_plan=connector_turn_plan,
             coordination_enabled=coordination_tools_enabled,
             provider_id=provider_id,
-            goal_brief_refresh=goal_brief_refresh,
+            compaction_refresh=compaction_refresh,
             fork_from=fork_from,
             run_generation=run_gen,
             app_room=app_room,
+            owner_turn=owner_turn,
           )
 
         runner_result = await claude_turn(user_message=user_message, fork_from=branch_fork)
