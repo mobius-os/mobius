@@ -59,10 +59,10 @@ const formatted = [
   'Area grows by $(12/8)^2$, see [the spec](https://example.com/spec).',
 ].join('\n')
 
-test('owner messages use the same formatter as replies', () => {
+test('owner messages use the same Markdown formatting as replies apart from typed spacing', () => {
   const owner = elementAt(render({ role: 'user', id: 'u', content: formatted }), 'md-blocks')
   const reply = elementAt(render({ role: 'assistant', id: 'a', content: formatted }), 'md-blocks')
-  assert.equal(owner, reply)
+  assert.equal(owner.replace(/<div class="md-owner-blank-lines"[^>]*><\/div>/g, ''), reply)
   assert.match(owner, /<strong>Kanban<\/strong>/)
   assert.match(owner, /<ol class="md-list"/)
   assert.match(owner, /class="md-inline-code">--accent</)
@@ -81,12 +81,27 @@ test('a single typed line break stays a line break in owner messages only', () =
   assert.doesNotMatch(reply, /<br\/>/, 'replies keep CommonMark soft-break joining')
 })
 
-test('sent messages keep intentional two- and three-blank-line gaps without changing Markdown', () => {
+test('one blank line stays a full line even with trailing space on the preceding paragraph', () => {
+  const content = 'First paragraph \n\nSecond paragraph'
+  const owner = render({ role: 'user', id: 'u', content })
+  const reply = render({ role: 'assistant', id: 'a', content })
+  assert.match(owner, /First paragraph <\/p><div class="md-owner-blank-lines" aria-hidden="true" style="--md-blank-lines:1"><\/div><p[^>]*>Second paragraph/)
+  assert.doesNotMatch(reply, /md-owner-blank-lines/)
+})
+
+test('a normal paragraph break still groups adjacent images in sent messages', () => {
+  const content = '![One](https://example.com/one.png)\n\n![Two](https://example.com/two.png)'
+  const owner = render({ role: 'user', id: 'u', content })
+  assert.match(owner, /class="md-image-gallery md-image-gallery--2"/)
+  assert.doesNotMatch(owner, /md-owner-blank-lines/)
+})
+
+test('sent messages keep intentional one-, two-, and three-blank-line gaps without changing Markdown', () => {
   const content = 'Start\n\n\n**test**\n\n\n\n_test_\n\nEnd'
   const owner = render({ role: 'user', id: 'u', content })
   const reply = render({ role: 'assistant', id: 'a', content })
   const gaps = [...owner.matchAll(/class="md-owner-blank-lines" aria-hidden="true" style="--md-blank-lines:(\d+)"/g)]
-  assert.deepEqual(gaps.map(match => Number(match[1])), [2, 3])
+  assert.deepEqual(gaps.map(match => Number(match[1])), [2, 3, 1])
   assert.match(owner, /Start<\/p>.*--md-blank-lines:2.*<strong>test<\/strong>.*--md-blank-lines:3.*<em>test<\/em>/)
   assert.doesNotMatch(reply, /md-owner-blank-lines/)
   assert.equal(messageCopyText({ role: 'user', content }), content)

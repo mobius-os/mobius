@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { MemoBlock, MathBlock } from './blocks.jsx'
 import InlineContent from './InlineContent.jsx'
 import { createAppendTokenizer, inlineTokens } from './markdownParser.js'
-import { groupMarkdownImages } from './imageGallery.js'
+import { groupMarkdownImages, paragraphImages } from './imageGallery.js'
 import ImageGallery from './ImageGallery.jsx'
 import AppLinkCard from './AppLinkCard.jsx'
 import { appLinkCardFromParagraph } from './appLinkCard.js'
@@ -20,13 +20,15 @@ export function InlineMarkdown({ text }) {
   return <InlineContent tokens={tokens} />
 }
 
-// A single blank line is ordinary Markdown paragraph spacing. Render longer
-// owner-authored gaps as blocks so they also separate otherwise adjacent images.
+// Render typed blank lines at their full height. A single blank line between
+// image-only paragraphs still joins them into the usual image gallery.
 function ownerBlankLineBlocks(tokens) {
   return tokens.map((token, i) => {
     if (token.type !== 'space' || i === 0 || i === tokens.length - 1) return token
     const blankLines = (token.raw.match(/\n/g)?.length ?? 0) - 1
-    return blankLines > 1 ? { type: 'ownerBlankLines', blankLines } : token
+    if (blankLines < 1) return token
+    if (blankLines === 1 && paragraphImages(tokens[i - 1]) && paragraphImages(tokens[i + 1])) return token
+    return { type: 'ownerBlankLines', blankLines }
   })
 }
 
