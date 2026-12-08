@@ -872,24 +872,19 @@ def runtime_declaration_from_contract(
     }
     if isinstance(value.get("origins"), list):
       origins = list(value["origins"])
-      if capability_id == NETWORK_DIRECT_CAPABILITY and not all(
-        _accepted_direct_origin(origin) for origin in origins
-      ):
-        # A grant stored before one of its sites was refused already reaches no
-        # header (direct_network_origins). Rebuilding drops it the same way
-        # rather than failing every later edit; re-applying restores it.
-        del declaration[capability_id]
-        continue
+      if capability_id == NETWORK_DIRECT_CAPABILITY:
+        # A stored grant whose origin list no longer validates (a refused site,
+        # duplicates, an empty or oversized list) already reaches no header:
+        # direct_network_origins checks the same whole list. Rebuilding drops
+        # it the same way rather than failing every later edit; re-applying
+        # restores it.
+        try:
+          _normalize_direct_origins(capability_id, origins)
+        except ValueError:
+          del declaration[capability_id]
+          continue
       declaration[capability_id]["origins"] = origins
   return declaration
-
-
-def _accepted_direct_origin(origin: Any) -> bool:
-  try:
-    _normalize_direct_origins(NETWORK_DIRECT_CAPABILITY, [origin])
-  except ValueError:
-    return False
-  return True
 
 
 def direct_network_origins(contract: dict[str, Any] | None) -> list[str]:

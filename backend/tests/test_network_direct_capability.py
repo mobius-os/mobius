@@ -205,6 +205,8 @@ def test_answering_the_sites_question_reloads_the_running_frame(client, owner_to
 @pytest.mark.parametrize("stored", [
   ["https://media.example.com", "https://nas.local"],
   ["https://nas.local"],
+  [],
+  ["https://media.example.com", "https://media.example.com"],
 ])
 def test_a_local_app_stored_before_a_site_was_refused_still_edits_without_it(
   client, owner_token, db, stored,
