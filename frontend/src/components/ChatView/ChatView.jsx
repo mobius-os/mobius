@@ -2537,7 +2537,9 @@ export default function ChatView({
         })
         if (externalSignalRef.current.seq !== target.seq) continue
         // A detached window defers the detail read (no snapshot), but the
-        // signal alone still settles a finish for the embedding app.
+        // signal alone still settles a finish for the embedding app. Without
+        // that read a finish cannot be told from a usage-limit pause, so it
+        // reports chat_run_finished either way.
         const running = snapshot === undefined && hasUnloadedNewerRef.current
           ? (delta.finished ? false : undefined)
           : snapshot?.running
@@ -2982,7 +2984,8 @@ export default function ChatView({
       // stable in-progress assistant surface. Subscribe-time replay reconciles
       // into that same row after presentation instead of holding the outgoing
       // chat—and its stale reading cues—through the transport catch-up.
-      setInitialEntryPhase(attachesToStream ? 'stream-catchup' : 'ready')
+      // A detached window defers the stream, so it has no catch-up to await.
+      setInitialEntryPhase(attachesToStream && !hasUnloadedNewerRef.current ? 'stream-catchup' : 'ready')
       setLoading(false)
       setActivationRetrying(false)
       setActivationPhase('ready')
@@ -3744,12 +3747,19 @@ export default function ChatView({
     }
     if (loadingLatestRef.current) return false
     loadingLatestRef.current = true
-    // The latest page supersedes any newer page still on its way.
+    // The latest page supersedes any page still on its way in either
+    // direction: an older page's rows belong above the window it replaces.
     cancelOlderPageWork({
       pageRef: newerPageRef,
       loadingOlderRef: loadingNewer,
       followupRafRef: newerPageFollowupRafRef,
       retryRef: newerHistoryRetryRef,
+    })
+    cancelOlderPageWork({
+      pageRef: olderPageRef,
+      loadingOlderRef: loadingOlder,
+      followupRafRef: paginationFollowupRafRef,
+      retryRef: olderHistoryRetryRef,
     })
     const generation = fetchGenRef.current
     try {

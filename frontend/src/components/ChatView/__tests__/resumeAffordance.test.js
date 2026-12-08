@@ -371,3 +371,14 @@ test('Resume from a window detached from the latest message installs that messag
   assert.ok(sendResume.indexOf('followLatestIncludingUnloaded()') < sendResume.indexOf('sendRecoveryResume('),
     'the latest message is installed before the resume request is sent')
 })
+
+test('Installing the latest page cancels history pages still loading in either direction', () => {
+  const follow = chatView.match(/const followLatestIncludingUnloaded = useCallback\(async[\s\S]*?\n  \]\)/)?.[0] || ''
+  const install = follow.indexOf('applyMessagesToView(latest.messages')
+  for (const pageRef of ['newerPageRef', 'olderPageRef']) {
+    const cancel = follow.indexOf(`cancelOlderPageWork({\n      pageRef: ${pageRef},`)
+    assert.ok(cancel >= 0 && cancel < install,
+      `${pageRef} work is cancelled before the latest page replaces the window, `
+      + 'so no batch of the old window lands on top of the latest messages')
+  }
+})
