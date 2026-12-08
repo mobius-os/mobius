@@ -699,6 +699,16 @@ class LeaveIn(BaseModel):
   repository: str = Field(min_length=3, max_length=201, pattern=REPOSITORY.pattern)
 
 
+def _manifest_url(repository: str, branch: str = "main") -> str:
+  """The root manifest of a shared app, which install reads signed in."""
+  owner, name = repository.split("/", 1)
+  return (
+    "https://raw.githubusercontent.com/"
+    f"{quote(owner, safe='')}/{quote(name, safe='')}/"
+    f"{quote(branch or 'main', safe='')}/mobius.json"
+  )
+
+
 def _invite_projection(invitation: dict[str, Any]) -> dict[str, Any] | None:
   """A Möbius app invitation, or None for any other repository invitation."""
   repository = invitation.get("repository")
@@ -796,14 +806,11 @@ async def accept_private_invite(
       repository_id=repository_id,
       from_login=projected["from"]["login"] or repository.split("/", 1)[0],
       from_avatar_url=projected["from"]["avatar_url"],
+      app_name=projected["app_name"],
     ))
-  owner, name = repository.split("/", 1)
-  manifest_url = (
-    "https://raw.githubusercontent.com/"
-    f"{quote(owner, safe='')}/{quote(name, safe='')}/"
-    f"{quote(default_branch, safe='')}/mobius.json"
-  )
-  return _json({"repository": repository, "manifest_url": manifest_url})
+  return _json({
+    "repository": repository, "manifest_url": _manifest_url(repository, default_branch),
+  })
 
 
 @invites_router.post("/{invite_id}/decline", dependencies=[Depends(reject_cross_site)])
@@ -860,45 +867,169 @@ async def _source_access(github: _GitHub, repository: str) -> str:
   return "ok" if found.status_code == 200 else "removed"
 
 
+def _collaborator_share(repository: Any) -> dict[str, Any] | None:
+  """A private Möbius app repository the owner collaborates on, else None."""
+  if not isinstance(repository, dict) or repository.get("private") is not True:
+    return None
+  described = private_shares.parse_share_description(repository.get("description"))
+  full_name = str(repository.get("full_name") or "")
+  repository_id = repository.get("id")
+  owner = repository.get("owner") if isinstance(repository.get("owner"), dict) else {}
+  login = str(owner.get("login") or full_name.split("/", 1)[0])
+  if (
+    described is None or not REPOSITORY.fullmatch(full_name)
+    or not isinstance(repository_id, int) or repository_id <= 0
+    or not GITHUB_LOGIN.fullmatch(login)
+  ):
+    return None
+  return {
+    "repository": full_name,
+    "repository_id": repository_id,
+    "from_login": login,
+    "from_avatar_url": str(owner.get("avatar_url") or ""),
+    "app_name": described[0],
+    "default_branch": str(repository.get("default_branch") or "main"),
+  }
+
+
+async def _shared_with_owner(github: _GitHub) -> dict[int, dict[str, Any]]:
+  """Private Möbius apps the owner can read as a collaborator, by repository id.
+
+  This includes invitations accepted on github.com (GitHub emails every
+  invitee an Accept link), which never pass through the accept route.
+  """
+  found: dict[int, dict[str, Any]] = {}
+  for repository in await github.pages(
+    "/user/repos", {"affiliation": "collaborator", "visibility": "private"},
+  ):
+    if (share := _collaborator_share(repository)) is not None:
+      found[share["repository_id"]] = share
+  return found
+
+
+def _adopt_shares(shared: dict[int, dict[str, Any]]) -> list[ReceivedRecord]:
+  """Keep a received record for every app shared with the owner, then list them.
+
+  An app accepted on github.com needs one as much as one accepted here: it
+  says who shared the app, and installs and updates of it take only a head
+  that person pushed. A record the owner left stays left, and an existing
+  record keeps its repository name, which installed apps are matched by.
+  """
+  records = private_shares.list_received()
+  by_id = {record.repository_id: record for record in records}
+  for share in shared.values():
+    record = by_id.get(share["repository_id"])
+    if record is None:
+      record = private_shares.new_received(
+        repository=share["repository"],
+        repository_id=share["repository_id"],
+        from_login=share["from_login"],
+        from_avatar_url=share["from_avatar_url"],
+        app_name=share["app_name"],
+      )
+      records.append(record)
+    elif record.left_at or record.app_name:
+      continue
+    else:
+      record.app_name = share["app_name"][:private_shares.DESCRIPTION_MAX_CHARS]
+    private_shares.write_received(record)
+  return records
+
+
 @invites_router.get("/received", dependencies=[Depends(require_account_owner)])
 @_answers_share_errors
 async def list_received_apps(
   db: Session = Depends(get_db),
   _: models.Owner = Depends(store_github_owner),
 ):
-  """Installed apps that came from someone's private share, and whether the
-  owner can still read their source (``ok``), lost it (``removed``), or
-  GitHub could not say (``unknown``)."""
-  token, _state = _private_access_token()
-  records: list[ReceivedRecord] = await asyncio.to_thread(private_shares.list_received)
-  if not records:
-    return _json([])
+  """Apps someone privately shared with the owner, from the owner's own records.
+
+  ``apps`` are the installed ones, and ``pending`` the ones accepted (here or
+  on github.com) but not installed yet, with the manifest to install. Each
+  says whether the owner can still read its source (``ok``), lost it
+  (``removed``, never listed as pending), or GitHub could not say
+  (``unknown``). When GitHub can't be asked at all (not connected, no private
+  access, or not answering), the records still answer with ``unknown`` so the
+  Store keeps telling shared apps apart from public ones.
+  """
   rows = (
     db.query(models.App.id, models.App.manifest_url, models.App.source_identity)
     .filter(models.App.deleted_at.is_(None), models.App.manifest_url.isnot(None))
     .all()
   )
   db.close()  # Release the pooled connection before any GitHub network work.
+  records: list[ReceivedRecord] = await asyncio.to_thread(private_shares.list_received)
+  try:
+    token, _state = _private_access_token()
+  except ShareError:
+    token = None
+  shared: dict[int, dict[str, Any]] = {}
+  access: dict[str, str] = {}
+  if token:
+    async with _session(token) as client:
+      github = _GitHub(client)
+      try:
+        shared = await _shared_with_owner(github)
+      except ShareError as exc:
+        log.info("private shares: GitHub did not list shared apps (%s)", exc.code)
+      else:
+        records = await asyncio.to_thread(_adopt_shares, shared)
+      installed, pending = _received_split(rows, records)
+      # A repository GitHub lists is readable; ask only about the others.
+      access = {record.repository: "ok" for record in records if record.repository_id in shared}
+      unlisted = sorted({
+        record.repository
+        for record in [*(record for _, record in installed), *pending]
+        if record.repository not in access
+      })
+      access.update(zip(unlisted, await asyncio.gather(*(
+        _source_access(github, repository) for repository in unlisted
+      ))))
+  else:
+    installed, pending = _received_split(rows, records)
+  return _json({
+    "apps": [
+      {
+        "app_id": app_id,
+        "repository": record.repository,
+        "from_login": record.from_login,
+        "access": access.get(record.repository, "unknown"),
+      }
+      for app_id, record in sorted(installed, key=lambda item: item[0])
+    ],
+    "pending": [
+      {
+        "repository": record.repository,
+        "repository_id": record.repository_id,
+        "from_login": record.from_login,
+        "from_avatar_url": record.from_avatar_url,
+        "app_name": record.app_name or record.repository.split("/", 1)[1],
+        "accepted_at": record.accepted_at,
+        "manifest_url": _manifest_url(
+          record.repository,
+          shared.get(record.repository_id, {}).get("default_branch", "main"),
+        ),
+        "access": access.get(record.repository, "unknown"),
+      }
+      for record in sorted(pending, key=lambda item: item.accepted_at, reverse=True)
+      if access.get(record.repository, "unknown") != "removed"
+    ],
+  })
+
+
+def _received_split(
+  rows: list[Any], records: list[ReceivedRecord],
+) -> tuple[list[tuple[int, ReceivedRecord]], list[ReceivedRecord]]:
+  """Installed shared apps by app id, and accepted shares not installed or left."""
   installed = [
     (row.id, record) for row in rows
     if (record := private_shares.received_for_source(
       row.manifest_url, row.source_identity, records,
     )) is not None
   ]
-  if not installed:
-    return _json([])
-  async with _session(token) as client:
-    github = _GitHub(client)
-    repositories = sorted({record.repository for _, record in installed})
-    access = dict(zip(repositories, await asyncio.gather(*(
-      _source_access(github, repository) for repository in repositories
-    ))))
-  return _json([
-    {
-      "app_id": app_id,
-      "repository": record.repository,
-      "from_login": record.from_login,
-      "access": access[record.repository],
-    }
-    for app_id, record in sorted(installed, key=lambda item: item[0])
-  ])
+  installed_ids = {record.repository_id for _, record in installed}
+  pending = [
+    record for record in records
+    if not record.left_at and record.repository_id not in installed_ids
+  ]
+  return installed, pending

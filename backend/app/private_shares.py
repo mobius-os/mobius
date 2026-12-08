@@ -279,7 +279,9 @@ def forget_invited(record: ShareRecord, login: str) -> None:
 
 @dataclass
 class ReceivedRecord:
-  """One accepted invitation: which repository, and who shared it."""
+  """One accepted invitation: which repository, who shared it, and the app's
+  name from the repository description (empty in records from before it was
+  kept)."""
 
   repository: str
   repository_id: int
@@ -287,6 +289,7 @@ class ReceivedRecord:
   from_avatar_url: str
   accepted_at: str
   left_at: str = ""
+  app_name: str = ""
 
   def validate(self) -> None:
     if (
@@ -296,6 +299,7 @@ class ReceivedRecord:
       or len(self.from_avatar_url) > 512
       or not 1 <= len(self.accepted_at) <= 64
       or len(self.left_at) > 64
+      or len(self.app_name) > DESCRIPTION_MAX_CHARS
     ):
       raise PrivateShareStateError("The saved shared app is invalid.")
 
@@ -313,6 +317,7 @@ def _decode_received(payload: dict[str, Any]) -> ReceivedRecord:
       from_avatar_url=str(payload.get("from_avatar_url") or ""),
       accepted_at=str(payload["accepted_at"]),
       left_at=str(payload.get("left_at") or ""),
+      app_name=str(payload.get("app_name") or ""),
     )
   except (KeyError, TypeError) as exc:
     raise PrivateShareStateError("The saved shared app is invalid.") from exc
@@ -335,6 +340,7 @@ def write_received(record: ReceivedRecord) -> None:
 
 def new_received(
   *, repository: str, repository_id: int, from_login: str, from_avatar_url: str,
+  app_name: str = "",
 ) -> ReceivedRecord:
   return ReceivedRecord(
     repository=repository,
@@ -342,6 +348,7 @@ def new_received(
     from_login=from_login,
     from_avatar_url=from_avatar_url[:512],
     accepted_at=_now(),
+    app_name=app_name[:DESCRIPTION_MAX_CHARS],
   )
 
 

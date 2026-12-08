@@ -38,6 +38,8 @@ class FakeGitHub:
     self.received: list[dict] = []
     self.readable: set[str] = set()
     self.calls: list[tuple[str, str, dict | None]] = []
+    # Set to a status to have GitHub refuse every request with it.
+    self.failing: int | None = None
     self._next = 100
 
   def _id(self) -> int:
@@ -74,6 +76,17 @@ class FakeGitHub:
     def answer(status: int, payload=None) -> httpx.Response:
       return httpx.Response(status, json=payload) if payload is not None else httpx.Response(status)
 
+    if self.failing:
+      return answer(self.failing, {"message": "GitHub is having a bad day."})
+    if path == "/user/repos" and method == "GET":
+      # Collaborator access only: repositories others own that the owner can read.
+      assert request.url.params.get("affiliation") == "collaborator"
+      page = int(request.url.params.get("page") or 1)
+      return answer(200, [] if page > 1 else [
+        repo for key, repo in self.repos.items()
+        if key in self.readable and repo["owner"]["login"] != self.me["login"]
+        and (request.url.params.get("visibility") != "private" or repo["private"])
+      ])
     if path == "/user":
       return answer(200, self.me)
     if match := re.fullmatch(r"/users/([^/]+)", path):
@@ -587,6 +600,7 @@ def test_accepting_an_invite_returns_the_manifest_to_install(client, auth, githu
   received = private_shares.find_received("sharer/mobius-pocket-list")
   assert received.from_login == "sharer"
   assert received.repository_id == app_repo["id"]
+  assert received.app_name == "Pocket List"
 
 
 def test_declining_and_leaving_reach_github(client, auth, github):
@@ -644,17 +658,140 @@ def test_received_apps_say_whether_access_remains(client, auth, github, db):
   response = client.get("/api/private-invites/received", headers=auth)
 
   assert response.status_code == 200
-  assert response.json() == [
-    {"app_id": rows[0].id, "repository": "sharer/kept-app", "from_login": "sharer", "access": "ok"},
-    {"app_id": rows[1].id, "repository": "sharer/lost-app", "from_login": "sharer", "access": "removed"},
+  assert response.json() == {
+    "apps": [
+      {"app_id": rows[0].id, "repository": "sharer/kept-app", "from_login": "sharer", "access": "ok"},
+      {"app_id": rows[1].id, "repository": "sharer/lost-app", "from_login": "sharer", "access": "removed"},
+    ],
+    "pending": [],
+  }
+  # GitHub's collaborator list already shows the kept app is readable.
+  assert ("GET", "/repos/sharer/kept-app", None) not in github.calls
+
+
+def _installed(db, slug: str, repository: str) -> models.App:
+  row = models.App(
+    name=slug, description="", jsx_source="", source_dir=f"/tmp/{slug}", slug=slug,
+    cross_app_access="none", share_with_apps="none", offline_capable=False,
+    manifest_url=f"https://raw.githubusercontent.com/{repository}/main/mobius.json",
+  )
+  db.add(row)
+  db.commit()
+  return row
+
+
+def test_accepted_apps_not_installed_yet_are_pending_however_they_were_accepted(
+  client, auth, github, db,
+):
+  github.me = {"login": "friend", "id": 8}
+  inviter = {"login": "sharer", "avatar_url": "https://avatars.test/sharer"}
+  # Accepted here, through the Store.
+  here = _shared_repository(github, "sharer/mobius-plants", "Möbius app · Plant Diary: Water reminders.")
+  invitation = github.invite(here, inviter)
+  assert client.post(f"/api/private-invites/{invitation['id']}/accept", headers=auth).status_code == 200
+  # Accepted from GitHub's own invitation email: the Store never saw it.
+  _shared_repository(github, "maya/mobius-trip", "Möbius app · Trip Splitter: Split costs.")
+  github.readable.add("maya/mobius-trip")
+  # Installed, left, and taken away again: none of these is waiting.
+  installed = _shared_repository(github, "sharer/mobius-notes", "Möbius app · Notes")
+  github.readable.add("sharer/mobius-notes")
+  left = _shared_repository(github, "sharer/mobius-left", "Möbius app · Left")
+  gone = _shared_repository(github, "sharer/mobius-gone", "Möbius app · Gone")
+  for repository in (installed, left, gone):
+    record = private_shares.new_received(
+      repository=repository["full_name"], repository_id=repository["id"],
+      from_login="sharer", from_avatar_url="",
+    )
+    if repository is left:
+      record.left_at = "2026-12-07T10:00:00+00:00"
+    private_shares.write_received(record)
+  github.readable.add("sharer/mobius-left")
+  # Someone else's plain private repository is not an app.
+  _shared_repository(github, "maya/diary", "Private notes")
+  github.readable.add("maya/diary")
+  notes = _installed(db, "notes", "sharer/mobius-notes")
+
+  response = client.get("/api/private-invites/received", headers=auth)
+
+  assert response.status_code == 200, response.text
+  body = response.json()
+  assert body["apps"] == [
+    {"app_id": notes.id, "repository": "sharer/mobius-notes", "from_login": "sharer", "access": "ok"},
   ]
+  pending = {entry["repository"]: entry for entry in body["pending"]}
+  assert set(pending) == {"sharer/mobius-plants", "maya/mobius-trip"}
+  assert pending["sharer/mobius-plants"] | {"accepted_at": None} == {
+    "repository": "sharer/mobius-plants",
+    "repository_id": here["id"],
+    "from_login": "sharer",
+    "from_avatar_url": "https://avatars.test/sharer",
+    "app_name": "Plant Diary",
+    "accepted_at": None,
+    "manifest_url": "https://raw.githubusercontent.com/sharer/mobius-plants/main/mobius.json",
+    "access": "ok",
+  }
+  trip = pending["maya/mobius-trip"]
+  assert (trip["from_login"], trip["app_name"], trip["access"]) == ("maya", "Trip Splitter", "ok")
+  assert trip["manifest_url"] == "https://raw.githubusercontent.com/maya/mobius-trip/main/mobius.json"
+  # The GitHub-side accept now has a record, so who shared it is known and
+  # its install takes only a head the sharer pushed.
+  adopted = private_shares.find_received("maya/mobius-trip")
+  assert (adopted.from_login, adopted.app_name, adopted.left_at) == ("maya", "Trip Splitter", "")
+  assert private_shares.find_received("sharer/mobius-left").left_at
+  assert private_shares.find_received("maya/diary") is None
+
+  # Installing it moves it from pending to apps.
+  trip_app = _installed(db, "trip", "maya/mobius-trip")
+  again = client.get("/api/private-invites/received", headers=auth).json()
+  assert [entry["repository"] for entry in again["pending"]] == ["sharer/mobius-plants"]
+  assert {"app_id": trip_app.id, "repository": "maya/mobius-trip", "from_login": "maya", "access": "ok"} in again["apps"]
+
+
+@pytest.mark.parametrize("refusal", ["no_private_access", "disconnected", 401, 502])
+def test_received_apps_answer_from_records_when_github_cannot_be_asked(
+  client, auth, github, db, refusal,
+):
+  github.me = {"login": "friend", "id": 8}
+  kept = _shared_repository(github, "sharer/kept-app", "Möbius app · Kept")
+  waiting = _shared_repository(github, "sharer/waiting-app", "Möbius app · Waiting")
+  for repository in (kept, waiting):
+    private_shares.write_received(private_shares.new_received(
+      repository=repository["full_name"], repository_id=repository["id"],
+      from_login="sharer", from_avatar_url="", app_name=repository["full_name"].split("/")[1],
+    ))
+  github.readable.update({"sharer/kept-app", "sharer/waiting-app"})
+  app = _installed(db, "kept-app", "sharer/kept-app")
+  if refusal == "no_private_access":
+    github.state["scopes"] = ["public_repo"]
+  elif refusal == "disconnected":
+    github.state["token"] = None
+  else:
+    github.failing = refusal
+
+  response = client.get("/api/private-invites/received", headers=auth)
+
+  assert response.status_code == 200, response.text
+  assert response.json() == {
+    "apps": [{"app_id": app.id, "repository": "sharer/kept-app", "from_login": "sharer", "access": "unknown"}],
+    "pending": [{
+      "repository": "sharer/waiting-app",
+      "repository_id": waiting["id"],
+      "from_login": "sharer",
+      "from_avatar_url": "",
+      "app_name": "waiting-app",
+      "accepted_at": private_shares.find_received("sharer/waiting-app").accepted_at,
+      "manifest_url": "https://raw.githubusercontent.com/sharer/waiting-app/main/mobius.json",
+      "access": "unknown",
+    }],
+  }
+  if not isinstance(refusal, int):
+    assert github.calls == []
 
 
 def test_invite_routes_need_private_repository_access(client, auth, github):
   github.state["scopes"] = ["public_repo"]
   for method, path in (
     ("get", "/api/private-invites"),
-    ("get", "/api/private-invites/received"),
     ("post", "/api/private-invites/1/accept"),
     ("post", "/api/private-invites/1/decline"),
   ):
