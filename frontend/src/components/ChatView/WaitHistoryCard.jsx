@@ -3,7 +3,7 @@
 import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import DependencyLink from './DependencyLink.jsx'
 import DependencyFullText from './DependencyFullText.jsx'
-import LifecycleIcon, { LifecycleOutcome } from './LifecycleIcon.jsx'
+import LifecycleIcon from './LifecycleIcon.jsx'
 import { waitHistoryViewModel } from './waitHistory.js'
 
 export default function WaitHistoryCard({ summary, onInternalNav }) {
@@ -51,9 +51,7 @@ export default function WaitHistoryCard({ summary, onInternalNav }) {
     >
       <LifecycleIcon kind="wait" />
       <div className="chat__goal-history-copy">
-        <span className="chat__goal-history-kicker chat__wait-history-kicker">
-          <LifecycleOutcome tone={view.tone} />{view.kicker}
-        </span>
+        <span className="chat__goal-history-kicker">{view.kicker}</span>
         <strong className="chat__goal-history-objective">{view.condition}</strong>
         {view.metadata && (
           <span className="chat__goal-history-meta">{view.metadata}</span>
