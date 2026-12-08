@@ -10,13 +10,13 @@ import sys
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
 import jwt
 
-from app import app_cron, app_jobs, models
+from app import app_cron, app_jobs, models, resource_pressure
 from app.config import get_settings
 
 
@@ -241,6 +241,43 @@ def test_wall_clock_tick_that_is_not_due_stops_before_job_launch(
   )
 
   assert runner.run() == 0
+
+
+def test_not_due_wall_clock_gate_loads_no_app_runtime_modules(tmp_path):
+  """Four gates run every minute; saying "not due" must not import FastAPI."""
+  data_dir = tmp_path / "data"
+  job = data_dir / "apps" / "memory" / "fetch.sh"
+  job.parent.mkdir(parents=True)
+  job.write_text("#!/bin/sh\ntouch ran\n")
+  # Twelve hours from now is never inside the 6-hour catch-up window.
+  hour = (datetime.now(timezone.utc).hour + 12) % 24
+  heavy = [
+    "fastapi", "app.app_python_env", "app.process_groups",
+    "app.resource_pressure", "app.manifest_contract",
+  ]
+  probe = (
+    "import json, runpy, sys\n"
+    "script, *sys.argv = sys.argv[1:]\n"
+    "sys.argv.insert(0, script)\n"
+    "try:\n"
+    "  runpy.run_path(script, run_name='__main__')\n"
+    "except SystemExit as stop:\n"
+    "  code = stop.code\n"
+    f"print(json.dumps([code, [m for m in {heavy!r} if m in sys.modules]]))\n"
+  )
+  script = Path(__file__).resolve().parent.parent / "scripts" / "app-job-runner.py"
+
+  result = subprocess.run(
+    [
+      sys.executable, "-c", probe, str(script), "--scheduled",
+      "--wall-clock", "UTC", f"0 {hour} * * *", "57", str(job),
+    ],
+    env={**os.environ, "DATA_DIR": str(data_dir)},
+    capture_output=True, text=True, timeout=60,
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert json.loads(result.stdout.splitlines()[-1]) == [0, []]
 
 
 def test_wrapper_skips_an_overlapping_job_for_the_same_app(
@@ -892,8 +929,10 @@ def test_jobs_wait_while_storage_is_critical(tmp_path, monkeypatch):
   monkeypatch.setattr(runner, "_app_is_live", lambda app_id, token=None: True)
   monkeypatch.setattr(runner.os, "getsid", lambda _pid: os.getpid())
   checked = []
+  # The runner imports it only once a job is really starting.
   monkeypatch.setattr(
-    runner, "disk_is_critical", lambda path: checked.append(path) or True,
+    resource_pressure, "disk_is_critical",
+    lambda path: checked.append(path) or True,
   )
   monkeypatch.setattr(
     runner, "_job_context",

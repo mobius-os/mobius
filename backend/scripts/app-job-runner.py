@@ -21,13 +21,10 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 _BACKEND_DIR = _SCRIPT_DIR.parent
 if str(_BACKEND_DIR) not in sys.path:
   sys.path.insert(0, str(_BACKEND_DIR))
-from app import app_python_env, cron_tz
-from app.process_groups import RUN_MARKER_ENV, run_marker
-from app.resource_pressure import disk_is_critical
-from app.manifest_contract import (
-  ManifestContractError,
-  job_interpreter,
-)
+# The every-minute wall-clock gate answers "not due" for most invocations, so
+# only the stdlib-only schedule module loads up front. The app modules that pull
+# in FastAPI load once a job really runs (see _execute_job and _job_command).
+from app import cron_tz
 
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -324,6 +321,8 @@ def _job_command(job: Path, app_id: int, python_env: Path | None) -> list[str]:
   filename, executable bit, or historical Bash convention. A Python shebang in
   an app that declares a Python lock runs with that app's own environment.
   """
+  from app import app_python_env
+  from app.manifest_contract import job_interpreter
   with job.open("rb") as script:
     interpreter = job_interpreter(script.read(257))
   interpreter = app_python_env.job_command_interpreter(interpreter, python_env)
@@ -354,6 +353,10 @@ def _execute_job(
   run_lock_fd: int,
 ) -> int:
   """Execute one already-validated job."""
+  from app import app_python_env
+  from app.manifest_contract import ManifestContractError
+  from app.process_groups import RUN_MARKER_ENV, run_marker
+  from app.resource_pressure import disk_is_critical
   # API launches already create a session; cron launches do not.
   try:
     if os.getsid(0) != os.getpid():
