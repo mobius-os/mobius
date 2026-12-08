@@ -73,11 +73,23 @@ def test_every_production_run_chat_admission_uses_retained_owner():
   import ast
   from pathlib import Path
   root = Path(__file__).parents[1] / 'app'
-  owners = (
+  owners = {
     ('chat_start.py', 'start_programmatic_chat_turn'),
     ('chat.py', '_schedule_continuation'),
     ('routes/chats_stream.py', '_send_message_locked'),
-  )
+  }
+  # Every run_chat( call in the app sits in exactly one of these functions.
+  callers = set()
+  for source in root.rglob('*.py'):
+    tree = ast.parse(source.read_text())
+    for function in ast.walk(tree):
+      if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == 'run_chat'
+        for node in ast.walk(function)
+      ):
+        callers.add((source.relative_to(root).as_posix(), function.name))
+  assert callers == owners
   for path, function in owners:
     tree = ast.parse((root / path).read_text())
     body = next(node for node in ast.walk(tree)

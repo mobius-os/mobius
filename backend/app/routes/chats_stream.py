@@ -2090,7 +2090,7 @@ async def _send_message_locked(
       new_msg, len(chat.pending_messages), chat.pending_revision,
     )
 
-  # From here until create_task, any exception must discard the
+  # From here until spawn_chat_turn, any exception must discard the
   # starting guard — otherwise the chat_id stays in the set forever and
   # the chat is stuck "starting" until process restart.  run_chat's
   # outer finally only fires after the task is scheduled.

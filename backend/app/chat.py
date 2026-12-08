@@ -3737,7 +3737,6 @@ def _schedule_continuation(
   """
   log = _get_logger()
   bc = None
-  coro = None
   persisted_run_token = next_user.get("_run_token")
   if isinstance(persisted_run_token, str) and persisted_run_token:
     run_token = persisted_run_token
@@ -3749,10 +3748,8 @@ def _schedule_continuation(
     # here would leak _starting until process restart.
     next_gen = bump_run_generation(chat_id)
     bc = create_broadcast(chat_id)  # registered in global registry
-    # Build the coroutine BEFORE create_task so the except block can
-    # .close() it if scheduling raises — otherwise Python warns
-    # "coroutine was never awaited" and leaks the un-driven coroutine.
-    coro = run_chat(
+    # spawn_chat_turn owns the coroutine, closing it if scheduling raises.
+    spawn_chat_turn(run_chat(
       messages,
       chat_id=chat_id,
       session_id=session_id,
@@ -3762,10 +3759,7 @@ def _schedule_continuation(
       timezone=next_user.get("timezone"),
       viewport=next_user.get("viewport"),
       run_token=run_token,
-    )
-    spawn_chat_turn(coro, chat_id=chat_id)
-    # Task owns the coroutine now — don't close it in the except.
-    coro = None
+    ), chat_id=chat_id)
     try:
       from app.chat_waits import claim_scheduled_wait_result
 
@@ -3785,9 +3779,6 @@ def _schedule_continuation(
     log.exception(
       "continuation scheduling failed chat_id=%s: %s", chat_id, exc,
     )
-    # Close the orphan coroutine to silence the unawaited-coro warning.
-    if coro is not None:
-      coro.close()
     discard_starting(chat_id)
     # LEAVE the durable run marker SET. Both call-sites (the turn-end
     # drain in _complete_turn, the stale-pending drain in chats_stream)
