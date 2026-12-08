@@ -1932,6 +1932,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0118_claim_work_report",
     "0120_seed_historical_session_links",
     "0121_chat_unsnapshotted_prompt_index",
+    "0122_chat_run_lifecycle_snapshot_index",
   ]
   assert second == first
 
