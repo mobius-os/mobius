@@ -328,12 +328,10 @@ def test_a_guest_and_work_it_started_never_reach_the_owners_location(client, aut
   for who, headers in bearers.items():
     for method, path, body in _LOCATION_REQUESTS:
       response = client.request(method, path, headers=headers, json=body)
-      if who == "guest_app" and method in ("POST", "PUT", "DELETE"):
-        # An app never writes location; the owner-only gate refuses it first.
-        assert response.status_code == 403, (who, method, path, response.text)
-        continue
       assert response.status_code == 403, (who, method, path, response.text)
-      assert response.json()["detail"] == deps.LOCATION_OWNER_ONLY, (who, method, path)
+      # An app never writes location; the owner-only gate refuses it first.
+      if not (who == "guest_app" and method in ("POST", "PUT", "DELETE")):
+        assert response.json()["detail"] == deps.LOCATION_OWNER_ONLY, (who, method, path)
   # Nothing was injected, erased or spoofed, and the owner still sees it all.
   db.expire_all()
   assert [p.device_timestamp_ms for p in db.query(models.LocationPosition)] == [1_700_000_000_000]
@@ -343,7 +341,6 @@ def test_a_guest_and_work_it_started_never_reach_the_owners_location(client, aut
   granted = _app_headers(client, auth, history_read=True)
   assert client.get("/api/location/positions", headers=granted).json()["count"] == 1
   assert client.get("/api/location/tracking", headers=granted).status_code == 200
-
 
 
 def test_full_access_never_lends_a_guest_the_owners_location(client, auth, db, monkeypatch):
