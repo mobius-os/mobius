@@ -2204,8 +2204,8 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
         "state": previous.get("state", "reviewing"), "independent_reviews": receipts})
       moved = {} if moved_to is None else {"base_moved": (
         f"Recorded for head {target['head_sha']} against base {target['base_sha']} only. The target branch "
-        f"has since moved to {moved_to}, so this verdict cannot authorize a merge. The owning review starts "
-        "a fresh independent reviewer for the new base, which receives this verdict as context.")}
+        f"has since moved to {moved_to}, so this verdict cannot authorize a merge of the new base; that "
+        "needs a fresh independent review against it.")}
       return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row), **moved}
 
 
