@@ -231,3 +231,42 @@ test('a failed other-provider choice is released once the chat has replies on it
     assert.match(selectedModel(f.view.container), /Claude New/)
   } finally { f.finish() }
 })
+
+test('a failed effort pick on a failed other-provider choice is released with it', async () => {
+  const f = setup([500, 500, 200], { hasTurns: false })
+  try {
+    f.pick('Codex New')
+    await settle()
+    const other = f.view.container.querySelectorAll('button')
+      .find(node => node.getAttribute('role') === 'radio' && node.getAttribute('aria-checked') !== 'true')
+    assert.ok(other, 'an unselected effort step')
+    click(other)
+    await settle()
+    assert.deepEqual(f.requests.map(request => request.kind), ['PATCH', 'PATCH'])
+    assert.equal(f.requests[1].body.provider, 'codex')
+    assert.equal(f.requests[1].body.agent_settings_json.model, 'codex-new')
+    f.reply()
+    await settle()
+    assert.match(selectedModel(f.view.container), /Claude Old/)
+    assert.equal(f.view.container.querySelector('[role="alert"]'), null)
+    f.pick('Claude New')
+    await settle()
+    assert.equal(getProviderSwitchState(f.chatId)?.request ?? null, null)
+    assert.deepEqual(f.requests.map(request => request.kind), ['PATCH', 'PATCH', 'PATCH'])
+  } finally { f.finish() }
+})
+
+test('cancelling a staged switch keeps a held failed choice and its error', async () => {
+  const f = setup([500])
+  try {
+    f.pick('Claude New')
+    await settle()
+    f.pick('Codex New')
+    await settle()
+    click(button(f.view.container, 'Cancel'))
+    await settle()
+    assert.match(selectedModel(f.view.container), /Claude New/)
+    assert.match(f.view.container.querySelector('[role="alert"]').textContent, /Could not save/)
+    assert.deepEqual(f.requests.map(request => request.kind), ['PATCH'])
+  } finally { f.finish() }
+})

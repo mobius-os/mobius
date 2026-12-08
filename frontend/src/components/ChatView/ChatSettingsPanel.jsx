@@ -156,9 +156,15 @@ export default function ChatSettingsPanel({
   providerUsage = null,
 }) {
   const [saving, setSaving] = useState(false)
-  // The chat and provider of a failed picker save still offered for Retry.
+  // The chat, provider and error of a failed picker save still offered for Retry.
   const [failedSave, setFailedSave] = useState(null)
   const [localError, setLocalError] = useState('')
+  // A failed choice of another provider can only be saved by a plain write
+  // until the chat has replies; after that the only way there is a handoff.
+  // Stop holding it then, so the picker shows the chat's real settings again.
+  const failedSaveStale = failedSave?.chatId === chatId && hasAssistantTurns
+    && !!failedSave.provider && failedSave.provider !== (provider || 'claude')
+  const holdingFailedSave = failedSave?.chatId === chatId && !failedSaveStale
   const pendingSwitchPreviousRef = useRef(null)
   // Synchronous guard for the atomic handoff. Routine picker writes use
   // the serialized tail and deliberately remain available while saving.
@@ -169,7 +175,9 @@ export default function ChatSettingsPanel({
     provider || 'claude',
   )
   const compacting = providerSwitchState?.status === 'switching'
+  // A held failed choice keeps its error visible beside it.
   const error = providerSwitchState?.error || localError
+    || (holdingFailedSave ? failedSave.error : '')
 
   // Wait for registry, preferences, and provider availability before exposing
   // rows. The registry deliberately contains fallback models for disconnected
@@ -225,18 +233,11 @@ export default function ChatSettingsPanel({
       if (settings?.effort !== undefined) setDraftEffort(settings.effort)
       if (settings?.effort_by_provider) setDraftEffortByProvider(settings.effort_by_provider)
       if (outcome.draft.provider) setDraftProvider(outcome.draft.provider)
-      setFailedSave({ chatId, provider: outcome.draft.provider })
+      setFailedSave({ chatId, provider: outcome.draft.provider, error: outcome.error })
       setLocalError(outcome.error)
     })
     return () => { mounted = false }
   }, [chatId, settingsSaveTailRef])
-
-  // A failed choice of another provider can only be saved by a plain write
-  // until the chat has replies; after that the only way there is a handoff.
-  // Stop holding it then, so the picker shows the chat's real settings again.
-  const failedSaveStale = failedSave?.chatId === chatId && hasAssistantTurns
-    && !!failedSave.provider && failedSave.provider !== (provider || 'claude')
-  const holdingFailedSave = failedSave?.chatId === chatId && !failedSaveStale
 
   useEffect(() => {
     if (!failedSaveStale) return
@@ -312,7 +313,7 @@ export default function ChatSettingsPanel({
     operation.then(outcome => {
       if (settingsSaveTailRef.current !== operation) return
       setLocalError(outcome.error)
-      setFailedSave(outcome.ok ? null : { chatId, provider: body.provider })
+      setFailedSave(outcome.ok ? null : { chatId, provider: body.provider, error: outcome.error })
       setSaving(false)
     })
     return operation
@@ -406,6 +407,8 @@ export default function ChatSettingsPanel({
     setDraftEffort(value)
     setDraftEffortByProvider(nextMap)
     patchChat({
+      // With the drafted model goes its provider, as a model pick sends it.
+      ...(draftModel ? { provider: draftProvider } : {}),
       agent_settings_json: {
         ...(draftModel ? { model: draftModel } : {}),
         effort: value,
