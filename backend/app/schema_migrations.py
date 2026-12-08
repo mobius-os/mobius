@@ -7665,6 +7665,23 @@ def _add_chat_unsnapshotted_prompt_index(eng) -> None:
     ))
 
 
+def _add_received_invite_remote_project(eng) -> None:
+  """A received invitation says whether its project is opened from the
+  inviting Möbius with nothing copied. Older rows: false."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "received_project_invites" not in set(inspector.get_table_names()):
+    return
+  have = {c["name"] for c in inspector.get_columns("received_project_invites")}
+  if "remote_project" not in have:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE received_project_invites "
+        "ADD COLUMN remote_project BOOLEAN NOT NULL DEFAULT 0"
+      ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7807,6 +7824,7 @@ _SCHEMA_MIGRATIONS = (
   ("0118_claim_work_report", _add_claim_work_report),
   ("0120_seed_historical_session_links", _seed_historical_session_links),
   ("0121_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
+  ("0122_received_invite_remote_project", _add_received_invite_remote_project),
 )
 
 

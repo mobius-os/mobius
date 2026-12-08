@@ -128,6 +128,7 @@ project_handle_invites_router = _load("project_handle_invites")
 project_clashes_router = _load("project_clashes")
 project_agent_router = _load("project_agent")
 live_copy_source_router = _load("live_copy_source")
+project_member_access_router = _load("project_member_access")
 project_change_stream_router = _load("project_change_stream")
 project_guest_chats_router = _load("project_guest_chats")
 live_copies_router = _load("live_copies")
@@ -208,6 +209,7 @@ __all__ = [
   "project_clashes_router",
   "project_agent_router",
   "live_copy_source_router",
+  "project_member_access_router",
   "project_change_stream_router",
   "project_guest_chats_router",
   "live_copies_router",
