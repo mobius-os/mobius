@@ -27,6 +27,10 @@ now. This is judgment, not a keyword trigger. Recheck after owner choices,
 implementation approval, or expanded scope.
 
 Use the first-class `promote_goal(objective: "...", tasks: [...])` tool.
+Promote before spawning helpers for this Goal, and pass `plan_task` when spawning.
+Helpers spawned in the promoting turn attach automatically. To bring a live
+helper from an earlier turn under the Goal, set `helper` to its name or helper_id
+on the owning task in `promote_goal` or `update_goal` tasks.
 Use the script only when the tool is absent. A refusal is an answer; do not
 retry it through the script:
 

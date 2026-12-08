@@ -126,6 +126,39 @@ test('navigation/unmount preserves completed drafts but discards orphaned late s
   assert.ok(!calls.some(call => call.url.includes('draft.txt')))
 })
 
+for (const stage of ['limit', 'post']) {
+  test(`private image unmount during ${stage} revokes preview once and discards no more than one upload`, async t => {
+    let resolveLimit
+    let resolvePost
+    const deletes = []
+    const revoked = []
+    t.mock.method(URL, 'createObjectURL', () => 'blob:private-preview')
+    t.mock.method(URL, 'revokeObjectURL', url => revoked.push(url))
+    t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+      if (url.endsWith('/upload-limits')) return stage === 'limit'
+        ? new Promise(resolve => { resolveLimit = resolve })
+        : Promise.resolve({ ok: true, json: async () => ({ max_bytes: 50 * 1024 * 1024 }) })
+      if (options.method === 'POST') return new Promise(resolve => { resolvePost = resolve })
+      if (options.method === 'DELETE') deletes.push(url)
+      return Promise.resolve({ ok: true })
+    })
+    const hook = renderHook(() => useFileUpload({ chatId: 'chat' }))
+    const pending = hook.result.current.addFiles([new File(['abc'], 'shot.png', { type: 'image/png' })])
+    await tick()
+    hook.unmount()
+    assert.deepEqual(revoked, ['blob:private-preview'], 'owner boundary frees the private preview')
+    if (stage === 'limit') {
+      resolveLimit({ ok: true, json: async () => ({ max_bytes: 50 * 1024 * 1024 }) })
+    } else {
+      resolvePost({ ok: true, json: async () => [record('server-shot.png')] })
+    }
+    await pending
+    assert.deepEqual(revoked, ['blob:private-preview'], 'late settlement never revokes twice')
+    assert.equal(deletes.length, stage === 'post' ? 1 : 0)
+    if (stage === 'post') assert.match(deletes[0], /server-shot\.png$/)
+  })
+}
+
 test('server metadata replaces browser guesses', async t => {
   const { hook, calls } = setup(t)
   const pending = hook.result.current.addFiles([uploadedFile()])
@@ -174,5 +207,36 @@ test('discard never deletes by the local name of a failed upload', t => {
   ])
   hook.result.current.discardFiles()
   assert.deepEqual(calls.map(call => call.url.split('/').pop()), ['done.txt'])
+  hook.unmount()
+})
+
+test('files restored from a saved draft become removable chips, one at a time', t => {
+  const { hook } = setup(t)
+  // Saved drafts keep file metadata only; restoring must not leave chips
+  // that share an undefined id, or removing one would remove them all.
+  hook.result.current.restoreFiles([record('a.txt'), record('b.txt')])
+  const [a, b] = hook.result.current.files
+  assert.ok(a.id && b.id && a.id !== b.id)
+  hook.result.current.removeFile(a.id)
+  assert.deepEqual(hook.result.current.files.map(file => file.name), ['b.txt'])
+  hook.unmount()
+})
+
+test('restoring a draft lets go of the chips it drops: previews freed, late uploads discarded', async t => {
+  const { hook, calls } = setup(t)
+  const revoked = []
+  t.mock.method(URL, 'createObjectURL', () => 'blob:preview')
+  t.mock.method(URL, 'revokeObjectURL', url => revoked.push(url))
+  const pending = hook.result.current.addFiles([new File(['abc'], 'shot.png', { type: 'image/png' })])
+  await tick()
+  hook.result.current.restoreFiles([record('saved.txt')])
+  assert.deepEqual(revoked, ['blob:preview'])
+  assert.deepEqual(hook.result.current.files.map(file => file.name), ['saved.txt'])
+  // The dropped upload finishes after all: it is deleted, not shown.
+  calls.find(call => call.options.method === 'POST')
+    .resolve({ ok: true, json: async () => [record('shot.png')] })
+  await pending
+  assert.ok(calls.some(call => call.options.method === 'DELETE' && call.url.endsWith('/uploads/shot.png')))
+  assert.deepEqual(hook.result.current.files.map(file => file.name), ['saved.txt'])
   hook.unmount()
 })

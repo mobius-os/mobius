@@ -1,7 +1,11 @@
 /* Drawer Apps card: every installed app as one row of icons that expands to show them all. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ChevronDown, Grid } from '@openai/apps-sdk-ui/components/Icon'
+import { Grid } from '@openai/apps-sdk-ui/components/Icon'
 import AppIcon from '../AppIcon.jsx'
+import {
+  ICON_STRIP_GAP as GAP, ICON_STRIP_TILE as TILE,
+  IconStripToggle, useIconStripTooltip,
+} from '../ui/IconStrip.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import { drawerNameMaxLength } from './drawerRename.js'
@@ -11,9 +15,6 @@ import { dpx } from '../../lib/desktopDensity.js'
 
 const STORAGE_KEY = 'mobius.drawer.appsExpanded'
 const ORDER_KEY = 'mobius.drawer.appsOrder'
-const TILE = 48
-// Minimum grid gap, and fixed spacing in the collapsed strip.
-const GAP = 8
 
 function readOrder() {
   try {
@@ -83,7 +84,7 @@ function DrawerAppTile({
     <button
       ref={buttonRef}
       type="button"
-      className={`drawer__apps-card-tile${active ? ' drawer__apps-card-tile--active' : ''}`}
+      className={`icon-strip__tile${active ? ' icon-strip__tile--active' : ''}`}
       aria-label={appTileLabel(name, { needsYou, fresh, building })}
       aria-current={active ? 'page' : undefined}
       data-drag-key={`app:${app.id}`}
@@ -105,7 +106,7 @@ function DrawerAppTile({
       onContextMenu={openItemMenu}
       onKeyDown={openMenuFromKey}
     >
-      <AppIcon item={app} label={name} className="drawer__apps-card-icon" />
+      <AppIcon item={app} label={name} className="icon-strip__icon" />
       {needsYou && <span className="drawer__apps-card-dot drawer__apps-card-dot--needs" aria-hidden="true" />}
       {!needsYou && fresh && <span className="drawer__apps-card-dot drawer__apps-card-dot--new" aria-hidden="true" />}
       {building && <span className="drawer__apps-card-dot drawer__apps-card-dot--building" aria-hidden="true" />}
@@ -170,34 +171,8 @@ export default function DrawerAppsStrip({
     setEdges(current => (current.start === start && current.end === end ? current : { start, end }))
   }, [])
   const hasApps = apps.length > 0
-  // App name label: positioned in the section from the icon's rectangle and
-  // nudged to stay inside the sidebar.
   const sectionRef = useRef(null)
-  const tipRef = useRef(null)
-  const [tip, setTip] = useState(null)
-  function showTip(target, name) {
-    // Layout units (offset*), not screen rectangles: the drawer can be scaled,
-    // and screen pixels would skew the label off-centre. The icon's list item
-    // is positioned relative to this section; subtract the row's scroll.
-    const item = target.closest('li')
-    const row = rowRef.current
-    if (!item || !row) return
-    setTip({
-      name,
-      center: item.offsetLeft - row.scrollLeft + item.offsetWidth / 2,
-      top: item.offsetTop - row.scrollTop - 6,
-    })
-  }
-  const hideTip = useCallback(() => setTip(null), [])
-  useLayoutEffect(() => {
-    const el = tipRef.current
-    const section = sectionRef.current
-    if (!el || !section || !tip) return
-    const width = el.offsetWidth
-    const max = section.clientWidth - width
-    el.style.left = `${Math.max(0, Math.min(max, tip.center - width / 2))}px`
-    el.style.top = `${tip.top - el.offsetHeight}px`
-  }, [tip])
+  const { showTip, hideTip, tooltip } = useIconStripTooltip(sectionRef, rowRef)
 
   // Finger drag for the collapsed row. iOS Safari will not natively pan a
   // sideways scroller inside the drawer (whose own touch handling reserves
@@ -389,8 +364,8 @@ export default function DrawerAppsStrip({
 
   return (
     <section ref={sectionRef} className="drawer__apps-card" aria-labelledby="drawer-apps-label">
-      <div className="drawer__apps-card-header">
-        <h2 id="drawer-apps-label" className="drawer__apps-card-title">
+      <div className="icon-strip__header">
+        <h2 id="drawer-apps-label" className="icon-strip__title">
           {/* The heading is the sidebar's way into the full Apps screen
               (search, every installed app, install and share). */}
           <button
@@ -401,30 +376,20 @@ export default function DrawerAppsStrip({
             aria-label={`Apps, ${apps.length} installed. Open all apps`}
             onClick={onOpenAll}
           >
-            <Grid className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
-            Apps <span className="drawer__apps-card-count">{apps.length}</span>
+            <Grid className="icon-strip__title-icon" width={16} height={16} aria-hidden="true" />
+            Apps <span className="icon-strip__count">{apps.length}</span>
           </button>
         </h2>
         {apps.length > perRow && (
-          <button
-            type="button"
-            className="drawer__apps-card-toggle"
-            aria-expanded={expanded}
-            onClick={() => setExpanded(value => !value)}
-          >
-            {expanded ? 'Show less' : 'Show all'}
-            <ChevronDown
-              className={`drawer__apps-card-chevron${expanded ? ' drawer__apps-card-chevron--open' : ''}`}
-              width={14}
-              height={14}
-              aria-hidden="true"
-            />
-          </button>
+          <IconStripToggle
+            expanded={expanded}
+            onToggle={() => setExpanded(value => !value)}
+          />
         )}
       </div>
       {renamingApp && (
         <div key={renamingApp.id} className="drawer__apps-card-rename">
-          <AppIcon item={renamingApp} label={renamingApp.name || 'App'} className="drawer__apps-card-icon" />
+          <AppIcon item={renamingApp} label={renamingApp.name || 'App'} className="icon-strip__icon" />
           <InlineRenameInput
             className="drawer__rename-input"
             initialValue={renamingApp.name || ''}
@@ -438,10 +403,10 @@ export default function DrawerAppsStrip({
       {apps.length > 0 && <ul
         ref={rowRef}
         className={[
-          'drawer__apps-card-grid',
-          expanded ? 'drawer__apps-card-grid--expanded' : 'drawer__apps-card-grid--row',
-          !expanded && edges.start ? 'drawer__apps-card-grid--fade-start' : '',
-          !expanded && edges.end ? 'drawer__apps-card-grid--fade-end' : '',
+          'icon-strip__grid',
+          expanded ? 'icon-strip__grid--expanded' : 'icon-strip__grid--row',
+          !expanded && edges.start ? 'icon-strip__grid--fade-start' : '',
+          !expanded && edges.end ? 'icon-strip__grid--fade-end' : '',
         ].filter(Boolean).join(' ')}
         style={!expanded && rowWidth ? { width: `${rowWidth}px` } : undefined}
         onScroll={expanded ? undefined : () => { hideTip(); updateEdges() }}
@@ -468,9 +433,7 @@ export default function DrawerAppsStrip({
           </li>
         ))}
       </ul>}
-      {tip && (
-        <div ref={tipRef} className="drawer__apps-tip" role="tooltip">{tip.name}</div>
-      )}
+      {tooltip}
     </section>
   )
 }

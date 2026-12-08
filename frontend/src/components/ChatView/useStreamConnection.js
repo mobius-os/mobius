@@ -1773,6 +1773,7 @@ export default function useStreamConnection(chatId, {
       hidden = false,
       queueOnly = false,
       deferDelivery = false,
+      stagedFiles,
       forceSteer = false,
       directSteer = false,
       cid = undefined,
@@ -1873,7 +1874,7 @@ export default function useStreamConnection(chatId, {
       // the backend returns its idempotent duplicate result instead of starting
       // another turn. Steers target one live turn and are never replayable.
       outboxCid = (cid && !forceSteer && !directSteer) ? cid : null
-      const deferToOutbox = deferDelivery || !getDeliveryReadySnapshot()
+      const deferToOutbox = deferDelivery || stagedFiles?.length > 0 || !getDeliveryReadySnapshot()
       // This send will POST its own intent, so own the cid BEFORE it becomes
       // visible in the outbox. Otherwise the shell drain can list it between
       // enqueue and our claim and dispatch the same cid alongside us. A
@@ -1885,6 +1886,7 @@ export default function useStreamConnection(chatId, {
           cid: outboxCid,
           type: answers ? 'answer' : 'message',
           body,
+          files: stagedFiles,
           principalKey: outboxPrincipalKey(getToken()),
           locallyQueued: deferToOutbox,
         })

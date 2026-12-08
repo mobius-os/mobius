@@ -107,16 +107,19 @@ reason to hide or skip validation. Inside Möbius:
   scratch lives on the container's own disk, which Railway's Free and Trial
   plans cap at about 1 GB (exceeding it redeploys the service): on those
   plans run only focused tests, never a full suite or coverage;
-- keep resources bounded: the container shares one cgroup quota — about 4
-  CPUs, 1000 process ids, and one ~4 GB memory limit, whatever `nproc`
-  reports — with every running chat and helper, so aggregate concurrency
-  counts, not just one process's memory. Build the shell only through
-  `npm run build` (it caps the heap
-  and takes the build lock); never call `vite` directly. Frontend tests run one
-  worker by default (`MOBIUS_TEST_CONCURRENCY`; most workers need about 100 MB,
-  component-rendering workers reach about 900 MB, so three nearly fill a
-  4 GB container); raise it to at most 2, only when no other chat is running,
-  and never run test suites in parallel. A component test that
+- keep resources bounded: every running chat and helper shares one cgroup's
+  CPU, process-id and memory limits, which vary by install whatever `nproc`
+  reports, so aggregate concurrency counts, not just one process's memory.
+  Build the shell only through `npm run build` (it caps the heap and takes the
+  build lock); never call `vite` directly. Run focused tests first; a full or
+  multi-worker suite is fine whenever the runner admits it. `wt-pytest.sh` and
+  `wt-npm.sh` measure the free memory, keep a reserve for the owner, choose the
+  worker count themselves (`-n auto` or `-n N` is capped, not passed through)
+  and run one heavy suite at a time across all chats, so never set
+  `-n`, `MOBIUS_TEST_CONCURRENCY` or `MOBIUS_TEST_WORKERS` to push past them.
+  A refusal (exit 75), `Terminated`, `node down` or an OOM kill means stop and
+  report, not retry harder; never detach a run with `nohup` or `setsid` to
+  outlive a stop. A component test that
   renders through Vite creates its server with `createSsrRenderServer` from
   `frontend/src/lib/__tests__/ssrRenderServer.mjs`, never with `createServer`
   directly;

@@ -664,7 +664,9 @@ def test_connector_routes_keep_keys_out_of_responses(
     "id", "generation", "name", "url", "enabled", "has_auth",
     "tools", "tool_count", "est_tokens", "status", "status_detail",
     "auth_kind", "signed_in", "scopes", "oauth_flavor", "user_project",
+    "managed_by",
   }
+  assert body["managed_by"] is None  # an ordinary connection
   assert body["tools"] == ["lookup"]
   assert body["est_tokens"] == 5150
   # A static-key connection is not OAuth and carries no sign-in.

@@ -172,8 +172,8 @@ class _PreparedPush:
   subscriptions: tuple[dict, ...]
   # Native push devices (Möbius mobile app): {"id", "token", "registered_at"}.
   devices: tuple[dict, ...] = ()
-  # Ids of outside channels (Slack, Discord, …) and the message they receive.
-  channels: tuple[str, ...] = ()
+  # Outside channels (Slack, Discord, …) and the message they receive.
+  channels: tuple[notification_channels.Selected, ...] = ()
   channel_message: notification_channels.Message | None = None
 
 

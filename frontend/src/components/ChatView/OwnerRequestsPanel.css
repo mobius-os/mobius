@@ -43,6 +43,9 @@
   padding-top: 0;
   border-top: 0;
 }
+.qcard.owner-requests .owner-requests__entry--reserved {
+  visibility: hidden;
+}
 
 /* Only an approval or a secure input is labelled, in small capitals. */
 .qcard.owner-requests .qcard__header {
@@ -314,6 +317,17 @@
   justify-content: flex-end;
   margin-top: 12px;
 }
+/* A partial Submit hides unanswered rows, but keeps both the card edge and
+   its Submitted button in their old slots until the reply has text. */
+.owner-requests--held {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+.owner-requests--held .owner-requests__foot {
+  margin-top: auto;
+  padding-top: 12px;
+}
 .qcard.owner-requests .qcard__submit {
   position: relative;
   width: auto;
@@ -461,21 +475,6 @@
   opacity: .7;
 }
 
-/* Who answered, when the request's saved record has an answer. */
-.owner-requests__by {
-  padding: 0 0 8px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
-}
-/* The rest of the block, folded into one tool-call style line. */
-.qcard.owner-requests .owner-requests__unanswered {
-  margin: 14px 0 0;
-}
-.chat__asked-tag {
-  color: var(--muted);
-}
-
 /* The block, an answered block and the line one left belong to the message
    that asked: close under its text, its footer (time, Copy, Branch,
    References) close under them, and the reply that carries on after an
@@ -510,13 +509,13 @@
 @media (min-width: 1024px) {
   .chat__list { --owner-block-slot: 48px; }
 }
-.chat__list > :is(.owner-requests-row, .owner-requests-record:not(.owner-requests-record--line)) + .chat__reply.chat__reply--foot,
-.chat__list > :is(.owner-requests-row, .owner-requests-record:not(.owner-requests-record--line))
+.chat__list > :is(.owner-requests-row, .owner-requests-record) + .chat__reply.chat__reply--foot,
+.chat__list > :is(.owner-requests-row, .owner-requests-record)
   + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) {
   box-sizing: border-box;
   min-height: var(--owner-block-slot);
 }
-.chat__list > :is(.owner-requests-row, .owner-requests-record:not(.owner-requests-record--line))
+.chat__list > :is(.owner-requests-row, .owner-requests-record)
   + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) {
   display: flex;
   flex-direction: column;
@@ -526,7 +525,7 @@
   margin-block-start: calc(0px - var(--chat-list-gap));
   padding-top: 8px;
 }
-.chat__list > :is(.owner-requests-row, .owner-requests-record:not(.owner-requests-record--line))
+.chat__list > :is(.owner-requests-row, .owner-requests-record)
   + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) > .chat__msg-meta--start {
   display: none;
 }
@@ -567,3 +566,10 @@
 .qcard.owner-requests.owner-requests--record-bare .qcard__q + .qcard__q {
   margin-top: 14px;
 }
+
+/* A durable, non-interactive trace: each prompt is one short line. */
+.owner-requests__trace-list { list-style: none; margin: 0 0 0 30px; padding: 0; color: var(--muted); }
+.owner-requests__trace-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.owner-requests__trace-kind { font-weight: 600; }
+.owner-requests-row--detail { list-style: none; }
+.owner-requests-row--detail .owner-requests__trace-list { margin-left: 18px; }

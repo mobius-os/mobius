@@ -180,6 +180,8 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:8000',
         changeOrigin: true,
+        // Live rooms and the project change stream are WebSockets under /api.
+        ws: true,
       },
     },
   },
