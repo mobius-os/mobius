@@ -7699,6 +7699,23 @@ def _add_received_invite_remote_project(eng) -> None:
       ))
 
 
+def _add_project_member_relay(eng) -> None:
+  """A project member may name their own Möbius as the model relay for
+  their runs: where it relays and the secret it gave this one
+  (``agent_relay``). Older rows: none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_members" not in set(inspector.get_table_names()):
+    return
+  have = {c["name"] for c in inspector.get_columns("project_members")}
+  with eng.begin() as conn:
+    if "relay_url" not in have:
+      conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_url VARCHAR(512)"))
+    if "relay_secret_sealed" not in have:
+      conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_secret_sealed TEXT"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7843,6 +7860,7 @@ _SCHEMA_MIGRATIONS = (
   ("0121_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
   ("0122_embed_delegation_lineage", _add_embed_delegation_lineage),
   ("0123_received_invite_remote_project", _add_received_invite_remote_project),
+  ("0124_project_member_relay", _add_project_member_relay),
 )
 
 

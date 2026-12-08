@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from app import auth as auth_tokens
-from app import models, remote_project_access
+from app import agent_relay, models, remote_project_access
 from app.config import get_settings
 from app.routes import project_handle_invites as invites
 from app.timeutil import now_naive_utc
@@ -51,6 +51,7 @@ def peers(client, monkeypatch):
   monkeypatch.setattr(invites, "owner_handle", own_handle)
   monkeypatch.setattr(invites, "federation_request", federation)
   monkeypatch.setattr(remote_project_access, "federation_request", federation)
+  monkeypatch.setattr(agent_relay, "federation_request", federation)
   invites.inbox_limiter.reset()
   return state
 

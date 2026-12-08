@@ -1661,6 +1661,12 @@ class ProjectMember(Base):
   # @handle (their own Möbius may then keep a live copy); a link invitee has
   # none.
   handle = Column(String(32), nullable=True, default=None)
+  # The guest's own Möbius as this member's model relay: where a run of
+  # their chat sends its model requests, and the secret that Möbius gave
+  # this one to ask for a per-run ticket (``agent_relay``). Set when their
+  # Möbius registers, after they accept an invitation by @handle.
+  relay_url = Column(String(512), nullable=True, default=None)
+  relay_secret_sealed = Column(Text, nullable=True, default=None)
 
 
 class ProjectGuestChat(Base):
@@ -1685,6 +1691,44 @@ class ProjectGuestChat(Base):
     nullable=False, index=True,
   )
   shared_at = Column(DateTime, nullable=True, default=None)
+
+
+class AgentRelayGrant(Base):
+  """A host's right to ask this Möbius for model-relay tickets.
+
+  Made when the owner accepts a handle invitation to a project that stays on
+  the inviting Möbius: this Möbius generates a secret, gives it to the host,
+  and keeps only its digest. The host presents the secret to ask for a per-run ticket;
+  the guest's own login is added here and never leaves (``agent_relay``)."""
+
+  __tablename__ = "agent_relay_grants"
+
+  id = Column(String(64), primary_key=True)
+  host = Column(String(253), nullable=False)
+  remote_project_id = Column(String(64), nullable=False)
+  secret_hash = Column(String(64), nullable=False, unique=True, index=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class AgentRelayTicket(Base):
+  """One run's right to relay model requests through this Möbius.
+
+  The host asks for it with the grant's secret; a model request presents it.
+  It is bound to one run and provider, expires, and carries a request cap so
+  a leaked ticket cannot run forever."""
+
+  __tablename__ = "agent_relay_tickets"
+
+  id = Column(String(64), primary_key=True)
+  grant_id = Column(
+    String(64), ForeignKey("agent_relay_grants.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  run = Column(String(64), nullable=False)
+  provider = Column(String(16), nullable=False)
+  requests = Column(Integer, nullable=False, default=0, server_default="0")
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  expires_at = Column(DateTime, nullable=False)
 
 
 class ProjectInvite(Base):

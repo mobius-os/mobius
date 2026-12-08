@@ -49,7 +49,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import auth, live_copy_sync, models
+from app import agent_relay, auth, live_copy_sync, models
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
@@ -703,6 +703,11 @@ async def accept_received_invite(
   row.invite_secret_sealed = None
   row.redeem_key_sealed = None
   db.commit()
+  if row.remote_project:
+    # The guest's agent there runs on their own subscription, through this
+    # Möbius. A host that can't be reached now is registered later
+    # (``remote_project_access``).
+    await agent_relay.register_with_host(row.from_host, row.remote_project_id, access.access_token)
   return _accepted(db, row, now)
 
 

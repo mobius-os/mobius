@@ -8,8 +8,10 @@ author's session may do what an app's embedded chat may; a reader's only
 reads. Everything else a chat does goes through the ordinary chat routes
 under that session.
 
-A member who joined by @handle works in a live copy on their own Möbius,
-with their own assistant there, so these routes are for link guests.
+A link guest's chats run on this Möbius's subscription. A member who joined
+by @handle pays with their own: their runs' model requests go through their
+own Möbius (``agent_relay``), so their chats open only once it has
+registered as their relay.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import models, project_guest_chats
+from app import agent_relay, models, project_guest_chats
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
 from app.routes.chat_embed import EmbedInstanceBody, mint_grant
@@ -37,8 +39,10 @@ def _member(db: Session, project_id: str, principal: ProjectPrincipal) -> tuple[
   member = db.get(models.ProjectMember, principal.member_id) if principal.member_id else None
   if member is None:
     raise HTTPException(403, "Only a project member has chats here.")
-  if member.handle:
-    raise HTTPException(403, "Your own Möbius runs your assistant for this project.")
+  try:
+    agent_relay.guest_relay(member)
+  except agent_relay.RelayNotConnected as exc:
+    raise HTTPException(403, str(exc)) from exc
   return project, member
 
 

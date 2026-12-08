@@ -18,12 +18,15 @@ code and does not interpret prompts.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from app.agent_roles import AgentKey, provider_web
 
@@ -72,14 +75,20 @@ class Upstream:
   headers: dict[str, str]
 
 
-def endpoint(key: AgentKey, path: str) -> str:
-  """The checked endpoint for this run's provider, or a refusal."""
+def endpoint_for(provider: str, path: str) -> str:
+  """The checked endpoint for this provider, or a refusal."""
   path = path.strip("/")
-  wire = WIRE.get(key.provider)
+  wire = WIRE.get(provider)
   if wire is None or path not in ENDPOINTS[wire]:
     raise GatewayError(
       404, "Only this run's model requests are available through the gateway."
     )
+  return path
+
+
+def endpoint(key: AgentKey, path: str) -> str:
+  """The checked endpoint for this run's provider, or a refusal."""
+  path = endpoint_for(key.provider, path)
   if path in WEB_ENDPOINTS and not provider_web(key.tools):
     raise GatewayError(403, "Web access is not one of this app's agent tools.")
   return path
@@ -222,13 +231,14 @@ def _jwt_expired(token: str) -> bool:
     return False
 
 
-async def upstream(
-  key: AgentKey, path: str, query: str, headers: dict[str, str], *, data_dir: str
+async def provider_upstream(
+  provider: str, path: str, query: str, headers: dict[str, str], *, data_dir: str
 ) -> Upstream:
-  """Where this run's request goes, with the owner's login added."""
+  """Where a model request for this provider goes, with the owner's login
+  added. The login is never placed in a body, logged, or returned."""
   out = _forwarded(headers)
   suffix = f"?{query}" if query else ""
-  if key.provider == "claude":
+  if provider == "claude":
     from app.providers import claude_access_token
 
     try:
@@ -242,7 +252,7 @@ async def upstream(
     if "oauth-2025-04-20" not in beta:
       out["anthropic-beta"] = ",".join(x for x in (beta, "oauth-2025-04-20") if x)
     return Upstream(f"https://api.anthropic.com/{path}{suffix}", out)
-  if key.provider == "mobius":
+  if provider == "mobius":
     from app.providers import get_provider
 
     # The local broker obtains its own one-use capabilities; the client key is
@@ -275,3 +285,90 @@ async def upstream(
     out["Authorization"] = f"Bearer {auth['OPENAI_API_KEY']}"
     return Upstream(f"https://api.openai.com/{path}{suffix}", out)
   raise GatewayError(503, "Codex is not connected.")
+
+
+# One relay ticket per run, asked of the guest's Möbius once and reused for
+# every model request of that run.
+_relay_tickets: dict[str, str] = {}
+_relay_tickets_lock = asyncio.Lock()
+
+
+def _relay_member(chat: str):
+  """The relay address and secret of the guest whose chat this is, or None
+  when the host's subscription carries the run (not a guest's chat, or a
+  guest who joined by link). Refuses a guest who must pay with their own
+  subscription but has no relay, rather than adding the owner's login."""
+  if not chat:
+    return None
+  from app.database import SessionLocal
+  from app import agent_relay, project_guest_chats
+
+  with SessionLocal() as db:
+    member = project_guest_chats.member_of(db, chat)
+    if member is None:
+      return None
+    try:
+      return agent_relay.guest_relay(member)
+    except agent_relay.RelayNotConnected as exc:
+      raise GatewayError(403, str(exc)) from exc
+
+
+async def _relay_ticket(url: str, secret: str, key: AgentKey) -> str | None:
+  """This run's ticket on the guest's Möbius, asked for once per run."""
+  cache_key = f"{url}|{key.run or key.chat}"
+  async with _relay_tickets_lock:
+    cached = _relay_tickets.get(cache_key)
+  if cached:
+    return cached
+  from app.federation_transport import FederationTransportError, federation_request
+
+  try:
+    response = await federation_request(
+      "POST", f"{url}/api/agent-relay/ticket",
+      json={"run": key.run or key.chat, "provider": key.provider},
+      headers={"X-Mobius-Relay": secret}, timeout_seconds=15.0,
+    )
+  except (FederationTransportError, ValueError, httpx.HTTPError):
+    return None
+  if response.status_code != 200:
+    return None
+  try:
+    ticket = response.json().get("ticket")
+  except ValueError:
+    return None
+  if not isinstance(ticket, str) or not ticket:
+    return None
+  async with _relay_tickets_lock:
+    if len(_relay_tickets) > 2000:
+      _relay_tickets.clear()
+    _relay_tickets[cache_key] = ticket
+  return ticket
+
+
+async def _guest_relay(
+  key: AgentKey, path: str, query: str, headers: dict[str, str]
+) -> Upstream | None:
+  """The guest's own Möbius as this run's relay, or None when the host's
+  subscription carries the run."""
+  member = await asyncio.to_thread(_relay_member, key.chat)
+  if member is None:
+    return None
+  url, secret = member
+  ticket = await _relay_ticket(url, secret, key)
+  if ticket is None:
+    raise GatewayError(
+      503, "The guest's Möbius could not start this run's relay."
+    )
+  suffix = f"?{query}" if query else ""
+  return Upstream(f"{url}/api/agent-relay/{ticket}/{path}{suffix}", _forwarded(headers))
+
+
+async def upstream(
+  key: AgentKey, path: str, query: str, headers: dict[str, str], *, data_dir: str
+) -> Upstream:
+  """Where this run's request goes: the guest's own Möbius when the run is a
+  guest's, else the provider with the owner's login added."""
+  relay = await _guest_relay(key, path, query, headers)
+  if relay is not None:
+    return relay
+  return await provider_upstream(key.provider, path, query, headers, data_dir=data_dir)
