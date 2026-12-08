@@ -57,6 +57,32 @@ def test_anything_but_a_short_list_of_exact_public_https_sites_is_refused(origin
     }))
 
 
+@pytest.mark.parametrize("origin", [
+  "https://nas.local", "https://printer.home.arpa", "https://1.0.168.192.in-addr.arpa",
+  "https://metadata.google.internal", "https://app.localhost", "https://site.test",
+  "https://site.invalid", "https://site.example", "https://hidden.onion",
+  "https://name.alt", "https://NAS.Local/", "https://api.example.com:0",
+])
+def test_local_and_special_use_names_and_port_zero_are_refused(origin):
+  with pytest.raises(ValueError, match="must name a public site"):
+    normalize_runtime_capabilities(_manifest(_declaration(origin)))
+
+
+def test_public_names_near_reserved_ones_stay_accepted():
+  origins = [
+    "https://local.example.com", "https://api.test.example.org", "https://example.com",
+    "https://media.example.net:8443", "https://internal.example.com",
+  ]
+  grant = normalize_runtime_capabilities(_manifest(_declaration(*origins)))["network.direct"]
+  assert grant["origins"] == sorted(o.rstrip("/") for o in origins)
+
+
+def test_a_stored_grant_naming_a_local_site_reaches_no_header():
+  contract = _contract("https://a.example.com")
+  contract["runtime"]["network.direct"]["origins"] = ["https://a.example.com", "https://nas.local"]
+  assert direct_network_origins(contract) == []
+
+
 def test_other_capabilities_cannot_smuggle_in_sites():
   with pytest.raises(ValueError, match="does not take origins"):
     normalize_runtime_capabilities(_manifest({

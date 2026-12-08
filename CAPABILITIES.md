@@ -974,8 +974,12 @@ policy adds the origins to `img-src` and `connect-src` only; scripts, styles,
 fonts and frames never widen, so the grant cannot add code. The origins are the
 consent row's scope, so a new site asks again and dropping one does not. An app
 still waiting for consent gets none, and the frame's validator changes with the
-grant so a cached frame never keeps an old policy. Wildcards, paths, plain HTTP
-and bare hosts without a public name are refused. The owner reads that those
+grant so a cached frame never keeps an old policy. Wildcards, paths, plain HTTP,
+port 0, IP literals and bare hosts without a public name are refused, and so
+are local, private-use and special-use names (`.local`, `.internal`, `.arpa`
+including `home.arpa`, `.localhost`, `.test`, `.invalid`, `.example`,
+`.onion`, `.alt`). This is a name check at manifest validation, not a network
+boundary: the platform does not resolve the names. The owner reads that those
 sites see the device's internet address and what the app asks them for.
 A published public app runs in the same frame, so its visitors' devices reach
 those sites too.
