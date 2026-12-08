@@ -1281,9 +1281,6 @@ class PersistCompaction(_Command):
   summary: str = ""
   expected_provider: str = ""
   source_messages_hash: str = ""
-  # Required when a verified note replaces a transcript prefix. The route
-  # holds the checkpoint transition lock through this actor's commit.
-  source_note_hash: str | None = None
   # Explicit manual batches finish through this same atomic owner.
   recovery_id: str | None = None
   batch_id: str | None = None
@@ -1327,7 +1324,7 @@ class EndManualCompaction(_Command):
 
 @dataclass
 class BeginNoteRecovery(_Command):
-  """Claim one same-root recovery before synthesis; never retire its session."""
+  """Claim one same-root recovery before building its handover; never retire its session."""
 
   chat_id: str = ""
   run_token: str = ""
@@ -1364,8 +1361,9 @@ class SwitchProviderWithCompaction(_Command):
   provider: str = ""
   settings_patch: dict = field(default_factory=dict)
   summary: str = ""
+  # The handover is built from these exact messages; the commit refuses if the
+  # transcript changed since, so a stale handover never lands.
   source_messages_hash: str = ""
-  source_digest_hash: str | None = None
   data_dir: str = ""
   request_fingerprint: str = ""
 
@@ -5632,16 +5630,6 @@ class ChatWriterActor:
       return {"status": "conflict", "reason": "provider_changed"}
     if messages_fingerprint(messages) != cmd.source_messages_hash:
       return {"status": "conflict", "reason": "chat_changed"}
-    from app.compaction import load_full_digest
-
-    latest_digest = load_full_digest(cmd.data_dir, cmd.chat_id)
-    latest_digest_hash = (
-      hashlib.sha256(latest_digest.encode("utf-8")).hexdigest()
-      if latest_digest is not None
-      else None
-    )
-    if latest_digest_hash != cmd.source_digest_hash:
-      return {"status": "conflict", "reason": "summary_changed"}
 
     new_msg = {
       "role": "assistant",
@@ -5764,7 +5752,7 @@ class ChatWriterActor:
     )
 
   def _begin_note_recovery(self, db, cmd: BeginNoteRecovery):
-    from app.chat_continuity import note_path, recovery_source
+    from app.chat_continuity import read_note
     from app.compaction import NoteRecoverySource
     from app.config import get_settings
 
@@ -5776,7 +5764,7 @@ class ChatWriterActor:
     if not self._note_recovery_owner(db, chat, run) or not chat.session_id:
       return None
     # The logical root survives restart/resource/manual continuation. Neither
-    # a process death during synthesis nor a failed second request renews it.
+    # a process death during recovery nor a failed second request renews it.
     attempted = db.query(models.ChatRun.id).filter(
       models.ChatRun.chat_id == chat.id,
       models.ChatRun.note_recovery_attempted.is_(True),
@@ -5785,11 +5773,9 @@ class ChatWriterActor:
     ).first()
     if attempted is not None:
       return None
-    try:
-      note = note_path(get_settings().data_dir, chat.id).read_text(encoding="utf-8")
-      recovery_source(note, transcript_rows.read_all(db, chat))
-    except (OSError, ValueError):
-      return None
+    # The handover is built from the transcript; a missing note only means it
+    # has no summary or journal to add.
+    note = read_note(get_settings().data_dir, chat.id)
     source = NoteRecoverySource(
       messages=copy.deepcopy(transcript_rows.read_all(db, chat)), note=note,
       generation=cmd.generation, chat_id=chat.id,
@@ -5802,7 +5788,7 @@ class ChatWriterActor:
     return source
 
   def _stage_note_compaction(self, db, chat, run, prepared) -> bool:
-    from app.chat_continuity import note_path
+    from app.chat_continuity import read_note
     from app.compaction import _validated_briefing
     from app.config import get_settings
 
@@ -5813,10 +5799,7 @@ class ChatWriterActor:
     from app.runner_registry import registry
     if registry.current_generation(chat.id) != source.generation:
       return False
-    try:
-      current_note = note_path(get_settings().data_dir, chat.id).read_text(encoding="utf-8")
-    except OSError:
-      return False
+    current_note = read_note(get_settings().data_dir, chat.id)
     if (source.provider != (chat.provider or "claude")
         or source.session_id != chat.session_id
         or source.agent_settings != (chat.agent_settings_json or {})
@@ -5828,6 +5811,12 @@ class ChatWriterActor:
     messages.append({
       "role": "assistant", "kind": "compaction", "content": briefing,
       "from_provider": source.provider, "recovery_run_id": run.id,
+      # A direct handover, not a model briefing: a later handover or
+      # compaction must not carry it forward (``latest_model_briefing``).
+      # Only "direct" renders as a provider switch in the shell.
+      "handover": "recovery",
+      # The replayed block points the fresh session at these originals.
+      "source_evidence": {"chat_id": chat.id, "message_count": len(messages)},
       "ts": next_message_ts(messages),
     })
     transcript_rows.append(db, chat, messages[-1])
@@ -5857,15 +5846,6 @@ class ChatWriterActor:
       return {"status": "conflict", "reason": "provider_changed"}
     if messages_fingerprint(messages) != cmd.source_messages_hash:
       return {"status": "conflict", "reason": "chat_changed"}
-    if cmd.source_note_hash is not None:
-      from app.chat_continuity import note_path
-      from app.config import get_settings
-      try:
-        note = note_path(get_settings().data_dir, chat.id).read_text(encoding="utf-8")
-      except OSError:
-        return {"status": "conflict", "reason": "summary_changed"}
-      if hashlib.sha256(note.encode("utf-8")).hexdigest() != cmd.source_note_hash:
-        return {"status": "conflict", "reason": "summary_changed"}
     new_msg = {
       "role": "assistant",
       "kind": "compaction",

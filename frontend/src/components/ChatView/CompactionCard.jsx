@@ -10,8 +10,8 @@ import { PROVIDER_INFO } from './providerRegistry.jsx'
 //   - a model-written briefing (from /compact or an older provider switch),
 //     titled "Conversation summarized";
 //   - a direct handover (`handover === 'direct'`), stored when the chat moves
-//     to another provider: the saved digest and recent messages, word for
-//     word, titled "Switched to {provider}".
+//     to another provider: the saved summary, journal and recent messages,
+//     the messages word for word, titled "Switched to {provider}".
 //
 // The text is read from the plain-text `content` field (via compactionBrief),
 // which is the SAME field chat.py's `_latest_compaction_brief` replays into the
@@ -22,7 +22,7 @@ export default function CompactionCard({ msg }) {
   const { title, subtitle } = msg?.handover === 'direct'
     ? {
       title: provider ? `Switched to ${provider}` : 'Provider switched',
-      subtitle: 'continuing from this chat\u2019s digest and recent messages',
+      subtitle: 'continuing from this chat\u2019s recent messages and journal',
     }
     : {
       title: 'Conversation summarized',

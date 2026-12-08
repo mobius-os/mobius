@@ -11,8 +11,7 @@ from datetime import UTC, datetime
 from fastapi import HTTPException
 
 from app import models, providers, transcript_rows
-from app.chat_continuity import note_path, recovery_source
-from app.chat_notes import extract_full_digest
+from app.chat_continuity import note_path
 from app.config import get_settings
 from app.runner_registry import RunnerKind, registry
 
@@ -171,7 +170,7 @@ async def compact_batch(chat_id: str, body, db):
     PersistCompaction, alloc_run_token, await_ack, get_writer,
   )
   from app.compaction import (
-    build_synthesis_source, summarize_batch, _utf8_chunks,
+    build_synthesis_source, latest_model_briefing, summarize_batch, _utf8_chunks,
     _SYNTHESIS_CHUNK_BYTES, CompactionError, RecoverySynthesisHandle,
   )
   from app.run_state import has_nonterminal_run
@@ -196,21 +195,29 @@ async def compact_batch(chat_id: str, body, db):
     async def operation():
       messages = list(transcript_rows.history(chat))
       note = _note(chat_id)
-      digest = extract_full_digest(note)
-      selected = messages
-      try:
-        digest, selected = recovery_source(note, messages)
-      except ValueError:
-        pass  # Preserve full originals when the note cannot replace its prefix.
       evidence = {"message_count": len(messages),
                   "tool_messages": sum(any(b.get("type") == "tool" for b in m.get("blocks", []) if isinstance(b, dict)) for m in messages if isinstance(m, dict)),
                   "attachment_messages": sum(bool(m.get("attachments")) or any(bool(b.get("attachments")) for b in m.get("blocks", []) if isinstance(b, dict)) for m in messages if isinstance(m, dict))}
       try:
-        material = build_synthesis_source(selected, source_digest=digest)
+        material = build_synthesis_source(messages, note)
       except CompactionError:
-        if not evidence["tool_messages"] and not evidence["attachment_messages"]:
+        # Evidence-only synthesis is for tool or attachment messages no
+        # briefing has covered yet. With nothing new since the newest briefing
+        # the refusal stands, so a repeated press never replaces that briefing.
+        briefing = latest_model_briefing(messages)
+        unsummarized = messages[briefing[0] + 1:] if briefing else messages
+        if not any(
+          isinstance(m, dict) and (
+            bool(m.get("attachments"))
+            or any(isinstance(b, dict) and (b.get("type") == "tool" or b.get("attachments"))
+                   for b in m.get("blocks", []))
+          )
+          for m in unsummarized
+        ):
           raise
-        material = "--- ORIGINAL EVIDENCE REFERENCES ---\n" + evidence_reference(chat_id, len(messages))
+        material = build_synthesis_source(
+          messages, note, evidence=evidence_reference(chat_id, len(messages)),
+        )
       total = sum(1 for _ in _utf8_chunks(material, _SYNTHESIS_CHUNK_BYTES))
       source = {
         "source": source_identity(chat, messages, note),

@@ -542,7 +542,7 @@ export default function ComposerPopover({
                 <span className="composer-popover__row-main">
                   <span className="composer-popover__row-title">Chat summary</span>
                   <span className="composer-popover__row-sub">
-                    Name, summary, full digest
+                    Name, summary, journal
                   </span>
                 </span>
               </button>

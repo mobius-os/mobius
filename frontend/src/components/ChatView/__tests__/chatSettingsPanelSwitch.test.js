@@ -58,9 +58,9 @@ function render(providerSwitchState, { prefs = { hidden_ids: [] }, prefsReadFail
   }
 }
 
-test('confirming a provider switch says the chat continues from its digest and recent messages', () => {
+test('confirming a provider switch says the chat continues from its recent messages and journal', () => {
   const html = render({ status: 'confirming', request, error: '', result: null })
-  assert.match(html, /OpenAI Codex continues from this chat&#x27;s saved digest and recent messages\./)
+  assert.match(html, /OpenAI Codex continues from this chat&#x27;s recent messages and saved journal\./)
   assert.match(html, /title="Switch this chat to this provider"/)
   assert.match(html, />Switch provider</)
   assert.doesNotMatch(html, /prepare|Prepar|running summary/)
