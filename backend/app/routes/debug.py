@@ -364,8 +364,9 @@ async def debug_sleep_status(
   jobs set aside. ``next_due`` is the soonest chat wait, park, automatic update
   or cron fire. Browser tabs: the shell reports which apps it shows, not
   whether its page is visible, so ``shell.visibility`` is ``unknown`` and every
-  open stream counts. The minute-by-minute record behind ``/sleep-history``
-  is written by the wedged-run sweep's existing tick.
+  open stream counts. This read records nothing; ``/sleep-history`` is fed by
+  the wedged-run sweep's existing once-a-minute tick, which writes a line only
+  when a verdict changes.
   """
   return await sleep_meter.current_status()
 
