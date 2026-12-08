@@ -134,6 +134,8 @@ mapi /api/debug/status | python3 -m json.tool
 mapi "/api/debug/memory?process_limit=20&allocation_limit=25" | python3 -m json.tool
 mapi "/api/debug/logs?lines=50&chat_id=$CHAT_ID" | python3 -m json.tool
 mapi "/api/debug/profile?seconds=15" | python3 -m json.tool
+mapi /api/debug/sleep-status | python3 -m json.tool
+mapi "/api/debug/sleep-history?days=14" | python3 -m json.tool
 ```
 
 (`mapi` fills in auth + base URL.)
@@ -148,6 +150,17 @@ actually needed.
 `logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
 the platform's own warnings, such as slow database checkouts. The container's
 raw stdout is not stored anywhere an agent can read.
+
+`sleep-status` answers "could this instance have slept right now, and what falls
+due next?" without sleeping or stopping anything: the verdict, what blocks it
+(live turns, open tabs and Connect or project streams, running jobs and builds,
+cron jobs, an update step), the soonest chat wait, park, automatic update or cron
+fire, and how long the instance has been idle. The shell reports the apps it
+shows, not whether its page is visible, so any open tab counts. `sleep-history`
+(`?days=14&tz=Europe/Sarajevo`) sums the recorded changes in
+`/data/logs/sleep-transitions.jsonl` into minutes per day that it could have
+slept; the server's once-a-minute wedged-run sweep writes a line only when a
+verdict changes.
 
 When the backend is slow or CPU-bound, `profile` samples every thread in-process
 (py-spy cannot attach inside the container) and ranks the busy app frames and
