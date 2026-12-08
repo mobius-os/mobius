@@ -193,8 +193,9 @@ def _session_start_hook(options):
 
 
 def _post_tool_hook(options):
-  return next(hook for matcher in options.hooks["PostToolUse"] for hook in matcher.hooks
-              if hook.__name__ == "context_after_compaction_hook")
+  # The CLI calls one after-tool callback, which runs the compaction step.
+  [hook] = options.hooks["PostToolUse"][0].hooks
+  return hook
 
 
 @pytest.mark.asyncio
