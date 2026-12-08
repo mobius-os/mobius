@@ -233,6 +233,9 @@ def chat_embed_embedder_live(db: Session, grant: models.ChatEmbedGrant) -> bool:
     ).first()
     return (
       app is not None and app.token_nonce == grant.app_nonce
+      # The app acceptance the embed was opened under: a revoke ends it, and
+      # accepting again never revives it (``app_consent.session_valid``).
+      and app_consent.session_valid(app, grant.consent_id)
       and chat.created_by_app_id == grant.app_id
     )
   from app import project_guest_chats
@@ -660,6 +663,9 @@ def _enforce_chat_embed_scope(
     or grant.role != role
     or grant.owner_epoch != payload.get("epoch", 0)
     or frozenset(grant.operations_json or []) != frozenset(operations)
+    or grant.delegation_id != payload.get("delegation_id")
+    or grant.delegation_chat != payload.get("delegation_chat")
+    or grant.via_agent_chat != payload.get("via_agent_chat")
     or not chat_embed_grant_is_latest_consumed(db, grant)
   ):
     raise HTTPException(status_code=401, detail="Chat embed session is invalid.")
@@ -667,8 +673,13 @@ def _enforce_chat_embed_scope(
     app = db.query(models.App).filter(
       models.App.id == app_id, models.App.deleted_at.is_(None),
     ).first()
-    if app is None or app.token_nonce != app_nonce:
-      raise HTTPException(status_code=401, detail="Chat embed app is no longer valid.")
+    if (
+      app is None or app.token_nonce != app_nonce
+      # Like an app token, the session holds only under the acceptance it was
+      # opened with: a dormant app or a later acceptance ends it.
+      or not app_consent.session_valid(app, grant.consent_id)
+    ):
+      raise HTTPException(status_code=401, detail="Chat embed session is invalid.")
   if not chat_embed_embedder_live(db, grant):
     raise HTTPException(status_code=403, detail="Chat embed no longer owns this chat.")
   return {
@@ -679,6 +690,9 @@ def _enforce_chat_embed_scope(
     "session_id": session_id,
     "role": role,
     "operations": frozenset(operations),
+    "delegation_id": grant.delegation_id,
+    "delegation_chat": grant.delegation_chat,
+    "via_agent_chat": grant.via_agent_chat,
   }
 
 
@@ -994,8 +1008,9 @@ def get_owner_or_delegated_owner_for_app_token(
 
 def is_owner_input_principal(principal: Principal) -> bool:
   """Whether this principal represents direct human/browser owner input."""
-  if principal.scope == "chat_embed" and principal.delegation_id is None:
-    return True
+  if principal.scope == "chat_embed":
+    # An embed opened from a helper's or agent's app token keeps that lineage.
+    return principal.delegation_id is None and principal.via_agent_chat is None
   return not (
     principal.scope != "owner"
     or principal.app_id is not None
@@ -1132,6 +1147,9 @@ def get_chat_view_principal(
     embed_session_id=embed["session_id"],
     embed_role=embed["role"],
     operations=embed["operations"],
+    delegation_id=embed["delegation_id"],
+    delegation_chat=embed["delegation_chat"],
+    via_agent_chat=embed["via_agent_chat"],
     browser=BrowserLineage.from_claims(payload),
   )
 
