@@ -518,7 +518,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // id and requested mode; it's APPLIED — bar hidden, canvas
   // full-viewport — only while that app is the active canvas of the FOCUSED
   // pane, so switching to chat/settings/another app restores chrome
-  // automatically and switching back re-enters without a re-post. The request
+  // automatically. A cached frame can make a new request on return. The request
   // reaches us through AppCanvas, which verifies the message's event.source
   // against its own iframe before forwarding — the ACTIVE-iframe-only guarantee
   // lives there. Declared here (before the content-visibility derivation) so
@@ -557,27 +557,31 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const immersiveActive = isImmersiveActive(
     immersiveRequest, activeView, activeAppId,
     {
+      compactMenuViewportWidth: desktopSidebarMode || isSharedBrowserAccess ? 0 : contentRect.w,
       sharesScreen: panesShareScreen({
         viewMode: effectiveViewMode, projection,
         layoutMode: paneModel.modeForRect(shareRect),
+        immersiveMode,
       }),
     },
   )
+  const immersiveMenuActive = immersiveActive && immersiveMode === 'menu'
+  const immersiveHidesDrawer = immersiveActive && !immersiveMenuActive
   useLayoutEffect(() => {
     immersiveShareLatchRef.current = { applied: immersiveActive, rect: shareRect }
   }, [immersiveActive, shareRect])
   useLayoutEffect(() => {
-    if (!immersiveActive) return
+    if (!immersiveHidesDrawer) return
     const drawer = document.getElementById('navigation-drawer')
     if (drawer?.contains(document.activeElement)) immersiveExitRef.current?.focus()
-  }, [immersiveActive])
+  }, [immersiveHidesDrawer])
   // Immersive hides the drawer panel (Shell.css), so a modal drawer cannot stay
   // logically open underneath it: its dimming, tap-blocking scrim would cover
   // the app with nothing visible to dismiss. This happens when an app claims
   // immersive while the owner has the drawer open (e.g. during a game's load).
   useLayoutEffect(() => {
-    if (immersiveActive && modalDrawerOpen) closeDrawerRef.current()
-  }, [immersiveActive, modalDrawerOpen])
+    if (immersiveHidesDrawer && modalDrawerOpen) closeDrawerRef.current()
+  }, [immersiveHidesDrawer, modalDrawerOpen])
   // The single derivation of what content the render paints and where (design
   // §2/§4/§5). Pure + memoized so the immersive-solo and Settings-overlay
   // branches are unit-tested in workspaceView.test.js, and so one commit flips
@@ -1984,10 +1988,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
   }
 
-  async function createProjectFromTemplate(template) {
+  async function createProjectFromTemplate(template, { name = null } = {}) {
     const templateId = template?.key || 'blank'
     const response = await api.projects.create({
-      name: defaultProjectName(template),
+      name: name || defaultProjectName(template),
       template_id: templateId,
       recovery_request_id: crypto.randomUUID(),
     })
@@ -1997,7 +2001,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
     ]
     queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
-    setProjectRenameId(String(project.id))
+    // A project named in the New project dialog opens ready; otherwise invite a rename.
+    if (!name) setProjectRenameId(String(project.id))
     enterProject(project)
     return project
   }
@@ -2522,6 +2527,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     return next
   }, [chats])
+  // Each project's live line, keyed by project id, read from the drawer's own
+  // chat rows (which carry their project) rather than the projects list's
+  // chats. Needs you wins over Working, matching a single chat's precedence.
+  const projectLiveStates = useMemo(() => {
+    const next = new Map()
+    for (const chat of chats) {
+      const projectId = chat.project?.id
+      if (projectId == null) continue
+      const key = String(projectId)
+      if (ownerInputChatIds.has(chat.id)) next.set(key, 'needs')
+      else if (streamingChatIds.has(chat.id) && next.get(key) !== 'needs') next.set(key, 'working')
+    }
+    return next
+  }, [chats, ownerInputChatIds, streamingChatIds])
   const failureChatIds = useMemo(
     () => failedChatIds(chats, visibleChatIds),
     [chats, visibleChatIds],
@@ -3410,6 +3429,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_recovered') {
+      void projectQueries.list.invalidate(queryClient)
+    } else if (ev.type === 'project_chat_created') {
+      // A chat created in another tab or server-side changes the project's
+      // chat count and can change its live line. The projects list is not
+      // refetched on window focus, so invalidate it here to keep both fresh.
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_file_changed') {
       const projectId = ev.projectId == null ? null : String(ev.projectId)
@@ -4997,7 +5021,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       data-mode-phase={modeView.active?.phase || modeState.transition?.phase || 'idle'}
       data-mode-epoch={modeView.active?.id || modeState.transition?.id || undefined}
       data-workspace-visual-state={workspaceVisualState}
-      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'bar' ? 'shell--barcollapsed' : 'shell--immersive'}` : ''}${desktopSidebarReserved ? ' shell--drawer-docked' : ''}`}>
+      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${desktopSidebarReserved ? ' shell--drawer-docked' : ''}`}>
       <a
         className="shell__skip-link"
         href="#main-content"
@@ -5044,7 +5068,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           releaseTouchComposerFocusLease({ activeElement: null })
         }}
       />
-      {/* The existing brand toggle remains the visible close affordance while the
+      {/* The brand/menu toggle remains the visible close affordance while the
           mobile drawer is modal. Keep the workspace inert below, but do not inert
           the header: doing so lets the scrim intercept the toggle and strands the
           drawer without the close path its label and aria-expanded state promise. */}
@@ -5055,6 +5079,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       >
         <ShellBrand
           brandRef={brandButtonRef}
+          compactMenu={immersiveMenuActive}
           navigationOpen={navigationOpen}
           builderModeActive={builderModeActive}
           // The live descriptor drives the logo's hold→completion spring (round 4
@@ -5376,6 +5401,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 immersiveMode={immersiveActive && String(immersiveAppId) === String(id)
                   ? immersiveMode
                   : null}
+                supportsImmersiveMenu
                 onNavPush={appNavPush}
                 onNavPop={appNavPop}
                 onNavReset={appNavReset}
@@ -5618,6 +5644,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 >
                   <ProjectsDirectory
                     projects={pins.projectedItems.projects}
+                    liveStates={projectLiveStates}
                     templates={projectTemplates}
                     status={projectsStatus}
                     onRetry={() => Promise.all([
@@ -5873,7 +5900,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       </main>
       {/* Full-bleed apps need the shell exit. Bar-collapse apps retain their own
           header/logo, whose hold gesture is the way back. */}
-      {immersiveActive && immersiveMode !== 'bar' && (
+      {immersiveActive && immersiveMode === 'full' && (
         <button
           ref={immersiveExitRef}
           type="button"

@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 import logging
 
-from sqlalchemy import event, func
+from sqlalchemy import and_, event, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1315,6 +1315,8 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
   entry: dict[str, Any] = {
     "id": row.id, "key": row.key, "kind": kind,
     "revision": row.shown_revision if row.shown_revision is not None else row.revision,
+    **({"asking_run_id": spec.get("_asking_run_id") or row.created_by_run_id}
+       if spec.get("_asking_run_id") or row.created_by_run_id else {}),
   }
   if kind == SECRET:
     secure = spec["secure_input"]
@@ -1337,7 +1339,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
 def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
   """An `owner_requests` entry as an answer's record keeps it: what was
   asked and the options offered, never a secret's fields or state."""
-  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "options", "multiple")
+  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "options", "multiple", "asking_run_id")
           if name in entry}
 
 
@@ -1345,9 +1347,10 @@ def secure_settlement_snapshot(db: Session, chat: models.Chat, *, owner_input: b
   """Freeze only safe shown-block metadata at the submitter's claim or Cancel.
 
   A consumer may complete after later turns move/revise the live block. The
-  receipt, never the future chat projection, owns its settlement's place.
+  receipt, never the future chat projection, owns its settlement's place:
+  the reply an answer without a claimed site is recorded at.
   """
-  return {"block_run_id": chat.owner_block_run_id,
+  return {"block_run_id": validated_answer_site(db, chat, None),
           "shown": [asked_entry(entry) for entry in owner_requests(db, chat)],
           "by": "owner" if owner_input else "participant"}
 
@@ -1412,6 +1415,82 @@ def _last_reply_root(db: Session, chat: models.Chat) -> str | None:
   return None
 
 
+def validated_answer_site(db: Session, chat: models.Chat, claimed: str | None) -> str | None:
+  """The reply that displayed the answered block, checked against saved history.
+
+  A claimed site must be a saved assistant reply of this chat; anything else
+  is refused. A valid site that is not finished (a parked or resume-pending
+  reply, unless it is the block's saved anchor and the client keeps the block
+  pinned there) never blocks the answer: like an older client that omits the
+  site, the answer is recorded at the latest finished reply, else at the
+  block's saved anchor.
+  """
+  from app import transcript_rows
+  from app.chat_message_identity import assistant_message_run_id
+
+  history = transcript_rows.history(chat)  # one bounded snapshot, including legacy chats
+  terminal = frozenset({"completed", "failed", "stopped", "interrupted"})
+
+  def run_states(roots: list[str]) -> dict[str, tuple[str, str]]:
+    return {row.id: (row.chat_id, row.status) for row in db.execute(
+      select(models.ChatRun.id, models.ChatRun.chat_id, models.ChatRun.status)
+      .where(models.ChatRun.id.in_(roots))
+    )}
+
+  def eligible(root: str, states: dict[str, tuple[str, str]], *, pinned: bool = False) -> bool:
+    run = states.get(root)
+    if run is None: return True  # saved legacy assistant without a ChatRun
+    run_chat, status = run
+    return run_chat == chat.id and (status in terminal or (
+      pinned and root == chat.owner_block_run_id and status in models.CONTINUATION_RUN_STATUSES
+    ))
+
+  if claimed is not None:
+    if history.legacy is not None:
+      saved = any(isinstance(msg, dict) and msg.get("role") == "assistant"
+        and assistant_message_run_id(msg.get("id")) == claimed for msg in history.legacy)
+    else:
+      # message_key has a (chat_id, message_key) index. Root segments share
+      # this JSON-string prefix; verify candidates because malformed suffixes
+      # are exact identities rather than children of the claimed root.
+      exact = json.dumps(claimed)
+      prefix = json.dumps(f"{claimed}:assistant:")[:-1]
+      ids = db.execute(select(models.ChatMessage.message_id).where(
+        models.ChatMessage.chat_id == chat.id, models.ChatMessage.role == "assistant",
+        or_(models.ChatMessage.message_key == exact,
+          and_(models.ChatMessage.message_key >= prefix,
+            models.ChatMessage.message_key < prefix + "\uffff")),
+      )).scalars()
+      saved = any(assistant_message_run_id(message_id) == claimed for message_id in ids)
+    states = run_states([claimed])
+    if not saved or states.get(claimed, (chat.id, None))[0] != chat.id:
+      raise AnswerInvalid("That answer place changed; try again.")
+    if eligible(claimed, states, pinned=True):
+      return claimed
+
+  # One reverse transcript stream; run status is fetched in small batches,
+  # never with a query for each saved assistant row or segment.
+  seen: set[str] = set()
+  batch: list[str] = []
+
+  def first_finished(roots: list[str]) -> str | None:
+    states = run_states(roots)
+    return next((root for root in roots if eligible(root, states)), None)
+
+  for _index, message in history.items_reversed():
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+      continue
+    root = assistant_message_run_id(message.get("id"))
+    if not root or root in seen:
+      continue
+    seen.add(root)
+    batch.append(root)
+    if len(batch) == 32:
+      if found := first_finished(batch): return found
+      batch.clear()
+  return (first_finished(batch) if batch else None) or chat.owner_block_run_id
+
+
 def restart_requirement_for_recovery(
   db: Session, chat_id: str, run: models.ChatRun | None,
 ) -> dict[str, Any] | None:
@@ -1464,7 +1543,11 @@ def stage_shown(
     if row.shown_revision is None and kind in (QUESTION, APPROVAL):
       _stage_decision_shown(db, chat, row)
     row.shown_revision = row.revision
-    row.shown_spec_json = row.spec_json
+    # The first shown reply, not the current aggregate block anchor, owns
+    # this question’s one historical mark. Keep it through later revisions.
+    prior = row.shown_spec_json if isinstance(row.shown_spec_json, dict) else {}
+    asking_run_id = prior.get("_asking_run_id") or row.created_by_run_id or (run.id if run else _last_reply_root(db, chat))
+    row.shown_spec_json = {**row.spec_json, **({"_asking_run_id": asking_run_id} if asking_run_id else {})}
     new.append(row)
   if new:
     chat.owner_block_run_id = run.id if run is not None else _last_reply_root(db, chat)

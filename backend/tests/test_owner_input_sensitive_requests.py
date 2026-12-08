@@ -580,6 +580,25 @@ async def test_the_ready_boot_a_press_caused_reads_it_as_restarted(
 
 
 @pytest.mark.asyncio
+async def test_a_press_after_a_later_finished_reply_is_recorded_at_that_reply(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  """A press is placed like any answer: where the block was pressed, after
+  the latest finished reply, not at the reply that asked for the restart."""
+  from app import restart_util
+
+  async def restart():
+    return None
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", restart)
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  assert inputs.start_turn(chat.id, "rt-later")
+  await inputs.complete_turn(chat.id, monkeypatch, "rt-later")
+  assert inputs.press_restart(client, auth, chat.id).json()["status"] == "restart_requested"
+  assert inputs.request_row("restart").answer_json["block_run_id"] == "rt-later"
+
+
+@pytest.mark.asyncio
 async def test_a_press_after_answers_from_its_block_is_shown_in_their_record(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):
@@ -748,7 +767,9 @@ async def test_a_secret_is_asked_by_its_labels_and_its_receipt_names_the_consume
   assert carried["owner_answers"] == [{"key": "mail-key", "kind": "secret",
                                        "prompt": entry["prompt"], "text": row.answer_json["text"],
                                        "asked": requests.asked_entry(entry)}]
-  assert carried["owner_block_run_id"] == inputs.asking_run_id(chat)
+  # Recorded where the block was answered: after the later finished reply,
+  # like any other answer, not at the reply that asked it.
+  assert carried["owner_block_run_id"] == "rt-secret-quiet"
   assert SECRET_VALUE not in json.dumps(carried)
 
 

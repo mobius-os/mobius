@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
+import { blocksAttachmentSubmission, chatAttachmentPayload } from '../chatAttachmentPayload.js'
 import { hasSendablePayload, queueAwaitsOwnerSend } from '../composerSubmission.js'
 
 test('plain text remains sendable without an attachment', () => {
@@ -38,7 +39,7 @@ test('sendability is decided before submit-time UI and scroll side effects', () 
   const end = source.indexOf('\n  }, [', start)
   const doSend = source.slice(start, end)
 
-  const validation = doSend.indexOf('if (!hasSendablePayload(text, attachments)) return')
+  const validation = doSend.indexOf('if (!hasSendablePayload(text, attachments) && !stagesFiles) return')
   assert.ok(validation >= 0)
   for (const sideEffect of [
     'setSendFailure(null)',
@@ -98,3 +99,12 @@ test('a queue a Stop held waits for the owner\'s send only while no turn runs', 
 })
 
 
+
+test('an image in the browser is sendable on its own and is not serialized as an uploaded reference', () => {
+  const blob = new Blob(['image'], { type: 'image/png' })
+  const chips = [{ name: 'photo.png', status: 'deferred', sourceFile: blob }]
+  assert.equal(hasSendablePayload('', chips), true)
+  assert.equal(blocksAttachmentSubmission(chips), false)
+  assert.deepEqual(chatAttachmentPayload(chips), { attachments: [], files: [{ name: 'photo.png', blob }] })
+  assert.equal(blocksAttachmentSubmission([...chips, { name: 'failed.png', status: 'error' }]), true)
+})

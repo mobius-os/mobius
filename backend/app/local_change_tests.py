@@ -58,6 +58,9 @@ FRONTEND_RUNNER = "scripts/wt-npm.sh"
 FRONTEND_SUITES = ("test:lib", "test:hooks")
 # The whole baseline-plus-candidate comparison, not each side.
 TIMEOUT_SECONDS = 600
+# Both runners exit 75 when test admission defers the run because free RAM is
+# below the background line (backend/scripts/heavy_test_admission.py).
+DEFERRED_FOR_RAM_EXIT = 75
 # Frontend test files run per comparison, nearest to the changed sources first.
 FRONTEND_TEST_LIMIT = 40
 _SCRUBBED_ENV = (
@@ -287,6 +290,8 @@ def _run_process(repo: Path, argv: list[str], runtime: Path, deadline: float) ->
     except ProcessLookupError:
       pass
     proc.wait()
+  if proc.returncode == DEFERRED_FOR_RAM_EXIT:
+    return f"local tests deferred for RAM (exit {DEFERRED_FOR_RAM_EXIT})"
   return proc.returncode
 
 
