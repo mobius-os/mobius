@@ -70,16 +70,13 @@ def test_checkout_under_data_is_allowlisted(monkeypatch):
   assert data_write_guard._literal_data_path("/data/apps/x/__pycache__") is None
 
 
-def test_a_relative_name_under_a_dir_fd_is_not_resolved_against_the_cwd(
-  monkeypatch, recorded,
-):
+def test_relative_names_are_never_resolved_against_the_cwd(monkeypatch, recorded):
   # shutil.rmtree removes entries by name relative to a dir_fd; the working
   # directory says nothing about where they are.
   monkeypatch.setattr(os, "getcwd", lambda: "/data/elsewhere")
-  data_write_guard._hook("os.remove", ("entry", 3))
+  data_write_guard._hook("os.remove", ("entry", -1))
   data_write_guard._hook("os.rmdir", ("sub", 3))
+  data_write_guard._hook("open", ("entry", None, os.O_WRONLY))
   assert data_write_guard.take_violations() == []
   with pytest.raises(PermissionError):
-    data_write_guard._hook("os.remove", ("/data/.mobius-guard-abs", 3))
-  with pytest.raises(PermissionError):
-    data_write_guard._hook("os.remove", ("entry", None))
+    data_write_guard._hook("os.remove", ("/data/.mobius-guard-abs", -1))

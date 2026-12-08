@@ -27,17 +27,16 @@ DATA_ROOT = "/data"
 _WRITE_FLAGS = (
   os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 )
-# Audit events: (argument position of a path being changed, position of the
-# dir_fd it is relative to, or None).
+# Audit events whose listed argument positions name a path being changed.
 _MUTATING_EVENTS = {
-  "os.mkdir": ((0, 2),),
-  "os.remove": ((0, 1),),
-  "os.rmdir": ((0, 1),),
-  "os.rename": ((0, 2), (1, 3)),
-  "os.symlink": ((1, 2),),
-  "os.link": ((1, 3),),
-  "os.truncate": ((0, None),),
-  "shutil.rmtree": ((0, 1),),
+  "os.mkdir": (0,),
+  "os.remove": (0,),
+  "os.rmdir": (0,),
+  "os.rename": (0, 1),
+  "os.symlink": (1,),
+  "os.link": (1,),
+  "os.truncate": (0,),
+  "shutil.rmtree": (0,),
 }
 
 _state = threading.local()
@@ -52,9 +51,12 @@ def _literal_data_path(value) -> str | None:
     value = os.fspath(value)
     if isinstance(value, bytes):
       value = os.fsdecode(value)
-  if not isinstance(value, str):
-    return None  # a file descriptor
-  path = os.path.abspath(value)
+  # A literal /data path is absolute. A relative name may be relative to a
+  # dir_fd the hook cannot see (shutil.rmtree removes entries that way), so it
+  # is never resolved against the working directory.
+  if not isinstance(value, str) or not os.path.isabs(value):
+    return None
+  path = os.path.normpath(value)
   if path != DATA_ROOT and not path.startswith(DATA_ROOT + "/"):
     return None
   if "__pycache__" in path.split("/"):
@@ -79,16 +81,7 @@ def _hook(event: str, args: tuple) -> None:
     positions = _MUTATING_EVENTS.get(event)
     if positions is None:
       return
-    # A relative name under a dir_fd resolves against that directory, which
-    # the hook cannot see; only absolute names are checked there.
-    targets = tuple(
-      args[path_at] for path_at, dir_fd_at in positions
-      if path_at < len(args) and not (
-        dir_fd_at is not None and dir_fd_at < len(args)
-        and args[dir_fd_at] is not None
-        and not os.path.isabs(os.fsdecode(os.fspath(args[path_at])))
-      )
-    )
+    targets = tuple(args[i] for i in positions if i < len(args))
   _state.inside = True
   try:
     for target in targets:
