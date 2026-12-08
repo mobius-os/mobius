@@ -59,10 +59,16 @@ test output from one review batch have filled it.
   when the PR changes dependencies or a test needs a missing package, make
   `python3 -m venv --system-site-packages "$W/venv"` and install just that.
   For Node, hard-link the existing tree instead of a fresh install. For
-  Möbius, do this before any test, because `scripts/wt-pytest.sh` only looks
-  in the checkout and its parent history for Node tools:
-  `cp -al /data/platform/frontend/node_modules "$W/pr-<n>/frontend/"`.
-  Without it the runner stops and suggests `npm ci`; do not follow that.
+  Möbius, do this once per batch, before any test, into the shared history
+  together with the platform's lockfile, never into a PR checkout:
+  `mkdir -p "$W/repo/frontend" && cp -al /data/platform/frontend/node_modules "$W/repo/frontend/" && cp /data/platform/frontend/package-lock.json "$W/repo/frontend/"`.
+  `scripts/wt-pytest.sh` treats `$W/repo` as every PR worktree's main
+  checkout, so it still compares each PR's lockfile with the borrowed tree
+  and refuses one that locks different bundler versions. A tree inside the
+  PR checkout would skip that check. Without the link the runner stops and
+  suggests `npm ci`; do not follow that. If it refuses, the PR changes the
+  backend's Node tools, so install as above; tests that never compile an app
+  can run with `MOBIUS_WT_PYTEST_NODE_DRIFT=1` and a warning.
 - **Keep test output off the data disk.** `$TMPDIR`, and so `$W`, is on it.
   For Möbius use `scripts/wt-pytest.sh`, which keeps its runtime and
   `TMPDIR` under `/tmp`. Otherwise make `T="$(mktemp -d /tmp/pytest.XXXXXX)"`,
