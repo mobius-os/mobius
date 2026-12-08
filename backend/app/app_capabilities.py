@@ -871,8 +871,24 @@ def runtime_declaration_from_contract(
       "limits": dict(value.get("limits") or {}),
     }
     if isinstance(value.get("origins"), list):
-      declaration[capability_id]["origins"] = list(value["origins"])
+      origins = list(value["origins"])
+      if capability_id == NETWORK_DIRECT_CAPABILITY:
+        # A grant stored before a site was refused narrows on rebuild rather
+        # than failing every later edit of the app; none left means no grant.
+        origins = [origin for origin in origins if _accepted_direct_origin(origin)]
+        if not origins:
+          del declaration[capability_id]
+          continue
+      declaration[capability_id]["origins"] = origins
   return declaration
+
+
+def _accepted_direct_origin(origin: Any) -> bool:
+  try:
+    _normalize_direct_origins(NETWORK_DIRECT_CAPABILITY, [origin])
+  except ValueError:
+    return False
+  return True
 
 
 def direct_network_origins(contract: dict[str, Any] | None) -> list[str]:

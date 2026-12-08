@@ -200,3 +200,26 @@ def test_answering_the_sites_question_reloads_the_running_frame(client, owner_to
   app_consent.revoke(row)
   db.commit()
   assert app_frame_version(row) == waiting
+
+
+@pytest.mark.parametrize("stored, kept", [
+  (["https://media.example.com", "https://nas.local"], ["https://media.example.com"]),
+  (["https://nas.local"], None),
+])
+def test_a_local_app_stored_before_a_site_was_refused_still_edits_and_narrows(
+  client, owner_token, db, stored, kept,
+):
+  app_id = _frame_app(client, owner_token, db, store=False, accepted=False)
+  row = db.get(models.App, app_id)
+  contract = _contract("https://media.example.com")
+  contract["runtime"]["network.direct"]["origins"] = stored
+  row.capability_contract = contract
+  db.commit()
+  response = client.patch(
+    f"/api/apps/{app_id}", json={"name": "Renamed"},
+    headers={"Authorization": f"Bearer {owner_token}"},
+  )
+  assert response.status_code == 200, response.text
+  db.expire_all()
+  grant = db.get(models.App, app_id).capability_contract["runtime"].get("network.direct")
+  assert (grant or {}).get("origins") == kept

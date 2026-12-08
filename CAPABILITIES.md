@@ -1160,8 +1160,9 @@ The STUN and TURN servers a call may use are reviewed too, as `origins`, the
 way `network.direct` names its sites: the owner's device contacts them and
 they see its network address, so the review lists them and adding one asks
 again. Each is an exact `stun:`, `stuns:`, `turn:` or `turns:` server on a
-public host name, with an optional port and, for TURN, `?transport=udp` or
-`tcp`; at most 4. With none, a call finds only direct routes. At runtime
+host name, with an optional port and, for TURN, `?transport=udp` or
+`tcp`; at most 4. Unlike `network.direct` sites, server names are checked only
+for their shape: local and special-use names are not refused here. With none, a call finds only direct routes. At runtime
 `iceServers` may name only these (compared in lower case); TURN usernames and
 credentials stay runtime values of at most 256 characters.
 
