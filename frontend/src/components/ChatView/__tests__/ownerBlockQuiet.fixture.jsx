@@ -31,7 +31,7 @@ const tone = { asking_run_id: 'a-ask', id: 'r-tone', key: 'tone', kind: 'questio
 const publish = { asking_run_id: 'a-ask', id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
-    { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
+    { id: '1', label: 'Later', description: 'Keep them as a draft.' }] }
 const ownerInput = (id, input, result) => ({
   type: 'tool', tool: 'mcp__mobius_control__owner_input', tool_use_id: id, status: 'done',
   input: JSON.stringify(input), output: JSON.stringify({ result, key: input.key }),
@@ -51,8 +51,23 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
       { idx: 2, item: { type: 'tool', tool: 'mcp__mobius_control__owner_input', status: 'done', tool_use_id: 'ask-tone' } }],
     tool_count: 1 },
 ] })
-let open = params.get('onlyPublish') === '1' ? [publish]
-  : mixed ? [{ ...tone, asking_run_id: 'a5' }, publish] : [tone]
+// `?readable=1`: every entry shape at once (choices with descriptions, an
+// approval with context, several answers, a typed answer), for captures.
+const channels = { asking_run_id: 'a-ask', id: 'r-channels', key: 'channels', kind: 'question', revision: 1, multiple: true,
+  prompt: 'Where should the notes appear?', options: [
+    { id: '0', label: 'Blog', description: 'The full notes, with screenshots.' },
+    { id: '1', label: 'Newsletter' },
+    { id: '2', label: 'In-app banner', description: 'One line linking to the blog.' }] }
+const note = { asking_run_id: 'a-ask', id: 'r-note', key: 'note', kind: 'question', revision: 1,
+  prompt: 'Anything the notes must mention?', context: 'For example a thank-you or a known issue.' }
+// `?secret=1`: a block holding one secure input and nothing to submit.
+const secret = { asking_run_id: 'a-ask', id: 'r-secret', key: 'mail', kind: 'secret', revision: 1, prompt: 'Mail key',
+  state: { status: 'pending' },
+  secure_input: { title: 'Mail key', description: 'Goes to the mail connector.', fields: [{ name: 'api_key', label: 'API key', type: 'password' }] } }
+let open = params.get('secret') === '1' ? [secret]
+  : params.get('onlyPublish') === '1' ? [publish]
+  : params.get('readable') === '1' ? [tone, publish, channels, note]
+    : mixed ? [{ ...tone, asking_run_id: 'a5' }, publish] : [tone]
 let pendingOpen = null
 let blockRunId = 'a-ask'
 let requestsVersion = params.get('onlyPublish') === '1' ? 2 : 1
@@ -90,6 +105,11 @@ const runtime = () => {
   const { messages: _messages, offset: _offset, total: _total, ...rest } = detail()
   return rest
 }
+// `?owner=1`: the drawer row carries the owner signal, as the server derives
+// it: an open request shown and not muted, while no turn runs.
+const ownerSignal = params.get('owner') === '1'
+const ownerKind = () => (ownerSignal && !running && open.some(entry => !entry.muted) ? 'question' : null)
+const announceOwner = () => ownerSignal && announce({ type: 'chat_owner_input_changed', chatId: CHAT, inputKind: open.some(entry => !entry.muted) ? 'question' : null })
 const changed = () => send({ type: 'owner_requests_changed', requests: open, hidden: false,
   block_run_id: blockRunId, requests_version: requestsVersion })
 const tool = (input, result) => {
@@ -133,7 +153,8 @@ window.turn = {
   },
   revise() {
     const current = (pendingOpen || open).find(entry => entry.id === tone.id) || tone
-    const revised = { ...current, revision: current.revision + 1, prompt: 'How formal should the release notes and the announcement read?' }
+    const { muted: _muted, ...unmuted } = current
+    const revised = { ...unmuted, revision: current.revision + 1, prompt: 'How formal should the release notes and the announcement read?' }
     pendingOpen = (pendingOpen || open).map(entry => (entry.id === tone.id ? revised : entry))
     tool({ op: 'update', key: 'tone', prompt: revised.prompt }, 'revised')
   },
@@ -165,6 +186,7 @@ window.turn = {
       changed()
     }
     running = false
+    announceOwner()
     chats[0].running = false
     chats[0].updated_at = new Date().toISOString()
     const endedRun = runId
@@ -240,13 +262,25 @@ window.fetch = async (input, options = {}) => {
     return json({ status: 'started', answer_turn: 'new', message: row, requests: open,
       block_run_id: blockRunId, requests_version: requestsVersion }, 202)
   }
+  if (path === `/api/chats/${CHAT}/input-requests/mute` && (options.method || '').toUpperCase() === 'POST') {
+    // Mute changes only whether the shown revisions need the owner.
+    const body = JSON.parse(options.body)
+    window.muteCalls = [...(window.muteCalls || []), body]
+    if (window.muteFails) return json({ detail: 'Möbius could not save that.' }, 503)
+    const shown = new Map(body.requests.map(item => [item.request_id, item.revision]))
+    open = open.map(entry => (shown.get(entry.id) !== entry.revision ? entry
+      : body.muted ? { ...entry, muted: true } : (({ muted: _muted, ...rest }) => rest)(entry)))
+    requestsVersion += 1
+    announceOwner()
+    return json({ requests: open, block_run_id: blockRunId, requests_version: requestsVersion })
+  }
   if (path === '/api/events/system') {
     return new Response(new ReadableStream({ start(controller) {
       system = controller
       controller.enqueue(encode({ type: 'system_stream_open', subscriptionId: 'sub-1' }))
     } }), { headers: { 'Content-Type': 'text/event-stream' } })
   }
-  if (path === '/api/chats') return json(chats.map(chat => ({ ...chat })))
+  if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, ...(ownerSignal && chat.id === CHAT ? { owner_input_kind: ownerKind() } : {}) })))
   if (path === '/api/chats/other') return json({ ...chats[1], messages: [], offset: 0, total: 0,
     pending_messages: [], owner_requests: [], owner_requests_version: 0, running: false })
   if (path === '/api/chats/other/runtime') return json({ ...chats[1], pending_messages: [],

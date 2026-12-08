@@ -124,7 +124,7 @@
 }
 
 .project-menu > .project-icon-button:hover,
-.project-menu > .project-icon-button[aria-expanded="true"] { background: var(--surface-hover, var(--surface)); }
+.project-menu > .project-icon-button[aria-expanded="true"] { background: var(--surface-2); }
 
 .project-menu__popover {
   position: absolute;
@@ -137,7 +137,7 @@
   padding: 5px;
   border: 1px solid var(--border-light);
   border-radius: 11px;
-  background: var(--bg);
+  background: var(--surface);
   box-shadow: 0 10px 28px rgba(0, 0, 0, .2);
 }
 
@@ -158,7 +158,7 @@
 }
 
 .project-menu__popover button:hover,
-.project-menu__popover button:focus-visible { background: var(--surface); }
+.project-menu__popover button:focus-visible { background: var(--surface-2); }
 .project-menu__popover .project-menu__danger { color: var(--danger); }
 
 .project-menu__scrim { display: none; }
@@ -212,7 +212,7 @@
   height: 20px;
   min-height: 20px;
   padding: 0;
-  border: 2px solid var(--bg);
+  border: 2px solid var(--surface);
   border-radius: 999px;
   background: var(--swatch-color);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--swatch-color) 44%, var(--border));
@@ -440,7 +440,7 @@
   border-radius: 7px;
   outline: 0;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
   font-size: 13px;
   font-weight: 600;
   box-shadow: 0 0 0 2px var(--accent-dim);
@@ -501,7 +501,7 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.app-source-workspace__open:hover { background: var(--surface-hover, var(--surface)); }
+.app-source-workspace__open:hover { background: var(--surface-2); }
 .app-source-workspace__open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .project-build-button {
   min-height: 36px;
@@ -556,7 +556,7 @@
   border-radius: 9px;
   outline: 0;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
 }
 .project-inline-create input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
 .project-inline-create button {
@@ -565,7 +565,7 @@
   border: 1px solid var(--border-light);
   border-radius: 8px;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
   font-weight: 600;
   cursor: pointer;
 }
@@ -676,7 +676,7 @@
   gap: 14px;
   padding: 9px 12px;
   border-bottom: 1px solid color-mix(in srgb, var(--danger) 24%, var(--border-light));
-  background: color-mix(in srgb, var(--danger) 6%, var(--bg));
+  background: color-mix(in srgb, var(--danger) 6%, transparent);
 }
 .project-finder__conflict > div:first-child { min-width: 0; display: grid; gap: 2px; }
 .project-finder__conflict strong { font-size: 11px; }
@@ -688,7 +688,7 @@
   border: 1px solid var(--border-light);
   border-radius: 8px;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
   font-size: 10px;
   font-weight: 650;
   cursor: pointer;
@@ -813,7 +813,7 @@
 .project-finder__commit { display: grid; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--border-light); }
 .project-finder__commit > label { color: var(--text); font-size: 11px; font-weight: 700; }
 .project-finder__commit > div { display: flex; gap: 7px; }
-.project-finder__commit input { min-width: 0; flex: 1; min-height: 38px; padding: 7px 9px; border: 1px solid var(--border-light); border-radius: 8px; color: var(--text); background: var(--bg); font: inherit; }
+.project-finder__commit input { min-width: 0; flex: 1; min-height: 38px; padding: 7px 9px; border: 1px solid var(--border-light); border-radius: 8px; color: var(--text); background: transparent; font: inherit; }
 .project-finder__commit button { min-height: 38px; padding: 7px 10px; border: 0; border-radius: 8px; color: var(--accent-fg); background: var(--accent-fill, var(--accent)); font: inherit; font-size: 11px; font-weight: 700; }
 .project-finder__commit small { color: var(--muted); font-size: 10px; }
 .project-finder__changes[open] > summary { color: var(--text); background: var(--surface); }
@@ -923,11 +923,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 
 .project-finder__row { display: flex; align-items: stretch; border-radius: 9px; }
 .project-finder__row:hover { background: var(--surface); }
-.project-finder__row--active { background: var(--accent-dim); }
-[data-theme="light"] .project-finder__row--active {
-  background: color-mix(in srgb, var(--accent) 15%, var(--bg));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 10%, transparent);
-}
+.project-finder__row--active { background: var(--surface-2); }
 .project-finder__row-main {
   flex: 1;
   min-width: 0;
@@ -985,7 +981,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border: 1px solid var(--border-light);
   border-radius: 8px;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
 }
 .project-finder__rename input:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
 .project-finder__rename button {
@@ -994,7 +990,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border: 1px solid var(--border-light);
   border-radius: 8px;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
   font-weight: 600;
   cursor: pointer;
 }
@@ -1122,10 +1118,10 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-sheet th:last-child,
 .project-sheet td:last-child { border-right: 0; }
 .project-sheet tbody tr:last-child td { border-bottom: 0; }
-.project-sheet tbody tr:hover td { background: color-mix(in srgb, var(--accent) 4%, var(--bg)); }
+.project-sheet tbody tr:hover td { background: color-mix(in srgb, var(--text) 3%, var(--bg)); }
 .project-sheet input { width: 100%; min-height: 34px; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; outline: 0; color: var(--text); background: transparent; font: inherit; }
-.project-sheet input:hover { background: var(--bg); }
-.project-sheet input:focus { border-color: var(--accent); background: var(--bg); box-shadow: 0 0 0 2px var(--accent-dim); }
+.project-sheet input:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.project-sheet input:focus { border-color: var(--accent); background: transparent; box-shadow: 0 0 0 2px var(--accent-dim); }
 .project-finder__code { flex: 1; min-height: 0; overflow: auto; }
 .project-finder__code pre {
   margin: 0;
@@ -1235,7 +1231,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   background: transparent;
   cursor: pointer;
 }
-.project-artifacts__action:hover { color: var(--text); background: var(--bg); }
+.project-artifacts__action:hover { color: var(--text); background: var(--surface-2); }
 .project-artifacts__action:disabled { cursor: default; opacity: .45; }
 .project-artifacts__action-icon--busy { animation: project-artifacts-busy 1.1s ease-in-out infinite; }
 @keyframes project-artifacts-busy {

@@ -28,6 +28,8 @@
  *     non-capable app's /apps/<slug>/ page is never stored, so its offline
  *     open keeps showing the branded offline page exactly as before. Only the
  *     in-shell read path (frame/module) is flag-independent.
+ *   - Navigations use navigation preload, so the document request starts
+ *     while the worker wakes instead of after it.
  *   - HTML/shell navigations: network-first while online, with the matching
  *     precached shell as the offline fallback. We never put navigation HTML in
  *     a separate runtime cache: the worker's precached document and hashed
@@ -79,9 +81,9 @@ import {
   appCodeStoreAction,
   supersededVersionKeys,
 } from './sw-cache-policy.js'
-import { RETAINED_RUNTIME_ASSETS } from './sw-precache-assets.js'
+import { RETAINED_RUNTIME_ASSETS, retainedAssetPrecacheUrl } from './sw-precache-assets.js'
 import { isShellNavigationDenied } from './lib/swNavigationPolicy.js'
-import { serveShellNavigation } from './lib/swShellNavigation.js'
+import { serveShellNavigation, usableNavigationPreload } from './lib/swShellNavigation.js'
 import {
   findOutgoingShellEntries,
   refreshOutgoingShellEntries,
@@ -205,7 +207,12 @@ addPlugins([opaqueFramePublicAssetCorsPlugin])
 precacheAndRoute([
   ...self.__WB_MANIFEST,
   ...RETAINED_RUNTIME_ASSETS,
-])
+], {
+  urlManipulation: ({ url }) => {
+    const precached = retainedAssetPrecacheUrl(url.pathname)
+    return precached ? [new URL(precached, url.origin)] : []
+  },
+})
 cleanupOutdatedCaches()
 
 // On activate: evict stale runtime caches — the legacy hand-written
@@ -218,6 +225,11 @@ self.addEventListener('activate', (event) => {
     await Promise.all(
       keys.filter(isStaleRuntimeCache).map(k => caches.delete(k)),
     )
+    // Start each navigation's network request while this worker wakes up.
+    // Every navigation route consumes the preload: the shell and standalone
+    // handlers through usableNavigationPreload, the NetworkOnly route through
+    // Workbox. Unsupported browsers simply keep the worker-issued fetch.
+    await self.registration.navigationPreload?.enable().catch(() => {})
     // First-ever install only: claim the (uncontrolled) page now so offline +
     // app-code cache-first work from the very first load. An UPDATE reaches
     // activate only after a page-initiated SKIP_WAITING; the reload the page
@@ -509,7 +521,13 @@ function appCodeHandler(cacheName, { gated }) {
     // event.waitUntil with its own .catch, mirroring the background-refresh
     // branch's tolerance; storage failures never reach the served response.
     const revalidate = async () => {
-      const resp = await boundedFetch((signal) => {
+      // A standalone navigation's preload is the same no-cache document
+      // request, already in flight (see usableNavigationPreload). Anything
+      // but a full 200 — including a 304 — takes the reload fetch below.
+      const preloaded = request.mode === 'navigate'
+        ? await usableNavigationPreload(event?.preloadResponse, NET_TIMEOUT_MS)
+        : null
+      const resp = preloaded || await boundedFetch((signal) => {
         try {
           return new Request(request, { cache: 'reload', signal })
         } catch {
@@ -654,9 +672,11 @@ registerRoute(
 // create a second document cache whose HTML could drift away from the hashed
 // assets in the precache. On a network failure we fall back directly to this
 // worker's precached index, which is revisioned in lockstep with its bundle.
-async function shellNavigationHandler({ request }) {
+async function shellNavigationHandler({ request, event }) {
   return serveShellNavigation({
     request,
+    preloadResponse: event?.preloadResponse,
+    timeoutMs: NET_TIMEOUT_MS,
     fetchFresh: current => boundedFetch((signal) => {
       try {
         return new Request(current, { cache: 'reload', signal })

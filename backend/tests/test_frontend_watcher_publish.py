@@ -903,3 +903,71 @@ def test_scan_keeps_interactive_cadence_when_change_events_are_unavailable(
     assert NoEvents.reaped, "a partially started change-event observer must be reaped"
   finally:
     fw._stop_observers(observers)
+
+
+def _pathlib_source_snapshot(frontend: Path) -> tuple[list[Path], str, int]:
+  """The source walk ``/api/version`` used before its single-scan rewrite,
+  kept as the reference its file set, order and signature must match."""
+  import hashlib
+
+  paths = [
+    frontend / name for name in sorted(fw._ROOT_SOURCE_FILES)
+    if (frontend / name).is_file()
+  ]
+  for dirname in sorted(fw._SOURCE_DIRS):
+    root = frontend / dirname
+    if not root.is_dir():
+      continue
+    paths.extend(
+      path for path in root.rglob("*")
+      if path.is_file()
+      and not any(part.startswith(".") or part == "node_modules"
+                  for part in path.relative_to(root).parts)
+    )
+  paths = sorted(paths)
+  digest = hashlib.sha256()
+  newest_ns = 0
+  for path in paths:
+    stat = path.stat()
+    newest_ns = max(newest_ns, stat.st_mtime_ns)
+    rel = path.relative_to(frontend).as_posix()
+    digest.update(f"{rel}\0{stat.st_size}\0{stat.st_mtime_ns}\n".encode())
+  return paths, digest.hexdigest(), newest_ns
+
+
+def test_source_walk_matches_the_pathlib_walk_its_signature_was_defined_by(
+  fw_dirs, tmp_path,
+):
+  """A demand build's recorded signature must still match after the faster
+  walk: same files, order and digest, through hidden and dependency folders,
+  names that sort differently as strings than as paths, and symlinks."""
+  frontend = fw_dirs["frontend"]
+  outside = tmp_path / "outside"
+  (outside / "deep").mkdir(parents=True)
+  (outside / "deep" / "x.js").write_text("x")
+  (outside / "target.js").write_text("t")
+  files = {
+    "package.json": "{}", "index.html": "<html>", "vite.config.js": "",
+    "src/a/b.js": "1", "src/a-b/c.js": "2", "src/a.js": "3", "src/ab/d.js": "4",
+    "src/.hidden/e.js": "5", "src/.dotfile": "6", "src/x/.env": "7",
+    "src/node_modules/pkg/f.js": "8", "src/x/node_modules/g.js": "9",
+    "public/icons/icon.svg": "<svg/>", "public/z.txt": "z",
+  }
+  for rel, body in files.items():
+    path = frontend / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+  (frontend / "dist").mkdir(exist_ok=True)
+  (frontend / "dist" / "ignored.js").write_text("not a source")
+  os.symlink(outside, frontend / "src" / "linked-dir")
+  os.symlink(outside / "target.js", frontend / "src" / "linked-file.js")
+  os.symlink(outside / "missing.js", frontend / "src" / "broken.js")
+
+  expected_paths, expected_signature, expected_newest = (
+    _pathlib_source_snapshot(frontend)
+  )
+
+  assert fw._source_paths() == expected_paths
+  assert fw._source_snapshot() == (expected_signature, expected_newest)
+  assert frontend / "src" / "linked-file.js" in expected_paths
+  assert frontend / "src" / "node_modules" / "pkg" / "f.js" not in expected_paths
