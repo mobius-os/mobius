@@ -534,24 +534,30 @@ def test_the_test_runtime_starts_no_acting_storage_guard(monkeypatch):
   assert not reserve.exists()
 
 @pytest.mark.asyncio
-async def test_failed_component_remains_eligible_until_success_without_resweeping_success(
+async def test_failed_component_is_retried_after_its_delay_without_resweeping_success(
   tmp_path, no_continued_turns,
 ):
   volume = Volume(CRITICAL)
   recorder = Recorder(volume)
-  guard = _guard(tmp_path, volume, recorder)
+  now = [0.0]
+  guard = _guard(tmp_path, volume, recorder, clock=lambda: now[0])
   calls = []
 
   async def reclaim(_data_dir, tier, skip):
     calls.append((tier, skip))
     return storage_guard.ReclaimOutcome(0, storage_guard.RECLAIM_COMPONENTS
-      if len(calls) > 3 else frozenset({"scratch"}))
+      if len(calls) > 2 else frozenset({"scratch"}))
 
   guard.effects.reclaim = reclaim
-  for _ in range(5):
+  await guard.tick()
+  await guard.tick()
+  assert calls == [("critical", frozenset())]
+  for _ in range(3):
+    now[0] += storage_guard.RECLAIM_RETRY_SECS
     await guard.tick()
-  assert calls == [("critical", frozenset())] + [("critical", frozenset({"scratch"}))] * 3
-  assert guard._reclaimed == {"critical", "constrained"}
+  assert calls == [("critical", frozenset())] + [("critical", frozenset({"scratch"}))] * 2
+  assert guard._reclaim_completed["critical"] == storage_guard.RECLAIM_COMPONENTS
+  assert guard._reclaim_completed["constrained"] == storage_guard.RECLAIM_COMPONENTS
   assert recorder.names().count("pause") == 5
 
 
@@ -642,7 +648,8 @@ async def test_partial_critical_completion_carries_to_constrained_without_reswee
 ):
   volume = Volume(CRITICAL)
   recorder = Recorder(volume)
-  guard = _guard(tmp_path, volume, recorder)
+  now = [0.0]
+  guard = _guard(tmp_path, volume, recorder, clock=lambda: now[0])
   calls = []
   async def reclaim(_data_dir, tier, skip):
     calls.append((tier, skip))
@@ -650,6 +657,9 @@ async def test_partial_critical_completion_carries_to_constrained_without_reswee
   guard.effects.reclaim = reclaim
   await guard.tick()
   volume.free = CONSTRAINED
+  await guard.tick()
+  assert calls == [("critical", frozenset())]
+  now[0] = storage_guard.RECLAIM_RETRY_SECS
   await guard.tick()
   assert calls == [("critical", frozenset()), ("constrained", frozenset({"scratch"}))]
 
@@ -678,4 +688,4 @@ async def test_optional_store_upkeep_does_not_repeat_clean_rollout_sweep(
   await guard.tick()
   await guard.tick()
   assert len(calls) == 1
-  assert guard._reclaimed == {'constrained'}
+  assert guard._reclaim_completed['constrained'] == storage_guard.RECLAIM_COMPONENTS
