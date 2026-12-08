@@ -1045,3 +1045,69 @@ def test_taking_access_back_stops_the_apps_running_job(client, owner_token, db):
   job = _leased_job(app.id)
   assert client.delete(f"/api/apps/{app.id}/consent", headers=headers).status_code == 200
   assert _stopped(job)
+
+
+def test_an_update_that_awaits_review_stops_the_apps_running_job(
+  client, auth, owner_token, db, bypass_url_validation,
+):
+  import json as _json
+  from unittest.mock import patch
+
+  from tests.test_app_skills import BASE, JSX, _fake_async_client, _skill_manifest
+
+  def serve(manifest):
+    responses = {BASE + "mobius.json": (200, _json.dumps(manifest).encode()),
+                 BASE + "index.jsx": (200, JSX.encode()),
+                 BASE + "contributing.md": (200, b"# c\n")}
+    return patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses))
+
+  with serve(_skill_manifest()):
+    app_id = client.post("/api/apps/install", headers=auth, json={"manifest_url": BASE + "mobius.json"}).json()["id"]
+  headers = _owner_headers(client, owner_token)
+  digest = client.get(f"/api/apps/{app_id}/consent", headers=headers).json()["digest"]
+  client.post(f"/api/apps/{app_id}/consent", json={"digest": digest}, headers=headers)
+  job = _leased_job(app_id)
+
+  wider = _skill_manifest(version="2.0.0", permissions={
+    "cross_app_access": "none", "share_with_apps": "none", "github_access": True})
+  with serve(wider):
+    update = client.post("/api/apps/install", headers=auth, json={"manifest_url": BASE + "mobius.json"})
+    if update.status_code == 409:  # the platform asks the caller to confirm the new access
+      update = client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": BASE + "mobius.json",
+        "reviewed_capability_digest": update.json()["detail"]["preview"]["capability_digest"]})
+  assert update.status_code in (200, 201), update.text
+  assert _stopped(job)
+
+
+def test_widening_a_store_apps_chat_log_access_stops_its_running_job(client, owner_token, db):
+  # More chat-log access than the owner accepted leaves the app awaiting
+  # review, so its job's token is refused like after any widened update.
+  contract = _contract()
+  app = _app(db, "chat-log-job", contract=contract, accepted=app_consent.platform_acceptance(contract))
+  job = _leased_job(app.id)
+  patched = client.patch(
+    f"/api/apps/{app.id}", json={"chat_log_access": "summary"},
+    headers=_owner_headers(client, owner_token),
+  )
+  assert patched.status_code == 200, patched.text
+  assert _stopped(job)
+
+
+def test_narrowing_a_store_apps_chat_log_access_keeps_its_job_running(client, owner_token, db):
+  logs = {"requested": "summary", "effective": "summary", "redaction": "structural"}
+  contract = _contract(chat_logs=logs)
+  app = _app(db, "narrowed-job", contract=contract, accepted=app_consent.platform_acceptance(contract))
+  app.chat_log_access = "summary"
+  db.commit()
+  job = _leased_job(app.id)
+  try:
+    patched = client.patch(
+      f"/api/apps/{app.id}", json={"chat_log_access": "none"},
+      headers=_owner_headers(client, owner_token),
+    )
+    assert patched.status_code == 200, patched.text
+    assert job.poll() is None
+  finally:
+    job.kill()
+    job.wait()

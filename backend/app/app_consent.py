@@ -551,6 +551,23 @@ def dormant(app: models.App) -> bool:
   return status(app) == "required"
 
 
+async def enforce_current_grant(db: Session, app: models.App) -> bool:
+  """End what the app is still running under a grant it no longer has.
+
+  Call it after a change to the app's grant commits: an install or apply, or
+  an owner edit of its access. Agent turns outside the current grant stop and,
+  while the app awaits review, so do its jobs, whose credentials are refused
+  from then on. Returns False when an agent turn could not be stopped.
+  """
+  from app.agent_roles import stop_runs_outside_grant
+  from app.app_jobs import stop_jobs_with_revoked_credentials
+
+  agents_stopped = await stop_runs_outside_grant(db, app.id)
+  if dormant(app):
+    await stop_jobs_with_revoked_credentials(app.id)
+  return agents_stopped
+
+
 def never_accepted(app: models.App) -> bool:
   return gated(app) and accepted_rows(app) is None
 

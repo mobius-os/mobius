@@ -2294,14 +2294,10 @@ async def apply_app_source(
 
   _publish_apply_events(result, body.chat_id)
   warnings = list(result.warnings)
-  from app.agent_roles import stop_runs_outside_grant
-  if not await stop_runs_outside_grant(db, result.app.id):
+  if not await app_consent.enforce_current_grant(db, result.app):
     warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
     )
-  # An apply that now awaits review ends the acceptance its jobs run under.
-  if app_consent.dormant(result.app):
-    await app_jobs.stop_jobs_with_revoked_credentials(result.app.id)
   return schemas.AppApplyOut(mode=result.mode, app=result.app, warnings=warnings)
 
 
@@ -2952,6 +2948,7 @@ async def update_app(
     fs_locks.app_storage_lock(app_id),
   ):
     app = live_app_or_404(db, app_id, populate=True)
+    contract_before = app.capability_contract
     if body.name is not None:
       app.name = body.name
     if body.description is not None:
@@ -3076,6 +3073,10 @@ async def update_app(
       )
     # Metadata-only PATCHes do not advance chat artifacts. That relationship is
     # owned by a successful source apply carrying an explicit requesting chat.
+  # A wider chat-log grant leaves a Store app awaiting review, which refuses
+  # its running jobs' credentials, like any other change to what it may reach.
+  if app.capability_contract != contract_before:
+    await app_consent.enforce_current_grant(db, app)
   return app
 
 
@@ -3648,6 +3649,10 @@ async def delete_app_data(
     await _revoke_app_publish_tokens(
       settings, app.id, app.token_nonce,
     )
+    # A running job writes its job-state folder inside this tree directly, not
+    # through the locked storage routes, so end it before erasing or it could
+    # recreate files that outlive the wipe.
+    await app_jobs.stop_jobs_with_revoked_credentials(app.id)
     storage_dir = apps_root / str(app.id)
     # Drop the id-keyed runtime tree and its mirrored content-type sidecars.
     # Leaving the dir absent is fine — routes/storage.py recreates it on the
@@ -3683,8 +3688,9 @@ async def delete_app_data(
     app.updated_at = now_naive_utc()
     db.commit()
 
-  # The new nonce refuses every token a running job holds; end those jobs so
-  # the next run starts fresh against the empty storage.
+  # Minting a job credential does not take the storage lock, so a run could
+  # start between the stop above and the new nonce. That nonce refuses its
+  # token; end it so the next run starts fresh against the empty storage.
   await app_jobs.stop_jobs_with_revoked_credentials(app.id)
 
   # Refetch the drawer and bust any cached iframe so the app reloads against

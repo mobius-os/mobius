@@ -3923,16 +3923,11 @@ async def install_from_manifest(
     result = await settled.settle(
       install_candidate(python_check=python_check), abandoned=_abandon_install_step,
     )
-  # An update that changes what the app's agents may reach ends their turns.
-  from app.agent_roles import stop_runs_outside_grant
-  if not await stop_runs_outside_grant(db, result.app.id):
+  # An update that changes what the app may reach ends what runs under the old grant.
+  if not await app_consent.enforce_current_grant(db, result.app):
     result.warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
     )
-  # An update that now awaits review ends the acceptance its jobs run under.
-  if app_consent.dormant(result.app):
-    from app.app_jobs import stop_jobs_with_revoked_credentials
-    await stop_jobs_with_revoked_credentials(result.app.id)
   return result
 
 

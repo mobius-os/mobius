@@ -141,7 +141,8 @@ async def stop_jobs_with_revoked_credentials(app_id: int) -> None:
   a long-running job would keep retrying with it and hold the per-app run
   lock, so no fresh run could start until it gave up on its own. Ending it
   lets the next scheduled run mint a valid credential (or, while the app is
-  dormant, wait for the owner's answer). Call it after the change commits.
+  dormant, wait for the owner's answer). Call it after the change commits
+  (and before it too when a live job could undo the change, as with a wipe).
   Best effort: a failure is logged and the token's lifetime still bounds it.
   """
   try:

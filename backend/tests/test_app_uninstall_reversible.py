@@ -608,6 +608,30 @@ def test_delete_app_data_stops_the_job_holding_the_old_token(
   assert _stopped(job)
 
 
+def test_delete_app_data_stops_a_running_job_before_erasing(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """A job writes its job-state folder inside the erased tree directly, so it
+  must be gone before the erase starts, or it could recreate files there."""
+  from app import app_jobs
+  from app.routes import apps as apps_routes
+  from tests.test_app_consent import _leased_job, _stopped
+
+  app_id = _install(client, auth)["id"]
+  job = _leased_job(app_id)
+  alive_at_erase = []
+  erase = apps_routes._rmtree_strict
+
+  def spy(path):
+    alive_at_erase.append(app_jobs._start_ticks(job.pid) is not None)
+    erase(path)
+
+  monkeypatch.setattr(apps_routes, "_rmtree_strict", spy)
+  assert client.delete(f"/api/apps/{app_id}/data", headers=auth).status_code == 204
+  assert _stopped(job)
+  assert alive_at_erase == [False]
+
+
 def test_delete_app_data_404s_tombstoned(client, auth, db, bypass_url_validation):
   """A wipe on an uninstalled (tombstoned) app 404s — it resolves through the
   live-app filter, so a data wipe can't touch a soft-deleted app's preserved
