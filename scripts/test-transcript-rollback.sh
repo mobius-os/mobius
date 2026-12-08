@@ -4,7 +4,7 @@
 #   scripts/test-transcript-rollback.sh <previous-image> <candidate-image>
 #
 # Release 1 (migration 0087) made message rows the authority and kept
-# chats.messages as their mirror; the candidate's migration 0115 converts any
+# chats.messages as their mirror; the candidate's migration 0123 converts any
 # chat still without rows, keeps bytes the rows cannot reproduce, and retires
 # the column before the server starts. Owners can return to <previous-image>,
 # the newest published release, which serves a database without the column

@@ -4,10 +4,15 @@ Each saved transcript item is a ``chat_messages`` row keyed by
 ``(chat_id, seq)``; rows are dense from 0. Optional ``id``/``cid`` values are
 lookup hints, never keys. Every write goes through a ``chat_writer`` domain
 command, which calls the mutation functions below inside its transaction and
-leaves commit/rollback to that command. A ``before_commit`` hook keeps each
-changed chat's ``has_messages`` and ``updated_at`` in the same transaction.
+leaves commit/rollback to that command. The one sanctioned direct append is
+``owner_input_requests._stage_unanswered_record``: it runs in the caller's
+request-closure/claim-release transaction, so the closed status and its
+unanswered history row commit or roll back together. Sending that append to
+the separate writer actor after commit could leave either half missing.
+A ``before_commit`` hook keeps each changed chat's ``has_messages`` and
+``updated_at`` in the same transaction.
 
-The rows are the only copy (TRANSCRIPT_STORAGE_DESIGN.md): migration 0115
+The rows are the only copy (TRANSCRIPT_STORAGE_DESIGN.md): migration 0123
 retired the previous release's whole-transcript ``chats.messages`` column.
 Search entries and purge cleanup are maintained by schema triggers (see
 ``schema_migrations._add_transcript_rows``) and need no code here.

@@ -35,7 +35,7 @@
   right: 7px;
   top: 50%;
   height: 2px;
-  background: var(--border);
+  background: var(--accent);
   border-radius: 2px;
   transform: translateY(-50%);
 }
@@ -45,7 +45,7 @@
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  border: 1.5px solid var(--border);
+  border: 1.5px solid var(--accent);
   background: var(--surface);
   cursor: pointer;
   padding: 0;

@@ -8,7 +8,7 @@ sees every chat completely. No updater, deployment controller or database
 "floor" takes part.
 
 Both releases have shipped: release 1 (migration 0087) below is kept as the
-record of how a database reaches release 2 (migration 0115), whose section
+record of how a database reaches release 2 (migration 0123), whose section
 ends this document and describes the current code.
 
 ## Release 1 (migration 0087)
@@ -165,7 +165,7 @@ is false, after release 2 dropped it) this release reads and writes rows only,
 so rolling back from release 2 to release 1 is safe. SQLite is the only
 supported database; migration `0087_transcript_rows` refuses others.
 
-## Release 2 (migration 0115, current)
+## Release 2 (migration 0123, current)
 
 The mirror cost every committing transaction a rewrite of each changed
 chat's whole legacy value, and because `messages` was the fourth of the
@@ -217,7 +217,7 @@ skip, the `ChatTranscriptState` model, the search marker filter and the
 that read it are gone. The commit hook
 updates only `has_messages` and `updated_at`. `TRANSCRIPT_TRIGGERS` no longer
 names `chats_messages_written`; boot checks the permanent triggers always and
-repairs a missing one by rerunning 0087's DDL and then the idempotent 0115.
+repairs a missing one by rerunning 0087's DDL and then the idempotent 0123.
 `chat_transcript_damage` rows stay. `reflection-evidence.py` counts rows.
 
 ### Rollback

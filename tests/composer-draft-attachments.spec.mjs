@@ -26,7 +26,7 @@ test('an uploaded attachment survives a chat switch and remains sendable', async
   const composer = paintedChat.getByRole('textbox', { name: 'Message Möbius…' })
   await expect(composer).toBeVisible({ timeout: 8000 })
   await composer.fill('Keep this file with my unfinished message')
-  await paintedChat.locator('input[type="file"]').setInputFiles({
+  await paintedChat.locator('input[data-attach="composer"]').setInputFiles({
     name: 'draft-note.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('draft attachment'),
@@ -116,7 +116,7 @@ test('a sent image keeps one geometry while its media token resolves', async ({ 
   const paintedChat = page.locator('[data-chat-surface="painted"]')
   const composer = paintedChat.getByRole('textbox', { name: 'Message Möbius…' })
   await expect(composer).toBeVisible({ timeout: 8000 })
-  await paintedChat.locator('input[type="file"]').setInputFiles({
+  await paintedChat.locator('input[data-attach="composer"]').setInputFiles({
     name: 'send-geometry.svg',
     mimeType: 'image/svg+xml',
     buffer: Buffer.from(imageSvg),

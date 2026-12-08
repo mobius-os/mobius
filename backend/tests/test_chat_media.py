@@ -18,7 +18,7 @@ from app.schema_migrations import _move_chat_media_out_of_generated
 
 
 def _add_previous_release_column(eng) -> None:
-  """0084 rewrote the previous release's ``chats.messages``, which 0115 has
+  """0084 rewrote the previous release's ``chats.messages``, which 0123 has
   since retired; these tests give their database that column back."""
   with eng.begin() as conn:
     conn.exec_driver_sql("ALTER TABLE chats ADD COLUMN messages JSON NOT NULL DEFAULT '[]'")

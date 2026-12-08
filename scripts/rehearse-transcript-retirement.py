@@ -1,4 +1,4 @@
-"""Rehearse migration 0115 (retiring ``chats.messages``) on a database copy.
+"""Rehearse migration 0123 (retiring ``chats.messages``) on a database copy.
 
   python3 scripts/rehearse-transcript-retirement.py /tmp/copy.db > result.json
 

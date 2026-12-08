@@ -1,0 +1,359 @@
+// The real App over an in-page fake backend, opened at rest on a chat whose
+// last reply asked the owner a question (its owner_input call is in that
+// reply). Turns the owner did not start then run by themselves, driven by the
+// page through `window.turn`: `start(id)` (a helper's result or a wait: a run
+// with no message of the owner's, announced on the system stream as the
+// server does), `text`, `ask` (the run adds a second request), `revise` (it
+// rewords the open one), `withdraw` (it withdraws it) and `end` (its reply is
+// saved, then done). `?running=1` opens the chat with such a turn already
+// writing (a reload mid-turn), `?ended=<n>` after n of them. `window.blockFrames` records, every frame, the
+// live block (which DOM node, its top, what it draws) and any folded line.
+// All content is invented.
+const json = (value, status = 200) => new Response(JSON.stringify(value), {
+  status, headers: { 'Content-Type': 'application/json' },
+})
+const params = new URLSearchParams(location.search)
+const CHAT = 'quiet'
+const mixed = params.get('mixed') === '1'
+const now = Date.now()
+const iso = offset => new Date(now - offset).toISOString()
+const chats = [{
+  id: CHAT, title: 'Release notes', created_at: iso(3600000), updated_at: iso(60000),
+  running: false, has_messages: true, provider: 'claude', model: null,
+}, {
+  id: 'other', title: 'Other chat', created_at: iso(3500000), updated_at: iso(120000),
+  running: false, has_messages: false, provider: 'claude', model: null,
+}]
+const para = 'The changelog lists every merged change since the winter release, grouped by area, and the style guide asks for short sentences, plain words and product names in full. '
+const tone = { asking_run_id: 'a-ask', id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
+  { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
+  { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
+const publish = { asking_run_id: 'a-ask', id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
+  prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
+    { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
+    { id: '1', label: 'Later', description: 'Keep them as a draft.' }] }
+const ownerInput = (id, input, result) => ({
+  type: 'tool', tool: 'mcp__mobius_control__owner_input', tool_use_id: id, status: 'done',
+  input: JSON.stringify(input), output: JSON.stringify({ result, key: input.key }),
+})
+const messages = []
+for (let i = 0; i < 6; i += 1) {
+  messages.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: now - 3000000 + i * 60000, content: `Draft part ${i + 1} of the release notes, please.` })
+  messages.push({ role: 'assistant', id: `a${i}`, ts: now - 2990000 + i * 60000, run_ended_ts: now - 2980000 + i * 60000, blocks: [{ type: 'text', content: para + para }] })
+}
+messages.push({ role: 'user', id: 'u-ask', cid: 'c-ask', ts: now - 600000, content: 'Get the notes ready; ask me what you need.' })
+messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: now - 580000, blocks: [
+  { type: 'text', content: 'The notes are drafted. A helper is checking the links; one thing is yours, below.' },
+  // Two contiguous activity blocks compact to one summary; no owner_input
+  // tool row survives the actual compact=1 detail projection.
+  { type: 'activity', activity_id: '13:1:3', message_index: 13, start: 1, end: 3,
+    entries: [{ idx: 1, item: { type: 'thinking' } },
+      { idx: 2, item: { type: 'tool', tool: 'mcp__mobius_control__owner_input', status: 'done', tool_use_id: 'ask-tone' } }],
+    tool_count: 1 },
+] })
+// `?readable=1`: every entry shape at once (choices with descriptions, an
+// approval with context, several answers, a typed answer), for captures.
+const channels = { asking_run_id: 'a-ask', id: 'r-channels', key: 'channels', kind: 'question', revision: 1, multiple: true,
+  prompt: 'Where should the notes appear?', options: [
+    { id: '0', label: 'Blog', description: 'The full notes, with screenshots.' },
+    { id: '1', label: 'Newsletter' },
+    { id: '2', label: 'In-app banner', description: 'One line linking to the blog.' }] }
+const note = { asking_run_id: 'a-ask', id: 'r-note', key: 'note', kind: 'question', revision: 1,
+  prompt: 'Anything the notes must mention?', context: 'For example a thank-you or a known issue.' }
+// `?secret=1`: a block holding one secure input and nothing to submit.
+const secret = { asking_run_id: 'a-ask', id: 'r-secret', key: 'mail', kind: 'secret', revision: 1, prompt: 'Mail key',
+  state: { status: 'pending' },
+  secure_input: { title: 'Mail key', description: 'Goes to the mail connector.', fields: [{ name: 'api_key', label: 'API key', type: 'password' }] } }
+let open = params.get('secret') === '1' ? [secret]
+  : params.get('onlyPublish') === '1' ? [publish]
+  : params.get('readable') === '1' ? [tone, publish, channels, note]
+    : mixed ? [{ ...tone, asking_run_id: 'a5' }, publish] : [tone]
+let pendingOpen = null
+let blockRunId = 'a-ask'
+let requestsVersion = params.get('onlyPublish') === '1' ? 2 : 1
+let running = false
+let runId = null
+let reply = ''
+let tools = []
+let turns = 0
+let startedAt = 0
+
+const nativeFetch = window.fetch.bind(window)
+const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
+let system = null
+const announce = event => system?.enqueue(encode(event))
+let live = null
+const send = event => live?.enqueue(encode({ assistant_message_id: runId, ...event }))
+const items = () => [...(reply ? [{ type: 'text', content: reply, text_item_id: `t-${runId}` }] : []),
+  ...tools.map(tool => ({ ...tool, input: JSON.parse(tool.input) }))]
+const runStream = () => new Response(new ReadableStream({ start(controller) {
+  live = controller
+  controller.enqueue(encode({ type: 'stream_snapshot', items: items(), assistant_message_id: runId }))
+  controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
+} }), { headers: { 'Content-Type': 'text/event-stream' } })
+
+const detail = () => ({
+  ...chats[0], running, messages: params.get('detached') === '1' ? messages.slice(0, 10) : messages,
+  offset: 0, total: messages.length,
+  run_id: running ? runId : null, run_status: running ? 'running' : null,
+  runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
+  active_assistant_message_id: running ? runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+  waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
+  owner_requests_version: requestsVersion,
+})
+const runtime = () => {
+  const { messages: _messages, offset: _offset, total: _total, ...rest } = detail()
+  return rest
+}
+// `?owner=1`: the drawer row carries the owner signal, as the server derives
+// it: an open request shown and not muted, while no turn runs.
+const ownerSignal = params.get('owner') === '1'
+const ownerKind = () => (ownerSignal && !running && open.some(entry => !entry.muted) ? 'question' : null)
+const announceOwner = () => ownerSignal && announce({ type: 'chat_owner_input_changed', chatId: CHAT, inputKind: open.some(entry => !entry.muted) ? 'question' : null })
+const changed = () => send({ type: 'owner_requests_changed', requests: open, hidden: false,
+  block_run_id: blockRunId, requests_version: requestsVersion })
+const tool = (input, result) => {
+  const block = ownerInput(`oi-${runId}-${tools.length}`, input, result)
+  tools.push(block)
+  send({ type: 'tool_start', tool: block.tool, tool_use_id: block.tool_use_id, input })
+  send({ type: 'tool_output', tool_use_id: block.tool_use_id, content: block.output })
+  send({ type: 'tool_end', tool_use_id: block.tool_use_id })
+}
+
+window.turn = {
+  prepend() {
+    messages.unshift({ role: 'user', id: 'u-older', cid: 'older', ts: now - 4000000, content: 'Earlier draft.' },
+      { role: 'assistant', id: 'a-older', ts: now - 3990000, run_ended_ts: now - 3980000,
+        blocks: [{ type: 'text', content: 'Earlier answer.' }] })
+    announce({ type: 'chat_updated', chatId: CHAT, chat_id: CHAT })
+  },
+  // A run nobody typed for starts: a helper's result, say. With `ownerText`,
+  // the owner typed it in another tab or on another device: its saved row is
+  // in the next read, but this tab never sent it.
+  start(id = `helper-activity-${turns + 1}`, ownerText = null) {
+    startedAt = Date.now()
+    if (ownerText) messages.push({ role: 'user', id: `u-${id}`, cid: `c-${id}`, ts: startedAt - 1, content: ownerText })
+    runId = id
+    reply = ''
+    tools = []
+    running = true
+    turns += 1
+    chats[0].running = true
+    chats[0].updated_at = new Date().toISOString()
+    announce({ type: 'chat_run_started', chatId: CHAT, chat_id: CHAT, run_id: id })
+  },
+  text(content) {
+    reply += content
+    send({ type: 'text', content, text_item_id: `t-${runId}` })
+  },
+  ask() {
+    pendingOpen = [...(pendingOpen || open).filter(entry => entry.id !== publish.id),
+      { ...publish, asking_run_id: runId }]
+    tool({ op: 'add', key: 'publish', kind: 'approval', prompt: publish.prompt, options: publish.options }, 'created')
+  },
+  revise() {
+    const current = (pendingOpen || open).find(entry => entry.id === tone.id) || tone
+    const { muted: _muted, ...unmuted } = current
+    const revised = { ...unmuted, revision: current.revision + 1, prompt: 'How formal should the release notes and the announcement read?' }
+    pendingOpen = (pendingOpen || open).map(entry => (entry.id === tone.id ? revised : entry))
+    tool({ op: 'update', key: 'tone', prompt: revised.prompt }, 'revised')
+  },
+  withdraw() {
+    open = open.filter(entry => entry.id !== tone.id)
+    requestsVersion += 1
+    messages.push({ role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'owner_request_closed',
+      cid: 'owner-request-closed:r-tone', ts: Date.now(), content: '', owner_answers: [],
+      owner_unanswered: [{ id: tone.id, kind: tone.kind, prompt: tone.prompt, options: tone.options, asking_run_id: tone.asking_run_id }],
+      owner_block_run_id: blockRunId })
+    tool({ op: 'withdraw', key: 'tone', reason: 'The helper found the house style.' }, 'withdrawn')
+    changed()
+  },
+  // The run ends: its reply is saved, then the stream says done and closes.
+  // `finishedFirst`: the system stream's run-finished signal reaches this tab
+  // before the chat stream's done, as it can over two connections; `doneAfter`
+  // (ms) lets this tab's detail read finish before done arrives.
+  end({ finishedFirst = false, doneAfter = 0 } = {}) {
+    const endedAt = Date.now()
+    const savedReply = { role: 'assistant', id: runId, ts: Math.max(endedAt - 1000, startedAt), run_ended_ts: endedAt, blocks: [
+      ...(reply ? [{ type: 'text', content: reply }] : []), ...tools] }
+    if (params.get('delayedEnd') === '1') setTimeout(() => messages.push(savedReply), 1000)
+    else messages.push(savedReply)
+    if (pendingOpen) {
+      open = pendingOpen
+      pendingOpen = null
+      blockRunId = runId
+      requestsVersion += 1
+      changed()
+    }
+    running = false
+    announceOwner()
+    chats[0].running = false
+    chats[0].updated_at = new Date().toISOString()
+    const endedRun = runId
+    const finished = () => announce({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: endedRun })
+    if (finishedFirst) finished()
+    const stream = live
+    const done = () => {
+      const emit = event => stream?.enqueue(encode({ assistant_message_id: savedReply.id, ...event }))
+      if (savedReply.blocks[0]?.type === 'text') emit({ type: 'text_final', content: savedReply.blocks[0].content, text_item_id: `t-${savedReply.id}` })
+      emit({ type: 'done', run_ended_ts: endedAt })
+      stream?.close()
+      if (!finishedFirst) finished()
+    }
+    live = null
+    if (doneAfter) setTimeout(done, doneAfter)
+    else done()
+  },
+}
+// `?ended=<n>`: n such turns already ran (a reload, or another tab, after them).
+for (let i = 0; i < Number(params.get('ended') || 0); i += 1) {
+  turns += 1
+  messages.push({ role: 'assistant', id: `helper-activity-${turns}`, ts: now - 300000 + i * 1000, run_ended_ts: now - 299000 + i * 1000,
+    blocks: [{ type: 'text', content: `Helper ${turns} reported: every link resolves.` }] })
+}
+if (params.get('persist') === '1') {
+  const saved = JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')
+  if (saved) {
+    messages.splice(0, messages.length, ...saved.messages)
+    open = saved.open
+    requestsVersion = saved.requestsVersion
+    blockRunId = saved.blockRunId
+    turns = saved.turns
+  }
+}
+if (params.get('running') === '1') {
+  window.turn.start()
+  if (params.get('revised') === '1') window.turn.revise()
+  reply = 'Checking the helper’s link report against the notes. ' + para
+}
+
+window.fetch = async (input, options = {}) => {
+  const parsed = new URL(String(input?.url || input), location.href)
+  if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
+  const path = parsed.pathname
+  // Every response takes a little time, as it does over a real network.
+  await new Promise(resolve => setTimeout(resolve, 20))
+  if (path === `/api/chats/${CHAT}/input-requests/answers` && (options.method || '').toUpperCase() === 'POST') {
+    // The owner answers on the block: the answer's hidden row, and its turn.
+    const body = JSON.parse(options.body)
+    const ids = new Set(body.answers.map(item => item.request_id))
+    const answers = body.answers.map(item => {
+      const request = open.find(entry => entry.id === item.request_id)
+      const labels = (item.selected || []).map(id => request.options.find(option => option.id === id)?.label)
+      return {
+        key: request.key, kind: request.kind, prompt: request.prompt,
+        ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, asking_run_id: request.asking_run_id },
+      }
+    })
+    const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
+      ts: Date.now(), cid: body.cid, owner_answers: answers,
+      owner_block_run_id: body.answer_site_run_id || blockRunId }
+    messages.push(row)
+    open = open.filter(entry => !ids.has(entry.id))
+    requestsVersion += 1
+    runId = `a-answer-${turns + 1}`
+    reply = ''
+    tools = []
+    running = true
+    turns += 1
+    chats[0].running = true
+    if (params.get('persist') === '1') localStorage.setItem('quiet-fixture-state', JSON.stringify({ messages, open, requestsVersion, blockRunId, turns }))
+    return json({ status: 'started', answer_turn: 'new', message: row, requests: open,
+      block_run_id: blockRunId, requests_version: requestsVersion }, 202)
+  }
+  if (path === `/api/chats/${CHAT}/input-requests/mute` && (options.method || '').toUpperCase() === 'POST') {
+    // Mute changes only whether the shown revisions need the owner.
+    const body = JSON.parse(options.body)
+    window.muteCalls = [...(window.muteCalls || []), body]
+    if (window.muteFails) return json({ detail: 'Möbius could not save that.' }, 503)
+    const shown = new Map(body.requests.map(item => [item.request_id, item.revision]))
+    open = open.map(entry => (shown.get(entry.id) !== entry.revision ? entry
+      : body.muted ? { ...entry, muted: true } : (({ muted: _muted, ...rest }) => rest)(entry)))
+    requestsVersion += 1
+    announceOwner()
+    return json({ requests: open, block_run_id: blockRunId, requests_version: requestsVersion })
+  }
+  if (path === '/api/events/system') {
+    return new Response(new ReadableStream({ start(controller) {
+      system = controller
+      controller.enqueue(encode({ type: 'system_stream_open', subscriptionId: 'sub-1' }))
+    } }), { headers: { 'Content-Type': 'text/event-stream' } })
+  }
+  if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, ...(ownerSignal && chat.id === CHAT ? { owner_input_kind: ownerKind() } : {}) })))
+  if (path === '/api/chats/other') return json({ ...chats[1], messages: [], offset: 0, total: 0,
+    pending_messages: [], owner_requests: [], owner_requests_version: 0, running: false })
+  if (path === '/api/chats/other/runtime') return json({ ...chats[1], pending_messages: [],
+    owner_requests: [], owner_requests_version: 0, running: false })
+  if (path === `/api/chats/${CHAT}`) return json(detail())
+  if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
+  if (path === `/api/chats/${CHAT}/stream`) return running ? runStream() : new Response(null, { status: 204 })
+  if (/\/activity$/.test(path)) return json({ events: [], next_before: null })
+  if (/\/compact-progress$/.test(path)) return json({ progress: null })
+  if (path.startsWith('/api/apps/chat-artifacts/')) return json([])
+  if (['/api/apps/', '/api/projects', '/api/projects/templates', '/api/shared-apps'].includes(path)) return json([])
+  if (path === '/api/notifications/unread-count' || path === '/api/notifications/new-count') return json({ count: 0 })
+  if (path === '/api/version') return json({ version: 'test', serving_source: 'platform', frontend_source: 'platform' })
+  if (path === '/api/ready') return json({ ready: true, boot_id: 'boot-1' })
+  if (path === '/api/owner/walkthrough') return json({ completed: true })
+  if (path === '/api/auth/providers/status') return json({ providers: [] })
+  if (path === '/api/models') return json({ providers: [], models: [] })
+  return json({})
+}
+
+localStorage.setItem('token', 'fixture-token')
+
+// Every frame from `start()` until `stop()`: the live block (a number naming
+// its DOM node, so a remount reads as a new number), its top in the scroller,
+// the requests it draws, the row it follows, and any folded line.
+const nodeIds = new WeakMap()
+let nextNode = 1
+window.blockFrames = {
+  frames: [],
+  start() {
+    this.frames = []
+    this.running = true
+    const tick = () => {
+      if (!this.running) return
+      const row = document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)')
+      const entries = row ? [...row.querySelectorAll('[data-request-id]')] : []
+      if (row && !nodeIds.has(row)) nodeIds.set(row, nextNode++)
+      const scroller = document.querySelector('.chat__scroll:has(.chat__list > li)')
+      const view = scroller?.getBoundingClientRect()
+      // The reply it follows: the nearest one before it with prose.
+      let before = row?.previousElementSibling
+      while (before && !before.querySelector('.chat__text')) before = before.previousElementSibling
+      const lines = [...document.querySelectorAll('.owner-requests-row--aside')]
+      const record = document.querySelector('.owner-requests-record')
+      let recordAfter = record?.previousElementSibling
+      while (recordAfter && !recordAfter.dataset.key) recordAfter = recordAfter.previousElementSibling
+      this.frames.push({
+        t: Math.round(performance.now()),
+        node: row ? nodeIds.get(row) : null,
+        live: entries.length > 0,
+        ids: entries.map(entry => entry.dataset.requestId).join(','),
+        prompts: [...(row?.querySelectorAll('.qcard__text') || [])].map(node => node.textContent.slice(0, 40)).join('|'),
+        top: row && view ? Math.round(row.getBoundingClientRect().top - view.top) : null,
+        follows: before?.querySelector('.chat__text')?.textContent.slice(0, 24) ?? null,
+        lines: lines.length,
+        lineAt: lines.map(line => Math.round(line.getBoundingClientRect().top - (view?.top || 0))).join(','),
+        scrollTop: scroller ? Math.round(scroller.scrollTop) : null,
+        scrollHeight: scroller?.scrollHeight ?? null,
+        mode: scroller?.dataset.scrollMode ?? null,
+        tail: [...(scroller?.querySelectorAll('.chat__list > *') || [])].slice(-5).map(node => `${node.className.split(' ').at(-1)}:${Math.round(node.getBoundingClientRect().height)}`).join(' '),
+        focused: !!row?.contains(document.activeElement),
+        typed: row?.querySelector('textarea')?.value ?? null,
+        record: record && view ? `${recordAfter?.dataset.key}+${record.previousElementSibling?.className.split(' ').at(-1)}#${[...record.parentNode.children].indexOf(record)}@${Math.round(record.getBoundingClientRect().top - view.top)}` : null,
+      })
+      requestAnimationFrame(tick)
+    }
+    requestAnimationFrame(tick)
+  },
+  stop() { this.running = false; return this.frames },
+}
+
+const [{ default: App }, { createRoot }] = await Promise.all([
+  import('../../../App.jsx'),
+  import('react-dom/client'),
+])
+createRoot(document.getElementById('root')).render(<App />)

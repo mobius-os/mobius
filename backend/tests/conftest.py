@@ -149,6 +149,19 @@ def _fresh_update_discovery():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_status_reuse():
+  """Settings reads reuse a recent release lookup, probed CLI versions and
+  facts fixed by exact commit ids. Tests stub each of those sources
+  differently, so each test starts without an earlier test's answers."""
+  from app import deployment_control, platform_update
+  from app.routes import settings as settings_routes
+  deployment_control._reset_release_cache_for_tests()
+  platform_update._ancestry_cache.clear()
+  platform_update._commit_timestamps.clear()
+  settings_routes._cli_versions.clear()
+
+
+@pytest.fixture(autouse=True)
 def real_end_orphaned_hosts(monkeypatch):
   """Keep the app lifespan's boot sweep from ending processes outside the test.
 
@@ -180,6 +193,20 @@ def idle_storage_guard(monkeypatch):
     await asyncio.Event().wait()
 
   monkeypatch.setattr(storage_guard.StorageGuard, "run", idle)
+
+
+@pytest.fixture(autouse=True)
+def roomy_turn_admission(monkeypatch):
+  """Admit agent turns whatever the test host's real RAM, disk and processes.
+
+  Turn admission and the continuation sweep's resource check otherwise read
+  the machine running the suite, so a busy host would hold turns that a test
+  expects to start. Admission's own tests pass a ``status_reader`` or replace
+  this stub with the pressure they mean.
+  """
+  from app import agent_admission
+
+  monkeypatch.setattr(agent_admission, "resource_status", lambda _data_dir: {})
 
 
 @pytest.fixture
@@ -232,6 +259,13 @@ def _isolate_git_env(monkeypatch, tmp_path, tmp_path_factory):
   monkeypatch.setenv(
     "GIT_CEILING_DIRECTORIES",
     os.pathsep.join((tempfile.gettempdir(), str(repo_root))),
+  )
+
+
+def pytest_configure(config):
+  config.addinivalue_line(
+    "markers",
+    "real_in_process_restart: run the real restart_this_worker (its signals stubbed)",
   )
 
 
@@ -475,6 +509,38 @@ def healthy_data_disk(monkeypatch):
   from app import resource_pressure
   monkeypatch.setattr(resource_pressure, "resource_status",
                       lambda _dir=None, **_kw: {"pressure": {"disk": {"state": "normal"}}})
+
+
+@pytest.fixture(autouse=True)
+def no_real_in_process_restart(request, monkeypatch):
+  """A test never restarts its own process.
+
+  A real in-process restart arms a SIGKILL backstop for this pid; in a test it
+  kills the worker tens of seconds later, failing whichever unrelated test is
+  running then. A test that means to dispatch a restart replaces
+  ``restart_util.restart_this_worker`` itself (which overrides this guard);
+  test_restart_util.py and tests marked ``real_in_process_restart`` exercise
+  the real one with its signals stubbed. Any other dispatch fails the test
+  that made it.
+  """
+  if (request.node.path.name == "test_restart_util.py"
+      or request.node.get_closest_marker("real_in_process_restart")):
+    yield
+    return
+  from app import restart_util
+
+  dispatched = []
+
+  async def refuse(*_args, **_kwargs):
+    dispatched.append(True)
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", refuse)
+  yield
+  if dispatched and restart_util.restart_this_worker is refuse:
+    pytest.fail(
+      "this test dispatched a real in-process restart; replace "
+      "app.restart_util.restart_this_worker in the test"
+    )
 
 
 # ── Parallel shards ──────────────────────────────────────────────────────

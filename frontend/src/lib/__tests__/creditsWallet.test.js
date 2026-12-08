@@ -10,14 +10,14 @@ import ActivityWindow, {
   ACTIVITY_KEY, RecentActivity, activityHistory, restartHistory,
 } from '../../components/SettingsView/ActivityWindow.jsx'
 import {
-  activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
+  activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
   openStripeWindow, settleTopup, showsCreditsRow, termsFor, walletGlance,
 } from '../creditsWallet.js'
 
 const SUMMARY = {
   mode: 'customer',
   service_host: 'www.mobius.you',
-  balance: { balance: '2.25', available: '2.25', state: 'healthy' },
+  balance: { balance: '2.25', available: '2.25', state: 'healthy', currency: 'gbp' },
 }
 const TERMS = { currency: 'usd', amounts_cents: [500, 1000], waiver_required: true, stripe_mode: 'test' }
 
@@ -27,7 +27,7 @@ const render = props => renderToStaticMarkup(createElement(WalletSection, {
 
 test('the wallet balance is the headline and names where it is kept', () => {
   const html = render({})
-  assert.match(html, /2\.25/)
+  assert.match(html, /£2\.25 in credits available/)
   assert.match(html, /Kept by www\.mobius\.you/)
   // Amounts open under the balance only once Add credits is pressed.
   assert.match(html, /<button[^>]*aria-expanded="false"[^>]*>Add credits/)
@@ -51,9 +51,9 @@ test('a paid app run shows in recent activity with who was paid', () => {
   const html = renderToStaticMarkup(createElement(ActivityRow, { when: '15:25', entry: {
     id: 't1', at: '2026-11-03T15:25:58Z', kind: 'app_call', amount: '-0.50',
     description: 'Used ana/prompts/run-659eab7c',
-  } }))
+  }, currency: 'gbp' }))
   assert.match(html, /Paid @ana in prompts/)
-  assert.match(html, /−0\.50/)
+  assert.match(html, /−£0\.50/)
   assert.doesNotMatch(html, /wallet-activity__icon--in/)
 })
 
@@ -69,12 +69,12 @@ test('recent activity is a scrolling window of the whole history, grouped by day
     ] }],
   })
   const window = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-    createElement(ActivityWindow, { pairing: 'p1' })))
+    createElement(ActivityWindow, { pairing: 'p1', currency: 'gbp' })))
   assert.match(window, /class="settings-list wallet-window"/)
   assert.equal((window.match(/class="wallet-day__title"/g) || []).length, 2)
   assert.equal((window.match(/<li class="settings-item"/g) || []).length, 3)
   assert.match(window, /wallet-activity__icon--in/)
-  assert.match(window, /\+5\.00/)
+  assert.match(window, /\+£5\.00/)
   // More history exists, so the window watches for the end of its scroll.
   assert.match(window, /wallet-activity__sentinel/)
 
@@ -196,8 +196,10 @@ test('the full history groups under day headings, newest first, one group per da
 })
 
 test('the account page row shows the spendable balance, a debt, or that credits are not connected', () => {
-  assert.deepEqual(walletGlance(SUMMARY), { kind: 'balance', figure: '2.25' })
-  assert.deepEqual(walletGlance({ ...SUMMARY, balance: { balance: '-1.25', available: '0.00' } }), { kind: 'owed', figure: '1.25' })
+  assert.deepEqual(walletGlance(SUMMARY), { kind: 'balance', figure: '£2.25' })
+  assert.deepEqual(walletGlance({
+    ...SUMMARY, balance: { balance: '-1.25', available: '0.00', currency: 'gbp' },
+  }), { kind: 'owed', figure: '£1.25' })
   assert.deepEqual(walletGlance({ mode: 'unpaired', can_pair_with_account: true }), { kind: 'unconnected' })
   // Nothing trustworthy to show: still loading, unreadable, or no credits here.
   assert.equal(walletGlance(undefined), null)
@@ -330,7 +332,7 @@ test('purchase terms show only under the pairing they were read with', () => {
 })
 
 test('the wallet uses shared Settings groups, rows, badges and buttons', () => {
-  const html = render({ summary: { ...SUMMARY, balance: { balance: '-1.25' } } })
+  const html = render({ summary: { ...SUMMARY, balance: { balance: '-1.25', currency: 'gbp' } } })
   for (const className of ['settings-group', 'settings-group__title', 'settings-list',
     'settings-item', 'settings-item__trail', 'settings-badge--warning', 'settings__btn']) {
     assert.ok(html.includes(className), className)
@@ -338,7 +340,7 @@ test('the wallet uses shared Settings groups, rows, badges and buttons', () => {
   assert.doesNotMatch(html, /settings__section/)
   assert.match(html, /Credits wallet/)
   assert.match(html, /Pays for apps that charge per use/)
-  assert.match(html, /You owe 1\.25 credits/)
+  assert.match(html, /You owe £1\.25 in credits/)
   assert.match(html, /Add credits/)
 })
 
@@ -369,4 +371,13 @@ test('settlement cancellation stops before the next read', async () => {
   }, { signal: controller.signal, sleep: async () => { controller.abort() } })
   assert.equal(status, 'pending')
   assert.equal(reads, 1)
+})
+
+test('a credits figure carries the ledger currency, and no figure shows nothing', () => {
+  assert.equal(creditsMoney('12.50', 'gbp'), '£12.50')
+  assert.equal(creditsMoney('-3.20', 'usd'), '-$3.20')
+  assert.equal(creditsMoney('4', 'chf'), '4 chf')
+  assert.equal(creditsMoney('7.10', null), '7.10')
+  assert.equal(creditsMoney(undefined, 'gbp'), '')
+  assert.equal(creditsMoney('', 'gbp'), '')
 })

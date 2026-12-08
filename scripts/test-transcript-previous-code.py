@@ -13,7 +13,7 @@ through scripts/transcript_rollback_probe.py, as in the image proofs:
    then the database is left as a rollback can leave it: one chat written
    last by a release without rows (no conversion marker) and one damaged
    legacy value, neither converted yet; it records what it reads;
-2. this release boots its schema (create_all, every migration): 0115 converts
+2. this release boots its schema (create_all, every migration): 0123 converts
    those chats, keeps the damaged bytes and retires the column; every chat
    must read exactly as the previous release read it (the damaged one as its
    recovery placeholder);

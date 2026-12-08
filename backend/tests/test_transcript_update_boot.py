@@ -2,7 +2,7 @@
 
 These began as reproductions in the update-path audit (F1) and the helper
 isolation review (R-A), when chats the previous release wrote last were not
-yet converted to message rows. Migration 0115 now converts every such chat
+yet converted to message rows. Migration 0123 now converts every such chat
 before the server starts, so each scenario runs on rows alone.
 """
 

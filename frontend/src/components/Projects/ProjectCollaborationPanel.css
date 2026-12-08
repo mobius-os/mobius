@@ -198,7 +198,7 @@
   border: 1px solid var(--border-light);
   border-radius: 8px;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
   font: inherit;
   font-size: 11px;
 }
@@ -211,21 +211,21 @@
   border: 0;
   border-radius: 8px;
   color: var(--text);
-  background: var(--bg);
+  background: var(--surface-2);
   font: inherit;
   font-size: 10px;
   font-weight: 700;
   cursor: pointer;
 }
-.project-collab__invite > div > button:first-child,
-.project-collab__invite-result button { color: var(--accent-fg); background: var(--accent-fill, var(--accent)); }
+.project-collab__invite > div > button:first-child { color: var(--accent-fg); background: var(--accent-fill, var(--accent)); }
 .project-collab__invite > .project-collab__invite-via {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 3px;
   padding: 3px;
   border-radius: 10px;
-  background: var(--bg);
+  border: 1px solid var(--border-light);
+  background: transparent;
 }
 .project-collab__invite > .project-collab__invite-via > button[role="radio"] {
   min-height: 32px;
@@ -245,8 +245,7 @@
 }
 .project-collab__invite > .project-collab__invite-via > button[role="radio"][aria-checked="true"] {
   color: var(--text);
-  background: var(--surface);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 12%, transparent);
+  background: var(--surface-2);
 }
 .project-collab__invite-hint { color: var(--muted); font-size: 9px; font-weight: 500; }
 .project-collab__invite-roles { min-width: 0; margin: 0; padding: 0; border: 0; }
@@ -263,14 +262,14 @@
   border: 1px solid var(--border-light);
   border-radius: 9px;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
   font: inherit;
   text-align: left;
   cursor: pointer;
 }
 .project-collab__invite-roles button[aria-checked="true"] {
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-light));
-  background: color-mix(in srgb, var(--accent) 7%, var(--bg));
+  border-color: color-mix(in srgb, var(--text) 30%, var(--border-light));
+  background: var(--surface-2);
 }
 .project-collab__invite-roles button > svg { color: var(--accent); }
 .project-collab__invite-roles button > span { min-width: 0; display: grid; }

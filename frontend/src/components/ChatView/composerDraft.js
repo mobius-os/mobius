@@ -164,7 +164,11 @@ function storedAttachments(attachments) {
     .map(attachment => ({ ...attachmentMetadata(attachment), status: 'done' }))
 }
 
-function decodeDraft(raw) {
+function decodeDraft(value) {
+  // Files are structured-cloned only by the owner draft database, never
+  // serialized into Web Storage. An interrupted upload restores as local.
+  const raw = typeof value === 'object' && value !== null ? value.metadata : value
+  const files = value?.localFiles || []
   if (!raw) return { input: '', attachments: [], updatedAt: null }
   try {
     const parsed = JSON.parse(raw)
@@ -175,7 +179,13 @@ function decodeDraft(raw) {
       }
       return {
         input: typeof parsed.input === 'string' ? parsed.input : '',
-        attachments: storedAttachments(parsed.attachments),
+        attachments: [
+          ...storedAttachments(parsed.attachments),
+          ...files.map(({ id, name, blob }) => ({
+            id, name, size: blob.size, mime_type: blob.type,
+            sourceFile: blob, status: 'deferred',
+          })),
+        ],
         updatedAt: Number.isFinite(parsed.updated_at) ? parsed.updated_at : null,
       }
     }
@@ -191,9 +201,9 @@ function publicDraft(decoded) {
   return { input: decoded.input, attachments: decoded.attachments }
 }
 
-function encodeDraft(input, attachments) {
+function encodeDraft(input, attachments, hasLocalFiles) {
   const safeAttachments = completedAttachments(attachments)
-  if (!input && safeAttachments.length === 0) return null
+  if (!input && safeAttachments.length === 0 && !hasLocalFiles) return null
   // Date.now() can repeat across several keystrokes. A strictly monotonic
   // value lets async hydration distinguish a newer durable write from the
   // older session copy even when quota failed within the same millisecond.
@@ -267,6 +277,7 @@ export async function readComposerDraftAsync(chatId) {
   const durableIsNewer = durableRaw && !currentIsLegacy && (
     !latestCurrent?.raw
     || (durableDecoded.updatedAt ?? -1) > (currentDecoded.updatedAt ?? -1)
+    || (durableRaw.localFiles?.length && durableDecoded.updatedAt === currentDecoded.updatedAt)
   )
 
   if (durableIsNewer) {
@@ -310,11 +321,16 @@ export function persistComposerDraft(chatId, input, attachments = [], storage) {
   const useDurableStore = storage === undefined && isOwnerWorkspace()
   if (chatId == null) return false
   const key = `draft:${chatId}`
-  const value = encodeDraft(input, attachments)
+  const localFiles = useDurableStore
+    ? attachments.filter(chip => chip.sourceFile && ['uploading', 'deferred'].includes(chip.status))
+        .map(chip => ({ id: chip.id, name: chip.name, blob: chip.sourceFile }))
+    : []
+  const value = encodeDraft(input, attachments, localFiles.length > 0)
 
   if (useDurableStore) {
-    rememberLiveDraft(chatId, value, 'live', { advance: true })
-    queueDurableDraftWrite(chatId, value)
+    const durableValue = localFiles.length ? { metadata: value, localFiles } : value
+    rememberLiveDraft(chatId, durableValue, 'live', { advance: true })
+    queueDurableDraftWrite(chatId, durableValue)
   }
 
   const target = availableStorage(storage)

@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 import { FileDocument } from '@openai/apps-sdk-ui/components/Icon'
 import { BASE, chatPath } from '../../api/client.js'
-import { mediaTokenParam } from '../../api/mediaToken.js'
+import { followFreshMediaLink, mediaTokenParam } from '../../api/mediaToken.js'
 import ImagePreviewButton from './ImagePreviewButton.jsx'
 import DocumentAttachment from './DocumentAttachment.jsx'
 import { markAttachmentThumbFit } from './attachmentThumbFit.js'
 import { ExpandableImage } from './markdown/InlineContent.jsx'
+import { isPlainLeftClick } from './internalLink.js'
 
 export function generatedFileCanPreview(file) {
   return file?.kind === 'generated'
@@ -58,6 +59,14 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
     return () => { cancelled = true }
   }, [chatId, hasAttachments])
 
+  // The cache hands out a new token once the old one nears expiry, so a
+  // thumbnail that first loads late re-asks instead of reusing a dead one.
+  function refreshTokenParam() {
+    return mediaTokenParam(chatId).then(p => {
+      if (p) setTokenParam(p)
+    })
+  }
+
   if (!hasAttachments) return null
   const images = attachments.filter(attachmentIsGalleryImage)
   const files = attachments.filter(a => !attachmentIsGalleryImage(a))
@@ -86,6 +95,7 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
                 }`
                 : ''}
               alt={img.name}
+              onError={refreshTokenParam}
             />
           ))}
         </div>
@@ -97,9 +107,9 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
         const identity = documentAttachmentIdentity(f, chatId)
         const previewOpen = expandedNames.has(identity)
         const canPreview = generatedFileCanPreview(f)
-        const href = tokenParam ? `${BASE}/api/chats/${encodeURIComponent(chatId)}/${
+        const hrefFor = param => `${BASE}/api/chats/${encodeURIComponent(chatId)}/${
           isGenerated ? 'generated-files' : 'uploads'
-        }/${encodeURIComponent(f.name)}${tokenParam}${canPreview && !hasChatPreview ? '&preview=true' : ''}` : ''
+        }/${encodeURIComponent(f.name)}${param}${canPreview && !hasChatPreview ? '&preview=true' : ''}`
         const content = (
           <>
             <FileDocument width={12} height={12} aria-hidden="true" />
@@ -125,23 +135,62 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
           </span>
         ) : null
         return (
-          <a
+          <FileLink
             key={i}
-            className="chat__attach-file"
-            href={href}
+            chatId={chatId}
+            hrefFor={hrefFor}
+            tokenParam={tokenParam}
             download={isGenerated && !canPreview ? f.name : undefined}
-            target="_blank"
-            rel="noopener noreferrer"
           >
             {content}
-          </a>
+          </FileLink>
         )
       })}</div>}
     </div>
   )
 }
 
-function AttachImage({ src, alt }) {
+const FILE_LINK_NOTICES = {
+  failed: 'Couldn’t open the file. Try again.',
+  refreshed: 'The link was refreshed. Open it again to see the file.',
+}
+
+/** A file link whose token is renewed when it is followed, however long after
+ * the message rendered; see `followFreshMediaLink`. */
+function FileLink({ chatId, hrefFor, tokenParam, download, children }) {
+  const [notice, setNotice] = useState(null)
+  async function onClick(event) {
+    if (!isPlainLeftClick(event)) return
+    setNotice(null)
+    const outcome = await followFreshMediaLink(event, chatId, hrefFor, { download })
+    if (FILE_LINK_NOTICES[outcome]) setNotice(outcome)
+  }
+  return (
+    <>
+      <a
+        className="chat__attach-file"
+        href={hrefFor(tokenParam)}
+        download={download}
+        target="_blank"
+        rel="noopener noreferrer"
+        // Start fetching a token as the press begins: a slow click finds it
+        // ready and the browser follows the link itself; a quick one shares
+        // the request already under way.
+        onPointerDown={() => { mediaTokenParam(chatId) }}
+        onClick={onClick}
+      >
+        {children}
+      </a>
+      {notice && (
+        <span className="chat__attach-file-status" role={notice === 'failed' ? 'alert' : 'status'}>
+          {FILE_LINK_NOTICES[notice]}
+        </span>
+      )}
+    </>
+  )
+}
+
+function AttachImage({ src, alt, onError }) {
   return (
     // Authorization controls when the image bytes can render, not when the
     // message gets its layout. Keeping this frame mounted transfers the fixed
@@ -154,6 +203,7 @@ function AttachImage({ src, alt }) {
           buttonClassName="chat__attach-thumb-button"
           imageClassName="chat__attach-thumb"
           onLoad={markAttachmentThumbFit}
+          onError={onError}
         />
       )}
     </span>

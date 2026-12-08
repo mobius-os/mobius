@@ -1,3 +1,4 @@
+import { retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import { RESOURCE_PAUSE_KINDS } from './waitingPresentation.js'
 
 function samePendingMessages(current, next) {
@@ -46,7 +47,7 @@ export function classifyChatHandoff({
   if (blockers.some(blocker => ['manual_resume', 'resume_failed', 'restart'].includes(blocker))) return 'recovery'
   const eligibleWait = (Array.isArray(waits) ? waits : []).some(wait =>
     !wait?.delivery_pending || [
-      null, 'platform_restart', 'restoring_edits', 'provider_park', 'live_turn',
+      null, 'provider_park', 'live_turn',
     ].includes(wait.resume_blocker),
   )
   const kind = resourcePause?.pause?.kind
@@ -76,10 +77,11 @@ function runtimeFieldMatches(current, field, value) {
     if (currentValue === nextValue) return true
     return JSON.stringify(currentValue) === JSON.stringify(nextValue)
   }
-  // Waits arrive as a fresh array every response, so a reference compare
-  // would defeat the skip guard and persist the whole chat again.
-  if (field === 'waits') {
-    const currentValue = current?.waits || []
+  // Waits and owner requests arrive as a fresh array every response, so a
+  // reference compare would defeat the skip guard and persist the whole chat
+  // again.
+  if (field === 'waits' || field === 'owner_requests') {
+    const currentValue = current?.[field] || []
     const nextValue = value || []
     if (currentValue === nextValue) return true
     return JSON.stringify(currentValue) === JSON.stringify(nextValue)
@@ -97,17 +99,18 @@ function runtimeFieldMatches(current, field, value) {
  * rely on structural sharing—when the server repeats the same state.
  */
 export function updateChatRuntimeCache(queryClient, queryKey, patch) {
-  const fields = Object.keys(patch)
   const current = queryClient.getQueryData(queryKey)
+  const merged = retainNewerOwnerEnvelope(current, { ...(current || {}), ...patch })
+  const fields = Object.keys(merged).filter(field => field in patch || field.startsWith('owner_'))
   if (
     current
-    && fields.every(field => runtimeFieldMatches(current, field, patch[field]))
+    && fields.every(field => runtimeFieldMatches(current, field, merged[field]))
   ) {
     return
   }
 
   queryClient.setQueryData(queryKey, existing => ({
     ...(existing || {}),
-    ...patch,
+    ...merged,
   }))
 }

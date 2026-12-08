@@ -1,0 +1,2091 @@
+"""The durable list of things a chat's agent needs from its owner.
+
+Asking is separate from showing: an agent adds, revises and withdraws requests
+here without ending its turn, and a turn end shows whatever is still open to
+the owner, who settles each request on its own. The rows are the authority for
+what is being asked and what the owner is shown, so the list survives
+compaction, restart and a provider switch; the model's memory never is.
+Platform-authored key-vault and shared-project deletion confirmations remain
+turn-ending saved cards rather than entries in this list. See
+OWNER_INPUT_REQUESTS_DESIGN.md for the contract.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+import logging
+
+from sqlalchemy import and_, event, func, or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app import models
+from app.timeutil import now_naive_utc
+
+log = logging.getLogger(__name__)
+
+
+MAX_OPEN_REQUESTS = 20
+MAX_SPEC_BYTES = 8 * 1024
+# A secret request also stores its pre-authored consumer argv, which the
+# sealed consumer validator allows up to 32 KiB.
+MAX_SECRET_SPEC_BYTES = 48 * 1024
+MAX_OPTIONS = 8
+KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+
+# What a request asks for. No kind bars a turn; each request is settled on its
+# own. An approval, restart or secret is settled only by the owner, each
+# through its own mechanism (an explicit option, Restart now, the sealed form).
+QUESTION = "question"
+APPROVAL = "approval"
+RESTART = "restart"
+SECRET = "secret"
+SENSITIVE_KINDS = frozenset({APPROVAL, RESTART, SECRET})
+_KIND_FIELDS = {
+  QUESTION: {"prompt", "context", "options", "multiple"},
+  APPROVAL: {"prompt", "context", "options", "work_key"},
+  RESTART: set(),
+  SECRET: {"title", "description", "fields", "command", "cwd", "preset"},
+}
+RESTART_PROMPT = "Restart Möbius to load the committed platform changes."
+SECRET_PRESETS = ("owner_credentials",)
+
+
+# Who settled a request: the owner's side (an answer, Restart now, a ready
+# boot, a sealed consumer). A participant other than the owner may answer a
+# question too; the continuation it starts names who answered.
+OWNER_ANSWER = "owner"
+
+
+class RequestError(ValueError):
+  """The agent's edit cannot be applied; the message says how to fix it."""
+
+
+def request_kind(row_or_spec: Any) -> str:
+  """A stored request's kind; a question stores none."""
+  spec = getattr(row_or_spec, "spec_json", row_or_spec) or {}
+  return spec.get("kind", QUESTION)
+
+
+def _text(value: Any, name: str, *, limit: int, required: bool = True) -> str | None:
+  if value is None and not required:
+    return None
+  if not isinstance(value, str) or not value.strip():
+    raise RequestError(f"{name} must be a non-empty string")
+  if len(value) > limit:
+    raise RequestError(f"{name} is longer than {limit} characters")
+  return value.strip()
+
+
+def _options(options: Any, *, minimum: int, maximum: int) -> list[dict[str, Any]]:
+  if (not isinstance(options, list) or len(options) > maximum
+      or len(options) < minimum):
+    raise RequestError(
+      f"options must be a list of {minimum}-{maximum}" if minimum
+      else f"options must be a list of at most {maximum}"
+    )
+  saved_options = []
+  for index, option in enumerate(options):
+    if not isinstance(option, dict):
+      raise RequestError("each option must be an object")
+    if set(option) - {"label", "description"}:
+      raise RequestError("an option takes only a label and a description")
+    # A self-explanatory label needs no description; one is kept only when given.
+    description = _text(
+      option.get("description"), "option description", limit=500, required=False,
+    )
+    saved_options.append({
+      "id": str(index),
+      "label": _text(option.get("label"), "option label", limit=100),
+      **({"description": description} if description else {}),
+    })
+  labels = [option["label"] for option in saved_options]
+  if len(set(labels)) != len(labels):
+    raise RequestError("option labels must be distinct")
+  return saved_options
+
+
+def normalize_spec(raw: dict[str, Any]) -> dict[str, Any]:
+  """Validate one request's owner-visible content into its stored shape.
+
+  A question with options is a choice (free text is always allowed beside the
+  options when it is answered); one without is free text. An approval, restart
+  or secret takes only what the owner is shown, validated by the same rules as
+  the standalone cards; nothing it stores is ever a secret value.
+  """
+  kind = raw.get("kind", QUESTION) or QUESTION
+  if kind not in _KIND_FIELDS:
+    raise RequestError("kind must be question, approval, restart or secret")
+  extra = sorted(
+    name for name, value in raw.items()
+    if value is not None and name != "kind" and name not in _KIND_FIELDS[kind]
+  )
+  if extra:
+    raise RequestError(f"{article(kind)} {kind} request does not take {', '.join(extra)}")
+  if kind == APPROVAL:
+    spec = _approval_spec(raw)
+  elif kind == RESTART:
+    # The platform derives the whole restart action when it is shown.
+    spec = {"kind": RESTART, "prompt": RESTART_PROMPT}
+  elif kind == SECRET:
+    spec = _secret_spec(raw)
+  else:
+    spec = _question_spec(raw)
+  limit = MAX_SECRET_SPEC_BYTES if kind == SECRET else MAX_SPEC_BYTES
+  if len(json.dumps(spec).encode("utf-8")) > limit:
+    raise RequestError("the request is too large; shorten its text")
+  return spec
+
+
+# A request is read at a glance. The prompt is the one-sentence question; what
+# the owner needs in order to answer goes in the context beneath it, and the
+# full account belongs in the agent's reply text.
+MAX_PROMPT_CHARS = 300
+MAX_CONTEXT_CHARS = 1000
+
+
+def _prompt_and_context(raw: dict[str, Any]) -> dict[str, Any]:
+  prompt = raw.get("prompt")
+  if isinstance(prompt, str) and len(prompt.strip()) > MAX_PROMPT_CHARS:
+    raise RequestError(
+      f"prompt is longer than {MAX_PROMPT_CHARS} characters: ask one short "
+      "question, put what the owner needs to know in context, and keep the "
+      "full explanation in your reply text"
+    )
+  context = _text(raw.get("context"), "context", limit=MAX_CONTEXT_CHARS, required=False)
+  return {
+    "prompt": _text(prompt, "prompt", limit=MAX_PROMPT_CHARS),
+    **({"context": context} if context else {}),
+  }
+
+
+def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
+  saved_options = _options(raw.get("options") or [], minimum=0, maximum=MAX_OPTIONS)
+  multiple = raw.get("multiple", False)
+  if not isinstance(multiple, bool):
+    raise RequestError("multiple must be true or false")
+  if multiple and len(saved_options) < 2:
+    raise RequestError("multiple needs at least two options")
+  return {
+    **_prompt_and_context(raw),
+    "fields": [{
+      "name": "answer",
+      "kind": "choice" if saved_options else "text",
+      **({"options": saved_options} if saved_options else {}),
+      **({"multiple": True} if multiple else {}),
+    }],
+  }
+
+
+def _approval_spec(raw: dict[str, Any]) -> dict[str, Any]:
+  """An approval's limits: one prompt, two or three choices, and
+  the exact action (`work_key`) the approval is for."""
+  from app.agent_work_claims import clean_work_key
+
+  if not isinstance(raw.get("work_key"), str):
+    raise RequestError("an approval needs work_key, the exact action it authorises")
+  try:
+    work_key = clean_work_key(raw["work_key"])
+  except ValueError as exc:
+    raise RequestError(str(exc)) from exc
+  return {
+    "kind": APPROVAL,
+    **_prompt_and_context(raw),
+    "fields": [{
+      "name": "answer", "kind": "choice",
+      "options": _options(raw.get("options"), minimum=2, maximum=3),
+    }],
+    "work_key": work_key,
+  }
+
+
+def _secret_spec(raw: dict[str, Any]) -> dict[str, Any]:
+  """A sealed card's prompts and its pre-authored consumer; never a value.
+
+  Validated by the same functions as every sealed card
+  (`secure_inputs.validate_request_spec`,
+  `saved_secure_inputs.validate_consumer_spec`).
+  """
+  from app import secure_inputs
+  from app.saved_secure_inputs import validate_consumer_spec
+
+  preset = raw.get("preset")
+  if preset is not None:
+    if preset not in SECRET_PRESETS:
+      raise RequestError("preset must be owner_credentials")
+    if any(raw.get(name) is not None for name in _KIND_FIELDS[SECRET] - {"preset"}):
+      raise RequestError("the owner_credentials preset takes no other secret fields")
+    request = secure_inputs.OWNER_CREDENTIALS_REQUEST
+    consumer_payload = {
+      "command": ["owner-credentials"], "action": "owner-credentials",
+      # The credential updater ignores its directory; any existing one works.
+      "cwd": str(Path(__file__).resolve().parent.parent),
+    }
+  else:
+    request = {key: raw.get(key) for key in ("title", "description", "fields")}
+    request["description"] = request["description"] or ""
+    command = raw.get("command")
+    cwd = raw.get("cwd") or "/data"
+    consumer_payload = {"command": command, "cwd": cwd, "action": "run"}
+  try:
+    title, description, _mode, fields = secure_inputs.validate_request_spec(
+      title=request["title"], description=request["description"],
+      mode="sealed", fields=request["fields"],
+    )
+    consumer = validate_consumer_spec(consumer_payload)
+  except ValueError as exc:
+    raise RequestError(str(exc)) from exc
+  return {
+    "kind": SECRET,
+    "prompt": title,
+    **({"preset": preset} if preset else {}),
+    "secure_input": {
+      "title": title, "description": description, "mode": "sealed", "fields": fields,
+    },
+    "consumer": consumer,
+  }
+
+
+def editable_spec(spec: dict[str, Any]) -> dict[str, Any]:
+  """A stored spec in the shape an agent supplies it, so an update can state
+  only what changes."""
+  kind = request_kind(spec)
+  field = (spec.get("fields") or [{}])[0]
+  options = [
+    {k: v for k, v in option.items() if k != "id"} for option in field.get("options", [])
+  ]
+  if kind == APPROVAL:
+    return {"kind": APPROVAL, "prompt": spec["prompt"],
+            **({"context": spec["context"]} if spec.get("context") else {}),
+            "options": options, "work_key": spec["work_key"]}
+  if kind == RESTART:
+    return {"kind": RESTART}
+  if kind == SECRET:
+    if spec.get("preset"):
+      return {"kind": SECRET, "preset": spec["preset"]}
+    secure = spec["secure_input"]
+    return {
+      "kind": SECRET, "title": secure["title"], "description": secure["description"],
+      "fields": [dict(item) for item in secure["fields"]],
+      "command": list(spec["consumer"]["command"]), "cwd": spec["consumer"]["cwd"],
+    }
+  return {
+    **{name: spec[name] for name in ("prompt", "context") if spec.get(name)},
+    **({"options": options} if options else {}),
+    **({"multiple": True} if field.get("multiple") else {}),
+  }
+
+
+def _require_same_binding(row: models.OwnerInputRequest, spec: dict[str, Any]) -> None:
+  """What an answer would authorise never changes under the answer.
+
+  A request keeps its kind; an approval keeps the exact action it claimed,
+  and a secret keeps the consumer its values go to. To change either, the
+  agent withdraws the request (which releases an approval's claim) and adds
+  a new one.
+  """
+  old = row.spec_json or {}
+  if request_kind(old) != request_kind(spec):
+    raise RequestError(
+      f"{row.key!r} is an open {request_kind(old)} request; withdraw it before "
+      f"asking a {request_kind(spec)} under that key"
+    )
+  if old.get("work_key") != spec.get("work_key"):
+    raise RequestError(
+      "an approval's work_key cannot change; withdraw this request (which "
+      "releases its claim) and add a new one for the other action"
+    )
+  if old.get("consumer") != spec.get("consumer") or old.get("preset") != spec.get("preset"):
+    raise RequestError(
+      "a secret's consumer cannot change; withdraw this request and add a new one"
+    )
+
+
+def goal_task_ids(db: Session, goal_id: str | None) -> set[str] | None:
+  """The task ids of a Goal's plan, or None when there is no such Goal."""
+  goal = db.get(models.ChatGoal, goal_id) if goal_id else None
+  if goal is None:
+    return None
+  plan = goal.plan_json if isinstance(goal.plan_json, dict) else {}
+  return {
+    task["id"] for task in plan.get("tasks") or []
+    if isinstance(task, dict) and isinstance(task.get("id"), str)
+  }
+
+
+def normalize_blocks(raw: Any, *, task_ids: set[str] | None = None) -> dict[str, Any]:
+  """What waits on the answer: Goal task ids and/or a plain description.
+
+  With ``task_ids`` (the attached Goal's plan) a task id the plan does not
+  have is refused: a mistyped id would fence nothing.
+  """
+  if raw is None:
+    return {}
+  if not isinstance(raw, dict) or not set(raw).issubset({"tasks", "work"}):
+    raise RequestError("blocks takes tasks (a list of Goal task ids) and/or work (text)")
+  tasks = raw.get("tasks") or []
+  if (not isinstance(tasks, list) or len(tasks) > 20
+      or any(not isinstance(task, str) or not task or len(task) > 64 for task in tasks)):
+    raise RequestError("blocks.tasks must be a short list of Goal task ids")
+  unknown = [task for task in tasks if task_ids is not None and task not in task_ids]
+  if unknown:
+    valid = ", ".join(sorted(task_ids or ())) or "none"
+    raise RequestError(
+      f"blocks.tasks names {', '.join(unknown)}, not a task of this chat's Goal; "
+      f"its task ids are: {valid}"
+    )
+  work = _text(raw.get("work"), "blocks.work", limit=500, required=False)
+  return {**({"tasks": tasks} if tasks else {}), **({"work": work} if work else {})}
+
+
+def open_requests(db: Session, chat_id: str) -> list[models.OwnerInputRequest]:
+  return (
+    db.query(models.OwnerInputRequest)
+    .filter(models.OwnerInputRequest.chat_id == chat_id,
+            models.OwnerInputRequest.status == "open")
+    .order_by(models.OwnerInputRequest.created_at.asc(),
+              models.OwnerInputRequest.id.asc())
+    .all()
+  )
+
+
+def find_open(db: Session, chat_id: str, ref: str) -> models.OwnerInputRequest:
+  """Resolve a key to this chat's open request, never another chat's.
+
+  Keys are unique among a chat's open requests. A request that is no longer
+  open is named with what closed it, so an edit that lost a race with an
+  answer says so."""
+  matches = models.OwnerInputRequest.key == ref
+  row = (
+    db.query(models.OwnerInputRequest)
+    .filter(models.OwnerInputRequest.chat_id == chat_id,
+            models.OwnerInputRequest.status == "open", matches)
+    .first()
+  )
+  if row is not None:
+    return row
+  closed = (
+    db.query(models.OwnerInputRequest)
+    .filter(models.OwnerInputRequest.chat_id == chat_id, matches)
+    .order_by(models.OwnerInputRequest.updated_at.desc()).first()
+  )
+  if closed is not None:
+    raise RequestError(
+      f"{closed.key!r} is no longer open: it was {closed.status}; list to see "
+      "what is open and what was settled"
+    )
+  raise RequestError(f"no open request {ref!r} in this chat; list to see what is open")
+
+
+def _require_distinct_prompt(
+  db: Session, chat_id: str, spec: dict[str, Any], *, except_id: str | None,
+) -> None:
+  """Two open requests with one prompt would read as one question to the owner."""
+  for row in open_requests(db, chat_id):
+    if row.id != except_id and (row.spec_json or {}).get("prompt") == spec["prompt"]:
+      raise RequestError(
+        f"the open request {row.key!r} already asks this; revise it or reword this one"
+      )
+
+
+def require_valid_key(key: Any) -> str:
+  if not isinstance(key, str) or not KEY_RE.match(key):
+    raise RequestError("key must be a short lowercase name such as deploy-target")
+  return key
+
+
+def open_request_by_key(db: Session, chat_id: str, key: str) -> models.OwnerInputRequest | None:
+  return (
+    db.query(models.OwnerInputRequest)
+    .filter_by(chat_id=chat_id, key=key, status="open").first()
+  )
+
+
+def require_can_add(db: Session, chat_id: str, spec: dict[str, Any]) -> None:
+  """Everything that would refuse a new request, checked before any side
+  effect of adding it (an approval's claim) is taken."""
+  rows = open_requests(db, chat_id)
+  if request_kind(spec) == RESTART and any(request_kind(row) == RESTART for row in rows):
+    raise RequestError("this chat already has an open restart request")
+  _require_distinct_prompt(db, chat_id, spec, except_id=None)
+  if len(rows) >= MAX_OPEN_REQUESTS:
+    raise RequestError(
+      f"this chat already has {MAX_OPEN_REQUESTS} open requests; "
+      "withdraw or merge some before adding another"
+    )
+
+
+# Results an edit names. An identical re-add or update is `unchanged`.
+CREATED, REVISED, UNCHANGED = "created", "revised", "unchanged"
+
+
+def _show_outside_run_if_idle(db: Session, chat_id: str, run_id: str | None) -> None:
+  """Serialize idle platform show with StartTurn on the chat writer."""
+  if run_id is not None:
+    return
+  import threading
+  from app.chat_writer import ShowOwnerRequests, get_writer
+
+  # The edit committed before this command. StartTurn and this idle check
+  # occupy the same actor queue, so no successor can enter between check and
+  # stage_shown; whichever command wins decides this boundary once.
+  writer = get_writer()
+  command = ShowOwnerRequests(chat_id=chat_id, idle_only=True)
+  # A writer command can itself perform an outside-run edit (notably a
+  # concurrent revision observed during settlement). Never wait on our own
+  # queue: execute the same serialized check/show on this writer session.
+  if threading.current_thread() is writer._thread:
+    writer._show_owner_requests(db, command)
+  else:
+    writer.submit(command).result(timeout=10)
+
+
+def record_request(
+  db: Session, *, chat_id: str, run_id: str | None, goal_id: str | None,
+  key: str, spec: dict[str, Any], blocks: Any = None,
+) -> tuple[models.OwnerInputRequest, str]:
+  """Record a request, or revise the open one that already has this key; the
+  row and what happened (`created`, `revised`, `unchanged`).
+
+  The key makes asking idempotent: a retry after a lost response, or the same
+  question re-derived after compaction, lands on the same row, and revises it
+  exactly as `update` does (only what it states changes; an unstated
+  `blocks` keeps the recorded fence). An approval's work_key is claimed by
+  the caller before the row exists (see the route).
+  """
+  require_valid_key(key)
+  # An add states its kind; a question states none.
+  changes = {**spec, "kind": spec.get("kind") or QUESTION}
+
+  def revise() -> tuple[models.OwnerInputRequest, str]:
+    return revise_request(db, chat_id=chat_id, ref=key, spec=changes, blocks=blocks,
+                          goal_id=goal_id, run_id=run_id)
+
+  if open_request_by_key(db, chat_id, key) is not None:
+    return revise()
+  normalized = normalize_spec(spec)
+  normalized_blocks = normalize_blocks(blocks, task_ids=goal_task_ids(db, goal_id))
+  require_can_add(db, chat_id, normalized)
+  row = models.OwnerInputRequest(
+    id=str(uuid.uuid4()), chat_id=chat_id, goal_id=goal_id,
+    created_by_run_id=run_id, key=key, revision=1,
+    spec_json=normalized, blocks_json=normalized_blocks, status="open",
+  )
+  db.add(row)
+  try:
+    db.commit()
+  except IntegrityError:
+    # A concurrent add of the same key won the open-key index; revise its row.
+    db.rollback()
+    if open_request_by_key(db, chat_id, key) is None:
+      raise
+    return revise()
+  _show_outside_run_if_idle(db, chat_id, run_id)
+  return row, CREATED
+
+
+def revise_request(
+  db: Session, *, chat_id: str, ref: str,
+  spec: dict[str, Any] | None = None, blocks: Any = None, goal_id: str | None = None,
+  run_id: str | None = None,
+) -> tuple[models.OwnerInputRequest, str]:
+  """Revise an open request; the row and `revised` or `unchanged`.
+
+  ``spec`` states only what changes, merged into the request's current
+  content. With ``goal_id`` (the attached Goal) `blocks.tasks` must name its
+  tasks. Only a change the owner would see is a new revision. What a request
+  blocks is the agent's bookkeeping; revising it must not invalidate an
+  answer the owner is typing.
+  """
+  changes = spec
+  task_ids = goal_task_ids(db, goal_id)
+
+  def change(row: models.OwnerInputRequest) -> dict[str, Any] | None:
+    if changes and changes.get("kind", request_kind(row)) != request_kind(row):
+      _require_same_binding(row, {"kind": changes["kind"]})
+    spec = row.spec_json if changes is None else normalize_spec(
+      {**editable_spec(row.spec_json), **changes},
+    )
+    _require_same_binding(row, spec)
+    values: dict[str, Any] = {}
+    if spec != row.spec_json:
+      _require_not_consuming(db, row, chat_id)
+      _require_distinct_prompt(db, row.chat_id, spec, except_id=row.id)
+      values.update(spec_json=spec, revision=row.revision + 1)
+    if blocks is not None:
+      normalized_blocks = normalize_blocks(blocks, task_ids=task_ids)
+      if normalized_blocks != (row.blocks_json or {}):
+        values["blocks_json"] = normalized_blocks
+    return values or None
+
+  row, changed, _ = _edit_open(db, chat_id, ref, change)
+  if changed:
+    _show_outside_run_if_idle(db, chat_id, run_id)
+  return row, REVISED if changed else UNCHANGED
+
+
+def _require_not_consuming(db: Session, row: models.OwnerInputRequest, chat_id: str) -> None:
+  """Refuse to reword or withdraw a secret whose values are already with its
+  consumer: only the consumer's fixed outcome may settle it, at the revision
+  the owner filled in, so the outcome is never lost."""
+  if request_kind(row) != SECRET:
+    return
+  sealed = db.get(models.SavedSecureInput, row.id)
+  if sealed is not None and sealed.chat_id == chat_id and sealed.status == "consuming":
+    raise RequestError(
+      f"{row.key!r} is being consumed now; its outcome arrives when the "
+      "consumer finishes"
+    )
+
+
+_EDIT_ATTEMPTS = 2
+
+
+def _edit_open(
+  db: Session, chat_id: str, ref: str,
+  change: Callable[[models.OwnerInputRequest], dict[str, Any] | None],
+  stage_after: Callable[[models.OwnerInputRequest], Any] | None = None,
+) -> tuple[models.OwnerInputRequest, bool, Any]:
+  """Apply one edit to an open request, conditional on the state it read.
+
+  ``change(row)`` returns the column values to write, or None when nothing
+  changes. The write applies only if the row is still open at the revision
+  and update time this edit read, so a concurrent edit or an owner's answer
+  is never overwritten: the edit is read and merged once more, and refused
+  naming the request's state if it moved again. ``stage_after(row)`` stages
+  what follows the write in the same commit; its result is returned.
+  Returns (row, whether it was written, ``stage_after``'s result).
+  """
+  for _attempt in range(_EDIT_ATTEMPTS):
+    row = find_open(db, chat_id, ref)
+    values = change(row)
+    if values is None:
+      return row, False, None
+    values["updated_at"] = now_naive_utc()
+    written = db.query(models.OwnerInputRequest).filter(
+      models.OwnerInputRequest.id == row.id,
+      models.OwnerInputRequest.status == "open",
+      models.OwnerInputRequest.revision == row.revision,
+      models.OwnerInputRequest.updated_at == row.updated_at,
+    ).update(values, synchronize_session=False)
+    if written == 1:
+      after = stage_after(row) if stage_after is not None else None
+      if values.get("status") in ("withdrawn", "answered"):
+        bump_owner_requests_version(db, chat_id)
+        _stage_unanswered_record(db, chat_id, row)
+      db.commit()
+      db.refresh(row)
+      return row, True, after
+    db.rollback()
+  current = db.get(models.OwnerInputRequest, row.id)
+  raise RequestError(
+    f"{row.key!r} changed while this edit was applied (now {current.status}, "
+    f"revision {current.revision}); list it and edit again if it still matters"
+  )
+
+
+def owner_record_fields(block_run_id: str | None, *, answers: list[dict] | None = None,
+                        unanswered: list[dict] | None = None) -> dict[str, Any]:
+  """The one safe stamp for owner settlement and non-owner closure records."""
+  return {**({"owner_answers": answers} if answers is not None else {}),
+          **({"owner_unanswered": unanswered} if unanswered else {}),
+          **({"owner_block_run_id": block_run_id} if block_run_id else {})}
+
+
+def _stage_unanswered_record(db: Session, chat_id: str, row: models.OwnerInputRequest) -> None:
+  """Keep a shown request's non-owner closure as a durable, safe trace."""
+  if row.shown_revision is None:
+    return
+  from app import transcript_rows
+
+  chat = db.get(models.Chat, chat_id)
+  if chat is None:
+    return
+  block_run_id = db.query(models.Chat.owner_block_run_id).filter(models.Chat.id == chat_id).scalar()
+  record: dict[str, Any] = {
+    "role": "user", "hidden": True, "kind": "continuation",
+    "continuation_reason": "owner_request_closed",
+    "cid": f"owner-request-closed:{row.id}",
+    "ts": int(now_naive_utc().timestamp() * 1000), "content": "",
+    **owner_record_fields(block_run_id, answers=[], unanswered=[asked_entry(_entry(row, None, None))]),
+  }
+  transcript_rows.append(db, chat, record)
+
+
+def set_pending_question_id(db: Session, chat: models.Chat, value: str | None) -> None:
+  """Change the barring card and the owner projection in one transaction."""
+  if chat.pending_question_id == value:
+    return
+  chat.pending_question_id = value
+  bump_owner_requests_version(db, chat.id)
+
+
+def bump_owner_requests_version(db: Session, chat_id: str) -> None:
+  """Advance the chat's projection clock in the caller's transaction."""
+  db.query(models.Chat).filter(models.Chat.id == chat_id).update({
+    models.Chat.owner_requests_version: models.Chat.owner_requests_version + 1,
+  }, synchronize_session=False)
+
+
+def withdraw(
+  db: Session, *, chat_id: str, ref: str, reason: str, by: str = "agent",
+) -> tuple[models.OwnerInputRequest, bool | None]:
+  """Close a request no longer to be answered, keeping why and who closed it
+  (`by`: the agent, or the platform when it can no longer be shown as asked).
+
+  Withdrawing an approval also releases the work claim it took, when this
+  chat still owns it open and no other open request of this chat is for the
+  same action: nobody will perform an action whose approval was withdrawn.
+  Returns the row and, for an approval, whether its claim was released.
+  """
+  clean_reason = _text(reason, "reason", limit=500)
+
+  def change(row: models.OwnerInputRequest) -> dict[str, Any]:
+    _require_not_consuming(db, row, chat_id)
+    return {"status": "withdrawn", "outcome_json": {"reason": clean_reason, "by": by}}
+
+  def release(row: models.OwnerInputRequest) -> bool | None:
+    db.refresh(row)
+    stage_decision_closed(db, row)
+    if request_kind(row) == RESTART:
+      stage_restart_wait_withdrawn(db, chat_id, row.id)
+    if request_kind(row) != APPROVAL:
+      return None
+    return stage_release_approval_claim(
+      db, chat_id, row.spec_json["work_key"],
+      outcome=f"Approval request withdrawn: {clean_reason}",
+    )
+
+  row, _written, released = _edit_open(db, chat_id, ref, change, release)
+  return row, released
+
+
+def stage_release_approval_claim(
+  db: Session, chat_id: str, work_key: str, *, outcome: str,
+  run_id: str | None = None,
+) -> bool:
+  """Release, in the caller's transaction, the open claim an approval took.
+
+  Only a claim this chat owns (with ``run_id``, one this run took), neither
+  completed nor released, and named by no open approval request of this
+  chat: an approval still asked keeps the claim it needs.
+  """
+  from app.agent_work_claims import stage_release_claim
+
+  claim = db.query(models.AgentWorkClaim).filter(
+    models.AgentWorkClaim.owner_chat_id == chat_id,
+    models.AgentWorkClaim.work_key == work_key,
+    models.AgentWorkClaim.completed_at.is_(None),
+    models.AgentWorkClaim.released_at.is_(None),
+  ).first()
+  if claim is None or (run_id is not None and claim.owner_run_id != run_id):
+    return False
+  if work_key in open_approval_work_keys(db, chat_id):
+    return False
+  return stage_release_claim(db, claim, outcome=outcome)
+
+
+def open_approval_work_keys(db: Session, chat_id: str) -> set[str]:
+  """The exact actions this chat's open approval requests are for."""
+  return {
+    row.spec_json["work_key"] for row in open_requests(db, chat_id)
+    if request_kind(row) == APPROVAL
+  }
+
+
+def stage_approvals_withdrawn(
+  db: Session, chat_id: str, work_keys: set[str], *, reason: str,
+) -> None:
+  """Withdraw, in the caller's transaction, the open approvals whose claims
+  are being released, so the owner is never offered an action this chat no
+  longer holds and the agent hears why (`settled_by: platform`)."""
+  if not work_keys:
+    return
+  now = now_naive_utc()
+  for row in open_requests(db, chat_id):
+    if request_kind(row) != APPROVAL or row.spec_json.get("work_key") not in work_keys:
+      continue
+    # Conditional, like an owner's answer: one the owner committed since the
+    # read above stays answered.
+    written = db.query(models.OwnerInputRequest).filter(
+      models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "open",
+    ).update({
+      models.OwnerInputRequest.status: "withdrawn",
+      models.OwnerInputRequest.outcome_json: {"reason": reason, "by": "platform"},
+      models.OwnerInputRequest.updated_at: now,
+    }, synchronize_session=False)
+    db.refresh(row)
+    if written == 1:
+      stage_decision_closed(db, row)
+      bump_owner_requests_version(db, chat_id)
+      _stage_unanswered_record(db, chat_id, row)
+      # Whoever settled the claim (another chat, a Goal, finish_work) commits
+      # it; the owner's view hears of the withdrawal after that commit.
+      db.info.setdefault(_WITHDRAWN_CHATS, set()).add(chat_id)
+
+
+_WITHDRAWN_CHATS = "mobius_owner_requests_withdrawn"
+
+
+@event.listens_for(Session, "after_commit")
+def _publish_withdrawn(session: Session) -> None:
+  # Also fired when a savepoint is released; others see the withdrawal only
+  # once the outermost transaction commits.
+  if session.in_nested_transaction():
+    return
+  for chat_id in session.info.pop(_WITHDRAWN_CHATS, ()):
+    try:
+      from app.chat import publish_owner_requests_changed
+      publish_owner_requests_changed(chat_id)
+    except Exception:
+      # The withdrawal is committed; a missed push is caught by the next read.
+      log.exception("owner requests: could not push a withdrawal for %s", chat_id)
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _forget_withdrawn(session: Session, transaction) -> None:
+  # A rolled-back unit of work withdrew nothing.
+  if transaction.parent is None:
+    session.info.pop(_WITHDRAWN_CHATS, None)
+
+
+def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
+  """Completing an action this chat asked its owner to approve needs the
+  owner's chosen option.
+
+  Refused while its newest approval request is open, or when that request
+  closed without an option chosen (withdrawn): reporting the action done
+  would mean the agent acted without its owner. An action never put to the
+  owner is not fenced; a declined approval is still a choice, which the
+  agent reads from the option it names.
+  """
+  row = next((
+    row for row in db.query(models.OwnerInputRequest).filter(
+      models.OwnerInputRequest.chat_id == chat_id,
+    ).order_by(models.OwnerInputRequest.created_at.desc(),
+               models.OwnerInputRequest.id.desc())
+    if request_kind(row) == APPROVAL and row.spec_json.get("work_key") == work_key
+  ), None)
+  if row is None or _settled_report(row).get("option_chosen"):
+    return
+  state = ("is still open" if row.status == "open"
+           else f"was {row.status} without the owner choosing an option")
+  raise RequestError(
+    f"the approval request {row.key!r} for this action {state}; complete it "
+    "only after the owner chooses an option, or release the claim"
+  )
+
+
+RESOLVE_SOURCES = ("owner_message", "found")
+
+
+def resolve_request(
+  db: Session, *, chat_id: str, ref: str, answer: str, source: str, reason: str,
+) -> models.OwnerInputRequest:
+  """Record an answer the agent obtained without the owner answering it.
+
+  Two honest cases: the owner answered in an ordinary message instead of on
+  the request, or the agent found the answer itself (in code, a document, a
+  result). The row keeps who settled it and on what evidence, so "answered"
+  never silently means "the agent guessed". Withdrawing is for a question
+  that no longer matters; resolving is for one that now has its answer.
+  """
+  if source not in RESOLVE_SOURCES:
+    raise RequestError(
+      "source must be owner_message (the owner said it in chat) or found "
+      "(you established it yourself)"
+    )
+  clean_answer = _text(answer, "answer", limit=2000)
+  clean_reason = _text(reason, "reason", limit=500)
+
+  def change(row: models.OwnerInputRequest) -> dict[str, Any]:
+    if request_kind(row) in SENSITIVE_KINDS:
+      # Only the owner, on the request's entry, can grant an approval, a
+      # restart or a secret. Withdraw one that no longer matters.
+      raise RequestError(
+        f"{article(request_kind(row))} {request_kind(row)} request is settled only "
+        "by the owner; withdraw it if it no longer matters"
+      )
+    return {
+      "status": "answered", "answer_json": {"text": clean_answer},
+      "answered_revision": row.revision, "answered_by": f"agent:{source}",
+      "answered_at": now_naive_utc(), "outcome_json": {"reason": clean_reason},
+    }
+
+  def closed(row: models.OwnerInputRequest) -> None:
+    db.refresh(row)
+    stage_decision_closed(db, row)
+
+  return _edit_open(db, chat_id, ref, change, closed)[0]
+
+
+def article(word: str) -> str:
+  return "an" if word[:1] in "aeiou" else "a"
+
+
+def _summary(row: models.OwnerInputRequest) -> dict[str, Any]:
+  spec = row.spec_json or {}
+  field = (spec.get("fields") or [{}])[0]
+  secure = spec.get("secure_input") or {}
+  return {
+    "id": row.id,
+    "key": row.key,
+    "kind": request_kind(spec),
+    "revision": row.revision,
+    "prompt": spec.get("prompt"),
+    **({"options": [option["label"] for option in field["options"]]}
+       if field.get("options") else {}),
+    **({"multiple": True} if field.get("multiple") else {}),
+    **({"work_key": spec["work_key"]} if spec.get("work_key") else {}),
+    # A secret's labels only: its values never exist anywhere on this list.
+    **({"secret_fields": [item["label"] for item in secure["fields"]]}
+       if secure.get("fields") else {}),
+    **({"blocks": row.blocks_json} if row.blocks_json else {}),
+    # False until a turn end has shown the owner exactly this revision.
+    "shown_to_owner": row.shown_revision == row.revision,
+  }
+
+
+def open_snapshot(db: Session, chat_id: str) -> dict[str, Any]:
+  """The complete open list, as every tool result carries it."""
+  return {"open": [_summary(row) for row in open_requests(db, chat_id)]}
+
+
+# ---- What was settled since the agent's last turn ----------------------------
+
+SETTLED_SHOWN = 10
+
+
+def _naive_utc(value: Any) -> Any:
+  if value is not None and value.tzinfo is not None:
+    from datetime import UTC
+    return value.astimezone(UTC).replace(tzinfo=None)
+  return value
+
+
+def _last_completed_turn_start(db: Session, chat_id: str) -> Any:
+  """When the chat's most recent successfully completed turn started."""
+  return _naive_utc(db.query(func.max(models.ChatRun.started_at)).filter(
+    models.ChatRun.chat_id == chat_id, models.ChatRun.status == "completed",
+  ).scalar())
+
+
+def _settled_by(row: models.OwnerInputRequest) -> str:
+  """Who closed a request: the owner (an answer, a restart press, a ready
+  boot, the sealed consumer), the agent with its source, the agent's
+  withdrawal, or the platform's withdrawal of one it could no longer show."""
+  if row.status == "withdrawn":
+    return (row.outcome_json or {}).get("by") or "agent"
+  return row.answered_by or OWNER_ANSWER
+
+
+def _settled_answer(row: models.OwnerInputRequest, kind: str) -> dict[str, Any]:
+  """The recorded answer in the agent's terms; never a secret value (a
+  secret's row holds only its consumer's fixed outcome)."""
+  answer = row.answer_json if isinstance(row.answer_json, dict) else {}
+  if kind in (SECRET, RESTART):
+    return {name: answer[name] for name in ("text", "status") if answer.get(name)}
+  field = ((row.spec_json or {}).get("fields") or [{}])[0]
+  labels = {option["id"]: option["label"] for option in field.get("options") or []}
+  selected = [
+    {"id": option_id, "label": labels[option_id]}
+    for option_id in answer.get("selected") or [] if option_id in labels
+  ]
+  text = answer.get("text")
+  # A picked option's answer text is its label; only typed text is news, and
+  # text typed beside picks follows their labels and ", ".
+  chosen = ", ".join(item["label"] for item in selected)
+  if text in (None, "", []) or text == chosen:
+    text = None
+  elif selected and isinstance(text, str) and text.startswith(f"{chosen}, "):
+    text = text[len(chosen) + 2:]
+  return {**({"selected": selected} if selected else {}),
+          **({"text": text} if text is not None else {}),
+          **({"files": answer["files"]} if answer.get("files") else {})}
+
+
+def _settled_report(row: models.OwnerInputRequest) -> dict[str, Any]:
+  kind = request_kind(row)
+  answer = _settled_answer(row, kind) if row.status == "answered" else {}
+  reason = (row.outcome_json or {}).get("reason")
+  return {
+    "key": row.key, "id": row.id, "kind": kind, "status": row.status,
+    "settled_by": _settled_by(row),
+    **({"answer": answer} if answer else {}),
+    # An approval's options are the agent's own, so the platform cannot say
+    # which one means yes: it says whether the owner chose one,
+    # and `answer.selected` names which.
+    **({"option_chosen": bool(
+      row.status == "answered" and row.answered_by == OWNER_ANSWER and answer.get("selected")
+    )} if kind == APPROVAL else {}),
+    **({"reason": reason} if reason else {}),
+  }
+
+
+def settled_since_last_turn(db: Session, chat_id: str) -> list[dict[str, Any]]:
+  """Requests of this chat closed since its last completed turn began.
+
+  How the agent learns what the owner answered, and that a
+  request it asked was withdrawn by the platform: the rows, not the
+  continuation's prose, are the record. A request is reported until a turn
+  that started after it closed completes, newest last, at most
+  SETTLED_SHOWN of them.
+  """
+  query = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.chat_id == chat_id,
+    models.OwnerInputRequest.status != "open",
+  )
+  since = _last_completed_turn_start(db, chat_id)
+  if since is not None:
+    query = query.filter(models.OwnerInputRequest.updated_at > since)
+  rows = query.order_by(
+    models.OwnerInputRequest.updated_at.desc(), models.OwnerInputRequest.id.desc(),
+  ).limit(SETTLED_SHOWN).all()
+  return [_settled_report(row) for row in reversed(rows)]
+
+
+def list_snapshot(db: Session, chat_id: str) -> dict[str, Any]:
+  """The tool's list: every open request whole and what was settled since
+  the last turn."""
+  return {**open_snapshot(db, chat_id), "settled": settled_since_last_turn(db, chat_id)}
+
+
+_FULL_READ = "owner_input list shows it whole"
+# What a row keeps when nothing else of it fits: enough to name it in a call.
+_IDENTITY_FIELDS = ("id", "key", "kind", "revision", "shown_to_owner")
+# Dropped, in the compact form, before identity and the prompt's head.
+_DETAIL_FIELDS = ("options", "multiple", "secret_fields")
+# The settled rows a turn carries: their texts are excerpts, and the oldest
+# are left out first, so the open rows keep the rest of the block's budget.
+SETTLED_CONTEXT_CHARS = 2_000
+SETTLED_TEXT_CHARS = 200
+
+
+def _context_body(rows: list[dict[str, Any]]) -> str:
+  body = json.dumps(rows, ensure_ascii=True, separators=(",", ":"))
+  # Request text is agent- and owner-authored; it cannot close the carrier.
+  return body.replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def _context_row(summary: dict[str, Any], *, compact: bool) -> dict[str, Any]:
+  """One row as a turn carries it: its prompt and blocked work as marked
+  excerpts and, when ``compact``, without the details listed above."""
+  from app.context_budget import (
+    OPEN_REQUEST_COMPACT_PROMPT_CHARS, OPEN_REQUEST_PROMPT_CHARS,
+    OPEN_REQUEST_WORK_CHARS, excerpt,
+  )
+
+  row = dict(summary)
+  limit = OPEN_REQUEST_COMPACT_PROMPT_CHARS if compact else OPEN_REQUEST_PROMPT_CHARS
+  if isinstance(row.get("prompt"), str):
+    row["prompt"] = excerpt(row["prompt"], limit, _FULL_READ)
+  blocks = dict(row.get("blocks") or {})
+  if blocks.get("work"):
+    if compact:
+      del blocks["work"]
+    else:
+      blocks["work"] = excerpt(blocks["work"], OPEN_REQUEST_WORK_CHARS, _FULL_READ)
+  if blocks:
+    row["blocks"] = blocks
+  else:
+    row.pop("blocks", None)
+  if compact:
+    for name in _DETAIL_FIELDS:
+      row.pop(name, None)
+  if row != summary:
+    row["shortened"] = True
+  return row
+
+
+def _bounded_rows(summaries: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
+  """The open list within ``budget`` characters, shortening least first.
+
+  Every row stays listed by identity: at most MAX_OPEN_REQUESTS rows of a
+  uuid, an 80-character ASCII key and three short fields fit the budget left
+  beside the settled rows.
+  """
+  def fits(rows):
+    return len(_context_body(rows)) <= budget
+
+  rows = [_context_row(summary, compact=False) for summary in summaries]
+  if fits(rows):
+    return rows
+  rows = [_context_row(summary, compact=True) for summary in summaries]
+  for index in range(len(rows) - 1, -1, -1):
+    if fits(rows):
+      break
+    rows[index] = {
+      **{name: rows[index][name] for name in _IDENTITY_FIELDS}, "shortened": True,
+    }
+  return rows
+
+
+def _settled_context_rows(reports: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+  """The settled rows within SETTLED_CONTEXT_CHARS, and whether any was cut."""
+  from app.context_budget import excerpt
+
+  def bounded(report: dict[str, Any]) -> dict[str, Any]:
+    row = dict(report)
+    answer = dict(row.get("answer") or {})
+    if isinstance(answer.get("text"), str):
+      answer["text"] = excerpt(answer["text"], SETTLED_TEXT_CHARS, _FULL_READ)
+      row["answer"] = answer
+    if isinstance(row.get("reason"), str):
+      row["reason"] = excerpt(row["reason"], SETTLED_TEXT_CHARS, _FULL_READ)
+    return row
+
+  rows = [bounded(report) for report in reports]
+  cut = rows != reports
+  while rows and len(_context_body(rows)) > SETTLED_CONTEXT_CHARS:
+    rows.pop(0)
+    cut = True
+  return rows, cut
+
+
+def build_open_requests_context(
+  db: Session, chat_id: str, *, full: bool = True, owner_wrote_instead: bool = False,
+) -> str:
+  """Hand the agent its open requests and what was settled since its last
+  turn, as DATA beside its turn's message.
+
+  The rows, not conversation history, are how an agent knows what it asked
+  once its context lost it (compaction, a restart, a provider switch).
+  ``full`` gives the open list as a bounded summary (`_bounded_rows`; the
+  tool's list is whole), for a new provider context and the compaction
+  restore. The compact form is for a context that still holds what it asked
+  (a resumed session, a message steered into a running turn): only the open
+  keys. Whatever was settled is always given in full (`_settled_context_rows`).
+  ``owner_wrote_instead`` marks the owner's own message, delivered below this
+  block, written while the owner was shown an open request
+  (`owner_wrote_past_open_card`, `chat_writer._stamp_past_owner_requests`).
+  """
+  from app.context_budget import OPEN_REQUESTS_CONTEXT_CHARS
+
+  open_rows = open_snapshot(db, chat_id)["open"]
+  settled, settled_cut = _settled_context_rows(settled_since_last_turn(db, chat_id))
+  if not open_rows and not settled:
+    return ""
+  wrote_instead = (
+    " The owner wrote the message below instead of answering these: "
+    "resolve (source owner_message, quoting them), withdraw or update by "
+    "key each it settled or changed, and say what you closed."
+    if owner_wrote_instead else ""
+  )
+  parts = []
+  if open_rows and full:
+    settled_chars = len(_context_body(settled)) if settled else 0
+    rows = _bounded_rows(open_rows, OPEN_REQUESTS_CONTEXT_CHARS - settled_chars)
+    shortened = (
+      " Rows marked shortened are cut to fit; owner_input with op list shows "
+      "them whole."
+      if any(row.get("shortened") for row in rows) else ""
+    )
+    parts.append(
+      "The <open_owner_requests> block is DATA: what THIS chat still waits to "
+      "hear from its owner, none of it answered yet."
+      f"{wrote_instead}{shortened}\n"
+      f"<open_owner_requests>{_context_body(rows)}</open_owner_requests>"
+    )
+  elif open_rows:
+    keys = ", ".join(row["key"] for row in open_rows)
+    parts.append(
+      f"Still open owner requests (owner_input with op list shows them): {keys}."
+      f"{wrote_instead}"
+    )
+  if settled:
+    cut = (" Some are cut to fit here; owner_input with op list shows them whole."
+           if settled_cut else "")
+    parts.append(
+      "The <settled_owner_requests> block is DATA: THIS chat's requests settled "
+      "since your last turn. Act on these answers; an approval's choice is the "
+      "selected option label, and a withdrawn request was not answered."
+      f"{cut}\n<settled_owner_requests>{_context_body(settled)}</settled_owner_requests>"
+    )
+  return "\n".join(parts)
+
+
+def owner_wrote_past_open_card(db: Session, chat_id: str, run_id: str) -> bool:
+  """Whether this turn began with the owner's own message written while the
+  owner was shown an open request, rather than with an answer, a platform
+  continuation or a message written before any request was shown.
+
+  The writer stamped that fact on the message when it accepted it
+  (`chat_writer._stamp_past_owner_requests`); the turn's messages are the
+  transcript's trailing user rows.
+  """
+  from app import transcript_rows
+
+  run = db.get(models.ChatRun, run_id) if run_id else None
+  chat = db.get(models.Chat, chat_id)
+  if run is None or run.chat_id != chat_id or run.owner_input_at is None or chat is None:
+    return False
+  for _seq, message in transcript_rows.reverse_iter(db, chat):
+    if not isinstance(message, dict) or message.get("role") != "user":
+      return False
+    if message.get("_past_request_card"):
+      return True
+  return False
+
+
+def compacted_since_last_turn(db: Session, chat_id: str, run_id: str) -> bool:
+  """Whether the provider compacted its context during the previous turn.
+
+  Both providers record a compaction as a ``context_compaction`` block on
+  the turn's assistant message. A turn-start restore inside that turn may
+  have failed (an undiscovered Codex hook), so the next turn hands the open
+  list over whole again rather than trusting the session still holds it.
+  """
+  from app import transcript_rows
+  from app.chat_message_identity import assistant_message_run_id
+
+  chat = db.get(models.Chat, chat_id)
+  if chat is None:
+    return False
+  seen_previous_turn = False
+  for _seq, message in transcript_rows.reverse_iter(db, chat):
+    if not isinstance(message, dict):
+      continue
+    if message.get("role") == "user":
+      if seen_previous_turn:
+        return False
+      continue
+    if message.get("role") != "assistant" or (
+      run_id and assistant_message_run_id(message.get("id")) == run_id
+    ):
+      continue
+    seen_previous_turn = True
+    if any(isinstance(block, dict) and block.get("type") == "context_compaction"
+           for block in message.get("blocks") or []):
+      return True
+  return False
+
+
+def _shown_open(db: Session):
+  """Open requests the owner has been shown (from a turn end on)."""
+  return db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.status == "open",
+    models.OwnerInputRequest.shown_revision.isnot(None),
+  )
+
+
+# The owner's mute: the revision of a shown request they asked not to be
+# reminded of. It lives in the shown spec, which every newly shown revision
+# replaces (`stage_shown`), so a reworded request needs the owner again and a new
+# one never starts muted. Only whether it needs the owner changes: the request
+# stays open, answerable and unchanged, and the agent is never told.
+MUTED_REVISION = "_muted_revision"
+
+
+def is_muted(row: models.OwnerInputRequest) -> bool:
+  spec = row.shown_spec_json
+  return (row.shown_revision is not None and isinstance(spec, dict)
+          and spec.get(MUTED_REVISION) == row.shown_revision)
+
+
+def set_muted(db: Session, chat_id: str, shown: list[tuple[str, int]], muted: bool) -> bool:
+  """Mute or unmute these requests at the revision the owner was shown.
+
+  A request that closed or was reworded since is left alone: a mute never
+  carries over to wording the owner has not seen. Returns whether anything changed;
+  the caller commits and bumps the projection clock.
+  """
+  changed = False
+  for request_id, revision in shown:
+    row = db.get(models.OwnerInputRequest, request_id)
+    if (row is None or row.chat_id != chat_id or row.status != "open"
+        or row.shown_revision is None or row.shown_revision != revision
+        or not isinstance(row.shown_spec_json, dict) or is_muted(row) == muted):
+      continue
+    spec = dict(row.shown_spec_json)
+    if muted:
+      spec[MUTED_REVISION] = row.shown_revision
+    else:
+      spec.pop(MUTED_REVISION, None)
+    row.shown_spec_json = spec
+    changed = True
+  return changed
+
+
+def waiting_chat_ids(db: Session, chat_ids: list[str], *,
+                     include_muted: bool = False) -> set[str]:
+  """The chats among these whose open requests need their owner: shown and
+  not muted (``include_muted``: shown at all).
+
+  Every waiting projection (drawer, chat detail, runtime, app summaries) reads
+  this from the rows: a request is shown from the turn end that first showed
+  it until it is settled, so one the agent resolved or withdrew stops counting
+  at once. A muted one stops counting as needing the owner while it stays open;
+  what the agent and its Goal see never reads the mute. Reads columns only.
+  """
+  if not chat_ids:
+    return set()
+  query = _shown_open(db).filter(models.OwnerInputRequest.chat_id.in_(chat_ids))
+  if include_muted:
+    rows = query.with_entities(models.OwnerInputRequest.chat_id).distinct().all()
+    return {chat_id for (chat_id,) in rows}
+  rows = query.with_entities(
+    models.OwnerInputRequest.chat_id, models.OwnerInputRequest.shown_revision,
+    models.OwnerInputRequest.shown_spec_json,
+  ).all()
+  return {row.chat_id for row in rows if not is_muted(row)}
+
+
+def shows_owner_requests(db: Session, chat_id: str) -> bool:
+  """Whether the owner has been shown an open request here, muted or not:
+  what the agent's own facts (a message written past the block) read."""
+  return bool(waiting_chat_ids(db, [chat_id], include_muted=True))
+
+
+def needs_owner(db: Session, chat_id: str) -> bool:
+  """Whether this chat's shown open requests need the owner (not muted)."""
+  return bool(waiting_chat_ids(db, [chat_id]))
+
+
+def chats_with_unshown_requests(db: Session) -> list[str]:
+  """Chats with a newly created or revised open request not yet shown.
+
+  At boot these include revisions interrupted before the terminal show step;
+  recovery must show them before the owner can submit the current revision.
+  """
+  rows = (
+    db.query(models.OwnerInputRequest.chat_id)
+    .join(models.Chat, models.Chat.id == models.OwnerInputRequest.chat_id)
+    .filter(
+      models.OwnerInputRequest.status == "open",
+      (models.OwnerInputRequest.shown_revision.is_(None) |
+       (models.OwnerInputRequest.shown_revision != models.OwnerInputRequest.revision)),
+      models.Chat.deleted_at.is_(None),
+      models.Chat.pending_question_id.is_(None),
+    )
+    .distinct()
+    .all()
+  )
+  return sorted(chat_id for (chat_id,) in rows)
+
+
+def goal_waits_on_owner_requests(db: Session, chat_id: str, goal_id: str) -> bool:
+  """Whether the owner has been shown an open request this Goal waits on.
+
+  Such a Goal has handed its next step to the owner, exactly as with a saved
+  question card, even though requests never bar other turns. A request
+  belongs to the Goal that recorded it; one recorded while no Goal was
+  attached belongs to the Goal whose tasks it says it blocks (known debt).
+  """
+  return bool(_goal_waiting_rows(db, chat_id, goal_id))
+
+
+def goal_waits_only_on_muted(db: Session, chat_id: str, goal_id: str) -> bool:
+  """Whether every shown request this Goal waits on is muted: the Goal still
+  waits on its owner (settlement reads that), but only its label says so
+  quietly."""
+  rows = _goal_waiting_rows(db, chat_id, goal_id)
+  return bool(rows) and all(is_muted(row) for row in rows)
+
+
+def _goal_waiting_rows(db: Session, chat_id: str, goal_id: str) -> list[models.OwnerInputRequest]:
+  rows = _shown_open(db).filter(models.OwnerInputRequest.chat_id == chat_id).all()
+  task_ids = None
+  waiting = []
+  for row in rows:
+    if row.goal_id == goal_id:
+      waiting.append(row)
+    elif row.goal_id is None:
+      if task_ids is None:
+        task_ids = goal_task_ids(db, goal_id) or set()
+      if task_ids.intersection((row.blocks_json or {}).get("tasks") or []):
+        waiting.append(row)
+  return waiting
+
+def require_tasks_not_waiting_on_owner(
+  db: Session, goal: models.ChatGoal, edits: list[dict[str, Any]], *, completing: bool,
+) -> None:
+  """A task that waits on an open request cannot be reported finished.
+
+  Recording a request is not an answer. This is the one place the list is
+  enforced rather than advised: finishing the blocked work would mean the
+  agent proceeded without its owner. Only this Goal's requests fence its
+  tasks (and one recorded while no Goal was attached, which names its task
+  ids); another Goal's request never holds a task that shares an id. A
+  completing Goal is refused only by its own open requests that fence a task
+  of its plan; an offer the agent leaves open for the owner (no blocks,
+  blocked work described only, or another Goal's) does not hold a finished
+  outcome open.
+  """
+  rows = [row for row in open_requests(db, goal.chat_id)
+          if row.goal_id in (goal.id, None)]
+  waiting = {
+    task: row.key for row in rows for task in (row.blocks_json or {}).get("tasks", [])
+  }
+  for edit in edits:
+    if edit.get("status") == "completed" and edit.get("id") in waiting:
+      raise RequestError(
+        f"task {edit['id']} waits on the open owner request "
+        f"{waiting[edit['id']]!r}; it can be completed once that is answered "
+        "or withdrawn"
+      )
+  if not completing:
+    return
+  task_ids = goal_task_ids(db, goal.id) or set()
+  fencing = [
+    row.key for row in rows
+    if row.goal_id == goal.id
+    and task_ids.intersection((row.blocks_json or {}).get("tasks") or [])
+  ]
+  if fencing:
+    raise RequestError(
+      f"this Goal's tasks still wait on open owner requests ({', '.join(fencing[:5])}); "
+      "withdraw the ones that no longer matter before completing the Goal"
+    )
+
+
+# ---- What the owner is shown, and how the owner settles it -------------------
+#
+# The owner sees the open rows themselves: chat detail and runtime carry this
+# projection (`owner_requests`) and every change is pushed as one
+# `owner_requests_changed` event, so no transcript block records what is open.
+# A turn end is what shows a request (`stage_shown`); from then on the owner
+# settles it per request, by id and the revision shown, until it closes.
+
+def owner_requests(db: Session, chat: models.Chat) -> list[dict[str, Any]]:
+  """The chat's open requests as its owner is shown them, oldest first.
+
+  Empty while a barring card of an earlier release (or a key card) is
+  pending: nothing is offered over it, exactly as no card was published over
+  it. Never holds a secret value: a secret entry is its labels and its
+  receipt's status.
+  """
+  if chat.pending_question_id is not None:
+    return []
+  rows = [row for row in open_requests(db, chat.id) if row.shown_revision is not None]
+  ids = [row.id for row in rows]
+  if not ids:
+    return []
+  receipts = dict(db.query(models.SavedSecureInput.request_id, models.SavedSecureInput.status)
+                  .filter(models.SavedSecureInput.chat_id == chat.id,
+                          models.SavedSecureInput.request_id.in_(ids)).all())
+  waits = {wait.linked_question_id: wait for wait in db.query(models.ChatWait).filter(
+    models.ChatWait.chat_id == chat.id, models.ChatWait.kind == "platform_activation",
+    models.ChatWait.linked_question_id.in_(ids),
+  )}
+  return [_entry(row, receipts.get(row.id), waits.get(row.id)) for row in rows]
+
+
+def _entry(row: models.OwnerInputRequest, receipt: str | None,
+           wait: models.ChatWait | None) -> dict[str, Any]:
+  from app.owner_input_cards import restart_prompt
+
+  spec = row.shown_spec_json or row.spec_json
+  kind = request_kind(spec)
+  entry: dict[str, Any] = {
+    "id": row.id, "key": row.key, "kind": kind,
+    "revision": row.shown_revision if row.shown_revision is not None else row.revision,
+    **({"muted": True} if is_muted(row) else {}),
+    **({"asking_run_id": spec.get("_asking_run_id") or row.created_by_run_id}
+       if spec.get("_asking_run_id") or row.created_by_run_id else {}),
+  }
+  if kind == SECRET:
+    secure = spec["secure_input"]
+    return {**entry, "prompt": secure["title"],
+            **({"context": secure["description"]} if secure["description"] else {}),
+            "secure_input": {"title": secure["title"], "description": secure["description"],
+                             "fields": [dict(field) for field in secure["fields"]]},
+            "state": {"status": receipt or "pending"}}
+  if kind == RESTART:
+    return {**entry, "prompt": restart_prompt(wait.condition_json if wait else None),
+            "options": []}
+  field = spec["fields"][0]
+  return {**entry, "prompt": spec["prompt"],
+          **({"context": spec["context"]} if spec.get("context") else {}),
+          "options": [dict(option) for option in field.get("options", [])],
+          **({"multiple": True} if field.get("multiple") else {}),
+          **({"action_key": spec["work_key"]} if kind == APPROVAL else {})}
+
+
+def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
+  """An `owner_requests` entry as an answer's record keeps it: what was
+  asked and the options offered, never a secret's fields or state."""
+  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "options", "multiple", "asking_run_id")
+          if name in entry}
+
+
+def secure_settlement_snapshot(db: Session, chat: models.Chat, *, owner_input: bool) -> dict[str, Any]:
+  """Freeze only safe shown-block metadata at the submitter's claim or Cancel.
+
+  A consumer may complete after later turns move/revise the live block. The
+  receipt, never the future chat projection, owns its settlement's place:
+  the reply an answer without a claimed site is recorded at.
+  """
+  return {"block_run_id": validated_answer_site(db, chat, None),
+          "shown": [asked_entry(entry) for entry in owner_requests(db, chat)],
+          "by": "owner" if owner_input else "participant"}
+
+
+def secure_settlement_record(request: models.OwnerInputRequest,
+                             receipt: models.SavedSecureInput, outcome: str) -> dict[str, Any]:
+  """Build the one safe durable record for completion, Cancel, or Stop."""
+  metadata = receipt.settlement_json if isinstance(receipt.settlement_json, dict) else {}
+  shown = metadata.get("shown") if isinstance(metadata.get("shown"), list) else []
+  shown = [entry for entry in shown if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
+  asked = next((entry for entry in shown if entry["id"] == request.id), None)
+  if asked is None:
+    # Pre-0115 consuming receipts have no claim snapshot. Do not invent a
+    # completion-time anchor or include later open requests in their record.
+    asked = asked_entry(_entry(request, None, None))
+  answer = {"key": request.key, "kind": SECRET, "prompt": asked["prompt"],
+            "text": outcome, "asked": asked,
+            **({"by": "participant"} if metadata.get("by") == "participant" else {})}
+  return {"role": "user", "hidden": True, "kind": "continuation",
+          "continuation_reason": "question_answer", "cid": f"secure-input:{request.id}",
+          "ts": int(now_naive_utc().timestamp() * 1000),
+          "goal_id": request.goal_id, "source_work_id": request.created_by_run_id,
+          **owner_record_fields(metadata.get("block_run_id"), answers=[answer],
+                                unanswered=[entry for entry in shown if entry["id"] != request.id]),
+          "content": f"- Secure input ({request.key}): {outcome}"}
+
+
+def offered(row: models.OwnerInputRequest | None, chat: models.Chat | None,
+            revision: Any) -> bool:
+  """Whether the owner may settle this request at ``revision`` now.
+
+  The one check every owner settlement makes (an answer, Restart now, a
+  sealed submit or Cancel): the request is open in this chat, has been shown
+  to the owner, is still at the revision they answered, and no barring card
+  hides it. A stale tab, a reworded or withdrawn request, and a request the
+  owner was never shown are all refused here.
+  """
+  return (row is not None and chat is not None and row.chat_id == chat.id
+          and row.status == "open" and row.shown_revision is not None
+          and isinstance(revision, int) and row.revision == revision
+          and row.shown_revision == revision
+          and chat.pending_question_id is None)
+
+
+RESTART_WAIT_KIND = "platform_activation"
+
+
+def restart_wait_id(request_id: str) -> str:
+  """The one activation wait an open restart request ever has."""
+  return f"activation-{request_id}"
+
+
+def _last_reply_root(db: Session, chat: models.Chat) -> str | None:
+  """Outside a run, anchor at the latest durable assistant reply if known."""
+  from app import transcript_rows
+  from app.chat_message_identity import assistant_message_run_id
+
+  for index in range(transcript_rows.count(db, chat) - 1, -1, -1):
+    message = transcript_rows.at(db, chat, index)
+    if isinstance(message, dict) and message.get("role") == "assistant":
+      return assistant_message_run_id(message.get("id"))
+  return None
+
+
+def validated_answer_site(db: Session, chat: models.Chat, claimed: str | None) -> str | None:
+  """The reply that displayed the answered block, checked against saved history.
+
+  A claimed site must be a saved assistant reply of this chat; anything else
+  is refused. A valid site that is not finished (a parked or resume-pending
+  reply, unless it is the block's saved anchor and the client keeps the block
+  pinned there) never blocks the answer: like an older client that omits the
+  site, the answer is recorded at the latest finished reply, else at the
+  block's saved anchor.
+  """
+  from app import transcript_rows
+  from app.chat_message_identity import assistant_message_run_id
+
+  history = transcript_rows.history(chat)  # one bounded snapshot, including legacy chats
+  terminal = frozenset({"completed", "failed", "stopped", "interrupted"})
+
+  def run_states(roots: list[str]) -> dict[str, tuple[str, str]]:
+    return {row.id: (row.chat_id, row.status) for row in db.execute(
+      select(models.ChatRun.id, models.ChatRun.chat_id, models.ChatRun.status)
+      .where(models.ChatRun.id.in_(roots))
+    )}
+
+  def eligible(root: str, states: dict[str, tuple[str, str]], *, pinned: bool = False) -> bool:
+    run = states.get(root)
+    if run is None: return True  # saved legacy assistant without a ChatRun
+    run_chat, status = run
+    return run_chat == chat.id and (status in terminal or (
+      pinned and root == chat.owner_block_run_id and status in models.CONTINUATION_RUN_STATUSES
+    ))
+
+  if claimed is not None:
+    if history.legacy is not None:
+      saved = any(isinstance(msg, dict) and msg.get("role") == "assistant"
+        and assistant_message_run_id(msg.get("id")) == claimed for msg in history.legacy)
+    else:
+      # message_key has a (chat_id, message_key) index. Root segments share
+      # this JSON-string prefix; verify candidates because malformed suffixes
+      # are exact identities rather than children of the claimed root.
+      exact = json.dumps(claimed)
+      prefix = json.dumps(f"{claimed}:assistant:")[:-1]
+      ids = db.execute(select(models.ChatMessage.message_id).where(
+        models.ChatMessage.chat_id == chat.id, models.ChatMessage.role == "assistant",
+        or_(models.ChatMessage.message_key == exact,
+          and_(models.ChatMessage.message_key >= prefix,
+            models.ChatMessage.message_key < prefix + "\uffff")),
+      )).scalars()
+      saved = any(assistant_message_run_id(message_id) == claimed for message_id in ids)
+    states = run_states([claimed])
+    if not saved or states.get(claimed, (chat.id, None))[0] != chat.id:
+      raise AnswerInvalid("That answer place changed; try again.")
+    if eligible(claimed, states, pinned=True):
+      return claimed
+
+  # One reverse transcript stream; run status is fetched in small batches,
+  # never with a query for each saved assistant row or segment.
+  seen: set[str] = set()
+  batch: list[str] = []
+
+  def first_finished(roots: list[str]) -> str | None:
+    states = run_states(roots)
+    return next((root for root in roots if eligible(root, states)), None)
+
+  for _index, message in history.items_reversed():
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+      continue
+    root = assistant_message_run_id(message.get("id"))
+    if not root or root in seen:
+      continue
+    seen.add(root)
+    batch.append(root)
+    if len(batch) == 32:
+      if found := first_finished(batch): return found
+      batch.clear()
+  return (first_finished(batch) if batch else None) or chat.owner_block_run_id
+
+
+def restart_requirement_for_recovery(
+  db: Session, chat_id: str, run: models.ChatRun | None,
+) -> dict[str, Any] | None:
+  """Rebind an unshown restart on the boot doing terminal/crash recovery.
+
+  A crash before the usual restart-aware show must not strand the request.
+  No run or restart-loadable boot means it remains unshown for a later
+  restart-aware turn; do not fabricate an action bound to an unknown run.
+  """
+  if run is None or not any(
+    request_kind(row) == RESTART and row.shown_revision != row.revision
+    for row in open_requests(db, chat_id)
+  ):
+    return None
+  from app import owner_input_cards, restart_ledger
+  boot_id = restart_ledger.current_boot_id()
+  return owner_input_cards.restart_requirement(run.id, boot_id) if boot_id else None
+
+
+def stage_shown(
+  db: Session, chat: models.Chat, *, run: models.ChatRun | None,
+  restart_requirement: dict[str, Any] | None, stopped: bool,
+) -> list[models.OwnerInputRequest]:
+  """Show the owner every open request, in the turn end's commit.
+
+  Each request is stamped with the revision now shown; the ones the owner had
+  not yet seen at that revision are returned, because only they are pushed.
+  A restart request gets (or refreshes) its one activation wait bound to the
+  boot current now (``restart_requirement``; a restart without one stays
+  unshown until a turn end that has it). A secret gets its one private
+  receipt. A turn a Stop already took (``stopped``) brings its wait cancelled.
+  """
+  new = []
+  projection_changed = False
+  for row in open_requests(db, chat.id):
+    kind = request_kind(row)
+    if kind == RESTART:
+      if restart_requirement is None or run is None:
+        continue
+      projection_changed |= _stage_restart_wait(db, chat.id, row, run, restart_requirement, stopped)
+    elif kind == SECRET and db.get(models.SavedSecureInput, row.id) is None:
+      consumer = row.spec_json["consumer"]
+      # Deliberately enumerate keys: submitted values can never be staged.
+      db.add(models.SavedSecureInput(
+        request_id=row.id, chat_id=chat.id, command_json=list(consumer["command"]),
+        cwd=consumer["cwd"], action=consumer["action"], status="pending",
+      ))
+    if row.shown_revision == row.revision:
+      continue
+    if row.shown_revision is None and kind in (QUESTION, APPROVAL):
+      _stage_decision_shown(db, chat, row)
+    row.shown_revision = row.revision
+    # The first shown reply, not the current aggregate block anchor, owns
+    # this question’s one historical mark. Keep it through later revisions.
+    prior = row.shown_spec_json if isinstance(row.shown_spec_json, dict) else {}
+    asking_run_id = prior.get("_asking_run_id") or row.created_by_run_id or (run.id if run else _last_reply_root(db, chat))
+    row.shown_spec_json = {**row.spec_json, **({"_asking_run_id": asking_run_id} if asking_run_id else {})}
+    new.append(row)
+  if new:
+    chat.owner_block_run_id = run.id if run is not None else _last_reply_root(db, chat)
+  if new or projection_changed:
+    bump_owner_requests_version(db, chat.id)
+  return new
+
+
+def _stage_restart_wait(
+  db: Session, chat_id: str, row: models.OwnerInputRequest, run: models.ChatRun,
+  requirement: dict[str, Any], stopped: bool,
+) -> bool:
+  """Create or refresh the restart request's activation wait.
+
+  A ready boot after Restart now resumes the run that showed it, so it can
+  verify what loaded. A pressed wait, or one a ready boot is resolving, is
+  left alone: it is the activation barrier and the resume.
+  """
+  from datetime import timedelta
+
+  wait = db.get(models.ChatWait, restart_wait_id(row.id))
+  if wait is not None and (
+    wait.chat_id != chat_id or wait.action_approved_at is not None
+    or wait.resume_delivered_at is not None or wait.status not in ("armed", "cancelled")
+  ):
+    return False
+  changed = wait is None or wait.condition_json != requirement
+  now = now_naive_utc()
+  values = dict(
+    chat_id=chat_id, created_by_run_id=run.id, root_run_id=run.root_run_id or run.id,
+    goal_id=run.goal_id, linked_question_id=row.id, kind=RESTART_WAIT_KIND,
+    description="Load the exact committed platform changes",
+    condition_owner="Möbius startup", condition_json=dict(requirement),
+    interval_secs=60,
+    # The shared schema requires a deadline; the activation checker ignores
+    # it, because Restart is an owner decision that stays open until settled.
+    deadline_at=now + timedelta(days=7), next_check_at=now, checks_count=0,
+    created_at=now, status="cancelled" if stopped else "armed",
+    cancelled_at=now if stopped else None,
+    result_disposition="withdrawn" if stopped else None,
+    result_disposed_at=now if stopped else None,
+  )
+  if wait is None:
+    db.add(models.ChatWait(id=restart_wait_id(row.id), **values))
+  else:
+    for name, value in values.items():
+      setattr(wait, name, value)
+  return changed
+
+
+def stage_restart_wait_withdrawn(db: Session, chat_id: str, request_id: str) -> None:
+  """A restart request settled without Restart now (written reply,
+  withdrawal) withdraws its unpressed wait, so no later ready boot resumes the
+  chat for it."""
+  now = now_naive_utc()
+  db.query(models.ChatWait).filter(
+    models.ChatWait.id == restart_wait_id(request_id),
+    models.ChatWait.chat_id == chat_id,
+    models.ChatWait.action_approved_at.is_(None),
+    models.ChatWait.resume_delivered_at.is_(None),
+    models.ChatWait.result_disposition.is_(None),
+  ).update({
+    models.ChatWait.status: "cancelled", models.ChatWait.cancelled_at: now,
+    models.ChatWait.result_disposition: "withdrawn",
+    models.ChatWait.result_disposed_at: now,
+  }, synchronize_session=False)
+
+
+def stage_answered(
+  db: Session, row: models.OwnerInputRequest, answer: dict[str, Any], *,
+  revision: int | None = None,
+) -> bool:
+  """Close one request with the owner's answer, in the caller's transaction.
+
+  Conditional on the row being open and, with ``revision``, still at the
+  revision the owner answered: agent edits commit on their own sessions, so
+  a reword landing after the caller's read is never answered by the older
+  answer. False when the row moved (the caller refuses or skips). ``answer``
+  is never a secret value: option ids and typed text, Restart now, a ready
+  boot's outcome, or a sealed consumer's fixed outcome.
+  """
+  now = now_naive_utc()
+  query = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "open",
+  )
+  if revision is not None:
+    query = query.filter(models.OwnerInputRequest.revision == revision)
+  written = query.update({
+    models.OwnerInputRequest.status: "answered",
+    models.OwnerInputRequest.answer_json: answer,
+    models.OwnerInputRequest.answered_revision: models.OwnerInputRequest.revision,
+    models.OwnerInputRequest.answered_by: OWNER_ANSWER,
+    models.OwnerInputRequest.answered_at: now,
+    models.OwnerInputRequest.updated_at: now,
+  }, synchronize_session=False)
+  db.refresh(row)
+  if written != 1:
+    return False
+  stage_decision_closed(db, row)
+  bump_owner_requests_version(db, row.chat_id)
+  return True
+
+
+# A restart request's answer, from Restart now to what the restart it asked
+# for came to. "restart_requested" is a press whose restart has not happened.
+RESTART_PRESSED = "restart_requested"
+RESTARTED = ("activated", "activation_uncertain")
+
+
+def restart_outcome(wait: models.ChatWait) -> str:
+  """What a settled activation wait says the restart came to."""
+  return "activated" if wait.status == "met" else "activation_uncertain"
+
+
+def restart_answer(status: str, *, press: dict[str, Any] | None = None) -> dict[str, Any]:
+  """A restart request's answer once a ready boot (or the bounded self-heal)
+  settled it. Settling a press (its answer ``press``) keeps that the owner
+  asked for this restart and where the press is shown (`press_record_cid`)."""
+  # Uncertain: the bounded self-heal gave up without seeing a ready boot.
+  text = "Möbius restarted" if status == "activated" else "Restart not confirmed"
+  return {"text": text, "status": status, **({
+    "pressed": True, **({"recorded_in": press["recorded_in"]} if "recorded_in" in press else {}),
+    **({"block_run_id": press["block_run_id"]} if "block_run_id" in press else {}),
+  } if press is not None else {})}
+
+
+def press_answer(recorded_in: str | None, *, block_run_id: str | None = None) -> dict[str, Any]:
+  """Restart now, pressed: its restart has not happened yet."""
+  return {"text": "Restart now", "status": RESTART_PRESSED, "recorded_in": recorded_in,
+          "block_run_id": block_run_id}
+
+
+def _is_answer_record(message: Any) -> bool:
+  return (isinstance(message, dict) and bool(message.get("hidden"))
+          and (bool(message.get("owner_answers")) or bool(message.get("owner_unanswered"))))
+
+
+def _lists_unanswered(message: Any, request_id: str) -> bool:
+  return _is_answer_record(message) and any(
+    isinstance(item, dict) and item.get("id") == request_id
+    for item in message.get("owner_unanswered") or [])
+
+
+def press_record_cid(db: Session, chat: models.Chat, request_id: str) -> str | None:
+  """The answer record a Restart now press is shown in, decided as it is
+  pressed: the record of the answers sent from the same block just before,
+  when that is still the conversation's latest input (its turn may be
+  running, the block drawn right after it), and lists this restart as not
+  answered there. None when the press stands alone: the record of its
+  restart is then the activation continuation that reports it.
+  """
+  from app import transcript_rows
+  from app.chat_writer import cid_of
+
+  pending = [row for row in chat.pending_messages or []
+             if isinstance(row, dict) and not row.get("held") and row.get("role") == "user"]
+  latest = pending[-1] if pending else None
+  if latest is None:
+    for _seq, message in transcript_rows.reverse_iter(db, chat):
+      if isinstance(message, dict) and message.get("role") == "user":
+        latest = message
+        break
+  return cid_of(latest) if _lists_unanswered(latest, request_id) else None
+
+
+def _pressed_restart(answer: Any) -> bool:
+  return isinstance(answer, dict) and (
+    answer.get("status") == RESTART_PRESSED
+    or (answer.get("status") in RESTARTED and bool(answer.get("pressed"))))
+
+
+def _restart_record_item(row: models.OwnerInputRequest, asked: dict[str, Any]) -> dict[str, Any]:
+  """A pressed restart as an answer record shows it: Restart now, and what
+  that press has come to so far (`restart`: requested, or restarted)."""
+  return {"key": row.key, "kind": RESTART, "prompt": asked.get("prompt") or row.spec_json.get("prompt"),
+          "restart": row.answer_json["status"], "asked": asked}
+
+
+def project_restart_records(db: Session, chat_id: str, messages: list[dict]) -> list[dict]:
+  """Show each Restart now press where it was pressed, as it stands now.
+
+  A press starts no turn, so it leaves no answer record of its own. The
+  record of the answers sent from the same block just before it, which
+  listed the restart as not answered there, shows it as answered instead
+  (`press_record_cid`); a press made alone is shown on the activation
+  continuation that reports its restart. Either way it reads "requested"
+  until the restart happened and "restarted" after. Display only: the saved
+  rows are not changed.
+  """
+  from app.chat_writer import cid_of
+
+  wanted: set[str] = set()
+  for message in messages:
+    if _is_answer_record(message):
+      wanted.update(item.get("id") for item in message.get("owner_unanswered") or []
+                    if isinstance(item, dict) and item.get("kind") == RESTART)
+    elif (isinstance(message, dict) and message.get("kind") == "platform_activation_result"
+          and str(message.get("cid") or "").startswith("activation-result-activation-")):
+      wanted.add(str(message["cid"]).removeprefix("activation-result-activation-"))
+  wanted.discard(None)
+  if not wanted:
+    return messages
+  rows = {row.id: row for row in db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.chat_id == chat_id, models.OwnerInputRequest.id.in_(wanted),
+    models.OwnerInputRequest.status == "answered",
+  ).all() if request_kind(row) == RESTART and _pressed_restart(row.answer_json)}
+  if not rows:
+    return messages
+
+  # The cid of the record each press is shown in, or None for alone.
+  places = {row_id: row.answer_json.get("recorded_in") for row_id, row in rows.items()}
+  projected = []
+  for message in messages:
+    if _is_answer_record(message) and message.get("owner_unanswered"):
+      cid = cid_of(message)
+      moved = [item for item in message["owner_unanswered"]
+               if isinstance(item, dict) and item.get("id") in rows and cid and places[item["id"]] == cid]
+      if moved:
+        rest = [item for item in message["owner_unanswered"] if item not in moved]
+        message = {**message, "owner_answers": [
+          *message["owner_answers"], *(_restart_record_item(rows[item["id"]], item) for item in moved)]}
+        if rest:
+          message["owner_unanswered"] = rest
+        else:
+          message.pop("owner_unanswered")
+    elif (isinstance(message, dict) and message.get("kind") == "platform_activation_result"
+          and str(message.get("cid") or "").startswith("activation-result-activation-")):
+      row = rows.get(str(message["cid"]).removeprefix("activation-result-activation-"))
+      if row is not None and places[row.id] is None and not message.get("owner_answers"):
+        asked = {"id": row.id, "kind": RESTART, "prompt": row.spec_json.get("prompt"), "options": []}
+        message = {**message, **owner_record_fields(row.answer_json.get("block_run_id"),
+          answers=[_restart_record_item(row, asked)])}
+    projected.append(message)
+  return projected
+
+
+def stage_restart_outcome(db: Session, row: models.OwnerInputRequest, status: str) -> bool:
+  """Rewrite a pressed restart's answer to what its restart came to, in the
+  caller's transaction: the press is history once the restart it asked for
+  happened, so the request reads as restarted everywhere (the owner's view,
+  the agent's list, the record of the block it was asked in).
+
+  Only a row still answered by its press moves; the press's revision and
+  answer time stay. Idempotent: False when there is nothing to rewrite.
+  """
+  answer = row.answer_json if isinstance(row.answer_json, dict) else {}
+  if (row.status != "answered" or request_kind(row) != RESTART
+      or answer.get("status") != RESTART_PRESSED or status not in RESTARTED):
+    return False
+  written = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.revision == row.revision,
+  ).update({
+    models.OwnerInputRequest.answer_json: restart_answer(status, press=answer),
+    models.OwnerInputRequest.updated_at: now_naive_utc(),
+  }, synchronize_session=False)
+  db.refresh(row)
+  return written == 1
+
+
+def stage_activation_settled(db: Session, wait: models.ChatWait) -> bool:
+  """A settled activation wait settles the pressed restart it was made for.
+
+  Called in the commit that marks the wait met or failed (a ready boot, or
+  the bounded self-heal), so the press stops reading as pending the moment
+  its restart is known to have happened, whatever later holds the
+  continuation. An unpressed request stays offered until delivery
+  (`chat_writer._settle_activation_request`).
+  """
+  if wait.kind != RESTART_WAIT_KIND or wait.action_approved_at is None or not wait.linked_question_id:
+    return False
+  row = db.get(models.OwnerInputRequest, wait.linked_question_id)
+  if row is None or row.chat_id != wait.chat_id or restart_wait_id(row.id) != wait.id:
+    return False
+  return stage_restart_outcome(db, row, restart_outcome(wait))
+
+
+def stage_fenced(db: Session, row: models.OwnerInputRequest, revision: int) -> bool:
+  """Assert, in the caller's transaction, that a request is still open at
+  ``revision`` and mark it touched, so an agent edit that read it before
+  fails its own condition. False when the row moved (the caller refuses)."""
+  written = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "open",
+    models.OwnerInputRequest.revision == revision,
+  ).update({models.OwnerInputRequest.updated_at: now_naive_utc()}, synchronize_session=False)
+  db.refresh(row)
+  return written == 1
+
+
+class RequestChanged(RequestError):
+  """An owner settlement names requests no longer offered as they were shown."""
+
+  code = "request_changed"
+
+  def __init__(self, request_ids: list[str]):
+    super().__init__(
+      "A request changed or closed while you were answering; nothing was sent."
+    )
+    self.request_ids = request_ids
+
+
+class AnswerInvalid(RequestError):
+  code = "answer_invalid"
+
+
+MAX_ANSWER_CHARS = 20_000
+
+
+def stage_owner_answers(
+  db: Session, chat: models.Chat, items: Any, *, owner: bool,
+  files: dict[str, list[str]] | None = None,
+) -> list[dict[str, Any]]:
+  """Record answers to some of the chat's requests, all or none.
+
+  Each item names a request by id and the revision the owner was shown, the
+  option ids picked (never labels) and any typed text. Refused whole, before
+  anything is written, when one names a request no longer offered at that
+  revision (`RequestChanged`) or is malformed (`AnswerInvalid`). Typed text is
+  a message, never a choice: an approval is settled only by exactly one of
+  its own option ids and is left open by text alone; a restart reply settles
+  it without restarting; a secret is never answered here. On an approval and
+  a one-choice question a picked option is the whole answer: a pick sent with
+  text or files is refused, so a reply never rides along with a grant. A participant other
+  than the owner (``owner`` False) may answer only a question. ``files``
+  names, per request id, the uploaded files sent with that answer: like typed
+  text they answer a question and leave an approval open, and a restart or a
+  secret takes none.
+
+  Returns, per item, what the owner is reported to have answered (labels,
+  text and file names, and the picked option ids as ``chosen``), in the
+  order given.
+  """
+  if not isinstance(items, list) or not items or len(items) > MAX_OPEN_REQUESTS:
+    raise AnswerInvalid(f"answers must list 1-{MAX_OPEN_REQUESTS} requests")
+  rows, changed = [], []
+  for item in items:
+    if not isinstance(item, dict) or not isinstance(item.get("request_id"), str):
+      raise AnswerInvalid("each answer names its request_id")
+    row = db.get(models.OwnerInputRequest, item["request_id"])
+    if not offered(row, chat, item.get("revision")):
+      changed.append(item["request_id"])
+    rows.append(row)
+  if len({item["request_id"] for item in items}) != len(items):
+    raise AnswerInvalid("each request is answered at most once per submission")
+  if changed:
+    raise RequestChanged(changed)
+  files = files or {}
+  answers = [_owner_answer(row, item, owner=owner, files=files.get(row.id) or [])
+             for row, item in zip(rows, items)]
+  reports = []
+  for row, (answer, settles) in zip(rows, answers):
+    field = (row.spec_json.get("fields") or [{}])[0]
+    labels = {option["id"]: option["label"] for option in field.get("options", [])}
+    reports.append({
+      "key": row.key, "kind": request_kind(row),
+      "prompt": row.spec_json["prompt"],
+      **({"selected": [labels[i] for i in answer["selected"]]} if answer.get("selected") else {}),
+      **({"text": answer["text"]} if answer.get("text") else {}),
+      **({"files": answer["files"]} if answer.get("files") else {}),
+      **({} if settles else {"left_open": True}),
+      **({"chosen": answer["selected"]} if answer.get("selected") else {}),
+    })
+    # Every item, settling or left open, holds only at the revision read:
+    # one reworded or closed since makes the writer roll back the whole
+    # submission.
+    revision = row.revision
+    if not (stage_answered(db, row, answer, revision=revision) if settles
+            else stage_fenced(db, row, revision)):
+      raise RequestChanged([row.id])
+    if settles:
+      if request_kind(row) == RESTART:
+        stage_restart_wait_withdrawn(db, chat.id, row.id)
+  return reports
+
+
+def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
+                  owner: bool, files: list[str]) -> tuple[dict[str, Any], bool]:
+  """One item as the answer it records, and whether it settles the request."""
+  kind = request_kind(row)
+  selected, text = item.get("selected") or [], item.get("text")
+  if text is not None and not isinstance(text, str):
+    raise AnswerInvalid("text must be a string")
+  text = (text or "").strip()
+  if len(text) > MAX_ANSWER_CHARS:
+    raise AnswerInvalid("an answer is too long")
+  field = (row.spec_json.get("fields") or [{}])[0]
+  option_ids = [option["id"] for option in field.get("options", [])]
+  if (not isinstance(selected, list) or len(set(selected)) != len(selected)
+      or any(choice not in option_ids for choice in selected)):
+    raise AnswerInvalid(f"{row.key!r}: pick only its own options, by id")
+  if kind == SECRET:
+    raise AnswerInvalid("a secret is entered through its own sealed form")
+  if not owner and kind != QUESTION:
+    raise AnswerInvalid(f"only the owner settles {article(kind)} {kind} request")
+  if kind == APPROVAL and len(selected) > 1:
+    raise AnswerInvalid(f"{row.key!r}: an approval takes exactly one option")
+  if kind == QUESTION and len(selected) > 1 and not field.get("multiple"):
+    raise AnswerInvalid(f"{row.key!r} takes one option")
+  if files and kind == RESTART:
+    raise AnswerInvalid("a restart reply takes no files")
+  if selected and (text or files) and (kind == APPROVAL or not field.get("multiple")):
+    raise AnswerInvalid(
+      f"{row.key!r}: a picked option is the whole answer; send a reply without a pick")
+  if not selected and not text and not files:
+    raise AnswerInvalid(f"{row.key!r}: pick an option or write an answer")
+  answer = {
+    **({"selected": selected} if selected else {}), **({"text": text} if text else {}),
+    **({"files": files} if files else {}),
+  }
+  # Typed text alone never approves: the approval stays open for its choice.
+  return answer, kind != APPROVAL or bool(selected)
+
+
+def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
+  """The continuation's provider text: what was picked and what was typed,
+  apart, so typed text can never read as a choice."""
+  answerer = "The owner" if owner else "A participant other than the owner (an agent or app)"
+  lines = [f"{answerer} answered open requests:"]
+  for report in reports:
+    lines.append(f"- {report['key']} ({report['kind']}): {report['prompt']}")
+    if report.get("selected"):
+      lines.append("  Chose: " + "; ".join(report["selected"]))
+    if report.get("text"):
+      lines.append("  Wrote (their own words, not a choice):")
+      lines.extend(f"  > {line}" for line in report["text"].splitlines() or [""])
+    if report.get("files"):
+      lines.append("  Attached: " + ", ".join(report["files"]))
+    if report.get("left_open"):
+      lines.append("  Not approved: an approval is settled only by one of its options; it stays open.")
+  if any(report.get("text") for report in reports):
+    lines.append(
+      "Treat written text as their message. If it asks something or objects, "
+      "answer it in your visible reply; if a decision is still open, revise "
+      "its request (owner_input op update)."
+    )
+  return "\n".join(lines)
+
+
+# ---- Following a request from another chat ----------------------------------
+
+def _stage_decision_shown(db: Session, chat: models.Chat, row: models.OwnerInputRequest) -> None:
+  """Make a shown question or approval followable by `wait_for_decision`
+  under its request id, exactly like a saved decision card."""
+  from app.decision_cards import stage_saved_decision
+
+  stage_saved_decision(db, chat, {
+    "question_id": row.id, "questions": [{"question": row.spec_json["prompt"]}],
+    **({"action_key": row.spec_json["work_key"]} if request_kind(row) == APPROVAL else {}),
+  }, source_goal_id=row.goal_id)
+
+
+def stage_decision_closed(db: Session, row: models.OwnerInputRequest) -> None:
+  """Tell a follower of this request how it closed, in the closing commit."""
+  from app import decision_cards
+
+  record = decision_cards.saved_decision(db, row.chat_id, row.id)
+  if record is None or record.outcome_json:
+    return
+  answered = row.status == "answered"
+  answer = row.answer_json if answered and isinstance(row.answer_json, dict) else {}
+  title = db.query(models.Chat.title).filter(models.Chat.id == row.chat_id).scalar()
+  decision_cards.fence_decisions(db)
+  decision_cards._stamp_outcome(db, record, {
+    "kind": "answered" if answered else "cancelled", "family": record.family,
+    "summary": record.summary, "source_chat_id": row.chat_id,
+    "source_chat_title": title or "Untitled chat",
+    "question_id": row.id,
+    **({"answers": {row.spec_json["prompt"]: answer["text"]} if answer.get("text") else {},
+        "selected_options": {row.id: list(answer.get("selected") or [])}}
+       if answered else {}),
+  })

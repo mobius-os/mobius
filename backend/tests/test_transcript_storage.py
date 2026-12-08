@@ -3,7 +3,7 @@
 These tests pin the row write path (one small scalar update per changed chat
 per commit, never a whole-transcript value), transaction lifecycle, search
 entries kept by schema triggers, bounded reads, and the boot-time trigger
-guard. Migration 0115's retirement of ``chats.messages`` is pinned in
+guard. Migration 0123's retirement of ``chats.messages`` is pinned in
 test_transcript_mirror_retirement.py.
 """
 

@@ -1,4 +1,4 @@
-"""Migration 0115 retires ``chats.messages`` without losing a transcript byte.
+"""Migration 0123 retires ``chats.messages`` without losing a transcript byte.
 
 Each test builds the database the previous release leaves behind (0087's row
 storage with its legacy mirror, ledgered up to 0114), writes it with raw SQL
@@ -21,7 +21,7 @@ from app import chat_search, models, transcript_rows as rows
 from app.schema_migrations import mapped_schema_gaps, run_migrations
 
 PREVIOUS_RELEASE_SCHEMA = Path(__file__).parent / "fixtures" / "schema_0013.sql"
-RETIREMENT = "0115_retire_transcript_mirror"
+RETIREMENT = "0123_retire_transcript_mirror"
 PLACEHOLDER = [{
   "role": "assistant",
   "content": "This chat's stored transcript is damaged. "

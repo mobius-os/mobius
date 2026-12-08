@@ -5,6 +5,7 @@ import { cidOf } from '../messageIdentity.js'
 import { isOwnerUserMessage } from '../chatRuntimeState.js'
 import {
   _anchorEl,
+  _anchorRow,
   _anchorModeIntersectsContent,
   _durableSubmissionMode,
   _pinnedUserEl,
@@ -15,6 +16,13 @@ import {
  * Coordinate validation and reveal must wait for its complete or failed read. */
 export function readingLayoutPending(scrollEl) {
   return !!scrollEl?.querySelector?.('[data-reading-layout-pending="true"]')
+}
+
+/** Whether a conversation row follows `row` in the transcript. */
+function _rowFollowedByConversation(scrollEl, row) {
+  const rows = [...(scrollEl?.querySelectorAll?.('.chat__msg[data-key]') || [])]
+  const at = rows.indexOf(row)
+  return at >= 0 && rows.slice(at + 1).some(next => !row.contains?.(next) && !next.hasAttribute?.('data-anchor-entries'))
 }
 
 /** Validates a saved ScrollMode against current state. A valid reader anchor
@@ -45,6 +53,13 @@ export function _validateSavedMode(saved, messages, scrollEl) {
     // Enforce the same content-intersection invariant used by spacer sizing,
     // self-healing every off-content restore to the real tail.
     const durable = _durableSubmissionMode(saved)
+    // A hold on the owner-requests block's entries at the end of the
+    // conversation is live, like following: the block is not a transcript
+    // message, so it is stored as the tail. One with the conversation going
+    // on below it (the agent writing after an answer) is a place in the
+    // conversation like any other, and is restored there.
+    const row = _anchorRow(scrollEl, durable.key)
+    if (row?.hasAttribute?.('data-anchor-entries') && !_rowFollowedByConversation(scrollEl, row)) return holdBottom()
     const target = _anchorEl(scrollEl, durable)
     return _anchorModeIntersectsContent(target, durable, scrollEl?.clientHeight)
       ? durable

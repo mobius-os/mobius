@@ -349,6 +349,97 @@ def test_a_chat_that_has_a_next_move_but_no_live_run_is_working_too(setup, monke
   assert review_state(run["items"][0]) == "REVIEWING"
 
 
+def test_list_checks_handoff_without_loading_the_goal_plan(setup, monkeypatch):
+  from app import goal_plans
+
+  db, row, principal = setup
+  end_chat(db, "completed", ended_minutes_ago=10)
+  monkeypatch.setattr(goal_plans, "presented_goal", lambda *a, **k: pytest.fail(
+    "A review row needs the chat's handoff, not its full Goal plan."))
+  monkeypatch.setattr(goal_plans, "presented_dependency_goals", lambda db, ids: {
+    row.chat_id: {"id": "goal", "dependencies": [{"id": "dependency"}],
+                  "handoff": {"kind": "automatic", "reason": "dependency"}}
+  })
+  run = routes.list_reviews(1, db, principal, view="summary")["runs"][0]
+  assert (run["state"], run["execution_state"]) == ("reviewing", "completed")
+
+
+def test_list_counts_a_shown_owner_request_as_the_next_move(setup, monkeypatch):
+  from app import owner_input_requests
+
+  db, row, principal = setup
+  end_chat(db, "completed", ended_minutes_ago=10)
+  monkeypatch.setattr(owner_input_requests, "waiting_chat_ids",
+                      lambda db, ids, **_: {row.chat_id} & set(ids))
+  run = routes.list_reviews(1, db, principal, view="summary")["runs"][0]
+  assert (run["state"], run["execution_state"]) == ("reviewing", "completed")
+
+
+def test_a_handoff_made_after_the_list_took_its_candidates_is_not_written_as_a_dead_chat(setup, monkeypatch):
+  """The list's candidate set is a snapshot: a Wait armed before the row settles must not be written over as CHAT_ENDED."""
+  db, row, principal = setup
+  end_chat(db, "completed", ended_minutes_ago=10)
+  collect, exact = routes._listed_chat_handoffs, []
+
+  def handoff_after_candidates(db_, chat_ids):
+    handoff_for = collect(db_, chat_ids)  # this chat is no candidate yet
+    def armed_since(_db, chat):
+      exact.append(chat.id)
+      return {"kind": "automatic", "reason": "wait"}
+    monkeypatch.setattr(routes, "_chat_handoff", armed_since)
+    return handoff_for
+
+  monkeypatch.setattr(routes, "_listed_chat_handoffs", handoff_after_candidates)
+  run = routes.list_reviews(1, db, principal, view="summary")["runs"][0]
+  assert exact == [row.chat_id]  # asked once, only because a write would have rested on "no next move"
+  assert stored(db, row) == {}
+  assert review_state(run["items"][0]) == "REVIEWING"
+  assert (run["state"], run["execution_state"]) == ("reviewing", "completed")
+
+
+def ask_and_end_the_turn_in_another_session(chat_id):
+  """The chat's own writer: the turn asks the owner a question, then ends. Committed by a session the reader does not share."""
+  other = SessionLocal()
+  try:
+    other.get(models.Chat, chat_id).pending_question_id = "question-1"
+    other.commit()
+    run = other.get(models.ChatRun, "physical-run")
+    run.status, run.ended_at = "completed", now_naive_utc() - timedelta(minutes=10)
+    other.commit()
+  finally:
+    other.close()
+
+
+@pytest.mark.parametrize("read", ["list", "get", "sweep"])
+def test_a_question_another_session_committed_before_its_turn_ended_is_not_written_as_a_dead_chat(setup, read):
+  """A reader that already holds the chat (an earlier row, its own principal) must not settle on its stale copy:
+  the turn's end it reads fresh implies the question committed before it, so the chat waits on its owner."""
+  db, row, principal = setup
+  assert db.get(models.Chat, row.chat_id).pending_question_id is None  # the reader's session holds the chat
+  ask_and_end_the_turn_in_another_session(row.chat_id)
+  if read == "sweep":
+    assert routes.sweep_review_lifecycles(db) == 1
+  else:
+    run = (routes.list_reviews(1, db, principal, view="summary")["runs"][0] if read == "list"
+           else routes.get_review(1, row.id, db, principal)["run"])
+    assert (run["state"], run["execution_state"]) == ("needs_you", "awaiting_owner")
+    assert review_state(run["items"][0]) == "ASKS"
+  assert review_state(stored(db, row)) == "ASKS"  # not CHAT_ENDED over a chat that waits on its owner
+
+
+def test_a_list_read_that_writes_nothing_keeps_the_snapshot_and_asks_no_exact_handoff(setup, monkeypatch):
+  """The confirmation is paid only by a row about to change, so a quiet list keeps its query cost."""
+  db, row, principal = setup
+  end_chat(db, "completed", ended_minutes_ago=10)
+  routes.list_reviews(1, db, principal)  # the stall is written once (confirmed: nothing moves it)
+  assert review_state(stored(db, row)) == "STALLED"
+  monkeypatch.setattr(routes, "_chat_handoff", lambda *_: pytest.fail(
+    "A list read that writes nothing must not ask for the exact handoff of a quiet chat."))
+  for shape in ("full", "summary"):
+    run = routes.list_reviews(1, db, principal, view=shape)["runs"][0]
+    assert review_state(run["items"][0]) == "STALLED"
+
+
 def test_a_long_review_with_a_helper_still_working_is_not_stalled_by_the_hour(setup, monkeypatch):
   db, row, _ = setup
   aged(db, row, 600)

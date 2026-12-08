@@ -13,6 +13,7 @@ import inspect
 import logging
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, Protocol
@@ -97,12 +98,18 @@ class StartupTask:
   database_failure_reason: str | None = None
 
 
+# Readiness waits for the whole plan, so a task this slow visibly delays every
+# restart; naming it in the log is what makes such a regression noticeable.
+SLOW_STARTUP_TASK_SECONDS = 0.5
+
+
 async def run_startup_tasks(
   context: StartupContext,
   tasks: tuple[StartupTask, ...],
 ) -> None:
   """Run the fixed boot plan in order with explicit failure semantics."""
   for task in tasks:
+    started = time.monotonic()
     try:
       result = task.action(context)
       if inspect.isawaitable(result):
@@ -123,6 +130,12 @@ async def run_startup_tasks(
     else:
       if task.checkpoint:
         record_memory_checkpoint(task.checkpoint)
+    finally:
+      elapsed = time.monotonic() - started
+      if elapsed >= SLOW_STARTUP_TASK_SECONDS:
+        context.logger.info(
+          "startup task %s took %.1fs", task.name, elapsed,
+        )
 
 
 async def run_startup_plan(context: StartupContext) -> DatabaseBootResult:
@@ -277,9 +290,10 @@ def _migrate_saved_theme(context: StartupContext) -> None:
 
   Two fix-forward steps, each idempotent and missing-file-safe, and each the
   only code that knows its old values: the legacy --surface2 token becomes
-  --surface-2 (no alias, so the owner's value would otherwise be lost), and a
-  retired default page palette saved by a light/dark switch moves to the
-  current one (owner-chosen colours are left alone). Runs before the database
+  --surface-2 (no alias, so the owner's value would otherwise be lost), and
+  retired default colours saved by a light/dark switch (the page palette, the
+  dark text colour) move to the current ones (owner-chosen colours are left
+  alone). Runs before the database
   phase because it only touches shared/theme.css.
   """
   from app.theme import migrate_retired_default_palette, migrate_theme_surface2_token
@@ -288,7 +302,7 @@ def _migrate_saved_theme(context: StartupContext) -> None:
   if migrate_theme_surface2_token(data_dir):
     context.logger.info("migrated saved theme.css --surface2 -> --surface-2")
   if migrate_retired_default_palette(data_dir):
-    context.logger.info("moved saved theme.css from a retired default page palette")
+    context.logger.info("moved saved theme.css from retired default colours")
 
 
 _SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
@@ -371,15 +385,6 @@ def _purge_expired_chats(context: StartupContext) -> None:
     context.logger.info("purged %s expired chat tombstone(s)", len(purged))
 
 
-def _backfill_session_links(context: StartupContext) -> None:
-  from app.session_links import backfill_current_session_links
-
-  with SessionLocal() as db:
-    count = backfill_current_session_links(db)
-  if count:
-    context.logger.info("backfilled %s historical chat session link(s)", count)
-
-
 def _backfill_prompt_snapshots(context: StartupContext) -> None:
   from app.chat import _chat_settings_dict, _custom_system_prompt, _read_skill_text
   from app.system_prompts import backfill_started_chat_prompt_snapshots
@@ -458,8 +463,8 @@ async def _complete_platform_swap(context: StartupContext) -> None:
   except platform_update.BootTransactionError:
     raise  # This task's failure reason: never resume on an unplaced checkout.
   except Exception:
-    # Anything else stays best effort, as before: resumes remain held while
-    # the swap's late edits are not loaded (``late_edits_pending``).
+    # Anything else stays best effort, as before: the swap record stays, so
+    # every turn is told its late edits may not be loaded yet.
     context.logger.exception("platform update swap could not be finished")
     return
   if outcome:
@@ -618,6 +623,37 @@ def _backfill_active_assistant_identities(context: StartupContext) -> None:
     context.logger.info(
       "backfilled active assistant identity for %d legacy chat(s)", changed,
     )
+
+
+def _report_unshown_owner_requests(context: StartupContext) -> None:
+  """Finish shown revisions a crashed or interrupted run left pending.
+
+  Boot has no live writer/sink for these terminal runs. The latest durable run
+  supplies their reply root when available; otherwise the explicit end
+  fallback is safer than leaving an unanswerable old wording on screen.
+  """
+  from app import models
+  from app.owner_input_requests import (
+    chats_with_unshown_requests, restart_requirement_for_recovery, stage_shown,
+  )
+
+  recovered = 0
+  with SessionLocal() as db:
+    for chat_id in chats_with_unshown_requests(db):
+      chat = db.get(models.Chat, chat_id)
+      if chat is None or chat.pending_question_id is not None:
+        continue
+      run = (db.query(models.ChatRun).filter(models.ChatRun.chat_id == chat_id)
+             .order_by(models.ChatRun.started_at.desc()).first())
+      requirement = restart_requirement_for_recovery(db, chat.id, run)
+      shown = stage_shown(db, chat, run=run, restart_requirement=requirement, stopped=True)
+      if shown:
+        db.commit()
+        recovered += 1
+      else:
+        db.rollback()
+  if recovered:
+    context.logger.warning("recovered unshown owner requests in %d chat(s)", recovered)
 
 
 def _initialize_push(_context: StartupContext) -> None:
@@ -792,7 +828,6 @@ DATABASE_STARTUP_TASKS = (
     _backfill_active_assistant_identities,
   ),
   StartupTask("purge expired chat tombstones", _purge_expired_chats),
-  StartupTask("backfill session links", _backfill_session_links),
   StartupTask("backfill prompt snapshots", _backfill_prompt_snapshots),
   # A checkout that cannot be placed relative to its update must not resume
   # work (images without the boot transaction reach this path).
@@ -830,6 +865,7 @@ DATABASE_STARTUP_TASKS = (
   ),
   StartupTask("initialize push", _initialize_push),
   StartupTask("notify reconciled chats", _notify_reconciled_chats),
+  StartupTask("report unshown owner requests", _report_unshown_owner_requests),
   StartupTask(
     "wake completed delegation parents",
     _wake_completed_delegation_parents,

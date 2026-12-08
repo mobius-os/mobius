@@ -81,6 +81,7 @@ export default function BrainUsageButton({
       extraUsageSummary: extraUsage?.summary || null,
       extraUsagePercent: extraUsage?.usedPercent ?? null,
       allowanceKind: allowance.kind,
+      allowanceResetsAt: allowance.resetsAt,
       allowanceLabel: allowance.label,
       allowanceUsedPercent: leftPercent,
       allowanceSummary,

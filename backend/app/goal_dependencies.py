@@ -245,12 +245,9 @@ def selected_dependency_carrier(db, row):
 
 def dependency_resume_blocker(db, row):
   from app.chat import programmatic_start_blocker
-  from app.platform_update import late_edits_pending
   blocker = dependency_delivery_blocker(db, row)
   if blocker:
     return blocker
-  if late_edits_pending():
-    return "restoring_edits"
   blocker = programmatic_start_blocker(db, row.waiting_chat_id)
   if blocker:
     return blocker
@@ -344,7 +341,7 @@ def dependency_summary(db, row, *, include_foreign_context=True, bounded=True):
   safe_outcome = _shared_outcome(row.outcome_json)
   if not include_foreign_context and safe_outcome is not None:
     safe_outcome = {key: value for key, value in outcome.items()
-      if key in {"kind", "summary", "answers", "outcome"}}
+      if key in {"kind", "summary", "answers", "outcome", "work_report"}}
   summary = {"id": row.id, "target_kind": row.target_kind,
     "condition": condition, "source_chat_id": source_id,
     "source_question_id": row.target_question_id if include_foreign_context else None,
@@ -471,7 +468,6 @@ async def deliver_dependency(row_id):
   from app.chat_start import start_programmatic_chat_continuation
   from app.chat_writer import AppendPending, await_ack, get_writer
   from app.database import SessionLocal
-  from app.platform_update import late_edits_pending
   with SessionLocal() as db:
     row = db.get(models.GoalDependency, row_id)
     if row is None:
@@ -483,7 +479,7 @@ async def deliver_dependency(row_id):
     elif blocker == "goal_closed":
       stage_retire_goal_dependencies(db, row.waiting_chat_id, row.waiting_goal_id)
       db.commit()
-    if blocker or late_edits_pending():
+    if blocker:
       return False
     run_id, carrier = selected_dependency_carrier(db, row)
     if carrier is not None and not (carrier.status == "running"
@@ -546,8 +542,20 @@ def _select_dependency_deliveries():
   """Select owed results after source reconciliation, off the event loop."""
   from app.database import SessionLocal
   with SessionLocal() as db:
+    # A held, live Goal keeps its result owed until the owner resumes it.
+    # Closed/missing Goals and deleted chats still enter delivery's retirement
+    # path; excluding them here would strand their outstanding records.
+    held_goal = db.query(models.ChatGoal.id).join(
+      models.Chat, models.Chat.id == models.ChatGoal.chat_id,
+    ).filter(
+      models.ChatGoal.id == models.GoalDependency.waiting_goal_id,
+      models.ChatGoal.chat_id == models.GoalDependency.waiting_chat_id,
+      models.ChatGoal.status == "stopped",
+      models.Chat.deleted_at.is_(None),
+    ).exists()
     rows = outstanding_dependencies(db).filter(
       models.GoalDependency.resolved_at.is_not(None),
+      ~held_goal,
     ).with_entities(models.GoalDependency.id, models.GoalDependency.waiting_chat_id).all()
     return [row.id for row in rows], {row.waiting_chat_id for row in rows}
 
