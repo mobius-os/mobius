@@ -72,6 +72,24 @@ test('an Apps-row icon pans its row on a sideways mouse drag and lifts when move
     'a held touch still lifts the icon')
 })
 
+test('Apps-row mouse pan is directional and yields rightward lift at the start or without overflow', () => {
+  const row = { scrollWidth: 500, clientWidth: 200, scrollLeft: 100 }
+  const intent = (dx, dy = 0) => drawerRowMoveIntent(dx, dy, { strip: true, stripScroll: row })
+  assert.equal(intent(9), 'yield')
+  assert.equal(intent(-9), 'yield')
+  row.scrollLeft = 0
+  assert.equal(intent(9), 'workspace', 'rightward cannot pan past the start')
+  assert.equal(intent(-9), 'yield', 'leftward still pans from the start')
+  row.scrollLeft = 300
+  assert.equal(intent(-9), 'cancel', 'leftward cannot pan past the end')
+  assert.equal(intent(9), 'yield', 'rightward pans from the end')
+  row.scrollWidth = row.clientWidth
+  row.scrollLeft = 0
+  assert.equal(intent(9), 'workspace', 'no overflow retains workspace lift')
+  assert.equal(intent(-9), 'cancel', 'no overflow has no leftward pan')
+  assert.equal(intent(0, 9), 'workspace', 'vertical lift does not depend on overflow')
+})
+
 test('drawerRowMoveIntent resolves one gesture without competing owners', () => {
   const touchPin = { isTouch: true, pinned: true }
   assert.equal(drawerRowMoveIntent(2, 2, touchPin), 'pending')

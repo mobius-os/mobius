@@ -286,15 +286,19 @@ export function appTileLabel(name, { needsYou = false, fresh = false, building =
 // Shift+wheel) and pinch-zoom stay native, and so does a turn the row can no
 // longer follow, so the wheel scrolls the sidebar again at either end.
 const WHEEL_LINE_PX = 16
+export function rowCanScrollInDirection(row, delta, endTolerance = 0) {
+  if (!row || !delta) return false
+  const max = row.scrollWidth - row.clientWidth
+  if (max <= 0) return false
+  return delta < 0 ? row.scrollLeft > 0 : row.scrollLeft < max - endTolerance
+}
+
 export function wheelRowScrollDelta(event, row) {
   if (!event || !row || event.ctrlKey || event.shiftKey) return 0
   const { deltaX = 0, deltaY = 0, deltaMode = 0 } = event
   if (!deltaY || Math.abs(deltaX) >= Math.abs(deltaY)) return 0
   const unit = deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? row.clientWidth : 1
   const delta = deltaY * unit
-  const max = row.scrollWidth - row.clientWidth
-  if (max <= 0) return 0
-  if (delta < 0 && row.scrollLeft <= 0) return 0
-  if (delta > 0 && row.scrollLeft >= max - 1) return 0
+  if (!rowCanScrollInDirection(row, delta, 1)) return 0
   return delta
 }

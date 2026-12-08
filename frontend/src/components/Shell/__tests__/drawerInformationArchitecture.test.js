@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
-import { abandonStaleMouseRowDrag, endRowDragSession, mouseRowMoveIntent, workspaceOwnsMouseRowGesture } from '../../Drawer/DrawerAppsStrip.jsx'
+import { abandonStaleMouseRowDrag, endRowDragSession, mouseRowMoveIntent, rowReleaseVelocity, workspaceOwnsMouseRowGesture } from '../../Drawer/DrawerAppsStrip.jsx'
 
 import {
   appTileLabel,
@@ -258,6 +258,13 @@ test('Apps-row mouse pan and workspace lift keep their first owner through a tur
     'a later vertical turn cannot lift a row-owned pan')
 })
 
+test('a rested row release does not revive stale mouse inertia', () => {
+  const drag = { lastT: 100, velocity: -2 }
+  assert.equal(rowReleaseVelocity(drag, 180, 'mouse'), 32)
+  assert.equal(rowReleaseVelocity(drag, 181, 'mouse'), 0)
+  assert.equal(rowReleaseVelocity(drag, 181, 'touch'), 32, 'touch glide retains prior behavior')
+})
+
 test('a tile captured by the shell outside the row cannot be recaptured on its return', () => {
   const source = { hasPointerCapture: id => id === 4 }
   const pending = { id: 4, moving: false, source }
@@ -409,7 +416,8 @@ test('mounted Apps row ignores continued secondary-only motion and accepts the n
   const rowElement = hook.result.current.props.children.find(child => child?.type === 'ul')
   const released = []
   const row = {
-    scrollLeft: 100, setPointerCapture() {}, releasePointerCapture: id => released.push(id),
+    scrollLeft: 100, scrollWidth: 500, clientWidth: 200,
+    setPointerCapture() {}, releasePointerCapture: id => released.push(id),
   }
   rowElement.props.ref.current = row
   const event = (x, buttons, pointerId = 4) => ({
@@ -435,6 +443,26 @@ test('mounted Apps row ignores continued secondary-only motion and accepts the n
   rowElement.props.onPointerUp({ ...event(100, 0, 5), type: 'pointerup' })
   rowElement.props.onClickCapture(nextClick)
   assert.equal(nextClick.prevented, false)
+  row.scrollLeft = 0
+  rowElement.props.onPointerDown(event(100, 1, 6))
+  rowElement.props.onPointerMove(event(120, 1, 6))
+  assert.equal(row.scrollLeft, 0, 'rightward move at start belongs to workspace, not row')
+  assert.equal(listeners.get('pointerup')?.size, 0, 'workspace handoff retires row release watch')
+  row.scrollLeft = 300
+  rowElement.props.onPointerDown(event(100, 1, 7))
+  rowElement.props.onPointerMove(event(80, 1, 7))
+  assert.equal(row.scrollLeft, 300, 'leftward move at end cannot pan')
+  row.scrollLeft = 100
+  rowElement.props.onPointerDown(event(100, 1, 8))
+  rowElement.props.onPointerMove(event(80, 1, 8))
+  const rested = row.scrollLeft
+  await new Promise(resolve => setTimeout(resolve, 90))
+  rowElement.props.onPointerUp({ ...event(80, 0, 8), type: 'pointerup' })
+  assert.equal(row.scrollLeft, rested)
+  assert.equal(frames, 0, 'rested release does not schedule stale inertia')
+  const restedClick = { ...click, stopped: false, prevented: false }
+  rowElement.props.onClickCapture(restedClick)
+  assert.equal(restedClick.prevented, true, 'owned pan still swallows its release click')
   hook.unmount()
 })
 

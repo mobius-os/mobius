@@ -64,12 +64,16 @@ export function abandonStaleMouseRowDrag(dragRef, detachRelease, row, pointerId,
 
 // Read the shell's mouse decision only until this row has won a pan. Direction
 // changes after that point cannot transfer the gesture to workspace dragging.
-export function mouseRowMoveIntent(drag, dx, dy) {
-  return drag.moving ? 'yield' : drawerRowMoveIntent(dx, dy, { strip: true })
+export function mouseRowMoveIntent(drag, dx, dy, row) {
+  return drag.moving ? 'yield' : drawerRowMoveIntent(dx, dy, { strip: true, stripScroll: row })
 }
 
 export function workspaceOwnsMouseRowGesture(drag, pointerId) {
   return !drag.moving && !!drag.source?.hasPointerCapture?.(pointerId)
+}
+
+export function rowReleaseVelocity(drag, now, pointerType) {
+  return pointerType === 'mouse' && now - drag.lastT > 80 ? 0 : -drag.velocity * 16
 }
 
 // One app icon. Touch press-and-hold, mouse drag into the workspace, and the
@@ -297,8 +301,8 @@ export default function DrawerAppsStrip({
     const dy = event.clientY - drag.y
     // The shell's capture-phase move and this row must agree on the first
     // owner. A row pan remains row-owned even if the pointer later turns.
-    const mouseIntent = event.pointerType === 'mouse' ? mouseRowMoveIntent(drag, dx, dy) : null
-    if (mouseIntent === 'workspace') {
+    const mouseIntent = event.pointerType === 'mouse' ? mouseRowMoveIntent(drag, dx, dy, row) : null
+    if (mouseIntent === 'workspace' || mouseIntent === 'cancel') {
       endRowDragSession(dragRef, detachRelease, event.pointerId)
       return
     }
@@ -339,7 +343,9 @@ export default function DrawerAppsStrip({
     // A wheel may have arrived while the pointer was down. The release takes
     // over the same animation slot rather than leaving its wheel frame alive.
     stopGlide()
-    let velocity = -drag.velocity * 16 // px per frame
+    // A paused release must not revive the last move's stale velocity.
+    let velocity = rowReleaseVelocity(drag, performance.now(), event.pointerType) // px per frame
+    if (velocity === 0) return
     const step = () => {
       velocity *= 0.94
       if (Math.abs(velocity) < 0.5) {

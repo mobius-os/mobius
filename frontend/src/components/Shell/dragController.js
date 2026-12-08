@@ -3,8 +3,8 @@
 // This module owns the geometry and decision logic of the drag-to-organize
 // gesture: the pointer thresholds (slop / hold / release-in-place), the zone
 // hit-test against pane rectangles, the fixed zone precedence, boundary
-// hysteresis, and the zone→reducer-action mapping. It imports only paneModel
-// (itself pure) and touches no DOM, no timers, and no React — every decision a
+// hysteresis, and the zone→reducer-action mapping. It imports only pure model
+// and drawer geometry helpers and touches no DOM, no timers, and no React — every decision a
 // live drag makes is a pure function of a point plus a "scene" snapshot, so the
 // whole thing is exhaustively unit-testable with node:test like paneModel.
 //
@@ -25,6 +25,7 @@ import {
   canSplit as paneCanSplit, canRootSplit, projectLayout,
 } from './paneModel.js'
 import { tabKey } from './tabModel.js'
+import { rowCanScrollInDirection } from '../Drawer/drawerInformationArchitecture.js'
 
 // ── Pointer thresholds (design §3.1) — exported as the tuned constants and as
 // pure predicates so the binding never hard-codes a number and the tests pin
@@ -134,6 +135,7 @@ export function drawerRowMoveIntent(dx, dy, {
   isTouch = false,
   pinned = false,
   strip = false,
+  stripScroll = null,
 } = {}) {
   const limit = isTouch && !held
     ? (pinned ? DRAWER_HOLD_MOVE_PX : PRE_HOLD_MOVE_PX)
@@ -146,7 +148,10 @@ export function drawerRowMoveIntent(dx, dy, {
   // the row (the row owns that pan); moving up or down lifts the icon into
   // the workspace. A held touch on the icon follows the usual rule below.
   if (strip && !isTouch) {
-    return Math.abs(dx) >= Math.abs(dy) ? 'yield' : 'workspace'
+    if (Math.abs(dx) < Math.abs(dy)) return 'workspace'
+    // Pointer travel and scroll travel have opposite signs.
+    if (!stripScroll || rowCanScrollInDirection(stripScroll, -dx)) return 'yield'
+    return dx > 0 ? 'workspace' : 'cancel'
   }
   if (Math.abs(dy) > Math.abs(dx)) return pinned ? 'reorder' : 'cancel'
   return dx > 0 ? 'workspace' : 'cancel'
