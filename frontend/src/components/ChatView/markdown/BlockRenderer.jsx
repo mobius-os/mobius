@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { MemoBlock, MathBlock } from './blocks.jsx'
+import { MemoBlock } from './blocks.jsx'
 import InlineContent from './InlineContent.jsx'
 import { createAppendTokenizer, inlineTokens } from './markdownParser.js'
 import { groupMarkdownImages } from './imageGallery.js'
@@ -63,9 +63,6 @@ export function StandardMarkdown({
         const appCard = appLinkCardFromParagraph(token, globalThis.window?.location?.href)
         if (appCard) {
           return <AppLinkCard key={i} card={appCard} onInternalNav={onInternalNav} />
-        }
-        if (token.type === 'blockKatex') {
-          return <MathBlock key={i} tex={token.text} />
         }
         if (token.type === 'imageGallery') {
           return (

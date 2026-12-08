@@ -6,6 +6,7 @@ mounted last as a catch-all so that client-side routing works.
 """
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -1906,6 +1907,24 @@ _HASHED_ASSET_NAME = re.compile(
 )
 
 
+def _shell_document_etag(html: str) -> str:
+  """Strong validator for the served shell document's exact bytes."""
+  digest = hashlib.sha256(html.encode("utf-8")).hexdigest()[:32]
+  return f'"shell-{digest}"'
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+  """True when If-None-Match names `etag` (or `*`)."""
+  if_none_match = request.headers.get("if-none-match")
+  if if_none_match is None:
+    return False
+  if if_none_match.strip() == "*":
+    return True
+  return etag in (
+    tag.strip().removeprefix("W/") for tag in if_none_match.split(",")
+  )
+
+
 def _client_copy_is_fresh(request: Request, etag: str, mtime: float) -> bool:
   """True when conditional headers prove the client's copy is current.
 
@@ -1913,14 +1932,8 @@ def _client_copy_is_fresh(request: Request, etag: str, mtime: float) -> bool:
   present (RFC 7232 section 6); the date check is the fallback for
   clients that dropped the ETag.
   """
-  if_none_match = request.headers.get("if-none-match")
-  if if_none_match is not None:
-    if if_none_match.strip() == "*":
-      return True
-    candidates = [
-      tag.strip().removeprefix("W/") for tag in if_none_match.split(",")
-    ]
-    return etag in candidates
+  if request.headers.get("if-none-match") is not None:
+    return _etag_matches(request, etag)
   if_modified_since = request.headers.get("if-modified-since")
   if if_modified_since is not None:
     try:
@@ -2235,7 +2248,13 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
     # ETag the body usually comes back as 304. Paired with the
     # equivalent header on /sw.js (above) so neither side of the
     # shell-entry can pin the user to a stale build.
-    return HTMLResponse(
-      html,
-      headers={"Cache-Control": "no-cache, must-revalidate"},
-    )
+    #
+    # The ETag hashes the bytes actually sent — build AND injected theme —
+    # so a new build or a theme change can never be answered with a 304.
+    headers = {
+      "Cache-Control": "no-cache, must-revalidate",
+      "ETag": _shell_document_etag(html),
+    }
+    if _etag_matches(request, headers["ETag"]):
+      return Response(status_code=304, headers=headers)
+    return HTMLResponse(html, headers=headers)

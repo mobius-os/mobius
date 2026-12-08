@@ -1118,6 +1118,10 @@
   padding: 0;
 }
 
+/* Expanded, keep the collapsed row's fixed gaps so the icons already on the
+   first row stay put and new ones only add rows below. */
+.drawer__apps-card .icon-strip__grid--expanded { justify-content: start; }
+
 .drawer__apps-card .icon-strip__tile--active { background: var(--surface); }
 
 /* One status marker per app tile, top-right, speaking the chat rows' symbol
