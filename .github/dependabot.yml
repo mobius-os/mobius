@@ -40,6 +40,11 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # 6.44.0-6.44.2 leave a trailing newline when the whole composer draft is
+      # replaced, which breaks the composer e2e specs (reverted in #2448).
+      # A fixed 6.44.3 or later still comes through.
+      - dependency-name: "@codemirror/view"
+        versions: ["6.44.0", "6.44.1", "6.44.2"]
 
   - package-ecosystem: github-actions
     directory: /
