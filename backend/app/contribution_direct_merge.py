@@ -116,13 +116,14 @@ def _read_mergeable_pull(gh, cwd, body) -> tuple[dict, dict, dict, dict, dict]:
   return target, repo, pull, checks, facts
 
 
-def merge_identity(gh, cwd, target: dict) -> tuple[dict, dict]:
-  """The pull request and connected GitHub account an approval made on a later turn names, and that account."""
+def merge_identity(gh, cwd, target: dict, method: str | None) -> tuple[dict, dict]:
+  """What an approval made on a later turn names: the pull request, the method sent (None: the queue)
+  and the connected GitHub account; and that account."""
   try:
     actor = _read_object(gh, cwd, "user")
   except _READ_FAILURES as exc:
     raise HTTPException(404, UNREADABLE) from exc
-  return {"repo": target["repo"], "pr_id": target["pr_id"], "actor_id": actor.get("id")}, actor
+  return {"repo": target["repo"], "pr_id": target["pr_id"], "method": method, "actor_id": actor.get("id")}, actor
 
 
 def _method_to_send(requested: str | None, repo: dict, checks: dict) -> str | None:
@@ -185,15 +186,16 @@ async def _merge(gh, cwd, body, authorize, pr_job, db, owner_id, expected_identi
   authorize()
   async with _github_connection_transaction():
     target, repo, pull, checks, facts = await asyncio.to_thread(_read_mergeable_pull, gh, cwd, body)  # unsettled: read-only (GitHub pull request, reviews, checks and base tip)
+    method = _method_to_send(body.method, repo, checks)
     if expected_identity is not None:
-      identity, _actor = await asyncio.to_thread(merge_identity, gh, cwd, target)  # unsettled: read-only (connected GitHub account)
+      identity, _actor = await asyncio.to_thread(merge_identity, gh, cwd, target, method)  # unsettled: read-only (connected GitHub account)
       if identity != expected_identity:
-        raise HTTPException(409, "The repository, pull request or connected GitHub account changed. Nothing was sent.")
+        raise HTTPException(409, "The repository, pull request, merge method or connected GitHub account changed. "
+                                 "Nothing was sent.")
     # The agent job is local, so GitHub's reads cannot show it change: ask for it now, after every wait,
     # and keep review admission out until the merge is sent.
     async with pr_job() as job_now:
       _require_clear(target, repo, pull, checks, {**facts, "job": job_now()})
-      method = _method_to_send(body.method, repo, checks)
       _arm(db, owner_id, target)
       # A caller cancelled during the write still gets the answer recorded: a refusal
       # frees the key, a confirmed write ends it, and only silence keeps the fence.

@@ -140,14 +140,15 @@ def _pin_account(sheet: dict, identity: dict, login) -> dict:
 async def _describe_merge(ask: Ask, *, chat_approval=False) -> dict:
   body = ask.body
   target, repo, pull, checks, facts = await _read(direct_merge._read_mergeable_pull, body)
-  verb = MERGE_VERBS[direct_merge._method_to_send(body.method, repo, checks)]
+  method = direct_merge._method_to_send(body.method, repo, checks)
+  verb = MERGE_VERBS[method]
   sheet = _sheet(f"Merge {body.repo}#{body.number}", [
     *_pull_facts(body, pull), _fact("Method", verb),
     _fact("Result", "Merges on GitHub with your connected account. This cannot be undone."),
     _standing(facts),
   ], verb, "caution")
   if chat_approval:
-    identity, actor = await _read(direct_merge.merge_identity, target)
+    identity, actor = await _read(direct_merge.merge_identity, target, method)
     _pin_account(sheet, identity, actor.get("login"))
   return sheet
 

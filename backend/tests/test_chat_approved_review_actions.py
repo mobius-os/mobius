@@ -230,6 +230,13 @@ def test_no_agent_bearer_can_press_the_scope_tap(removed):
   assert "repair_scope_amendments" not in row.outcomes_json[reviews.key(ITEM)]
 
 
+def test_a_scope_reason_is_one_line_so_it_cannot_forge_card_facts(removed):
+  db, row, _principal = removed
+  item = row.outcomes_json[reviews.key(ITEM)]
+  with pytest.raises(ValueError):
+    routes.RepairScopeAmendment(**scope_body(item, reason="Needed.\nResult: nothing changes"))
+
+
 def test_scope_is_an_owner_grant_action_with_its_own_sheet():
   guarded = grants.GUARDED["repair_scope"]
   assert guarded.model is routes.RepairScopeAmendment and guarded.scope == ("run_id",)

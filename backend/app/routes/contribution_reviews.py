@@ -1710,7 +1710,8 @@ class RepairScopeAmendment(PullIdentity):
   base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
   removal_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
   files: list[str] = Field(min_length=1, max_length=20)
-  reason: str = Field(min_length=1, max_length=1000)
+  # One line: the confirm sheet and the approval card show it as a single fact.
+  reason: str = Field(min_length=1, max_length=1000, pattern=r"^[^\x00-\x1f\x7f]+$")
 
 
 class ChatRepairPush(PullIdentity):

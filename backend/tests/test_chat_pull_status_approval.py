@@ -289,7 +289,7 @@ def test_merge_card_merges_the_exact_version_once_through_the_owner_merge_path(c
   approval_id = ask(client, auth, body)
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   assert "Squash and merge" in card["context"] and "cannot be undone" in card["context"]
-  assert card["github_identity"] == {"repo": NAME, "pr_id": TARGET["pr_id"], "actor_id": 42}
+  assert card["github_identity"] == {"repo": NAME, "pr_id": TARGET["pr_id"], "method": "squash", "actor_id": 42}
   assert apply(client, auth, approval_id, body).status_code == 403
   assert github.merges == []
   owner_answer(db, approval_id)
@@ -325,3 +325,20 @@ def test_merge_card_refuses_a_changed_account_or_version_without_writing(client,
   github.pull["head"] = {"sha": "e" * 40}
   assert apply(client, auth, approval_id, body).status_code == 409
   assert github.merges == []
+
+
+@pytest.mark.parametrize("change", ["default-method", "merge-queue"])
+def test_merge_card_refuses_a_method_other_than_the_one_shown(client, chat, db, monkeypatch, change):
+  auth = inputs.start_run(db, chat.id, f"merge-method-{chat.id}")
+  github = StatusGitHub()
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  approval_id = ask(client, auth, body)
+  assert "Squash and merge" in db.get(models.OwnerInputRequest, approval_id).spec_json["context"]
+  owner_answer(db, approval_id)
+  if change == "default-method":
+    github.repo["allow_squash_merge"] = False
+  else:
+    github.checks["isMergeQueueEnabled"] = True
+  assert apply(client, auth, approval_id, body).status_code == 409
+  assert github.merges == [] and github.enqueues == []
