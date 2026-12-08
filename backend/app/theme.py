@@ -67,7 +67,9 @@ DEFAULT_THEME = """\
   /* Accent palette. --accent is the brand mark (KEEP the purple) and
      the all-purpose accent for dots, borders, focus rings and washes;
      --accent-dim is allowed to be translucent because it's used as a
-     glow, not as a fill. Text and button fills use the roles below. */
+     glow, not as a fill. Button fills use the roles below. Text, labels
+     and links are never accent-coloured: they use --text / --muted, and
+     a link is marked by an underline. */
   --accent: #8b6cf7;
   --accent-hover: #7c5ce6;
   --accent-dim: rgba(139, 108, 247, 0.14);
@@ -87,7 +89,9 @@ DEFAULT_THEME = """\
   --warning: #d8922f;
 
   /* Text-safe roles: >= 4.5:1 on --bg, --surface and --surface-2 of
-     this mode. Use for links, status labels and any small coloured text. */
+     this mode. The status roles serve status labels. --accent-text is
+     kept for existing themes and icons, not for text or links: those use
+     --text (links underlined). */
   --accent-text: #957cf8;
   --danger-text: #f87171;
   --green-text: #10b981;
@@ -104,6 +108,25 @@ DEFAULT_THEME = """\
      warning base colour: the same orange in both modes, so the light theme's
      darker, text-safe warning never turns the bar brown. */
   --warning-fill: #d8922f;
+
+  /* Neutral roles: purple marks a detail, never an area. Buttons, selected
+     rows and the main action of a screen are painted from the theme's own
+     neutrals, so they follow any palette and both modes without a value per
+     mode. --btn-fill is the usual primary button (with a --btn-edge hairline
+     and a bold --text label), --sel-fill a selected row, tab or chip (always
+     paired with weight or a check mark, never colour alone), --hover-wash a
+     hover tint, --focus-edge the border of a focused field (>= 3:1 on the
+     page in both shipped modes), and --strong-fill/--strong-fg an inverted
+     circle for a screen's one main action. --accent stays for small marks:
+     unread dots, count badges, progress, spinners, focus rings and the brand. */
+  --btn-fill: var(--surface-2);
+  --btn-fill-hover: color-mix(in srgb, var(--surface-2) 88%, var(--text));
+  --btn-edge: color-mix(in srgb, var(--text) 12%, transparent);
+  --sel-fill: var(--surface-2);
+  --hover-wash: color-mix(in srgb, var(--text) 6%, transparent);
+  --focus-edge: color-mix(in srgb, var(--text) 40%, var(--border));
+  --strong-fill: var(--text);
+  --strong-fg: var(--bg);
 
   /* Typography: each platform's own UI font (San Francisco on Apple, Segoe UI
      on Windows, Roboto on Android), so one face covers every script; code keeps
@@ -1459,6 +1482,12 @@ _STRUCTURAL_KEYS = frozenset(
   ("--bg", "--surface", "--surface-2", "--border", "--border-light", "--text", "--muted"),
 )
 _TYPOGRAPHY_KEYS = ("--font", "--mono")
+# The neutral roles are expressions over the base colours, the same in both
+# modes, so the generated block paints them and a toggle never writes them.
+_NEUTRAL_ROLE_KEYS = frozenset((
+  "--btn-fill", "--btn-fill-hover", "--btn-edge", "--sel-fill", "--hover-wash",
+  "--focus-edge", "--strong-fill", "--strong-fg",
+))
 # The roles plus --accent-fg: painted by the generated block, never written
 # back unless the owner chose a value of their own.
 _DERIVED_KEYS = _ROLE_KEYS | {"--accent-fg"}
@@ -1468,7 +1497,7 @@ def _base_colors(mode: str) -> dict[str, str]:
   """The base colours a toggle writes for `mode`, in DEFAULT_THEME order."""
   return {
     key: value for key, value in _shipped_palette(mode).items()
-    if key not in _DERIVED_KEYS and key not in _TYPOGRAPHY_KEYS
+    if key not in _DERIVED_KEYS and key not in _TYPOGRAPHY_KEYS and key not in _NEUTRAL_ROLE_KEYS
   }
 
 
