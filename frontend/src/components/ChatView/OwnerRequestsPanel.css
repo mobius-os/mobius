@@ -131,6 +131,16 @@
 .qcard.owner-requests .qcard__opt--on:hover:not(.qcard__opt--static) {
   background: none;
 }
+/* A pick changes only its row's chip and label weight, at once. The chip
+   cards' press dip (opacity on :active) is not used here: a phone applies
+   :active with the tap itself, in the very frame the chip fills, so the new
+   pick showed greyed for a moment and then snapped to full strength. */
+.qcard.owner-requests .qcard__opt {
+  transition: none;
+}
+.qcard.owner-requests .qcard__opt:active:not(.qcard__opt--static) {
+  opacity: 1;
+}
 .qcard.owner-requests .qcard__opt:focus-visible,
 .qcard.owner-requests .qcard__opt:has(> .qcard__opt-choice:focus-visible) {
   outline: 2px solid var(--accent);
@@ -153,7 +163,18 @@
 }
 .qcard.owner-requests .qcard__opt--on .qcard__opt-label {
   color: var(--text);
-  font-weight: 600;
+}
+/* A chosen answer reads bolder without moving, as the drawer marks the
+   current destination: a weight change can change glyph advances (or pick a
+   wider fallback face) and reflow the label, so it adds ink, not width. The
+   same for the owner's own reply when its text is the answer. A quiet tag
+   after the label ("Recommended") keeps its weight. */
+.qcard.owner-requests .qcard__opt--on .qcard__opt-label,
+.qcard.owner-requests .owner-requests__own--on .qcard__input {
+  -webkit-text-stroke: 0.38px currentColor;
+}
+.qcard.owner-requests .qcard__opt--on .qcard__opt-tag {
+  -webkit-text-stroke: 0;
 }
 .qcard.owner-requests .qcard__opt-tag {
   color: var(--muted);
