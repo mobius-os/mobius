@@ -34,7 +34,6 @@ import {
 import {
   drawerCloseWatchdogMs,
   drawerWidthFromPointerDelta,
-  isGeneratedTouchClick,
   isHorizontalDrawerSwipe,
   restoreDrawerFocus,
   shouldSuppressDrawerSwipeClick,
@@ -50,6 +49,7 @@ import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import {
   buildDrawerSections,
+  shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
 } from './drawerInformationArchitecture.js'
@@ -817,15 +817,14 @@ export default function Drawer({
   // together across renders. Horizontal movement may need to suppress one
   // compatibility click; native vertical scrolling never does.
   const drawerGestureRef = useRef(null)
-  const suppressGeneratedClickRef = useRef(false)
+  const suppressGeneratedClickRef = useRef(null)
 
   function clearClickSuppression() {
-    suppressGeneratedClickRef.current = false
+    suppressGeneratedClickRef.current = null
   }
-  // A child that pans on its own (the Apps row) asks for the same one-shot
-  // swallow of the touch click its release generates.
-  const suppressReleaseClick = useCallback(() => {
-    suppressGeneratedClickRef.current = true
+  // The Apps row shares this one-shot guard for both mouse and touch pans.
+  const suppressReleaseClick = useCallback((pointerType = 'touch') => {
+    suppressGeneratedClickRef.current = pointerType === 'mouse' ? 'mouse' : 'touch'
   }, [])
 
   function onDrawerClickCapture(e) {
@@ -835,9 +834,9 @@ export default function Drawer({
       return
     }
     if (!suppressGeneratedClickRef.current) return
-    const generatedByTouch = isGeneratedTouchClick(e)
+    const shouldSuppress = shouldSuppressReleaseClick(suppressGeneratedClickRef.current, e)
     clearClickSuppression()
-    if (!generatedByTouch) return
+    if (!shouldSuppress) return
     e.stopPropagation()
     e.preventDefault()
   }
@@ -970,7 +969,7 @@ export default function Drawer({
     // click on the row the finger lifted over. Eat it so the swipe
     // doesn't double as a row selection. A genuine tap never set
     // wasSwiping, so its click passes through untouched.
-    if (suppressGeneratedClick) suppressGeneratedClickRef.current = true
+    if (suppressGeneratedClick) suppressGeneratedClickRef.current = 'touch'
     const closeAccepted = shouldClose && onClose?.() === true
     settleDrawerSwipe(drawerRef.current, { closeAccepted })
     if (!closeAccepted) {

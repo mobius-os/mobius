@@ -14,6 +14,7 @@ import {
   nextPendingPinnedAt,
   projectPendingDrawerPins,
   reconcileStripOrder,
+  shouldSuppressReleaseClick,
   visibleStripCount,
   wheelRowScrollDelta,
 } from '../../Drawer/drawerInformationArchitecture.js'
@@ -25,6 +26,16 @@ test('only a mouse primary click while another button stays held is barred from 
   assert.equal(isPrimaryChordClick({ detail: 0, button: 0, buttons: 2 }), false, 'keyboard click')
   assert.equal(isPrimaryChordClick({ detail: 1, button: 2, buttons: 2 }), false, 'context menu')
   assert.equal(isPrimaryChordClick({ detail: 1, button: 0, buttons: 3 }), false, 'primary still held')
+})
+
+test('shared drawer release guard swallows mouse and touch pan clicks, never keyboard or another input', () => {
+  assert.equal(shouldSuppressReleaseClick('mouse', { detail: 1, pointerType: 'mouse' }), true)
+  assert.equal(shouldSuppressReleaseClick('mouse', { detail: 0 }), false, 'keyboard click')
+  assert.equal(shouldSuppressReleaseClick('mouse', { detail: 1, pointerType: 'touch' }), false)
+  assert.equal(shouldSuppressReleaseClick('mouse', { detail: 1, sourceCapabilities: { firesTouchEvents: true } }), false)
+  assert.equal(shouldSuppressReleaseClick('touch', { detail: 1, sourceCapabilities: { firesTouchEvents: true } }), true)
+  assert.equal(shouldSuppressReleaseClick('touch', { detail: 1, sourceCapabilities: { firesTouchEvents: false } }), false)
+  assert.equal(shouldSuppressReleaseClick(null, { detail: 1 }), false)
 })
 
 test('mounted Apps tile admits ordinary and keyboard clicks but not a chord release', async t => {
@@ -349,25 +360,26 @@ test('a move without primary ends pending and captured mouse pans, but not touch
 
 test('stale captured mouse pan releases capture and watch, suppresses click, then permits a new press', () => {
   const dragRef = { current: { id: 8, moving: true } }
-  const swallowClickRef = { current: false }
+  let releaseKind = null
+  const suppressReleaseClick = type => { releaseKind = type }
   let detached = 0
   const released = []
   const row = { releasePointerCapture: id => released.push(id) }
-  abandonStaleMouseRowDrag(dragRef, () => { detached++ }, row, 8, swallowClickRef)
+  abandonStaleMouseRowDrag(dragRef, () => { detached++ }, row, 8, suppressReleaseClick)
   assert.equal(dragRef.current, null)
   assert.equal(detached, 1)
   assert.deepEqual(released, [8])
-  assert.equal(swallowClickRef.current, true)
-  abandonStaleMouseRowDrag(dragRef, () => { detached++ }, row, 8, swallowClickRef)
+  assert.equal(releaseKind, 'mouse')
+  abandonStaleMouseRowDrag(dragRef, () => { detached++ }, row, 8, suppressReleaseClick)
   assert.equal(detached, 1, 'continued movement cannot revive the old session')
   assert.deepEqual(released, [8])
 
   // The next primary pointerdown clears the one-shot click guard and owns a
   // fresh session; its ordinary pointerup must remain the normal click path.
-  swallowClickRef.current = false
+  releaseKind = null
   dragRef.current = { id: 9, moving: false }
   assert.equal(endRowDragSession(dragRef, () => { detached++ }, 9).moving, false)
-  assert.equal(swallowClickRef.current, false)
+  assert.equal(releaseKind, null)
   assert.equal(detached, 2)
 })
 
@@ -408,18 +420,23 @@ test('mounted Apps row ignores continued secondary-only motion and accepts the n
     if (originalCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', originalCancelRaf)
     else delete globalThis.cancelAnimationFrame
   })
+  let releaseKind = null
   const props = {
     apps: [{ id: 1, name: 'One' }], ownerInputSet: new Set(), streamingSet: new Set(),
-    newAppSet: new Set(), onApp() {},
+    newAppSet: new Set(), onApp() {}, suppressReleaseClick(type) { releaseKind = type },
   }
   const hook = renderHook(() => DrawerAppsStrip(props))
   const rowElement = hook.result.current.props.children.find(child => child?.type === 'ul')
   const released = []
   const row = {
     scrollLeft: 100, scrollWidth: 500, clientWidth: 200,
+    style: { values: new Map(), setProperty(name, value) { this.values.set(name, value) } },
     setPointerCapture() {}, releasePointerCapture: id => released.push(id),
   }
   rowElement.props.ref.current = row
+  rowElement.props.onScroll()
+  assert.equal(row.style.values.get('--fade-start'), '40px')
+  assert.equal(row.style.values.get('--fade-end'), '40px')
   const event = (x, buttons, pointerId = 4) => ({
     pointerType: 'mouse', pointerId, button: 0, buttons, clientX: x, clientY: 0,
     target: { closest: () => null },
@@ -434,16 +451,17 @@ test('mounted Apps row ignores continued secondary-only motion and accepts the n
   rowElement.props.onPointerMove(event(40, 2))
   assert.equal(row.scrollLeft, afterPan)
   assert.equal(frames, 0, 'abandoned pan has no inertia')
-  const click = { detail: 1, stopped: false, prevented: false,
-    stopPropagation() { this.stopped = true }, preventDefault() { this.prevented = true } }
-  rowElement.props.onClickCapture(click)
-  assert.equal(click.prevented, true)
+  assert.equal(releaseKind, 'mouse', 'stale pan arms the drawer guard')
+  assert.equal(shouldSuppressReleaseClick(releaseKind, { detail: 1, pointerType: 'mouse' }), true)
+  // Drawer pointerdown capture clears the one-shot claim before a new press.
+  releaseKind = null
   rowElement.props.onPointerDown(event(100, 1, 5))
-  const nextClick = { ...click, stopped: false, prevented: false }
   rowElement.props.onPointerUp({ ...event(100, 0, 5), type: 'pointerup' })
-  rowElement.props.onClickCapture(nextClick)
-  assert.equal(nextClick.prevented, false)
+  assert.equal(releaseKind, null, 'plain next press/release does not suppress click')
   row.scrollLeft = 0
+  rowElement.props.onScroll()
+  assert.equal(row.style.values.get('--fade-start'), '0px')
+  assert.equal(row.style.values.get('--fade-end'), '40px')
   rowElement.props.onPointerDown(event(100, 1, 6))
   rowElement.props.onPointerMove(event(120, 1, 6))
   assert.equal(row.scrollLeft, 0, 'rightward move at start belongs to workspace, not row')
@@ -460,9 +478,8 @@ test('mounted Apps row ignores continued secondary-only motion and accepts the n
   rowElement.props.onPointerUp({ ...event(80, 0, 8), type: 'pointerup' })
   assert.equal(row.scrollLeft, rested)
   assert.equal(frames, 0, 'rested release does not schedule stale inertia')
-  const restedClick = { ...click, stopped: false, prevented: false }
-  rowElement.props.onClickCapture(restedClick)
-  assert.equal(restedClick.prevented, true, 'owned pan still swallows its release click')
+  assert.equal(releaseKind, 'mouse', 'owned pan still arms drawer release guard')
+  assert.equal(shouldSuppressReleaseClick(releaseKind, { detail: 1, pointerType: 'mouse' }), true)
   hook.unmount()
 })
 

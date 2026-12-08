@@ -1,4 +1,5 @@
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
+import { isGeneratedTouchClick } from '../../lib/drawerLifecycle.js'
 
 // Normalize to a bare UTC wall-clock string so values from different sources
 // compare consistently: optimistic client stamps are ISO-with-`Z`, while the
@@ -241,6 +242,15 @@ export function isPrimaryChordClick(event) {
   return event?.detail !== 0 && event?.button === 0
     && typeof event.buttons === 'number' && !(event.buttons & 1)
     && event.buttons !== 0
+}
+
+// Drawer and its Apps row share one release-click guard. A mouse pan may end
+// as a click on another tile; a keyboard/assistive click never ends that pan.
+export function shouldSuppressReleaseClick(pointerType, event) {
+  if (pointerType === 'touch') return isGeneratedTouchClick(event)
+  return pointerType === 'mouse' && Number(event?.detail) > 0
+    && event?.pointerType !== 'touch'
+    && event?.sourceCapabilities?.firesTouchEvents !== true
 }
 
 export function filterInstalledApps(apps = [], query = '') {

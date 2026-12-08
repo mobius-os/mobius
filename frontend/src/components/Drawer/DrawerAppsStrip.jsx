@@ -4,7 +4,7 @@ import { Grid } from '@openai/apps-sdk-ui/components/Icon'
 import AppIcon from '../AppIcon.jsx'
 import {
   ICON_STRIP_GAP as GAP, ICON_STRIP_TILE as TILE,
-  IconStripToggle, useIconStripTooltip,
+  IconStripToggle, updateIconStripEdges, useIconStripTooltip,
 } from '../ui/IconStrip.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
@@ -15,7 +15,8 @@ import { dpx } from '../../lib/desktopDensity.js'
 
 const STORAGE_KEY = 'mobius.drawer.appsExpanded'
 const ORDER_KEY = 'mobius.drawer.appsOrder'
-// Widest an edge fade grows, in px.
+// visibleStripCount still needs the shared strip's private 40px cap; the
+// actual row fades are written by updateIconStripEdges below.
 const EDGE_FADE = 40
 // A wheel glide closes about 63% of its remaining distance every this many ms.
 // It eases toward a target that later notches move, so it never restarts.
@@ -53,13 +54,13 @@ export function endRowDragSession(dragRef, detachRelease, pointerId) {
   return drag
 }
 
-export function abandonStaleMouseRowDrag(dragRef, detachRelease, row, pointerId, swallowClickRef) {
+export function abandonStaleMouseRowDrag(dragRef, detachRelease, row, pointerId, suppressReleaseClick) {
   const drag = endRowDragSession(dragRef, detachRelease, pointerId)
   if (!drag?.moving) return
   // A second button can keep capture alive after primary lifts. This is not a
   // pointerup, so neither the browser's capture cleanup nor our glide runs.
   try { row.releasePointerCapture?.(pointerId) } catch { /* capture optional */ }
-  swallowClickRef.current = true
+  suppressReleaseClick?.('mouse')
 }
 
 // Read the shell's mouse decision only until this row has won a pan. Direction
@@ -202,18 +203,11 @@ export default function DrawerAppsStrip({
   const apps = order.map(id => byId.get(id)).filter(Boolean)
   const [perRow, setPerRow] = useState(6)
   const rowRef = useRef(null)
-  // Each edge of the collapsed row fades over as far as the row can still
-  // scroll that way, up to EDGE_FADE, so the fade follows the scroll smoothly
-  // instead of switching on and off. Written straight to the element: it
-  // changes every scroll frame and nothing else renders from it.
+  // Use the shared strip edge writer; it follows the row's live scroll frame.
   const updateEdges = useCallback(() => {
     const row = rowRef.current
     if (!row) return
-    const fade = dpx(EDGE_FADE)
-    const start = Math.max(0, Math.min(fade, row.scrollLeft))
-    const end = Math.max(0, Math.min(fade, row.scrollWidth - row.clientWidth - row.scrollLeft))
-    row.style.setProperty('--fade-start', `${start}px`)
-    row.style.setProperty('--fade-end', `${end}px`)
+    updateIconStripEdges(row)
   }, [])
   const hasApps = apps.length > 0
   const sectionRef = useRef(null)
@@ -231,8 +225,6 @@ export default function DrawerAppsStrip({
   const glideRef = useRef(0)
   // An in-flight wheel glide: where it is heading and where it is now.
   const wheelGlideRef = useRef(null)
-  // The click that ends a mouse pan must not open the app under the pointer.
-  const swallowClickRef = useRef(false)
   // A pending mouse pan captures the pointer only once it actually moves, so
   // until then a button lifted anywhere on the page — most often off the row —
   // never reaches the row's own pointerup. These window listeners end such a
@@ -259,7 +251,6 @@ export default function DrawerAppsStrip({
     wheelGlideRef.current = null
   }
   function onRowPointerDown(event) {
-    swallowClickRef.current = false
     if (expanded || (event.pointerType === 'mouse' && event.button !== 0)) return
     const row = rowRef.current
     if (!row) return
@@ -286,7 +277,7 @@ export default function DrawerAppsStrip({
     // Primary can lift while secondary stays held, even after capture. Retire
     // that pan without scrolling or gliding; a possible click is still ours.
     if (mouseDragWentStale(drag, event)) {
-      abandonStaleMouseRowDrag(dragRef, detachRelease, row, event.pointerId, swallowClickRef)
+      abandonStaleMouseRowDrag(dragRef, detachRelease, row, event.pointerId, suppressReleaseClick)
       return
     }
     // The first lift may have left the row before its bubble handler saw that
@@ -336,10 +327,8 @@ export default function DrawerAppsStrip({
     if (!drag.moving || !row) return
     if (event.type === 'pointercancel') return
     // The lifted finger or released button must not also open the app under
-    // it. The drawer's one-shot suppressor swallows only a touch click; the
-    // row swallows a mouse click itself. Any new press retires either.
-    if (event.pointerType === 'mouse') swallowClickRef.current = true
-    else suppressReleaseClick?.()
+    // it. The drawer owns this one-shot guard for both mouse and touch.
+    suppressReleaseClick?.(event.pointerType)
     // A wheel may have arrived while the pointer was down. The release takes
     // over the same animation slot rather than leaving its wheel frame alive.
     stopGlide()
@@ -569,13 +558,6 @@ export default function DrawerAppsStrip({
         onPointerMove={onRowPointerMove}
         onPointerUp={onRowPointerEnd}
         onPointerCancel={onRowPointerEnd}
-        onClickCapture={(event) => {
-          // A keyboard activation (detail 0) is never the end of a pan.
-          if (!swallowClickRef.current || event.detail === 0) return
-          swallowClickRef.current = false
-          event.stopPropagation()
-          event.preventDefault()
-        }}
       >
         {apps.map((app, index) => (
           <li key={app.id}>
