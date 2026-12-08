@@ -2066,6 +2066,8 @@ async def deliver_work_claim_revocation(
     acknowledge_transfer_notice, stage_retire_obsolete_transfer_notices,
   )
 
+  # Issues an UPDATE only when this claim has an obsolete notice; with none,
+  # the commit just ends the read and the refresh below reads current state.
   stage_retire_obsolete_transfer_notices(db, claim_id=notice.claim_id)
   db.commit()
   db.refresh(notice)
@@ -2091,18 +2093,34 @@ async def deliver_work_claim_revocation(
   return delivered
 
 
-async def recover_work_claim_revocations() -> None:
-  """The existing runtime sweep repairs crashes before peer persistence/delivery."""
+def _retire_and_list_pending_transfer_notices() -> list[tuple[str, int]]:
+  """One worker-owned unit of work: retire obsolete notices, list the rest.
+
+  With no unresolved notice both retirement UPDATEs would match nothing, so an
+  idle sweep only reads. Each sweep re-derives this from durable rows, so
+  skipping the write never hides a notice from the next one.
+  """
   from app.agent_work_claims import (
-    pending_transfer_notices, stage_retire_obsolete_transfer_notices,
+    has_unresolved_transfer_notices, pending_transfer_notices,
+    stage_retire_obsolete_transfer_notices,
   )
   from app.database import SessionLocal
 
   with SessionLocal() as db:
+    if not has_unresolved_transfer_notices(db):
+      return []
     stage_retire_obsolete_transfer_notices(db)
     db.commit()
-    identities = [(row.claim_id, row.revision)
-                  for row in pending_transfer_notices(db).all()]
+    return [(row.claim_id, row.revision)
+            for row in pending_transfer_notices(db).all()]
+
+
+async def recover_work_claim_revocations() -> None:
+  """The existing runtime sweep repairs crashes before peer persistence/delivery."""
+  from app.database import SessionLocal
+  from app.settled import run_settled
+
+  identities = await run_settled(_retire_and_list_pending_transfer_notices)
   for identity in identities:
     try:
       with SessionLocal() as db:
@@ -2564,21 +2582,28 @@ async def settle_claims_with_owner(chat_id: str) -> None:
   reconciliation. No follower chat-wide interrupt is sent. Failure leaves
   durable outcomes for the next supervisor pass, never a false receipt.
   """
-  from app.agent_work_claims import (
-    stage_settle_claims_with_owner,
-  )
-  from app.database import SessionLocal
+  from app.goal_dependencies import deliver_pending_dependencies
+  from app.settled import run_settled
 
   try:
-    with SessionLocal() as db:
-      if stage_settle_claims_with_owner(db, chat_id):
-        db.commit()
-      else:
-        db.rollback()
-      from app.goal_dependencies import deliver_pending_dependencies
-      await deliver_pending_dependencies()
+    # The repair commits in its worker before the nudge reads it; a cancelled
+    # caller waits for that commit rather than abandoning it mid-thread.
+    await run_settled(_stage_and_commit_claims_with_owner, chat_id)
+    await deliver_pending_dependencies()
   except Exception:
     log.warning("claim settlement failed chat=%s", chat_id, exc_info=True)
+
+
+def _stage_and_commit_claims_with_owner(chat_id: str) -> None:
+  """``settle_claims_with_owner``'s write, in a session its worker owns."""
+  from app.agent_work_claims import stage_settle_claims_with_owner
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    if stage_settle_claims_with_owner(db, chat_id):
+      db.commit()
+    else:
+      db.rollback()
 
 
 _SETTLEMENT_TASKS: set[asyncio.Task] = set()
