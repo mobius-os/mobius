@@ -454,6 +454,88 @@ def test_set_background_agents_persists_only_current_provider_rows(client, auth)
   assert resolved["fallback"]["provider"] == "codex"
 
 
+def test_set_background_agents_keeps_turned_off_provider_rows(client, auth):
+  """A save made while a connection is turned off keeps that provider's saved
+  row in place: Settings never saw it, so its placeholder must not win."""
+  from app.config import get_settings as _gs
+  from app import providers
+
+  data_dir = _gs().data_dir
+  mobius = {"provider": "mobius", "model": "evolve", "effort": "high", "enabled": True}
+  providers.write_agent_settings(data_dir, {
+    "background_agents": {"providers": [
+      mobius,
+      {"provider": "claude", "model": "claude-opus-4-8", "effort": "medium", "enabled": True},
+    ]},
+    "model_providers_enabled": {"mobius": False},
+  })
+  shown = client.get("/api/settings", headers=auth).json()["background_agents"]["providers"]
+  assert "mobius" not in [row["provider"] for row in shown]
+  rows = [
+    {"provider": "claude", "model": "claude-opus-4-8", "effort": "low", "enabled": True},
+    {"provider": "codex", "model": None, "effort": None, "enabled": False},
+    # Settings re-adds a hidden built-in as a disabled placeholder.
+    {"provider": "mobius", "model": None, "effort": None, "enabled": False},
+  ]
+  response = client.post(
+    "/api/settings", json={"background_agents": {"providers": rows}}, headers=auth,
+  )
+
+  assert response.status_code == 200, response.text
+  assert providers._load_agent_settings(data_dir)["background_agents"] == {
+    "providers": [mobius, rows[0], rows[1]],
+  }
+
+
+def test_turning_a_connection_back_on_offers_and_keeps_its_saved_row(client, auth):
+  """After the connection is turned back on, Settings reloads the saved row,
+  and saving that reloaded draft keeps the owner's model, effort and order."""
+  from app.config import get_settings as _gs
+  from app import providers
+
+  data_dir = _gs().data_dir
+  mobius = {"provider": "mobius", "model": "evolve", "effort": "high", "enabled": True}
+  claude = {"provider": "claude", "model": "claude-opus-4-8", "effort": "medium", "enabled": True}
+  providers.write_agent_settings(data_dir, {
+    "background_agents": {"providers": [mobius, claude]},
+    "model_providers_enabled": {"mobius": False},
+  })
+  turned_on = client.patch(
+    "/api/auth/providers/mobius/enabled", json={"enabled": True}, headers=auth,
+  )
+  assert turned_on.status_code == 200, turned_on.text
+
+  shown = client.get("/api/settings", headers=auth).json()["background_agents"]["providers"]
+  assert shown[:2] == [mobius, claude]
+  response = client.post(
+    "/api/settings", json={"background_agents": {"providers": shown}}, headers=auth,
+  )
+
+  assert response.status_code == 200, response.text
+  saved = providers._load_agent_settings(data_dir)["background_agents"]["providers"]
+  assert saved[:2] == [mobius, claude]
+
+
+def test_set_background_agents_drops_rows_of_apps_that_no_longer_exist(client, auth):
+  """An app id is reused after a hard delete, so a row for an app that no
+  longer exists is pruned rather than kept for a later app to inherit."""
+  from app.config import get_settings as _gs
+  from app import providers
+
+  data_dir = _gs().data_dir
+  providers.write_agent_settings(data_dir, {"background_agents": {"providers": [
+    {"provider": "app-7", "model": "old-model", "effort": "high", "enabled": True},
+    {"provider": "claude", "model": "claude-opus-4-8", "effort": "medium", "enabled": True},
+  ]}})
+  rows = [{"provider": "claude", "model": "claude-opus-4-8", "effort": "low", "enabled": True}]
+  response = client.post(
+    "/api/settings", json={"background_agents": {"providers": rows}}, headers=auth,
+  )
+
+  assert response.status_code == 200, response.text
+  assert providers._load_agent_settings(data_dir)["background_agents"] == {"providers": rows}
+
+
 def test_set_background_agents_requires_one_enabled_provider(client, auth):
   response = client.post(
     "/api/settings",
