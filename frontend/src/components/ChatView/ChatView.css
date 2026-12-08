@@ -4303,6 +4303,7 @@
   border-radius: 7px;
   background: transparent;
   font: inherit;
+  font-weight: 600; /* The font shorthand would reset the shared milestone weight. */
   text-align: left;
   justify-content: space-between;
   -webkit-tap-highlight-color: transparent;
@@ -4330,7 +4331,7 @@
 
 /* Milestones separate with a small neutral "›" (text-first — the dots were
    retired 2026-07-17, owner spec); the most recent phase carries the eye with
-   full-contrast weight. */
+   full-contrast ink. */
 .chat__progress-step + .chat__progress-step::before {
   content: "›";
   color: var(--muted);
