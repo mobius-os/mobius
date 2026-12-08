@@ -1131,3 +1131,75 @@ test('failed closure read returns to open and retries only after a new authorita
     assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
   } finally { view.panel.unmount() }
 })
+
+// Mute: one control beside Submit. It asks to mute or unmute exactly the
+// open entries shown, at their revisions, and changes nothing in the block.
+test('Mute sends the open entries at their revisions and says whether they are muted', async () => {
+  const view = mount([tone, regions])
+  const calls = []
+  view.show({ onMute: async body => { calls.push(body) } })
+  try {
+    type(view, 'How formal?', 'Casual')
+    const mute = () => byClass(view.tree(), 'owner-requests__mute')[0]
+    const word = () => byClass(view.tree(), 'owner-requests__set-aside')
+    const before = JSON.stringify(byClass(view.tree(), 'qcard__questions')[0])
+    assert.equal(mute().props['aria-pressed'], false)
+    assert.equal(mute().props['aria-label'], 'Not now')
+    assert.equal(mute().props.children, 'Not now')
+    assert.equal(word().length, 0)
+    click(mute())
+    await tick()
+    assert.deepEqual(calls.map(call => ({ muted: call.muted, ids: call.requests.map(request => [request.id, request.revision]) })),
+      [{ muted: true, ids: [['r-tone', 1], ['r-regions', 1]] }])
+    // The server's answer marks them muted; the entries are drawn as before.
+    view.show({ requests: [{ ...tone, muted: true }, { ...regions, muted: true }], requestsVersion: 2 })
+    assert.equal(mute().props['aria-pressed'], true)
+    // One name whatever its state; the word says it is on.
+    assert.equal(mute().props['aria-label'], 'Not now')
+    // Set aside, the same button reads Undo after a quiet "Set aside ·".
+    assert.equal(word()[0].props.children, 'Set aside ·')
+    assert.equal(mute().props.children, 'Undo')
+    assert.equal(JSON.stringify(byClass(view.tree(), 'qcard__questions')[0]), before)
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    click(mute())
+    await tick()
+    assert.equal(calls.at(-1).muted, false)
+    // A new question is not muted, so the block offers Mute again.
+    view.show({ requests: [{ ...tone, muted: true }, { ...regions, muted: true }, publish], requestsVersion: 3 })
+    assert.equal(mute().props['aria-pressed'], false)
+    // Without a mute handler (a view that cannot mute) there is no control.
+    view.show({ onMute: undefined })
+    assert.equal(byClass(view.tree(), 'owner-requests__mute').length, 0)
+  } finally { view.panel.unmount() }
+})
+
+test('a failed mute says so under the foot until the next press', async () => {
+  const view = mount([tone])
+  let fail = true
+  view.show({ onMute: async () => { if (fail) throw Object.assign(Error('offline'), { status: 503 }) } })
+  try {
+    const mute = () => byClass(view.tree(), 'owner-requests__mute')[0]
+    const errors = () => byClass(view.tree(), 'owner-requests__error').map(node => node.props.children)
+    click(mute())
+    await tick()
+    assert.deepEqual(errors(), ['Couldn’t set these aside. Try again.'])
+    assert.equal(mute().props['aria-pressed'], false)
+    fail = false
+    click(mute())
+    await tick()
+    assert.deepEqual(errors(), [])
+  } finally { view.panel.unmount() }
+})
+
+test('a block with nothing to submit grows no foot for Mute', async () => {
+  const view = mount([secret])
+  view.show({ onMute: async () => {} })
+  try {
+    assert.equal(byClass(view.tree(), 'owner-requests__foot').length, 0)
+    assert.equal(byClass(view.tree(), 'owner-requests__mute').length, 0)
+    // Beside a question it joins Submit's foot, and mutes the secret too.
+    view.show({ requests: [secret, tone] })
+    assert.equal(byClass(view.tree(), 'owner-requests__foot').length, 1)
+    assert.equal(byClass(view.tree(), 'owner-requests__mute').length, 1)
+  } finally { view.panel.unmount() }
+})
