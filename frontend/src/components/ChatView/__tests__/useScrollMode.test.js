@@ -46,6 +46,7 @@ import {
   readerScrollEscapeDirection,
   settledPinMode,
   shouldPinSend,
+  captureChatModePosition,
 } from '../scroll/policy.js'
 import { _scrollModeForDiagnostics } from '../useScrollMode.js'
 import {
@@ -2655,4 +2656,57 @@ test('a reflowed viewport keeps the semantic anchor instead of re-measuring', ()
 test('live follow still freezes physically on handoff', () => {
   const scrollEl = handoffScrollEl({ scrollTop: 4200 })
   assert.equal(handoffNeedsPhysicalFreeze(scrollEl, { kind: 'FOLLOW_BOTTOM' }, null), true)
+})
+
+test('a same-chat tail transfers to an entering owner without making ordinary restore follow', () => {
+  const initial = { kind: 'INITIAL' }
+  const follow = { kind: 'FOLLOW_BOTTOM' }
+  const reading = { kind: 'ANCHOR_AT', key: 'older', offset: 30 }
+  assert.equal(modeForScrollTransition(initial, follow, 'lifecycle:restore'), initial)
+  assert.equal(modeForScrollTransition(initial, follow, 'lifecycle:same-chat-tail-handoff'), follow)
+  assert.equal(modeForScrollTransition(reading, follow, 'lifecycle:same-chat-tail-handoff'), reading)
+})
+
+test('a same-chat mode capture keeps the physical top and live tail as such', () => {
+  const first = { dataset: { key: 'm-1' }, offsetTop: 12 }
+  const top = { scrollTop: 0, dataset: {}, querySelector: () => first }
+  assert.deepEqual(captureChatModePosition(top, 34), { kind: 'ANCHOR_AT', key: 'm-1', offset: 12 })
+  const tail = { scrollTop: 900, scrollHeight: 1500, clientHeight: 600, dataset: { scrollMode: 'FOLLOW_BOTTOM' } }
+  assert.deepEqual(captureChatModePosition(tail, 34), { kind: 'FOLLOW_BOTTOM' })
+  assert.equal(captureChatModePosition(null, 34), null)
+})
+
+test('a same-chat mode capture describes the line at the incoming view top', () => {
+  const rows = [
+    { offsetTop: 1000, offsetHeight: 80, dataset: { key: 'm-1' } },
+    { offsetTop: 1080, offsetHeight: 300, dataset: { key: 'm-2' } },
+    { offsetTop: 1380, offsetHeight: 900, dataset: { key: 'm-3' } },
+  ]
+  const scrollEl = {
+    scrollTop: 1060, scrollHeight: 2280, clientHeight: 800, dataset: {},
+    querySelector: selector => (selector === '.spacer-dynamic' ? { offsetHeight: 0 } : null),
+    querySelectorAll: selector => (selector === '.chat__msg[data-key]' ? rows : []),
+  }
+  // Entering Builder: m-1 shows only 20 px, all of it under the strip, so the
+  // held line is m-2, 14 px above the lower Builder top.
+  assert.deepEqual(captureChatModePosition(scrollEl, 34), { kind: 'ANCHOR_AT', key: 'm-2', offset: -14 })
+  // Leaving Builder: the taller Standard view shows m-1 again.
+  assert.deepEqual(captureChatModePosition(scrollEl, -34), { kind: 'ANCHOR_AT', key: 'm-1', offset: -26 })
+})
+
+test('a same-chat mode capture hands over nothing it cannot reopen', () => {
+  const peer = {
+    offsetTop: 1000, offsetHeight: 400, dataset: { key: 'peer-1' },
+    matches: selector => selector.includes('.chat__msg--peer'),
+  }
+  const scrollEl = {
+    scrollTop: 1060, scrollHeight: 2280, clientHeight: 800, dataset: {},
+    querySelector: selector => (selector === '.spacer-dynamic' ? { offsetHeight: 0 } : null),
+    querySelectorAll: selector => (selector === '.chat__msg[data-key]' ? [peer] : []),
+  }
+  assert.equal(captureChatModePosition(scrollEl, 34), null, 'a peer line has no server address')
+  peer.matches = () => false
+  assert.equal(captureChatModePosition(scrollEl, 34).key, 'peer-1')
+  scrollEl.dataset.scrollMode = 'INITIAL'
+  assert.equal(captureChatModePosition(scrollEl, 34), null, 'a view still entering keeps its saved position')
 })

@@ -187,6 +187,7 @@ import useShellChatRunLifecycle from './useShellChatRunLifecycle.js'
 import * as modeMachine from './modeMachine.js'
 import { undoKeyPressed, isEditableTarget } from './workspaceOnboarding.js'
 import PaneChatView from './PaneChatView.jsx'
+import { captureChatModePosition } from '../ChatView/scroll/policy.js'
 import {
   BUILDER_CHAT_WORLD,
   FOCUSED_BUILDER_CHAT_SURFACE,
@@ -194,6 +195,7 @@ import {
   deriveAppToChatCover,
   deriveChatSurfaceLayers,
   deriveChatSurfaceOwners,
+  oneChatModeHandoff,
   standardContentSurface,
 } from './chatSurfaceModel.js'
 import { deriveWorkspaceVisualState } from './visualReadiness.js'
@@ -2258,6 +2260,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // conversion (v2 deleted it) — its tab survives the flip and single mode paints
   // its own slot, never Settings. It never opens/closes the drawer, and the
   // reducer's SET_VIEW_MODE preserves the undo slot and never touches focus.
+  const chatModeHandoffRef = useRef(null)
   const handleToggleViewMode = useCallback((cause) => {
     const ws = workspaceStateRef.current.ws
     const leavingBuilder = ws.viewMode !== 'single'
@@ -2281,10 +2284,34 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       cause,
       plan,
       update: () => {
+        // React may restore the incoming world before the outgoing world's
+        // layout effects save. Sample the painted chat before either changes.
+        const current = workspaceStateRef.current.ws
+        const pair = window.matchMedia('(max-width: 620px)').matches
+          ? oneChatModeHandoff(current, paneModel.setViewMode(current, to))
+          : null
+        // Only this one chat is open, so its world's painted surface is it.
+        const mode = pair
+          ? captureChatModePosition(
+              contentElRef.current?.querySelector(`[data-chat-surface="painted"][data-chat-world="${
+                leavingBuilder ? BUILDER_CHAT_WORLD : STANDARD_CHAT_WORLD}"] .chat__scroll`),
+              (leavingBuilder ? -1 : 1) * paneModel.stripH(),
+            )
+          : null
+        const handoff = mode ? {
+          to: pair.to,
+          mode,
+          finished: false,
+          finish: () => {
+            handoff.finished = true
+            if (chatModeHandoffRef.current === handoff) chatModeHandoffRef.current = null
+          },
+        } : null
+        chatModeHandoffRef.current = handoff
         dispatchWorkspace({ type: 'SET_VIEW_MODE', mode: to })
       },
     })
-  }, [dispatchWorkspace, modeView, projection, contentRect])
+  }, [dispatchWorkspace, modeView, projection, contentRect, contentElRef])
   // The single-tap navigation toggle passed to ShellBrand (which owns the logo
   // gesture and static Builder cue). The HOLD / swipe / Shift+Enter mode toggle is
   // handleToggleViewMode above, passed to ShellBrand as onToggleMode.
@@ -5534,6 +5561,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   && focusedPaneViewId != null
                   && String(layoutPaneId) === String(focusedPaneViewId)}
                 paneContentHeight={builderRect ? builderRect.h : null}
+                readingHandoff={surfaceVisible && role === 'active' && chatModeHandoffRef.current?.to === surfaceKey
+                  ? chatModeHandoffRef.current : null}
                 // Select before the memo boundary. Passing the replacement Map
                 // would rerender every visible chat pane for another chat's run.
                 externalRunSignal={chatRunSignalFor(chatId)}

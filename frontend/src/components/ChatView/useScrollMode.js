@@ -275,6 +275,7 @@ export default function useScrollMode({
   initialEntryPhase,
   onCachedCoordinateReady,
   ownsReadingPosition,
+  readingHandoff = null,
 }) {
   const messageCount = messages.length
   const [revealed, setRevealed] = useState(false)
@@ -298,6 +299,7 @@ export default function useScrollMode({
   // This is the sole durable-position authority: only the active surface may
   // persist, and a hidden surface must re-enter through INITIAL before restore.
   const readingPositionOwnerRef = useRef(ownsReadingPosition)
+  const lastReadingHandoffRef = useRef(null)
   // False only when mount had no deliberate reader location and therefore
   // used the automatic latest-message fallback. Passive lifecycle/viewport
   // changes must not promote that fallback into a saved reading position.
@@ -1244,6 +1246,8 @@ export default function useScrollMode({
       const decision = entryRestoreDecision({
         mode: modeRef.current,
         saved: readingPositionFor(chatId),
+        handoffMode: readingHandoff !== lastReadingHandoffRef.current
+          ? readingHandoff?.mode : null,
         messages: messagesRef.current,
         scrollEl,
         phase: initialEntryPhaseRef.current,
@@ -1254,9 +1258,14 @@ export default function useScrollMode({
         savedLocationUnresolvedRef.current = decision.savedPresent
         return
       }
+      if (readingHandoff && readingHandoff !== lastReadingHandoffRef.current) {
+        lastReadingHandoffRef.current = readingHandoff
+        readingHandoff.finish()
+      }
       readerLocationExplicitRef.current = decision.resolved
       savedLocationUnresolvedRef.current = decision.savedPresent && !decision.resolved
-      transitionMode(decision.mode, 'lifecycle:restore')
+      transitionMode(decision.mode, decision.mode.kind === 'FOLLOW_BOTTOM'
+        ? 'lifecycle:same-chat-tail-handoff' : 'lifecycle:restore')
       if (initialEntryPhaseRef.current === 'cache-validating') {
         onCachedCoordinateReady?.()
       }
@@ -2565,6 +2574,7 @@ export default function useScrollMode({
     onCachedCoordinateReady,
     rememberAppliedMode,
     ownsReadingPosition,
+    readingHandoff,
     pinModeActive,
     chatRef,
     footRef,

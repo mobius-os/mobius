@@ -58,7 +58,7 @@ async function bootShell(page, viewport) {
 
 // Mock a chat GET so a seeded chat pane mounts a ChatView without a network error,
 // then seed a persisted workspace blob into durable browser storage before boot.
-async function bootSeededWorkspace(page, viewport, ws) {
+async function bootSeededWorkspace(page, viewport, ws, messages = []) {
   await page.setViewportSize(viewport)
   await page.route(/\/api\/chats\/[0-9a-f-]+\/messages$/, r => r.fulfill({ status: 202, body: '{}' }))
   await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, r => r.fulfill({ status: 204, body: '' }))
@@ -77,6 +77,8 @@ async function bootSeededWorkspace(page, viewport, ws) {
         id: requestedId,
         title: 'Seeded',
         ...emptyChatPage(),
+        messages,
+        total: messages.length,
         session_id: null,
         provider: 'codex',
         created_by_app_id: null,
@@ -445,6 +447,61 @@ test('phone one-pane Builder keeps the workspace and composer anchored across re
     }
   })
   expect(returned).toEqual(baseline)
+})
+
+test('phone one-chat Builder keeps a mid-scroll reading line and live follow in place; the first row stays below the strip', async ({ page }) => {
+  const messages = Array.from({ length: 28 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    content: `Reading marker ${i}: ${'A full line of transcript text. '.repeat(5)}`,
+    ts: 1700000000000 + i,
+    blocks: [],
+  }))
+  await bootSeededWorkspace(page, { width: 412, height: 915 }, onePaneStandardChat(), messages)
+  const rows = page.locator('[data-chat-surface="painted"] .chat__msg[data-key]')
+  await expect(rows.first()).toBeVisible()
+  const scroller = page.locator('[data-chat-surface="painted"] .chat__scroll')
+  await scroller.hover()
+  await page.mouse.wheel(0, -3000)
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBe(0)
+  await toggleMode(page)
+  await expect.poll(() => builderActive(page)).toBe(true)
+  await expect.poll(() => transientClassCount(page)).toBe(0)
+  const top = await page.evaluate(() => ({
+    first: document.querySelector('[data-chat-surface="painted"] .chat__msg[data-key]')?.getBoundingClientRect().top,
+    strip: document.querySelector('.shell__tabstrip')?.getBoundingClientRect().bottom,
+  }))
+  expect(top.first).toBeGreaterThanOrEqual(top.strip - 1)
+
+  await toggleMode(page)
+  await expect.poll(() => builderActive(page)).toBe(false)
+  await expect.poll(() => transientClassCount(page)).toBe(0)
+  await scroller.hover()
+  await page.mouse.wheel(0, 580)
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(100)
+  const marker = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll('[data-chat-surface="painted"] .chat__msg[data-key]')]
+    const index = rows.findIndex(row => row.getBoundingClientRect().top > 180)
+    return { index, y: rows[index]?.getBoundingClientRect().top }
+  })
+  expect(marker.index).toBeGreaterThanOrEqual(0)
+  await toggleMode(page)
+  await expect.poll(() => builderActive(page)).toBe(true)
+  await expect.poll(() => transientClassCount(page)).toBe(0)
+  const builderY = await rows.nth(marker.index).evaluate(el => el.getBoundingClientRect().top)
+  expect(builderY).toBeCloseTo(marker.y, 0)
+  await toggleMode(page)
+  await expect.poll(() => builderActive(page)).toBe(false)
+  await expect.poll(() => transientClassCount(page)).toBe(0)
+  const returnedY = await rows.nth(marker.index).evaluate(el => el.getBoundingClientRect().top)
+  expect(returnedY).toBeCloseTo(marker.y, 0)
+
+  await page.getByRole('button', { name: 'Jump to the latest message' }).click()
+  await expect.poll(() => scroller.evaluate(el => el.dataset.scrollMode)).toBe('FOLLOW_BOTTOM')
+  const tailY = await rows.last().evaluate(el => el.getBoundingClientRect().top)
+  await toggleMode(page)
+  await expect.poll(() => transientClassCount(page)).toBe(0)
+  await expect.poll(() => scroller.evaluate(el => el.dataset.scrollMode)).toBe('FOLLOW_BOTTOM')
+  expect(await rows.last().evaluate(el => el.getBoundingClientRect().top)).toBeCloseTo(tailY, 0)
 })
 
 // ── Assemble/scatter v3 browser coverage ─────────────────────────────────────

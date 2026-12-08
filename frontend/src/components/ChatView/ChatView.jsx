@@ -467,6 +467,7 @@ export default function ChatView({
   // the scroll controller's paneResized() below. Null for a single-pane chat (today's
   // behavior — the controller's own ResizeObserver owns resize there).
   paneContentHeight = null,
+  readingHandoff = null,
   // Shell presentation is narrower than runtime activity: overlays and modal
   // navigation can cover a mounted, active chat. App-preview observation uses
   // this explicit surface fact so covered shortcuts do not expire unseen.
@@ -574,12 +575,21 @@ export default function ChatView({
   // It may prepare beneath the outgoing cover only when it contains the reader's
   // saved coordinate; an incomplete restoration window stays hidden until the
   // anchor-addressed read repairs or retires that coordinate.
-  const initialSavedAnchorKey = savedReadingAnchorKey(chatId)
+  const [unavailableHandoff, setUnavailableHandoff] = useState(null)
+  // A finished handoff can outlive Shell's next render; it never applies twice.
+  const incomingHandoff = readingHandoff && !readingHandoff.finished
+    && readingHandoff !== unavailableHandoff ? readingHandoff : null
+  const handoffMode = incomingHandoff?.mode
+  const handoffAnchorKey = handoffMode?.kind === 'ANCHOR_AT' ? handoffMode.key : null
+  const savedCoordinateHasNestedPart = handoffMode
+    ? !!handoffMode.part?.length
+    : savedReadingAnchorHasNestedPart(chatId)
+  const initialSavedAnchorKey = handoffMode ? handoffAnchorKey : savedReadingAnchorKey(chatId)
   const initialActivationAnchorKey = decisionAnchorKey || searchReveal?.anchorKey || initialSavedAnchorKey
   const initialCacheEntryState = chatCacheEntryState(
     cached,
     initialActivationAnchorKey,
-    !decisionAnchorKey && !searchReveal && savedReadingAnchorHasNestedPart(chatId),
+    !decisionAnchorKey && !searchReveal && savedCoordinateHasNestedPart,
   )
   const [loading, setLoading] = useState(
     provisionalNewChat ? false : initialCacheEntryState === 'missing',
@@ -1417,6 +1427,7 @@ export default function ChatView({
     initialEntryPhase,
     onCachedCoordinateReady: acceptCachedReadingCoordinate,
     ownsReadingPosition: !hidden,
+    readingHandoff: incomingHandoff,
   })
 
   // Answer acceptance and response rendering are separate boundaries. Keep
@@ -2759,7 +2770,7 @@ export default function ChatView({
     // this chat's cache (or ordinary absence) before any early surface can
     // paint, so a failed cold read cannot expose the previous chat's provider.
     setChatInfo(activationCache?.chatInfo ?? null)
-    const savedAnchorKey = savedReadingAnchorKey(chatId)
+    const savedAnchorKey = handoffMode ? handoffAnchorKey : savedReadingAnchorKey(chatId)
     const searchAnchorKey = decisionAnchorKey || searchReveal?.anchorKey || null
     // A search selection is a deliberate one-shot navigation, so it wins over
     // the stored reader coordinate for this activation. It never remaps or
@@ -2780,7 +2791,7 @@ export default function ChatView({
       }
     }
     const remapAnchorMatch = (match) => {
-      if (!searchActivation && match?.canonicalKey && match.canonicalKey !== savedAnchorKey) {
+      if (!searchActivation && !handoffMode && match?.canonicalKey && match.canonicalKey !== savedAnchorKey) {
         remapSavedReadingAnchor(chatId, savedAnchorKey, match.canonicalKey)
       }
     }
@@ -2789,7 +2800,7 @@ export default function ChatView({
     const activationCacheEntryState = chatCacheEntryState(
       activationCache,
       activationAnchorKey,
-      !searchActivation && savedReadingAnchorHasNestedPart(chatId),
+      !searchActivation && savedCoordinateHasNestedPart,
     )
     // Only a classifier-approved complete window may satisfy the lightweight
     // runtime reuse or offline fallback. `validating` still needs the scroll
@@ -2950,7 +2961,7 @@ export default function ChatView({
         const latestCacheEntryState = chatCacheEntryState(
           latestCache,
           activationAnchorKey,
-          !searchActivation && savedReadingAnchorHasNestedPart(chatId),
+          !searchActivation && savedCoordinateHasNestedPart,
         )
         remapAnchorMatch(latestAnchorMatch)
         if (
@@ -2971,6 +2982,13 @@ export default function ChatView({
           'CHAT_LOAD_FAILED',
         )
         const runtimeAnchorMatch = anchorMatchIn(runtime)
+        if (!cancelled && fetchGenRef.current === gen
+            && !searchActivation && handoffAnchorKey && !runtimeAnchorMatch) {
+          // A transient handoff can't be restored from this authoritative
+          // window. Release it without retiring the durable reading position.
+          setUnavailableHandoff(incomingHandoff)
+          incomingHandoff.finish()
+        }
         if (activationAnchorKey && runtime.requested_anchor_found === true) {
           if (!runtimeAnchorMatch) {
             throw new Error('CHAT_READING_ANCHOR_NOT_FOUND')
@@ -2984,7 +3002,7 @@ export default function ChatView({
             throw new Error('CHAT_READING_ANCHOR_NOT_FOUND')
           }
           if (!searchActivation) {
-            retireSavedReadingPosition(chatId)
+            if (!handoffMode) retireSavedReadingPosition(chatId)
             anchorRetired = true
           } else {
             retireMissingChatReveal(chatId, {
@@ -3203,6 +3221,10 @@ export default function ChatView({
         )
           && err?.message !== 'CHAT_READING_ANCHOR_NOT_FOUND'
           && err?.message !== 'CHAT_NOT_FOUND'
+        if (incomingHandoff && !cacheCoversSavedAnchor) {
+          setUnavailableHandoff(incomingHandoff)
+          incomingHandoff.finish()
+        }
         if (cacheIsSafeFallback) {
           if (!(activationCacheReusable && cacheCoversSavedAnchor)) {
             offlineLatestFallbackRef.current = String(activationIdentity)
@@ -3290,6 +3312,8 @@ export default function ChatView({
     setGoalPresentationLocalState,
     setChatInfo,
     setActivationPhase,
+    // The mode handoff is read at activation only. Releasing it must not
+    // start a second load, so its values stay out of this list.
   ])
 
 

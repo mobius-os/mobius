@@ -9,9 +9,10 @@ import {
   deriveAppToChatCover,
   deriveChatSurfaceLayers,
   deriveChatSurfaceOwners,
+  oneChatModeHandoff,
   standardContentSurface,
 } from '../chatSurfaceModel.js'
-import { SINGLE_SLOT_PANE } from '../paneModel.js'
+import { seedFromFlatTabs, setSingleScreen, setViewMode, SINGLE_SLOT_PANE } from '../paneModel.js'
 
 function workspace({ slot = 'a', left = 'a', right = 'b' } = {}) {
   return {
@@ -237,4 +238,17 @@ test('a Builder full-bleed item never enters the Standard app-to-chat handoff', 
     standardContentSurface({ single: false, fullBleedKey: 'chat:audit' }),
     null,
   )
+})
+
+test('only a same-chat mode flip transfers the position between chat worlds', () => {
+  const tab = { kind: 'chat', id: 'a' }
+  const standard = setViewMode(setSingleScreen(seedFromFlatTabs([tab]), tab), 'single')
+  const builder = setViewMode(standard, 'panes')
+  assert.deepEqual(oneChatModeHandoff(standard, builder), { from: 'standard:chat:a', to: 'builder:chat:a' })
+  assert.deepEqual(oneChatModeHandoff(builder, standard), { from: 'builder:chat:a', to: 'standard:chat:a' })
+  assert.equal(oneChatModeHandoff(standard, standard), null)
+  const elsewhere = setSingleScreen(standard, { kind: 'chat', id: 'b' })
+  assert.equal(oneChatModeHandoff(elsewhere, setViewMode(elsewhere, 'panes')), null)
+  const two = setViewMode(setSingleScreen(seedFromFlatTabs([tab, { kind: 'chat', id: 'b' }]), tab), 'single')
+  assert.equal(oneChatModeHandoff(two, setViewMode(two, 'panes')), null)
 })

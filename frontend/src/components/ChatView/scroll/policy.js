@@ -273,7 +273,12 @@ export function modeForScrollTransition(previousMode, proposedMode, event) {
     && isQuestionSubmissionMode(previousMode)
     && previousMode.questionPrepareCancelMode === proposedMode
   )
-  if (restoresQuestionSubmissionBase || restoresQuestionPreparationBase) {
+  // The other view already owned live follow for this same visible chat;
+  // Shell captured it at the physical tail before transferring ownership.
+  const transfersLiveTail = event === 'lifecycle:same-chat-tail-handoff'
+    && previousMode?.kind === 'INITIAL'
+    && proposedMode.kind === 'FOLLOW_BOTTOM'
+  if (restoresQuestionSubmissionBase || restoresQuestionPreparationBase || transfersLiveTail) {
     return proposedMode
   }
 
@@ -554,6 +559,34 @@ export function modeForForegroundReturn(scrollEl) {
 export function modeForChatExit(scrollEl) {
   if (!scrollEl) return null
   return contentHoldModeFromScroll(scrollEl)
+}
+
+// Aside and peer lines are laid out near transcript rows but can have
+// different keys in the two mounts; the server can't reopen by that key.
+const UNADDRESSABLE_ROWS = '.owner-requests-row, .chat__msg--peer'
+
+/** Hold the line visible before a same-chat mode switch. `viewportTopShift`
+ * is how far the incoming view's top sits below the outgoing one's; the
+ * anchor describes the line at that incoming top, so it keeps its place on
+ * screen. Physical top and live tail have stronger meanings than a
+ * particular rendered row. Null leaves the incoming view to its saved
+ * position. */
+export function captureChatModePosition(scrollEl, viewportTopShift) {
+  // A view still entering has no reading position of its own to hand over.
+  if (!scrollEl || scrollEl.dataset.scrollMode === 'INITIAL') return null
+  if (scrollEl.scrollTop < 1) {
+    const first = scrollEl.querySelector(`.chat__msg[data-key]:not(${UNADDRESSABLE_ROWS})`)
+    if (!first) return null
+    return { kind: 'ANCHOR_AT', key: first.dataset.key, offset: _scrollTopOf(scrollEl, first) }
+  }
+  if (scrollEl.dataset.scrollMode === 'FOLLOW_BOTTOM' && isNearPhysicalBottom(scrollEl)) {
+    return { kind: 'FOLLOW_BOTTOM' }
+  }
+  const mode = contentHoldModeFromScroll(scrollEl, scrollEl.scrollTop + viewportTopShift)
+  if (mode?.kind !== 'ANCHOR_AT') return mode
+  const row = [...scrollEl.querySelectorAll('.chat__msg[data-key]')]
+    .find(el => el.dataset.key === mode.key)
+  return row?.matches?.(UNADDRESSABLE_ROWS) ? null : mode
 }
 
 
