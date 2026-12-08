@@ -128,15 +128,28 @@ def _standing(facts: dict) -> dict:
   return _fact("Where it stands", machine.decide(facts)["headline"])
 
 
-async def _describe_merge(ask: Ask) -> dict:
+def _pin_account(sheet: dict, identity: dict, login) -> dict:
+  """A chat approval card's sheet: it names the connected GitHub account and pins what it identifies."""
+  if not identity.get("actor_id"):
+    raise HTTPException(409, "Connect GitHub before asking for this approval.")
+  sheet["facts"].append(_fact("GitHub account", login or identity["actor_id"]))
+  sheet["identity"] = identity
+  return sheet
+
+
+async def _describe_merge(ask: Ask, *, chat_approval=False) -> dict:
   body = ask.body
-  _target, repo, pull, checks, facts = await _read(direct_merge._read_mergeable_pull, body)
+  target, repo, pull, checks, facts = await _read(direct_merge._read_mergeable_pull, body)
   verb = MERGE_VERBS[direct_merge._method_to_send(body.method, repo, checks)]
-  return _sheet(f"Merge {body.repo}#{body.number}", [
+  sheet = _sheet(f"Merge {body.repo}#{body.number}", [
     *_pull_facts(body, pull), _fact("Method", verb),
     _fact("Result", "Merges on GitHub with your connected account. This cannot be undone."),
     _standing(facts),
   ], verb, "caution")
+  if chat_approval:
+    identity, actor = await _read(direct_merge.merge_identity, target)
+    _pin_account(sheet, identity, actor.get("login"))
+  return sheet
 
 
 def _asked_of(body) -> list[dict]:
@@ -161,9 +174,7 @@ async def _describe_status(ask: Ask, name: str, *, chat_approval=False) -> dict:
                  [*_pull_facts(body, pull), *detail, *_asked_of(body), _standing(facts)], action["title"],
                  "caution" if name in ("close", "ask-approval") else "plain")
   if chat_approval:
-    pr_facts = sheet["facts"]
-    pr_facts.append(_fact("GitHub account", target["actor_login"] or target["actor_id"]))
-    sheet["identity"] = pull_status.status_identity(target)
+    _pin_account(sheet, pull_status.status_identity(target), target["actor_login"])
   return sheet
 
 
@@ -209,7 +220,15 @@ async def _describe_post_findings(ask: Ask) -> dict:
   ], REVIEW_EVENTS["COMMENT"][0], "caution")
 
 
-async def _describe_repair(ask: Ask) -> dict:
+async def _run_account(row) -> tuple[dict, str | None]:
+  """The live connected account, which must still be the one the review run was started with."""
+  actor = await _read(reviews.read, "user")
+  if not isinstance(actor, dict) or str(actor.get("id") or "") != row.github_actor_id:
+    raise HTTPException(409, "The connected GitHub account changed since this review started.")
+  return actor, actor.get("login")
+
+
+async def _describe_repair(ask: Ask, *, chat_approval=False) -> dict:
   body = ask.body
   pr = f"{body.repo}#{body.number}"
   if body.decision == "discard":
@@ -217,14 +236,43 @@ async def _describe_repair(ask: Ask) -> dict:
       _fact("Pull request", pr), _fact("Result", "The repair is thrown away. Nothing is pushed.")],
       "Discard", "plain")
   row = routes._row(ask.db, ask.app_id, ask.scope["run_id"], ask.principal)
-  _original, _target, attempt = routes._proposed_repair(row, body)
-  return _sheet(f"Push the proposed repair to {pr}", [
+  _original, target, attempt = routes._proposed_repair(row, body)
+  extra = target["scope_extension"]
+  sheet = _sheet(f"Push the proposed repair to {pr}", [
     _fact("Pull request", pr), _fact("Pushes to", f"{attempt.get('head_repo')}, branch {attempt.get('head_ref')}"),
     _fact("Version change", f"{attempt['from_sha'][:7]} to {attempt['head_sha'][:7]}"),
     _fact("Changes", attempt.get("diff_stat") or "not available"),
     _fact("Files", ", ".join(attempt.get("files") or []) or "none"),
+    *([_fact("Test files you added to its scope", ", ".join(extra))] if extra else []),
     _fact("Result", "A new commit lands on the pull request's branch on GitHub."),
   ], "Push this fix", "caution")
+  if chat_approval:
+    _actor, login = await _run_account(row)
+    _pin_account(sheet, routes.repair_identity(row, attempt), login)
+  return sheet
+
+
+async def _describe_repair_scope(ask: Ask, *, chat_approval=False) -> dict:
+  """More test files for the next repair of a head the merge queue removed; nothing reaches GitHub."""
+  from app import contribution_review_repairs as repairs
+  body = ask.body
+  pr = f"{body.repo}#{body.number}"
+  row = routes._row(ask.db, ask.app_id, ask.scope["run_id"], ask.principal)
+  routes._repair_allowed(row)
+  files = repairs.checked_scope_extension({"repo": body.repo, "scope_extension": body.files})
+  target, _item, _prior = routes.scope_amendment_check(row, body, files)
+  sheet = _sheet(f"Let the repair of {pr} also change these test files", [
+    _fact("Pull request", pr), _fact("Version", body.head_sha[:7]),
+    _fact("Original repair scope", ", ".join(target.get("allowed_files") or []) or "none"),
+    _fact("Test files added", ", ".join(files)),
+    _fact("Why", body.reason),
+    _fact("Result", "Only the next repair of this exact version may also change these test files. "
+                    "Nothing is pushed: each push still needs your approval."),
+  ], "Allow these files", "plain")
+  if chat_approval:
+    _actor, login = await _run_account(row)
+    _pin_account(sheet, routes.scope_identity(row), login)
+  return sheet
 
 
 async def _read_pull(repo: str, number: int) -> dict:
@@ -378,8 +426,8 @@ async def _describe_follow(ask: Ask) -> dict:
 
 
 # The one list of actions a grant can cover: the owner-tap routes of
-# contribution_reviews.py (Merge, the six status changes, a verdict decision
-# and a repair decision), Post, and Follow (a first follow-up grant for a sent
+# contribution_reviews.py (Merge, the six status changes, a verdict decision,
+# a repair decision and a repair-scope amendment), Post, and Follow (a first follow-up grant for a sent
 # pull request, or another push mode for an existing one). Review start is not here: who may start a
 # publishing review is for the platform design to settle, because a start
 # approved in chat conflicts with a grant rule.
@@ -405,6 +453,7 @@ GUARDED = {
   "ask_approval": Guarded(routes.ApprovalRequest, partial(_describe_status, name="ask-approval")),
   "verdict": Guarded(routes.VerdictDecision, _describe_verdict, ("run_id",)),
   "repair": Guarded(routes.RepairDecision, _describe_repair, ("run_id",)),
+  "repair_scope": Guarded(routes.RepairScopeAmendment, _describe_repair_scope, ("run_id",)),
   "post_findings": Guarded(routes.PostFindings, _describe_post_findings, ("run_id",)),
   "respond_post": Guarded(RespondPost, _describe_respond_post),
   "follow": Guarded(publication.AutopilotToggleBody, _describe_follow, ("record_id",)),
