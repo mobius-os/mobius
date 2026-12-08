@@ -1,6 +1,7 @@
 """The meter's state machine, its one look per tick, and the owner-only routes."""
 
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -152,6 +153,22 @@ async def test_the_tick_hook_never_raises_into_the_loop_that_calls_it(monkeypatc
 
   await sleep_meter.observe_sleep_state()
 
+  assert "sleep meter look failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_look_that_hangs_is_abandoned_so_it_cannot_hold_the_sweep_it_rides_on(monkeypatch, caplog):
+  def hangs(*_args):
+    time.sleep(0.5)
+
+  monkeypatch.setattr(sleep_meter, "_meter", SleepMeter(STARTED))
+  monkeypatch.setattr(sleep_meter, "_look_and_observe", hangs)
+  monkeypatch.setattr(sleep_meter, "LOOK_TIMEOUT_SECS", 0.05)
+  started = time.monotonic()
+
+  await sleep_meter.observe_sleep_state()
+
+  assert time.monotonic() - started < 0.4
   assert "sleep meter look failed" in caplog.text
 
 

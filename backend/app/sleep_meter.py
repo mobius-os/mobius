@@ -24,6 +24,7 @@ from app.sleep_signals import LiveState, capture_live_state, collect_signals
 from app.sleep_status import (
   DUE_HORIZON,
   IDLE_BEFORE_SLEEP,
+  DueItem,
   IdleClock,
   SleepSignals,
   SleepVerdict,
@@ -36,6 +37,9 @@ log = logging.getLogger("mobius.sleep_meter")
 # never skips a tick and doubles the interval, while a faster caller is held to
 # about one look a minute.
 MIN_GAP_BETWEEN_LOOKS = timedelta(seconds=45)
+# A look that hangs (a locked database, a stuck ``crontab -l``) must not hold the
+# sweep it rides on; its thread finishes or fails on its own.
+LOOK_TIMEOUT_SECS = 20.0
 
 
 class SleepMeter:
@@ -93,7 +97,8 @@ async def observe_sleep_state() -> None:
     return
   try:
     live = capture_live_state()
-    await asyncio.to_thread(_look_and_observe, live, now)
+    async with asyncio.timeout(LOOK_TIMEOUT_SECS):
+      await asyncio.to_thread(_look_and_observe, live, now)
   except asyncio.CancelledError:
     raise
   except Exception:
@@ -164,7 +169,7 @@ def status_payload(
   }
 
 
-def _due_payload(item, now: datetime) -> dict | None:
+def _due_payload(item: DueItem | None, now: datetime) -> dict | None:
   if item is None:
     return None
   return {
