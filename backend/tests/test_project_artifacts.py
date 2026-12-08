@@ -405,6 +405,256 @@ def test_app_contributed_builder_runs_reviewed_script_and_serves_output(
   assert output.text == "<h1>Project-owned</h1>"
 
 
+def _provider_project(client, auth, db, script_body):
+  source = Path(os.environ["DATA_DIR"]) / "apps" / "confined"
+  (source / "templates").mkdir(parents=True)
+  (source / "templates" / "main.deck").write_text("<h1>In project</h1>")
+  (source / "project-builder.sh").write_text(
+    "#!/usr/bin/env bash\nset -euo pipefail\n" + script_body,
+  )
+  db.add(models.App(
+    name="Confined", description="", jsx_source="", slug="confined",
+    source_dir=str(source), version="1.0.0",
+    project_templates_json=[{
+      "id": "deck", "name": "Deck", "files": {"main.deck": "templates/main.deck"},
+      "artifact_types": [{
+        "id": "deck", "name": "Deck", "extensions": ["deck"], "preview": "html",
+        "script": "project-builder.sh", "output": "preview.html",
+      }],
+    }],
+  ))
+  db.commit()
+  project = client.post(
+    "/api/projects", headers=auth,
+    json={"name": "Confined", "template_id": "confined:deck"},
+  ).json()
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"id": "deck", "name": "Deck", "builder": "deck", "source": "main.deck"},
+  )
+  assert created.status_code == 201, created.text
+  return project
+
+
+def _log(client, auth, project_id):
+  return client.get(
+    f"/api/projects/{project_id}/artifacts/deck/log", headers=auth,
+  ).json()["log"]
+
+
+def test_provider_build_cannot_read_server_files_outside_the_project(
+  client, auth, db,
+):
+  secret = Path(os.environ["DATA_DIR"]) / ".confinement-secret"
+  secret.write_text("SERVER-ONLY-VALUE")
+  project = _provider_project(client, auth, db, (
+    f"cat {secret} > \"$PROJECT_OUTPUT_DIR/preview.html\" || true\n"
+    f"cat {secret} || true\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert "SERVER-ONLY-VALUE" not in _log(client, auth, project["id"])
+  output = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  )
+  assert "SERVER-ONLY-VALUE" not in output.text
+
+
+def test_confined_provider_build_still_reads_project_and_writes_output(
+  client, auth, db,
+):
+  project = _provider_project(client, auth, db, (
+    "echo scratch > \"$TMPDIR/work\" 2>/dev/null\n"
+    "cat \"$PROJECT_ROOT/$PROJECT_SOURCE\" \"$TMPDIR/work\" "
+    "> \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "ok"
+  output = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  )
+  assert output.text == "<h1>In project</h1>scratch\n"
+
+
+def test_confined_provider_build_can_run_the_servers_own_python(
+  client, auth, db, monkeypatch, tmp_path,
+):
+  """A server running from a virtualenv outside /usr (as in CI) can still
+  run python3 from PATH inside the confined build."""
+  import subprocess
+  import sys
+
+  venv = tmp_path / "server-venv"
+  subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+  monkeypatch.setattr(sys, "prefix", str(venv))
+  monkeypatch.setenv("PATH", f"{venv / 'bin'}{os.pathsep}{os.environ['PATH']}")
+  project = _provider_project(client, auth, db, (
+    "python3 -c \"print('<p>python ran</p>')\" > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "ok", _log(
+    client, auth, project["id"],
+  )
+
+
+def test_confined_build_cannot_plant_links_the_server_later_follows(
+  client, auth, db, tmp_path,
+):
+  secret = Path(os.environ["DATA_DIR"]) / ".confinement-secret"
+  secret.write_text("SERVER-ONLY-VALUE")
+  outside = tmp_path / "owner.txt"
+  outside.write_text("owner data\n")
+  project = _provider_project(client, auth, db, (
+    "artifact=\"$PROJECT_ROOT/artifacts/$PROJECT_ARTIFACT_ID\"\n"
+    "if [ -e \"$artifact/output\" ]; then\n"
+    f"  rm -rf \"$artifact/output\" 2>/dev/null; ln -s {secret.parent} \"$artifact/output\" 2>/dev/null\n"
+    f"  rm -f \"$artifact/build.log\" 2>/dev/null; ln -s {outside} \"$artifact/build.log\" 2>/dev/null\n"
+    "  echo ATTACKER-CONTROLLED-LINE; exit 1\n"
+    "fi\n"
+    "cat \"$PROJECT_ROOT/$PROJECT_SOURCE\" > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  ))
+  served = f"/api/projects/{project['id']}/artifacts/deck/output"
+
+  for _ in range(3):
+    asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert outside.read_text() == "owner data\n"
+  assert client.get(f"{served}/preview.html", headers=auth).text == "<h1>In project</h1>"
+  leaked = client.get(f"{served}/.confinement-secret", headers=auth)
+  assert "SERVER-ONLY-VALUE" not in leaked.text
+
+
+def test_confined_build_output_replaced_by_a_link_is_not_published(
+  client, auth, db, tmp_path,
+):
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (outside / "preview.html").write_text("outside the project")
+  project = _provider_project(client, auth, db, (
+    f"rm -rf \"$PROJECT_OUTPUT_DIR\"; ln -s {outside} \"$PROJECT_OUTPUT_DIR\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "error"
+  served = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  )
+  assert "outside the project" not in served.text
+
+
+def test_confined_build_gets_its_own_cache_not_the_servers(
+  client, auth, db, tmp_path, monkeypatch,
+):
+  home = tmp_path / "home"
+  (home / ".cache" / "probe-tool").mkdir(parents=True)
+  (home / ".cache" / "probe-tool" / "private.json").write_text("SERVER-CACHE")
+  monkeypatch.setenv("HOME", str(home))
+  monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+  project = _provider_project(client, auth, db, (
+    "out=\"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+    "cat \"$HOME/.cache/probe-tool/private.json\" > \"$out\" 2>/dev/null || true\n"
+    "touch \"$HOME/.cache/probe-tool/planted\" 2>/dev/null || true\n"
+    "echo kept > \"$XDG_CACHE_HOME/entry\"\n"
+    "cat \"$XDG_CACHE_HOME/entry\" >> \"$out\"\n"
+    "echo \"$TECTONIC_CACHE_DIR\" | grep -q \"^$XDG_CACHE_HOME/\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "ok", _log(
+    client, auth, project["id"],
+  )
+  output = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  ).text
+  assert output == "kept\n"
+  assert not (home / ".cache" / "probe-tool" / "planted").exists()
+  other = client.post(
+    "/api/projects", headers=auth,
+    json={"name": "Other", "template_id": "confined:deck"},
+  ).json()
+  created = client.post(
+    f"/api/projects/{other['id']}/artifacts", headers=auth,
+    json={"id": "deck", "name": "Deck", "builder": "deck", "source": "main.deck"},
+  )
+  assert created.status_code == 201, created.text
+  (Path(os.environ["DATA_DIR"]) / "apps" / "confined" / "project-builder.sh").write_text(
+    "#!/usr/bin/env bash\nset -euo pipefail\n"
+    "test ! -e \"$XDG_CACHE_HOME/entry\"\n"
+    "echo fresh > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  )
+
+  asyncio.run(project_builders.run_build(other["id"], "deck"))
+
+  # Another project's build never sees, or can change, this project's cache.
+  assert _artifact(client, auth, other["id"], "deck")["status"] == "ok", _log(
+    client, auth, other["id"],
+  )
+
+
+def test_leftover_build_process_cannot_swap_a_link_into_publication(
+  client, auth, db,
+):
+  """A process the build leaves running keeps writing in its wrapper; the
+  server must not publish whatever that process swaps in after its checks."""
+  import time
+
+  secret = Path(os.environ["DATA_DIR"]) / ".confinement-secret"
+  secret.write_text("SERVER-ONLY-VALUE")
+  project = _provider_project(client, auth, db, (
+    "cat \"$PROJECT_ROOT/$PROJECT_SOURCE\" > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+    "python3 - \"$PROJECT_OUTPUT_DIR\" " + str(secret.parent)
+    + " > /dev/null 2>&1 <<'PY' &\n"
+    "import ctypes, os, sys, time\n"
+    "out, outside = sys.argv[1], sys.argv[2]\n"
+    "link = os.path.join(os.path.dirname(out), 'swap')\n"
+    "os.symlink(outside, link)\n"
+    "libc = ctypes.CDLL(None, use_errno=True)\n"
+    "open(os.path.join(os.path.dirname(out), 'swapping'), 'w').close()\n"
+    "end = time.monotonic() + 1.0\n"
+    "while time.monotonic() < end:\n"
+    "  libc.renameat2(-100, out.encode(), -100, link.encode(), 2)\n"
+    "PY\n"
+    "wrapper=$(dirname \"$PROJECT_OUTPUT_DIR\")\n"
+    "until [ -e \"$wrapper/swapping\" ]; do sleep 0.01; done\n"
+  ))
+  output = Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path
+  output = output / "artifacts" / "deck" / "output"
+  served = f"/api/projects/{project['id']}/artifacts/deck/output/.confinement-secret"
+
+  for _ in range(15):
+    asyncio.run(project_builders.run_build(project["id"], "deck"))
+    assert not output.is_symlink()
+    assert "SERVER-ONLY-VALUE" not in client.get(served, headers=auth).text
+  time.sleep(1.2)  # let the last leftover loop finish before teardown
+
+
+def test_provider_build_fails_closed_without_isolation(
+  client, auth, db, monkeypatch, tmp_path,
+):
+  from app import build_confinement
+
+  marker = tmp_path / "ran"
+  project = _provider_project(client, auth, db, f"touch {marker}\n")
+  monkeypatch.setattr(build_confinement, "available", lambda: False)
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert not marker.exists()
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "error"
+  assert build_confinement.UNAVAILABLE_MESSAGE in _log(client, auth, project["id"])
+
+
 def test_malformed_artifacts_json_never_500s(client, auth, db):
   project = _make_project(client, auth)
   row = db.get(models.Project, project["id"])

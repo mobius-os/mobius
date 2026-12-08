@@ -36,7 +36,6 @@ import {
 import {
   drawerCloseWatchdogMs,
   drawerWidthFromPointerDelta,
-  isGeneratedTouchClick,
   isHorizontalDrawerSwipe,
   restoreDrawerFocus,
   shouldSuppressDrawerSwipeClick,
@@ -52,6 +51,7 @@ import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import {
   buildDrawerSections,
+  shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
 } from './drawerInformationArchitecture.js'
@@ -819,15 +819,14 @@ export default function Drawer({
   // together across renders. Horizontal movement may need to suppress one
   // compatibility click; native vertical scrolling never does.
   const drawerGestureRef = useRef(null)
-  const suppressGeneratedClickRef = useRef(false)
+  const suppressGeneratedClickRef = useRef(null)
 
   function clearClickSuppression() {
-    suppressGeneratedClickRef.current = false
+    suppressGeneratedClickRef.current = null
   }
-  // A child that pans on its own (the Apps row) asks for the same one-shot
-  // swallow of the touch click its release generates.
-  const suppressReleaseClick = useCallback(() => {
-    suppressGeneratedClickRef.current = true
+  // The Apps row shares this one-shot guard for both mouse and touch pans.
+  const suppressReleaseClick = useCallback((pointerType = 'touch') => {
+    suppressGeneratedClickRef.current = pointerType === 'mouse' ? 'mouse' : 'touch'
   }, [])
 
   function onDrawerClickCapture(e) {
@@ -837,9 +836,9 @@ export default function Drawer({
       return
     }
     if (!suppressGeneratedClickRef.current) return
-    const generatedByTouch = isGeneratedTouchClick(e)
+    const shouldSuppress = shouldSuppressReleaseClick(suppressGeneratedClickRef.current, e)
     clearClickSuppression()
-    if (!generatedByTouch) return
+    if (!shouldSuppress) return
     e.stopPropagation()
     e.preventDefault()
   }
@@ -972,7 +971,7 @@ export default function Drawer({
     // click on the row the finger lifted over. Eat it so the swipe
     // doesn't double as a row selection. A genuine tap never set
     // wasSwiping, so its click passes through untouched.
-    if (suppressGeneratedClick) suppressGeneratedClickRef.current = true
+    if (suppressGeneratedClick) suppressGeneratedClickRef.current = 'touch'
     const closeAccepted = shouldClose && onClose?.() === true
     settleDrawerSwipe(drawerRef.current, { closeAccepted })
     if (!closeAccepted) {
@@ -1912,11 +1911,6 @@ const DrawerRow = memo(function DrawerRow({
             <ChatNavIcon />
           </span>
         )}
-        {/* Status dot. Sits before the text so the user's eye
-            picks it up alongside the label rather than at the row's
-            edge (where the pin lives). aria-label exposes the state. */}
-        <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
-          recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
         <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
         {badgeLabel && (
           // The app's own unread count (see appBadge.js).
@@ -1924,6 +1918,13 @@ const DrawerRow = memo(function DrawerRow({
             {badgeLabel}
           </span>
         )}
+        {/* Status marker trails the title in a fixed-width slot, so every
+            title starts at the same edge and markers line up in one column.
+            aria-label on the marker exposes the state. */}
+        <span className="drawer__status-slot">
+          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
+            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
+        </span>
       </button>
       {projectChip && (
         // A sibling of the row button (never nested — a button inside a button is
