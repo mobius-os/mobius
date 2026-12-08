@@ -51,7 +51,7 @@
 .qcard.owner-requests .qcard__header {
   margin-bottom: 4px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: .06em;
   line-height: 1.4;
@@ -59,16 +59,16 @@
 }
 .qcard.owner-requests .qcard__text {
   margin-bottom: 2px;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 .owner-requests__context {
   margin: 2px 0 0;
   color: var(--muted);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 14px;
+  line-height: 1.5;
   white-space: pre-line;
 }
 
@@ -122,7 +122,7 @@
   background: none;
   color: var(--text);
   font-size: 15px;
-  line-height: 1.4;
+  line-height: 1.45;
 }
 .qcard.owner-requests .qcard__opt:last-child {
   border-bottom: 0;
@@ -157,7 +157,7 @@
 }
 .qcard.owner-requests .qcard__opt-tag {
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 400;
   white-space: nowrap;
 }
@@ -169,8 +169,30 @@
 .qcard.owner-requests .qcard__opt > .qcard__opt-desc {
   padding-left: 32px; /* number + gap */
   color: var(--muted);
-  font-size: 13px;
-  line-height: 1.4;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+/* Open questions read at full strength: the prompt and every choice in the
+   text colour, and what explains them (context, "Select all that apply", a
+   choice's description, the typed-answer placeholder) in a grey that leans
+   toward the text rather than the background. Only open, unanswered
+   entries: sizes above are shared with the record an answer leaves, so the
+   two still replace each other at one size, and an answered entry greys as
+   it always has. */
+.qcard.owner-requests:not(.owner-requests--record) {
+  --owner-readable-grey: color-mix(in srgb, var(--muted) 72%, var(--text));
+}
+.qcard.owner-requests:not(.owner-requests--record) .owner-requests__entry:not([data-state="sent"], [data-state="sending"]) :is(.qcard__text, .qcard__opt-label) {
+  color: var(--text);
+}
+.qcard.owner-requests:not(.owner-requests--record) .owner-requests__entry:not([data-state="sent"], [data-state="sending"]) :is(
+  .owner-requests__context, .qcard__opt-desc, .qcard__opt-tag
+) {
+  color: var(--owner-readable-grey);
+}
+.qcard.owner-requests:not(.owner-requests--record) .owner-requests__entry:not([data-state="sent"], [data-state="sending"]) .qcard__input:not([readonly])::placeholder {
+  color: var(--owner-readable-grey);
 }
 
 /* The number: a small chip in its question's shape, as radio buttons and
@@ -315,7 +337,62 @@
 .owner-requests__foot {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
   margin-top: 12px;
+}
+/* "Not now": a quiet grey text button left of Submit, never louder than it.
+   Muted questions stay exactly as they are and stop needing the owner; then
+   the foot reads "Set aside · Undo", Undo being the same button. */
+.owner-requests__mute-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.owner-requests__set-aside {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+}
+.qcard.owner-requests .owner-requests__mute {
+  position: relative;
+  flex: none;
+  min-height: 36px;
+  margin: 0;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+}
+.qcard.owner-requests .owner-requests__mute--undo {
+  padding: 0 6px;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.qcard.owner-requests .owner-requests__mute:hover:not(:disabled) {
+  background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
+  color: var(--text);
+}
+.qcard.owner-requests .owner-requests__mute:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.qcard.owner-requests .owner-requests__mute:disabled {
+  cursor: default;
+  opacity: .6;
+}
+@media (any-pointer: coarse) {
+  .qcard.owner-requests .owner-requests__mute::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
 }
 /* A partial Submit hides unanswered rows, but keeps both the card edge and
    its Submitted button in their old slots until the reply has text. */

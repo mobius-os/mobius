@@ -1070,7 +1070,8 @@ def _chat_detail_response(
   }
   response["handoff"] = project_handoff(
     owner_input=questions.owner_waiting(
-      response["pending_question_id"], bool(response["owner_requests"]), running=running,
+      response["pending_question_id"],
+      any(not entry.get("muted") for entry in response["owner_requests"]), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=response["waits"],
@@ -2246,7 +2247,8 @@ def get_chat_runtime(
   }
   response["handoff"] = project_handoff(
     owner_input=questions.owner_waiting(
-      response["pending_question_id"], bool(response["owner_requests"]), running=running,
+      response["pending_question_id"],
+      any(not entry.get("muted") for entry in response["owner_requests"]), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running, waits=response["waits"],
     helper_count=response["background_helpers"]["count"],

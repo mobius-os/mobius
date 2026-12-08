@@ -917,6 +917,20 @@ class RestartRequestPress(BaseModel):
   revision: int
 
 
+class OwnerRequestShown(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  request_id: str = Field(min_length=1, max_length=64)
+  revision: int
+
+
+class OwnerRequestsMute(BaseModel):
+  """Mute (or unmute) the open requests the owner was shown, at those revisions."""
+
+  model_config = ConfigDict(extra="forbid")
+  muted: bool
+  requests: list[OwnerRequestShown] = Field(min_length=1, max_length=20)
+
+
 class SendMessage(BaseModel):
   content: str
   # Exact physical run shown by Resume; stale recovery controls cannot start

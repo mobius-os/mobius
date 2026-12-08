@@ -1302,10 +1302,12 @@ def _listed_chat_handoffs(db, chat_ids):
     models.ChatRun.chat_id.in_(chat_ids),
     models.ChatRun.status.in_(models.CONTINUATION_RUN_STATUSES),
   ).distinct()
+  # A muted request still holds the chat's next move: the mute is the owner's
+  # attention, never the review's lifecycle.
   candidates = (
     secure_inputs.pending_chat_ids()
     | outstanding_wait_chat_ids(db) | background_helper_chat_ids(db, chat_ids)
-    | {r.chat_id for r in parked} | waiting_chat_ids(db, list(chat_ids))
+    | {r.chat_id for r in parked} | waiting_chat_ids(db, list(chat_ids), include_muted=True)
     | set(presented_deferred_goals(db, chat_ids))
     | set(presented_dependency_goals(db, chat_ids))
   ) & chat_ids

@@ -37,6 +37,9 @@ const PRESS_NOTES = {
   gone: 'This restart changed before your press reached it. Nothing was restarted.',
   forbidden: 'You can’t restart Möbius from here.',
 }
+// The mute control's one name, and what a failed press says.
+const MUTE_LABEL = 'Not now'
+const MUTE_ERROR = 'Couldn’t set these aside. Try again.'
 // The browser closed a paperclip's chooser by itself, at once
 // (ownerAnswerFiles): what it was, and what still works. A file dropped on
 // the chat goes to the message box, so only paste is offered here.
@@ -115,9 +118,14 @@ function newCid() {
  * the owner is still in an unanswered entry; `onHandoffMeasure(height)`
  * reports, at Submit, the list's content height the chat holds as its floor
  * until the reply's first text, and `null` when Submit is refused.
+ *
+ * `onMute({ muted, requests })` mutes or unmutes the open requests at the
+ * revisions shown and throws on failure: they stop (or start again) needing
+ * the owner, and nothing about them changes here. Each request says whether
+ * it is muted (`request.muted`); a new or reworded one is not.
  */
 export default function OwnerRequestsPanel({
-  chatId, requests, requestsVersion = 0, projectionSerial = 0, confirmedClosed = null, hidden = false, placementHidden = false, phase, presentation = null, holdFootprint = false, onHandoffMeasure, onSubmitAnswers, onPressRestart, onInternalNav,
+  chatId, requests, requestsVersion = 0, projectionSerial = 0, confirmedClosed = null, hidden = false, placementHidden = false, phase, presentation = null, holdFootprint = false, onHandoffMeasure, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
   onEngagedChange, onSubmitAccepted, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recordedRestarts = [],
@@ -136,6 +144,10 @@ export default function OwnerRequestsPanel({
   })
   // Why files offered to an answer were not all attached, shown until the next attach.
   const [fileNote, setFileNote] = useState('')
+  // A mute or unmute on its way: the control waits for the server's answer;
+  // one that failed says so under the foot until the next press.
+  const [muting, setMuting] = useState(false)
+  const [muteFailed, setMuteFailed] = useState(false)
   const selectionRef = useRef(null)
   const panelId = useId()
   // Before paint, so a turn's end never shows sent entries both here and in
@@ -416,6 +428,44 @@ export default function OwnerRequestsPanel({
 
   const heldHeight = submittedHeight && (local.submitting || holdFootprint) ? submittedHeight : null
 
+  const showSubmit = submit.visible && (!sentOnly || entries.some(entry => entry.state === SENT || entry.state === SENDING))
+  // Mute: the open entries shown here stop needing the owner, as one state
+  // the server keeps per request and revision. Muted only while every one is.
+  // It joins Submit's foot and never makes one: a block with nothing to
+  // submit (a secure input alone) keeps its look and its size.
+  const muteable = sentOnly || !onMute || !showSubmit ? [] : entries.filter(foldsAside)
+  const muted = muteable.length > 0 && muteable.every(entry => entry.request.muted)
+  async function toggleMute() {
+    if (muting || !muteable.length) return
+    setMuting(true)
+    setMuteFailed(false)
+    try {
+      await onMute({ muted: !muted, requests: muteable.map(entry => entry.request) })
+    } catch {
+      setMuteFailed(true)
+    } finally {
+      setMuting(false)
+    }
+  }
+  // "Not now": one name, and aria-pressed says whether it is on. Set aside,
+  // the same button reads Undo after a quiet "Set aside ·".
+  const muteControl = (
+    <span className="owner-requests__mute-group">
+      {muted && <span className="owner-requests__set-aside" aria-hidden="true">Set aside ·</span>}
+      <button type="button" className={`owner-requests__mute${muted ? ' owner-requests__mute--undo' : ''}`}
+        aria-pressed={muted} aria-label={MUTE_LABEL}
+        title={muted ? 'Set aside: these questions don’t ask for your attention. Undo to bring them back.' : 'Set these questions aside for now; they stay here to answer'}
+        disabled={muting} onClick={toggleMute}>
+        {muted ? 'Undo' : MUTE_LABEL}
+      </button>
+    </span>
+  )
+  const submitControl = showSubmit && (
+    <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitAnswers}>
+      {sentOnly ? 'Submitted' : submit.label}
+    </button>
+  )
+
   async function pressRestart(entry) {
     dispatch({ type: 'press', entry })
     try {
@@ -464,14 +514,14 @@ export default function OwnerRequestsPanel({
         ))}
       </div>
       {fileNote && !sentOnly && <div className="qcard__submit-error owner-requests__error" role="status">{fileNote}</div>}
-      {submit.visible && (!sentOnly || entries.some(entry => entry.state === SENT || entry.state === SENDING)) && (
+      {showSubmit && (
         <>
+          {/* Without Mute (a sent block) the foot is exactly its record's. */}
           <div className="owner-requests__foot">
-            <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitAnswers}>
-              {sentOnly ? 'Submitted' : submit.label}
-            </button>
+            {muteable.length > 0 ? <>{muteControl}{submitControl}</> : submitControl}
           </div>
           {local.error && <div className="qcard__submit-error owner-requests__error" role="status">{SUBMIT_ERRORS[local.error]}</div>}
+          {muteable.length > 0 && muteFailed && <div className="qcard__submit-error owner-requests__error" role="status">{MUTE_ERROR}</div>}
         </>
       )}
     </section>
