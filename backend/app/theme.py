@@ -41,8 +41,11 @@ DEFAULT_THEME = """\
 
      Palette neutralized in 2026-05: dropped the slight blue tint
      (--bg #0d0f14 → #0d0d0d, surfaces same step) so the dark
-     mode reads as a true charcoal stack rather than blue-grey. */
-  --bg: #0d0d0d;
+     mode reads as a true charcoal stack rather than blue-grey.
+     2026-11: --bg #0d0d0d → #000000, a true black page; the
+     surfaces stay one step lighter, so depth still comes from
+     lighter panels rather than shadows. */
+  --bg: #000000;
   --surface: #171717;
   --surface-2: #212121;
   --border: #2a2a2a;
@@ -54,8 +57,11 @@ DEFAULT_THEME = """\
        2026-05-27: --muted #9b9b9b → #a8a8a8 (~6.1:1 on --surface-2
          #212121, was ~5.2:1 — comfortable AA on raised surfaces
          for the small text used in section labels and provider
-         status indicators). */
-  --text: #ececec;
+         status indicators).
+       2026-12: --text #ececec → #f5f5f5 (17.8:1 → 19.3:1 on the black
+         page): reply text reads whiter without pure white's glare;
+         --muted is unchanged. */
+  --text: #f5f5f5;
   --muted: #a8a8a8;
 
   /* Accent palette. --accent is the brand mark (KEEP the purple) and
@@ -94,10 +100,16 @@ DEFAULT_THEME = """\
   --accent-fill-hover: #7053cf;
   --danger-fill: #dc2626;
   --green-fill: #047857;
+  /* A warning bar fill (no label on it). Intentionally independent of the
+     warning base colour: the same orange in both modes, so the light theme's
+     darker, text-safe warning never turns the bar brown. */
+  --warning-fill: #d8922f;
 
-  /* Typography. */
-  --font: 'Inter', 'Inter Fallback', system-ui, -apple-system, sans-serif;
-  --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', monospace;
+  /* Typography: each platform's own UI font (San Francisco on Apple, Segoe UI
+     on Windows, Roboto on Android), so one face covers every script; code keeps
+     JetBrains Mono with the platform monospace fonts behind it. */
+  --font: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', Menlo, Consolas, 'Roboto Mono', 'Liberation Mono', monospace;
 }
 """
 
@@ -124,17 +136,29 @@ def get_theme_css(data_dir: str) -> str:
   un-augmented override is still available verbatim at
   /api/storage/shared/theme.css for editors that want the source.
   """
+  source = _theme_source(data_dir)
+  return _ensure_core_vars(source) if source is not None else DEFAULT_THEME
+
+
+def _theme_source(data_dir: str) -> str | None:
+  """Saved stylesheet, or None for an absent/empty override.
+
+  Only a byte-zero BOM is a file signature. CSS whitespace is deliberately
+  narrower than Unicode whitespace: NBSP and an interior FEFF are content.
+  """
   theme_path = Path(data_dir) / "shared" / "theme.css"
   if theme_path.exists():
-    content = theme_path.read_text(encoding="utf-8").strip()
-    if content:
-      return _ensure_core_vars(content)
-  return DEFAULT_THEME
+    # A mode switch must not silently normalize CRLF/lone CR in owner CSS.
+    with open(theme_path, encoding="utf-8", newline="") as f:
+      source = f.read()
+    if source.removeprefix("\ufeff").strip(_CSS_WS):
+      return source
+  return None
 
 
 def _served_theme(owner_css: str) -> dict:
   """The `{css, bg}` the server serves for `owner_css` as theme.css."""
-  css = _ensure_core_vars(owner_css.strip())
+  css = _ensure_core_vars(owner_css)
   return {"css": css, "bg": _theme_bg(css)}
 
 
@@ -300,12 +324,208 @@ def migrate_theme_surface2_token(data_dir: str) -> bool:
   path = Path(data_dir) / "shared" / "theme.css"
   with THEME_CSS_LOCK:
     try:
-      content = path.read_text(encoding="utf-8")
+      # newline="" keeps CRLF (or lone CR) endings intact: universal-newline
+      # translation would read every one as LF and the atomic write would then
+      # change line endings the rename never meant to touch (the same contract
+      # migrate_retired_default_palette keeps).
+      with open(path, encoding="utf-8", newline="") as f:
+        content = f.read()
     except OSError:
       # Missing file (fresh install using DEFAULT_THEME) or unreadable — nothing
       # to migrate. Never a hard failure: the served theme is already canonical.
       return False
     migrated = _LEGACY_SURFACE2_RE.sub("--surface-2", content)
+    if migrated == content:
+      return False
+    _write_theme_css(data_dir, migrated)
+    return True
+
+
+# Shipped default colours that later defaults replaced. A toggle or save writes
+# the actual colours into theme.css, so an install that ever switched mode
+# keeps these values instead of following the new defaults. Each entry is the
+# complete identifying set (an owner who changed any of them chose their own
+# palette) and the values it moves to.
+_RETIRED_PAGE_PALETTES = (
+  # 2026-11: a true black dark page.
+  ({"--bg": "#0d0d0d", "--surface": "#171717", "--surface-2": "#212121"},
+   {"--bg": "#000000"}),
+  # 2026-11: a white light page with faint warm-grey cards.
+  ({"--bg": "#f0eeeb", "--surface": "#ffffff", "--surface-2": "#e8e6e2"},
+   {"--bg": "#ffffff", "--surface": "#f6f5f3"}),
+  # 2026-12: brighten saved default dark text, but leave custom page palettes
+  # alone. Earlier page migrations run first, so their old dark page matches.
+  ({"--bg": "#000000", "--surface": "#171717", "--surface-2": "#212121",
+    "--text": "#ececec"}, {"--text": "#f5f5f5"}),
+)
+
+
+_HEX_VALUE_RE = re.compile(r"#[0-9a-fA-F]{3,8}")
+
+
+def _hex_value_span(css: str, node: "_CssNode") -> tuple[int, int] | None:
+  """The source span of declaration `node`'s hex colour value, when the value
+  is one whole hex literal and nothing else. Read from the lexer mask so a
+  colon, `#` or hex sequence inside a comment, string or url() is never
+  matched, and found even when the declaration is the rule's last and carries
+  no trailing `;`.
+
+  Returns None unless the entire value -- the text between the `:` and the
+  declaration's terminator, with surrounding whitespace dropped -- is a single
+  hex token. A value a comment or whitespace splits (`#0d0/* */d0d`) is NOT
+  joined into one colour and part-rewritten: it is ambiguous, so the span is
+  withheld and the file is left byte-for-byte alone."""
+  _text, mask, _ok = _lex_theme_css(css[node.start:node.end])
+  colon = mask.find(":")
+  if colon < 0:
+    return None
+  value = mask[colon + 1:]
+  # The only literal `;` left in the mask is the terminator -- a `;` in a
+  # string or url() is neutralised and one in a comment is blanked -- but a
+  # rule's last declaration may end at the `}` with no `;` at all.
+  semi = value.rfind(";")
+  core = value if semi < 0 else value[:semi]
+  token = core.strip(_CSS_WS)
+  if not _HEX_VALUE_RE.fullmatch(token):
+    return None
+  lead = len(core) - len(core.lstrip(_CSS_WS))
+  start = node.start + colon + 1 + lead
+  return start, start + len(token)
+
+
+def _head_is_escaped_custom(head: str) -> bool:
+  """True when a declaration's NAME -- everything before its `:` separator --
+  carries a CSS escape.
+
+  An escape can spell a custom property name without the parser's plain-name
+  regex ever recognising it, and NOT only via `--b\\67`: the two leading
+  hyphens can themselves be escaped (`\\2d-bg`, `-\\2d bg` both mean `--bg`),
+  so the name need not literally start with `--`. Rather than decode the
+  escape -- which would be an incomplete CSS parser -- any escape in the name
+  is taken as "this could be another spelling of a retired base", so the
+  uniqueness counts cannot be trusted.
+
+  Only the name is inspected. The first `:` ends it; a head with no `:` is not
+  a declaration (an `@import`/`@charset` statement), and an escape in the
+  value or a comment is never scanned.
+
+  The head is checked whatever node shape the parser gave it: an escaped name
+  whose value starts with `{` (`--te\\78 t: {a}`) does not match the plain-name
+  value-brace regex, so the parser reads it as a RULE whose prelude is that
+  escaped `name:`. The ambiguity is the same -- the head is still a backslash
+  spelling of a custom property -- so a selector carrying a backslash before
+  its colon is conservatively treated as ambiguous too, rather than decoded."""
+  colon = head.find(":")
+  return colon >= 0 and "\\" in head[:colon]
+
+
+def _has_escaped_custom_name(nodes: "list[_CssNode]") -> bool:
+  """True when any node's head -- at any depth, a declaration OR a rule's
+  prelude -- carries an escape before its `:`. Decoding the escape to learn
+  which property it spells would be a CSS parser; instead the migration treats
+  the whole file as ambiguous -- an escaped `\\2d-bg`, `-\\2d bg` or `--b\\67`
+  could be a second declaration of a `--bg` the counts show as unique -- and
+  leaves it byte-for-byte alone.
+
+  Every node's head is inspected, not only leaf declarations': an escaped name
+  with a `{`-value (`--te\\78 t: {owner:yes}`) is parsed as a rule, so a
+  leaf-only walk would miss that second spelling of a retired base."""
+  pending = [nodes]
+  while pending:
+    for node in pending.pop():
+      if _head_is_escaped_custom(node.head):
+        return True
+      if node.body is not None:
+        pending.append(node.body)
+  return False
+
+
+def _apply_retired_palette(css: str, retired: dict[str, str], current: dict[str, str]) -> str:
+  """`css` with one retired default page palette moved to the current colours,
+  or `css` unchanged when the set is not a genuine default.
+
+  The set is migrated only when the existing parser confirms every colour in
+  it is a genuine shipped default: declared exactly once in the whole file,
+  all in the SAME plain top-level `:root` rule, and each equal to the retired
+  value. A colour declared in another rule (`.badge { --text: ... }`), inside
+  a string or `content:` value, split across two `:root` rules, or declared a
+  second time means the owner made that palette their own (or the match is
+  ambiguous), so the file is left byte-for-byte alone. CSS the parser cannot
+  follow is left alone too, as is a file that declares any custom property
+  with an escaped name (`--b\\67`), whose counts cannot be trusted. Each value
+  must be one whole hex literal token: a value a comment or whitespace splits
+  is ambiguous and skipped. Only the matched declarations' value bytes are
+  rewritten; every other byte is preserved.
+  """
+  nodes, exact = _parse_css(css)
+  if not exact or _has_escaped_custom_name(nodes):
+    return css
+  counts: dict[str, int] = {}
+  for name, _value, _node in _all_custom_declarations(nodes):
+    counts[name] = counts.get(name, 0) + 1
+  # Each retired name's single declaration found inside a plain :root rule.
+  in_root: dict[str, tuple[_CssNode, _CssNode]] = {}
+  for node in nodes:
+    if _is_root_rule(node):
+      for name, _value, decl_node in _custom_declarations(node.body):
+        if name in retired:
+          in_root.setdefault(name, (node, decl_node))
+  spans: dict[str, tuple[int, int]] = {}
+  rule_ids: set[int] = set()
+  for name, expected in retired.items():
+    occurrence = in_root.get(name)
+    decl = _declaration(occurrence[1]) if occurrence else None
+    span = _hex_value_span(css, occurrence[1]) if occurrence else None
+    if (counts.get(name, 0) != 1 or occurrence is None or decl is None
+        or span is None
+        or _normalized_color(decl[1]) != _normalized_color(expected)):
+      return css
+    spans[name] = span
+    rule_ids.add(id(occurrence[0]))
+  if len(rule_ids) != 1:
+    return css  # the defaults must live together in one plain :root rule
+  edits = sorted((spans[name][0], spans[name][1], value)
+                 for name, value in current.items())
+  out, prev = [], 0
+  for start, end, value in edits:
+    out.append(css[prev:start])
+    out.append(value)
+    prev = end
+  out.append(css[prev:])
+  return "".join(out)
+
+
+def migrate_retired_default_palette(data_dir: str) -> bool:
+  """Move a saved theme.css that still carries retired default colours to the
+  current ones, once and in place.
+
+  Each retired set is checked on its own (page palette, including text for the
+  dark text update) with the CSS parser (`_apply_retired_palette`): a set is
+  rewritten only when every colour in it is a genuine default -- declared once
+  in the whole file, together in the same plain top-level `:root` rule, and
+  equal to the retired value. A declaration in another rule, a string or
+  `content:` value, or a second declaration means the owner chose that colour,
+  and it is left alone. Every matching set moves in the same pass (later sets
+  see earlier rewrites, so the dark-text set matches after the page set moves
+  --bg), so one boot is enough. An owner who deliberately re-enters a complete
+  retired set would see it moved again on the next boot, which is accepted as
+  vanishingly rare. Like `migrate_theme_surface2_token`, it snapshots the prior
+  file before one atomic write, preserves every other byte, and returns True
+  only when it changed the file.
+  """
+  path = Path(data_dir) / "shared" / "theme.css"
+  with THEME_CSS_LOCK:
+    try:
+      # newline="" keeps CRLF (or lone CR) line endings intact: universal
+      # newline translation would rewrite every one to LF and the atomic
+      # write would then change bytes the owner never touched.
+      with open(path, encoding="utf-8", newline="") as f:
+        content = f.read()
+    except OSError:
+      return False
+    migrated = content
+    for retired, current in _RETIRED_PAGE_PALETTES:
+      migrated = _apply_retired_palette(migrated, retired, current)
     if migrated == content:
       return False
     _write_theme_css(data_dir, migrated)
@@ -355,8 +575,8 @@ def reset_theme_override(data_dir: str) -> dict:
 # --accent-hover, the fills and --font/--mono are mode-agnostic, so they
 # stay sourced from DEFAULT_THEME for both modes.
 _LIGHT_DEFAULTS = {
-  "--bg": "#f0eeeb",
-  "--surface": "#ffffff",
+  "--bg": "#ffffff",
+  "--surface": "#f6f5f3",
   "--surface-2": "#e8e6e2",
   "--border": "#d4d1cc",
   "--border-light": "#e2dfdb",
@@ -452,7 +672,9 @@ def _contrasting_accent_fg(accent: str | None) -> str | None:
 # --accent, --danger and --green serve as dots, borders and washes, where
 # 3:1 is enough, but small text on a surface and labels on a button fill
 # need 4.5:1.  Each base therefore has a text role and (except --warning,
-# which is itself text-safe) a fill role.  The shipped values live in
+# which is itself text-safe) a derived fill role.  --warning-fill is a fixed
+# default instead, not derived from --warning (see DEFAULT_THEME).  The
+# shipped values live in
 # DEFAULT_THEME / _LIGHT_DEFAULTS; `theme_role_vars` fills in roles a theme
 # omitted, deriving them from the theme's own base when it is custom.
 # The case tables backend/tests/theme_role_cases.json (flat declarations) and
@@ -647,7 +869,129 @@ def theme_role_vars(
 _DECLARATION_RE = re.compile(r"(--[\w-]+|-?[A-Za-z_][\w-]*)[ \t\n\r\f]*:(.*)", re.S)
 _CUSTOM_VALUE_HEAD_RE = re.compile(r"--[\w-]+[ \t\n\r\f]*:")
 _IMPORTANT_RE = re.compile(r"![ \t\n\r\f]*important$", re.I)
-_URL_OPEN_RE = re.compile(r"url\(\s*(?=[^\s\"'])", re.I)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_ident_byte(c: str) -> bool:
+  """True for a CSS identifier code point: an ASCII letter or digit, `_`, `-`,
+  or any non-ASCII character. A digit cannot START an identifier, but it can
+  continue one, and recognising it here only ever extends a token the lexer is
+  already reading, so it never mis-splits one."""
+  return ("a" <= c <= "z" or "A" <= c <= "Z" or "0" <= c <= "9"
+          or c in "_-" or ord(c) >= 0x80)
+
+
+def _consume_escape(css: str, i: int, n: int) -> tuple[int, str] | None:
+  """`css[i]` is a backslash. Returns (end, decoded char) of the CSS escape it
+  begins, or None when it is not a valid escape (a trailing backslash, or a
+  backslash before LF, CR or form feed). A hex escape is 1-6 hex digits with ONE optional
+  trailing whitespace consumed (a CRLF counts as that one); any other
+  non-newline character is an identity escape of itself. The decoded character
+  is only ever compared case-insensitively to `url`, so an out-of-range or
+  surrogate code point collapses to U+FFFD rather than raising."""
+  if i + 1 >= n or css[i + 1] in "\n\r\f":
+    return None
+  nxt = css[i + 1]
+  if nxt in _HEX_DIGITS:
+    k = i + 1
+    while k < n and k - (i + 1) < 6 and css[k] in _HEX_DIGITS:
+      k += 1
+    j = k
+    if j < n:
+      if css[j] == "\r" and j + 1 < n and css[j + 1] == "\n":
+        j += 2
+      elif css[j] in _CSS_WS:
+        j += 1
+    cp = int(css[i + 1:k], 16)
+    valid = 0 < cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF
+    return j, (chr(cp) if valid else "�")
+  return i + 2, nxt
+
+
+def _consume_ident(css: str, i: int, n: int) -> tuple[int, str] | None:
+  """Consume the CSS identifier (ident code points and escapes) at `css[i]`,
+  returning (end, decoded identifier) or None when none begins there. Decoding
+  the escapes is what lets `url` be recognised by its WHOLE name regardless of
+  spelling -- `\\75 rl`, `--asset\\2d url` -- at the point CSS itself decides a
+  token's identity, instead of matching the literal bytes `url`."""
+  j = i
+  decoded: list[str] = []
+  while j < n:
+    c = css[j]
+    if c == "\\":
+      esc = _consume_escape(css, j, n)
+      if esc is None:
+        break
+      j, char = esc
+      decoded.append(char)
+    elif _is_ident_byte(c):
+      decoded.append(c)
+      j += 1
+    else:
+      break
+  return (j, "".join(decoded)) if j > i else None
+
+
+def _emit_ident(text: list[str], mask: list[str], css: str, i: int, end: int) -> None:
+  """Append the identifier `css[i:end]` to the lexer streams: its bytes verbatim
+  in the text, and in the mask with every escape sequence neutralised to `x`.
+  An escape can spell a structural byte (`\\7b` is `{`, `\\28` is `(`), so its
+  raw bytes must never read as structure."""
+  j = i
+  while j < end:
+    if css[j] == "\\":
+      esc = _consume_escape(css, j, end)
+      stop = esc[0] if esc else j + 1
+      text.append(css[j:stop])
+      mask.append("x" * (stop - j))
+      j = stop
+    else:
+      text.append(css[j])
+      mask.append(css[j])
+      j += 1
+
+
+def _is_url_non_printable(c: str) -> bool:
+  """A non-printable code point the CSS url-token grammar forbids unquoted
+  (U+0000-0008, U+000B, U+000E-001F, U+007F); its presence makes a bad-url."""
+  o = ord(c)
+  return o <= 0x08 or o == 0x0B or 0x0E <= o <= 0x1F or o == 0x7F
+
+
+def _scan_unquoted_url(css: str, i: int, n: int) -> tuple[int, bool]:
+  """Scan the contents of an UNQUOTED url() from `i` (the first byte after the
+  `(` and its optional leading whitespace). Returns (end, ok): `end` is the
+  index of the closing `)` (or `n` when unclosed), and `ok` is False for a
+  CSS bad-url -- one left unclosed, or whose contents hold a `"`, `'`, `(`,
+  interior whitespace followed by more content, an invalid escape, or a
+  non-printable byte. A bad-url is still consumed to its `)` so the brace
+  balance is unchanged, but `ok` tells the parser the file is malformed, so
+  the migration and toggle leave it alone rather than rewrite broken input."""
+  j = i
+  ok = True
+  while j < n and css[j] != ")":
+    c = css[j]
+    if c == "\\":
+      esc = _consume_escape(css, j, n)
+      if esc is None:  # a `\` before a newline/EOF is not a valid escape
+        ok = False
+        j += 1
+      else:
+        j = esc[0]
+    elif c in "\"'(":
+      ok = False
+      j += 1
+    elif c in _CSS_WS:
+      while j < n and css[j] in _CSS_WS:
+        j += 1
+      if j < n and css[j] != ")":  # whitespace is only allowed as trailing
+        ok = False
+    elif _is_url_non_printable(c):
+      ok = False
+      j += 1
+    else:
+      j += 1
+  return (n, False) if j >= n else (j, ok)
 
 
 def _lex_theme_css(css: str) -> tuple[str, str, bool]:
@@ -662,18 +1006,14 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
   i, n = 0, len(css)
   while i < n:
     ch = css[i]
-    url = _URL_OPEN_RE.match(css, i) if ch in "uU" else None
-    if url:
-      # An unquoted url() ends at its first UNESCAPED `)`: `url(a\);b)` is one
-      # token, so its `;` must never read as structure.
-      j = url.end()
-      while j < n and css[j] != ")":
-        j += 2 if css[j] == "\\" else 1
-      if j >= n:
-        ok, j = False, n
-      text.append(css[i:j])
-      mask.append(css[i:url.end()] + "x" * (j - url.end()))
-      i = j
+    if i == 0 and ch == "\ufeff":
+      # CSS treats only a file-leading UTF-8 BOM as a signature. Mask it as
+      # one space, not by slicing it away: node spans must still index the
+      # original source for byte-exact value edits. Interior FEFF is not a
+      # signature and must remain part of the parsed selector/value.
+      text.append(" ")
+      mask.append(" ")
+      i += 1
     elif ch == "/" and css[i + 1:i + 2] == "*":
       j = css.find("*/", i + 2)
       if j < 0:
@@ -691,17 +1031,22 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
       while i < n:
         c = css[i]
         if c == "\\":
-          pair = css[i:i + 2]
-          text.append(pair)
-          mask.append("x" * len(pair))
-          i += len(pair)
+          # A string's escaped newline is a continuation. CSS treats CRLF as
+          # one newline, so consume both bytes; leaving its LF behind would
+          # incorrectly mark this otherwise valid string as unterminated.
+          end = min(i + 2, n)
+          if css[i + 1:i + 2] == "\r" and css[i + 2:i + 3] == "\n":
+            end += 1
+          text.append(css[i:end])
+          mask.append("x" * (end - i))
+          i = end
         elif c == ch:
           text.append(c)
           mask.append(c)
           i += 1
           closed = True
           break
-        elif c == "\n":
+        elif c in "\n\r\f":
           break
         else:
           text.append(c)
@@ -709,11 +1054,62 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
           i += 1
       if not closed:
         ok = False
-    elif ch == "\\":
-      pair = css[i:i + 2]
-      text.append(pair)
-      mask.append("x" * len(pair))
-      i += len(pair)
+    elif ch in "#@":
+      # A hash-token (`#name`) or at-keyword (`@name`) consumes its trailing
+      # identifier, so a `url` spelled inside it (`#url(`, `@url(`) belongs to
+      # THAT token and the following `(` is an ordinary block, never a url()
+      # token. `@import url(...)` is unaffected: the at-keyword ends at the
+      # whitespace, so the later standalone `url(` is still a url() token.
+      text.append(ch)
+      mask.append(ch)
+      i += 1
+      consumed = _consume_ident(css, i, n)
+      if consumed is not None:
+        _emit_ident(text, mask, css, i, consumed[0])
+        i = consumed[0]
+    elif _is_ident_byte(ch) or ch == "\\":
+      # Consume a whole identifier (with escapes) and decide its identity the
+      # way CSS does: a url() token begins only when the DECODED name is `url`
+      # and `(` follows, so `--asset-url(`, `--asset\2d url(` and `\75 rl(` are
+      # resolved by their full name, not the literal bytes `url`.
+      consumed = _consume_ident(css, i, n)
+      if consumed is None:
+        # A lone backslash that begins no valid escape (trailing, or before a
+        # newline): neutralise just it, so a following byte still reads normally.
+        text.append(ch)
+        mask.append("x")
+        i += 1
+        continue
+      end, name = consumed
+      if name.lower() == "url" and end < n and css[end] == "(":
+        # Skip the optional whitespace CSS allows after `url(`; it stays literal
+        # in the mask as part of the token's structural `(`.
+        k = end + 1
+        while k < n and css[k] in _CSS_WS:
+          k += 1
+        if k >= n or css[k] in "\"'":
+          # A quoted `url("...")` is an ordinary function whose string the next
+          # pass neutralises; emit the name and `(` and let it run.
+          _emit_ident(text, mask, css, i, end)
+          text.append("(")
+          mask.append("(")
+          i = end + 1
+        else:
+          # An unquoted url() ends at its first `)`: its `;`/`]` must never
+          # read as structure. `_scan_unquoted_url` also reports a CSS bad-url
+          # (an unclosed url, or one holding `"`, `'`, `(`, interior
+          # whitespace or a non-printable byte), so malformed input makes the
+          # parse inexact and the migration/toggle leave it alone.
+          j, url_ok = _scan_unquoted_url(css, k, n)
+          if not url_ok:
+            ok = False
+          _emit_ident(text, mask, css, i, end)
+          text.append(css[end:j])
+          mask.append(css[end:k] + "x" * (j - k))
+          i = j
+      else:
+        _emit_ident(text, mask, css, i, end)
+        i = end
     else:
       text.append(ch)
       mask.append(ch)
@@ -743,12 +1139,24 @@ def _parse_css(css: str) -> tuple[list["_CssNode"], bool]:
   is dropped, a stray `}` ends a node of its own), which only the
   leading-statement reader relies on.  Text after the last `;` or `}` at a
   level is not a node.  A `{}` block in a custom property's value
-  (`--x: {a: b};`) belongs to that declaration, not a nested rule."""
+  (`--x: {a: b};`) belongs to that declaration, not a nested rule.  A `;`,
+  `{`, `}`, `)` or `]` inside a value's `()`, `[]` or `{}` -- a function,
+  attribute or block value such as `--x: color-mix(in srgb, red; blue)` or
+  `--x: fn({a; b})` -- is part of that value, never a declaration terminator
+  or nested rule.  All three bracket kinds are tracked on ONE matched stack
+  (ordinary stylesheet rule braces stay structural), so a `{` opened inside
+  `()` must close before that `)`: a closer that does not match the innermost
+  opener, a stray closer, or any bracket left open makes the parse inexact
+  (like an unclosed brace), so ambiguous input is skipped, not part-rewritten."""
   text, mask, ok = _lex_theme_css(css)
   levels: list[list[_CssNode]] = [[]]
   opened: list[tuple[str, int]] = []
   segment = 0
-  value_depth = 0  # brace depth inside a custom property's value
+  # Expected closers for the value delimiters currently open -- (), [] and a
+  # `{}` block in a custom property's value -- as one stack, so the kinds
+  # cannot desync (a `)` cannot close while a `{` is still open inside it).
+  value: list[str] = []
+  _closer = {"(": ")", "[": "]", "{": "}"}
 
   def head_at(end: int) -> tuple[str, int]:
     raw = text[segment:end]
@@ -756,11 +1164,23 @@ def _parse_css(css: str) -> tuple[list["_CssNode"], bool]:
     return head, segment + len(raw) - len(raw.lstrip(_CSS_WS))
 
   for i, ch in enumerate(mask):
-    if value_depth:
-      value_depth += {"{": 1, "}": -1}.get(ch, 0)
+    if value:
+      if ch in "([{":
+        value.append(_closer[ch])
+      elif ch in ")]}":
+        if ch == value[-1]:
+          value.pop()
+        else:
+          ok = False  # mismatched closer: keep suppressing, but refuse the file
+      continue
+    if ch in "([":
+      value.append(_closer[ch])
+      continue
+    if ch in ")]":
+      ok = False  # stray closer with no matching opener
       continue
     if ch == "{" and _CUSTOM_VALUE_HEAD_RE.match(head_at(i)[0]):
-      value_depth = 1
+      value.append("}")
       continue
     if ch == "{":
       opened.append(head_at(i))
@@ -785,7 +1205,7 @@ def _parse_css(css: str) -> tuple[list["_CssNode"], bool]:
     else:
       continue
     segment = i + 1
-  return levels[0], ok and not opened and not value_depth
+  return levels[0], ok and not opened and not value
 
 
 def _declaration(node: "_CssNode") -> tuple[str, str] | None:
@@ -798,6 +1218,18 @@ def _custom_declarations(nodes: "list[_CssNode]") -> "list[tuple[str, str, _CssN
   """(name, value, node) of each custom property among `nodes`, in order."""
   return [(*decl, node) for node in nodes
           if (decl := _declaration(node)) and decl[0].startswith("--")]
+
+
+def _all_custom_declarations(nodes: "list[_CssNode]") -> "list[tuple[str, str, _CssNode]]":
+  """(name, value, node) of every custom property among `nodes` at any depth
+  (walked without recursion, so no nesting depth can overflow the stack)."""
+  out: list[tuple[str, str, _CssNode]] = []
+  pending = [nodes]
+  while pending:
+    level = pending.pop()
+    out += _custom_declarations(level)
+    pending += [node.body for node in level if node.body is not None]
+  return out
 
 
 def _winners(declarations: "list[tuple[str, str, _CssNode]]") -> dict[str, int]:
@@ -837,7 +1269,9 @@ def _scan_theme_css(css: str) -> tuple[dict[str, str], set[str]] | None:
   or nesting level, whose value at the root this scanner does not resolve.
   A generated block is ignored.
   """
-  nodes, exact = _parse_css(_GENERATED_BLOCK_RE.sub("", css or ""))
+  # A generated prefix is removed for ownership, but still occupies a CSS
+  # boundary: an FEFF following it must not become a byte-zero signature.
+  nodes, exact = _parse_css(_GENERATED_BLOCK_RE.sub(" ", css or ""))
   return _scan_nodes(nodes) if exact else None
 
 
@@ -869,7 +1303,7 @@ def _first_hex_anywhere(css: str, name: str) -> str | None:
   `css` -- any rule, condition, layer or nesting -- outside comments,
   strings and url(), or None.  The fallback for a value the plain-:root
   scan cannot resolve; it reads even CSS the scanner cannot follow."""
-  _text, mask, _ok = _lex_theme_css(_GENERATED_BLOCK_RE.sub("", css or ""))
+  _text, mask, _ok = _lex_theme_css(_GENERATED_BLOCK_RE.sub(" ", css or ""))
   m = re.search(r"(?<![A-Za-z0-9_-])" + re.escape(name)
                 + r"[ \t\n\r\f]*:[ \t\n\r\f]*(#[0-9a-fA-F]{3,8})(?![0-9A-Za-z_-])", mask)
   return m.group(1) if m else None
@@ -950,8 +1384,17 @@ def _ensure_core_vars(css: str) -> str:
   `bg` metadata matches a background set outside a plain :root -- it is a
   pre-paint hint only; the appliers read the background from the cascade.
   """
-  owner = _GENERATED_BLOCK_RE.sub("", css)
-  defaults = theme_defaults_for_css(owner)
+  # This is the boundary between saved stylesheet bytes and the Unicode CSS
+  # inserted into a <style> element. A disk signature is never CSS content;
+  # only the byte-zero FEFF is omitted, never an interior one.
+  # Derive roles from the untrimmed source: stripping a genuine signature
+  # before scanning would turn a second (interior) FEFF into a signature too.
+  defaults = theme_defaults_for_css(_GENERATED_BLOCK_RE.sub(" ", css))
+  owner = _GENERATED_BLOCK_RE.sub("", css.removeprefix("\ufeff"))
+  if owner.startswith("\ufeff"):
+    # Removing a disk signature or a generated prefix must not reinterpret
+    # the next (interior) FEFF as another signature while finding statements.
+    owner = " " + owner
   lines = "\n".join(f"  {name}: {defaults[name]};" for name in sorted(defaults))
   block = (f"/* {INJECTED_DEFAULTS_MARKER} */\n@layer {DEFAULTS_LAYER} {{\n"
            f":where(:root) {{\n{lines}\n}}\n}}\n")
@@ -973,7 +1416,7 @@ def _theme_bg(effective_css: str) -> str:
   if bg:
     return bg
   m = re.search(r"--bg:\s*(#[0-9a-fA-F]{3,8})", effective_css)
-  return m.group(1) if m else "#0d0d0d"
+  return m.group(1) if m else "#000000"
 
 
 # =============================================================
@@ -1033,7 +1476,16 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
   them; the generated block paints them, so a later base edit re-derives
   the roles.
   """
-  owner = _GENERATED_BLOCK_RE.sub("", css)
+  # A UTF-8 signature belongs to the saved file, not to its first selector.
+  # Keep it outside the rewrite: with no plain :root the rewrite inserts a
+  # new rule first, and moving the signature to the old first rule would make
+  # it an interior FEFF (and leave the new file without a signature).
+  signature = "\ufeff" if css.startswith("\ufeff") else ""
+  owner = _GENERATED_BLOCK_RE.sub("", css[len(signature):])
+  if owner.startswith("\ufeff"):
+    # A second FEFF after a disk signature, or one exposed by removing a
+    # generated prefix, is stylesheet content in this now-unsigned string.
+    owner = " " + owner
   nodes, exact = _parse_css(owner)
   if not exact:
     raise UnreadableThemeCss(
@@ -1048,9 +1500,10 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
   # The rule is rebuilt where it stood, so the rules around it keep their
   # order of precedence; with none, the new one goes first.
   if rule:
-    before, after = owner[prelude_end:rule.start].strip(), owner[rule.end:].strip()
+    before, after = (owner[prelude_end:rule.start].strip(_CSS_WS),
+                     owner[rule.end:].strip(_CSS_WS))
   else:
-    before, after = "", owner[prelude_end:].strip()
+    before, after = "", owner[prelude_end:].strip(_CSS_WS)
   body = rule.body if rule else []
   custom = _custom_declarations(body)
   winners = _winners(custom)
@@ -1089,8 +1542,13 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
     source = owner[node.start:node.end].rstrip(_CSS_WS)
     lines.append(f"  {source}" + ("" if node.body is not None or source.endswith(";") else ";"))
   rebuilt = f":root {{\n  /* Colors - {new_mode} theme */\n" + "\n".join(lines) + "\n}"
-  prelude = owner[:prelude_end].strip()
-  return "\n\n".join(part for part in (prelude, before, rebuilt, after) if part) + "\n"
+  prelude = owner[:prelude_end].strip(_CSS_WS)
+  rewritten = "\n\n".join(part for part in (prelude, before, rebuilt, after) if part) + "\n"
+  if rewritten.startswith("\ufeff"):
+    # `before.strip(_CSS_WS)` may discard the whitespace that made this FEFF
+    # an interior selector character. Never encode it at byte zero as a BOM.
+    rewritten = " " + rewritten
+  return signature + rewritten
 
 
 def _other_mode(mode: str) -> str:
@@ -1114,7 +1572,7 @@ def theme_with_toggle(data_dir: str) -> dict:
   bundle = load_effective_theme(data_dir)
   data = theme_data(data_dir, bundle)
   try:
-    css, bg, mode = _toggle_preview(bundle.css, bundle.mode)
+    css, bg, mode = _toggle_preview(bundle.source, bundle.mode)
   except UnreadableThemeCss:
     return data  # the switch will refuse with its reason
   except Exception:
@@ -1134,7 +1592,11 @@ def set_theme_mode(data_dir: str, mode: str) -> bool:
     old_mode = get_theme_mode(data_dir)
     if mode == old_mode:
       return False
-    _write_theme_css(data_dir, toggled_theme_css(get_theme_css(data_dir), old_mode, mode))
+    # Toggle from the saved source, not the served Unicode string: the latter
+    # deliberately omits a leading UTF-8 signature and must not erase it on
+    # the next disk write. The toggle itself ignores any generated block.
+    _write_theme_css(data_dir, toggled_theme_css(_theme_source(data_dir) or DEFAULT_THEME,
+                                               old_mode, mode))
     atomic_write(Path(data_dir) / "shared" / "theme-mode", json.dumps(mode))
     return True
 
@@ -1172,6 +1634,7 @@ class EffectiveTheme(NamedTuple):
   bg: str
   mode: str
   rev: str
+  source: str = DEFAULT_THEME
 
 
 # mtime+size-keyed memo for load_effective_theme. Keyed on the
@@ -1219,14 +1682,16 @@ def load_effective_theme(data_dir: str) -> EffectiveTheme:
   if cached is not None and cached[0] == key:
     return cached[1]
 
-  css = get_theme_css(data_dir)
+  saved_source = _theme_source(data_dir)
+  source = saved_source if saved_source is not None else DEFAULT_THEME
+  css = _ensure_core_vars(saved_source) if saved_source is not None else DEFAULT_THEME
   bg = _theme_bg(css)
   mode = get_theme_mode(data_dir)
   rev = (
     hashlib.sha256(frame_path.read_bytes()).hexdigest()[:16]
     if frame_path else ""
   )
-  bundle = EffectiveTheme(css=css, bg=bg, mode=mode, rev=rev)
+  bundle = EffectiveTheme(css=css, bg=bg, mode=mode, rev=rev, source=source)
   _EFFECTIVE_THEME_MEMO[data_dir] = (key, bundle)
   return bundle
 

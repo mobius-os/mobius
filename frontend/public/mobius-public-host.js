@@ -405,7 +405,7 @@ function httpError(response) {
 	error.status = response.status;
 	return error;
 }
-const encodePath = (path) => String(path ?? "").split("/").map(encodeURIComponent).join("/");
+const encodePath = (path) => String(path ?? "").replace(/[#?]/g, encodeURIComponent);
 async function handleStorageRpc(message) {
 	const requestId = message.requestId;
 	if (!requestId) return;
@@ -450,19 +450,35 @@ async function handleStorageRpc(message) {
 				version: response.headers.get("ETag")
 			});
 		}
-		if (method === "list") {
+		if (method === "list" || method === "listWithStatus") {
 			const options = args[1] || {};
 			const entries = [];
 			let cursor = null;
-			do {
-				const url = "/api/public-storage?limit=500&prefix=" + encodeURIComponent(args[0] || "") + (options.includeContent ? "&include_content=true" : "") + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
-				const response = await fetch(url, { headers: authHeaders });
-				if (!response.ok) throw httpError(response);
-				const data = await response.json();
-				if (Array.isArray(data.entries)) entries.push(...data.entries);
-				cursor = data.next_cursor || null;
-			} while (cursor);
-			return ok(entries);
+			try {
+				do {
+					const url = "/api/public-storage?limit=500&prefix=" + encodeURIComponent(args[0] || "") + (options.includeContent ? "&include_content=true" : "") + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+					const response = await fetch(url, { headers: authHeaders });
+					if (!response.ok) throw httpError(response);
+					const data = await response.json();
+					if (Array.isArray(data.entries)) entries.push(...data.entries);
+					cursor = data.next_cursor || null;
+				} while (cursor);
+			} catch (error) {
+				if (method === "list") throw error;
+				return ok({
+					entries,
+					complete: false,
+					source: "derived",
+					updatedAt: null
+				});
+			}
+			if (method === "list") return ok(entries);
+			return ok({
+				entries,
+				complete: true,
+				source: "server",
+				updatedAt: Date.now()
+			});
 		}
 		if (method === "durableWrite") {
 			const [path, data, options = {}] = args;

@@ -21,6 +21,9 @@ when both match.
 
     METHOD /use/<key>/<host>/<path>?<query>    use a key (apps, agents, owner)
     GET    /keys/<key>/value                   reveal (never for app callers)
+    GET    /keys/<key>/oauth2                  whether a sign-in key is signed in
+    POST   /keys/<key>/oauth2/exchange | /disconnect
+                                               sign it in (an authorization code) or out
     POST   /requests                           an app or an agent asks to use a key
     POST   /requests/<id>/approve | /deny      the owner answers
     DELETE /requests/<id>                      the owner (or the platform) removes one
@@ -77,8 +80,12 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
 # 2: each app grant carries its own sites ({"id", "sites", "paused"}); version 1
@@ -172,9 +179,40 @@ GITHUB_TOKEN_PATH_RE = re.compile(r"(?:^|/)installations/[^/]+/access_tokens/?$"
 GOOGLE_CREDENTIAL_HOSTS = frozenset({"iam.googleapis.com", "iamcredentials.googleapis.com"})
 # GitHub refuses an app JWT that lives longer than ten minutes.
 GITHUB_MAX_LIFETIME = 600
+# Recipes sent as a token the vault mints (``jwt_bearer``) or renews from a
+# sign-in (``oauth2_refresh``) itself: ``Authorization: Bearer <token>``.
+TOKEN_RECIPES = ("jwt_bearer", "oauth2_refresh")
 MAX_TOKEN_ANSWER = 64 * 1024
 # A cached token is renewed this long before it expires.
 TOKEN_MARGIN_SECS = 60
+# A sign-in (``oauth2_refresh``): the vault holds an OAuth client and the
+# refresh token a sign-in gave it, and renews access tokens itself. Its token
+# and revoke endpoints are part of the recipe the owner approves.
+OAUTH_CLIENT_AUTH = ("post", "basic")
+MAX_ENDPOINT = 512
+# A provider that leaves out how long its token lasts is taken to mean an
+# hour; no token is kept longer than a day, whatever it says.
+OAUTH_DEFAULT_LIFETIME = 3600
+OAUTH_MAX_LIFETIME = 86400
+# Who renews a sign-in when the provider hands back a new refresh token.
+OAUTH_RENEWER = ("platform", "oauth-refresh")
+SIGN_IN_LABEL = "Sign-in"
+MAX_AUTH_CODE = 2048
+MAX_REDIRECT_URI = 2048
+# What a sign-in's answer may relay from the provider: a standard OAuth error
+# code (RFC 6749 5.2, RFC 7009 and the common ones; any other is left out, so
+# a provider can't pass text through it), the scope it granted
+# (space-separated scope names or URLs) and the email of the account (from its
+# id_token), each only in a strict, bounded form.
+OAUTH_ERRORS = frozenset({
+  "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
+  "invalid_scope", "access_denied", "unsupported_token_type", "server_error", "temporarily_unavailable",
+})
+OAUTH_SCOPE_RE = re.compile(r"[A-Za-z0-9._:/~+=-]{1,256}(?: [A-Za-z0-9._:/~+=-]{1,256}){0,31}")
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}")
+PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
+NOT_SIGNED_IN = "This key isn't signed in yet."
+SIGN_IN_EXPIRED = "The sign-in for this key has expired or was revoked; sign in again."
 MAX_KEYS = 200
 # What the per-app secret store allowed; apps' own keys keep that bound.
 MAX_OWNED_PER_APP = 16
@@ -189,6 +227,20 @@ MAX_REQUESTS = 200
 MAX_REQUESTS_PER_APP = 10
 # Where an agent refused a key, or a site for it, asks the owner instead.
 AGENT_ASK = "the request_key tool"
+# What a locked key tells an agent. The owner types the vault password only
+# in Settings › Keys, so no card an agent writes can collect it.
+AGENT_UNLOCK = ("ask the owner to unlock it with the request_key tool (key, reason, sites): it shows "
+                "them an Unlock card. Never ask for the vault password yourself")
+# How long one unlock lets a locked key be used before it locks itself again.
+UNLOCK_SECS = 3600
+# Anyone who can read the vault's files can try passwords against lock.json
+# offline, so the password is long and every guess costs Argon2id's memory.
+MIN_LOCK_PASSWORD = 10
+MAX_LOCK_PASSWORD = 1024
+LOCK_KDF = {"name": "argon2id", "iterations": 8, "lanes": 4, "memory_kib": 128 * 1024}
+LOCK_INFO = b"mobius-vault-lock-v1"
+# Seals that need both halves of the hybrid lock (X25519 and ML-KEM-768).
+LOCK_HYBRID_INFO = b"mobius-vault-lock-v2-x25519-mlkem768"
 MAX_REASON = 300
 # The sites one ask may list, as stored: ten asks from one app stay small.
 MAX_ASK_SITES_BYTES = 8 * 1024
@@ -246,12 +298,21 @@ URL_OVERRIDE_HEADERS = frozenset({"x-original-url", "x-rewrite-url", "x-override
 
 
 class VaultError(Exception):
-  """A request the vault refuses, with an owner- or caller-facing reason."""
+  """A request the vault refuses, with an owner- or caller-facing reason.
 
-  def __init__(self, status: int, reason: str) -> None:
+  ``code``, when set, names the refusal for code that acts on it (an app
+  that shows a sign-in button on ``not_signed_in``); the answer carries it.
+  """
+
+  def __init__(self, status: int, reason: str, *, code: str | None = None) -> None:
     super().__init__(reason)
     self.status = status
     self.reason = reason
+    self.code = code
+
+  def coded(self) -> dict:
+    """The ``code`` field of the refusal's answer, when it has one."""
+    return {"code": self.code} if self.code else {}
 
 
 class GrantRefusal(VaultError):
@@ -393,8 +454,11 @@ def validate_inject(raw) -> dict:
     return _validate_aws(raw)
   if kind == "jwt_bearer":
     return _validate_jwt(raw)
+  if kind == "oauth2_refresh":
+    return _validate_oauth2(raw)
   raise VaultError(400, "A key is sent in a header or a query parameter, as basic, in slots, "
-                   "signed for S3-compatible storage (aws_sigv4), or as a token from a private key (jwt_bearer).")
+                   "signed for S3-compatible storage (aws_sigv4), as a token from a private key (jwt_bearer), "
+                   "or as a token from a sign-in (oauth2_refresh).")
 
 
 _AWS_S3_ONLY = ("The vault signs only for S3-compatible storage (service s3): other AWS APIs choose "
@@ -476,6 +540,60 @@ def _validate_jwt(raw: dict) -> dict:
   return recipe
 
 
+def _validate_oauth2(raw: dict) -> dict:
+  """A sign-in the vault renews: an OAuth client (``client_id``, plain, and
+  ``client_secret``; public clients without a secret are not supported) and
+  the ``refresh_token`` signing in gives, exchanged at ``token_endpoint`` for access tokens sent as
+  ``Authorization: Bearer``. ``client_auth`` sends the client in the form
+  (``post``) or as Basic (``basic``). ``revoke_endpoint``, when given, is where
+  signing out revokes the refresh token."""
+  recipe = {"type": "oauth2_refresh", "client_id": _part_name(raw.get("client_id"), "The client id"),
+            "client_secret": _part_name(raw.get("client_secret"), "The client secret")}
+  recipe["refresh_token"] = _part_name(raw.get("refresh_token"), "The refresh token")
+  if len(set(recipe.values())) != len(recipe):
+    raise VaultError(400, "A sign-in's client id, client secret and refresh token are different parts.")
+  client_auth = raw.get("client_auth") or "post"
+  if client_auth not in OAUTH_CLIENT_AUTH:
+    raise VaultError(400, "A sign-in sends its client in the form (post) or as Basic (basic).")
+  recipe["client_auth"] = client_auth
+  recipe["token_endpoint"] = _endpoint(raw.get("token_endpoint"), "The token endpoint")
+  if raw.get("revoke_endpoint") is not None:
+    recipe["revoke_endpoint"] = _endpoint(raw.get("revoke_endpoint"), "The revoke endpoint")
+  return recipe
+
+
+def _endpoint(raw, what: str) -> str:
+  """An endpoint a recipe names, checked like a site: HTTPS on its usual
+  port, an exact host and a path, nothing else (no user, query or fragment)."""
+  text = raw.strip() if isinstance(raw, str) else ""
+  refusal = VaultError(400, f"{what} is an https address with a path, like https://oauth2.googleapis.com/token.")
+  try:
+    url = urllib.parse.urlsplit(text)
+  except ValueError:
+    raise refusal
+  host = url.hostname or ""
+  if (len(text) > MAX_ENDPOINT or url.scheme != "https" or url.netloc.lower() != host
+      or not HOST_RE.fullmatch(host) or host.startswith("*.")
+      or not url.path.startswith("/") or "?" in text or "#" in text):
+    raise refusal
+  try:
+    normalized_request_path(url.path)
+  except VaultError:
+    raise refusal
+  return f"https://{host}{url.path}"
+
+
+def endpoint_target(endpoint: str) -> tuple[str, str]:
+  """The host and path of an endpoint ``_endpoint`` checked."""
+  url = urllib.parse.urlsplit(endpoint)
+  return url.hostname, url.path
+
+
+def sign_in_part(inject: dict) -> str | None:
+  """The part signing in fills (a sign-in's refresh token), or None."""
+  return inject["refresh_token"] if inject["type"] == "oauth2_refresh" else None
+
+
 def recipe_parts(inject: dict) -> list[str]:
   """The parts a validated recipe sends, in the order it names them."""
   kind = inject["type"]
@@ -488,6 +606,8 @@ def recipe_parts(inject: dict) -> list[str]:
             *([inject["session_token"]] if inject.get("session_token") else [])]
   if kind == "jwt_bearer":
     return [inject["private_key"]]
+  if kind == "oauth2_refresh":
+    return [inject["client_id"], inject["client_secret"], inject["refresh_token"]]
   names = []
   for slot in inject["slots"]:
     names += TEMPLATE_PART_RE.findall(slot["template"]) if slot["type"] == "header" else [slot["part"]]
@@ -495,8 +615,11 @@ def recipe_parts(inject: dict) -> list[str]:
 
 
 def recipe_fits(inject: dict, part_names) -> list[str]:
-  """The parts ``inject`` sends that ``part_names`` lacks (empty when it fits)."""
-  have = set(part_names)
+  """The parts ``inject`` sends that ``part_names`` lacks (empty when it fits).
+
+  A sign-in's refresh token is never lacking: signing in fills it, so a key
+  is saved and approved before anyone signs in (``sign_in_part``)."""
+  have = set(part_names) | {sign_in_part(inject)}
   return [name for name in recipe_parts(inject) if name not in have]
 
 
@@ -1429,8 +1552,16 @@ def signing_refusal(inject: dict, host: str, path: str) -> str | None:
   kind = inject["type"]
   if kind == "aws_sigv4" and inject["service"] != AWS_SIGNED_SERVICE:
     return _AWS_S3_ONLY
-  if kind == "jwt_bearer" and host in GOOGLE_CREDENTIAL_HOSTS:
+  if kind in ("jwt_bearer", "oauth2_refresh") and host in GOOGLE_CREDENTIAL_HOSTS:
     return f"A token from this key can't be sent to {host}: it answers with new credentials."
+  if kind == "oauth2_refresh" and any(
+    # ``path`` is decoded (``normalized_request_path``); compared loosely, so
+    # no spelling of the endpoint reaches it with the key's token.
+    (host, path.rstrip("/").lower()) == (end_host, urllib.parse.unquote(end_path).rstrip("/").lower())
+    for end_host, end_path in (endpoint_target(inject[field]) for field in ("token_endpoint", "revoke_endpoint")
+                               if inject.get(field))
+  ):
+    return "A sign-in's token and revoke endpoints are reached only by the vault itself."
   if kind == "jwt_bearer" and inject.get("exchange") is None and GITHUB_TOKEN_PATH_RE.search(path):
     return "An installation token is made inside the vault (exchange github), never handed to a caller."
   return None
@@ -1443,12 +1574,13 @@ def build_upstream_request(
 ) -> tuple[UpstreamRequest, bytes | None]:
   """Place the key's parts as its recipe says and drop anything that could
   displace them: the caller's own header or query parameter with a slot's
-  name never travels, nor a body field a slot fills. A ``jwt_bearer`` key is
-  sent as the token the vault minted (``bearer``); an ``aws_sigv4`` request
-  is signed last, over exactly what goes out, at ``now``."""
+  name never travels, nor a body field a slot fills. A ``jwt_bearer`` or
+  ``oauth2_refresh`` key is sent as the token the vault minted or renewed
+  (``bearer``); an ``aws_sigv4`` request is signed last, over exactly what
+  goes out, at ``now``."""
   inject, values = loan.inject, loan.values
   added_headers = recipe_headers(inject, values)
-  if inject["type"] == "jwt_bearer":
+  if inject["type"] in TOKEN_RECIPES:
     added_headers = [("Authorization", f"Bearer {bearer}")]
   slots = {name.lower() for name, _ in added_headers}
   if inject["type"] == "aws_sigv4":
@@ -1559,6 +1691,173 @@ def _atomic_write(path: Path, data: bytes) -> None:
     raise
 
 
+class KeyLocked(VaultError):
+  """A locked key that is not unlocked right now (HTTP 423)."""
+
+  def __init__(self, name: str) -> None:
+    super().__init__(423, f"{name} is locked. The owner unlocks it in Settings › Keys.")
+
+
+class LockKeys:
+  """The lock's private halves: X25519, and ML-KEM-768 once the lock is hybrid."""
+
+  def __init__(self, x25519: X25519PrivateKey, mlkem: MLKEM768PrivateKey) -> None:
+    self.x25519 = x25519
+    self.mlkem = mlkem
+
+  @classmethod
+  def generate(cls) -> "LockKeys":
+    return cls(X25519PrivateKey.generate(), MLKEM768PrivateKey.generate())
+
+  def raw(self) -> bytes:
+    return self.x25519.private_bytes_raw() + self.mlkem.private_bytes_raw()
+
+  @classmethod
+  def from_raw(cls, raw: bytes) -> "LockKeys":
+    return cls(X25519PrivateKey.from_private_bytes(raw[:32]), MLKEM768PrivateKey.from_seed_bytes(raw[32:]))
+
+
+class KeyLock:
+  """The owner's vault password, and the lock it opens.
+
+  The lock is a hybrid key pair: X25519 and ML-KEM-768, so a value sealed to
+  it stays sealed unless both are broken, including by a future quantum
+  computer reading a copy of today's files. Its public halves are stored
+  plainly, so any trusted caller can lock a key or replace a locked key's
+  value without the password. Its private halves are stored only wrapped
+  under a key derived from the password (Argon2id), so nothing on disk, and
+  no one with the vault's files or its master key, can open a locked key.
+  The vault holds the private halves only while it opens what one unlock
+  asks for, then drops them.
+
+  A lock made before the hybrid one has only X25519 (``version`` 1). The
+  first time its password is given, the lock gains an ML-KEM-768 half under
+  the same password, and the vault reseals what was locked with X25519 alone
+  (``Vault._reseal_to_hybrid``). Until then it seals as it always did.
+
+  Changing the password rewraps the same private halves, so no locked key is
+  resealed. ``lock.json`` is absent until the owner sets a password.
+  """
+
+  def __init__(self, path: Path) -> None:
+    self.path = path
+    self._stored = json.loads(path.read_bytes()) if path.exists() else None
+    # One guess at a time: each one holds Argon2id's memory, and guesses in
+    # parallel would only speed up guessing.
+    self._deriving = threading.Lock()
+
+  @property
+  def is_set(self) -> bool:
+    return self._stored is not None
+
+  @property
+  def is_hybrid(self) -> bool:
+    return self._stored is not None and "mlkem_public" in self._stored
+
+  def seal(self, value: bytes, bound_to: bytes) -> dict:
+    """``value`` sealed so only the password opens it."""
+    stored = self._stored
+    if stored is None:
+      raise VaultError(409, "Set a vault password in Settings › Keys before locking a key.")
+    public = X25519PublicKey.from_public_bytes(base64.b64decode(stored["public"]))
+    public_bytes = public.public_bytes_raw()
+    ephemeral = X25519PrivateKey.generate()
+    ephemeral_bytes = ephemeral.public_key().public_bytes_raw()
+    shared = ephemeral.exchange(public)
+    sealed = {"locked": base64.b64encode(ephemeral_bytes).decode()}
+    if "mlkem_public" in stored:
+      kem_shared, kem = MLKEM768PublicKey.from_public_bytes(
+        base64.b64decode(stored["mlkem_public"])).encapsulate()
+      box = self._hybrid_box(shared, kem_shared, ephemeral_bytes, public_bytes, kem)
+      sealed["kem"] = base64.b64encode(kem).decode()
+    else:
+      box = self._box(shared, ephemeral_bytes, public_bytes)
+    nonce = secrets.token_bytes(12)
+    return {**sealed, "nonce": base64.b64encode(nonce).decode(),
+            "sealed": base64.b64encode(box.encrypt(nonce, value, bound_to)).decode()}
+
+  @staticmethod
+  def is_hybrid_seal(part: dict) -> bool:
+    return "kem" in part
+
+  @staticmethod
+  def _box(shared: bytes, ephemeral: bytes, public: bytes) -> AESGCM:
+    return AESGCM(HKDF(hashes.SHA256(), 32, salt=None, info=LOCK_INFO + ephemeral + public).derive(shared))
+
+  @staticmethod
+  def _hybrid_box(shared: bytes, kem_shared: bytes, ephemeral: bytes, public: bytes, kem: bytes) -> AESGCM:
+    # Both secrets feed one key, bound to the X25519 exchange it came from
+    # (ML-KEM binds its own ciphertext), as X-Wing combines them.
+    return AESGCM(HKDF(hashes.SHA256(), 32, salt=None,
+                       info=LOCK_HYBRID_INFO + ephemeral + public + kem).derive(kem_shared + shared))
+
+  @classmethod
+  def open(cls, private: LockKeys, part: dict, bound_to: bytes) -> bytes:
+    try:
+      ephemeral = base64.b64decode(part["locked"])
+      shared = private.x25519.exchange(X25519PublicKey.from_public_bytes(ephemeral))
+      public = private.x25519.public_key().public_bytes_raw()
+      if cls.is_hybrid_seal(part):
+        kem = base64.b64decode(part["kem"])
+        box = cls._hybrid_box(shared, private.mlkem.decapsulate(kem), ephemeral, public, kem)
+      else:
+        box = cls._box(shared, ephemeral, public)
+      return box.decrypt(base64.b64decode(part["nonce"]), base64.b64decode(part["sealed"]), bound_to)
+    except (InvalidTag, binascii.Error, KeyError, TypeError, ValueError):
+      raise VaultError(500, "This key can't be decrypted.")
+
+  @staticmethod
+  def _kek(password: str, kdf: dict) -> AESGCM:
+    derived = Argon2id(salt=base64.b64decode(kdf["salt"]), length=32, iterations=kdf["iterations"],
+                       lanes=kdf["lanes"], memory_cost=kdf["memory_kib"]).derive(password.encode())
+    return AESGCM(derived)
+
+  def private_for(self, password) -> LockKeys:
+    """The lock's private halves, or a refusal when ``password`` is not the
+    vault password. A lock from before the hybrid one gains its ML-KEM half
+    here, wrapped under the same password."""
+    if self._stored is None:
+      raise VaultError(409, "No vault password is set.")
+    if not isinstance(password, str) or not password:
+      raise VaultError(400, "Give the vault password.")
+    with self._deriving:
+      stored = self._stored
+      kek = self._kek(password[:MAX_LOCK_PASSWORD], stored["kdf"])
+      try:
+        raw = kek.decrypt(base64.b64decode(stored["nonce"]), base64.b64decode(stored["wrapped"]), LOCK_INFO)
+      except InvalidTag:
+        raise VaultError(403, "That isn't the vault password.")
+      if "mlkem_public" in stored:
+        return LockKeys.from_raw(raw)
+      keys = LockKeys(X25519PrivateKey.from_private_bytes(raw), MLKEM768PrivateKey.generate())
+      # Same password, so the same derived key wraps both halves; a fresh nonce.
+      self._save(kek, stored["kdf"], keys)
+      return keys
+
+  def set_password(self, password, private: LockKeys | None) -> None:
+    """Wrap ``private`` (a new lock when None) under ``password`` and save it."""
+    if not isinstance(password, str) or len(password) < MIN_LOCK_PASSWORD:
+      raise VaultError(400, f"Use a vault password of at least {MIN_LOCK_PASSWORD} characters.")
+    if len(password) > MAX_LOCK_PASSWORD:
+      raise VaultError(400, f"Use a vault password of at most {MAX_LOCK_PASSWORD} characters.")
+    private = private or LockKeys.generate()
+    kdf = {**LOCK_KDF, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
+    with self._deriving:
+      self._save(self._kek(password, kdf), kdf, private)
+
+  def _save(self, kek: AESGCM, kdf: dict, private: LockKeys) -> None:
+    """Write the lock: its public halves plainly, its private halves wrapped
+    under ``kek`` (with ``_deriving`` held)."""
+    nonce = secrets.token_bytes(12)
+    stored = {"version": 2, "kdf": kdf,
+              "public": base64.b64encode(private.x25519.public_key().public_bytes_raw()).decode(),
+              "mlkem_public": base64.b64encode(private.mlkem.public_key().public_bytes_raw()).decode(),
+              "nonce": base64.b64encode(nonce).decode(),
+              "wrapped": base64.b64encode(kek.encrypt(nonce, private.raw(), LOCK_INFO)).decode()}
+    _atomic_write(self.path, json.dumps(stored, indent=1, sort_keys=True).encode())
+    self._stored = stored
+
+
 class Vault:
   """The encrypted key store, its grants, its counters and its logs.
 
@@ -1587,6 +1886,15 @@ class Vault:
     self._last_stamp_ms = 0
     self._prepare_folder()
     self._aead = AESGCM(self._load_master_key())
+    self.lock = KeyLock(data_dir / "lock.json")
+    # What unlocks opened, in memory only: per key, when it locks again and
+    # each locked part's value by the nonce it was sealed with, so a value
+    # replaced or a key deleted and made again never matches a stale entry.
+    self._unlocked: dict[str, dict] = {}
+    # Locked values sealed by the running ``put_key`` (nonce -> value), so a
+    # value saved while its key is unlocked stays usable for the rest of the
+    # unlock: an app refreshing its token must not lock itself out.
+    self._fresh_seals: dict[str, str] | None = None
     records, migrated = self._load_records()
     if migrated:
       self._write_store(records)
@@ -1759,12 +2067,18 @@ class Vault:
     rewrites nothing). ``#`` is in no name, so no two parts share one."""
     return (name if part == VALUE_PART else f"{name}#{part}").encode()
 
-  def _seal_part(self, name: str, meta: dict, value: str) -> dict:
-    """A stored part: a secret one sealed, a plain one as text."""
+  def _seal_part(self, name: str, meta: dict, value: str, *, locked: bool = False) -> dict:
+    """A stored part: a secret one sealed (to the vault password's lock when
+    the key is ``locked``), a plain one as text."""
     if not meta["secret"]:
       if "\n" in value or "\r" in value:
         raise VaultError(400, f"Part {meta['name']} isn't secret, so it is one line.")
       return {**meta, "text": value}
+    if locked:
+      sealed = self.lock.seal(value.encode(), self._sealed_for(name, meta["name"]))
+      if self._fresh_seals is not None:
+        self._fresh_seals[sealed["nonce"]] = value
+      return {**meta, **sealed, "multiline": "\n" in value or "\r" in value}
     nonce = secrets.token_bytes(12)
     sealed = self._aead.encrypt(nonce, value.encode(), self._sealed_for(name, meta["name"]))
     return {**meta, "nonce": base64.b64encode(nonce).decode(), "sealed": base64.b64encode(sealed).decode(),
@@ -1774,6 +2088,13 @@ class Vault:
   def _open_part(self, name: str, part: dict) -> str:
     if not part.get("secret"):
       return part["text"]
+    if part.get("locked"):
+      held = self._unlocked.get(name)
+      value = (held["values"].get(part.get("nonce"))
+               if held is not None and held["until"] > time.monotonic() else None)
+      if value is None:
+        raise KeyLocked(name)
+      return value
     try:
       nonce = base64.b64decode(part["nonce"])
       sealed = base64.b64decode(part["sealed"])
@@ -1788,9 +2109,10 @@ class Vault:
     return self._open_part(name, stored)
 
   def _opens(self, name: str, record: dict) -> bool:
+    """Whether the master key opens what it sealed (a locked part needs the password)."""
     try:
       for part in record["parts"]:
-        if part.get("secret"):
+        if part.get("secret") and not part.get("locked"):
           self._open_part(name, part)
     except VaultError:
       return False
@@ -1802,6 +2124,8 @@ class Vault:
     with self._lock:
       records = {name: dict(record) for name, record in self._records.items()}
       stats = {name: dict(item) for name, item in self._stats.items()}
+      unlocked = {name: self._unlocked_until(name, record) for name, record in records.items()
+                  if record.get("locked")}
     return [
       {
         "name": name,
@@ -1814,12 +2138,14 @@ class Vault:
         "multiline": bool((_part(record, VALUE_PART) or {}).get("multiline")),
         # Plain parts (an id, a region) show their text; secret ones never do.
         "parts": [_listed_part(part) for part in record["parts"]],
+        "locked": bool(record.get("locked")),
+        "unlocked_until": unlocked.get(name),
         **stats.get(name, _empty_stats()),
       }
       for name, record in sorted(records.items())
     ]
 
-  def put_key(self, name: str, body: dict, *, actor: str = "owner") -> dict:
+  def put_key(self, name: str, body: dict, *, actor: str = "owner", open_unlock: bool = False) -> dict:
     """Create or update a key.
 
     An update changes only what it names: an omitted ``inject`` or ``grants``
@@ -1848,6 +2174,11 @@ class Vault:
     itself by creating the key: once the owner or an agent supplies the value,
     the key is the owner's, and the app uses it only if the owner grants it.
 
+    Once a vault password is set, every new key starts locked; ``password``,
+    when given, must be that password (the owner confirming a new key), and
+    the key then starts its hour unlocked (``open_unlock``), so the owner
+    who just typed the password is not asked for it again at once.
+
     ``actor`` is who made the change, as the server attested it, for the audit
     log. An agent may set keys up and take access away, but switching agent
     use back on and letting an app use a key, or reach more sites, are the
@@ -1855,6 +2186,45 @@ class Vault:
     """
     validate_name(name)
     origin = validate_origin(body["origin"]) if body.get("origin") is not None else None
+    if body.get("password") is not None:
+      # The owner confirms a new key with the vault password (Settings); a
+      # wrong one saves nothing. Checked before the store is held: it is slow.
+      self._verified_lock(body["password"], actor=actor)
+      open_unlock = True
+    with self._lock:
+      outer = self._fresh_seals is None
+      if outer:
+        self._fresh_seals = {}
+      try:
+        result = self._put_key(name, body, origin, actor=actor)
+        if outer:
+          self._carry_unlock(name, created=result["created"], open_unlock=open_unlock, actor=actor)
+        return result
+      finally:
+        if outer:
+          self._fresh_seals = None
+
+  def _carry_unlock(self, name: str, *, created: bool, open_unlock: bool, actor: str) -> None:
+    """After a saved change (with ``_lock`` held): start the hour's unlock
+    when the owner confirmed the save with the password (``open_unlock``),
+    or keep an unlocked existing key unlocked across a value saved
+    meanwhile. A key just created never inherits an earlier unlock."""
+    if not self._fresh_seals:
+      return
+    held = self._unlocked.get(name)
+    live = held is not None and held["until"] > time.monotonic() and not created
+    if open_unlock:
+      until = time.time() + UNLOCK_SECS
+      self._unlocked[name] = {
+        "until": time.monotonic() + UNLOCK_SECS,
+        "until_text": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until)),
+        "values": {**(held["values"] if live else {}), **self._fresh_seals},
+      }
+      self.log_event(name, actor, "unlocked", reason=f"saved with the vault password, for {UNLOCK_SECS // 60} minutes")
+    elif live:
+      held["values"].update(self._fresh_seals)
+
+  def _put_key(self, name: str, body: dict, origin: dict | None, *, actor: str) -> dict:
     with self._change():
       existing = self._records.get(name)
       if existing is not None and body.get("create_only"):
@@ -1865,7 +2235,23 @@ class Vault:
         raise VaultError(409, f"{name} changed since it was loaded; review it again.")
       if existing is None and len(self._records) >= MAX_KEYS:
         raise VaultError(400, f"The vault holds at most {MAX_KEYS} keys.")
-      parts, new_values, short_secrets = self._parts_after(name, existing, body)
+      locked = bool(existing and existing.get("locked"))
+      locking = False
+      if body.get("locked") is not None:
+        if not isinstance(body["locked"], bool):
+          raise VaultError(400, "A key is locked or not: true or false.")
+        if locked and not body["locked"]:
+          raise VaultError(403, f"Unlocking {name} for good needs the vault password.")
+        locking = body["locked"] and not locked
+      if existing is None and self.lock.is_set:
+        # Once a vault password is set, every new key starts locked, whoever
+        # saves it: only the password takes the lock off.
+        locking = True
+      parts, new_values, short_secrets = self._parts_after(name, existing, body, locked=locked)
+      if locking:
+        # Sealed to the lock: from now on only the vault password opens it.
+        parts = [self._seal_part(name, _part_meta(part, part), self._open_part(name, part), locked=True)
+                 if part["secret"] else part for part in parts]
       if body.get("inject") is not None:
         inject = validate_inject(body["inject"])
       elif existing is not None:
@@ -1888,6 +2274,7 @@ class Vault:
         grants = copy.deepcopy(existing["grants"]) if existing else validate_grants(None)
       if actor.split(":", 1)[0] == "agent":
         _refuse_an_agent_widening(existing, grants)
+        _refuse_an_agent_choosing_endpoints(existing, inject)
       kept_origin = existing.get("origin") if existing else origin
       if existing is not None and new_values and origin != kept_origin:
         if kept_origin:
@@ -1902,6 +2289,8 @@ class Vault:
         "updated_at": now,
         "revision": existing.get("revision", 0) + 1 if existing else 1,
       }
+      if locked or locking:
+        self._records[name]["locked"] = True
       if kept_origin:
         self._records[name]["origin"] = kept_origin
         self._drop_orphaned_origin(self._records[name])
@@ -1910,9 +2299,12 @@ class Vault:
                   if item["key"] == name and _sites_covered(asker_grant(grants, item), item["sites"])]:
         del self._requests[rid]
       self._audit_change(name, actor, "added" if existing is None else "updated")
+      if locking:
+        self._audit_change(name, actor, "locked")
     return {"name": name, "created": existing is None}
 
-  def _parts_after(self, name: str, existing: dict | None, body: dict) -> tuple[list[dict], bool, list[str]]:
+  def _parts_after(self, name: str, existing: dict | None, body: dict,
+                   *, locked: bool) -> tuple[list[dict], bool, list[str]]:
     """The key's parts once ``body`` is applied, whether it changed a value,
     and which new secret values are shorter than ``MIN_SENT_SECRET``. An item
     without a value changes only an existing part's label, or makes it
@@ -1944,12 +2336,12 @@ class Vault:
           # being secret only when the same change gives its value again.
           raise VaultError(400, f"Part {meta['name']} becomes plain only with its value given again.")
         relabelled.append(meta["name"])
-        current[meta["name"]] = (self._seal_part(name, meta, self._open_part(name, before))
+        current[meta["name"]] = (self._seal_part(name, meta, self._open_part(name, before), locked=locked)
                                  if meta["secret"] != before["secret"] else {**before, "label": meta["label"]})
         continue
       value = validate_value(item.get("value"))
       named.append(meta["name"])
-      current[meta["name"]] = self._seal_part(name, meta, value)
+      current[meta["name"]] = self._seal_part(name, meta, value, locked=locked)
       if meta["secret"] and len(value) < MIN_SENT_SECRET:
         short_secrets.append(meta["name"])
     removed = body.get("remove_parts") or []
@@ -2066,6 +2458,7 @@ class Vault:
     else:
       del self._records[name]
       self._stats.pop(name, None)
+      self._unlocked.pop(name, None)
     return not others
 
   def erase_owned(self, app_id: int) -> list[str]:
@@ -2094,6 +2487,7 @@ class Vault:
       if self._records.pop(name, None) is None:
         return False
       self._stats.pop(name, None)
+      self._unlocked.pop(name, None)
       self._audit_change(name, actor, "revoked")
     return True
 
@@ -2103,7 +2497,8 @@ class Vault:
 
     Apps are refused here as well as by the server: lending a key to an app
     means using it on the app's behalf, never handing it over. A key whose
-    Agents switch is off is kept from agents for reading as well as use.
+    Agents switch is off is kept from agents for reading as well as use. A
+    locked key is read only while it is unlocked, and never by an agent.
     """
     validate_name(name)
     _part_name(part, "A read")
@@ -2115,14 +2510,165 @@ class Vault:
       record = self._records.get(name)
       if record is None:
         raise VaultError(404, f"No key named {name}")
-      refused = caller[0] == "agent" and not record["grants"].get("agents")
+      if caller[0] == "agent" and record.get("locked"):
+        refused = "locked keys are never read by agents"
+      elif caller[0] == "agent" and not record["grants"].get("agents"):
+        refused = "agents are switched off for this key"
+      else:
+        refused = None
       value = None if refused else self._open(name, record, part)
     if refused:
-      self.log_event(name, caller_text(caller), "denied", status=403,
-                     reason="agents are switched off for this key")
-      raise VaultError(403, "Agents are switched off for this key in Settings › Keys.")
+      self.log_event(name, caller_text(caller), "denied", status=403, reason=refused)
+      raise VaultError(403, f"{name} is locked: agents may use it while it is unlocked, never read it."
+                       if record.get("locked") else "Agents are switched off for this key in Settings › Keys.")
     self.log_event(name, caller_text(caller), "revealed", reason=None if part == VALUE_PART else f"part {part}")
     return value
+
+  # -- the vault password and locked keys ------------------------------------
+
+  def lock_status(self) -> dict:
+    return {"password_set": self.lock.is_set, "unlock_minutes": UNLOCK_SECS // 60,
+            "min_password": MIN_LOCK_PASSWORD}
+
+  def set_lock_password(self, body: dict, *, actor: str) -> dict:
+    """Set the vault password, or change it given the current one.
+
+    Changing it keeps the same lock, so every locked key stays locked and
+    opens with the new password. Without the current password a password can
+    be replaced only while no key is locked (a forgotten password: delete the
+    locked keys, then set a new one), since a new lock opens no old seal.
+    """
+    password, current = body.get("password"), body.get("current_password")
+    if self.lock.is_set and current is not None:
+      self.lock.set_password(password, self._verified_lock(current, actor=actor))
+      outcome = "vault password changed"
+    else:
+      # Held so no key is locked under the old lock while it is replaced.
+      with self._lock:
+        if self.lock.is_set and any(record.get("locked") for record in self._records.values()):
+          raise VaultError(403, "Give the current vault password: some keys are locked with it.")
+        replacing = self.lock.is_set
+        self.lock.set_password(password, None)
+      outcome = "vault password replaced" if replacing else "vault password set"
+    self.log_event("(vault)", actor, outcome)
+    return self.lock_status()
+
+  def check_password(self, password, *, actor: str, purpose: str) -> dict:
+    """Whether ``password`` is the vault password, for ``purpose`` (audited),
+    such as opening Settings › Keys."""
+    try:
+      self._verified_lock(password, actor=actor)
+    except VaultError as exc:
+      if exc.status == 403:
+        self.log_event("(vault)", actor, "denied", status=403, reason=f"wrong vault password ({purpose})")
+      raise
+    self.log_event("(vault)", actor, purpose)
+    return {"ok": True}
+
+  def _verified_lock(self, password, *, actor: str) -> LockKeys:
+    """The lock's private halves for the vault password (slow: call it outside
+    the store's lock). Whatever is still locked with X25519 alone is resealed
+    to the hybrid lock while the password is at hand."""
+    private = self.lock.private_for(password)
+    self._reseal_to_hybrid(private, actor=actor)
+    return private
+
+  def _reseal_to_hybrid(self, private: LockKeys, *, actor: str) -> None:
+    """Reseal each locked part sealed before the lock was hybrid. A part that
+    no longer opens is left as it is: its key's own unlock reports it."""
+    if not self.lock.is_hybrid:
+      return
+    renamed: dict[str, dict[str, str]] = {}
+    with self._change():
+      for name, record in list(self._records.items()):
+        if not record.get("locked") or all(KeyLock.is_hybrid_seal(part)
+                                           for part in record["parts"] if part.get("locked")):
+          continue
+        try:
+          values = {part["nonce"]: KeyLock.open(private, part, self._sealed_for(name, part["name"])).decode()
+                    for part in record["parts"] if part.get("locked")}
+        except VaultError:
+          continue
+        parts, moves = [], {}
+        for part in record["parts"]:
+          if part.get("locked"):
+            resealed = self._seal_part(name, _part_meta(part, part), values[part["nonce"]], locked=True)
+            moves[part["nonce"]] = resealed["nonce"]
+            part = resealed
+          parts.append(part)
+        self._records[name] = {**record, "parts": parts}
+        renamed[name] = moves
+        self._audit_change(name, actor, "resealed", reason="quantum-resistant vault lock")
+    # Saved: an unlock that is running follows its values to their new seals.
+    for name, moves in renamed.items():
+      held = self._unlocked.get(name)
+      if held is not None:
+        held["values"] = {moves.get(nonce, nonce): value for nonce, value in held["values"].items()}
+
+  def _unlocked_until(self, name: str, record: dict) -> str | None:
+    """When a locked key locks again, while every locked part is unlocked."""
+    held = self._unlocked.get(name)
+    if held is None or held["until"] <= time.monotonic():
+      return None
+    if any(part.get("nonce") not in held["values"] for part in record["parts"] if part.get("locked")):
+      return None
+    return held["until_text"]
+
+  def unlock_key(self, name: str, password, *, actor: str, for_good: bool = False) -> dict:
+    """Open a locked key with the vault password: for ``UNLOCK_SECS``, kept
+    in memory only, or ``for_good`` (resealed under the master key)."""
+    validate_name(name)
+    with self._lock:
+      record = self._records.get(name)
+      if record is None:
+        raise VaultError(404, f"No key named {name}")
+      if not record.get("locked"):
+        raise VaultError(409, f"{name} isn't locked.")
+    try:
+      # Slow on purpose, so outside the store's lock.
+      private = self._verified_lock(password, actor=actor)
+    except VaultError as exc:
+      if exc.status == 403:
+        self.log_event(name, actor, "denied", status=403, reason="wrong vault password")
+      raise
+    with self._change():
+      record = self._records.get(name)
+      if record is None or not record.get("locked"):
+        raise VaultError(409, f"{name} changed while it was being unlocked; try again.")
+      values = {part["nonce"]: KeyLock.open(private, part, self._sealed_for(name, part["name"])).decode()
+                for part in record["parts"] if part.get("locked")}
+      if for_good:
+        parts = [self._seal_part(name, _part_meta(part, part), values[part["nonce"]])
+                 if part.get("locked") else part for part in record["parts"]]
+        self._records[name] = {**{k: v for k, v in record.items() if k != "locked"}, "parts": parts,
+                               "updated_at": _now(), "revision": record.get("revision", 0) + 1}
+        self._unlocked.pop(name, None)
+        self._audit_change(name, actor, "unlocked for good")
+        return {"name": name, "locked": False, "unlocked_until": None}
+      until = time.time() + UNLOCK_SECS
+      until_text = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))
+      self._unlocked[name] = {"until": time.monotonic() + UNLOCK_SECS, "until_text": until_text,
+                              "values": values}
+    self.log_event(name, actor, "unlocked", reason=f"for {UNLOCK_SECS // 60} minutes")
+    return {"name": name, "locked": True, "unlocked_until": until_text}
+
+  def relock_key(self, name: str, *, actor: str) -> dict:
+    """Lock an unlocked key again now, before its hour is up."""
+    validate_name(name)
+    with self._lock:
+      if name not in self._records:
+        raise VaultError(404, f"No key named {name}")
+      held = self._unlocked.pop(name, None)
+    if held is not None:
+      self.log_event(name, actor, "locked again")
+    return {"name": name, "locked": True, "unlocked_until": None}
+
+  def drop_expired_unlocks(self) -> None:
+    """Forget what unlocks opened once their time is up (or the key is gone)."""
+    now = time.monotonic()
+    with self._lock:
+      for name in [n for n, held in self._unlocked.items() if held["until"] <= now or n not in self._records]:
+        del self._unlocked[name]
 
   # -- access requests (the handshake) ---------------------------------------
 
@@ -2197,6 +2743,9 @@ class Vault:
         if missing and record is None:
           raise VaultError(400, f"The recipe sends {', '.join(missing)}; list every part it sends in parts.")
         if specs is not None:
+          if any(spec["name"] == sign_in_part(inject) for spec in specs):
+            raise VaultError(400, f"Signing in fills {sign_in_part(inject)}; leave it out of parts, "
+                             "so the owner is never asked to paste it.")
           _refuse_plain_credentials(name, inject, specs)
         if record is None and specs is not None and not _sends_a_secret(inject, specs):
           raise VaultError(400, "The recipe sends no secret part; mark the secret one secret.")
@@ -2290,6 +2839,8 @@ class Vault:
         item["chat_id"] = chat if isinstance(chat, str) and chat else None
         record = self._records.get(item["key"])
         item["key_exists"] = record is not None
+        # Agents never read a locked key: its card says so.
+        item["key_locked"] = bool(record and record.get("locked"))
         item["key_origin"] = dict(record["origin"]) if record is not None and record.get("origin") else None
         item["granted"] = record is not None and asker_grant(record["grants"], item) is not None
         # Whether Allow also sets how the key is sent (its card shows the new
@@ -2326,10 +2877,20 @@ class Vault:
     can't be approved until it is.
 
     Only the owner's own answer approves (``actor`` ``owner``); the server
-    refuses everyone else too.
+    refuses everyone else too. Once a vault password is set, a new key's
+    answer carries it (``password``), and the key is saved locked.
     """
     if actor != "owner":
       raise VaultError(403, "Only the owner can answer a key request, from Settings › Keys.")
+    if self.lock.is_set and (body.get("value") is not None or body.get("parts") is not None):
+      # A new key, pasted on the card: confirmed with the vault password like
+      # one added in Settings. Checked before the store is held (it is slow).
+      if not body.get("password"):
+        raise VaultError(403, "Enter your vault password to save a new key.")
+      self._verified_lock(body["password"], actor=actor)
+      confirmed = True
+    else:
+      confirmed = False
     with self._change():
       request = self._requests.get(request_id)
       if request is None:
@@ -2372,7 +2933,7 @@ class Vault:
       put = {"grants": grants, "inject": inject}
       if existing is None:
         put.update(_new_key_parts(request, body))
-      result = self.put_key(name, put, actor=actor)
+      result = self.put_key(name, put, actor=actor, open_unlock=confirmed)
       self._requests.pop(request_id, None)
       self._audit_change(name, actor, f"granted {_asker_label(request)}")
     return {**result, "granted": request["app"] if not for_agents else "agents"}
@@ -2562,6 +3123,8 @@ class Vault:
       if refusal:
         raise VaultError(403, refusal)
       used = {part["name"]: part for part in record["parts"] if part["name"] in recipe_parts(inject)}
+      if sign_in_part(inject) is not None and sign_in_part(inject) not in used:
+        raise VaultError(409, NOT_SIGNED_IN, code="not_signed_in")
       values = {part: self._open_part(name, stored) for part, stored in used.items()}
       if inject["type"] == "header":
         if any(ch in values[VALUE_PART] for ch in "\r\n"):
@@ -2574,6 +3137,117 @@ class Vault:
         # Headers can't carry a part with line breaks; a query or body can.
         recipe_headers(inject, values)
       return Loan(inject, values, frozenset(part for part, stored in used.items() if stored.get("secret")))
+
+  # -- sign-ins (``oauth2_refresh``) ----------------------------------------
+  #
+  # Signing in fills a key's refresh token, signing out removes it, and a
+  # provider that rotates it has the vault save the new one. The owner and
+  # the owner's agents may sign a key in or out, and so may an app that may
+  # use the key somewhere: a live (not paused) grant with a site. An app thus
+  # steers a sign-in only into a key it was already granted, and never
+  # receives a value.
+
+  def _sign_in_record(self, name: str, caller: tuple[str, str]) -> dict:
+    """The sign-in key ``name``, once ``caller`` may sign it in or out. The
+    caller holds the lock."""
+    record = self._records.get(name)
+    if caller[0] == "app":
+      grant = app_grant(record["grants"], *app_caller(caller[1])) if record is not None else None
+      if grant is None or grant.get("paused") or not grant["sites"]:
+        # As with a borrow, an app without a grant learns nothing, not even
+        # whether the key exists.
+        raise VaultError(403, f"{caller_name(caller)} may not use this key")
+    elif record is None:
+      raise VaultError(404, f"No key named {name}")
+    elif caller[0] == "agent" and not record["grants"].get("agents"):
+      # As for a borrow or a read: a key kept from agents is kept whole.
+      raise VaultError(403, "Agents are switched off for this key in Settings › Keys.")
+    if record["inject"]["type"] != "oauth2_refresh":
+      raise VaultError(409, f"{name} isn't sent as a sign-in (oauth2_refresh).")
+    return record
+
+  def sign_in_status(self, name: str, caller: tuple[str, str]) -> dict:
+    """Whether sign-in key ``name`` is signed in, where it renews, and its
+    client id (always plain), which an app needs to send the owner
+    to the provider's consent page."""
+    validate_name(name)
+    with self._lock:
+      record = self._sign_in_record(name, caller)
+      inject = record["inject"]
+      client = _part(record, inject["client_id"])
+      return {
+        "signed_in": _part(record, inject["refresh_token"]) is not None,
+        "token_host": endpoint_target(inject["token_endpoint"])[0],
+        "client_id": client["text"],
+      }
+
+  def sign_in_parts(self, name: str, caller: tuple[str, str]) -> tuple[dict, dict]:
+    """Sign-in key ``name``'s recipe and the values of the parts it has, read
+    now: the refresh token only once signed in."""
+    validate_name(name)
+    with self._lock:
+      record = self._sign_in_record(name, caller)
+      inject = copy.deepcopy(record["inject"])
+      values = {part["name"]: self._open_part(name, part) for part in record["parts"]
+                if part["name"] in recipe_parts(inject)}
+    return inject, values
+
+  def save_sign_in(
+    self, name: str, inject: dict, refresh_token: str | None, *,
+    caller: tuple[str, str], replaces: str | None = None,
+  ) -> bool:
+    """Save ``refresh_token`` as sign-in key ``name``'s, or with None remove
+    it (signing out), while the key is still sent with ``inject`` and
+    ``caller`` may still sign it in. A renewal names the token it ``replaces``
+    and is saved only while the key still holds that one, so it never undoes
+    a sign-out or a newer sign-in. Audited under ``caller``; returns whether
+    the key changed.
+
+    On a locked key the token is sealed to the vault password like every
+    other part, and one saved while the key is unlocked stays usable for the
+    rest of that unlock (``_carry_unlock``), so a rotation never locks the
+    key's own borrows out."""
+    with self._lock:
+      outer = self._fresh_seals is None
+      if outer:
+        self._fresh_seals = {}
+      try:
+        changed = self._save_sign_in(name, inject, refresh_token, caller=caller, replaces=replaces)
+        if outer and changed:
+          self._carry_unlock(name, created=False, open_unlock=False, actor=caller_text(caller))
+        return changed
+      finally:
+        if outer:
+          self._fresh_seals = None
+
+  def _save_sign_in(
+    self, name: str, inject: dict, refresh_token: str | None, *,
+    caller: tuple[str, str], replaces: str | None,
+  ) -> bool:
+    with self._change():
+      record = self._sign_in_record(name, caller)
+      if record["inject"] != inject:
+        raise VaultError(409, f"How {name} is sent changed meanwhile; try again.")
+      part_name = inject["refresh_token"]
+      current = _part(record, part_name)
+      if replaces is not None and (current is None or self._open_part(name, current) != replaces):
+        return False
+      kept = [part for part in record["parts"] if part["name"] != part_name]
+      if refresh_token is None:
+        if current is None:
+          return False
+        record["parts"] = kept
+        outcome = "signed out"
+      else:
+        if len(kept) >= MAX_PARTS:
+          raise VaultError(400, f"A key has at most {MAX_PARTS} parts.")
+        meta = {"name": part_name, "label": (current or {}).get("label") or SIGN_IN_LABEL, "secret": True}
+        record["parts"] = [*kept, self._seal_part(name, meta, validate_value(refresh_token),
+                                                    locked=bool(record.get("locked")))]
+        outcome = "sign-in renewed" if replaces is not None else "signed in"
+      self._touch(record)
+      self._audit_change(name, caller_text(caller), outcome)
+    return True
 
   # -- logs and counters (never values) ----------------------------------------
 
@@ -2693,19 +3367,28 @@ def _credential_parts(inject: dict) -> list[str]:
     return [inject["secret_access_key"], *([inject["session_token"]] if inject.get("session_token") else [])]
   if kind == "jwt_bearer":
     return [inject["private_key"]]
+  if kind == "oauth2_refresh":
+    return [inject["client_secret"], inject["refresh_token"]]
   return []
 
 
 def _refuse_plain_credentials(name: str, inject: dict, parts: list[dict]) -> None:
+  """The secret itself stays secret; a sign-in's client id stays plain, since
+  the app shows it to the provider's consent page (``sign_in_status``)."""
   for part in parts:
     if part["name"] in _credential_parts(inject) and not part["secret"]:
       raise VaultError(400, f"Part {part['name']} of {name} is the secret itself, so it stays secret.")
+    if inject["type"] == "oauth2_refresh" and part["name"] == inject["client_id"] and part["secret"]:
+      raise VaultError(400, f"Part {part['name']} of {name} is the client id the consent page shows, "
+                       "so it isn't secret (secret: false).")
 
 
 def _sends_a_secret(inject: dict, parts: list[dict]) -> bool:
   """Whether ``inject`` sends at least one secret part: what it sends is what
-  the vault redacts, so a key sent with only plain parts would be no key."""
-  sent = set(recipe_parts(inject))
+  the vault redacts, so a key sent with only plain parts would be no key. A
+  sign-in's refresh token doesn't count: signing out removes it, and the key
+  keeps its client secret."""
+  sent = set(recipe_parts(inject)) - {sign_in_part(inject)}
   return any(part["secret"] for part in parts if part["name"] in sent)
 
 
@@ -2758,7 +3441,7 @@ def _single_value(record: dict) -> bool:
   sent in a header or a query parameter."""
   parts = record.get("parts") or []
   return (len(parts) == 1 and parts[0]["name"] == VALUE_PART and parts[0].get("secret")
-          and record["inject"]["type"] in ("header", "query"))
+          and record["inject"]["type"] in ("header", "query") and not record.get("locked"))
 
 
 def _store_payload(records: dict) -> dict:
@@ -2823,6 +3506,21 @@ def _refuse_an_agent_widening(existing: dict | None, grants: dict) -> None:
                      "from Settings › Keys.")
   if sites_outside(existing["grants"]["sites"] if existing else [], grants["sites"]):
     raise VaultError(403, f"Only the owner adds sites a key is sent to; ask with {AGENT_ASK}.")
+
+
+def _refuse_an_agent_choosing_endpoints(existing: dict | None, inject: dict) -> None:
+  """A sign-in's token and revoke endpoints receive its client secret and
+  refresh token outside the key's sites, so choosing them is the owner's
+  decision, like adding a site. An agent may set up a new sign-in key (only
+  its own parts reach those endpoints) and may drop a revoke endpoint, but
+  never turn an existing key into a sign-in or move its endpoints: that would
+  send the key's secrets, even a locked key's, to a host the agent picked."""
+  if existing is None or inject["type"] != "oauth2_refresh":
+    return
+  before = existing["inject"]
+  if (before["type"] != "oauth2_refresh" or inject["token_endpoint"] != before["token_endpoint"]
+      or inject.get("revoke_endpoint") not in (None, before.get("revoke_endpoint"))):
+    raise VaultError(403, f"Only the owner chooses where a sign-in is renewed or revoked; ask with {AGENT_ASK}.")
 
 
 def _migrated_from_version_one(name: str, record: dict) -> dict:
@@ -2983,14 +3681,47 @@ def _minted(loan: Loan, request: UpstreamRequest, bearer: str | None) -> list[st
 
 
 class TokenCache:
-  """Tokens minted from private keys, in memory only, until shortly before
-  they expire. Keyed by the key, its recipe and its private part, so any
-  change to them mints afresh; a restart forgets them all."""
+  """Tokens minted from private keys or renewed from sign-ins, in memory
+  only, until shortly before they expire. Keyed by the key, its recipe and
+  the parts it mints from, so any change to them mints afresh; a restart
+  forgets them all."""
 
   def __init__(self) -> None:
     self._lock = threading.Lock()
     self._tokens: dict[str, tuple[str, float]] = {}
     self._minting: dict[str, threading.Lock] = {}
+    self._sign_ins: dict[str, threading.Lock] = {}
+    # Sign-ins the provider refused (``invalid_grant``), by the cache key of
+    # what was refused: borrows are told to sign in again without asking the
+    # provider, until the key's parts or recipe change or it is signed in.
+    self._refused: set[str] = set()
+
+  def refuse(self, key: str) -> None:
+    with self._lock:
+      self._refused.add(key)
+
+  def refused(self, key: str) -> bool:
+    with self._lock:
+      return key in self._refused
+
+  def sign_in_lock(self, name: str) -> threading.Lock:
+    """The lock renewing, signing in and signing out key ``name`` share. By
+    key name, not by its parts: a provider that rotates refresh tokens may
+    revoke the whole sign-in when one is spent twice, so two renewals of one
+    key never overlap, and the second reads the token the first saved."""
+    with self._lock:
+      return self._sign_ins.setdefault(name, threading.Lock())
+
+  def put(self, key: str, token: str, expires: float) -> None:
+    with self._lock:
+      self._tokens[key] = (token, expires)
+
+  def drop_prefix(self, prefix: str) -> None:
+    """Forget every token, and every refusal, whose cache key starts with
+    ``prefix`` (one key's sign-in)."""
+    with self._lock:
+      self._tokens = {k: v for k, v in self._tokens.items() if not k.startswith(prefix)}
+      self._refused = {k for k in self._refused if not k.startswith(prefix)}
 
   def get(self, key: str, mint) -> str:
     """The cached token, or one minted now. Simultaneous borrows of one key
@@ -3015,7 +3746,11 @@ class TokenCache:
       self._tokens.pop(key, None)
 
 
-def _token_answer(host: str, status: int, data: bytes, jwt: str) -> dict:
+def _token_answer(host: str, status: int, data: bytes, *sent: str) -> dict:
+  """The token endpoint's JSON answer. A refusal is a 502 in fixed words
+  with only the provider's standard OAuth ``error`` code (``_oauth2_error``),
+  left out should it equal a secret it was ``sent``: its free text could
+  carry a secret in a form redaction misses."""
   if len(data) > MAX_TOKEN_ANSWER:
     raise VaultError(502, f"{host} answered the token request with too much.")
   try:
@@ -3025,9 +3760,9 @@ def _token_answer(host: str, status: int, data: bytes, jwt: str) -> dict:
   if not isinstance(answer, dict):
     raise VaultError(502, f"{host} didn't answer the token request with JSON ({status}).")
   if status >= 300:
-    said = answer.get("error_description") or answer.get("error") or answer.get("message") or ""
-    said = redact(str(said)[:200].encode(), secret_echoes(jwt)).decode(errors="replace").rstrip(". ")
-    raise VaultError(502, f"{host} refused the token ({status}){': ' + said if said else ''}.")
+    code = _oauth2_error(data)
+    code = None if code in sent else code
+    raise VaultError(502, f"{host} refused the token ({status}{', ' + code if code else ''}).")
   return answer
 
 
@@ -3035,6 +3770,100 @@ def _usable_token(host: str, token) -> str:
   if not isinstance(token, str) or not re.fullmatch(r"[\x21-\x7e]{8,4096}", token):
     raise VaultError(502, f"{host} answered without a usable token.")
   return token
+
+
+def oauth2_token_form(inject: dict, values: dict, grant: dict) -> tuple[list[tuple[str, str]], bytes]:
+  """A request to a sign-in's token or revoke endpoint: the ``grant``'s form
+  fields and the client, in the form (``post``) or as Basic (``basic``, its
+  id and secret form-encoded first, as OAuth 2 says)."""
+  client_id = values[inject["client_id"]]
+  secret = values[inject["client_secret"]]
+  headers = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
+  fields = dict(grant)
+  if inject["client_auth"] == "basic":
+    pair = f"{urllib.parse.quote_plus(client_id)}:{urllib.parse.quote_plus(secret)}"
+    headers.append(("Authorization", "Basic " + base64.b64encode(pair.encode()).decode()))
+  else:
+    fields["client_id"] = client_id
+    fields["client_secret"] = secret
+  return headers, urllib.parse.urlencode(fields).encode()
+
+
+def _oauth2_error(data: bytes) -> str | None:
+  """The standard OAuth ``error`` code (``OAUTH_ERRORS``) of a token
+  endpoint's refusal, or None."""
+  try:
+    answer = json.loads(data[:MAX_TOKEN_ANSWER] or b"{}")
+  except ValueError:
+    return None
+  code = answer.get("error") if isinstance(answer, dict) else None
+  return code if isinstance(code, str) and code in OAUTH_ERRORS else None
+
+
+def oauth2_access(host: str, answer: dict, now: float) -> tuple[str, float]:
+  """The access token in a token endpoint's answer and when to stop using
+  it: after ``expires_in`` seconds (an hour when it doesn't say, a day at
+  most)."""
+  lifetime = answer.get("expires_in")
+  if isinstance(lifetime, str) and lifetime.isdigit():
+    lifetime = int(lifetime)
+  if isinstance(lifetime, bool) or not isinstance(lifetime, int) or lifetime <= 0:
+    lifetime = OAUTH_DEFAULT_LIFETIME
+  return _usable_token(host, answer.get("access_token")), now + min(lifetime, OAUTH_MAX_LIFETIME)
+
+
+def id_token_email(answer: dict) -> str | None:
+  """The ``email`` an OpenID token endpoint's ``id_token`` names, or None.
+
+  Read without checking its signature: the vault received it straight from
+  the token endpoint the owner approved, over TLS, so it says what that
+  endpoint said; it only tells the caller which account signed in."""
+  try:
+    payload = str(answer.get("id_token") or "").split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+  except (IndexError, ValueError, binascii.Error):
+    return None
+  email = claims.get("email") if isinstance(claims, dict) else None
+  return email if isinstance(email, str) and len(email) <= 254 and EMAIL_RE.fullmatch(email) else None
+
+
+def signed_in_answer(answer: dict, *known: str) -> dict:
+  """What finishing a sign-in answers: that it worked, the ``scope`` granted
+  and the account's ``email``, each only in its strict form and dropped (None)
+  if it holds any ``known`` secret (the client secret, a refresh, access or
+  id token, the code), so a provider can't pass one to the caller there."""
+  scope = answer.get("scope")
+  shown = {"scope": scope if isinstance(scope, str) and len(scope) <= 2048 and OAUTH_SCOPE_RE.fullmatch(scope) else None,
+           "email": id_token_email(answer)}
+  for field, text in shown.items():
+    if text is not None and any(secret and secret in text for secret in known):
+      shown[field] = None
+  return {"signed_in": True, **shown}
+
+
+def _authorization_code_grant(body: dict) -> dict:
+  """The form that finishes a sign-in, from what the caller's redirect got
+  back: the authorization ``code``, the ``redirect_uri`` the sign-in began
+  with, and its PKCE ``code_verifier`` if it used one."""
+  code, redirect, verifier = body.get("code"), body.get("redirect_uri"), body.get("code_verifier")
+  if not isinstance(code, str) or not re.fullmatch(r"[\x21-\x7e]{1,%d}" % MAX_AUTH_CODE, code):
+    raise VaultError(400, f"Send the code the sign-in returned: printable text of at most {MAX_AUTH_CODE} characters.")
+  url = urllib.parse.urlsplit(redirect) if isinstance(redirect, str) else None
+  if (url is None or len(redirect) > MAX_REDIRECT_URI or url.scheme != "https" or not url.hostname
+      or not re.fullmatch(r"[\x21-\x7e]+", redirect)):
+    raise VaultError(400, "Send the redirect_uri the sign-in began with: an https address.")
+  grant = {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect}
+  if verifier is not None:
+    if not isinstance(verifier, str) or not PKCE_VERIFIER_RE.fullmatch(verifier):
+      raise VaultError(400, "A code_verifier is 43 to 128 letters, digits, '-', '.', '_' or '~'.")
+    grant["code_verifier"] = verifier
+  return grant
+
+
+def _sign_in_cache_key(name: str, inject: dict, values: dict) -> str:
+  """Where a sign-in's access token is cached: by its key name (so signing
+  out forgets it, ``TokenCache.drop_prefix``), recipe and parts."""
+  return f"oauth2:{name}:" + hashlib.sha256(json.dumps([inject, values], sort_keys=True).encode()).hexdigest()
 
 
 class VaultHandler(BaseHTTPRequestHandler):
@@ -3092,7 +3921,7 @@ class VaultHandler(BaseHTTPRequestHandler):
     try:
       self._admin(split)
     except VaultError as exc:
-      self._send_json(exc.status, {"error": exc.reason})
+      self._send_json(exc.status, {"error": exc.reason, **exc.coded()})
     except ValueError:
       self._send_json(400, {"error": "Invalid request."})
 
@@ -3146,6 +3975,26 @@ class VaultHandler(BaseHTTPRequestHandler):
       part = query.get("part") or VALUE_PART
       answer = {"name": parts[1], "value": vault.reveal(parts[1], caller, part)}
       self._send_json(200, answer if part == VALUE_PART else {**answer, "part": part})
+    elif method == "GET" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "oauth2":
+      self._send_json(200, vault.sign_in_status(parts[1], parse_caller(self.headers.get("X-Vault-Caller"))))
+    elif method == "POST" and len(parts) == 4 and parts[:1] + parts[2:] == ["keys", "oauth2", "exchange"]:
+      self._send_json(200, self._sign_in(parts[1], self._json_body()))
+    elif method == "POST" and len(parts) == 4 and parts[:1] + parts[2:] == ["keys", "oauth2", "disconnect"]:
+      self._send_json(200, self._sign_out(parts[1]))
+    elif method == "GET" and parts == ["lock"]:
+      self._send_json(200, vault.lock_status())
+    elif method == "POST" and parts == ["lock", "check"]:
+      body = self._json_body()
+      self._send_json(200, vault.check_password(body.get("password"), actor=self._manager(),
+                                                purpose="opened Settings › Keys"))
+    elif method == "PUT" and parts == ["lock", "password"]:
+      self._send_json(200, vault.set_lock_password(self._json_body(), actor=self._manager()))
+    elif method == "POST" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "unlock":
+      body = self._json_body()
+      self._send_json(200, vault.unlock_key(parts[1], body.get("password"), actor=self._manager(),
+                                            for_good=body.get("for_good") is True))
+    elif method == "POST" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "relock":
+      self._send_json(200, vault.relock_key(parts[1], actor=self._manager()))
     elif method == "GET" and parts == ["usage"]:
       limit = int(query.get("limit") or 100)
       self._send_json(200, {"usage": vault.usage(key=query.get("key") or None, limit=limit)})
@@ -3225,7 +4074,7 @@ class VaultHandler(BaseHTTPRequestHandler):
         path = normalized_request_path(raw_path)
         body = self._read_body()
         loan = self.vault.authorize(name, caller, method, host, path)
-        bearer = self._bearer(name, loan, deadline) if loan.inject["type"] == "jwt_bearer" else None
+        bearer = self._bearer(name, loan, deadline) if loan.inject["type"] in TOKEN_RECIPES else None
         request, body = build_upstream_request(
           method=method, host=host, raw_path=raw_path, raw_query=split.query,
           caller_headers=list(self.headers.items()), loan=loan, body=body, bearer=bearer,
@@ -3236,10 +4085,12 @@ class VaultHandler(BaseHTTPRequestHandler):
           logged_name, caller_label, method, host, raw_path, "denied" if refused else "failed",
           status=exc.status, reason=exc.logged if isinstance(exc, GrantRefusal) else exc.reason,
         )
-        answer = {"error": "denied", "reason": exc.reason}
+        answer = {"error": "denied", "reason": exc.reason, **exc.coded()}
         if isinstance(exc, GrantRefusal) and caller_label.split(":", 1)[0] == "agent":
           # Agents do not widen a key themselves: the owner answers a card.
           answer["ask"] = AGENT_ASK
+        elif isinstance(exc, KeyLocked) and caller_label.split(":", 1)[0] == "agent":
+          answer["ask"] = AGENT_UNLOCK
         self._send_json(exc.status, answer, denied=True)
         return
       self._relay(logged_name, caller_label, request, body, loan.echoes(*_minted(loan, request, bearer)), started, deadline)
@@ -3251,6 +4102,8 @@ class VaultHandler(BaseHTTPRequestHandler):
   # -- tokens from private keys -------------------------------------------
 
   def _bearer(self, name: str, loan: Loan, deadline: BorrowDeadline) -> str:
+    if loan.inject["type"] == "oauth2_refresh":
+      return self._renewed(name, deadline)
     inject = loan.inject
     private = loan.values[inject["private_key"]]
     key = hashlib.sha256(json.dumps([name, inject, private], sort_keys=True).encode()).hexdigest()
@@ -3288,6 +4141,104 @@ class VaultHandler(BaseHTTPRequestHandler):
     except ValueError:
       raise VaultError(502, f"{host} didn't say when its token expires.")
     return _usable_token(host, answer.get("token")), float(expires_at)
+
+  # -- sign-ins ------------------------------------------------------------
+
+  def _renewed(self, name: str, deadline: BorrowDeadline) -> str:
+    """An access token for sign-in key ``name``: the cached one, or one its
+    refresh token buys now. Under the key's sign-in lock the parts are read
+    afresh, so a borrow that waited for another's renewal uses the refresh
+    token that renewal saved, never the one it spent."""
+    with self.server.tokens.sign_in_lock(name):
+      inject, values = self.vault.sign_in_parts(name, OAUTH_RENEWER)
+      if inject["refresh_token"] not in values:
+        raise VaultError(409, NOT_SIGNED_IN, code="not_signed_in")
+      key = self._token_key = _sign_in_cache_key(name, inject, values)
+      tokens = self.server.tokens
+      if tokens.refused(key):
+        raise VaultError(409, SIGN_IN_EXPIRED, code="reauth_required")
+      try:
+        return tokens.get(key, lambda: self._renew(name, inject, values, deadline))
+      except VaultError as exc:
+        if exc.code == "reauth_required":
+          tokens.refuse(key)
+        raise
+
+  def _renew(self, name: str, inject: dict, values: dict, deadline: BorrowDeadline) -> tuple[str, float]:
+    """Spend the refresh token once. A provider that hands back another
+    saves it as a change by ``platform:oauth-refresh``, and the token it
+    bought is cached under the renewed parts too, so the next borrow uses it
+    rather than renewing again. A refused refresh token (``invalid_grant``)
+    means signing in again (``reauth_required``)."""
+    refresh = values[inject["refresh_token"]]
+    host, answer = self._sign_in_request(
+      inject, values, {"grant_type": "refresh_token", "refresh_token": refresh}, deadline, renewing=True,
+    )
+    token, expires = oauth2_access(host, answer, time.time())
+    renewed = answer.get("refresh_token")
+    if renewed is not None and renewed != refresh:
+      renewed = _usable_token(host, renewed)
+      if self.vault.save_sign_in(name, inject, renewed, caller=OAUTH_RENEWER, replaces=refresh):
+        self.server.tokens.put(_sign_in_cache_key(name, inject, {**values, inject["refresh_token"]: renewed}),
+                               token, expires)
+    return token, expires
+
+  def _sign_in_request(
+    self, inject: dict, values: dict, grant: dict, deadline: BorrowDeadline, *, renewing: bool = False,
+  ) -> tuple[str, dict]:
+    """POST ``grant`` to the sign-in's token endpoint; its host and answer."""
+    host, path = endpoint_target(inject["token_endpoint"])
+    headers, body = oauth2_token_form(inject, values, grant)
+    status, data = self._token_request(host, path, headers, body, deadline)
+    if renewing and status >= 300 and _oauth2_error(data) == "invalid_grant":
+      raise VaultError(409, SIGN_IN_EXPIRED, code="reauth_required")
+    sent = [value for field, value in grant.items() if field not in ("grant_type", "redirect_uri")]
+    return host, _token_answer(host, status, data, *values.values(), *sent)
+
+  def _sign_in(self, name: str, body: dict) -> dict:
+    """Finish a sign-in: exchange the authorization ``code`` the provider
+    sent back to ``redirect_uri`` (with the PKCE ``code_verifier``, if the
+    sign-in began with one) for a refresh token, and keep it as the key's.
+    Answers only whether it worked, the scope granted and the account's
+    email: never a token."""
+    caller = parse_caller(self.headers.get("X-Vault-Caller"))
+    grant = _authorization_code_grant(body)
+    with self.server.tokens.sign_in_lock(name):
+      inject, values = self.vault.sign_in_parts(name, caller)
+      host, answer = self._sign_in_request(inject, values, grant, BorrowDeadline(time.monotonic()))
+      refresh = answer.get("refresh_token")
+      if refresh is None:
+        raise VaultError(502, f"{host} signed in but gave no lasting sign-in (no refresh token): ask it "
+                         "for offline access, and for consent again if this account signed in before.")
+      refresh = _usable_token(host, refresh)
+      token, expires = oauth2_access(host, answer, time.time())
+      self.vault.save_sign_in(name, inject, refresh, caller=caller)
+      self.server.tokens.drop_prefix(f"oauth2:{name}:")
+      self.server.tokens.put(_sign_in_cache_key(name, inject, {**values, inject["refresh_token"]: refresh}),
+                             token, expires)
+    return signed_in_answer(answer, values[inject["client_secret"]], values.get(inject["refresh_token"]), refresh,
+                            token, str(answer.get("id_token") or ""), grant["code"], grant.get("code_verifier"))
+
+  def _sign_out(self, name: str) -> dict:
+    """Sign key ``name`` out: revoke its refresh token where the recipe says
+    (best effort: a provider that can't be reached still signs out here),
+    then remove it and forget its access tokens."""
+    caller = parse_caller(self.headers.get("X-Vault-Caller"))
+    revoked = False
+    with self.server.tokens.sign_in_lock(name):
+      inject, values = self.vault.sign_in_parts(name, caller)
+      refresh = values.get(inject["refresh_token"])
+      if refresh is not None and inject.get("revoke_endpoint"):
+        host, path = endpoint_target(inject["revoke_endpoint"])
+        headers, body = oauth2_token_form(inject, values, {"token": refresh})
+        try:
+          status, _ = self._token_request(host, path, headers, body, BorrowDeadline(time.monotonic()))
+          revoked = 200 <= status < 300
+        except VaultError:
+          pass
+      self.vault.save_sign_in(name, inject, None, caller=caller)
+      self.server.tokens.drop_prefix(f"oauth2:{name}:")
+    return {"signed_in": False, "revoked": revoked}
 
   def _token_request(self, host, path, headers, body, deadline: BorrowDeadline) -> tuple[int, bytes]:
     connection = None
@@ -3542,6 +4493,7 @@ def serve(data_dir: Path, parent_pid: int | None) -> None:
   while not stop.wait(2):
     if parent_pid and os.getppid() != parent_pid:
       break
+    vault.drop_expired_unlocks()
   server.shutdown()
   remove_own_socket(socket_path, bound)
 

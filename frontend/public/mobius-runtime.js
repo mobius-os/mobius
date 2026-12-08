@@ -97,6 +97,15 @@ const MAX_GLOBAL_PENDING_SIGNALS = 2e3;
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8388608;
 const SIGNAL_SEND_BATCH = 100;
 const MAX_BLOB_BYTES = 26214400;
+const encodePath = (path) => String(path ?? "").replace(/[#?]/g, encodeURIComponent);
+const SERVER_NAME_RE = /^[\p{L}\p{N}_.\-\/]+$/u;
+function assertStorableName(path) {
+	let name = String(path ?? "").replace(/\\/g, "/");
+	try {
+		name = decodeURIComponent(name);
+	} catch {}
+	if (!SERVER_NAME_RE.test(name)) throw new TypeError(`mobius.storage: ${JSON.stringify(String(path))} is not a valid storage name; use letters, digits, "_", ".", "-" and "/"`);
+}
 function overlayPending(ops, path, fallback) {
 	let pending;
 	for (const op of ops) if (op.path === path) pending = op;
@@ -946,7 +955,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		} catch (e) {}
 	}
 	async function send(op) {
-		const url = `/api/storage/apps/${appId}/${op.path}`;
+		const url = `/api/storage/apps/${appId}/${encodePath(op.path)}`;
 		const init = {
 			method: op.method,
 			headers: {}
@@ -1253,7 +1262,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			let cursor = null;
 			for (let guard = 0; guard < 1e4; guard++) {
 				const q = `?limit=500${options.includeContent ? "&include_content=true" : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${prefix || ""}${q}`, {}, fetchBounded);
+				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${encodePath(prefix || "")}${q}`, {}, fetchBounded);
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const body = await res.json();
 				for (const e of body.entries || []) entries.push(e);
@@ -1385,7 +1394,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function fetchValueWithVersion(path, kind = "json", wantVersion = false) {
 		const headers = {};
 		if (wantVersion) headers["X-Mobius-Version"] = "1";
-		const res = await fetchWithAppToken(getToken, `/api/storage/apps/${appId}/${path}`, {
+		const res = await fetchWithAppToken(getToken, `/api/storage/apps/${appId}/${encodePath(path)}`, {
 			headers,
 			...wantVersion ? { cache: "no-store" } : {}
 		}, fetchBounded);
@@ -1453,6 +1462,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		}
 	}
 	async function writeDirect(path, data, kind, contentType, opts = {}) {
+		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("durableWrite", [
 			path,
 			data,
@@ -1478,6 +1488,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return sent || {};
 	}
 	async function removeDirect(path) {
+		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("remove", [path]);
 		if (!onlineNow()) throw new Error("mobius.storage: offline saving is unavailable in this sandbox");
 		const sent = await send({
@@ -1489,6 +1500,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return sent || {};
 	}
 	async function writeLocal(path, data, kind, contentType, opts = {}) {
+		assertStorableName(path);
 		let conflictContext = null;
 		if (opts.conflictContext !== void 0) {
 			let encoded;
@@ -1532,6 +1544,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		};
 	}
 	async function removeLocal(path) {
+		assertStorableName(path);
 		const prev = await cacheGet(path);
 		const kind = prev ? prev.kind : null;
 		const ver = nextVer();
@@ -2445,7 +2458,11 @@ function makeEmbedAuthorizationHandoff({ mint, post, onAttemptError = () => {}, 
 	};
 }
 const EMBED_BOOTSTRAP_TIMEOUT_MS = 15e3;
-function makeChat({ appId, getToken, storage }) {
+const APP_EMBED_URLS = {
+	capability: (chatId) => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+	sessions: (chatId, instanceId) => `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`
+};
+function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 	const CONTROL_TIMEOUT_MS = 2e4;
 	let controlSequence = 0;
 	const pendingControls = /* @__PURE__ */ new Map();
@@ -2533,7 +2550,7 @@ function makeChat({ appId, getToken, storage }) {
 		if (!res.ok) throw new Error(`window.mobius.chat: update failed (${res.status})`);
 	}
 	async function mintEmbedCapability(chatId, instanceId) {
-		const res = await appChatFetch(`/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`, {
+		const res = await appChatFetch(embedUrls.capability(chatId), {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ instance_id: instanceId })
@@ -2546,7 +2563,7 @@ function makeChat({ appId, getToken, storage }) {
 	async function revokeEmbed(chatId, instanceId) {
 		if (!chatId || !instanceId) return;
 		try {
-			await appChatFetch(`/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`, { method: "DELETE" });
+			await appChatFetch(embedUrls.sessions(chatId, instanceId), { method: "DELETE" });
 		} catch (e) {}
 	}
 	async function scopedChatError(method, summary, res) {
@@ -2861,16 +2878,16 @@ function makeChat({ appId, getToken, storage }) {
 			controlsShell = document.createElement("div");
 			controlsShell.style.cssText = "width:100%;height:100%;min-height:0;display:flex;flex-direction:column;";
 			const chrome = document.createElement("div");
-			chrome.style.cssText = "display:flex;align-items:center;gap:6px;flex:0 0 auto;padding:6px 8px;border-bottom:1px solid rgba(148,163,184,.28);background:rgba(248,250,252,.94);";
+			chrome.style.cssText = "display:flex;align-items:center;gap:6px;flex:0 0 auto;padding:6px 8px;border-bottom:1px solid var(--border-light);background:var(--surface);";
 			selectEl = document.createElement("select");
 			selectEl.setAttribute("aria-label", "Chat");
-			selectEl.style.cssText = "min-width:0;flex:1 1 auto;height:28px;border:1px solid rgba(148,163,184,.55);border-radius:6px;background:#fff;color:#111827;font:500 12px system-ui,sans-serif;padding:0 26px 0 8px;";
+			selectEl.style.cssText = "min-width:0;flex:1 1 auto;height:28px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text);font:500 12px var(--font);padding:0 26px 0 8px;";
 			newChatButton = document.createElement("button");
 			newChatButton.type = "button";
 			newChatButton.textContent = "+";
 			newChatButton.title = "New chat";
 			newChatButton.setAttribute("aria-label", "New chat");
-			newChatButton.style.cssText = "width:28px;height:28px;flex:0 0 28px;border:1px solid rgba(148,163,184,.55);border-radius:6px;background:#fff;color:#111827;font:600 18px/1 system-ui,sans-serif;display:grid;place-items:center;cursor:pointer;";
+			newChatButton.style.cssText = "width:28px;height:28px;flex:0 0 28px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text);font:600 18px/1 var(--font);display:grid;place-items:center;cursor:pointer;";
 			onChatSelectChange = () => {
 				switchToChat(selectEl.value).catch(() => {});
 			};
@@ -3331,7 +3348,7 @@ function makeSplit() {
 			"background:transparent"
 		].join(";");
 		const bar = document.createElement("div");
-		bar.style.cssText = "width:40px;height:4px;border-radius:2px;background:var(--border,rgba(128,128,128,.5))";
+		bar.style.cssText = "width:40px;height:4px;border-radius:2px;background:var(--border)";
 		handle.appendChild(bar);
 		function updateAria() {
 			handle.setAttribute("aria-valuenow", String(Math.round((1 - ratio) * 100)));
@@ -4506,12 +4523,16 @@ const HOLD_MS = 450;
 const MOVE_TOL_PX = 10;
 function makeImmersive({ appId } = {}) {
 	let hidden = false;
+	let appliedMode = null;
 	const listeners = /* @__PURE__ */ new Set();
 	const holds = /* @__PURE__ */ new WeakMap();
 	const hasParent = typeof window !== "undefined" && window.parent && window.parent !== window;
-	function notify() {
+	function update(nextHidden, nextMode) {
+		if (nextHidden === hidden && nextMode === appliedMode) return;
+		hidden = nextHidden;
+		appliedMode = nextMode;
 		for (const cb of [...listeners]) try {
-			cb(hidden);
+			cb(hidden, appliedMode);
 		} catch (e) {}
 	}
 	if (typeof window !== "undefined" && hasParent) window.addEventListener("message", (e) => {
@@ -4519,27 +4540,28 @@ function makeImmersive({ appId } = {}) {
 		const msg = e.data;
 		if (!msg || msg.type !== "moebius:immersive-state") return;
 		const next = msg.value === true;
-		if (next === hidden) return;
-		hidden = next;
-		notify();
+		const mode = msg.mode === "menu" || msg.mode === "bar" || msg.mode === "full" ? msg.mode : null;
+		update(next, next ? mode : null);
 	});
-	function post(value) {
+	function post(value, menu) {
 		try {
-			window.parent.postMessage({
+			window.parent.postMessage(menu ? {
+				type: "moebius:immersive-menu",
+				value,
+				appId
+			} : {
 				type: "moebius:immersive",
-				value: !!value,
+				value,
 				mode: "bar",
 				appId
 			}, "*");
 		} catch (e) {}
 	}
-	function set(nextHidden) {
+	function set(nextHidden, options) {
 		const v = !!nextHidden;
-		if (v !== hidden) {
-			hidden = v;
-			notify();
-		}
-		if (hasParent) post(v);
+		const menu = v && options?.mode === "menu";
+		if (!menu && v !== hidden) update(v, null);
+		if (hasParent) post(v, menu);
 		return hidden;
 	}
 	function toggle() {
@@ -4549,7 +4571,7 @@ function makeImmersive({ appId } = {}) {
 		if (typeof cb !== "function") return () => {};
 		listeners.add(cb);
 		try {
-			cb(hidden);
+			cb(hidden, appliedMode);
 		} catch (e) {}
 		return () => {
 			listeners.delete(cb);
@@ -4963,6 +4985,211 @@ function makeVisibility({ win, doc } = {}) {
 	};
 }
 
+// src/runtime/live.js
+const RETRY_MS = [
+	500,
+	1e3,
+	2e3,
+	4e3,
+	8e3,
+	15e3,
+	3e4
+];
+const ROOM_NAME = /^[A-Za-z0-9_.:-]{1,64}$/;
+const FINAL = {
+	4400: "rejected",
+	4403: "private",
+	4409: "full",
+	4413: "too-large"
+};
+const RETRY = {
+	4404: "no-host",
+	4429: "busy"
+};
+const UNAUTHORIZED = 4401;
+function liveTokenMatchesRuntime(token, appId, appInstanceId) {
+	if (tokenMatchesRuntime(token, appId, appInstanceId)) return true;
+	const claims = appTokenClaims(token);
+	return !!claims && claims.scope === "public_app" && String(claims.app_id) === String(appId);
+}
+function liveSocketUrl(appId, name, documentUrl = globalThis.location.href) {
+	const url = new URL(`/api/apps/${encodeURIComponent(appId)}/live/${encodeURIComponent(name)}`, documentUrl);
+	url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+	url.search = "";
+	url.hash = "";
+	return url.toString();
+}
+function makeLive({ appId, getToken, WebSocketImpl = globalThis.WebSocket }) {
+	const open = /* @__PURE__ */ new Set();
+	function join(name, opts = {}) {
+		if (typeof name !== "string" || !ROOM_NAME.test(name)) throw new Error("mobius.live.join: the room name must be 1-64 of A-Z a-z 0-9 _ . : -");
+		const hello = {
+			t: "hello",
+			public: opts.public === true
+		};
+		if (opts.name != null) hello.name = String(opts.name).slice(0, 24);
+		if (Number.isInteger(opts.max)) hello.max = opts.max;
+		const handlers = {
+			message: /* @__PURE__ */ new Set(),
+			presence: /* @__PURE__ */ new Set(),
+			status: /* @__PURE__ */ new Set()
+		};
+		const room = {
+			status: "connecting",
+			error: null,
+			you: null,
+			members: [],
+			public: hello.public
+		};
+		let ws = null;
+		let closed = false;
+		let attempt = 0;
+		let timer = null;
+		let refreshed = false;
+		const emit = (set, value) => {
+			for (const cb of [...set]) try {
+				cb(value);
+			} catch (e) {}
+		};
+		const setStatus = (status, error = null) => {
+			if (room.status === status && room.error === error) return;
+			room.status = status;
+			room.error = error;
+			emit(handlers.status, status);
+		};
+		const sub = (set) => (cb) => {
+			if (typeof cb !== "function") return () => {};
+			set.add(cb);
+			return () => {
+				set.delete(cb);
+			};
+		};
+		const retry = (error, delay = RETRY_MS[Math.min(attempt++, RETRY_MS.length - 1)]) => {
+			room.you = null;
+			setStatus("connecting", error);
+			timer = setTimeout(connect, delay);
+		};
+		async function connect(options) {
+			if (closed) return;
+			let token = null;
+			try {
+				token = await getToken(options);
+			} catch (e) {}
+			if (closed) return;
+			if (!token) {
+				room.you = null;
+				setStatus("error", "unauthorized");
+				return;
+			}
+			let socket;
+			try {
+				socket = new WebSocketImpl(liveSocketUrl(appId, name));
+			} catch (e) {
+				retry(null);
+				return;
+			}
+			ws = socket;
+			socket.onopen = () => {
+				socket.send(JSON.stringify({
+					...hello,
+					token
+				}));
+			};
+			socket.onmessage = (event) => {
+				let msg;
+				try {
+					msg = JSON.parse(event.data);
+				} catch (e) {
+					return;
+				}
+				if (!msg || typeof msg !== "object") return;
+				if (msg.t === "welcome") {
+					attempt = 0;
+					refreshed = false;
+					room.you = msg.you;
+					room.members = msg.members || [];
+					setStatus("open");
+					emit(handlers.presence, room.members);
+				} else if (msg.t === "presence") {
+					room.members = msg.members || [];
+					emit(handlers.presence, room.members);
+				} else if (msg.t === "msg") emit(handlers.message, {
+					from: msg.from,
+					role: msg.role,
+					data: msg.data
+				});
+			};
+			socket.onclose = (event) => {
+				if (ws === socket) ws = null;
+				if (closed) return;
+				if (FINAL[event.code]) {
+					room.you = null;
+					setStatus("error", FINAL[event.code]);
+				} else if (event.code === UNAUTHORIZED) {
+					if (refreshed) {
+						room.you = null;
+						setStatus("error", "unauthorized");
+						return;
+					}
+					refreshed = true;
+					room.you = null;
+					setStatus("connecting");
+					timer = setTimeout(() => connect({ forceRefresh: true }), 0);
+				} else retry(RETRY[event.code] || null);
+			};
+			socket.onerror = () => {};
+		}
+		const transmit = (payload) => {
+			if (ws && ws.readyState === 1 && room.status === "open") {
+				ws.send(JSON.stringify(payload));
+				return true;
+			}
+			return false;
+		};
+		Object.assign(room, {
+			onMessage: sub(handlers.message),
+			onPresence: sub(handlers.presence),
+			onStatus: sub(handlers.status),
+			send(data, to) {
+				const frame = {
+					t: "send",
+					data
+				};
+				if (to !== void 0) {
+					if (!Array.isArray(to) || !to.every((id) => typeof id === "string")) throw new TypeError("room.send: to must be an array of member ids");
+					frame.to = to;
+				}
+				return transmit(frame);
+			},
+			sync() {
+				return transmit({ t: "sync" });
+			},
+			close() {
+				if (closed) return;
+				closed = true;
+				clearTimeout(timer);
+				open.delete(room);
+				try {
+					ws?.close(1e3);
+				} catch (e) {}
+				ws = null;
+				room.you = null;
+				room.members = [];
+				setStatus("closed");
+			}
+		});
+		open.add(room);
+		connect();
+		return room;
+	}
+	return {
+		join,
+		_destroy() {
+			for (const room of [...open]) room.close();
+		}
+	};
+}
+
 // src/runtime/activity.js
 function makeActivity({ win } = {}) {
 	const listeners = /* @__PURE__ */ new Set();
@@ -5021,7 +5248,9 @@ const runtimeFeatures = Object.freeze({
 	appActivity: true,
 	authoritativeVersionedReads: true,
 	frameVisibility: true,
+	immersiveMenu: true,
 	idleDocument: true,
+	liveRooms: true,
 	navLocation: true,
 	projects: true
 });
@@ -5041,6 +5270,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		_runtimeContext.chat?._destroy?.();
 		_runtimeContext.fileExport?._destroy?.();
 		_runtimeContext.ownerGrant?._destroy?.();
+		_runtimeContext.live?._destroy?.();
 	}
 	const tokenRef = { current: getToken };
 	const scopedToken = async (options) => {
@@ -5059,6 +5289,14 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		visibility: _visibility
 	});
 	const projects = makeProjects();
+	const liveToken = async (options) => {
+		const token = await tokenRef.current(options);
+		return liveTokenMatchesRuntime(token, appId, appInstanceId) ? token : null;
+	};
+	const live = makeLive({
+		appId,
+		getToken: liveToken
+	});
 	const chat = makeChat({
 		appId,
 		getToken: scopedToken,
@@ -5105,7 +5343,8 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		clipboard: makeClipboard(),
 		fileExport,
 		ownerGrant,
-		projects
+		projects,
+		live
 	};
 	window.mobius = api;
 	_runtimeContext = {
@@ -5118,6 +5357,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		chat,
 		fileExport,
 		ownerGrant,
+		live,
 		api
 	};
 	storage._drain();
@@ -5128,4 +5368,4 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 	return api;
 }
 
-export { CapabilityError, DurableWriteError, appChatMetadataBody, conflictContextItems, createUseDocument, init, makeActivity, makeCapabilities, makeChat, makeEmbedAuthorizationHandoff, makeEmbedFrameReveal, makeImmersive, makeNav, makeProjects, makeSignal, makeSplit, makeStorage, makeVisibility, overlayPending, purgeAppRuntimeData, runtimeFeatures, sanitizeEmbedGuidance };
+export { CapabilityError, DurableWriteError, appChatMetadataBody, conflictContextItems, createUseDocument, init, liveSocketUrl, liveTokenMatchesRuntime, makeActivity, makeCapabilities, makeChat, makeEmbedAuthorizationHandoff, makeEmbedFrameReveal, makeImmersive, makeLive, makeNav, makeProjects, makeSignal, makeSplit, makeStorage, makeVisibility, overlayPending, purgeAppRuntimeData, runtimeFeatures, sanitizeEmbedGuidance };

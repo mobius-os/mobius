@@ -262,7 +262,7 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `fs_locks.py` | In-process async locks serializing storage-tree / source-tree mutations against app uninstall |
 | `app_compile_contract.py` | Canonical self-contained mini-app compiler contract, dependency list, and runtime ABI |
 | `app_runtime_inject.js` | React + `mobius-runtime` bridge injected into every compiled app bundle |
-| `agent_roles.py` | App agent access (`agent` in the manifest: `scope`, `allow_tools`, `reason`): Tools, Read and Edit agents run whole in a kernel-locked room (`scripts/mobius_fence.py`: Landlock walls plus a seccomp connect guard) with a run-bound agent key whose default-deny allow-list (`AgentKeyScope`) admits only the gateway, the app's own storage by scope, and the routes of declared tools; Admin and undeclared apps keep full access |
+| `agent_roles.py` | App agent access (`agent` in the manifest: `scope`, `allow_tools`, `reason`, and for Admin the owner `connections` its chats may use): Tools, Read and Edit agents run whole in a kernel-locked room (`scripts/mobius_fence.py`: Landlock walls plus a seccomp connect guard) with a run-bound agent key whose default-deny allow-list (`AgentKeyScope`) admits only the gateway, the app's own storage by scope, and the routes of declared tools; Admin and undeclared apps keep full access |
 | `agent_gateway.py` | The Agent Gateway (`/api/agent-gateway`): a confined agent's only way to its model; serves only the run provider's model endpoints, drops provider-run tools the app did not declare, and adds the owner's login outside the room |
 | `app_services.py` | Bounded JSON request/response execution for reviewed app-owned server policy; binds every invocation to the accepted immutable runtime and a short-lived app token |
 | `commit_watch.py` | Calls back after a committed session write touches watched tables; drives `access_signal` and `public_service_index` without polling |
@@ -465,30 +465,35 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 
 ### Desktop density and coordinate spaces
 
-Desktop web (the `min-width: 1024px` shell) intentionally uses document-level
-`zoom: 0.9`; narrower layouts stay at `1`. Scaling the whole interface is both
-more complete and easier to maintain than hundreds of component-specific font,
-spacing, hit-area, and pane overrides.
+Desktop web (the `min-width: 1024px` shell) is denser than phones: every
+length reads at 0.9 of its phone size. That density is generated at build time,
+not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
+follows each CSS rule that sets px or rem lengths with a desktop copy: the
+rule's declarations from the first scaled one onwards, in order (so a later
+refinement such as `border-top: 0` after `border:` still wins), with px scaled
+by 0.9 and rounded to whole pixels (box sizes to even pixels so centred glyphs
+stay centred; hairlines never drop below 1px) and rem kept rem-relative through
+CSS `round()`, so the reader's browser font size still applies. Text and edges
+land on whole pixels and render as crisply as other desktop apps, where the old
+`zoom: 0.9` painted fractional sizes. Rules desktop never matches (max-width
+below 1024px) and keyframes are left alone; touch-only rules are scaled too, so
+a landscape iPad matches the old zoom. rem custom properties scale unrounded
+(Tailwind multiplies `--spacing` before use, and `round()` would break them in
+older browsers).
 
-Author zoom creates one boundary. Painted pointer/touch coordinates, DOMRects,
-and VisualViewport measurements are in **client space**; element client/offset/
-scroll dimensions and CSS lengths are in unscaled **layout space**. Custom JavaScript
-that crosses this boundary uses `frontend/src/lib/layoutSpace.js`: capture the
-owning space once, convert layout geometry once, then keep models and writes in
-layout space. Gesture slop, swipe, and dismiss thresholds intentionally remain
-physical client pixels so density does not change how far a finger must travel.
+The copies are gated on the `mobius-desktop-density` class on `<html>` through
+a zero-specificity `:where()`, and only the shell sets that class, so login,
+setup, embedded chats and standalone or shared pages keep native sizes, as
+they did when the zoom lived in `Shell.css`. The factor, breakpoint and class
+live in `frontend/src/lib/desktopDensity.js`; the few desktop sizes owned by
+JavaScript use it too (sidebar widths in `useDesktopSidebar.js`, pane tiers and
+minimum pane sizes in `paneModel.js`). Icon sizes given as JSX attributes are
+not scaled.
 
-Do not replace the root zoom with `transform: scale(...)`: transforms do not
-relayout the viewport and reintroduce gutters, clipping, and hit-test problems.
-Do not pass shell density into mini-app frames; the browser maps a scaled host
-frame into each app's native document. WebKit is the exception: it paints that
-document at the host zoom without enlarging the frame's viewport, so an app
-covers only 90% of its pane. Pane-filling app and project-preview frames cancel
-the density under a WebKit-only `@supports` in `Shell.css`. `currentCSSZoom` is
-preferred, with the document root's computed zoom as the older-browser
-fallback. The document root uses offset geometry because its client dimensions
-can remain painted-size under author zoom. Layout-space unit tests and the
-desktop-density browser test protect this policy.
+Mini-app frames are not scaled: apps render at their own native size.
+`frontend/src/lib/layoutSpace.js` still converts client and layout space when a
+document zoom is present (browser or embedder zoom), so custom geometry code
+keeps using it rather than assuming the two spaces match.
 
 ### Top-level components (`frontend/src/components/`)
 
@@ -1681,9 +1686,9 @@ A per-chat Stop also returns `stop_receipt: {chat_id, run_id}` when it ended run
 ## Owner questions
 
 Owner questions have one advertised lifecycle: the provider-neutral
-`mobius_control.request_question` tool saves a durable terminal card, ends the
-current provider turn, and starts exactly one continuation when the owner
-answers. Codex turns set `tools.experimental_request_user_input.enabled=false`
+`mobius_control.owner_input` tool records a durable request without ending the
+turn, the turn's end shows it to the owner, and the owner's answer starts
+exactly one continuation. Codex turns set `tools.experimental_request_user_input.enabled=false`
 to exclude the native tool in every collaboration mode; Claude turns disallow
 both `AskUserQuestion` and `request_user_input`. This is a
 capability invariant rather than a prompting preference: agents cannot choose a
@@ -1705,21 +1710,25 @@ Three frontend gates must stay aligned. `AssistantReply.jsx` renders live and sa
 
 ### Saved owner-input pauses
 
-Ordinary choices use `mobius_control.request_question` and
-`POST /api/chats/{id}/question`; approvals use `mobius_control.request_approval`
-and `POST /api/chats/{id}/approval`. Both tools share
-the control server's `owner_approval.py` library and `save_owner_question`
-(`mobius_control_mcp.py call <tool>` is the command-line fallback).
-This is an application decision, not the provider's sandbox-permission or
-clarifying-question protocol. The route uses the active `ChatEventSink` and
-`QuestionCommit` to save an ordinary question with
-`response_mode: "continuation"` before returning a receipt. No SDK future,
-held HTTP request, or new approval table is involved. A same-run, same-payload
-retry has the same question identity; a different open question conflicts.
-The receipt is neither an answer nor consent. Agent guidance makes publishing
-the card the final action: all explanation, preparation and closeout precede
-it; no text or tools follow. The saved marker blocks normal sends and queue
-promotion until owner response or Stop, with no human timeout or idle agent.
+Every agent-authored owner input, ordinary question, approval, restart and secret alike, is
+asked through `mobius_control.owner_input` (`POST /api/chats/{id}/input-requests`;
+`mobius_control_mcp.py call owner_input` is the command-line fallback), which
+records a durable request and never ends the turn (see the request list
+below). This is an application decision, not the provider's sandbox-permission
+or clarifying-question protocol. When the turn ends by itself, the platform
+shows the owner every open request; nothing is added to the transcript. No SDK
+future or held HTTP request is involved. Recording is neither an answer nor
+consent, and no request bars a turn. Platform-authored key-request and vault
+Unlock cards (`POST /api/chats/{id}/key-request`) and shared-project deletion
+confirmation cards retain the saved-card path: the server writes their exact
+scope, their own tap settles them, and saving ends the turn. Those cards, cards saved by an earlier release
+(a lone approval, restart or secure-input card, or an old question card) and a
+native provider question are **barring**: their
+marker blocks normal sends and queue promotion until owner response or Stop,
+with no human timeout or idle agent. A helper's `ask_parent` question and
+these saved cards are the results that still end a turn at a tool boundary
+(Claude's PostToolUse hook, Codex's `POST /api/chats/{id}/turn-end`, the
+sink's recorded receipt or saved key card).
 
 `Finalize` preserves the exact still-open continuation marker.
 `FinishRun` also preserves it except on explicit Stop; neither resurrects a
@@ -1733,7 +1742,43 @@ Both answer paths use `answers_applied` and identity-keyed answer carry.
 Native question futures retain their existing answer/cancel behavior and
 share the same open-card slot as a compatibility path for existing sessions.
 
-Saved options may explicitly set `on_answer: "close"` (default `"resume"`).
+**Owner-input request list** (`owner_input_requests.py`; the contract, the
+per-kind entries, answer paths, Stop behaviour, guarantees and known debt are
+in `OWNER_INPUT_REQUESTS_DESIGN.md`). An agent records what it needs as
+durable rows through the top-level `owner_input` tool without ending its turn.
+When a root run completes with no barring card, the `ShowOwnerRequests` writer
+command stamps each open row's `shown_revision` (pushing only for a revision
+not shown before). The owner's view is a projection of the open, shown rows
+(`owner_requests` on chat detail and `/runtime`, pushed whole as
+`owner_requests_changed`), drawn as one block inside the assistant message
+that ended the turn, above its footer, never saved; it steps aside into a
+folded line for the owner's chat message or a turn the owner did not start,
+and the requests still open return in a fresh block at that turn's end. The owner settles each request on its own by id and the
+revision shown (`POST /api/chats/{id}/input-requests/answers`, `.../{request
+id}/restart`, the sealed submit); one predicate, `offered`, guards every path,
+and each settlement that reaches the agent is one hidden continuation whose
+`owner_answers` (each with the request as asked and the option ids chosen)
+the transcript draws as the answered block, greyed, where it was asked. Only
+the owner settles
+an approval, restart or secret. On an approval and a one-choice question a
+picked option is the whole answer (a pick sent with text or files is refused),
+and a pressed restart reads as restarted once the activation check sees its
+restart happen.
+
+Only `pending_question_id` bars: a key card, a card saved by an earlier
+release, a native provider question; every admission and recovery guard reads
+it alone. Open requests never bar; waiting projections
+(`questions.owner_waiting`, `owner_input_requests.waiting_chat_ids`) read the
+rows, and while a barring card is pending no block is shown.
+
+The settled requests reach the root agent (never helpers) at the next turn
+start; the full open list goes again only where the agent's context lost it
+(a new provider session, a turn after a compaction, and in-turn after a
+compaction through `compaction_context.py`), and an owner message steered
+into a running turn names the open keys.
+
+Options of saved cards (not of requests, whose every answer reaches the agent)
+may explicitly set `on_answer: "close"` (default `"resume"`).
 Every newly saved option receives an immutable ID; the browser sends actual
 selections in `selected_options`, keyed by subquestion ID, alongside the normal
 prompt-keyed `answers`. Free text, including text equal to an option label,
@@ -1765,12 +1810,14 @@ Both transitions use the existing outbox transaction and replay lock. No
 separate failure database or logout lifetime is introduced. The server's queue
 continues to own turn ordering, and each question card owns its answer draft.
 
-Platform restarts use the narrower `mobius_control.request_restart` and
-`POST /api/chats/{id}/restart-request`. The caller supplies no command, commit,
-or option identity. The server derives an immutable action from the relevant
-committed restart-loadable source and adds server-generated option ids to a
-typed card with one **Restart now** action and an ordinary written-response
-path. A selected **Restart now** is an owner action dispatched by the platform,
+Platform restarts are an `owner_input` request of kind `restart`. The caller
+supplies no command, commit, or option identity. When the request is shown,
+the server derives an immutable action from the relevant committed
+restart-loadable source and the current boot into the request's one
+activation wait (`activation-<request id>`, refreshed by later turn ends until
+pressed); the owner gets one **Restart now** button beside an ordinary
+written reply (a card saved by an earlier release keeps its typed card and
+server-generated option id). A pressed **Restart now** is an owner action dispatched by the platform,
 not a synthetic Yes message or a new agent turn. Written feedback atomically
 cancels that card's activation wait and queues a normal continuation without
 granting restart authority. The durable execution claim precedes the side
@@ -1795,10 +1842,15 @@ activation wait; ordinary question,
 secure-input, manual-crash, usage and unrelated wait barriers retain their own
 lifecycle.
 
-Sealed inputs use the same continuation question, with safe `secure_input`
-metadata rendered by `SecureInputCard`. `QuestionCommit` atomically creates a
-private `SavedSecureInput` row containing only command/cwd/action/status, never
-values or a saved agent environment. The helper returns the saved receipt.
+Sealed inputs are an `owner_input` request of kind `secret`, shown with safe
+`secure_input` metadata (on cards saved by an earlier release, on the block,
+rendered by `SecureInputCard`). The request row holds only prompts, labels and
+the pre-authored consumer. The turn end that shows it (on an earlier card,
+`QuestionCommit`) atomically creates a private `SavedSecureInput` row (keyed
+by the request id, or by the card id on an earlier card) containing only
+command/cwd/action/status, never values or a saved agent environment. Values
+go only to `POST /api/secure-inputs/{chat}/{id}/submit`, claimable only while
+the request is offered at the revision the owner filled in.
 `ClaimSecureInput` commits pending → consuming before backend-owned execution;
 values travel solely through RAM/stdin, output is discarded, and execution is
 limited to two minutes. `SettleSecureInput` commits a fixed safe result, answer
@@ -1811,12 +1863,6 @@ existing recovery cadence settle orphan execution claims as outcome-unknown;
 neither ever repeats the consumer. Pending cards survive restart indefinitely;
 submitted values do not. Existing transient requests and explicitly approved
 reveal preserve their live one-use behavior, not a persisted secret path.
-
-Regression coverage: `test_owner_approvals.py` drives the actual control-tool
-dispatch, helper, authenticated route, writer, answer queue, and terminal
-transition. It covers creation retries, save/broadcast failures, immediate
-and late answers, duplicate submissions, stopped/interrupted/failed runs,
-foreign run authority, and native-question overlap.
 
 ## Chat persistence — single-writer actor
 

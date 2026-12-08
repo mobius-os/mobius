@@ -13,9 +13,17 @@
   the vault adds the key on the way out. This route attests which app is
   calling from that token (its id and installation), so an app cannot borrow
   another app's grant, nor one given to an earlier app with the same id.
+- A key can be locked with the owner's vault password, and once one is set
+  every new key starts locked. Anyone who manages keys may lock one; only the
+  owner's own session unlocks it (for an hour, or for good, in Settings or on
+  an agent's Unlock card) or sets the password, and agents never read a
+  locked key.
 - A top-level agent that needs a key on a new site asks with the
   ``request_key`` control, which saves an owner card in its chat; the owner
   answers there or in Settings › Keys, which lists every waiting request.
+- A key sent as a sign-in (``oauth2_refresh``) is signed in and out through
+  ``/api/keys/<name>/oauth2``: an app that may use it finishes the provider's
+  consent there, and the vault keeps the refresh token.
 
 Validation and storage belong to the vault; this module authenticates callers
 and relays.
@@ -93,7 +101,9 @@ def vault_outcomes_as_http():
   except key_vault.VaultTimeout as exc:
     raise HTTPException(504, str(exc)) from exc
   except key_vault.VaultRefused as exc:
-    raise HTTPException(exc.status, exc.reason) from exc
+    # A refusal's code, which callers act on (``not_signed_in``), is passed on too.
+    detail = {"code": exc.code, "message": exc.reason} if exc.code else exc.reason
+    raise HTTPException(exc.status, detail) from exc
 
 
 async def _relay(method: str, path: str, payload: dict | None = None, *, caller: str | None = None) -> dict:
@@ -171,13 +181,15 @@ async def list_keys(db: Session = Depends(get_db)) -> dict:
   try:
     keys = (await key_vault.vault_call("GET", "/keys"))["keys"]
     requests = (await key_vault.vault_call("GET", "/requests"))["requests"]
+    lock = await key_vault.vault_call("GET", "/lock")
     available = True
   except (key_vault.VaultUnavailable, key_vault.VaultTimeout):
-    keys, requests, available = [], [], False
+    keys, requests, lock, available = [], [], None, False
   except key_vault.VaultRefused as exc:
     raise HTTPException(exc.status, exc.reason) from exc
   _name_request_chats(db, requests)
-  return {"available": available, "keys": keys, "requests": requests}
+  # ``lock``: whether a vault password is set and how long one unlock lasts.
+  return {"available": available, "keys": keys, "requests": requests, "lock": lock}
 
 
 def _name_request_chats(db: Session, requests: list[dict]) -> None:
@@ -202,6 +214,38 @@ async def key_usage(
   return await _relay("GET", f"/usage?{urlencode(params)}")
 
 
+@router.put("/lock/password", dependencies=[*owner_only, Depends(reject_cross_site)])
+async def set_lock_password(body: dict = Body(...), principal: Principal = Depends(get_principal)) -> dict:
+  """Set or change the vault password: the owner's own input only, so the
+  password is typed nowhere an agent wrote."""
+  _refuse_unless_owners_own_input(principal, _ONLY_YOU_UNLOCK)
+  allowed = {k: body[k] for k in ("password", "current_password") if k in body}
+  return await _relay("PUT", "/lock/password", allowed, caller=_caller(principal))
+
+
+@router.post("/lock/check", dependencies=[*owner_only, Depends(reject_cross_site)])
+async def check_lock_password(body: dict = Body(...), principal: Principal = Depends(get_principal)) -> dict:
+  """Check the vault password before Settings › Keys opens. A screen lock for
+  the owner's own session: agents never use those pages, and locked keys are
+  what keeps values from them."""
+  _refuse_unless_owners_own_input(principal, _ONLY_YOU_UNLOCK)
+  return await _relay("POST", "/lock/check", {"password": body.get("password")}, caller=_caller(principal))
+
+
+@router.post("/{name}/unlock", dependencies=[*owner_only, Depends(reject_cross_site)])
+async def unlock_key(name: str, body: dict = Body(...), principal: Principal = Depends(get_principal)) -> dict:
+  """Open a locked key with the vault password, for an hour or ``for_good``."""
+  _refuse_unless_owners_own_input(principal, _ONLY_YOU_UNLOCK)
+  allowed = {k: body[k] for k in ("password", "for_good") if k in body}
+  return await _relay("POST", f"/keys/{quote(name, safe='')}/unlock", allowed, caller=_caller(principal))
+
+
+@router.post("/{name}/relock", dependencies=[*owner_only, Depends(reject_cross_site)])
+async def relock_key(name: str, principal: Principal = Depends(get_principal)) -> dict:
+  """Lock an unlocked key again now; anyone who manages keys may tighten."""
+  return await _relay("POST", f"/keys/{quote(name, safe='')}/relock", caller=_caller(principal))
+
+
 @router.put("/{name}", dependencies=[*owner_only, Depends(reject_cross_site)])
 async def put_key(
   name: str, body: dict = Body(...),
@@ -212,9 +256,13 @@ async def put_key(
   # list), and the vault matches app callers by it, so a page loaded before
   # an app was removed and its id reused can only write a grant no app can use.
   allowed = {
-    k: body[k] for k in ("value", "parts", "remove_parts", "inject", "grants", "revision", "create_only")
+    k: body[k] for k in ("value", "parts", "remove_parts", "inject", "grants", "revision", "create_only",
+                         "locked", "password")
     if k in body
   }
+  if "password" in allowed:
+    # Typed only in the owner's own session, as everywhere the vault password is.
+    _refuse_unless_owners_own_input(principal, _ONLY_YOU_UNLOCK)
   caller = _caller(principal)
   existing = next(
     (key for key in (await _relay("GET", "/keys"))["keys"] if key["name"] == name), None,
@@ -270,6 +318,96 @@ async def reveal_key(
   return await _relay("GET", f"/keys/{quote(name, safe='')}/value{query}", caller=reader_caller(principal))
 
 
+# -- signing a key in (``oauth2_refresh``) ------------------------------------
+#
+# A sign-in key holds an OAuth client; signing in gives it the refresh token
+# the vault renews access tokens with. The owner, the owner's top-level
+# agents and an app that may use the key somewhere sign it in or out; the
+# vault checks the app's grant. Nobody receives a token: the answers say only
+# whether it is signed in.
+
+async def _sign_in_call(method: str, path: str, principal: Principal, payload: dict | None = None) -> dict:
+  """Relay a sign-in operation for the attested caller; an app's only while
+  the app its token names is still installed, as for a borrow."""
+  caller = _caller(principal)
+  try:
+    if principal.app_id is not None:
+      await key_vault.confirm_live_app(principal.app_id, principal.app_instance_id)
+  except key_vault.AppGone:
+    raise HTTPException(404, "App not found.") from None
+  with vault_outcomes_as_http():
+    return await key_vault.vault_call(method, path, payload, caller=caller, timeout=key_vault.sign_in_wait_secs())
+
+
+def _refuse_helpers_signing_in(principal: Principal) -> None:
+  """Signing in or out decides which account a key acts as for everyone who
+  uses it: the agent that started a helper does it, never the helper (nor
+  an app token it minted) or an app's own agent."""
+  if principal.delegation_id is not None:
+    raise HTTPException(403, "Delegated helpers cannot sign a key in or out; the agent that started you can.")
+  refuse_app_agent(principal, "sign a key in or out")
+
+
+async def _tell_owner_a_key_was_signed(db: Session, principal: Principal, name: str, what: str) -> None:
+  """Signing in or out replaces the account a key acts as for the owner and
+  the owner's agents, so the owner hears when an agent or an app does it, as
+  of any value an agent replaces. Renewals happen inside the vault and never
+  come through here."""
+  if _is_agent(principal):
+    activity.log_event("key_changed", key=name, chat_id=principal.chat_id, changes=[what])
+    title, who = "An agent changed a saved key", "An agent"
+  elif principal.app_id is not None:
+    app_name = db.query(models.App.name).filter(models.App.id == principal.app_id).scalar()
+    activity.log_event("key_changed", key=name, app_id=principal.app_id, changes=[what])
+    title, who = "An app changed a saved key", f"The app “{app_name}”" if app_name else "An app"
+  else:
+    return
+  await push.notify_owner_async(
+    db, principal.owner.id,
+    title=title,
+    body=f"{who} {what} for “{name}”. Review it in Settings › Keys.",
+    source_type="system",
+    target="/shell/?settings=keys",
+    tag=f"key-changed-{name}",
+  )
+
+
+@router.get("/{name}/oauth2")
+async def sign_in_status(name: str, principal: Principal = Depends(get_principal)) -> dict:
+  """``{signed_in, token_host, client_id}``: whether the key is signed in,
+  where the vault renews it, and its client id (always plain: an app builds
+  the provider's consent address with it)."""
+  return await _sign_in_call("GET", f"/keys/{quote(name, safe='')}/oauth2", principal)
+
+
+@router.post("/{name}/oauth2/exchange", dependencies=[Depends(reject_cross_site)])
+async def sign_in(
+  name: str, body: dict = Body(...),
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> dict:
+  """Finish a sign-in: the vault exchanges the ``code`` the provider sent to
+  ``redirect_uri`` (and the PKCE ``code_verifier``) for a refresh token it
+  keeps. Answers ``{signed_in, scope, email}``, never a token."""
+  _refuse_helpers_signing_in(principal)
+  payload = {k: body[k] for k in ("code", "code_verifier", "redirect_uri") if k in body}
+  answer = await _sign_in_call("POST", f"/keys/{quote(name, safe='')}/oauth2/exchange", principal, payload)
+  await _tell_owner_a_key_was_signed(db, principal, name, "signed it in")
+  return answer
+
+
+@router.post("/{name}/oauth2/disconnect", dependencies=[Depends(reject_cross_site)])
+async def sign_out(
+  name: str, principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+) -> dict:
+  """Sign the key out: the vault revokes its refresh token where the recipe
+  names a revoke endpoint, then removes it. Answers ``{signed_in, revoked}``."""
+  _refuse_helpers_signing_in(principal)
+  answer = await _sign_in_call("POST", f"/keys/{quote(name, safe='')}/oauth2/disconnect", principal)
+  await _tell_owner_a_key_was_signed(db, principal, name, "signed it out")
+  return answer
+
+
 @router.post("/requests/{request_id}/approve", dependencies=[*owner_only, Depends(reject_cross_site)])
 async def approve_request(
   request_id: str, body: dict = Body(default={}),
@@ -280,7 +418,7 @@ async def approve_request(
   Letting an app use a key is the owner's own decision, so agents are refused.
   """
   _refuse_unless_owners_own_input(principal)
-  allowed = {k: body[k] for k in ("value", "parts", "inject", "sites", "ticket") if k in body}
+  allowed = {k: body[k] for k in ("value", "parts", "inject", "sites", "ticket", "password") if k in body}
   return await _relay("POST", f"/requests/{quote(request_id, safe='')}/approve", allowed,
                       caller=_caller(principal))
 
@@ -308,12 +446,17 @@ async def forget_request(request_id: str, principal: Principal = Depends(get_pri
   return await _relay("DELETE", f"/requests/{quote(request_id, safe='')}", caller=_caller(principal))
 
 
-def _refuse_unless_owners_own_input(principal: Principal) -> None:
-  """Answering or removing a key request is the owner's own decision: an
-  agent could otherwise refuse another chat's request, close its card, or
-  undo the owner's refusal of an app."""
+_ONLY_YOU_ANSWER = "Only you can answer or remove a key request, from Settings › Keys."
+_ONLY_YOU_UNLOCK = "Only you can unlock keys or set the vault password, from Settings › Keys."
+
+
+def _refuse_unless_owners_own_input(principal: Principal, refusal: str = _ONLY_YOU_ANSWER) -> None:
+  """Some answers are the owner's own decision. Answering or removing a key
+  request: an agent could otherwise refuse another chat's request, close its
+  card, or undo the owner's refusal of an app. The vault password: typed only
+  in the owner's own session, never on anything an agent made."""
   if not is_owner_input_principal(principal):
-    raise HTTPException(403, "Only you can answer or remove a key request, from Settings › Keys.")
+    raise HTTPException(403, refusal)
 
 
 # -- the app handshake --------------------------------------------------------
@@ -435,6 +578,9 @@ async def use_key(
   except key_vault.VaultTimeout as exc:
     raise HTTPException(504, str(exc)) from exc
   upstream = answer[0]
+  # The vault's own refusal: a site's 423 arrives marked as sent (x-vault-key).
+  if principal.app_id is not None and upstream.status_code == 423 and "x-vault-key" not in upstream.headers:
+    await key_vault.tell_owner_an_app_needs_an_unlock(name)
   if "x-vault-key" in upstream.headers:
     # The vault sets this on every answer once the request had left with the
     # key: the site's own answer, or a failure after sending (the site hung

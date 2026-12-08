@@ -36,19 +36,26 @@ will do what. Avoid paid test calls unless the owner approved them.
 - Respect a provider paused in Subagents. Override it explicitly only when the
   owner asks; do not silently switch providers after failure.
 - With multiple running Goal tasks, set `plan_task` to the owning task.
+  Promote the Goal before spawning its helpers; helpers born in the promoting
+  turn attach automatically. To bring a live helper from an earlier turn under
+  the Goal, set `helper` to its name or helper_id on the owning task in
+  `promote_goal` or `update_goal` tasks.
 
 Start independent helpers together when their file scopes do not overlap.
 Serialize shared writes and integration. Helpers use the existing durable chat
 and recovery system, not a separate execution lane.
 
-**All helpers share one small container.** Whatever `nproc` claims, the cgroup
-quota is about 4 CPUs, 1000 process/thread ids, and ~4 GB of memory for the
-platform and every running chat together — and Python's `os.cpu_count()`
-reports the misleading host number. Parallel helpers doing light work are
-fine; several helpers each running a test suite, build, or browser at once can
-exhaust the pid or memory limit and restart the instance. Serialize heavy
-test, build, and browser work across helpers, and fan out only the cheap
-read/analyze stages.
+**All helpers share one container.** Its CPU, process/thread and memory
+limits vary by install and hold the platform and every running chat together;
+`nproc` and Python's `os.cpu_count()` report the host, not them. Parallel
+helpers doing light work are fine; several each running a build or browser at
+once can exhaust the limits and restart the instance, so serialize those and
+fan out only the cheap read/analyze stages. Where a test runner sizes and
+admits runs itself, never dictate test parallelism or full-suite runs in a
+helper brief; ask for focused tests and let the runner decide. Tell helpers
+that a runner refusal, `Terminated`, `node down` or an out-of-memory kill is a
+stop-and-report signal, and that they must never detach a run with `nohup` or
+`setsid` to survive termination.
 
 ## Receive and assess results
 
@@ -66,10 +73,12 @@ result, and use `message_agent` for a follow-up.
 
 A helper's `ask_parent` question is addressed to its parent agent, and the
 owner sees it only as internal activity. When it is genuinely the owner's
-decision, ask the owner yourself in a saved owner question: state the decision
-and its consequences in plain words, with your recommendation when you have a
-genuine preference. Do not relay the helper's raw wording or options as if they
-were that question.
+decision, record an owner request yourself with `owner_input` (helpers
+cannot): state the decision and its consequences in plain words, with your
+recommendation when you have a genuine preference. Do not relay the helper's
+raw wording or options as if they were that question. Name the helper's work in
+its `blocks`, keep the other branches moving, and answer the helper with
+`message_agent` and its `question_id` once the owner has answered.
 
 Quota pauses retain the same bounded task. Retry/check times do not guarantee
 provider availability. Planned restarts preserve accepted work; never infer

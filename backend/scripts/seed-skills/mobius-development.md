@@ -41,17 +41,24 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   the commit holding the old copies at
   `refs/mobius/platform-set-aside/retired-<time>-<release>` (the three most
   recently retired stay).
-- **Owner-input cards.** Card access is deliberately uniform: any authenticated
-  participant that can read a Q&A, Restart, or sealed-input card may answer it
-  through that card's ordinary endpoint. The chat access check and exact card
-  identity are the authority boundary; do not add a second card-answer role or
+- **Owner-input settlement.** The chat access check and the request's exact id
+  and revision (`owner_input_requests.offered`) are the authority boundary; any
+  participant that can read the chat may answer a question, and only the owner
+  settles an approval, restart or secret. Do not add a second answer role or
   token hierarchy.
-- **Restart cards.** `request_restart` binds its card to the current run and
-  ready boot and owns at-most-once admission for that exact action; the worker
-  admits one drain and restart handoff. A lost response, duplicate click, or
-  ambiguous process death must never cause an agent to replay the restart. Any
-  later ready boot resumes every linked Restart-card chat independently, and
-  each resumed agent verifies whether its changes loaded.
+- **Owner-input requests.** Agents record what they need on the chat's
+  durable request list (`owner_input`, `app/owner_input_requests.py`); asking
+  never ends a turn, and a turn end shows what is open as a projection of the
+  rows, never a transcript block. Never reintroduce a tool or receipt that
+  cuts a turn at a card, or a card minted per turn; read that module's
+  docstring before changing how requests are asked, shown or answered.
+- **Restart requests.** A restart request's one activation wait is bound, when
+  it is shown, to the showing run and ready boot and owns at-most-once admission
+  for that exact action; the worker admits one drain and restart handoff. A lost
+  response, duplicate click, or ambiguous process death must never cause an
+  agent to replay the restart. Any later ready boot resumes every chat with a
+  linked restart independently, and each resumed agent verifies whether its
+  changes loaded.
 - **Schema migrations.** SQLAlchemy `create_all` creates missing tables but never
   adds a column to an existing one. A new model field needs a new numbered,
   idempotent function at the append-only end of
@@ -100,16 +107,19 @@ reason to hide or skip validation. Inside Möbius:
   scratch lives on the container's own disk, which Railway's Free and Trial
   plans cap at about 1 GB (exceeding it redeploys the service): on those
   plans run only focused tests, never a full suite or coverage;
-- keep resources bounded: the container shares one cgroup quota — about 4
-  CPUs, 1000 process ids, and one ~4 GB memory limit, whatever `nproc`
-  reports — with every running chat and helper, so aggregate concurrency
-  counts, not just one process's memory. Build the shell only through
-  `npm run build` (it caps the heap
-  and takes the build lock); never call `vite` directly. Frontend tests run one
-  worker by default (`MOBIUS_TEST_CONCURRENCY`; most workers need about 100 MB,
-  component-rendering workers reach about 900 MB, so three nearly fill a
-  4 GB container); raise it to at most 2, only when no other chat is running,
-  and never run test suites in parallel. A component test that
+- keep resources bounded: every running chat and helper shares one cgroup's
+  CPU, process-id and memory limits, which vary by install whatever `nproc`
+  reports, so aggregate concurrency counts, not just one process's memory.
+  Build the shell only through `npm run build` (it caps the heap and takes the
+  build lock); never call `vite` directly. Run focused tests first; a full or
+  multi-worker suite is fine whenever the runner admits it. `wt-pytest.sh` and
+  `wt-npm.sh` measure the free memory, keep a reserve for the owner, choose the
+  worker count themselves (`-n auto` or `-n N` is capped, not passed through)
+  and run one heavy suite at a time across all chats, so never set
+  `-n`, `MOBIUS_TEST_CONCURRENCY` or `MOBIUS_TEST_WORKERS` to push past them.
+  A refusal (exit 75), `Terminated`, `node down` or an OOM kill means stop and
+  report, not retry harder; never detach a run with `nohup` or `setsid` to
+  outlive a stop. A component test that
   renders through Vite creates its server with `createSsrRenderServer` from
   `frontend/src/lib/__tests__/ssrRenderServer.mjs`, never with `createServer`
   directly;

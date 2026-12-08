@@ -12,7 +12,7 @@
          its gesture locally so it can transform without moving the shell. -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <!-- Default theme-color; applyTheme updates this to the active theme's --bg. -->
-    <meta name="theme-color" content="#0d0d0d" />
+    <meta name="theme-color" content="#000000" />
     <!-- Android/Chrome consults color-scheme before JS/CSS fully applies.
          Dark is the static fallback because Möbius defaults dark, but the
          pre-paint script rewrites this to `light dark` when the active theme
@@ -43,19 +43,12 @@
          import consumed by Vite) also preserves the URL app-frame.html loads. -->
     <link rel="stylesheet" href="/vendor/fonts/mobius-fonts.css" />
     <script src="/vendor/fonts/mobius-font-readiness.js"></script>
-    <!-- Preload exactly the faces the first shell screen renders (body text,
-         semibold labels, bold title/brand). Without these hints the browser only
-         discovers 600/700 after the shell JavaScript has run, which costs a whole
-         extra round trip before launch can finish on slow links. Weight 500 and
-         the monospace faces are left to load on demand. -->
-    <link rel="preload" href="/vendor/fonts/inter-400.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/vendor/fonts/inter-600.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/vendor/fonts/inter-700.woff2" as="font" type="font/woff2" crossorigin />
-    <!-- KaTeX CSS is self-hosted under the stable /vendor/katex/ alias (built
-         into the image by the Dockerfile), so a KaTeX bump never edits this
-         file. Its JS is an on-demand application chunk, loaded only when a
-         chat actually contains mathematical content. -->
-    <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+    <!-- No font preloads: the default --font is the platform's own UI font,
+         which needs no download. The @font-face rules above stay for owner
+         themes that name Inter or JetBrains Mono; those load on demand. -->
+    <!-- KaTeX's stylesheet and script both load on demand with the first
+         mathematical content (src/components/ChatView/markdown/math.js), so
+         a chat without math never blocks first paint on them. -->
     <title>Möbius</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <!-- The exact embedded-chat route is intentionally frameable below an
@@ -131,7 +124,7 @@
         }
       } catch (e) {}
     }
-    if (!bg) bg = '#0d0d0d';
+    if (!bg) bg = '#000000';
     if (!mode) mode = 'dark';
     if (css) {
       // Match applyTheme.js: pull CSS @import-url rules out of the body and
@@ -319,12 +312,12 @@
     </style>
   </head>
   <!-- Theme bg comes from var(--bg), set by the pre-paint script above. -->
-  <body style="margin:0;background:var(--bg,#0d0d0d)">
+  <body style="margin:0;background:var(--bg,#000000)">
     <!-- Keep startup visually continuous with the saved theme without adding a
          second brand mark after the device's native splash screen. Its only
          decoration is the delayed, artwork-free progress line styled above,
          so a slow boot reads as working rather than frozen. -->
-    <div id="splash" aria-hidden="true" style="position:fixed;top:0;left:0;right:0;bottom:0;background:var(--bg,#0d0d0d);z-index:9999;transition:opacity .3s ease;contain:strict"></div>
+    <div id="splash" aria-hidden="true" style="position:fixed;top:0;left:0;right:0;bottom:0;background:var(--bg,#000000);z-index:9999;transition:opacity .3s ease;contain:strict"></div>
     <div id="root"></div>
     <script>
       // The embedded document must remain blank while its one-use capability
@@ -475,9 +468,17 @@
         // `in` only proves the property EXISTS. A sandboxed frame without
         // allow-same-origin still throws from its getter, so the read itself
         // needs guarding for any framed route, not just the embed path above.
-        try {
-          navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {})
-        } catch { /* sandboxed: no worker is possible or wanted here */ }
+        // Register after the page has loaded: a first install precaches the
+        // whole shell, and an update check fetches sw.js, and neither should
+        // compete with the boot download for bandwidth or the main thread.
+        // An installed worker already controls this page either way.
+        var registerShellWorker = function () {
+          try {
+            navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {})
+          } catch { /* sandboxed: no worker is possible or wanted here */ }
+        }
+        if (document.readyState === 'complete') registerShellWorker()
+        else window.addEventListener('load', registerShellWorker, { once: true })
       }
       // Request persistent storage so cached app modules and offline
       // state aren't evicted under storage pressure. Best-effort —

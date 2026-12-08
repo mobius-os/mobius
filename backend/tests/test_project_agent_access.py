@@ -159,8 +159,8 @@ def _pkey(role, *tools):
     (_pkey("read"), "GET", "/api/proxy", False),
     (_pkey("read", "web"), "GET", "/api/proxy", True),
     (_pkey("read", "notify"), "POST", "/api/notifications/send", True),
-    (_pkey("read", "ask"), "POST", "/api/chats/c/question", True),
-    (_pkey("read", "ask"), "POST", "/api/chats/other/question", False),
+    (_pkey("read", "ask"), "POST", "/api/chats/c/input-requests", True),
+    (_pkey("read", "ask"), "POST", "/api/chats/other/input-requests", False),
     (_pkey("edit", "web", "notify", "ask"), "GET", "/api/apps/", False),
   ],
 )
@@ -182,16 +182,16 @@ def test_only_a_bearer_naming_its_project_is_a_room_key():
 def test_the_project_prompt_states_its_reach_and_carries_the_project_context(tmp_path):
   from app.agent_roles import Room
   role = AgentRole("read", ("ask",), "")
-  room = Room.for_run(role, chat_dir=tmp_path / "chat", scratch=tmp_path / "s", storage_dir=tmp_path / "files")
+  room = Room.for_run(role, chat_dir=tmp_path / "chat", scratch=tmp_path / "s", storage_dir=tmp_path / "files", outbox=tmp_path / "out")
   prompt = project_agent_access.system_prompt(
     role, project_name="Game", room=room, context="<project_context>x</project_context>", custom=None,
   )
   assert "Read access" in prompt and str(tmp_path / "files") in prompt
   assert "not change them" in prompt and "no internet access" in prompt
-  assert "<project_context>" in prompt and "request_approval" in prompt
+  assert "<project_context>" in prompt and "owner_input" in prompt
   empty = project_agent_access.system_prompt(
     AgentRole("tools", (), ""), project_name="Game",
-    room=Room.for_run(AgentRole("tools", (), ""), chat_dir=tmp_path / "c2", scratch=tmp_path / "s2", storage_dir=tmp_path / "f2"),
+    room=Room.for_run(AgentRole("tools", (), ""), chat_dir=tmp_path / "c2", scratch=tmp_path / "s2", storage_dir=tmp_path / "f2", outbox=tmp_path / "o2"),
     context="<project_context>secret</project_context>", custom=None,
   )
   assert "secret" not in empty and "empty folder" in empty
@@ -257,23 +257,102 @@ def _bare_chat(db, project_id):
 
 
 @pytest.mark.asyncio
-async def test_a_shared_project_chat_runs_locked_down_on_the_project_folder(
+async def test_a_shared_project_chat_runs_locked_down_in_its_own_copy(
   client, auth, db, monkeypatch,
 ):
+  """Its room writes only the agent's own copy (agent_workspaces), never the
+  project folder or its .git; changes reach the project through the write path."""
+  from app import agent_workspaces
   project = _project(client, auth, name="Pixel game")
   _share(client, auth, project["id"])
   chat = _bare_chat(db, project["id"])
   call = await _run_turn(chat.id, monkeypatch)
   room = call["app_room"]
   root = (Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path).resolve()
+  copy = agent_workspaces.folder_for(chat.id)
   assert room is not None and room.role == SHARED_ROLE
-  assert room.data == root and call["cwd"] == str(root)
-  assert any(a == "--rw" and b == str(root) for a, b in zip(room.fence_args(), room.fence_args()[1:]))
+  assert room.data == copy and call["cwd"] == str(copy)
+  fence = room.fence_args()
+  assert any(a == "--rw" and b == str(copy) for a, b in zip(fence, fence[1:]))
+  assert str(root) not in fence
+  assert "own copy" in call["skill_text"]
   claims = tokens.decode_access_token(call["base_env"]["AGENT_TOKEN"])
   assert claims.get("scope") is None and claims["agent_project"] == project["id"]
   assert claims["agent_role"] == "edit" and claims["agent_tools"] == ["ask", "web"]
   assert "Edit access" in call["skill_text"] and "Pixel game" in call["skill_text"]
   assert "cannot install packages" in call["skill_text"]
+
+
+@pytest.mark.parametrize(
+  "key, method, path, allowed",
+  [
+    # An editing agent's own copy: Codex's step notes and the removal card,
+    # for its own chat only.
+    (_pkey("edit"), "GET", "/api/project-agent/c/notes", True),
+    (_pkey("edit"), "GET", "/api/project-agent/other/notes", False),
+    (_pkey("edit"), "POST", "/api/chats/c/deletion-confirmation", True),
+    (_pkey("edit"), "POST", "/api/chats/c/deletion-confirmation/q1/settle", True),
+    (_pkey("edit"), "POST", "/api/chats/other/deletion-confirmation", False),
+    # A read-only room has no copy.
+    (_pkey("read"), "GET", "/api/project-agent/c/notes", False),
+    (_pkey("read"), "POST", "/api/chats/c/deletion-confirmation", False),
+  ],
+)
+def test_a_project_rooms_own_routes_are_its_copys_and_its_chats_only(key, method, path, allowed):
+  assert key.may_call(method, path) is allowed
+
+
+def test_only_an_editing_project_room_offers_the_removal_tools(tmp_path):
+  from app.platform_tools import DELETION_TOOL_NAMES
+  from app.project_agent_access import ProjectRoom
+
+  def room(role):
+    return ProjectRoom.for_run(
+      AgentRole(role, ("ask",), ""), chat_dir=tmp_path / role, scratch=tmp_path / f"s-{role}",
+      storage_dir=tmp_path / f"files-{role}", outbox=tmp_path / f"out-{role}",
+    )
+
+  assert set(DELETION_TOOL_NAMES) <= set(room("edit").control_tools)
+  assert not set(DELETION_TOOL_NAMES) & set(room("read").control_tools)
+  # Only an editing room is marked as an agent's copy, for Codex's step notes.
+  edit, read = room("edit"), room("read")
+  assert edit.env("k")["MOBIUS_PROJECT_COPY"] == "1" and "MOBIUS_PROJECT_COPY" in edit.fence_args()
+  assert "MOBIUS_PROJECT_COPY" not in read.env("k") and "MOBIUS_PROJECT_COPY" not in read.fence_args()
+
+
+@pytest.mark.asyncio
+async def test_a_helper_of_a_now_shared_projects_chat_ends_instead_of_running_with_full_reach(
+  client, auth, db, monkeypatch,
+):
+  """A shared project's room cannot start helpers, so a helper started while
+  it was private must not go on with the owner's whole reach over files
+  collaborators now write."""
+  from app import chat as chat_module, delegations
+  project = _project(client, auth)
+  parent = _bare_chat(db, project["id"])
+  child = chat_writer.create_chat(id=str(uuid.uuid4()), title="Helper", messages=[])
+  db.add(child)
+  db.flush()
+  db.add(models.Delegation(
+    id="d-shared", parent_chat_id=parent.id, parent_root_run_id="r0", task_key="t",
+    child_chat_id=child.id, provider="claude", scope="write", cwd="/data",
+    prompt_sha256="0" * 64,
+  ))
+  db.commit()
+  _share(client, auth, project["id"])
+  policy = delegations.RunPolicy("d-shared", None, "claude", None, None, "/data")
+  monkeypatch.setattr(delegations, "policy_for_chat", lambda _db, chat_id: policy if chat_id == child.id else None)
+  errors = []
+  real_end = chat_module._end_turn_before_start
+
+  async def end(*args, error_message, **kwargs):
+    errors.append(error_message)
+    return await real_end(*args, error_message=error_message, **kwargs)
+
+  monkeypatch.setattr(chat_module, "_end_turn_before_start", end)
+  with pytest.raises(ValueError):  # _run_turn finds no provider call
+    await _run_turn(child.id, monkeypatch)
+  assert len(errors) == 1 and "shared now" in errors[0]
 
 
 @pytest.mark.asyncio

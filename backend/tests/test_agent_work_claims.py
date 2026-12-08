@@ -228,6 +228,73 @@ def test_deleting_owner_releases_only_unfinished_exact_action(db):
   assert reclaimed["owner_chat_id"] == second.id
 
 
+def test_stopping_a_helper_releases_its_unfinished_exact_action(db, monkeypatch):
+  """A stopped helper can never finish or release its claim itself, and no
+  other chat may; cancellation releases it so a follower can take it over."""
+  import asyncio
+  import hashlib
+  from app import agent_coordination, delegations
+
+  owner, first, second = _fixture(db)
+  key = "github:mobius-os/mobius:pr:4242:merge"
+  helper_chat = create_chat(id="claim-helper", title="Helper", messages=[])
+  db.add(helper_chat)
+  db.flush()
+  db.add_all([
+    models.Delegation(
+      id="claim-helper-row", parent_chat_id=first.id,
+      parent_root_run_id="claim-run-first", task_key="merge",
+      child_chat_id=helper_chat.id, provider="claude", model="claude-sonnet-4-6",
+      scope="write", cwd="/data",
+      prompt_sha256=hashlib.sha256(b"Merge").hexdigest(),
+    ),
+    models.ChatRun(id="claim-run-helper", root_run_id="claim-run-helper",
+                   chat_id=helper_chat.id, status="running", provider="claude"),
+  ])
+  db.commit()
+  helper_claim = claim_work(db, owner_id=owner.id, chat_id=helper_chat.id,
+    run_id="claim-run-helper", work_key=key, summary="Merge the reviewed PR")
+  assert helper_claim["state"] == "claimed" and helper_claim["owner_goal_id"] is None
+  follower = claim_work(db, owner_id=owner.id, chat_id=second.id,
+    run_id="claim-run-second", work_key=key, summary="Merge the reviewed PR")
+  assert follower["follow_status"] == "followed"
+  nudged = []
+  monkeypatch.setattr(agent_coordination, "schedule_claim_settlement", nudged.append)
+
+  assert asyncio.run(delegations.cancel_delegation_execution("claim-helper-row")) is True
+
+  db.expire_all()
+  row = db.query(models.AgentWorkClaim).one()
+  assert row.released_at is not None and "helper was stopped" in row.outcome
+  assert db.query(models.GoalDependency).one().outcome_json["kind"] == "released"
+  assert helper_chat.id in nudged
+  reclaimed = claim_work(db, owner_id=owner.id, chat_id=second.id,
+    run_id="claim-run-second", work_key=key, summary="Take over the released action")
+  assert reclaimed["state"] == "claimed" and reclaimed["owner_chat_id"] == second.id
+
+
+def test_completing_an_already_released_claim_is_refused(db):
+  """A completion that arrives after release must not report success while
+  dropping its outcome; repeating the release stays an idempotent replay."""
+  from app.agent_work_claims import stage_settle_goal_claims
+
+  owner, first, second = _fixture(db)
+  key = "github:mobius-os/mobius:pr:77:merge"
+  claim_work(db, owner_id=owner.id, chat_id=first.id, run_id="claim-run-first",
+             work_key=key, summary="Merge PR 77")
+  stage_settle_goal_claims(db, chat_id=first.id, goal_id="claim-goal-first",
+                           status="completed", result="Shipped")
+  db.commit()
+
+  with pytest.raises(ValueError, match="already released"):
+    finish_work(db, owner_id=owner.id, chat_id=first.id, work_key=key,
+                outcome="Merged as 0b44dc9d", release=False)
+  replay = finish_work(db, owner_id=owner.id, chat_id=first.id, work_key=key,
+                       outcome="Not done", release=True)
+  assert replay["state"] == "released"
+  assert "Merged" not in db.query(models.AgentWorkClaim).one().outcome
+
+
 # --- Claims settle with their owner's Goal -------------------------------
 
 KEY = "github:mobius-os/mobius:pr:1079:3134e050:merge"
@@ -853,7 +920,7 @@ def test_longer_stalled_cycle_is_recovery_not_an_automatic_handoff(db):
 
 @pytest.mark.parametrize("ineligible", ["helper", "goalless", "held", "deleted"])
 def test_ineligible_follower_and_approval_never_claim_a_follow(db, ineligible):
-  from app.routes.owner_approvals import _approval_follower_result
+  from app.routes.owner_input_requests import _approval_follower_result
   owner, first, second = _fixture(db)
   claim_work(db, owner_id=owner.id, chat_id=first.id, run_id="claim-run-first", work_key=KEY, summary="Action")
   if ineligible == "helper":
@@ -2062,3 +2129,103 @@ def test_settled_dependency_history_shows_long_claim_texts_in_part(db):
     assert shown["condition"] == "S" * CLAIM_SUMMARY_CHARS
     assert shown["outcome"]["outcome"] == "O" * CLAIM_TEXT_CHARS
     assert shown["truncated"] is True
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_work_report_survives_exact_settlement_separate_from_technical_evidence(db, release):
+  from app.goal_dependencies import dependency_summary, dependency_full_texts, dependency_notice
+
+  owner, first, second = _fixture(db)
+  key = "test:reader-report"
+  claim_work(db, owner_id=owner.id, chat_id=first.id, run_id="claim-run-first",
+             work_key=key, summary="Technical work condition")
+  claim_work(db, owner_id=owner.id, chat_id=second.id, run_id="claim-run-second",
+             work_key=key, summary="Follow")
+  evidence = "Exact technical evidence. " * 400
+  report = {"purpose": "Make saved work reliable", "result": "Verified in isolation; not live.",
+            "next_step": "Review before deciding whether to activate."}
+  result = finish_work(db, owner_id=owner.id, chat_id=first.id, work_key=key,
+                       outcome=evidence, release=release, work_report=report)
+  assert result["work_report"] == report
+  db.expire_all()
+  claim = db.query(models.AgentWorkClaim).one()
+  dependency = db.query(models.GoalDependency).one()
+  assert claim.work_report == report and claim.outcome == evidence.strip()
+  assert dependency.outcome_json["kind"] == ("released" if release else "completed")
+  for foreign in (True, False):
+    projected = dependency_summary(db, dependency, include_foreign_context=foreign)
+    assert projected["outcome"]["work_report"] == report
+    assert projected["truncated"] is True
+    assert dependency_full_texts(db, dependency, include_foreign_context=foreign)["outcome"] == evidence.strip()
+  assert '"work_report"' in dependency_notice(dependency)
+  # A repeated finish cannot rewrite the first report or its exact receipt.
+  finish_work(db, owner_id=owner.id, chat_id=first.id, work_key=key,
+              outcome="Different evidence", release=release,
+              work_report={"purpose": "Other", "result": "Other"})
+  assert db.query(models.AgentWorkClaim).one().work_report == report
+  assert db.query(models.GoalDependency).one().outcome_json["work_report"] == report
+  if release:
+    claim_work(db, owner_id=owner.id, chat_id=first.id, run_id="claim-run-first",
+               work_key=key, summary="New attempt")
+    assert db.query(models.AgentWorkClaim).one().work_report is None
+    assert db.query(models.GoalDependency).one().outcome_json["work_report"] == report
+
+
+@pytest.mark.parametrize("report", [
+  {"purpose": "", "result": "Done"}, {"purpose": "p" * 161, "result": "Done"},
+  {"purpose": "Read", "result": "r" * 281},
+  {"purpose": "Read", "result": "Done", "next_step": "n" * 201},
+  {"purpose": "Read", "result": "Done", "installed": True},
+])
+def test_work_report_rejects_unbounded_or_invented_contract_fields(db, report):
+  owner, first, _ = _fixture(db)
+  with pytest.raises(ValueError):
+    finish_work(db, owner_id=owner.id, chat_id=first.id, work_key="test:report",
+                outcome="Evidence", release=False, work_report=report)
+  assert db.query(models.AgentWorkClaim).count() == 0
+
+
+def test_goal_completion_atomically_projects_exact_claim_report_without_a_second_goal_summary(db):
+  from app.goals import update_goal_record
+  from app.goal_plans import GoalPlanConflict
+  from app.goal_dependencies import dependency_summary
+
+  _, first, _ = _owned_goal_claim(db)
+  run = db.get(models.ChatRun, "claim-run-first")
+  goal = db.get(models.ChatGoal, "claim-goal-first")
+  report = {"purpose": "Improve saved work", "result": "Verified in isolation; not live.",
+            "next_step": "Review the candidate."}
+  update_goal_record(db, run, goal, 1, complete=True,
+                     finished_claims=[KEY], claim_reports={KEY: report})
+  row = _claim_row(db)
+  assert row.work_report == report
+  assert row.outcome == "Owning Goal completed."
+  dependency = db.query(models.GoalDependency).one()
+  assert dependency_summary(db, dependency)["outcome"]["work_report"] == report
+  db.refresh(goal)
+  assert goal.result is None
+  update_goal_record(db, run, goal, goal.revision, complete=True,
+                     finished_claims=[KEY], claim_reports={KEY: report})
+  with pytest.raises(GoalPlanConflict, match="report cannot change"):
+    update_goal_record(db, run, goal, goal.revision, complete=True,
+      finished_claims=[KEY], claim_reports={KEY: {**report, "result": "Different result"}})
+  assert _claim_row(db).work_report == report
+
+
+def test_goal_report_cannot_mark_an_unnamed_or_unfinished_claim_successful(db):
+  from app.goals import update_goal_record
+  from app.goal_plans import GoalPlanError
+
+  _, _, _ = _owned_goal_claim(db)
+  run = db.get(models.ChatRun, "claim-run-first")
+  goal = db.get(models.ChatGoal, "claim-goal-first")
+  report = {"purpose": "Improve saves", "result": "Verified"}
+  for kwargs in (
+    {"complete": True, "claim_reports": {KEY: report}},
+    {"cancel": "Owner cancelled", "finished_claims": [KEY], "claim_reports": {KEY: report}},
+  ):
+    with pytest.raises(GoalPlanError):
+      update_goal_record(db, run, goal, 1, **kwargs)
+    assert _claim_row(db).completed_at is None
+    assert _claim_row(db).work_report is None
+  assert db.get(models.ChatGoal, goal.id).status == "open"

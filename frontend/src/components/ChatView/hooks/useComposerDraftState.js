@@ -15,6 +15,7 @@ import {
   saveFailedSendAttempt,
 } from '../sendAttemptRecovery.js'
 import { resizeComposerTextarea } from '../composerTextareaSizing.js'
+import { isOwnerWorkspace } from '../../../lib/workspaceStorage.js'
 import useFileUpload from '../useFileUpload.js'
 
 function readInitialComposer(chatId, { acceptPending = true } = {}) {
@@ -98,9 +99,11 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
     clearFiles,
     restoreFiles,
     releaseFiles,
+    forgetFiles,
   } = useFileUpload({
     chatId,
     initialFiles: initial.attachments,
+    deferUnavailable: isOwnerWorkspace(),
     onFilesChange: nextFiles => {
       draftAttachmentsRef.current = nextFiles
       persistDraft(inputValueRef.current, nextFiles)
@@ -151,6 +154,7 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
             && file?.size === other?.size
             && file?.mime_type === other?.mime_type
             && file?.status === other?.status
+            && file?.id === (other?.id ?? file?.id)
         })
       if (saved.input === inputValueRef.current && sameFiles) return
       inputValueRef.current = saved.input
@@ -271,6 +275,7 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
     clearFiles,
     restoreFiles,
     releaseFiles,
+    forgetFiles,
     handleComposerInputChange,
     handleComposerAddFiles,
     handleComposerRemoveFile,

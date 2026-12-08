@@ -5,7 +5,7 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
 import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
-import { liveProjectChat } from '../../lib/projectChats.js'
+import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
 import ProjectThemeResource, { ProjectThemeSourceView } from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import ProjectArtifacts from './ProjectArtifacts.jsx'
@@ -15,6 +15,8 @@ import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectCollaborationPanel from './ProjectCollaborationPanel.jsx'
 import ProjectActivityPanel from './ProjectActivityPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
+import ProjectClashes from './ProjectClashes.jsx'
+import LiveCopyStatus from './LiveCopyStatus.jsx'
 import './Projects.css'
 
 // A project is one ordered workspace: artifacts and conversations give context
@@ -37,6 +39,9 @@ export default function ProjectWorkspace({
   onRenameEnd,
 }) {
   const isAppProject = !!(linkedApp || linkedProjectAppId(project))
+  // A project shared with this Möbius by @handle and accepted as a live copy:
+  // an ordinary project here, kept in step with theirs (live_copy_sync).
+  const liveCopy = project.template?.live_copy || null
   const [error, setError] = useState('')
   const [renaming, setRenaming] = useState(false)
   const [renameValue, setRenameValue] = useState(project.name)
@@ -70,6 +75,14 @@ export default function ProjectWorkspace({
     refetchInterval: 10_000,
   })
   const activeWorkCount = claimsQuery.data?.claims?.length || 0
+  const collaborationQuery = useQuery({
+    queryKey: ['projects', 'collaboration', project.id],
+    queryFn: async () => jsonOrThrow(
+      await api.projects.collaboration(project.id), 'Project access failed:',
+    ),
+    enabled: Boolean(chatActions?.onRemoveFromProject),
+  })
+  const projectChatActions = projectChatActionsFor(chatActions, collaborationQuery.data)
 
   useEffect(() => {
     setError('')
@@ -198,7 +211,9 @@ export default function ProjectWorkspace({
         </div>
 
         <div className="project-workspace__actions">
-          <button type="button" className="project-workspace__collaborate" aria-label="Share project" aria-expanded={collaborationOpen} onClick={() => { collaborationHistory.open(); setCollaborationOpen(true) }}><Users width={17} height={17} aria-hidden="true" /><span>Share</span></button>
+          {liveCopy
+            ? <LiveCopyStatus className="project-workspace__collaborate" projectId={project.id} handle={liveCopy.from_handle} />
+            : <button type="button" className="project-workspace__collaborate" aria-label="Share project" aria-expanded={collaborationOpen} onClick={() => { collaborationHistory.open(); setCollaborationOpen(true) }}><Users width={17} height={17} aria-hidden="true" /><span>Share</span></button>}
           <button type="button" className="project-workspace__collaborate" aria-label="Project activity" aria-expanded={activityOpen} onClick={() => { activityHistory.open(); setActivityOpen(true) }}><span>Activity{activeWorkCount ? ` · ${activeWorkCount}` : ''}</span></button>
         </div>
 
@@ -206,6 +221,7 @@ export default function ProjectWorkspace({
 
       {isAppProject && !linkedApp && <p className="project-source-notice">The linked app is unavailable. Source files are preserved; updating is unavailable.</p>}
       {error && <p className="projects-error" role="alert">{error}</p>}
+      <ProjectClashes projectId={project.id} />
 
       <div className="project-workspace__view">
         <div className="project-workspace__files" inert={themeOpen || undefined} aria-hidden={themeOpen || undefined}>
@@ -264,7 +280,7 @@ export default function ProjectWorkspace({
                   <ProjectChatList
                     chats={chats.map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))}
                     pinnedChatIds={pinnedChatIds}
-                    chatActions={chatActions}
+                    chatActions={projectChatActions}
                     onOpenChat={chat => onOpenChat?.(chat)}
                     onError={setError}
                   />

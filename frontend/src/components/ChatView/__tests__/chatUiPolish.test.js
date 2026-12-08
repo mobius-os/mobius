@@ -120,20 +120,10 @@ test('primary actions reuse one mounted glyph stack', () => {
     /const SIZE = 22/,
     'the microphone keeps the artifact-approved 22px scale',
   )
-  assert.match(
+  assert.doesNotMatch(
     composerMicIcon,
-    /const EROSION_RADIUS = 0\.1/,
-    'the microphone keeps the artifact-approved 1.8-unit optical weight',
-  )
-  assert.match(
-    composerMicIcon,
-    /useId\(\)/,
-    'each mounted composer owns a unique SVG filter id',
-  )
-  assert.match(
-    composerMicIcon,
-    /<feMorphology[\s\S]*radius=\{EROSION_RADIUS\}/,
-    'the SDK glyph is optically lightened without redrawing it',
+    /<filter|feMorphology/,
+    'no SVG filter on a glyph inside the frosted composer (Chrome painted its region as a blurred square)',
   )
   assert.match(
     chatCss,

@@ -127,6 +127,100 @@ def test_get_settings_surfaces_cli_versions(client, auth, monkeypatch):
   assert body["codex_version"] == "0.134.0 (2026-05-26)"
 
 
+def _fake_cli(tmp_path, monkeypatch, name: str, banner: str) -> Path:
+  """A `<name> --version` executable on PATH that records each run."""
+  bin_dir = tmp_path / "bin"
+  bin_dir.mkdir(exist_ok=True)
+  runs = tmp_path / f"{name}.runs"
+  cli = bin_dir / name
+  cli.write_text(
+    f"#!/bin/sh\necho run >> '{runs}'\necho '{banner}'\n", encoding="utf-8",
+  )
+  cli.chmod(0o755)
+  monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+  return cli
+
+
+def _runs(tmp_path, name: str) -> int:
+  runs = tmp_path / f"{name}.runs"
+  return len(runs.read_text().splitlines()) if runs.exists() else 0
+
+
+def test_cli_version_is_probed_once_per_installed_executable(tmp_path, monkeypatch):
+  from app.routes import settings as settings_route
+
+  reclaimed = []
+  monkeypatch.setattr(
+    "app.file_cache.reclaim_provider_cache_sync", reclaimed.append,
+  )
+  _fake_cli(tmp_path, monkeypatch, "claude", "2.1.173 (Claude Code)")
+
+  assert settings_route._cli_version("claude") == "2.1.173 (Claude Code)"
+  assert settings_route._cli_version("claude") == "2.1.173 (Claude Code)"
+  assert _runs(tmp_path, "claude") == 1
+  # Page-cache advice follows each real run, as before.
+  assert reclaimed == ["claude"]
+
+
+def test_cli_version_is_probed_again_after_an_in_place_upgrade(tmp_path, monkeypatch):
+  from app.routes import settings as settings_route
+
+  monkeypatch.setattr("app.file_cache.reclaim_provider_cache_sync", lambda _cmd: None)
+  cli = _fake_cli(tmp_path, monkeypatch, "codex", "codex-cli 0.134.0")
+  assert settings_route._cli_version("codex") == "codex-cli 0.134.0"
+
+  replacement = tmp_path / "codex.new"
+  replacement.write_text(cli.read_text().replace("0.134.0", "0.135.10"))
+  replacement.chmod(0o755)
+  os.replace(replacement, cli)
+
+  assert settings_route._cli_version("codex") == "codex-cli 0.135.10"
+  assert _runs(tmp_path, "codex") == 2
+
+
+def test_cli_version_follows_a_moved_link_to_a_new_release(tmp_path, monkeypatch):
+  from app.routes import settings as settings_route
+
+  monkeypatch.setattr("app.file_cache.reclaim_provider_cache_sync", lambda _cmd: None)
+  releases = tmp_path / "releases"
+  releases.mkdir()
+  for version in ("1.0.0", "1.0.1"):
+    target = releases / version
+    target.write_text(f"#!/bin/sh\necho '{version} (Claude Code)'\n")
+    target.chmod(0o755)
+  bin_dir = tmp_path / "bin"
+  bin_dir.mkdir()
+  link = bin_dir / "claude"
+  link.symlink_to(releases / "1.0.0")
+  monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+  assert settings_route._cli_version("claude") == "1.0.0 (Claude Code)"
+  link.unlink()
+  link.symlink_to(releases / "1.0.1")
+  assert settings_route._cli_version("claude") == "1.0.1 (Claude Code)"
+
+
+def test_failed_cli_version_probe_is_not_remembered(tmp_path, monkeypatch):
+  from app.routes import settings as settings_route
+
+  monkeypatch.setattr("app.file_cache.reclaim_provider_cache_sync", lambda _cmd: None)
+  failing = tmp_path / "failing"
+  bin_dir = tmp_path / "bin"
+  bin_dir.mkdir()
+  cli = bin_dir / "claude"
+  cli.write_text(
+    f"#!/bin/sh\n[ -e '{failing}' ] && exit 3\necho '2.1.173 (Claude Code)'\n",
+  )
+  cli.chmod(0o755)
+  monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+  failing.touch()
+  assert settings_route._cli_version("claude") is None
+  # The same unchanged executable answering later is reported.
+  failing.unlink()
+  assert settings_route._cli_version("claude") == "2.1.173 (Claude Code)"
+
+
 def test_format_cli_version_parses_claude_banner(monkeypatch):
   """The Claude banner "<v> (Claude Code)" → "<v> (<date>)"."""
   from app.routes import settings as settings_route
@@ -445,10 +539,95 @@ def test_set_background_agents_persists_only_current_provider_rows(client, auth)
   assert merged["skills_enabled"] is True
   assert merged["background_agents"] == {"providers": rows}
   resolved = client.get("/api/settings", headers=auth).json()["background_agents"]
-  # The platform-owned Möbius row is offered with no app installed.
-  assert resolved["providers"] == rows
+  # The platform-owned Möbius row is offered with no app installed; built-in
+  # Gemini is offered too, switched off until the owner chooses it.
+  assert resolved["providers"] == rows + [
+    {"provider": "gemini", "model": "gemini-3.8-flash", "effort": "medium", "enabled": False},
+  ]
   assert resolved["primary"]["provider"] == "claude"
   assert resolved["fallback"]["provider"] == "codex"
+
+
+def test_set_background_agents_keeps_turned_off_provider_rows(client, auth):
+  """A save made while a connection is turned off keeps that provider's saved
+  row in place: Settings never saw it, so its placeholder must not win."""
+  from app.config import get_settings as _gs
+  from app import providers
+
+  data_dir = _gs().data_dir
+  mobius = {"provider": "mobius", "model": "evolve", "effort": "high", "enabled": True}
+  providers.write_agent_settings(data_dir, {
+    "background_agents": {"providers": [
+      mobius,
+      {"provider": "claude", "model": "claude-opus-4-8", "effort": "medium", "enabled": True},
+    ]},
+    "model_providers_enabled": {"mobius": False},
+  })
+  shown = client.get("/api/settings", headers=auth).json()["background_agents"]["providers"]
+  assert "mobius" not in [row["provider"] for row in shown]
+  rows = [
+    {"provider": "claude", "model": "claude-opus-4-8", "effort": "low", "enabled": True},
+    {"provider": "codex", "model": None, "effort": None, "enabled": False},
+    # Settings re-adds a hidden built-in as a disabled placeholder.
+    {"provider": "mobius", "model": None, "effort": None, "enabled": False},
+  ]
+  response = client.post(
+    "/api/settings", json={"background_agents": {"providers": rows}}, headers=auth,
+  )
+
+  assert response.status_code == 200, response.text
+  assert providers._load_agent_settings(data_dir)["background_agents"] == {
+    "providers": [mobius, rows[0], rows[1]],
+  }
+
+
+def test_turning_a_connection_back_on_offers_and_keeps_its_saved_row(client, auth):
+  """After the connection is turned back on, Settings reloads the saved row,
+  and saving that reloaded draft keeps the owner's model, effort and order."""
+  from app.config import get_settings as _gs
+  from app import providers
+
+  data_dir = _gs().data_dir
+  mobius = {"provider": "mobius", "model": "evolve", "effort": "high", "enabled": True}
+  claude = {"provider": "claude", "model": "claude-opus-4-8", "effort": "medium", "enabled": True}
+  providers.write_agent_settings(data_dir, {
+    "background_agents": {"providers": [mobius, claude]},
+    "model_providers_enabled": {"mobius": False},
+  })
+  turned_on = client.patch(
+    "/api/auth/providers/mobius/enabled", json={"enabled": True}, headers=auth,
+  )
+  assert turned_on.status_code == 200, turned_on.text
+
+  shown = client.get("/api/settings", headers=auth).json()["background_agents"]["providers"]
+  assert shown[:2] == [mobius, claude]
+  response = client.post(
+    "/api/settings", json={"background_agents": {"providers": shown}}, headers=auth,
+  )
+
+  assert response.status_code == 200, response.text
+  saved = providers._load_agent_settings(data_dir)["background_agents"]["providers"]
+  assert saved[:2] == [mobius, claude]
+
+
+def test_set_background_agents_drops_rows_of_apps_that_no_longer_exist(client, auth):
+  """An app id is reused after a hard delete, so a row for an app that no
+  longer exists is pruned rather than kept for a later app to inherit."""
+  from app.config import get_settings as _gs
+  from app import providers
+
+  data_dir = _gs().data_dir
+  providers.write_agent_settings(data_dir, {"background_agents": {"providers": [
+    {"provider": "app-7", "model": "old-model", "effort": "high", "enabled": True},
+    {"provider": "claude", "model": "claude-opus-4-8", "effort": "medium", "enabled": True},
+  ]}})
+  rows = [{"provider": "claude", "model": "claude-opus-4-8", "effort": "low", "enabled": True}]
+  response = client.post(
+    "/api/settings", json={"background_agents": {"providers": rows}}, headers=auth,
+  )
+
+  assert response.status_code == 200, response.text
+  assert providers._load_agent_settings(data_dir)["background_agents"] == {"providers": rows}
 
 
 def test_set_background_agents_requires_one_enabled_provider(client, auth):
@@ -736,7 +915,8 @@ def test_model_registry_returns_known_models_on_discovery_failure(
   assert res.status_code == 200
   body = res.json()
   # Möbius stays listed while not linked; its catalogue is local data.
-  assert set(body["providers"]) == {"claude", "codex", "mobius"}
+  assert set(body["providers"]) == {"claude", "codex", "mobius", "gemini"}
+  assert [m["id"] for m in body["providers"]["gemini"]] == providers.known_model_ids("gemini")
   assert [m["id"] for m in body["providers"]["mobius"]] == providers.known_model_ids("mobius")
   claude_ids = [m["id"] for m in body["providers"]["claude"]]
   assert claude_ids == KNOWN_MODELS["claude"]

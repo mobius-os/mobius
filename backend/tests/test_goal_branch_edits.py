@@ -186,7 +186,8 @@ async def test_helper_write_waits_for_its_inflight_stop_before_rechecking_run(db
 
   _, row, _ = branch
   principal = SimpleNamespace(chat_id=row.child_chat_id, delegation_id=row.id,
-                              run_id="builder-run", scope="owner", app_id=None)
+                              run_id="builder-run", scope="owner", app_id=None,
+                              app_agent=None)
   child_lock = chat_queue.get_transition_lock(row.child_chat_id)
   async with child_lock:
     pending = asyncio.create_task(update_helper_goal_tasks(
@@ -270,3 +271,28 @@ def test_helper_edits_its_branch_of_a_large_plan_with_long_text(client, db, bran
   db.expire_all()
   saved = {task["id"]: task for task in db.get(models.ChatGoal, "release-goal").plan_json["tasks"]}
   assert saved["backend"]["note"] == "N" * 2000 and saved["backend-new"]["note"] == "M" * 2000
+
+
+@pytest.mark.parametrize("task_id", ["frontend", "backend", "backend-api"])
+def test_helper_cannot_adopt_coordinator_helpers(client, db, branch, task_id):
+  from app.chat_writer import create_chat
+  owner, _row, _headers = branch
+  child = create_chat(id="scout-chat", title="Scout", messages=[])
+  scout = models.Delegation(
+    id="scout", parent_chat_id=owner, parent_root_run_id="earlier-turn",
+    task_key="scout", child_chat_id=child.id, provider="claude", scope="write",
+    cwd="/tmp", prompt_sha256="c" * 64, notify_parent_on_complete=False,
+  )
+  db.add_all([child, scout, models.ChatRun(
+    id="scout-run", root_run_id="scout-run", chat_id=child.id, status="running")])
+  db.commit()
+  goal = db.get(models.ChatGoal, "release-goal")
+  before = (goal.revision, goal.plan_json)
+  response = patch(client, branch, [{"id": task_id, "helper": "scout"}])
+  assert response.status_code == 422, response.text
+  assert "unknown fields" in response.text
+  db.expire_all()
+  scout = db.get(models.Delegation, "scout")
+  assert (scout.goal_id, scout.goal_task_id, scout.notify_parent_on_complete) == (None, None, False)
+  goal = db.get(models.ChatGoal, "release-goal")
+  assert (goal.revision, goal.plan_json) == before

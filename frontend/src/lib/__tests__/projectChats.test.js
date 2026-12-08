@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { liveProjectChat, projectChatStatus, projectChatTabLabel } from '../projectChats.js'
+import { liveProjectChat, projectChatActionsFor, projectChatStatus, projectChatTabLabel } from '../projectChats.js'
 
 test('a working project chat shows its live title and Working… instead of New chat · Empty', () => {
   const stale = { id: 'c1', title: null, has_messages: false, archived_at: null }
@@ -24,4 +24,15 @@ test('an idle chat with messages needs no status word; archive still shows', () 
 test('project chat tabs are named for the chat so truncation keeps the title', () => {
   assert.equal(projectChatTabLabel({ title: 'Fix the cover page', projectName: 'Thesis' }), 'Fix the cover page')
   assert.equal(projectChatTabLabel({ title: null, projectName: 'Thesis' }), 'Thesis · New chat')
+})
+
+test('Remove from project is offered only once a project is known not to be shared', () => {
+  const remove = () => {}
+  const actions = { onPin() {}, onRemoveFromProject: remove }
+
+  assert.equal(projectChatActionsFor(actions, { confined: false }).onRemoveFromProject, remove)
+  assert.equal(projectChatActionsFor(actions, { confined: true }).onRemoveFromProject, undefined)
+  assert.equal(projectChatActionsFor(actions, undefined).onRemoveFromProject, undefined)
+  assert.equal(projectChatActionsFor(actions, { confined: true }).onPin, actions.onPin)
+  assert.equal(projectChatActionsFor(undefined, { confined: true }), undefined)
 })

@@ -1052,7 +1052,7 @@ test.describe('AppCanvas: iframe-mount contract', () => {
     // The shell has adopted the refetched row (name and cleared chat) once the
     // sidebar's app icon carries the new name. Its name is the icon's
     // accessible label, not visible text.
-    await expect(page.locator(`.drawer__apps-card-tile[data-drag-key="app:${appId}"]`))
+    await expect(page.locator(`[data-drawer-key="apps-strip:${appId}"]`))
       .toHaveAttribute('aria-label', /^ClearedToy\b/, { timeout: 8000 })
     expect(framesFetched).toBe(initialFramesFetched)
 

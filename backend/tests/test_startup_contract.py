@@ -111,3 +111,22 @@ async def test_failed_tasks_seam_records_swallowed_database_phase_failure(
   # ...but the swallowed failure is recorded and surfaced, not lost.
   assert ctx.failed_tasks == ["backfill active assistant identities"]
   assert "swallowed task failure" in caplog.text
+
+
+def test_boot_brings_a_saved_theme_forward(tmp_path):
+  """Boot renames the legacy --surface2 token and moves retired default colours
+  (page palette, dark text) saved by a light/dark switch to the current ones,
+  in one step."""
+  shared = tmp_path / "shared"
+  shared.mkdir()
+  theme = shared / "theme.css"
+  theme.write_text(":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n  --surface2: #212121;\n"
+                   "  --text: #ececec;\n}\n", encoding="utf-8")
+  context = SimpleNamespace(settings=SimpleNamespace(data_dir=str(tmp_path)),
+                            logger=logging.getLogger("test-startup"))
+  startup._migrate_saved_theme(context)
+  assert theme.read_text(encoding="utf-8") == (
+    ":root {\n  --bg: #000000;\n  --surface: #171717;\n  --surface-2: #212121;\n"
+    "  --text: #f5f5f5;\n}\n")
+  startup._migrate_saved_theme(context)  # idempotent
+  assert "--bg: #000000;" in theme.read_text(encoding="utf-8")

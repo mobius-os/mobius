@@ -94,7 +94,7 @@ def test_owner_deleting_the_chat_releases_the_scope_for_a_fresh_chat(
   assert replay.status_code == 200, replay.text
   fresh = replay.json()["chat_id"]
   assert fresh != chat_id and replay.json()["outcome"] == "started"
-  assert again.json() == {"chat_id": fresh, "outcome": "reused", "response": None}
+  assert again.json() == {"chat_id": fresh, "outcome": "reused", "response": None, "agent_access": None}
   assert admitted == [chat_id, fresh]
   assert db.get(models.AppChatScopeStart, (app_id, "cycle:lost")).chat_id == fresh
 
@@ -113,7 +113,7 @@ def test_owner_recovery_restores_the_same_scoped_chat_for_replay(
   replay = _start(client, token, "cycle:recover", cid="after-recovery")
 
   assert replay.status_code == 200, replay.text
-  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None}
+  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None, "agent_access": None}
   assert admitted == [chat_id]
   assert len(_app_chats(db, app_id)) == 1
 
@@ -184,7 +184,7 @@ def test_cancel_after_admission_reports_the_started_chat_and_never_stops_it(
   assert cancelled.json() == {
     "scope": "cycle:admitted", "outcome": "started", "chat_id": chat_id,
   }
-  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None}
+  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None, "agent_access": None}
   assert admitted == [chat_id]
   row = _app_chats(db, app_id)[0]
   assert row.deleted_at is None and row.has_messages
@@ -403,7 +403,7 @@ def test_unbound_scoped_chat_from_an_earlier_release_is_reused_and_bound(
   started = _start(client, token, "cycle:legacy")
   db.expire_all()
 
-  assert started.json() == {"chat_id": legacy_id, "outcome": "started", "response": None}
+  assert started.json() == {"chat_id": legacy_id, "outcome": "started", "response": None, "agent_access": None}
   assert admitted == [legacy_id]
   assert db.get(models.AppChatScopeStart, (app_id, "cycle:legacy")).chat_id == legacy_id
 
@@ -446,7 +446,7 @@ def test_owner_stop_of_a_queued_first_turn_never_lets_a_replay_admit_it_again(
   replay = _start(client, token, "cycle:queued-stop", cid="replay-cid")
   cancelled = _cancel(client, token, "cycle:queued-stop")
 
-  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None}
+  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None, "agent_access": None}
   assert _pending_cids(db, chat_id) == []
   assert cancelled.json() == {
     "scope": "cycle:queued-stop", "outcome": "started", "chat_id": chat_id,
@@ -477,7 +477,7 @@ def test_rejected_first_turn_is_retried_once_in_the_same_chat_through_the_real_s
   retried = _start(client, token, "cycle:retry", cid="retry-cid")
   again = _start(client, token, "cycle:retry", cid="again-cid")
 
-  assert retried.json() == {"chat_id": chat_id, "outcome": "started", "response": None}
+  assert retried.json() == {"chat_id": chat_id, "outcome": "started", "response": None, "agent_access": None}
   assert again.json()["outcome"] == "reused"
   assert _pending_cids(db, chat_id) == ["retry-cid"]
   assert db.get(models.AppChatScopeStart, (app_id, "cycle:retry")).admitted_at is not None
@@ -507,7 +507,7 @@ def test_a_started_scope_seen_before_admission_was_recorded_stays_started(
   replay = _start(client, token, "cycle:ratchet", cid="replay")
 
   assert first_sight.json()["outcome"] == "reused"
-  assert replay.json() == {"chat_id": legacy_id, "outcome": "reused", "response": None}
+  assert replay.json() == {"chat_id": legacy_id, "outcome": "reused", "response": None, "agent_access": None}
   assert _pending_cids(db, legacy_id) == []
   assert db.get(models.AppChatScopeStart, (app_id, "cycle:ratchet")).admitted_at is not None
 
@@ -547,7 +547,7 @@ def test_process_death_after_acceptance_before_the_route_returns_never_admits_tw
   replay = _start(client, token, "cycle:crash-accepted", cid="replay-cid")
   cancelled = _cancel(client, token, "cycle:crash-accepted")
 
-  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None}
+  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None, "agent_access": None}
   assert cancelled.json()["outcome"] == "started"
   assert _pending_cids(db, chat_id) == []
   assert [chat.id for chat in _app_chats(db, app_id)] == [chat_id]
@@ -595,7 +595,7 @@ def test_grouped_chats_sent_outside_start_keep_newest_live_reuse(
 
   started = _start(client, token, "g:mixed", cid="start-cid")
 
-  assert started.json() == {"chat_id": newer, "outcome": "reused", "response": None}
+  assert started.json() == {"chat_id": newer, "outcome": "reused", "response": None, "agent_access": None}
   assert _pending_cids(db, older) == ["older-cid"]
   assert _pending_cids(db, newer) == ["newer-cid"]
 
@@ -613,7 +613,7 @@ def test_deleting_one_grouped_chat_leaves_start_on_its_live_sibling(
   started = _start(client, token, "g:sib", cid="start-cid")
 
   assert started.status_code == 200, started.text
-  assert started.json() == {"chat_id": sibling, "outcome": "reused", "response": None}
+  assert started.json() == {"chat_id": sibling, "outcome": "reused", "response": None, "agent_access": None}
   assert _pending_cids(db, sibling) == ["sibling-cid"]
 
 
@@ -630,7 +630,7 @@ def test_a_grouped_sibling_cannot_admit_a_still_pending_bound_scope(
 
   retried = _start(client, token, "g:pending", cid="retry-cid")
 
-  assert retried.json() == {"chat_id": original, "outcome": "started", "response": None}
+  assert retried.json() == {"chat_id": original, "outcome": "started", "response": None, "agent_access": None}
   assert _pending_cids(db, original) == ["retry-cid"]
   db.expire_all()
   assert db.get(models.AppChatScopeStart, (app_id, "g:pending")).admitted_at is not None
@@ -844,7 +844,7 @@ def test_a_scoped_command_the_writer_runs_after_a_timeout_admits_once_before_can
   assert cancelled.json() == {
     "scope": "cycle:late", "outcome": "started", "chat_id": chat_id,
   }
-  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None}
+  assert replay.json() == {"chat_id": chat_id, "outcome": "reused", "response": None, "agent_access": None}
   assert len(held) == 1
 
 
@@ -884,7 +884,7 @@ def test_a_retry_behind_a_timed_out_start_reuses_its_first_turn_instead_of_a_sec
   retry = _start(client, token, "cycle:retry", cid="retry-cid")
 
   assert retry.status_code == 200, retry.text
-  assert retry.json() == {"chat_id": chat_id, "outcome": "reused", "response": None}
+  assert retry.json() == {"chat_id": chat_id, "outcome": "reused", "response": None, "agent_access": None}
   db.expire_all()
   chat = db.get(models.Chat, chat_id)
   accepted = [row.get("cid") for row in transcript_rows.read_all(db, chat)]

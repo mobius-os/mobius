@@ -8,6 +8,7 @@ import hashlib
 import re
 import uuid
 
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -22,6 +23,15 @@ from app.goal_dependency_sources import stage_follow_claim, stage_stamp_claim_ou
 
 # `#` and `+` appear naturally in PR references such as `mobius-os/mobius#1365`.
 WORK_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._/@#+-]{2,255}$")
+
+
+class WorkReport(BaseModel):
+  """Author-supplied reader summary, separate from full technical evidence."""
+
+  model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+  purpose: str = Field(min_length=1, max_length=160)
+  result: str = Field(min_length=1, max_length=280)
+  next_step: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 def clean_work_key(value: str) -> str:
@@ -131,6 +141,7 @@ def _serialize(db: Session, row: models.AgentWorkClaim, state: str) -> dict:
     "takeover_reason": claim_text(row.takeover_reason, row.work_key, "takeover_reason"),
     "completed_at": row.completed_at.isoformat() if row.completed_at else None,
     "outcome": claim_text(row.outcome, row.work_key, "outcome"),
+    "work_report": row.work_report,
   }
   if state == "held_by_peer":
     result["next_action"] = (
@@ -295,6 +306,7 @@ def claim_work(
       models.AgentWorkClaim.takeover_reason: None,
       models.AgentWorkClaim.released_at: None,
       models.AgentWorkClaim.outcome: None,
+      models.AgentWorkClaim.work_report: None,
       models.AgentWorkClaim.acquisition_id: uuid.uuid4().hex,
       models.AgentWorkClaim.claimed_at: now,
       models.AgentWorkClaim.updated_at: now,
@@ -418,6 +430,9 @@ def claim_work(
   db.refresh(row)
   previous_follow_status = _stage_goal_owner_change(db, row, previous=previous,
     previous_run_id=previous_run_id, previous_goal_id=previous_goal_id)
+  _stage_approvals_withdrawn(
+    db, previous, key, "the work claim on its action was transferred to another chat",
+  )
   stage_retire_obsolete_transfer_notices(db, claim_id=row.id)
   db.add(models.AgentWorkClaimRevocation(
     claim_id=row.id, revision=previous_revision + 1,
@@ -447,6 +462,24 @@ def claim_work(
   return result
 
 
+def _stage_approvals_withdrawn(
+  db: Session, chat_id: str | None, work_key: str, reason: str,
+) -> None:
+  """An approval is open only while its chat holds the claim on its action.
+
+  Every transition that ends this chat's hold (release, completion, a
+  peer's transfer) withdraws, in its own transaction, the chat's open
+  approvals for the action, reported as the platform's withdrawal: the owner
+  is never offered an action this chat no longer holds. Withdrawing an
+  approval releases its claim the other way (`owner_input_requests.withdraw`),
+  after the row is already closed, so neither direction recurses.
+  """
+  if chat_id is None:
+    return
+  from app.owner_input_requests import stage_approvals_withdrawn
+  stage_approvals_withdrawn(db, chat_id, {work_key}, reason=reason)
+
+
 @dataclass(frozen=True)
 class ReleasedClaim:
   """One open exact action settled because its owner can no longer act."""
@@ -459,10 +492,12 @@ class ReleasedClaim:
 
 
 _DELETED_OWNER_OUTCOME = "Owning chat was deleted before this action completed."
+STOPPED_HELPER_OUTCOME = "Owning helper was stopped before this action completed."
 
 
 def _stage_settle(
   db: Session, row: models.AgentWorkClaim, *, complete: bool, outcome: str,
+  work_report: dict | None = None,
 ) -> ReleasedClaim | None:
   """Settle one still-open claim in the caller's txn, fenced by revision.
 
@@ -481,6 +516,7 @@ def _stage_settle(
     models.AgentWorkClaim.released_at.is_(None),
   ).update({
     models.AgentWorkClaim.outcome: outcome,
+    models.AgentWorkClaim.work_report: work_report,
     models.AgentWorkClaim.updated_at: now,
     models.AgentWorkClaim.revision: previous_revision + 1,
     (
@@ -493,7 +529,12 @@ def _stage_settle(
   stage_stamp_claim_outcome(
     db, row, ("completed" if complete else
               "owner_deleted" if outcome == _DELETED_OWNER_OUTCOME else "released"),
-    outcome,
+    outcome, work_report=work_report,
+  )
+  _stage_approvals_withdrawn(
+    db, owner_chat_id, work_key,
+    f"the work claim on its action was {'completed' if complete else 'released'}: "
+    + claim_text(outcome, work_key, "outcome"),
   )
   db.expire(row)
   return ReleasedClaim(
@@ -505,6 +546,12 @@ def _stage_settle(
   )
 
 
+def stage_release_claim(db: Session, row: models.AgentWorkClaim, *, outcome: str) -> bool:
+  """Release one open claim in the caller's transaction, fenced by revision;
+  False when a concurrent finish or transfer won."""
+  return _stage_settle(db, row, complete=False, outcome=outcome) is not None
+
+
 def _open_claims_for_chat(db: Session, chat_id: str):
   return db.query(models.AgentWorkClaim).filter(
     models.AgentWorkClaim.owner_chat_id == chat_id,
@@ -514,7 +561,7 @@ def _open_claims_for_chat(db: Session, chat_id: str):
 
 
 def stage_release_claims_for_chat(
-  db: Session, chat_id: str,
+  db: Session, chat_id: str, *, outcome: str = _DELETED_OWNER_OUTCOME,
 ) -> list[ReleasedClaim]:
   """Release a deleted chat's unfinished exact actions in the caller's txn.
 
@@ -522,17 +569,20 @@ def stage_release_claims_for_chat(
   action. Deleting the chat ends both responsibilities: followers may reclaim
   the action, while completed claims remain untouched as idempotency history.
   The caller commits the release atomically with the chat tombstone and then
-  nudges exact-Goal dependency delivery.
+  nudges exact-Goal dependency delivery. A stopped helper can never act again
+  either, so its cancellation releases its claims the same way with its own
+  ``outcome``; its chat still exists, so notices addressed to it stay open.
   """
-  _unresolved_transfer_notices(db).filter(
-    models.AgentWorkClaimRevocation.recipient_chat_id == chat_id,
-  ).update({models.AgentWorkClaimRevocation.outcome: "recipient_deleted",
-            models.AgentWorkClaimRevocation.closed_at: now_naive_utc()},
-           synchronize_session=False)
+  if outcome == _DELETED_OWNER_OUTCOME:
+    _unresolved_transfer_notices(db).filter(
+      models.AgentWorkClaimRevocation.recipient_chat_id == chat_id,
+    ).update({models.AgentWorkClaimRevocation.outcome: "recipient_deleted",
+              models.AgentWorkClaimRevocation.closed_at: now_naive_utc()},
+             synchronize_session=False)
   released = [
     settled for row in _open_claims_for_chat(db, chat_id)
     if (settled := _stage_settle(
-      db, row, complete=False, outcome=_DELETED_OWNER_OUTCOME,
+      db, row, complete=False, outcome=outcome,
     )) is not None
   ]
   db.flush()
@@ -565,16 +615,21 @@ def _goal_outcome(
 def stage_settle_goal_claims(
   db: Session, *, chat_id: str, goal_id: str, status: str,
   result: str | None = None, finished_keys: Iterable[str] = (),
+  claim_reports: dict[str, dict] | None = None,
 ) -> list[ReleasedClaim]:
   """Settle one ended Goal's still-open claims in the caller's transaction.
 
   Called by every lifecycle write that moves a Goal out of ``open`` so the
   claim and the Goal end atomically; a restart can never observe an ended
   Goal that still owns an open exact action. A completing Goal completes only
-  the claims it names in ``finished_keys``; every other open claim, and every
-  claim of a stopped or dismissed Goal, is released so followers may reclaim
-  it. The caller may nudge exact-Goal result delivery after commit; immutable
-  subscribed outcomes do not depend on that nudge.
+  the claims it names in ``finished_keys`` and detaches (keeps open, without
+  a Goal) the claim of an approval request the chat still asks; every other
+  open claim, and every claim of a stopped or dismissed Goal, is released so
+  followers may reclaim it (which withdraws an open approval for it,
+  `_stage_settle`). A detached claim has no Goal left to settle it, so the
+  repair below never releases it; withdrawing the approval does. The caller
+  may nudge exact-Goal result delivery after commit; immutable subscribed
+  outcomes do not depend on that nudge.
   """
   if not goal_id or status == "open":
     return []
@@ -587,14 +642,31 @@ def stage_settle_goal_claims(
     models.AgentWorkClaim.owner_goal_id.is_(None),
     models.AgentWorkClaim.work_key.in_(finished),
   )
+  # An approval the chat still asks its owner outlives the Goal that asked
+  # it (an offer left at a handoff): completion detaches its claim instead
+  # of releasing it, so the owner's later choice still has its action.
+  from app.owner_input_requests import open_approval_work_keys
+  asked = open_approval_work_keys(db, chat_id) if status == "completed" else set()
   for row in db.query(models.AgentWorkClaim).filter(
     models.AgentWorkClaim.owner_chat_id == chat_id,
     or_(owned_by_goal, named_chat_claim) if finished else owned_by_goal,
     models.AgentWorkClaim.completed_at.is_(None),
     models.AgentWorkClaim.released_at.is_(None),
   ).all():
+    if row.work_key in asked and row.work_key not in finished:
+      db.query(models.AgentWorkClaim).filter(
+        models.AgentWorkClaim.id == row.id,
+        models.AgentWorkClaim.revision == row.revision,
+        models.AgentWorkClaim.owner_goal_id == goal_id,
+        models.AgentWorkClaim.completed_at.is_(None),
+        models.AgentWorkClaim.released_at.is_(None),
+      ).update({models.AgentWorkClaim.owner_goal_id: None,
+                models.AgentWorkClaim.updated_at: now_naive_utc()},
+               synchronize_session=False)
+      continue
     complete, outcome = _goal_outcome(status, result, row.work_key in finished)
-    item = _stage_settle(db, row, complete=complete, outcome=outcome)
+    item = _stage_settle(db, row, complete=complete, outcome=outcome,
+                         work_report=(claim_reports or {}).get(row.work_key) if complete else None)
     if item is not None:
       settled.append(item)
   db.flush()
@@ -695,7 +767,9 @@ def finish_work(
   work_key: str,
   outcome: str,
   release: bool,
+  work_report: dict | None = None,
 ) -> dict:
+  report = WorkReport.model_validate(work_report).model_dump(exclude_none=True) if work_report is not None else None
   key = clean_work_key(work_key)
   clean_outcome = outcome.strip()
   if not clean_outcome:
@@ -711,10 +785,20 @@ def finish_work(
     )
   if row.owner_chat_id != chat_id:
     raise ValueError("Only the current claim owner can finish or release it.")
+  if row.released_at is not None and not release:
+    # Followers already saw the release and may have reclaimed the action.
+    raise ValueError(
+      "This claim was already released, so it cannot be recorded as completed: "
+      f"{claim_text(row.outcome, row.work_key, 'outcome')} Claim it again "
+      "before finishing it."
+    )
+  if not release and row.completed_at is None and row.released_at is None:
+    from app.owner_input_requests import require_approval_answered
+    require_approval_answered(db, chat_id, key)
   if (
     row.completed_at is None and row.released_at is None
     and _stage_settle(
-      db, row, complete=not release, outcome=clean_outcome,
+      db, row, complete=not release, outcome=clean_outcome, work_report=report,
     ) is None
   ):
     db.rollback()

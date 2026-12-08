@@ -59,10 +59,10 @@ function cadenceLabel(wait) {
 // override (the server's OWNER_OVERRIDABLE_RESOURCES); memory never does.
 export const RESOURCE_PAUSE_LABELS = {
   memory: {
-    summary: 'Waiting for memory to settle',
-    pressure: 'Memory reached its measured critical boundary',
-    paused: 'Paused while memory was low',
-    resumed: 'Memory freed up — continuing automatically',
+    summary: 'Waiting for free RAM',
+    pressure: 'RAM reached its measured critical boundary',
+    paused: 'Paused while RAM was full',
+    resumed: 'RAM freed up — continuing automatically',
   },
   storage: {
     summary: 'Waiting for storage headroom',
@@ -94,25 +94,19 @@ export function resourcePausePresentation(block, handoff = null) {
   const next = resource ? null : clockLabel(pauseTiming(block?.pause).checkAt)
   const limit = ['rate_limit', 'usage_limit', 'limit'].includes(kind)
   const automatic = handoff?.kind === 'automatic' && handoff.reason === kind
-  const restoring = handoff?.kind === 'automatic' && handoff.reason === 'restoring_edits'
-  const restart = handoff?.kind === 'recovery' && handoff.reason === 'restart_required'
   const blocked = handoff && handoff.kind !== 'automatic'
-  const manual = !restoring && (!!blocked || ((kind === 'model_capacity' || limit) && !automatic))
+  const manual = !!blocked || ((kind === 'model_capacity' || limit) && !automatic)
   return {
     manual,
     summary: resource ? resource.summary
       : limit ? 'Provider usage limit' : 'Model capacity',
-    next: restoring ? 'restoring local work'
-      : restart ? 'server restart needed'
-      : handoff?.kind === 'owner_input' ? 'answer needed'
+    next: handoff?.kind === 'owner_input' ? 'answer needed'
       : manual
       ? 'manual recovery' : next ? `checks again ${next}` : 'checks again automatically',
     owner: resource ? 'Möbius resource monitor' : 'Provider availability',
     pressure: resource ? resource.pressure
       : limit ? 'Provider usage limit reached' : 'Model capacity unavailable',
-    wakeUp: restoring ? 'Möbius is restoring local work; this chat continues after that work is restored and loaded'
-      : restart ? 'Waiting for a server restart to load restored work; use the saved Restart card'
-      : blocked && handoff.kind === 'owner_input' ? 'Answer the saved card before this chat can continue'
+    wakeUp: blocked && handoff.kind === 'owner_input' ? 'Answer the saved card before this chat can continue'
       : blocked && resource ? 'Automatic resource recovery is blocked; inspect the saved recovery card'
       : kind === 'model_capacity' && !automatic ? 'Automatic retries are unavailable; choose another model and Resume'
       : limit && !automatic ? handoff?.reason === 'manual_resume'
@@ -128,14 +122,20 @@ export function resourcePausePresentation(block, handoff = null) {
 }
 
 const RESUME_BLOCKERS = {
-  platform_restart: ['waiting for platform restart', 'Complete the pending platform restart; this chat resumes after restored code loads'],
-  restoring_edits: ['restoring local work', 'Möbius is restoring local work before this chat can resume'],
   owner_input: ['waiting for your answer', 'Answer the saved card in this chat; the result remains saved until then'],
   restart: ['waiting for restart', 'Use the pending Restart card; a ready restart releases this follow-up'],
   provider_park: ['waiting for agent availability', 'The existing agent recovery hold must clear before this chat can resume'],
   manual_resume: ['waiting for Resume', 'Resume this chat to release its manual recovery hold'],
   live_turn: ['waiting for current turn', 'The result is saved while this chat finishes its current turn'],
   resume_failed: ['follow-up needs attention', 'The follow-up could not start successfully; resume this chat to inspect the saved result'],
+}
+
+/** A restart that is offered on a card but that the owner has not asked for.
+ * Its monitor is armed, yet nothing is under way: the next step is theirs. */
+export function restartOnlyOffered(wait) {
+  return wait?.kind === 'platform_activation'
+    && wait.restart_requested === false
+    && !wait.delivery_pending
 }
 
 export function waitPresentation(wait, now = Date.now()) {
@@ -172,6 +172,21 @@ export function waitPresentation(wait, now = Date.now()) {
       timeoutLabel: 'Next step',
       timeout: wakeUp,
       usage: 'No model tokens while blocked · one turn when the result is delivered',
+    }
+  }
+
+  if (restartOnlyOffered(wait)) {
+    // Nothing is being waited on yet: say whose move it is, not a check time.
+    return {
+      command,
+      condition: waitConditionLabel(wait.description) || 'Restart Möbius',
+      owner: 'You',
+      summary: 'press Restart now',
+      checker: 'Starts when you press Restart now',
+      activity: 'Not started',
+      timeoutLabel: 'Wake-up',
+      timeout: 'A later ready restart wakes this chat; the offer has no time limit',
+      usage: 'No model tokens until the restart',
     }
   }
 

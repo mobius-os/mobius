@@ -26,11 +26,10 @@ explicit scope. Never call raw `gh` mutations or `git push` as a substitute
 for the guarded endpoint. Read the complete diff and verify tests and current
 repository protections. An unanswered choice is not approval.
 
-Pushing code, merging and every PR status change (open for review, back to
-draft, close, ask for re-review) are always the owner's own taps in
-Contribute: an agent proposes, the owner decides. The one thing the owner may
-hand to the agent is sending a Review's verdict, and only by choosing that
-when starting the review. The owner's own PR is never reviewed in public.
+Pushing code, merging and opening a draft for review still require the owner's
+own controls. Closing a PR and the four related actions below need explicit
+owner approval for the exact action. Review verdicts keep their separate
+opt-in; the owner’s own PR is never reviewed in public.
 
 ## Freeze a private preview
 
@@ -118,7 +117,8 @@ reverse of every newer commit.
 
 Stop revokes future actions. It cannot undo a merge already confirmed by
 GitHub. A queued item is not merged; use a durable Wait owned by the review
-conversation, then observe again. Do not leave an in-memory poll running.
+conversation (the `waiting` skill's `pr-merged.sh --queued` command), then
+observe again. Do not leave an in-memory poll running.
 
 Contribute's `contributing` skill covers local proposal publication and app
 workspace presentation; this guide is the single core review execution guide.
@@ -205,7 +205,9 @@ Use `preview --mode review_fix_merge` only when the owning chat explicitly
 authorizes repairing the named PR. The saved selection binds
 `named_pr_repairs_and_reviewed_successors` scope. On the owner's own PR it is
 "Finish it for me"; on someone else's it is "Take over", for maintainers
-(maintain or admin) only, with the owner's reason. Starting a takeover posts
+(maintain or admin) only, with the owner's reason. Repairs push to the PR's
+own branch, so a takeover also needs push rights there: on the head
+repository, or, for a fork, edits by maintainers allowed on the PR. Starting a takeover posts
 one comment on the PR from the owner's account, `Taking this PR over:
 <reason>`: if GitHub refuses it nothing starts, and an unconfirmed one is
 never sent again. The agent never posts it.
@@ -280,10 +282,31 @@ conversation's durable Wait; these routes do not create automatic waits.
 
 ## Draft readiness is the owner's tap
 
-No grant lets an agent mark a draft ready for review. The owner opens it in
-Contribute (Open for review), and likewise moves a PR back to draft, closes
-it or asks for a re-review, each at the exact head they saw and each checked
-by the PR machine.
+The owner opens a draft for review in Contribute.
+
+## Chat-approved status actions
+
+Close, return to draft, request review, request re-review and ask for approval can also
+be requested from an ordinary owner chat, even for a PR outside a review run. Say
+“needs your explicit approval,” not “the agent cannot do this.” Do not treat
+permission to merge one PR as permission to close another.
+
+1. Read the current PR head. POST to `/api/github/pulls/status-approval` with
+   `{"action":"close","payload":{"repo":"owner/repo","number":123,"head_sha":"<full SHA>"}}`.
+   Other action names are `draft`, `request-review`, `request-reviewers` (re-review)
+   and `ask-approval`. Add `reviewers` (GitHub logins) for either review request,
+   or `people` and `note` (exact public text) for an approval note.
+2. Keep the payload and returned approval ID in the owning chat. This creates
+   its exact, one-use owner approval and claims the action; do not make another
+   approval card. A peer-held or completed claim is not permission. Explain
+   what the owner will approve; continue other work and end the turn normally.
+3. After the owner selects approval, POST the identical body to
+   `/api/github/pulls/status-approval/{approval_id}/apply` from the same chat.
+   On decline release its work claim; send nothing. A changed head or payload
+   requires new approval. A confirmed answer includes the head observed after the
+   write; mention if it differs. Finish the claim with the actual outcome. If
+   confirmation is lost, check GitHub read-only; never replay an uncertain write.
+   This path grants no merge, ready-for-review, review verdict or branch deletion.
 
 Readiness attempts that older builds armed still settle only through
 `/observe`, and fence every other public action until then. A confirmed

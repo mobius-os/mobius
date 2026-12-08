@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { modelQueries } from '../../hooks/queries.js'
 import { catalogProviders } from '../../lib/modelCatalog.js'
+import { GEMINI_PAID_ONLY_MODELS } from '../ProviderAuth/GeminiConnection.jsx'
 
 /**
  * Picker visibility is one owner-wide list of hidden model ids. Each switch
@@ -20,8 +21,8 @@ export default function ChatModelsList({ provider }) {
   const [error, setError] = useState('')
   const rows = catalogProviders(registryQuery.data)?.[provider]
   const models = Array.isArray(rows) ? rows : []
-  const hidden = new Set(prefsQuery.data?.hidden_ids || [])
-  const unavailable = !!prefsQuery.data?.unavailable
+  const { prefs, unavailable } = modelQueries.prefs.view(prefsQuery)
+  const hidden = new Set(prefs?.hidden_ids || [])
 
   const setVisible = async (modelId, visible) => {
     setError('')
@@ -55,6 +56,9 @@ export default function ChatModelsList({ provider }) {
               {provider !== 'mobius' && label !== model.id && <span className="settings-item__sub">{model.id}</span>}
             </span>
             <span className="settings-item__trail">
+              {provider === 'gemini' && GEMINI_PAID_ONLY_MODELS.has(model.id) && (
+                <span className="settings-badge settings-badge--warning">Needs billing</span>
+              )}
               <Switch
                 className="settings-switch"
                 id={switchId}
