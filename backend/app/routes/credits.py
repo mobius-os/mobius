@@ -241,7 +241,8 @@ def _quote(seller: str, priced_app: str, action: str,
   is asked to pay for it: an action the seller never priced (or switched off),
   a price that cannot be read, or a price above what the app agreed to pay.
   """
-  listed = credits_client.prices(seller, priced_app).get("prices") or []
+  prices = credits_client.prices(seller, priced_app)
+  listed = prices.get("prices") or []
   match = next((p for p in listed if isinstance(p, dict) and p.get("action") == action), None)
   if match is None or match.get("enabled") is False:
     raise HTTPException(404, {
@@ -262,7 +263,8 @@ def _quote(seller: str, priced_app: str, action: str,
       "price_micro": price_micro, "max_price_micro": max_price_micro,
     })
   return credits_confirmations.Quote(
-    description=str(match.get("description") or ""), price_micro=price_micro)
+    description=str(match.get("description") or ""), price_micro=price_micro,
+    currency=prices["currency"])
 
 
 @router.get("/charges/{charge_id}")

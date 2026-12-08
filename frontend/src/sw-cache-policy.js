@@ -66,7 +66,11 @@ export const SHELL_DOCUMENT_POLICY_REVISION = '2026-08-17-edge-wasm-shell-v1'
 // a `?v=<app.updated_at>` key that has not changed, only a cache-name bump forces
 // eviction: activation evicts v7 and the next app open refetches the current
 // WebAssembly-enabled frame.
-export const OFFLINE_APPS_CACHE = 'mobius-offline-apps-v8'
+// Bumped -v8 → -v9 (2026-12-07): the frame's connect-src now names the
+// wss:// form of its serving origin so live rooms (window.mobius.live) can open
+// their WebSocket from the opaque frame. A cached frame keeps its stored CSP,
+// which blocks that socket, so activation evicts v8 and the next open refetches.
+export const OFFLINE_APPS_CACHE = 'mobius-offline-apps-v9'
 // Bumped -v2 → -v3 (2026-07-30): v2 standalone documents executed app-authored
 // modules directly at owner origin. The secure host now mounts the shared
 // opaque AppCanvas frame; activation must evict every cached v2 document so an

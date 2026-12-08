@@ -125,6 +125,12 @@ export default function ProjectChatList({
           if (!copied) onError?.("Couldn't copy the name.")
         })}
         onRename={() => setRenamingId(String(menuChatId))}
+        projectActionLabel={chatActions.onRemoveFromProject ? 'Remove from project' : undefined}
+        onProjectAction={chatActions.onRemoveFromProject
+          ? () => void chatActions.onRemoveFromProject(menuChatId).catch(cause => {
+            onError?.(cause?.message || 'Could not remove that chat from the project.')
+          })
+          : undefined}
         onDelete={() => void chatActions.onDelete(menuChatId)}
       />
     </>

@@ -5,7 +5,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { ArrowBottomLeftSm, ArrowTopRightSm } from '@openai/apps-sdk-ui/components/Icon'
-import { activityLabel, canReconnect, money } from '../../lib/creditsWallet.js'
+import { activityLabel, canReconnect, creditsMoney, money } from '../../lib/creditsWallet.js'
 import './WalletSection.css'
 
 const WAIVER = 'I want my credits straight away, and I understand that I lose my right '
@@ -42,7 +42,9 @@ export default function WalletSection({
           <span className="settings-item__body">
             <span className="settings-item__title settings-item__title--wrap">
               {balance
-                ? owed ? `You owe ${balance.balance.slice(1)} credits` : `${balance.available} credits available`
+                ? owed
+                  ? `You owe ${creditsMoney(balance.balance.slice(1), balance.currency)} in credits`
+                  : `${creditsMoney(balance.available, balance.currency)} in credits available`
                 : 'Balance unavailable'}
             </span>
             <span className="settings-item__sub settings-item__sub--wrap">
@@ -88,7 +90,7 @@ export default function WalletSection({
 }
 
 /** One line of wallet activity: which way the money went, what, when, how much. */
-export function ActivityRow({ entry, when }) {
+export function ActivityRow({ entry, when, currency }) {
   const out = String(entry.amount).startsWith('-')
   const Arrow = out ? ArrowTopRightSm : ArrowBottomLeftSm
   return (
@@ -102,7 +104,9 @@ export function ActivityRow({ entry, when }) {
       </span>
       <span className={`wallet-activity__amount${out ? '' : ' wallet-activity__amount--in'}`}>
         <span className="wallet-activity__sr">{out ? 'Spent ' : 'Added '}</span>
-        {out ? `−${String(entry.amount).slice(1)}` : `+${entry.amount}`}
+        {out
+          ? `−${creditsMoney(String(entry.amount).slice(1), currency)}`
+          : `+${creditsMoney(entry.amount, currency)}`}
       </span>
     </li>
   )

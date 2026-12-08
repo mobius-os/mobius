@@ -306,7 +306,8 @@ test('the chat sends a card ask as an owner message that leaves the composer\'s 
     'every settled turn ends an answered ask, visible or not')
   const doSend = src.slice(src.indexOf('const doSend = useCallback('), src.indexOf('const doSendSilent = useCallback('))
   // Every composer mutation in doSend goes through a guarded helper.
-  assert.equal((doSend.match(/setComposerInput\(''\)/g) || []).length, 1)
+  // One in the guarded helper, one dropping a staged draft once the outbox owns it.
+  assert.equal((doSend.match(/setComposerInput\(''\)/g) || []).length, 2)
   assert.match(doSend, /function clearComposerForSend\(\) \{\n\s+if \(!fromComposer\) return\n\s+setComposerInput\(''\)/)
   assert.match(doSend, /function keepFailedDraft\(failedAttempt, error\) \{\n\s+if \(!fromComposer\) return/)
   assert.match(doSend, /if \(fromComposer && listeningRef\.current\) stopVoiceRef\.current\?\.\(\)/)

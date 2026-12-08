@@ -127,14 +127,13 @@ export function deriveModeSnapshotPlan({ workspace, projection, contentRect }) {
 // builder world with two or more visible panes. A maximized pane or single view
 // has the screen to itself. A phone split is deliberately exempt, and not for a
 // geometric reason: a vertically stacked split in wide or compact mode also
-// spans the width and still counts. The exemption keeps phone behaviour as it
-// was before this check, where a game still goes full screen from a split. Do
-// not "fix" the asymmetry by holding phone requests too without deciding that
-// phone games should stop going full screen.
-export function panesShareScreen({ viewMode, projection, layoutMode }) {
+// spans the width and still counts. The exemption preserves legacy immersive
+// behavior (a phone game can take the screen from a split). The opt-in menu
+// lease changes chrome, not the owner's pane selection: every split blocks it.
+export function panesShareScreen({ viewMode, projection, layoutMode, immersiveMode }) {
   return viewMode !== 'single'
     && projection.visibleLeaves.length >= 2
-    && layoutMode !== 'phone'
+    && (immersiveMode === 'menu' || layoutMode !== 'phone')
 }
 
 // The content box panesShareScreen's layout mode is read from. Applying

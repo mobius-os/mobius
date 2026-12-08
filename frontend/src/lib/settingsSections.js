@@ -11,6 +11,8 @@ export const SETTINGS_SECTIONS = Object.freeze([
   'ai-providers',
   'background-agents',
   'github',
+  // Accounts › Google: Gmail, Calendar and Drive (connection_managers).
+  'google',
   // A whole sub-page too: Settings › Keys.
   'keys',
   'models',

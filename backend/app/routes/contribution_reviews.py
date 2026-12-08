@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy import Text, and_, cast, or_
 from sqlalchemy.orm import Session, load_only
 
-from app import chat_queue, chat_writer, contribution_review_runs as reviews, models, owner_grants, providers, transcript_rows, settled
+from app import chat_queue, chat_writer, contribution_review_runs as reviews, models, owner_grants, owner_input_requests, providers, transcript_rows, settled
 from app import contribution_review_list as list_view
 from app import contribution_review_lifecycle as review_lifecycle
 from app import contribution_review_queries as queries
@@ -1249,7 +1249,7 @@ def _respond_chats(db, app_id, *, pull=None) -> list[dict]:
   """
   chats = db.query(models.Chat).options(load_only(
     models.Chat.id, models.Chat.agent_settings_json, models.Chat.pending_question_id)).filter(
-    models.Chat.deleted_at.is_(None), models.Chat.created_by_app_id == app_id,
+    models.Chat.deleted_at.is_(None), (models.Chat.created_by_app_id == app_id if app_id is not None else models.Chat.created_by_app_id.is_not(None)),
     cast(models.Chat.agent_settings_json, Text).like("%contribute-address:%")).all()
   found = []
   for chat in chats:
@@ -1702,6 +1702,150 @@ async def _owner_status_change(app_id, name, body, db, principal):
   return await pull_status.change_pull_status(
     _gh, cwd, name, body, partial(_assert_app_current, db, app_id, nonce),
     pr_job=partial(_pr_job_held, db, principal.owner.id, body.repo, body.number, app_id=app_id))
+
+
+# These five actions may be approved in a live, top-level owner conversation.
+# Ready, merge and verdicts deliberately have no entry here.
+CHAT_STATUS_MODELS = {
+  "close": PullStatusChange,
+  "draft": PullStatusChange,
+  "request-review": ReviewerRequest,
+  "request-reviewers": ReviewerRequest,
+  "ask-approval": ApprovalRequest,
+}
+
+
+class ChatStatusIntent(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  action: Literal["close", "draft", "request-review", "request-reviewers", "ask-approval"]
+  payload: dict
+
+
+def _chat_status_actor(db, principal):
+  require_account_owner(principal)
+  if (principal.scope != "owner" or principal.app_id is not None or principal.via_agent_chat is not None
+      or principal.delegation_id is not None or not principal.chat_id or not principal.run_id):
+    raise HTTPException(403, "Only the originating top-level owner conversation can use this approval.")
+  live = db.query(models.ChatRun.id).join(models.Chat).filter(
+    models.ChatRun.id == principal.run_id, models.ChatRun.chat_id == principal.chat_id,
+    models.ChatRun.status == "running", models.Chat.deleted_at.is_(None),
+    models.Chat.created_by_app_id.is_(None)).first()
+  if not live:
+    raise HTTPException(409, "The originating conversation is no longer live.")
+
+
+def _chat_status_payload(intent):
+  try:
+    return CHAT_STATUS_MODELS[intent.action].model_validate(intent.payload)
+  except ValueError as exc:
+    raise HTTPException(422, str(exc)) from exc
+
+
+def _chat_status_binding(intent, body):
+  return owner_grants.sha256_json({"v": 1, "action": intent.action,
+                                    "body": body.model_dump(mode="json")})
+
+
+@router.post("/api/github/pulls/status-approval", dependencies=[Depends(reject_cross_site)])
+async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depends(get_db),
+                                   principal: Principal = Depends(get_agent_run_principal)):
+  """Ask the owner with platform-written, exact-scope words; never an agent label."""
+  _chat_status_actor(db, principal)
+  body = _chat_status_payload(intent)
+  # The same live GitHub and PR-machine read that builds the owner-tap sheet.
+  from app.routes import contribution_owner_grants as sheets
+  sheet = await sheets._describe_status(sheets.Ask(db, principal, 0, {}, body), intent.action, chat_approval=True)
+  binding = _chat_status_binding(intent, body)
+  key = "pr-status-" + binding
+  # This is deliberately not the agent-editable approval path. The note and
+  # every recipient appear in full, exactly as they will be sent.
+  spec = {"kind": "approval", "prompt": sheet["headline"],
+          "context": "\n".join(f"{fact['label']}: {fact['value']}" for fact in sheet["facts"]),
+          "options": [{"label": "Approve this exact action"}, {"label": "Not now"}],
+          "work_key": f"pr-status:{binding}"}
+  # normalize_spec's ordinary context cap is for agent prose. The server
+  # supplies this text from the guarded sheet, including a 1000-char note.
+  from app.agent_work_claims import claim_work
+  async with chat_queue.get_transition_lock(f"pr-status-ask:{binding}"):
+    _chat_status_actor(db, principal)
+    existing = owner_input_requests.open_request_by_key(db, principal.chat_id, key)
+    if existing is not None:
+      return {"approval_id": existing.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
+    try:
+      normalized = owner_input_requests.normalize_spec({**spec, "context": None})
+      normalized["context"] = spec["context"]
+      normalized["github_identity"] = sheet["identity"]
+      normalized["platform_status"] = binding
+      owner_input_requests.require_can_add(db, principal.chat_id, normalized)
+      claim = claim_work(db, owner_id=principal.owner.id, chat_id=principal.chat_id,
+                         run_id=principal.run_id, work_key=spec["work_key"], summary=spec["prompt"])
+    except ValueError as exc:
+      raise HTTPException(409, str(exc)) from exc
+    if claim["state"] in {"completed", "held_by_peer"}:
+      return claim
+    normalized["acquisition"] = claim["acquisition_id"]
+    row = models.OwnerInputRequest(id=str(uuid.uuid4()), chat_id=principal.chat_id,
+      goal_id=claim["owner_goal_id"], created_by_run_id=principal.run_id, key=key, revision=1,
+      spec_json=normalized, blocks_json={}, status="open")
+    db.add(row)
+    db.commit()
+    return {"approval_id": row.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
+
+
+@asynccontextmanager
+async def _chat_status_job(db, owner_id, repo, number):
+  # A standalone chat acts outside any single app. Include Respond jobs
+  # regardless of which Contribute installation owns their chat.
+  async with _pr_job_held(db, owner_id, repo, number) as review_job:
+    def job():
+      review = review_job()
+      if review and review["state"] != "stalled":
+        return review
+      respond = next(iter(_respond_chats(db, None, pull=(repo.lower(), number))), None)
+      return {"kind": "respond", **respond} if respond else review
+    yield job
+
+
+@router.post("/api/github/pulls/status-approval/{approval_id}/apply",
+             dependencies=[Depends(reject_cross_site)])
+async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
+                                     db: Session = Depends(get_db),
+                                     principal: Principal = Depends(get_agent_run_principal)):
+  """Burn an owner's exact yes before any GitHub read/write; unknown effects are never replayed."""
+  _chat_status_actor(db, principal)
+  body = _chat_status_payload(intent)
+  binding = _chat_status_binding(intent, body)
+  row = db.query(models.OwnerInputRequest).filter_by(id=approval_id, chat_id=principal.chat_id).first()
+  if (row is None or row.status != "answered" or row.answered_by != owner_input_requests.OWNER_ANSWER
+      or row.answered_revision != row.revision or (row.spec_json or {}).get("platform_status") != binding
+      or (row.answer_json or {}).get("selected") != ["0"]):
+    raise HTTPException(403, "The owner has not approved this exact status change.")
+  # A released or transferred claim cannot carry consent into another acquisition.
+  def authorize():
+    _chat_status_actor(db, principal)
+    newest = db.query(models.OwnerInputRequest.id).filter_by(
+      chat_id=principal.chat_id, key=row.key).order_by(
+        models.OwnerInputRequest.created_at.desc(), models.OwnerInputRequest.id.desc()).first()
+    if not newest or newest.id != approval_id:
+      raise HTTPException(409, "A later request superseded this approval.")
+    if not db.query(models.AgentWorkClaim.id).filter_by(
+        owner_id=principal.owner.id, owner_chat_id=principal.chat_id,
+        work_key=row.spec_json["work_key"], acquisition_id=row.spec_json["acquisition"],
+        released_at=None, completed_at=None).first():
+      raise HTTPException(409, "This status approval's work is no longer held by this chat.")
+  authorize()
+  burned = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.outcome_json.is_(None)).update(
+      {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False)
+  db.commit()
+  if burned != 1:
+    raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
+  cwd = Path(get_settings().data_dir) / "platform"
+  return await pull_status.change_pull_status(
+    _gh, cwd, intent.action, body,
+    authorize, expected_identity=row.spec_json["github_identity"],
+    pr_job=partial(_chat_status_job, db, principal.owner.id, body.repo, body.number))
 
 
 @router.post(APP_PREFIX + "/{app_id}/pulls/ready",
