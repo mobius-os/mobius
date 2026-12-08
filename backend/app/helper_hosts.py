@@ -102,6 +102,21 @@ THREAD_ENV_LINKS_ENV = "MOBIUS_THREAD_ENV_LINKS"
 _THREAD_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{0,127}")
 
 
+def host_temp_directory(prefix: str) -> tempfile.TemporaryDirectory:
+  """A host-lifetime temporary directory on the data volume.
+
+  Not the container's /tmp: that sits on the system disk, which the storage
+  guard does not admit against, so a full system disk failed every new host
+  at startup while /data still had room. The data volume is the disk admission
+  and the storage guard watch. Removed when the host closes; one left by a
+  crashed server holds only small catalogue files.
+  """
+  from app.config import get_settings
+  root = Path(get_settings().data_dir) / "run" / "helper-hosts" / "tmp"
+  root.mkdir(parents=True, exist_ok=True)
+  return tempfile.TemporaryDirectory(prefix=prefix, dir=root)
+
+
 def thread_env_link(directory: str, thread_id: str) -> Path | None:
   """Where a host hook finds ``thread_id``'s turn env file, if well formed."""
   if not directory or not _THREAD_ID.fullmatch(thread_id or ""):
@@ -417,7 +432,7 @@ class CodexHelperHost(Host):
       if override.startswith("model_catalog_json="):
         source = Path(json.loads(override.split("=", 1)[1]))
         content = source.read_bytes()
-        self._catalogue_directory = tempfile.TemporaryDirectory(prefix="mobius-host-models-")
+        self._catalogue_directory = host_temp_directory("mobius-host-models-")
         destination = Path(self._catalogue_directory.name) / "catalog.json"
         destination.write_bytes(content)
         replacement = f"model_catalog_json={json.dumps(str(destination))}"

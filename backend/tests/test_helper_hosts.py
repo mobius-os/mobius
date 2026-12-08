@@ -1100,6 +1100,33 @@ def test_helper_pre_tool_use_fails_closed_and_post_tool_hooks_stay_permissive(tm
     assert all(m.on_failure is None for m in options.hooks[event]), event
 
 
+def test_helper_host_temporary_files_live_on_the_watched_data_volume(tmp_path):
+  """A full system disk (/tmp) must not fail host startup while /data has room."""
+  from contextlib import ExitStack
+  from pathlib import Path
+  from types import SimpleNamespace
+
+  from app.config import get_settings
+
+  root = Path(get_settings().data_dir) / "run" / "helper-hosts" / "tmp"
+  factory = claude_host._host_options(
+    key=SimpleNamespace(cwd=str(tmp_path)), host_env={},
+    skill_text="C", connector_plan=None, skills_enabled=False,
+    model=None, supports_effort=True,
+  )
+  host = SimpleNamespace(stderr_tail=[], pre_tool_use=None, post_tool_use=None,
+                         pre_compact=None, subagent_stop=None)
+  with ExitStack() as stack:
+    factory(host, None, stack)
+    catalogues = list(root.glob("mobius-helper-tools-*/catalogue.json"))
+    assert len(catalogues) == 1
+  assert not catalogues[0].exists()  # removed when the host closes
+
+  codex_models = helper_hosts.host_temp_directory("mobius-host-models-")
+  assert Path(codex_models.name).parent == root
+  codex_models.cleanup()
+
+
 @pytest.mark.asyncio
 async def test_helper_pre_tool_use_denies_once_identity_is_closed(tmp_path):
   """Under on_failure="block" a None return blocks; a closed host must say deny."""

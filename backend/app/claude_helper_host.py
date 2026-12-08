@@ -31,7 +31,6 @@ import dataclasses
 import json
 import logging
 import shlex
-import tempfile
 import time
 import uuid
 from contextlib import ExitStack
@@ -1133,9 +1132,9 @@ def _host_options(
     # tools/list precedes any child call, so it cannot use a child's bearer.
     # Share reviewed metadata only, for this host's lifetime. Execution still
     # fetches the live catalogue with the hook-stamped exact child identity.
-    catalogue_dir = stack.enter_context(tempfile.TemporaryDirectory(
-      prefix="mobius-helper-tools-",
-    ))
+    catalogue_dir = stack.enter_context(
+      helper_hosts.host_temp_directory("mobius-helper-tools-"),
+    )
     catalogue_file = Path(catalogue_dir) / "catalogue.json"
     with SessionLocal() as db:
       catalogue = {"tools": [tool.listing() for tool in app_tools.live_app_tools(db)]}
