@@ -62,7 +62,7 @@ from app import (
 )
 from app import app_consent, app_cron
 from app.build_admission import BuildLeaseUnavailable
-from app.app_capabilities import contract_and_digest, review_of_accepted_access_covers
+from app.app_capabilities import contract_and_digest, earlier_review_covers
 from app.app_compile_contract import RolldownStalled
 from app.app_source_check import SourceCheckResult, check_app_source, direct_hosts_from_manifest
 from app.compiler import (
@@ -2318,6 +2318,7 @@ async def _fetch_install_candidate(
   raw_base: str | None,
   reviewed_capability_digest: str | None = None,
   updating: models.App | None = None,
+  reviewed_capability_contract: dict | None = None,
   db: Session | None = None,
 ) -> InstallCandidate:
   """Fetch every install input of a package over HTTP, once."""
@@ -2331,6 +2332,7 @@ async def _fetch_install_candidate(
     )
     _require_reviewed_capabilities(
       manifest, reviewed_capability_digest, updating=updating,
+      reviewed_contract=reviewed_capability_contract,
     )
     source_identity, predecessor_source_identity, canonical_source_url = (
       await _resolve_package_identity(
@@ -2570,24 +2572,37 @@ def _require_reviewed_capabilities(
   reviewed_capability_digest: str | None,
   *,
   updating: models.App | None = None,
+  reviewed_contract: dict | None = None,
 ) -> None:
   """Refuse a package whose access is not the access the owner reviewed.
 
-  ``updating`` is the installed app an update applies to: a review of exactly
-  its accepted access, taken by an earlier release, still covers a package
-  granting that same access (``review_of_accepted_access_covers``).
+  A review taken by an earlier release still covers a package granting the
+  same access when its digest is exactly that of the contract the review
+  showed (``earlier_review_covers``). The evidence is ``reviewed_contract``,
+  the contract a pending-update receipt saved beside its digest, which holds
+  across any number of later format changes; or, for receipts parked before
+  they saved it, the accepted contract of ``updating``, the installed app an
+  update applies to, which matches only while the app was installed in the
+  same format the review was taken in.
   """
   if reviewed_capability_digest is None:
     return
   capability_contract, capability_digest = contract_and_digest(manifest)
-  if capability_digest != reviewed_capability_digest and not (
-    updating is not None and review_of_accepted_access_covers(
-      reviewed_capability_digest,
-      accepted=updating.capability_contract,
-      accepted_project_builders=bool(updating.project_templates_json),
-      candidate=capability_contract,
-      candidate_project_builders=bool(manifest.get("project_templates")),
+  candidate_builders = bool(manifest.get("project_templates"))
+  evidence = [(reviewed_contract, candidate_builders)]
+  if updating is not None:
+    evidence.append(
+      (updating.capability_contract, bool(updating.project_templates_json)),
     )
+  if capability_digest != reviewed_capability_digest and not any(
+    earlier_review_covers(
+      reviewed_capability_digest,
+      reviewed=reviewed,
+      reviewed_project_builders=reviewed_builders,
+      candidate=capability_contract,
+      candidate_project_builders=candidate_builders,
+    )
+    for reviewed, reviewed_builders in evidence
   ):
     raise HTTPException(409, detail={
       "code": "capability_changed",
@@ -2610,12 +2625,14 @@ def _require_reviewed_candidate(
   reviewed_source_digest: str | None,
   expected_candidate_digest: str | None,
   updating: models.App | None,
+  reviewed_capability_contract: dict | None = None,
 ) -> None:
   """Refuse a candidate that is not the package the owner reviewed."""
   if manifest is not None and manifest != candidate.manifest:
     raise HTTPException(409, "Pending update manifest changed.")
   _require_reviewed_capabilities(
     candidate.manifest, reviewed_capability_digest, updating=updating,
+    reviewed_contract=reviewed_capability_contract,
   )
   if (
     reviewed_source_digest is not None
@@ -3766,6 +3783,7 @@ async def install_from_manifest(
   raw_base: str | None,
   source: str = "url",
   reviewed_capability_digest: str | None = None,
+  reviewed_capability_contract: dict | None = None,
   reviewed_source_digest: str | None = None,
   reviewed_app_id: int | None = None,
   reviewed_upstream_commit: str | None = None,
@@ -3887,6 +3905,7 @@ async def install_from_manifest(
       candidate = await _fetch_install_candidate(
         manifest_url=manifest_url, manifest=manifest, raw_base=raw_base,
         reviewed_capability_digest=reviewed_capability_digest,
+        reviewed_capability_contract=reviewed_capability_contract,
         updating=reviewed_app, db=db,
       )
     else:
@@ -3926,6 +3945,7 @@ async def install_from_manifest(
     reviewed_source_digest=reviewed_source_digest,
     expected_candidate_digest=expected_candidate_digest,
     updating=reviewed_app,
+    reviewed_capability_contract=reviewed_capability_contract,
   )
 
   # Phase 2: immutable identity/update decision. No writes occur here.
@@ -4621,6 +4641,7 @@ async def _install_candidate(
           manifest=manifest,
           raw_base=raw_base,
           capability_digest=fetched_capability_digest,
+          capability_contract=capability_contract,
           candidate_digest=candidate_digest,
           merge_base_override=git_merge_base_override,
         )
