@@ -37,7 +37,7 @@
   border: 1px solid var(--border-light);
   border-radius: 13px;
   color: var(--text);
-  background: var(--bg);
+  background: var(--surface);
   box-shadow: 0 12px 32px rgba(0, 0, 0, .28);
 }
 
@@ -67,7 +67,7 @@
 .project-create-menu__popover > button:hover,
 .project-create-menu__popover > button:focus-visible {
   outline: 0;
-  background: var(--surface);
+  background: var(--surface-2);
 }
 
 .project-create-menu__popover > button:disabled { cursor: default; opacity: .58; }
@@ -143,7 +143,7 @@
 .project-create-menu__source-list button:hover,
 .project-create-menu__source-list button:focus-visible {
   outline: 0;
-  background: var(--surface);
+  background: var(--surface-2);
 }
 .project-create-menu__source-list button:disabled { cursor: default; opacity: .58; }
 .project-create-menu__source-list button > span:last-child { min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
