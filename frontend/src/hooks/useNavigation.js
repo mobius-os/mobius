@@ -24,6 +24,7 @@ import {
   previousPageDied,
   readRestoredCanvas,
   readStoredChatId,
+  rememberReturnView,
 } from '../lib/navigationPersistence.js'
 import { drawerOpenBlockedByDrag } from '../lib/drawerLifecycle.js'
 import { shellReload } from '../lib/shellReloadState.js'
@@ -2360,6 +2361,7 @@ export default function useNavigation({
     persistActiveNavigation(navigationStorage, {
       activeView, activeChatId, activeAppId,
     })
+    if (ownerWorkspace) rememberReturnView(activeView)
   }, [activeView, activeChatId, activeAppId, navigationStorage])
 
   return {
