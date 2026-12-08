@@ -258,6 +258,7 @@ export default function DrawerAppsStrip({
     detachRelease()
     dragRef.current = {
       id: event.pointerId,
+      pointerType: event.pointerType,
       x: event.clientX,
       y: event.clientY,
       source: event.target.closest?.('[data-drag-key]'),
@@ -310,6 +311,9 @@ export default function DrawerAppsStrip({
       }
       drag.moving = true
       if (event.pointerType === 'mouse') {
+        // A wheel may have started while this press was still undecided.
+        // Retire that frame as soon as the row wins the pan.
+        stopGlide()
         try { row.setPointerCapture(event.pointerId) } catch { /* capture optional */ }
       }
     }
@@ -375,6 +379,14 @@ export default function DrawerAppsStrip({
       glideRef.current = requestAnimationFrame(step)
     }
     const onWheel = (event) => {
+      // Once the row owns a mouse pan, the pointer is its sole scroll writer.
+      // Block both our wheel glide and native sideways scrolling until release;
+      // a still-pending press (and touch) keeps ordinary wheel handoff.
+      if (dragRef.current?.moving && dragRef.current.pointerType === 'mouse') {
+        stopGlide()
+        event.preventDefault()
+        return
+      }
       // Sideways trackpad and Shift+wheel belong to the browser. A pending
       // vertical notch must not paint over the native scroll on its next frame.
       if (event.shiftKey || (event.deltaX && Math.abs(event.deltaX) >= Math.abs(event.deltaY || 0))) {

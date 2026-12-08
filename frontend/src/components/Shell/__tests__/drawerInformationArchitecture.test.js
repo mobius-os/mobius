@@ -608,9 +608,9 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
   assert.ok(row.scrollLeft > 175, 'continuous input applies immediately')
   assert.equal(frames.size, 1)
 
-  // Wheel input can arrive during a mouse pan. Releasing that pan must retire
-  // the wheel frame before scheduling inertia, or two callbacks write the row
-  // in one frame and only the second frame remains cancellable.
+  // A row-owned mouse pan excludes wheel input even if its frame would paint
+  // before release; neither a wheel glide nor native sideways scroll may
+  // displace the pointer's position between two moves.
   wheel(0, { shiftKey: true })
   row.scrollLeft = 100
   const rowHandlers = children().find(child => child?.type === 'ul').props
@@ -619,11 +619,20 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
     clientX: x, clientY: 0, target: { closest: () => null },
   })
   rowHandlers.onPointerDown(pointer(100, 1))
-  rowHandlers.onPointerMove(pointer(80, 1))
-  assert.equal(wheel(-120), true, 'wheel input during pan is owned')
+  assert.equal(wheel(120), true, 'a pending press still allows ordinary wheel ownership')
   assert.equal(frames.size, 1)
-  rowHandlers.onPointerUp({ ...pointer(80, 0), type: 'pointerup' })
-  assert.equal(frames.size, 1, 'release replaces rather than doubles the pending frame')
+  rowHandlers.onPointerMove(pointer(80, 1))
+  assert.equal(frames.size, 0, 'winning the pan retires a wheel started during the pending press')
+  assert.equal(row.scrollLeft, 120)
+  assert.equal(wheel(-120), true, 'vertical wheel is blocked during row-owned pan')
+  assert.equal(frames.size, 0, 'wheel schedules no competing frame')
+  flush(performance.now() + 60)
+  assert.equal(row.scrollLeft, 120, 'a wheel frame cannot displace the live pan before release')
+  assert.equal(wheel(10, { deltaX: 40 }), true, 'native horizontal scroll is blocked too')
+  rowHandlers.onPointerMove(pointer(60, 1))
+  assert.equal(row.scrollLeft, 140, 'the next move still follows the pointer')
+  rowHandlers.onPointerUp({ ...pointer(60, 0), type: 'pointerup' })
+  assert.equal(frames.size, 1, 'release still starts pointer inertia')
   assert.equal(windowListeners.has('pointerup'), false, 'release detaches its global watcher')
   assert.equal(wheel(120), true, 'a later wheel replaces pointer inertia')
   assert.equal(frames.size, 1)
