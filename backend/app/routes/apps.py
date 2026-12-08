@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session, defer
 
 from app import chat_writer
 from app import (
-  activity, app_activity, app_apply, app_badge, app_capability_acceptance,
+  activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
   app_cron, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
   git_transfers, icon_cache, models, pending_update, private_shares, project_git,
   providers, schemas,
@@ -2409,8 +2409,7 @@ async def apply_app_source(
 
   _publish_apply_events(result, body.chat_id)
   warnings = list(result.warnings)
-  from app.agent_roles import stop_runs_outside_grant
-  if not await stop_runs_outside_grant(db, result.app.id):
+  if not await app_consent.enforce_current_grant(db, result.app):
     warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
     )
@@ -2875,7 +2874,7 @@ def review_local_runtime_capabilities(
   "/{app_id}/runtime-capabilities/accept",
   dependencies=[Depends(reject_cross_site)],
 )
-def accept_local_runtime_capabilities(
+async def accept_local_runtime_capabilities(
   app_id: int,
   body: RuntimeCapabilityAcceptanceRequest,
   db: Session = Depends(get_db),
@@ -2883,11 +2882,14 @@ def accept_local_runtime_capabilities(
 ):
   """Accept one reviewed declaration through the live server lifecycle."""
   try:
-    return app_capability_acceptance.accept_local_runtime_capabilities(
+    report = app_capability_acceptance.accept_local_runtime_capabilities(
       db, app_id, body.accept_digest,
     )
   except app_capability_acceptance.CapabilityAcceptanceError as exc:
     raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+  # A wider declaration leaves a Store app awaiting review, like an update.
+  await _enforce_current_grant(db, db.get(models.App, app_id))
+  return report
 
 
 @router.get("/{app_id}", response_model=schemas.AppOut)
@@ -3066,6 +3068,7 @@ async def update_app(
     fs_locks.app_storage_lock(app_id),
   ):
     app = live_app_or_404(db, app_id, populate=True)
+    contract_before = app.capability_contract
     if body.name is not None:
       app.name = body.name
     if body.description is not None:
@@ -3190,7 +3193,17 @@ async def update_app(
       )
     # Metadata-only PATCHes do not advance chat artifacts. That relationship is
     # owned by a successful source apply carrying an explicit requesting chat.
+  # A wider chat-log grant leaves a Store app awaiting review, which refuses
+  # its running jobs' credentials, like any other change to what it may reach.
+  if app.capability_contract != contract_before:
+    await _enforce_current_grant(db, app)
   return app
+
+
+async def _enforce_current_grant(db: Session, app: models.App) -> None:
+  """Enforce a grant change whose response has no warnings to carry."""
+  if not await app_consent.enforce_current_grant(db, app):
+    log.warning("Some of app %s's running agents did not stop after its access changed", app.id)
 
 
 @router.put(
@@ -3762,6 +3775,11 @@ async def delete_app_data(
     await _revoke_app_publish_tokens(
       settings, app.id, app.token_nonce,
     )
+    # A running job writes its job-state folder inside this tree directly, not
+    # through the locked storage routes, so end it before erasing or it could
+    # recreate files that outlive the wipe. A run starting now waits on this
+    # lock to mint its token, so it starts only after the new nonce commits.
+    await app_jobs.stop_jobs_with_revoked_credentials(app.id)
     storage_dir = apps_root / str(app.id)
     # Drop the id-keyed runtime tree and its mirrored content-type sidecars.
     # Leaving the dir absent is fine — routes/storage.py recreates it on the

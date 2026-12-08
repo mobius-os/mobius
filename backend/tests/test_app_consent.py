@@ -2,11 +2,17 @@
 human-only acceptance call."""
 
 import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, text
 
-from app import app_consent, auth, models
+from app import app_consent, app_jobs, auth, models
+from app.config import get_settings
 from app.schema_migrations import _add_app_accepted_consent
 from tests.test_apps_install import _stub_resolver_run_chat, bypass_url_validation  # noqa: F401
 
@@ -986,3 +992,122 @@ def test_rewording_never_changes_what_an_accepted_answer_covers():
   rows = app_consent.rows_from_contract(contract)
   reworded = [{**row, "text": row["text"] + " (reworded)"} for row in rows]
   assert app_consent.request_digest(rows) == app_consent.request_digest(reworded)
+
+
+def _leased_job(app_id):
+  """A running job process with the lease app-job-runner.py publishes."""
+  proc = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
+  )
+  # Reap it as the job's real parent would, so a stopped job leaves no zombie
+  # that still looks alive to terminate_app_jobs for its whole grace period.
+  threading.Thread(target=proc.wait, daemon=True).start()
+  for _ in range(100):
+    ticks = app_jobs._start_ticks(proc.pid)
+    if ticks is not None:
+      break
+    time.sleep(0.01)
+  leases = Path(get_settings().data_dir) / "run" / "app-jobs" / str(app_id)
+  leases.mkdir(parents=True, exist_ok=True)
+  (leases / "job.json").write_text(json.dumps({"pid": proc.pid, "start_ticks": ticks}))
+  return proc
+
+
+def _stopped(proc):
+  try:
+    proc.wait(timeout=10)
+    return True
+  except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    return False
+
+
+def test_accepting_a_widened_update_stops_the_job_running_on_the_old_answer(client, owner_token, db):
+  # The job's token names the previous acceptance, so the backend refuses it
+  # from now on; left running, it would hold the run lock and keep the next
+  # scheduled run (which gets a valid token) from starting.
+  headers = _owner_headers(client, owner_token)
+  old = _contract()
+  app = _app(db, "widened-job", contract=old, accepted=app_consent.platform_acceptance(old))
+  app.capability_contract = _contract(github_access=True)
+  db.commit()
+  job = _leased_job(app.id)
+  digest = client.get(f"/api/apps/{app.id}/consent", headers=headers).json()["digest"]
+  assert client.post(f"/api/apps/{app.id}/consent", json={"digest": digest}, headers=headers).status_code == 200
+  assert _stopped(job)
+
+
+def test_taking_access_back_stops_the_apps_running_job(client, owner_token, db):
+  headers = _owner_headers(client, owner_token)
+  contract = _contract(github_access=True)
+  app = _app(db, "revoked-job", contract=contract, accepted=app_consent.platform_acceptance(contract))
+  job = _leased_job(app.id)
+  assert client.delete(f"/api/apps/{app.id}/consent", headers=headers).status_code == 200
+  assert _stopped(job)
+
+
+def test_an_update_that_awaits_review_stops_the_apps_running_job(
+  client, auth, owner_token, db, bypass_url_validation,
+):
+  import json as _json
+  from unittest.mock import patch
+
+  from tests.test_app_skills import BASE, JSX, _fake_async_client, _skill_manifest
+
+  def serve(manifest):
+    responses = {BASE + "mobius.json": (200, _json.dumps(manifest).encode()),
+                 BASE + "index.jsx": (200, JSX.encode()),
+                 BASE + "contributing.md": (200, b"# c\n")}
+    return patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses))
+
+  with serve(_skill_manifest()):
+    app_id = client.post("/api/apps/install", headers=auth, json={"manifest_url": BASE + "mobius.json"}).json()["id"]
+  headers = _owner_headers(client, owner_token)
+  digest = client.get(f"/api/apps/{app_id}/consent", headers=headers).json()["digest"]
+  client.post(f"/api/apps/{app_id}/consent", json={"digest": digest}, headers=headers)
+  job = _leased_job(app_id)
+
+  wider = _skill_manifest(version="2.0.0", permissions={
+    "cross_app_access": "none", "share_with_apps": "none", "github_access": True})
+  with serve(wider):
+    update = client.post("/api/apps/install", headers=auth, json={"manifest_url": BASE + "mobius.json"})
+    if update.status_code == 409:  # the platform asks the caller to confirm the new access
+      update = client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": BASE + "mobius.json",
+        "reviewed_capability_digest": update.json()["detail"]["preview"]["capability_digest"]})
+  assert update.status_code in (200, 201), update.text
+  assert _stopped(job)
+
+
+def test_widening_a_store_apps_chat_log_access_stops_its_running_job(client, owner_token, db):
+  # More chat-log access than the owner accepted leaves the app awaiting
+  # review, so its job's token is refused like after any widened update.
+  contract = _contract()
+  app = _app(db, "chat-log-job", contract=contract, accepted=app_consent.platform_acceptance(contract))
+  job = _leased_job(app.id)
+  patched = client.patch(
+    f"/api/apps/{app.id}", json={"chat_log_access": "summary"},
+    headers=_owner_headers(client, owner_token),
+  )
+  assert patched.status_code == 200, patched.text
+  assert _stopped(job)
+
+
+def test_narrowing_a_store_apps_chat_log_access_keeps_its_job_running(client, owner_token, db):
+  logs = {"requested": "summary", "effective": "summary", "redaction": "structural"}
+  contract = _contract(chat_logs=logs)
+  app = _app(db, "narrowed-job", contract=contract, accepted=app_consent.platform_acceptance(contract))
+  app.chat_log_access = "summary"
+  db.commit()
+  job = _leased_job(app.id)
+  try:
+    patched = client.patch(
+      f"/api/apps/{app.id}", json={"chat_log_access": "none"},
+      headers=_owner_headers(client, owner_token),
+    )
+    assert patched.status_code == 200, patched.text
+    assert job.poll() is None
+  finally:
+    job.kill()
+    job.wait()
