@@ -7,6 +7,7 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
+const { InviteResult } = await vite.ssrLoadModule('/src/components/Projects/ProjectCollaborationPanel.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const { default: ProjectWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ProjectWorkspace.jsx')
 
@@ -57,6 +58,14 @@ test('People lists everyone with access, with a role picker for members and invi
   assert.match(markup, /Sam<\/strong><small>Joined [^<]+<\/small>[^]*aria-label="Role for Sam"[^]*<option value="viewer" selected="">Viewer<\/option>/)
   assert.match(markup, /Invite link<\/strong><small>Not joined yet[^]*Pending/)
   assert.match(markup, /Other ways to share[^]*Create an invite link[^]*Send a copy[^]*Work together with GitHub/)
+})
+
+test('a sent invite confirms delivery, but an unconfirmed one warns and points at Pending instead', () => {
+  const confirmed = render(React.createElement(InviteResult, { sentInvite: { handle: 'sam', delivery: 'delivered' } }))
+  assert.match(confirmed, /share-note--ok[^]*Invitation sent to @sam/)
+  const unconfirmed = render(React.createElement(InviteResult, { sentInvite: { handle: 'sam', delivery: 'unconfirmed' } }))
+  assert.match(unconfirmed, /Couldn’t confirm @sam received it[^]*Pending/)
+  assert.doesNotMatch(unconfirmed, /share-note--ok/)
 })
 
 test('the project page opens settings from its own button, with Share and Activity kept', () => {

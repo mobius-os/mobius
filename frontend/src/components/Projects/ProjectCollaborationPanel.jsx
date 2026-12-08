@@ -93,6 +93,18 @@ function MemberRow({ member, account, onRole = null, onRemove = null, busy = fal
   </li>
 }
 
+// The result note after sending an @handle invite. `POST /project-invites/send`
+// answers with `delivery: "unconfirmed"` when the recipient's Möbius never
+// confirmed receipt, so warn instead of claiming it arrived; the invite still
+// sits under Pending to revoke.
+export function InviteResult({ sentInvite }) {
+  if (!sentInvite) return null
+  if (sentInvite.delivery === 'unconfirmed') {
+    return <p className="share-note" role="status">Couldn’t confirm @{sentInvite.handle} received it. It may still have arrived and stays under Pending below — revoke it there if they don’t see it.</p>
+  }
+  return <p className="share-note share-note--ok" role="status"><Check size={14} aria-hidden="true" /> Invitation sent to @{sentInvite.handle}. They’ll appear below once they accept.</p>
+}
+
 function PeopleSection({ project, collaboration }) {
   const account = useMobiusAccountSummary()
   const [handle, setHandle] = useState('')
@@ -147,7 +159,7 @@ function PeopleSection({ project, collaboration }) {
       </label>
       <button type="submit" className="share-button share-button--primary" disabled={busy === 'invite' || !cleanHandle}>{busy === 'invite' ? 'Sending…' : 'Invite'}</button>
     </form>
-    {sentInvite && <p className="share-note share-note--ok" role="status"><Check size={14} aria-hidden="true" /> Invitation sent to @{sentInvite.handle}. They’ll appear below once they accept.</p>}
+    <InviteResult sentInvite={sentInvite} />
     {collaboration.data?.confined && members.length === 1 && <div className="share-note share-trust" role="status">
       <p><strong>Agents here still work locked down.</strong> While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
       <button type="button" className="share-button" disabled={busy === 'trust'} onClick={trustAgain}><ShieldCheck size={14} aria-hidden="true" /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</button>

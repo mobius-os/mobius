@@ -52,6 +52,8 @@ function GeneralSection({ project, onRename, onDelete }) {
         maxLength={256}
         readOnly={!onRename}
         disabled={saving}
+        // The window's Escape handler (useDialogFocus) reverts instead of closing while this reads 'true'.
+        data-renaming={onRename && name !== project.name ? 'true' : undefined}
         onChange={event => { setName(event.target.value); setSaved(false) }}
         onBlur={() => void saveName()}
         onKeyDown={event => {
@@ -136,7 +138,14 @@ export function ProjectSettingsCard({
 
 export default function ProjectSettings(props) {
   const cardRef = useRef(null)
-  useDialogFocus({ containerRef: cardRef, initialFocusRef: cardRef, onClose: props.onClose })
+  useDialogFocus({
+    containerRef: cardRef,
+    initialFocusRef: cardRef,
+    onClose: props.onClose,
+    // While the Name field holds an unsaved edit, the first Escape reverts it
+    // (handled on the input) rather than closing the whole window.
+    shouldCloseOnEscape: event => event.target?.dataset?.renaming !== 'true',
+  })
   return createPortal(
     <div className="project-settings__overlay" onPointerDown={event => { if (event.target === event.currentTarget) props.onClose() }}>
       <ProjectSettingsCard {...props} cardRef={cardRef} />

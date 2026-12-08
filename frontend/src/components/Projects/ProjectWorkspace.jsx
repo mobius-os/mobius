@@ -239,7 +239,7 @@ export default function ProjectWorkspace({
           requestedFile={requestedFile}
           entryFile={entryFile}
           onEntryFileHandled={onEntryFileHandled}
-          onOpenGit={() => openSettings('version-control')}
+          onOpenGit={liveCopy ? undefined : () => openSettings('version-control')}
           resources={<ProjectThemeResource onOpen={() => { themeHistory.open(); setThemeOpen(true) }} />}
           overview={(
             <div className="project-overview" aria-label="Project overview">
