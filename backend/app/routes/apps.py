@@ -1964,15 +1964,14 @@ async def update_candidate_preview(
       _, pending_state = await settled.run_settled(
         _read_pending_update, repo, app_id,
       )
+      trusted_origin = await settled.run_settled(
+        install.trusted_catalog_checkout,
+        installed_manifest_url, repo, fetch_manifest_url,
+        candidate.manifest.get("id"),
+      )
       history_restart = await settled.run_settled(
         install.candidate_history_restart,
-        repo,
-        candidate.commit,
-        trusted_origin=await settled.run_settled(
-          install.trusted_catalog_checkout,
-          installed_manifest_url, repo, fetch_manifest_url,
-          candidate.manifest.get("id"),
-        ),
+        repo, candidate.commit, trusted_origin=trusted_origin,
       )
     except HTTPException:
       raise

@@ -942,10 +942,6 @@ async def _prepare_existing_github_revision(
     tree_sha = str((parent.get("tree") or {}).get("sha") or "").lower()
     if not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
       raise HTTPException(409, "GitHub could not resolve that exact commit.")
-    restarts_history = await _require_release_continuity(
-      client, canonical_repo, parent_sha,
-      restart_reason=body.history_restart_reason,
-    )
     marker = _release_proof_marker(
       issuer=issuer, subject=subject, repository=canonical_repo,
       parent_sha=parent_sha, manifest_path=body.manifest_path,
@@ -955,9 +951,23 @@ async def _prepare_existing_github_revision(
     # neither form ever replaces the other. Retrying either form reuses its
     # own branch; a retried restart keeps the reason it was first declared
     # with. The Host-checked proof marker is the same for both.
-    branch = "mobius-release-" + marker[-17:-1] + (
-      "-restart" if restarts_history else ""
+    plain_branch = "mobius-release-" + marker[-17:-1]
+    restarts_history = await _require_release_continuity(
+      client, canonical_repo, parent_sha,
+      restart_reason=body.history_restart_reason,
     )
+    if not restarts_history and body.history_restart_reason:
+      # A declared restart whose first attempt went live before its answer
+      # was lost now continues its own proof: retry it in the same form, so
+      # the idempotent publish names the same proof commit again.
+      _, restart_status = await _github_json(
+        client, "GET",
+        f"/repos/{encoded_repo}/git/ref/heads/"
+        + quote(plain_branch + "-restart", safe=""),
+        allow_not_found=True,
+      )
+      restarts_history = restart_status != 404
+    branch = plain_branch + ("-restart" if restarts_history else "")
     proof_message = f"Möbius App Store release proof\n\n{marker}"
     if restarts_history:
       proof_message += "\n\n" + app_git.history_restart_message(
@@ -1040,8 +1050,12 @@ async def _previous_release_commits(repository: str) -> set[str]:
   because the previous one could not be looked up.
   """
   commits: set[str] = set()
-  offset: object = 0
-  while isinstance(offset, int) and offset <= 10_000:
+  offset: int | None = 0
+  while offset is not None:
+    # A page that does not move forward, or one past the cap, would leave the
+    # answer incomplete.
+    if offset > 10_000:
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED))
     try:
       payload, _, _ = await community_broker.request(
         "GET", f"{COMMUNITY_PREFIX}/publications",
@@ -1061,7 +1075,12 @@ async def _previous_release_commits(repository: str) -> set[str]:
         and re.fullmatch(r"[0-9a-f]{40}", commit)
       ):
         commits.add(commit)
-    offset = payload.get("next_offset")
+    next_offset = payload.get("next_offset")
+    if next_offset is not None and (
+      not isinstance(next_offset, int) or next_offset <= offset
+    ):
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED))
+    offset = next_offset
   return commits
 
 
@@ -1131,7 +1150,14 @@ async def _require_release_continuity(
   """
   encoded_repo = quote(repository, safe="/")
   for previous in sorted(await _previous_release_commits(repository)):
-    if await _release_continues_on_github(client, encoded_repo, previous, commit):
+    try:
+      continues = await _release_continues_on_github(
+        client, encoded_repo, previous, commit,
+      )
+    except (HTTPException, httpx.HTTPError) as exc:
+      # GitHub failing to answer is not an answer: never publish unchecked.
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED)) from exc
+    if continues:
       continue
     if restart_reason:
       return True

@@ -1717,3 +1717,82 @@ def test_history_restart_reason_is_trimmed_and_bounded():
         repository="octo-owner/pocket-list", commit_sha=_NEW_SOURCE,
         history_restart_reason=invalid,
       )
+
+
+@pytest.mark.asyncio
+async def test_publication_pages_that_do_not_advance_fail_closed(monkeypatch):
+  github_calls, _ = _history_publish_fakes(monkeypatch, compare_status="ahead")
+
+  async def stuck_broker(method, path, **kwargs):
+    if path == "/identity":
+      return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
+    return {"items": [], "next_offset": kwargs["params"]["offset"]}, 200, {}
+
+  monkeypatch.setattr(community.community_broker, "request", stuck_broker)
+
+  with pytest.raises(HTTPException) as raised:
+    await _republish()
+
+  assert raised.value.status_code == 503
+  assert raised.value.detail["code"] == "release_history_unavailable"
+  assert _proof_writes(github_calls) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_github_failing_the_continuity_check_is_retryable(monkeypatch):
+  github_calls, _ = _history_publish_fakes(monkeypatch, compare_status="ahead")
+  answer = community._github_json
+
+  async def compare_fails(client, method, path, **kwargs):
+    if "/compare/" in path:
+      raise HTTPException(502, "Server Error")
+    return await answer(client, method, path, **kwargs)
+
+  monkeypatch.setattr(community, "_github_json", compare_fails)
+
+  with pytest.raises(HTTPException) as raised:
+    await _republish()
+
+  assert raised.value.status_code == 503
+  assert raised.value.detail["code"] == "release_history_unavailable"
+  assert raised.value.detail["retryable"] is True
+  assert _proof_writes(github_calls) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_retried_restart_already_live_reuses_its_restart_proof(monkeypatch):
+  """The first attempt went live but its answer was lost: the live release is
+  now that restart proof, which the same commit continues. The retry keeps the
+  restart form, so it names the same proof commit again."""
+  restart_proof = "e" * 40
+  marker = community._release_proof_marker(
+    issuer="https://www.mobius.you", subject="user_owner",
+    repository="octo-owner/pocket-list", parent_sha=_NEW_SOURCE,
+    manifest_path="mobius.json",
+  )
+  github_calls, captured = _history_publish_fakes(
+    monkeypatch, compare_status=None,
+    publications=[{
+      "status": "live", "repository": "octo-owner/pocket-list",
+      "commit_sha": restart_proof,
+    }],
+    existing_proof=(
+      f"Möbius App Store release proof\n\n{marker}\n\n"
+      "[mobius-store-history-restart]\nReason: first reason"
+    ),
+  )
+  answer = community._github_json
+
+  async def with_live_restart_proof(client, method, path, **kwargs):
+    if method == "GET" and path.endswith("/git/commits/" + restart_proof):
+      return {"tree": {"sha": "b" * 40}, "parents": [{"sha": _NEW_SOURCE}]}, 200
+    return await answer(client, method, path, **kwargs)
+
+  monkeypatch.setattr(community, "_github_json", with_live_restart_proof)
+
+  response = await _republish("first reason")
+
+  assert response.status_code == 201
+  assert captured["body"]["github"]["commit_sha"] == restart_proof
+  assert _proof_writes(github_calls) == ([], [])
+  assert any(path.endswith("-restart") for _, path, _ in github_calls)

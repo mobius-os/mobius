@@ -164,16 +164,21 @@ _HISTORY_RESTART_REASON = "Reason: "
 HISTORY_RESTART_REASON_MAX = 500
 
 
-def history_restart_message(reason: str) -> str:
-  """The proof-message block that declares a history restart and its reason.
+def _fold_reason(reason: str) -> str:
+  """The publisher's own text as one bounded line of printable characters.
 
-  The reason is the publisher's own text, so it is folded to one line of
-  printable characters: a newline must not forge further message lines.
+  Applied when writing and again when reading: any commit message can carry
+  the marker, so a newline or control character must neither forge further
+  message lines nor reach the owner.
   """
-  line = " ".join(
+  return " ".join(
     "".join(ch if ch.isprintable() else " " for ch in reason).split()
   )[:HISTORY_RESTART_REASON_MAX]
-  return f"{HISTORY_RESTART_MARKER}\n{_HISTORY_RESTART_REASON}{line}"
+
+
+def history_restart_message(reason: str) -> str:
+  """The proof-message block that declares a history restart and its reason."""
+  return f"{HISTORY_RESTART_MARKER}\n{_HISTORY_RESTART_REASON}{_fold_reason(reason)}"
 
 
 @dataclass(frozen=True)
@@ -196,12 +201,10 @@ def declared_history_restart(message: str) -> HistoryRestart:
       continue
     following = lines[index + 1].strip() if index + 1 < len(lines) else ""
     reason = (
-      following[len(_HISTORY_RESTART_REASON):].strip()
+      _fold_reason(following[len(_HISTORY_RESTART_REASON):])
       if following.startswith(_HISTORY_RESTART_REASON) else ""
     )
-    return HistoryRestart(
-      declared=True, reason=reason[:HISTORY_RESTART_REASON_MAX] or None,
-    )
+    return HistoryRestart(declared=True, reason=reason or None)
   return HistoryRestart(declared=False)
 
 

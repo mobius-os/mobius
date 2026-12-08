@@ -39,7 +39,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Mapping, Sequence
+from typing import AsyncIterator, Callable, Mapping, Sequence
 from urllib.parse import quote, unquote, urljoin, urlparse
 
 import httpx
@@ -2328,7 +2328,7 @@ def git_source_error(
 
 def history_restart_out(
   restart: app_git.HistoryRestart | None,
-) -> dict[str, Any] | None:
+) -> dict[str, bool | str | None] | None:
   """The owner-facing projection of one upstream history restart."""
   if restart is None:
     return None
@@ -2366,19 +2366,23 @@ def upstream_history_restarted_error(
   Not retryable as is: the owner may accept it explicitly
   (``accept_history_restart`` with this exact reviewed commit).
   """
+  # The publisher's reason is untrusted text: it stays in its own field and
+  # never joins this message, which agents read too.
   message = (
-    "The publisher restarted this app's history, so this update can't be "
-    "checked against your installed version automatically. Your installed "
-    "version was left unchanged."
+    "The publisher restarted this app's history"
+    if exc.restart.declared
+    else "This release doesn't continue your installed version's history"
+  ) + (
+    ", so this update can't be checked against your installed version "
+    "automatically. Your installed version was left unchanged."
   )
-  if exc.restart.reason:
-    message += f" The publisher's reason: {exc.restart.reason}"
   return HTTPException(409, detail={
     "code": "upstream_history_restarted",
     "message": message,
     "retryable": False,
     "history_restart": {
-      **history_restart_out(exc.restart),
+      "declared": exc.restart.declared,
+      "reason": exc.restart.reason,
       "previous_upstream_commit": exc.previous_sha,
       "upstream_commit": exc.fetched_sha,
     },
@@ -4772,10 +4776,9 @@ async def _install_candidate(
                 )
               except app_git.UpstreamHistoryRestarted as exc:
                 restarted = exc
-              if restarted is not None and not (
-                accept_history_restart
-                and restarted.fetched_sha == reviewed_upstream_commit
-              ):
+              # Acceptance always names this exact reviewed commit:
+              # install_from_manifest refuses it otherwise.
+              if restarted is not None and not accept_history_restart:
                 raise upstream_history_restarted_error(
                   restarted,
                 ) from restarted

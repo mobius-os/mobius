@@ -881,6 +881,9 @@ def test_history_restart_reason_stays_one_line():
     "leaked Reason: forged key"
   )
   assert app_git.declared_history_restart("proof") == app_git.HistoryRestart(False)
+  # Any commit can carry the marker, so a hand-written reason is folded too.
+  hand_written = f"x\n{app_git.HISTORY_RESTART_MARKER}\nReason: a\u202e\tb  c"
+  assert app_git.declared_history_restart(hand_written).reason == "a b c"
 
 
 def test_fetch_and_promote_rejects_unrelated_origin_without_moving_ref(tmp_path):

@@ -8287,7 +8287,10 @@ def test_untrusted_synthetic_origin_fails_without_rewriting_history(
     })
 
   assert r2.status_code == 409, r2.text
-  assert r2.json()["detail"]["code"] == "git_update_unavailable"
+  # Unrelated history is an undeclared restart: the owner may only accept it
+  # explicitly, through a reviewed update of this exact commit.
+  assert r2.json()["detail"]["code"] == "upstream_history_restarted"
+  assert r2.json()["detail"]["history_restart"]["declared"] is False
   assert (src / "index.jsx").read_text() == index_v1
   assert (src / "cards.js").read_text() == cards_v1
   assert app_git.head_sha(src, app_git.UPSTREAM_BRANCH) == db_upstream
@@ -12042,7 +12045,8 @@ def test_store_update_across_a_history_restart_needs_the_owners_acceptance(
   assert detail["code"] == "upstream_history_restarted"
   assert detail["retryable"] is False
   assert "restarted this app's history" in detail["message"]
-  assert "Removed private data" in detail["message"]
+  # Untrusted publisher text stays in its own field, out of the message.
+  assert "Removed private data" not in detail["message"]
   assert detail["history_restart"] == {
     "declared": True,
     "reason": "Removed private data",
@@ -12104,3 +12108,5 @@ def test_store_update_across_an_undeclared_history_restart_says_so(
   assert detail["code"] == "upstream_history_restarted"
   assert detail["history_restart"]["declared"] is False
   assert detail["history_restart"]["reason"] is None
+  assert "doesn't continue your installed version's history" in detail["message"]
+  assert "publisher restarted" not in detail["message"]
