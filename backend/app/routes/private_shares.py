@@ -483,7 +483,7 @@ async def share_app_privately(
     )
 
   async with _share_lock(app.id):
-    record = await asyncio.to_thread(private_shares.read_share, app.id, app.slug)
+    record = await settled.run_settled(private_shares.read_share, app.id, app.slug)
     repository_name = (
       record.repository_name if record is not None
       else (body.repository_name if body and body.repository_name else _default_repository_name(app))
@@ -547,7 +547,7 @@ async def share_app_privately(
         record.sent_commit = accepted
         record.source_commit = pushed.commit_sha
         record.sent_at = datetime.now(UTC).isoformat()
-      await asyncio.to_thread(private_shares.write_share, record)
+      await settled.run_settled(private_shares.write_share, record)
       people = await _people(github, record)
   return _json(_share_projection(record, app, accepted, people))
 
@@ -567,7 +567,7 @@ async def invite_person(
   token, _state = _private_access_token()
   app = _live_app(db, app_id)
   async with _share_lock(app.id):
-    record = await asyncio.to_thread(_require_share, app)
+    record = await settled.run_settled(_require_share, app)
     async with _session(token) as client:
       github = _GitHub(client)
       user = await github.user()
@@ -620,7 +620,7 @@ async def invite_person(
         invited_at = str(invitation.get("created_at") or "") or datetime.now(UTC).isoformat()
       if invited_at:
         private_shares.remember_invited(record, login, invited_at)
-        await asyncio.to_thread(private_shares.write_share, record)
+        await settled.run_settled(private_shares.write_share, record)
   return _json(_person(login, avatar_url, status, invited_at))
 
 
@@ -638,7 +638,7 @@ async def remove_person(
   token, _state = _private_access_token()
   app = _live_app(db, app_id)
   async with _share_lock(app.id):
-    record = await asyncio.to_thread(_require_share, app)
+    record = await settled.run_settled(_require_share, app)
     async with _session(token) as client:
       github = _GitHub(client)
       path = _repo_path(record.repository)
@@ -652,7 +652,7 @@ async def remove_person(
         "DELETE", f"{path}/collaborators/{quote(login, safe='')}", allow=(404,),
       )
     private_shares.forget_invited(record, login)
-    await asyncio.to_thread(private_shares.write_share, record)
+    await settled.run_settled(private_shares.write_share, record)
   return _no_content()
 
 
@@ -667,7 +667,7 @@ async def stop_sharing(
   token, _state = _private_access_token()
   app = _live_app(db, app_id)
   async with _share_lock(app.id):
-    record = await asyncio.to_thread(private_shares.read_share, app.id, app.slug)
+    record = await settled.run_settled(private_shares.read_share, app.id, app.slug)
     if record is None:
       return _no_content()
     async with _session(token) as client:
@@ -688,7 +688,7 @@ async def stop_sharing(
             await github.call(
               "DELETE", f"{path}/collaborators/{quote(login, safe='')}", allow=(404,),
             )
-    await asyncio.to_thread(private_shares.delete_share, app.id)
+    await settled.run_settled(private_shares.delete_share, app.id)
   return _no_content()
 
 
