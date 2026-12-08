@@ -89,11 +89,33 @@ def data_alert_tier(
 
 
 def _same_filesystem(first: str | Path, second: str | Path) -> bool:
-  """Whether two paths live on one filesystem, so one alert covers both."""
+  """Whether two paths live on one filesystem (the same device)."""
   try:
     return os.stat(first).st_dev == os.stat(second).st_dev
   except OSError:
     return False
+
+
+# What free space may change by between the two mount reads of one snapshot.
+_SAME_DISK_FREE_SLACK = 256 * 1024 * 1024
+
+
+def _system_disk_is_data_disk(
+  data_dir: str | Path, root: dict[str, Any], data: dict[str, Any],
+) -> bool:
+  """Whether the system disk is the data volume's disk, so one alert covers both.
+
+  The same device answers directly. Otherwise equal sizes and free space mean
+  one disk too: a container's overlay root and a Docker volume on the host's
+  root disk have different device ids but both report that host disk.
+  """
+  if _same_filesystem("/", data_dir):
+    return True
+  root_free, data_free = root.get("free_bytes"), data.get("free_bytes")
+  root_total = root.get("total_bytes")
+  return (isinstance(root_total, int) and root_total == data.get("total_bytes")
+          and isinstance(root_free, int) and isinstance(data_free, int)
+          and abs(root_free - data_free) <= _SAME_DISK_FREE_SLACK)
 
 
 def _db_paths() -> list[Path]:
@@ -306,8 +328,8 @@ def capacity_snapshot(
   )
   # A system disk shared with /data is already covered by the data tier.
   system_tier = None
-  if not _same_filesystem("/", data_dir):
-    root = mounts["host_root"]
+  root = mounts["host_root"]
+  if not _system_disk_is_data_disk(data_dir, root, mounts["data"]):
     root_free, root_total = root.get("free_bytes"), root.get("total_bytes")
     system_tier = data_alert_tier(
       root_free if isinstance(root_free, int) else None,

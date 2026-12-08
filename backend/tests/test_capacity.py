@@ -213,12 +213,25 @@ def test_capacity_snapshot_tiers_a_separate_full_system_disk(monkeypatch):
   assert snap["system_alert_tier"] == "critical"
 
 
-def test_capacity_snapshot_leaves_a_system_disk_shared_with_data_to_the_data_tier(
+def test_capacity_snapshot_leaves_a_system_disk_on_the_same_device_to_the_data_tier(
   monkeypatch,
 ):
   monkeypatch.setattr(capacity, "_same_filesystem", lambda *_a: True)
   reader = _fake_status({"/": 0, "/data": 40 * GIB})
   snap = capacity.capacity_snapshot("/data", status_reader=reader)
+  assert snap["system_alert_tier"] is None
+
+
+def test_capacity_snapshot_leaves_an_overlay_root_on_the_data_disk_to_the_data_tier(
+  monkeypatch,
+):
+  # Docker's default layout: an overlay root and a named /data volume differ
+  # in device id but both report the host's root disk. One low disk must not
+  # raise two alerts that contradict each other.
+  monkeypatch.setattr(capacity, "_same_filesystem", lambda *_a: False)
+  reader = _fake_status({"/": int(1.5 * GIB), "/data": int(1.5 * GIB) - 1024})
+  snap = capacity.capacity_snapshot("/data", status_reader=reader)
+  assert snap["alert_tier"] == "critical"
   assert snap["system_alert_tier"] is None
 
 
