@@ -203,6 +203,10 @@ async def test_reset_park_subscription_exists_only_while_its_task_runs(
   # Reset-park recovery and typed wait wakeups each own one bounded
   # subscription for their supervisor task's lifetime.
   assert len(broadcast.subscribers) == 2
+  # Both are the server's own waiters: the sleep meter must not count them as
+  # connected client pages.
+  assert all(sub.internal for sub in broadcast.subscribers)
+  assert broadcast.client_subscriptions() == ()
 
   await supervisors.stop()
   assert broadcast.subscribers == []

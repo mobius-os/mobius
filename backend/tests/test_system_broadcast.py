@@ -1036,3 +1036,19 @@ async def test_snapshot_stream_sends_reduced_items_plus_control_tail(
     assert replay_types[-2:] == ["catch_up_done", "done"]
   finally:
     bc_mod._broadcasts.pop(bc.chat_id, None)
+
+
+def test_a_server_waiter_is_not_a_connected_client_page():
+  bus = SystemBroadcast()
+  waiter = bus.subscribe(internal=True)
+  page = bus.subscribe()
+
+  assert (waiter.internal, page.internal) == (True, False)
+  assert bus.client_subscriptions() == (page,)
+  # Events still reach both: the flag changes how the subscriber is counted,
+  # not what it receives.
+  bus.publish({"type": "app_updated"})
+  assert waiter.get_nowait() == page.get_nowait() == {"type": "app_updated"}
+
+  bus.unsubscribe(page)
+  assert bus.client_subscriptions() == ()

@@ -354,7 +354,7 @@ class RuntimeSupervisors:
 
     async def reset_park_loop():
       system_broadcast = get_system_broadcast()
-      events = system_broadcast.subscribe()
+      events = system_broadcast.subscribe(internal=True)
       last_sweep = startup_sweep
       try:
         while True:
@@ -397,7 +397,7 @@ class RuntimeSupervisors:
       # makes a declared wait restart-immune.
       from app.chat_waits import sweep_due_waits
       system_broadcast = get_system_broadcast()
-      events = system_broadcast.subscribe()
+      events = system_broadcast.subscribe(internal=True)
       try:
         while True:
           force_kind = None
