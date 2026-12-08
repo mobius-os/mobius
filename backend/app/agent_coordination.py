@@ -2096,19 +2096,16 @@ async def deliver_work_claim_revocation(
 def _retire_and_list_pending_transfer_notices() -> list[tuple[str, int]]:
   """One worker-owned unit of work: retire obsolete notices, list the rest.
 
-  With no unresolved notice both retirement UPDATEs would match nothing, so an
-  idle sweep only reads. Each sweep re-derives this from durable rows, so
-  skipping the write never hides a notice from the next one.
+  An idle sweep only reads: each retirement updates only when it matches an
+  unresolved notice. Each sweep re-derives this from durable rows, so skipping
+  the write never hides a notice from the next one.
   """
   from app.agent_work_claims import (
-    has_unresolved_transfer_notices, pending_transfer_notices,
-    stage_retire_obsolete_transfer_notices,
+    pending_transfer_notices, stage_retire_obsolete_transfer_notices,
   )
   from app.database import SessionLocal
 
   with SessionLocal() as db:
-    if not has_unresolved_transfer_notices(db):
-      return []
     stage_retire_obsolete_transfer_notices(db)
     db.commit()
     return [(row.claim_id, row.revision)

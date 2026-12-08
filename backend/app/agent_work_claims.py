@@ -832,14 +832,9 @@ def _superseded_revocation():
   ).exists()
 
 
-def has_unresolved_transfer_notices(db: Session) -> bool:
-  """Whether any transfer notice still owes an outcome, delivered or retired."""
-  return db.query(_unresolved_transfer_notices(db).exists()).scalar()
-
-
 def stage_retire_obsolete_transfer_notices(
   db: Session, *, claim_id: str | None = None,
-) -> bool:
+) -> None:
   """Keep obsolete obligations as history, without pretending delivery occurred.
 
   Each retirement first reads whether its exact predicate (within the claim
@@ -847,12 +842,10 @@ def stage_retire_obsolete_transfer_notices(
   UPDATE that matches nothing still takes SQLite's write lock, and the sweep
   and every owed notice's retry reach here each pass. The deleted-recipient
   retirement still runs before, and takes precedence over, the superseded one.
-  Returns whether any notice was retired.
   """
   query = _unresolved_transfer_notices(db)
   if claim_id is not None:
     query = query.filter(models.AgentWorkClaimRevocation.claim_id == claim_id)
-  retired = False
   for predicate, outcome in (
     (_deleted_revocation_recipient(), "recipient_deleted"),
     (_superseded_revocation(), "superseded"),
@@ -864,8 +857,6 @@ def stage_retire_obsolete_transfer_notices(
       {models.AgentWorkClaimRevocation.outcome: outcome,
        models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
     )
-    retired = True
-  return retired
 
 
 def pending_transfer_notices(db: Session, *, claim_id: str | None = None):
