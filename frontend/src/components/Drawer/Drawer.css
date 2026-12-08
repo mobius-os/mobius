@@ -509,14 +509,6 @@
   border-top-color: var(--surface-rim-light);
 }
 
-@media (forced-colors: active) {
-  .drawer__item.drawer__item--active:not(:focus-visible):not(.drawer__row--project-owned > .drawer__item),
-  .drawer__row--project-owned.drawer__row--active {
-    outline: 1px solid CanvasText;
-    outline-offset: -1px;
-  }
-}
-
 /* Press feedback stays on the row surface rather than scaling the button.
    Scaling a drawer row rasterizes its text at a transient smaller size, which
    makes chat names visibly shrink and grow during otherwise unrelated chat
@@ -530,6 +522,8 @@
    The vertical follow/settle transform lives on the parent .drawer__row. */
 .drawer__item[data-reordering="true"] {
   background: var(--surface);
+  /* Fill the transparent row gutters so the fill meets the drag shadow. */
+  background-clip: border-box;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.30);
   cursor: grabbing;
 }
@@ -657,6 +651,14 @@
   .drawer__row--project-owned:hover .drawer__item {
     background: transparent;
   }
+}
+
+/* Forced colours paint even transparent borders, so hide the row gutters on
+   the canvas. The selected row's ::before rim stays forced visible and marks
+   the selection on its own. */
+@media (forced-colors: active) {
+  .drawer__item,
+  .drawer__row--project-owned { border-block-color: Canvas; }
 }
 
 /* Quiet project context: artwork carries identity while the name stays

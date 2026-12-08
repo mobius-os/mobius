@@ -3029,10 +3029,12 @@
 /* Send / Stop / Steer / Mic all live in one stable action slot. The modifiers
    below change semantic color, but the circular shell never changes size or
    box model, so Send→Stop→Steer swaps don't feel like a different control. */
-/* In dark mode the Brain, the mic and the send arrow share one soft light
-   grey, so the composer's three controls read as one set. Light mode keeps
-   each control's own role colour. */
-.chat__input-row {
+/* In dark mode the Brain and the idle mic share one soft light grey, so the
+   composer's quiet controls read as one set. Light mode keeps each control's
+   own role colour. The send arrow keeps --accent-fg, the theme's contrast
+   colour for its accent disc. Defined on :root so the walkthrough's copies of
+   these controls resolve it too. */
+:root {
   --composer-ink: color-mix(in srgb, var(--text) 84%, var(--bg));
 }
 
@@ -3117,7 +3119,7 @@
 
 .chat__send {
   background: var(--accent); /* CONTRACT: vivid opaque accent fill */
-  color: light-dark(var(--accent-fg), var(--composer-ink));
+  color: var(--accent-fg);
 }
 
 .chat__send:hover:not(:disabled) {

@@ -1179,8 +1179,10 @@ test('a selected Recent is a bold title on the composer pigment with a one-pixel
   // hovering the selected row never swaps its fill for the lighter hover.
   assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active,') > drawerCss.indexOf('.drawer__item:hover {'))
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
-  assert.match(drawerCss, /@media \(forced-colors: active\) \{[^}]*\.drawer__row--project-owned\.drawer__row--active \{\s*outline: 1px solid CanvasText;/,
-    'forced colours, which drop the pigment, still show the selection')
+  // Forced colours paint transparent borders: the gutters are hidden on the
+  // canvas and the forced ::before rim alone marks the selection.
+  assert.match(drawerCss, /@media \(forced-colors: active\) \{\s*\.drawer__item,\s*\.drawer__row--project-owned \{ border-block-color: Canvas; \}/)
+  assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*outline: 1px solid CanvasText/)
 })
 
 test('the Pinned heading is styled by its own modifier, not by excluding the switch', () => {

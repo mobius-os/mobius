@@ -197,9 +197,10 @@ test('the field and Brain share one see-through frost and one lift that only its
     'focusing the editor must not switch the Brain surface')
 })
 
-test('in dark mode the Brain, mic and send arrow share one light grey', () => {
-  assert.match(css, /\.chat__input-row \{\s*--composer-ink: color-mix\(in srgb, var\(--text\) \d+%, var\(--bg\)\);\s*\}/)
-  assert.match(ruleBody('.chat__send'), /color: light-dark\(var\(--accent-fg\), var\(--composer-ink\)\);/)
+test('in dark mode the Brain and mic share one light grey; the send arrow keeps its accent contrast colour', () => {
+  assert.match(css, /:root \{\s*--composer-ink: color-mix\(in srgb, var\(--text\) \d+%, var\(--bg\)\);\s*\}/,
+    'defined on :root so controls reused outside the composer row resolve it')
+  assert.match(ruleBody('.chat__send'), /color: var\(--accent-fg\);/)
   assert.match(ruleBody('.chat__mic'), /color: light-dark\(var\(--muted\), var\(--composer-ink\)\);/)
   assert.match(ruleBody('.chat__brain-usage'), /color: light-dark\(var\(--text\), var\(--composer-ink\)\);/)
   // A finer phone glyph inside the unchanged 48px target.
