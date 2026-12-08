@@ -312,7 +312,9 @@ export default function DrawerAppsStrip({
       drag.moving = true
       if (event.pointerType === 'mouse') {
         // A wheel may have started while this press was still undecided.
-        // Retire that frame as soon as the row wins the pan.
+        // Keep any already-painted travel, then retire its remaining frame.
+        // The full pointer delta below still applies from the live position.
+        drag.left = row.scrollLeft
         stopGlide()
         try { row.setPointerCapture(event.pointerId) } catch { /* capture optional */ }
       }
@@ -379,6 +381,8 @@ export default function DrawerAppsStrip({
       glideRef.current = requestAnimationFrame(step)
     }
     const onWheel = (event) => {
+      // Ctrl+wheel is browser zoom, even while the row owns a mouse pan.
+      if (event.ctrlKey) return
       // Once the row owns a mouse pan, the pointer is its sole scroll writer.
       // Block both our wheel glide and native sideways scrolling until release;
       // a still-pending press (and touch) keeps ordinary wheel handoff.

@@ -641,6 +641,29 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
   const afterHandoff = row.scrollLeft
   flush(performance.now() + 60)
   assert.equal(row.scrollLeft, afterHandoff, 'no late frame overwrites native handoff')
+
+  // Unlike an unpainted wheel, a painted frame has changed the actual row
+  // position since pointerdown. The first pan must keep that travel as well
+  // as the entire pointer delta, including when a wheel opens an edge.
+  for (const [edge, delta, x, direction] of [[0, 120, 120, -1], [300, -120, 80, 1]]) {
+    row.scrollLeft = edge
+    rowHandlers.onPointerDown(pointer(100, 1))
+    assert.equal(wheel(delta), true, 'pending press still admits a wheel notch')
+    flush(performance.now() + 60)
+    const painted = row.scrollLeft
+    assert.notEqual(painted, edge, 'wheel frame paints before pan ownership')
+    assert.equal(wheel(20, { ctrlKey: true }), false, 'pinch zoom stays native during pending press')
+    rowHandlers.onPointerMove(pointer(x, 1))
+    assert.equal(row.scrollLeft, painted + direction * 20, 'first move follows the actual edge and full pointer delta')
+    assert.equal(frames.size, 0, 'winning the pan retires remaining wheel travel')
+    assert.equal(wheel(20, { ctrlKey: true }), false, 'pinch zoom stays native during owned pan')
+    assert.equal(row.scrollLeft, painted + direction * 20, 'zoom does not synthesize row scrolling')
+    rowHandlers.onPointerMove(pointer(100 - direction * 40, 1))
+    assert.equal(row.scrollLeft, painted + direction * 40, 'subsequent moves keep the same anchor')
+    rowHandlers.onPointerUp({ ...pointer(100 - direction * 40, 0), type: 'pointerup' })
+    assert.equal(windowListeners.has('pointerup'), false, 'release ends painted-wheel pan ownership')
+    wheel(0, { shiftKey: true }) // retire pointer inertia before next scenario
+  }
   assert.equal(wheel(120), true)
   assert.equal(frames.size, 1, 'cleanup starts with a pending frame')
   hook.unmount()
