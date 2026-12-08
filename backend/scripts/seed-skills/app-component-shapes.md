@@ -28,9 +28,17 @@ The blocks share one quiet default so the app's own composition can lead:
   or accent rail is a deliberate exception that carries meaning;
 - generic controls (chevron, close, empty-state mark) use Apps SDK icons:
   `import { ChevronRight, Moon, X } from '@openai/apps-sdk-ui/components/Icon'`;
-- coloured text uses a text role and a labelled fill uses a fill role, each
-  with today's base colour as its fallback (`var(--accent-text, var(--accent))`,
-  `var(--accent-fill, var(--accent))`), so the block reads on any theme;
+- text is never accent-coloured: labels, ghost-button labels and links use
+  `--text` (or `--muted`), and a link is marked by an underline, not colour;
+- purple marks a detail, never an area: buttons, selection and washes use the
+  neutral roles, each with a base fallback so the block reads on any theme —
+  primary `var(--btn-fill, var(--surface-2))` with a `--btn-edge` hairline and
+  a bold `--text` label, selected `var(--sel-fill, var(--surface-2))` plus
+  weight or a check (never colour alone), hover `--hover-wash`, a focused
+  field `--focus-edge`, and a screen's one main action (Send, a New button)
+  may be the inverted `--strong-fill`/`--strong-fg` circle; `--accent` stays
+  for unread dots, count badges, progress, spinners, focus rings and brand
+  marks;
 - every `:hover` sits inside `@media (hover: hover)`, so a tap never leaves a
   stuck hover state on touch.
 
@@ -209,7 +217,7 @@ controls, a pinned header its top (§2), a bottom sheet its bottom (§3).
   flex: 0 0 auto; width: 30px; height: 30px; border-radius: 9px;  /* 50% circle is an allowed variant */
   display: flex; align-items: center; justify-content: center;
   background: var(--accent-dim);
-  color: var(--accent-text, var(--accent)); font-size: 16px; font-weight: 700; line-height: 1;
+  color: var(--text); font-size: 16px; font-weight: 700; line-height: 1;
 }
 .ma-brand-text { min-width: 0; line-height: 1.15; }
 .ma-title { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.015em; }
@@ -370,7 +378,7 @@ composer) does the same with its own base padding.
 .ma-empty-mark {
   width: 64px; height: 64px; margin-bottom: 10px; border-radius: 18px;
   display: flex; align-items: center; justify-content: center;
-  background: var(--accent-dim); color: var(--accent-text, var(--accent));
+  background: var(--surface-2, var(--surface)); color: var(--muted);
 }
 .ma-empty-title { font-size: 17px; font-weight: 700; color: var(--text); letter-spacing: -0.01em; }
 .ma-empty-text { margin: 0; font-size: 14px; line-height: 1.6; }
@@ -422,7 +430,7 @@ button.ma-card { cursor: pointer; }
   .ma-list.is-grouped button.ma-card:hover { background: var(--surface-2); }
 }
 button.ma-card:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.ma-card.is-selected { background: var(--accent-dim); }   /* app-driven state = modifier class */
+.ma-card.is-selected { background: var(--sel-fill, var(--surface-2)); }   /* app-driven state = modifier class; pair with weight or a check */
 .ma-card-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .ma-card-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
 .ma-card-sub { font-size: 13px; color: var(--muted); }
@@ -464,26 +472,28 @@ generic "featured" or "latest" decoration.
 .ma-btn:active { transform: scale(0.97); }
 .ma-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ma-btn:disabled { opacity: 0.5; cursor: default; transform: none; }
-.ma-btn-primary { background: var(--accent-fill, var(--accent)); color: var(--accent-fg); }
-.ma-btn-secondary { background: var(--surface-2, var(--surface)); }
-.ma-btn-ghost { background: transparent; color: var(--accent-text, var(--accent)); }
+.ma-btn-primary {
+  background: var(--btn-fill, var(--surface-2)); color: var(--text); font-weight: 700;
+  box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+}
+.ma-btn-secondary { background: transparent; box-shadow: inset 0 0 0 1px var(--border); font-weight: 500; }
+.ma-btn-ghost { background: transparent; color: var(--text); }
 .ma-btn-danger { background: var(--danger-fill, var(--danger)); color: var(--accent-fg); }
 .ma-btn-icon { width: 44px; padding: 0; border-radius: 8px; background: transparent; color: var(--muted); }   /* icon-only → needs aria-label */
 @media (hover: hover) {
-  .ma-btn-primary:hover:not(:disabled) { background: var(--accent-fill-hover, var(--accent-hover)); }
-  .ma-btn-secondary:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, var(--surface-2, var(--surface))); }
-  .ma-btn-ghost:hover:not(:disabled), .ma-btn-icon:hover:not(:disabled) { background: var(--accent-dim); }
+  .ma-btn-primary:hover:not(:disabled) { background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text))); }
+  .ma-btn-secondary:hover:not(:disabled),
+  .ma-btn-ghost:hover:not(:disabled), .ma-btn-icon:hover:not(:disabled) { background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent)); }
 }
 /* /mobius-ui:Button */
 ```
 
-The highest-value shared shape. A labelled fill uses a fill role —
-`--accent-fill` or `--danger-fill` — with `--accent-fg` as its
-label, and ghost or link text uses `--accent-text`. These roles keep labels and
-coloured text readable in both modes; each example falls back to the base
-colour (`--accent`, `--danger`) on a theme that does not define the
-role. Outside that fallback, never put `--accent-fg` on a base colour or use a
-base colour as small text. Theme the pair once at the token, not per app.
+The highest-value shared shape. Primary is the neutral `--btn-fill` with a
+bold `--text` label and a faint edge; secondary is an outline at regular
+weight, so the pair differs without colour. Ghost or link text uses `--text`
+(links underlined), never an accent colour. Danger keeps `--danger-fill` with
+`--accent-fg` as its label; never put `--accent-fg` on a base colour or use a
+base colour as small text. Theme the roles once at the token, not per app.
 Where a view has one clear main task, give that action the filled primary and
 keep repeated row actions tonal or ghost.
 A full-width form-submit adds `width: 100%` via a `.ma-btn-block` modifier.
@@ -512,7 +522,7 @@ are an example, not a default.
   line-height: 1.5; transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .ma-input::placeholder, .ma-textarea::placeholder { color: var(--muted); }
-.ma-input:focus, .ma-textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.ma-input:focus, .ma-textarea:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .ma-textarea { min-height: 120px; resize: vertical; }
 .ma-input-mono { font-family: var(--mono); }   /* code / URL fields */
 /* /mobius-ui:Input */
@@ -547,14 +557,14 @@ are an example, not a default.
 }
 @media (hover: hover) { .ma-seg-btn:hover { color: var(--text); } }
 .ma-seg-btn.is-active { background: var(--bg); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18); }
-.ma-seg.is-tinted .ma-seg-btn.is-active { background: var(--accent-dim); color: var(--accent-text, var(--accent)); box-shadow: none; }
+.ma-seg.is-tinted .ma-seg-btn.is-active { background: color-mix(in srgb, var(--text) 12%, transparent); color: var(--text); box-shadow: none; }
 /* /mobius-ui:Segmented */
 ```
 
 Default active is the subtle raised chip (theme-safe on any accent); opt into
-`.ma-seg.is-tinted` for a tonal accent selection. Selection is a tone, action
-is a fill: never paint the selected segment with the primary button's
-`--accent-fill`, or the current view reads as a button to press. Add
+`.ma-seg.is-tinted` for a flat ink tone instead. Selection is never purple and
+never the primary button's fill, or the current view reads as a button to
+press. Add
 `role="tablist"` + `aria-selected` when it switches views; `flex: 1` per
 button for a full-width tab bar.
 
@@ -686,7 +696,7 @@ section for the one-call helper (`persist` + `onTurnDone`).
 .ma-toast {
   position: absolute; left: 16px; right: 16px; bottom: 16px; z-index: 200;   /* absolute → inside the app */
   display: flex; align-items: center; gap: 12px; padding: 12px 16px;
-  background: var(--surface); border: 1px solid var(--accent); border-radius: 12px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
   font-size: 14px; line-height: 1.5; box-shadow: 0 8px 24px rgba(0,0,0,0.4);
 }
 .ma-toast.is-success { border-color: var(--green); }
@@ -710,7 +720,7 @@ section for the one-call helper (`persist` + `onTurnDone`).
 .ma-section-icon {
   width: 30px; height: 30px; flex: 0 0 auto; border-radius: 9px;
   display: flex; align-items: center; justify-content: center;
-  background: var(--accent-dim); color: var(--accent-text, var(--accent));   /* holds an SDK icon at 16px */
+  background: var(--surface-2, var(--surface)); color: var(--text);   /* holds an SDK icon at 16px */
 }
 .ma-section-label { margin: 0; font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; }
 /* /mobius-ui:SectionHead */

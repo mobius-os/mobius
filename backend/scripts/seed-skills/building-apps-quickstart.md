@@ -106,14 +106,23 @@ Use Möbius theme variables (`--bg`, `--surface`, `--surface-2`, `--text`,
 `--muted`, `--border`, `--accent`, `--font`). Colour roles keep text and
 labels readable in both modes:
 
-- Coloured text (links, status labels, small accents) uses `--accent-text`,
-  `--danger-text`, `--green-text` or `--warning-text`; each reads on `--bg`,
-  `--surface` and `--surface-2`.
-- A filled button or badge uses `--accent-fill` (hover/pressed
-  `--accent-fill-hover`), `--danger-fill` or `--green-fill`, labelled with
-  `--accent-fg`.
+- Text is never accent-coloured. Body text, labels, ghost-button labels and
+  links use `--text` (secondary text `--muted`); a link is marked by an
+  underline (`color: inherit; text-decoration: underline;
+  text-underline-offset: 2px`), not by colour. Do not use `--accent` or
+  `--accent-text` as a text colour.
+- Status text may use `--danger-text`, `--green-text` or `--warning-text`;
+  each reads on `--bg`, `--surface` and `--surface-2`.
+- Purple marks a detail, never an area. A primary button uses `--btn-fill`
+  (hover `--btn-fill-hover`, edge `--btn-edge`) with a bold `--text` label; a
+  selected row, tab or chip uses `--sel-fill` plus weight or a check; a focused
+  field `--focus-edge`; a screen's one main action may be the inverted
+  `--strong-fill`/`--strong-fg`. Give each a base fallback, such as
+  `var(--btn-fill, var(--surface-2))`.
+- A count badge uses `--accent-fill`; danger and success fills use
+  `--danger-fill` / `--green-fill`; each is labelled with `--accent-fg`.
 - `--accent`, `--danger`, `--green` and `--warning` stay for dots, borders,
-  focus rings and `color-mix()` washes, not small text or labelled fills.
+  focus rings, progress, spinners and icons, not text, buttons or selection.
 
 Add a short app-specific prefix to classes. Prefer CSS classes over inline
 style objects except for truly computed values. Use generic interface icons
