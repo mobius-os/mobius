@@ -238,9 +238,19 @@ export default function DrawerAppsStrip({
   function watchRelease() {
     if (releaseWatchRef.current || typeof window === 'undefined') return
     const end = event => onRowPointerEnd(event)
+    // A non-captured press can leave the row before its bubble move runs.
+    // Observe that move too: once it cancels at an edge, returning to the
+    // press point must not turn the release back into a click.
+    const move = event => {
+      // Row-targeted moves already passed through its own handler. Only an
+      // uncaptured move outside the row needs this window fallback.
+      if (!rowRef.current?.contains?.(event.target)) onRowPointerMove(event)
+    }
+    window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', end)
     window.addEventListener('pointercancel', end)
     releaseWatchRef.current = () => {
+      window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', end)
       window.removeEventListener('pointercancel', end)
     }
@@ -340,7 +350,9 @@ export default function DrawerAppsStrip({
     if (!drag) return
     if (event.type === 'pointercancel') return
     if (drag.cancelled) {
-      suppressReleaseClick?.('mouse')
+      // Releasing off the row cannot click a tile. Do not leave a guard for
+      // some later unrelated click (the next press may be outside the drawer).
+      if (row?.contains?.(event.target)) suppressReleaseClick?.('mouse')
       return
     }
     if (!drag.moving || !row) return

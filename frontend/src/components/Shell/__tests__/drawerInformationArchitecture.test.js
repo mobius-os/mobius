@@ -424,12 +424,27 @@ test('mounted Apps row owns a cancelled non-pannable drag until release, but not
     onApp() {}, suppressReleaseClick(type) { releaseKind = type },
   }))
   const rowElement = hook.result.current.props.children.find(child => child?.type === 'ul')
-  const row = { scrollLeft: 0, scrollWidth: 200, clientWidth: 200, setPointerCapture() {} }
+  const row = { scrollLeft: 0, scrollWidth: 200, clientWidth: 200,
+    setPointerCapture() {}, contains(target) { return !target.outside } }
   rowElement.props.ref.current = row
   const event = (type, x, id = 4) => ({
     type, pointerType: 'mouse', pointerId: id, button: 0, buttons: type === 'pointerup' ? 0 : 1,
     clientX: x, clientY: 0, target: { closest: () => null },
   })
+  // Native routing without pointer capture: the first move is outside the
+  // row, so only window sees it; the return move and click target the tile.
+  rowElement.props.onPointerDown(event('pointerdown', 100, 11))
+  const outsideMove = event('pointermove', 92, 11)
+  outsideMove.target.outside = true
+  for (const cb of [...listeners.get('pointermove') || []]) cb(outsideMove)
+  rowElement.props.onPointerMove(event('pointermove', 100, 11))
+  rowElement.props.onPointerUp(event('pointerup', 100, 11))
+  assert.equal(releaseKind, 'mouse', 'out-and-back edge drag suppresses release click')
+  assert.equal(listeners.get('pointermove')?.size, 0, 'outside move observer retires at release')
+  releaseKind = null // drawer consumes the previous one-shot guard
+  rowElement.props.onPointerDown(event('pointerdown', 100, 12))
+  rowElement.props.onPointerUp(event('pointerup', 100, 12))
+  assert.equal(releaseKind, null, 'the following ordinary click remains live')
   for (const [width, left, x] of [[200, 0, 88], [400, 200, 88]]) {
     row.scrollWidth = width
     row.scrollLeft = left
@@ -453,12 +468,16 @@ test('mounted Apps row owns a cancelled non-pannable drag until release, but not
   rowElement.props.onPointerMove(event('pointermove', 88, 8))
   assert.equal(row.scrollLeft, 12, 'at the left edge, an inward drag still pans')
   rowElement.props.onPointerUp(event('pointerup', 88, 8))
-  // An outside pointerup has no click; the drawer's next down clears its guard.
+  // An outside pointerup has no tile click and must not arm a guard.
+  releaseKind = null
   row.scrollWidth = 200
   rowElement.props.onPointerDown(event('pointerdown', 100, 6))
   rowElement.props.onPointerMove(event('pointermove', 88, 6))
-  for (const cb of [...listeners.get('pointerup')]) cb(event('pointerup', 88, 6))
-  assert.equal(releaseKind, 'mouse')
+  const outsideUp = event('pointerup', 88, 6)
+  outsideUp.target.outside = true
+  for (const cb of [...listeners.get('pointerup')]) cb(outsideUp)
+  assert.equal(releaseKind, null, 'outside release leaves no stale click guard')
+  assert.equal(listeners.get('pointermove')?.size, 0, 'outside release removes move watch')
   releaseKind = null
   rowElement.props.onPointerDown(event('pointerdown', 100, 7))
   rowElement.props.onPointerUp(event('pointerup', 100, 7))
