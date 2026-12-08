@@ -91,7 +91,7 @@ from app.deps import (
   get_current_owner_for_full_access_control,
   get_current_owner_or_app, get_principal, get_principal_or_public_service,
   Principal, revocable_browser_stream,
-  get_owner_or_app_with_manage_apps, reject_cross_site,
+  get_owner_or_app_with_manage_apps, install_reads_signed_in, reject_cross_site,
   require_nondelegated_owner_control, require_nondelegated_owner_or_app_control,
 )
 from app.resource_access import live_app, live_app_or_404, recheck_app_identity
@@ -848,6 +848,7 @@ async def preview_app_install(
   body: schemas.AppInstall,
   db: Session = Depends(get_db),
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
+  github_sign_in: bool = Depends(install_reads_signed_in),
 ):
   """Validate and normalize the capabilities an install would apply.
 
@@ -864,6 +865,7 @@ async def preview_app_install(
       manifest=body.manifest,
       raw_base=body.raw_base,
       db=db,
+      github_sign_in=github_sign_in,
     )
   )
   source = body.manifest_url if body.manifest_url is not None else raw_base
@@ -871,7 +873,7 @@ async def preview_app_install(
   db.close()
   (installed_contract, installed_templates), download_bytes = await asyncio.gather(
     settled.run_settled(_installed_contract_for_preview, manifest, source),
-    install.package_download_bytes(manifest, raw_base),
+    install.package_download_bytes(manifest, raw_base, github_sign_in=github_sign_in),
   )
   return schemas.AppPreviewOut(
     manifest=manifest,
@@ -916,6 +918,7 @@ async def install_app(
   body: schemas.AppInstall,
   db: Session = Depends(get_db),
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
+  github_sign_in: bool = Depends(install_reads_signed_in),
 ):
   """Atomic install (or in-place update) of an app from a `mobius.json`.
 
@@ -942,6 +945,7 @@ async def install_app(
     reviewed_source_digest=body.reviewed_source_digest,
     update_app_id=body.update_app_id,
     reviewed_upstream_commit=body.reviewed_upstream_commit,
+    github_sign_in=github_sign_in,
   )
   app = result.app
   mode = result.mode
@@ -1360,8 +1364,10 @@ async def _fetch_update_commit(
 
   An app installed from someone's private share takes only a new head the
   sharer pushed: anyone they invited can write to that repository. Otherwise
-  this raises ``private_shares.UnconfirmedSharedSource``. The head already
-  installed needs no confirmation.
+  this raises ``private_shares.UnconfirmedSharedSource``, also when GitHub
+  can't say whether the source is a share (``install.shared_source``), and
+  ``PrivateShareStateError`` when the saved records are unreadable. The head
+  already installed needs no confirmation.
   """
   from app import install
 
@@ -1372,9 +1378,14 @@ async def _fetch_update_commit(
   commit = await install.fetch_app_commit(repo, ref, expected_origin=origin)
   if commit == await asyncio.to_thread(app_git.head_sha, repo, app_git.UPSTREAM_BRANCH):
     return commit
-  shared = await asyncio.to_thread(
-    private_shares.received_for_source, manifest_url, source_identity,
-  )
+  try:
+    shared = await install.shared_source(
+      manifest_url, source_identity, github_sign_in=True,
+    )
+  except HTTPException as exc:
+    raise private_shares.UnconfirmedSharedSource(
+      "GitHub could not describe the app's repository.",
+    ) from exc
   if shared is not None:
     await private_shares.confirm_sharer_pushed(shared, ref, commit)
   return commit
@@ -1568,6 +1579,16 @@ _SHARED_UPDATE_UNCONFIRMED = {
   "message": (
     "The latest version of this shared app was not sent by the person who "
     "shared it, so it is not offered as an update until they send one."
+  ),
+}
+
+# Unreadable received records can't say whether an app is someone's share,
+# so its update is refused rather than taken unchecked.
+_SHARE_STATE_UNREADABLE = {
+  "code": "private_share_state_invalid",
+  "message": (
+    "The saved private-sharing records are unreadable, so this app's update "
+    "could not be checked. The installed version was left unchanged."
   ),
 }
 
@@ -1907,6 +1928,8 @@ async def update_candidate_preview(
     raise HTTPException(409, detail=dict(_REPOSITORY_MOVED)) from None
   except private_shares.UnconfirmedSharedSource:
     raise HTTPException(409, detail=dict(_SHARED_UPDATE_UNCONFIRMED)) from None
+  except private_shares.PrivateShareStateError:
+    raise HTTPException(409, detail=dict(_SHARE_STATE_UNREADABLE)) from None
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
     raise install.git_source_error(
       "The installed version was left unchanged.",

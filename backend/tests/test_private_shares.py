@@ -807,3 +807,89 @@ def test_share_description_round_trips_names_with_colons():
   assert private_shares.parse_share_description(description) == ("Plan - Week", "Line one line two")
   assert len(private_shares.share_description("x", "y" * 1000)) == 350
   assert private_shares.parse_share_description("Some other repository") is None
+
+
+# --- A share made again after its repository was deleted -------------------------
+
+
+def _record(repository: dict, accepted_at: str) -> private_shares.ReceivedRecord:
+  record = private_shares.new_received(
+    repository=repository["full_name"], repository_id=repository["id"],
+    from_login="sharer", from_avatar_url="", app_name="Pocket List",
+  )
+  record.accepted_at = accepted_at
+  return record
+
+
+def _deleted_and_shared_again(github: FakeGitHub) -> tuple[dict, dict]:
+  """An accepted share whose repository the sharer deleted and created again."""
+  github.me = {"login": "friend", "id": 8}
+  first = _shared_repository(github, "sharer/mobius-pocket-list", "Möbius app · Pocket List")
+  private_shares.write_received(_record(first, "2026-12-01T10:00:00+00:00"))
+  github.repos.pop("sharer/mobius-pocket-list")
+  again = _shared_repository(github, "sharer/mobius-pocket-list", "Möbius app · Pocket List")
+  assert again["id"] != first["id"]
+  return first, again
+
+
+def test_accepting_a_share_made_again_replaces_the_deleted_repositorys_record(
+  client, auth, github,
+):
+  _, again = _deleted_and_shared_again(github)
+  invitation = github.invite(again, {"login": "sharer", "avatar_url": ""})
+
+  accepted = client.post(f"/api/private-invites/{invitation['id']}/accept", headers=auth)
+
+  assert accepted.status_code == 200, accepted.text
+  assert [record.repository_id for record in private_shares.list_received()] == [again["id"]]
+  pending = client.get("/api/private-invites/received", headers=auth).json()["pending"]
+  assert [entry["repository_id"] for entry in pending] == [again["id"]]
+
+
+def test_a_share_made_again_and_accepted_on_github_replaces_the_deleted_repositorys_record(
+  client, auth, github,
+):
+  _, again = _deleted_and_shared_again(github)
+  github.readable.add("sharer/mobius-pocket-list")
+
+  response = client.get("/api/private-invites/received", headers=auth)
+
+  assert response.status_code == 200, response.text
+  assert response.json()["apps"] == []
+  assert [entry["repository_id"] for entry in response.json()["pending"]] == [again["id"]]
+  assert [record.repository_id for record in private_shares.list_received()] == [again["id"]]
+  # Installs of it now ask GitHub about the repository that exists.
+  assert private_shares.received_for_source(
+    "https://raw.githubusercontent.com/sharer/mobius-pocket-list/main/mobius.json", None,
+  ).repository_id == again["id"]
+
+
+def test_saving_an_older_record_never_replaces_a_newer_share_of_its_name(github):
+  first, again = _deleted_and_shared_again(github)
+  private_shares.write_received(_record(again, "2026-12-05T10:00:00+00:00"))
+  assert [r.repository_id for r in private_shares.list_received()] == [again["id"]]
+
+  older = _record(first, "2026-12-01T10:00:00+00:00")
+  older.left_at = "2026-12-06T10:00:00+00:00"
+  private_shares.write_received(older)
+
+  assert sorted(r.repository_id for r in private_shares.list_received()) == sorted(
+    [first["id"], again["id"]],
+  )
+
+
+def test_sending_an_update_after_the_repository_was_deleted_records_the_new_one(
+  client, auth, github, snapshot, pocket_list,
+):
+  first = _share(client, auth, pocket_list.id)
+  assert first.status_code == 200, first.text
+  old_id = private_shares.read_share(pocket_list.id, pocket_list.slug).repository_id
+  github.repos.pop("sharer/mobius-pocket-list")
+  github.main.pop("sharer/mobius-pocket-list", None)
+
+  sent = _share(client, auth, pocket_list.id)
+
+  assert sent.status_code == 200, sent.text
+  record = private_shares.read_share(pocket_list.id, pocket_list.slug)
+  assert record.repository_id == github.repos["sharer/mobius-pocket-list"]["id"] != old_id
+  assert record.repository == "sharer/mobius-pocket-list"

@@ -544,6 +544,10 @@ async def share_app_privately(
           source_commit=pushed.commit_sha,
         )
       else:
+        # A repository deleted on GitHub was created again under the same
+        # name, with a new id.
+        record.repository = pushed.repository
+        record.repository_id = repository_id
         record.sent_commit = accepted
         record.source_commit = pushed.commit_sha
         record.sent_at = datetime.now(UTC).isoformat()
@@ -869,27 +873,7 @@ async def _source_access(github: _GitHub, repository: str) -> str:
 
 def _collaborator_share(repository: Any) -> dict[str, Any] | None:
   """A private Möbius app repository the owner collaborates on, else None."""
-  if not isinstance(repository, dict) or repository.get("private") is not True:
-    return None
-  described = private_shares.parse_share_description(repository.get("description"))
-  full_name = str(repository.get("full_name") or "")
-  repository_id = repository.get("id")
-  owner = repository.get("owner") if isinstance(repository.get("owner"), dict) else {}
-  login = str(owner.get("login") or full_name.split("/", 1)[0])
-  if (
-    described is None or not REPOSITORY.fullmatch(full_name)
-    or not isinstance(repository_id, int) or repository_id <= 0
-    or not GITHUB_LOGIN.fullmatch(login)
-  ):
-    return None
-  return {
-    "repository": full_name,
-    "repository_id": repository_id,
-    "from_login": login,
-    "from_avatar_url": str(owner.get("avatar_url") or ""),
-    "app_name": described[0],
-    "default_branch": str(repository.get("default_branch") or "main"),
-  }
+  return private_shares.shared_with_owner(repository)
 
 
 async def _shared_with_owner(github: _GitHub) -> dict[int, dict[str, Any]]:
@@ -913,7 +897,9 @@ def _adopt_shares(shared: dict[int, dict[str, Any]]) -> list[ReceivedRecord]:
   An app accepted on github.com needs one as much as one accepted here: it
   says who shared the app, and installs and updates of it take only a head
   that person pushed. A record the owner left stays left, and an existing
-  record keeps its repository name, which installed apps are matched by.
+  record keeps its repository name, which installed apps are matched by. A
+  record for an earlier repository of a share's name, deleted and shared
+  again, is replaced (``private_shares.write_received``).
   """
   records = private_shares.list_received()
   by_id = {record.repository_id: record for record in records}
@@ -927,13 +913,12 @@ def _adopt_shares(shared: dict[int, dict[str, Any]]) -> list[ReceivedRecord]:
         from_avatar_url=share["from_avatar_url"],
         app_name=share["app_name"],
       )
-      records.append(record)
     elif record.left_at or record.app_name:
       continue
     else:
       record.app_name = share["app_name"][:private_shares.DESCRIPTION_MAX_CHARS]
     private_shares.write_received(record)
-  return records
+  return private_shares.list_received()
 
 
 @invites_router.get("/received", dependencies=[Depends(require_account_owner)])

@@ -334,8 +334,36 @@ def list_received() -> list[ReceivedRecord]:
 
 
 def write_received(record: ReceivedRecord) -> None:
+  """Save one received record, replacing any for an earlier repository of its name.
+
+  A sharer whose repository was deleted shares the app again into a new
+  repository of the same name, with a new id. The earlier record names a
+  repository that no longer exists, so it would refuse installs of the new
+  one and list it a second time; installed apps are matched by name. The
+  record accepted last holds the name, so re-saving an older one (a left
+  share, or a name filled in) never replaces a newer share.
+  """
   record.validate()
+  name = record.repository.casefold()
+  replaced = []
+  for path in _record_paths("received"):
+    try:
+      payload = _read_json(path)
+      earlier = _decode_received(payload) if payload is not None else None
+    except PrivateShareStateError:
+      continue  # Unreadable: never this repository's record to replace.
+    if (
+      earlier is not None and earlier.repository_id != record.repository_id
+      and earlier.repository.casefold() == name
+      and earlier.accepted_at <= record.accepted_at
+    ):
+      replaced.append(path)
   _write_json(_received_path(record.repository_id), asdict(record))
+  for path in replaced:
+    try:
+      path.unlink()
+    except FileNotFoundError:
+      pass
 
 
 def new_received(
@@ -350,6 +378,70 @@ def new_received(
     accepted_at=_now(),
     app_name=app_name[:DESCRIPTION_MAX_CHARS],
   )
+
+
+def shared_with_owner(
+  repository: Any, *, account: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+  """A Möbius app someone shared with the owner, from GitHub's repository
+  metadata, else None.
+
+  A share is a private repository on the sharer's personal account whose
+  description starts with ``DESCRIPTION_PREFIX``. One owned by the connected
+  ``account`` (``github_auth.read_state()``) is the owner's own, and one owned
+  by an organization is an ordinary private app repository.
+  """
+  if not isinstance(repository, dict) or repository.get("private") is not True:
+    return None
+  described = parse_share_description(repository.get("description"))
+  full_name = str(repository.get("full_name") or "")
+  repository_id = repository.get("id")
+  owner = repository.get("owner") if isinstance(repository.get("owner"), dict) else {}
+  login = str(owner.get("login") or full_name.split("/", 1)[0])
+  if (
+    described is None or not REPOSITORY.fullmatch(full_name)
+    or not isinstance(repository_id, int) or repository_id <= 0
+    or not GITHUB_LOGIN.fullmatch(login)
+    or str(owner.get("type") or "User") != "User"
+  ):
+    return None
+  if account:
+    account_id = str(account.get("user_id") or "")
+    account_login = str(account.get("login") or "").casefold()
+    if (
+      account_id and str(owner.get("id") or "") == account_id
+      or account_login and login.casefold() == account_login
+    ):
+      return None
+  return {
+    "repository": full_name,
+    "repository_id": repository_id,
+    "from_login": login,
+    "from_avatar_url": str(owner.get("avatar_url") or ""),
+    "app_name": described[0],
+    "default_branch": str(repository.get("default_branch") or "main"),
+  }
+
+
+def adopt_received(share: dict[str, Any]) -> ReceivedRecord:
+  """The received record for one share (``shared_with_owner``), kept if new.
+
+  An invitation accepted on github.com never passes through the accept
+  route, so an install from its address may be the first this instance hears
+  of it.
+  """
+  for record in list_received():
+    if record.repository_id == share["repository_id"]:
+      return record
+  record = new_received(
+    repository=share["repository"],
+    repository_id=share["repository_id"],
+    from_login=share["from_login"],
+    from_avatar_url=share["from_avatar_url"],
+    app_name=share["app_name"],
+  )
+  write_received(record)
+  return record
 
 
 def find_received(repository: str) -> ReceivedRecord | None:
@@ -368,6 +460,11 @@ def received_for_source(
 
   A permanent ``github:<id>`` source identity survives a repository rename;
   otherwise the raw GitHub manifest address names the repository.
+
+  Unreadable records answer None here, which suits listing shared apps.
+  Installs and updates decide whether to check a source, so they read the
+  records themselves and pass them (``install.shared_source``): an
+  unreadable record refuses them instead.
   """
   try:
     candidates = list_received() if records is None else records

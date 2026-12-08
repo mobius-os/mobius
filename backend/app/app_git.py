@@ -2983,7 +2983,7 @@ def _github_transfer_config(url: str) -> dict[str, str]:
 
 
 def _transfer(
-  stage: Path, url: str, ref: str, *, unshallow: bool,
+  stage: Path, url: str, ref: str, *, unshallow: bool, github_sign_in: bool = True,
 ) -> tuple[str, str | None]:
   """Fetch ``ref`` from ``url`` into ``stage``; Git's only network command.
 
@@ -3008,7 +3008,7 @@ def _transfer(
     [immutable] if immutable
     else [f"refs/heads/{requested}", f"refs/tags/{requested}"]
   )
-  signed_in = _github_transfer_config(url)
+  signed_in = _github_transfer_config(url) if github_sign_in else {}
 
   def fetch(source: str, sign_in: dict[str, str]) -> None:
     _run(
@@ -3181,13 +3181,17 @@ def present_commit(source_dir: str | Path, ref: str) -> str | None:
   return commit if _resolve_commit(repo, commit, read_only=True) == commit else None
 
 
-def stage_clone(url: str, ref: str, root: Path) -> Staged:
+def stage_clone(
+  url: str, ref: str, root: Path, *, github_sign_in: bool = False,
+) -> Staged:
   """Build a complete real-origin app checkout privately, with no lock held.
 
   ``main`` and ``upstream`` start at the resolved catalog commit, so the
   installed baseline is a real commit an update can fetch from and a local
   fix can be pushed against. A 64-character commit id implies a SHA-256
   repository. ``adopt_clone`` moves the result into place under the locks.
+  ``github_sign_in`` clones from GitHub as the owner, for an install whose
+  caller may read the owner's repositories; otherwise the clone is anonymous.
   """
   stage = _staging_dir(root, "clone-")
   try:
@@ -3198,7 +3202,9 @@ def stage_clone(url: str, ref: str, root: Path) -> Staged:
     # plain file holding the link text, never a real filesystem symlink that
     # could point outside the app directory. Set before the first checkout.
     _run(stage, "config", "core.symlinks", "false")
-    sha, branch = _transfer(stage, url, ref, unshallow=False)
+    sha, branch = _transfer(
+      stage, url, ref, unshallow=False, github_sign_in=github_sign_in,
+    )
     staged = Staged(stage, sha, url, branch)
     _record_origin_branch(stage, staged)
     if branch:

@@ -11657,7 +11657,7 @@ def test_install_preview_sizes_files_while_reading_the_installed_contract(
   manifest = {**_MANIFEST_WITHOUT_FILES, "id": "preview-size-overlap"}
   sizing_started = threading.Event()
 
-  async def sizing(_manifest, _raw_base):
+  async def sizing(_manifest, _raw_base, *, github_sign_in=False):
     sizing_started.set()
     return 1234
 
@@ -11715,8 +11715,8 @@ def test_file_size_cache_forgets_the_oldest_size_past_its_bound(
 ):
   monkeypatch.setattr(install, "_FILE_SIZE_CACHE_MAX", 2)
   for name, size in (("a", 1), ("b", 2), ("a", 3), ("c", 4)):
-    install._remember_file_size(f"https://x.test/{name}", size)
-  assert {url.rsplit("/", 1)[1]: size for url, (_t, size) in install._FILE_SIZE_CACHE.items()} == {
+    install._remember_file_size((f"https://x.test/{name}", False), size)
+  assert {url.rsplit("/", 1)[1]: size for (url, _), (_t, size) in install._FILE_SIZE_CACHE.items()} == {
     "a": 3, "c": 4,
   }
 
@@ -11735,7 +11735,7 @@ def test_staged_clone_binds_identity_before_its_one_package_read(
   work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
   _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
 
-  async def resolve(_client, resolved_manifest, source_url):
+  async def resolve(_client, resolved_manifest, source_url, *, github_sign_in=False):
     assert resolved_manifest["package_id"] == manifest["package_id"]
     return "github:42", None, source_url
 
@@ -11794,7 +11794,7 @@ def test_staged_clone_binds_identity_when_only_the_bounded_read_fails(
   _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
   resolved = []
 
-  async def resolve(_client, resolved_manifest, source_url):
+  async def resolve(_client, resolved_manifest, source_url, *, github_sign_in=False):
     resolved.append(resolved_manifest["package_id"])
     return "github:42", None, source_url
 

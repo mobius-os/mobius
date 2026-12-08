@@ -245,8 +245,9 @@ _SIZE_LOOKUP_DEADLINE = 3.0
 # a file edited meanwhile showing its earlier size until the TTL ends.
 _FILE_SIZE_TTL = 600.0
 _FILE_SIZE_CACHE_MAX = 512
-# URL -> (monotonic time sized, bytes). Insertion order is oldest first.
-_FILE_SIZE_CACHE: dict[str, tuple[float, int]] = {}
+# (URL, read signed in) -> (monotonic time sized, bytes). Insertion order is
+# oldest first. A size read signed in is never answered to an anonymous read.
+_FILE_SIZE_CACHE: dict[tuple[str, bool], tuple[float, int]] = {}
 
 # Tests override this module attribute to prevent production cron mutation.
 CRON_SCAFFOLD = app_cron.BAKED_CRON_SCAFFOLD
@@ -744,8 +745,10 @@ async def _validated_response(
   (`_github_authorization`) until the chain first leaves GitHub; no later hop
   is signed in, even one that returns. A token GitHub refuses (401) is retried
   once anonymously, so a revoked connection never breaks reading public apps.
-  Only app installs and updates sign in, so an app shared privately with the
-  owner installs; other readers (skills, catalogs) stay anonymous, so they
+  Only app installs and updates for a caller that may read the owner's
+  repositories sign in (``deps.install_reads_signed_in``), so an app shared
+  privately with the owner installs; other readers (skills, catalogs, an app
+  holding ``manage_apps`` without ``github_access``) stay anonymous, so they
   never gain the owner's private repositories without the GitHub grant.
   """
   if _hops > _MAX_REDIRECTS:
@@ -817,26 +820,30 @@ async def _http_get(
     return b"".join(chunks)
 
 
-def _remember_file_size(url: str, size: int) -> None:
-  _FILE_SIZE_CACHE.pop(url, None)  # a refreshed entry is the newest again
-  _FILE_SIZE_CACHE[url] = (time.monotonic(), size)
+def _remember_file_size(key: tuple[str, bool], size: int) -> None:
+  _FILE_SIZE_CACHE.pop(key, None)  # a refreshed entry is the newest again
+  _FILE_SIZE_CACHE[key] = (time.monotonic(), size)
   if len(_FILE_SIZE_CACHE) > _FILE_SIZE_CACHE_MAX:
     del _FILE_SIZE_CACHE[next(iter(_FILE_SIZE_CACHE))]
 
 
-async def _remote_file_size(client: httpx.AsyncClient, url: str) -> int | None:
+async def _remote_file_size(
+  client: httpx.AsyncClient, url: str, *, github_sign_in: bool = False,
+) -> int | None:
   """A remote file's size from its response headers, or None when unknown.
 
   Asks for `identity` encoding: httpx advertises gzip by default, and a
   compressed length is not the number of bytes install writes. A known size is
   reused for `_FILE_SIZE_TTL`; an unknown one is looked up again next time.
   """
-  cached = _FILE_SIZE_CACHE.get(url)
+  key = (url, github_sign_in)
+  cached = _FILE_SIZE_CACHE.get(key)
   if cached is not None and time.monotonic() - cached[0] < _FILE_SIZE_TTL:
     return cached[1]
   try:
     async with _validated_response(
-      client, url, "HEAD", {"Accept-Encoding": "identity"}, github_sign_in=True,
+      client, url, "HEAD", {"Accept-Encoding": "identity"},
+      github_sign_in=github_sign_in,
     ) as r:
       length = r.headers.get("Content-Length", "")
       encoding = r.headers.get("Content-Encoding", "identity")
@@ -845,18 +852,20 @@ async def _remote_file_size(client: httpx.AsyncClient, url: str) -> int | None:
   if encoding != "identity" or not length.isdigit():
     return None
   size = int(length)
-  _remember_file_size(url, size)
+  _remember_file_size(key, size)
   return size
 
 
-async def package_download_bytes(manifest: Mapping, raw_base: str) -> int | None:
+async def package_download_bytes(
+  manifest: Mapping, raw_base: str, *, github_sign_in: bool = False,
+) -> int | None:
   """Bytes install would download for `manifest`, or None if any is unknown.
 
   The pre-install review shows this, so it reads response headers only and
   never fetches app code; install still fetches and binds the bytes itself.
   The sum is `package_bytes`, the same count the package limit uses. Lookups
   still running after `_SIZE_LOOKUP_DEADLINE` are cancelled and the size is
-  unknown.
+  unknown. `github_sign_in` is the caller's (`install_reads_signed_in`).
   """
   paths = sorted(set(package_input_paths(manifest)))
   # A manifest may declare many files; keep the burst on one host small.
@@ -865,7 +874,9 @@ async def package_download_bytes(manifest: Mapping, raw_base: str) -> int | None
   async with pinned_client(timeout=_HTTP_TIMEOUT) as client:
     async def size_of(rel: str) -> int | None:
       async with gate:
-        return await _remote_file_size(client, raw_base + quote(rel))
+        return await _remote_file_size(
+          client, raw_base + quote(rel), github_sign_in=github_sign_in,
+        )
 
     try:
       found = await asyncio.wait_for(
@@ -888,9 +899,12 @@ class _PackageDownload:
   a first download stops streaming the moment it would cross the bound.
   """
 
-  def __init__(self, client: httpx.AsyncClient, raw_base: str) -> None:
+  def __init__(
+    self, client: httpx.AsyncClient, raw_base: str, *, github_sign_in: bool = False,
+  ) -> None:
     self._client = client
     self._raw_base = raw_base
+    self._github_sign_in = github_sign_in
     self._files: dict[str, bytes] = {}
     self._total = 0
 
@@ -909,7 +923,7 @@ class _PackageDownload:
         # Declared names are literal paths; encode them (e.g. `%`, spaces).
         data = await _http_get(
           self._client, self._raw_base + quote(rel), remaining,
-          github_sign_in=True,
+          github_sign_in=self._github_sign_in,
         )
       except HTTPException as exc:
         if exc.status_code != 413:
@@ -923,7 +937,7 @@ class _PackageDownload:
 
 
 async def _resolve_source_identity(
-  client: httpx.AsyncClient, source_url: str,
+  client: httpx.AsyncClient, source_url: str, *, github_sign_in: bool = False,
 ) -> tuple[str, str]:
   """Return the provider-owned trust identity and current fetch locator.
 
@@ -943,7 +957,9 @@ async def _resolve_source_identity(
     canonical_owner, canonical_repo = root.repository
   else:
     repository_id, canonical_owner, canonical_repo = (
-      await _fetch_github_repository(client, root.owner, root.repo)
+      await _fetch_github_repository(
+        client, root.owner, root.repo, github_sign_in=github_sign_in,
+      )
     )
   canonical = dataclasses.replace(
     root, owner=canonical_owner, repo=canonical_repo,
@@ -951,16 +967,28 @@ async def _resolve_source_identity(
   return f"github:{repository_id}", canonical.url
 
 
-async def _fetch_github_repository(
-  client: httpx.AsyncClient, owner: str, repo: str,
-) -> tuple[int, str, str]:
-  """Return GitHub's numeric id and canonical owner/name for one repository."""
+async def _fetch_github_repository_metadata(
+  client: httpx.AsyncClient, owner: str, repo: str, *, github_sign_in: bool = False,
+) -> dict:
+  """GitHub's description of one repository (``GET /repos/{owner}/{repo}``)."""
   api_url = f"https://api.github.com/repos/{owner}/{repo}"
   try:
-    raw = await _http_get(client, api_url, 256 * 1024, github_sign_in=True)
+    raw = await _http_get(client, api_url, 256 * 1024, github_sign_in=github_sign_in)
     metadata = json.loads(raw)
   except (json.JSONDecodeError, UnicodeDecodeError) as exc:
     raise HTTPException(502, "GitHub returned invalid repository metadata.") from exc
+  if not isinstance(metadata, dict):
+    raise HTTPException(502, "GitHub returned incomplete repository metadata.")
+  return metadata
+
+
+async def _fetch_github_repository(
+  client: httpx.AsyncClient, owner: str, repo: str, *, github_sign_in: bool = False,
+) -> tuple[int, str, str]:
+  """Return GitHub's numeric id and canonical owner/name for one repository."""
+  metadata = await _fetch_github_repository_metadata(
+    client, owner, repo, github_sign_in=github_sign_in,
+  )
   repository_id = metadata.get("id") if isinstance(metadata, dict) else None
   full_name = metadata.get("full_name") if isinstance(metadata, dict) else None
   if (
@@ -1772,6 +1800,7 @@ async def _fetch_and_validate_manifest(
   manifest: dict | None,
   raw_base: str | None,
   db: Session | None = None,
+  github_sign_in: bool = False,
 ) -> tuple[dict, str]:
   """Load one manifest and return it with its normalized asset base.
 
@@ -1788,7 +1817,7 @@ async def _fetch_and_validate_manifest(
   if manifest_url is not None:
     manifest_url = requested_manifest_source(manifest_url)[0]
     raw = await _http_get(
-      cli, manifest_url, _MANIFEST_MAX_BYTES, github_sign_in=True,
+      cli, manifest_url, _MANIFEST_MAX_BYTES, github_sign_in=github_sign_in,
     )
     try:
       loaded = json.loads(raw)
@@ -1815,8 +1844,14 @@ async def preview_manifest_capabilities(
   manifest: dict | None,
   raw_base: str | None,
   db: Session | None = None,
+  github_sign_in: bool = False,
 ) -> tuple[dict, str, dict, str]:
-  """Return the validated manifest/base and its canonical review contract."""
+  """Return the validated manifest/base and its canonical review contract.
+
+  ``github_sign_in`` reads GitHub as the owner, so a private repository the
+  owner can read previews; pass it only for a caller that may read the
+  owner's repositories (``deps.install_reads_signed_in``).
+  """
   async with pinned_client(timeout=_HTTP_TIMEOUT) as cli:
     loaded, normalized_base = await _fetch_and_validate_manifest(
       cli,
@@ -1824,6 +1859,7 @@ async def preview_manifest_capabilities(
       manifest=manifest,
       raw_base=raw_base,
       db=db,
+      github_sign_in=github_sign_in,
     )
   contract, digest = contract_and_digest(loaded)
   return loaded, normalized_base, contract, digest
@@ -1906,17 +1942,18 @@ def _new_candidate(
 
 async def _resolve_package_identity(
   client: httpx.AsyncClient, manifest: dict, source_url: str,
+  *, github_sign_in: bool = False,
 ) -> tuple[str | None, str | None, str | None]:
   """Source, predecessor and canonical URL of a permanent-identity package."""
   if not manifest.get("package_id"):
     return None, None, None
   source_identity, canonical_source_url = await _resolve_source_identity(
-    client, source_url,
+    client, source_url, github_sign_in=github_sign_in,
   )
   predecessor_source_identity = None
   if manifest.get("previous_manifest_url"):
     predecessor_source_identity, _ = await _resolve_source_identity(
-      client, manifest["previous_manifest_url"],
+      client, manifest["previous_manifest_url"], github_sign_in=github_sign_in,
     )
   return source_identity, predecessor_source_identity, canonical_source_url
 
@@ -2374,6 +2411,7 @@ async def _fetch_install_candidate(
   raw_base: str | None,
   reviewed_capability_digest: str | None = None,
   db: Session | None = None,
+  github_sign_in: bool = False,
 ) -> InstallCandidate:
   """Fetch every install input of a package over HTTP, once."""
   async with pinned_client(timeout=_HTTP_TIMEOUT) as cli:
@@ -2383,6 +2421,7 @@ async def _fetch_install_candidate(
       manifest=manifest,
       raw_base=raw_base,
       db=db,
+      github_sign_in=github_sign_in,
     )
     _require_reviewed_capabilities(manifest, reviewed_capability_digest)
     source_identity, predecessor_source_identity, canonical_source_url = (
@@ -2390,9 +2429,10 @@ async def _fetch_install_candidate(
         cli,
         manifest,
         requested_manifest_source(manifest_url)[0] if manifest_url else raw_base,
+        github_sign_in=github_sign_in,
       )
     )
-    package = _PackageDownload(cli, raw_base)
+    package = _PackageDownload(cli, raw_base, github_sign_in=github_sign_in)
     entry_bytes = await package.read(manifest["entry"])
 
     icon_processed: bytes | None = None
@@ -2487,6 +2527,7 @@ async def prepare_package(
   *,
   reviewed_capability_digest: str | None = None,
   db: Session | None = None,
+  github_sign_in: bool = False,
 ) -> PreparedPackage:
   """The network half of a fresh install; run it holding no lock.
 
@@ -2495,6 +2536,11 @@ async def prepare_package(
   checks the preview uses, so a missing or invalid package, or one whose
   capabilities changed since review, is refused before any history is
   transferred, and the connection is released before the transfer.
+
+  ``github_sign_in`` reads GitHub, and clones from it, as the owner; pass it
+  only for a caller that may read the owner's repositories
+  (``deps.install_reads_signed_in``). Everyone else reads anonymously, so
+  the owner's private repositories answer them as missing.
   """
   if (manifest_url is None) == (manifest is None):
     raise HTTPException(
@@ -2505,6 +2551,7 @@ async def prepare_package(
     candidate = await _fetch_install_candidate(
       manifest_url=manifest_url, manifest=manifest, raw_base=raw_base,
       reviewed_capability_digest=reviewed_capability_digest, db=db,
+      github_sign_in=github_sign_in,
     )
     if db is not None:
       db.rollback()  # No connection is held while the caller waits for a lock.
@@ -2512,11 +2559,15 @@ async def prepare_package(
   if db is not None:
     previewed, *_ = await preview_manifest_capabilities(
       manifest_url=manifest_url, manifest=None, raw_base=None, db=db,
+      github_sign_in=github_sign_in,
     )
     db.rollback()
     _require_reviewed_capabilities(previewed, reviewed_capability_digest)
   try:
-    staged = await _stage(app_git.stage_clone, *repo_ref, git_transfer_root())
+    staged = await _stage(
+      functools.partial(app_git.stage_clone, github_sign_in=github_sign_in),
+      *repo_ref, git_transfer_root(),
+    )
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
     raise git_source_error(
       "Nothing was installed.",
@@ -2526,24 +2577,75 @@ async def prepare_package(
       retry_hint="Retry when its source is available.",
     ) from exc
   try:
-    await _require_sharer_pushed(manifest_url, repo_ref[1], staged.sha)
+    await _require_sharer_pushed(
+      manifest_url, repo_ref[1], staged.sha, github_sign_in=github_sign_in,
+    )
     return PreparedPackage(
-      await _staged_clone_candidate(manifest_url, staged, db=db), staged,
+      await _staged_clone_candidate(
+        manifest_url, staged, db=db, github_sign_in=github_sign_in,
+      ),
+      staged,
     )
   except BaseException:
     await asyncio.to_thread(discard_staged, staged)
     raise
 
 
-async def _require_sharer_pushed(manifest_url: str, ref: str, commit: str) -> None:
+async def shared_source(
+  manifest_url: str, source_identity: str | None = None, *, github_sign_in: bool,
+) -> private_shares.ReceivedRecord | None:
+  """The accepted private share an app source is, or None for any other source.
+
+  The received records answer first. With none for this source, GitHub's
+  description of the repository decides (``private_shares.shared_with_owner``):
+  an invitation accepted on github.com reaches no record until the Store
+  lists received apps, and an install from the app's address must not wait
+  for that. A share found this way gets its record. Only a source read
+  signed in can be a private share: one read anonymously is public.
+
+  Raises ``private_shares.PrivateShareStateError`` when the records are
+  unreadable and ``HTTPException`` when GitHub can't describe the
+  repository, so a caller refuses the source rather than skip the check.
+  """
+  records = await asyncio.to_thread(private_shares.list_received)
+  record = private_shares.received_for_source(manifest_url, source_identity, records)
+  if record is not None:
+    return record
+  root = parse_root_manifest(requested_manifest_source(manifest_url)[0])
+  if (
+    root is None or root.repository in _TRUSTED_CATALOG_REPOSITORY_IDS
+    or not github_sign_in or not github_auth.get_token()
+  ):
+    return None
+  async with pinned_client(timeout=_HTTP_TIMEOUT) as cli:
+    metadata = await _fetch_github_repository_metadata(
+      cli, root.owner, root.repo, github_sign_in=True,
+    )
+  share = private_shares.shared_with_owner(metadata, account=github_auth.read_state())
+  if share is None:
+    return None
+  return await asyncio.to_thread(private_shares.adopt_received, share)
+
+
+async def _require_sharer_pushed(
+  manifest_url: str, ref: str, commit: str, *, github_sign_in: bool,
+) -> None:
   """Install a privately shared app only at a head its sharer pushed.
 
   Everyone a share invites can write to its repository, so a head someone
-  else pushed is not the sharer's version (``private_shares``).
+  else pushed is not the sharer's version (``private_shares``). Whether the
+  source is a share is decided fail-closed (``shared_source``).
   """
-  shared = await asyncio.to_thread(
-    private_shares.received_for_source, manifest_url, None,
-  )
+  try:
+    shared = await shared_source(manifest_url, github_sign_in=github_sign_in)
+  except private_shares.PrivateShareStateError as exc:
+    raise HTTPException(409, detail={
+      "code": "private_share_state_invalid",
+      "message": (
+        "The saved private-sharing records are unreadable, so this app's "
+        "source could not be checked. Nothing was installed."
+      ),
+    }) from exc
   if shared is None:
     return
   try:
@@ -2577,6 +2679,7 @@ def _read_staged_manifest(staged: app_git.Staged) -> dict | None:
 
 async def _staged_package_identity(
   manifest: dict, manifest_url: str, source_url: str, db: Session | None,
+  *, github_sign_in: bool = False,
 ) -> dict[str, str | None]:
   """Check a staged manifest's address, then resolve a permanent identity.
 
@@ -2590,7 +2693,7 @@ async def _staged_package_identity(
     return {}
   async with pinned_client(timeout=_HTTP_TIMEOUT) as cli:
     source_identity, predecessor, canonical = await _resolve_package_identity(
-      cli, manifest, source_url,
+      cli, manifest, source_url, github_sign_in=github_sign_in,
     )
   return dict(
     source_identity=source_identity,
@@ -2617,6 +2720,7 @@ async def _read_staged_candidate(
 
 async def _staged_clone_candidate(
   manifest_url: str, staged: app_git.Staged, *, db: Session | None,
+  github_sign_in: bool = False,
 ) -> InstallCandidate:
   """Read a root Git package from its staged clone, binding its identity.
 
@@ -2632,12 +2736,13 @@ async def _staged_clone_candidate(
     candidate = await _read_staged_candidate(staged, source_url, {})
     identity = await _staged_package_identity(
       candidate.manifest, manifest_url, source_url, db,
+      github_sign_in=github_sign_in,
     )
     if not identity:
       return candidate
   else:
     identity = await _staged_package_identity(
-      manifest, manifest_url, source_url, db,
+      manifest, manifest_url, source_url, db, github_sign_in=github_sign_in,
     )
   return await _read_staged_candidate(staged, source_url, identity)
 
@@ -3766,6 +3871,7 @@ async def install_requested_app(
   reviewed_source_digest: str | None = None,
   update_app_id: int | None = None,
   reviewed_upstream_commit: str | None = None,
+  github_sign_in: bool = False,
 ) -> InstallResult:
   """One owner-reviewed Store install or update, the same for every caller.
 
@@ -3798,6 +3904,7 @@ async def install_requested_app(
       prepared = await prepare_package(
         manifest_url, manifest, raw_base,
         reviewed_capability_digest=reviewed_capability_digest, db=db,
+        github_sign_in=github_sign_in,
       )
     async with fs_locks.install_uninstall_lock():
       return await install_from_manifest(
