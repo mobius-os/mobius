@@ -29,8 +29,8 @@ test('confirming resolves the exact choice and permits another independent job',
   assert.equal(await next, null)
 })
 
-function mockCatalog(t, prefs = { hidden_ids: ['hidden'], recent_ids: ['claude-test'] }) {
-  const query = data => ({ data, isPending: false, isError: false })
+function mockCatalog(t, prefs = { hidden_ids: ['hidden'], recent_ids: ['claude-test'] }, { prefsReadFailed = false } = {}) {
+  const query = (data, isError = false) => ({ data, isPending: false, isError })
   t.mock.method(modelQueries.registry, 'useQuery', () => query({
     providers: {
       codex: [{ id: 'codex-test', label: 'Codex Test', effort_levels: ['low', 'high'] }, { id: 'hidden' }],
@@ -41,7 +41,7 @@ function mockCatalog(t, prefs = { hidden_ids: ['hidden'], recent_ids: ['claude-t
   }))
   t.mock.method(modelQueries.prefs, 'useQuery', () => query({
     selected_agent: { provider: 'codex', model: 'codex-test', effort: 'high' }, ...prefs,
-  }))
+  }, prefsReadFailed))
   t.mock.method(authQueries.provider.statuses, 'useQuery', () => query({
     codex: { configured: true }, claude: { configured: true }, mobius: { configured: true, available: false },
   }))
@@ -52,6 +52,7 @@ test('the update picker respects MRU, hidden models, availability and model effo
   const choices = []
   const hook = renderHook(() => UpdateAgentPicker({ onChoice: value => choices.push(value) }))
   let props = hook.result.current.props
+  assert.equal(props.showGroupHeadings, false, 'mixed recent models do not repeat provider headings')
   assert.equal(props.collapsible, true, 'the catalogue stays collapsed behind the latest agent')
   assert.equal(props.model, 'codex-test', 'the default is the saved chat agent, not the first catalogue row')
   assert.deepEqual(props.groups.flatMap(group => group.models.map(model => model.id)), ['claude-test', 'codex-test'])
@@ -65,8 +66,32 @@ test('the update picker respects MRU, hidden models, availability and model effo
   hook.unmount()
 })
 
+test('the update picker uses a model default without replacing explicit None or Max', t => {
+  const query = data => ({ data, isPending: false, isError: false })
+  t.mock.method(modelQueries.registry, 'useQuery', () => query({ providers: { mobius: [
+    { id: 'reflect', label: 'Reflect', effort_levels: ['none', 'low', 'high', 'max'], default_effort: 'low' },
+  ] } }))
+  let savedEffort
+  t.mock.method(modelQueries.prefs, 'useQuery', () => query({
+    selected_agent: { provider: 'mobius', model: 'reflect', effort: savedEffort },
+  }))
+  t.mock.method(authQueries.provider.statuses, 'useQuery', () => query({
+    mobius: { configured: true },
+  }))
+  for (const [saved, expected] of [[undefined, 'low'], ['none', 'none'], ['max', 'max']]) {
+    savedEffort = saved
+    const choices = []
+    const hook = renderHook(() => UpdateAgentPicker({ onChoice: choice => choices.push(choice) }))
+    assert.equal(hook.result.current.props.effort, expected)
+    hook.result.current.props.onConfirm()
+    assert.equal(choices[0].effort, expected)
+    hook.unmount()
+  }
+})
+
 test('an unavailable preference read cannot silently launch a different choice', t => {
-  mockCatalog(t, { unavailable: true, hidden_ids: [], recent_ids: [] })
+  // The latest read failed: React Query keeps the last-known preferences beside the error.
+  mockCatalog(t, undefined, { prefsReadFailed: true })
   const hook = renderHook(() => UpdateAgentPicker({ onChoice: () => {} }))
   assert.equal(hook.result.current.props.confirmDisabled, true)
   assert.match(hook.result.current.props.notice, /Could not load/)

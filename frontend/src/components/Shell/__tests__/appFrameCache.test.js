@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   BASE_APP_CACHE_MAX,
   HIGH_MEMORY_APP_CACHE_MAX,
+  LOW_MEMORY_APP_CACHE_MAX,
   appFrameCacheMaxForDeviceMemory,
   deriveRenderedAppIds,
 } from '../appFrameCache.js'
@@ -11,10 +12,20 @@ import * as paneModel from '../paneModel.js'
 import * as tabModel from '../tabModel.js'
 import { deriveContentVisibility } from '../workspaceView.js'
 
-test('unknown and lower-memory devices keep the established six-frame budget', () => {
+test('unknown devices and those reporting 4 GB keep the established six-frame budget', () => {
   assert.equal(appFrameCacheMaxForDeviceMemory(undefined), BASE_APP_CACHE_MAX)
+  assert.equal(appFrameCacheMaxForDeviceMemory(Number.NaN), BASE_APP_CACHE_MAX)
   assert.equal(appFrameCacheMaxForDeviceMemory(4), BASE_APP_CACHE_MAX)
   assert.equal(BASE_APP_CACHE_MAX, 6)
+})
+
+test('devices reporting under 4 GB keep fewer hidden frames by memory tier', () => {
+  // deviceMemory rounds down to a power of two: 2 means under 4 GB.
+  for (const reported of [0.25, 0.5, 1, 2]) {
+    assert.equal(appFrameCacheMaxForDeviceMemory(reported), LOW_MEMORY_APP_CACHE_MAX)
+  }
+  assert.equal(LOW_MEMORY_APP_CACHE_MAX, 4)
+  assert.ok(LOW_MEMORY_APP_CACHE_MAX < BASE_APP_CACHE_MAX)
 })
 
 test('the highest reported memory tier retains a larger warm working set', () => {

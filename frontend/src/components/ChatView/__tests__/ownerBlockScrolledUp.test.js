@@ -38,7 +38,7 @@ const skip = found ? false : 'Chromium not found; set CHROME_BIN to run the moun
 before(async () => {
   if (skip) return
   viteCache = await mkdtemp(join(tmpdir(), 'owner-block-scrolled-up-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
+  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'), configLoader: 'runner',
     server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
   http = createHttpServer(async (req, res) => {
     if (req.url.startsWith('/shell/')) {

@@ -1,7 +1,7 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { MemoBlock, MathBlock } from './blocks.jsx'
 import InlineContent from './InlineContent.jsx'
-import { inlineTokens, tokenize } from './markdownParser.js'
+import { createAppendTokenizer, inlineTokens } from './markdownParser.js'
 import { groupMarkdownImages } from './imageGallery.js'
 import ImageGallery from './ImageGallery.jsx'
 import AppLinkCard from './AppLinkCard.jsx'
@@ -47,13 +47,15 @@ export function StandardMarkdown({
   allowAppBlocks = false,
   math = true,
 }) {
-  // Cursor and liveness changes reuse the already-tokenized content.
+  // Cursor and liveness changes reuse the already-tokenized content, and a
+  // streamed answer's growing text re-lexes only its unfinished tail.
+  const [tokenizeAppended] = useState(createAppendTokenizer)
   const tokens = useMemo(() => {
     const blocks = markdownRange
       ? markdownRangeTokens(markdownRange)
-      : tokenize(text, { writtenByOwner, literalTags, math })
+      : tokenizeAppended(text, { writtenByOwner, literalTags, math })
     return groupMarkdownImages(writtenByOwner ? ownerBlankLineBlocks(blocks) : blocks)
-  }, [text, markdownRange, writtenByOwner, literalTags, math])
+  }, [text, markdownRange, writtenByOwner, literalTags, math, tokenizeAppended])
   const fraction = Number(renderFraction)
   const visibleTokens = Number.isFinite(fraction) && fraction > 0 && fraction < 1
     ? tokens.slice(0, Math.max(1, Math.ceil(tokens.length * fraction)))

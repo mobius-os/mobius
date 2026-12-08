@@ -9,8 +9,9 @@ the runner's own mode-0600 config file.
 Runner processes deliberately outlive a backend restart.  Their durable
 profile record is the lifecycle owner: every ``_RECONCILE_SECONDS`` the
 supervisor relaunches any ``active`` profile whose runner it neither owns nor
-finds alive, while a runner that exits on its own is recorded as ``ended``
-(exit 0) or ``error`` and is never restarted.
+finds alive, including one killed by a signal.  A runner that exits on its own
+is recorded as ``ended`` (exit 0) or ``error`` and is not restarted until the
+owner reconnects it.
 """
 
 from __future__ import annotations
@@ -56,6 +57,11 @@ _COMMAND_RE = re.compile(
 )
 _lock = threading.RLock()
 _owned_processes: dict[str, subprocess.Popen] = {}
+# Signal-killed runners relaunch after a doubling delay (count, not-before on
+# the monotonic clock), so a runner killed at every start cannot spin.
+_KILL_BACKOFF_MAX_SECONDS = 300
+_KILL_BACKOFF_RESET_SECONDS = 1800
+_kill_backoff: dict[str, tuple[int, float, float]] = {}
 
 
 class OutboundConnectError(RuntimeError):
@@ -137,6 +143,11 @@ def _download_runner(base_url: str) -> bytes:
     raise OutboundConnectError(
       "Couldn’t reach the other person’s Möbius.",
     ) from exc
+  return validated_runner_source(source)
+
+
+def validated_runner_source(source: bytes) -> bytes:
+  """The bytes, if they are a plausibly sized Connect runner script."""
   if len(source) > _MAX_RUNNER_BYTES:
     raise OutboundConnectError("That Connect runner is unexpectedly large.")
   if not source.startswith(b"#!/usr/bin/env python3") or b"Mobius Connect runner" not in source[:4096]:
@@ -229,6 +240,43 @@ async def set_agent_access(profile_id: str, enabled: bool) -> dict:
   return await asyncio.to_thread(_set_agent_access, profile_id, enabled)
 
 
+def _reconnect_profile(profile_id: str) -> dict:
+  """Restart a stopped connection with its saved pairing, as the owner granted it."""
+  with _lock:
+    meta = _read_json(_meta_path(profile_id))
+    if meta is None:
+      raise LookupError(profile_id)
+    if meta.get("status") not in {"ended", "error", "active"}:
+      raise OutboundConnectError("This access can’t be reconnected. Remove it and grant access again.")
+    owned = _owned_processes.get(profile_id)
+    if meta.get("status") == "active" and (
+      (owned is not None and owned.poll() is None) or _process_alive(profile_id)
+    ):
+      # Already connected: a repeated request must not interrupt live access.
+      return _public_profile(meta)
+    conns = connect_runner._connections(_read_json(_runner_config_path(profile_id)) or {})
+    if len(conns) != 1 or not conns[0].get("token"):
+      raise OutboundConnectError(
+        "This access no longer has its saved sign-in. Remove it and grant access again.",
+      )
+    _stop_process_tree(profile_id)
+    _owned_processes.pop(profile_id, None)
+    _kill_backoff.pop(profile_id, None)
+    meta["status"] = "active"
+    _atomic_json(_meta_path(profile_id), meta)
+    try:
+      _launch(profile_id)
+    except (OSError, OutboundConnectError) as exc:
+      meta["status"] = "error"
+      _atomic_json(_meta_path(profile_id), meta)
+      raise OutboundConnectError("The Connect runner could not be started.") from exc
+    return _public_profile(meta)
+
+
+async def reconnect_profile(profile_id: str) -> dict:
+  return await asyncio.to_thread(_reconnect_profile, profile_id)
+
+
 def _saved_profiles() -> list[tuple[str, dict]]:
   profiles = []
   for path in sorted(_profiles_dir().glob("o_*/profile.json")):
@@ -244,8 +292,20 @@ def _needs_relaunch(profile_id: str, meta: dict) -> bool:
   return (
     meta.get("status") == "active"
     and profile_id not in _owned_processes
+    and time.monotonic() >= _kill_backoff.get(profile_id, (0, 0.0, 0.0))[1]
     and not _process_alive(profile_id)
   )
+
+
+def _record_kill(profile_id: str) -> float:
+  """Delay this killed runner's relaunch; a kill long after the last resets."""
+  now = time.monotonic()
+  count, _not_before, last = _kill_backoff.get(profile_id, (0, 0.0, 0.0))
+  if now - last > _KILL_BACKOFF_RESET_SECONDS:
+    count = 0
+  delay = min(_RECONCILE_SECONDS * 2 ** count, _KILL_BACKOFF_MAX_SECONDS)
+  _kill_backoff[profile_id] = (count + 1, now + delay, now)
+  return delay
 
 
 def _download_relaunch_runners() -> dict[str, bytes]:
@@ -395,8 +455,27 @@ def _discard(profile_id: str) -> None:
 
 def _create_profile(label: str, command: str, agent: bool = False) -> dict:
   base_url, code = parse_pairing_command(command)
-  source = _download_runner(base_url)
-  profile_id = "o_" + secrets.token_hex(8)
+  return _create_paired_profile(label, base_url, code, agent)
+
+
+def new_profile_id() -> str:
+  return "o_" + secrets.token_hex(8)
+
+
+def _create_paired_profile(
+  label: str, base_url: str, code: str, agent: bool = False, *,
+  source: bytes | None = None, profile_id: str | None = None,
+) -> dict:
+  """Pair a new runner with ``base_url`` using its one-time ``code``.
+
+  A caller that fetched the runner through its own transport passes
+  ``source``; one that must recognise this profile after a crash passes the
+  ``profile_id`` it recorded first.
+  """
+  source = validated_runner_source(source) if source is not None else _download_runner(base_url)
+  profile_id = profile_id or new_profile_id()
+  if not _ID_RE.fullmatch(profile_id) or _profile_dir(profile_id).exists():
+    raise OutboundConnectError("That access profile already exists.")
   meta = {
     "id": profile_id,
     "label": label,
@@ -436,6 +515,58 @@ def _create_profile(label: str, command: str, agent: bool = False) -> dict:
 
 async def create_profile(label: str, command: str, agent: bool = False) -> dict:
   return await asyncio.to_thread(_create_profile, label, command, agent)
+
+
+async def create_paired_profile(
+  label: str, base_url: str, code: str, agent: bool = False, *,
+  source: bytes | None = None, profile_id: str | None = None,
+) -> dict:
+  return await asyncio.to_thread(
+    lambda: _create_paired_profile(
+      label, base_url, code, agent, source=source, profile_id=profile_id,
+    ),
+  )
+
+
+def _complete_interrupted_pairing(profile_id: str) -> bool:
+  """Finish a profile whose runner paired before this process could record it.
+
+  The runner saves its sign-in only after the other Möbius accepted the code,
+  so a saved sign-in for the recorded address proves pairing happened. The
+  profile becomes ``active`` and supervision relaunches its runner.
+  """
+  if not _ID_RE.fullmatch(str(profile_id or "")):
+    return False
+  with _lock:
+    meta = _read_json(_meta_path(profile_id))
+    if not meta or meta.get("status") not in {"connecting", "active"}:
+      return False
+    if meta.get("status") == "active":
+      return True
+    conns = connect_runner._connections(_read_json(_runner_config_path(profile_id)) or {})
+    if len(conns) != 1 or not conns[0].get("token") or not conns[0].get("host_id"):
+      return False
+    try:
+      saved_base = connect_runner._validated_base_url(str(conns[0].get("url") or ""))
+    except ValueError:
+      return False
+    if saved_base != meta.get("base_url"):
+      return False
+    meta["status"] = "active"
+    _atomic_json(_meta_path(profile_id), meta)
+    return True
+
+
+async def complete_interrupted_pairing(profile_id: str) -> bool:
+  return await asyncio.to_thread(_complete_interrupted_pairing, profile_id)
+
+
+def profile_status(profile_id: str) -> str | None:
+  """A saved profile's recorded status, or None when there is no such profile."""
+  if not _ID_RE.fullmatch(str(profile_id or "")):
+    return None
+  meta = _read_json(_meta_path(profile_id))
+  return str(meta.get("status")) if meta else None
 
 
 def _process_identity(pid: int) -> tuple[int, int] | None:
@@ -629,6 +760,16 @@ def _reconcile_once() -> None:
         )
         if runner_uninstalled:
           meta["status"] = "revoked"
+        elif result < 0 and meta.get("status") == "active":
+          # Killed by a signal (an OOM kill, a process-group sweep during a
+          # restart) rather than exiting on its own: the access is still
+          # granted, so the next pass relaunches it like any orphaned runner.
+          delay = _record_kill(profile_id)
+          log.warning(
+            "outbound Connect %s runner was killed by signal %d; relaunching in %ds",
+            profile_id, -result, delay,
+          )
+          continue
         else:
           meta["status"] = "ended" if result == 0 else "error"
         _atomic_json(_meta_path(profile_id), meta)

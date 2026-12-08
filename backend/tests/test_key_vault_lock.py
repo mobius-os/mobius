@@ -261,3 +261,99 @@ def test_an_app_secret_erased_and_saved_again_does_not_inherit_the_old_unlock(va
   vault.save_owned(7, install, "token", NEWER)
   listed = next(k for k in vault.list_keys() if k["name"] == "app7-token")
   assert listed["locked"] and listed["unlocked_until"] is None
+
+
+# -- the quantum-resistant (hybrid X25519 + ML-KEM-768) lock -------------------
+
+
+def _locked_parts(vault, name="echo"):
+  return [part for part in json.loads(vault.store_path.read_bytes())["keys"][name]["parts"] if part.get("locked")]
+
+
+def _make_lock_x25519_only(tmp_path, password=PASSWORD):
+  """Rewrite lock.json as a lock made before the hybrid one, then restart."""
+  from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+  path = tmp_path / "vault" / "lock.json"
+  private = X25519PrivateKey.generate()
+  kdf = {**kv.LOCK_KDF, "salt": base64.b64encode(b"s" * 16).decode()}
+  nonce = b"n" * 12
+  wrapped = kv.KeyLock._kek(password, kdf).encrypt(nonce, private.private_bytes_raw(), kv.LOCK_INFO)
+  path.write_text(json.dumps({
+    "version": 1, "kdf": kdf, "public": base64.b64encode(private.public_key().public_bytes_raw()).decode(),
+    "nonce": base64.b64encode(nonce).decode(), "wrapped": base64.b64encode(wrapped).decode()}))
+  return kv.Vault(tmp_path / "vault")
+
+
+def test_a_new_lock_is_hybrid_and_seals_need_its_ml_kem_half(tmp_path, vault):
+  stored = json.loads(vault.lock.path.read_bytes())
+  assert stored["version"] == 2 and stored["mlkem_public"]
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  [part] = _locked_parts(vault)
+  assert part["kem"]
+  vault.unlock_key("echo", PASSWORD, actor="owner")
+  assert use(vault, OWNER) == DUMMY
+  # Stripping the ML-KEM ciphertext does not fall back to X25519 alone.
+  private = vault.lock.private_for(PASSWORD)
+  stripped = {k: v for k, v in part.items() if k != "kem"}
+  with pytest.raises(kv.VaultError):
+    kv.KeyLock.open(private, stripped, b"echo")
+
+
+def test_an_x25519_only_lock_still_opens_and_becomes_hybrid_with_its_password(tmp_path, vault):
+  vault = _make_lock_x25519_only(tmp_path)
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  [old] = _locked_parts(vault)
+  assert "kem" not in old
+
+  with pytest.raises(kv.VaultError):
+    vault.unlock_key("echo", "not the password at all", actor="owner")
+  assert "mlkem_public" not in json.loads(vault.lock.path.read_bytes())
+
+  vault.unlock_key("echo", PASSWORD, actor="owner")
+  assert use(vault, OWNER) == DUMMY
+  stored = json.loads(vault.lock.path.read_bytes())
+  assert stored["version"] == 2 and stored["mlkem_public"]
+  [new] = _locked_parts(vault)
+  assert new["kem"] and new["nonce"] != old["nonce"]
+
+  restarted = kv.Vault(tmp_path / "vault")
+  with pytest.raises(kv.KeyLocked):
+    use(restarted, OWNER)
+  restarted.unlock_key("echo", PASSWORD, actor="owner")
+  assert use(restarted, OWNER) == DUMMY
+
+
+def test_entering_the_password_reseals_every_old_locked_key_without_unlocking_it(tmp_path, vault):
+  vault = _make_lock_x25519_only(tmp_path)
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  vault.put_key("other", {"parts": [{"name": "id", "secret": False, "value": "client-1"},
+                                    {"name": "secret", "value": NEWER}],
+                          "inject": {"type": "basic", "username": "id", "password": "secret"},
+                          "grants": {"apps": [], "agents": True, "sites": [SITE]}}, actor="owner")
+  vault.put_key("other", {"locked": True}, actor="owner")
+  revision = json.loads(vault.store_path.read_bytes())["keys"]["other"]["revision"]
+
+  vault.check_password(PASSWORD, actor="owner", purpose="opened Settings › Keys")
+
+  assert all(part["kem"] for name in ("echo", "other") for part in _locked_parts(vault, name))
+  assert json.loads(vault.store_path.read_bytes())["keys"]["other"]["revision"] == revision
+  with pytest.raises(kv.KeyLocked):
+    use(vault, OWNER)
+  vault.unlock_key("other", PASSWORD, actor="owner")
+  assert vault.authorize("other", OWNER, "GET", "echo.example.com", "/anything/x").values["secret"] == NEWER
+  audit = vault.audit_path.read_text()
+  assert audit.count('"resealed"') == 2
+
+
+def test_changing_the_password_of_an_old_lock_keeps_its_keys_openable(tmp_path, vault):
+  vault = _make_lock_x25519_only(tmp_path)
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  vault.set_lock_password({"password": "a brand new password", "current_password": PASSWORD}, actor="owner")
+  [part] = _locked_parts(vault)
+  assert part["kem"]
+  restarted = kv.Vault(tmp_path / "vault")
+  with pytest.raises(kv.VaultError):
+    restarted.unlock_key("echo", PASSWORD, actor="owner")
+  restarted.unlock_key("echo", "a brand new password", actor="owner")
+  assert use(restarted, OWNER) == DUMMY
