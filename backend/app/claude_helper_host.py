@@ -42,6 +42,7 @@ from app import helper_hosts
 from app.helper_hosts import Host, HostKey, TurnEnvFile
 from app.memory_observability import cgroup_oom_kill_count, process_was_oom_killed
 from app.runtime_types import prompt_not_sent_result
+from app.silent_chat_note import split_notes
 from app.usage_metrics import normalize_claude_helper_usage
 
 log = logging.getLogger(__name__)
@@ -194,7 +195,8 @@ class HelperReport:
       self._place_hook_handback()
     if later_work:
       self.closing = False
-    if text.strip() and not self.closing:
+    # Text that is only a chat-note block is no report: keep the last real one.
+    if split_notes(text, final=True).visible.strip() and not self.closing:
       self.candidate, self.candidate_is_handback = text, False
     for block in tool_uses:
       if block.name == HANDBACK_TOOL:

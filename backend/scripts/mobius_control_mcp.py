@@ -64,7 +64,6 @@ READ_AGENT_MESSAGE_TOOL = "read_agent_message"
 CLAIM_AGENT_WORK_TOOL = "claim_agent_work"
 FINISH_AGENT_WORK_TOOL = "finish_agent_work"
 READ_WORK_CLAIM_TOOL = "read_work_claim"
-CHECKPOINT_CHAT_TOOL = "checkpoint_chat"
 NOTIFY_OWNER_TOOL = "notify_owner"
 OPEN_ITEM_TOOL = "open_item"
 OWNER_INPUT_TOOL = "owner_input"
@@ -1328,17 +1327,6 @@ def _call_list_agents(arguments: dict[str, Any]) -> dict:
   return {"helpers": [_helper_view(row) for row in _helper_rows()]}
 
 
-def _call_checkpoint_chat(arguments: dict[str, Any]) -> str:
-  if not arguments or not set(arguments).issubset({"title", "chat_summary", "digest_entry"}):
-    raise ValueError(
-      "checkpoint_chat takes one or more of title, chat_summary, digest_entry"
-    )
-  if not all(isinstance(value, str) for value in arguments.values()):
-    raise ValueError("checkpoint_chat fields must be strings")
-  _agent_api_call("POST", "/api/chat/continuity/checkpoints", arguments)
-  return "Saved."
-
-
 def _chat_id() -> str:
   chat_id = os.environ.get("CHAT_ID") or ""
   if not chat_id:
@@ -1627,38 +1615,6 @@ _WORK_REPORT_SCHEMA = {
 
 
 _TOOL_DEFINITIONS = {
-  CHECKPOINT_CHAT_TOOL: {
-    "name": CHECKPOINT_CHAT_TOOL,
-    "description": (
-      "Save this chat's continuity note. Every field is optional: title "
-      "sets the Chat name (a name the owner chose always wins), chat_summary replaces "
-      "the Chat summary, and digest_entry appends one entry to the Full digest. "
-      "Write the chat_summary as two short, connected paragraphs: whole-chat purpose "
-      "and important earlier outcomes, then the recent phase and open work in "
-      "that context, not just the last turn. Abstract older detail without "
-      "losing unresolved threads. Digest entries are a brief handoff in plain, "
-      "complete sentences: decisions, verified outcomes, corrections and open "
-      "work a successor needs, not an execution diary. Leave out commands, test "
-      "counts, log locations, hashes, paths and run or helper ids unless a later "
-      "step needs that exact identifier. Default to one concise changes-only "
-      "digest entry per substantive turn; save earlier before handoffs, "
-      "owner-input cards, restarts, or risky/long work that needs a recovery "
-      "checkpoint. Omit unchanged title and chat_summary; do not repeat saved facts "
-      "or raw tool output. Omitted fields stay unchanged. If a save fails, read "
-      "the note before retrying so an entry is not added twice."
-    ),
-    "inputSchema": {
-      "type": "object", "additionalProperties": False,
-      "properties": {
-        "title": {"type": "string", "maxLength": 200,
-                  "description": "Chat name. Replace only when the main topic changes; owner naming wins."},
-        "chat_summary": {"type": "string",
-                         "description": "Chat summary. Replace both short paragraphs coherently: whole-chat context, then connected recent phase."},
-        "digest_entry": {"type": "string",
-                         "description": "Full digest entry. Append what changed as a brief plain-prose handoff; omit routine steps, counts, logs and identifiers a later step does not need."},
-      },
-    },
-  },
   SPAWN_AGENT_TOOL: {
     "name": SPAWN_AGENT_TOOL,
     "description": (
@@ -2288,7 +2244,7 @@ _TOOL_DEFINITIONS = {
         "next_action": {"type": "string", "description": "Next step for unfinished work. Do not combine with complete."},
         "complete": {
           "type": "boolean", "enum": [True],
-          "description": "Set true after verifying the whole outcome. No separate success summary. Keep useful verification evidence in task results or the chat checkpoint; communicate the outcome and any consequential caveats in your normal final reply. Do not combine with next_action; final task edits may share this call.",
+          "description": "Set true after verifying the whole outcome. No separate success summary. Keep useful verification evidence in task results or the chat note; communicate the outcome and any consequential caveats in your normal final reply. Do not combine with next_action; final task edits may share this call.",
         },
         "cannot_complete": {
           "type": "object", "additionalProperties": False,
@@ -2616,7 +2572,6 @@ _TOOL_HANDLERS = {
   CLAIM_AGENT_WORK_TOOL: _call_claim_agent_work,
   FINISH_AGENT_WORK_TOOL: _call_finish_agent_work,
   READ_WORK_CLAIM_TOOL: _call_read_work_claim,
-  CHECKPOINT_CHAT_TOOL: _call_checkpoint_chat,
   NOTIFY_OWNER_TOOL: _call_notify_owner,
   OPEN_PAGE_TOOL: _call_open_page,
   APP_SCREENSHOT_TOOL: _call_app_screenshot,

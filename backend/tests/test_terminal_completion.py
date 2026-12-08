@@ -490,6 +490,31 @@ def test_empty_provider_result_persists_retryable_failure(monkeypatch, queued):
     assert state["running"] is False
 
 
+def test_a_reply_that_is_only_a_chat_note_block_is_not_a_lost_reply(monkeypatch):
+  """The block is hidden from the transcript, but the agent did answer: the
+  turn completes quietly instead of ending "without a response"."""
+  from app.silent_chat_note import END, START
+  cid = "t1-note-only"
+  run_token = f"rt-{cid}"
+  _seed_owner_and_creds()
+  _seed_chat(cid, messages=[{"role": "user", "content": "hi", "ts": 1}],
+             running="running")
+  _seed_run(run_token, cid)
+  _patch_claude_runner(monkeypatch, text=f'{START}\n{{"digest_entry": "Noted."}}\n{END}\n')
+
+  chat_mod.mark_starting(cid)
+  gen = chat_mod.current_run_generation(cid)
+  _run_real_chat(cid, run_token=run_token, run_gen=gen)
+  _drain_actor()
+
+  state = _load(cid)
+  assert not [
+    block for message in state["messages"] if message.get("role") == "assistant"
+    for block in message.get("blocks", []) if block.get("type") == "error"
+  ]
+  assert _run_outcomes(cid)[run_token] == "completed"
+
+
 # -- 2. terminal write failure LEAVES the marker (+ reconcile repairs) ---
 def test_terminal_finalize_failure_leaves_marker_then_reconcile_repairs(
   monkeypatch

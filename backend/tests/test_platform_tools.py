@@ -20,34 +20,27 @@ def test_goal_copy_guidance_separates_owner_text_from_verification_evidence():
   assert 'plain-language outcome shown to the owner' in objective['description']
   assert 'verification criteria in tasks' in objective['description']
   assert 'Set true after verifying the whole outcome' in complete['description']
-  assert 'evidence in task results or the chat checkpoint' in complete['description']
+  assert 'evidence in task results or the chat note' in complete['description']
   assert 'No separate success summary' in complete['description']
   assert complete['type'] == 'boolean'
   assert complete['enum'] == [True]
   assert 'maxLength' not in complete
 
 
-def test_checkpoint_guidance_names_the_layers_and_leaves_them_uncapped():
+def test_no_agent_is_offered_a_chat_note_tool(monkeypatch):
+  """The note is saved only as a block in reply text (app.silent_chat_note),
+  so no authority level lists, configures or dispatches a tool for it."""
   control = _control_module()
-  definition = control._TOOL_DEFINITIONS["checkpoint_chat"]
-  description = definition["description"]
-  properties = definition["inputSchema"]["properties"]
-
-  assert "chat_summary replaces the Chat summary" in description
-  assert "digest_entry appends one entry to the Full digest" in description
-  assert "two short, connected paragraphs" in description
-  assert "important earlier outcomes" in description
-  assert "recent phase and open work" in description
-  assert "not an execution diary" in description
-  assert set(properties) == {"title", "chat_summary", "digest_entry"}
-  # Length is guided by the instructions, not enforced by a cap.
-  assert "maxLength" not in properties["chat_summary"]
-  assert "maxLength" not in properties["digest_entry"]
-  assert properties["chat_summary"]["description"].startswith("Chat summary.")
-  assert properties["digest_entry"]["description"].startswith("Full digest entry.")
-  # A save written for the old plain field names is refused, not misfiled.
-  with pytest.raises(ValueError, match="chat_summary, digest_entry"):
-    control._call_checkpoint_chat({"summary": "Facts written for the old meaning."})
+  assert "checkpoint_chat" not in control._TOOL_DEFINITIONS
+  assert "checkpoint_chat" not in control._TOOL_HANDLERS
+  for names in (
+    platform_tools.CONTROL_TOOL_NAMES, platform_tools.OWNER_CONTROL_TOOL_NAMES,
+    platform_tools.DELEGATED_CONTROL_TOOL_NAMES,
+  ):
+    assert "checkpoint_chat" not in names
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run")
+  result = control._call_tool_as_caller("checkpoint_chat", {"digest_entry": "x"})
+  assert result["isError"] is True
 
 
 def test_notify_owner_leaves_owner_input_cards_to_their_own_notification():
@@ -81,7 +74,7 @@ def test_helpers_are_builtin_without_subagents_app(monkeypatch, top_level, coord
   assert tuple(configured) == names == tuple(tool["name"] for tool in listed)
   assert set(platform_tools.HELPER_TOOL_NAMES) <= set(names)
   assert "Delegate to helper agents with spawn_agent" in control._initialize_result({})["instructions"]
-  assert "checkpoint_chat" in names and "claim_agent_work" in names
+  assert "claim_agent_work" in names and "checkpoint_chat" not in names
   assert ("list_agent_peers" in names) is (not top_level or coordination)
 
 
