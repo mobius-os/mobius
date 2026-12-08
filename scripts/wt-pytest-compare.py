@@ -3,25 +3,30 @@
 
 Runs the given pytest arguments on this checkout through ``scripts/wt-pytest.sh``
 (same admission, database and scratch isolation), then reruns only the tests
-that failed or errored on a temporary detached worktree of ``--base`` through
-the same runner, and sorts every failure into:
+that failed or errored (by node id; other pytest options are not repeated) on
+a temporary detached worktree of ``--base`` through the same runner, and sorts
+every failure into:
 
   newly broken    passes at the base revision
   already broken  fails or errors at the base revision too
   skipped         skipped or xfailed at the base revision
-  never ran       absent at the base, not collected, or the base run was refused
+  never ran       absent at the base, not collected, or the base run was
+                  refused or ended without a pytest result
 
 with the environment both runs used. The base worktree lives under /tmp, is
 created only when the free space covers its checkout plus a reserve, and is
-removed afterwards, including on failure or interruption.
+removed afterwards, including on failure or interruption; an interrupted run
+stops the runner's whole process group first, so its own cleanup runs too.
 
   scripts/wt-pytest-compare.py --base upstream -- backend/tests/test_foo.py -q
   scripts/wt-pytest-compare.py --base HEAD~3 --json out.json -- tests/test_bar.py
 
 Exit status: 0 when nothing failed or every failure is already broken at the
 base; 1 when any failure is newly broken, skipped or never ran at the base; 75
-when the runner's admission or the space check refused a run (not now: retry
-later or run fewer files); 2 on a usage or setup error.
+when the runner's admission or the space check refused a run, on either side
+(not now: retry later or run fewer files; a refused base run still prints the
+partial report); 2 on a usage or setup error, including a run on this checkout
+that ended without a pytest result.
 """
 from __future__ import annotations
 
@@ -46,6 +51,8 @@ BROKEN = ("failed", "error", "collection_error")
 LOCK_FILES = ("backend/requirements.lock", "frontend/package-lock.json")
 
 EXIT_CLEAR, EXIT_REGRESSION, EXIT_ERROR, EXIT_REFUSED = 0, 1, 2, 75
+# How long an interrupted runner gets to run its own cleanup before SIGKILL.
+STOP_GRACE_SECONDS = 30
 
 
 class Refused(Exception):
@@ -80,16 +87,40 @@ def run_suite(checkout: Path, args: list[str], scratch: Path, label: str,
     only_file.write_text(json.dumps(sorted(only)), encoding="utf-8")
     env["MOBIUS_TEST_ONLY_NODEIDS_FILE"] = str(only_file)
   with log_file.open("w", encoding="utf-8") as log:
-    code = subprocess.run([str(runner_path()), *args], cwd=checkout, env=env,
-                          stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+    # Its own session, so an interruption can stop pytest and its workers
+    # together; the runner's EXIT trap only runs once its foreground pytest ends.
+    proc = subprocess.Popen([str(runner_path()), *args], cwd=checkout, env=env,
+                            stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    try:
+      code = proc.wait()
+    except BaseException:
+      stop_process_group(proc)
+      raise
   text = log_file.read_text(encoding="utf-8", errors="replace")
+  # The plugin writes this file whenever pytest finishes its session.
+  reached = outcomes_file.exists()
   recorded = {"outcomes": {}, "collected_files": []}
-  if outcomes_file.exists():
+  if reached:
     recorded = json.loads(outcomes_file.read_text(encoding="utf-8"))
-  return {"exit_code": code, **recorded,
+  return {"exit_code": code, "reached_pytest": reached, **recorded,
           "runner_notes": [line for line in text.splitlines()
                            if line.startswith("wt-pytest:")],
           "log_tail": text.splitlines()[-15:]}
+
+
+def stop_process_group(proc: subprocess.Popen) -> None:
+  """SIGTERM the runner's process group, then SIGKILL it after a grace period."""
+  for sig, timeout in ((signal.SIGTERM, STOP_GRACE_SECONDS), (signal.SIGKILL, None)):
+    try:
+      os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+      return
+    try:
+      proc.wait(timeout=timeout)
+      return
+    except subprocess.TimeoutExpired:
+      continue
 
 
 def checkout_bytes(repo: Path, rev: str) -> int:
@@ -124,7 +155,7 @@ def remove_base_worktree(repo: Path, target: Path) -> None:
   _git(repo, "worktree", "remove", "--force", str(target), check=False)
   if target.exists():
     shutil.rmtree(target, ignore_errors=True)
-  _git(repo, "worktree", "prune", check=False)
+    _git(repo, "worktree", "prune", check=False)
 
 
 def classify(failing: dict[str, str], base: dict | None,
@@ -184,6 +215,10 @@ def compare(repo: Path, base_rev: str, args: list[str]) -> dict:
     report["head"].update(exit_code=head["exit_code"], runner_notes=head["runner_notes"])
     if head["exit_code"] == EXIT_REFUSED:
       raise Refused("the runner refused the run on this checkout (exit 75)")
+    if not head["reached_pytest"]:
+      raise RuntimeError(
+        f"the run on this checkout ended without a pytest result (exit "
+        f"{head['exit_code']}); last lines:\n" + "\n".join(head["log_tail"]))
     failing = {k: v for k, v in head["outcomes"].items() if v in BROKEN}
     if not failing:
       report["groups"] = classify({}, None, set(), None)
@@ -208,8 +243,8 @@ def compare(repo: Path, base_rev: str, args: list[str]) -> dict:
       report["base"].update(exit_code=base["exit_code"], runner_notes=base["runner_notes"])
       if base["exit_code"] == EXIT_REFUSED:
         base_reason = "base run refused by admission (exit 75)"
-      elif not base["outcomes"] and base["exit_code"] not in (0, 1, 5):
-        base_reason = f"base run failed before running tests (exit {base['exit_code']})"
+      elif not base["reached_pytest"]:
+        base_reason = f"base run ended without a pytest result (exit {base['exit_code']})"
         report["base"]["log_tail"] = base["log_tail"]
     report["groups"] = classify(failing, base, absent, base_reason)
     return report
@@ -247,11 +282,19 @@ def render(report: dict) -> str:
 
 def exit_status(report: dict) -> int:
   groups = report["groups"]
+  if report["base"].get("exit_code") == EXIT_REFUSED:
+    return EXIT_REFUSED
   if groups["newly_broken"] or groups["skipped"] or groups["never_ran"]:
     return EXIT_REGRESSION
   if not groups["already_broken"] and report["head"].get("exit_code") not in (0, 5):
     return EXIT_ERROR  # the head run failed without a test failing
   return EXIT_CLEAR
+
+
+def exit_on_signals() -> None:
+  """Turn SIGTERM/SIGHUP into SystemExit so every cleanup still runs."""
+  for sig in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(sig, lambda signum, _frame: sys.exit(128 + signum))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -263,9 +306,7 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("pytest_args", nargs=argparse.REMAINDER)
   args = parser.parse_args(argv)
   pytest_args = args.pytest_args[1:] if args.pytest_args[:1] == ["--"] else args.pytest_args
-  # Turn SIGTERM/SIGHUP into SystemExit so the worktree cleanup still runs.
-  for sig in (signal.SIGTERM, signal.SIGHUP):
-    signal.signal(sig, lambda signum, _frame: sys.exit(128 + signum))
+  exit_on_signals()
   try:
     repo = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel"))
     report = compare(repo, args.base, pytest_args)
