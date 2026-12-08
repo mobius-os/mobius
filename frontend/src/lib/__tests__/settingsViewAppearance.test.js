@@ -59,8 +59,8 @@ test('version details distinguish served Möbius from its container identity', (
   assert.match(updates, /platformVersionIdentity\(versionPlatform, version\)/)
   assert.match(updates, /containerVersionIdentity\(version\)/)
   assert.match(updates, /contained_upstream_committed_at/)
-  assert.match(updates, /settings-item__sub[^"]*">Code \{/)
-  assert.match(updates, /settings-item__sub[^"]*">Container \{/)
+  assert.match(updates, /settings-item__sub[^"]*">Code <span className="platform-updates__version">\{/)
+  assert.match(updates, /settings-item__sub[^"]*">Container <span className="platform-updates__version">\{/)
   assert.match(updates, /mobiusVersion\.primarySha/)
   assert.match(updates, /containerVersion\.sha/)
   assert.doesNotMatch(updates, /Current with upstream|Last checked|upstream_checked_at/)
@@ -333,8 +333,8 @@ test('provider actions keep their full labels on one line without a width cap', 
 test('simple Updates keeps versions and dedicated restart visible outside optional details', () => {
   const visible = updates.slice(0, updates.indexOf('{review && ('))
   assert.match(visible, />Updates<\/h2>/)
-  assert.match(visible, /settings-item__sub[^"]*">Code \{/)
-  assert.match(visible, /settings-item__sub[^"]*">Container \{/)
+  assert.match(visible, /settings-item__sub[^"]*">Code <span className="platform-updates__version">\{/)
+  assert.match(visible, /settings-item__sub[^"]*">Container <span className="platform-updates__version">\{/)
   assert.match(visible, /pressRestart\('dedicated'\)/)
 })
 

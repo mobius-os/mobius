@@ -1,6 +1,6 @@
 /* Updates is a grouped list like the other Settings sections: the update row
-   (status, code version, the one next action) and the restart row (container
-   version, Restart). Each row's notes sit in an attached panel under it. */
+   (status, code and container versions, the one next action) and the restart
+   row (Restart). Each row's notes sit in an attached panel under it. */
 /* The status needs room to read: it keeps at least 160px beside the actions,
    and when two actions or a long label leave less, the actions wrap onto
    their own line under it instead of squeezing it. The actions themselves
@@ -15,6 +15,9 @@
   .platform-updates__row > .settings-item__body { flex-basis: auto; }
   .platform-updates__actions { justify-content: flex-start; }
 }
+/* A version's date and sha read as one value: a narrow row breaks after the
+   label, never between the date and the sha. */
+.platform-updates__version { white-space: nowrap; }
 .platform-updates .settings__btn { margin: 0; white-space: nowrap; }
 .platform-updates__notes { display: grid; gap: 8px; }
 .platform-updates__notes:empty { display: none; }

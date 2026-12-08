@@ -137,8 +137,8 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
         <div className="settings-item platform-updates__row">
           <span className="settings-item__body platform-updates__heading">
             <span className="settings-item__title settings-item__title--wrap" role="status">{status}</span>
-            <span className="settings-item__sub settings-item__sub--wrap">Code {formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel}{mobiusVersion.primarySha && <> · {mobiusVersion.primarySha}</>}</span>
-            <span className="settings-item__sub settings-item__sub--wrap">Container {formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel}{containerVersion.sha && <> · {containerVersion.sha}</>}</span>
+            <span className="settings-item__sub settings-item__sub--wrap">Code <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel}{mobiusVersion.primarySha && <> · {mobiusVersion.primarySha}</>}</span></span>
+            <span className="settings-item__sub settings-item__sub--wrap">Container <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel}{containerVersion.sha && <> · {containerVersion.sha}</>}</span></span>
           </span>
           <span className="settings-item__trail platform-updates__actions">
             {repairReason ? (
