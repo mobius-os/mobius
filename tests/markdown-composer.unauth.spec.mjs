@@ -477,6 +477,10 @@ test('the Slash commands entry opens the menu over a draft and puts the command 
   const menu = page.getByRole('listbox', { name: 'Commands' })
   await expect(menu).toBeVisible()
   await expect(menu.getByRole('option')).toHaveCount(5)
+  // /context takes no text, so it cannot lead the draft.
+  await expect(menu.getByRole('option', { name: /\/context/ })).toContainText('can’t lead this draft')
+  await menu.getByRole('option', { name: /\/context/ }).click()
+  await expect.poll(() => text(page)).toBe('keep working on this')
   await menu.getByRole('option', { name: /\/goal/ }).click()
   await expect.poll(() => text(page)).toBe('/goal keep working on this')
   await expect(menu).toHaveCount(0)

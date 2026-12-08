@@ -107,7 +107,9 @@ import ComposerMicIcon from './ComposerMicIcon.jsx'
 import SlashMenu from './SlashMenu.jsx'
 import {
   applySlashCommand,
+  chatCommandRejection,
   matchSlashCommands,
+  mobiusChatCommand,
   resolveSlashMenuKey,
   slashCommandIsAvailable,
   slashCommandUnavailableReason,
@@ -711,11 +713,19 @@ export default function ChatInputBar({
     applyControlledFallback()
   }
 
+  const slashCommandValue = command => (slashPrefixing
+    ? `${applySlashCommand(command)}${input.replace(/^\s+/, '')}`
+    : applySlashCommand(command))
+  // Over a draft, a command that cannot take the draft as its text (/context)
+  // is shown but cannot be chosen: sending would only be refused.
+  const slashCommandFitsDraft = command => !slashPrefixing
+    || !chatCommandRejection(mobiusChatCommand(slashCommandValue(command)), provider)
+  const slashCommandUsable = command => slashCommandIsAvailable(command, provider)
+    && slashCommandFitsDraft(command)
+
   function acceptSlashCommand(command) {
-    if (!command || !slashCommandIsAvailable(command, provider)) return
-    const value = slashPrefixing
-      ? `${applySlashCommand(command)}${input.replace(/^\s+/, '')}`
-      : applySlashCommand(command)
+    if (!command || !slashCommandUsable(command)) return
+    const value = slashCommandValue(command)
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
@@ -914,8 +924,10 @@ export default function ChatInputBar({
         commands={slashMatches}
         activeIndex={slashActiveIndex}
         onSelect={acceptSlashCommand}
-        isAvailable={(command) => slashCommandIsAvailable(command, provider)}
-        unavailableReason={(command) => slashCommandUnavailableReason(command, provider)}
+        isAvailable={slashCommandUsable}
+        unavailableReason={(command) => (slashCommandIsAvailable(command, provider)
+          ? 'Takes no text after it, so it can’t lead this draft.'
+          : slashCommandUnavailableReason(command, provider))}
         listId={slashListId}
         optionId={slashOptionId}
       />
