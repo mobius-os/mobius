@@ -1101,7 +1101,8 @@ def test_helper_pre_tool_use_fails_closed_and_post_tool_hooks_stay_permissive(tm
 
 
 def test_helper_host_temporary_files_live_on_the_watched_data_volume(tmp_path):
-  """A full system disk (/tmp) must not fail host startup while /data has room."""
+  """Möbius's own host startup files avoid the system disk's /tmp: a full one
+  must not fail them while /data has room."""
   from contextlib import ExitStack
   from pathlib import Path
   from types import SimpleNamespace
@@ -1117,9 +1118,11 @@ def test_helper_host_temporary_files_live_on_the_watched_data_volume(tmp_path):
   host = SimpleNamespace(stderr_tail=[], pre_tool_use=None, post_tool_use=None,
                          pre_compact=None, subagent_stop=None)
   with ExitStack() as stack:
-    factory(host, None, stack)
+    options = factory(host, None, stack)
     catalogues = list(root.glob("mobius-helper-tools-*/catalogue.json"))
     assert len(catalogues) == 1
+    # The anonymous MCP config file sits in the same host directory.
+    assert os.readlink(options.mcp_servers).startswith(str(catalogues[0].parent))
   assert not catalogues[0].exists()  # removed when the host closes
 
 

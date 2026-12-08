@@ -1144,7 +1144,7 @@ def _host_options(
       "MOBIUS_APP_TOOL_CATALOGUE_FILE": str(catalogue_file),
     }
     handle = stack.enter_context(claude_mcp_config_handle(
-      connector_plan, extra_servers=servers,
+      connector_plan, extra_servers=servers, directory=catalogue_dir,
     ))
     if handle:
       options["mcp_servers"] = handle.path

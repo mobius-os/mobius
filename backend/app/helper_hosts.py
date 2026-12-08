@@ -107,8 +107,8 @@ def host_temp_directory(prefix: str) -> tempfile.TemporaryDirectory:
 
   Not the container's /tmp: that sits on the system disk, which the storage
   guard does not admit against, so a full system disk failed every new host
-  at startup while /data still had room. The data volume is the disk admission
-  and the storage guard watch. Removed when the host closes; one left by a
+  at startup while /data still had room. The data volume is the disk that
+  admission and the storage guard watch. Removed when the host closes; one left by a
   crashed server holds only small catalogue files. Nothing sweeps them at
   start, since an old and a new server can briefly run side by side.
   """
