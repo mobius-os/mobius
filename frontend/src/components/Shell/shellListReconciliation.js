@@ -29,7 +29,7 @@ export async function fetchFreshShellList(queryClient, queries, {
     queryFn: async ({ signal: querySignal }) => {
       const requestSignal = signal ? AbortSignal.any([signal, querySignal]) : querySignal
       const rows = await queries.list.fetch({
-        timeoutMs, signal: requestSignal, cache: 'no-store',
+        client: queryClient, timeoutMs, signal: requestSignal, cache: 'no-store',
       })
       // A replaced reconnect may finish decoding late. Its result must never
       // enter the shared query cache, even when the transport ignored abort.

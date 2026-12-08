@@ -23,9 +23,9 @@ function freshReader(t, queryClient, fetch, kind = 'chats') {
 
 test('fresh chat reconciliation requests live-only truth and replaces the old cached row', async t => {
   const client = new QueryClient()
-  client.setQueryData(['chats'], [{ pending_question_id: 'answered' }])
+  client.setQueryData(['chats'], [{ id: 'asked', pending_question_id: 'answered' }])
   let options
-  const fresh = freshReader(t, client, async value => { options = value; return [{ pending_question_id: null }] })
+  const fresh = freshReader(t, client, async value => { options = value; return [{ id: 'asked', pending_question_id: null }] })
   try {
     await fresh()
     assert.equal(options.cache, 'no-store')

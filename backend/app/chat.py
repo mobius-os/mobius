@@ -44,6 +44,7 @@ from app import (
 from app.broadcast import (
   clear_active_broadcast_if,
   create_broadcast,
+  get_all_active_broadcasts,
   get_broadcast,
   get_system_broadcast,
   has_running_chat_broadcast,
@@ -3078,6 +3079,13 @@ def is_chat_running(chat_id: str) -> bool:
     return True
   bc = get_broadcast(chat_id)
   return bc is not None and bc.running
+
+
+def in_process_running_chat_ids() -> set[str]:
+  """Every chat ``is_chat_running`` answers True for, read in one pass."""
+  return registry.alive_chat_ids() | {
+    str(bc.chat_id) for bc in get_all_active_broadcasts()
+  }
 
 
 def is_chat_busy(

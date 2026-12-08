@@ -130,6 +130,11 @@ class RunnerRegistry:
     with self._admission_lock:
       self._handles.pop((chat_id, kind), None)
 
+  def alive_chat_ids(self) -> set[str]:
+    """Every chat that is starting or has any handle (see ``is_alive``)."""
+    with self._admission_lock:
+      return set(self._starting) | {cid for cid, _ in self._handles}
+
   def is_alive(self, chat_id: str) -> bool:
     """Returns True when the chat is starting or has any handle."""
     if chat_id in self._starting:

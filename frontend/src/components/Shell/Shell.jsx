@@ -831,6 +831,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const chatsQuery = chatQueries.list.useQuery({
     reconcile: reconcileCreatedChats,
   })
+  const chatListPaging = chatQueries.list.usePaging()
+  const loadMoreChats = useCallback(
+    segment => chatQueries.list.loadMore(queryClient, segment, {
+      reconcile: reconcileCreatedChats,
+    }),
+    [queryClient, reconcileCreatedChats],
+  )
   const apps = appsQuery.data ?? EMPTY_LIST
   useEffect(() => {
     for (const app of apps) migrateLegacyAppFrameStorage(app.id, app.slug)
@@ -1611,6 +1618,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     for (const c of chats) m.set(String(c.id), c)
     return m
   }, [chats])
+  // The drawer list is loaded a page at a time; a chat open in a tab keeps its
+  // row (title, run and attention state) even when no loaded page has it.
+  const openChatIds = useMemo(() => {
+    const ids = openTabs.filter(tab => tab.kind === 'chat').map(tab => String(tab.id))
+    if (activeChatId != null) ids.push(String(activeChatId))
+    return ids
+  }, [activeChatId, openTabs])
+  chatQueries.list.useRowsPresent(openChatIds, chats)
   const appById = useMemo(() => {
     const m = new Map()
     for (const a of apps) m.set(String(a.id), a)
@@ -2770,9 +2785,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         void invalidateShellListCache('chats')
       },
       refreshAll: refreshChats,
-      fullReadInFlight: () => queryClient.isFetching({ queryKey: chatQueries.keys.all }) > 0,
-      fullReadMark: chatQueries.list.readMark,
-      fullReadLandedSince: chatQueries.list.readLandedSince,
+      listReadInFlight: () => (
+        queryClient.isFetching({ queryKey: chatQueries.keys.all }) > 0
+        || chatQueries.list.readInFlight()
+      ),
+      listReadMark: chatQueries.list.readMark,
+      listReadCoveredSince: chatQueries.list.readCoveredSince,
       batchMs: CHAT_ROW_REFRESH_BATCH_MS,
     })
     chatRowRefreshRef.current = refresh
@@ -5183,6 +5201,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         onProjectsOpen={() => navTo('projects')}
         chats={chats}
         chatsStatus={chatsStatus}
+        chatPaging={chatListPaging}
+        onLoadMoreChats={loadMoreChats}
         onRetryChats={() => chatsQuery.refetch()}
         activeChatId={activeChatId}
         onChat={selectChat}

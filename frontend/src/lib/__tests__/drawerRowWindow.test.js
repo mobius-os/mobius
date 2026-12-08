@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   DRAWER_INITIAL_WINDOW_ROWS,
+  DRAWER_LOAD_AHEAD_ROWS,
   DRAWER_ROW_HEIGHT,
   DRAWER_ROW_OVERSCAN,
   clampDrawerRowWindow,
@@ -10,6 +11,7 @@ import {
   drawerRowWindow,
   drawerRowWindowContaining,
   drawerRowWindowForIndex,
+  drawerRowWindowNearsEnd,
   initialDrawerRowWindow,
 } from '../../components/Drawer/drawerRowWindow.js'
 
@@ -129,4 +131,11 @@ test('the list floor shrinks as content moves below the viewport and releases at
 test('the list floor tolerates missing or non-finite metrics', () => {
   assert.equal(drawerListMinHeight(NaN, 10), 0)
   assert.equal(drawerListMinHeight(500, undefined), 500)
+})
+
+test('the paged chat list asks for more before the rendered window reaches its end', () => {
+  const total = 200
+  assert.equal(drawerRowWindowNearsEnd(initialDrawerRowWindow(total), total), false)
+  assert.equal(drawerRowWindowNearsEnd({ start: 150, end: total - DRAWER_LOAD_AHEAD_ROWS }, total), true)
+  assert.equal(drawerRowWindowNearsEnd({ start: 0, end: 0 }, 0), true, 'an empty list asks too')
 })

@@ -32,7 +32,7 @@ const chatViewSource = readFileSync(
   new URL('../../ChatView/ChatView.jsx', import.meta.url),
   'utf8',
 )
-const queriesSource = readFileSync(new URL('../../../hooks/queries.js', import.meta.url), 'utf8')
+const chatListSource = readFileSync(new URL('../../../hooks/chatListQuery.js', import.meta.url), 'utf8')
 const clientSource = readFileSync(new URL('../../../api/client.js', import.meta.url), 'utf8')
 
 const empty = (id, extra = {}) => ({
@@ -653,11 +653,13 @@ test('new-chat creation cancels stale list reads through a real AbortSignal', ()
   assert.ok(cancelAt >= 0 && cancelAt < createAt,
     'the stale drawer read must be cancelled before the create request')
   assert.match(
-    queriesSource,
-    /async function fetchChats\(\{ signal, timeoutMs, cache \} = \{\}\)/,
+    chatListSource,
+    /async function fetchChatList\(\{ client, signal, timeoutMs, cache \} = \{\}\)/,
   )
-  assert.match(queriesSource, /api\.chats\.list\(\{ signal, timeoutMs, cache \}\)/)
-  assert.match(clientSource, /list: \(options = \{\}\) => apiFetch\('\/chats', options\)/)
+  assert.match(chatListSource, /const options = \{ signal, timeoutMs, cache \}/)
+  assert.match(chatListSource, /api\.chats\.list\(\{ \.\.\.options, cursor, archived \}\)/)
+  assert.match(clientSource, /list: \(\{ cursor = null, archived = false, \.\.\.options \} = \{\}\) =>/)
+  assert.match(clientSource, /apiFetch\(query \? `\/chats\?\$\{query\}` : '\/chats', options\)/)
 })
 
 test('the drawer transport aborts before creation can continue', async () => {

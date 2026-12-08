@@ -2,6 +2,15 @@ import { createContext, useContext } from 'react'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { api, isSharedBrowserAuth } from '../api/client.js'
 import { appTokenRefreshInterval } from '../lib/appToken.js'
+import {
+  chatListKey,
+  chatListReads,
+  fetchChatList,
+  loadMoreChatList,
+  useChatListPaging,
+  useChatListQuery,
+  useChatRowsPresent,
+} from './chatListQuery.js'
 import { waitingPaymentsRefresh, withoutPayment } from '../lib/creditsPayment.js'
 
 function jsonOrThrow(res, label) {
@@ -31,7 +40,7 @@ const chatAppArtifactsKey = chatId => [
 ]
 const projectsKey = ['projects']
 const projectTemplatesKey = ['projects', 'templates']
-const chatsKey = ['chats']
+const chatsKey = chatListKey
 const chatUsageRootKey = ['chat-usage']
 const chatUsageKey = chatId => [...chatUsageRootKey, chatId]
 const chatContextSizesKey = chatId => ['chat-context-sizes', chatId]
@@ -203,22 +212,6 @@ function useProjectTemplatesQuery() {
   return useQuery({ queryKey: projectTemplatesKey, queryFn: fetchProjectTemplates })
 }
 
-// Complete list reads are numbered as they start; `landed` is the newest one
-// that returned a list. A scoped row read marks the count before its request
-// and yields only to a complete read that started after that mark and landed.
-const chatListReads = { started: 0, landed: 0 }
-
-async function fetchChats({ signal, timeoutMs, cache } = {}) {
-  const read = ++chatListReads.started
-  const res = await api.chats.list({ signal, timeoutMs, cache })
-  const data = await jsonOrThrow(res, 'chats fetch failed:')
-  // A replaced read may finish decoding after its abort; its rows never reach
-  // the cache, so it must not count as landed.
-  signal?.throwIfAborted()
-  chatListReads.landed = Math.max(chatListReads.landed, read)
-  return Array.isArray(data) ? data : []
-}
-
 async function fetchChatCurrentUsage(
   chatId,
   provider,
@@ -291,25 +284,6 @@ function useChatCurrentUsageQuery(
     retry: 0,
   })
 }
-
-function useChatsQuery({ reconcile } = {}) {
-  return useQuery({
-    queryKey: chatsKey,
-    queryFn: async (context) => {
-      const rows = await fetchChats(context)
-      return reconcile ? reconcile(rows) : rows
-    },
-    // The system stream accelerates drawer updates, but its process-local
-    // events are intentionally not replayed after a restart and browsers may
-    // suspend it without a clean disconnect. The list is the durable owner of
-    // running and owner-input state, so every real return/reconnect revalidates
-    // it even when the persisted query snapshot is still inside staleTime.
-    refetchOnWindowFocus: 'always',
-    refetchOnReconnect: 'always',
-  })
-}
-
-
 
 async function fetchAppToken(appId) {
   const res = await api.auth.provider.appToken(appId)
@@ -908,10 +882,15 @@ export const chatQueries = {
   },
   list: {
     key: chatsKey,
-    fetch: fetchChats,
-    readMark: () => chatListReads.started,
-    readLandedSince: mark => chatListReads.landed > mark,
-    useQuery: useChatsQuery,
+    // A bounded read: hooks/chatListQuery.js owns paging and its merge.
+    fetch: fetchChatList,
+    readMark: chatListReads.mark,
+    readInFlight: chatListReads.inFlight,
+    readCoveredSince: chatListReads.coveredSince,
+    useQuery: useChatListQuery,
+    usePaging: useChatListPaging,
+    useRowsPresent: useChatRowsPresent,
+    loadMore: loadMoreChatList,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: chatsKey }),
   },
   messages: {

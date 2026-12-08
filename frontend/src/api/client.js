@@ -986,7 +986,15 @@ export const api = {
     },
   },
   chats: {
-    list: (options = {}) => apiFetch('/chats', options),
+    // One bounded drawer page (hooks/chatListQuery.js). The first read stays
+    // the bare `/chats` the service worker keeps for offline launches.
+    list: ({ cursor = null, archived = false, ...options } = {}) => {
+      const params = new URLSearchParams()
+      if (cursor) params.set('cursor', cursor)
+      if (archived) params.set('archived', 'true')
+      const query = params.toString()
+      return apiFetch(query ? `/chats?${query}` : '/chats', options)
+    },
     // The drawer rows for just these chats: same projection as `list`.
     rows: (ids, options = {}) => apiFetch(
       `/chats?${ids.map(id => `ids=${encodeURIComponent(id)}`).join('&')}`,

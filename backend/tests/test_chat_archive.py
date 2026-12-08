@@ -18,7 +18,11 @@ def _noop_runner(monkeypatch):
 
 
 def _listed(client, auth, chat_id):
-  rows = client.get("/api/chats", headers=auth).json()
+  """The chat's drawer row from Recents or the separately paged Archived list."""
+  rows = [
+    *client.get("/api/chats", headers=auth).json(),
+    *client.get("/api/chats?archived=true", headers=auth).json(),
+  ]
   return next((row for row in rows if row["id"] == chat_id), None)
 
 

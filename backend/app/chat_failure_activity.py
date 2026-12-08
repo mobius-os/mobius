@@ -48,18 +48,19 @@ def mark_seen(db: Session, chat_id: str, seen_through_version: int) -> None:
   )
 
 
-def unseen_versions(db: Session, chat_ids) -> dict[str, int]:
-  """Return the compact unread-failure projection for owner chat rows."""
-  ids = [str(chat_id) for chat_id in chat_ids]
-  if not ids:
-    return {}
-  return {
-    row.chat_id: row.activity_version
-    for row in db.query(
-      models.ChatFailureActivity.chat_id,
-      models.ChatFailureActivity.activity_version,
-    ).filter(
-      models.ChatFailureActivity.chat_id.in_(ids),
-      models.ChatFailureActivity.unseen.is_(True),
-    ).all()
-  }
+def unseen_versions(db: Session, chat_ids=None) -> dict[str, int]:
+  """Return the compact unread-failure projection for owner chat rows.
+
+  Without ``chat_ids`` this answers for every chat: only unseen failures are
+  read, which stay few because opening a chat marks them seen.
+  """
+  query = db.query(
+    models.ChatFailureActivity.chat_id,
+    models.ChatFailureActivity.activity_version,
+  ).filter(models.ChatFailureActivity.unseen.is_(True))
+  if chat_ids is not None:
+    ids = [str(chat_id) for chat_id in chat_ids]
+    if not ids:
+      return {}
+    query = query.filter(models.ChatFailureActivity.chat_id.in_(ids))
+  return {row.chat_id: row.activity_version for row in query.all()}
