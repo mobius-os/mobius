@@ -20,7 +20,7 @@ def test_goal_copy_guidance_separates_owner_text_from_verification_evidence():
   assert 'plain-language outcome shown to the owner' in objective['description']
   assert 'verification criteria in tasks' in objective['description']
   assert 'Set true after verifying the whole outcome' in complete['description']
-  assert 'evidence in task results or the chat note' in complete['description']
+  assert 'evidence in task results and the current state in the chat summary' in complete['description']
   assert 'No separate success summary' in complete['description']
   assert complete['type'] == 'boolean'
   assert complete['enum'] == [True]
