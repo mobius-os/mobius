@@ -1095,10 +1095,15 @@ def request_actor(db, principal, caller=None) -> dict:
   if principal.browser is not None:
     actor.update(browser_grant_id=principal.browser.grant_id,
                  browser_session_id=principal.browser.session_id)
-  # An agent's chat, or the one an app token already carries from the agent
-  # that minted it (auth.create_app_token), so the invocation's APP_TOKEN stays
-  # refused where the owner's own tap is required (_require_owner_hands).
-  via_agent_chat = principal.via_agent_chat if principal.app_id is not None else principal.chat_id
+  # The agent's chat: one an app token already carries from the agent that
+  # minted it (auth.create_app_token), a confined app agent's own run chat, or
+  # an owner-scoped agent's. The invocation's APP_TOKEN then stays refused where
+  # the owner's own tap is required (_require_owner_hands).
+  via_agent_chat = (
+    principal.via_agent_chat
+    or (principal.app_agent.chat if principal.app_agent is not None else None)
+    or (principal.chat_id if principal.app_id is None else None)
+  )
   if via_agent_chat is not None:
     actor["via_agent_chat"] = via_agent_chat
   return actor

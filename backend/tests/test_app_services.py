@@ -1080,6 +1080,54 @@ def test_an_agents_service_token_is_still_refused_where_the_owner_must_tap(
     token = nested.json()["token"]
 
 
+def test_a_confined_app_agents_tool_token_is_still_refused_where_the_owner_must_tap(
+  client, auth, db,
+):
+  """A confined app agent's key is the app's own credential; reaching another
+  app's tool must not turn it into a clean, unconfined app token."""
+  from app import app_consent
+  from app.agent_roles import AgentKey, confined_role_for_chat
+  from app.app_capabilities import contract_from_manifest
+  from app.chat_writer import create_chat
+  from app.deps import get_principal
+  from app.routes.contribution_reviews import _require_owner_hands
+
+  target = _service_app(db, service_bytes=SERVICE_TOKEN)
+  target.capability_contract = {
+    **target.capability_contract,
+    "agent": {"tools": [{
+      "name": "token", "description": "Return the invocation token for this test.",
+      "input_schema": {"type": "object"},
+    }]},
+  }
+  caller = _service_app(db, slug="tool-caller")
+  caller.capability_contract = contract_from_manifest({
+    "id": "tool-caller", "name": "Tool caller", "description": "Calls a tool.",
+    "version": "1.0.0", "entry": "index.jsx",
+    "agent": {"scope": "tools", "allow_tools": ["service-test.token"], "reason": "Uses a tool."},
+  })
+  db.add(create_chat(id="room-chat", title="Room", created_by_app_id=caller.id))
+  db.add(models.ChatRun(id="room-run", chat_id="room-chat", status="running", provider="claude"))
+  db.commit()
+  role = confined_role_for_chat(caller, db.get(models.Chat, "room-chat"))
+  owner = db.query(models.Owner).one()
+  key = auth_tokens.create_app_agent_token(
+    caller.id, owner.username, owner.token_epoch,
+    app_nonce=caller.token_nonce, consent=app_consent.session_id(caller),
+    chat_id="room-chat", run_id="room-run",
+    grant=AgentKey.claims_for(role, "claude"),
+  )
+  response = client.post("/api/agent/app-tools/call",
+                         headers={"Authorization": f"Bearer {key}"},
+                         json={"name": "service_test_token", "arguments": {}})
+  assert response.status_code == 200, response.text
+  token = response.json()["result"]["token"]
+  assert auth_tokens.decode_access_token(token).get("via_agent_chat") == "room-chat"
+  with pytest.raises(HTTPException) as refused:
+    _require_owner_hands(get_principal(token, db), "An agent cannot press Merge.")
+  assert refused.value.status_code == 403
+
+
 @pytest.mark.parametrize("delegated", [False, True])
 def test_nested_service_tokens_keep_the_original_delegation_even_without_its_row(
   client, auth, db, delegated,
