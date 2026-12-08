@@ -205,6 +205,9 @@ _clear_after_terminal_generation: dict[str, int] = {}
 # Terminal outcome paired with each handoff generation: explicit Stop uses
 # ``stopped``; restart draining uses ``interrupted``.
 _clear_after_terminal_status: dict[str, str] = {}
+# The handles an explicit Stop handed off, so a repeated Stop can tell the
+# same stopped turn from a newer one that claimed the chat meanwhile.
+_clear_after_terminal_handles: dict[str, tuple] = {}
 
 # Drain-gated restart (design §2.2). `draining` is the process-wide gate: while
 # set, new POST /messages sends append to the durable queue instead of starting
@@ -3581,16 +3584,31 @@ async def _stop_chat_for_locked(
 ) -> ChatStopOutcome:
   """Stop one chat while its per-chat lifecycle transition is exclusive."""
   stopped_gen = current_run_generation(chat_id)
+  # An earlier Stop already fenced this turn and handed it its final save; the
+  # turn's terminal transition matches that record against its own generation
+  # and the immediate successor. Bumping or rewriting it again would leave a
+  # generation no turn runs as, and the stopped turn would skip its save. A
+  # newer turn that claimed the chat meanwhile is not covered: it reserved the
+  # chat or registered handles of its own, and gets an ordinary Stop.
+  handles = registry.get_handles(chat_id)
+  stopped_handles = _clear_after_terminal_handles.get(chat_id, ())
+  repeated_stop = (
+    _clear_after_terminal_generation.get(chat_id) == stopped_gen - 1
+    and _clear_after_terminal_status.get(chat_id) == "stopped"
+    and chat_id not in registry.starting_chat_ids()
+    and all(any(h is own for own in stopped_handles) for h in handles)
+  )
   # Stop owns the lifecycle fence for linked activation waits too. Unlike a
   # generic wait, a met-but-not-yet-delivered activation still owns the A→B
   # barrier and must be cancelled before any later sweep can wake it.
   # Fence the terminal drain before yielding to writer persistence: otherwise
   # cancellation could release A's hold just as the old turn promotes B.
-  bump_run_generation(chat_id)
-  handles = registry.get_handles(chat_id)
-  if handles:
+  if not repeated_stop:
+    bump_run_generation(chat_id)
+  if handles and not repeated_stop:
     _clear_after_terminal_generation[chat_id] = stopped_gen
     _clear_after_terminal_status[chat_id] = "stopped"
+    _clear_after_terminal_handles[chat_id] = tuple(handles)
   from app.chat_writer import PrepareChatStop
   prepared = await _await_ack(get_writer().submit(PrepareChatStop(
     chat_id=chat_id, actor=actor, actor_id=actor_id,
@@ -5621,6 +5639,7 @@ async def run_chat(
     if clear_stopped_run:
       _clear_after_terminal_generation.pop(chat_id, None)
       _clear_after_terminal_status.pop(chat_id, None)
+      _clear_after_terminal_handles.pop(chat_id, None)
     # Only clear _starting if we still own this generation. A newer
     # stop_chat_for may have bumped the generation and taken ownership of
     # _starting. (The EMPTY_TERMINAL_CLEARED path already released _starting
