@@ -46,6 +46,7 @@ import {
 } from '../../hooks/queries.js'
 import useStreamConnection from './useStreamConnection.js'
 import useScrollMode from './useScrollMode.js'
+import { PIN_OFFSET } from './chatContract.js'
 import usePaginationLifecycle, {
   cancelOlderPageWork,
   olderPageIsCurrent,
@@ -6883,8 +6884,11 @@ export default function ChatView({
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <ChatSurfaceHiddenContext.Provider value={hidden}>
         <PeerTimelineContext.Provider value={peerTimeline}>
-        <ul className="chat__list" style={{ minHeight: ownerFloorHeld && !ownerSubmitFootprint && ownerHandoffListHeight?.chatId === chatId
-          ? ownerHandoffListHeight.height : 0 }}>
+        <ul className="chat__list" style={{
+          minHeight: ownerFloorHeld && !ownerSubmitFootprint && ownerHandoffListHeight?.chatId === chatId
+            ? ownerHandoffListHeight.height : 0,
+          '--chat-list-top-inset': `${PIN_OFFSET}px`,
+        }}>
           {/* One keyed list, so the block of open requests keeps its state
               when it moves from its place in the conversation to the end. */}
           {[
