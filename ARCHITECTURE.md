@@ -2197,7 +2197,10 @@ merges and replies, project pushes, Reviewer posts, Store listings, reviews
 and install receipts) are refused to any bearer carrying a guest's lineage:
 the guest's session and the apps, services, agents and helpers it starts,
 whatever access the guest holds (`deps.require_account_owner`,
-`require_account_owner_control`). The apps a guest uses may still read GitHub
+`require_account_owner_control`). The owner's phone location history (all
+`/api/location` routes, including an app's `location_history_read`) is refused
+to that lineage the same way (`deps.get_location_owner`). The apps a guest
+uses may still read GitHub
 through the owner's connection, as part of the shared workspace, and resolve
 handles in the public directory. This is an API boundary, not a sandbox
 around what a guest-started agent or a guest-edited app can later do.

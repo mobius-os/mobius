@@ -8,7 +8,9 @@ idempotent on ``(owner, device, device-fix timestamp)`` and the endpoint returns
 2xx only after the batch is committed.
 
 Writes take the owner session only; reads also accept an app that declares
-``permissions.location_history_read``.
+``permissions.location_history_read``. The trail is the installation owner's
+own device data, so a shared-browser guest, and any app, service or agent
+working for one, is refused on every route (deps.get_location_owner).
 
 Endpoints:
   POST /api/location/batch       store a batch of positions
@@ -29,7 +31,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.database import get_db
 from app.deps import (
-  get_current_owner,
+  get_location_owner,
   get_owner_or_app_with_location_history_read,
   reject_cross_site,
 )
@@ -107,7 +109,7 @@ class LocationBatch(BaseModel):
 @router.post("/batch", dependencies=[Depends(reject_cross_site)])
 def store_location_batch(
   body: LocationBatch,
-  owner: models.Owner = Depends(get_current_owner),
+  owner: models.Owner = Depends(get_location_owner),
   db: Session = Depends(get_db),
 ) -> dict:
   """Durably store a batch of positions, idempotent on (owner, device, fix ms).
@@ -204,7 +206,7 @@ def list_positions(
 def delete_positions(
   before: int | None = None,
   device_id: str | None = None,
-  owner: models.Owner = Depends(get_current_owner),
+  owner: models.Owner = Depends(get_location_owner),
   db: Session = Depends(get_db),
 ) -> dict:
   """Delete the owner's stored positions, optionally only some of them.
@@ -292,7 +294,7 @@ def get_tracking_state(
 @router.put("/tracking", dependencies=[Depends(reject_cross_site)])
 def report_tracking_state(
   body: TrackingReport,
-  owner: models.Owner = Depends(get_current_owner),
+  owner: models.Owner = Depends(get_location_owner),
   db: Session = Depends(get_db),
 ) -> TrackingState:
   """Record one phone's own tracking state, for other surfaces to display.

@@ -1057,7 +1057,9 @@ operations reject with `unavailable`. Requests are `active_frame`: only a visibl
 tracking. Once started, recording continues in the background under the
 operating system's location indicator; the phone uploads fixes to the owner's
 server, and an app reads them from `/api/location/positions` only with the
-reviewed `location_history_read` permission.
+reviewed `location_history_read` permission. The trail is the installation
+owner's own: a shared-browser guest, and any app, service or agent working for
+one, gets 403 on every `/api/location` route.
 
 ### Passive transcript sessions
 
