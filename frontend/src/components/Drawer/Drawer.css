@@ -221,7 +221,7 @@
 
 .drawer__item--new:hover {
   color: var(--text);
-  background: var(--surface);
+  background-color: var(--surface);
 }
 
 /* ── Navigation sections ──────────────────────────── */
@@ -472,9 +472,11 @@
    navigated AWAY from. Matches the @openai/apps-sdk-ui convention
    used across their components. */
 @media (hover: hover) and (pointer: fine) {
+  /* background-color, not the shorthand: the shorthand would reset
+     background-clip and paint the fill over the row gutters. */
   .drawer__item:hover {
     color: var(--text);
-    background: var(--surface);
+    background-color: var(--surface);
   }
 }
 
@@ -645,7 +647,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .drawer__row--project-owned:not(.drawer__row--active):hover {
-    background: var(--surface);
+    background-color: var(--surface);
   }
 
   .drawer__row--project-owned:hover .drawer__item {

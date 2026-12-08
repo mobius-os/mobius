@@ -1175,6 +1175,13 @@ test('a selected Recent is a bold title on the composer pigment with a one-pixel
   // hovered neighbour keep a gap while the whole row stays the tap target.
   const row = drawerCss.match(/\n\.drawer__item \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(row, /border: 0 solid transparent;\s*border-block-width: 2px;\s*background-clip: padding-box;/)
+  // Hover fills set only the colour: the background shorthand would reset the
+  // clip and paint over the gutters.
+  for (const selector of ['.drawer__item:hover', '.drawer__item--new:hover', '.drawer__row--project-owned:not(.drawer__row--active):hover']) {
+    const hover = drawerCss.match(new RegExp(`${selector.replace(/[.()]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] || ''
+    assert.match(hover, /background-color: var\(--surface\);/, selector)
+    assert.doesNotMatch(hover, /background:/, selector)
+  }
   // It is declared after the pointer hover rule with the same specificity, so
   // hovering the selected row never swaps its fill for the lighter hover.
   assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active,') > drawerCss.indexOf('.drawer__item:hover {'))
