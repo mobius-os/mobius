@@ -118,11 +118,12 @@ labels readable in both modes:
   selected row, tab or chip uses `--sel-fill` plus weight or a check; a focused
   field `--focus-edge`; a screen's one main action may be the inverted
   `--strong-fill`/`--strong-fg`. Give each a base fallback, such as
-  `var(--btn-fill, var(--surface-2))`.
+  `var(--btn-fill, var(--surface-2))` or `var(--strong-fill, var(--text))`.
 - A count badge uses `--accent-fill`; danger and success fills use
   `--danger-fill` / `--green-fill`; each is labelled with `--accent-fg`.
 - `--accent`, `--danger`, `--green` and `--warning` stay for dots, borders,
-  focus rings, progress, spinners and icons, not text, buttons or selection.
+  focus rings, progress, spinners and status icons, not text, buttons or
+  selection.
 
 Add a short app-specific prefix to classes. Prefer CSS classes over inline
 style objects except for truly computed values. Use generic interface icons

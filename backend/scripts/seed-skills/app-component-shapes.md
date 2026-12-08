@@ -36,9 +36,9 @@ The blocks share one quiet default so the app's own composition can lead:
   a bold `--text` label, selected `var(--sel-fill, var(--surface-2))` plus
   weight or a check (never colour alone), hover `--hover-wash`, a focused
   field `--focus-edge`, and a screen's one main action (Send, a New button)
-  may be the inverted `--strong-fill`/`--strong-fg` circle; `--accent` stays
-  for unread dots, count badges, progress, spinners, focus rings and brand
-  marks;
+  may be the inverted `var(--strong-fill, var(--text))` /
+  `var(--strong-fg, var(--bg))` circle; `--accent` stays for unread dots,
+  count badges, progress, spinners, focus rings and brand marks;
 - every `:hover` sits inside `@media (hover: hover)`, so a tap never leaves a
   stuck hover state on touch.
 
@@ -398,6 +398,7 @@ centered column + the title/text scale.
 <div className="ma-list">
   {items.map((d) => (
     <button key={d.id} className={`ma-card${d.id === selectedId ? ' is-selected' : ''}`}
+            aria-current={d.id === selectedId ? 'true' : undefined}
             onClick={() => onOpen(d)}>
       <div className="ma-card-main">
         <div className="ma-card-title">{d.title}</div>
@@ -430,7 +431,8 @@ button.ma-card { cursor: pointer; }
   .ma-list.is-grouped button.ma-card:hover { background: var(--surface-2); }
 }
 button.ma-card:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.ma-card.is-selected { background: var(--sel-fill, var(--surface-2)); }   /* app-driven state = modifier class; pair with weight or a check */
+.ma-card.is-selected { background: var(--sel-fill, var(--surface-2)); }   /* app-driven state = modifier class */
+.ma-card.is-selected .ma-card-title { font-weight: 700; }   /* weight, not colour alone, marks the selection */
 .ma-card-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .ma-card-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
 .ma-card-sub { font-size: 13px; color: var(--muted); }
