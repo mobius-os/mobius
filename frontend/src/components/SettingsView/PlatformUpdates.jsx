@@ -138,6 +138,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
           <span className="settings-item__body platform-updates__heading">
             <span className="settings-item__title settings-item__title--wrap" role="status">{status}</span>
             <span className="settings-item__sub settings-item__sub--wrap">Code {formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel}{mobiusVersion.primarySha && <> · {mobiusVersion.primarySha}</>}</span>
+            <span className="settings-item__sub settings-item__sub--wrap">Container {formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel}{containerVersion.sha && <> · {containerVersion.sha}</>}</span>
           </span>
           <span className="settings-item__trail platform-updates__actions">
             {repairReason ? (
@@ -235,7 +236,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
         <div className="settings-item platform-updates__row">
           <span className="settings-item__body">
             <span className="settings-item__title">Restart</span>
-            <span className="settings-item__sub settings-item__sub--wrap">Container {formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel}{containerVersion.sha && <> · {containerVersion.sha}</>}</span>
+            <span className="settings-item__sub settings-item__sub--wrap">Briefly pauses active chats</span>
           </span>
           <span className="settings-item__trail">
             <button className="settings__btn settings__btn--outline settings__btn--sm" disabled={busy} onClick={() => pressRestart('dedicated')}>

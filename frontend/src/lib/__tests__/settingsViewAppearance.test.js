@@ -298,10 +298,10 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   // The same list and row classes as the other Settings sections, two rows.
   assert.match(updates, /className="settings-list platform-updates"/)
   assert.equal((updates.match(/className="settings-item platform-updates__row"/g) || []).length, 2)
-  // The update row shows the code version under its status; the restart row is
-  // titled Restart with the container version and its own outline Restart button.
-  assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code /)
-  assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Container [\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
+  // Both versions describe the update, not the Restart action.
+  assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code [^\n]+\n\s*<span className="settings-item__sub[^"]*">Container /)
+  assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Briefly pauses active chats<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
+  assert.match(updates, /pressRestart\('dedicated'\)[\s\S]*?<div className="settings-item-panel platform-updates__notes">\s*\{confirmRestart === 'dedicated' && <p[^>]*>Restarting briefly pauses active chats/)
   // Row notes collapse when there is nothing to say.
   assert.match(updateCss, /\.platform-updates__notes:empty\s*\{\s*display:\s*none;/)
   assert.match(updateCss, /\.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
