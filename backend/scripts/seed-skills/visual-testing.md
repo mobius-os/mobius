@@ -163,6 +163,23 @@ The frame context scopes refs and snapshots, not everything:
   view actually moves (a wheel at the very top moves nothing and loads
   nothing), and wait for the page; each burst loads one older page. To read
   older messages as data, use `mapi "/api/chats/$CHAT_ID?limit=500"`.
+- **Network output contains credentials.** A HAR (`agent-browser network har
+  stop <file>`), `network request <id>` and raw `network requests` output can
+  include `Authorization` and `Cookie` header values and tokens in URLs, and
+  anything printed lands in the transcript. Keep a HAR in `$TMPDIR` and never
+  share or commit it. Never print it whole or `cat`/`grep` it; summarize it
+  instead, keeping each URL's path and only the names of headers sent:
+
+```bash
+python3 -I - "$TMPDIR/app.har" <<'EOF'
+import json, sys, urllib.parse
+for e in json.load(open(sys.argv[1]))["log"]["entries"]:
+  r = e["request"]
+  names = ",".join(sorted({h["name"].lower() for h in r["headers"]}))
+  print(r["method"], e["response"]["status"], round(e["time"]), "ms",
+        urllib.parse.urlsplit(r["url"]).path, "headers:", names)
+EOF
+```
 
 For press-and-hold or drag, let a ref place the pointer, then press (on the
 standalone page; in a shell frame the hover shares the offset shift above):

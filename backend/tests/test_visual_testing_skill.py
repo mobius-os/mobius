@@ -1,0 +1,53 @@
+"""The visual-testing skill's network recipe must never print a credential."""
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+SKILL = (
+  Path(__file__).resolve().parents[2]
+  / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+)
+
+
+def _safe_har_recipe() -> str:
+  text = SKILL.read_text(encoding="utf-8")
+  warning = text.index("**Network output contains credentials.**")
+  match = re.compile(r"```bash\n(.*?)```", re.S).search(text, warning)
+  assert match, "the credentials warning must be followed by its safe recipe"
+  return match.group(1)
+
+
+def test_har_summary_recipe_shows_requests_without_printing_credentials(tmp_path):
+  secrets = ["FAKE-HEADER-SECRET", "FAKE-COOKIE-SECRET", "FAKE-QUERY-SECRET",
+             "FAKE-SETCOOKIE-SECRET"]
+  har = {"log": {"entries": [{
+    "startedDateTime": "2026-12-08T00:00:00Z",
+    "time": 42.6,
+    "request": {
+      "method": "GET",
+      "url": f"https://mobius.example/api/apps/7/frame?token={secrets[2]}",
+      "headers": [
+        {"name": "Authorization", "value": f"Bearer {secrets[0]}"},
+        {"name": "Cookie", "value": f"session={secrets[1]}"},
+      ],
+    },
+    "response": {
+      "status": 200,
+      "headers": [{"name": "Set-Cookie", "value": f"s={secrets[3]}"}],
+    },
+  }]}}
+  (tmp_path / "app.har").write_text(json.dumps(har), encoding="utf-8")
+
+  result = subprocess.run(
+    ["bash", "-c", _safe_har_recipe()],
+    env={**os.environ, "TMPDIR": str(tmp_path)},
+    capture_output=True, text=True, check=True,
+  )
+
+  assert "GET 200 43 ms /api/apps/7/frame" in result.stdout
+  assert "authorization" in result.stdout  # the header's presence, not its value
+  for secret in secrets:
+    assert secret not in result.stdout + result.stderr
