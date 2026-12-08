@@ -85,7 +85,7 @@
  */
 
 import { useCallback, useRef, useState, useEffect, useLayoutEffect } from 'react'
-import MarkdownComposer from './MarkdownComposer.jsx'
+import ComposerEditor from './ComposerEditor.jsx'
 import { editorText, editorSelection, selectEditorRange, markdownEditorView } from './textEditor.js'
 import FileChips from './FileChips.jsx'
 import { ArrowUp, DoubleChevronRight, Stop } from '@openai/apps-sdk-ui/components/Icon'
@@ -910,7 +910,7 @@ export default function ChatInputBar({
             />
           )}
           <div className="chat__input-line">
-            <MarkdownComposer
+            <ComposerEditor
               key={chatId}
               inputRef={inputRef}
               value={input}

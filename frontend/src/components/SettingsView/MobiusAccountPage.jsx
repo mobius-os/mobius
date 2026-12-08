@@ -409,8 +409,7 @@ function ModelVisibilityRow() {
         ...current,
         mobius: { ...current.mobius, available: result.enabled === true },
       }))
-      authQueries.provider.statuses.invalidate(queryClient)
-      modelQueries.registry.invalidate(queryClient)
+      modelQueries.providersChanged(queryClient, 'mobius')
     } catch (changeError) {
       setError(changeError.message)
     } finally {

@@ -190,3 +190,37 @@ def test_non_utf8_theme_css_falls_back_to_the_default(client, auth, static_index
     assert (Path(data_dir) / "shared" / "theme.css").read_bytes() == latin1
   finally:
     _reset_theme(data_dir)
+
+
+def test_unchanged_shell_document_revalidates_with_304(client, static_index):
+  """A browser (or a service-worker navigation preload) holding the current
+  shell revalidates without downloading it again."""
+  _reset_theme(get_settings().data_dir)
+  first = client.get("/")
+  assert first.status_code == 200
+  etag = first.headers["etag"]
+  assert etag.startswith('"shell-')
+  assert first.headers["cache-control"] == "no-cache, must-revalidate"
+  again = client.get("/", headers={"If-None-Match": etag})
+  assert again.status_code == 304
+  assert again.content == b""
+  assert again.headers["etag"] == etag
+  assert again.headers["cache-control"] == "no-cache, must-revalidate"
+
+
+def test_theme_change_invalidates_the_shell_document_etag(client, static_index):
+  """The theme is part of the served bytes, so a cached shell can never be
+  confirmed fresh after the owner changes the theme."""
+  data_dir = get_settings().data_dir
+  _reset_theme(data_dir)
+  etag = client.get("/").headers["etag"]
+  shared = Path(data_dir) / "shared"
+  (shared / "theme.css").write_text(":root { --bg: #f0eeeb; --text: #1c1b1a; }")
+  (shared / "theme-mode").write_text(json.dumps("light"))
+  from app import theme as theme_mod
+  theme_mod._EFFECTIVE_THEME_MEMO.clear()
+  res = client.get("/", headers={"If-None-Match": etag})
+  assert res.status_code == 200
+  assert res.headers["etag"] != etag
+  assert json.loads(_extract_slot(res.text))["mode"] == "light"
+  _reset_theme(data_dir)

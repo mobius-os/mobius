@@ -1173,23 +1173,76 @@ def _shown_open(db: Session):
   )
 
 
-def waiting_chat_ids(db: Session, chat_ids: list[str]) -> set[str]:
-  """The chats among these that show their owner an open request.
+# The owner's mute: the revision of a shown request they asked not to be
+# reminded of. It lives in the shown spec, which every newly shown revision
+# replaces (`stage_shown`), so a reworded request needs the owner again and a new
+# one never starts muted. Only whether it needs the owner changes: the request
+# stays open, answerable and unchanged, and the agent is never told.
+MUTED_REVISION = "_muted_revision"
 
-  Every waiting projection (drawer, chat detail, runtime, app summaries, Goal
-  handoffs) reads this from the rows: a request is shown from the turn end
-  that first showed it until it is settled, so one the agent resolved or
-  withdrew stops counting at once. Reads columns only.
+
+def is_muted(row: models.OwnerInputRequest) -> bool:
+  spec = row.shown_spec_json
+  return (row.shown_revision is not None and isinstance(spec, dict)
+          and spec.get(MUTED_REVISION) == row.shown_revision)
+
+
+def set_muted(db: Session, chat_id: str, shown: list[tuple[str, int]], muted: bool) -> bool:
+  """Mute or unmute these requests at the revision the owner was shown.
+
+  A request that closed or was reworded since is left alone: a mute never
+  carries over to wording the owner has not seen. Returns whether anything changed;
+  the caller commits and bumps the projection clock.
+  """
+  changed = False
+  for request_id, revision in shown:
+    row = db.get(models.OwnerInputRequest, request_id)
+    if (row is None or row.chat_id != chat_id or row.status != "open"
+        or row.shown_revision is None or row.shown_revision != revision
+        or not isinstance(row.shown_spec_json, dict) or is_muted(row) == muted):
+      continue
+    spec = dict(row.shown_spec_json)
+    if muted:
+      spec[MUTED_REVISION] = row.shown_revision
+    else:
+      spec.pop(MUTED_REVISION, None)
+    row.shown_spec_json = spec
+    changed = True
+  return changed
+
+
+def waiting_chat_ids(db: Session, chat_ids: list[str], *,
+                     include_muted: bool = False) -> set[str]:
+  """The chats among these whose open requests need their owner: shown and
+  not muted (``include_muted``: shown at all).
+
+  Every waiting projection (drawer, chat detail, runtime, app summaries) reads
+  this from the rows: a request is shown from the turn end that first showed
+  it until it is settled, so one the agent resolved or withdrew stops counting
+  at once. A muted one stops counting as needing the owner while it stays open;
+  what the agent and its Goal see never reads the mute. Reads columns only.
   """
   if not chat_ids:
     return set()
-  rows = _shown_open(db).filter(
-    models.OwnerInputRequest.chat_id.in_(chat_ids),
-  ).with_entities(models.OwnerInputRequest.chat_id).distinct().all()
-  return {chat_id for (chat_id,) in rows}
+  query = _shown_open(db).filter(models.OwnerInputRequest.chat_id.in_(chat_ids))
+  if include_muted:
+    rows = query.with_entities(models.OwnerInputRequest.chat_id).distinct().all()
+    return {chat_id for (chat_id,) in rows}
+  rows = query.with_entities(
+    models.OwnerInputRequest.chat_id, models.OwnerInputRequest.shown_revision,
+    models.OwnerInputRequest.shown_spec_json,
+  ).all()
+  return {row.chat_id for row in rows if not is_muted(row)}
 
 
 def shows_owner_requests(db: Session, chat_id: str) -> bool:
+  """Whether the owner has been shown an open request here, muted or not:
+  what the agent's own facts (a message written past the block) read."""
+  return bool(waiting_chat_ids(db, [chat_id], include_muted=True))
+
+
+def needs_owner(db: Session, chat_id: str) -> bool:
+  """Whether this chat's shown open requests need the owner (not muted)."""
   return bool(waiting_chat_ids(db, [chat_id]))
 
 
@@ -1223,14 +1276,30 @@ def goal_waits_on_owner_requests(db: Session, chat_id: str, goal_id: str) -> boo
   belongs to the Goal that recorded it; one recorded while no Goal was
   attached belongs to the Goal whose tasks it says it blocks (known debt).
   """
+  return bool(_goal_waiting_rows(db, chat_id, goal_id))
+
+
+def goal_waits_only_on_muted(db: Session, chat_id: str, goal_id: str) -> bool:
+  """Whether every shown request this Goal waits on is muted: the Goal still
+  waits on its owner (settlement reads that), but only its label says so
+  quietly."""
+  rows = _goal_waiting_rows(db, chat_id, goal_id)
+  return bool(rows) and all(is_muted(row) for row in rows)
+
+
+def _goal_waiting_rows(db: Session, chat_id: str, goal_id: str) -> list[models.OwnerInputRequest]:
   rows = _shown_open(db).filter(models.OwnerInputRequest.chat_id == chat_id).all()
-  if any(row.goal_id == goal_id for row in rows):
-    return True
-  task_ids = goal_task_ids(db, goal_id) or set()
-  return any(
-    row.goal_id is None and task_ids.intersection((row.blocks_json or {}).get("tasks") or [])
-    for row in rows
-  )
+  task_ids = None
+  waiting = []
+  for row in rows:
+    if row.goal_id == goal_id:
+      waiting.append(row)
+    elif row.goal_id is None:
+      if task_ids is None:
+        task_ids = goal_task_ids(db, goal_id) or set()
+      if task_ids.intersection((row.blocks_json or {}).get("tasks") or []):
+        waiting.append(row)
+  return waiting
 
 def require_tasks_not_waiting_on_owner(
   db: Session, goal: models.ChatGoal, edits: list[dict[str, Any]], *, completing: bool,
@@ -1315,6 +1384,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
   entry: dict[str, Any] = {
     "id": row.id, "key": row.key, "kind": kind,
     "revision": row.shown_revision if row.shown_revision is not None else row.revision,
+    **({"muted": True} if is_muted(row) else {}),
     **({"asking_run_id": spec.get("_asking_run_id") or row.created_by_run_id}
        if spec.get("_asking_run_id") or row.created_by_run_id else {}),
   }

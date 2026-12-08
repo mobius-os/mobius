@@ -233,6 +233,16 @@
   color: var(--text);
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
 }
+/* A picked option reads bolder without moving, as the drawer marks its
+   current row: a weight change can change glyph advances (or pick a wider
+   fallback face) and reflow the label, so it adds ink, not width. Every
+   option row shares this, one choice or several, in any card. */
+.qcard__opt--on .qcard__opt-label {
+  -webkit-text-stroke: 0.38px currentColor;
+}
+.qcard__opt--on .qcard__opt-tag {
+  -webkit-text-stroke: 0;
+}
 .qcard__opt--on:hover:not(.qcard__opt--static) {
   background: color-mix(in srgb, var(--accent) 16%, var(--surface));
 }

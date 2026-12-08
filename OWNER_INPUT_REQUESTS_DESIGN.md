@@ -184,6 +184,29 @@ detail, runtime, app summaries, Goal handoff) read the rows
 (`waiting_chat_ids`, `goal_waits_on_owner_requests`): an open, shown request
 means waiting while no turn runs.
 
+**Mute.** The owner can set the open block aside ("Not now", a quiet grey
+text button left of Submit, shown only when the block has a Submit; set
+aside, the foot reads "Set aside · Undo", Undo being the same button, whose
+accessible name stays "Not now" with aria-pressed;
+`POST /chats/{id}/input-requests/mute` with each request's id and the
+revision the owner was shown). A muted request stays open, answerable and worded as
+it was, and the agent is not told; it only stops needing the owner: the drawer's
+marker, `owner_input_kind`, the chat and runtime handoff, app chat
+summaries and the shell's `chat_owner_input_changed` all skip it
+(`waiting_chat_ids`, `needs_owner`). The mute is one durable state per request:
+`shown_spec_json._muted_revision` equal to `shown_revision`, served as
+`muted: true` on its entry. Every newly shown revision replaces the shown
+spec, so a reworded request needs the owner again, and a new request never starts
+muted; a later turn end that shows nothing new keeps it and pushes nothing.
+What the agent's own facts read (`shows_owner_requests`: an owner message
+written past the block, a review or Respond chat's next move in Contribute's
+review lifecycle) and Goal handoffs
+(`goal_waits_on_owner_requests`) still count a muted request: muting changes
+the owner's attention, never the agent's situation. A Goal whose every
+waited-on request is muted keeps its `owner_input` handoff, marked
+`muted: true`, and reads "Waiting (muted)"; the in-chat "Question waiting"
+nudge counts only requests that are not muted.
+
 **Where the block sits.** The server owns one `chats.owner_block_run_id` for the whole open block. Only the end-of-turn show step changes it, when a newly added or materially revised request becomes visible. It is not inferred from tool rows (compact transcript payloads can omit them), the open set, focus, the current tail, or any view-local memory. The block follows the last loaded segment of that run's reply, above its footer. If that reply is outside the loaded window, it falls back to the loaded window's end until paging loads the anchor; loading it preserves the reader's scroll place. A null anchor means the end fallback. Answering, closing, a quiet turn, an owner message and reload never move the anchor. A later show may re-anchor still-open requests; all tabs receive the new anchor, shown membership and wording together.
 
 - **Shown projection.** `shown_revision` and `shown_spec_json` keep the previous owner-visible revision during a running turn. New requests and revised words appear at the terminal show step, including stopped or failed turns; startup finishes an interrupted show before that revision can be answered. `chats.owner_requests_version` orders detail, runtime and stream projections and advances on settlement and saved-card gating changes; an older response cannot confirm that a drafted request closed.
@@ -206,6 +229,10 @@ means waiting while no turn runs.
   neutral Submit button, 36px tall (a 44px target on touch screens), sits at
   the bottom right and says what it sends ("Submit 2 of 4 answers"). An
   approval's kind label is neutral, a restart is one option row, Restart now.
+  While open, the prompt and every choice read in the text colour and what
+  explains them (context, "Select all that apply", a choice's description,
+  the reply's placeholder) in a grey mixed toward the text; sizes are shared
+  with the record, which keeps its own quieter greys.
   A tapped choice takes focus itself, so it never raises a phone keyboard the
   owner had put away.
 - **Pick or type.** On an approval, a restart and a one-choice question the

@@ -1,6 +1,7 @@
 """Pairing, daemon shutdown, and capability boundaries for Möbius Connect."""
 
 import asyncio
+import base64
 import json
 import stat
 import shlex
@@ -129,6 +130,178 @@ def test_runner_update_command_pins_the_selected_mobius_instance():
     'curl -fsSL "https://railway.example/api/connect/runner" '
     '| python3 - --url "https://railway.example" --install'
   )
+
+
+def test_windows_machine_gets_a_powershell_install_and_update(
+  client, auth, monkeypatch,
+):
+  created = client.post(
+    "/api/connect/hosts", headers=auth, json={"name": "Desktop"},
+  )
+  assert created.status_code == 200, created.text
+  pairing = created.json()
+  code = pairing["pairing_code"]
+
+  # PowerShell has no `sh`; the Windows command is one quote-free fetch too.
+  command = pairing["windows_install_command"]
+  assert command.startswith("irm ")
+  assert command.endswith(f"/api/connect/w/{code} | iex")
+  assert '"' not in command and "'" not in command
+
+  script = client.get(f"/api/connect/w/{code}")
+  assert script.status_code == 200, script.text
+  body = script.text
+  assert f"$code = '{code}'" in body
+  assert "/api/connect/runner" in body
+  assert "--pair $code --url $base --install" in body
+  # It runs inside the owner's own PowerShell session: `exit` would close it.
+  assert not any(
+    line.strip().lower().startswith("exit") for line in body.splitlines()
+  )
+  assert client.get("/api/connect/w/nope").status_code == 404
+
+  update = connect_routes._update_command("https://railway.example", "Windows 11")
+  # The app runs it through cmd.exe and the owner may paste it into
+  # PowerShell: one readable form that neither shell reparses.
+  assert update == (
+    "powershell -NoProfile -NonInteractive -Command "
+    "\"irm 'https://railway.example/api/connect/windows-update' | iex\""
+  )
+  monkeypatch.setattr(connect_routes, "_base_url", lambda: "https://railway.example")
+  served = client.get("/api/connect/windows-update")
+  assert served.status_code == 200
+  update = served.text
+  assert "| python3" not in update
+  assert "--url $base --install" in update
+  assert "$base = 'https://railway.example'" in update
+  # A failed or partial download must stop the update, never run a truncated
+  # or stale runner left in a shared temporary path.
+  assert "$ErrorActionPreference = 'Stop'" in update
+  assert "Invoke-WebRequest" in update and "curl.exe" not in update
+  assert "NewGuid()" in update and "finally" in update
+  assert update.index("Invoke-WebRequest") < update.index("--install")
+  # It runs in its own PowerShell process, so it reports the installer's
+  # result rather than the cleanup's: a failed update must not look fine.
+  assert update.count("$status = $LASTEXITCODE") == 2
+  assert update.rstrip().endswith("exit $status\n}")
+  assert connect_routes._update_command("https://railway.example", "Linux 6.1") == (
+    connect_routes._update_command("https://railway.example")
+  )
+
+  # Removing Connect runs in the same shell, so Windows gets PowerShell too.
+  remove = connect_routes._disconnect_command("Windows 10")
+  assert "python3" not in remove and "~/" not in remove
+  assert "Join-Path $HOME '.mobius-connect\\runner.py'" in remove
+  assert remove.endswith("else { & python $r --uninstall } }")
+  assert connect_routes._disconnect_command("Darwin 23.1") == (
+    "python3 ~/.mobius-connect/runner.py --uninstall"
+  )
+
+
+def test_windows_install_registers_sign_in_start_and_uninstall_removes_it(
+  monkeypatch, tmp_path,
+):
+  registry = {}
+
+  class FakeKey:
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *exc):
+      return False
+
+  def delete(key, name):
+    registry.pop(name)
+
+  fake_winreg = SimpleNamespace(
+    HKEY_CURRENT_USER=object(), KEY_SET_VALUE=2, REG_SZ=1,
+    CreateKey=lambda root, path: FakeKey(),
+    OpenKey=lambda root, path, *args: FakeKey(),
+    SetValueEx=lambda key, name, reserved, kind, value: registry.__setitem__(name, value),
+    DeleteValue=delete,
+  )
+  started = []
+  monkeypatch.setattr(connect_runner, "winreg", fake_winreg)
+  monkeypatch.setattr(connect_runner, "_start_detached", started.append)
+  monkeypatch.setattr(connect_runner, "RUNNER_PATH", str(tmp_path / "runner.py"))
+  monkeypatch.setattr(connect_runner, "CONFIG_PATH", str(tmp_path / "config.json"))
+  monkeypatch.setattr(connect_runner, "PID_PATH", str(tmp_path / "runner.pid"))
+  monkeypatch.setattr(connect_runner.platform, "system", lambda: "Windows")
+  (tmp_path / "pythonw.exe").write_text("")
+  python = str(tmp_path / "python.exe")
+
+  assert connect_runner._install_windows(python) is True
+  # It runs now and again at every sign-in, without a console window.
+  assert started == [str(tmp_path / "pythonw.exe")]
+  entry = registry[connect_runner.WINDOWS_RUN_VALUE]
+  assert "pythonw.exe" in entry and "--background-service" in entry
+
+  connect_runner._uninstall_service(stop_running=False)
+  assert connect_runner.WINDOWS_RUN_VALUE not in registry
+
+
+def test_windowless_python_covers_versioned_interpreter_names(tmp_path):
+  for console, windowless in [
+    ("python.exe", "pythonw.exe"),
+    ("python3.exe", "pythonw3.exe"),
+    ("Python3.12.exe", "pythonw3.12.exe"),
+  ]:
+    (tmp_path / windowless).write_text("")
+    assert connect_runner._windowless_python(str(tmp_path / console)) == (
+      str(tmp_path / windowless)
+    )
+  # No windowless twin next to it: keep the interpreter that was used.
+  assert connect_runner._windowless_python(str(tmp_path / "python3.13.exe")) == (
+    str(tmp_path / "python3.13.exe")
+  )
+
+
+def test_windows_uninstall_continues_when_sign_in_entry_cannot_be_removed(
+  monkeypatch, tmp_path,
+):
+  class FakeKey:
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *exc):
+      return False
+
+  def refuse(key, name):
+    raise PermissionError("access denied")
+
+  monkeypatch.setattr(connect_runner, "winreg", SimpleNamespace(
+    HKEY_CURRENT_USER=object(), KEY_SET_VALUE=2,
+    OpenKey=lambda root, path, *args: FakeKey(), DeleteValue=refuse,
+  ))
+  config = tmp_path / "config.json"
+  config.write_text("{}", encoding="utf-8")
+  monkeypatch.setattr(connect_runner, "CONFIG_PATH", str(config))
+  monkeypatch.setattr(connect_runner, "RUNNER_PATH", str(tmp_path / "runner.py"))
+  monkeypatch.setattr(connect_runner, "PID_PATH", str(tmp_path / "runner.pid"))
+  monkeypatch.setattr(connect_runner.platform, "system", lambda: "Windows")
+
+  connect_runner._uninstall_service(stop_running=False)
+
+  # The saved connections are still removed.
+  assert not config.exists()
+
+
+def test_installer_leaves_the_pid_entry_to_the_runner_it_starts(
+  monkeypatch, tmp_path,
+):
+  # A launcher can report a different PID than the runner it starts; an
+  # installer-written entry would make the new runner think it was replaced.
+  pid_path = tmp_path / "runner.pid"
+  monkeypatch.setattr(connect_runner, "PID_PATH", str(pid_path))
+  monkeypatch.setattr(connect_runner, "LOG_PATH", str(tmp_path / "service.log"))
+  monkeypatch.setattr(
+    connect_runner.subprocess, "Popen",
+    lambda *args, **kwargs: SimpleNamespace(pid=999_999),
+  )
+
+  connect_runner._start_detached("/usr/bin/python3")
+
+  assert not pid_path.exists()
 
 
 def test_runner_install_honors_explicit_instance_when_multiple_are_saved(
@@ -2612,6 +2785,35 @@ def test_runner_executes_literal_posix_script_through_stdin():
   assert proc.returncode == 0
 
 
+def test_windows_children_get_no_console_window(monkeypatch):
+  # The background runner has no console, so Windows would open a visible
+  # window for every child unless it is told not to.
+  calls = []
+
+  class FakeProc:
+    pid = 4321
+
+  def fake_popen(command, **kwargs):
+    calls.append(("popen", kwargs.get("creationflags")))
+    return FakeProc()
+
+  def fake_run(command, **kwargs):
+    calls.append(("run", kwargs.get("creationflags")))
+
+  monkeypatch.setattr(connect_runner.os, "name", "nt")
+  monkeypatch.setattr(connect_runner, "_NO_WINDOW", 0x08000000)
+  monkeypatch.setattr(
+    connect_runner.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False,
+  )
+  monkeypatch.setattr(connect_runner.subprocess, "Popen", fake_popen)
+  monkeypatch.setattr(connect_runner.subprocess, "run", fake_run)
+
+  connect_runner._spawn_command("echo hi", None)
+  connect_runner._run(["taskkill", "/PID", "4321", "/T", "/F"])
+
+  assert calls == [("popen", 0x200 | 0x08000000), ("run", 0x08000000)]
+
+
 def test_windows_literal_script_uses_a_fixed_powershell_argv():
   argv = connect_runner._script_argv(None, is_windows=True)
   assert argv[:-1] == [
@@ -3270,6 +3472,43 @@ def test_serve_all_respawns_and_stops_removed_connections(monkeypatch):
   b_thread = created[1]
   assert b_thread.name == "mobius-connect-h_b"
   assert b_thread.args[1].is_set()
+
+
+def test_background_runner_hands_over_to_a_newer_one(monkeypatch, tmp_path):
+  """Reinstalling replaces the background runner through its PID file, without
+  signalling a PID that an unrelated process may have reused."""
+  pid_path = tmp_path / "runner.pid"
+  monkeypatch.setattr(connect_runner, "PID_PATH", str(pid_path))
+  monkeypatch.setattr(
+    connect_runner, "_connections", lambda *args, **kw: [{"host_id": "h_a"}],
+  )
+  started = []
+
+  class FakeThread:
+    def __init__(self, target=None, args=(), daemon=None, name=None):
+      started.append(name)
+
+    def start(self):
+      pass
+
+    def is_alive(self):
+      return True
+
+  monkeypatch.setattr(connect_runner.threading, "Thread", FakeThread)
+  newer_pid = connect_runner.os.getpid() + 1
+  pid_path.write_text(str(connect_runner.os.getpid()))
+
+  def newer_runner_starts(_seconds):
+    pid_path.write_text(str(newer_pid))
+  monkeypatch.setattr(connect_runner.time, "sleep", newer_runner_starts)
+  killed = []
+  monkeypatch.setattr(connect_runner.os, "kill", lambda *args: killed.append(args))
+
+  connect_runner._serve_all(background_service=True)
+
+  assert started == ["mobius-connect-h_a"]
+  assert killed == []
+  assert pid_path.read_text() == str(newer_pid)
 
 
 def test_malformed_host_id_is_rejected_before_touching_the_filesystem(client, auth):

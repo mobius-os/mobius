@@ -749,6 +749,14 @@ do not expose a way to dismiss that prompt programmatically; if it later grants
 access, the provider stops the newly returned tracks without starting a
 recorder. Finish before readiness fails rather than manufacturing an empty or
 invalid video. Finish after readiness returns the useful partial recording.
+A `media.call` v1 session ends with an `aborted` error when its app is hidden,
+its frame is torn down, or it is cancelled, including while the shell is
+still asking the owner, and with a result when the app finishes it, the owner
+presses the shell's End, or `max_call_minutes` passes. Every path closes every
+peer connection, stops every device and shared screen, removes every painted
+tile and the shell's prompt and indicator, and closes the call's audio
+context. A call cancelled while a device prompt is open asks for no further
+device.
 
 ## First-open consent for Store apps
 
@@ -917,9 +925,10 @@ expose shell tokens, paths, browser internals, or another app's activity.
 
 Add primitives only after a real app needs them. Likely families are:
 
-- `media.microphone.capture`, `media.camera.capture`
+- `media.microphone.capture`, `media.camera.capture`, `media.call`
 - `device.storage`, `device.asset-cache`
-- `network.direct` (exact outside origins for images and requests)
+- `network.direct` (exact outside origins for images and requests; `media.call`
+  names its STUN/TURN servers the same way)
 - `files.open`, `files.save`
 - `clipboard.read`, `clipboard.write`
 - `location.tracking` (phone app), `location.current`, `location.watch`
@@ -1126,6 +1135,129 @@ observed on screen after the current showing's layout and Confirm itself has the
 screen in a visible page for about 500 ms; every new showing starts over. The
 wire protocol and the confirmation contract are in
 `building-apps.md` "Passive block sessions".
+
+### Live audio and video calls
+
+`media.call` gives an app live audio, video and screen sharing between the
+peers it connects. The shell owns the devices, every `RTCPeerConnection`,
+audio playback and the painted video, so the app's frame never holds a
+`MediaStream`, track, connection or element; the app relays signalling between
+participants over its own channels and steers volume and where video appears.
+That keeps devices and playback under the shell's control, but it is not
+confidentiality from the app: the app chooses the peers and can be one itself
+(its service can answer the call), so treat everything the owner sends as
+shared with the app and whoever it connects, and the owner's network address
+as known to them too. The review copy says so. `max_peers` (default 8,
+reviewed range 1–16) bounds the full mesh: each participant sends its media
+once per connected peer. `max_call_minutes` (default 60, reviewed range
+1–240) ends a call nobody finished. Raising either asks the owner again.
+
+The STUN and TURN servers a call may use are reviewed too, as `origins`, the
+way `network.direct` names its sites: the owner's device contacts them and
+they see its network address, so the review lists them and adding one asks
+again. Each is an exact `stun:`, `stuns:`, `turn:` or `turns:` server on a
+public host name, with an optional port and, for TURN, `?transport=udp` or
+`tcp`; at most 4. With none, a call finds only direct routes. At runtime
+`iceServers` may name only these (compared in lower case); TURN usernames and
+credentials stay runtime values of at most 256 characters.
+
+```json
+{ "capabilities": { "media.call": {
+  "version": 1, "reason": "Talk with players near you.",
+  "limits": { "max_peers": 12 },
+  "origins": ["stun:stun.l.google.com:19302"]
+} } }
+```
+
+```js
+joinButton.onclick = async () => {
+  // Returns at once; `ready` resolves after the owner presses Start on the
+  // shell's own prompt and the devices arrive.
+  const call = caps.open('media.call', { audio: true, video: true, iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] })
+  // Connect before relaying: a peer's signals are dropped until it is
+  // connected. Controls sent before `ready` wait for it, in order.
+  call.control('connect', { peer: 'p7', polite: myId > 'p7' })
+  call.on('signal', ({ peer, data }) => send(peer, data)) // deliver unchanged
+  onMessage((peer, data) => call.control('signal', { peer, data }))
+  await call.ready // { audio, video, playback, audioError?, videoError? }
+  call.control('tiles', { tiles: [{ peer: 'p7', x: 40, y: 60, width: 96, height: 72 }] })
+}
+```
+
+**Consent.** The reviewed grant only lets the app ask; the owner decides in
+the shell's own prompt, which sits over the top centre of the app frame in
+the shell's page, where the app can neither press, hide nor paint over it.
+`open` shows "<app> wants to start a call with your mic, camera" with
+**Start** and **Not now**. Turning on a device the owner has not allowed in
+this call (a `local` control for the microphone or camera, or `screen
+{share: true}`) shows "<app> wants to turn on your …" with **Allow** and **Not
+now**. Each device is asked about once per call: after that the app mutes and
+unmutes it freely, a muted device stays open, sharing the screen again goes
+straight to the browser's picker, and a device that was unplugged or revoked
+is requested again from the browser alone. Requests made while a question is
+open join it as a new question, and turning a device off withdraws it. Start
+and Allow use the shell's answer guard: they wake only after the question has
+been seen, still and untouched for a moment, and a question that changes, or
+was hidden while the shell's drawer or one of its dialogs covered the app,
+waits again. Nothing reaches a device until the owner allows it. Not now, no
+answer within a minute, or the app being hidden refuses it: `open` fails with
+`denied` (or `aborted` when hidden), and a refused device raises a `denied`
+error event while the call carries on. After the owner's Not now the app
+cannot ask again for 10 seconds, doubling with each further one up to five minutes
+and forgiven by the next Start or Allow; meanwhile `open` fails, and a device
+request raises an error event, with `retry_later`. Ending a call (`finish`, or
+cancelling it) while its Start question is still open counts as a Not now, so
+an app cannot keep re-raising the prompt. Turning anything off never
+asks. While the call is live the same strip names what is held (mic on or
+muted, camera on or paused, screen shared, or listening) with an **End**
+button, and counts down the last minute before `max_call_minutes`; leave it
+clear. A call ends when the app is hidden or its frame is torn down, when the
+owner presses End, or at `max_call_minutes`.
+
+`audio` defaults to true and `video` to false; both false joins to listen,
+with no device prompt. A missing or refused camera continues audio-only
+(`videoError`), a missing microphone camera-only (`audioError`); with nothing
+usable `ready` rejects with `denied` or `unavailable`. Up to 4 `iceServers`,
+each of the reviewed `origins` (TURN needs a username and credential); any
+other server fails `open` with `undeclared`.
+
+| Event | Value |
+|---|---|
+| `signal` | `{peer, data}`: opaque JSON for that peer's session |
+| `peer` | `{peer, state, audio, video, screen}`: `connecting`, `connected`, `disconnected`, `failed` or `closed`, and what is arriving (`screen`: the video is a shared screen) |
+| `levels` | `{self, peers}`: 0–1 speaking levels about five times a second |
+| `local` | `{audio, video, screen}`: what this side sends |
+| `playback` | `{state}`: `running`, or `suspended` until `control('audio-resume')` from a gesture |
+| `error` | `{peer, code, message}`: non-fatal, such as `limit_exceeded`, `invalid_request` (including both sides passing the same `polite`), a refused or missing device or screen (`denied`, `unavailable`), or a request inside the Not now back-off (`retry_later`) |
+
+| Control | Value |
+|---|---|
+| `connect` | `{peer, polite}`. The two sides pass opposite `polite` values: the impolite side makes the offer, the polite side waits for it and answers (it sends a `waiting` signal: an impolite side that has no answer yet sends its offer again, in case the first arrived before this side connected, and two polite sides are reported to both instead of waiting forever). Connect a peer before relaying its signals |
+| `signal` | `{peer, data}` from a connected peer. A signal from a peer the app has not connected is dropped, offers included, so nobody receives media the app did not choose; a dropped offer raises `invalid_request`. Up to 32 candidates that arrive before their connection's description wait for it |
+| `disconnect` | `{peer}` |
+| `volume` | `{gains: {[peer]: 0..1}}`, kept for a peer whose audio has not arrived yet |
+| `tiles` | `{tiles: [{peer, x, y, width, height, radius?, mirror?, opacity?}]}`: replaces all tiles; `peer` may be `self`; at most `2 × (max_peers + 1)` tiles |
+| `local` | `{audio?, video?}`: mute or unmute; a device not yet allowed in this call asks the owner first. A device the call joined without, or one that was unplugged or revoked, is then requested from the browser. A control that changes nothing raises no event |
+| `screen` | `{share}`: `true` asks the owner the first time in a call, then opens the browser's picker (the Möbius tab itself is not offered); the screen replaces the camera until `false` or the browser's stop button |
+| `audio-resume`, `finish` | resume audio output; end the call |
+
+The call settles with `{durationMs, reason}`, where `reason` is `finish` (the
+app), `owner` (the shell's End) or `time_limit`.
+
+Tiles are in the app frame's CSS pixels (`getBoundingClientRect()`). The shell
+paints them as non-interactive video over the frame, clipped to it; later tiles
+stack higher, `self` is mirrored, and a shared screen is letterboxed. A tile
+with no video arriving paints nothing, so the app's own placeholder underneath
+shows. Each connection carries exactly one audio and one video section from
+the start, so muting, a device turned on later and screen sharing never
+renegotiate; a description with any other sections is refused. A
+shell-to-shell data channel carries only each side's `{audio, video, screen}`
+state. Signalling includes network candidates (local and public addresses), as
+for any WebRTC app, so every connected peer and the app's relay learn the
+owner's network address; the review copy says so, and the `reason` should say
+who the app connects the owner with. On Safari a call holds the page's
+`play-and-record` audio session only while it has or is asking for a
+microphone, so a listener keeps ordinary playback.
 
 ## Adding a capability
 
