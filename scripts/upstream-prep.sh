@@ -146,16 +146,17 @@ if [ "$mode" = "commits" ]; then
   done
 else
   # Every file the paths name on either side: the source's files and the
-  # base's, so a file deleted locally is deleted here too.
+  # base's, so a file deleted locally is deleted here too. NUL-separated
+  # listings keep names verbatim; git quotes non-ASCII names otherwise.
   if [ -n "$from" ]; then
-    mapfile -t source_files < <(git -C "$ROOT" ls-tree -r --name-only "$from" -- "${items[@]}")
+    mapfile -d '' -t source_files < <(git -C "$ROOT" ls-tree -r -z --name-only "$from" -- "${items[@]}")
   else
-    mapfile -t source_files < <(git -C "$ROOT" ls-files --cached --others --exclude-standard -- "${items[@]}" \
-      | while IFS= read -r f; do [ -e "$ROOT/$f" ] && printf '%s\n' "$f"; done)
+    mapfile -d '' -t source_files < <(git -C "$ROOT" ls-files -z --cached --others --exclude-standard -- "${items[@]}" \
+      | while IFS= read -r -d '' f; do [ -e "$ROOT/$f" ] && printf '%s\0' "$f"; done)
   fi
-  mapfile -t base_files < <(git -C "$dest" ls-files -- "${items[@]}")
+  mapfile -d '' -t base_files < <(git -C "$dest" ls-files -z -- "${items[@]}")
   for f in "${base_files[@]}"; do
-    printf '%s\n' "${source_files[@]}" | grep -Fxq -- "$f" || git -C "$dest" rm -q -- "$f"
+    printf '%s\0' "${source_files[@]}" | grep -zFxq -- "$f" || git -C "$dest" rm -q -- "$f"
   done
   if [ -n "$from" ]; then
     # The checkout shares this repository's objects; git sets content and mode.

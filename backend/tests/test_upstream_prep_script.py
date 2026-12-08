@@ -130,6 +130,24 @@ def test_paths_carry_working_tree_edits_and_deletions(repos):
   assert git(local, "diff", "--cached", "--name-only") == ""
 
 
+@pytest.mark.parametrize("source", [[], ["--from", "HEAD"]])
+def test_paths_carry_non_ascii_file_names(repos, source):
+  local = repos["local"]
+  commit(repos["upstream"], {"notes/café.md": "base\n"}, "Add a non-ASCII name")
+  git(local, "pull", "-q")
+  (local / "notes" / "café.md").write_text("edited\n")
+  (local / "notes" / "naïve.md").write_text("new\n")
+  if source:
+    git(local, "add", "notes")
+    git(local, "commit", "-q", "-m", "Edit the notes")
+  result = prep(repos, *source, "--paths", "notes")
+  assert result.returncode == 0, result.stderr
+  dest = repos["dest"]
+  changed = git(dest, "-c", "core.quotePath=false", "diff", "--name-status", "HEAD~1", "HEAD").splitlines()
+  assert sorted(changed) == ["A\tnotes/naïve.md", "M\tnotes/café.md"]
+  assert (dest / "notes" / "café.md").read_text() == "edited\n"
+
+
 def test_a_change_that_conflicts_with_newer_upstream_work_keeps_nothing(repos):
   wanted = commit(repos["local"], {"feature.py": "local version\n"}, "Local feature")
   commit(repos["upstream"], {"feature.py": "upstream version\n"}, "Upstream feature")
