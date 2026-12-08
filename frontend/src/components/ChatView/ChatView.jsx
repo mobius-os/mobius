@@ -4520,6 +4520,17 @@ export default function ChatView({
     if (focus) inputRef.current?.focus()
   }, [appendToComposer, restoreFiles])
 
+  // Mute or unmute the open requests at the revisions shown. Only whether
+  // they need the owner changes (the drawer's marker follows the server's
+  // owner-input event); the block itself is the same.
+  const muteOwnerRequests = useCallback(async ({ muted, requests }) => {
+    const data = await jsonOrThrow(await api.chats.ownerMute(chatId, {
+      muted, requests: requests.map(request => ({ request_id: request.id, revision: request.revision })),
+    }), 'Mute failed')
+    if (!chatIdStaleRef.current) applyOwnerProjection(data)
+    return data
+  }, [chatId, applyOwnerProjection])
+
   // Restart now on one restart request. Sent once: after a failure the chat
   // is read once and the block says whether the press was recorded, is still
   // offered, or is no longer offered; it is never resent by itself.
@@ -6045,12 +6056,14 @@ export default function ChatView({
   )
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
   const [ownerRequestEl, ownerRequestRef] = useNudgeTargetRef()
+  // Muted questions are still open but no longer ask for the owner's attention.
+  const ownerRequestsNeedOwner = ownerRequests.some(request => !request?.muted) && !ownerRequestsHidden
   const ownerRequestOffscreen = useOffscreenNudge(
-    scrollRef, ownerRequests.length > 0 && !ownerRequestsHidden, ownerRequestEl,
+    scrollRef, ownerRequestsNeedOwner, ownerRequestEl,
   )
   // Never introduce a new visual cue during the protected Submit→first-text
   // interval; the existing floating lane remains geometry-neutral at rest.
-  const ownerRequestNudgeShown = ownerRequests.length > 0 && !ownerRequestsHidden
+  const ownerRequestNudgeShown = ownerRequestsNeedOwner
     && !turnActive && ownerRequestOffscreen
   // An app block the owner still has to act on (a prepared change waiting to
   // be sent, say) gets the same cue once it has scrolled away. A running turn
@@ -6599,6 +6612,7 @@ export default function ChatView({
       phase={ownerBlockPhase}
       onSubmitAnswers={submitOwnerAnswers}
       onPressRestart={pressOwnerRestart}
+      onMute={muteOwnerRequests}
       onInternalNav={internalNav}
       onEngagedChange={engaged => handleOwnerBlockEngaged('panel', engaged)}
       onSubmitAccepted={handleOwnerBlockSubmitted}

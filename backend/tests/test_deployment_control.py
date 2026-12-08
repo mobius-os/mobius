@@ -230,6 +230,135 @@ async def test_latest_official_release_requires_verified_sha_and_digest(
   assert exc.value.code == "controller_invalid_response"
 
 
+def _release_lookups(monkeypatch, *answers):
+  """Stub the account service's release endpoint; each call takes the next
+  answer (an exception is raised). Returns the list of calls made."""
+  calls = []
+  pending = list(answers)
+
+  def managed_request(method, suffix, *_args):
+    calls.append((method, suffix))
+    answer = pending.pop(0) if len(pending) > 1 else pending[0]
+    if isinstance(answer, Exception):
+      raise answer
+    return answer
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  return calls
+
+
+def _release(char: str) -> dict:
+  return {
+    "build_sha": char * 40,
+    "image_digest": "sha256:" + char * 64,
+    "image_ref": "immutable-" + char,
+  }
+
+
+@pytest.mark.asyncio
+async def test_passive_release_reads_reuse_a_recent_verified_lookup(monkeypatch):
+  calls = _release_lookups(monkeypatch, _release("a"))
+
+  first = await dc.recent_official_release()
+  second = await dc.recent_official_release()
+
+  assert first == second == _release("a")
+  assert calls == [("GET", "release")]
+
+
+@pytest.mark.asyncio
+async def test_passive_release_reads_look_up_again_once_the_reuse_window_ends(
+  monkeypatch,
+):
+  calls = _release_lookups(monkeypatch, _release("a"), _release("b"))
+  now = [1000.0]
+  monkeypatch.setattr(dc.time, "monotonic", lambda: now[0])
+
+  assert (await dc.recent_official_release())["build_sha"] == "a" * 40
+  now[0] += dc.RECENT_RELEASE_MAX_AGE_SECONDS - 1
+  assert (await dc.recent_official_release())["build_sha"] == "a" * 40
+  now[0] += 2
+  assert (await dc.recent_official_release())["build_sha"] == "b" * 40
+  assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_explicit_release_lookup_bypasses_and_refreshes_the_recent_release(
+  monkeypatch,
+):
+  calls = _release_lookups(monkeypatch, _release("a"), _release("b"))
+
+  assert (await dc.recent_official_release())["build_sha"] == "a" * 40
+  # "Check for updates" and update review always ask the account service.
+  assert (await dc.latest_official_release())["build_sha"] == "b" * 40
+  # Passive reads then show what the explicit check found.
+  assert (await dc.recent_official_release())["build_sha"] == "b" * 40
+  assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_release_lookups_are_not_remembered_as_a_release(monkeypatch):
+  unavailable = dc.DeploymentControlError(
+    "controller_unavailable", "The Möbius account service is unavailable.",
+  )
+  invalid = {"build_sha": "a" * 40, "image_digest": "mutable"}
+  calls = _release_lookups(monkeypatch, unavailable, invalid, _release("a"))
+
+  with pytest.raises(dc.DeploymentControlError) as first:
+    await dc.recent_official_release()
+  assert first.value.code == "controller_unavailable"
+  with pytest.raises(dc.DeploymentControlError) as second:
+    await dc.recent_official_release()
+  assert second.value.code == "controller_invalid_response"
+  assert (await dc.recent_official_release())["build_sha"] == "a" * 40
+  assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_concurrent_passive_release_reads_share_one_lookup(monkeypatch):
+  started = threading.Event()
+  release = threading.Event()
+  calls = []
+
+  def slow_lookup(method, suffix, *_args):
+    calls.append(suffix)
+    started.set()
+    release.wait(5)
+    return _release("a")
+
+  monkeypatch.setattr(dc, "_managed_request", slow_lookup)
+  readers = [asyncio.ensure_future(dc.recent_official_release()) for _ in range(3)]
+  await asyncio.to_thread(started.wait, 5)
+  release.set()
+  results = await asyncio.gather(*readers)
+
+  assert [item["build_sha"] for item in results] == ["a" * 40] * 3
+  assert calls == ["release"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_reader_does_not_cancel_the_shared_release_lookup(
+  monkeypatch,
+):
+  release = threading.Event()
+  calls = []
+
+  def slow_lookup(method, suffix, *_args):
+    calls.append(suffix)
+    release.wait(5)
+    return _release("a")
+
+  monkeypatch.setattr(dc, "_managed_request", slow_lookup)
+  abandoned = asyncio.ensure_future(dc.recent_official_release())
+  waiting = asyncio.ensure_future(dc.recent_official_release())
+  await asyncio.sleep(0)
+  abandoned.cancel()
+  release.set()
+
+  assert (await waiting)["build_sha"] == "a" * 40
+  assert calls == ["release"]
+
+
 def test_managed_status_preserves_controller_failure_detail():
   status = dc._normalize_managed_status({
     "state": "rolled_back",

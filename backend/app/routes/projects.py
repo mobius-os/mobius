@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -14,7 +15,7 @@ import shutil
 import subprocess
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -57,6 +58,7 @@ from app.deps import (
 )
 from app.path_utils import validate_path_within_base
 from app.storage_io import make_parent_folders, require_parent_folders
+from app.streaming import AnchoredFileResponse
 from app.project_activity import append_project_change, project_change_view
 from app.project_templates import LINKED_APP_GUIDANCE, linked_app_id
 from app.theme import DEFAULT_THEME, shipped_palettes_css, theme_data
@@ -749,13 +751,22 @@ def _publish_change_rows(db: Session, project_id: str, ids: list[int]) -> None:
 
 
 def _artifacts_root(root: Path) -> Path:
-  """The reserved build-output area under a project root."""
-  return (root / "artifacts").resolve()
+  """The reserved build-output area under a project root.
+
+  Never resolved: a symlinked ``artifacts`` must not move the containment base
+  along with the paths checked against it.
+  """
+  return root.resolve() / "artifacts"
 
 
 def _within_artifacts(root: Path, path: Path) -> bool:
   """Whether a resolved path is the reserved artifacts area or inside it."""
   return path.resolve().is_relative_to(_artifacts_root(root))
+
+
+def _refuse_artifact_symlink(root: Path, artifact_id: str, *parts: str) -> None:
+  if project_builders.artifact_path_has_symlink(root, artifact_id, *parts):
+    raise HTTPException(409, "Symbolic links are not available in the artifacts area.")
 
 
 def _artifact_view(
@@ -3289,6 +3300,7 @@ async def create_project_artifact(
       suffix_number += 1
   elif artifact_id in by_id:
     raise HTTPException(409, "An artifact with that id already exists.")
+  _refuse_artifact_symlink(root, artifact_id, "output")
   entry = project_builders.new_artifact_entry(
     artifact_id, body.name, body.builder, source_rel, artifact_type,
   )
@@ -3321,9 +3333,24 @@ async def delete_project_artifact(
   remaining = [entry for entry in entries if entry.get("id") != artifact_id]
   if len(remaining) == len(entries):
     raise HTTPException(404, "Artifact not found.")
-  artifact_dir = (root / "artifacts" / artifact_id).resolve()
-  if _within_artifacts(root, artifact_dir) and artifact_dir != _artifacts_root(root):
-    shutil.rmtree(artifact_dir, ignore_errors=True)
+  # Only a linked ``artifacts`` makes removal unsafe. Inside it, a linked
+  # ``<id>`` or any link below it is removed as the link, never followed.
+  try:
+    artifacts_fd = project_builders.open_project_dir(root, "artifacts")
+  except FileNotFoundError:
+    artifacts_fd = None
+  except OSError as exc:
+    raise HTTPException(
+      409, "The project's artifacts folder is a link to another place. "
+      "Remove that link from the project, then delete this artifact again.",
+    ) from exc
+  if artifacts_fd is not None:
+    try:
+      project_builders.remove_entry(artifacts_fd, artifact_id)
+    except OSError:
+      log.warning("Could not remove artifact files for %s/%s", project.id, artifact_id)
+    finally:
+      os.close(artifacts_fd)
   project.artifacts_json = remaining or None
   flag_modified(project, "artifacts_json")
   project.updated_at = now_naive_utc()
@@ -3372,6 +3399,7 @@ async def build_project_artifact(
     raise HTTPException(422, "The artifact source file is missing.")
   if project_builders.is_build_live(project.id, artifact_id):
     raise HTTPException(409, "A build is already in progress.")
+  _refuse_artifact_symlink(root, artifact_id, "output")
   project_builders.start_build(project.id, artifact_id)
   return _artifact_view(project, root, entry)
 
@@ -3388,15 +3416,24 @@ def read_project_artifact_log(
   root = _project_root(project)
   if not project_builders.ARTIFACT_ID_RE.match(artifact_id):
     raise HTTPException(400, "Invalid artifact id.")
-  log_path = (root / "artifacts" / artifact_id / "build.log").resolve()
-  if not _within_artifacts(root, log_path):
-    raise HTTPException(400, "Invalid artifact path.")
-  if not log_path.is_file():
+  try:
+    log_fd = project_builders.open_project_file(
+      root, "artifacts", artifact_id, "build.log",
+    )
+  except OSError as exc:
+    if exc.errno == errno.ELOOP:
+      raise HTTPException(
+        403, "Symbolic links are not available in the artifacts area.",
+      ) from exc
     return {"log": "", "truncated": False}
-  data = log_path.read_bytes()
-  truncated = len(data) > _LOG_TAIL_MAX
-  tail = data[-_LOG_TAIL_MAX:]
-  return {"log": tail.decode("utf-8", errors="replace"), "truncated": truncated}
+  try:
+    size = os.fstat(log_fd).st_size
+    tail = os.pread(log_fd, _LOG_TAIL_MAX, max(0, size - _LOG_TAIL_MAX))
+  finally:
+    os.close(log_fd)
+  return {
+    "log": tail.decode("utf-8", errors="replace"), "truncated": size > _LOG_TAIL_MAX,
+  }
 
 
 @router.get("/{project_id}/artifacts/{artifact_id}/output/{path:path}")
@@ -3421,21 +3458,28 @@ def serve_project_artifact_output(
   if (artifact_id in (project.template_snapshot_json or {}).get("retired_app_previews", [])
       and not any(entry.get("id") == artifact_id for entry in project_builders.read_artifacts(project))):
     raise HTTPException(410, "This preview was replaced by the installed app. Open the app from its Project.")
-  output_root = (root / "artifacts" / artifact_id / "output")
   rel = (path or "").lstrip("/")
   if "\x00" in rel:
     raise HTTPException(400, "Invalid path.")
+  parts = PurePosixPath(rel).parts
+  if ".." in parts:
+    raise HTTPException(400, "Invalid artifact output path.")
+  # Walk without following links and serve the opened file: a path checked
+  # first and opened later could be swapped for a link in between.
   try:
-    target = validate_path_within_base(rel, output_root)
-  except ValueError as exc:
-    raise HTTPException(400, "Invalid artifact output path.") from exc
-  candidate = output_root / rel
-  if candidate.is_symlink():
-    raise HTTPException(403, "Symbolic links are not available in output.")
-  if not target.is_file():
-    raise HTTPException(404, "Artifact output not found.")
-  media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    file_fd = project_builders.open_project_file(
+      root, "artifacts", artifact_id, "output", *parts,
+    )
+  except OSError as exc:
+    if exc.errno == errno.ELOOP:
+      raise HTTPException(403, "Symbolic links are not available in output.") from exc
+    raise HTTPException(404, "Artifact output not found.") from exc
+  media_type = mimetypes.guess_type(parts[-1])[0] or "application/octet-stream"
   # The per-response CSP for this namespace (the exact policy the spec gives) is
   # applied authoritatively by main._SecurityHeadersMiddleware — it strips any
   # CSP a route sets, so setting it here would be dead. See _ARTIFACT_OUTPUT_CSP.
-  return FileResponse(target, media_type=media_type)
+  try:
+    return AnchoredFileResponse(file_fd, media_type=media_type)
+  except Exception:
+    os.close(file_fd)
+    raise
