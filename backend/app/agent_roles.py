@@ -29,6 +29,13 @@ Tools agent starts with no data, and ``web`` beside Read or Edit data is shown
 to the owner as such. Admin apps declare no tools: their agents keep the full
 access every app agent had before scopes existed, as do apps that declare
 none at all.
+
+The owner's own MCP connections (Gmail, Calendar, ...) stay out of app chats
+except the ones an Admin app names in ``connections``
+(``"connections": ["google/calendar"]``, names from ``connection_managers``):
+its own chats, and their helpers, get exactly those
+(``owner_connection_urls``). A confined scope cannot name any: its room and
+gateway have no path to them.
 """
 
 from __future__ import annotations
@@ -197,6 +204,7 @@ class AgentRole:
   role: str  # the manifest's agent.scope
   tools: tuple[str, ...]  # agent.allow_tools
   reason: str
+  connections: tuple[str, ...] = ()  # agent.connections (Admin only)
 
   @property
   def spec(self) -> Role:
@@ -221,9 +229,10 @@ class AgentRole:
     )
 
   def covers(self, other: AgentRole) -> bool:
-    """Whether this role reaches everything ``other`` does (Admin reaches all)."""
+    """Whether this role reaches everything ``other`` does. Admin reaches all
+    but the owner connections it does not name."""
     if not self.confined:
-      return True
+      return set(other.connections) <= set(self.connections)
     return (
       other.confined
       and _DATA_REACH.index(other.spec.data) <= _DATA_REACH.index(self.spec.data)
@@ -266,11 +275,47 @@ def _checked_tools(tools: Any, where: str) -> list[str]:
   return sorted(tools)
 
 
-def normalize_declaration(value: Any) -> dict[str, Any]:
-  """Validate a manifest ``agent`` declaration and return its contract form."""
-  if not isinstance(value, dict) or set(value) - {"scope", "allow_tools", "reason"}:
+# What a stored contract's connection names must look like: ``<manager>/<service>``.
+_CONNECTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*$")
+
+
+def _checked_connections(connections: Any, scope: str, *, registered: bool) -> list[str]:
+  """``registered`` checks each name against the live registry (a manifest
+  being validated). A stored contract only needs well-formed names: a service
+  that is no longer registered is simply skipped where names become URLs or
+  labels, rather than voiding the whole declaration."""
+  from app import connection_managers
+
+  known = connection_managers.service_names()
+  if not isinstance(connections, list) or not all(
+    isinstance(name, str)
+    and (name in known if registered else bool(_CONNECTION_NAME_RE.match(name)))
+    for name in connections
+  ):
     raise ValueError(
-      "mobius.json `agent` must be an object with scope, allow_tools and reason."
+      "mobius.json `agent.connections` may list " + ", ".join(known) + "."
+    )
+  if len(set(connections)) != len(connections):
+    raise ValueError("mobius.json `agent.connections` lists a connection twice.")
+  if connections and ROLES[scope].confined:
+    raise ValueError(
+      "mobius.json `agent.connections` needs the admin scope: confined agents "
+      "cannot reach your connections."
+    )
+  return sorted(connections)
+
+
+def normalize_declaration(value: Any, *, registered: bool = True) -> dict[str, Any]:
+  """Validate a manifest ``agent`` declaration and return its contract form.
+
+  ``registered=False`` reads an already accepted contract: connection names
+  need only be well formed (``_checked_connections``)."""
+  if not isinstance(value, dict) or set(value) - {
+    "scope", "allow_tools", "reason", "connections",
+  }:
+    raise ValueError(
+      "mobius.json `agent` must be an object with scope, allow_tools, reason "
+      "and connections."
     )
   scope = value.get("scope")
   if not isinstance(scope, str) or scope not in ROLES:
@@ -290,9 +335,15 @@ def normalize_declaration(value: Any) -> dict[str, Any]:
     or len(reason.strip()) > REASON_MAX
   ):
     raise ValueError(f"mobius.json `agent.reason` must be 1-{REASON_MAX} characters.")
+  connections = _checked_connections(
+    value.get("connections", []), scope, registered=registered
+  )
   declared = {"scope": scope, "allow_tools": tools, "reason": reason.strip()}
   if scope == "admin":
     del declared["allow_tools"]
+  if connections:
+    # Present only when named, so other declarations' contracts are unchanged.
+    declared["connections"] = connections
   return declared
 
 
@@ -310,10 +361,13 @@ def role_from_contract(contract: Any) -> AgentRole | None:
   if value is None:
     return _NARROWEST if agent.get("role") is not None else None
   try:
-    norm = normalize_declaration(value)
+    norm = normalize_declaration(value, registered=False)
   except ValueError:
     return _NARROWEST
-  return AgentRole(norm["scope"], tuple(norm.get("allow_tools", ())), norm["reason"])
+  return AgentRole(
+    norm["scope"], tuple(norm.get("allow_tools", ())), norm["reason"],
+    tuple(norm.get("connections", ())),
+  )
 
 
 def confined_role_for_app(app: Any) -> AgentRole | None:
@@ -370,6 +424,49 @@ def chat_access_role(app: Any, access: Any) -> AgentRole | None:
 def confined_role_for_chat(app: Any, chat: Any) -> AgentRole | None:
   """The role one app chat's agents run confined by, or None when they do not."""
   return chat_access_role(app, getattr(chat, "agent_access", None))
+
+
+# --- the owner's connections ----------------------------------------------------
+
+
+def connections_for_chat(app: Any, chat: Any) -> tuple[str, ...]:
+  """The owner connections one of an app's chats may use, by name.
+
+  Only an unconfined (Admin) app's own chats, while the app is installed and
+  its current declaration is accepted, and never a chat the app started with
+  narrower access (a colleague's thread): that chat runs confined."""
+  from app import app_consent
+
+  if app is None or getattr(app, "deleted_at", None) is not None:
+    return ()
+  if getattr(chat, "agent_access", None) is not None or app_consent.dormant(app):
+    return ()
+  role = role_from_contract(getattr(app, "capability_contract", None))
+  return role.connections if role is not None and not role.confined else ()
+
+
+def owner_connection_urls(db: Any, chat: Any, run_policy: Any) -> frozenset[str] | None:
+  """The owner MCP connections one turn of ``chat`` may use, by server URL:
+  None for all of them (the owner's own chats), else only these.
+
+  A helper acts for the chat that started its helper tree, so it is held to
+  what that chat gets and never more. Anything unreadable gets none."""
+  from app import connection_managers, models
+  from app.delegations import top_level_chat_id
+
+  origin = chat
+  if run_policy is not None:
+    delegation = db.get(models.Delegation, run_policy.delegation_id)
+    origin = db.get(models.Chat, top_level_chat_id(db, delegation)) if delegation else None
+  if origin is None:
+    return frozenset()
+  if origin.created_by_app_id is None:
+    return None
+  app = db.get(models.App, origin.created_by_app_id)
+  return frozenset(
+    service.url
+    for service in connection_managers.services_named(connections_for_chat(app, origin))
+  )
 
 
 # --- the agent key -------------------------------------------------------------
@@ -895,7 +992,8 @@ def effective_grant(app: Any, chat: Any = None) -> str | None:
   if app_consent.dormant(app):
     return None
   role = confined_role_for_chat(app, chat)
-  return f"{role.grant if role else 'admin'}@{app_consent.session_id(app) or ''}"
+  grant = role.grant if role else "+".join(("admin", *connections_for_chat(app, chat)))
+  return f"{grant}@{app_consent.session_id(app) or ''}"
 
 
 def record_run_grant(chat_id: str, grant: str | None) -> None:

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { EditorView } from '@codemirror/view'
+import { attachMarkdownEditor } from '../../textEditor.js'
 import { renderHook } from './react-hook-shim.mjs'
 import useVoiceInput from '../../useVoiceInput.js'
 
@@ -384,9 +384,8 @@ test('dictation and its error notes build on a Markdown editor draft, which has 
   // The editor's text follows what the composer commits, as it does live, so
   // an error note must build on the dictated words, not the draft at start.
   let doc = ''
-  const originalFind = EditorView.findFromDOM
-  EditorView.findFromDOM = () => ({ state: { doc: { toString: () => doc } } })
-  const input = { classList: { contains: name => name === 'cm-content' } }
+  const input = {}
+  const detach = attachMarkdownEditor(input, { view: { state: { doc: { toString: () => doc } } } })
   try {
     for (const error of ['not-allowed', 'network', 'service-not-allowed']) {
       doc = '**keep this draft**'
@@ -404,7 +403,7 @@ test('dictation and its error notes build on a Markdown editor draft, which has 
       assert.ok(doc.startsWith('**keep this draft** and more ['), doc)
     }
   } finally {
-    EditorView.findFromDOM = originalFind
+    detach()
     delete globalThis.window
   }
 })

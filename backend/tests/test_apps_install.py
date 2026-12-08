@@ -3351,6 +3351,143 @@ JSX_MULTI = (
 )
 
 
+def test_app_update_leaves_the_database_writable_until_its_final_commit(
+  client, auth, db, bypass_url_validation,
+):
+  """An update's slow phase (git, merge, file writes, compile) must not hold
+  SQLite's database-wide write lock: chat saves and every other writer run
+  behind a 5-second busy timeout, and a batch of updates once made them fail
+  with "database is locked". This update renames the app and replaces its
+  service aliases, the row changes that used to be written early."""
+  import sqlite3
+  from app.database import engine
+
+  base = "https://packages.test/x/app-lock-probe/main/"
+
+  def manifest(version, name, aliases):
+    return {
+      "id": "lock-probe", "name": name, "version": version,
+      "description": "Update write-lock probe", "entry": "index.jsx",
+      "permissions": {"cross_app_access": "none", "share_with_apps": "none"},
+      "service": {
+        "id": "lock-probe", "entry": "service.py", "access": "public",
+        "aliases": aliases,
+      },
+      "source_files": ["service.py"],
+      "runtime": {"imports": ["react"], "esm_deps": []},
+    }
+
+  def post(body):
+    responses = {
+      base + "mobius.json": (200, json.dumps(body).encode()),
+      base + "index.jsx": (200, JSX.encode()),
+      base + "service.py": (200, b"def handle(req):\n    return {}\n"),
+    }
+    with patch(
+      "app.install.httpx.AsyncClient",
+      side_effect=_fake_async_client(responses),
+    ):
+      return client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": base + "mobius.json",
+      })
+
+  first = post(manifest("1.0.0", "Lock Probe", ["lock-old", "lock-kept"]))
+  assert first.status_code == 201, first.text
+  app_id = first.json()["id"]
+
+  def another_writer_can_commit() -> bool:
+    conn = sqlite3.connect(engine.url.database, timeout=0)
+    try:
+      conn.execute("BEGIN IMMEDIATE")
+      conn.execute("ROLLBACK")
+      return True
+    except sqlite3.OperationalError as exc:
+      assert "locked" in str(exc)
+      return False
+    finally:
+      conn.close()
+
+  observed = []
+  real_activate = install._activate_install_source
+
+  async def activate_then_probe(*args, **kwargs):
+    result = await real_activate(*args, **kwargs)
+    observed.append(another_writer_can_commit())
+    return result
+
+  with patch.object(install, "_activate_install_source", activate_then_probe):
+    second = post(manifest("2.0.0", "Lock Probe Renamed", ["lock-kept", "lock-new"]))
+
+  assert second.status_code == 201, second.text
+  assert second.json()["mode"] == "update"
+  assert observed == [True]
+  db.expire_all()
+  assert db.get(models.App, app_id).name == "Lock Probe Renamed"
+  aliases = db.query(models.AppServiceAlias).filter_by(app_id=app_id).all()
+  assert sorted(alias.service_id for alias in aliases) == ["lock-kept", "lock-new"]
+
+
+def test_app_rename_leaves_the_database_writable_until_its_final_commit(
+  client, auth, db, bypass_url_validation,
+):
+  """A ``previous_id`` rename must also stage its identity migration. The
+  adopt-previous-id path flushed the new slug/source_dir early, so SQLite's
+  database-wide write lock was held across git, merge, file writes and compile
+  — exactly the contention the update path already avoids. This renames the
+  app (slug + source_dir move) and probes writability after the slow phase."""
+  import sqlite3
+
+  from app.database import engine
+
+  base = "https://rename-lock.test/repo/"
+
+  r1 = _install_simple(
+    client, auth, base, _simple_manifest("rename-lock-old"),
+  )
+  assert r1.status_code == 201, r1.text
+  app_id = r1.json()["id"]
+
+  def another_writer_can_commit() -> bool:
+    conn = sqlite3.connect(engine.url.database, timeout=0)
+    try:
+      conn.execute("BEGIN IMMEDIATE")
+      conn.execute("ROLLBACK")
+      return True
+    except sqlite3.OperationalError as exc:
+      assert "locked" in str(exc)
+      return False
+    finally:
+      conn.close()
+
+  observed = []
+  real_activate = install._activate_install_source
+
+  async def activate_then_probe(*args, **kwargs):
+    result = await real_activate(*args, **kwargs)
+    observed.append(another_writer_can_commit())
+    return result
+
+  with patch.object(install, "_activate_install_source", activate_then_probe):
+    renamed = _install_simple(
+      client, auth, base,
+      _simple_manifest(
+        "rename-lock-new", version="2.0.0", previous_id="rename-lock-old",
+      ),
+    )
+
+  assert renamed.status_code == 201, renamed.text
+  assert renamed.json()["mode"] == "update"
+  assert renamed.json()["id"] == app_id
+  assert renamed.json()["slug"] == "rename-lock-new"
+  # The rename's slow phase ran with the write lock free; before the fix the
+  # early row flush held it here and this observed False.
+  assert observed == [True]
+  db.expire_all()
+  app = db.get(models.App, app_id)
+  assert app.slug == "rename-lock-new"
+  assert app.source_dir.endswith("/apps/rename-lock-new")
+
+
 def _install_v1(client, auth, base, manifest, jsx):
   responses = {
     base + "mobius.json": (200, json.dumps(manifest).encode()),
@@ -9593,6 +9730,29 @@ def test_update_check_changed_file_is_true(
   assert res.json()["update_available"] is True
 
 
+def test_update_check_highlights_widening_without_applying_the_release(
+  client, auth, bypass_url_validation,
+):
+  base = "https://uc-access-change.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "uc-access-change"}
+  installed = _install_v1(client, auth, base, manifest, JSX)
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+
+  proposed = {
+    **manifest, "version": "2.0.0",
+    "permissions": {**manifest.get("permissions", {}), "chat_log_access": "summary"},
+  }
+  response = _update_check(client, auth, base, app_id, proposed, JSX)
+  assert response.status_code == 200, response.text
+  assert response.json()["update_available"] is True
+  assert response.json()["access_change"] == "widens"
+
+  current = client.get(f"/api/apps/{app_id}", headers=auth).json()
+  assert current["version"] == manifest["version"]
+  assert current["chat_log_access"] != "summary"
+
+
 def test_update_check_version_unchanged_content_changed_is_true(
   client, auth, bypass_url_validation,
 ):
@@ -9611,6 +9771,7 @@ def test_update_check_version_unchanged_content_changed_is_true(
   payload = res.json()
   assert payload["update_available"] is True
   assert payload["upstream_version"] == payload["local_version"] == "1.0.0"
+  assert payload["access_change"] == "unchanged"
 
 
 def test_update_check_added_file_is_true(

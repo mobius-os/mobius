@@ -147,6 +147,19 @@ def _fresh_update_discovery():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_status_reuse():
+  """Settings reads reuse a recent release lookup, probed CLI versions and
+  facts fixed by exact commit ids. Tests stub each of those sources
+  differently, so each test starts without an earlier test's answers."""
+  from app import deployment_control, platform_update
+  from app.routes import settings as settings_routes
+  deployment_control._reset_release_cache_for_tests()
+  platform_update._ancestry_cache.clear()
+  platform_update._commit_timestamps.clear()
+  settings_routes._cli_versions.clear()
+
+
+@pytest.fixture(autouse=True)
 def real_end_orphaned_hosts(monkeypatch):
   """Keep the app lifespan's boot sweep from ending processes outside the test.
 
@@ -178,6 +191,20 @@ def idle_storage_guard(monkeypatch):
     await asyncio.Event().wait()
 
   monkeypatch.setattr(storage_guard.StorageGuard, "run", idle)
+
+
+@pytest.fixture(autouse=True)
+def roomy_turn_admission(monkeypatch):
+  """Admit agent turns whatever the test host's real RAM, disk and processes.
+
+  Turn admission and the continuation sweep's resource check otherwise read
+  the machine running the suite, so a busy host would hold turns that a test
+  expects to start. Admission's own tests pass a ``status_reader`` or replace
+  this stub with the pressure they mean.
+  """
+  from app import agent_admission
+
+  monkeypatch.setattr(agent_admission, "resource_status", lambda _data_dir: {})
 
 
 @pytest.fixture

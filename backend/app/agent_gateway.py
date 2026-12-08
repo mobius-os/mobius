@@ -151,6 +151,8 @@ def _filter_tools(tools: Any, web: bool, removed: list[str]) -> Any:
 def _fetched_url(block: dict) -> Any:
   """The web address a content block asks the provider to fetch, if any."""
   kind = block.get("type")
+  if not isinstance(kind, str):  # e.g. a tool schema property named "type"
+    return None
   if kind in ("image", "document"):  # Anthropic
     source = block.get("source")
     return (

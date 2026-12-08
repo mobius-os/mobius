@@ -40,3 +40,13 @@ test('validEffort replaces a level unsupported by the selected model', () => {
   assert.equal(validEffort(providerEfforts, 'max'), 'medium')
   assert.equal(validEffort(providerEfforts, 'high'), 'high')
 })
+
+test('validEffort uses the listed model default instead of None on a new selection', () => {
+  const reflect = modelEfforts(providerEfforts, {
+    id: 'reflect', effort_levels: ['none', 'low', 'high', 'max'], default_effort: 'low',
+  })
+  assert.deepEqual(reflect.map(({ value }) => value), ['none', 'low', 'high', 'max'])
+  assert.equal(validEffort(reflect, undefined, 'low'), 'low')
+  assert.equal(validEffort(reflect, 'none', 'low'), 'none')
+  assert.equal(validEffort(reflect, 'max', 'low'), 'max')
+})

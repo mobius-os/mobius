@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, resolve as pathResolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  buildStamp, stampDocumentRevisions, UNPRECACHED_WORKERS,
+  buildStamp, stampDocumentRevisions, PRECACHE_EXCLUDED, UNPRECACHED_WORKERS,
 } from './scripts/precache-policy.mjs'
 
 const DOCUMENT_STAMP = buildStamp()
@@ -118,6 +118,7 @@ export default defineConfig({
         globIgnores: [
           'vendor/**', 'app-frame.html', 'manifest.webmanifest',
           ...UNPRECACHED_WORKERS,
+          ...PRECACHE_EXCLUDED,
         ],
         manifestTransforms: [
           (entries) => ({ manifest: stampDocumentRevisions(entries, DOCUMENT_STAMP) }),
@@ -174,12 +175,34 @@ export default defineConfig({
       devOptions: { enabled: false },
     }),
   ],
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            // The composer's editor library changes only with a dependency
+            // bump. Its own chunk keeps that cache entry (and the installed
+            // PWA's precache revision) stable across ordinary chat-code
+            // deploys. It is reached only through the composer's lazy import
+            // (ComposerEditor.jsx); scripts/check-bundle-budget.mjs fails the
+            // build if the shell's first download ever pulls it in again.
+            {
+              name: 'codemirror',
+              test: /[\\/]node_modules[\\/](?:@codemirror|@lezer|codemirror|style-mod|w3c-keyname|crelt)[\\/]/,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     cors: true,
     proxy: {
       '/api': {
         target: 'http://localhost:8000',
         changeOrigin: true,
+        // Live rooms and the project change stream are WebSockets under /api.
+        ws: true,
       },
     },
   },

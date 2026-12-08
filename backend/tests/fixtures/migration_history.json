@@ -127,6 +127,9 @@
     "0114_autopilot_owner_choices": "ddec10a248141d3a1dc91b1cdf79ba59663933216dce2a13f2efdc23209dbae0",
     "0115_owner_block_projection": "20bedb7e7bf1d73d3de4939defcd42dc1e2b71d08cf95686e0dd554116d49200",
     "0116_chat_embed_member_grants": "b3d895d5a2abeb1baa890ab765121c3db4ab2f4a18b06f3fab220e6fcec5c070",
-    "0117_chat_agent_access": "e943768b9664ef3e2ab1ba5db8c5a46511a07e6d6b8e2d4e5beec383b4da6a6b"
+    "0117_chat_agent_access": "e943768b9664ef3e2ab1ba5db8c5a46511a07e6d6b8e2d4e5beec383b4da6a6b",
+    "0118_claim_work_report": "599292f4d9837cf538091480fa1f6113e3349d55272bcbb6459c01945f261dfc",
+    "0120_seed_historical_session_links": "fc29e6e2f09c63483ef29d119bb9818f3fc7acb6974aa6cc7c2b9c586bc7efb3",
+    "0121_chat_unsnapshotted_prompt_index": "e4d9e8c7bf7cb7f9a2509f73bd3b72b4b5ae349e559b7ddc33de439a68b1ef51"
   }
 }

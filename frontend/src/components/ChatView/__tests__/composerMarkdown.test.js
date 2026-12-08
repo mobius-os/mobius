@@ -2,10 +2,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EditorState } from '@codemirror/state'
-import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
-import { composerMarkdownDecorations } from '../composerMarkdown.js'
+import { composerMarkdownDecorations, composerMarkdownLanguage } from '../composerMarkdown.js'
 function presentation(text, caret = text.length, options = {}) {
-  const state = EditorState.create({ doc: text, selection: { anchor: caret }, extensions: [markdown({ base: markdownLanguage })] })
+  const state = EditorState.create({ doc: text, selection: { anchor: caret }, extensions: [composerMarkdownLanguage] })
   const spans = []
   composerMarkdownDecorations(state, options).between(0, text.length, (from, to, value) => spans.push({ from, to, ...value.spec }))
   assert.equal(state.doc.toString(), text)
@@ -76,4 +75,20 @@ test('code content forms one rounded block without hiding fence rows from the ca
 })
 test('blur renders even the construct containing the saved caret', () => {
   assert.equal(hidden(presentation('**bold**', 4, { focused: false })).length, 2)
+})
+test('the composer language presents drafts exactly like full Markdown support without its HTML grammars', async () => {
+  const { markdown, markdownLanguage } = await import('@codemirror/lang-markdown')
+  const drafts = [
+    '# Title\n**bold** _it_ ~~gone~~ `code` [a](https://x.test "t") https://bare.test',
+    '- [ ] task\n- item\n> quote\n\n```js\nconst a = 1\n```\n<div>raw <b>html</b></div>\n![img](https://x.test/i.png)',
+  ]
+  const spans = (text, extension) => [0, text.length].map(caret => {
+    const state = EditorState.create({ doc: text, selection: { anchor: caret }, extensions: [extension] })
+    const out = []
+    composerMarkdownDecorations(state).between(0, text.length, (from, to, value) => out.push([from, to, value.spec.class ?? null, !!value.spec.widget]))
+    return out
+  })
+  for (const draft of drafts) {
+    assert.deepEqual(spans(draft, composerMarkdownLanguage), spans(draft, markdown({ base: markdownLanguage, addKeymap: false })))
+  }
 })

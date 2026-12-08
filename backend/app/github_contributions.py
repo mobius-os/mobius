@@ -3422,11 +3422,10 @@ def _personal_ready_target(record: dict) -> PersonalReadyTarget:
         "head to mark ready. Refresh it before trying again."
       ),
     )
-  if not (repo_path / ".git").exists():
-    raise HTTPException(
-      status_code=409,
-      detail="The reviewed checkout for this pull request is no longer available.",
-    )
+  # Ready needs no local checkout: GitHub's live PR is checked against the
+  # pinned reviewed head, and ``_gh`` runs in an empty scratch folder. A
+  # published PR's checkout may be released (``contribution_checkout``), so
+  # requiring its folder here would strand every sent draft.
 
   # Standalone submission may amend only commit attribution before pushing. In
   # that case the reviewed diff remains exact while the public commit is the

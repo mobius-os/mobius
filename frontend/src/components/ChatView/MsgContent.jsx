@@ -46,6 +46,7 @@ import { helperCanRetry } from './helperRecovery.js'
 import { ParentChatLink } from './HelperChatSendNotice.jsx'
 import { HELPER_CHAT_SEND_LINK_TEXT } from './sendFailure.js'
 import { RESOURCE_PAUSE_LABELS } from './waitingPresentation.js'
+import MemoryConsumers from './MemoryConsumers.jsx'
 import ContextCompactionMarker from './ContextCompactionMarker.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
 import { copyMarkdownSelection } from './markdownClipboard.js'
@@ -249,7 +250,6 @@ function MsgContentInner({
   helperChat = false,
   helperParentChatId = null,
   resumeState,
-  continuationWait = null,
   handoff = null,
   onInternalNav,
   autoResumeEnabled,
@@ -662,13 +662,11 @@ function MsgContentInner({
           && handoff?.kind === 'automatic' && !!autoResumeEnabled
         // Resource waits retain automatic retry. A warned storage or process
         // action can admit one cleanup turn even while that measured pressure
-        // remains. Not while an update restores edits or awaits a restart: the
-        // server reports those for a resource wait as the handoff's reason.
+        // remains.
         const continueAnywayCopy = RESOURCE_PAUSE_LABELS[block.pause?.kind]?.continueAnyway
         const continueAnywayAvailable = recoveryOwner && canContinueAnyway && !helperChat
           && !!continueAnywayCopy
           && ['automatic', 'recovery'].includes(handoff?.kind)
-          && !['restart_required', 'restoring_edits'].includes(handoff?.reason)
         // Auto-continue schedules the next attempt; it does not remove the
         // owner's explicit retry after adding credits or changing providers.
         const manualResumeAvailable = recoveryOwner
@@ -684,11 +682,15 @@ function MsgContentInner({
         // are not about the provider's allowance, so they never offer it.
         const switchProviderAvailable = recoveryOwner && !!onChooseModel
           && ((parked && !modelCapacity && !resourceWait) || credits)
+        // A memory wait names what is using memory so the owner can stop it.
+        // `canContinueAnyway` is ChatView's owner-workspace control gate
+        // (never an embed or a guest); the server refuses anyone else too.
+        const memoryConsumersAvailable = recoveryOwner && canContinueAnyway
+          && block.pause?.kind === 'memory'
         return (
           <ErrorCard
             key={assistantBlockKey(block, i)}
             block={block}
-            continuationWait={recoveryOwner ? continuationWait : null}
             manualRecovery={recoveryOwner && handoff?.kind === 'recovery'}
             autoResume={automaticContinuation}
             resetElapsed={!!limitResetElapsed}
@@ -723,6 +725,7 @@ function MsgContentInner({
                 )}
               </div>
             )}
+            {memoryConsumersAvailable && <MemoryConsumers limit={3} />}
             {continueAnywayAvailable && (
               <span className="chat__recovery-copy">{continueAnywayCopy}</span>
             )}
@@ -920,7 +923,6 @@ export default memo(MsgContentInner, (prev, next) => {
     && prev.helperChat === next.helperChat
     && prev.helperParentChatId === next.helperParentChatId
     && prev.resumeState === next.resumeState
-    && prev.continuationWait === next.continuationWait
     && prev.handoff === next.handoff
     && prev.onInternalNav === next.onInternalNav
     && prev.autoResumeEnabled === next.autoResumeEnabled

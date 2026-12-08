@@ -23,7 +23,9 @@ test.beforeAll(async () => {
   }
 })
 
-async function open(page, { touch = false } = {}) {
+// `holdEditor` (an empty object) delays the lazily loaded Markdown editor
+// until `holdEditor.release()`, leaving the stand-in textarea in place.
+async function open(page, { touch = false, holdEditor = null } = {}) {
   if (touch) await page.addInitScript(() => {
     const original = window.matchMedia.bind(window)
     window.matchMedia = query => {
@@ -43,8 +45,13 @@ async function open(page, { touch = false } = {}) {
       * { box-sizing:border-box; }
       </style><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div><script type="module" src="/${assets.entry}"></script></body></html>` })
   })
+  if (holdEditor) {
+    const released = new Promise(resolve => { holdEditor.release = resolve })
+    await page.route(/\/MarkdownComposer-[^/]*\.js$/, async route => { await released; await route.fallback() })
+  }
   await page.goto('http://composer-fixture.test/')
   const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
+  if (!holdEditor) await expect(page.locator('.cm-content')).toBeVisible()
   await expect(editor).toBeVisible()
   await editor.focus()
   return editor
@@ -166,6 +173,64 @@ test('Enter sends exact Markdown, Shift+Enter inserts a line, sent text cannot r
   expect(await page.evaluate(()=>window.composerFixture.submissions)).toEqual(['**message**\nsecond line'])
   await page.keyboard.press('Control+z')
   expect(await text(page)).toBe('')
+})
+
+test.describe('while the Markdown editor is still loading', () => {
+  test('the composer swap preserves the draft, caret, selection direction and focus', async ({ page }) => {
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    const hold = {}
+    await open(page, { holdEditor: hold })
+    const textarea = page.locator('textarea.chat__input')
+    await expect(textarea).toBeFocused()
+    await page.keyboard.type('hello world')
+    // A backward selection over "world": typing replaces it after the swap.
+    for (let i = 0; i < 5; i++) await page.keyboard.press('Shift+ArrowLeft')
+    expect(await text(page)).toBe('hello world')
+    hold.release()
+    const content = page.locator('.cm-content')
+    await expect(content).toBeVisible()
+    await expect(textarea).toHaveCount(0)
+    await expect(content).toBeFocused()
+    expect(await text(page)).toBe('hello world')
+    expect(await page.evaluate(() => window.composerFixture.selection())).toEqual({ start: 6, end: 11 })
+    // The handed-over selection keeps its anchor at the end it started from.
+    await page.keyboard.press('Shift+ArrowLeft')
+    expect(await page.evaluate(() => window.composerFixture.selection())).toEqual({ start: 5, end: 11 })
+    await page.keyboard.type('X')
+    await expect.poll(() => text(page)).toBe('helloX')
+    expect(errors).toEqual([])
+  })
+
+  test('the composer does not swap mid-composition and keeps the committed word', async ({ page }) => {
+    const hold = {}
+    await open(page, { holdEditor: hold, touch: true })
+    const ime = await page.context().newCDPSession(page)
+    await page.keyboard.type('draft ')
+    await ime.send('Input.imeSetComposition', { text: 'wor', selectionStart: 3, selectionEnd: 3 })
+    const editorArrived = page.waitForResponse(/\/MarkdownComposer-[^/]*\.js$/)
+    hold.release()
+    // Give the editor chunk time to arrive; the textarea must stay while composing.
+    await editorArrived
+    await page.waitForTimeout(200)
+    await expect(page.locator('textarea.chat__input')).toHaveCount(1)
+    await ime.send('Input.insertText', { text: 'word' })
+    await expect(page.locator('.cm-content')).toBeFocused()
+    expect(await text(page)).toBe('draft word')
+    await page.keyboard.type('!')
+    await expect.poll(() => text(page)).toBe('draft word!')
+  })
+
+  test('a send from the stand-in textarea submits the typed draft', async ({ page }) => {
+    const hold = {}
+    await open(page, { holdEditor: hold })
+    await page.keyboard.type('sent early')
+    await page.keyboard.press('Enter')
+    await expect.poll(() => page.evaluate(() => window.composerFixture.submissions.slice())).toEqual(['sent early'])
+    expect(await text(page)).toBe('')
+    hold.release()
+    await expect(page.locator('.cm-content')).toBeVisible()
+  })
 })
 
 test.describe('Android Chrome', () => {
@@ -345,6 +410,90 @@ test('attachments preserve the text column and height budget in a short viewport
   }
 })
 
+// The caret sits at the end of the text, so it is in view exactly when the
+// editor's own scroller is at its bottom.
+const caretInView = page => page.locator('.chat__markdown-input .cm-scroller').evaluate(scroller => (
+  scroller.scrollHeight > scroller.clientHeight
+  && scroller.scrollTop >= scroller.scrollHeight - scroller.clientHeight - 6
+))
+
+test('the caret at the end stays in view when the box shrinks or a draft is restored', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  await page.keyboard.insertText('One line of a long draft.\n'.repeat(30))
+  await expect.poll(() => caretInView(page)).toBe(true)
+  // The keyboard opening halves the room under the caret.
+  await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '300px'))
+  await expect.poll(() => caretInView(page)).toBe(true)
+
+  // A draft restored from outside (returning to the chat) shows its end,
+  // where the caret is, not the top of the text.
+  await page.locator('.chat__markdown-input .cm-content').evaluate(element => element.blur())
+  await page.evaluate(() => window.composerFixture.replace('A restored line of the draft.\n'.repeat(40) + 'the end'))
+  await expect.poll(() => text(page)).toMatch(/the end$/)
+  await expect.poll(() => caretInView(page)).toBe(true)
+
+  // A scroll the owner made to reread earlier text is not undone by a resize.
+  const scroller = page.locator('.chat__markdown-input .cm-scroller')
+  const height = await scroller.evaluate(element => element.clientHeight)
+  // Both changes happen before the browser delivers scroll/resize callbacks.
+  await page.evaluate(() => {
+    document.querySelector('.cm-scroller').scrollTop = 0
+    document.querySelector('.chat').style.setProperty('--composer-room', '400px')
+  })
+  await expect.poll(() => scroller.evaluate(element => element.clientHeight)).not.toBe(height)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
+})
+
+test('a reader scroll down past a near-top caret survives a same-frame shrink', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  await page.keyboard.insertText('One line of a long draft.\n'.repeat(100))
+  // Move the caret to the first line the way a reader does. A keyboard jump
+  // to the document start carries CodeMirror's own scrollIntoView, computed
+  // from its height map, so the scroller reliably lands at the top with line
+  // one in view. (A bare programmatic select to an off-screen position has no
+  // rendered coordinates for the reveal to act on; that path is covered by the
+  // far-from-view test below, which stays within the measured render margin.)
+  await page.keyboard.press('Control+Home')
+  const scroller = page.locator('.chat__markdown-input .cm-scroller')
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeLessThan(10)
+  const height = await scroller.evaluate(element => element.clientHeight)
+  // The reader scrolls down past that caret to reread later lines while the
+  // keyboard opens, both before the browser delivers scroll/resize callbacks.
+  await page.evaluate(() => {
+    document.querySelector('.cm-scroller').scrollTop = 450
+    document.querySelector('.chat').style.setProperty('--composer-room', '300px')
+  })
+  await expect.poll(() => scroller.evaluate(element => element.clientHeight)).not.toBe(height)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  // The resize must not yank the reader back up to the caret at the top.
+  expect(await scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+})
+
+test('a caret placed far from the lines in view is scrolled into view', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  const lines = Array.from({ length: 400 }, (_, index) => `Line ${index + 1} of a very long draft.`)
+  await page.evaluate(value => window.composerFixture.replace(value), lines.join('\n'))
+  await expect.poll(() => caretInView(page)).toBe(true)
+  // Initial CodeMirror coordinates can precede its long-document geometry.
+  // The caret must remain at the bottom after that measurement settles.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await caretInView(page)).toBe(true)
+  // A caret placed from outside, far above the lines in view.
+  await page.locator('.chat__markdown-input .cm-content').evaluate(element => element.blur())
+  const offset = lines.slice(0, 199).join('\n').length + 1
+  await select(page, offset)
+  await expect.poll(() => page.locator('.chat__markdown-input .cm-scroller').evaluate(scroller => {
+    const line = [...scroller.querySelectorAll('.cm-line')].find(element => element.textContent === 'Line 200 of a very long draft.')
+    if (!line) return false
+    const box = scroller.getBoundingClientRect(), rect = line.getBoundingClientRect()
+    const middle = (rect.top + rect.bottom) / 2
+    return middle > box.top && middle < box.bottom
+  })).toBe(true)
+})
 
 // A phone with the keyboard up leaves the chat ~470px. Half of that, minus a
 // full 96px card, used to leave the owner ~4 lines of their own message.

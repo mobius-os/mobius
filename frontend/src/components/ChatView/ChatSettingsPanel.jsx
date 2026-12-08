@@ -82,6 +82,7 @@ import {
   isProviderSwitchBlocking,
   providerSwitchPayload,
   providerSwitchResponseData,
+  resolveSwitchEffort,
   restorableProviderSwitch,
   stageProviderSwitch,
 } from './providerSwitch.js'
@@ -94,6 +95,7 @@ import {
 import { detailToMessage } from '../../lib/errorDetail.js'
 import { orderPickerModels } from '../../lib/modelPickerOrder.js'
 import { formatRoundedTokenCount } from './brainUsage.js'
+import { formatResetTime } from './resetTime.js'
 import { providerInfoFor, providerOrderFor } from './providerRegistry.jsx'
 import ModelPickerRow, { providerSetupLink } from './ModelPickerRow.jsx'
 import Spinner from '../ui/Spinner.jsx'
@@ -361,16 +363,16 @@ export default function ChatSettingsPanel({
   }, [draftProvider, draftEffortByProvider, patchChat])
 
   const switchProviderModel = useCallback(async (
-    value, providerValue, allowedEfforts, switchId = createProviderSwitchId(),
+    value, providerValue, allowedEfforts, modelDefault, switchId = createProviderSwitchId(),
   ) => {
     if (isProviderSwitchBlocking(chatId)) return false
     // Cross-provider switch: restore this provider's last-known effort and
     // normalize it against the selected model's declared scale.
-    const nextEffort = validEffort(
-      allowedEfforts,
-      draftEffortByProvider[providerValue] ?? draftEffort,
+    const { effort: nextEffort, effortByProvider: nextEffortByProvider } = resolveSwitchEffort(
+      { provider: providerValue, efforts: allowedEfforts, modelDefault },
+      draftEffort,
+      draftEffortByProvider,
     )
-    const nextEffortByProvider = rememberEffort(draftEffortByProvider, providerValue, nextEffort)
 
     if (!hasAssistantTurns) {
       setDraftModel(value)
@@ -412,7 +414,7 @@ export default function ChatSettingsPanel({
     switchProviderWithHandoff,
   ])
 
-  const handlePickModel = useCallback(async (value, providerValue, allowedEfforts) => {
+  const handlePickModel = useCallback(async (value, providerValue, allowedEfforts, modelDefault) => {
     if (providerValue !== draftProvider) {
       if (hasAssistantTurns) {
         if (providerSwitchInFlightRef.current) return
@@ -430,12 +432,13 @@ export default function ChatSettingsPanel({
           model: value,
           provider: providerValue,
           efforts: allowedEfforts,
+          modelDefault,
           switchId: createProviderSwitchId(),
         }
         stageProviderSwitch(chatId, request)
         return
       }
-      await switchProviderModel(value, providerValue, allowedEfforts)
+      await switchProviderModel(value, providerValue, allowedEfforts, modelDefault)
       return
     }
     clearProviderSwitch(chatId)
@@ -443,7 +446,7 @@ export default function ChatSettingsPanel({
     // captured prior selection too, so a later Cancel reverts to THIS choice, not
     // a stale earlier one (#7 ensemble finding).
     pendingSwitchPreviousRef.current = null
-    const nextEffort = validEffort(allowedEfforts, draftEffort)
+    const nextEffort = validEffort(allowedEfforts, draftEffort, modelDefault)
     const nextEffortByProvider = rememberEffort(draftEffortByProvider, providerValue, nextEffort)
     setDraftModel(value)
     setDraftEffort(nextEffort)
@@ -475,6 +478,7 @@ export default function ChatSettingsPanel({
       pendingSwitch.model,
       pendingSwitch.provider,
       pendingSwitch.efforts,
+      pendingSwitch.modelDefault,
       pendingSwitch.switchId,
     )
     if (ok) {
@@ -546,6 +550,13 @@ export default function ChatSettingsPanel({
   const allowanceUsageLabel = providerUsage?.allowanceSummary
     || providerUsage?.allowanceLabel
     || 'Usage'
+  const allowanceResetsAt = providerUsage?.allowanceResetsAt
+  const allowanceResetLabel = (
+    selectedProvider === 'claude'
+    && providerUsage?.provider === 'claude'
+    && providerUsage.allowanceKind === 'five_hour'
+    && Date.parse(allowanceResetsAt) > Date.now()
+  ) ? formatResetTime(allowanceResetsAt) : null
   const weeklyUsageLabel = providerUsage?.weeklyAllowanceSummary || null
   const extraUsageLabel = providerUsage?.extraUsageSummary || null
   const contextUsageLabel = (
@@ -562,9 +573,12 @@ export default function ChatSettingsPanel({
           className="csp__usage-key"
           aria-label="Brain fill shows provider allowance and context tokens consumed"
         >
-          <span className="csp__usage-key-item">
+          <span className="csp__usage-key-item csp__usage-key-item--provider">
             <span className="csp__usage-key-line csp__usage-key-line--provider" aria-hidden="true" />
-            <span>{allowanceUsageLabel}</span>
+            <span>
+              {allowanceUsageLabel}
+              {allowanceResetLabel && <> · resets <time dateTime={allowanceResetsAt}>{allowanceResetLabel}</time></>}
+            </span>
           </span>
           {weeklyUsageLabel && (
             <span className="csp__usage-key-item">
@@ -672,7 +686,7 @@ export default function ChatSettingsPanel({
                   ? 'App chats keep their original provider. Create a new app chat to use this provider.'
                   : (isCrossProvider ? 'Switch this chat to this provider' : undefined)}
                 onSelect={() => {
-                  if (!appCrossProvider) handlePickModel(m.id, pid, rowEfforts)
+                  if (!appCrossProvider) handlePickModel(m.id, pid, rowEfforts, m.default_effort)
                 }}
               />
               {isSelected && !isPendingRow && (

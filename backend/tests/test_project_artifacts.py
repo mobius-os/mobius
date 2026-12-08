@@ -8,6 +8,7 @@ network in CI.
 """
 
 import asyncio
+import mimetypes
 import os
 import unicodedata
 from pathlib import Path
@@ -404,6 +405,256 @@ def test_app_contributed_builder_runs_reviewed_script_and_serves_output(
   assert output.text == "<h1>Project-owned</h1>"
 
 
+def _provider_project(client, auth, db, script_body):
+  source = Path(os.environ["DATA_DIR"]) / "apps" / "confined"
+  (source / "templates").mkdir(parents=True)
+  (source / "templates" / "main.deck").write_text("<h1>In project</h1>")
+  (source / "project-builder.sh").write_text(
+    "#!/usr/bin/env bash\nset -euo pipefail\n" + script_body,
+  )
+  db.add(models.App(
+    name="Confined", description="", jsx_source="", slug="confined",
+    source_dir=str(source), version="1.0.0",
+    project_templates_json=[{
+      "id": "deck", "name": "Deck", "files": {"main.deck": "templates/main.deck"},
+      "artifact_types": [{
+        "id": "deck", "name": "Deck", "extensions": ["deck"], "preview": "html",
+        "script": "project-builder.sh", "output": "preview.html",
+      }],
+    }],
+  ))
+  db.commit()
+  project = client.post(
+    "/api/projects", headers=auth,
+    json={"name": "Confined", "template_id": "confined:deck"},
+  ).json()
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"id": "deck", "name": "Deck", "builder": "deck", "source": "main.deck"},
+  )
+  assert created.status_code == 201, created.text
+  return project
+
+
+def _log(client, auth, project_id):
+  return client.get(
+    f"/api/projects/{project_id}/artifacts/deck/log", headers=auth,
+  ).json()["log"]
+
+
+def test_provider_build_cannot_read_server_files_outside_the_project(
+  client, auth, db,
+):
+  secret = Path(os.environ["DATA_DIR"]) / ".confinement-secret"
+  secret.write_text("SERVER-ONLY-VALUE")
+  project = _provider_project(client, auth, db, (
+    f"cat {secret} > \"$PROJECT_OUTPUT_DIR/preview.html\" || true\n"
+    f"cat {secret} || true\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert "SERVER-ONLY-VALUE" not in _log(client, auth, project["id"])
+  output = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  )
+  assert "SERVER-ONLY-VALUE" not in output.text
+
+
+def test_confined_provider_build_still_reads_project_and_writes_output(
+  client, auth, db,
+):
+  project = _provider_project(client, auth, db, (
+    "echo scratch > \"$TMPDIR/work\" 2>/dev/null\n"
+    "cat \"$PROJECT_ROOT/$PROJECT_SOURCE\" \"$TMPDIR/work\" "
+    "> \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "ok"
+  output = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  )
+  assert output.text == "<h1>In project</h1>scratch\n"
+
+
+def test_confined_provider_build_can_run_the_servers_own_python(
+  client, auth, db, monkeypatch, tmp_path,
+):
+  """A server running from a virtualenv outside /usr (as in CI) can still
+  run python3 from PATH inside the confined build."""
+  import subprocess
+  import sys
+
+  venv = tmp_path / "server-venv"
+  subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+  monkeypatch.setattr(sys, "prefix", str(venv))
+  monkeypatch.setenv("PATH", f"{venv / 'bin'}{os.pathsep}{os.environ['PATH']}")
+  project = _provider_project(client, auth, db, (
+    "python3 -c \"print('<p>python ran</p>')\" > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "ok", _log(
+    client, auth, project["id"],
+  )
+
+
+def test_confined_build_cannot_plant_links_the_server_later_follows(
+  client, auth, db, tmp_path,
+):
+  secret = Path(os.environ["DATA_DIR"]) / ".confinement-secret"
+  secret.write_text("SERVER-ONLY-VALUE")
+  outside = tmp_path / "owner.txt"
+  outside.write_text("owner data\n")
+  project = _provider_project(client, auth, db, (
+    "artifact=\"$PROJECT_ROOT/artifacts/$PROJECT_ARTIFACT_ID\"\n"
+    "if [ -e \"$artifact/output\" ]; then\n"
+    f"  rm -rf \"$artifact/output\" 2>/dev/null; ln -s {secret.parent} \"$artifact/output\" 2>/dev/null\n"
+    f"  rm -f \"$artifact/build.log\" 2>/dev/null; ln -s {outside} \"$artifact/build.log\" 2>/dev/null\n"
+    "  echo ATTACKER-CONTROLLED-LINE; exit 1\n"
+    "fi\n"
+    "cat \"$PROJECT_ROOT/$PROJECT_SOURCE\" > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  ))
+  served = f"/api/projects/{project['id']}/artifacts/deck/output"
+
+  for _ in range(3):
+    asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert outside.read_text() == "owner data\n"
+  assert client.get(f"{served}/preview.html", headers=auth).text == "<h1>In project</h1>"
+  leaked = client.get(f"{served}/.confinement-secret", headers=auth)
+  assert "SERVER-ONLY-VALUE" not in leaked.text
+
+
+def test_confined_build_output_replaced_by_a_link_is_not_published(
+  client, auth, db, tmp_path,
+):
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (outside / "preview.html").write_text("outside the project")
+  project = _provider_project(client, auth, db, (
+    f"rm -rf \"$PROJECT_OUTPUT_DIR\"; ln -s {outside} \"$PROJECT_OUTPUT_DIR\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "error"
+  served = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  )
+  assert "outside the project" not in served.text
+
+
+def test_confined_build_gets_its_own_cache_not_the_servers(
+  client, auth, db, tmp_path, monkeypatch,
+):
+  home = tmp_path / "home"
+  (home / ".cache" / "probe-tool").mkdir(parents=True)
+  (home / ".cache" / "probe-tool" / "private.json").write_text("SERVER-CACHE")
+  monkeypatch.setenv("HOME", str(home))
+  monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+  project = _provider_project(client, auth, db, (
+    "out=\"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+    "cat \"$HOME/.cache/probe-tool/private.json\" > \"$out\" 2>/dev/null || true\n"
+    "touch \"$HOME/.cache/probe-tool/planted\" 2>/dev/null || true\n"
+    "echo kept > \"$XDG_CACHE_HOME/entry\"\n"
+    "cat \"$XDG_CACHE_HOME/entry\" >> \"$out\"\n"
+    "echo \"$TECTONIC_CACHE_DIR\" | grep -q \"^$XDG_CACHE_HOME/\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "ok", _log(
+    client, auth, project["id"],
+  )
+  output = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  ).text
+  assert output == "kept\n"
+  assert not (home / ".cache" / "probe-tool" / "planted").exists()
+  other = client.post(
+    "/api/projects", headers=auth,
+    json={"name": "Other", "template_id": "confined:deck"},
+  ).json()
+  created = client.post(
+    f"/api/projects/{other['id']}/artifacts", headers=auth,
+    json={"id": "deck", "name": "Deck", "builder": "deck", "source": "main.deck"},
+  )
+  assert created.status_code == 201, created.text
+  (Path(os.environ["DATA_DIR"]) / "apps" / "confined" / "project-builder.sh").write_text(
+    "#!/usr/bin/env bash\nset -euo pipefail\n"
+    "test ! -e \"$XDG_CACHE_HOME/entry\"\n"
+    "echo fresh > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  )
+
+  asyncio.run(project_builders.run_build(other["id"], "deck"))
+
+  # Another project's build never sees, or can change, this project's cache.
+  assert _artifact(client, auth, other["id"], "deck")["status"] == "ok", _log(
+    client, auth, other["id"],
+  )
+
+
+def test_leftover_build_process_cannot_swap_a_link_into_publication(
+  client, auth, db,
+):
+  """A process the build leaves running keeps writing in its wrapper; the
+  server must not publish whatever that process swaps in after its checks."""
+  import time
+
+  secret = Path(os.environ["DATA_DIR"]) / ".confinement-secret"
+  secret.write_text("SERVER-ONLY-VALUE")
+  project = _provider_project(client, auth, db, (
+    "cat \"$PROJECT_ROOT/$PROJECT_SOURCE\" > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+    "python3 - \"$PROJECT_OUTPUT_DIR\" " + str(secret.parent)
+    + " > /dev/null 2>&1 <<'PY' &\n"
+    "import ctypes, os, sys, time\n"
+    "out, outside = sys.argv[1], sys.argv[2]\n"
+    "link = os.path.join(os.path.dirname(out), 'swap')\n"
+    "os.symlink(outside, link)\n"
+    "libc = ctypes.CDLL(None, use_errno=True)\n"
+    "open(os.path.join(os.path.dirname(out), 'swapping'), 'w').close()\n"
+    "end = time.monotonic() + 1.0\n"
+    "while time.monotonic() < end:\n"
+    "  libc.renameat2(-100, out.encode(), -100, link.encode(), 2)\n"
+    "PY\n"
+    "wrapper=$(dirname \"$PROJECT_OUTPUT_DIR\")\n"
+    "until [ -e \"$wrapper/swapping\" ]; do sleep 0.01; done\n"
+  ))
+  output = Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path
+  output = output / "artifacts" / "deck" / "output"
+  served = f"/api/projects/{project['id']}/artifacts/deck/output/.confinement-secret"
+
+  for _ in range(15):
+    asyncio.run(project_builders.run_build(project["id"], "deck"))
+    assert not output.is_symlink()
+    assert "SERVER-ONLY-VALUE" not in client.get(served, headers=auth).text
+  time.sleep(1.2)  # let the last leftover loop finish before teardown
+
+
+def test_provider_build_fails_closed_without_isolation(
+  client, auth, db, monkeypatch, tmp_path,
+):
+  from app import build_confinement
+
+  marker = tmp_path / "ran"
+  project = _provider_project(client, auth, db, f"touch {marker}\n")
+  monkeypatch.setattr(build_confinement, "available", lambda: False)
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert not marker.exists()
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "error"
+  assert build_confinement.UNAVAILABLE_MESSAGE in _log(client, auth, project["id"])
+
+
 def test_malformed_artifacts_json_never_500s(client, auth, db):
   project = _make_project(client, auth)
   row = db.get(models.Project, project["id"])
@@ -581,7 +832,7 @@ def test_interrupted_rebuild_keeps_last_good_output_and_allows_retry(
     assert retry is not task
     await retry
     assert output.read_text() == "<h1>New source</h1>"
-    assert not list(output.parent.parent.glob(".build-*"))
+    assert not list((Path(os.environ["DATA_DIR"]) / "run" / "project-builds").iterdir())
     assert events[-2:] == ["building", "ok"]
 
   asyncio.run(scenario())
@@ -635,3 +886,228 @@ def test_source_edit_during_build_leaves_successful_output_out_of_date(
   assert (current["status"], current["has_output"], current["out_of_date"]) == (
     "ok", True, True,
   )
+
+
+def _project_root(db, project_id):
+  return Path(os.environ["DATA_DIR"]) / db.get(models.Project, project_id).root_path
+
+
+def _guest_headers(client, auth, project_id, role):
+  from urllib.parse import urlsplit
+
+  invite = client.post(
+    f"/api/projects/{project_id}/invites", headers=auth,
+    json={"invitee_name": role, "role": role},
+  )
+  assert invite.status_code == 200, invite.text
+  redeemed = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite.json()["join_url"]).fragment, "display_name": role,
+  })
+  assert redeemed.status_code == 200, redeemed.text
+  return {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
+
+
+def test_viewer_cannot_read_outside_through_a_symlinked_output(
+  client, auth, db, tmp_path,
+):
+  project = _make_project(client, auth)
+  root = _project_root(db, project["id"])
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (outside / "secret.txt").write_text("outside the project")
+  # A cloned repository can commit this link into the managed area.
+  (root / "artifacts" / "leak").mkdir(parents=True)
+  os.symlink(outside, root / "artifacts" / "leak" / "output")
+  viewer = _guest_headers(client, auth, project["id"], "viewer")
+
+  served = client.get(
+    f"/api/projects/{project['id']}/artifacts/leak/output/secret.txt",
+    headers=viewer,
+  )
+
+  assert served.status_code == 403
+  assert "outside the project" not in served.text
+
+
+def test_editor_delete_never_removes_outside_a_symlinked_artifacts_area(
+  client, auth, db, tmp_path,
+):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>Hi</h1>")
+  root = _project_root(db, project["id"])
+  outside = tmp_path / "apps"
+  (outside / "site").mkdir(parents=True)
+  (outside / "site" / "keep.txt").write_text("owner data")
+  os.symlink(outside, root / "artifacts")
+  editor = _guest_headers(client, auth, project["id"], "editor")
+
+  # A registry entry written before the link appeared is refused, not followed.
+  row = db.get(models.Project, project["id"])
+  row.artifacts_json = [project_builders.new_artifact_entry(
+    "site", "Site", "website", "index.html",
+    project_builders.BUILTIN_ARTIFACT_TYPES["website"],
+  )]
+  flag_modified(row, "artifacts_json")
+  db.commit()
+  deleted = client.delete(
+    f"/api/projects/{project['id']}/artifacts/site", headers=editor,
+  )
+
+  assert (outside / "site" / "keep.txt").read_text() == "owner data"
+  assert deleted.status_code == 409
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=editor,
+    json={"id": "other", "name": "Other", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 409
+
+
+def test_build_never_replaces_outside_a_symlinked_artifact_dir(
+  client, auth, db, tmp_path, monkeypatch,
+):
+  async def copy_builder(*, root, source, output_dir, log_path):
+    (output_dir / source).write_text((root / source).read_text())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", copy_builder)
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>Hi</h1>")
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"id": "site", "name": "Site", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+  root = _project_root(db, project["id"])
+  outside = tmp_path / "victim"
+  (outside / "output").mkdir(parents=True)
+  (outside / "output" / "keep.txt").write_text("owner data")
+  (root / "artifacts").mkdir(exist_ok=True)
+  os.symlink(outside, root / "artifacts" / "site")
+
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+
+  assert (outside / "output" / "keep.txt").read_text() == "owner data"
+  assert not (outside / "build.log").exists()
+  assert _artifact(client, auth, project["id"], "site")["status"] == "error"
+
+
+def _create_site(client, auth, project):
+  _write_file(client, auth, project, "index.html", "<h1>Hi</h1>")
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"id": "site", "name": "Site", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+
+
+def test_build_log_swapped_for_a_link_mid_build_never_writes_outside(
+  client, auth, tmp_path, monkeypatch,
+):
+  outside = tmp_path / "owner.txt"
+  outside.write_text("owner data\n")
+
+  async def swapping_builder(*, root, source, output_dir, log_path):
+    log_file = root / "artifacts" / "site" / "build.log"
+    log_file.unlink(missing_ok=True)
+    os.symlink(outside, log_file)
+    raise RuntimeError("boom")
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", swapping_builder)
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+
+  assert outside.read_text() == "owner data\n"
+  assert _artifact(client, auth, project["id"], "site")["status"] == "error"
+  logged = client.get(f"/api/projects/{project['id']}/artifacts/site/log", headers=auth)
+  assert logged.status_code == 403
+  assert "owner data" not in logged.text
+
+
+def test_artifact_dir_swapped_for_a_link_mid_build_publishes_inside_the_project(
+  client, auth, db, tmp_path, monkeypatch,
+):
+  outside = tmp_path / "victim"
+  outside.mkdir()
+
+  async def swapping_builder(*, root, source, output_dir, log_path):
+    # The output is staged where project members cannot plant links.
+    assert not output_dir.resolve().is_relative_to(root)
+    artifacts = root / "artifacts"
+    (artifacts / "site").rename(artifacts / "moved")
+    os.symlink(outside, artifacts / "site")
+    (output_dir / source).write_text("<h1>Built</h1>")
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", swapping_builder)
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+  root = _project_root(db, project["id"])
+
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+
+  assert list(outside.iterdir()) == []
+  moved = root / "artifacts" / "moved"
+  assert (moved / "output" / "index.html").read_text() == "<h1>Built</h1>"
+
+
+def test_viewer_read_never_follows_output_swapped_after_the_check(
+  client, auth, db, tmp_path, monkeypatch,
+):
+  async def copy_builder(*, root, source, output_dir, log_path):
+    (output_dir / source).write_text((root / source).read_text())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", copy_builder)
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+  root = _project_root(db, project["id"])
+  artifact_dir = root / "artifacts" / "site"
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (outside / "index.html").write_text("outside the project")
+  viewer = _guest_headers(client, auth, project["id"], "viewer")
+  guess_type = mimetypes.guess_type
+
+  def swap_then_guess(name, *args, **kwargs):
+    # A member's agent swaps ``output`` for a link once the route has looked.
+    if not (artifact_dir / "real").exists():
+      (artifact_dir / "output").rename(artifact_dir / "real")
+      os.symlink(outside, artifact_dir / "output")
+    return guess_type(name, *args, **kwargs)
+
+  monkeypatch.setattr("app.routes.projects.mimetypes.guess_type", swap_then_guess)
+  served = client.get(
+    f"/api/projects/{project['id']}/artifacts/site/output/index.html",
+    headers=viewer,
+  )
+
+  assert served.status_code == 200
+  assert served.text == "<h1>Hi</h1>"
+
+
+@pytest.mark.parametrize("linked", ["artifact", "output"])
+def test_editor_delete_removes_a_linked_artifact_without_following_it(
+  client, auth, db, tmp_path, linked,
+):
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+  root = _project_root(db, project["id"])
+  outside = tmp_path / "apps"
+  outside.mkdir()
+  (outside / "keep.txt").write_text("owner data")
+  link = root / "artifacts" / "site"
+  if linked == "output":
+    link.mkdir(parents=True, exist_ok=True)
+    link = link / "output"
+  else:
+    link.parent.mkdir(exist_ok=True)
+  os.symlink(outside, link)
+  editor = _guest_headers(client, auth, project["id"], "editor")
+
+  deleted = client.delete(
+    f"/api/projects/{project['id']}/artifacts/site", headers=editor,
+  )
+
+  assert deleted.status_code == 204, deleted.text
+  assert (outside / "keep.txt").read_text() == "owner data"
+  assert not os.path.lexists(root / "artifacts" / "site")

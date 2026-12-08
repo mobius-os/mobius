@@ -835,7 +835,7 @@ Conflict policy for `set()`/`setText()`/`setBlob()` is last-write-wins per path;
 
 Never put API keys, access tokens, or passwords in `window.mobius.storage`, source files, shared storage, chat, or logs, and never build a field that asks the owner to paste a key into the app. Keys live in the owner's key vault (**Settings › Keys**). The owner and the owner's agents may read them; **an app never receives a value**, not in its frame, service or job. An app borrows a key: it names the key and the destination, and Möbius sends the request with the key added.
 
-1. **Ask once.** `POST /api/keys/requests` with the app's own token. It answers `granted`, `pending` or `denied`, and asking again is how the app checks. Nothing notifies the owner: Möbius asks them in a dialog over your app while they have it open (straight away, or the next time they open it), so ask when the owner does something that needs the key. Describe exactly what the app needs: the sites, methods and paths, and how the key is sent (`inject`: a header, with an optional prefix, or a query parameter; headers sites log as metadata, such as `User-Agent`, are refused). A service that needs more than one token (a username and password, an id plus a secret, a secret in the body) asks for a key of several `parts` (`[{name, label, secret?}]`, names only, never values; the owner pastes each on the card) with a matching `inject`: `{type: basic, username, password}`, or `{type: slots, slots: [...]}` placing parts in header templates (`Token {id}:{secret}`), query parameters or JSON/form body fields. A service that signs requests or mints tokens uses `{type: aws_sigv4, ..., service: s3}` (S3-compatible storage only: S3, R2, B2, MinIO; other AWS APIs are refused) or `{type: jwt_bearer, ...}` (Google service accounts, GitHub Apps); the vault signs and the secret never reaches the app. Mark a key-file part `multiline: true`. Parts proposed as not secret are shown in the clear and not redacted, and the part that is the secret itself is always secret. The exact shapes are in the vault design (KEY_VAULT_DESIGN.md, Keys with several parts). Name exact hosts: a request for `*.example.com` is refused, because on a shared domain (`*.workers.dev`, `*.vercel.app`, `*.supabase.co`) anyone can own a subdomain. Only the owner can allow every subdomain, on the key's page. The owner sees the app's name, your reason, the sites and methods and, for a new key, how it is sent; only what they approve takes effect, and the sites they approve are for your app alone. An app may hold at most ten open requests. If the app already has the key and asks for sites it lacks, the answer stays `granted` for the sites it has, lists the missing ones in `sites_not_allowed`, and reports the owner's answer on them in `sites_request` (`pending` or `denied`); asking again is how the app checks. If the owner switched the app off on the key's page, the answer is `paused` and borrows are refused until they switch it back on; tell the owner rather than asking again.
+1. **Ask once.** `POST /api/keys/requests` with the app's own token. It answers `granted`, `pending` or `denied`, and asking again is how the app checks. Nothing notifies the owner: Möbius asks them in a dialog over your app while they have it open (straight away, or the next time they open it), so ask when the owner does something that needs the key. Describe exactly what the app needs: the sites, methods and paths, and how the key is sent (`inject`: a header, with an optional prefix, or a query parameter; headers sites log as metadata, such as `User-Agent`, are refused). A service that needs more than one token (a username and password, an id plus a secret, a secret in the body) asks for a key of several `parts` (`[{name, label, secret?}]`, names only, never values; the owner pastes each on the card) with a matching `inject`: `{type: basic, username, password}`, or `{type: slots, slots: [...]}` placing parts in header templates (`Token {id}:{secret}`), query parameters or JSON/form body fields. A service that signs requests or mints tokens uses `{type: aws_sigv4, ..., service: s3}` (S3-compatible storage only: S3, R2, B2, MinIO; other AWS APIs are refused) or `{type: jwt_bearer, ...}` (Google service accounts, GitHub Apps), and a user's own sign-in (OAuth 2) uses `{type: oauth2_refresh, ...}` (below); the vault signs and the secret never reaches the app. Mark a key-file part `multiline: true`. Parts proposed as not secret are shown in the clear and not redacted, and the part that is the secret itself is always secret. The exact shapes are in the vault design (KEY_VAULT_DESIGN.md, Keys with several parts). Name exact hosts: a request for `*.example.com` is refused, because on a shared domain (`*.workers.dev`, `*.vercel.app`, `*.supabase.co`) anyone can own a subdomain. Only the owner can allow every subdomain, on the key's page. The owner sees the app's name, your reason, the sites and methods and, for a new key, how it is sent; only what they approve takes effect, and the sites they approve are for your app alone. An app may hold at most ten open requests. If the app already has the key and asks for sites it lacks, the answer stays `granted` for the sites it has, lists the missing ones in `sites_not_allowed`, and reports the owner's answer on them in `sites_request` (`pending` or `denied`); asking again is how the app checks. If the owner switched the app off on the key's page, the answer is `paused` and borrows are refused until they switch it back on; tell the owner rather than asking again.
 2. **Borrow.** Send the ordinary HTTPS request to `/api/keys/use/<key>/<host>/<path>?<query>` with the app's token. Möbius identifies the app from that token, the vault checks the owner's grant and the sites approved for your app, adds the key, and returns the site's answer. HTTPS on port 443 only. Redirects come back unfollowed: the status is the site's 3xx and its target is in the `X-Vault-Location` header (there is no `Location`, so `fetch` never follows it). An echoed key is redacted. Answers stream back as they arrive, so server events and streamed model output work, though the last few hundred bytes of each piece wait for the next one (that hold-back is what keeps redaction safe), so an event can arrive slightly late. Of the site's answer headers only these reach the app: `Content-Type`, `Content-Language`, `Content-Disposition`, `ETag`, `Last-Modified`, `Expires`, `Vary`, `Retry-After` and the `RateLimit*` and `X-RateLimit-*` families. A service or job reads them all. The app's frame is a separate origin, so its `fetch` reads all but `Vary`, and of the rate-limit families only `RateLimit`, `RateLimit-Policy`, `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`; any other (such as `X-RateLimit-Used`) reads as `null` there. Both read `X-Vault-Location` and `X-Vault-Denied`. A broken-off answer ends as a failed read, never as a short complete one. A borrow ends after 300 seconds. A busy vault answers 429, and so does a borrow while the same app already has 8 running: retry later.
 
 ```jsx
@@ -855,6 +855,30 @@ if (asked.status !== 'granted') { /* show "Waiting for your approval": Möbius a
 const res = await fetch('/api/keys/use/openweather/api.openweathermap.org/data/2.5/weather?q=Paris', { headers: auth })
 if (res.headers.get('X-Vault-Denied')) { /* not approved, or wrong site/path */ }
 const forecast = await res.json()
+```
+
+**A user's sign-in (OAuth 2: Gmail, Calendar, other Google APIs).** Ask for a key of `parts` `client_id` (`secret: false`, required) and `client_secret`, never a refresh token (clients without a secret are not supported), with `inject` `{type: oauth2_refresh, client_id: 'client_id', client_secret: 'client_secret', refresh_token: 'refresh_token', token_endpoint, revoke_endpoint?, client_auth?: 'post'|'basic'}`. The owner pastes the client on the card and approves the endpoints with the sites. Signing in then fills `refresh_token`, inside the vault: the app sends the owner to the provider's consent page itself (from a click, `window.open`; ask for offline access so the provider gives a refresh token), gets the `code` back at a `redirect_uri` registered for the client, and hands it to `POST /api/keys/<key>/oauth2/exchange` `{code, redirect_uri, code_verifier?}`, which answers only `{signed_in, scope, email}`. `GET /api/keys/<key>/oauth2` answers `{signed_in, token_host, client_id}`, and `POST /api/keys/<key>/oauth2/disconnect` signs out (`{signed_in: false, revoked}`). Borrows are sent with an access token the vault renews and caches; the app never sees the client secret, the refresh token or any access token, and can sign in only a key it may already use. A borrow answers 409 with `code: 'not_signed_in'` before anyone signed in, and `code: 'reauth_required'` once the provider refuses the sign-in: show a sign-in button for both. Signing in decides which account the key acts as for everyone who uses it, so the owner is notified, naming your app, whenever it signs the key in or out (never when the vault renews it).
+
+```jsx
+const GOOGLE = { type: 'oauth2_refresh', client_id: 'client_id', client_secret: 'client_secret',
+  refresh_token: 'refresh_token', token_endpoint: 'https://oauth2.googleapis.com/token',
+  revoke_endpoint: 'https://oauth2.googleapis.com/revoke' }
+await fetch('/api/keys/requests', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({
+  key: 'google', reason: 'Reads and drafts your mail and shows your calendar.', inject: GOOGLE,
+  parts: [{ name: 'client_id', label: 'Client ID', secret: false }, { name: 'client_secret', label: 'Client secret' }],
+  sites: ['gmail.googleapis.com', 'www.googleapis.com', 'openidconnect.googleapis.com']
+    .map(host => ({ host, methods: ['GET', 'POST'], paths: ['/*'] })),
+}) })
+const { signed_in, client_id } = await (await fetch('/api/keys/google/oauth2', { headers: auth })).json()
+if (!signed_in) {  // on the owner's click; check `state` when the code comes back
+  window.open('https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({ client_id, redirect_uri,
+    response_type: 'code', access_type: 'offline', prompt: 'consent', state,
+    scope: 'openid email https://www.googleapis.com/auth/gmail.readonly' }))
+}
+// Where the provider sent the owner back:
+await fetch('/api/keys/google/oauth2/exchange', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ code, redirect_uri }) })
+const labels = await fetch('/api/keys/use/google/gmail.googleapis.com/gmail/v1/users/me/labels', { headers: auth })
 ```
 
 A service or job does the same with its `APP_TOKEN` against `$API_BASE_URL`. The app's Möbius token never travels to the third party; send any other headers the site needs, and choose a key slot other than `Authorization` only when the site authenticates that way. Answers are served with a sandboxing policy, so treat them as data, never as a page. Keep request bodies under 10 MiB and responses under 20 MiB.
@@ -1231,8 +1255,9 @@ service.
 
 An app can charge for one of its actions. The creator publishes the price
 once from their own Möbius with
-`PUT /api/identity/credits/prices/<app>/<action>` `{price_micro}`; 1 credit =
-1,000,000 micro. Another owner's copy pays for each call from its **own
+`PUT /api/identity/credits/prices/<app>/<action>` `{price_micro}`. One credit
+is one unit of the paired ledger's currency (one pound on a `gbp` ledger), and
+1 credit = 1,000,000 micro. Another owner's copy pays for each call from its **own
 service**, never its frame. Its manifest lists every `"<seller>/<app>"` it pays
 for, which the owner sees at install, and a charge to anything else is refused
 with `seller_not_allowed`: `"permissions": { "spend_credits": ["ana/prompts"] }`.
@@ -1247,16 +1272,21 @@ const res = await fetch(`${process.env.API_BASE_URL}/api/identity/credits/charge
 ```
 
 Read the price first (`GET /api/identity/credits/prices/<seller>?app_slug=<app>`;
-`spend_credits` covers this read), show it to the owner, and send it as
-`max_price_micro`; a higher current price refuses with `price_changed`. Reuse
-one `idempotency_key` per call so a retry never pays twice. An upstream 5xx,
+`spend_credits` covers this read). Its answer carries `currency`, the paired
+ledger's lowercase ISO code such as `"gbp"`, next to `prices`. Show the price
+to the owner in that currency (400,000 micro on `gbp` is £0.40, never "0.40
+credits" or dollars), and send it as `max_price_micro`; a higher current
+price refuses with `price_changed`. Reuse one `idempotency_key` per call so a
+retry never pays twice. An upstream 5xx,
 transport failure or unreadable receipt answers 503 `charge_outcome_unknown`:
 the service may still have charged. Retry with the same key, never a new one;
 the client never retries automatically. Do the paid work only after a 200,
 and explain each refusal by its `detail.code`: `not_paired`
 (the owner has not connected credits yet), `insufficient_credits`, `price_changed`,
 `price_not_found`, `price_unreadable` (the creator's price could not be read;
-nothing was asked or charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
+nothing was asked or charged), `currency_unreadable` (502 from the price read
+or a charge: the ledger's currency could not be read, so nothing was asked or
+charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
 (the credits service refused the key; the owner needs to pair again).
 The key is scoped to your app, so another app's identical key never replays
 your charge.
@@ -1396,6 +1426,20 @@ since every listed site sees the viewer's device address:
   }
 }
 ```
+
+For live voice, video or screen sharing between people the app connects,
+declare `media.call`: the shell owns devices, connections and painted video,
+and the app relays `signal` payloads and steers `volume` and `tiles`. The
+call starts, and each of the microphone, camera and screen first turns on,
+only after the owner presses Start or Allow on the shell's own prompt (once
+per device per call; muting and unmuting after that is free), so show a
+waiting state and handle `denied` and `retry_later` refusals. Name any STUN
+or TURN servers in the declaration's `origins` (for example
+`"origins": ["stun:stun.l.google.com:19302"]`); the call may use no other,
+and the owner reviews them. `connect` a
+peer before relaying its signals, and keep the top centre of the screen clear
+for that prompt and the shell's call indicator with End. The `media.call`
+section of the platform `CAPABILITIES.md` has the contract.
 
 ## Local zoom surfaces
 
@@ -1551,6 +1595,14 @@ the app's permission popup, and Möbius enforces it outside the agent:
 - `admin` omits `allow_tools`: its agents keep full access, as do apps that
   declare no scope. Prefer the narrowest scope that does the job; Admin is
   shown to the owner as full access to their Möbius.
+- App chats never get the owner's MCP connections (Gmail, Calendar, Drive)
+  unless an `admin` declaration names them:
+  `"connections": ["google/calendar"]` (each `<manager>/<service>`; Google's
+  are `google/gmail`, `google/calendar` and `google/drive`). Its chats, and
+  their helpers, then get only those, while a chat started with narrower
+  `agent_access` gets none. A Store app asks the owner for them, and again
+  when an update adds one. A Möbius older than this field refuses the
+  manifest.
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.
