@@ -123,6 +123,7 @@ import BrainUsageButton from './BrainUsageButton.jsx'
 import ConnectionStatus from './ConnectionStatus.jsx'
 import ProgressRail from './ProgressRail.jsx'
 import useFootReveal from './hooks/useFootReveal.js'
+import { attachShortChatSpring } from './shortChatSpring.js'
 import GoalPlanDetails from './GoalPlanDetails.jsx'
 import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
@@ -5731,6 +5732,10 @@ export default function ChatView({
   // the loaded page changes re-checks both.
   useFootReveal(scrollRef, footRef, footHandoffsRef, !showEmpty && !showLoadError)
   const hasTranscript = !showEmpty && !showLoadError
+  useEffect(() => {
+    if (embedded || hidden || !hasTranscript || !transcriptPaintable || !scrollRef.current) return
+    return attachShortChatSpring(scrollRef.current)
+  }, [chatId, embedded, hidden, hasTranscript, transcriptPaintable])
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!el) {
