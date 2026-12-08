@@ -132,6 +132,21 @@ def test_a_conflict_inside_a_required_directory_is_unverified(repo):
   assert divergence["status"] == "unverified"
 
 
+def test_a_requested_deletion_the_served_tree_modified_is_unverified(repo):
+  # merge-ort keeps the served version of a modify/delete conflict, so the
+  # merged tree matches what is served; the conflict alone must decide.
+  base = _commit(repo, REQUIRED, "v0\n", "base")
+  _git(repo, "rm", "-q", REQUIRED)
+  _git(repo, "commit", "-qm", "local removal")
+  head = _git(repo, "rev-parse", "HEAD")
+  _git(repo, "checkout", "-q", "-b", "other", base)
+  served = _commit(repo, REQUIRED, "other\n", "different edit")
+
+  divergence = served_tree_divergence(_requirement(head), "platform", served)
+  assert divergence["status"] == "unverified"
+  assert "conflicts" in divergence["advisory"]
+
+
 def test_commits_outside_the_required_paths_are_not_flagged(repo):
   tip = _commit(repo, REQUIRED, "v1\n", "tip")
   head = _commit(repo, "docs/notes.md", "n\n", "unrelated")

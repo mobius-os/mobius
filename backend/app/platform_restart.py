@@ -273,20 +273,24 @@ def served_tree_divergence(
     if merged.returncode not in (0, 1):
       return unverified("git merge-tree failed")
     merged_tree, *conflicted = [line.strip() for line in merged.stdout.splitlines() if line.strip()]
+    # Checked before comparing content: a conflicted file can still be written
+    # as the served side (a modify/delete or binary conflict), which would read
+    # as nothing lacking. A required path may be a directory.
+    prefixes = [path.rstrip("/") + "/" for path in paths]
+    if any(name in paths or name.startswith(tuple(prefixes)) for name in conflicted):
+      return unverified("the served tree conflicts with the requested changes")
     lacking = git(
-      "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames",
-      served_sha, merged_tree, "--", *paths,
+      "--literal-pathspecs", "-c", "core.quotePath=false", "diff", "--name-only",
+      "--no-renames", served_sha, merged_tree, "--", *paths,
     )
     if lacking.returncode != 0:
       return unverified("git diff failed")
     lacking_paths = sorted({line.strip() for line in lacking.stdout.splitlines()} - {""})
     if not lacking_paths:
       return None
-    # A required path may be a directory; compare the files themselves.
-    if set(conflicted) & set(lacking_paths):
-      return unverified("the served tree conflicts with the requested changes")
     log = git(
-      "log", "--no-merges", "--format=%H %s", f"{served_sha}..{head}", "--", *lacking_paths,
+      "--literal-pathspecs", "log", "--no-merges", "--format=%H %s",
+      f"{served_sha}..{head}", "--", *lacking_paths,
     )
     commits = [line for line in log.stdout.splitlines() if line.strip()]
   except Exception as exc:
