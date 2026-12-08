@@ -16,7 +16,7 @@ from sqlalchemy import event
 from app.memory_recall import EMPTY_RECALL_BINDING
 
 
-def test_anchor_window_keeps_predecessor_and_authoritative_tail():
+def test_anchor_window_keeps_predecessor_and_stays_bounded_in_a_long_chat():
   messages = [
     {"role": "user" if index % 2 == 0 else "assistant", "ts": 1000 + index}
     for index in range(45)
@@ -31,9 +31,54 @@ def test_anchor_window_keeps_predecessor_and_authoritative_tail():
 
   assert found is True
   assert offset == 10
-  assert page == messages[10:]
+  # One predecessor plus `limit` rows from the saved spot, not the whole tail:
+  # the client sees `offset + len(page) < total` and pages newer with `after`.
+  assert page == messages[10:31]
   assert page[1] is messages[11]
-  assert page[-1] is messages[-1]
+
+
+def test_anchor_window_near_the_end_reaches_the_latest_message():
+  messages = [{"role": "user", "ts": 1000 + index} for index in range(45)]
+
+  page, offset, found = _chat_detail_window(
+    messages, limit=20, before=None, anchor_key="user-1040",
+  )
+
+  assert found is True
+  assert offset == 39
+  assert page == messages[39:]
+  assert offset + len(page) == len(messages)
+
+
+def test_after_cursor_pages_newer_rows_at_the_requested_offset():
+  messages = [{"role": "user", "ts": index} for index in range(45)]
+
+  def window(after):
+    page, offset, found = _chat_detail_window(
+      messages, limit=20, before=None, after=after, anchor_key=None,
+    )
+    assert found is None
+    return page, offset
+
+  assert window(31) == (messages[31:45], 31)
+  assert window(5) == (messages[5:25], 5)
+  # Clamped like `before`: a negative cursor starts at the first message and a
+  # cursor past the end is an empty page at the end, never a wrapped slice.
+  assert window(-3) == (messages[:20], 0)
+  assert window(99_999) == ([], 45)
+
+
+def test_anchor_wins_over_after_and_after_wins_over_before():
+  messages = [{"role": "user", "ts": 1000 + index} for index in range(45)]
+
+  _, offset, found = _chat_detail_window(
+    messages, limit=5, before=40, after=30, anchor_key="user-1010",
+  )
+  assert (offset, found) == (9, True)
+  page, offset, _ = _chat_detail_window(
+    messages, limit=5, before=40, after=30, anchor_key=None,
+  )
+  assert (page, offset) == (messages[30:35], 30)
 
 
 def test_anchor_window_accepts_every_durable_row_alias():

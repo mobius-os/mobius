@@ -183,8 +183,9 @@ test('Resume button clears the 44px touch floor with press feedback', () => {
 test('ChatView routes both offscreen attention nudges through the controller', () => {
   assert.match(chatView, /hasPendingResume/,
     'ChatView detects a tail resumable pause/park block')
-  assert.match(chatView, /const pendingResumeBlock = tailResumableBlock\(recoveryMessages\)/,
-    'the recovery cue uses the same superseded pause projection as the visible transcript')
+  assert.match(chatView, /const pendingResumeBlock = hasUnloadedNewer \? null : tailResumableBlock\(recoveryMessages\)/,
+    'the recovery cue uses the same superseded pause projection as the visible transcript, '
+    + 'and a window detached from the latest message has no tail to resume')
   assert.match(chatView, /hasPendingResume && resumeCardOffscreen/,
     'the nudge shows only when the resume card is offscreen')
   assert.match(chatView, /Turn paused — tap to resume/,

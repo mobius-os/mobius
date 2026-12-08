@@ -5,6 +5,13 @@ import { hasUnloadedNewerMessages } from '../../../lib/chatDetailCache.js'
 /**
  * Owns the mounted transcript and its query-cache projection.
  *
+ * The window is either attached (it reaches the conversation's latest message)
+ * or detached (`hasUnloadedNewer`: a bounded reopen at a saved reading spot,
+ * with newer rows still on the server). `hasUnloadedNewerRef` is its
+ * synchronous mirror for callbacks that must not splice live/tail updates
+ * into a detached window; every transition goes through `setHasUnloadedNewer`
+ * or a `commitMessages(..., { total })` so the two can never disagree.
+ *
  * The ref mirror is advanced synchronously before React state so consecutive
  * mutations in one batch compose against the same authority. Cache publication
  * happens exactly once per mutation and never from inside a React state updater.
@@ -14,11 +21,16 @@ import { hasUnloadedNewerMessages } from '../../../lib/chatDetailCache.js'
 export default function useTranscriptState({ cacheKey, cached, queryClient }) {
   const [messages, setMessages] = useState(() => cached?.messages ?? [])
   const [offset, setOffset] = useState(() => cached?.offset ?? 0)
-  const [hasUnloadedNewer, setHasUnloadedNewer] = useState(
+  const [hasUnloadedNewer, setHasUnloadedNewerState] = useState(
     () => hasUnloadedNewerMessages(cached),
   )
   const messagesRef = useRef(messages)
   const offsetRef = useRef(offset)
+  const hasUnloadedNewerRef = useRef(hasUnloadedNewer)
+  const setHasUnloadedNewer = useCallback((detached) => {
+    hasUnloadedNewerRef.current = !!detached
+    setHasUnloadedNewerState(!!detached)
+  }, [])
 
   // The mutation methods below advance these owners before scheduling React
   // state. Do not copy rendered state back into them here: an interruptible
@@ -61,7 +73,7 @@ export default function useTranscriptState({ cacheKey, cached, queryClient }) {
         messages: next, offset: committedOffset, total: opts.total,
       }))
     }
-  }, [applyMessagesToView, cacheKey, queryClient])
+  }, [applyMessagesToView, cacheKey, queryClient, setHasUnloadedNewer])
 
   return {
     messages,
@@ -69,6 +81,7 @@ export default function useTranscriptState({ cacheKey, cached, queryClient }) {
     offset,
     offsetRef,
     hasUnloadedNewer,
+    hasUnloadedNewerRef,
     setHasUnloadedNewer,
     applyMessagesToView,
     commitMessages,

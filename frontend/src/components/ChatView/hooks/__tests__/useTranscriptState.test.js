@@ -139,3 +139,29 @@ test('an accepted equivalent snapshot remains the synchronous owner across reren
   assert.equal(result.current.messages, first)
   assert.equal(result.current.messagesRef.current, equivalent)
 })
+
+test('a detached window attaches synchronously when a newer page reaches the total', () => {
+  const anchored = chatDetailCacheValue({
+    offset: 100, total: 130,
+    messages: Array.from({ length: 21 }, (_, index) => ({ id: `row-${100 + index}` })),
+  })
+  const queryClient = queryClientWith(anchored)
+  const { result } = renderHook(useTranscriptState, {
+    cacheKey: ['chat-messages', 7], cached: anchored, queryClient,
+  })
+  assert.equal(result.current.hasUnloadedNewer, true)
+  assert.equal(result.current.hasUnloadedNewerRef.current, true,
+    'callbacks see the detached state before any render')
+
+  const newer = Array.from({ length: 9 }, (_, index) => ({ id: `row-${121 + index}` }))
+  result.current.commitMessages(prev => [...prev, ...newer.slice(0, 5)])
+  assert.equal(result.current.hasUnloadedNewerRef.current, true,
+    'an intermediate batch without `total` keeps tail work deferred')
+  result.current.commitMessages(prev => [...prev, ...newer.slice(5)], undefined, { total: 130 })
+
+  assert.equal(result.current.hasUnloadedNewerRef.current, false)
+  assert.equal(result.current.hasUnloadedNewer, false)
+  assert.equal(result.current.offsetRef.current, 100,
+    'appending newer rows never moves the window offset')
+  assert.equal(result.current.messagesRef.current.at(-1).id, 'row-129')
+})

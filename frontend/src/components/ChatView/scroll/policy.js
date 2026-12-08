@@ -46,6 +46,21 @@ export function olderHistoryShouldLoad(scrollEl, { userDriven = false } = {}) {
     || (userDriven && scrollEl.scrollTop <= prefetchDistance)
 }
 
+/** Mirror of olderHistoryShouldLoad for a window detached from the latest
+ * message: fill a page with no scroll range, otherwise prefetch newer rows
+ * only while the reader's own gesture approaches the loaded bottom. */
+export function newerHistoryShouldLoad(scrollEl, { userDriven = false } = {}) {
+  if (!scrollEl) return false
+  const viewportHeight = Number(scrollEl.clientHeight) || 0
+  const prefetchDistance = Math.max(
+    HISTORY_PREFETCH_MIN_PX,
+    viewportHeight * HISTORY_PREFETCH_VIEWPORTS,
+  )
+  const distanceToBottom = scrollEl.scrollHeight - viewportHeight - scrollEl.scrollTop
+  return scrollEl.scrollHeight <= viewportHeight + 1
+    || (userDriven && distanceToBottom <= prefetchDistance)
+}
+
 /** Historical rows are inserted because of the reader's own upward gesture.
  * Their same-frame compensation may preserve that exact viewport even while
  * the gesture/touch gate remains closed, but only while no newer scroll intent

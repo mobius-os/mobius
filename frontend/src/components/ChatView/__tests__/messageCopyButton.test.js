@@ -115,11 +115,14 @@ test('each complete answer keeps its own footer reveal', () => {
     'the row only renders the visibility its owner decides')
   // Which replies hold a footer and in what state is replyFooters',
   // behaviour-tested in replyFooter.test.js.
+  assert.match(chatView, /const tailTurnActive = turnActive && !hasUnloadedNewer/,
+    'a window detached from the latest message shows no working footer at its last loaded row')
+  assert.match(chatView, /const turnStarting = tailTurnActive \|\| questionPending/)
   assert.match(chatView, /useLayoutEffect\(\(\) => \{\s*if \(messageMetaTimerRef\.current\) clearTimeout\(messageMetaTimerRef\.current\)\s*messageMetaTimerRef\.current = null\s*setVisibleMessageMetaKey\(null\)\s*\}, \[chatId, turnActive, activeAssistantMessageId, streamAssistantMessageId\]\)/,
     'a new turn or assistant message clears an old tap reveal before paint')
   // One reading of which run is still writing serves both the footers and
   // each reply's streaming state.
-  assert.match(chatView, /const runningRoot = turnActive\s*\?\s*assistantReplyRoot\(\{ role: 'assistant', id: activeAssistantMessageId \|\| streamAssistantMessageId \}\)/)
+  assert.match(chatView, /const runningRoot = tailTurnActive\s*\?\s*assistantReplyRoot\(\{ role: 'assistant', id: activeAssistantMessageId \|\| streamAssistantMessageId \}\)/)
   assert.match(chatView, /replyFooters\(\{[^}]*runningRoot/)
   assert.match(chatView, /const continuingRun = !!runningRoot && replyRoot === runningRoot/)
 })

@@ -2251,3 +2251,24 @@ test('a reader who moved while offline keeps their place when the server returns
     restoreBrowser()
   }
 })
+
+test('the bottom of a window detached from the latest message never becomes follow', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const tailDetachedRef = { current: true }
+    const { hook, scroll } = mountTailController('detached-window-bottom', { tailDetachedRef })
+
+    hook.result.current.followLatest()
+    assert.notEqual(scroll.dataset.scrollMode, 'FOLLOW_BOTTOM',
+      'following a detached bottom would glue the reader to every appended newer page')
+    assert.equal(hook.result.current.following, false)
+
+    // Reaching the latest message makes the physical bottom the real tail.
+    tailDetachedRef.current = false
+    hook.result.current.followLatest()
+    assert.equal(scroll.dataset.scrollMode, 'FOLLOW_BOTTOM')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
