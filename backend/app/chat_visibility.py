@@ -26,16 +26,37 @@ def coerce_agent_settings(raw) -> dict:
 
 
 def visible_in_owner_drawer(chat: models.Chat) -> bool:
-  """Whether an active chat belongs in the owner's primary chat history."""
+  """Whether an active chat belongs in the owner's primary chat history.
+
+  This is the chat's stored place. The drawer list additionally surfaces a
+  hidden chat while it waits on the owner (`listed_in_owner_drawer`); that is
+  a projection, so search and provider switching keep reading this predicate.
+  """
   settings = coerce_agent_settings(chat.agent_settings_json)
   # Explicit drawer_hidden wins in either direction. Autopilot follow-up chats
-  # use it to become visible only while owner attention is required.
+  # use it to become visible while an escalation awaits the owner: escalation
+  # is ledger attention, not an owner-input card, so the waiting projection
+  # below does not cover it.
   hidden = settings.get("drawer_hidden")
   if hidden is not None:
     return not bool(hidden)
   if chat.created_by_app_id is None:
     return True
   return settings.get("owner_visible") is True
+
+
+def listed_in_owner_drawer(chat: models.Chat, *, waiting_on_owner: bool) -> bool:
+  """Whether the owner's drawer list shows this chat right now.
+
+  A chat waiting on its owner (an open question, approval or restart card, or
+  a pending secure input) is listed even when it is normally hidden, so a
+  background or app chat can never ask a question nobody can find. It returns
+  to its stored place once nothing waits; no stored flag changes. Archived
+  chats are always listed, and the drawer files a waiting one under Recents
+  for the same reason. Helper chats ask their parent, never the owner, so they
+  stay hidden.
+  """
+  return waiting_on_owner or visible_in_owner_drawer(chat)
 
 
 def provider_switch_allowed(chat: models.Chat) -> bool:
