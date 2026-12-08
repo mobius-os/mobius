@@ -398,29 +398,38 @@ export function chooseActiveAssistantMirrorIndex({
 // positional alias remains available after persistence gives the row a server
 // timestamp, so ANCHOR_AT survives terminal promotion instead of losing its
 // target at exactly the moment final layout settles.
+//
+// A latch belongs to the answer it was made for (`ownerId`). A late runtime
+// read can briefly name an older saved answer as active; reusing the live
+// answer's key for that row would give two rows one React key, and React then
+// keeps adding copies of the older answer on every render.
 export function chooseActiveAssistantDataKey({
   latched,
   mirroredMsg,
   mirrorIndex,
   hasLivePayload,
   appendIndex,
+  ownerId = null,
+  ownerDisplayKey = null,
 }) {
   const mirroredKey = mirroredMsg?.role === 'assistant' && !mirroredMsg.hidden
     ? (mirroredMsg.id || `${mirroredMsg.role}-${mirroredMsg.ts ?? mirrorIndex}`)
     : null
-  const appendedKey = assistantAnchorKey(appendIndex)
-  if (latched?.key) {
-    // A DB-seeded key is valid only while that row still mirrors the active
-    // answer. If surface selection releases it as unrelated, the restored
-    // history row owns the durable key and the live answer needs a distinct
-    // append-position anchor. A live-first latch is intentionally retained
-    // when it later adopts a related DB mirror.
-    if (latched.mirrorKey && latched.mirrorKey !== mirroredKey) {
-      return mirroredKey || (hasLivePayload ? appendedKey : latched.key)
-    }
-    return latched.key
+  const latchOwned = !latched?.ownerId || !ownerId
+    || String(latched.ownerId) === String(ownerId)
+  if (!latched?.key || !latchOwned) {
+    // An answer that already painted keeps the key it painted with.
+    return ownerDisplayKey || mirroredKey || assistantAnchorKey(appendIndex)
   }
-  return mirroredKey || appendedKey
+  // A DB-seeded key is valid only while that row still mirrors the active
+  // answer. If surface selection releases it as unrelated, the restored
+  // history row owns the durable key and the live answer needs a distinct
+  // append-position anchor. A live-first latch is intentionally retained
+  // when it later adopts a related DB mirror.
+  if (latched.mirrorKey && latched.mirrorKey !== mirroredKey) {
+    return mirroredKey || (hasLivePayload ? assistantAnchorKey(appendIndex) : latched.key)
+  }
+  return latched.key
 }
 
 export function findTrailingAssistantPartialIndex(messages) {
