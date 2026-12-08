@@ -46,6 +46,9 @@ PARTICIPANT_OPERATIONS = (
 )
 # Someone else's shared project member chat: read and follow it, no more.
 READER_OPERATIONS = ("chat:read", "chat:stream", "chat:media")
+# An app's own chat: a participant that may also read the chat's token and
+# cost accounting. Project guests and readers never see the owner's spend.
+APP_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:usage")
 
 
 class EmbedInstanceBody(BaseModel):
@@ -148,7 +151,10 @@ def mint_grant(
     via_agent_chat=via_agent_chat,
     consent_id=consent_id,
     role=role,
-    operations_json=list(PARTICIPANT_OPERATIONS if role == "participant" else READER_OPERATIONS),
+    operations_json=list(
+      APP_OPERATIONS if app_id is not None
+      else PARTICIPANT_OPERATIONS if role == "participant" else READER_OPERATIONS
+    ),
     expires_at=expires_at,
   ))
   db.commit()
