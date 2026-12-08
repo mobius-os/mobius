@@ -101,6 +101,12 @@ class SourceDestination:
   collaborator on a personal repository write access). When ``main`` has moved
   past it, the push replaces their changes: the new commit's tree is the whole
   accepted source, on top of whatever they pushed.
+
+  ``owned_repository_id`` is GitHub's id of the repository ``owned_head`` was
+  pushed to. A name alone is not that repository: one deleted on GitHub can
+  be followed by an unrelated one of the same name. An existing repository
+  with any other id is refused, so ``owned_head`` never replaces anything
+  outside the repository it was pushed to; a missing one is created afresh.
   """
 
   repository_name: str
@@ -110,6 +116,7 @@ class SourceDestination:
   subject: str
   commit_verb: str = "Publish"
   owned_head: str = ""
+  owned_repository_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -162,6 +169,15 @@ async def push_accepted_source(
     or (repo.get("owner") or {}).get("id") != user.get("id")
   ):
     raise HTTPException(409, "That GitHub repository is not reusable for this app.")
+  if (
+    destination.owned_repository_id is not None and not created_repository
+    and repo.get("id") != destination.owned_repository_id
+  ):
+    raise HTTPException(
+      409,
+      f"{repository} on GitHub is no longer the repository this app was sent to. "
+      "Nothing was sent.",
+    )
 
   managed = repository_marker(
     issuer=destination.issuer, subject=destination.subject,
@@ -201,7 +217,12 @@ async def push_accepted_source(
     parent_message = str((parent.get("commit") or {}).get("message") or "")
     # Someone else moved main past the commit this destination last pushed:
     # replace their changes rather than refusing or trusting their message.
-    replacing = bool(destination.owned_head) and parent_sha != destination.owned_head.lower()
+    replacing = (
+      bool(destination.owned_head)
+      and destination.owned_repository_id is not None
+      and repo.get("id") == destination.owned_repository_id
+      and parent_sha != destination.owned_head.lower()
+    )
     # A repository is continued only when it is provably this app's: either
     # an earlier push marked it, or its main branch is already part of the
     # app's accepted history, so the fast-forward below keeps everything on

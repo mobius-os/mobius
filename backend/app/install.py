@@ -2557,7 +2557,7 @@ async def prepare_package(
       db.rollback()  # No connection is held while the caller waits for a lock.
     # After the read, so a missing or unreadable package reports itself.
     await _refuse_shared_http_install(
-      manifest_url, raw_base, github_sign_in=github_sign_in,
+      manifest_url, candidate.raw_base, github_sign_in=github_sign_in,
     )
     return PreparedPackage(candidate)
   if db is not None:
@@ -2607,36 +2607,48 @@ async def shared_source(
   for that. A share found this way gets its record. Only a source read
   signed in can be a private share: one read anonymously is public.
 
+  A record matched by the repository's name alone, not its ``github:<id>``
+  identity, may be one a repository deleted on GitHub left behind; signed in,
+  GitHub's id of the repository at that name decides, and a share made
+  again there replaces it.
+
   Raises ``private_shares.PrivateShareStateError`` when the records are
   unreadable and ``HTTPException`` when GitHub can't describe the
   repository, so a caller refuses the source rather than skip the check.
   """
   records = await asyncio.to_thread(private_shares.list_received)
   record = private_shares.received_for_source(manifest_url, source_identity, records)
-  if record is not None:
+  if record is not None and source_identity == f"github:{record.repository_id}":
     return record
   root = parse_root_manifest(requested_manifest_source(manifest_url)[0])
   if root is None:
-    return None
-  return await _described_share(root.owner, root.repo, github_sign_in=github_sign_in)
+    return record
+  return await _described_share(
+    root.owner, root.repo, github_sign_in=github_sign_in, recorded=record,
+  )
 
 
 async def _described_share(
   owner: str, repo: str, *, github_sign_in: bool,
+  recorded: private_shares.ReceivedRecord | None = None,
 ) -> private_shares.ReceivedRecord | None:
   """The share GitHub's description of ``owner/repo`` makes it, adopted, or None.
 
-  See ``shared_source``; the received records were already consulted.
+  See ``shared_source``; the received records were already consulted, and
+  ``recorded`` is the one matching this repository's name, if any. It stands
+  when GitHub can't be asked signed in or gives the repository its id.
   """
   if (
     (owner.lower(), repo.lower()) in _TRUSTED_CATALOG_REPOSITORY_IDS
     or not github_sign_in or not github_auth.get_token()
   ):
-    return None
+    return recorded
   async with pinned_client(timeout=_HTTP_TIMEOUT) as cli:
     metadata = await _fetch_github_repository_metadata(
       cli, owner, repo, github_sign_in=True,
     )
+  if recorded is not None and metadata.get("id") == recorded.repository_id:
+    return recorded
   share = private_shares.shared_with_owner(metadata, account=github_auth.read_state())
   if share is None:
     return None
@@ -2678,23 +2690,34 @@ async def _refuse_shared_http_install(
   whatever anyone the sharer invited pushed there. A share always places
   its app at the repository root, and accepting one returns that root
   address, so no share is installed this way.
+
+  ``raw_base`` is the base every package file was read from
+  (``InstallCandidate.raw_base``). It can name a different repository from
+  the manifest address, so both are checked and either being a share
+  refuses.
   """
   if not github_sign_in:
     return
-  source = requested_manifest_source(manifest_url)[0] if manifest_url else raw_base
-  repository = _github_repository_of(source)
-  if repository is None:
+  repositories: dict[str, tuple[str, str]] = {}
+  for source in (
+    requested_manifest_source(manifest_url)[0] if manifest_url else None,
+    raw_base,
+  ):
+    repository = _github_repository_of(source)
+    if repository is not None:
+      repositories.setdefault("/".join(repository).casefold(), repository)
+  if not repositories:
     return
-  owner, repo = repository
   try:
-    wanted = f"{owner}/{repo}".casefold()
-    shared = next(
-      (
-        record for record in await asyncio.to_thread(private_shares.list_received)
-        if record.repository.casefold() == wanted
-      ),
-      None,
-    ) or await _described_share(owner, repo, github_sign_in=True)
+    records = await asyncio.to_thread(private_shares.list_received)
+    shared = None
+    for wanted, (owner, repo) in repositories.items():
+      shared = next(
+        (record for record in records if record.repository.casefold() == wanted),
+        None,
+      ) or await _described_share(owner, repo, github_sign_in=True)
+      if shared is not None:
+        break
   except private_shares.PrivateShareStateError as exc:
     raise HTTPException(409, detail={
       "code": "private_share_state_invalid",

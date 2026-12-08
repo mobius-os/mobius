@@ -227,6 +227,42 @@ def _repo_path(repository: str) -> str:
   return f"/repos/{quote(repository, safe='/')}"
 
 
+_SHARE_REPOSITORY_GONE = (
+  "The shared repository is no longer on GitHub. Share the app again."
+)
+
+
+async def _share_repository(github: _GitHub, record: ShareRecord) -> str:
+  """The API path of the share's repository, once GitHub confirms it is that one.
+
+  Every change a share makes on GitHub goes through this first. The record
+  names its repository, but a repository deleted on GitHub can be followed by
+  an unrelated one of the same name, so only GitHub's id proves it is still
+  the one shared. A missing repository, or any other repository at that name,
+  is refused as ``repository_unavailable``: it is never written to, opened to
+  anyone or cleared of its collaborators.
+  """
+  path = _repo_path(record.repository)
+  response = await github.call("GET", path, allow=(404,))
+  if response.status_code == 404:
+    raise ShareError(409, "repository_unavailable", _SHARE_REPOSITORY_GONE)
+  try:
+    repository = response.json()
+  except ValueError:
+    repository = None
+  if not isinstance(repository, dict) or not isinstance(repository.get("id"), int):
+    raise ShareError(
+      502, "github_request_failed", "GitHub did not return the repository.",
+    )
+  if repository["id"] != record.repository_id:
+    raise ShareError(
+      409, "repository_unavailable",
+      f"{record.repository} on GitHub is no longer the repository this app was "
+      "shared through. Nothing was changed.",
+    )
+  return path
+
+
 # --- Sharer -------------------------------------------------------------------
 
 
@@ -274,10 +310,11 @@ async def _people(
 ) -> list[dict[str, Any]] | None:
   """Everyone invited to or holding access, as GitHub reports it now.
 
-  None when GitHub can't say, such as a repository the owner deleted.
+  None when GitHub can't say, such as a repository the owner deleted or an
+  unrelated one that took its name.
   """
-  path = _repo_path(record.repository)
   try:
+    path = await _share_repository(github, record)
     collaborators, invitations = await asyncio.gather(
       github.pages(f"{path}/collaborators", {"affiliation": "direct"}),
       github.pages(f"{path}/invitations"),
@@ -511,6 +548,7 @@ async def share_app_privately(
             subject=f"user:{user['id']}",
             commit_verb="Share",
             owned_head=record.source_commit if record is not None else "",
+            owned_repository_id=record.repository_id if record is not None else None,
           ),
           local_app_id=local_app_id(app),
           accepted_commit=accepted,
@@ -544,8 +582,8 @@ async def share_app_privately(
           source_commit=pushed.commit_sha,
         )
       else:
-        # A repository deleted on GitHub was created again under the same
-        # name, with a new id.
+        # The push refuses any other repository of this name, so a new id
+        # here is one it just created for a repository deleted on GitHub.
         record.repository = pushed.repository
         record.repository_id = repository_id
         record.sent_commit = accepted
@@ -587,7 +625,7 @@ async def invite_person(
       profile = invitee.json() if invitee.content else {}
       login = str(profile.get("login") or body.login)
       avatar_url = str(profile.get("avatar_url") or "")
-      path = _repo_path(record.repository)
+      path = await _share_repository(github, record)
       for invitation in await github.pages(f"{path}/invitations"):
         invited = invitation.get("invitee") if isinstance(invitation.get("invitee"), dict) else {}
         if str(invited.get("login") or "").casefold() != login.casefold():
@@ -610,10 +648,7 @@ async def invite_person(
         allow=(404, 422),
       )
       if added.status_code == 404:
-        raise ShareError(
-          409, "repository_unavailable",
-          "The shared repository is no longer on GitHub. Share the app again.",
-        )
+        raise ShareError(409, "repository_unavailable", _SHARE_REPOSITORY_GONE)
       if added.status_code == 422:
         raise ShareError(422, "github_invite_refused", _github_message(added))
       if added.status_code == 204:
@@ -645,7 +680,7 @@ async def remove_person(
     record = await settled.run_settled(_require_share, app)
     async with _session(token) as client:
       github = _GitHub(client)
-      path = _repo_path(record.repository)
+      path = await _share_repository(github, record)
       for invitation in await github.pages(f"{path}/invitations"):
         invited = invitation.get("invitee") if isinstance(invitation.get("invitee"), dict) else {}
         if str(invited.get("login") or "").casefold() == login.casefold():
@@ -676,9 +711,15 @@ async def stop_sharing(
       return _no_content()
     async with _session(token) as client:
       github = _GitHub(client)
-      path = _repo_path(record.repository)
-      repository = await github.call("GET", path, allow=(404,))
-      if repository.status_code != 404:
+      try:
+        path = await _share_repository(github, record)
+      except ShareError as exc:
+        if exc.code != "repository_unavailable":
+          raise
+        # Deleted on GitHub, perhaps with another repository now holding its
+        # name: forget the share, and leave any such repository alone.
+        path = None
+      if path is not None:
         for invitation in await github.pages(f"{path}/invitations"):
           await github.call(
             "DELETE", f"{path}/invitations/{int(invitation['id'])}", allow=(404,),

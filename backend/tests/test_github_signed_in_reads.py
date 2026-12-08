@@ -7,6 +7,7 @@ import base64
 from pathlib import Path
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -454,13 +455,15 @@ def github_activity(signed_in, monkeypatch):
     "latest": {"actor": {"login": "sharer", "id": SHARER_ID}, "after": SENT},
     "status": 200,
     "seen": [],
+    # The id GitHub answers as the shared repository.
+    "repository_id": 77,
   }
 
   def handle(request: httpx.Request) -> httpx.Response:
     state["seen"].append(request)
     if state["status"] != 200:
       return httpx.Response(state["status"], json={"message": "Unavailable"})
-    if request.url.path == "/repositories/77":
+    if request.url.path == f"/repositories/{state['repository_id']}":
       # Renamed since the invitation: the owner id still matches.
       return httpx.Response(200, json={
         "full_name": "Sharer-Renamed/mobius-pocket-list",
@@ -476,7 +479,13 @@ def github_activity(signed_in, monkeypatch):
       base_url="https://api.github.com", transport=httpx.MockTransport(handle),
     )
 
+  async def metadata(_client, owner, repo, *, github_sign_in=False):
+    # The recorded share is still the repository at its name.
+    assert (f"{owner}/{repo}", github_sign_in) == (SHARED, True)
+    return _share_metadata()
+
   monkeypatch.setattr(private_shares, "github_api_client", client)
+  monkeypatch.setattr(install, "_fetch_github_repository_metadata", metadata)
   shutil.rmtree(private_shares._root(), ignore_errors=True)
   private_shares.write_received(private_shares.new_received(
     repository=SHARED, repository_id=77, from_login="sharer", from_avatar_url="",
@@ -730,9 +739,48 @@ def test_a_source_read_anonymously_is_public_and_needs_no_question(
   assert repository_metadata["asked"] == []
 
 
-def test_a_recorded_share_needs_no_description(github_activity, repository_metadata):
-  assert asyncio.run(install.shared_source(SHARED_URL, github_sign_in=True)) == _received()
+def test_a_share_recorded_by_its_repository_id_needs_no_question(
+  github_activity, repository_metadata,
+):
+  found = asyncio.run(install.shared_source(SHARED_URL, "github:77", github_sign_in=True))
+
+  assert found == _received()
   assert repository_metadata["asked"] == []
+
+
+def test_a_share_recorded_by_name_stands_while_github_gives_it_that_id(
+  github_activity, repository_metadata,
+):
+  # Its description no longer says it's a share; the id still makes it one.
+  repository_metadata["repositories"][SHARED] = _share_metadata(description="")
+
+  found = asyncio.run(install.shared_source(SHARED_URL, github_sign_in=True))
+
+  assert found == _received()
+  assert repository_metadata["asked"] == [(SHARED, True)]
+
+
+@pytest.mark.parametrize("pusher", ["sharer", "invitee"])
+def test_a_deleted_repositorys_record_gives_way_to_the_share_made_again(
+  github_activity, repository_metadata, pusher,
+):
+  # Shared again under the same name and accepted on github.com: only the
+  # deleted repository's record (id 77) is saved yet.
+  repository_metadata["repositories"][SHARED] = _share_metadata(id=78)
+  github_activity["repository_id"] = 78
+  if pusher == "invitee":
+    github_activity["latest"] = {"actor": {"login": "friend", "id": 8}, "after": SENT}
+
+  check = install._require_sharer_pushed(SHARED_URL, "main", SENT, github_sign_in=True)
+
+  if pusher == "sharer":
+    asyncio.run(check)
+  else:
+    with pytest.raises(HTTPException) as refused:
+      asyncio.run(check)
+    assert refused.value.detail["code"] == "shared_install_unconfirmed"
+  assert [record.repository_id for record in private_shares.list_received()] == [78]
+  assert any(r.url.path == "/repositories/78" for r in github_activity["seen"])
 
 
 def _unreadable_records() -> None:
@@ -957,6 +1005,11 @@ def test_an_install_clones_signed_in_only_for_a_caller_with_the_github_grant(
 SHARED_INLINE_MANIFEST = {**APP_MANIFEST, "id": "pocket-list"}
 
 
+async def _read_candidate(*, manifest_url, raw_base, **_kwargs):
+  """A package read over HTTP, its files taken from ``raw_base`` as given or derived."""
+  return SimpleNamespace(raw_base=raw_base or install._derive_raw_base(manifest_url))
+
+
 @pytest.mark.parametrize("manifest_url, manifest, raw_base", [
   # A manifest in a subdirectory of the shared repository.
   (f"https://raw.githubusercontent.com/{SHARED}/main/x/mobius.json", None, None),
@@ -966,6 +1019,11 @@ SHARED_INLINE_MANIFEST = {**APP_MANIFEST, "id": "pocket-list"}
   (None, SHARED_INLINE_MANIFEST, f"https://raw.githubusercontent.com/{SHARED}/fix/x/"),
   # A github.com address GitHub redirects, signed in, to the same files.
   (f"https://github.com/{SHARED}/raw/fix/x/mobius.json", None, None),
+  # A public repository's manifest whose files come from the shared repository.
+  (
+    "https://raw.githubusercontent.com/octo/public-app/main/x/mobius.json", None,
+    f"https://raw.githubusercontent.com/{SHARED}/fix/x/",
+  ),
 ])
 @pytest.mark.parametrize("recorded", [True, False])
 def test_a_shared_repository_never_installs_over_http(
@@ -975,10 +1033,7 @@ def test_a_shared_repository_never_installs_over_http(
   if not recorded:
     _no_records()
 
-  async def read(**_kwargs):
-    return "what an invitee pushed"
-
-  monkeypatch.setattr(install, "_fetch_install_candidate", read)
+  monkeypatch.setattr(install, "_fetch_install_candidate", _read_candidate)
   with pytest.raises(HTTPException) as refused:
     asyncio.run(install.prepare_package(
       manifest_url, manifest, raw_base, github_sign_in=True,
@@ -987,7 +1042,8 @@ def test_a_shared_repository_never_installs_over_http(
   assert refused.value.status_code == 409
   assert refused.value.detail["code"] == "shared_install_unconfirmed"
   assert "root address" in refused.value.detail["message"]
-  assert repository_metadata["asked"] == ([] if recorded else [(SHARED, True)])
+  public = [("octo/public-app", True)] if "public-app" in (manifest_url or "") else []
+  assert repository_metadata["asked"] == public + ([] if recorded else [(SHARED, True)])
 
 
 @pytest.mark.parametrize("github_sign_in, asked", [
@@ -1003,13 +1059,13 @@ def test_other_http_installs_are_not_refused(
 
   async def fetch(**kwargs):
     fetched.append(kwargs["manifest_url"])
-    return "candidate"
+    return await _read_candidate(**kwargs)
 
   monkeypatch.setattr(install, "_fetch_install_candidate", fetch)
   url = "https://raw.githubusercontent.com/octo/public-app/main/x/mobius.json"
   prepared = asyncio.run(install.prepare_package(url, github_sign_in=github_sign_in))
 
-  assert prepared.candidate == "candidate"
+  assert prepared.candidate.raw_base == url.removesuffix("mobius.json")
   assert fetched == [url]
   assert repository_metadata["asked"] == asked
 
@@ -1017,10 +1073,7 @@ def test_other_http_installs_are_not_refused(
 def test_unreadable_records_refuse_an_http_install_of_a_github_repository(
   signed_in, repository_metadata, monkeypatch,
 ):
-  async def read(**_kwargs):
-    return "candidate"
-
-  monkeypatch.setattr(install, "_fetch_install_candidate", read)
+  monkeypatch.setattr(install, "_fetch_install_candidate", _read_candidate)
   _unreadable_records()
   try:
     with pytest.raises(HTTPException) as refused:

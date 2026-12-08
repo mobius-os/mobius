@@ -893,3 +893,83 @@ def test_sending_an_update_after_the_repository_was_deleted_records_the_new_one(
   record = private_shares.read_share(pocket_list.id, pocket_list.slug)
   assert record.repository_id == github.repos["sharer/mobius-pocket-list"]["id"] != old_id
   assert record.repository == "sharer/mobius-pocket-list"
+
+
+# --- A share acts only on its own repository, by GitHub's id --------------------
+
+
+def _name_taken_by_another(github: FakeGitHub) -> str:
+  """The share's repository was deleted, and an unrelated one took its name."""
+  key = "sharer/mobius-pocket-list"
+  github.repos.pop(key)
+  github.repo(key, description="Someone's own project")
+  unrelated = "e" * 40
+  github.commits[unrelated] = "My own work"
+  github.main[key] = unrelated
+  github.collaborators[key] = [{"login": "pal", "avatar_url": ""}]
+  github.invitations[key] = [{
+    "id": 56, "invitee": github.users["friend"], "created_at": "2026-12-07T09:00:00Z",
+    "expired": False,
+  }]
+  return key
+
+
+def test_send_update_never_writes_to_another_repository_of_the_shares_name(
+  client, auth, github, snapshot, pocket_list,
+):
+  _share(client, auth, pocket_list.id)
+  shared = private_shares.read_share(pocket_list.id, pocket_list.slug)
+  key = _name_taken_by_another(github)
+  github.calls.clear()
+  snapshot["accepted"] = "b" * 40
+
+  sent = _share(client, auth, pocket_list.id)
+
+  assert sent.status_code == 409, sent.text
+  assert sent.json()["code"] == "repository_unavailable"
+  assert github.main[key] == "e" * 40
+  assert github.repos[key]["description"] == "Someone's own project"
+  assert not [call for call in github.calls if call[0] != "GET"]
+  assert private_shares.read_share(pocket_list.id, pocket_list.slug) == shared
+
+
+@pytest.mark.parametrize("change", ["invite", "remove"])
+def test_people_are_never_changed_on_another_repository_of_the_shares_name(
+  client, auth, github, snapshot, pocket_list, change,
+):
+  _share(client, auth, pocket_list.id)
+  key = _name_taken_by_another(github)
+  github.calls.clear()
+
+  if change == "invite":
+    response = client.post(
+      f"/api/private-shares/{pocket_list.id}/people", headers=auth, json={"login": "pal"},
+    )
+  else:
+    response = client.delete(
+      f"/api/private-shares/{pocket_list.id}/people/Friend", headers=auth,
+    )
+
+  assert response.status_code == 409, response.text
+  assert response.json()["code"] == "repository_unavailable"
+  assert not [call for call in github.calls if call[0] != "GET"]
+  assert [p["login"] for p in github.collaborators[key]] == ["pal"]
+  assert [item["id"] for item in github.invitations[key]] == [56]
+  listed = client.get("/api/private-shares", headers=auth).json()["shares"][0]
+  assert (listed["people"], listed["people_available"]) == ([], False)
+
+
+def test_stopping_a_share_whose_name_was_taken_leaves_that_repository_alone(
+  client, auth, github, snapshot, pocket_list,
+):
+  _share(client, auth, pocket_list.id)
+  key = _name_taken_by_another(github)
+  github.calls.clear()
+
+  stopped = client.delete(f"/api/private-shares/{pocket_list.id}", headers=auth)
+
+  assert stopped.status_code == 204
+  assert not [call for call in github.calls if call[0] != "GET"]
+  assert [p["login"] for p in github.collaborators[key]] == ["pal"]
+  assert [item["id"] for item in github.invitations[key]] == [56]
+  assert private_shares.read_share(pocket_list.id, pocket_list.slug) is None
