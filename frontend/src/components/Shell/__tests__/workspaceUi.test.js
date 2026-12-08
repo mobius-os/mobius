@@ -1135,6 +1135,15 @@ test('artifact previews keep recovery actions visible without a build-log drawer
   assert.doesNotMatch(projectsCss, /artifact-log/)
 })
 
+test('project finder breadcrumbs keep one weight as the current folder changes', () => {
+  const projectsCss = readFileSync(
+    new URL('../../Projects/Projects.css', import.meta.url),
+    'utf8',
+  )
+  assert.match(projectsCss, /\n\.project-finder__crumb button \{[^}]*font-weight: 600;/)
+  assert.doesNotMatch(projectsCss, /\.project-finder__crumb[^{]*(:first-child|aria-current)[^{]*\{[^}]*font-weight/)
+})
+
 test('a selected project-owned chat Recent includes its project chip in one row surface, while an artifact row stands alone', () => {
   assert.doesNotMatch(drawer, /drawer__row--artifact drawer__row--project-owned/,
     'a built artifact is its own destination and carries no project belonging')
@@ -1149,20 +1158,25 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   )
 })
 
-test('a selected Recent is a bold title on the selected-tab fill, with no accent', () => {
+test('a selected Recent is a full-contrast title on the selected-tab fill, with no accent or weight change', () => {
   const active = drawerCss.match(/\n\.drawer__item\.drawer__item--active \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(active, /color: var\(--text\);/)
-  assert.match(active, /font-weight: 600;/)
   assert.match(active, /background: var\(--surface-2\);/, 'the selected row is visible at a glance')
+  // Selection and unread state change ink, never weight, so a title keeps its width.
+  assert.doesNotMatch(drawerCss, /(drawer__item--active|drawer__row--active|drawer__item-text--unread)[^{]*\{[^}]*font-weight/)
+  const row = drawerCss.match(/\n\.drawer__item \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(row, /color: var\(--drawer-row\);/, 'unselected titles sit one step below the selected title')
+  assert.match(drawerCss, /--drawer-row: var\(--shell-secondary-ink\);/)
   // It is declared after the pointer hover rule with the same specificity, so
   // hovering the selected row never swaps its fill for the lighter hover.
   assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active {') > drawerCss.indexOf('.drawer__item:hover {'))
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
 })
 
-test('the Pinned heading is styled by its own modifier, not by excluding the switch', () => {
-  assert.match(drawer, /className="drawer__label drawer__label--section"/)
-  assert.match(drawerCss, /\.drawer__label\.drawer__label--section \{[^}]*font-size: 13px;[^}]*color: var\(--muted\);/)
+test('the Pinned heading and the Recents switch share one section level without excluding the switch', () => {
+  assert.match(drawer, /id="drawer-pinned-label" className="drawer__label"/)
+  assert.match(drawer, /className="drawer__label drawer__tabs"/)
+  assert.match(drawerCss, /\n\.drawer__label \{[^}]*font-size: 13px;[^}]*color: var\(--drawer-heading\);/)
   assert.doesNotMatch(drawerCss, /\.drawer__label:not\(\.drawer__tabs\)/)
 })
 

@@ -754,9 +754,10 @@
   background: transparent;
   cursor: pointer;
   white-space: nowrap;
+  font-weight: 600;
 }
-.project-finder__crumb:first-child button { color: var(--text); font-weight: 600; }
-.project-finder__crumb button[aria-current="page"] { color: var(--text); font-weight: 600; }
+.project-finder__crumb:first-child button { color: var(--text); }
+.project-finder__crumb button[aria-current="page"] { color: var(--text); }
 .project-finder__scan { flex: 0 0 auto; margin-left: 8px; color: var(--muted); font-size: 11px; }
 
 .project-finder__git-summary {

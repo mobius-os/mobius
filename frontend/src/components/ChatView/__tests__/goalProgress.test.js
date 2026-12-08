@@ -336,6 +336,9 @@ test('the goal rail confirms and clears directly, sourced domain-neutrally', () 
     /\.chat__progress-step--completed\s*\{\s*color: var\(--muted\)/,
     'completed Goal status should stay visually neutral',
   )
+  assert.match(chatCss, /\n\.chat__progress-step \{[^}]*font-weight: 600;/,
+    'every milestone shares one weight, so a label keeps its width when it becomes current')
+  assert.doesNotMatch(chatCss, /\.chat__progress-step--(current|completed)\s*\{[^}]*font-weight/)
   assert.doesNotMatch(progressRail, /chat__progress-toggle-mark/,
     'the whole goal label should expand naturally without a disclosure arrow')
 })

@@ -4283,6 +4283,7 @@
   min-width: 0;
   max-width: 100%;
   color: var(--muted); /* CONTRACT: low-contrast text — earlier phases read as dim history */
+  font-weight: 600; /* Keep milestone labels the same width as the current step. */
 }
 
 .chat__progress-step-label {
@@ -4339,7 +4340,6 @@
 
 .chat__progress-step--current {
   color: var(--text); /* CONTRACT: high-contrast text on the current milestone */
-  font-weight: 600;
 }
 
 .chat__progress-step--completed {
