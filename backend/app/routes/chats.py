@@ -2705,24 +2705,24 @@ def get_chat_context_sizes(
 @router.get("/{chat_id}/usage")
 def get_chat_usage(
   chat_id: str,
-  _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
   """Return provider-neutral token accounting for every durable chat run.
+
+  The owner reads any chat's; an app reads its own chat's through that
+  chat's embedded session, which carries ``chat:usage``.
 
   Historical rows created before usage capture remain visible with null
   counters, so callers can distinguish zero usage from missing coverage.
   ``coverage.runs_by_quality`` and each run's ``usage_quality`` (one of
   ``usage_metrics.USAGE_QUALITIES``) say whether the totals are a complete
   aggregate or a lower bound; both fields are additive.
-  This owner-only diagnostic is deliberately independent of the transcript:
-  benchmark tooling can read it without parsing user-visible messages.
+  It is deliberately independent of the transcript: benchmark tooling can
+  read it without parsing user-visible messages.
   """
-  get_active_chat_or_404(
-    db,
-    chat_id,
-    load_fields=(models.Chat.id,),
-  )
+  require_chat_embed_operation(principal, "chat:usage")
+  require_active_chat_access(db, chat_id, principal)
   runs = (
     db.query(models.ChatRun)
     .filter(models.ChatRun.chat_id == chat_id)

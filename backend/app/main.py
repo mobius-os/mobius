@@ -101,6 +101,8 @@ from app.routes import (
   google_connection_router,
   connector_confirmations_router,
   community_router,
+  private_shares_router,
+  private_invites_router,
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
   chat_waits_router,
@@ -1235,6 +1237,8 @@ app.include_router(browser_access_router)
 app.include_router(client_error_router)
 app.include_router(client_signal_router)
 app.include_router(community_router)
+app.include_router(private_shares_router)
+app.include_router(private_invites_router)
 app.include_router(contribution_relay_router)
 app.include_router(settings_router)
 app.include_router(platform_router)
