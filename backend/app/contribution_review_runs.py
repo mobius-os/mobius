@@ -673,10 +673,13 @@ def merge_pending(outcome) -> bool:
 
 
 # A repair the agent proposed is not a public receipt yet: only the owner's
-# push or discard of it (the same attempt id) may change it in place.
+# push or discard of it (the same attempt id) may change it in place, or the
+# run's own agent superseding it once the target base has moved past it.
 REPAIR_PROPOSED = "proposed"
+# A stale proposal the run's agent replaced with a rebuild on the current base.
+REPAIR_SUPERSEDED = "superseded"
 # Repair attempts that never changed a branch: they are not part of the successor chain.
-REPAIR_NON_EFFECTS = {"rejected", "discarded"}
+REPAIR_NON_EFFECTS = {"rejected", "discarded", REPAIR_SUPERSEDED}
 
 
 def _history_kept(saved: list, incoming: list) -> bool:
@@ -690,8 +693,8 @@ def _history_kept(saved: list, incoming: list) -> bool:
 def keeps_public_receipts(current, outcome) -> bool:
   """Only a remote-effect settlement may change an existing public receipt.
 
-  Admission and private writes may append a repair attempt, or arm or discard
-  a proposed one. One built from an older snapshot must not drop a repair
+  Admission and private writes may append a repair attempt, or arm, discard
+  or supersede a proposed one. One built from an older snapshot must not drop a repair
   arm, successor, readiness receipt or its audit, or live merge that another
   writer saved before this row was refreshed. A readiness receipt (armed by
   an older build) only settles through observation. A proven same-head queue
@@ -1152,8 +1155,12 @@ tests_passed:true. The server derives changed files, SHA and diff, rechecks righ
 privacy, source invariants and live head, and saves the repair as a PROPOSAL:
 nothing is pushed. The owner reads it in Contribute and pushes or discards it with
 their own tap. Tell them it is waiting there and end your turn; do not ask for
-approval in chat, edit that checkout or propose it again meanwhile. This chat is
-resumed with their decision. After a confirmed push the successor head needs a NEW
+approval in chat, edit that checkout or propose it again while it waits on its own
+base. This chat is resumed with their decision. Once the target base has moved past
+it, it can never be pushed: POST {endpoint}/repair-checkout again for the same head
+to fetch the current base into that checkout, merge it, retest, and POST
+{endpoint}/repairs again. The new proposal supersedes the stale one and spends no
+extra repair round; do not ask the owner to discard it. After a confirmed push the successor head needs a NEW
 independent full-diff review and fresh tests. After a discard, do not push it: ask
 the owner what they want instead. An unconfirmed push is reconciled read-only
 through /observe and never repeated. Never manually push. {round_instruction}

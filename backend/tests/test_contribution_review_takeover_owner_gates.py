@@ -133,3 +133,42 @@ def test_takeover_brief_carries_the_reason_and_leaves_every_push_merge_and_statu
   row.targets_json = [{**row.targets_json[0], "role": "author"}]
   db.commit()
   assert domain.takeover_brief(row).startswith("Finish the owner's own named PRs")
+
+
+def test_agent_rebuild_supersedes_its_own_proposal_once_the_base_moved(proposed, monkeypatch):
+  """A proposal proved on an old base can never be pushed; the run's agent replaces it, not the owner."""
+  from tests.test_contribution_review_workflows import checkout_body
+  db, row, principal, stale, pushes, resumed = proposed
+  # The stale proposal spent the only round; its rebuild must not need another.
+  row.options_json = {**row.options_json, "max_rounds": 1}
+  db.commit()
+  moved = "e" * 40
+  assert moved not in (BASE, SHA, NEW)
+  monkeypatch.setattr(domain, "base_head", lambda *args: moved)
+  # main advanced (fast-forward); ancestry proof has its own tests.
+  monkeypatch.setattr(domain, "assert_approved_base_ancestry", lambda *args: None)
+  # The agent fetches the moved base into its checkout, then proposes the rebuild.
+  asyncio.run(routes.repair_checkout(1, row.id, checkout_body(), db, principal))
+  answer = asyncio.run(routes.publish_repair(1, row.id, publish_body(), db, principal))
+  assert "proposed" in answer, answer.get("blocked")
+  fresh = answer["proposed"]
+  assert fresh["base_sha"] == moved and fresh["id"] != stale["id"]
+  old, new = attempts(row)
+  assert old["id"] == stale["id"] and old["state"] == domain.REPAIR_SUPERSEDED
+  assert old["superseded_by"] == fresh["id"] and new["state"] == "proposed"
+  assert pushes == [] and resumed == []
+  # The superseded proposal is history, not a decision the owner still owes.
+  with pytest.raises(HTTPException) as gone:
+    decide(db, row, owner_of(principal), stale)
+  assert gone.value.status_code == 409
+  # A proposal on the current base still waits for the owner.
+  again = asyncio.run(routes.publish_repair(1, row.id, publish_body(), db, principal))
+  assert again["blocked"] == routes.AWAITING_PUSH_DECISION and len(attempts(row)) == 2
+  result = decide(db, row, owner_of(principal), fresh)
+  assert pushes == [NEW] and result["repair"]["state"] == "pushed"
+  assert domain.effective_target(row, row.targets_json[0])["head_sha"] == NEW
+  # Only the pushed rebuild spent the round.
+  with pytest.raises(HTTPException) as spent:
+    domain.require_repair_round_available(row, attempts(row))
+  assert spent.value.status_code == 409
+  domain.require_repair_round_available(row, [a for a in attempts(row) if a["state"] != "pushed"])
