@@ -53,7 +53,7 @@
 }
 
 .settings__subtext a {
-  color: var(--accent-text, var(--accent));
+  color: inherit;
   text-decoration: underline;
 }
 
@@ -155,11 +155,11 @@
 
 .settings-bg-row--dragging {
   border-radius: 11px;
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 55%, var(--border)), 0 10px 24px rgb(0 0 0 / 22%);
+  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))), 0 10px 24px rgb(0 0 0 / 22%);
 }
 
 .settings-bg-row--drop-target {
-  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
 }
 
 /* Connected providers left out of background work, and disconnected ones,
@@ -309,13 +309,13 @@
 }
 
 .settings-bg-row__effort-dot--filled {
-  border-color: var(--accent);
-  background: var(--accent);
+  border-color: var(--text);
+  background: var(--text);
 }
 
 .settings-bg-row__effort-dot--on {
   transform: scale(1.35);
-  box-shadow: 0 0 0 2px var(--accent-dim);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--text) 16%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {

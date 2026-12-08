@@ -443,76 +443,24 @@ textarea:focus-visible {
   color: var(--text);
 }
 
-/* Gradient user message bubbles, white text. The light start is the action
-   fill, not the brand --accent, so white body text keeps >= 4.5:1 across the
-   whole gradient. */
+/* Your own message bubble: a --surface-2 bubble with --text, clearly "you"
+   by its side and shape rather than by colour. Purple marks details, never
+   an area, and this is the largest surface in every chat. Markdown inside
+   keeps the reply formatter's look (a quote is the same grey box in both);
+   only the few parts whose fill is the bubble's own --surface-2 get a faint
+   ink wash so they stay visible. */
 .chat__text--user {
-  background: linear-gradient(135deg, var(--accent-fill), var(--accent-fill-hover));
-  color: var(--accent-fg);
-  box-shadow: 0 2px 14px -4px var(--accent-dim);
-}
-
-/* Markdown in your own bubble uses the reply formatter, whose surfaces and
-   accent colours would disappear on the accent gradient. Here they become
-   translucent dark washes with white text, which read on any accent and in
-   both themes. Spacing for the same elements lives in ChatView.css. */
-.chat__text--user :is(.md-heading, .md-code, .md-blockquote, .md-project-download) {
-  color: inherit;
+  background: var(--surface-2);
+  color: var(--text);
 }
 
 .chat__text--user .md-inline-code {
-  color: inherit;
-  background: rgb(0 0 0 / 0.25);
-  border-color: color-mix(in srgb, var(--accent-fg) 18%, transparent);
-}
-
-.chat__text--user .md-code-block {
-  background: rgb(0 0 0 / 0.32);
-  border-color: color-mix(in srgb, var(--accent-fg) 14%, transparent);
-}
-
-.chat__text--user .md-code-lang {
-  color: color-mix(in srgb, var(--accent-fg) 72%, transparent);
-}
-
-.chat__text--user .md-code-copy,
-.chat__text--user .md-code-copy--copied {
-  background: rgb(0 0 0 / 0.28);
-  border-color: color-mix(in srgb, var(--accent-fg) 22%, transparent);
-  color: color-mix(in srgb, var(--accent-fg) 88%, transparent);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .chat__text--user .md-code-copy:hover,
-  .chat__text--user .md-code-copy--copied:hover {
-    background: rgb(0 0 0 / 0.42);
-    color: var(--accent-fg);
-  }
-}
-
-.chat__text--user .md-blocks a,
-.chat__text--user .md-blocks a:hover {
-  color: inherit;
-  text-decoration: underline;
-}
-
-.chat__text--user .md-blockquote {
-  background: rgb(0 0 0 / 0.14);
-  border-color: color-mix(in srgb, var(--accent-fg) 30%, transparent);
-}
-
-.chat__text--user .md-table th,
-.chat__text--user .md-table td {
-  border-color: color-mix(in srgb, var(--accent-fg) 28%, transparent);
-}
-
-.chat__text--user .md-table th,
-.chat__text--user .md-table tr:nth-child(even) td {
-  background: rgb(0 0 0 / 0.14);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  border-color: color-mix(in srgb, var(--text) 14%, transparent);
 }
 
 .chat__text--user .md-hr {
-  border-top-color: color-mix(in srgb, var(--accent-fg) 35%, transparent);
+  border-top-color: color-mix(in srgb, var(--text) 22%, transparent);
 }
 
 .chat__empty-title {
@@ -532,18 +480,6 @@ textarea:focus-visible {
 ::selection {
   background: color-mix(in srgb, var(--accent) 35%, transparent);
   color: var(--text);
-}
-
-/* Your OWN messages sit on the accent-gradient bubble (see
-   .chat__text--user), so the accent ::selection above is accent-on-accent
-   — invisible. Invert it just here: the bubble's own label colour becomes
-   the highlight and the action fill becomes the text, so the selection
-   clearly pops against the purple bubble while staying on-brand. Scoped to
-   the bubble so the global rule still governs selection everywhere else. */
-.chat__text--user::selection,
-.chat__text--user ::selection {
-  background: var(--accent-fg);
-  color: var(--accent-fill);
 }
 
 /* ── Native-feel UI chrome pass ─────────────────────────

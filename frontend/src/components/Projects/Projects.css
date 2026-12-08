@@ -275,7 +275,7 @@
 
 .projects-collection { width: 100%; }
 .projects-collection__live { display: flex; align-items: center; gap: 6px; }
-.projects-collection__copy .projects-collection__live--working { color: var(--accent-text); }
+.projects-collection__copy .projects-collection__live--working { color: var(--text); }
 /* A few pixels of inset so the dot's ring and pulse clear the left edge of the
    overflow-clipped live label. */
 .projects-collection__dot { width: 7px; height: 7px; margin-left: 3px; border-radius: 50%; flex: 0 0 auto; background: var(--warning); }
@@ -511,7 +511,7 @@
   padding: 0 11px;
   border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border-light));
   border-radius: 9px;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   background: var(--accent-dim);
   font-weight: 650;
   white-space: nowrap;
@@ -666,7 +666,7 @@
 .project-chats__row > span { min-width: 0; display: grid; gap: 1px; }
 .project-chats__row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
 .project-chats__row small { color: var(--muted); font-size: 10px; }
-.project-chats__row small.project-chats__status--working { color: var(--accent-text, var(--accent)); }
+.project-chats__row small.project-chats__status--working { color: var(--text); }
 .project-chats__row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .project-finder__conflict {
@@ -841,7 +841,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder__change i {
   width: 16px;
   flex: 0 0 auto;
-  color: color-mix(in srgb, var(--accent) 76%, var(--text));
+  color: var(--text);
   font: 650 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-style: normal;
   text-align: center;
@@ -951,7 +951,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   place-items: center;
   padding: 0 4px;
   border-radius: 5px;
-  color: color-mix(in srgb, var(--accent) 76%, var(--text));
+  color: var(--text);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   font: 650 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -1104,7 +1104,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-markdown ol { margin: 0 0 1.1em; }
 .project-markdown blockquote { margin: 1.8em 0; padding: 1em 1.2em; border-left: 3px solid var(--accent); background: var(--surface); color: color-mix(in srgb, var(--text) 82%, var(--muted)); font-size: 1.08em; }
 .project-markdown code { padding: .15em .35em; border-radius: 5px; background: var(--surface); font: .85em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.project-markdown a { color: var(--accent-text, var(--accent)); }
+.project-markdown a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .project-markdown img { max-width: 100%; }
 .project-sheet { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
 .project-sheet__toolbar { flex: 0 0 auto; min-height: 40px; display: flex; align-items: center; gap: 7px; padding: 5px 9px; border-bottom: 1px solid var(--border-light); background: var(--bg); }
@@ -1139,18 +1139,18 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder__code .hljs-selector-tag,
 .project-finder__code .hljs-literal,
 .project-finder__code .hljs-section,
-.project-finder__code .hljs-doctag { color: var(--accent-text, var(--accent)); }
+.project-finder__code .hljs-doctag { color: var(--text); }
 .project-finder__code .hljs-string,
 .project-finder__code .hljs-regexp,
 .project-finder__code .hljs-attr,
-.project-finder__code .hljs-attribute { color: color-mix(in srgb, var(--accent) 55%, var(--text)); }
+.project-finder__code .hljs-attribute { color: var(--text); }
 .project-finder__code .hljs-title,
 .project-finder__code .hljs-name,
 .project-finder__code .hljs-built_in,
-.project-finder__code .hljs-type { color: color-mix(in srgb, var(--accent) 80%, var(--text)); font-weight: 600; }
+.project-finder__code .hljs-type { color: var(--text); font-weight: 600; }
 .project-finder__code .hljs-number,
 .project-finder__code .hljs-symbol,
-.project-finder__code .hljs-bullet { color: color-mix(in srgb, var(--accent) 40%, var(--text)); }
+.project-finder__code .hljs-bullet { color: var(--text); }
 .project-finder__code .hljs-comment,
 .project-finder__code .hljs-quote,
 .project-finder__code .hljs-meta { color: var(--muted); font-style: italic; }
@@ -1258,7 +1258,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   white-space: nowrap;
 }
 .artifact-pill--idle { color: var(--muted); background: var(--surface); }
-.artifact-pill--building { color: var(--accent-text); background: var(--accent-dim); }
+.artifact-pill--building { color: var(--text); background: var(--accent-dim); }
 .artifact-pill--ok { color: var(--green-text); background: color-mix(in srgb, var(--green) 16%, transparent); }
 .artifact-pill--ready { color: var(--accent-fg); background: var(--green-fill); }
 .artifact-pill--stale { color: var(--warning-text); background: color-mix(in srgb, var(--warning) 18%, transparent); }

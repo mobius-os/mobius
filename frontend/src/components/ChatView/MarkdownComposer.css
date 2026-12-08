@@ -72,8 +72,8 @@
    the caret can reach them and reveal the ``` source (see codeStyle). */
 .chat__markdown-input .cm-md-code-fence { font-size: 0.45rem; line-height: 1; }
 .chat__markdown-input .cm-md-quote { color: var(--muted); font-style: italic; }
-/* Match sent-message links (.md-blocks a in markdown.css): theme accent plus an
-   underline, so a link never differs from prose by color alone. */
-.chat__markdown-input .cm-md-link { color: var(--accent-text, var(--accent)); text-decoration: underline; text-underline-offset: 2px; }
+/* Match sent-message links (.md-blocks a in markdown.css): theme text plus an
+   underline, so a link is told apart from prose without accent colour. */
+.chat__markdown-input .cm-md-link { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
 .chat__markdown-input .cm-md-syntax { color: var(--muted); }
-.chat__markdown-input .cm-md-task { font-family: var(--mono); color: var(--accent-text, var(--accent)); }
+.chat__markdown-input .cm-md-task { font-family: var(--mono); color: var(--text); }

@@ -10,11 +10,22 @@
   gap: 8px;
   margin-bottom: 10px;
   padding: 14px 16px;
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface);
 }
 .settings-keys__request-lead { margin: 0; font-size: 14px; line-height: 1.45; color: var(--text); }
+/* "This needs you": a small purple dot before the line, as on unread notifications. */
+.settings-keys__request-lead::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: 1px;
+}
 .settings-keys__request-lead strong { font-weight: 600; overflow-wrap: anywhere; }
 /* The requester's own words, set apart from what Möbius says. */
 .settings-keys__says {
@@ -32,7 +43,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--accent);
+  color: var(--text);
   font-size: 13px;
   cursor: pointer;
 }
@@ -75,7 +86,7 @@
 }
 .settings-keys__part { display: grid; gap: 4px; }
 .settings-keys__input--file { min-height: 96px; font-family: var(--mono); font-size: 12px; resize: vertical; -webkit-text-security: disc; }
-.settings-keys__input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.settings-keys__input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 /* Pasting a new key's value: its title, the field, then where it is saved. */
 .settings-keys__paste { display: grid; gap: 8px; }
 
@@ -90,7 +101,7 @@
 .settings-keys-request__chat { margin: 6px 4px 0; font-size: 13px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
 .settings-keys-request__open {
   padding: 0; border: 0; background: none; font: inherit; cursor: pointer;
-  color: var(--accent-text, var(--accent)); text-decoration: underline; text-underline-offset: 2px;
+  color: var(--text); text-decoration: underline; text-underline-offset: 2px;
 }
 .settings-keys-request__open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 .settings__btn.settings-keys__more { margin-top: 10px; }
@@ -98,10 +109,10 @@
 /* A row that only says something quiet (empty states). */
 .settings-item.settings-keys-quiet { min-height: 52px; }
 
-/* An "add" row: accent text, a plus in the icon slot. */
-.settings-item.settings-keys-add { color: var(--accent-text, var(--accent)); cursor: pointer; }
+/* An "add" row: theme text, a plus in the icon slot. */
+.settings-item.settings-keys-add { color: var(--text); cursor: pointer; }
 .settings-keys-add .settings-item__title { font-weight: 500; }
-.settings-item__icon.settings-keys-add__icon { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent-text, var(--accent)); }
+.settings-item__icon.settings-keys-add__icon { background: var(--surface-2); color: var(--text); }
 @media (hover: hover) and (pointer: fine) {
   .settings-item.settings-keys-add:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 }
@@ -170,6 +181,13 @@
 .settings-keys-form__switches { display: grid; gap: 14px; padding: 14px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 
 .settings__btn.settings-keys__danger { background: var(--danger-fill); border-color: var(--danger-fill); color: var(--accent-fg); }
+/* Hover keeps the red fill: the shared Settings hover would put its grey fill
+   under this button's light label. */
+@media (hover: hover) and (pointer: fine) {
+  .settings__btn.settings-keys__danger:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: var(--danger-fill);
+  }
+}
 
 @container settings (max-width: 400px) {
   .settings-item-panel.settings-keys-panel { padding-left: 14px; }

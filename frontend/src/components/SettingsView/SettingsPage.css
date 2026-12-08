@@ -50,8 +50,9 @@
 }
 .settings-group__foot a,
 .settings-link {
-  color: var(--accent-text, var(--accent));
-  text-decoration: none;
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .settings-group__foot a:hover,
 .settings-link:hover { text-decoration: underline; }
@@ -243,7 +244,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   font-size: 13px;
   cursor: pointer;
 }
-.settings-github__check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.settings-github__check input { width: 16px; height: 16px; margin: 0; accent-color: var(--text); }
 .settings-github__permission-guide {
   display: grid;
   gap: 10px;
@@ -268,6 +269,16 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface-2);
+}
+/* The step card is --surface-2, the primary button fill: a primary inside it
+   takes the lighter card surface so it still reads as a filled button. */
+.settings-google__step .settings__btn:not(.settings__btn--outline):not(.settings__btn--danger) {
+  background: var(--surface);
+}
+@media (hover: hover) and (pointer: fine) {
+  .settings-google__step .settings__btn:not(.settings__btn--outline):not(.settings__btn--danger):hover:not(:disabled) {
+    background: color-mix(in srgb, var(--surface) 88%, var(--text));
+  }
 }
 .settings-google__step-number {
   display: grid;
@@ -358,7 +369,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 }
 .settings-badge--accent {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
 }
 
 /* ── Usage meter ──────────────────────────────────────────────────────── */
@@ -422,18 +433,21 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 .provider-usage__window .settings-meter__track { height: 8px; }
 .provider-usage__msg { margin: 4px 0 0; }
 
-/* Switches follow the Möbius accent rather than the SDK's default blue, the
-   same treatment as the chat menu's .chat-policy-switch. */
+/* Switches use the theme's ink rather than the SDK's default blue, the same
+   treatment as the chat menu's .chat-policy-switch: "on" is a --text track
+   with a --bg knob, so knob position and fill say on/off without colour;
+   disabled-on is a mid grey that reads as asleep. The keyboard ring stays
+   the accent. */
 .settings-switch {
   --switch-track-color: var(--border);
   --switch-track-color-hover: var(--surface-2);
-  --switch-track-color-checked: var(--accent);
+  --switch-track-color-checked: var(--text);
   --switch-track-color-disabled: var(--surface);
-  --switch-track-color-checked-disabled: var(--accent-dim);
+  --switch-track-color-checked-disabled: color-mix(in srgb, var(--text) 30%, var(--surface));
   --color-ring: var(--accent);
 }
 .settings-switch button[role="switch"] { background: var(--switch-track-color); border-radius: var(--radius-full, 9999px); }
-.settings-switch button[role="switch"][data-state="checked"] { background: var(--switch-track-color-checked); }
+.settings-switch button[role="switch"][data-state="checked"] { --switch-thumb-color: var(--bg); background: var(--switch-track-color-checked); }
 .settings-switch button[role="switch"][data-disabled] { background: var(--switch-track-color-disabled); }
 .settings-switch button[role="switch"][data-disabled][data-state="checked"] { background: var(--switch-track-color-checked-disabled); }
 
@@ -507,7 +521,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 
 /* ── Buttons that only Settings sub-pages need ────────────────────────── */
 /* Doubled class: this sheet can load before SettingsView.css, whose
-   .settings__btn would otherwise repaint it as the purple primary. */
+   .settings__btn would otherwise repaint it as the filled primary. */
 .settings__btn.settings__btn--danger {
   border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
   background: transparent;
@@ -551,7 +565,8 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   outline: 0;
 }
 .settings-input::placeholder { color: var(--muted); opacity: 0.8; }
-.settings-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+/* A focused field is a clearly brighter grey edge (>= 3:1 on the page). */
+.settings-input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .settings-input[aria-invalid="true"] { border-color: var(--danger); }
 .settings-input--multiline { min-height: 120px; resize: vertical; font-family: var(--mono); font-size: 13px; line-height: 1.4; }
 .settings-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
