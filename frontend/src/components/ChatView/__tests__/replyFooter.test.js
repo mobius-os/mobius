@@ -136,6 +136,12 @@ test('while the agent works the footer line is reserved but empty', () => {
     'no time or Copy while the reply is still being written')
 })
 
+test('Copy holds its place without allowing partial copies while the answer prefix loads', () => {
+  const html = actionRow(renderReply([turn], { copyPending: true, onBranch: () => {} }))
+  assert.match(html, /disabled=""[^>]*aria-label="Full reply not loaded yet"/)
+  assert.match(html, /aria-label="Branch in new chat"/)
+})
+
 test('a stretch with no prose offers no Copy but keeps its time', () => {
   const toolsOnly = { role: 'assistant', id: 'run', ts: turn.ts, blocks: [{ type: 'tool', name: 'Bash' }] }
   const row = actionRow(renderReply([toolsOnly]))
@@ -357,7 +363,7 @@ test('earlier completed answers retain one footer each while a newer answer runs
 test('a stretch that reaches the loaded page’s first row may have begun earlier', () => {
   const messages = [cardAnswer, row('a'), cardAnswer, row('b')]
   assert.deepEqual({ ...footerOf(messages, { offset: 40 }), group: undefined, groups: undefined, sourceRows: undefined },
-    { group: undefined, groups: undefined, sourceRows: undefined, state: 'settled', end: 43, start: 0, truncated: true })
+    { group: undefined, groups: undefined, sourceRows: undefined, branchReady: true, state: 'settled', end: 43, start: 0, truncated: true })
   assert.equal(footerOf(messages).truncated, false, 'the whole chat is loaded')
 })
 
@@ -427,22 +433,26 @@ test('a turn continuing the reply that held the footer keeps its line reserved',
   }
 })
 
-test('the answer before a visible steer stays working until its run settles', () => {
+test('a visible steer closes the preceding section without settling the continuing reply', () => {
   // A visible steer ends the answer before it, but the run that wrote it
-  // continues below the steer: no time, Copy or Branch on an unfinished run.
+  // continues below the steer: only the earlier section offers its actions.
   const steer = { role: 'user', id: 'steer', content: 'Also do this', steered: true, kind: 'steer', ts: turn.ts }
   const messages = [ownerRow, row('run'), steer, row('run:assistant:1')]
   const replyGroups = assistantReplyGroups(messages, { activeIndex: 3 })
   const options = { messages, replyGroups, liveIndex: 3, lastVisibleIndex: 3, turnStarting: true, settledEnd: 1 }
   const states = footers => [...footers.byGroup.values()].map(footer => [messages[footer.group.start].id, footer.state])
   assert.deepEqual(states(replyFooters({ ...options, runningRoot: 'run' })),
-    [['run', 'working'], ['run:assistant:1', 'working']])
+    [['run', 'settled'], ['run:assistant:1', 'working']])
   assert.deepEqual(states(replyFooters({ ...options, liveIndex: -1, turnStarting: false })),
     [['run', 'settled'], ['run:assistant:1', 'settled']], 'both settle with the run')
   assert.deepEqual(states(replyFooters({ ...options, runningRoot: 'other-run' })),
     [['run', 'settled'], ['run:assistant:1', 'working']], 'another run leaves a complete answer complete')
-  const working = [...replyFooters({ ...options, runningRoot: 'run' }).byGroup.values()][0]
-  assert.equal(footerCopyParts(working, { messages }), null, 'nothing to copy until it settles')
+  const [closed, working] = replyFooters({ ...options, runningRoot: 'run' }).byGroup.values()
+  assert.equal(closed.branchReady, false, 'Branch waits for the run that wrote it to settle')
+  const [otherRun] = replyFooters({ ...options, runningRoot: 'other-run' }).byGroup.values()
+  assert.equal(otherRun.branchReady, true)
+  assert.ok(footerCopyParts(closed, { messages })?.length)
+  assert.equal(footerCopyParts(working, { messages }), null)
 })
 
 test('whether Copy shows agrees with the displayed text for answers joined across a steer or a continuation', () => {

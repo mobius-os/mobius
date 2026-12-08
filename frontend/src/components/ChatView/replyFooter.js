@@ -3,6 +3,7 @@
    agent said since the preceding visible owner row). Pure, so ChatView only
    wires its result. */
 import { assistantReplyGroups, presentAssistantActivity, presentAssistantReply } from './assistantReplies.js'
+import { isOwnerUserMessage } from './chatRuntimeState.js'
 import { replyProse } from './messageCopy.js'
 import { assistantReplyRoot } from './steerContinuity.js'
 
@@ -59,9 +60,9 @@ function earlierReplyRows(groups) {
  *    the line stays 'working': removing it first would shorten the chat and,
  *    at the bottom, drop everything above it (the block of open requests the
  *    owner just submitted) until the Thinking row arrives.
- *  An earlier answer is settled unless the running run wrote part of it: a
- *  visible steer ends the answer before it while that run continues, so it
- *  stays working until the run settles.
+ *  An earlier answer is settled unless the running run wrote part of it and
+ *  no visible owner message follows it. `branchReady` says whether Branch
+ *  may continue from it.
  *
  *  Each footer also lists `sourceRows`, the rows of its earlier replies whose
  *  References its last reply shows; `start` is the index of its first row
@@ -83,11 +84,21 @@ export function replyFooters({
     const writtenByRun = !!runningRoot && groups.some(item => item.rows.some(
       row => assistantReplyRoot(row.message) === runningRoot))
     const continues = runningRoot ? writtenByRun : questionPending
-    const state = group !== currentGroup ? (writtenByRun ? 'working' : 'settled')
+    let next = group.end + 1
+    while (messages[next]?.hidden) next += 1
+    const closedByOwner = isOwnerUserMessage(messages[next])
+    const state = group !== currentGroup ? (writtenByRun && !closedByOwner ? 'working' : 'settled')
       : !turnStarting ? 'settled'
         : continues || (liveIndex >= 0 && end !== settledEnd) || !thinkingShown ? 'working' : null
+    // The server refuses to branch through the section the running run is
+    // still writing (chat_branches.branch_rows), and until its next section
+    // is first saved that is still the one an owner message just sealed. So
+    // Branch on any section of the running run waits for the run to settle.
+    const throughId = String(group.rows.at(-1).message.id ?? '')
+    const branchReady = !runningRoot
+      || (throughId !== runningRoot && !throughId.startsWith(`${runningRoot}:`))
     byGroup.set(group, {
-      group, groups, state, end, start: before + 1,
+      group, groups, state, end, branchReady, start: before + 1,
       truncated: before < 0 && offset > 0,
       sourceRows: earlierReplyRows(groups),
     })
