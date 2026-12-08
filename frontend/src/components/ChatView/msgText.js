@@ -10,8 +10,8 @@ export function stripAugmentation(text) {
   // Multiple queued messages are joined with a single newline before steering;
   // if an image-bearing message contributes a trailing "Files in this session"
   // block, deleting the block AND all surrounding whitespace glues the next
-  // queued message directly onto the previous one. Replace with one newline,
-  // then normalize.
+  // queued message directly onto the previous one. Replace only the manifest
+  // and its surrounding whitespace, not blank lines within the user's text.
   cleaned = cleaned.replace(/(?:\s*\[Files in this session:\n[\s\S]*?\]\s*)+/g, '\n')
-  return cleaned.replace(/\n{3,}/g, '\n\n').trim()
+  return cleaned.trim()
 }

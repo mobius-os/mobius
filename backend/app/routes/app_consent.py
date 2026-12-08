@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app import activity, app_consent, credits_confirmations, models
 from app.app_skills import deactivate_app_skills, restore_app_skills
-from app.app_jobs import launch_app_job
+from app.app_jobs import launch_app_job, stop_jobs_with_revoked_credentials
 from app.broadcast import get_system_broadcast
 from app.database import get_db
 from app.deps import (
@@ -87,6 +87,9 @@ async def accept_consent(
       "message": "The app's request changed after it was shown. Review it again.",
     })
   db.commit()
+  # Credentials issued before this answer are now refused; a job still
+  # holding one would block the run that gets a valid credential.
+  await stop_jobs_with_revoked_credentials(app.id)
   await restore_app_skills(app.id)
   activity.log_event(
     "app_consent", app_id=app.id, slug=app.slug, action="accepted",
@@ -114,6 +117,7 @@ async def revoke_consent(
   db.commit()
   from app.agent_roles import stop_runs_outside_grant
   agents_stopped = await stop_runs_outside_grant(db, app.id)
+  await stop_jobs_with_revoked_credentials(app.id)
   await deactivate_app_skills(app.id)
   activity.log_event("app_consent", app_id=app.id, slug=app.slug, action="revoked")
   get_system_broadcast().publish({"type": "app_updated", "appId": str(app.id)})

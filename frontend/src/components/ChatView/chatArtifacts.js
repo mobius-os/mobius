@@ -1,6 +1,7 @@
 /* Chat-scoped projection of records owned by the installed Pages app (slug `artifacts`). */
 
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
+import { itemDisplayName } from '../../lib/itemDisplayName.js'
 
 const ARTIFACT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 
@@ -105,7 +106,7 @@ export function chatArtifactPickerItems(builtApps, artifacts) {
     key: `app:${app.id}`,
     kind: 'app',
     id: Number(app.id),
-    title: String(app.name || 'Untitled app'),
+    title: itemDisplayName('app', app.name),
     touchedAt: app.chat_touched_at || app.updated_at || app.created_at || '',
     unseen: Boolean(app.has_unseen_chat_update),
     app,
