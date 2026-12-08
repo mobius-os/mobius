@@ -140,3 +140,26 @@ def test_a_change_already_upstream_is_nothing_to_prepare(repos):
   result = prep(repos, "--paths", "feature.py")
   assert result.returncode == 3 and "nothing to prepare" in result.stdout
   assert not repos["dest"].exists()
+
+
+def test_a_commit_already_upstream_is_nothing_to_prepare(repos):
+  wanted = commit(repos["local"], {"feature.py": "two\n"}, "Improve the feature")
+  commit(repos["upstream"], {"feature.py": "two\n"}, "Same change upstream")
+  result = prep(repos, wanted)
+  assert result.returncode == 3, result.stderr
+  assert "nothing to prepare" in result.stdout
+  assert not repos["dest"].exists()
+
+
+def test_from_ref_carries_its_file_modes(repos):
+  upstream, local = repos["upstream"], repos["local"]
+  (upstream / "run.sh").write_text("echo hi\n")
+  (upstream / "run.sh").chmod(0o755)
+  git(upstream, "add", "run.sh")
+  git(upstream, "commit", "-q", "-m", "Add run.sh")
+  git(local, "pull", "-q")
+  (local / "run.sh").chmod(0o644)
+  git(local, "commit", "-q", "-am", "Drop the executable bit")
+  result = prep(repos, "--from", "HEAD", "--paths", "run.sh")
+  assert result.returncode == 0, result.stderr
+  assert git(repos["dest"], "diff", "--summary", "HEAD~1", "HEAD") == "mode change 100755 => 100644 run.sh"

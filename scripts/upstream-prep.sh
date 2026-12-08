@@ -5,10 +5,11 @@
 #   scripts/upstream-prep.sh [options] --paths <path>...
 #
 # Creates a detached worktree at the upstream base branch's tip, carries only
-# the named commits (cherry-picked in order) or the named paths (their current
-# working-tree contents, or --from REF's) onto it as local commits, then
-# prints: the files changed, open upstream pull requests touching any of the
-# same files, the privacy checks' result, and how to remove the checkout.
+# the named commits (cherry-picked in order) or the named repository-relative
+# paths (their current working-tree contents, or --from REF's) onto it as local
+# commits, then prints: the files changed, open upstream pull requests touching
+# any of the same files, the privacy checks' result, and how to remove the
+# checkout.
 #
 # Strictly private: it never pushes, opens or edits a pull request, or touches
 # this checkout's index or files. The only network use is `git fetch` of the
@@ -83,7 +84,8 @@ if [ "$mode" = "commits" ]; then
     commits+=("$sha")
   done
 elif [ -n "$from" ]; then
-  git -C "$ROOT" rev-parse --verify --quiet "${from}^{commit}" >/dev/null || { err "not a commit: $from"; exit 2; }
+  # Resolved here: a name such as HEAD would mean the new checkout's HEAD there.
+  from="$(git -C "$ROOT" rev-parse --verify --quiet "${from}^{commit}")" || { err "not a commit: $from"; exit 2; }
 fi
 
 if [ "$fetch" -eq 1 ]; then
@@ -126,7 +128,9 @@ trap cleanup EXIT
 
 if [ "$mode" = "commits" ]; then
   for sha in "${commits[@]}"; do
-    if ! git -C "$dest" cherry-pick --allow-empty -x "$sha" >/dev/null 2>&1; then
+    # A commit whose change upstream already has becomes empty; keep it so the
+    # empty result below reports "nothing to prepare" rather than a conflict.
+    if ! git -C "$dest" cherry-pick --keep-redundant-commits "$sha" >/dev/null 2>&1; then
       conflicts="$(git -C "$dest" diff --name-only --diff-filter=U)"
       git -C "$dest" cherry-pick --abort >/dev/null 2>&1
       err "$(git -C "$ROOT" log -1 --format='%h %s' "$sha") does not apply to $remote/$base (${base_sha:0:12})."
@@ -148,16 +152,17 @@ else
   for f in "${base_files[@]}"; do
     printf '%s\n' "${source_files[@]}" | grep -Fxq -- "$f" || git -C "$dest" rm -q -- "$f"
   done
-  for f in "${source_files[@]}"; do
-    mkdir -p "$dest/$(dirname "$f")"
-    if [ -n "$from" ]; then
-      git -C "$ROOT" show "$from:$f" > "$dest/$f"
-      [ "$(git -C "$ROOT" ls-tree "$from" -- "$f" | awk '{print $1}')" = 100755 ] && chmod +x "$dest/$f"
-    else
+  if [ -n "$from" ]; then
+    # The checkout shares this repository's objects; git sets content and mode.
+    [ "${#source_files[@]}" -eq 0 ] || git -C "$dest" checkout -q "$from" -- "${source_files[@]}" \
+      || { err "could not take the paths from $from"; exit 1; }
+  else
+    for f in "${source_files[@]}"; do
+      mkdir -p "$dest/$(dirname "$f")"
       cp -p "$ROOT/$f" "$dest/$f"
-    fi
-    git -C "$dest" add -- "$f"
-  done
+      git -C "$dest" add -- "$f"
+    done
+  fi
   if ! git -C "$dest" diff --cached --quiet; then
     git -C "$dest" commit -q -m "Prepare ${items[*]} for upstream" || { err "could not commit the prepared paths"; exit 1; }
   fi
@@ -186,7 +191,7 @@ for f in "${changed[@]}"; do
   done
 done
 # Name only the file: never echo a credential, even partly.
-mapfile -t secret_files < <(git -C "$dest" diff -U0 "$base_sha" HEAD | python3 -I -c '
+secret_scan="$(git -C "$dest" diff -U0 "$base_sha" HEAD | python3 -I -c '
 import re, sys
 pattern, path, found = re.compile(sys.argv[1]), None, []
 for line in sys.stdin:
@@ -195,10 +200,10 @@ for line in sys.stdin:
   elif line.startswith("+") and path and pattern.search(line) and path not in found:
     found.append(path)
 print("\n".join(found))
-' "$SECRET_PATTERN")
-for f in "${secret_files[@]}"; do
+' "$SECRET_PATTERN")" || privacy+=("the credential scan could not run")
+while IFS= read -r f; do
   [ -n "$f" ] && privacy+=("credential-like text added in $f")
-done
+done <<< "$secret_scan"
 
 # --- Open upstream pull requests touching the same files ----------------------
 slug="$(printf '%s' "$remote_url" | sed -E 's#^(https?://|ssh://)?([^@/]+@)?github\.com[:/]##; s#\.git$##; s#/+$##')"

@@ -147,12 +147,12 @@ authoritative gate. To diagnose failed checks, run
 ## Preparing a change for upstream
 
 To check whether one local platform change stands alone upstream, run
-`scripts/upstream-prep.sh <commit>...` (or `--paths <path>...` for working-tree
-files). It refuses when free space is low, creates a detached checkout at the
-upstream tip carrying only that change, lists open upstream PRs touching the
-same files, runs the privacy checks and prints a summary. It never pushes or
-opens a PR; publishing stays with `contributing`. Remove the checkout when done
-(the summary prints the command).
+`scripts/upstream-prep.sh <commit>...` (or `--paths <path>...` for
+repository-relative working-tree files). It refuses when free space is low,
+creates a detached checkout at the upstream tip carrying only that change,
+lists open upstream PRs touching the same files, runs the privacy checks and
+prints a summary. It never pushes or opens a PR; publishing stays with
+`contributing`. Remove the checkout when done (the summary prints the command).
 
 ## Platform internals behind the app skills
 
