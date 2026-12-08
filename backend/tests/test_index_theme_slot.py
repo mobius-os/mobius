@@ -165,6 +165,33 @@ def test_index_slot_escapes_script_breakout(client, static_index):
   assert "window.__pwned=1</script>" not in html
 
 
+def test_non_utf8_theme_css_falls_back_to_the_default(client, auth, static_index):
+  """A theme.css that is not UTF-8 (the raw-bytes PUT accepts one) serves the
+  default theme instead of 500ing the shell and /api/theme, and the switch
+  refuses it rather than writing a rewritten default over the owner's file."""
+  data_dir = get_settings().data_dir
+  _reset_theme(data_dir)
+  latin1 = b"/* \xa9 2026 */\n:root { --bg: #ffffff; --accent: #ff0066; }\n"
+  try:
+    put = client.put(
+      "/api/storage/shared/theme.css", content=latin1,
+      headers={**auth, "Content-Type": "application/octet-stream"},
+    )
+    assert put.status_code == 204
+    res = client.get("/")
+    assert res.status_code == 200
+    assert json.loads(_extract_slot(res.text))["bg"] == "#000000"
+    theme = client.get("/api/theme", headers=auth)
+    assert theme.status_code == 200
+    assert theme.json()["css"].startswith(":root {")
+    switch = client.post("/api/theme/mode", headers=auth, json={"mode": "light"})
+    assert switch.status_code == 409
+    assert "not UTF-8" in switch.json()["detail"]
+    assert (Path(data_dir) / "shared" / "theme.css").read_bytes() == latin1
+  finally:
+    _reset_theme(data_dir)
+
+
 def test_unchanged_shell_document_revalidates_with_304(client, static_index):
   """A browser (or a service-worker navigation preload) holding the current
   shell revalidates without downloading it again."""

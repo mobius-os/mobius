@@ -11,7 +11,7 @@ import pytest
 from fastapi import HTTPException
 from PIL import Image
 
-from app import community_publish, models
+from app import community_publish, github_app_source, models
 from app.routes import community
 
 
@@ -481,8 +481,8 @@ async def test_publish_uses_local_github_token_and_sends_only_public_proof(monke
 
   monkeypatch.setattr(community.github_auth, "get_token", lambda: "local-only-token")
   monkeypatch.setattr(community.community_broker, "request", fake_broker)
-  monkeypatch.setattr(community.httpx, "AsyncClient", lambda **kwargs: Client())
-  monkeypatch.setattr(community, "_github_json", fake_github)
+  monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
+  monkeypatch.setattr(github_app_source, "github_json", fake_github)
   monkeypatch.setattr(community, "_request", fake_request)
 
   response = await community._publish_existing_github_revision(
@@ -817,8 +817,8 @@ async def test_local_app_publish_creates_or_resumes_empty_github_source_then_lis
     ),
   )
   monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
-  monkeypatch.setattr(community.httpx, "AsyncClient", lambda **kwargs: Client())
-  monkeypatch.setattr(community, "_github_json", fake_github)
+  monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
+  monkeypatch.setattr(github_app_source, "github_json", fake_github)
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
   monkeypatch.setattr(community, "_request", fake_host)
 
@@ -1055,13 +1055,13 @@ async def test_local_app_publish_reuses_identical_managed_main_without_new_write
 ):
   github_calls = []
   _local_app(db)
-  repository_marker = community._local_repository_marker(
+  repository_marker = github_app_source.repository_marker(
     issuer="https://www.mobius.you",
     subject="user_owner",
     repository="octo-owner/pocket-list",
     local_app_id="app:42:pocket-list",
   )
-  release_marker = community._local_release_marker(
+  release_marker = github_app_source.release_marker(
     repository_marker=repository_marker,
     accepted_commit="a" * 40,
   )
@@ -1121,8 +1121,8 @@ async def test_local_app_publish_reuses_identical_managed_main_without_new_write
     lambda _: ("a" * 40, [{"path": "mobius.json", "mode": "100644", "content_base64": "e30="}]),
   )
   monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
-  monkeypatch.setattr(community.httpx, "AsyncClient", lambda **kwargs: Client())
-  monkeypatch.setattr(community, "_github_json", fake_github)
+  monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
+  monkeypatch.setattr(github_app_source, "github_json", fake_github)
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
   monkeypatch.setattr(community, "_request", fake_host)
 
@@ -1146,7 +1146,7 @@ async def test_local_app_update_only_fast_forwards_its_managed_main(
 ):
   github_calls = []
   _local_app(db)
-  repository_marker = community._local_repository_marker(
+  repository_marker = github_app_source.repository_marker(
     issuer="https://www.mobius.you",
     subject="user_owner",
     repository="octo-owner/pocket-list",
@@ -1214,8 +1214,8 @@ async def test_local_app_update_only_fast_forwards_its_managed_main(
     lambda _: ("a" * 40, [{"path": "mobius.json", "mode": "100644", "content_base64": "e30="}]),
   )
   monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
-  monkeypatch.setattr(community.httpx, "AsyncClient", lambda **kwargs: Client())
-  monkeypatch.setattr(community, "_github_json", fake_github)
+  monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
+  monkeypatch.setattr(github_app_source, "github_json", fake_github)
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
   monkeypatch.setattr(community, "_request", fake_host)
 
@@ -1311,14 +1311,14 @@ def _patch_existing_repository_publication(monkeypatch, github_calls, *, in_hist
     lambda _: ("a" * 40, [{"path": "mobius.json", "mode": "100644", "content_base64": "e30="}]),
   )
   monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
-  monkeypatch.setattr(community.httpx, "AsyncClient", lambda **kwargs: Client())
+  monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
   monkeypatch.setattr(
-    community, "_github_json",
+    github_app_source, "github_json",
     _existing_repository_github(github_calls),
   )
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
   monkeypatch.setattr(community, "_request", fake_host)
-  monkeypatch.setattr(community, "accepted_history_contains", fake_history)
+  monkeypatch.setattr(github_app_source, "accepted_history_contains", fake_history)
   return history_checks
 
 
@@ -1352,7 +1352,7 @@ async def test_existing_repository_from_the_apps_own_history_is_continued(
   )
   assert source_commit["parents"] == ["d" * 40]
   assert (
-    community._local_repository_marker(
+    github_app_source.repository_marker(
       issuer="https://www.mobius.you",
       subject="user_owner",
       repository="octo-owner/pocket-list",
