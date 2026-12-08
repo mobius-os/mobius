@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from weakref import WeakValueDictionary
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, StringConstraints
@@ -960,7 +961,7 @@ async def _prepare_existing_github_revision(
       # A declared restart whose first attempt went live before its answer
       # was lost now continues its own proof: retry it in the same form, so
       # the idempotent publish names the same proof commit again.
-      _, restart_status = await _github_json(
+      _, restart_status = await github_app_source.github_json(
         client, "GET",
         f"/repos/{encoded_repo}/git/ref/heads/"
         + quote(plain_branch + "-restart", safe=""),
@@ -1087,7 +1088,7 @@ async def _previous_release_commits(repository: str) -> set[str]:
 async def _github_commit(
   client: httpx.AsyncClient, encoded_repo: str, sha: str,
 ) -> dict[str, Any] | None:
-  commit, _ = await _github_json(
+  commit, _ = await github_app_source.github_json(
     client, "GET", f"/repos/{encoded_repo}/git/commits/{sha}",
     allow_not_found=True,
   )
@@ -1124,7 +1125,7 @@ async def _release_continues_on_github(
   if base == commit:
     return True
   # GitHub answers 404 for histories with no common ancestor.
-  compared, status = await _github_json(
+  compared, status = await github_app_source.github_json(
     client, "GET", f"/repos/{encoded_repo}/compare/{base}...{commit}?per_page=1",
     allow_not_found=True,
   )

@@ -1553,8 +1553,8 @@ def _history_publish_fakes(
 
   monkeypatch.setattr(community.github_auth, "get_token", lambda: "local-only-token")
   monkeypatch.setattr(community.community_broker, "request", fake_broker)
-  monkeypatch.setattr(community.httpx, "AsyncClient", lambda **kwargs: Client())
-  monkeypatch.setattr(community, "_github_json", fake_github)
+  monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
+  monkeypatch.setattr(github_app_source, "github_json", fake_github)
   monkeypatch.setattr(community, "_request", fake_request)
   return github_calls, captured
 
@@ -1741,14 +1741,14 @@ async def test_publication_pages_that_do_not_advance_fail_closed(monkeypatch):
 @pytest.mark.asyncio
 async def test_github_failing_the_continuity_check_is_retryable(monkeypatch):
   github_calls, _ = _history_publish_fakes(monkeypatch, compare_status="ahead")
-  answer = community._github_json
+  answer = github_app_source.github_json
 
   async def compare_fails(client, method, path, **kwargs):
     if "/compare/" in path:
       raise HTTPException(502, "Server Error")
     return await answer(client, method, path, **kwargs)
 
-  monkeypatch.setattr(community, "_github_json", compare_fails)
+  monkeypatch.setattr(github_app_source, "github_json", compare_fails)
 
   with pytest.raises(HTTPException) as raised:
     await _republish()
@@ -1781,14 +1781,14 @@ async def test_retried_restart_already_live_reuses_its_restart_proof(monkeypatch
       "[mobius-store-history-restart]\nReason: first reason"
     ),
   )
-  answer = community._github_json
+  answer = github_app_source.github_json
 
   async def with_live_restart_proof(client, method, path, **kwargs):
     if method == "GET" and path.endswith("/git/commits/" + restart_proof):
       return {"tree": {"sha": "b" * 40}, "parents": [{"sha": _NEW_SOURCE}]}, 200
     return await answer(client, method, path, **kwargs)
 
-  monkeypatch.setattr(community, "_github_json", with_live_restart_proof)
+  monkeypatch.setattr(github_app_source, "github_json", with_live_restart_proof)
 
   response = await _republish("first reason")
 
