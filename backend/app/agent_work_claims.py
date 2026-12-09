@@ -687,44 +687,6 @@ def open_claim_keys(
   return {key for (key,) in query.all()}
 
 
-def contends_open_claim(db: Session, chat_id: str) -> bool:
-  """Whether an open claim durably links this chat with another chat.
-
-  The link is the claim's recorded ownership history (a transfer either way)
-  or a pending Goal follow either way. A Goal-less collision leaves no record,
-  so it links the chats only for the turn that saw it.
-  """
-  claim = models.AgentWorkClaim
-  open_claim = and_(claim.completed_at.is_(None), claim.released_at.is_(None))
-  transferred = db.query(claim.id).filter(
-    open_claim,
-    or_(
-      and_(claim.owner_chat_id == chat_id,
-           claim.previous_owner_chat_id.is_not(None),
-           claim.previous_owner_chat_id != chat_id),
-      and_(claim.previous_owner_chat_id == chat_id,
-           claim.owner_chat_id.is_not(None),
-           claim.owner_chat_id != chat_id),
-    ),
-  ).exists()
-  dependency = models.GoalDependency
-  followed = db.query(dependency.id).join(
-    claim, claim.id == dependency.target_claim_id,
-  ).filter(
-    open_claim,
-    pending_follow_predicate(),
-    dependency.target_kind == "claim_acquisition",
-    or_(
-      and_(dependency.waiting_chat_id == chat_id,
-           claim.owner_chat_id.is_not(None),
-           claim.owner_chat_id != chat_id),
-      and_(claim.owner_chat_id == chat_id,
-           dependency.waiting_chat_id != chat_id),
-    ),
-  ).exists()
-  return bool(db.query(or_(transferred, followed)).scalar())
-
-
 def completable_claim_keys(db: Session, *, chat_id: str, goal_id: str) -> set[str]:
   """Open keys a completing Goal may name: its own and the chat's Goal-less ones."""
   query = db.query(models.AgentWorkClaim.work_key).filter(
@@ -870,19 +832,31 @@ def _superseded_revocation():
   ).exists()
 
 
-def stage_retire_obsolete_transfer_notices(db: Session, *, claim_id: str | None = None):
-  """Keep obsolete obligations as history, without pretending delivery occurred."""
+def stage_retire_obsolete_transfer_notices(
+  db: Session, *, claim_id: str | None = None,
+) -> None:
+  """Keep obsolete obligations as history, without pretending delivery occurred.
+
+  Each retirement first reads whether its exact predicate (within the claim
+  filter) matches an unresolved notice, and issues its UPDATE only then: an
+  UPDATE that matches nothing still takes SQLite's write lock, and the sweep
+  and every owed notice's retry reach here each pass. The deleted-recipient
+  retirement still runs before, and takes precedence over, the superseded one.
+  """
   query = _unresolved_transfer_notices(db)
   if claim_id is not None:
     query = query.filter(models.AgentWorkClaimRevocation.claim_id == claim_id)
-  query.filter(_deleted_revocation_recipient()).update(
-    {models.AgentWorkClaimRevocation.outcome: "recipient_deleted",
-     models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
-  )
-  query.filter(_superseded_revocation()).update(
-    {models.AgentWorkClaimRevocation.outcome: "superseded",
-     models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
-  )
+  for predicate, outcome in (
+    (_deleted_revocation_recipient(), "recipient_deleted"),
+    (_superseded_revocation(), "superseded"),
+  ):
+    matching = query.filter(predicate)
+    if not db.query(matching.exists()).scalar():
+      continue
+    matching.update(
+      {models.AgentWorkClaimRevocation.outcome: outcome,
+       models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
+    )
 
 
 def pending_transfer_notices(db: Session, *, claim_id: str | None = None):

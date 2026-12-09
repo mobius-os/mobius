@@ -710,6 +710,10 @@ class UpdateCheckOut(BaseModel):
   # Set, with `update_available` null, when the fetched candidate is one that
   # install would refuse for this app; null for every other unknown.
   candidate_rejected: UpdateCandidateRejection | None = None
+  # "removed", with `update_available` null, when the app came from someone's
+  # private share (`private_shares`) and GitHub now refuses its source to the
+  # owner: the sharer removed them or stopped sharing. Null otherwise.
+  source_access: Literal["removed"] | None = None
   checked_at: datetime
 
 
@@ -915,6 +919,20 @@ class OwnerRequestAnswers(BaseModel):
 class RestartRequestPress(BaseModel):
   model_config = ConfigDict(extra="forbid")
   revision: int
+
+
+class OwnerRequestShown(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  request_id: str = Field(min_length=1, max_length=64)
+  revision: int
+
+
+class OwnerRequestsMute(BaseModel):
+  """Mute (or unmute) the open requests the owner was shown, at those revisions."""
+
+  model_config = ConfigDict(extra="forbid")
+  muted: bool
+  requests: list[OwnerRequestShown] = Field(min_length=1, max_length=20)
 
 
 class SendMessage(BaseModel):

@@ -294,12 +294,16 @@ jobs:
 
   backend-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Every job waits for one of the organization's shared hosted runners and
+    # spends about a minute starting pytest and collecting the suite. Five
+    # shards of about eight minutes keep the backend check level with the
+    # other required checks without queueing twice as many jobs.
+    timeout-minutes: 25
     strategy:
       # Report every shard's own failures rather than cancelling siblings.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -327,41 +331,12 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  backend-all-unconverted:
-    # The first boot after an update serves chats the previous release wrote
-    # last, so none of them is converted. MOBIUS_TEST_ALL_UNCONVERTED=1 makes
-    # every commit leave every chat that way (tests/conftest.py). The suites
-    # that read and write transcripts across that boundary (transcripts, chat
-    # routes, run supervisors, delegations) run here, about a minute of tests
-    # in parallel with the shards rather than a second full suite. A fixed
-    # file list, not a shard, so every run covers the same tests.
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/backend-env
-      - name: Run the transcript boundary suites with every chat unconverted
-        working-directory: backend
-        env:
-          MOBIUS_TEST_ALL_UNCONVERTED: '1'
-        run: >-
-          pytest -q -n auto --dist worksteal
-          tests/test_transcript_*.py
-          tests/test_helper_transcripts.py
-          tests/test_chat_transcript_compact.py
-          tests/test_chats.py
-          tests/test_chats_stream_steer.py
-          tests/test_runtime_supervisors.py
-          tests/test_writer_supervisor.py
-          tests/test_delegations.py
-          tests/test_core_delegation_*.py
-
   backend:
     # The required backend check. It fails unless every backend job passed (a
     # skipped or cancelled dependency must not read as success), then applies
     # the coverage floor to the combined shards.
     if: always()
-    needs: [backend-checks, backend-tests, backend-all-unconverted]
+    needs: [backend-checks, backend-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -369,11 +344,9 @@ jobs:
         if: >-
           needs.backend-checks.result != 'success'
           || needs.backend-tests.result != 'success'
-          || needs.backend-all-unconverted.result != 'success'
         run: |
           echo "backend-checks: ${{ needs.backend-checks.result }}"
           echo "backend-tests: ${{ needs.backend-tests.result }}"
-          echo "backend-all-unconverted: ${{ needs.backend-all-unconverted.result }}"
           exit 1
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -603,7 +576,7 @@ jobs:
     # do execute.
     if: github.event_name != 'pull_request'
     # A cold hosted build can spend roughly 20 minutes populating the GHA cache
-    # before Playwright starts. Leave enough room for one shard's quarter of the
+    # before Playwright starts. Leave enough room for one shard's third of the
     # browser suite and its diagnostic uploads instead of cancelling a healthy
     # run mid-test.
     timeout-minutes: 40
@@ -618,7 +591,10 @@ jobs:
       # reason to take down the others' results.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # Each shard first spends a few minutes building the image and
+        # installing browsers. Three shards run about seven minutes of tests
+        # each, well inside the 12-minute Playwright cap below.
+        shard: [1, 2, 3]
 
     steps:
       - uses: actions/checkout@v7

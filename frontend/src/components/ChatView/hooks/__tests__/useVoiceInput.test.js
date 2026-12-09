@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { EditorView } from '@codemirror/view'
+import { attachMarkdownEditor } from '../../textEditor.js'
 import { renderHook } from './react-hook-shim.mjs'
 import useVoiceInput from '../../useVoiceInput.js'
 
@@ -140,6 +140,49 @@ test('dictation holds the recording audio session only while listening', () => {
     delete globalThis.window
   }
 })
+
+for (const phase of ['initial start', 'restart']) {
+  test(`a failed dictation ${phase} releases the microphone and leaves the draft alone`, (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const instances = installSpeechRecognition()
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const audioSession = { type: 'auto' }
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { audioSession } })
+    t.after(() => {
+      Object.defineProperty(globalThis, 'navigator', previousNavigator)
+      delete globalThis.window
+    })
+    const rejectedAttempt = phase === 'restart' ? 2 : 1
+    t.mock.method(window.SpeechRecognition.prototype, 'start', function () {
+      if (instances.length === rejectedAttempt) throw new DOMException('Start rejected', 'InvalidStateError')
+      this.started = true
+    })
+    const transcripts = []
+    const { result, unmount } = renderHook(() => useVoiceInput({
+      onTranscript: text => transcripts.push(text),
+      inputRef: { current: { value: 'draft' } },
+    }))
+    result.current.startVoice()
+    if (phase === 'restart') {
+      instances[0].onend()
+      t.mock.timers.runAll()
+    }
+    assert.equal(result.current.listening, false)
+    assert.equal(result.current.listeningRef.current, false)
+    assert.equal(audioSession.type, 'auto')
+
+    instances.at(-1).onresult(speechResult(' stale words'))
+    instances.at(-1).onend()
+    t.mock.timers.runAll()
+    assert.deepEqual(transcripts, [])
+    assert.equal(instances.length, rejectedAttempt, 'a failed start must not retry itself')
+
+    result.current.toggleVoice()
+    assert.equal(instances.at(-1).started, true)
+    assert.equal(result.current.listening, true)
+    unmount()
+  })
+}
 
 test('a speech service that refuses this browser stops dictation with a note instead of spinning', () => {
   const instances = installSpeechRecognition()
@@ -384,9 +427,8 @@ test('dictation and its error notes build on a Markdown editor draft, which has 
   // The editor's text follows what the composer commits, as it does live, so
   // an error note must build on the dictated words, not the draft at start.
   let doc = ''
-  const originalFind = EditorView.findFromDOM
-  EditorView.findFromDOM = () => ({ state: { doc: { toString: () => doc } } })
-  const input = { classList: { contains: name => name === 'cm-content' } }
+  const input = {}
+  const detach = attachMarkdownEditor(input, { view: { state: { doc: { toString: () => doc } } } })
   try {
     for (const error of ['not-allowed', 'network', 'service-not-allowed']) {
       doc = '**keep this draft**'
@@ -404,7 +446,7 @@ test('dictation and its error notes build on a Markdown editor draft, which has 
       assert.ok(doc.startsWith('**keep this draft** and more ['), doc)
     }
   } finally {
-    EditorView.findFromDOM = originalFind
+    detach()
     delete globalThis.window
   }
 })

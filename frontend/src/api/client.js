@@ -487,7 +487,27 @@ function jsonContentType(body) {
   return body instanceof FormData ? {} : { 'Content-Type': 'application/json' }
 }
 
-export async function apiFetch(path, options = {}) {
+// Projects that live on another Möbius, opened from this one: their project
+// calls go to this Möbius's forwarding route (backend routes/remote_projects),
+// which reaches the host with the member's own token. Registered only while
+// the project is on screen.
+const remoteProjects = new Map()
+
+export function routeRemoteProject(projectId, inviteId) {
+  const id = String(projectId)
+  const invite = String(inviteId)
+  remoteProjects.set(id, invite)
+  return () => { if (remoteProjects.get(id) === invite) remoteProjects.delete(id) }
+}
+
+export function remoteProjectPath(path) {
+  const match = /^\/projects\/([^/?#]+)(.*)$/.exec(path)
+  const invite = match && remoteProjects.get(decodeURIComponent(match[1]))
+  return invite ? `/remote-projects/${encodeURIComponent(invite)}${match[2]}` : path
+}
+
+export async function apiFetch(requestPath, options = {}) {
+  const path = remoteProjectPath(requestPath)
   if (sharedBrowserEnabled) {
     // An API operation belongs to the authority that initiated it, even if
     // renewal rotates its bearer. Never send its body with a later grant.
@@ -1040,6 +1060,12 @@ export const api = {
     // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
     ownerAnswers: (chatId, body) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/input-requests/answers`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+    // Mute or unmute the open requests shown: `{ muted, requests: [{ request_id, revision }] }`.
+    // Only whether they need the owner changes; they stay open as they are.
+    ownerMute: (chatId, body) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/mute`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
     // Restart now on one restart request, at the revision shown.

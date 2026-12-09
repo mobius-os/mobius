@@ -55,6 +55,17 @@ test('escaped currency renders its dollar sign while real math stays math', () =
   assert.match(markup, /md-math-inline/)
 })
 
+test('display math inside a blockquote or list item renders as math, like top-level math', () => {
+  const render = text => renderToStaticMarkup(React.createElement(StandardMarkdown, { text }))
+  const topLevel = render('$$\nE = mc^2\n$$')
+  assert.match(topLevel, /<div class="md-math-block">E = mc\^2<\/div>/)
+  for (const nested of ['> $$\n> E = mc^2\n> $$', '1. Energy:\n\n   $$\n   E = mc^2\n   $$']) {
+    const markup = render(nested)
+    assert.match(markup, /<div class="md-math-block">E = mc\^2<\/div>/)
+    assert.doesNotMatch(markup, /\$\$/)
+  }
+})
+
 test('app blocks render only where the caller opts in, including nested containers', () => {
   const priorWindow = globalThis.window
   globalThis.window = { location: new URL('https://mobius.test/shell') }

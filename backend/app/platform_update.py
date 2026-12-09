@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import importlib.metadata
@@ -853,11 +854,36 @@ def _git(
   )
 
 
+# One status read resolves each ref once (``_status_ref_reads``). Its parts
+# already read refs at different moments, so one value per read is no less
+# consistent, and polling Settings no longer repeats the same Git processes.
+_status_refs: contextvars.ContextVar[dict[tuple[str, str], str] | None] = (
+  contextvars.ContextVar("platform_status_refs", default=None)
+)
+
+
+@contextlib.contextmanager
+def _status_ref_reads():
+  """Within this read-only scope ``_rev`` answers each ref at most once."""
+  token = _status_refs.set({})
+  try:
+    yield
+  finally:
+    _status_refs.reset(token)
+
+
 def _rev(repo: Path, ref: str) -> str:
   """The commit sha ``ref`` resolves to, or ``""`` if it does not resolve."""
+  reads = _status_refs.get()
+  key = (str(repo), ref)
+  if reads is not None and key in reads:
+    return reads[key]
   proc = _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}",
               repo=repo, check=False)
-  return proc.stdout.strip()
+  value = proc.stdout.strip()
+  if reads is not None:
+    reads[key] = value
+  return value
 
 
 def _local_branch(repo: Path = PLATFORM_REPO) -> str:
@@ -896,11 +922,57 @@ def _is_shallow(repo: Path = PLATFORM_REPO) -> bool:
   ).stdout.strip() == "true"
 
 
-def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+_OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Commit ids name their whole history, so the ancestry of two exact commits
+# never changes, except that a shallow clone's missing history can later be
+# fetched: that only adds ancestry, so "yes" is kept for good and "no" only
+# while the clone's shallow boundary file is unchanged. Git errors (a missing
+# object) are never kept. Keys are commit ids, so the set stays small: each
+# status read asks about the same handful of releases.
+_ANCESTRY_CACHE_LIMIT = 512
+_ancestry_cache: dict[tuple, bool] = {}
+
+
+def _shallow_boundary(repo: Path) -> tuple | None:
+  """The clone's shallow boundary identity, or None when it cannot be read."""
+  git_dir = repo / ".git"
+  if not git_dir.is_dir():
+    return None  # a linked worktree or gitfile: do not guess its common dir
+  try:
+    current = (git_dir / "shallow").stat()
+  except FileNotFoundError:
+    return ("complete",)
+  except OSError:
+    return None
+  return (current.st_ino, current.st_mtime_ns, current.st_size)
+
+
+def _is_ancestor(
+  repo: Path, ancestor: str, descendant: str, *, timeout: int = _GIT_TIMEOUT,
+) -> bool:
   """Whether ``ancestor`` is an ancestor of (or equal to) ``descendant``."""
-  return _git(
-    "merge-base", "--is-ancestor", ancestor, descendant, repo=repo, check=False,
-  ).returncode == 0
+  exact = bool(
+    _OBJECT_ID_RE.fullmatch(ancestor) and _OBJECT_ID_RE.fullmatch(descendant)
+  )
+  if exact:
+    if _ancestry_cache.get((str(repo), ancestor, descendant)):
+      return True
+    boundary = _shallow_boundary(repo)
+    negative_key = (str(repo), ancestor, descendant, boundary)
+    if boundary is not None and negative_key in _ancestry_cache:
+      return False
+  code = _git(
+    "merge-base", "--is-ancestor", ancestor, descendant,
+    repo=repo, check=False, timeout=timeout,
+  ).returncode
+  if exact and code in (0, 1):
+    if len(_ancestry_cache) >= _ANCESTRY_CACHE_LIMIT:
+      _ancestry_cache.clear()
+    if code == 0:
+      _ancestry_cache[(str(repo), ancestor, descendant)] = True
+    elif boundary is not None:
+      _ancestry_cache[negative_key] = False
+  return code == 0
 
 
 def _unmerged_paths(repo: Path = PLATFORM_REPO) -> list[str]:
@@ -2035,10 +2107,7 @@ def source_contains_image_release(
   ):
     return False
   try:
-    return _git(
-      "merge-base", "--is-ancestor", image_sha, source_sha,
-      repo=repo, check=False, timeout=5,
-    ).returncode == 0
+    return _is_ancestor(repo, image_sha, source_sha, timeout=5)
   except (OSError, subprocess.SubprocessError):
     return False
 
@@ -5492,18 +5561,30 @@ def _short(sha: str | None) -> str:
   return sha[:8] if sha else "-"
 
 
+# A commit's committer time is part of its id, so an exact commit's readable
+# timestamp is kept; an unreadable one is asked again.
+_commit_timestamps: dict[tuple[str, str], str] = {}
+
+
 def _commit_timestamp(repo: Path, sha: str | None) -> str | None:
   """Return one commit's ISO timestamp without trusting display metadata."""
   if not sha:
     return None
+  key = (str(repo), sha)
+  if key in _commit_timestamps:
+    return _commit_timestamps[key]
   value = _git(
     "show", "-s", "--format=%cI", sha, repo=repo, check=False,
   ).stdout.strip()
   try:
     datetime.fromisoformat(value)
-    return value
   except ValueError:
     return None
+  if _OBJECT_ID_RE.fullmatch(sha):
+    if len(_commit_timestamps) >= _ANCESTRY_CACHE_LIMIT:
+      _commit_timestamps.clear()
+    _commit_timestamps[key] = value
+  return value
 
 
 def _last_fetch_timestamp(repo: Path) -> str | None:
@@ -6003,8 +6084,18 @@ def platform_status(
   self-hosted callers use ``origin/main``; managed deployments pass the exact
   GHCR release SHA so Settings never advertises a Git commit that has no
   deployable image. Conflict and rolled-back states take precedence over a bare
-  "available".
+  "available". Nothing here is remembered between reads except facts fixed by
+  exact commit ids (``_is_ancestor``, ``_commit_timestamp``); refs, flags and
+  the working tree are read afresh each time, so a restart or conflict is
+  never hidden.
   """
+  with _status_ref_reads():
+    return _read_platform_status(repo, target_sha=target_sha)
+
+
+def _read_platform_status(
+  repo: Path, *, target_sha: str | None,
+) -> PlatformStatus:
   local = _update_source_tip(repo)
   recovery_refs = (
     _git("for-each-ref", "--format=%(refname)", _SET_ASIDE_PREFIX, repo=repo).stdout.splitlines()

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, object_session
 from app import transcript_rows
 from app import activity, chat_archive, models, questions, schemas
 from app.broadcast import create_broadcast, get_broadcast, get_system_broadcast
+from app.chat_turn_tasks import spawn_chat_turn
 from app.chat_event_sink import active_sink_stream_snapshot
 from app.chat import (
   _future_auto_resuming_limit_park_for_chat,
@@ -28,6 +29,7 @@ from app.chat import (
   run_chat,
 )
 from app import chat_queue
+from app.settled import run_settled
 from app.chat_writer import (
   AnswerQuestion,
   AppendPending,
@@ -43,6 +45,7 @@ from app.chat_writer import (
   ensure_user_cid,
   get_writer,
   PressRestartRequest,
+  MuteOwnerRequests,
   RestartCardActionConflict,
   ResolvePlatformRestartCard,
   RestartCardStateChanged,
@@ -1057,8 +1060,10 @@ async def send_message(
     principal.scope == "owner" and is_owner_input_principal(principal)
     and body.continuation != "manual" and not body.force_steer
   )
-  was_archived = bool(
-    restore and get_active_chat_for_principal(db, chat_id, principal).archived_at
+  # Chat row reads run off the event loop: SQLite stores the transcript
+  # inline, so reading a row walks the chat's whole history.
+  was_archived = restore and await run_settled(
+    lambda: bool(get_active_chat_for_principal(db, chat_id, principal).archived_at),
   )
   if (
     owner_may_message_helper(principal) and body.continuation != "manual"
@@ -1111,7 +1116,7 @@ async def _send_message_impl(
       status_code=403,
       detail="Only the installation owner can continue past a resource floor.",
     )
-  chat = get_active_chat_for_principal(db, chat_id, principal)
+  chat = await run_settled(get_active_chat_for_principal, db, chat_id, principal)
   agent_exact_retry = False
   if is_card_answer and not is_owner_input_principal(principal):
     if not body.question_id:
@@ -2088,7 +2093,7 @@ async def _send_message_locked(
       new_msg, len(chat.pending_messages), chat.pending_revision,
     )
 
-  # From here until create_task, any exception must discard the
+  # From here until spawn_chat_turn, any exception must discard the
   # starting guard — otherwise the chat_id stays in the set forever and
   # the chat is stuck "starting" until process restart.  run_chat's
   # outer finally only fires after the task is scheduled.
@@ -2214,13 +2219,14 @@ async def _send_message_locked(
         "type": "chat_run_started",
         "chatId": chat_id,
       })
-      asyncio.create_task(
+      spawn_chat_turn(
         run_chat(
           msgs, chat_id=chat_id, session_id=session_id,
           provider_id=provider, run_gen=start_gen,
           attachments=body.attachments, timezone=body.timezone,
           viewport=body.viewport, run_token=run_token,
-        )
+        ),
+        chat_id=chat_id,
       )
     else:
       # A Stop raced during the StartTurn commit: it bumped the generation,
@@ -2415,6 +2421,46 @@ async def press_restart_request(
   }, background=background)
 
 
+@router.post(
+  "/{chat_id}/input-requests/mute",
+  dependencies=[Depends(reject_cross_site)],
+)
+async def mute_owner_requests(
+  body: schemas.OwnerRequestsMute,
+  chat_id: str,
+  principal: Principal = Depends(get_chat_view_principal),
+  db: Session = Depends(get_db),
+):
+  """Mute or unmute the open requests shown, by id and revision.
+
+  Only whether they need the owner changes (the drawer's marker, a waiting
+  status): they stay open and answerable as they are, and the agent is not
+  told. A request since closed or reworded is left as it is. Only the owner
+  mutes, never a shared browser guest: it is the owner's attention.
+  """
+  require_chat_embed_operation(principal, "chat:send")
+  if not is_owner_input_principal(principal) or principal.browser is not None:
+    raise HTTPException(403, detail="Only the owner can mute these questions.")
+  get_active_chat_for_principal(db, chat_id, principal)
+  try:
+    changed = await await_ack(get_writer().submit(MuteOwnerRequests(
+      chat_id=chat_id, muted=body.muted,
+      requests=tuple((item.request_id, item.revision) for item in body.requests),
+    )))
+  except Exception as exc:
+    log.exception("Mute failed chat_id=%s", chat_id)
+    raise HTTPException(status_code=503, detail="Möbius could not save that. Please try again.") from exc
+  if changed:
+    from app.chat import publish_owner_requests_changed
+    publish_owner_requests_changed(chat_id)
+  chat = db.get(models.Chat, chat_id)
+  return {
+    "requests": _owner_requests_now(db, chat_id),
+    "block_run_id": chat.owner_block_run_id,
+    "requests_version": chat.owner_requests_version,
+  }
+
+
 @router.delete(
   "/{chat_id}/pending/{cid}",
   status_code=200,
@@ -2554,7 +2600,7 @@ async def stream_chat(
   # Gate before touching the broadcast. Raises 404 (missing/deleted) or
   # 403 (app token, foreign chat) — matching send_message's surface.
   require_chat_embed_operation(principal, "chat:stream")
-  require_active_chat_access(db, chat_id, principal)
+  await run_settled(require_active_chat_access, db, chat_id, principal)
   embed_session_id = (
     principal.embed_session_id if principal.scope == "chat_embed" else None
   )

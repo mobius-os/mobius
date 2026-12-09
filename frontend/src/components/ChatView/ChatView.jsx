@@ -46,6 +46,7 @@ import {
 } from '../../hooks/queries.js'
 import useStreamConnection from './useStreamConnection.js'
 import useScrollMode from './useScrollMode.js'
+import { PIN_OFFSET } from './chatContract.js'
 import usePaginationLifecycle, {
   cancelOlderPageWork,
   olderPageIsCurrent,
@@ -122,6 +123,7 @@ import BrainUsageButton from './BrainUsageButton.jsx'
 import ConnectionStatus from './ConnectionStatus.jsx'
 import ProgressRail from './ProgressRail.jsx'
 import useFootReveal from './hooks/useFootReveal.js'
+import { attachShortChatSpring } from './shortChatSpring.js'
 import GoalPlanDetails from './GoalPlanDetails.jsx'
 import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
@@ -222,7 +224,7 @@ import {
 import { beginFinishedReplyHandoff, reconcileFinishedReplyHandoff } from './finishedReplyHandoff.js'
 import { assistantReplyGroups } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
-import { footerCopyParts, footerHasCopy, replyFooters } from './replyFooter.js'
+import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from './replyFooter.js'
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
 import { olderHistoryBatches } from './olderHistoryBatches.js'
 import {
@@ -274,7 +276,6 @@ import {
 import {
   clearFailedSendAttempt,
   coordinateFailedSendRecovery,
-  sendAttemptIsDurable,
   settleFailedSendConfirmation,
 } from './sendAttemptRecovery.js'
 import {
@@ -447,7 +448,6 @@ export default function ChatView({
   // True while this chat is filed under Archived; the notice offers Restore.
   archived = false,
   onRestoreArchived,
-  onVoiceListeningChange,
   showPicker = true,
   embedded = false,
   // An embedded chat whose session may not send (someone else's shared
@@ -2046,6 +2046,7 @@ export default function ChatView({
     latestItemsRef,
     streamAssistantMessageId,
     latestAssistantMessageIdRef,
+    streamTurnOwnerRef,
     isStreaming,
     isStreamingRef,
     connectionError,
@@ -2055,10 +2056,14 @@ export default function ChatView({
     retry,
     disconnect,
     clearStreamItems,
+    retireStoppedStreamSnapshot,
+    retireStaleStreamFrame,
     patchQuestionAnswers,
     attachStartedTurn,
     lastReadAtRef: streamLastReadAtRef,
   } = useStreamConnection(chatId, {
+    // A hidden retained owner keeps its stream state but no transport.
+    transportActive: !hidden,
     onOwnerSendAccepted: () => { void modelQueries.prefs.invalidate(queryClient) },
     onCatchUpSettled: acceptInitialStreamCatchUp,
     onConnectionLost: () => {
@@ -2528,12 +2533,6 @@ export default function ChatView({
     onTranscript: handleComposerInputChange,
     inputRef,
   })
-  // Report only WHETHER dictation is live (the shell tracks a single boolean,
-  // not which chat) — this ChatView is single-mount, so it is the sole source.
-  useEffect(() => {
-    onVoiceListeningChange?.(listening)
-    return () => { onVoiceListeningChange?.(false) }
-  }, [listening, onVoiceListeningChange])
 
   // Ref mirror of stopVoice (peer of onMessageStartRef /
   // onFirstMessageRef above). useVoiceInput may not memoize its
@@ -4520,6 +4519,17 @@ export default function ChatView({
     if (focus) inputRef.current?.focus()
   }, [appendToComposer, restoreFiles])
 
+  // Mute or unmute the open requests at the revisions shown. Only whether
+  // they need the owner changes (the drawer's marker follows the server's
+  // owner-input event); the block itself is the same.
+  const muteOwnerRequests = useCallback(async ({ muted, requests }) => {
+    const data = await jsonOrThrow(await api.chats.ownerMute(chatId, {
+      muted, requests: requests.map(request => ({ request_id: request.id, revision: request.revision })),
+    }), 'Mute failed')
+    if (!chatIdStaleRef.current) applyOwnerProjection(data)
+    return data
+  }, [chatId, applyOwnerProjection])
+
   // Restart now on one restart request. Sent once: after a failure the chat
   // is read once and the block says whether the press was recorded, is still
   // offered, or is no longer offered; it is never resent by itself.
@@ -4983,6 +4993,7 @@ export default function ChatView({
     // time; the guard clears in the finally.
     if (handlingStopRef.current) return
     handlingStopRef.current = true
+    const stoppedTurnOwner = streamTurnOwnerRef.current
     try {
       // Discard any refetch begun before Stop: it could land after the
       // partial is promoted below and overwrite it with older server state.
@@ -5074,6 +5085,7 @@ export default function ChatView({
       promoteStreamToMessages()
       setSending(false)
       setServerRunningLocalState(false)
+      retireStoppedStreamSnapshot(stoppedTurnOwner)
       // Stop has now been confirmed idle by server truth. Retire the durable
       // question barrier in both mounted state and the warm activation cache;
       // failed/timed-out Stop paths return above and intentionally retain it.
@@ -5719,6 +5731,10 @@ export default function ChatView({
   // the loaded page changes re-checks both.
   useFootReveal(scrollRef, footRef, footHandoffsRef, !showEmpty && !showLoadError)
   const hasTranscript = !showEmpty && !showLoadError
+  useEffect(() => {
+    if (embedded || hidden || !hasTranscript || !transcriptPaintable || !scrollRef.current) return
+    return attachShortChatSpring(scrollRef.current)
+  }, [chatId, embedded, hidden, hasTranscript, transcriptPaintable])
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!el) {
@@ -5845,7 +5861,9 @@ export default function ChatView({
   // prefix lacks the durable question, retire that regenerable prefix before
   // Stop or promotion can mutate history from data we already proved stale.
   // Live sockets keep their buffer because same-turn answer continuation
-  // still promotes from it.
+  // still promotes from it. The proof covers only this owner's frame, so a
+  // newly painted twin retires it locally and keeps the newer shared frame
+  // its predecessor handed off.
   const retireRestoredQuestionSnapshot = shouldRetireRestoredQuestionSnapshot({
     isStreaming,
     messages,
@@ -5853,8 +5871,8 @@ export default function ChatView({
     pendingQuestionId: liveQuestionId,
   })
   useLayoutEffect(() => {
-    if (retireRestoredQuestionSnapshot) clearStreamItems()
-  }, [clearStreamItems, retireRestoredQuestionSnapshot])
+    if (retireRestoredQuestionSnapshot) retireStaleStreamFrame()
+  }, [retireRestoredQuestionSnapshot, retireStaleStreamFrame])
 
   // ── Sticky "needs your answer" affordance ──────────────────────────
   // A pending AskUserQuestion freezes the turn until the user answers,
@@ -6045,12 +6063,14 @@ export default function ChatView({
   )
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
   const [ownerRequestEl, ownerRequestRef] = useNudgeTargetRef()
+  // Muted questions are still open but no longer ask for the owner's attention.
+  const ownerRequestsNeedOwner = ownerRequests.some(request => !request?.muted) && !ownerRequestsHidden
   const ownerRequestOffscreen = useOffscreenNudge(
-    scrollRef, ownerRequests.length > 0 && !ownerRequestsHidden, ownerRequestEl,
+    scrollRef, ownerRequestsNeedOwner, ownerRequestEl,
   )
   // Never introduce a new visual cue during the protected Submit→first-text
   // interval; the existing floating lane remains geometry-neutral at rest.
-  const ownerRequestNudgeShown = ownerRequests.length > 0 && !ownerRequestsHidden
+  const ownerRequestNudgeShown = ownerRequestsNeedOwner
     && !turnActive && ownerRequestOffscreen
   // An app block the owner still has to act on (a prepared change waiting to
   // be sent, say) gets the same cue once it has scrolled away. A running turn
@@ -6382,8 +6402,9 @@ export default function ChatView({
   // One footer per complete answer. Only the current answer follows the live
   // surface: it keeps its line, without controls, while the same answer
   // continues (a question answered inside its row), and leaves it to the new
-  // reply when another turn starts. An answer a still-running run wrote
-  // (before a visible steer) stays working until that run settles.
+  // reply when another turn starts. A visible owner message settles the
+  // answer before it even while the run that wrote it continues; Branch on
+  // such an answer waits for its footer's `branchReady`.
   const footerLiveIndex = showActiveAssistantSurface
     ? (activeMirrorMsgIdx >= 0 ? activeMirrorMsgIdx : messages.length) : -1
   const runningRoot = turnActive
@@ -6548,12 +6569,13 @@ export default function ChatView({
       liveQuestionId={answerableQuestionId}
       pendingQuestionRef={pendingQuestionRef}
       resumeCardRef={resumeCardRef}
-      isStreaming={continuingRun || (active && activeAssistantIsStreaming)}
+      isStreaming={groupFooter?.state !== 'settled' && (continuingRun || (active && activeAssistantIsStreaming))}
       isLastMsg={last}
       previousMsg={last ? previousVisibleMessage(peerTimeline.messages, tail.index) : null}
       // Each complete answer keeps its own footer; only one the running turn
       // is still writing, or briefly the one it is leaving, has no controls.
       footer={groupFooter?.state ?? null}
+      copyPending={footerCopyPending(groupFooter, stretchStartRows)}
       copy={footerHasCopy(groupFooter, {
         startRows: stretchStartRows, messages: peerTimeline.messages, liveQuestionId: answerableQuestionId,
       })
@@ -6566,7 +6588,7 @@ export default function ChatView({
       // move the transcript; they are usable again once it settles.
       stretchSourceRows={groupFooter?.sourceRows ?? null}
       // A chat an app owns stays with that app: no Branch.
-      onBranch={onBranchChat && chatInfo?.created_by_app_id == null ? branchFromReply : undefined}
+      onBranch={groupFooter?.branchReady && onBranchChat && chatInfo?.created_by_app_id == null ? branchFromReply : undefined}
       suppressedQuestionKeys={showActiveAssistantSurface ? streamItemQuestionKeys : null}
       sealedSteerAssistant={active ? sealedSteerAssistant : sealedAssistantBeforeSteer(messages, group.start)}
     />
@@ -6599,6 +6621,7 @@ export default function ChatView({
       phase={ownerBlockPhase}
       onSubmitAnswers={submitOwnerAnswers}
       onPressRestart={pressOwnerRestart}
+      onMute={muteOwnerRequests}
       onInternalNav={internalNav}
       onEngagedChange={engaged => handleOwnerBlockEngaged('panel', engaged)}
       onSubmitAccepted={handleOwnerBlockSubmitted}
@@ -6869,8 +6892,11 @@ export default function ChatView({
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <ChatSurfaceHiddenContext.Provider value={hidden}>
         <PeerTimelineContext.Provider value={peerTimeline}>
-        <ul className="chat__list" style={{ minHeight: ownerFloorHeld && !ownerSubmitFootprint && ownerHandoffListHeight?.chatId === chatId
-          ? ownerHandoffListHeight.height : 0 }}>
+        <ul className="chat__list" style={{
+          minHeight: ownerFloorHeld && !ownerSubmitFootprint && ownerHandoffListHeight?.chatId === chatId
+            ? ownerHandoffListHeight.height : 0,
+          '--chat-list-top-inset': `${PIN_OFFSET}px`,
+        }}>
           {/* One keyed list, so the block of open requests keeps its state
               when it moves from its place in the conversation to the end. */}
           {[

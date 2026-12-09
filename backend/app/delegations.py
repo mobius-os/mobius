@@ -2878,37 +2878,6 @@ def background_helper_chat_ids(db: Session, parent_chat_ids) -> set[str]:
   }
 
 
-# A helper whose task is unfinished stays addressable between its turns: its
-# run may be parked, resuming, or not yet started, and no process may be alive.
-UNFINISHED_HELPER_RUN_STATUSES = (*models.NONTERMINAL_RUN_STATUSES, "parked_notified")
-
-
-def has_unfinished_helper(db: Session, parent_chat_id: str) -> bool:
-  """Whether ``parent_chat_id`` has a helper whose delegated task is unfinished.
-
-  Unlike runner liveness, this survives restarts and gaps between the helper's
-  turns, so a resumed parent keeps the peer tools it needs to steer it.
-  """
-  return db.query(
-    db.query(models.Delegation)
-    .outerjoin(models.ChatRun, models.ChatRun.id == _latest_child_run_id())
-    .filter(
-      models.Delegation.parent_chat_id == parent_chat_id,
-      models.Delegation.source_work_id.is_(None),
-      models.Delegation.cancelled_at.is_(None),
-      models.Delegation.interrupted_at.is_(None),
-      or_(
-        models.ChatRun.status.in_(UNFINISHED_HELPER_RUN_STATUSES),
-        and_(
-          models.ChatRun.id.is_(None),
-          models.Delegation.startup_prompt.is_not(None),
-        ),
-      ),
-    )
-    .exists()
-  ).scalar()
-
-
 def serialize_background_helpers(
   db: Session, parent_chat_id: str, *, goal: dict | None = None,
 ) -> dict:

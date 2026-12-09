@@ -178,7 +178,7 @@ def test_caller_identity_is_honoured_only_inside_a_helper_host(monkeypatch, tmp_
   control = _control(monkeypatch, CHAT_ID="host-chat", AGENT_TOKEN="host-token")
   seen = []
   monkeypatch.setitem(control._TOOL_HANDLERS, control.LIST_AGENTS_TOOL,
-                      lambda args: seen.append(control.os.environ["CHAT_ID"]) or {})
+                      lambda args: seen.append(control._run_environ()["CHAT_ID"]) or {})
 
   control._call_tool({"name": control.LIST_AGENTS_TOOL,
                       "arguments": {control.CALLER_ENV_ARGUMENT: str(env_file)}})
@@ -187,7 +187,9 @@ def test_caller_identity_is_honoured_only_inside_a_helper_host(monkeypatch, tmp_
                       "arguments": {control.CALLER_ENV_ARGUMENT: str(env_file)}})
 
   assert seen == ["host-chat", "helper-chat"]
-  assert control.os.environ["CHAT_ID"] == "host-chat"  # restored after the call
+  # Bound to the one call, never written into the shared host's environment.
+  assert control._run_environ()["CHAT_ID"] == "host-chat"
+  assert control.os.environ["CHAT_ID"] == "host-chat"
 
 
 def test_codex_host_tool_server_adopts_its_turn_identity_file(monkeypatch, tmp_path):
@@ -852,48 +854,3 @@ def test_helper_and_peer_tool_descriptions_name_peer_chat_id(monkeypatch):
   }
   for name in ("spawn_agent", "list_agents", "message_agent", "send_agent_message"):
     assert "peer_chat_id" in descriptions[name], name
-
-
-@pytest.mark.parametrize(("child_status", "unfinished"), [
-  ("running", True), ("parked", True), ("resume_pending", True),
-  ("parked_notified", True), ("completed", False), ("failed", False),
-  ("stopped", False),
-])
-def test_unfinished_helper_links_its_parent_between_turns(
-  db, child_status, unfinished,
-):
-  parent_id, _child, _delegation = _seed_delegation(
-    db, suffix=f"durable-{child_status}", child_status=child_status,
-  )
-  assert delegations_mod.has_unfinished_helper(db, parent_id) is unfinished
-
-
-def test_cancelled_or_unrelated_helpers_do_not_link_a_parent(db):
-  parent_id, _child, _delegation = _seed_delegation(
-    db, suffix="durable-cancelled", child_status="parked", cancelled=True,
-  )
-  assert not delegations_mod.has_unfinished_helper(db, parent_id)
-  _other, _child, _delegation = _seed_delegation(
-    db, suffix="durable-other", child_status="parked",
-  )
-  assert not delegations_mod.has_unfinished_helper(db, parent_id)
-
-
-def test_resumed_parent_keeps_peer_tools_for_a_parked_helper_with_no_live_peer(db):
-  # Before, a top-level chat lost list_agent_peers/send_agent_message once its
-  # helper parked: no peer was alive and the new turn's scope had no roster.
-  parent_id, _child, _delegation = _seed_delegation(
-    db, suffix="durable-resume", child_status="parked",
-  )
-  reads = chat_mod._read_turn_context(parent_id, "later-parent-run", frozenset())
-  assert reads.durable_peer_link is True
-  assert chat_mod._should_enable_coordination_tools(
-    chat_id=parent_id, delegated=False, project_id=None,
-    coordination_context="", alive_chat_ids=set(),
-    durable_peer_link=reads.durable_peer_link,
-  )
-  assert not chat_mod._should_enable_coordination_tools(
-    chat_id=parent_id, delegated=False, project_id=None,
-    coordination_context="", alive_chat_ids={parent_id},
-    durable_peer_link=False,
-  )

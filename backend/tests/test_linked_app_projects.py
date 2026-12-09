@@ -142,6 +142,21 @@ def test_theme_source_preserves_raw_text_and_distinguishes_empty_missing_and_def
   }
 
 
+def test_theme_source_shows_a_non_utf8_theme_css_instead_of_failing(client, auth, linked):
+  _, project, _ = linked
+  theme_path = Path(os.environ['DATA_DIR']) / 'shared' / 'theme.css'
+  theme_path.parent.mkdir(parents=True, exist_ok=True)
+  theme_path.write_bytes(b'/* \xa9 */ :root { --bg: #123456; }')
+  try:
+    response = client.get(f"/api/projects/{project['id']}/theme/source", headers=auth)
+    assert response.status_code == 200
+    assert response.json()['files'][0] == {
+      'name': 'theme.css', 'content': '/* \ufffd */ :root { --bg: #123456; }',
+    }
+  finally:
+    theme_path.unlink()
+
+
 def test_theme_source_is_read_only_and_confined_to_active_viewers(client, auth, linked):
   _, project, _ = linked
   _, secret = _invite(client, auth, project['id'], role='viewer')
