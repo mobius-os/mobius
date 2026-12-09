@@ -31,6 +31,7 @@ def client_is_idle(client: Any) -> bool:
       process is not None and process.returncode is None
       and query is not None and not query._closed
       and read_task is not None and not read_task.done()
+      and receive is not None
       and receive.statistics().current_buffer_used == 0
     )
   except Exception:
