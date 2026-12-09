@@ -1,4 +1,8 @@
-import { fetchFreshShellList, letSystemStreamOwnListRefresh } from './shellListReconciliation.js'
+import {
+  chatIdsToReconcileAfterReconnect,
+  fetchFreshShellList,
+  letSystemStreamOwnListRefresh,
+} from './shellListReconciliation.js'
 import { invalidateEventFedCachesAfterReconnect } from './eventFedCaches.js'
 import { ownerStore, sessionStore } from '../../lib/workspaceStorage.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
@@ -138,6 +142,7 @@ import {
   reusableProjectEmptyChat,
   shouldRetryNewChatAllocation,
   stageVerifiedNewChatHandoff,
+  startingChatReusesBlank,
   writeNewChatIntent,
 } from './newChatPolicy.js'
 import { saveDrawerRename } from '../Drawer/drawerRename.js'
@@ -204,6 +209,7 @@ import LazySurface, { SurfaceLoading, createLaunchCoverHold } from '../ErrorBoun
 import {
   deriveContentVisibility, deriveModeSnapshotPlan,
   MODE_MOTION, EMPTY_SINGLE_SURFACE_KEY, panesShareScreen, screenShareRect,
+  withProjectChatsOnScreen,
 } from './workspaceView.js'
 import NewChatLanding from './NewChatLanding.jsx'
 import {
@@ -606,8 +612,25 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   )
   const {
     multiPane, single, focusedActiveKey, fullBleedKey,
-    visibleAppIds, visibleChatIds,
+    visibleAppIds, visibleChatIds: layoutVisibleChatIds,
   } = contentVisibility
+  // projectId -> the chat that project shows in front while it is visible.
+  const [projectChatsOnScreen, setProjectChatsOnScreen] = useState(() => new Map())
+  const reportProjectChatOnScreen = useCallback((projectId, chatId) => {
+    const key = String(projectId)
+    setProjectChatsOnScreen(current => {
+      if ((current.get(key) ?? null) === (chatId ?? null)) return current
+      const next = new Map(current)
+      if (chatId == null) next.delete(key)
+      else next.set(key, String(chatId))
+      return next
+    })
+  }, [])
+  // Every chat on screen, a project's chat tab included.
+  const visibleChatIds = useMemo(
+    () => withProjectChatsOnScreen(layoutVisibleChatIds, projectChatsOnScreen.values()),
+    [layoutVisibleChatIds, projectChatsOnScreen],
+  )
   // Cached app frames stay mounted, and browsers keep keyboard focus in an
   // outgoing iframe even after its shell wrapper becomes hidden. Release only
   // that stale cross-document focus owner; visible companion panes and ordinary
@@ -1778,9 +1801,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     })
   }
 
-  function openProjectChat(project, rawChat) {
+  // Make a chat one of its project's own: label it for the project, and close
+  // any shell tab still showing it so the chat has exactly one mounted view.
+  // Returns the chat id, or null for no chat.
+  function adoptProjectChat(project, rawChat) {
     const rawChatId = typeof rawChat === 'object' ? rawChat?.id : rawChat
-    if (!project?.id || !rawChatId) return
+    if (!project?.id || !rawChatId) return null
     const chatId = String(rawChatId)
     setProjectChatMeta(current => ({
       ...current,
@@ -1791,14 +1817,18 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       },
     }))
     knownExistingOffListChatIdsRef.current.add(chatId)
-    // A project chat lives inside its project: it opens as one of the
-    // project's own tabs. Close any shell tab still showing it so the chat has
-    // exactly one mounted view, bring the project to the front, then ask it to
-    // show the chat.
     const chatKey = tabModel.tabKey(tabModel.makeTab('chat', chatId))
     if (paneModel.paneOf(workspaceStateRef.current.ws, chatKey)) {
       dispatchWorkspace({ type: 'CLOSE_TAB', tabKey: chatKey })
     }
+    return chatId
+  }
+
+  // A project chat lives inside its project: it opens as one of the project's
+  // own tabs. Bring the project to the front, then ask it to show the chat.
+  function openProjectChat(project, rawChat) {
+    const chatId = adoptProjectChat(project, rawChat)
+    if (!chatId) return
     openProject(project)
     setProjectTabRequest({ projectId: String(project.id), tab: `chat:${chatId}`, key: Date.now() })
   }
@@ -1838,18 +1868,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     title = 'New chat', prompt = null, autoSend = false, settings = null,
   } = {}) {
     if (!project?.id) return null
-    const response = await api.projects.createChat(project.id, {
-      title,
-      recovery_request_id: crypto.randomUUID(),
-    })
-    const created = await jsonOrThrow(response, 'Project chat creation failed:')
-    // The copy lands before the chat opens, so an auto-sent first message
-    // already runs on the copied model, and every cache below holds the chat
-    // as the copy saved it rather than the pre-copy creation record.
-    const copy = await copyChatSettings(created.id, settings)
-    const chat = withCopiedSettings(created, copy.saved)
-    const sendsPrompt = !!prompt && autoSend && copy.ok
-    publishProjectChat(project, chat)
+    const { chat, settingsCopied } = await createPublishedProjectChat(project, { title, settings })
+    const sendsPrompt = !!prompt && autoSend && settingsCopied
     // A staged auto-send is read by the chat as it opens, so stage it first.
     if (sendsPrompt) stageComposerHandoff(chat.id, prompt, { autoSend: true })
     openProjectChat(project, chat)
@@ -1860,13 +1880,28 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     return chat
   }
 
-  // A project page's New chat reopens that project's untouched chat rather
-  // than piling up another blank, unless the owner kept that blank by pinning
-  // or renaming it. The project list, with the shell's live facts overlaid as
-  // the page shows them, only nominates it: a fresh detail read must prove it
-  // is still empty and still not kept, since another browser may have started
-  // using it.
-  async function newProjectChat(project) {
+  // Create a project chat and publish it to the project's caches, without
+  // opening it. The settings copy lands first, so an auto-sent first message
+  // already runs on the copied model, and every cache holds the chat as the
+  // copy saved it rather than the pre-copy creation record.
+  async function createPublishedProjectChat(project, { title = 'New chat', settings = null } = {}) {
+    const response = await api.projects.createChat(project.id, {
+      title,
+      recovery_request_id: crypto.randomUUID(),
+    })
+    const created = await jsonOrThrow(response, 'Project chat creation failed:')
+    const copy = await copyChatSettings(created.id, settings)
+    const chat = withCopiedSettings(created, copy.saved)
+    publishProjectChat(project, chat)
+    return { chat, settingsCopied: copy.ok }
+  }
+
+  // The project's untouched blank chat, with the fresh detail read's verdict
+  // on whether it is still untouched and not kept, or null when the project
+  // has no candidate. The project list, with the shell's live facts overlaid
+  // as the page shows them, only nominates it, since another browser may have
+  // started using it.
+  async function projectBlankChatCandidate(project) {
     const projectRows = queryClient.getQueryData(projectQueries.keys.chats(project.id)) ?? project.chats
     const candidate = reusableProjectEmptyChat(
       (projectRows || []).map(row => liveProjectChat(row, chatById.get(String(row?.id)))),
@@ -1876,25 +1911,47 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         pinnedChatIds,
       },
     )
-    if (candidate && online) {
-      let verdict = 'uncertain'
-      try {
-        const res = await apiFetch(
-          `/chats/${encodeURIComponent(candidate.id)}?limit=1`,
-          { timeoutMs: 5000 },
-        )
-        verdict = reusableProjectChatDetailVerdict({
-          ok: res.ok,
-          status: res.status,
-          detail: res.ok ? await res.json() : null,
-        })
-      } catch {}
-      if (verdict === 'empty') {
-        openProjectChat(project, candidate)
-        return candidate
-      }
+    if (!candidate) return null
+    if (!online) return { chat: candidate, verdict: 'uncertain' }
+    let verdict = 'uncertain'
+    try {
+      const res = await apiFetch(
+        `/chats/${encodeURIComponent(candidate.id)}?limit=1`,
+        { timeoutMs: 5000 },
+      )
+      verdict = reusableProjectChatDetailVerdict({
+        ok: res.ok,
+        status: res.status,
+        detail: res.ok ? await res.json() : null,
+      })
+    } catch {}
+    return { chat: candidate, verdict }
+  }
+
+  // A project page's New chat reopens that project's untouched chat rather
+  // than piling up another blank, unless the owner kept that blank by pinning
+  // or renaming it. Only a verdict proving it is still empty reuses it.
+  async function newProjectChat(project) {
+    const blank = await projectBlankChatCandidate(project)
+    if (blank?.verdict === 'empty') {
+      openProjectChat(project, blank.chat)
+      return blank.chat
     }
     return createProjectChat(project)
+  }
+
+  // The chat a project opens on when it comes to the front with no tabs (after
+  // a reload, or opened from the list). It is not New chat: it reuses the
+  // project's blank unless the detail read proves it is no longer one, so an
+  // unanswered read never mints another blank on each restore. The project
+  // shows the chat as its own tab, so nothing here navigates or moves focus.
+  async function projectStartingChat(project) {
+    const blank = await projectBlankChatCandidate(project)
+    const chat = blank && startingChatReusesBlank(blank.verdict)
+      ? blank.chat
+      : (await createPublishedProjectChat(project)).chat
+    adoptProjectChat(project, chat)
+    return chat
   }
 
   // `/new` and `/clear` (newChatCommand.js): the dependencies its two steps
@@ -3752,19 +3809,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       refreshedChats,
       visibleChatIdsRef.current,
     )
-    for (const chat of refreshedChats) {
-      const chatId = String(chat.id)
-      // The mounted stream owns a local start until it reaches a boundary.
-      // Re-reading its detail here would let the same temporarily-idle row
-      // retire an unacknowledged send through a second reconciliation path.
-      if (reconciledLocalIds.has(chatId)) continue
-      if (
-        chat.running
-        || visibleChatIdsRef.current.has(chatId)
-      ) {
-        markChatRunReconcile(chatId)
-      }
-    }
+    for (const chatId of chatIdsToReconcileAfterReconnect(refreshedChats, {
+      onScreenChatIds: visibleChatIdsRef.current,
+      locallyOwnedChatIds: reconciledLocalIds,
+    })) markChatRunReconcile(chatId)
   }, [
     fetchFreshChats,
     markChatRunReconcile,
@@ -5738,6 +5786,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onCreateChat={options => (options
                       ? createProjectChat(project, options)
                       : newProjectChat(project))}
+                    onStartChat={() => projectStartingChat(project)}
+                    onChatOnScreenChange={chatId => reportProjectChatOnScreen(project.id, chatId)}
                     pinnedChatIds={pinnedChatIds}
                     ownerInputChatIds={ownerInputChatIds}
                     chatActions={projectChatActions(project)}
@@ -5748,6 +5798,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     })}
                     requestedTab={String(projectTabRequest?.projectId) === String(project.id) ? projectTabRequest : null}
                     visible={visible}
+                    inFront={covering}
                     onBack={backToProjects}
                     entryFile={projectEntryFile?.projectId === String(project.id) ? projectEntryFile : null}
                     onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === String(project.id) ? null : current))}
