@@ -818,9 +818,9 @@ test('shell reconciles both durable drawer lists whenever the system stream reco
     'fresh reconnect truth retires a local active-work marker whose finish event was missed')
   assert.match(chatLifecycleSource, /withoutSettledLocalChatRuns\(localIds, rows,[\s\S]*?acknowledgedIds: acknowledgedLocalChatRunIdsRef\.current[\s\S]*?protectedIds/,
     'only acknowledged, non-visible local activity can retire from compact truth')
-  assert.match(shellSource, /if \(reconciledLocalIds\.has\(chatId\)\) continue/,
-    'a mounted local start remains authoritative over a temporarily idle row')
-  assert.match(shellSource, /reconcileSystemStateOnOpen[\s\S]*chat\.running[\s\S]*visibleChatIdsRef\.current[\s\S]*markChatRunReconcile\(chatId\)/,
+  // chatIdsToReconcileAfterReconnect (shellReconnectContract.test.js) skips a
+  // mounted local start and keeps running and on-screen chats.
+  assert.match(shellSource, /reconcileSystemStateOnOpen[\s\S]*chatIdsToReconcileAfterReconnect\(refreshedChats, \{\s*onScreenChatIds: visibleChatIdsRef\.current,\s*locallyOwnedChatIds: reconciledLocalIds,\s*\}\)\) markChatRunReconcile\(chatId\)/,
     'open chats and durable running chats reconcile even when run events were missed')
   assert.match(shellSource, /useSystemEventStream\(handleSystemEvent, \{\s*onOpen: reconcileSystemStateOnOpen[,\s]/)
 })
@@ -829,8 +829,8 @@ test('a project in front covers the Möbius strips and hosts its own chats as it
   const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
   const shellCss = readFileSync(new URL('../Shell.css', import.meta.url), 'utf8')
   // A project chat opens inside its project, never as a companion pane.
-  const openChat = shellSource.slice(shellSource.indexOf('function openProjectChat('), shellSource.indexOf('function backToProjects('))
-  assert.match(openChat, /dispatchWorkspace\(\{ type: 'CLOSE_TAB', tabKey: chatKey \}\)[^]*openProject\(project\)[^]*setProjectTabRequest\(\{ projectId: String\(project\.id\), tab: `chat:\$\{chatId\}`/)
+  const openChat = shellSource.slice(shellSource.indexOf('function adoptProjectChat('), shellSource.indexOf('function backToProjects('))
+  assert.match(openChat, /dispatchWorkspace\(\{ type: 'CLOSE_TAB', tabKey: chatKey \}\)[^]*const chatId = adoptProjectChat\(project, rawChat\)[^]*openProject\(project\)[^]*setProjectTabRequest\(\{ projectId: String\(project\.id\), tab: `chat:\$\{chatId\}`/)
   assert.doesNotMatch(openChat, /splitPaneWithTab|navTo\('chat'/)
   // An App's source workspace has no project sidebar, so it never covers.
   assert.match(shellSource, /const projectOpen = activeView === 'project' && !parseAppSourceProjectId\(activeProjectId\)/)
@@ -875,4 +875,35 @@ test("leaving a project with Back keeps the owner's saved sidebar preference", (
   const back = shellSource.slice(start, shellSource.indexOf('\n  }\n', start))
   assert.match(back, /navTo\('projects'\)/)
   assert.doesNotMatch(back, /setDesktopSidebarOpen/)
+})
+
+test("a project's chat in front counts as on screen for the shell's visible-chat duties", () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
+  // One visible set feeds reconnect catch-up, the attention dot and failure
+  // acknowledgement; it folds in each visible project's front chat.
+  assert.match(shellSource, /visibleChatIds: layoutVisibleChatIds,/)
+  assert.match(shellSource, /const visibleChatIds = useMemo\(\s*\(\) => withProjectChatsOnScreen\(layoutVisibleChatIds, projectChatsOnScreen\.values\(\)\)/)
+  assert.match(shellSource, /onChatOnScreenChange=\{chatId => reportProjectChatOnScreen\(project\.id, chatId\)\}/)
+  // The project reports its front chat under the same condition the shell
+  // uses for that chat's `active`: the project visible and the tab in front.
+  assert.match(shellSource, /renderChat=\{\(chatId, \{ active \}\) => renderProjectChat\(chatId, \{\s*active: active && visible,/)
+  assert.match(workspaceSource, /const chatOnScreen = visible && activeTab\.startsWith\('chat:'\) \? activeTab\.slice\(5\) : null/)
+  assert.match(workspaceSource, /onChatOnScreenChange\?\.\(chatOnScreen\)\s*return \(\) => onChatOnScreenChange\?\.\(null\)/)
+})
+
+test('only the focused project opens on a chat, and it does so without taking focus', () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
+  // A project merely visible beside a focused pane (a restored split) waits.
+  assert.match(shellSource, /inFront=\{covering\}/)
+  assert.match(workspaceSource, /if \(!inFront \|\| openedOnChatRef\.current \|\| tabs\.length/)
+  assert.match(workspaceSource, /const chat = await onStartChat\?\.\(\)[^]*?openTab\(`chat:\$\{chat\.id\}`\)/)
+  // The starting chat opens as the project's own tab: no navigation, no focus.
+  assert.match(shellSource, /onStartChat=\{\(\) => projectStartingChat\(project\)\}/)
+  const start = shellSource.indexOf('async function projectStartingChat(')
+  const starting = shellSource.slice(start, shellSource.indexOf('\n  }\n', start))
+  assert.match(starting, /startingChatReusesBlank\(blank\.verdict\)/)
+  assert.match(starting, /adoptProjectChat\(project, chat\)/)
+  assert.doesNotMatch(starting, /openProject|openProjectChat|navTo|setProjectTabRequest|dispatchWorkspace/)
 })
