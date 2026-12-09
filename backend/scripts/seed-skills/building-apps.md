@@ -1792,6 +1792,13 @@ window.parent.postMessage({ type: 'moebius:open-existing-chat', requestId, chatI
 // now, or the chat holds a failed message the owner must resolve first)
 ```
 
+For a chat the owner usually reads rather than continues, such as an update
+resolver your app started, add `preview: true` (without `draft` or
+`view`). The shell then shows a read-only preview inside your app's pane,
+docked beside the app when it is wide or as a sheet when it is narrow, with
+Open chat as the way into the full conversation. Hosts without previews ignore
+the option and open the full chat.
+
 The opaque app document cannot name the shell as a target origin, so raw
 app-to-shell messages use `'*'`. For reply protocols, require
 `event.source === window.parent` plus the exact request/correlation id. These

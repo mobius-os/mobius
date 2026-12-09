@@ -789,6 +789,18 @@
   container: settings / inline-size;
 }
 
+:is(.shell__settings-view, .shell__app-view):has(> .integrated-chat-layer--dock) {
+  --integrated-chat-dock-width: min(50%, 760px);
+}
+.shell__settings-view:has(> .integrated-chat-layer--dock) > .settings {
+  margin-right: var(--integrated-chat-dock-width);
+}
+/* An app pane docks the preview beside its frame, so the app stays usable and
+   simply reflows narrower. */
+.shell__app-view:has(> .integrated-chat-layer--dock) > .canvas-wrap {
+  width: calc(100% - var(--integrated-chat-dock-width));
+}
+
 .shell__apps-view {
   background: var(--bg);
   container: apps-directory / inline-size;

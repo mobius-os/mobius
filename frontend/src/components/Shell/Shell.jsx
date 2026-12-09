@@ -241,6 +241,7 @@ import { KEYS_QUERY, useKeys } from '../SettingsView/keysQueries.js'
 import { appsWaitingForKeys } from '../../lib/keyRequestPlaces.js'
 import { hostEdgeSwipeBack } from '../../utils/installPlatform.js'
 import { DESKTOP_DENSITY_CLASS } from '../../lib/desktopDensity.js'
+import AppChatPreview, { useAppChatPreviews } from './AppChatPreview.jsx'
 
 const EMPTY_LIST = Object.freeze([])
 // Reconnect list reads order durable state ahead of buffered system events, so
@@ -864,6 +865,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Settings; this token lets that live instance re-read authoritative status
   // even when a multi-pane workspace deliberately defers the full-page reload.
   const [settingsRefreshToken, setSettingsRefreshToken] = useState(0)
+  const settingsPaneRef = useRef(null)
   const notifyShell = useCallback((message, options) => {
     notificationCenterActionsRef.current?.addNotice(message, options)
   }, [])
@@ -1426,6 +1428,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   useEffect(() => { visibleChatIdsRef.current = visibleChatIds }, [visibleChatIds])
   const visibleAppIdsRef = useRef(visibleAppIds)
   useEffect(() => { visibleAppIdsRef.current = visibleAppIds }, [visibleAppIds])
+  const appChatPreviews = useAppChatPreviews(visibleAppIds)
+  const { show: showAppChatPreview } = appChatPreviews
   // Retained chat surfaces for BOTH layout worlds. A chat selected in Standard's
   // slot and a Builder pane has two physical layout owners: Standard remains
   // full-bleed and Builder remains pane-sized, so neither world's ResizeObserver /
@@ -3155,6 +3159,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         })
         return
       }
+      if (request.type === 'moebius:open-chat' && request.preview) {
+        // Read-only, inside the requesting app's own pane; the panel's Open
+        // chat link is the way into the full conversation.
+        if (!request.requireExisting) return void showAppChatPreview(appId, request.chatId)
+        // An app hidden while the chat's existence was checked shows nothing,
+        // so it must not hear that the chat opened.
+        let shown = false
+        const result = await openExistingChat(request, () => { shown = showAppChatPreview(appId, request.chatId) })
+        return result.outcome === 'opened' && !shown ? { outcome: 'unavailable' } : result
+      }
       if (request.type === 'moebius:open-chat') {
         const open = draft => {
           if (request.view === 'changes') requestChatChanges(request.chatId)
@@ -3189,7 +3203,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
       openSettingsSection(requestedSettingsSection(request.section))
     })()
-  }, [openAppWithIntent, openSettingsSection, queryClient, refreshChats, requestComposer])
+  }, [openAppWithIntent, openSettingsSection, queryClient, refreshChats, requestComposer, showAppChatPreview])
+
+  const openChatFromAppPreview = useCallback(chatId => {
+    navToRef.current('chat', { chatId })
+    refreshChats()
+  }, [refreshChats])
 
   // Restore the active chat after Shell mount. Two cache layers can
   // satisfy this effect: (1) the persisted TanStack cache hydrated
@@ -5329,9 +5348,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             ...modeViewTransitionStyle('pane', paned.paneId, tabKey),
           } : null
           const app = apps.find(a => String(a.id) === String(id))
+          const previewChatId = appRuntimeVisible ? appChatPreviews.previews[String(id)] : null
+          const appHostRef = appChatPreviews.hostRef(id)
           return (
           <div
             key={id}
+            ref={appHostRef.attach}
             data-app-frame-owner=""
             id={paned ? panePanelDomId(paned.paneId, tabKey) : undefined}
             role={paned ? 'tabpanel' : undefined}
@@ -5409,6 +5431,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onShellShortcut={runShellShortcut}
               />
             </LazySurface>
+            {previewChatId && <AppChatPreview key={previewChatId} appId={id} chatId={previewChatId}
+              hostRef={appHostRef} onOpenChat={openChatFromAppPreview} onClose={appChatPreviews.close} />}
           </div>
           )
         })}
@@ -5816,6 +5840,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           return (
           <div
             key="settings"
+            ref={settingsPaneRef}
             id={settingsTabPanel
               ? panePanelDomId(settingsPaned.paneId, SETTINGS_KEY)
               : undefined}
@@ -5840,6 +5865,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
                 focusTarget={settingsFocusTarget}
+                previewHostRef={settingsPaneRef}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}
                 onLeaveSharedAccess={sharedBrowserAccess?.onLeave || null}
