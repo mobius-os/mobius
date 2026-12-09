@@ -65,3 +65,9 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
   }
   throw new Error('The file kept changing while saving. Your text is still here and will save again.')
 }
+
+/** The revision the server gives a text: the SHA-256 of its UTF-8 bytes, as hex. */
+export async function textRevision(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}

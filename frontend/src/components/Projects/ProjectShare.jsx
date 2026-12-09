@@ -4,7 +4,7 @@ import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import LogOut from 'lucide-react/dist/esm/icons/log-out.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import {
-  api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
+  api, BASE, clearEphemeralAuthSession, jsonOrThrow, projectDocumentUrl, setEphemeralAuthSession,
 } from '../../api/client.js'
 import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
@@ -168,6 +168,7 @@ export default function ProjectShare() {
         api.projects.writeFile(projectId, nextPath, content, expectedRevision, options)
       ),
       keepVersion: (revision, text) => api.projects.keepVersion(projectId, revision, text),
+      documentUrl: projectDocumentUrl(projectId),
       writeBytes: (nextPath, bytes, expectedRevision) => (
         api.projects.writeBytes(projectId, nextPath, bytes, expectedRevision)
       ),

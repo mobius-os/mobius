@@ -487,6 +487,12 @@ function jsonContentType(body) {
   return body instanceof FormData ? {} : { 'Content-Type': 'application/json' }
 }
 
+// The co-editing session of one project file (lib/liveDocument.js).
+export function projectDocumentUrl(projectId, location = globalThis.location, base = BASE) {
+  const scheme = location?.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${scheme}//${location?.host}${base}/api/projects/${encodeURIComponent(projectId)}/document`
+}
+
 export async function apiFetch(path, options = {}) {
   if (sharedBrowserEnabled) {
     // An API operation belongs to the authority that initiated it, even if

@@ -17,9 +17,9 @@ import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import ProjectFileTree, { CODE_EXTS, entryIcon, extensionOf } from './ProjectFileTree.jsx'
-import { api, jsonOrThrow } from '../../api/client.js'
+import { api, getToken, jsonOrThrow, projectDocumentUrl } from '../../api/client.js'
 import { mergeText } from '../../lib/textMerge.js'
-import { saveTypedText } from '../../lib/projectTextSave.js'
+import { saveTypedText, textRevision } from '../../lib/projectTextSave.js'
 import CodeEditor from './CodeEditor.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
 import { refreshSourceViews } from '../../lib/projectArtifacts.js'
@@ -152,6 +152,8 @@ export default function ProjectFinder({
       api.projects.writeFile(projectId, nextPath, content, expectedRevision, options)
     ),
     keepVersion: (revision, text) => api.projects.keepVersion(projectId, revision, text),
+    // Co-editing of a shared project's text files (lib/liveDocument.js).
+    documentUrl: projectDocumentUrl(projectId),
     writeBytes: (nextPath, bytes, expectedRevision) => (
       api.projects.writeBytes(projectId, nextPath, bytes, expectedRevision)
     ),
@@ -368,6 +370,58 @@ export default function ProjectFinder({
     }).catch(() => { /* kept as a draft; showing the file again saves it again */ })
   }, [dropDrafts, persistText])
 
+  // Co-editing (lib/liveDocument.js): while the open file's session is up,
+  // everyone's typing meets in one text on the server, which keeps it; the
+  // text is then never "unsaved" here, only briefly unconfirmed. Files that
+  // cannot be co-edited (a project nobody else works on, a large file) keep
+  // the ordinary save path.
+  const liveUpRef = useRef(null)
+  const liveOffRef = useRef(new Set())
+  const [livePending, setLivePending] = useState(false)
+  const editorChanged = useCallback(text => {
+    setContent(text)
+    if (liveUpRef.current && liveUpRef.current === liveFileRef.current?.selected) setBaseline(text)
+  }, [])
+  // Co-editing ended. Typing it could not get confirmed goes the ordinary
+  // way, which combines it with the file line by line (typing the server did
+  // accept is already in the file, so it combines as the same change).
+  const liveEnded = useCallback(async (path, handoff) => {
+    if (liveUpRef.current === path) liveUpRef.current = null
+    if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
+    if (handoff.mounted) setLivePending(false)
+    // Access ended: nothing more can be saved.
+    if (handoff.reason === 'ended' || (handoff.base === handoff.text && !handoff.mounted)) return
+    const baseRevision = await textRevision(handoff.base)
+    if (handoff.mounted && liveFileRef.current?.selected === path) {
+      setContent(handoff.text); setBaseline(handoff.base); setRevision(baseRevision)
+      return
+    }
+    if (!handoff.pending) return
+    const draft = { content: handoff.text, baseline: handoff.base, revision: baseRevision }
+    setDrafts(current => ({ ...current, [path]: draft }))
+    saveDraftInBackground(path, draft)
+  }, [saveDraftInBackground, setDrafts])
+  const liveDocument = !readOnly && source.documentUrl && selected && !liveOffRef.current.has(selected)
+    ? {
+        url: source.documentUrl,
+        token: getToken,
+        path: selected,
+        opened: baseline,
+        onUp: text => {
+          liveUpRef.current = selected
+          if (liveFileRef.current?.selected !== selected) return
+          setContent(text); setBaseline(text); setRemoteChange(null)
+        },
+        onPending: pending => { if (liveUpRef.current === selected) setLivePending(pending) },
+        onDetach: () => {
+          if (liveUpRef.current === selected) liveUpRef.current = null
+          setLivePending(false)
+        },
+        onEnd: handoff => { void liveEnded(selected, handoff) },
+      }
+    : null
+  const unconfirmed = livePending && liveUpRef.current === selected
+
   const pendingEditRef = useRef(null)
   const loadedFileRef = useRef(null)
 
@@ -576,6 +630,8 @@ export default function ProjectFinder({
     if (type.includes('application/json')) {
       const data = await jsonOrThrow(res, 'File refresh failed:')
       if (liveFileRef.current?.selected !== selectedAtStart) return
+      // Co-edited: changes from elsewhere reach the editor through its session.
+      if (liveUpRef.current === selectedAtStart) return
       const nextRevision = data.revision || null
       if (nextRevision === liveFileRef.current?.revision) return
       // A save in flight settles this itself (persistText combines on conflict).
@@ -848,7 +904,7 @@ export default function ProjectFinder({
     setBusy(true); setError('')
     try {
       const result = await persistText(path, text, baseline, revision)
-      if (liveFileRef.current?.selected !== path) return
+      if (liveFileRef.current?.selected !== path || liveUpRef.current === path) return
       if (result.saved !== text) {
         setContent(mergeText(text, liveFileRef.current.content, result.saved).text)
       }
@@ -1228,7 +1284,7 @@ export default function ProjectFinder({
                   )}
                   {fileKind === 'text' && editing && (
                     <>
-                      <span className="project-source-editor__state" role="status">{busy ? 'Saving…' : dirty ? 'Typing…' : 'Saved'}</span>
+                      <span className="project-source-editor__state" role="status">{busy ? 'Saving…' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
                       <button type="button" disabled={busy} onClick={() => void saveFile({ finish: true })}>Done</button>
                     </>
                   )}
@@ -1236,7 +1292,7 @@ export default function ProjectFinder({
               </header>
               <div className="project-finder__view-switch" role="group" aria-label="File view">
                 {previewable && <button type="button" aria-pressed={fileView === 'preview'} onClick={() => selectView('preview')}>Preview</button>}
-                {fileKind === 'text' && <button type="button" aria-pressed={fileView === 'code'} onClick={() => selectView('code')}>Code{dirty ? ' •' : ''}</button>}
+                {fileKind === 'text' && <button type="button" aria-pressed={fileView === 'code'} onClick={() => selectView('code')}>Code{dirty || unconfirmed ? ' •' : ''}</button>}
                 {gitStatus?.available && <button type="button" aria-pressed={fileView === 'changes'} onClick={() => selectView('changes')}>Changes</button>}
                 {fileView === 'changes' && (
                   <div className="project-finder__diff-layout" role="group" aria-label="Diff layout">
@@ -1292,7 +1348,7 @@ export default function ProjectFinder({
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Markdown editor">
                         <span>Markdown</span>
-                        <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} spellCheck onChange={setContent} onSave={() => void saveFile()} />
+                        <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} spellCheck onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live reading preview">
                         <span>Reading view</span>
@@ -1305,7 +1361,7 @@ export default function ProjectFinder({
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Source editor">
                         <span>Source</span>
-                        <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={setContent} onSave={() => void saveFile()} />
+                        <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live preview">
                         <span>Live preview</span>
@@ -1322,7 +1378,7 @@ export default function ProjectFinder({
                         : <ProjectPreviewFrame projectId={projectId} sourcePath={selected} title={`${selected} preview`} srcDoc={htmlPreview} />}
                     </div>
                   ) : editing && !windowed ? (
-                    <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={setContent} onSave={() => void saveFile()} />
+                    <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                   ) : (
                     <div className="project-finder__code">
                       <p className="project-source-editor__scroll-hint">Scroll sideways to see long lines</p>

@@ -92,8 +92,10 @@ async function languageFor(ext) {
  * Mount an editor into `parent`. Returns a small handle the React wrapper uses
  * to keep the document in step with outside changes and to switch language.
  */
-export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange, onSave, lineBreak = 'lf' }) {
+export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange, onSave, onUpdate, lineBreak = 'lf' }) {
   const language = new Compartment()
+  // Co-editing adds CodeMirror's collaboration extension here (liveDocument.js).
+  const live = new Compartment()
   let applyingOutside = false
   let currentExt = ext
   // The file's line breaks (lineBreaks.js): the editor holds "\n" lines and
@@ -114,7 +116,9 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
     EditorView.contentAttributes.of({ 'aria-label': label, spellcheck: spellCheck ? 'true' : 'false', autocapitalize: 'off', autocorrect: 'off' }),
     EditorView.updateListener.of(update => {
       if (update.docChanged && !applyingOutside) emit(update.state.doc.toString())
+      if (update.transactions.length) onUpdate?.(update)
     }),
+    live.of([]),
   ]
   const stateFor = (text, more = {}) => EditorState.create({ doc: toEditorText(text, style), extensions: [...extensions, separator()], ...more })
   const view = new EditorView({ parent, state: stateFor(doc) })
@@ -152,6 +156,29 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
       try {
         view.dispatch({ changes: lineEdits(current, next), annotations: Transaction.addToHistory.of(false) })
       } finally { applyingOutside = false }
+    },
+    // The host interface liveDocument.js drives.
+    lineBreak: () => style,
+    liveHost: {
+      state: () => view.state,
+      dispatch: spec => view.dispatch(spec),
+      enable: extension => view.dispatch({ effects: live.reconfigure(extension) }),
+      // The session's style: true when the editor must start again from
+      // the session's text (it splits lines differently).
+      lineBreakChanges(next) {
+        if (!next) return false
+        const differs = exactLines(next) !== exactLines(style)
+        if (!differs) style = next
+        return differs
+      },
+      replace(text, extension, nextStyle) {
+        if (nextStyle) style = nextStyle
+        const anchor = Math.min(view.state.selection.main.head, text.length)
+        view.setState(EditorState.create({ doc: text, extensions: [...extensions, separator()], selection: { anchor } }))
+        emit(text)
+        view.dispatch({ effects: live.reconfigure(extension) })
+        void setLanguage(currentExt)
+      },
     },
     destroy() { view.destroy() },
   }
