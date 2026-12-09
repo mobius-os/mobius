@@ -264,6 +264,7 @@ function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLab
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
+  previewHostRef,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -1208,8 +1209,6 @@ export default function SettingsView({
           </div>
         </section>}
 
-        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
-
         <section
           className={`settings-group settings-ai${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
           id="settings-ai-providers"
@@ -1272,9 +1271,12 @@ export default function SettingsView({
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
 
+        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
+
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
-        <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat} inertBoundaryRef={settingsBoundaryRef} />
+        <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
+          previewHostRef={previewHostRef} inertBoundaryRef={settingsBoundaryRef} />
 
         <section className="settings-group" aria-labelledby="settings-session-title">
           <div className="settings-group__head">

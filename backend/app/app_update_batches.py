@@ -247,17 +247,24 @@ def _failure(exc: BaseException) -> dict:
   """Keep the installer's code and retry verdict, as the single route does."""
   from app import install
 
-  if isinstance(exc, HTTPException):
-    detail = exc.detail
-    message = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
-    code = detail.get("code") if isinstance(detail, dict) else None
+  detail = exc.detail if isinstance(exc, HTTPException) else None
+  if isinstance(detail, dict):
+    message = detail.get("message", str(detail))
+    code = detail.get("code")
+  elif detail is not None:
+    message, code = str(detail), None
   else:
     message = "This update could not finish. Check it again before retrying."
     code = None
-  return {
+  failure = {
     "status": "failed", "error": message, "error_code": code,
     "retryable": install.transient_failure(exc)[0],
   }
+  # A restarted history waits for the owner's explicit acceptance; the Store
+  # shows its details, such as the publisher's reason, before they accept.
+  if isinstance(detail, dict) and isinstance(detail.get("history_restart"), dict):
+    failure["history_restart"] = detail["history_restart"]
+  return failure
 
 
 class AppUpdateBatches:

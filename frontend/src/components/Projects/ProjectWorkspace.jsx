@@ -4,7 +4,7 @@ import { Document, Hamburger, Members, Pulse } from '@openai/apps-sdk-ui/compone
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
-import { NewChatNavIcon } from '../navigationIcons.js'
+import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
 import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
 import ProjectThemeResource, { ProjectThemeSourceView } from './ProjectThemeResource.jsx'
@@ -17,9 +17,8 @@ import ProjectArtifactRows from './ProjectArtifactRows.jsx'
 import ProjectChatList from './ProjectChatList.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import ProjectNav from './ProjectNav.jsx'
-import ProjectCollaborationPanel from './ProjectCollaborationPanel.jsx'
 import ProjectActivityPanel from './ProjectActivityPanel.jsx'
-import ProjectGitPanel from './ProjectGitPanel.jsx'
+import ProjectSettings from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
 import LiveCopyStatus from './LiveCopyStatus.jsx'
 import './Projects.css'
@@ -30,8 +29,8 @@ const COMPACT_WIDTH = 520
 const LINKED_APP_ROW = 'linked-app'
 
 // A project in front is its own workspace: its sidebar, drawn like the Möbius
-// sidebar (New chat, Files, its results, its starter prompts, Share and
-// Activity, then its chats), beside its own strip of tabs. Its chats, its
+// sidebar (New chat, Files, its results, its starter prompts, Share, Activity
+// and Settings, then its chats), beside its own strip of tabs. Its chats, its
 // results, its files and the Results page all open as those tabs, so the
 // project covers the Möbius tab strips while it is in front (Shell.jsx).
 // Files steps the sidebar into the project's file tree.
@@ -67,6 +66,7 @@ export default function ProjectWorkspace({
   startRenaming = false,
   onRename,
   onRenameEnd,
+  onDelete,
 }) {
   const isAppProject = !!(linkedApp || linkedProjectAppId(project))
   // A project shared with this Möbius by @handle and accepted as a live copy:
@@ -77,13 +77,14 @@ export default function ProjectWorkspace({
   const [renameValue, setRenameValue] = useState(project.name)
   const [renameBusy, setRenameBusy] = useState(false)
   const [creatingChat, setCreatingChat] = useState(false)
-  const [collaborationOpen, setCollaborationOpen] = useState(false)
+  // The settings window's open section (general, people, version-control), or null.
+  const [settingsSection, setSettingsSection] = useState(null)
   const [activityOpen, setActivityOpen] = useState(false)
   const [themeOpen, setThemeOpen] = useState(false)
   const themeHistory = useHistoryDismiss(() => setThemeOpen(false))
-  const collaborationHistory = useHistoryDismiss(() => setCollaborationOpen(false))
+  const settingsHistory = useHistoryDismiss(() => setSettingsSection(null))
+  const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
   const activityHistory = useHistoryDismiss(() => setActivityOpen(false))
-  const [gitOpen, setGitOpen] = useState(false)
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front.
   // A project the shell opens for a chat, result or file starts on that tab.
@@ -438,8 +439,10 @@ export default function ProjectWorkspace({
           title: 'Project',
           items: [
             // A live copy follows its owner's project, so it is not shared from here.
-            !liveCopy && { id: 'share', label: 'Share', Icon: Members, onClick: fromDrawer(() => { collaborationHistory.open(); setCollaborationOpen(true) }) },
+            !liveCopy && { id: 'share', label: 'Share', Icon: Members, popup: 'dialog', onClick: fromDrawer(() => openSettings('people')) },
             { id: 'activity', label: 'Activity', Icon: Pulse, end: activeWorkCount || null, onClick: fromDrawer(() => { activityHistory.open(); setActivityOpen(true) }) },
+            // General (rename, delete), People and Version control.
+            { id: 'settings', label: 'Settings', Icon: SettingsNavIcon, popup: 'dialog', onClick: fromDrawer(() => openSettings('general')) },
           ].filter(Boolean),
         },
       ]}
@@ -522,7 +525,7 @@ export default function ProjectWorkspace({
                     onSourceChanged={isAppProject ? undefined : rebuildRegisteredArtifacts}
                     requestedFile={requestedFile}
                     onRequestedFileHandled={() => setRequestedFile(null)}
-                    onOpenGit={() => setGitOpen(true)}
+                    onOpenGit={liveCopy ? undefined : () => openSettings('version-control')}
                     resources={<ProjectThemeResource onOpen={() => { setDrawerOpen(false); themeHistory.open(); setThemeOpen(true) }} />}
                     file={activeFile}
                     openFiles={filePaths}
@@ -560,9 +563,17 @@ export default function ProjectWorkspace({
         </div>
       </div>
       {compact && projectNav}
-      {collaborationOpen && <ProjectCollaborationPanel project={project} onClose={collaborationHistory.close} onOpenGithub={() => { collaborationHistory.close(); setGitOpen(true) }} />}
       {activityOpen && <ProjectActivityPanel project={project} onClose={activityHistory.close} />}
-      {gitOpen && <ProjectGitPanel project={project} onOpenChat={onOpenChat} onClose={() => setGitOpen(false)} />}
+      {settingsSection && <ProjectSettings
+        project={project}
+        section={settingsSection}
+        onSection={setSettingsSection}
+        onClose={settingsHistory.close}
+        canShare={!liveCopy}
+        onRename={onRename}
+        onDelete={onDelete}
+        onOpenChat={onOpenChat}
+      />}
     </section>
   )
 }
