@@ -2261,10 +2261,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // conversion (v2 deleted it) — its tab survives the flip and single mode paints
   // its own slot, never Settings. It never opens/closes the drawer, and the
   // reducer's SET_VIEW_MODE preserves the undo slot and never touches focus.
-  // The reading position one chat carries across a mode flip. Its incoming
-  // view takes it on first sight; a later flip replaces it.
+  // The reading position one chat carries across a mode flip. Shell is its
+  // only owner: the incoming view reports it done (applied, unavailable, or
+  // that visit ended first), and a later flip replaces it.
   const [chatModeHandoff, setChatModeHandoff] = useState(null)
-  const takeChatModeHandoff = useCallback((handoff) => {
+  const finishChatModeHandoff = useCallback((handoff) => {
     setChatModeHandoff(current => (current === handoff ? null : current))
   }, [])
   // Leaving that one-chat screen before its view took the position drops it:
@@ -2299,8 +2300,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       update: () => {
         // React may restore the incoming world before the outgoing world's
         // layout effects save. Sample the painted chat before either changes.
-        const current = workspaceStateRef.current.ws
-        const pair = oneChatModeHandoff(current, paneModel.setViewMode(current, to))
+        const pair = oneChatModeHandoff(
+          workspaceStateRef.current.ws,
+          // The reducer's own destination: leaving Builder also hands Standard
+          // the focused Builder tab, which setViewMode alone would not.
+          paneModel.workspaceReducer(workspaceStateRef.current, { type: 'SET_VIEW_MODE', mode: to }).ws,
+        )
         // Only this one chat is open, so its world's painted surface is it.
         const mode = pair
           ? captureChatModePosition(
@@ -5563,9 +5568,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   && focusedPaneViewId != null
                   && String(layoutPaneId) === String(focusedPaneViewId)}
                 paneContentHeight={builderRect ? builderRect.h : null}
-                readingHandoff={surfaceVisible && role === 'active' && liveChatModeHandoff?.to === surfaceKey
-                  ? liveChatModeHandoff : null}
-                onReadingHandoffTaken={takeChatModeHandoff}
+                // Offered while the incoming view is still hidden, so its first
+                // load already targets the captured row; it applies only once
+                // that view owns the reading position.
+                readingHandoff={liveChatModeHandoff?.to === surfaceKey ? liveChatModeHandoff : null}
+                onReadingHandoffDone={finishChatModeHandoff}
                 // Select before the memo boundary. Passing the replacement Map
                 // would rerender every visible chat pane for another chat's run.
                 externalRunSignal={chatRunSignalFor(chatId)}

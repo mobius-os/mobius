@@ -468,7 +468,7 @@ export default function ChatView({
   // behavior — the controller's own ResizeObserver owns resize there).
   paneContentHeight = null,
   readingHandoff = null,
-  onReadingHandoffTaken,
+  onReadingHandoffDone,
   // Shell presentation is narrower than runtime activity: overlays and modal
   // navigation can cover a mounted, active chat. App-preview observation uses
   // this explicit surface fact so covered shortcuts do not expire unseen.
@@ -576,23 +576,9 @@ export default function ChatView({
   // It may prepare beneath the outgoing cover only when it contains the reader's
   // saved coordinate; an incomplete restoration window stays hidden until the
   // anchor-addressed read repairs or retires that coordinate.
-  // A mode-flip handoff is one-shot: this view takes it on first sight and
-  // keeps it only until it applies, proves unavailable, or this visit ends.
-  const [handoffLatch, setHandoffLatch] = useState({ offered: null, handoff: null, hidden })
-  let latch = handoffLatch
-  if (readingHandoff && readingHandoff !== latch.offered) {
-    latch = { offered: readingHandoff, handoff: readingHandoff, hidden }
-  } else if (hidden !== latch.hidden) {
-    latch = { ...latch, handoff: hidden ? null : latch.handoff, hidden }
-  }
-  if (latch !== handoffLatch) setHandoffLatch(latch)
-  const incomingHandoff = latch.handoff
-  const releaseHandoff = useCallback((handoff) => {
-    setHandoffLatch(current => (current.handoff === handoff ? { ...current, handoff: null } : current))
-  }, [])
-  useEffect(() => {
-    if (readingHandoff) onReadingHandoffTaken?.(readingHandoff)
-  }, [readingHandoff, onReadingHandoffTaken])
+  // Shell owns a mode-flip handoff until this view reports it done: applied,
+  // unavailable, or this visit ended first.
+  const incomingHandoff = readingHandoff
   const handoffMode = incomingHandoff?.mode
   const handoffAnchorKey = handoffMode?.kind === 'ANCHOR_AT' ? handoffMode.key : null
   const savedCoordinateHasNestedPart = handoffMode
@@ -1442,7 +1428,7 @@ export default function ChatView({
     onCachedCoordinateReady: acceptCachedReadingCoordinate,
     ownsReadingPosition: !hidden,
     readingHandoff: incomingHandoff,
-    onReadingHandoffApplied: releaseHandoff,
+    onReadingHandoffDone,
   })
 
   // Answer acceptance and response rendering are separate boundaries. Keep
@@ -3001,7 +2987,7 @@ export default function ChatView({
             && !searchActivation && handoffAnchorKey && !runtimeAnchorMatch) {
           // A transient handoff can't be restored from this authoritative
           // window. Release it without retiring the durable reading position.
-          releaseHandoff(incomingHandoff)
+          onReadingHandoffDone?.(incomingHandoff)
         }
         if (activationAnchorKey && runtime.requested_anchor_found === true) {
           if (!runtimeAnchorMatch) {
@@ -3235,7 +3221,7 @@ export default function ChatView({
         )
           && err?.message !== 'CHAT_READING_ANCHOR_NOT_FOUND'
           && err?.message !== 'CHAT_NOT_FOUND'
-        if (incomingHandoff && !cacheCoversSavedAnchor) releaseHandoff(incomingHandoff)
+        if (incomingHandoff && !cacheCoversSavedAnchor) onReadingHandoffDone?.(incomingHandoff)
         if (cacheIsSafeFallback) {
           if (!(activationCacheReusable && cacheCoversSavedAnchor)) {
             offlineLatestFallbackRef.current = String(activationIdentity)
@@ -3323,7 +3309,6 @@ export default function ChatView({
     setGoalPresentationLocalState,
     setChatInfo,
     setActivationPhase,
-    releaseHandoff,
     // The mode handoff is read at activation only. Releasing it must not
     // start a second load, so its values stay out of this list.
   ])

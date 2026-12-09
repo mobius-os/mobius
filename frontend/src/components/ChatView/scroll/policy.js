@@ -582,11 +582,22 @@ export function captureChatModePosition(scrollEl, viewportTopShift) {
   if (scrollEl.dataset.scrollMode === 'FOLLOW_BOTTOM' && isNearPhysicalBottom(scrollEl)) {
     return { kind: 'FOLLOW_BOTTOM' }
   }
-  const mode = contentHoldModeFromScroll(scrollEl, scrollEl.scrollTop + viewportTopShift)
+  const top = scrollEl.scrollTop + viewportTopShift
+  const mode = contentHoldModeFromScroll(scrollEl, top)
   if (mode?.kind !== 'ANCHOR_AT') return mode
-  const row = [...scrollEl.querySelectorAll('.chat__msg[data-key]')]
-    .find(el => el.dataset.key === mode.key)
-  return row?.matches?.(UNADDRESSABLE_ROWS) ? null : mode
+  const rows = [...scrollEl.querySelectorAll('.chat__msg[data-key]')]
+  if (!rows.find(el => el.dataset.key === mode.key)?.matches?.(UNADDRESSABLE_ROWS)) return mode
+  // The line at the top has no server address: hold the nearest row that has
+  // one at its own distance from that top, so the screen still doesn't move.
+  let nearest = null
+  for (const row of rows) {
+    if (row.matches?.(UNADDRESSABLE_ROWS)) continue
+    const offset = _scrollTopOf(scrollEl, row) - top
+    if (!nearest || Math.abs(offset) < Math.abs(nearest.offset)) {
+      nearest = { kind: 'ANCHOR_AT', key: row.dataset.key, offset }
+    }
+  }
+  return nearest
 }
 
 

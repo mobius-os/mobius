@@ -12,26 +12,31 @@ export function chatSurfaceKey(world, chatId) {
   return `${world}:chat:${chatId}`
 }
 
-/** The surface of the one chat a workspace shows when that chat is all it
- * holds: Standard's single chat screen, or a Builder with that chat as its only
- * tab. Null for anything else. */
-export function oneChatSurfaceKey(workspace) {
-  const chatId = workspace?.singleScreen?.kind === 'chat' ? workspace.singleScreen.id : null
-  if (chatId == null) return null
-  if (workspace.viewMode !== 'panes') return chatSurfaceKey(STANDARD_CHAT_WORLD, chatId)
+// The one chat a workspace shows when that chat is all it holds: Standard's
+// chat screen, or Builder's only tab. Builder navigation never rewrites
+// Standard's screen, so Builder answers from its tab alone.
+function oneChatId(workspace) {
+  if (workspace?.viewMode !== 'panes') {
+    return workspace?.singleScreen?.kind === 'chat' ? String(workspace.singleScreen.id) : null
+  }
   const tabs = flatten(workspace)
-  return tabs.length === 1 && tabs[0].kind === 'chat' && String(tabs[0].id) === String(chatId)
-    ? chatSurfaceKey(BUILDER_CHAT_WORLD, chatId)
-    : null
+  return tabs.length === 1 && tabs[0].kind === 'chat' ? String(tabs[0].id) : null
 }
 
-/** For a direct same-chat mode flip only. Different chats keep their own views. */
+/** That one chat's surface in the workspace's current world, else null. */
+export function oneChatSurfaceKey(workspace) {
+  const chatId = oneChatId(workspace)
+  if (chatId == null) return null
+  return chatSurfaceKey(workspace.viewMode === 'panes' ? BUILDER_CHAT_WORLD : STANDARD_CHAT_WORLD, chatId)
+}
+
+/** For a direct same-chat mode flip only. Different chats keep their own
+ * views. `destination` is the workspace the flip itself produces. */
 export function oneChatModeHandoff(workspace, destination) {
   if (workspace.viewMode === destination.viewMode) return null
-  const from = oneChatSurfaceKey(workspace)
-  const to = oneChatSurfaceKey(destination)
-  return from && to && String(workspace.singleScreen.id) === String(destination.singleScreen.id)
-    ? { from, to }
+  const chatId = oneChatId(workspace)
+  return chatId != null && chatId === oneChatId(destination)
+    ? { from: oneChatSurfaceKey(workspace), to: oneChatSurfaceKey(destination) }
     : null
 }
 
