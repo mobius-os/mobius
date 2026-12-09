@@ -149,6 +149,22 @@ def test_git_status(client, auth, fsroot):
                     headers=auth).status_code == 404
 
 
+def test_git_status_lists_a_file_whose_name_is_not_utf8(client, auth, fsroot):
+  _, work, _ = fsroot
+  repo = work / "bytes-repo"
+  repo.mkdir()
+  e = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+  subprocess.run(["git", "-C", str(repo), "init", "-q"], env=e, check=True)
+  (repo / os.fsdecode(b"legacy-\xff.txt")).write_bytes(b"x")
+  (repo / "plain.txt").write_text("y")
+
+  r = client.get("/api/fs/git", params={"path": "fstest/bytes-repo"}, headers=auth)
+  assert r.status_code == 200, r.text
+  body = r.json()
+  assert body["counts"]["untracked"] == 2
+  assert sorted(f["path"] for f in body["untracked"]) == ["legacy-\ufffd.txt", "plain.txt"]
+
+
 def test_owner_required(client, fsroot):
   assert client.get("/api/fs/tree").status_code == 401
   assert client.get("/api/fs/read", params={"path": "fstest/x"}).status_code == 401

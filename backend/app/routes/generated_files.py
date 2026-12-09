@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Path as PathParam
-from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app import generated_files, models
@@ -13,35 +12,13 @@ from app.config import get_settings
 from app.database import get_db
 from app.deps import resolve_media_or_header_owner
 from app.path_utils import validate_chat_id
+from app.streaming import AnchoredFileResponse
 
 router = APIRouter(prefix="/api/chats", tags=["generated-files"])
 
 # Unknown and active-content formats always download. A small explicit set of
 # browser-native document/media formats may opt into inline viewing; nosniff
 # keeps an agent-authored payload from changing that reviewed type boundary.
-
-
-class _AnchoredFileResponse(FileResponse):
-  """Serve an already-open inode without letting ASGI reopen a mutable path."""
-
-  def __init__(self, file_fd: int, **kwargs):
-    self._file_fd = file_fd
-    super().__init__(f"/proc/self/fd/{file_fd}", **kwargs)
-
-  async def __call__(self, scope, receive, send):
-    # A pathsend-capable server may resolve the path after this app coroutine
-    # returns. Force FileResponse's ordinary range-aware read while our held
-    # descriptor is still alive.
-    extensions = scope.get("extensions") or {}
-    if "http.response.pathsend" in extensions:
-      scope = {**scope, "extensions": {
-        key: value for key, value in extensions.items()
-        if key != "http.response.pathsend"
-      }}
-    try:
-      await super().__call__(scope, receive, send)
-    finally:
-      os.close(self._file_fd)
 
 
 @router.get("/{chat_id}/generated-files/{name}")
@@ -101,7 +78,7 @@ def serve_generated_file(
   if expected_sha256 is not None:
     headers["Cache-Control"] = "private, no-store"
   try:
-    return _AnchoredFileResponse(
+    return AnchoredFileResponse(
       file_fd,
       media_type=row.mime_type,
       filename=row.name,

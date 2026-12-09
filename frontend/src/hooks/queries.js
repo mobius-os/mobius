@@ -983,6 +983,17 @@ export const modelQueries = {
     saveChanges: saveModelPrefsChanges,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: modelPrefsKey }),
   },
+  // A model connection was signed in or out, or switched on or off. Owner
+  // settings reload too: they list background rows only for selectable
+  // providers, so a stale draft would save a placeholder over the owner's row.
+  // A reconnect may select a different account, so that provider's allowance
+  // is cleared rather than shown while the new reading is in flight.
+  providersChanged: (queryClient, provider) => Promise.all([
+    queryClient.invalidateQueries({ queryKey: modelRegistryKey }),
+    authQueries.provider.statuses.invalidate(queryClient),
+    queryClient.invalidateQueries({ queryKey: settingsKey, exact: true }),
+    settingsQueries.providerUsage.reset(queryClient, provider),
+  ]),
 }
 
 export const ownerQueries = {

@@ -6,6 +6,7 @@ mounted last as a catch-all so that client-side routing works.
 """
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -100,6 +101,8 @@ from app.routes import (
   google_connection_router,
   connector_confirmations_router,
   community_router,
+  private_shares_router,
+  private_invites_router,
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
   chat_waits_router,
@@ -131,6 +134,8 @@ from app.routes import (
   project_clashes_router,
   project_agent_router,
   live_copy_source_router,
+  project_member_access_router,
+  remote_projects_router,
   project_change_stream_router,
   project_guest_chats_router,
   live_copies_router,
@@ -263,7 +268,7 @@ def _init_db():
     try:
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
-      # The previous release's change detection depends on these triggers.
+      # Search entries and deleted-chat cleanup depend on these triggers.
       ensure_transcript_triggers(engine)
       gaps = mapped_schema_gaps(engine)
       if gaps:
@@ -1188,6 +1193,8 @@ app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
 app.include_router(project_agent_router)
 app.include_router(live_copy_source_router)
+app.include_router(project_member_access_router)
+app.include_router(remote_projects_router)
 app.include_router(project_change_stream_router)
 app.include_router(project_guest_chats_router)
 app.include_router(live_copies_router)
@@ -1232,6 +1239,8 @@ app.include_router(browser_access_router)
 app.include_router(client_error_router)
 app.include_router(client_signal_router)
 app.include_router(community_router)
+app.include_router(private_shares_router)
+app.include_router(private_invites_router)
 app.include_router(contribution_relay_router)
 app.include_router(settings_router)
 app.include_router(platform_router)
@@ -1906,6 +1915,24 @@ _HASHED_ASSET_NAME = re.compile(
 )
 
 
+def _shell_document_etag(html: str) -> str:
+  """Strong validator for the served shell document's exact bytes."""
+  digest = hashlib.sha256(html.encode("utf-8")).hexdigest()[:32]
+  return f'"shell-{digest}"'
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+  """True when If-None-Match names `etag` (or `*`)."""
+  if_none_match = request.headers.get("if-none-match")
+  if if_none_match is None:
+    return False
+  if if_none_match.strip() == "*":
+    return True
+  return etag in (
+    tag.strip().removeprefix("W/") for tag in if_none_match.split(",")
+  )
+
+
 def _client_copy_is_fresh(request: Request, etag: str, mtime: float) -> bool:
   """True when conditional headers prove the client's copy is current.
 
@@ -1913,14 +1940,8 @@ def _client_copy_is_fresh(request: Request, etag: str, mtime: float) -> bool:
   present (RFC 7232 section 6); the date check is the fallback for
   clients that dropped the ETag.
   """
-  if_none_match = request.headers.get("if-none-match")
-  if if_none_match is not None:
-    if if_none_match.strip() == "*":
-      return True
-    candidates = [
-      tag.strip().removeprefix("W/") for tag in if_none_match.split(",")
-    ]
-    return etag in candidates
+  if request.headers.get("if-none-match") is not None:
+    return _etag_matches(request, etag)
   if_modified_since = request.headers.get("if-modified-since")
   if if_modified_since is not None:
     try:
@@ -2235,7 +2256,13 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
     # ETag the body usually comes back as 304. Paired with the
     # equivalent header on /sw.js (above) so neither side of the
     # shell-entry can pin the user to a stale build.
-    return HTMLResponse(
-      html,
-      headers={"Cache-Control": "no-cache, must-revalidate"},
-    )
+    #
+    # The ETag hashes the bytes actually sent — build AND injected theme —
+    # so a new build or a theme change can never be answered with a 304.
+    headers = {
+      "Cache-Control": "no-cache, must-revalidate",
+      "ETag": _shell_document_etag(html),
+    }
+    if _etag_matches(request, headers["ETag"]):
+      return Response(status_code=304, headers=headers)
+    return HTMLResponse(html, headers=headers)

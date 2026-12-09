@@ -29,9 +29,10 @@ from sqlalchemy.orm import Session, defer
 
 from app import chat_writer
 from app import (
-  activity, app_activity, app_apply, app_badge, app_capability_acceptance,
+  activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
   app_cron, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
-  git_transfers, icon_cache, models, pending_update, project_git, providers, schemas,
+  git_transfers, icon_cache, models, pending_update, private_shares, project_git,
+  providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
 )
 from app.manifest_identity import (
@@ -90,7 +91,8 @@ from app.deps import (
   get_current_owner_for_full_access_control,
   get_current_owner_or_app, get_principal, get_principal_or_public_service,
   Principal, revocable_browser_stream,
-  get_owner_or_app_with_manage_apps, reject_cross_site,
+  get_owner_or_app_with_manage_apps, install_reads_signed_in, reject_cross_site,
+  update_reads_signed_in,
   require_nondelegated_owner_control, require_nondelegated_owner_or_app_control,
 )
 from app.resource_access import live_app, live_app_or_404, recheck_app_identity
@@ -570,6 +572,11 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
   service_preload.retire(deleted_app_id)
   await asyncio.to_thread(_rmtree_strict, runtime_parent(deleted_app_id))
   await asyncio.to_thread(remove_app_envs, settings.data_dir, deleted_app_id)
+  from app.providers import forget_app_model_connection_settings
+  if not await asyncio.to_thread(
+    forget_app_model_connection_settings, settings.data_dir, deleted_app_id,
+  ):
+    raise OSError(f"Could not clear app {deleted_app_id}'s model connection settings")
 
   # Storage is gone; only now free the row and its reusable id. A partial
   # cleanup of the slug-keyed source tree below leaves harmless orphans — those
@@ -678,11 +685,13 @@ def _live_apps_for_drawer(db: Session) -> list[models.App]:
     # every source file and icon blob here creates tens of MiB of avoidable
     # allocation on each cold shell load. Keep ORM rows for the existing
     # activity/preview annotators while deferring the two heavyweight fields.
+    # The small ``project_templates_json`` stays loaded: AppOut's frame key
+    # reads it (through consent status), and deferring it cost one lazy
+    # SELECT per app while the response was built.
     .options(
       defer(models.App.jsx_source),
       defer(models.App.icon_png),
       defer(models.App.icon_override_png),
-      defer(models.App.project_templates_json),
     )
     .filter(models.App.deleted_at.is_(None))
     .order_by(
@@ -847,6 +856,7 @@ async def preview_app_install(
   body: schemas.AppInstall,
   db: Session = Depends(get_db),
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
+  github_sign_in: bool = Depends(install_reads_signed_in),
 ):
   """Validate and normalize the capabilities an install would apply.
 
@@ -863,6 +873,7 @@ async def preview_app_install(
       manifest=body.manifest,
       raw_base=body.raw_base,
       db=db,
+      github_sign_in=github_sign_in,
     )
   )
   source = body.manifest_url if body.manifest_url is not None else raw_base
@@ -870,7 +881,7 @@ async def preview_app_install(
   db.close()
   (installed_contract, installed_templates), download_bytes = await asyncio.gather(
     settled.run_settled(_installed_contract_for_preview, manifest, source),
-    install.package_download_bytes(manifest, raw_base),
+    install.package_download_bytes(manifest, raw_base, github_sign_in=github_sign_in),
   )
   return schemas.AppPreviewOut(
     manifest=manifest,
@@ -915,6 +926,7 @@ async def install_app(
   body: schemas.AppInstall,
   db: Session = Depends(get_db),
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
+  github_sign_in: bool = Depends(install_reads_signed_in),
 ):
   """Atomic install (or in-place update) of an app from a `mobius.json`.
 
@@ -941,6 +953,7 @@ async def install_app(
     reviewed_source_digest=body.reviewed_source_digest,
     update_app_id=body.update_app_id,
     reviewed_upstream_commit=body.reviewed_upstream_commit,
+    github_sign_in=github_sign_in,
   )
   app = result.app
   mode = result.mode
@@ -1352,15 +1365,28 @@ async def _start_conflict_resolver_turn(
   )
 
 
-async def _fetch_update_commit(repo: Path, manifest_url: str) -> str:
-  """Fetch one Git candidate before any lock; Store updates have no HTTP path."""
+async def _fetch_update_commit(
+  repo: Path, manifest_url: str, source_identity: str | None, *, github_sign_in: bool,
+) -> str:
+  """Fetch one Git candidate before any lock; Store updates have no HTTP path.
+
+  ``github_sign_in`` fetches as the owner (``deps.update_reads_signed_in``);
+  otherwise a private source fails as a missing one does. A shared app's new
+  head must be one its sharer pushed (``install.confirm_shared_update``).
+  """
   from app import install
 
   repo_ref = install._derive_repo_ref(manifest_url)
   if repo_ref is None:
     raise ValueError("app has no root Git update source")
   origin, ref = repo_ref
-  return await install.fetch_app_commit(repo, ref, expected_origin=origin)
+  commit = await install.fetch_app_commit(
+    repo, ref, expected_origin=origin, github_sign_in=github_sign_in,
+  )
+  await install.confirm_shared_update(
+    repo, manifest_url, source_identity, commit, github_sign_in=github_sign_in,
+  )
+  return commit
 
 
 # Update discovery's reuse window. The Store checks every installed app on
@@ -1369,25 +1395,31 @@ async def _fetch_update_commit(repo: Path, manifest_url: str) -> str:
 # update preview and install always fetch, so acting on an update is never
 # stale, and a newly pushed release shows up at most this late.
 _DISCOVERY_FETCH_REUSE_SECONDS = 300.0
-_discovered_commits: dict[tuple[str, str, str], tuple[float, str]] = {}
+_discovered_commits: dict[tuple[str, str, str, bool], tuple[float, str]] = {}
 
 
-async def _discover_update_commit(repo: Path, manifest_url: str) -> str:
+async def _discover_update_commit(
+  repo: Path, manifest_url: str, source_identity: str | None, *, github_sign_in: bool,
+) -> str:
   """The upstream candidate for update-check, fetched at most once per window.
 
   The key includes the recorded ``upstream`` commit, so an install, update
-  or reinstall of the app fetches afresh. Everything after the fetch (pending
-  receipts, identity, digests) is still read locally on every check.
+  or reinstall of the app fetches afresh, and whether it was read signed in,
+  so an anonymous caller never reuses what only the owner's sign-in fetched.
+  Everything after the fetch (pending receipts, identity, digests) is still
+  read locally on every check.
   """
   baseline = await asyncio.to_thread(
     app_git.head_sha, repo, app_git.UPSTREAM_BRANCH,
   )
-  key = (str(repo), manifest_url, baseline)
+  key = (str(repo), manifest_url, baseline, github_sign_in)
   now = time.monotonic()
   reusable = _discovered_commits.get(key)
   if reusable is not None and now - reusable[0] < _DISCOVERY_FETCH_REUSE_SECONDS:
     return reusable[1]
-  commit = await _fetch_update_commit(repo, manifest_url)
+  commit = await _fetch_update_commit(
+    repo, manifest_url, source_identity, github_sign_in=github_sign_in,
+  )
   for stale in [
     k for k, (fetched_at, _) in _discovered_commits.items()
     if now - fetched_at >= _DISCOVERY_FETCH_REUSE_SECONDS
@@ -1411,10 +1443,13 @@ def _hidden_merge_upstream(repo: Path) -> str | None:
   return None
 
 
-async def _complete_history(source_dir: str | Path) -> None:
+async def _complete_history(
+  source_dir: str | Path, *, github_sign_in: bool = False,
+) -> None:
   """Give a legacy shallow app repo the history its merge needs.
 
   Only a merge base the shallow boundary actually hides needs the network.
+  ``github_sign_in`` fetches it as the owner (see ``fetch_app_commit``).
   """
   from app import install
 
@@ -1424,14 +1459,14 @@ async def _complete_history(source_dir: str | Path) -> None:
     return
   try:
     try:
-      await install.fetch_app_commit(repo, upstream)
+      await install.fetch_app_commit(repo, upstream, github_sign_in=github_sign_in)
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
       # The recorded commit may no longer be fetchable by id; the full history
       # of its origin branch can still reveal the merge base.
       branch = await asyncio.to_thread(app_git.origin_branch, repo)
       if branch is None:
         raise
-      await install.fetch_app_commit(repo, branch)
+      await install.fetch_app_commit(repo, branch, github_sign_in=github_sign_in)
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
     raise install.git_source_error(
       "The installed version was left unchanged.",
@@ -1542,6 +1577,26 @@ def _update_candidate_rejection(
   }
 
 
+# An invitee's push to a private share is not the sharer's version
+# (``private_shares.confirm_sharer_pushed``).
+_SHARED_UPDATE_UNCONFIRMED = {
+  "code": "shared_update_unconfirmed",
+  "message": (
+    "The latest version of this shared app was not sent by the person who "
+    "shared it, so it is not offered as an update until they send one."
+  ),
+}
+
+# Unreadable received records can't say whether an app is someone's share,
+# so its update is refused rather than taken unchecked.
+_SHARE_STATE_UNREADABLE = {
+  "code": "private_share_state_invalid",
+  "message": (
+    "The saved private-sharing records are unreadable, so this app's update "
+    "could not be checked. The installed version was left unchanged."
+  ),
+}
+
 # Discovery reads a candidate only from the app's own Git origin, so a Store
 # listing at another repository is reported, not fetched. Install follows a
 # move whose new repository proves it is the same app (``resolve_package_row``).
@@ -1574,6 +1629,7 @@ async def update_check(
   manifest_url: str | None = None,
   db: Session = Depends(get_db),
   principal: Principal = Depends(get_principal),
+  github_sign_in: bool = Depends(update_reads_signed_in),
 ):
   """Git-native update detection for an installed app.
 
@@ -1629,7 +1685,9 @@ async def update_check(
   installed_contract = app.capability_contract
   installed_source_identity = app.source_identity
 
-  def _unknown(rejection: dict | None = None) -> schemas.UpdateCheckOut:
+  def _unknown(
+    rejection: dict | None = None, *, source_access: str | None = None,
+  ) -> schemas.UpdateCheckOut:
     # Null is "we can't verify the source" — NOT an error. Do not manufacture
     # an update from a mutable version label. Shared by every precondition miss
     # and fetch failure; a candidate install would refuse says why.
@@ -1640,6 +1698,7 @@ async def update_check(
       installed_source_revision=installed_source_revision,
       checked_at=checked_at,
       candidate_rejected=rejection,
+      source_access=source_access,
     )
 
   if not installed_manifest_url:
@@ -1694,9 +1753,24 @@ async def update_check(
     installed_manifest_url, manifest_url,
   )
   try:
-    commit = await _discover_update_commit(repo, fetch_manifest_url)
+    commit = await _discover_update_commit(
+      repo, fetch_manifest_url, installed_source_identity,
+      github_sign_in=github_sign_in,
+    )
   except git_transfers.OriginMismatch:
     return _unknown(dict(_REPOSITORY_MOVED))
+  except private_shares.UnconfirmedSharedSource:
+    # Someone the sharer invited moved the branch: not an update until the
+    # sharer sends one.
+    return _unknown()
+  except app_git.GitTransferFailed as exc:
+    # GitHub refusing a privately shared app's source means the sharer took
+    # the owner's access away, not that the network failed.
+    shared = exc.access_denied and await asyncio.to_thread(
+      private_shares.received_for_source,
+      installed_manifest_url, installed_source_identity,
+    )
+    return _unknown(source_access="removed" if shared else None)
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
     return _unknown()
   # This lock is the response's linearization point. A concurrent install
@@ -1804,6 +1878,7 @@ async def update_candidate_preview(
   manifest_url: str | None = None,
   db: Session = Depends(get_db),
   principal: Principal = Depends(get_principal),
+  github_sign_in: bool = Depends(update_reads_signed_in),
 ):
   """Preview the currently published app source before applying an update.
 
@@ -1854,9 +1929,16 @@ async def update_candidate_preview(
     installed_manifest_url, manifest_url,
   )
   try:
-    commit = await _fetch_update_commit(repo, fetch_manifest_url)
+    commit = await _fetch_update_commit(
+      repo, fetch_manifest_url, installed_source_identity,
+      github_sign_in=github_sign_in,
+    )
   except git_transfers.OriginMismatch:
     raise HTTPException(409, detail=dict(_REPOSITORY_MOVED)) from None
+  except private_shares.UnconfirmedSharedSource:
+    raise HTTPException(409, detail=dict(_SHARED_UPDATE_UNCONFIRMED)) from None
+  except private_shares.PrivateShareStateError:
+    raise HTTPException(409, detail=dict(_SHARE_STATE_UNREADABLE)) from None
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
     raise install.git_source_error(
       "The installed version was left unchanged.",
@@ -2084,6 +2166,7 @@ def _check_conflict_resolver_bindings(
 
 async def _create_conflict_resolver_chat(
   db: Session, app_ids: list[int], agent: schemas.UpdateAgentChoice | None = None,
+  *, github_sign_in: bool = False,
 ) -> schemas.AppConflictResolverChatOut:
   """Prepare the exact selected batch, then open its owner-visible resolver."""
   from app import update_chat
@@ -2098,7 +2181,7 @@ async def _create_conflict_resolver_chat(
   db.rollback()
   for app_id, source_dir in sources:
     try:
-      await _complete_history(source_dir)
+      await _complete_history(source_dir, github_sign_in=github_sign_in)
     except HTTPException as exc:
       raise _resolver_app_error(exc, app_id) from exc
   async with fs_locks.install_uninstall_lock(), AsyncExitStack() as locks:
@@ -2223,9 +2306,12 @@ async def create_conflict_resolver_batch_chat(
   body: schemas.AppConflictResolverBatchChatRequest,
   db: Session = Depends(get_db),
   owner: models.Owner = Depends(get_owner_or_app_with_manage_apps),
+  github_sign_in: bool = Depends(install_reads_signed_in),
 ):
   """Create one owner-visible resolver turn for all selected app conflicts."""
-  return await _create_conflict_resolver_chat(db, body.app_ids, body.agent)
+  return await _create_conflict_resolver_chat(
+    db, body.app_ids, body.agent, github_sign_in=github_sign_in,
+  )
 
 
 @router.post(
@@ -2241,9 +2327,12 @@ async def create_conflict_resolver_chat(
   body: schemas.AppConflictResolverChatRequest | None = None,
   db: Session = Depends(get_db),
   owner: models.Owner = Depends(get_owner_or_app_with_manage_apps),
+  github_sign_in: bool = Depends(install_reads_signed_in),
 ):
   """Create or return the owner-visible resolver chat for an app conflict."""
-  return await _create_conflict_resolver_chat(db, [app_id], body.agent if body else None)
+  return await _create_conflict_resolver_chat(
+    db, [app_id], body.agent if body else None, github_sign_in=github_sign_in,
+  )
 
 
 @router.post(
@@ -2322,8 +2411,7 @@ async def apply_app_source(
 
   _publish_apply_events(result, body.chat_id)
   warnings = list(result.warnings)
-  from app.agent_roles import stop_runs_outside_grant
-  if not await stop_runs_outside_grant(db, result.app.id):
+  if not await app_consent.enforce_current_grant(db, result.app):
     warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
     )
@@ -2674,7 +2762,8 @@ async def resolve_app_update(
 
   source_dir = _validate_source_dir(body.source_dir, get_settings().data_dir)
   if app_git.is_repo(source_dir):
-    await _complete_history(source_dir)
+    # Only the owner calls this route.
+    await _complete_history(source_dir, github_sign_in=True)
   async with fs_locks.install_uninstall_lock():
     matched = _pending_store_update_app(db, source_dir)
     app_id = matched.id
@@ -2719,6 +2808,7 @@ async def resolve_app_update(
         raw_base=receipt["raw_base"],
         source="store",
         reviewed_capability_digest=receipt["capability_digest"],
+        reviewed_capability_contract=receipt["capability_contract"],
         expected_app_id=app_id,
         expected_upstream_commit=replay_upstream_commit,
         expected_candidate_digest=receipt["candidate_digest"],
@@ -2786,7 +2876,7 @@ def review_local_runtime_capabilities(
   "/{app_id}/runtime-capabilities/accept",
   dependencies=[Depends(reject_cross_site)],
 )
-def accept_local_runtime_capabilities(
+async def accept_local_runtime_capabilities(
   app_id: int,
   body: RuntimeCapabilityAcceptanceRequest,
   db: Session = Depends(get_db),
@@ -2794,11 +2884,14 @@ def accept_local_runtime_capabilities(
 ):
   """Accept one reviewed declaration through the live server lifecycle."""
   try:
-    return app_capability_acceptance.accept_local_runtime_capabilities(
+    report = app_capability_acceptance.accept_local_runtime_capabilities(
       db, app_id, body.accept_digest,
     )
   except app_capability_acceptance.CapabilityAcceptanceError as exc:
     raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+  # A wider declaration leaves a Store app awaiting review, like an update.
+  await _enforce_current_grant(db, db.get(models.App, app_id))
+  return report
 
 
 @router.get("/{app_id}", response_model=schemas.AppOut)
@@ -2918,16 +3011,24 @@ async def set_app_badge(
       )
     expected_nonce = principal.app_instance_id
   else:
-    expected_nonce = live_app_or_404(db, app_id).token_nonce
+    expected_nonce = await settled.run_settled(
+      lambda: live_app_or_404(db, app_id).token_nonce,
+    )
   # The per-app storage lock is held across the write and commit: keep the
   # work inside it to this tiny read-decide-write. It also means a report waits
-  # behind any long operation holding the lock (a wipe, an uninstall).
-  async with fs_locks.app_storage_lock(app_id):
+  # behind any long operation holding the lock (a wipe, an uninstall). The
+  # write runs off the event loop, where a commit waiting out SQLite's busy
+  # timeout would stall every request.
+  def apply_report() -> app_badge.BadgeReport:
     recheck_app_identity(db, app_id, expected_nonce)
     if live_app(db, app_id, populate=True) is None:
       raise HTTPException(status_code=404, detail="App not found.")
     report = app_badge.apply_report(db, app_id, body.count, body.revision)
     db.commit()
+    return report
+
+  async with fs_locks.app_storage_lock(app_id):
+    report = await settled.run_settled(apply_report)
   if report.changed:
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "app_activity", "appId": str(app_id)})
@@ -2958,7 +3059,7 @@ async def update_app(
     # Prove the row exists and is local before spending a network fetch. Close
     # the request session before that I/O so a slow publisher cannot occupy a
     # database connection or either lifecycle lock.
-    existing = live_app_or_404(db, app_id)
+    existing = await settled.run_settled(live_app_or_404, db, app_id)
     if existing.manifest_url is not None:
       raise HTTPException(
         409,
@@ -2976,132 +3077,162 @@ async def update_app(
     fs_locks.install_uninstall_lock(),
     fs_locks.app_storage_lock(app_id),
   ):
-    app = live_app_or_404(db, app_id, populate=True)
-    if body.name is not None:
-      app.name = body.name
-    if body.description is not None:
-      app.description = body.description
-    if body.chat_id is not None:
-      app.chat_id = body.chat_id
-    if body.share_with_apps is not None:
-      app.share_with_apps = body.share_with_apps
-    if body.cross_app_access is not None:
-      app.cross_app_access = body.cross_app_access
-    if body.chat_log_access is not None:
-      app.chat_log_access = body.chat_log_access
-    if body.published_manifest_url is not None:
-      if distribution_candidate is not None:
-        if app.manifest_url is not None:
-          raise HTTPException(
-            409,
-            {
-              "code": "distribution_requires_local_app",
-              "message": "Only a local app can attach a separate distribution manifest.",
-            },
-          )
-        accepted_id, accepted_digest = await settled.run_settled(
-          _accepted_local_distribution_package, app,
-        )
-        if distribution_candidate.manifest["id"] != accepted_id:
-          raise HTTPException(
-            409,
-            {
-              "code": "distribution_identity_mismatch",
-              "message": (
-                "The published manifest belongs to a different app. Publish "
-                "this app's accepted package before attaching its distribution "
-                "manifest."
-              ),
-            },
-          )
-        if distribution_candidate.source_review_digest != accepted_digest:
-          raise HTTPException(
-            409,
-            {
-              "code": "distribution_package_mismatch",
-              "message": (
-                "The published package does not match the app's accepted "
-                "revision. Publish the current package before attaching its "
-                "distribution manifest."
-              ),
-            },
-          )
-      app.published_manifest_url = (
-        requested_manifest_source(body.published_manifest_url)[0]
-        if body.published_manifest_url else None
-      )
-    if body.manage_skills is not None:
-      # Downgrade-only: the owner can revoke skills authority here (effective
-      # on the app's next request — the gate reads the live row), but a grant
-      # must come from a reviewed manifest install, never a bare PATCH.
-      if body.manage_skills and not app.manage_skills:
+    # Off the event loop: the row read and the commit can each wait on the
+    # database, and every other request would wait with them. Settled, so a
+    # cancelled request holds both locks (and its session) until it finishes.
+    app, contract_changed = await settled.run_settled(
+      _apply_app_update, db, app_id, body, distribution_candidate,
+    )
+  # A wider chat-log grant leaves a Store app awaiting review, which refuses
+  # its running jobs' credentials, like any other change to what it may reach.
+  if contract_changed:
+    await _enforce_current_grant(db, app)
+  return app
+
+
+def _apply_app_update(
+  db: Session,
+  app_id: int,
+  body: schemas.AppUpdate,
+  distribution_candidate,
+) -> tuple[models.App, bool]:
+  """Apply one ``PATCH /api/apps/{id}`` under the install and app-storage locks.
+
+  Returns the row and whether its capability contract changed, so the caller
+  can end what runs under the old grant once the locks are released. The
+  returned row is fully loaded, so building its AppOut reads no database.
+  """
+  app = live_app_or_404(db, app_id, populate=True)
+  contract_before = app.capability_contract
+  if body.name is not None:
+    app.name = body.name
+  if body.description is not None:
+    app.description = body.description
+  if body.chat_id is not None:
+    app.chat_id = body.chat_id
+  if body.share_with_apps is not None:
+    app.share_with_apps = body.share_with_apps
+  if body.cross_app_access is not None:
+    app.cross_app_access = body.cross_app_access
+  if body.chat_log_access is not None:
+    app.chat_log_access = body.chat_log_access
+  if body.published_manifest_url is not None:
+    if distribution_candidate is not None:
+      if app.manifest_url is not None:
         raise HTTPException(
-          status_code=400,
-          detail=(
-            "manage_skills can only be granted through a reviewed manifest "
-            "install; PATCH may only revoke it."
-          ),
+          409,
+          {
+            "code": "distribution_requires_local_app",
+            "message": "Only a local app can attach a separate distribution manifest.",
+          },
         )
-      app.manage_skills = body.manage_skills
-    # Keep the owner-readable server-permission projection current. Runtime
-    # capabilities and offline declarations still come only from reviewed
-    # manifest/application flows. Store contracts must retain every other
-    # reviewed package fact when the owner changes this one live grant.
-    if app.manifest_url is None:
-      from app.app_capabilities import contract_from_app_state
-      app.capability_contract = contract_from_app_state(app)
-    elif body.chat_log_access is not None:
-      from app.app_capabilities import (
-        contract_from_app_state,
-        contract_with_chat_log_access,
-      )
-      app.capability_contract = (
-        contract_with_chat_log_access(
-          app.capability_contract, body.chat_log_access,
+      accepted_id, accepted_digest = _accepted_local_distribution_package(app)
+      if distribution_candidate.manifest["id"] != accepted_id:
+        raise HTTPException(
+          409,
+          {
+            "code": "distribution_identity_mismatch",
+            "message": (
+              "The published manifest belongs to a different app. Publish "
+              "this app's accepted package before attaching its distribution "
+              "manifest."
+            ),
+          },
         )
-        # A legacy Store row may predate contracts entirely. There are no
-        # package facts to preserve in that case, so construct the smallest
-        # honest live-state projection instead of leaving review data absent.
-        or contract_from_app_state(app)
+      if distribution_candidate.source_review_digest != accepted_digest:
+        raise HTTPException(
+          409,
+          {
+            "code": "distribution_package_mismatch",
+            "message": (
+              "The published package does not match the app's accepted "
+              "revision. Publish the current package before attaching its "
+              "distribution manifest."
+            ),
+          },
+        )
+    app.published_manifest_url = (
+      requested_manifest_source(body.published_manifest_url)[0]
+      if body.published_manifest_url else None
+    )
+  if body.manage_skills is not None:
+    # Downgrade-only: the owner can revoke skills authority here (effective
+    # on the app's next request — the gate reads the live row), but a grant
+    # must come from a reviewed manifest install, never a bare PATCH.
+    if body.manage_skills and not app.manage_skills:
+      raise HTTPException(
+        status_code=400,
+        detail=(
+          "manage_skills can only be granted through a reviewed manifest "
+          "install; PATCH may only revoke it."
+        ),
       )
-    if body.pinned is not None:
-      # This timestamp participates in the drawer's combined chat/app/project
-      # order, so no reorder may validate between this assignment and commit.
-      with drawer_pins.serialized_write():
-        superseded = drawer_pins.intent_is_superseded(
+    app.manage_skills = body.manage_skills
+  # Keep the owner-readable server-permission projection current. Runtime
+  # capabilities and offline declarations still come only from reviewed
+  # manifest/application flows. Store contracts must retain every other
+  # reviewed package fact when the owner changes this one live grant.
+  if app.manifest_url is None:
+    from app.app_capabilities import contract_from_app_state
+    app.capability_contract = contract_from_app_state(app)
+  elif body.chat_log_access is not None:
+    from app.app_capabilities import (
+      contract_from_app_state,
+      contract_with_chat_log_access,
+    )
+    app.capability_contract = (
+      contract_with_chat_log_access(
+        app.capability_contract, body.chat_log_access,
+      )
+      # A legacy Store row may predate contracts entirely. There are no
+      # package facts to preserve in that case, so construct the smallest
+      # honest live-state projection instead of leaving review data absent.
+      or contract_from_app_state(app)
+    )
+  if body.pinned is not None:
+    # This timestamp participates in the drawer's combined chat/app/project
+    # order, so no reorder may validate between this assignment and commit.
+    with drawer_pins.serialized_write():
+      superseded = drawer_pins.intent_is_superseded(
+        body.pin_intent_client, body.pin_intent_version,
+      )
+      if not superseded:
+        app.pinned_at = now_naive_utc() if body.pinned else None
+      db.commit()
+      if not superseded:
+        drawer_pins.record_committed_intent(
           body.pin_intent_client, body.pin_intent_version,
         )
-        if not superseded:
-          app.pinned_at = now_naive_utc() if body.pinned else None
-        db.commit()
-        if not superseded:
-          drawer_pins.record_committed_intent(
-            body.pin_intent_client, body.pin_intent_version,
-          )
-    else:
-      db.commit()
-    db.refresh(app)
-    # A pin toggle is drawer-local ORDERING, not a change to the app itself, so
-    # it must not ride the app_updated wire. Drag-reorder re-stamps every pinned
-    # app in sequence; one list-invalidating event per step would refetch the
-    # drawer repeatedly and visibly re-shuffle it mid-drop. Broadcast only when a
-    # meaningful app field actually changed (this also drops the stray "Preview
-    # updated ✓" flash a bare pin/unpin used to cause).
-    pin_only = body.pinned is not None and all(
-      field is None
-      for field in (
-        body.name, body.description, body.chat_id, body.share_with_apps,
-        body.cross_app_access, body.chat_log_access, body.published_manifest_url,
-        body.manage_skills,
-      )
+  else:
+    db.commit()
+  db.refresh(app)
+  # A pin toggle is drawer-local ORDERING, not a change to the app itself, so
+  # it must not ride the app_updated wire. Drag-reorder re-stamps every pinned
+  # app in sequence; one list-invalidating event per step would refetch the
+  # drawer repeatedly and visibly re-shuffle it mid-drop. Broadcast only when a
+  # meaningful app field actually changed (this also drops the stray "Preview
+  # updated ✓" flash a bare pin/unpin used to cause).
+  pin_only = body.pinned is not None and all(
+    field is None
+    for field in (
+      body.name, body.description, body.chat_id, body.share_with_apps,
+      body.cross_app_access, body.chat_log_access, body.published_manifest_url,
+      body.manage_skills,
     )
-    if not pin_only:
-      get_system_broadcast().publish(
-        {"type": "app_updated", "appId": str(app.id)}
-      )
-    # Metadata-only PATCHes do not advance chat artifacts. That relationship is
-    # owned by a successful source apply carrying an explicit requesting chat.
-  return app
+  )
+  if not pin_only:
+    get_system_broadcast().publish(
+      {"type": "app_updated", "appId": str(app.id)}
+    )
+  # Metadata-only PATCHes do not advance chat artifacts. That relationship is
+  # owned by a successful source apply carrying an explicit requesting chat.
+  return app, app.capability_contract != contract_before
+
+
+async def _enforce_current_grant(db: Session, app: models.App) -> None:
+  """Enforce a grant change whose response has no warnings to carry."""
+  if not await app_consent.enforce_current_grant(db, app):
+    log.warning("Some of app %s's running agents did not stop after its access changed", app.id)
 
 
 @router.put(
@@ -3247,26 +3378,36 @@ async def update_icon(
   # Capture the app's identity at authorization; recheck the nonce under the
   # per-app lock so a slow icon upload can't alter a DIFFERENT app that reused
   # this id between authorization and commit — the same id-reuse race fixed for
-  # storage PUT/DELETE.
-  app0 = db.query(models.App).filter(models.App.id == app_id).first()
-  if not app0:
-    raise HTTPException(404, "App not found.")
-  expected_nonce = app0.token_nonce
+  # storage PUT/DELETE. The read, the image decode and the commit all run off
+  # the event loop, which none of them may stall.
+  def app_token_nonce():
+    nonce = db.query(models.App.token_nonce).filter(models.App.id == app_id).first()
+    if nonce is None:
+      raise HTTPException(404, "App not found.")
+    return nonce[0]
+
+  expected_nonce = await settled.run_settled(app_token_nonce)
   # Decode/normalize via the shared icon boundary, which inspects the
   # image header dimensions BEFORE img.load() so a decompression bomb is
   # rejected before it can allocate. Done outside the lock — only the DB
   # mutation needs serializing.
   from app import icon_assets
   try:
-    processed = icon_assets.normalize_icon(body) if body else None
+    processed = (
+      await settled.run_settled(icon_assets.normalize_icon, body) if body else None
+    )
   except icon_assets.InvalidIcon as exc:
     raise HTTPException(415, str(exc)) from exc
-  async with fs_locks.app_storage_lock(app_id):
+
+  def store_icon_override():
     app = live_app(db, app_id, populate=True)
     if app is None or app.token_nonce != expected_nonce:
       raise HTTPException(404, "App not found.")
     app.icon_override_png = processed
     db.commit()
+
+  async with fs_locks.app_storage_lock(app_id):
+    await settled.run_settled(store_icon_override)
   return Response(status_code=204)
 
 
@@ -3673,6 +3814,11 @@ async def delete_app_data(
     await _revoke_app_publish_tokens(
       settings, app.id, app.token_nonce,
     )
+    # A running job writes its job-state folder inside this tree directly, not
+    # through the locked storage routes, so end it before erasing or it could
+    # recreate files that outlive the wipe. A run starting now waits on this
+    # lock to mint its token, so it starts only after the new nonce commits.
+    await app_jobs.stop_jobs_with_revoked_credentials(app.id)
     storage_dir = apps_root / str(app.id)
     # Drop the id-keyed runtime tree and its mirrored content-type sidecars.
     # Leaving the dir absent is fine — routes/storage.py recreates it on the

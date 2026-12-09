@@ -26,6 +26,8 @@ test('Apps is a single drawer destination and the old full app list is gone', ()
   // The Apps section heading is the sidebar's one entry to the Apps screen.
   assert.match(drawer, /<DrawerAppsStrip[\s\S]*?onOpenAll=\{openApps\}/)
   assert.match(appsStrip, /className=\{`drawer__apps-card-open[\s\S]*?onClick=\{onOpenAll\}/)
+  assert.match(appsStrip, /<IconStripToggle[\s\S]*?controls="drawer-installed-apps"[\s\S]*?itemsLabel="installed apps"/)
+  assert.match(appsStrip, /<ul\s+id="drawer-installed-apps"/)
   assert.doesNotMatch(drawer, /drawer__group--apps/)
   assert.match(drawer, /pinnedItems\.map\(\(\{ kind, item \}\)/)
 })
@@ -89,7 +91,8 @@ test('chat and app rows share one placed action menu contract', () => {
   assert.doesNotMatch(itemActionMenu, /drawer__item-action-header|drawer__item-action-handle/)
   assert.match(itemActionMenu, /itemKind === 'app' && \(/,
     'Delete data must stay app-only')
-  assert.match(drawer, /onCopy=\{\(\) => actions\.copyName\(label\)\}/)
+  assert.match(drawer, /onCopy=\{\(\) => actions\.copyName\(name\)\}/,
+    'Copy name copies the real name, never the display fallback')
   assert.match(drawer, /writeClipboardText\(value\)/)
   assert.doesNotMatch(drawer, /Name copied/,
     'successful name copies should not create a routine confirmation notice')
