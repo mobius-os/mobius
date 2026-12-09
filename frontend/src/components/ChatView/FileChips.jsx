@@ -21,28 +21,14 @@ function classifyFile(name) {
   return { kind: 'code', label: (ext || 'FILE').toUpperCase().slice(0, 4) }
 }
 
-/** Strip the trailing `.ext` so the visible name reads like a label
- *  rather than a file. The badge already communicates the type
- *  (PDF / DOC / TXT / etc.), so the extension is redundant and just
- *  eats horizontal room on a fixed-width card. Leaves names
- *  without a dot untouched and
- *  preserves any earlier dots in the name (e.g. `report.v2.pdf`
- *  → `report.v2`). */
-function stripExt(name) {
-  if (!name) return name
-  const idx = name.lastIndexOf('.')
-  if (idx <= 0) return name
-  return name.slice(0, idx)
-}
-
-/** Fixed-box attach cards rendered inside the pill above the input
+/** Attach cards rendered inside the pill above the input
  *  row when files are attached. Two variants:
- *   - image (PNG/JPEG/etc.): 72×72 square thumbnail; the image IS
+ *   - image (PNG/JPEG/etc.): square thumbnail; the image IS
  *     the identifier so no filename label.
- *   - file (PDF/DOC/code): 168px-wide rectangle with a colored
- *     type badge and the filename below.
+ *   - file (PDF/DOC/code): full-size square with a type badge and
+ *     filename below; compact cards widen to keep the name readable.
  *  The remove `×` is a 20×20 button floating at the card's top-
- *  right corner (half-overlapping outside). `readOnly` draws the
+ *  right corner. `readOnly` draws the
  *  same cards without it: files already sent, kept at the size they
  *  took while attached. */
 export default function FileChips({ files, onRemove, chatId, disabled = false, readOnly = false }) {
@@ -161,7 +147,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false, r
                 <span className={`chat__attach-card-icon chat__attach-card-icon--${cls.kind}`}>
                   {cls.label}
                 </span>
-                <span className="chat__attach-card-name">{stripExt(chip.name)}</span>
+                <span className="chat__attach-card-name">{chip.name}</span>
               </>
             )}
             {chip.status === 'uploading' && (

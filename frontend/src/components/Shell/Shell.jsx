@@ -5841,6 +5841,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     startRenaming={String(projectRenameId) === String(project.id)}
                     onRename={name => renameProject(project, name)}
                     onRenameEnd={() => setProjectRenameId(null)}
+                    onDelete={() => deleteProject(project)}
                   />
                 )}
               </LazySurface>

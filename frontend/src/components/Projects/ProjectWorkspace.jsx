@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Chat as MessageSquare, ChatCompose as MessageSquarePlus, Members as Users } from '@openai/apps-sdk-ui/components/Icon'
+import Settings2 from 'lucide-react/dist/esm/icons/settings-2.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
@@ -14,9 +15,8 @@ import ProjectArtifacts from './ProjectArtifacts.jsx'
 import ProjectChatList from './ProjectChatList.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
-import ProjectCollaborationPanel from './ProjectCollaborationPanel.jsx'
 import ProjectActivityPanel from './ProjectActivityPanel.jsx'
-import ProjectGitPanel from './ProjectGitPanel.jsx'
+import ProjectSettings from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
 import './Projects.css'
 
@@ -46,6 +46,7 @@ export default function ProjectWorkspace({
   onRename,
   onRenameEnd,
   membership = null,
+  onDelete,
 }) {
   const member = membership != null
   const canEdit = !member || roleAllows(membership.role, 'editor')
@@ -55,13 +56,14 @@ export default function ProjectWorkspace({
   const [renameValue, setRenameValue] = useState(project.name)
   const [renameBusy, setRenameBusy] = useState(false)
   const [creatingChat, setCreatingChat] = useState(false)
-  const [collaborationOpen, setCollaborationOpen] = useState(false)
+  // The settings window's open section (general, people, version-control), or null.
+  const [settingsSection, setSettingsSection] = useState(null)
   const [activityOpen, setActivityOpen] = useState(false)
   const [themeOpen, setThemeOpen] = useState(false)
   const themeHistory = useHistoryDismiss(() => setThemeOpen(false))
-  const collaborationHistory = useHistoryDismiss(() => setCollaborationOpen(false))
+  const settingsHistory = useHistoryDismiss(() => setSettingsSection(null))
+  const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
   const activityHistory = useHistoryDismiss(() => setActivityOpen(false))
-  const [gitOpen, setGitOpen] = useState(false)
   const [requestedFile, setRequestedFile] = useState(null)
   const renameInputRef = useRef(null)
   const queryClient = useQueryClient()
@@ -231,8 +233,9 @@ export default function ProjectWorkspace({
         </div>
 
         <div className="project-workspace__actions">
-          {!member && <button type="button" className="project-workspace__collaborate" aria-label="Share project" aria-expanded={collaborationOpen} onClick={() => { collaborationHistory.open(); setCollaborationOpen(true) }}><Users width={17} height={17} aria-hidden="true" /><span>Share</span></button>}
+          {!member && <button type="button" className="project-workspace__collaborate" aria-label="Share project" aria-haspopup="dialog" onClick={() => openSettings('people')}><Users width={17} height={17} aria-hidden="true" /><span>Share</span></button>}
           <button type="button" className="project-workspace__collaborate" aria-label="Project activity" aria-expanded={activityOpen} onClick={() => { activityHistory.open(); setActivityOpen(true) }}><span>Activity{activeWorkCount ? ` · ${activeWorkCount}` : ''}</span></button>
+          {!member && <button type="button" className="project-workspace__collaborate project-workspace__settings" aria-label={`${project.name} settings`} title="Settings" aria-haspopup="dialog" onClick={() => openSettings('general')}><Settings2 size={17} aria-hidden="true" /></button>}
         </div>
 
       </div>
@@ -257,7 +260,7 @@ export default function ProjectWorkspace({
           requestedFile={requestedFile}
           entryFile={entryFile}
           onEntryFileHandled={onEntryFileHandled}
-          onOpenGit={member ? undefined : () => setGitOpen(true)}
+          onOpenGit={member ? undefined : () => openSettings('version-control')}
           resources={<ProjectThemeResource onOpen={() => { themeHistory.open(); setThemeOpen(true) }} />}
           overview={(
             <div className="project-overview" aria-label="Project overview">
@@ -327,9 +330,17 @@ export default function ProjectWorkspace({
         </div>
         {themeOpen && <div className="project-workspace__resource-view"><ProjectThemeSourceView projectId={project.id} linkedApp={isAppProject} onClose={themeHistory.close} /></div>}
       </div>
-      {collaborationOpen && <ProjectCollaborationPanel project={project} onClose={collaborationHistory.close} onOpenGithub={() => { collaborationHistory.close(); setGitOpen(true) }} />}
       {activityOpen && <ProjectActivityPanel project={project} membership={membership} onClose={activityHistory.close} />}
-      {gitOpen && <ProjectGitPanel project={project} onOpenChat={onOpenChat} onClose={() => setGitOpen(false)} />}
+      {settingsSection && <ProjectSettings
+        project={project}
+        section={settingsSection}
+        onSection={setSettingsSection}
+        onClose={settingsHistory.close}
+        canShare={!member}
+        onRename={onRename}
+        onDelete={onDelete}
+        onOpenChat={onOpenChat}
+      />}
     </section>
   )
 }

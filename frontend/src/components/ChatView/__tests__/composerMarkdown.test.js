@@ -24,9 +24,70 @@ test('editing a construct reveals its source without losing formatted text', () 
   assert.ok(spans.some(span => span.class === 'cm-md-strong'))
   assert.equal(spans.filter(span => span.class === 'cm-md-syntax').length, 2)
 })
-test('composition keeps syntax visible and incomplete Markdown stays editable', () => {
-  assert.equal(hidden(presentation('**bold**\nnext', 13, { composing: true })).length, 0)
+test('incomplete Markdown stays editable source', () => {
   assert.equal(hidden(presentation('**unfinished')).length, 0)
+})
+test('a just-closed inline construct renders while the caret rests on its boundary', () => {
+  assert.equal(hidden(presentation('**bold**')).length, 2)
+  assert.equal(hidden(presentation('**bold** more', 0)).length, 2)
+  const link = '[label](https://example.com)'
+  assert.ok(hidden(presentation(link)).some(span => link.slice(span.from, span.to) === 'https://example.com'))
+})
+function selected(text, anchor, head) {
+  const state = EditorState.create({ doc: text, selection: { anchor, head }, extensions: [composerMarkdownLanguage] })
+  const spans = []
+  composerMarkdownDecorations(state).between(0, text.length, (from, to, value) => spans.push({ from, to, ...value.spec }))
+  return spans
+}
+test('a selection reveals constructs it crosses but not ones it only touches', () => {
+  assert.equal(hidden(selected('**bold** more', 8, 13)).length, 2)
+  assert.equal(hidden(selected('**bold** more', 5, 10)).length, 0)
+})
+test('composition reveals only the construct under the composed word, never the whole draft', () => {
+  // Mobile keyboards compose nearly every word; formatting elsewhere must stay rendered.
+  const text = '**bold** and _soft_ wor'
+  assert.equal(hidden(presentation(text, text.length, { composing: true })).length, 4)
+  // An IME may claim the whole token touching the caret, so keep that source intact.
+  assert.equal(hidden(presentation('**bold**', 8, { composing: true })).length, 0)
+  assert.equal(hidden(presentation('**bold**\nnext', 13, { composing: true })).length, 2)
+})
+test('block markers stay visible while the caret is on their line', () => {
+  // A lone `#` is already an empty heading; hiding it would erase what was just typed.
+  assert.equal(hidden(presentation('#')).length, 0)
+  assert.equal(hidden(presentation('# Heading')).length, 0)
+  // Likewise a just-typed `-` may still become `-5`.
+  assert.equal(presentation('-').filter(span => span.widget).length, 0)
+  assert.equal(presentation('1.').filter(span => span.widget).length, 0)
+})
+const markers = spans => spans.filter(span => span.widget).map(span => span.widget.label)
+test('a list item keeps its rendered marker while it is being typed', () => {
+  // A typed `- ` becomes a bullet at once, as in familiar editors, and stays
+  // one while the item is edited: replacing it shows rather than erases it.
+  assert.deepEqual(markers(presentation('- ')), ['•'])
+  assert.deepEqual(markers(presentation('- item')), ['•'])
+  assert.deepEqual(markers(presentation('1. one\n2. two')), ['1.', '2.'])
+  // The caret or a selection inside the marker itself reveals its source.
+  assert.deepEqual(markers(presentation('- item', 1)), [])
+  assert.deepEqual(markers(selected('- item', 0, 4)), [])
+})
+test('list items hang their wrapped lines and nest by depth', () => {
+  const text = '- top\n  - nested\n    - deeper\n\n9. nine\n10. ten\nafter'
+  const spans = presentation(text)
+  assert.deepEqual(markers(spans), ['•', '◦', '▪', '9.', '10.'])
+  // Indentation, marker and space are one widget: the line's indent comes from depth.
+  const nested = spans.find(span => span.widget?.label === '◦')
+  assert.equal(text.slice(nested.from, nested.to), '  - ')
+  const lines = spans.filter(span => span.class === 'cm-md-list-line')
+  assert.deepEqual(lines.map(span => span.attributes.style.match(/depth: (\d+)/)[1]), ['0', '1', '2', '0', '0'])
+  // An ordered list's markers share the widest marker's width so its text aligns.
+  const widths = lines.slice(3).map(span => span.attributes.style.match(/marker: ([\d.]+em)/)[1])
+  assert.equal(widths[0], widths[1])
+})
+test('escaped characters show as the sent message will', () => {
+  const text = '\\- not a list \\*literal\\*'
+  const spans = presentation(text, text.length, { focused: false })
+  assert.deepEqual(hidden(spans).map(span => text.slice(span.from, span.to)), ['\\', '\\', '\\'])
+  assert.deepEqual(hidden(presentation(text, 15)).map(span => span.from), [0, 23], 'the escape being edited shows')
 })
 test('images never create fetchable widgets and raw HTML is just text', () => {
   assert.equal(presentation('![alt](https://example.com/private.png) <img src="https://example.com">\nnext').length, 0)
@@ -90,5 +151,15 @@ test('the composer language presents drafts exactly like full Markdown support w
   })
   for (const draft of drafts) {
     assert.deepEqual(spans(draft, composerMarkdownLanguage), spans(draft, markdown({ base: markdownLanguage, addKeymap: false })))
+  }
+})
+test('ordered list labels stay readable to screen readers; bullets are decoration', () => {
+  const previous = globalThis.document
+  globalThis.document = { createElement: () => ({ attributes: {}, setAttribute(name, value) { this.attributes[name] = value } }) }
+  try {
+    const widgets = presentation('1. one\n- two\nnext', 17).filter(span => span.widget).map(span => span.widget.toDOM())
+    assert.deepEqual(widgets.map(node => [node.textContent, node.attributes['aria-hidden']]), [['1.', undefined], ['•', 'true']])
+  } finally {
+    globalThis.document = previous
   }
 })

@@ -612,6 +612,7 @@
 .chat__msg-copy:active,
 .chat__msg-branch:active { transform: scale(0.94); }
 .chat__msg-branch--busy { opacity: 0.4; cursor: progress; }
+.chat__msg-copy:disabled { opacity: 0.45; cursor: default; }
 .chat__msg-copy--copied { color: var(--accent); opacity: 1; }
 .chat__msg-copy--failed { color: var(--danger); opacity: 1; }
 .chat__msg-copy:focus-visible,
@@ -621,7 +622,7 @@
   opacity: 1;
 }
 @media (hover: hover) and (pointer: fine) {
-  .chat__msg-copy:hover,
+  .chat__msg-copy:not(:disabled):hover,
   .chat__msg-branch:hover {
     background: var(--surface-2); /* CONTRACT: secondary opaque fill */
     color: var(--text);
@@ -3641,6 +3642,14 @@
     + var(--composer-stack-chrome)
   );
 }
+/* Desktop drafting uses 16px × 24/14 leading, not the phone's 16px × 1.45.
+   Reserve the lines CodeMirror actually paints, rather than only a box tall
+   enough for six phone lines. */
+@media (min-width: 1024px) {
+  .chat:not(.chat-embed *) .chat__pill--with-attach {
+    --composer-text-floor: calc(6 * 16px * 24 / 14 + 8px);
+  }
+}
 /* Keep the text row's alignment independent of the attachment tray;
    data-composer-tall already anchors multi-line actions at the bottom of the row. */
 .chat__pill--with-attach .chat__input-line {
@@ -3670,12 +3679,10 @@
   flex-shrink: 0;
 }
 
-/* File card: 96×96 square, matching the image card 1:1 so a mixed
-   row of files and images reads as a uniform grid. Badge top-left,
-   filename below as a 2-line caption (clamped). Width is the same
-   as the image, so long names truncate — the badge already
-   communicates the file's type and the agent receives the full
-   name regardless of what we display. */
+/* Full-size file cards match the 96×96 image card. As room shrinks, trade
+   height for width so the compact card can still show its filename. The 100%
+   cap keeps that width inside the tray: a percentage is ignored for intrinsic
+   sizing, so a wide compact card never widens a shrink-wrapped pill. */
 .chat__attach-card--file {
   display: flex;
   flex-direction: column;
@@ -3685,7 +3692,14 @@
   background: var(--surface-2); /* CONTRACT: opaque hover/raised fill, slightly above --surface */
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
   border-radius: 14px;
-  width: var(--composer-attach-card, var(--attach-card, 96px));
+  width: min(
+    clamp(
+      var(--attach-card),
+      calc(2 * var(--attach-card) - var(--composer-attach-card, var(--attach-card))),
+      168px
+    ),
+    100%
+  );
   height: var(--composer-attach-card, var(--attach-card, 96px));
   overflow: hidden;
   container-type: size;
@@ -3798,20 +3812,29 @@
   word-break: break-all;
 }
 
-/* A card that gives room back to the conversation becomes a compact file
-   badge rather than clipping two lines of filename into an unreadable sliver.
-   Image cards need no variant: their thumbnail already scales with the box. */
+/* Compact files put the name on one line beside the remove control. The type
+   icon yields its room to the filename; images still scale as thumbnails. */
 @container (max-height: 63px) {
-  .chat__attach-card-icon {
-    width: 20px;
-    height: 24px;
-    font-size: 7px;
+  .chat__attach-card-icon { display: none; }
+  .chat__attach-card-name {
+    position: absolute;
+    top: 50%;
+    left: 6px;
+    right: 28px;
+    transform: translateY(-50%);
+    display: block;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
-  .chat__attach-card-icon::after {
-    width: 6px;
-    height: 6px;
+  /* The upload spinner leads the line, so the name starts after it. */
+  .chat__attach-card--file .chat__attach-card-spin {
+    top: 50%;
+    bottom: auto;
+    transform: translateY(-50%);
   }
-  .chat__attach-card-name { display: none; }
+  .chat__attach-card--file:has(> .chat__attach-card-spin) .chat__attach-card-name {
+    left: 24px;
+  }
 }
 
 /* The remove × sits INSIDE the card corner — the pill's rounded

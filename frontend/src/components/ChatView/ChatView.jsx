@@ -224,7 +224,7 @@ import {
 import { beginFinishedReplyHandoff, reconcileFinishedReplyHandoff } from './finishedReplyHandoff.js'
 import { assistantReplyGroups } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
-import { footerCopyParts, footerHasCopy, replyFooters } from './replyFooter.js'
+import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from './replyFooter.js'
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
 import { olderHistoryBatches } from './olderHistoryBatches.js'
 import {
@@ -6414,8 +6414,9 @@ export default function ChatView({
   // One footer per complete answer. Only the current answer follows the live
   // surface: it keeps its line, without controls, while the same answer
   // continues (a question answered inside its row), and leaves it to the new
-  // reply when another turn starts. An answer a still-running run wrote
-  // (before a visible steer) stays working until that run settles.
+  // reply when another turn starts. A visible owner message settles the
+  // answer before it even while the run that wrote it continues; Branch on
+  // such an answer waits for its footer's `branchReady`.
   const footerLiveIndex = showActiveAssistantSurface
     ? (activeMirrorMsgIdx >= 0 ? activeMirrorMsgIdx : messages.length) : -1
   const runningRoot = turnActive
@@ -6580,12 +6581,13 @@ export default function ChatView({
       liveQuestionId={answerableQuestionId}
       pendingQuestionRef={pendingQuestionRef}
       resumeCardRef={resumeCardRef}
-      isStreaming={continuingRun || (active && activeAssistantIsStreaming)}
+      isStreaming={groupFooter?.state !== 'settled' && (continuingRun || (active && activeAssistantIsStreaming))}
       isLastMsg={last}
       previousMsg={last ? previousVisibleMessage(peerTimeline.messages, tail.index) : null}
       // Each complete answer keeps its own footer; only one the running turn
       // is still writing, or briefly the one it is leaving, has no controls.
       footer={groupFooter?.state ?? null}
+      copyPending={footerCopyPending(groupFooter, stretchStartRows)}
       copy={footerHasCopy(groupFooter, {
         startRows: stretchStartRows, messages: peerTimeline.messages, liveQuestionId: answerableQuestionId,
       })
@@ -6598,7 +6600,7 @@ export default function ChatView({
       // move the transcript; they are usable again once it settles.
       stretchSourceRows={groupFooter?.sourceRows ?? null}
       // A chat an app owns stays with that app: no Branch.
-      onBranch={onBranchChat && chatInfo?.created_by_app_id == null ? branchFromReply : undefined}
+      onBranch={groupFooter?.branchReady && onBranchChat && chatInfo?.created_by_app_id == null ? branchFromReply : undefined}
       suppressedQuestionKeys={showActiveAssistantSurface ? streamItemQuestionKeys : null}
       sealedSteerAssistant={active ? sealedSteerAssistant : sealedAssistantBeforeSteer(messages, group.start)}
     />
