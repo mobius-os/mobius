@@ -502,4 +502,25 @@ test('the Slash commands entry opens the menu over a draft and puts the command 
   await page.keyboard.press('Backspace')
   await expect.poll(() => text(page)).toBe('another draft')
   await expect(menu).toHaveCount(0)
+
+  // Sending forgets the menu: the same text put back later (a recall or a
+  // failed send restored) sends as written, with no command put in front.
+  await page.evaluate(() => window.composerFixture.replace('fix the bug'))
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toBeVisible()
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => text(page)).toBe('')
+  await page.evaluate(() => window.composerFixture.replace('fix the bug'))
+  await expect(menu).toHaveCount(0)
+  await page.keyboard.press('Enter')
+  await expect.poll(() => page.evaluate(() => window.composerFixture.submissions.slice(-2)))
+    .toEqual(['fix the bug', 'fix the bug'])
+
+  // Commands are matched in exact case: `/Goal` is text, so a command can
+  // still lead it.
+  await page.evaluate(() => window.composerFixture.replace('/Goal is a word here'))
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toBeVisible()
+  await menu.getByRole('option', { name: /\/btw/ }).click()
+  await expect.poll(() => text(page)).toBe('/btw /Goal is a word here')
 })
