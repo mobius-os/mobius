@@ -22,6 +22,7 @@ import {
   reusableChatDetailVerdict,
   reusableProjectChatDetailVerdict,
   reusableProjectEmptyChat,
+  startingChatReusesBlank,
   validNewChatIntentId,
   writeNewChatIntent,
 } from '../newChatPolicy.js'
@@ -564,6 +565,15 @@ test('project New chat rechecks a fresh read for a pin or owner name', () => {
   assert.equal(reusableProjectChatDetailVerdict({
     ok: true, status: 200, detail: untouchedDetail({ title_locked: false }),
   }), 'uncertain')
+})
+
+test('a restored project opens on its blank unless a read proves it used, so restores never pile up blanks', () => {
+  assert.equal(startingChatReusesBlank('empty'), true)
+  // A timed-out or partial read reuses the blank rather than minting another.
+  assert.equal(startingChatReusesBlank('uncertain'), true)
+  for (const verdict of ['occupied', 'kept', 'missing']) {
+    assert.equal(startingChatReusesBlank(verdict), false, verdict)
+  }
 })
 
 test('a canonical create response becomes an authoritative empty detail cache', () => {
