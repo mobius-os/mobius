@@ -3674,7 +3674,9 @@
 }
 
 /* Full-size file cards match the 96×96 image card. As room shrinks, trade
-   height for width so the compact card can still show its filename. */
+   height for width so the compact card can still show its filename. The 100%
+   cap keeps that width inside the tray: a percentage is ignored for intrinsic
+   sizing, so a wide compact card never widens a shrink-wrapped pill. */
 .chat__attach-card--file {
   display: flex;
   flex-direction: column;
@@ -3684,7 +3686,14 @@
   background: var(--surface-2); /* CONTRACT: opaque hover/raised fill, slightly above --surface */
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
   border-radius: 14px;
-  width: clamp(96px, calc(192px - var(--composer-attach-card, 96px)), 168px);
+  width: min(
+    clamp(
+      var(--attach-card),
+      calc(2 * var(--attach-card) - var(--composer-attach-card, var(--attach-card))),
+      168px
+    ),
+    100%
+  );
   height: var(--composer-attach-card, var(--attach-card, 96px));
   overflow: hidden;
   container-type: size;
@@ -3811,10 +3820,15 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-}
-/* At the 24px hard floor the remove target takes the entire card height. */
-@container (max-height: 15px) {
-  .chat__attach-card-name { display: none; }
+  /* The upload spinner leads the line, so the name starts after it. */
+  .chat__attach-card--file .chat__attach-card-spin {
+    top: 50%;
+    bottom: auto;
+    transform: translateY(-50%);
+  }
+  .chat__attach-card--file:has(> .chat__attach-card-spin) .chat__attach-card-name {
+    left: 24px;
+  }
 }
 
 /* The remove × sits INSIDE the card corner — the pill's rounded

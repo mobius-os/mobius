@@ -404,6 +404,19 @@ test('attachments preserve the text column and height budget in a short viewport
     expect(layout.textRight).toBeLessThan(layout.actionLeft)
     expect(layout.trayBottom).toBeLessThanOrEqual(layout.textTop)
     expect(await text(page)).toBe(source)
+    // Even at the 24px floor the card keeps its one-line name, and an upload
+    // spinner leads that line instead of covering it.
+    for (const status of ['ready', 'uploading']) {
+      await page.evaluate(status => window.composerFixture.attachments([{ id: 'sample', name: 'sample.txt', status, mime_type: 'text/plain' }]), status)
+      await expect.poll(() => page.locator('.chat__attach-card--file').evaluate(card => {
+        const box = element => element?.getBoundingClientRect()
+        const name = box(card.querySelector('.chat__attach-card-name'))
+        const spin = box(card.querySelector('.chat__attach-card-spin'))
+        return card.getBoundingClientRect().height === 24 && name.width > 0 && name.height > 0
+          && name.right <= box(card.querySelector('.chat__attach-card-remove')).left
+          && (!spin || spin.right <= name.left)
+      })).toBe(true)
+    }
     await page.getByRole('button', { name: 'Remove sample.txt' }).click()
     await expect(page.locator('.chat__attach-tray')).toHaveCount(0)
     expect(await text(page)).toBe(source)
