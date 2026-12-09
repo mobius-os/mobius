@@ -7518,6 +7518,10 @@ async def _run_chat_impl_with_db(
           except Exception:
             # Only costs a later first turn the same refused attempt.
             log.warning("forgetting the refused fork failed chat_id=%s", chat_id, exc_info=True)
+          # The refused attempt's process may still be closing in the
+          # background. Its release reaps every process carrying this run's
+          # marker, which the retry shares, so let it finish first.
+          await await_claude_release(chat_id=chat_id)
           if _run_generation_superseded(chat_id, run_gen):
             # Stopped between the attempts: end as stopped, without a retry.
             _log_superseded_run(chat_id, "claude-branch-fork-retry")
