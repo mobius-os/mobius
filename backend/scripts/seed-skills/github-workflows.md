@@ -26,9 +26,9 @@ explicit scope. Never call raw `gh` mutations or `git push` as a substitute
 for the guarded endpoint. Read the complete diff and verify tests and current
 repository protections. An unanswered choice is not approval.
 
-Pushing code, merging and opening a draft for review still require the owner's
-own controls. Closing a PR and the four related actions below need explicit
-owner approval for the exact action. Review verdicts keep their separate
+Pushing code, merging, opening a draft for review, widening a repair's file
+scope and every other PR status change need the owner's own control or their
+approval card for the exact action (below). Review verdicts keep their separate
 opt-in; the owner’s own PR is never reviewed in public.
 
 ## Working copies for review and repair
@@ -280,17 +280,29 @@ head), an observed target-base advance, or a new owner grant.
 the candidate commit, the base it was proved on, files, diff hash and stat,
 summary and tests). Nothing is pushed. The owner pushes or discards it in
 Contribute (`POST <run>/repairs/decision` with `{repo, number, head_sha,
-attempt_id, decision: "push" | "discard"}`, owner session only). A push
-reads GitHub again, asks the PR machine, re-proves the checkout is exactly
-what was proposed, then performs the one guarded push; either decision
-resumes the review chat with the result. Tell the owner the repair is
-waiting, end the turn, and do not edit that checkout or propose it again
-meanwhile. A confirmed push yields a successor that needs a fresh independent
-full-diff review.
+attempt_id, decision: "push" | "discard"}`, owner session only), or approves
+its push on a `repair-push` card (below) when the run's owning chat is a
+top-level owner conversation. A push reads GitHub again, asks the PR machine,
+re-proves the checkout is exactly what was proposed, then performs the one
+guarded push. The owner's tap resumes the review chat with the result; an
+applied card answers with it. Tell the owner the repair is waiting, end the
+turn, and do not edit that checkout or propose it again meanwhile. A
+confirmed push yields a successor that needs a fresh independent full-diff
+review.
+
+When the merge queue removed a head and its repair needs test files outside
+the frozen scope, the owner may add up to 20 test paths (under `tests/` or
+`backend/tests/`) for that exact head, base and removal: `POST
+<run>/repair-scope` with `{repo, number, head_sha, base_sha, removal_sha256,
+request_id, files, reason}` from their own session or Contribute's confirm
+sheet, or a `repair-scope` card. `removal_sha256` is the SHA-256 of the item's
+saved `queue_removal` as compact JSON with sorted keys (separators `,` and `:`). The amendment is
+history: a successor head or another base never inherits it.
 
 An all-clear takeover item is recorded as ready for the owner's own Merge.
 The server never merges, enqueues or marks a takeover ready for review, and
-neither may the agent.
+neither may the agent without the owner's tap or approval card for that exact
+action.
 
 Edit only the server-provided checkout and frozen file scope. Ordinary
 fast-forward commits and one merge of the fetched `refs/mobius/target-base`
@@ -332,22 +344,29 @@ is settled.
 Pending checks/queues remain owned by the existing
 conversation's durable Wait; these routes do not create automatic waits.
 
-## Draft readiness is the owner's tap
+## Draft readiness is the owner's decision
 
-The owner opens a draft for review in Contribute.
+The owner opens a draft for review in Contribute, or approves a `ready` card.
 
-## Chat-approved status actions
+## Chat-approved actions
 
-Close, return to draft, request review, request re-review and ask for approval can also
-be requested from an ordinary owner chat, even for a PR outside a review run. Say
-“needs your explicit approval,” not “the agent cannot do this.” Do not treat
-permission to merge one PR as permission to close another.
+Close, return to draft, request review, request re-review, ask for approval,
+open for review and merge can also be requested from an ordinary owner chat,
+even for a PR outside a review run. Say “needs your explicit approval,” not
+“the agent cannot do this.” Do not treat permission to merge one PR as
+permission to close another. Each card shows the owner's own confirm-sheet
+words and the connected GitHub account, and its apply runs the same guarded
+path as the owner's button.
 
 1. Read the current PR head. POST to `/api/github/pulls/status-approval` with
    `{"action":"close","payload":{"repo":"owner/repo","number":123,"head_sha":"<full SHA>"}}`.
-   Other action names are `draft`, `request-review`, `request-reviewers` (re-review)
-   and `ask-approval`. Add `reviewers` (GitHub logins) for either review request,
-   or `people` and `note` (exact public text) for an approval note.
+   Other action names are `draft`, `request-review`, `request-reviewers` (re-review),
+   `ask-approval`, `ready` and `merge`. Add `reviewers` (GitHub logins) for either review request,
+   or `people` and `note` (exact public text) for an approval note; `merge`
+   takes an optional `method` (`squash`, `merge` or `rebase`).
+   Two actions belong to a takeover run this chat owns and add its `run_id`:
+   `repair-push` (`attempt_id` of the proposal, with the predecessor head) and
+   `repair-scope` (the `<run>/repair-scope` body above).
 2. Keep the payload and returned approval ID in the owning chat. This creates
    its exact, one-use owner approval and claims the action; do not make another
    approval card. A peer-held or completed claim is not permission. Explain
@@ -358,7 +377,8 @@ permission to merge one PR as permission to close another.
    requires new approval. A confirmed answer includes the head observed after the
    write; mention if it differs. Finish the claim with the actual outcome. If
    confirmation is lost, check GitHub read-only; never replay an uncertain write.
-   This path grants no merge, ready-for-review, review verdict or branch deletion.
+   This path grants no review verdict, repair discard, review start or branch
+   deletion, and one card never covers another action, PR, head or account.
 
 Readiness attempts that older builds armed still settle only through
 `/observe`, and fence every other public action until then. A confirmed

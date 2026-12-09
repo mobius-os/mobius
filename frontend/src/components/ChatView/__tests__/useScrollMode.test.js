@@ -56,10 +56,15 @@ import {
   snapshotChatUX,
 } from '../chatContract.js'
 
+// scrollTop writes clamp to the scroll range, as a browser's do.
 function makeScrollEl({ scrollHeight, scrollTop, clientHeight, spacerHeight = 0 }) {
   return {
     scrollHeight,
-    scrollTop,
+    _top: scrollTop,
+    get scrollTop() { return this._top },
+    set scrollTop(v) {
+      this._top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight))
+    },
     clientHeight,
     querySelector(selector) {
       if (selector === '.spacer-dynamic') return { offsetHeight: spacerHeight }
@@ -1101,6 +1106,23 @@ test('reader settlement follows the physical tail even while reservation remains
     'follow owns the one physical tail instead of jumping back before reservation')
 })
 
+test('follow rests at the browser\'s own scroll end on a fractional layout', () => {
+  // At the desktop shell's zoom 0.9 the real end can sit a fraction past
+  // scrollHeight - clientHeight, two rounded integers. Writing that difference
+  // lifted a reader resting at the true bottom on every follow write.
+  const trueEnd = 1440.56
+  let top = trueEnd
+  const scrollEl = {
+    scrollHeight: 2000,
+    clientHeight: 560,
+    get scrollTop() { return top },
+    set scrollTop(v) { top = Math.max(0, Math.min(v, trueEnd)) },
+    querySelector: () => null,
+  }
+  applyMode(scrollEl, { kind: 'FOLLOW_BOTTOM' })
+  assert.equal(scrollEl.scrollTop, trueEnd)
+})
+
 // Direction helpers are part of the same bottom-follow contract exercised above.
 {
   // Wheel up escapes; wheel down points toward the tail but still needs bottom
@@ -1761,6 +1783,49 @@ test('spacer reservation belongs to the latest user row in any mode', () => {
     396,
     'stale mode identity cannot change the latest row reservation',
   )
+})
+
+test('a fractional transcript reserves the device pixel its pin actually scrolls to', () => {
+  // The browser snaps a written scroll offset to the nearest device pixel and
+  // the scroll extent down to one. A reservation built from pixel-snapped
+  // offsetHeight/clientHeight could end a fraction short of the target, so the
+  // first pin clamped one device pixel low and a later reapply of the same pin
+  // moved the sent row (desktop shell zoom 0.9 measured exactly this).
+  const cases = [
+    // Desktop owner geometry: 1720x1402 at the shell's 0.9 zoom.
+    { zoom: 0.9, dpr: 1, view: 1557.7778, list: 3253.507, rowTop: 3068 },
+    { zoom: 0.9, dpr: 2, view: 1557.7778, list: 3253.507, rowTop: 3068 },
+    // Phone: line heights leave the list half a pixel under its offsetHeight.
+    { zoom: 1, dpr: 3, view: 798, list: 4529.6, rowTop: 4343 },
+    { zoom: 1, dpr: 2.625, view: 797.6, list: 4529.55, rowTop: 4343 },
+  ]
+  for (const { zoom, dpr, view, list, rowTop } of cases) {
+    const ownerDocument = { documentElement: {}, defaultView: { devicePixelRatio: dpr } }
+    const scrollEl = {
+      ...makeSpacerScrollEl({ clientHeight: Math.round(view) }),
+      offsetHeight: Math.round(view),
+      currentCSSZoom: zoom,
+      ownerDocument,
+      getBoundingClientRect: () => ({ top: 0, left: 0, height: view * zoom, width: 1000 }),
+    }
+    const listEl = {
+      offsetHeight: Math.round(list),
+      getBoundingClientRect: () => ({ top: 0, left: 0, height: list * zoom, width: 700 }),
+    }
+    const rowEl = { offsetTop: rowTop, offsetHeight: 48, dataset: { cid: 'sent' } }
+    const spacer = _computeSpacerH(scrollEl, listEl, rowEl, { kind: 'PIN_USER_MSG', cid: 'sent' })
+    const devicePx = zoom * dpr
+    const written = Math.round((rowTop - PIN_OFFSET) * devicePx) / devicePx
+    const extent = Math.floor((list + spacer - view) * devicePx + 1e-9) / devicePx
+    assert.ok(
+      extent >= written,
+      `pin lands where it is written (zoom ${zoom}, dpr ${dpr}): extent ${extent} < ${written}`,
+    )
+    assert.ok(
+      extent - written < 1 / devicePx + 0.05,
+      'no more than one device pixel of blank beyond the pin',
+    )
+  }
 })
 
 test('off-screen latest user pre-reserves one stable downward scroll range', () => {

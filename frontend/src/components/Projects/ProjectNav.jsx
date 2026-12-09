@@ -9,14 +9,16 @@ import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import './ProjectNav.css'
 
-// One row: icon, label and a quiet count at its end.
+// One row: icon, label and a quiet count at its end. A row that opens a
+// window (`popup: 'dialog'`) says so to assistive tech.
 function NavRow({ item }) {
-  const { label, Icon, current, end, onClick, disabled } = item
+  const { label, Icon, current, end, onClick, disabled, popup } = item
   return (
     <button
       type="button"
       className={`drawer__item project-nav__row${current ? ' drawer__item--active' : ''}`}
       aria-current={current ? 'page' : undefined}
+      aria-haspopup={popup}
       disabled={disabled}
       onClick={onClick}
     >
@@ -32,7 +34,7 @@ export default function ProjectNav({
   // The name, or the rename field while renaming.
   title,
   onAllProjects = null,
-  // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled }].
+  // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled, popup }].
   items,
   // The project's results, right under its rows (ProjectArtifactRows).
   artifacts = null,

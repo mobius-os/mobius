@@ -103,6 +103,7 @@ def test_accepting_copies_nothing_and_opens_the_project_where_it_lives(client, a
   assert accepted.status_code == 200, accepted.text
   body = accepted.json()
   assert body["local_project_id"] is None and body["remote_project"] is True
+  assert body["remote_project_id"] == project["id"]
   assert body["open_url"].startswith(f"https://{HOST}/shared/project/{project['id']}#access=")
   assert db.query(models.Project).count() == before
   assert db.query(models.ProjectLiveCopy).count() == 0
