@@ -422,3 +422,23 @@ async def test_a_resource_wait_first_closes_kept_processes(warm, tmp_path):
     "/tmp", status_reader=status, holds=agent_admission.TurnStartHolds(),
   )
   assert deferral is None and client.disconnected
+
+
+@pytest.mark.asyncio
+async def test_an_owner_turn_is_measured_again_on_the_owners_line(warm, tmp_path):
+  await _turn(tmp_path, session_id=None)
+  [client] = warm.clients
+  # Past the background line both times, but under the owner's after closing.
+  readings = iter([0.95, 0.85])
+
+  def status(_data_dir):
+    return {"pressure": {"memory": {
+      "working_set_ratio": next(readings), "critical_at_ratio": 0.9,
+      "background_at_ratio": 0.8,
+    }}}
+
+  deferral = await agent_admission.agent_turn_deferral(
+    "/tmp", status_reader=status, owner_turn=True,
+    holds=agent_admission.TurnStartHolds(),
+  )
+  assert deferral is None and client.disconnected

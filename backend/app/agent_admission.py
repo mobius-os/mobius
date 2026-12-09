@@ -285,7 +285,7 @@ async def agent_turn_deferral(
     if await release_for_resource_wait():
       deferral = _deferral(
         status_reader(data_dir), owner_overrides=owner_overrides,
-        starting_turns=holds.starting_turns(),
+        owner_turn=owner_turn, starting_turns=holds.starting_turns(),
       )
       if deferral is None:
         return None
