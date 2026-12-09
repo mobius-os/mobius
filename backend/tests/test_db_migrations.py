@@ -1933,7 +1933,8 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0120_seed_historical_session_links",
     "0121_chat_unsnapshotted_prompt_index",
     "0122_embed_delegation_lineage",
-    "0123_received_invite_remote_project",
+    "0123_app_chat_list_covering_index",
+    "0124_received_invite_remote_project",
   ]
   assert second == first
 
@@ -2101,6 +2102,35 @@ def test_autopilot_owner_choices_exist_after_fresh_and_frozen_upgrade(tmp_path, 
     )).all())
   assert set(picks.values()) == {None}
   assert ("sent-earlier" in picks) is (start == "schema_0013")
+  eng.dispose()
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_app_chat_list_index_covers_the_list_after_fresh_and_frozen_upgrade(
+  tmp_path, start,
+):
+  """An app's chat list reads only the index, never a chat row's transcript."""
+  db_path = tmp_path / "app-chat-list-index.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  migrations._add_app_chat_list_covering_index(eng)  # Idempotent on a crash retry.
+
+  assert "0123_app_chat_list_covering_index" in {
+    row["version"] for row in schema_migration_history(eng)
+  }
+  assert migrations.mapped_schema_gaps(eng) == []
+  with eng.connect() as conn:
+    plan = conn.execute(text(
+      "EXPLAIN QUERY PLAN SELECT id, title, title_locked, created_by_app_id, "
+      "created_at, updated_at, activity_at, has_messages, pending_question_id, "
+      "provider, agent_settings_json, agent_access FROM chats "
+      "WHERE created_by_app_id = 7 AND deleted_at IS NULL"
+    )).all()
+  assert any("COVERING INDEX ix_chats_app_list" in row[-1] for row in plan), plan
   eng.dispose()
 
 
