@@ -1958,6 +1958,9 @@ def update_project_member(
     raise HTTPException(404, "Project member not found.")
   member.role = body.role
   db.commit()
+  # A viewer no longer types into shared files: their editors are told at once.
+  from app.routes.project_documents import recheck_access
+  recheck_access(project_id)
   if body.role == "viewer":
     # A viewer's chats stop and turn read-only (project_guest_chats).
     _retire_member_chats(member_id, removed=False)
@@ -2009,9 +2012,12 @@ def revoke_project_member(
   member.revoked_at = now_naive_utc()
   member.token_epoch += 1
   db.commit()
-  # Their open change streams check access when woken, and close now.
+  # Their open change streams check access when woken, and close now; so
+  # do their co-editing connections, told directly.
   from app import project_feed
   project_feed.wake(project_id)
+  from app.routes.project_documents import recheck_access
+  recheck_access(project_id)
   # Their open chats end with their membership (deps.chat_embed_embedder_live).
   _retire_member_chats(member_id, removed=True)
   # The project may have just become private. It stays confined until the
@@ -2456,6 +2462,8 @@ async def delete_project(
       "chatIds": chat_ids,
     })
     publish_recovery_notification(recovery_notification_id)
+    from app.routes.project_documents import recheck_access
+    recheck_access(project_id)
   # Their agents' waiting key requests could only be answered on their cards.
   # Withdrawn together after the lifecycle gate, so a vault that hangs delays
   # this response by one vault timeout, never one per chat, and never holds

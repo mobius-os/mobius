@@ -2154,6 +2154,45 @@ class ProjectEditClash(Base):
   resolved_at = Column(DateTime, nullable=True, default=None)
 
 
+class TextSessionCheckpoint(Base):
+  """Where a file's co-editing session last wrote the file (``text_sessions``):
+  the file revision and the session version it holds."""
+
+  __tablename__ = "text_session_checkpoints"
+
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True,
+  )
+  path = Column(String(2048), primary_key=True)
+  revision = Column(String(64), nullable=True)
+  version = Column(Integer, nullable=False, default=0)
+  updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class TextSessionUpdate(Base):
+  """One accepted change of a co-editing session, stored before anyone is
+  told it was accepted (``text_sessions``). ``changes`` is CodeMirror's
+  ``ChangeSet.toJSON()``; ``client_id`` is the editor that made it (or
+  ``server`` for an outside change taken in)."""
+
+  __tablename__ = "text_session_updates"
+  __table_args__ = (
+    UniqueConstraint("project_id", "path", "version", name="uq_text_session_update_version"),
+  )
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True,
+  )
+  path = Column(String(2048), nullable=False)
+  version = Column(Integer, nullable=False)
+  client_id = Column(String(64), nullable=False)
+  changes = Column(Text, nullable=False)
+  actor_key = Column(String(72), nullable=False)
+  display_name = Column(String(256), nullable=False)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
 class ProjectLiveCopy(Base):
   """This Möbius's live copy of a project someone shared by @handle.
 
