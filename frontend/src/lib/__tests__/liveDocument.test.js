@@ -18,11 +18,17 @@ function fakeServer(initial = 'one\ntwo\n') {
     forceReset: false,
     refuseAll: false,
     mode: 'live',
+    hellos: [],
     get version() { return server.log.length },
     deliver(socket, message) { server.queue.push(() => socket.receive(message)) },
     flush() { let n = 0; while (server.queue.length && n++ < 10_000) server.queue.shift()() },
     handle(socket, message) {
       if (message.type === 'hello') {
+        server.hellos.push(message.token)
+        if (server.mode === 'refused' || (server.mode === 'expired' && message.token === server.expired)) {
+          server.queue.push(() => socket.drop(4401))
+          return
+        }
         if (server.mode === 'unavailable') {
           server.deliver(socket, { type: 'unavailable', reason: 'no' })
           return
@@ -78,7 +84,7 @@ function manualTimers() {
 }
 
 // An editor without a view: the same state transitions a browser's would make.
-function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTimers(), events = [], now } = {}) {
+function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTimers(), events = [], now, tokens = {} } = {}) {
   let state = EditorState.create({ doc: opened })
   const host = {
     state: () => state,
@@ -93,6 +99,7 @@ function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTime
     onEnd: handoff => events.push(['end', handoff]),
     WebSocketImpl: FakeSocket, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
     ...(now ? { now } : {}),
+    ...tokens,
   })
   return {
     doc, events, timers,
@@ -212,14 +219,53 @@ test('a server without co-editing is given up on after a few refused connections
   assert.equal(ended?.[1].reason, 'unavailable')
 })
 
-test('removed access ends co-editing for good', () => {
+const settle = () => new Promise(resolve => setTimeout(resolve, 0))
+
+test('removed access ends co-editing once a renewed bearer is refused too, handing back its typing', async () => {
   const { server, FakeSocket } = fakeServer()
   const a = editor(server, FakeSocket)
   server.flush()
+  a.type(0, 'A')
+  server.queue.length = 0 // the push never got through
+  server.mode = 'refused'
+  server.sockets[0].receive({ type: 'ended' })
   server.sockets[0].drop(4403)
+  await settle()
+  server.flush()
   const [, handoff] = a.events.find(([kind]) => kind === 'end')
-  assert.equal(handoff.reason, 'ended')
-  assert.equal(a.timers.pending.length, 0)
+  assert.deepEqual([handoff.reason, handoff.pending, handoff.text], ['ended', true, 'Aone\ntwo\n'])
+  assert.equal(server.hellos.length, 2) // tried once more, with a renewed bearer
+  assert.equal(a.timers.pending.filter(entry => entry.ms !== 5_000).length, 0)
+})
+
+test('an expired bearer is renewed and the editor reconnects, keeping its typing', async () => {
+  const { server, FakeSocket } = fakeServer()
+  let renewals = 0
+  const a = editor(server, FakeSocket, { tokens: {
+    token: () => Promise.resolve(`bearer-${renewals}`),
+    renewToken: async () => { renewals += 1 },
+  } })
+  const expire = async () => {
+    server.mode = 'expired'
+    server.expired = `bearer-${renewals}`
+    server.sockets.at(-1).receive({ type: 'ended' }) // the server's re-check found it expired
+    server.sockets.at(-1).drop(4403)
+    for (let round = 0; round < 3; round += 1) { await settle(); server.flush() }
+  }
+  server.flush()
+  await settle()
+  server.flush()
+  a.type(0, 'A')
+  server.queue.length = 0 // the push never got through
+  await expire()
+  assert.deepEqual(server.hellos, ['bearer-0', 'bearer-1'])
+  assert.equal(a.events.some(([kind]) => kind === 'end'), false)
+  assert.equal(server.text.toString(), 'Aone\ntwo\n')
+  assert.equal(a.doc.pending(), false)
+  // A later expiry is renewed again: the one retry is per document.
+  await expire()
+  assert.deepEqual(server.hellos, ['bearer-0', 'bearer-1', 'bearer-2'])
+  assert.equal(a.events.some(([kind]) => kind === 'end'), false)
 })
 
 test('closing an editor waits for its typing to be confirmed', () => {
@@ -365,6 +411,38 @@ test('typing unconfirmed for a minute is handed to the ordinary save, never left
   assert.deepEqual([handoff.reason, handoff.pending, handoff.base, handoff.text],
     ['stalled', true, 'one\ntwo\n', 'Aone\ntwo\n'])
   assert.equal(a.events.filter(([kind]) => kind === 'pending').at(-1)[1], true) // the caller saves it from here
+})
+
+test('typing before the first document keeps its place when someone types at the same moment', () => {
+  const { server, FakeSocket } = fakeServer('one\ntwo\nthree\n')
+  const a = editor(server, FakeSocket, { opened: 'one\ntwo\nthree\n' })
+  server.flush()
+  const b = editor(server, FakeSocket, { opened: 'one\ntwo\nthree\n' })
+  b.type(8, 'THREE', 13) // before its session answered
+  server.queue.shift()() // b's connection opens...
+  server.queue.shift()() // ...and its document is on the way
+  a.type(4, 'X ') // as b joins, a types on line 2
+  server.flush()
+  assert.equal(server.text.toString(), 'one\nX two\nTHREE\n')
+  assert.equal(a.text(), server.text.toString())
+  assert.equal(b.text(), server.text.toString())
+})
+
+test('an editor too far behind whose typing clashes with the server text hands it to the ordinary save', () => {
+  const { server, FakeSocket } = fakeServer('one\ntwo\n')
+  const a = editor(server, FakeSocket)
+  const b = editor(server, FakeSocket)
+  server.flush()
+  server.sockets[0].drop()
+  a.type(0, 'my ', 3) // replaces "one" offline
+  b.type(0, 'ONE', 3) // and so does someone else
+  server.flush()
+  server.forceReset = true
+  a.timers.runAll()
+  server.flush()
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  assert.deepEqual([handoff.reason, handoff.base, handoff.text], ['conflict', 'one\ntwo\n', 'my \ntwo\n'])
+  assert.equal(server.text.toString(), 'ONE\ntwo\n') // nothing overwritten live
 })
 
 test('typing before the first document that clashes with it is handed to the ordinary save', () => {

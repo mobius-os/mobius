@@ -17,7 +17,7 @@ import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import ProjectFileTree, { CODE_EXTS, entryIcon, extensionOf } from './ProjectFileTree.jsx'
-import { api, getToken, jsonOrThrow, projectDocumentUrl } from '../../api/client.js'
+import { api, jsonOrThrow, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken } from '../../api/client.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { saveTypedText, textRevision } from '../../lib/projectTextSave.js'
 import CodeEditor from './CodeEditor.jsx'
@@ -387,13 +387,14 @@ export default function ProjectFinder({
   }, [])
   // Co-editing ended. Typing it could not get confirmed goes the ordinary
   // way, which combines it with the file line by line (typing the server did
-  // accept is already in the file, so it combines as the same change).
+  // accept is already in the file, so it combines as the same change). With
+  // access ended too, that save's refusal is what tells the person, rather
+  // than the typing quietly showing as saved.
   const liveEnded = useCallback(async (path, handoff) => {
     if (liveUpRef.current === path) liveUpRef.current = null
     if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
     if (handoff.mounted) setLivePending(false)
-    // Access ended: nothing more can be saved.
-    if (handoff.reason === 'ended' || (handoff.base === handoff.text && !handoff.mounted)) return
+    if (handoff.base === handoff.text && !handoff.mounted) return
     const baseRevision = await textRevision(handoff.base)
     if (handoff.mounted && liveFileRef.current?.selected === path) {
       setContent(handoff.text); setBaseline(handoff.base); setRevision(baseRevision)
@@ -407,7 +408,8 @@ export default function ProjectFinder({
   const liveDocument = !readOnly && source.documentUrl && selected && !liveOffRef.current.has(selected)
     ? {
         url: source.documentUrl,
-        token: getToken,
+        token: projectDocumentToken,
+        renewToken: renewProjectDocumentToken,
         path: selected,
         opened: baseline,
         onUp: text => {

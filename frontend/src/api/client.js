@@ -541,6 +541,23 @@ export function projectDocumentUrl(projectId, location = globalThis.location, ba
   return `${scheme}//${location?.host}${base}/api/projects/${encodeURIComponent(projectId)}/document`
 }
 
+// The bearer a co-editing connection opens with (lib/liveDocument.js). A
+// shared browser's short-lived one is renewed first when it is about to
+// expire, as for any request; the server re-checks it while connected.
+export async function projectDocumentToken() {
+  if (sharedBrowserEnabled && (!sharedBrowserToken || Date.now() >= sharedBrowserExpiresAt - 30_000)) {
+    await renewSharedBrowserSession()
+  }
+  return getToken()
+}
+
+// After a co-editing connection's bearer was refused: a shared browser
+// renews it now (it rejects once the shared access really ended).
+export async function renewProjectDocumentToken() {
+  if (sharedBrowserEnabled) await renewSharedBrowserSession()
+  return getToken()
+}
+
 export async function apiFetch(requestPath, options = {}) {
   const path = remoteProjectPath(requestPath)
   if (sharedBrowserEnabled) {
