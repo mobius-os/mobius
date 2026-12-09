@@ -410,6 +410,13 @@ async def lifespan(app):
       await helper_hosts.MANAGER.close_all()
     except Exception as exc:
       _log.error("helper host shutdown failed: %s", exc, exc_info=True)
+    try:
+      from app import claude_warm
+      kept = claude_warm.POOL.evict_all("shutdown")
+      if kept:
+        await asyncio.wait(kept, timeout=10)
+    except Exception as exc:
+      _log.error("kept Claude process shutdown failed: %s", exc, exc_info=True)
     # Supervisors stop before the persistence actor they monitor.
     await supervisors.stop()
     # Do not leave a stopped owner published after lifespan exits. Re-entering
