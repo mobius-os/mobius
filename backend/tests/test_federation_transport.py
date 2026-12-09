@@ -65,6 +65,27 @@ async def test_dns_rebinding_cannot_change_pinned_peer_host_or_tls_name(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_a_peer_token_and_body_reach_the_pinned_peer_without_moving_its_host(monkeypatch):
+  _resolve_to(monkeypatch, _PUBLIC_IP)
+  requests = []
+
+  def handler(request):
+    requests.append(request)
+    return httpx.Response(200, json={"status": "ok"})
+
+  _mock_network(monkeypatch, handler)
+  await federation_transport.federation_request(
+    "PUT", "https://peer.example/api/projects/p1/file",
+    content=b"hello", headers={"Authorization": "Bearer member-token", "Host": "attacker.example"},
+  )
+
+  assert requests[0].headers["authorization"] == "Bearer member-token"
+  assert requests[0].content == b"hello"
+  assert requests[0].url.host == _PUBLIC_IP
+  assert requests[0].headers["host"] == "peer.example"
+
+
+@pytest.mark.asyncio
 async def test_redirect_to_metadata_is_rejected_without_second_request(monkeypatch):
   _resolve_to(monkeypatch, _PUBLIC_IP)
   requests = []

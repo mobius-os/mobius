@@ -30,11 +30,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app import (
-  auth, edit_clashes, fs_locks, models,
+  edit_clashes, fs_locks, models,
   project_scan, project_versions, project_writes, settled,
 )
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
+from app.routes.project_member_access import fresh_token, handle_member
 from app.routes.projects import (
   _project_for, _project_root, _publish_change_rows, _reported_author, _resolve_project_path,
 )
@@ -42,9 +43,6 @@ from app.timeutil import now_naive_utc
 
 router = APIRouter(prefix="/api/projects", tags=["live-copy-source"])
 
-# Advertised in an invitation's /check answer: an invitee's Möbius that
-# understands it works in a live copy instead of the hosted workspace.
-FEATURE = "live_copy"
 SNAPSHOT_FORMAT = "mobius-live-copy-v1"
 SNAPSHOT_MAX_BYTES = 10 * 1024 * 1024
 # Each version a clash report carries is bounded: every one is kept as a
@@ -154,16 +152,6 @@ def live_copy_snapshot(
   }
 
 
-def _copy_member(db: Session, project_id: str, principal: ProjectPrincipal) -> models.ProjectMember:
-  """The member whose own Möbius keeps a live copy: only someone who joined
-  by @handle has one."""
-  _project_for(db, project_id, principal, "editor")
-  member = db.get(models.ProjectMember, principal.member_id) if principal.member_id else None
-  if member is None or not member.handle:
-    raise HTTPException(403, "Only a member working from their own Möbius keeps a live copy.")
-  return member
-
-
 @router.post("/{project_id}/live-copy/renew", dependencies=[Depends(reject_cross_site)])
 def renew_live_copy_access(
   project_id: str,
@@ -171,19 +159,9 @@ def renew_live_copy_access(
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
-  """Exchange a valid project token for a fresh one. Reaching here already
-  proved the token unexpired and the membership live (``get_project_principal``);
-  the new token carries the same membership epoch, so revoking still voids it."""
-  member = _copy_member(db, project_id, principal)
-  token = auth.create_project_collaborator_token(
-    owner_username=principal.owner.username,
-    owner_epoch=principal.owner.token_epoch,
-    project_id=str(member.project_id),
-    member_id=str(member.id),
-    member_epoch=int(member.token_epoch or 0),
-  )
-  response.headers["Cache-Control"] = "no-store"
-  return {"access_token": token, "token_type": "bearer"}
+  """A live copy's fresh token. Kept for copies made before invitees
+  stopped getting them; ``member-access/renew`` serves every member."""
+  return fresh_token(principal, handle_member(db, project_id, principal, "editor"), response)
 
 
 def _decoded(value: str | None) -> bytes | None:
@@ -206,7 +184,7 @@ async def report_live_copy_clash(
   """Both sides changed the same lines of one file. The newer edit stays
   here at once (``kept``: ``ours`` = the copy's, ``theirs`` = this
   project's) and the person whose edit it replaced is told."""
-  member = _copy_member(db, project_id, principal)
+  member = handle_member(db, project_id, principal, "editor")
   project = _project_for(db, project_id, principal, "editor")
   if not project_scan.eligible(body.path):
     raise HTTPException(422, "Only project files take part in a live copy.")
