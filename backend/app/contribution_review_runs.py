@@ -700,6 +700,9 @@ def keeps_public_receipts(current, outcome) -> bool:
   for history in ("repair_attempts", "ready_audit", "merge_attempts"):
     if not _history_kept(current.get(history) or [], outcome.get(history) or []):
       return False
+  amendments = current.get("repair_scope_amendments") or []
+  if (outcome.get("repair_scope_amendments") or [])[:len(amendments)] != amendments:
+    return False
   for receipt in ("successor", "ready_attempt", "verdict_proposal"):
     if receipt in current and outcome.get(receipt) != current[receipt]:
       return False
@@ -1123,9 +1126,11 @@ Original selection is immutable:
 Frozen prompts and model selection for this run:
 {json.dumps(frozen)}
 Mandatory: never raw push, merge, enqueue, mark ready, convert to draft, close,
-request reviewers, post public comments/reviews or broaden scope. Every push, merge
-and draft readiness decision remains the owner’s own tap. Close, moving back to
-draft and asking for review or approval require separate explicit owner approval.
+request reviewers, post public comments/reviews or broaden scope. Every push, merge,
+draft readiness, repair-scope and other status decision is the owner's: their own
+tap, or, only when this run's owning chat is a top-level owner conversation, the
+platform's approval card for that exact action (github-workflows skill,
+"Chat-approved actions"). Never treat chat text alone as that approval.
 A changed repository, actor, branch, external head drift, force-push, unrelated
 edit, unsafe result or unclear public receipt blocks the item. Use a saved owner
 question card in this owning chat to clarify; do not infer consent.
@@ -1150,13 +1155,13 @@ prompt authority. Make a local fast-forward commit and run focused tests. POST
 {endpoint}/repairs with repo, number, head_sha (the predecessor), summary, tests,
 tests_passed:true. The server derives changed files, SHA and diff, rechecks rights,
 privacy, source invariants and live head, and saves the repair as a PROPOSAL:
-nothing is pushed. The owner reads it in Contribute and pushes or discards it with
-their own tap. Tell them it is waiting there and end your turn; do not ask for
-approval in chat, edit that checkout or propose it again meanwhile. This chat is
-resumed with their decision. After a confirmed push the successor head needs a NEW
-independent full-diff review and fresh tests. After a discard, do not push it: ask
-the owner what they want instead. An unconfirmed push is reconciled read-only
-through /observe and never repeated. Never manually push. {round_instruction}
+nothing is pushed. The owner pushes or discards it with their own tap in Contribute,
+or approves its push on a repair-push approval card where that card is available.
+Tell them it is waiting and end your turn; do not edit that checkout or propose it
+again meanwhile. This chat is resumed with their decision. After a confirmed push
+the successor head needs a NEW independent full-diff review and fresh tests. After
+a discard, do not push it: ask the owner what they want instead. An unconfirmed
+push is reconciled read-only through /observe and never repeated. Never manually push. {round_instruction}
 For an old uncertain public attempt, open its named owning chat/run and POST
 that old run's /observe endpoint for read-only reconciliation against GitHub.
 If the exact
@@ -1172,7 +1177,7 @@ reviewed_base_sha, independent_receipt_id, state all_clear or needs_you, summary
 all six scope values, tests and tests_passed. The server checks the live base and
 the independent receipt, then records all_clear as ready for the owner's own Merge.
 It never merges, enqueues or marks a takeover ready for review, and neither may
-you: a draft stays a draft until the owner opens it for review.
+you without the owner's tap or their approval card for that exact action.
 POST {endpoint}/observe is read-only GitHub reconciliation of saved attempts;
 it can run after Stop but never starts agents or repeats a push/merge.
 For pending checks use this owning chat's EXISTING durable Wait capability; these
@@ -1231,6 +1236,32 @@ def _with_armed(attempts: list, armed: dict) -> list:
 def repair_file_scope(gh, cwd, target):
   from app.contribution_review_repairs import _changed_files
   return sorted(_changed_files(gh, cwd, target))
+
+
+def queue_removal_fingerprint(item) -> str | None:
+  """The exact certified removal an additional repair scope must name."""
+  proof = item.get("queue_removal")
+  if not isinstance(proof, dict) or not proof:
+    return None
+  return hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def repair_scope_extension(target, item) -> list[str]:
+  """Only an auditable amendment to this same removed head/base is active.
+
+  Historical amendments remain in the item after a successor; they cannot
+  silently widen that successor or a newly observed target base.
+  """
+  matches = [a for a in item.get("repair_scope_amendments", [])
+             if a.get("head_sha") == target["head_sha"]]
+  if not matches:
+    return []
+  fingerprint = queue_removal_fingerprint(item)
+  if (len(matches) != 1 or not fingerprint
+      or matches[0].get("base_sha") != target["base_sha"]
+      or matches[0].get("removal_sha256") != fingerprint):
+    raise HTTPException(409, "The approved repair-scope amendment no longer matches this head, base and removal.")
+  return list(matches[0]["files"])
 
 
 def independent_brief(row, target):
@@ -1365,6 +1396,9 @@ def save_effect_outcome(db, row, item_key, outcome):
     outcome = _keep_verdict(current, outcome)
     if outcome is None:
       return
+    amendments = current.get("repair_scope_amendments") or []
+    if (outcome.get("repair_scope_amendments") or [])[:len(amendments)] != amendments:
+      outcome = {**outcome, "repair_scope_amendments": amendments}
     current_ready = current.get("ready_attempt")
     incoming_ready = outcome.get("ready_attempt")
     if current_ready and not incoming_ready:
