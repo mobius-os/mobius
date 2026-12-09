@@ -103,8 +103,9 @@ test('a removed repair chat is reported without a broken Open chat action', asyn
 test('an app preview reads its chat inside the app pane and Open chat navigates', async () => {
   const { default: AppChatPreview, showAppChatPreview, closeAppChatPreview, keepVisibleAppChatPreviews } =
     await vite.ssrLoadModule('/src/components/Shell/AppChatPreview.jsx')
-  let previews = showAppChatPreview({}, 7, 'repair-1')
-  assert.equal(showAppChatPreview(previews, '7', 'repair-1'), previews)
+  const visible = new Set(['7'])
+  let previews = showAppChatPreview({}, 7, 'repair-1', visible)
+  assert.equal(showAppChatPreview(previews, '7', 'repair-1', visible), previews)
   assert.deepEqual(keepVisibleAppChatPreviews(previews, new Set(['8'])), {})
   assert.deepEqual(closeAppChatPreview(previews, 7), {})
 
@@ -122,4 +123,49 @@ test('an app preview reads its chat inside the app pane and Open chat navigates'
   click(view.container.querySelector('.integrated-chat__open'))
   assert.deepEqual(opened, ['repair-1'])
   assert.deepEqual(closed, [7])
+})
+
+test('an app hidden before its open-existing-chat check settles gets no preview later', async () => {
+  const { useAppChatPreviews } = await vite.ssrLoadModule('/src/components/Shell/AppChatPreview.jsx')
+  let api = null
+  function Harness({ visible }) {
+    api = useAppChatPreviews(visible)
+    return null
+  }
+  const view = mount(h(Harness, { visible: new Set(['7']) }))
+  view.rerender(h(Harness, { visible: new Set() }))
+  // The existence check resolves only after the app left the screen.
+  act(() => api.show(7, 'repair-1'))
+  assert.deepEqual(api.previews, {})
+  view.rerender(h(Harness, { visible: new Set(['7']) }))
+  assert.deepEqual(api.previews, {})
+  act(() => api.show(7, 'repair-1'))
+  assert.deepEqual(api.previews, { 7: 'repair-1' })
+})
+
+test('an app preview whose code fails to load shows a notice that closes, inside its pane', async () => {
+  const failing = await createSsrRenderServer({ plugins: [{
+    name: 'failing-preview-chunk',
+    transform(_source, id) {
+      if (id.endsWith('/ChatView/BackgroundChatPreview.jsx')) return 'throw new Error("chunk failed")'
+    },
+  }] })
+  const quiet = console.error
+  console.error = () => {}
+  try {
+    const { default: AppChatPreview } = await failing.ssrLoadModule('/src/components/Shell/AppChatPreview.jsx')
+    const closed = []
+    const view = mount(h('div', { className: 'pane' }, h(AppChatPreview, {
+      appId: 7, chatId: 'repair-1', hostRef: { current: null }, onOpenChat: () => {}, onClose: id => closed.push(id),
+    })))
+    const alert = () => view.container.querySelector('[role="alert"]')
+    for (let i = 0; i < 40 && !alert(); i += 1) await act(() => new Promise(resolve => setTimeout(resolve, 10)))
+    assert.match(alert()?.textContent || '', /Couldn't open this panel/)
+    assert.ok(view.container.querySelector('.pane').contains(alert()))
+    click(view.container.querySelectorAll('button').find(node => node.textContent === 'Close'))
+    assert.deepEqual(closed, [7])
+  } finally {
+    console.error = quiet
+    await failing.close()
+  }
 })
