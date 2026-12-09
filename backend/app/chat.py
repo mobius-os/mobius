@@ -6839,16 +6839,26 @@ async def _run_chat_impl_with_db(
   if room_role is not None:
     from app.agent_roles import Room
     from app.generated_files import chat_folder, output_dir
-    from app.project_agent_access import ProjectRoom
-    app_room = (ProjectRoom if room_project is not None else Room).for_run(
-      room_role, chat_dir=chat_folder(settings.data_dir, chat_id),
-      scratch=scratch,
+    room_kwargs = dict(
+      chat_dir=chat_folder(settings.data_dir, chat_id), scratch=scratch,
       outbox=output_dir(settings.data_dir, chat_id, create=True),
-      # A project's room works on the project's folder.
-      storage_dir=Path(app_context_env["PROJECT_ROOT"]) if room_project is not None
-      else Path(app_context_env.get("APP_STORAGE_DIR")
-                or Path(settings.data_dir) / "apps" / str(room_app.id)),
     )
+    if room_project is not None:
+      # A project's room works on the project's folder, with the download
+      # door when its role installs packages (starting the download exit, so
+      # off the event loop), and a member's own chat with guest limits.
+      from app.project_agent_access import ProjectRoom
+      app_room = await asyncio.to_thread(
+        ProjectRoom.for_project, room_role, guest=room_member is not None,
+        storage_dir=Path(app_context_env["PROJECT_ROOT"]), **room_kwargs,
+      )
+    else:
+      app_room = Room.for_run(
+        room_role,
+        storage_dir=Path(app_context_env.get("APP_STORAGE_DIR")
+                         or Path(settings.data_dir) / "apps" / str(room_app.id)),
+        **room_kwargs,
+      )
   # Partner display geometry (sent by the React shell on each turn). CSS
   # width/height preserve framing; pixel ratio preserves physical text/detail
   # density. Always set: shell-less turns receive documented defaults.

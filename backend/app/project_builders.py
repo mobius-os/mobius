@@ -27,13 +27,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import functools
 import hashlib
 import logging
 import json
 import os
 import re
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import time
 import tempfile
@@ -42,6 +45,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app import build_confinement, project_git, workspace_files
+from app.agent_roles import FENCE_SCRIPT
 from app.project_templates import linked_app_id
 from app.terminal_output import strip_terminal_noise
 from app.timeutil import now_naive_utc
@@ -497,9 +501,10 @@ def _write_status(
 
 def _build_context(
   project_id: str, artifact_id: str,
-) -> tuple[Path, str, str, dict[str, Any], Path | None] | None:
-  """Resolve the project, provider, and source for one build."""
-  from app import models
+) -> tuple[Path, str, str, dict[str, Any], Path | None, bool] | None:
+  """Resolve the project, provider, and source for one build, and whether it
+  is confined (``project_agent_access.is_confined``)."""
+  from app import models, project_agent_access
   from app.config import get_settings
   from app.database import SessionLocal
 
@@ -531,12 +536,14 @@ def _build_context(
       ).first()
       if app is not None:
         app_source = Path(app.source_dir).resolve()
+    confined = project_agent_access.is_confined(db, project)
   return (
     root,
     str(builder),
     str(source) if isinstance(source, str) else "",
     artifact_type,
     app_source,
+    confined,
   )
 
 
@@ -583,10 +590,17 @@ async def _drain_to_log(stream: asyncio.StreamReader, log_file) -> None:
 
 async def _run_provider_script(
   *, script: Path, app_source: Path, project_id: str, root: Path, source: str,
-  output_dir: Path, artifact_id: str, log_path: Path,
+  output_dir: Path, artifact_id: str, log_path: Path, confined: bool = False,
 ) -> None:
-  """Run one manifest-reviewed on-demand app job for a Project artifact."""
-  if not build_confinement.available():
+  """Run one manifest-reviewed on-demand app job for a Project artifact.
+
+  A confined project's build (``confined``) runs in a room instead
+  (``_room_command``): a member, or a member's agent, may have written the
+  code it runs."""
+  if not (
+    await asyncio.to_thread(_rooms_available) if confined
+    else build_confinement.available()
+  ):
     # Fail closed: collaborator-authored source never builds unconfined.
     _write_log(log_path, "")
     raise RuntimeError(build_confinement.UNAVAILABLE_MESSAGE)
@@ -607,20 +621,67 @@ async def _run_provider_script(
     "TMPDIR": str(build_tmp), "TMP": str(build_tmp), "TEMP": str(build_tmp),
     "XDG_CACHE_HOME": str(cache), "TECTONIC_CACHE_DIR": str(cache / "tectonic"),
   })
-  cmd = build_confinement.confined_command(
-    ["bash", str(script)],
-    # The server's own Python environment (a virtualenv outside /usr in CI or
-    # development) stays readable so builders can run python3 from PATH.
-    read_only=[root, app_source, *{Path(sys.prefix), Path(sys.base_prefix)}],
-    # The staging directory's private wrapper, not ``artifacts/<id>``: the
-    # unconfined server later reads and writes there, so a link the build
-    # could plant beside ``output`` or ``build.log`` would redirect it.
-    read_write=[output_dir.parent, cache, build_tmp],
-  )
+  # The server's own Python environment (a virtualenv outside /usr in CI or
+  # development) stays readable so builders can run python3 from PATH.
+  read_only = [root, app_source, *{Path(sys.prefix), Path(sys.base_prefix)}]
+  # The staging directory's private wrapper, not ``artifacts/<id>``: the
+  # unconfined server later reads and writes there, so a link the build
+  # could plant beside ``output`` or ``build.log`` would redirect it.
+  read_write = [output_dir.parent, cache, build_tmp]
+  if confined:
+    cmd = await asyncio.to_thread(
+      _room_command, ["bash", str(script)], env=env, root=root,
+      read_only=read_only, read_write=read_write, home=build_tmp,
+    )
+  else:
+    cmd = build_confinement.confined_command(
+      ["bash", str(script)], read_only=read_only, read_write=read_write,
+    )
   try:
     await _run_confined(cmd, script=script, root=root, env=env, log_path=log_path)
   finally:
     shutil.rmtree(build_tmp, ignore_errors=True)
+
+
+@functools.cache
+def _rooms_available() -> bool:
+  """Whether this host can build agent rooms; only its own answer is cached."""
+  try:
+    answer = subprocess.run(
+      [sys.executable, "-I", str(FENCE_SCRIPT), "--check"],
+      stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=10,
+    )
+    available = json.loads(answer.stdout).get("available")
+  except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+    raise RuntimeError("Möbius could not check whether this host can confine builds.") from exc
+  return available is True
+
+
+def _room_command(
+  cmd: list[str], *, env: dict[str, str], root: Path, read_only: list[Path],
+  read_write: list[Path], home: Path,
+) -> list[str]:
+  """``cmd`` in an agent room (``scripts/mobius_fence.py``) with the guest
+  limits: the folders above, and only the download exit (``egress_proxy``) as
+  its network, which public HTTPS sites reach. Adds what it needs to ``env``.
+  The room also cannot signal or inspect the server, which the Landlock
+  allow-list of other builds (``build_confinement``) does not prevent."""
+  from app import egress_proxy
+
+  host, port = egress_proxy.address()
+  proxy = f"http://{host}:{port}"
+  env.update({"HTTPS_PROXY": proxy, "https_proxy": proxy})
+  room = [
+    sys.executable, "-I", str(FENCE_SCRIPT), "--home", str(home), "--tmp", str(home),
+    "--cwd", str(root), "--door", f"{host}:{port}", "--guest-limits",
+  ]
+  for path in read_only:
+    room += ["--ro", str(path)]
+  for path in read_write:
+    room += ["--rw", str(path)]
+  for name in sorted(set(env) - _SAFE_SCRIPT_ENV_KEYS):
+    room += ["--keep-env", name]
+  return [*room, "--", *cmd]
 
 
 async def _run_confined(
@@ -635,6 +696,8 @@ async def _run_confined(
       env=env,
       stdout=asyncio.subprocess.PIPE,
       stderr=asyncio.subprocess.STDOUT,
+      # Its own process group, so a stopped build leaves nothing running.
+      start_new_session=True,
     )
     try:
       await asyncio.wait_for(
@@ -642,17 +705,21 @@ async def _run_confined(
       )
       await asyncio.wait_for(proc.wait(), timeout=_BUILD_TIMEOUT_SECS)
     except asyncio.TimeoutError:
-      proc.kill()
-      await proc.wait()
+      await _stop(proc)
       raise RuntimeError(
         f"project builder timed out after {_BUILD_TIMEOUT_SECS}s",
       )
     except asyncio.CancelledError:
-      proc.kill()
-      await proc.wait()
+      await _stop(proc)
       raise
   if proc.returncode:
     raise RuntimeError(f"project builder exited with status {proc.returncode}")
+
+
+async def _stop(proc: asyncio.subprocess.Process) -> None:
+  with contextlib.suppress(ProcessLookupError):
+    os.killpg(proc.pid, signal.SIGKILL)
+  await proc.wait()
 
 
 def _provider_script_env(
@@ -864,7 +931,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     if context is None:
       # The project or artifact vanished between scheduling and running.
       return
-    root, builder_name, source, artifact_type, app_source = context
+    root, builder_name, source, artifact_type, app_source, confined = context
 
     started = time.monotonic()
     # Taken before the builder reads the tree, so an edit made during the
@@ -923,6 +990,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
             output_dir=staged,
             artifact_id=artifact_id,
             log_path=log_path,
+            confined=confined,
           )
         else:
           builder = BUILDERS.get(builder_name)
