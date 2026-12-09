@@ -24,10 +24,15 @@ test('Goal and Wait keep different identity icons even when both complete', () =
  assert.notEqual(icon(goal), icon(wait))
  for (const html of [goal, wait]) assert.doesNotMatch(html, /class="chat__lifecycle-outcome"/)
 })
-test('Waiting preserves its clock across completed, attention and stopped states', () => {
+test('Wait history keeps only its clock across completed, attention and stopped states', () => {
  const states = ['met', 'expired', 'failed', 'cancelled'].map(status => render(h(Wait, { summary: { description: 'Deployment ready', status } })))
- for (const html of states) assert.equal(icon(html), icon(states[0]))
- for (const html of states.slice(1)) assert.match(html, /class="chat__lifecycle-outcome"/)
+ for (const html of states) {
+   assert.ok(icon(html))
+   assert.equal(icon(html), icon(states[0]))
+   assert.equal([...html.matchAll(/<svg\b/g)].length, 1)
+ }
+ assert.match(states[2], /chat__wait-history--attention/)
+ assert.match(states[2], /Wait check failed/)
 })
 test('resume, pause and errors share icon geometry without sharing meaning', () => {
  const resumed = render(h(Resume, { msg: { continuation_reason: 'manual' } }))

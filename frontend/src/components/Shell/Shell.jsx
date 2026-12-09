@@ -870,9 +870,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
   const [appIntents, setAppIntents] = useState({})
   const [settingsFocusTarget, setSettingsFocusTarget] = useState(() =>
-    initialNav.section
-      ? { section: initialNav.section, nonce: Date.now() }
-      : null)
+    settingsFocusRequest(initialNav.section, { page: initialNav.page }))
   // Settings stays mounted across workspace transitions. An explicit shell
   // apply can therefore complete a platform-conflict repair without remounting
   // Settings; this token lets that live instance re-read authoritative status

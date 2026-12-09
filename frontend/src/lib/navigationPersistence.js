@@ -7,6 +7,7 @@ const ACTIVE_CHAT_KEY = 'moebius_active_chat'
 const ACTIVE_VIEW_KEY = 'moebius_active_view'
 const ACTIVE_APP_KEY = 'moebius_active_app'
 const RETURN_VIEW_KEY = 'mobius:return-view'
+const RETURN_SETTINGS_PAGE_KEY = 'mobius:return-settings-page'
 
 export function readStoredChatId(storage = localStore()) {
   try {
@@ -53,11 +54,36 @@ export function previousPageDied(
   return died
 }
 
+// Keep this tab's reload destination current: while Settings is showing, a
+// reload of the same tab returns to it, on the same page. Session-scoped on
+// purpose, so a cold relaunch still opens on the chat rather than resurrecting
+// Settings. Navigation owns the view; SettingsView owns its page.
+export function rememberReturnView(activeView, storage = sessionStore()) {
+  try {
+    if (activeView === 'settings') {
+      storage?.setItem(RETURN_VIEW_KEY, 'settings')
+    } else {
+      storage?.removeItem(RETURN_VIEW_KEY)
+      storage?.removeItem(RETURN_SETTINGS_PAGE_KEY)
+    }
+  } catch { /* storage disabled: a reload lands on the chat */ }
+}
+
+export function rememberSettingsPage(page, storage = sessionStore()) {
+  try {
+    if (typeof page === 'string' && page) storage?.setItem(RETURN_SETTINGS_PAGE_KEY, page)
+    else storage?.removeItem(RETURN_SETTINGS_PAGE_KEY)
+  } catch { /* storage disabled: a reload lands on the Settings overview */ }
+}
+
 export function consumeReturnView(storage = sessionStore()) {
   try {
     const view = storage?.getItem(RETURN_VIEW_KEY)
+    const page = storage?.getItem(RETURN_SETTINGS_PAGE_KEY)
     storage?.removeItem(RETURN_VIEW_KEY)
-    return view === 'settings' ? { view: 'settings' } : null
+    storage?.removeItem(RETURN_SETTINGS_PAGE_KEY)
+    if (view !== 'settings') return null
+    return page ? { view: 'settings', page } : { view: 'settings' }
   } catch { return null }
 }
 
