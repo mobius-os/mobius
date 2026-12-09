@@ -203,8 +203,6 @@ test('in dark mode the Brain and mic share one light grey; the send arrow keeps 
   assert.match(ruleBody('.chat__send'), /color: var\(--accent-fg\);/)
   assert.match(ruleBody('.chat__mic'), /color: light-dark\(var\(--muted\), var\(--composer-ink\)\);/)
   assert.match(ruleBody('.chat__brain-usage'), /color: light-dark\(var\(--text\), var\(--composer-ink\)\);/)
-  // A finer phone glyph inside the unchanged 48px target.
-  assert.match(css, /@media \(max-width: 620px\) \{\s*\.chat__brain-usage > svg \{\s*width: 32px;\s*height: 32px;\s*\}\s*\}/)
   assert.match(css, /\n\.chat__plus \{\s*width: 48px;\s*height: 48px;/)
 })
 

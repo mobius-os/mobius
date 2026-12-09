@@ -3416,15 +3416,6 @@
   color: light-dark(var(--text), var(--composer-ink));
 }
 
-/* A finer Brain on phones without shrinking its 48px button or changing
-   the relationship between the outline and its inset gauges. */
-@media (max-width: 620px) {
-  .chat__brain-usage > svg {
-    width: 32px;
-    height: 32px;
-  }
-}
-
 /* ── Composer popover (Attach + Model picker) ────────── */
 
 /* Drops UP from the trigger — composer sits at the bottom of the
