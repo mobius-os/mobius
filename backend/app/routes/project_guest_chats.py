@@ -5,8 +5,10 @@ A member lists, starts, shares and deletes their chats here, and opens one
 ``embed-capability`` mints the same one-time grant an app mints for its
 chats (``routes/chat_embed``), naming the member instead of an app. The
 author's session may do what an app's embedded chat may; a reader's only
-reads. Everything else a chat does goes through the ordinary chat routes
-under that session.
+reads. An author who joined by @handle pays for their chat, so their session
+may also read its usage, condense it and switch its provider
+(``chat_embed.OWN_SUBSCRIPTION_OPERATIONS``). Everything else a chat does goes
+through the ordinary chat routes under that session.
 
 A link guest's chats run on this Möbius's subscription. A member who joined
 by @handle pays with their own: their runs' model requests go through their

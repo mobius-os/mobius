@@ -25,6 +25,7 @@ from app.app_chat_scopes import SCOPE_MAX, ScopedStartRefused, chat_scope
 from app.chat_handoffs import project_handoff
 from app import (
   activity,
+  agent_relay,
   auth,
   chat_archive,
   chat_failure_activity,
@@ -93,6 +94,7 @@ from app.owner_input import OwnerInputKind
 from app.deps import (
   Principal, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control,
+  get_chat_lifecycle_observer, get_chat_lifecycle_principal,
   get_chat_view_principal, get_owner_or_chat_embed_principal,
   get_current_owner, get_principal,
   reject_cross_site, require_nondelegated_owner_control,
@@ -1926,7 +1928,7 @@ async def patch_chat(
         from app.providers import get_provider
         candidate = get_provider(target_provider)
         auth_error = await run_in_threadpool(  # unsettled: read-only (provider sign-in check)
-          candidate.check_auth, get_app_settings().data_dir
+          agent_relay.sign_in_error, candidate, get_app_settings().data_dir, chat_id,
         )
         if auth_error is not None:
           raise HTTPException(
@@ -2710,8 +2712,9 @@ def get_chat_usage(
 ):
   """Return provider-neutral token accounting for every durable chat run.
 
-  The owner reads any chat's; an app reads its own chat's through that
-  chat's embedded session, which carries ``chat:usage``.
+  The owner reads any chat's; an app, or a project member who pays for
+  their own chat, reads that chat's through its embedded session, which
+  carries ``chat:usage``.
 
   Historical rows created before usage capture remain visible with null
   counters, so callers can distinguish zero usage from missing coverage.
@@ -3097,8 +3100,7 @@ async def recover_chat(
 async def switch_chat_provider(
   body: ChatProviderSwitch,
   chat_id: str,
-  principal: Principal = Depends(get_principal),
-  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  principal: Principal = Depends(get_chat_lifecycle_principal),
   db: Session = Depends(get_db),
 ):
   """Move a chat to another provider and atomically commit its handover.
@@ -3109,12 +3111,16 @@ async def switch_chat_provider(
   either provider is out of allowance. The writer appends that context,
   changes provider/settings, and clears the outgoing session in one
   transaction. Any contention failure leaves every durable field unchanged.
+  A project member who pays for their own chat switches it through its
+  embedded session (``get_chat_lifecycle_principal``); their pick never
+  becomes the owner's default for new chats.
   """
   from app.chat_queue import get_transition_lock
 
   async with get_transition_lock(chat_id):
     return await _switch_chat_provider_locked(
-      body, chat_id, db, owner_pick=is_owner_input_principal(principal),
+      body, chat_id, db, principal,
+      owner_pick=principal.scope != "chat_embed" and is_owner_input_principal(principal),
     )
 
 
@@ -3140,6 +3146,7 @@ async def _switch_chat_provider_locked(
   body: ChatProviderSwitch,
   chat_id: str,
   db: Session,
+  principal: Principal,
   *,
   owner_pick: bool,
 ):
@@ -3149,7 +3156,7 @@ async def _switch_chat_provider_locked(
     messages_fingerprint,
   )
 
-  chat = get_active_chat_or_404(db, chat_id)
+  chat = get_active_chat_for_principal(db, chat_id, principal)
   if not provider_switch_allowed(chat):
     raise HTTPException(
       status_code=409,
@@ -3227,7 +3234,9 @@ async def _switch_chat_provider_locked(
     )
   data_dir = get_settings().data_dir
   candidate = providers.get_provider(body.provider)
-  auth_error = await run_in_threadpool(candidate.check_auth, data_dir)
+  auth_error = await run_in_threadpool(
+    agent_relay.sign_in_error, candidate, data_dir, chat_id,
+  )
   if auth_error is not None:
     raise HTTPException(status_code=409, detail=auth_error)
 
@@ -3308,7 +3317,7 @@ async def _switch_chat_provider_locked(
 async def compact_chat(
   chat_id: str,
   body: ChatCompactRequest | None = None,
-  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  principal: Principal = Depends(get_chat_lifecycle_principal),
   db: Session = Depends(get_db),
 ):
   """Compact the next turn while keeping the old two-call switch compatible.
@@ -3316,8 +3325,12 @@ async def compact_chat(
   Manual compaction stores a briefing and resets the current provider session
   atomically. Older clients may then PATCH the provider; the marker remains
   tagged so ``patch_chat`` accepts it exactly once as the handoff proof. New
-  provider switches use the atomic ``/provider-switch`` route.
+  provider switches use the atomic ``/provider-switch`` route. A project
+  member who pays for their own chat condenses it through its embedded
+  session (``get_chat_lifecycle_principal``); its summary is asked of the
+  model through their Möbius (``compaction._summary_access``).
   """
+  require_active_chat_access(db, chat_id, principal)
   if body is not None and body.recovery_id is not None and body.batch_id is None:
     raise HTTPException(422, "Continue compaction requires a new batch request identity.")
   if body is not None and body.batch_id is not None:
@@ -3340,7 +3353,7 @@ async def compact_chat(
   )
 
   async with get_transition_lock(chat_id):
-    chat = get_active_chat_or_404(db, chat_id)
+    chat = get_active_chat_for_principal(db, chat_id, principal)
     if not provider_switch_allowed(chat):
       raise HTTPException(
         status_code=409,
@@ -3421,23 +3434,23 @@ async def compact_chat(
 @router.get("/{chat_id}/compact-progress")
 def get_compaction_progress(
   chat_id: str,
-  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+  principal: Principal = Depends(get_chat_lifecycle_observer),
   db: Session = Depends(get_db),
 ):
   """Read saved manual preparation; observing it never starts provider work."""
   from app.manual_compaction import latest_progress
-  return {"progress": latest_progress(db, get_active_chat_or_404(db, chat_id))}
+  return {"progress": latest_progress(db, get_active_chat_for_principal(db, chat_id, principal))}
 
 
 @router.post("/{chat_id}/compact-stop", dependencies=[Depends(reject_cross_site)])
 async def stop_manual_compaction(
   chat_id: str,
-  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+  principal: Principal = Depends(get_chat_lifecycle_observer),
   db: Session = Depends(get_db),
 ):
   """Cancel context preparation only, leaving queued input and session intact."""
   from app.runner_registry import RunnerKind, registry
-  get_active_chat_or_404(db, chat_id)
+  require_active_chat_access(db, chat_id, principal)
   db.close()
   handle = registry.get_handle(chat_id, RunnerKind.COMPACTION)
   if handle is not None:
