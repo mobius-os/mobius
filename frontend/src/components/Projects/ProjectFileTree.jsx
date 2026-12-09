@@ -69,7 +69,9 @@ export default function ProjectFileTree({ tree, rootQuery }) {
   const rows = visibleRows(entries, tree.filter)
   if (rows.length === 0) return <p className="projects-empty" role="status">Nothing matches “{tree.filter}”.</p>
   return (
-    <div className="project-tree" role="tree" aria-label="Project files">
+    // A list of buttons, not an ARIA tree: Tab, Enter and Space move and act,
+    // and a folder's button says whether it is open.
+    <div className="project-tree" role="group" aria-label="Project files">
       {rows.map(entry => <TreeEntry key={entry.path} entry={entry} depth={0} tree={tree} />)}
     </div>
   )
@@ -150,9 +152,6 @@ function TreeRow({ entry, depth, open, tree }) {
     <div
       className={`project-tree__row${active ? ' project-tree__row--active' : ''}`}
       style={indent}
-      role="treeitem"
-      aria-expanded={isDir ? open : undefined}
-      aria-selected={active}
       onContextMenu={hasMenu ? event => { event.preventDefault(); openMenuAt(event.clientX, event.clientY) } : undefined}
     >
       <button
@@ -161,6 +160,7 @@ function TreeRow({ entry, depth, open, tree }) {
         disabled={tree.busy}
         title={entry.path}
         aria-current={active ? 'true' : undefined}
+        aria-expanded={isDir ? open : undefined}
         onClick={() => (isDir ? tree.toggle(entry.path) : tree.onOpen(entry.path))}
       >
         <span className={`project-tree__chevron${open ? ' project-tree__chevron--open' : ''}`} aria-hidden="true">{isDir && <ChevronRight size={13} />}</span>
