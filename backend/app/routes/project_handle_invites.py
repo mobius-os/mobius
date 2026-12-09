@@ -776,6 +776,13 @@ def remove_received_invite(
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
-  db.delete(_row(db, invite_id))
+  row = _row(db, invite_id)
+  host, remote_project_id = row.from_host, row.remote_project_id
+  db.delete(row)
+  db.flush()
+  if remote_project_id:
+    # The host's relay secret for this project stops working with it, and so
+    # do the tickets of runs still in progress there.
+    agent_relay.forget_grant(db, host, str(remote_project_id))
   db.commit()
   return Response(status_code=204)

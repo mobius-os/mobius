@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app import agent_gateway, agent_relay
+from app import agent_gateway, agent_relay, models
 from app.config import get_settings
 from app.database import get_db
 
@@ -48,14 +48,14 @@ def create_ticket(
 ):
   """One run's ticket, for a host that presents its relay secret."""
   grant = agent_relay.grant_for_secret(db, request.headers.get(RELAY_HEADER, ""))
-  if grant is None:
+  if grant is None or not agent_relay.grant_current(db, grant):
     raise HTTPException(403, "This Möbius does not relay for that host.")
   if body.provider not in agent_gateway.WIRE:
     raise HTTPException(400, "That provider is not relayed.")
   try:
     row = agent_relay.create_ticket(db, grant, run=body.run, provider=body.provider)
   except agent_relay.TooManyTickets as exc:
-    raise HTTPException(429, "Too many runs are relayed for that host right now.") from exc
+    raise HTTPException(429, "Too many runs were started for that host recently.") from exc
   db.commit()
   return {"ticket": row.id, "expires_at": row.expires_at.isoformat()}
 
@@ -101,8 +101,12 @@ async def relay_model_request(
 ):
   """One model request of a guest's run, with the guest's own login added."""
   row = agent_relay.ticket(db, ticket_id)
-  if row is None:
+  grant = db.get(models.AgentRelayGrant, row.grant_id) if row is not None else None
+  if grant is None:
     return _error(403, "This relay ticket is not valid.")
+  if not agent_relay.grant_current(db, grant):
+    # The guest removed the project here or its access ran out.
+    return _error(403, "This Möbius no longer relays for that project.")
   if not agent_relay.ticket_allows(db, row):
     return _error(403, "This relay ticket has expired.")
   provider = row.provider
