@@ -162,6 +162,30 @@ def test_an_unreadable_settings_file_releases_nothing(db, tmp_path):
     assert _kept(idle) == {"tu_a", "tu_b"}
 
 
+def test_a_settings_save_cannot_turn_an_unreadable_forever_into_the_default(
+  db, tmp_path,
+):
+  """The model picker mirror must not replace the file the sweep refused."""
+  from app import providers
+
+  idle = _chat(db, idle_days=365)
+  (tmp_path / "shared").mkdir()
+  settings = tmp_path / "shared" / "agent-settings.json"
+  broken = '{"model": "x", "%s": "forever",}' % RETENTION_SETTING_KEY
+  settings.write_text(broken)
+
+  saved = providers.update_agent_settings(
+    str(tmp_path),
+    lambda current: {**current, "provider": "claude", "model": "y"},
+  )
+  outcome = sweep_tool_output_retention(str(tmp_path))
+
+  assert outcome == {"status": "kept_forever", "released": 0, "batches": 0}
+  assert _kept(idle) == {"tu_a", "tu_b"}
+  assert saved is False
+  assert settings.read_text() == broken
+
+
 def test_retention_window_defaults_to_thirty_days_and_owner_can_change_it():
   assert configured_retention_days({}) == DEFAULT_RETENTION_DAYS == 30
   assert configured_retention_days({RETENTION_SETTING_KEY: 90}) == 90

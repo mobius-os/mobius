@@ -444,9 +444,23 @@ def update_agent_settings(data_dir: str, updater) -> bool:
   caller performing its own read followed by a write can still lose a racing
   update. Merge-style callers use this helper so their read and atomic replace
   happen under one process-wide lock.
+
+  Returns False, leaving the file untouched, when it exists but cannot be read
+  as a JSON object. Starting from an empty document would replace the owner's
+  other choices (a ``"forever"`` tool-output retention among them) with this
+  one patch.
   """
   with _AGENT_SETTINGS_LOCK:
-    current = _load_agent_settings(data_dir)
+    path = Path(data_dir) / "shared" / "agent-settings.json"
+    try:
+      current = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+      current = {}
+    except (OSError, ValueError):
+      current = None
+    if not isinstance(current, dict):
+      log.warning("cannot read %s; leaving it unchanged", path)
+      return False
     updated = updater(dict(current))
     if updated is None:
       updated = current

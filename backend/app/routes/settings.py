@@ -425,7 +425,10 @@ def update_settings(
       db.rollback()
       raise HTTPException(
         status_code=500,
-        detail="Could not save agent settings to disk. The previous settings are unchanged.",
+        detail=(
+          "Could not save agent settings: /data/shared/agent-settings.json "
+          "could not be read or written. The previous settings are unchanged."
+        ),
       )
   db.commit()
   return {"ok": True}
