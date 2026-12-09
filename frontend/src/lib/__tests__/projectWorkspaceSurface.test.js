@@ -279,3 +279,94 @@ test('tracked changes and project-owned repositories retain their ordinary line 
     assert.doesNotMatch(summary, /New files/)
   }
 })
+
+// ── A remote project: the ordinary screen, within the member's role ─────────
+const { guestChatsKey } = await vite.ssrLoadModule('/src/lib/projectGuestChats.js')
+
+function renderMemberWorkspace(role, { chats = [], status } = {}) {
+  const projectId = 'remote-invite-1'
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(guestChatsKey(projectId), chats)
+  if (status) client.setQueryData(['projects', 'git', projectId, 'status'], status)
+  return renderToStaticMarkup(
+    React.createElement(
+      QueryClientProvider,
+      { client },
+      React.createElement(ProjectWorkspace, {
+        project: {
+          id: projectId, name: 'Garden', project_type: 'blank',
+          template: { actions: [{ id: 'plan', name: 'Plan beds', prompt: 'Plan' }] },
+        },
+        membership: { role, ownerHandle: 'ana', members: [] },
+        onCreateChat() {},
+        onOpenArtifact() {},
+        onOpenChat() {},
+      }),
+    ),
+  )
+}
+
+test('a remote project opens in the ordinary project screen, without its owner’s own controls', () => {
+  const markup = renderMemberWorkspace('editor', {
+    chats: [
+      { id: 'c1', title: 'Beds', mine: true, shared: false, author: 'Sam' },
+      { id: 'c2', title: 'Paths', mine: false, shared: true, author: 'Ana' },
+    ],
+    status: { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} },
+  })
+  // The same screen as any project: Results, Chats, Files, theme, Activity.
+  assert.match(markup, /aria-label="Project overview"/)
+  assert.ok(markup.indexOf('>Results</h2>') < markup.indexOf('>Chats</h2>'))
+  assert.match(markup, /Möbius theme reference/)
+  assert.match(markup, /aria-label="Project activity"/)
+  assert.match(markup, /@ana’s project · Editor/)
+  // Renaming, sharing and the GitHub connection are the owner's.
+  assert.doesNotMatch(markup, /aria-label="Rename Garden"/)
+  assert.doesNotMatch(markup, /aria-label="Share project"/)
+  assert.doesNotMatch(markup, />GitHub</)
+  // Its Chats are the member's own and those shared with the project.
+  assert.match(markup, /aria-label="New chat"/)
+  assert.match(markup, /Beds<\/strong><small>You · only you see it/)
+  assert.match(markup, /Paths<\/strong><small>Ana · shared with the project/)
+  assert.doesNotMatch(markup, /Plan beds/)
+  // An editor writes the files.
+  for (const label of ['New file', 'New folder', 'Upload']) {
+    assert.match(markup, new RegExp(`aria-label="${label}"`))
+  }
+})
+
+test('a viewer of a remote project reads it but neither writes nor starts chats', () => {
+  const markup = renderMemberWorkspace('viewer')
+  assert.match(markup, /@ana’s project · Viewer/)
+  assert.doesNotMatch(markup, /aria-label="New chat"/)
+  for (const label of ['New file', 'New folder', 'Upload']) {
+    assert.doesNotMatch(markup, new RegExp(`aria-label="${label}"`))
+  }
+  assert.match(markup, /Chats others share with the project appear here\./)
+})
+
+test('a remote project’s chat opens in its own tab, with its author’s Share and Delete', async () => {
+  const { RemoteProjectChat } = await vite.ssrLoadModule('/src/components/Projects/RemoteProject.jsx')
+  const { projectCollaborationKey } = await vite.ssrLoadModule('/src/lib/projectMembership.js')
+  const projectId = 'remote-invite-1'
+  const render = chatId => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(guestChatsKey(projectId), [
+      { id: 'c1', title: 'Beds', mine: true, shared: false, author: 'Sam' },
+      { id: 'c2', title: 'Paths', mine: false, shared: true, author: 'Ana' },
+    ])
+    client.setQueryData(projectCollaborationKey(projectId), { role: 'editor', members: [] })
+    return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+      React.createElement(RemoteProjectChat, { projectId, chatId, onOpenProject() {}, onClose() {} })))
+  }
+  const mine = render('c1')
+  assert.match(mine, /<h2>Beds<\/h2>/)
+  assert.match(mine, />Share with the project</)
+  assert.match(mine, />Delete</)
+  assert.match(mine, /class="project-share__chat-frame"/)
+  // Someone else's shared chat: read, never shared or deleted by this member.
+  const theirs = render('c2')
+  assert.match(theirs, /<h2>Paths<\/h2>/)
+  assert.doesNotMatch(theirs, />Delete</)
+  assert.match(render('gone'), /This chat is no longer shared with you\./)
+})

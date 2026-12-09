@@ -3,10 +3,9 @@ import { useQuery } from '@tanstack/react-query'
 import ExternalLink from 'lucide-react/dist/esm/icons/external-link.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { isSharedWithYou, receivedInvitesQuery } from '../../lib/receivedProjectInvites.js'
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import './ProjectInvitations.css'
-
-const RECEIVED_INVITES_KEY = ['projects', 'received-invites']
 
 function roleLabel(role) {
   return role ? role[0].toUpperCase() + role.slice(1) : 'Editor'
@@ -34,22 +33,20 @@ async function openInNewTab(loadUrl) {
 // Invitations other people sent to this Möbius by @handle, and the projects
 // they have shared that were accepted here. The project stays on their Möbius:
 // nothing is copied. When their Möbius offers remote projects, it opens here
-// (`onOpenRemote`); otherwise it opens on theirs in a new tab. A live copy
+// in its own tab (`onOpenRemote`); otherwise it opens on theirs in a new tab. A live copy
 // accepted before invitees stopped getting them is an ordinary project in the
 // Projects list.
 export default function ProjectInvitations({ onOpenRemote }) {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const query = useQuery({
-    queryKey: RECEIVED_INVITES_KEY,
-    queryFn: async () => jsonOrThrow(await api.projects.receivedInvites(), 'Invitations failed:'),
+    ...receivedInvitesQuery,
     refetchInterval: 60_000,
     refetchOnWindowFocus: true,
   })
   const rows = Array.isArray(query.data) ? query.data : []
   const pending = rows.filter(row => row.status === 'pending')
-  // An accepted project with an earlier live copy here is an ordinary project.
-  const shared = rows.filter(row => row.status === 'accepted' && !row.local_project_id)
+  const shared = rows.filter(isSharedWithYou)
   // Expired invitations stay listed until removed, but nothing is waiting on them.
   const waiting = pending.filter(row => !row.expired).length
   if (!pending.length && !shared.length) return null
