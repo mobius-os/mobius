@@ -612,6 +612,7 @@
 .chat__msg-copy:active,
 .chat__msg-branch:active { transform: scale(0.94); }
 .chat__msg-branch--busy { opacity: 0.4; cursor: progress; }
+.chat__msg-copy:disabled { opacity: 0.45; cursor: default; }
 .chat__msg-copy--copied { color: var(--accent); opacity: 1; }
 .chat__msg-copy--failed { color: var(--danger); opacity: 1; }
 .chat__msg-copy:focus-visible,
@@ -621,7 +622,7 @@
   opacity: 1;
 }
 @media (hover: hover) and (pointer: fine) {
-  .chat__msg-copy:hover,
+  .chat__msg-copy:not(:disabled):hover,
   .chat__msg-branch:hover {
     background: var(--surface-2); /* CONTRACT: secondary opaque fill */
     color: var(--text);
