@@ -2666,14 +2666,13 @@ def _call_tool(params: Any) -> dict[str, Any]:
     return _call_tool_as_caller(name, arguments)
 
 
-# The turn's tool set is fixed when the turn starts, so a parent that spawns
-# helpers mid-turn still has no peer tools; say so instead of leaving it to
-# discovery calls.
+# Owner and helper agents always have the peer tools; only a confined agent,
+# whose room offers just its role's tools, reaches this. Say so instead of
+# leaving it to discovery calls.
 _PEER_TOOLS_ABSENT_MESSAGE = (
-  "Peer tools are offered only while another agent is live, in a Project, or "
-  "as a delegated helper, and this turn started without one. No peer is "
-  "reachable now; use message_agent for a finished or asking helper, and "
-  "record hand-offs in the chat note."
+  "Peer tools are not offered to this confined agent, whose role grants only "
+  "its own tools. No peer is reachable from here; use message_agent for a "
+  "finished or asking helper, and record hand-offs in the chat note."
 )
 
 

@@ -208,7 +208,6 @@ def test_hard_purge_removes_peer_mail_on_both_sides(db, chat):
   assert db.query(models.ChatActivityPosition).count() == 0
 
 
-@pytest.mark.converted_chats  # Search finds a converted chat's prose.
 def test_hard_purge_removes_derived_search_transcript_without_later_search(
   db, chat,
 ):

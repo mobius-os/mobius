@@ -1,6 +1,7 @@
 """Project Git projections stay confined, bounded, and useful for diffs."""
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -25,6 +26,19 @@ def _git(cwd: Path, *args: str) -> str:
     },
   )
   return result.stdout.strip()
+
+
+@pytest.fixture
+def shared_data_root():
+  """The test data dir, which a test may turn into the shared /data repo.
+
+  The data dir lives for the whole worker session, so a repository left at
+  its root would sit above every later test's files: another route's "no
+  repository here" answer would find it instead. Remove it afterwards."""
+  data_root = Path(os.environ["DATA_DIR"])
+  yield data_root
+  shutil.rmtree(data_root / ".git", ignore_errors=True)
+  (data_root / "outside.txt").unlink(missing_ok=True)
 
 
 def _project_root(db, project: dict) -> Path:
@@ -65,14 +79,14 @@ def test_project_without_git_reports_ordinary_unavailability(client, auth):
 
 
 def test_shared_repository_is_scoped_to_project_and_exposes_changed_lines(
-  client, auth, db,
+  client, auth, db, shared_data_root,
 ):
   project = client.post(
     "/api/projects", headers=auth,
     json={"name": "Git project", "template_id": "blank"},
   ).json()
   root = _project_root(db, project)
-  data_root = Path(os.environ["DATA_DIR"])
+  data_root = shared_data_root
   main_revision = _write_file(
     client, auth, project["id"], "main.py", "one\ntwo\nthree\n",
   )
@@ -211,13 +225,15 @@ def test_cancelled_init_holds_the_source_lock_until_git_finishes(
   assert (root / ".git").is_dir()
 
 
-def test_commit_route_refuses_to_stage_the_shared_data_repository(client, auth, db):
+def test_commit_route_refuses_to_stage_the_shared_data_repository(
+  client, auth, db, shared_data_root,
+):
   project = client.post(
     "/api/projects", headers=auth,
     json={"name": "Nested project", "template_id": "blank"},
   ).json()
   root = _project_root(db, project)
-  data_root = Path(os.environ["DATA_DIR"])
+  data_root = shared_data_root
   main_revision = _write_file(
     client, auth, project["id"], "main.py", "first\n",
   )
