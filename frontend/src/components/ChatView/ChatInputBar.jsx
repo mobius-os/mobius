@@ -143,8 +143,9 @@ import {
 
 /** Whether the draft's first word is already a command, as in `/goal …`. */
 function draftLeadsWithCommand(text) {
-  // Exact case, as the composer dispatches commands: `/Goal` is plain text.
-  const word = text.match(/^\/([a-z]+)(?:\s|$)/)?.[1]
+  // Exact case after leading space, as the composer and backend dispatch
+  // commands: `/Goal` is plain text, ` /compact` is still a command.
+  const word = text.trimStart().match(/^\/([a-z]+)(?:\s|$)/)?.[1]
   return !!word && SLASH_COMMANDS.some(command => (
     command.name === word || command.aliases?.includes(word)
   ))

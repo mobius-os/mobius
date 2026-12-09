@@ -516,6 +516,12 @@ test('the Slash commands entry opens the menu over a draft and puts the command 
   await expect.poll(() => page.evaluate(() => window.composerFixture.submissions.slice(-2)))
     .toEqual(['fix the bug', 'fix the bug'])
 
+  // Leading space doesn't hide a command the draft already starts with.
+  await page.evaluate(() => window.composerFixture.replace(' /compact keep the plan'))
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => text(page)).toBe(' /compact keep the plan')
+
   // Commands are matched in exact case: `/Goal` is text, so a command can
   // still lead it.
   await page.evaluate(() => window.composerFixture.replace('/Goal is a word here'))
