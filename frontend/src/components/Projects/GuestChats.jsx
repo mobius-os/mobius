@@ -2,15 +2,38 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
-import { api, BASE, getToken, jsonOrThrow } from '../../api/client.js'
+import { api, apiFetch, BASE, getToken, jsonOrThrow, remoteProjectInvite, remoteProjectPath } from '../../api/client.js'
 import { makeChat } from '../../runtime/chat.js'
 
 // A project member's own assistant chats, and those others shared, on the
 // shared project page. A chat opens in the ordinary embedded chat; its grant
 // comes from the project (routes/project_guest_chats) instead of an app.
+// In a remote project the grant comes through this Möbius like every other
+// project call, and the frame sends its chat calls to the host through
+// routes/remote_project_chats.
 
 function initials(name) {
   return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
+}
+
+function embedUrlsFor(projectId) {
+  const project = `/projects/${encodeURIComponent(projectId)}/guest-chats`
+  const invite = remoteProjectInvite(projectId)
+  return {
+    capability: chatId => `${BASE}/api${remoteProjectPath(`${project}/${encodeURIComponent(chatId)}/embed-capability`)}`,
+    sessions: (chatId, instanceId) => (
+      `${BASE}/api${remoteProjectPath(`${project}/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`)}`
+    ),
+    ...(invite ? {
+      apiRoot: async () => {
+        const relay = await jsonOrThrow(
+          await apiFetch(`/remote-project-chats/${encodeURIComponent(invite)}/relay`, { method: 'POST' }),
+          'Chat failed:',
+        )
+        return relay.root
+      },
+    } : {}),
+  }
 }
 
 function guestChatsKey(projectId) {
@@ -80,10 +103,7 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack, onError }) {
       appId: 'project-guest',
       getToken: async () => getToken(),
       storage: null,
-      embedUrls: {
-        capability: chatId => `${BASE}/api/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}/embed-capability`,
-        sessions: (chatId, instanceId) => `${BASE}/api/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`,
-      },
+      embedUrls: embedUrlsFor(projectId),
     })
     let handle = null
     let gone = false

@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import ChatView from '../ChatView/ChatView.jsx'
 import ErrorBoundary from '../ErrorBoundary/ErrorBoundary.jsx'
 import {
-  BASE,
+  apiUrl,
   clearEphemeralAuthSession,
   setEphemeralAuthSession,
+  setRemoteChatApiRoot,
 } from '../../api/client.js'
 import { applyThemeToDom } from '../../lib/themeService.js'
 import { handoffEmbedBootstrap } from '../../lib/chatEmbedBootstrap.js'
@@ -128,10 +129,17 @@ export default function ChatEmbed() {
         && (msg.chatId !== chatIdRef.current || msg.instanceId !== instanceIdRef.current)
       ) return
 
+      // A chat in a remote project: every call goes through this Möbius to
+      // the project's host (routes/remote_project_chats). Its signed key is
+      // only ever given to this Möbius's owner, so a root from anyone else
+      // reaches nothing.
+      if (msg.apiRoot !== undefined) {
+        try { setRemoteChatApiRoot(msg.apiRoot) } catch { return }
+      }
       latestAuthorizationIdRef.current = authorizationId
       instanceIdRef.current = msg.instanceId
       const exchange = (async () => {
-        const response = await fetch(`${BASE}/api/app-chat-embeds/session`, {
+        const response = await fetch(apiUrl('/api/app-chat-embeds/session'), {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${capability}`,

@@ -22,7 +22,6 @@ export default function RemoteProject({ invite, onClose }) {
     <SharedProjectWorkspace
       projectId={projectId}
       embedded
-      chats={false}
       exit={{ label: 'Projects', icon: ArrowLeft, onClick: onClose }}
     />
   )
