@@ -182,7 +182,7 @@ def test_the_file_list_is_rebuilt_early_when_new_files_may_be_holding_the_cache(
   assert walks() == 4
 
 
-def test_the_database_waits_for_a_long_idle_stretch_that_any_busy_pass_restarts(
+def test_the_database_is_advised_once_per_long_idle_stretch_and_any_busy_pass_restarts(
   pass_environment,
 ):
   clock, sweeper = pass_environment.clock, pass_environment.sweeper
@@ -194,6 +194,9 @@ def test_the_database_waits_for_a_long_idle_stretch_that_any_busy_pass_restarts(
   assert pass_after(0)["database_advised_bytes"] is None
   assert pass_after(DATABASE_IDLE_SECONDS - 1)["database_advised_bytes"] is None
   assert pass_after(1)["database_advised_bytes"] == 777
+  # Pages read back after it are the working set: the rest of the stretch leaves them.
+  assert pass_after(300)["database_advised_bytes"] is None
+  assert pass_after(DATABASE_IDLE_SECONDS)["database_advised_bytes"] is None
   assert pass_after(300, live={"chat-1"})["idle"] is False
   assert pass_after(300)["database_advised_bytes"] is None  # idle stretch restarts here
   assert pass_after(DATABASE_IDLE_SECONDS - 1)["database_advised_bytes"] is None

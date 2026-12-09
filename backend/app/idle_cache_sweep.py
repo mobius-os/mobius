@@ -23,8 +23,10 @@ cold read of an image file came from the host's cache at 1 to 3 GB/s.
 * The main database is the largest single holder: a scan leaves a gigabyte of
   clean pages that nothing reads again. Its working set is cheap to keep and
   costly to refault, so it is advised away only when more than a budget of it is
-  cached (scan residue, whether or not the instance is busy), or after a long
-  idle stretch, the one time evicting it cannot slow anything.
+  cached (scan residue, whether or not the instance is busy), or once per long
+  idle stretch. "Idle" here means no agent turn, build or app job; the owner may
+  still be reading chats, so the pass is not free, and it is not repeated every
+  tick of the stretch: pages read back after it are the working set and stay.
 
 The rest of the image is deliberately not swept. Measured on a live Railway
 instance, advising every file under ``/usr/bin``, ``/usr/share``, ``/opt`` and
@@ -115,6 +117,7 @@ class IdleCacheSweeper:
     self._candidates: dict[str, list[Path]] = {}
     self._listed_at: float | None = None
     self._idle_since: float | None = None
+    self._database_advised_this_stretch = False
     self._was_busy = False
 
   def run(self, live_chat_ids: Collection[str]) -> dict[str, Any] | None:
@@ -128,6 +131,8 @@ class IdleCacheSweeper:
     self._idle_since = None if reasons else (
       now if self._idle_since is None else self._idle_since
     )
+    if reasons:
+      self._database_advised_this_stretch = False
     before = cgroup_memory_snapshot()
     advice = file_cache.reclaim_accumulated_cache(self._data_dir)
     if advice is None:
@@ -192,10 +197,14 @@ class IdleCacheSweeper:
     """What the database held, and what was advised (``None``: left alone)."""
     cached = database_file_cache_bytes()
     long_idle = (
-      self._idle_since is not None and now - self._idle_since >= DATABASE_IDLE_SECONDS
+      self._idle_since is not None
+      and now - self._idle_since >= DATABASE_IDLE_SECONDS
+      and not self._database_advised_this_stretch
     )
     scanned = cached is not None and cached > DATABASE_RESIDENT_BUDGET_BYTES
     result = reclaim_database_file_cache() if long_idle or scanned else None
+    if long_idle:
+      self._database_advised_this_stretch = True
     return {
       "database_cached_bytes": cached,
       "database_advised_bytes": result["advised_file_bytes"] if result else None,
