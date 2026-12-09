@@ -164,9 +164,10 @@ export default function ProjectShare() {
     claimWork: payload => api.projects.claimWork(projectId, payload),
     releaseWork: () => api.projects.releaseWork(projectId),
     ...(canEdit ? {
-      writeFile: (nextPath, content, expectedRevision) => (
-        api.projects.writeFile(projectId, nextPath, content, expectedRevision)
+      writeFile: (nextPath, content, expectedRevision, options) => (
+        api.projects.writeFile(projectId, nextPath, content, expectedRevision, options)
       ),
+      keepVersion: (revision, text) => api.projects.keepVersion(projectId, revision, text),
       writeBytes: (nextPath, bytes, expectedRevision) => (
         api.projects.writeBytes(projectId, nextPath, bytes, expectedRevision)
       ),

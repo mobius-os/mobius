@@ -1569,7 +1569,9 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/work-claim${chatId ? `?chat_id=${encodeURIComponent(chatId)}` : ''}`,
       { method: 'DELETE' },
     ),
-    writeFile: (projectId, path, content, expectedRevision) => apiFetch(
+    // `openedRevision`: the revision the typing started from, before the
+    // editor took in anyone else's edits (the server checks the combination).
+    writeFile: (projectId, path, content, expectedRevision, { openedRevision } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
       {
         method: 'PUT',
@@ -1578,8 +1580,15 @@ export const api = {
           ...(expectedRevision !== undefined
             ? { expected_revision: expectedRevision }
             : {}),
+          ...(openedRevision ? { opened_revision: openedRevision } : {}),
         }),
       },
+    ),
+    // Hands the server a version it may not hold (a save was refused as
+    // `opened_revision_unavailable`): the text an editor's typing started from.
+    keepVersion: (projectId, revision, text) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(revision)}`,
+      { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: text },
     ),
     writeBytes: (projectId, path, bytes, expectedRevision = undefined) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/file-bytes?path=${encodeURIComponent(path)}`,
