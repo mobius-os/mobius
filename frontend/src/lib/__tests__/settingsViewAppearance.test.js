@@ -327,6 +327,17 @@ test('only top provider actions are pills; Updates inherits standard Settings co
   assert.match(providerCss, /\.provider-row__action\s*\{[^}]*border-radius:\s*999px;/s)
 })
 
+test('the Schedule panel floats over the page: centred on the Updates card, or a sheet on a phone', () => {
+  const scheduleCss = readFileSync(new URL('../../components/SettingsView/AutomaticUpdates.css', import.meta.url), 'utf8')
+  assert.match(scheduleCss, /\.platform-updates\s*\{[^}]*anchor-name:\s*--updates-card;/s)
+  const wide = scheduleCss.match(/@media \(min-width: 521px\)\s*\{([\s\S]*?)\n\}\n@media/)?.[1] || ''
+  assert.match(wide, /position-anchor:\s*--updates-card;\s*position-area:\s*center;/)
+  const phone = scheduleCss.match(/@media \(max-width: 520px\)\s*\{([\s\S]*?)\n\}\n@media/)?.[1] || ''
+  assert.match(phone, /inset:\s*auto 0 0 0;/)
+  assert.match(phone, /::backdrop/)
+  assert.doesNotMatch(phone, /position-area/)
+})
+
 test('every Settings layout scrolls its last rows clear of the device bottom bar', () => {
   // The shell draws edge-to-edge, so a fixed end gap leaves the last rows
   // under the navigation bar / home indicator. The narrow-pane container

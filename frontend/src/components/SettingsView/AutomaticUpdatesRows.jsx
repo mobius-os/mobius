@@ -34,6 +34,7 @@ export default function AutomaticUpdatesRows({ active }) {
       <dt>Automatic</dt><dd><Schedule view={view} error={error} savedAt={savedAt} /></dd>
       <dt>Last run</dt><dd><LastRun view={view} /></dd>
     </dl>
+    {open && <span className="auto-update__dim" aria-hidden="true" />}
     <button type="button" popoverTarget={panelId} disabled={!view} aria-expanded={open}
       className="settings__btn settings__btn--outline settings__btn--sm auto-update__open">Schedule</button>
     <div id={panelId} popover="auto" className="auto-update__panel" aria-label="Automatic updates"
