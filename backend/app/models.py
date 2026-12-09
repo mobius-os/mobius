@@ -1658,8 +1658,7 @@ class ProjectMember(Base):
   joined_at = Column(DateTime, nullable=False, default=now_naive_utc)
   revoked_at = Column(DateTime, nullable=True, default=None, index=True)
   # Set only when this person joined through an invitation delivered to their
-  # @handle (their own Möbius may then keep a live copy); a link invitee has
-  # none.
+  # @handle; a link invitee has none.
   handle = Column(String(32), nullable=True, default=None)
   # The guest's own Möbius as this member's model relay: where a run of
   # their chat sends its model requests, and the secret that Möbius gave
@@ -1784,9 +1783,6 @@ class ReceivedProjectInvite(Base):
   remote_project_id = Column(String(64), nullable=True)
   access_token_sealed = Column(Text, nullable=True)
   access_expires_at = Column(DateTime, nullable=True)
-  # Accepted into a live copy here, before invitees stopped getting them.
-  # Nothing sets it any more; it stays until those copies are retired.
-  live_copy = Column(Boolean, nullable=False, default=False, server_default=false())
   # The inviting Möbius said (in its ``/check`` answer) that the project is
   # opened from there and its access renewed there (remote_project_access).
   remote_project = Column(Boolean, nullable=False, default=False, server_default=false())
@@ -2162,7 +2158,7 @@ class ProjectChange(Base):
   # from ``project_versions``; NULL for older rows and new files.
   base_revision = Column(String(64), nullable=True)
   # What the edit was typed on, when the writer took in someone's newer save
-  # before saving (a live copy): the base it was combined from.
+  # before saving: the base it was combined from.
   opened_revision = Column(String(64), nullable=True)
   # The write-path transaction this change was part of (``project_mutations``):
   # every file of one multi-file change shares it.
@@ -2208,54 +2204,6 @@ class ProjectEditClash(Base):
   txn_id = Column(String(64), nullable=True, index=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   resolved_at = Column(DateTime, nullable=True, default=None)
-
-
-class ProjectLiveCopy(Base):
-  """This Möbius's live copy of a project someone shared by @handle.
-
-  The project row is an ordinary local project: the owner of this Möbius
-  works in it with their own agent and models. ``live_copy_sync`` keeps its
-  files and the shared project's in step through the shared project's
-  member API, authorised by the project-only token sealed on the accepted
-  invitation (``invite_id``). ``cursor`` is the shared project's change-log
-  position this copy has applied.
-  """
-
-  __tablename__ = "project_live_copies"
-
-  project_id = Column(
-    String(64), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True,
-  )
-  invite_id = Column(
-    String(64), ForeignKey("received_project_invites.id", ondelete="SET NULL"),
-    nullable=True, index=True,
-  )
-  from_handle = Column(String(32), nullable=False)
-  remote_host = Column(String(253), nullable=False)
-  remote_project_id = Column(String(64), nullable=False)
-  cursor = Column(Integer, nullable=True)
-  # syncing | connected | offline | paused | ended
-  state = Column(String(16), nullable=False, default="syncing")
-  detail = Column(String(300), nullable=True)
-  last_synced_at = Column(DateTime, nullable=True)
-  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
-
-
-class ProjectLiveCopyFile(Base):
-  """One file as both sides of a live copy last agreed on it.
-
-  ``revision`` (held by ``project_versions``) is that common version: when
-  both sides changed the file since, it is the base of their three-way
-  merge."""
-
-  __tablename__ = "project_live_copy_files"
-
-  project_id = Column(
-    String(64), ForeignKey("project_live_copies.project_id", ondelete="CASCADE"),
-    primary_key=True,
-  )
-  path = Column(String(2048), primary_key=True)
-  revision = Column(String(64), nullable=False)
 
 
 class AppActivityState(Base):
