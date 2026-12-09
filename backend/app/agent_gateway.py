@@ -22,6 +22,7 @@ import asyncio
 import base64
 import json
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -313,9 +314,9 @@ def _relay_member(chat: str):
       raise GatewayError(403, str(exc)) from exc
 
 
-async def _relay_ticket(url: str, secret: str, key: AgentKey) -> str | None:
+async def _relay_ticket(url: str, secret: str, run: str, provider: str) -> str | None:
   """This run's ticket on the guest's Möbius, asked for once per run."""
-  cache_key = f"{url}|{key.run or key.chat}"
+  cache_key = f"{url}|{run}"
   async with _relay_tickets_lock:
     cached = _relay_tickets.get(cache_key)
   if cached:
@@ -325,7 +326,7 @@ async def _relay_ticket(url: str, secret: str, key: AgentKey) -> str | None:
   try:
     response = await federation_request(
       "POST", f"{url}/api/agent-relay/ticket",
-      json={"run": key.run or key.chat, "provider": key.provider},
+      json={"run": run, "provider": provider},
       headers={"X-Mobius-Relay": secret}, timeout_seconds=15.0,
     )
   except (FederationTransportError, ValueError, httpx.HTTPError):
@@ -354,13 +355,28 @@ async def _guest_relay(
   if member is None:
     return None
   url, secret = member
-  ticket = await _relay_ticket(url, secret, key)
+  ticket = await _relay_ticket(url, secret, key.run or key.chat, key.provider)
   if ticket is None:
     raise GatewayError(
       503, "The guest's Möbius could not start this run's relay."
     )
   suffix = f"?{query}" if query else ""
   return Upstream(f"{url}/api/agent-relay/{ticket}/{path}{suffix}", _forwarded(headers))
+
+
+async def summary_relay(chat_id: str, provider: str) -> str | None:
+  """Where a summary of this chat reaches the model (``compaction``) when its
+  author pays with their own subscription: a base URL on their Möbius that
+  takes the provider's own paths and adds their login. None when this
+  Möbius's own login carries the chat."""
+  member = await asyncio.to_thread(_relay_member, chat_id)
+  if member is None:
+    return None
+  url, secret = member
+  ticket = await _relay_ticket(url, secret, f"summary:{uuid.uuid4()}", provider)
+  if ticket is None:
+    raise GatewayError(503, "The guest's Möbius could not start this summary's relay.")
+  return f"{url}/api/agent-relay/{ticket}"
 
 
 async def upstream(

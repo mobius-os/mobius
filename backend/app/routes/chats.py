@@ -3383,6 +3383,7 @@ async def compact_chat(
           model=settings_obj.get("model"),
           effort=settings_obj.get("effort"),
           custom_instructions=instructions,
+          chat_id=chat_id,
         )
       except CompactionError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
