@@ -435,6 +435,7 @@ function runtimeRefreshHarness(owner, server) {
     sharedRuntimeRead: (_chatId, read) => read(), inspectRuntimeSnapshot: () => ({ adopt: true, settled: null }),
     shouldAdoptRuntimeAssistantOwner: () => false, shouldRecoverSettledRuntime: () => false,
     shouldRetireSettledRunMarker: () => false, shouldRefetchTranscriptForRuntime,
+    liveStreamAssistantOwner: () => null,
     queryClient: { getQueryData: () => harness.cache }, chatMessagesQueryKey: chatId => ['chat', chatId],
     goalPresentationFromRuntime, normalizeBackgroundHelpers: value => value,
     hasPendingQuestionMessage: () => true, pendingQueue: { hydrate: noop },
