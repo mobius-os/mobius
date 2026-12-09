@@ -71,9 +71,9 @@ OWNER_INPUT_TOOL = "owner_input"
 LIST_APPS_TOOL = "list_apps"
 APPLY_APP_TOOL = "apply_app"
 STORE_SEARCH_TOOL = "store_search"
-# Agents suggest official Store apps only, for now. The catalogue also serves
-# community apps; widening what agents may suggest later is this one value (and
-# the tool's description), not a new search.
+# Agents suggest official Store apps only. The catalogue also serves community
+# apps; letting agents suggest them is a change to this value and to the tool's
+# description, not to the search.
 AGENT_STORE_CHANNEL = "official"
 STORE_SEARCH_MAX_RESULTS = 10
 SCREENSHOT_TOOL = "screenshot"

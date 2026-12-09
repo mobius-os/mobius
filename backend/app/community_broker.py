@@ -204,7 +204,8 @@ class CommunityBrokerClient:
       async with _client(self.transport, COMMUNITY_BASE_URL) as client:
         response = await client.get(target, headers={"Accept": "application/json"})
       if response.status_code == 404 and "json" not in response.headers.get("content-type", ""):
-        # A registry from before the catalogue answers with its HTML page.
+        # A registry without the catalogue answers these paths with its HTML
+        # 404 page, which is not a catalogue error to decode.
         raise CommunityBrokerError(
           404, "This Möbius registry does not serve the Store catalogue yet.",
           "catalog_unavailable",
