@@ -178,7 +178,8 @@ async def _run_turn(
   cwd: str = "/tmp",
   **kwargs,
 ) -> dict:
-  return await run_claude_sdk_turn(
+  """Run one turn, then let its process release finish (see the release tests)."""
+  result = await run_claude_sdk_turn(
     user_message=prompt,
     session_id=session_id,
     base_env={},
@@ -188,6 +189,8 @@ async def _run_turn(
     bc=_ChatBus() if bc is None else bc,
     **kwargs,
   )
+  await claude_sdk_runner.join_claude_releases(timeout=5)
+  return result
 
 
 @pytest.mark.asyncio
@@ -395,6 +398,11 @@ async def test_claude_connection_secret_file_closes_when_connect_fails(
   )
 
   assert result["error"] == expected_error
+  # The credential is destroyed before the turn returns; the process and the
+  # reserved descriptor are released behind it.
+  with open(observed["path"], "rb") as retired_file:
+    assert retired_file.read() == b""
+  await claude_sdk_runner.join_claude_releases(timeout=5)
   assert observed["disconnected"] is True
   assert not os.path.exists(observed["path"])
 
@@ -652,13 +660,12 @@ class _CardBus(_ChatBus):
     return question_id == self.question_id
 
 
-def _post_tool_use_hooks(options) -> list:
-  """The runner's PostToolUse callbacks, in registration order."""
-  return [
-    hook
-    for matcher in options.hooks["PostToolUse"]
-    for hook in matcher.hooks
-  ]
+def _post_tool_use_hook(options):
+  """The one PostToolUse callback the CLI calls after every tool result."""
+  [matcher] = options.hooks["PostToolUse"]
+  assert matcher.matcher is None
+  [hook] = matcher.hooks
+  return hook
 
 
 async def _fire_card_end_hook(options, **overrides) -> dict:
@@ -671,12 +678,8 @@ async def _fire_card_end_hook(options, **overrides) -> dict:
     "tool_use_id": "toolu_1",
   }
   hook_input.update(overrides)
-  return await _post_tool_use_hook(options, "turn_end_hook")(hook_input, "toolu_1", {})
+  return await _post_tool_use_hook(options)(hook_input, "toolu_1", {})
 
-
-def _post_tool_use_hook(options, name: str):
-  """One PostToolUse callback by its function name (registration order varies)."""
-  return next(hook for hook in _post_tool_use_hooks(options) if hook.__name__ == name)
 
 
 @pytest.mark.asyncio
@@ -3161,12 +3164,13 @@ def test_observe_skill_file_read_never_raises(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_can_use_tool_read_of_skill_file_emits_skill_loaded(
+async def test_read_of_skill_file_emits_skill_loaded_after_the_tool(
   monkeypatch,
 ):
-  """The canonical interception point: the runner's can_use_tool
-  callback observes skill-file Reads — targeted receipt + activity record —
-  and still allows the tool with its input unchanged."""
+  """The canonical interception point: the runner's after-tool hook
+  observes skill-file Reads (targeted receipt + activity record) without
+  changing the tool's result. Reads are auto-allowed, so they no longer
+  pass through can_use_tool, which must not report them a second time."""
   from app import activity, claude_sdk_runner
   from claude_agent_sdk.types import PermissionResultAllow
 
@@ -3180,27 +3184,58 @@ async def test_can_use_tool_read_of_skill_file_emits_skill_loaded(
   bus = _ChatBus()
   await _run_turn("chat-42", bc=bus, cwd="/data")
 
-  can_use_tool = clients[0].options.can_use_tool
+  options = clients[0].options
+  assert "Read" in options.allowed_tools
+  after_tool = _post_tool_use_hook(options)
   path = os.path.join(_skills_dir(), "notifications.md")
-  input_data = {"file_path": path}
-  context = SimpleNamespace(tool_use_id="read-skill-1")
-  result = await can_use_tool("Read", input_data, context)
-  assert isinstance(result, PermissionResultAllow)
-  assert result.updated_input == input_data
+  hook_input = {
+    "hook_event_name": "PostToolUse", "tool_name": "Read",
+    "tool_input": {"file_path": path}, "tool_response": "contents",
+    "tool_use_id": "read-skill-1",
+  }
+  assert await after_tool(hook_input, "read-skill-1", {}) == {"continue_": True}
   assert {
     "type": "skill_loaded", "skill": "notifications",
     "tool_use_id": "read-skill-1",
   } in bus.events
   assert logged == [("chat-42", "notifications")]
 
-  # A Read outside the skills dir passes through silently.
+  # A Read outside the skills dir passes through silently, and a Read that
+  # still reaches can_use_tool (a CLI safety prompt) is allowed unreported.
   before = list(bus.events)
-  result = await can_use_tool(
-    "Read", {"file_path": "/data/notes/today.md"}, None,
+  await after_tool(
+    {**hook_input, "tool_input": {"file_path": "/data/notes/today.md"}},
+    "read-2", {},
+  )
+  result = await options.can_use_tool(
+    "Read", {"file_path": path}, SimpleNamespace(tool_use_id="read-3"),
   )
   assert isinstance(result, PermissionResultAllow)
+  assert result.updated_input == {"file_path": path}
   assert bus.events == before
   assert logged == [("chat-42", "notifications")]
+
+
+@pytest.mark.asyncio
+async def test_delegated_turn_does_not_report_skill_reads(monkeypatch):
+  """As before, a delegated child's Reads are not owner skill loads."""
+  from app import activity
+
+  logged: list[tuple] = []
+  monkeypatch.setattr(
+    activity, "log_skill_load",
+    lambda chat_id, skill, ts=None: logged.append((chat_id, skill)),
+  )
+  clients = _install_fake_client(monkeypatch)
+  bus = _ChatBus()
+  await _run_turn("delegated-skill", bc=bus, cwd="/data", run_policy=SimpleNamespace())
+  await _post_tool_use_hook(clients[0].options)({
+    "hook_event_name": "PostToolUse", "tool_name": "Read",
+    "tool_input": {"file_path": os.path.join(_skills_dir(), "notifications.md")},
+    "tool_response": "contents", "tool_use_id": "read-1",
+  }, "read-1", {})
+  assert not [e for e in bus.events if e.get("type") == "skill_loaded"]
+  assert logged == []
 
 
 @pytest.mark.asyncio
@@ -4500,7 +4535,7 @@ async def _fire_after_step_hook(options, **overrides) -> dict:
   hook_input = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
                 "tool_input": {}, "tool_response": "ok", "tool_use_id": "toolu_b"}
   hook_input.update(overrides)
-  hook = _post_tool_use_hook(options, "visible_answer_after_step_hook")
+  hook = _post_tool_use_hook(options)
   return await hook(hook_input, "toolu_b", {})
 
 
@@ -4713,3 +4748,229 @@ async def test_wedged_claude_turn_is_reported_not_stopped():
   """stop(timeout) is the only drain budget; a wedged turn reports False."""
   handle = claude_sdk_runner.ActiveClaudeClient(_FakeClient(None), chat_id="wedged-turn")
   assert await handle.stop(timeout=0.2) is False
+
+
+# ---------------------------------------------------------------------------
+# Releasing a finished turn's process. The reply is complete at Claude's
+# result, so the turn returns (and chat.py saves it and publishes `done`)
+# while the CLI exits; only readers of that session transcript wait for it.
+# ---------------------------------------------------------------------------
+
+class _SlowExitClient(_FakeClient):
+  """A CLI whose exit (session flush, SDK wait) takes until `exit_now`."""
+
+  exit_now: asyncio.Event
+  order: list
+
+  async def disconnect(self):
+    await self.exit_now.wait()
+    self.order.append("process exited")
+    self.disconnected = True
+
+
+def _install_slow_exit(monkeypatch, order: list) -> tuple[list, asyncio.Event]:
+  exit_now = asyncio.Event()
+  client_cls = type("_Client", (_SlowExitClient,), {"exit_now": exit_now, "order": order})
+  return _install_fake_client(monkeypatch, client_cls), exit_now
+
+
+@pytest.mark.asyncio
+async def test_finished_turn_returns_before_its_process_exits(monkeypatch):
+  order: list[str] = []
+  clients, exit_now = _install_slow_exit(monkeypatch, order)
+  cleanup: list[str] = []
+
+  async def cache_advice(provider):
+    cleanup.append(provider)
+
+  from app import file_cache
+  monkeypatch.setattr(file_cache, "reclaim_provider_cache", cache_advice)
+  result = await asyncio.wait_for(run_claude_sdk_turn(
+    user_message="hello", session_id=None, base_env={}, cwd="/tmp",
+    chat_id="slow-exit-chat", skill_text="system", bc=_ChatBus(),
+  ), timeout=2)
+  order.append("turn returned")
+
+  assert result["error"] is None and result["session_id"] == "sess-1"
+  assert not clients[0].disconnected and cleanup == []
+  # Stop and steering no longer reach the finished turn.
+  assert registry.get_handle("slow-exit-chat", RunnerKind.CLAUDE_SDK) is None
+
+  same_chat = asyncio.create_task(
+    claude_sdk_runner.await_claude_release(chat_id="slow-exit-chat"),
+  )
+  # Another chat's turn never waits for this process.
+  await asyncio.wait_for(claude_sdk_runner.await_claude_release(
+    chat_id="another-chat", session_ids=("another-session",),
+  ), timeout=1)
+  # A branch reading this session from a worker thread waits like the chat.
+  assert not await asyncio.to_thread(
+    claude_sdk_runner.wait_for_session_release_blocking, "sess-1", 0.01,
+  )
+  await asyncio.sleep(0)
+  assert not same_chat.done()
+
+  exit_now.set()
+  await asyncio.wait_for(same_chat, timeout=2)
+  assert order == ["turn returned", "process exited"]
+  assert clients[0].disconnected and cleanup == ["claude"]
+  assert await asyncio.to_thread(
+    claude_sdk_runner.wait_for_session_release_blocking, "sess-1", 1,
+  )
+
+
+@pytest.mark.asyncio
+async def test_stopped_turn_still_returns_only_after_its_process_exits(monkeypatch):
+  """Stop waits for the process to be gone, so its release stays in the turn."""
+  order: list[str] = []
+  exit_now = asyncio.Event()
+  stops: list[asyncio.Task] = []
+
+  class _Client(_SlowExitClient):
+    async def receive_response(self):
+      handle = registry.get_handle("stopped-slow-exit", RunnerKind.CLAUDE_SDK)
+      stops.append(asyncio.create_task(handle.interrupt()))
+      while not self.interrupts:
+        await asyncio.sleep(0)
+      yield _interrupt_result()
+
+  _Client.exit_now, _Client.order = exit_now, order
+  clients = _install_fake_client(monkeypatch, _Client)
+  turn = asyncio.create_task(run_claude_sdk_turn(
+    user_message="hello", session_id=None, base_env={}, cwd="/tmp",
+    chat_id="stopped-slow-exit", skill_text="system", bc=_ChatBus(),
+  ))
+  while not stops:
+    await asyncio.sleep(0)
+  for _ in range(20):
+    await asyncio.sleep(0)
+  assert not turn.done() and not stops[0].done()
+  exit_now.set()
+  result = await asyncio.wait_for(turn, timeout=2)
+  await asyncio.wait_for(stops[0], timeout=2)
+
+  assert result["terminal_status"] == "interrupted"
+  assert order == ["process exited"]
+  assert clients[0].disconnected
+  assert not claude_sdk_runner._matching_releases("stopped-slow-exit", ())
+
+
+@pytest.mark.asyncio
+async def test_cancelled_turn_releases_its_process_before_unwinding(monkeypatch):
+  order: list[str] = []
+  exit_now = asyncio.Event()
+  streaming = asyncio.Event()
+
+  class _Client(_SlowExitClient):
+    async def receive_response(self):
+      streaming.set()
+      await asyncio.Event().wait()
+      yield _success_result()
+
+  _Client.exit_now, _Client.order = exit_now, order
+  clients = _install_fake_client(monkeypatch, _Client)
+  task = asyncio.create_task(run_claude_sdk_turn(
+    user_message="hello", session_id=None, base_env={}, cwd="/tmp",
+    chat_id="cancelled-slow-exit", skill_text="system", bc=_ChatBus(),
+  ))
+  await streaming.wait()
+  task.cancel()
+  await asyncio.sleep(0)
+  assert not task.done()
+  exit_now.set()
+  with pytest.raises(asyncio.CancelledError):
+    await task
+  assert clients[0].disconnected
+  assert not claude_sdk_runner._matching_releases("cancelled-slow-exit", ())
+
+
+def test_merged_after_tool_output_keeps_every_steps_decision():
+  merge = claude_sdk_runner._merge_post_tool_use_outputs
+  context = lambda text: {"continue_": True, "hookSpecificOutput": {
+    "hookEventName": "PostToolUse", "additionalContext": text,
+  }}
+  stop = {"continue_": False, "stopReason": "Saved owner card ends the turn."}
+  assert merge([{"continue_": True}] * 4) == {"continue_": True}
+  assert merge([{"continue_": True}, stop, {"continue_": True}]) == stop
+  assert merge([{"continue_": True}, context("brief")]) == context("brief")
+  assert merge([context("brief"), {"continue_": True}, context("changed")]) == (
+    context("brief\n\nchanged")
+  )
+  replaced = {"continue_": True, "hookSpecificOutput": {
+    "hookEventName": "PostToolUse", "updatedToolOutput": "results",
+  }}
+  assert merge([replaced, context("note"), stop]) == {
+    "continue_": False, "stopReason": "Saved owner card ends the turn.",
+    "hookSpecificOutput": {
+      "hookEventName": "PostToolUse", "updatedToolOutput": "results",
+      "additionalContext": "note",
+    },
+  }
+
+
+@pytest.mark.asyncio
+async def test_one_after_tool_callback_runs_every_step_in_order(monkeypatch):
+  """Each tool result crosses into Python once, and every step still runs."""
+  bus = _CardBus()
+  bus.assistant_blocks = []
+  clients = _install_fake_client(monkeypatch)
+  await _run_turn("one-after-tool-callback", bc=bus)
+  options = clients[0].options
+  assert [m.matcher for m in options.hooks["PostToolUse"]] == [None]
+  after_tool = _post_tool_use_hook(options)
+
+  web = {
+    "hook_event_name": "PostToolUse", "tool_name": "WebSearch",
+    "tool_input": {"query": "q"}, "tool_use_id": "toolu_w",
+    "tool_response": "Web search results\nLinks: []\n\nREMINDER: You MUST include the sources above.",
+  }
+  stripped = await after_tool(web, "toolu_w", {})
+  assert stripped["hookSpecificOutput"]["updatedToolOutput"] == "Web search results\nLinks: []"
+  # The sources reminder is the WebSearch step's alone.
+  bash = {**web, "tool_name": "Bash", "tool_input": {"command": "echo"}}
+  assert await after_tool(bash, "toolu_b", {}) == {"continue_": True}
+
+
+@pytest.mark.parametrize("tool_name", [
+  "Bash", "Read", "Edit", "MultiEdit", "Write", "NotebookEdit", "Glob", "Grep",
+  "WebFetch", "WebSearch", "TodoWrite", "ToolSearch", "TaskStop", "TaskOutput",
+  "mcp__mobius_control__checkpoint_chat",
+])
+@pytest.mark.parametrize("delegated", [False, True])
+@pytest.mark.asyncio
+async def test_auto_allowed_tools_are_exactly_those_the_callback_allows_unchanged(
+  monkeypatch, tool_name, delegated,
+):
+  """An allow rule only skips a callback that would have said the same."""
+  clients = _install_fake_client(monkeypatch)
+  await _run_turn(
+    f"auto-allow-{delegated}", bc=_Bus(),
+    **({"run_policy": SimpleNamespace()} if delegated else {}),
+  )
+  options = clients[0].options
+  rule = tool_name if not tool_name.startswith("mcp__") else "mcp__mobius_control"
+  assert rule in options.allowed_tools
+  assert rule not in options.disallowed_tools
+  given = {"command": "true", "file_path": "/tmp/x"}
+  decision = await options.can_use_tool(tool_name, given, None)
+  assert isinstance(decision, PermissionResultAllow)
+  assert decision.updated_input == given
+
+
+@pytest.mark.asyncio
+async def test_denied_tools_are_never_auto_allowed(monkeypatch):
+  clients = _install_fake_client(monkeypatch)
+  await _run_turn("auto-allow-denied", bc=_Bus(), run_policy=SimpleNamespace())
+  options = clients[0].options
+  for tool_name in (
+    *claude_sdk_runner._CLAUDE_NATIVE_SCHEDULING_TOOLS,
+    *claude_sdk_runner._CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
+    "create_goal", "update_goal", "get_goal",
+  ):
+    assert tool_name not in options.allowed_tools
+    assert isinstance(
+      await options.can_use_tool(tool_name, {}, None), PermissionResultDeny,
+    )
+  # Owner MCP connections keep the callback.
+  assert not [rule for rule in options.allowed_tools
+              if rule.startswith("mcp__") and rule != "mcp__mobius_control"]
