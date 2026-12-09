@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import agent_relay, models, project_guest_chats
+from app import agent_relay, models, project_guest_chats, providers
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
 from app.routes.chat_embed import EmbedInstanceBody, mint_grant
@@ -31,6 +31,13 @@ router = APIRouter(prefix="/api/projects", tags=["project-guest-chats"])
 
 class ShareBody(BaseModel):
   shared: bool
+
+
+class StartBody(BaseModel):
+  """A member who pays with their own subscription starts on their own
+  Möbius's model choice; anyone else on this Möbius's."""
+  provider: str | None = None
+  model: str | None = None
 
 
 def _member(db: Session, project_id: str, principal: ProjectPrincipal) -> tuple[models.Project, models.ProjectMember]:
@@ -75,6 +82,7 @@ def list_guest_chats(
 @router.post("/{project_id}/guest-chats", status_code=201, dependencies=[Depends(reject_cross_site)])
 def start_guest_chat(
   project_id: str,
+  body: StartBody | None = None,
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
@@ -83,10 +91,15 @@ def start_guest_chat(
   project, member = _member(db, project_id, principal)
   if not project_guest_chats.may_write(member):
     raise HTTPException(403, "A viewer can read shared chats but not start one.")
+  choice = None
+  if member.handle and body is not None and body.provider and body.model:
+    if body.provider not in providers.PROVIDERS or not body.model.strip():
+      raise HTTPException(422, "Unknown provider or model.")
+    choice = (body.provider, {"model": body.model.strip()})
   for chat, row, author in project_guest_chats.visible_to(db, member):
     if author.id == member.id and not chat.has_messages:
       return _view(chat, row, author, member)
-  chat = project_guest_chats.create(db, project, member)
+  chat = project_guest_chats.create(db, project, member, choice=choice)
   db.commit()
   return _view(chat, project_guest_chats.row(db, chat.id), member, member)
 

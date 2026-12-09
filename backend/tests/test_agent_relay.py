@@ -331,3 +331,13 @@ def test_an_unconfirmed_relay_is_registered_later(db, monkeypatch):
   monkeypatch.setattr(agent_relay, "register_with_host", register)
   asyncio.run(agent_relay.register_missing())
   assert calls == [("peer.example", "proj-1", "tok-peer.example")]
+
+
+def test_a_handle_members_chat_pays_its_own_way(client, auth, db):
+  project = _project(client, auth)
+  by_handle = _guest_chat(db, project["id"], _member(db, project["id"]))
+  by_link = _guest_chat(db, project["id"], _member(db, project["id"], handle=None))
+  # The host's own sign-in plays no part in a run the guest pays for.
+  assert agent_relay.pays_own_way(by_handle.id) is True
+  assert agent_relay.pays_own_way(by_link.id) is False
+  assert agent_relay.pays_own_way("an-owner-chat") is False

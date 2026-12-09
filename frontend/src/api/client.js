@@ -1442,8 +1442,9 @@ export const api = {
     ),
     // A member's own assistant chats (routes/project_guest_chats).
     guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
-    startGuestChat: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+    startGuestChat: (projectId, choice) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
       method: 'POST',
+      ...(choice ? { body: JSON.stringify(choice) } : {}),
     }),
     updateGuestChat: (projectId, chatId, patch) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,

@@ -24,8 +24,13 @@ any other key never leaves this Möbius. The host still decides everything
 else: the session works only for that one chat and only within its role.
 This side never adds the member's project token here.
 
-The session exchange is the one answer this side changes: its ``theme`` is
-replaced with this Möbius's own, so the chat looks like the screen around it.
+Two things are this Möbius's own rather than the host's. The session
+exchange's ``theme`` is replaced with this Möbius's, so the chat looks like
+the screen around it. And the model picker's three reads (the model list,
+which providers are signed in, and the owner's picker preferences) are
+answered here, never forwarded: the member's runs are paid for by this
+Möbius's own subscription (``agent_relay``), so these are the models they can
+use.
 """
 
 from __future__ import annotations
@@ -40,7 +45,7 @@ import time
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app import models
@@ -48,7 +53,9 @@ from app.config import get_settings
 from app.database import get_db
 from app.deps import get_current_owner, reject_cross_site
 from app.federation_transport import FederationTransportError, federation_stream
+from app.routes.auth import provider_statuses
 from app.routes.remote_projects import MAX_REQUEST_BYTES, _clean_path, remote_for
+from app.routes.settings import get_model_prefs, list_model_registry
 from app.theme import theme_data
 
 log = logging.getLogger(__name__)
@@ -104,6 +111,22 @@ def open_relay(
   return {"root": f"/api/remote-project-chats/{invite_id}/{key}", "expires_at": expires}
 
 
+async def _own_answer(suffix: str, request: Request, db: Session) -> dict | None:
+  """This Möbius's answer to one of the model picker's reads, or None for
+  any other call."""
+  if request.method != "GET":
+    return None
+  if suffix == "/models":
+    owner = db.query(models.Owner).first()
+    refresh = request.query_params.get("refresh") == "true"
+    return (await list_model_registry(refresh=refresh, _=owner)).model_dump()
+  if suffix == "/auth/providers/status":
+    return await provider_statuses(for_owner=False)
+  if suffix == "/owner/model-prefs":
+    return get_model_prefs(owner=db.query(models.Owner).first())
+  return None
+
+
 def _own_theme(body: bytes) -> bytes:
   try:
     session = json.loads(body)
@@ -120,9 +143,12 @@ async def forward_chat_call(invite_id: str, key: str, path: str, request: Reques
   if not key_valid(invite_id, key):
     raise HTTPException(403, "Open this chat from your own Möbius again.")
   remote = remote_for(db, invite_id)
+  suffix = _clean_path(path)
+  own = await _own_answer(suffix, request, db)
+  if own is not None:
+    return JSONResponse(own, headers={"cache-control": "no-store"})
   # A reply can stream for many minutes; hold no database connection.
   db.close()
-  suffix = _clean_path(path)
   body = await request.body()
   if len(body) > MAX_REQUEST_BYTES:
     raise HTTPException(413, "That is too large to send.")

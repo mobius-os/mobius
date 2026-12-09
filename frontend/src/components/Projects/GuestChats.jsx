@@ -36,6 +36,15 @@ function embedUrlsFor(projectId) {
   }
 }
 
+// In a remote project the member's runs are paid for by this Möbius's own
+// subscription, so a new chat starts on this Möbius's model choice.
+async function ownChoice(projectId) {
+  if (!remoteProjectInvite(projectId)) return undefined
+  const prefs = await jsonOrThrow(await api.owner.modelPrefs.get(), 'New chat failed:')
+  const selected = prefs?.selected_agent
+  return selected?.provider && selected?.model ? { provider: selected.provider, model: selected.model } : undefined
+}
+
 function guestChatsKey(projectId) {
   return ['projects', 'guest-chats', projectId]
 }
@@ -55,7 +64,7 @@ export function GuestChatList({ projectId, canStart, onOpen, onError }) {
   async function start() {
     setStarting(true)
     try {
-      const chat = await jsonOrThrow(await api.projects.startGuestChat(projectId), 'New chat failed:')
+      const chat = await jsonOrThrow(await api.projects.startGuestChat(projectId, await ownChoice(projectId)), 'New chat failed:')
       await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
       onOpen(chat)
     } catch (cause) {

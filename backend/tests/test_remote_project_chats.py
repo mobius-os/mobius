@@ -223,3 +223,39 @@ def test_a_path_cannot_climb_out(client, auth, peers, joined):
   root = _root(client, auth, joined["invite"])
   assert client.get(f"{root}/chats/%2e%2e/secrets", headers={"Authorization": "Bearer s"}).status_code == 404
   assert peers["streamed"] == []
+
+
+# -- the member's own models -------------------------------------------------------
+
+def test_the_model_picker_reads_this_mobiuss_own_models(client, auth, peers, joined):
+  root = _root(client, auth, joined["invite"])
+  frame = {"Authorization": "Bearer host-session"}
+  listed = client.get(f"{root}/models", headers=frame)
+  assert listed.status_code == 200, listed.text
+  assert listed.json() == client.get("/api/models", headers=auth).json()
+  statuses = client.get(f"{root}/auth/providers/status", headers=frame)
+  assert statuses.status_code == 200, statuses.text
+  assert set(statuses.json()) == set(client.get("/api/auth/providers/status", headers=auth).json())
+  # Nothing only the owner sees reaches the frame.
+  assert all("trial" not in row and "login_expires_at" not in row for row in statuses.json().values())
+  prefs = client.get(f"{root}/owner/model-prefs", headers=frame)
+  assert prefs.status_code == 200, prefs.text
+  assert "hidden_ids" in prefs.json()
+  # None of them went to the host.
+  assert peers["streamed"] == []
+
+
+def test_a_new_chat_starts_on_the_members_own_model(client, auth, db, peers, joined):
+  started = client.post(
+    f"/api/remote-projects/{joined['invite']}/guest-chats", headers=auth,
+    json={"provider": "codex", "model": "gpt-5.1-codex"},
+  )
+  assert started.status_code == 201, started.text
+  chat = db.get(models.Chat, started.json()["id"])
+  assert chat.provider == "codex"
+  assert chat.agent_settings_json["model"] == "gpt-5.1-codex"
+  refused = client.post(
+    f"/api/remote-projects/{joined['invite']}/guest-chats", headers=auth,
+    json={"provider": "nonsense", "model": "x"},
+  )
+  assert refused.status_code == 422

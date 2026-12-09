@@ -139,13 +139,20 @@ def chats_of(db: Session, member_id: str) -> list[models.ProjectGuestChat]:
   return db.query(models.ProjectGuestChat).filter(models.ProjectGuestChat.member_id == member_id).all()
 
 
-def create(db: Session, project: models.Project, member: models.ProjectMember) -> models.Chat:
-  """A new chat of the member in the project, on the owner's current model
-  choice. The caller commits."""
-  owner = db.query(models.Owner).first()
-  provider, agent_settings = providers.snapshot_owner_chat_choice(
-    get_settings().data_dir, owner.provider if owner else None,
-  )
+def create(
+  db: Session, project: models.Project, member: models.ProjectMember,
+  *, choice: tuple[str, dict] | None = None,
+) -> models.Chat:
+  """A new chat of the member in the project, on ``choice`` (provider and
+  agent settings) or else the owner's current model choice. The caller
+  commits."""
+  if choice is not None:
+    provider, agent_settings = choice
+  else:
+    owner = db.query(models.Owner).first()
+    provider, agent_settings = providers.snapshot_owner_chat_choice(
+      get_settings().data_dir, owner.provider if owner else None,
+    )
   chat = chat_writer.create_chat(
     id=str(uuid.uuid4()),
     title="New chat",
