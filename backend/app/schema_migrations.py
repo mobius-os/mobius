@@ -7747,6 +7747,26 @@ def _add_project_member_relay(eng) -> None:
       conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_secret_sealed TEXT"))
 
 
+def _drop_live_copies(eng) -> None:
+  """Retire live copies: a project shared by @handle is opened on the
+  inviting Möbius instead. No copy ever finished its first sync, so nothing
+  in these is worth keeping; a project row one names stays an ordinary
+  project. Drops the copies' tables and the received invitation's flag."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  with eng.begin() as conn:
+    # The files reference the copies, so they go first.
+    for table in ("project_live_copy_files", "project_live_copies"):
+      if table in tables:
+        conn.execute(text(f"DROP TABLE {table}"))
+    if "received_project_invites" in tables:
+      have = {c["name"] for c in inspector.get_columns("received_project_invites")}
+      if "live_copy" in have:
+        conn.execute(text("ALTER TABLE received_project_invites DROP COLUMN live_copy"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7893,6 +7913,7 @@ _SCHEMA_MIGRATIONS = (
   ("0123_app_chat_list_covering_index", _add_app_chat_list_covering_index),
   ("0124_received_invite_remote_project", _add_received_invite_remote_project),
   ("0125_project_member_relay", _add_project_member_relay),
+  ("0126_drop_live_copies", _drop_live_copies),
 )
 
 

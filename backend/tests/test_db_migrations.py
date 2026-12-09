@@ -1936,6 +1936,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0123_app_chat_list_covering_index",
     "0124_received_invite_remote_project",
     "0125_project_member_relay",
+    "0126_drop_live_copies",
   ]
   assert second == first
 
@@ -2132,6 +2133,58 @@ def test_app_chat_list_index_covers_the_list_after_fresh_and_frozen_upgrade(
       "WHERE created_by_app_id = 7 AND deleted_at IS NULL"
     )).all()
   assert any("COVERING INDEX ix_chats_app_list" in row[-1] for row in plan), plan
+  eng.dispose()
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_live_copy_tables_and_flag_are_dropped_after_fresh_and_frozen_upgrade(
+  tmp_path, monkeypatch, start,
+):
+  """A database the previous release wrote, live-copy rows and all, loses
+  the copies' tables and the invitation flag, and nothing else."""
+  db_path = tmp_path / "live-copies-boot.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  previous = len(_migration_versions_before("0126_drop_live_copies"))
+  monkeypatch.setattr(migrations, "_SCHEMA_MIGRATIONS", migrations._SCHEMA_MIGRATIONS[:previous])
+  run_migrations(eng)  # The previous release's ledger: 0113 adds the flag.
+  monkeypatch.undo()
+  assert "live_copy" in {c["name"] for c in inspect(eng).get_columns("received_project_invites")}
+  with eng.begin() as conn:  # What the previous release's create_all made.
+    conn.execute(text(
+      "CREATE TABLE project_live_copies (project_id VARCHAR(64) PRIMARY KEY "
+      "REFERENCES projects (id) ON DELETE CASCADE, invite_id VARCHAR(64), "
+      "from_handle VARCHAR(32) NOT NULL, remote_host VARCHAR(253) NOT NULL, "
+      "remote_project_id VARCHAR(64) NOT NULL, cursor INTEGER, state VARCHAR(16) NOT NULL, "
+      "detail VARCHAR(300), last_synced_at DATETIME, created_at DATETIME NOT NULL)"
+    ))
+    conn.execute(text("CREATE INDEX ix_project_live_copies_invite_id ON project_live_copies (invite_id)"))
+    conn.execute(text(
+      "CREATE TABLE project_live_copy_files (project_id VARCHAR(64) NOT NULL "
+      "REFERENCES project_live_copies (project_id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, revision VARCHAR(64) NOT NULL, PRIMARY KEY (project_id, path))"
+    ))
+    conn.execute(text(
+      "INSERT INTO project_live_copies (project_id, from_handle, remote_host, remote_project_id, "
+      "state, created_at) VALUES ('copy', 'ana', 'ana.example', 'garden', 'syncing', '2026-01-01')"
+    ))
+    conn.execute(text(
+      "INSERT INTO project_live_copy_files (project_id, path, revision) VALUES ('copy', 'a.txt', :r)"
+    ), {"r": "0" * 64})
+
+  models.Base.metadata.create_all(bind=eng)  # This release's boot order.
+  run_migrations(eng)
+  migrations._drop_live_copies(eng)  # Idempotent on a crash retry.
+
+  assert "0126_drop_live_copies" in {row["version"] for row in schema_migration_history(eng)}
+  assert migrations.mapped_schema_gaps(eng) == []
+  tables = set(inspect(eng).get_table_names())
+  assert not {"project_live_copies", "project_live_copy_files"} & tables
+  assert "live_copy" not in {c["name"] for c in inspect(eng).get_columns("received_project_invites")}
+  assert "remote_project" in {c["name"] for c in inspect(eng).get_columns("received_project_invites")}
   eng.dispose()
 
 
