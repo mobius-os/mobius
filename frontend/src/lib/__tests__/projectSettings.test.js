@@ -9,6 +9,7 @@ const vite = await createSsrRenderServer()
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { InviteResult } = await vite.ssrLoadModule('/src/components/Projects/ProjectCollaborationPanel.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
+const { guestChatsKey } = await vite.ssrLoadModule('/src/lib/projectGuestChats.js')
 const { default: ProjectWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ProjectWorkspace.jsx')
 
 after(() => vite.close())
@@ -81,13 +82,14 @@ test('the project sidebar opens settings from its own row, with Share and Activi
   assert.match(project, navRow('Settings', ' aria-haspopup="dialog"'))
 })
 
-test('a live copy keeps Settings in its sidebar but is not shared from it', () => {
+test('a member of a remote project gets neither Share nor Settings in its sidebar', () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
-  const liveCopy = { ...PROJECT, template: { live_copy: { from_handle: 'sam' } } }
+  const remote = { ...PROJECT, id: 'remote-invite-1' }
+  client.setQueryData(guestChatsKey(remote.id), [])
   const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
-    React.createElement(ProjectWorkspace, { project: liveCopy })))
+    React.createElement(ProjectWorkspace, { project: remote, membership: { role: 'editor', ownerHandle: 'sam', members: [] } })))
   const project = markup.match(/<section class="project-nav__group" aria-label="Project">[^]*?<\/section>/)?.[0] || ''
-  assert.match(project, navRow('Settings', ' aria-haspopup="dialog"'))
+  assert.match(project, navRow('Activity'))
   assert.doesNotMatch(project, /drawer__item-text">Share</)
+  assert.doesNotMatch(project, /drawer__item-text">Settings</)
 })

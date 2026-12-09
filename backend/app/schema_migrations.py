@@ -7971,6 +7971,23 @@ def _add_received_invite_remote_project(eng) -> None:
       ))
 
 
+def _add_project_member_relay(eng) -> None:
+  """A project member may name their own Möbius as the model relay for
+  their runs: where it relays and the secret it gave this one
+  (``agent_relay``). Older rows: none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_members" not in set(inspector.get_table_names()):
+    return
+  have = {c["name"] for c in inspector.get_columns("project_members")}
+  with eng.begin() as conn:
+    if "relay_url" not in have:
+      conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_url VARCHAR(512)"))
+    if "relay_secret_sealed" not in have:
+      conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_secret_sealed TEXT"))
+
+
 def _add_text_sessions(eng) -> None:
   """Co-editing sessions keep their accepted typing and where they last wrote
   the file, so a restart loses nothing (``text_sessions``)."""
@@ -8146,6 +8163,7 @@ _SCHEMA_MIGRATIONS = (
   ("0123_app_chat_list_covering_index", _add_app_chat_list_covering_index),
   ("0123_retire_transcript_mirror", _retire_transcript_mirror),
   ("0124_received_invite_remote_project", _add_received_invite_remote_project),
+  ("0125_project_member_relay", _add_project_member_relay),
   ("0128_text_sessions", _add_text_sessions),
 )
 

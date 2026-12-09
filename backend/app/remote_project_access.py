@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 from fastapi import HTTPException
 
-from app import models
+from app import agent_relay, models
 from app.database import SessionLocal
 from app.federation_transport import FederationTransportError, federation_request
 from app.timeutil import now_naive_utc
@@ -110,10 +110,13 @@ async def renew_due() -> None:
 
 
 async def supervise() -> None:
-  """Renew tokens that run out soon, from boot on."""
+  """Renew tokens that run out soon, and register this Möbius as the model
+  relay with any host that has not confirmed it (``agent_relay``), from boot
+  on."""
   while True:
     try:
       await renew_due()
+      await agent_relay.register_missing()
     except Exception as exc:  # noqa: BLE001 - the next pass tries again
       log.error("remote project access renewal failed: %s", exc, exc_info=True)
     await asyncio.sleep(CHECK_EVERY_S)
