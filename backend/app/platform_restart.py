@@ -423,8 +423,14 @@ def restart_action_block(chat, question_id: str | None) -> dict | None:
 
 def _persisted_served_tree(row) -> dict | None:
   """The divergence advisory ``activation_wait_verdict`` saved, if any."""
-  output = row.last_output or ""
-  return json.loads(output).get("served_tree") if output.startswith("{") else None
+  output = getattr(row, "last_output", None) or ""
+  if not output.startswith("{"):
+    return None
+  try:
+    saved = json.loads(output)
+  except ValueError:
+    return None
+  return saved.get("served_tree") if isinstance(saved, dict) else None
 
 
 def activation_notice(row: models.ChatWait, outcome: str) -> str:
