@@ -1641,6 +1641,25 @@ def get_owner_or_app_with_channels_manage(
   )
 
 
+LOCATION_OWNER_ONLY = "Location history belongs to the installation owner."
+
+
+def _require_location_owner(principal: Principal) -> None:
+  """The owner's phone trail is theirs alone, like their own device: never a
+  shared-browser guest or an app, service, agent or helper working for one,
+  whatever workspace access the guest holds."""
+  if acts_for_guest(principal):
+    raise HTTPException(403, LOCATION_OWNER_ONLY)
+
+
+def get_location_owner(principal: Principal = Depends(get_principal)) -> models.Owner:
+  """``get_current_owner`` for the location writes the owner's phone makes:
+  an owner bearer (or the owner's own agent), never an app or a guest."""
+  owner = _owner_principal_or_403(principal)
+  _require_location_owner(principal)
+  return owner
+
+
 def get_owner_or_app_with_location_history_read(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
@@ -1649,8 +1668,10 @@ def get_owner_or_app_with_location_history_read(
 
   Like ``identity_manage``, the grant lives in the accepted capability
   contract, so an app version that stops declaring it loses access on the
-  next request.
+  next request. A guest, or an app working for one, is refused first: the
+  grant lets the owner's apps read the owner's trail, not a guest's.
   """
+  _require_location_owner(principal)
   owner = principal.owner
   if principal.app_id is None:
     return owner

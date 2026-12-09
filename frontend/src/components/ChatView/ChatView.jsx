@@ -46,6 +46,7 @@ import {
 } from '../../hooks/queries.js'
 import useStreamConnection from './useStreamConnection.js'
 import useScrollMode from './useScrollMode.js'
+import { PIN_OFFSET } from './chatContract.js'
 import usePaginationLifecycle, {
   cancelOlderPageWork,
   olderPageIsCurrent,
@@ -122,6 +123,7 @@ import BrainUsageButton from './BrainUsageButton.jsx'
 import ConnectionStatus from './ConnectionStatus.jsx'
 import ProgressRail from './ProgressRail.jsx'
 import useFootReveal from './hooks/useFootReveal.js'
+import { attachShortChatSpring } from './shortChatSpring.js'
 import GoalPlanDetails from './GoalPlanDetails.jsx'
 import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
@@ -274,7 +276,6 @@ import {
 import {
   clearFailedSendAttempt,
   coordinateFailedSendRecovery,
-  sendAttemptIsDurable,
   settleFailedSendConfirmation,
 } from './sendAttemptRecovery.js'
 import {
@@ -5742,6 +5743,10 @@ export default function ChatView({
   // the loaded page changes re-checks both.
   useFootReveal(scrollRef, footRef, footHandoffsRef, !showEmpty && !showLoadError)
   const hasTranscript = !showEmpty && !showLoadError
+  useEffect(() => {
+    if (embedded || hidden || !hasTranscript || !transcriptPaintable || !scrollRef.current) return
+    return attachShortChatSpring(scrollRef.current)
+  }, [chatId, embedded, hidden, hasTranscript, transcriptPaintable])
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!el) {
@@ -6897,8 +6902,11 @@ export default function ChatView({
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <ChatSurfaceHiddenContext.Provider value={hidden}>
         <PeerTimelineContext.Provider value={peerTimeline}>
-        <ul className="chat__list" style={{ minHeight: ownerFloorHeld && !ownerSubmitFootprint && ownerHandoffListHeight?.chatId === chatId
-          ? ownerHandoffListHeight.height : 0 }}>
+        <ul className="chat__list" style={{
+          minHeight: ownerFloorHeld && !ownerSubmitFootprint && ownerHandoffListHeight?.chatId === chatId
+            ? ownerHandoffListHeight.height : 0,
+          '--chat-list-top-inset': `${PIN_OFFSET}px`,
+        }}>
           {/* One keyed list, so the block of open requests keeps its state
               when it moves from its place in the conversation to the end. */}
           {[

@@ -191,6 +191,9 @@
   position: relative;  /* makes this the offsetParent for children */
 }
 
+/* The visual tug must not make the outer chat scrollable, even by focus. */
+.chat:has(> .chat__scroll[data-short-chat-pull]) { overflow: clip; }
+
 /* ── Message list ──────────────────────────────────── */
 
 .chat__list {
@@ -206,7 +209,9 @@
      plus a small breathing-room margin so chips/queue tray growing
      the foot keeps the last message clear of the pill. Fallback
      80px is for the first paint before the RO fires. */
-  padding: 8px 6px calc(var(--composer-h, 80px) + var(--chat-foot-safe-bottom) + 16px);
+  /* Match the send pin's top inset in the scroll-owning chat. Otherwise a
+     short first turn can scroll just to travel between these two insets. */
+  padding: var(--chat-list-top-inset, 8px) 6px calc(var(--composer-h, 80px) + var(--chat-foot-safe-bottom) + 16px);
   display: flex;
   flex-direction: column;
   /* The conversation gap between speakers. */

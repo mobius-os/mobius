@@ -5,6 +5,7 @@ import { isTerminalHelperStatus } from '../workingHelper.js'
 
 import {
   HANDOFF_ROW_LIMIT,
+  HELPER_ROW_LIMIT,
   handoffGroups,
   handoffSummaryLabel,
   helperState,
@@ -15,10 +16,13 @@ const helper = (id, status) => ({ delegation_id: id, task_key: id, provider: 'cl
 const wait = (id, extra = {}) => ({ id, kind: 'command', description: id, ...extra })
 const ownerWait = id => wait(id, { delivery_pending: true, resume_blocker: 'manual_resume' })
 
-test('a few handoffs show as rows; one more, or a capped list, folds into a summary', () => {
+test('one helper and a few waits show as rows; a second helper, one more row, or a capped list folds into a summary', () => {
   assert.equal(HANDOFF_ROW_LIMIT, 3)
-  assert.equal(shouldSummarizeHandoffs({ helpers: [helper('a', 'running'), helper('b', 'running')], waits: [wait('w')] }), false)
-  assert.equal(shouldSummarizeHandoffs({ helpers: [helper('a', 'running'), helper('b', 'running')], waits: [wait('w'), wait('x')] }), true)
+  assert.equal(HELPER_ROW_LIMIT, 1)
+  assert.equal(shouldSummarizeHandoffs({ helpers: [helper('a', 'running')], waits: [wait('w'), wait('x')] }), false)
+  assert.equal(shouldSummarizeHandoffs({ waits: [wait('w'), wait('x'), wait('y')] }), false)
+  assert.equal(shouldSummarizeHandoffs({ helpers: [helper('a', 'running'), helper('b', 'running')] }), true)
+  assert.equal(shouldSummarizeHandoffs({ helpers: [helper('a', 'running')], waits: [wait('w'), wait('x'), wait('y')] }), true)
   assert.equal(shouldSummarizeHandoffs({ helpers: [helper('a', 'running')], unlistedHelpers: 4 }), true)
   assert.equal(shouldSummarizeHandoffs({}), false)
 })
