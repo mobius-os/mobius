@@ -486,6 +486,9 @@ export default function ProjectFinder({
       setFileKind('none'); setContent(''); setBaseline(''); setHighlighted(null)
       setRevision(null); setRemoteChange(null)
       setPdfData(null); replaceObjectUrl(null); setFileError(''); setEditing(false)
+      // Nothing is shown now, so a later Edit source on the same file loads it
+      // again, into the editor.
+      loadedFileRef.current = null
       return undefined
     }
     const draft = draftsRef.current[selected]
@@ -495,6 +498,9 @@ export default function ProjectFinder({
       setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(null)
       setPdfData(null); replaceObjectUrl(null)
       loadedFileRef.current = selected
+      // A restored draft is already being edited: no later plain load may
+      // inherit its pending edit.
+      pendingEditRef.current = null
       return undefined
     }
     const controller = new AbortController()
