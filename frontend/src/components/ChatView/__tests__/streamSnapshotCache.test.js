@@ -6,6 +6,7 @@ import {
   readStoredStreamSnapshot,
   writeStoredStreamSnapshot,
   clearStoredStreamSnapshot,
+  retireStoredStreamSnapshot,
   reclaimStoredStreamSnapshots,
 } from '../streamSnapshotCache.js'
 
@@ -46,6 +47,18 @@ test('clear removes the current snapshot', () => {
   clearStoredStreamSnapshot('chat-a', storage)
 
   assert.equal(storage.map.has(streamSnapshotKey('chat-a')), false)
+})
+
+test('Stop retires only its exact turn snapshot, not a newer twin', () => {
+  const storage = makeStorage()
+  const frame = { items: [{ type: 'text', content: 'partial' }], assistantMessageId: null }
+  writeStoredStreamSnapshot('chat-a', { ...frame, turnOwner: 'old' }, storage)
+  assert.equal(retireStoredStreamSnapshot('chat-a', 'other', storage), false)
+  assert.deepEqual(readStoredStreamSnapshot('chat-a', storage), frame)
+  writeStoredStreamSnapshot('chat-a', { ...frame, turnOwner: 'new' }, storage)
+  assert.equal(retireStoredStreamSnapshot('chat-a', 'old', storage), false)
+  assert.equal(retireStoredStreamSnapshot('chat-a', 'new', storage), true)
+  assert.equal(storage.getItem(streamSnapshotKey('chat-a')), null)
 })
 
 test('quota reclamation drops only regenerable stream snapshots', () => {

@@ -432,6 +432,9 @@ mapi -X PATCH /api/apps/<app-id> -H 'Content-Type: application/json' -d '{...}'
 **Agent settings** live in `/data/shared/agent-settings.json` (for example
 `{"model": "claude-sonnet-4-6", "effort": "high"}`); use the exact model string
 from the composer's `+` picker and prefer leaving effort unset.
+`tool_output_retention_days` (default 30) is how many idle days a chat keeps
+the full text of long tool outputs before only the excerpt remains; `"forever"`
+keeps them all.
 
 **The workspace.** Chats and mini-apps tile into panes on wide screens; a phone
 shows one at a time. Express intent and the shell handles layout. To open
