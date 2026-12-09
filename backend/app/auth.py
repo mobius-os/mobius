@@ -444,6 +444,9 @@ def create_chat_embed_session_token(
   operations: list[str],
   expires_delta: timedelta = timedelta(minutes=15),
   browser: BrowserLineage | None = None,
+  delegation_id: str | None = None,
+  delegation_chat: str | None = None,
+  via_agent_chat: str | None = None,
 ) -> str:
   """Mint the in-memory bearer used by one authorized chat embed.
 
@@ -453,19 +456,31 @@ def create_chat_embed_session_token(
   installation (none for a project member's grant), chat, embed instance,
   role and operation set are claims, and the dependency layer re-checks the
   live grant and its app or member and chat on every use.
+
+  The minting app token's agent lineage (``delegation_id``/``delegation_chat``
+  and ``via_agent_chat``) is stamped when present, so the exchange never turns
+  a helper's or agent's embed into owner input. An owner-opened embed has none.
   """
+  claims = {
+    "sub": owner_username,
+    "scope": "chat_embed",
+    "app_id": app_id,
+    "app_nonce": app_nonce,
+    "chat_id": chat_id,
+    "embed_instance": instance_id,
+    "embed_session": session_id,
+    "embed_role": role,
+    "embed_ops": operations,
+  }
+  if (delegation_id is None) != (delegation_chat is None):
+    raise ValueError("delegation identity and chat must be supplied together")
+  if delegation_id is not None:
+    claims["delegation_id"] = delegation_id
+    claims["delegation_chat"] = delegation_chat
+  if via_agent_chat is not None:
+    claims["via_agent_chat"] = via_agent_chat
   return create_access_token(
-    {
-      "sub": owner_username,
-      "scope": "chat_embed",
-      "app_id": app_id,
-      "app_nonce": app_nonce,
-      "chat_id": chat_id,
-      "embed_instance": instance_id,
-      "embed_session": session_id,
-      "embed_role": role,
-      "embed_ops": operations,
-    },
+    claims,
     expires_delta=expires_delta,
     token_epoch=token_epoch,
     browser=browser,

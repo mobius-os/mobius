@@ -69,6 +69,9 @@ def test_a_member_opens_their_own_chat_in_the_ordinary_embedded_chat(client, aut
   detail = client.get(f"/api/chats/{chat['id']}", headers=headers)
   assert detail.status_code == 200, detail.text
   assert detail.json()["session_id"] is None
+  # The owner's spend on a member's chat stays the owner's.
+  assert "chat:usage" not in session["operations"]
+  assert client.get(f"/api/chats/{chat['id']}/usage", headers=headers).status_code == 403
   # The session reaches its own chat only.
   _used(db, chat["id"])
   other = _start(client, project, sam)

@@ -1,4 +1,6 @@
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
+import { isGeneratedTouchClick } from '../../lib/drawerLifecycle.js'
+import { itemDisplayName } from '../../lib/itemDisplayName.js'
 
 // Normalize to a bare UTC wall-clock string so values from different sources
 // compare consistently: optimistic client stamps are ISO-with-`Z`, while the
@@ -193,6 +195,65 @@ export function reconcileStripOrder(previous, recentIds, promote, visibleCount) 
   return next
 }
 
+/**
+ * How many collapsed-strip tiles sit clear of the faded edge, given the row's
+ * available `width` and the rendered `tile`/`gap`/`fade` sizes. `padding`
+ * locates the first tile; `overflow` is the row's measured scrollable excess
+ * when available (the expanded grid cannot supply that measurement).
+ *
+ * The fade only hides a tile when the row actually overflows: if every tile
+ * already fits the width there is nothing to scroll to, no fade is drawn, and
+ * all of them are visible. Subtracting the fade unconditionally (the previous
+ * behaviour) made a row whose tiles fit exactly report one fewer visible tile,
+ * so opening that last, fully visible icon reordered it to the front and
+ * persisted the move. Only an overflowing row loses the fade's width.
+ */
+export function visibleStripCount({ width, tile, gap, fade = 0, padding = 0, overflow, total }) {
+  const count = Number(total) || 0
+  if (count <= 0) return 0
+  if (tile <= 0) return count
+  const contentWidth = 2 * padding + count * tile + Math.max(0, count - 1) * gap
+  const excess = Math.max(0, overflow ?? contentWidth - width)
+  // The mask grows only as far as the row can scroll. A small overflow must
+  // not reserve the entire maximum fade and hide an otherwise clear tile.
+  const clearEdge = width - Math.min(fade, excess)
+  const whole = Math.floor((clearEdge - padding + gap) / (tile + gap))
+  return Math.min(count, Math.max(1, whole))
+}
+
+/**
+ * Whether a collapsed-row mouse drag session has gone stale on this move.
+ *
+ * A mouse pan captures the pointer only once it starts moving. Until then the
+ * button can lift anywhere off the row, and that release never reaches the
+ * row's own pointerup. A later move without the primary button would otherwise
+ * scroll the row, including when secondary remains held after a captured pan.
+ * The caller drops either stale mouse session.
+ */
+export function mouseDragWentStale(drag, event) {
+  return !!drag
+    && event?.pointerType === 'mouse'
+    && (Number(event?.buttons) & 1) === 0
+}
+
+// Chromium can emit a primary click as left lifts while right still holds the
+// pointer stream, before pointerup or mouseup reaches a session observer. Make
+// app admission from the click itself; keyboard and ordinary clicks stay live.
+export function isPrimaryChordClick(event) {
+  return event?.detail !== 0 && event?.button === 0
+    && typeof event.buttons === 'number' && !(event.buttons & 1)
+    && event.buttons !== 0
+}
+
+// Drawer and its Apps row share one release-click guard. A mouse pan may end
+// as a click on another tile; a keyboard/assistive click never ends that pan.
+export function shouldSuppressReleaseClick(pointerType, event) {
+  if (pointerType === 'touch') return isGeneratedTouchClick(event)
+  return pointerType === 'mouse' && Number(event?.detail) > 0
+    && event?.pointerType !== 'touch'
+    && event?.sourceCapabilities?.firesTouchEvents !== true
+}
+
 export function filterInstalledApps(apps = [], query = '') {
   const needle = String(query).trim().toLocaleLowerCase()
   if (!needle) return apps
@@ -212,10 +273,19 @@ export function findDrawerMenuItem(menu, chats = [], apps = []) {
   return items.find(item => item?.id === menu.id) || null
 }
 
-// What a screen reader hears for an Apps-row icon: its name plus the same
-// status its dot shows ("Needs you" outranks "New", as on screen).
+// The one status marker an Apps-row icon shows, most important first:
+// needs you, then building, then new. Null when the icon is idle.
+export function appTileMarker({ needsYou = false, fresh = false, building = false } = {}) {
+  if (needsYou) return 'needs'
+  if (building) return 'building'
+  return fresh ? 'new' : null
+}
+
+// What a screen reader hears for an Apps-row icon: its name plus its status.
+// "Needs you" outranks "New"; building is announced alongside either, since
+// the label has room for both even where the icon shows only one marker.
 export function appTileLabel(name, { needsYou = false, fresh = false, building = false } = {}) {
-  const parts = [name || 'App']
+  const parts = [itemDisplayName('app', name)]
   if (needsYou) parts.push('needs you')
   else if (fresh) parts.push('new')
   if (building) parts.push('building')
@@ -227,15 +297,19 @@ export function appTileLabel(name, { needsYou = false, fresh = false, building =
 // Shift+wheel) and pinch-zoom stay native, and so does a turn the row can no
 // longer follow, so the wheel scrolls the sidebar again at either end.
 const WHEEL_LINE_PX = 16
+export function rowCanScrollInDirection(row, delta, endTolerance = 0) {
+  if (!row || !delta) return false
+  const max = row.scrollWidth - row.clientWidth
+  if (max <= 0) return false
+  return delta < 0 ? row.scrollLeft > 0 : row.scrollLeft < max - endTolerance
+}
+
 export function wheelRowScrollDelta(event, row) {
   if (!event || !row || event.ctrlKey || event.shiftKey) return 0
   const { deltaX = 0, deltaY = 0, deltaMode = 0 } = event
   if (!deltaY || Math.abs(deltaX) >= Math.abs(deltaY)) return 0
   const unit = deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? row.clientWidth : 1
   const delta = deltaY * unit
-  const max = row.scrollWidth - row.clientWidth
-  if (max <= 0) return 0
-  if (delta < 0 && row.scrollLeft <= 0) return 0
-  if (delta > 0 && row.scrollLeft >= max - 1) return 0
+  if (!rowCanScrollInDirection(row, delta, 1)) return 0
   return delta
 }

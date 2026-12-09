@@ -25,6 +25,7 @@ Concurrency model (single uvicorn worker, single event loop):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import hashlib
 import logging
@@ -33,13 +34,14 @@ import os
 import re
 import shutil
 import stat
+import sys
 import time
 import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
-from app import project_git, workspace_files
+from app import build_confinement, project_git, workspace_files
 from app.project_templates import linked_app_id
 from app.terminal_output import strip_terminal_noise
 from app.timeutil import now_naive_utc
@@ -580,17 +582,50 @@ async def _drain_to_log(stream: asyncio.StreamReader, log_file) -> None:
 
 
 async def _run_provider_script(
-  *, script: Path, root: Path, source: str, output_dir: Path,
-  artifact_id: str, log_path: Path,
+  *, script: Path, app_source: Path, project_id: str, root: Path, source: str,
+  output_dir: Path, artifact_id: str, log_path: Path,
 ) -> None:
   """Run one manifest-reviewed on-demand app job for a Project artifact."""
+  if not build_confinement.available():
+    # Fail closed: collaborator-authored source never builds unconfined.
+    _write_log(log_path, "")
+    raise RuntimeError(build_confinement.UNAVAILABLE_MESSAGE)
   env = _provider_script_env(
     root=root, source=source, output_dir=output_dir, artifact_id=artifact_id,
   )
   if output_dir.exists():
     shutil.rmtree(output_dir)
   output_dir.mkdir(parents=True, exist_ok=True)
-  cmd = ["bash", str(script)]
+  from app.config import get_settings
+
+  # The build's own cache, one per project: never the server user's cache, and
+  # never shared, so one project's build cannot change what another one reads.
+  cache = Path(get_settings().data_dir) / "run" / "project-build-cache" / project_id
+  cache.mkdir(parents=True, exist_ok=True)
+  build_tmp = Path(tempfile.mkdtemp(prefix="mobius-build-"))
+  env.update({
+    "TMPDIR": str(build_tmp), "TMP": str(build_tmp), "TEMP": str(build_tmp),
+    "XDG_CACHE_HOME": str(cache), "TECTONIC_CACHE_DIR": str(cache / "tectonic"),
+  })
+  cmd = build_confinement.confined_command(
+    ["bash", str(script)],
+    # The server's own Python environment (a virtualenv outside /usr in CI or
+    # development) stays readable so builders can run python3 from PATH.
+    read_only=[root, app_source, *{Path(sys.prefix), Path(sys.base_prefix)}],
+    # The staging directory's private wrapper, not ``artifacts/<id>``: the
+    # unconfined server later reads and writes there, so a link the build
+    # could plant beside ``output`` or ``build.log`` would redirect it.
+    read_write=[output_dir.parent, cache, build_tmp],
+  )
+  try:
+    await _run_confined(cmd, script=script, root=root, env=env, log_path=log_path)
+  finally:
+    shutil.rmtree(build_tmp, ignore_errors=True)
+
+
+async def _run_confined(
+  cmd: list[str], *, script: Path, root: Path, env: dict[str, str], log_path: Path,
+) -> None:
   with open(log_path, "wb") as log_file:
     log_file.write(f"$ {script.name}\n".encode())
     log_file.flush()
@@ -853,6 +888,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     log_path = Path(f"/proc/self/fd/{log_fd}")
     status = "error"
     build_dir = None
+    moved = None
     try:
       source_path = (root / source).resolve() if source else None
       if (
@@ -880,6 +916,8 @@ async def run_build(project_id: str, artifact_id: str) -> None:
             raise RuntimeError("artifact provider is unavailable")
           await _run_provider_script(
             script=script,
+            app_source=app_source,
+            project_id=project_id,
             root=root,
             source=source,
             output_dir=staged,
@@ -893,10 +931,21 @@ async def run_build(project_id: str, artifact_id: str) -> None:
           await builder(
             root=root, source=source, output_dir=staged, log_path=log_path,
           )
+        # A process the build left running keeps its write grant on the
+        # wrapper, so it could swap ``output`` for a link after any check made
+        # there. Move the output out of the wrapper first (a link moves as the
+        # link); the confined build cannot write where it lands.
+        moved = build_dir.with_name(f"{build_dir.name}-out")
+        try:
+          staged.rename(moved)
+        except FileNotFoundError:
+          raise RuntimeError("builder output is not a directory") from None
+        if moved.is_symlink() or not moved.is_dir():
+          raise RuntimeError("builder output is not a directory")
         entry = output_entry(artifact_type, source)
-        if entry is None or not (staged / entry).is_file():
+        if entry is None or not (moved / entry).is_file():
           raise RuntimeError("builder finished without its declared output")
-        _publish_build_output(staged, artifact_fd)
+        _publish_build_output(moved, artifact_fd)
         status = "ok"
     except asyncio.CancelledError:
       _append_log(log_path, "\nBuild cancelled.\n")
@@ -909,8 +958,16 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     finally:
       os.close(log_fd)
       os.close(artifact_fd)
+      # A leftover build process may still be writing in the wrapper; a
+      # failed cleanup must not skip the final status below.
       if build_dir is not None:
-        shutil.rmtree(build_dir)
+        shutil.rmtree(build_dir, ignore_errors=True)
+      if moved is not None and (moved.is_symlink() or moved.exists()):
+        if moved.is_symlink() or not moved.is_dir():
+          with contextlib.suppress(OSError):
+            moved.unlink()
+        else:
+          shutil.rmtree(moved, ignore_errors=True)
 
     duration_ms = int((time.monotonic() - started) * 1000)
     _write_status(

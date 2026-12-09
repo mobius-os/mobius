@@ -103,6 +103,8 @@ async def install_reviewed_update(update: dict) -> dict:
       reviewed_source_digest=update["source_digest"],
       update_app_id=update["app_id"],
       reviewed_upstream_commit=update["upstream_commit"],
+      # The owner reviewed this batch, so it reads GitHub as the owner.
+      github_sign_in=True,
     )
     return {
       "status": "conflict" if result.mode == "conflict" else "updated",

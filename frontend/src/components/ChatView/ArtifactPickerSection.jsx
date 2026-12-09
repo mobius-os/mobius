@@ -70,6 +70,7 @@ function ArtifactStrip({ artifacts, expanded, onToggle, onOpenArtifact }) {
         <IconStripToggle
           expanded={expanded}
           controls={rowId}
+          itemsLabel="artifacts"
           onToggle={() => {
             hideTip()
             onToggle()
