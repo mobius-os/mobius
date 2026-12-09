@@ -66,3 +66,13 @@ test('the live stream forwards reduction metadata into its tool item', () => {
   assert.match(src, /attachToolOutput\(prev, event\.content, event\)/,
     'the reduced excerpt and its lazy-fetch metadata travel together')
 })
+
+test('a released full output keeps the excerpt and says it is no longer kept', () => {
+  const src = readFileSync(new URL('../ToolBlock.jsx', import.meta.url), 'utf8')
+  assert.match(src, /if \(error\?\.status === 404\) \{[\s\S]*?setMissingOutput\(true\)/,
+    'a missing sidecar (retention released it) is a terminal state, not a load error')
+  assert.match(src, /\} else if \(missingOutput\) \{\s*lazyStatusText = 'Full output no longer kept; showing excerpt\.'/,
+    'the owner is told the full text was not kept rather than shown a retry')
+  assert.match(src, /const excerptOnly = !!t\.output_truncated && \([\s\S]*?missingOutput/,
+    'copy offers the kept excerpt instead of fetching a released output')
+})
