@@ -329,6 +329,16 @@ test('only top provider actions are pills; Updates inherits standard Settings co
   assert.match(providerCss, /\.provider-row__action\s*\{[^}]*border-radius:\s*999px;/s)
 })
 
+test('an outline button keeps its quiet hover instead of the solid one', () => {
+  const buttonCss = readFileSync(new URL('../../components/SettingsView/settingsButtons.css', import.meta.url), 'utf8')
+  const solid = buttonCss.match(/(\.settings__btn:hover[^{]*)\{[^}]*background:\s*var\(--accent-fill-hover/s)?.[1]
+  const outline = buttonCss.match(/(\.settings__btn\.settings__btn--outline:hover[^{]*)\{[^}]*background:\s*var\(--surface-2\)/s)?.[1]
+  assert.ok(solid && outline, 'both hover rules exist')
+  // Selector weight in classes, pseudo-classes and attributes: the outline rule must not be lighter.
+  const weight = selector => (selector.match(/\.[\w-]+|:(?!:)[\w-]+|\[[^\]]+\]/g) || []).length
+  assert.ok(weight(outline) >= weight(solid), 'outline hover is at least as specific as the solid hover')
+})
+
 test('every Settings layout scrolls its last rows clear of the device bottom bar', () => {
   // The shell draws edge-to-edge, so a fixed end gap leaves the last rows
   // under the navigation bar / home indicator. The narrow-pane container
