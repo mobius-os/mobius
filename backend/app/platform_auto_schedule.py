@@ -30,8 +30,10 @@ class AutoUpdateSchedule(BaseModel):
   and container is fixed: an agent (the background agent) merges overlaps, the
   restart waits until no chat is working, and container updates run too.
 
-  Earlier versions also saved choices for those three and a chosen agent;
-  they are ignored when read, so a saved schedule stays on. They also allowed
+  Earlier versions also saved choices for those three and a chosen agent.
+  A schedule that declined something a run now does (``container: "ask"`` or
+  ``on_conflict: "stop"``) reads as off, so the owner decides again under the
+  fixed behaviour; the other old choices are ignored. They also allowed
   several weekdays; a saved list now reads as its first day."""
 
   model_config = ConfigDict(extra="ignore")
@@ -45,6 +47,15 @@ class AutoUpdateSchedule(BaseModel):
   day_of_month: int = Field(default=1, ge=1, le=31)
   time: str = Field(default="03:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
   timezone: str = Field(default="UTC", min_length=1, max_length=64)
+
+  @model_validator(mode="before")
+  @classmethod
+  def _declined_choices_stay_off(cls, data: object) -> object:
+    """An earlier version's "no" is never read as a "yes": the saved file and
+    a form from a tab still running the old Settings both land here."""
+    if isinstance(data, dict) and (data.get("container") == "ask" or data.get("on_conflict") == "stop"):
+      return {**data, "enabled": False}
+    return data
 
   @model_validator(mode="before")
   @classmethod

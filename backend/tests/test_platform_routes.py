@@ -657,6 +657,24 @@ def test_automatic_updates_are_off_until_the_owner_saves_a_schedule(
   assert saved.json()["next_run"] is not None
 
 
+def test_a_form_that_still_declines_a_choice_cannot_turn_the_schedule_on(
+  client, auth, tmp_path, monkeypatch,
+):
+  # A tab still running the old Settings sends the choices it offered; an
+  # owner's "wait for me" never saves a schedule that now does both.
+  monkeypatch.setattr(
+    "app.platform_auto_update.STATE_PATH", tmp_path / "auto-update.json",
+  )
+  response = client.put("/api/platform/auto-update", headers=auth, json={
+    "enabled": True, "frequency": "daily", "timezone": "Europe/Berlin",
+    "container": "ask", "on_conflict": "stop",
+  })
+
+  assert response.status_code == 200
+  assert response.json()["schedule"]["enabled"] is False
+  assert response.json()["next_run"] is None
+
+
 def test_automatic_update_schedule_rejects_unknown_choices(client, auth, tmp_path, monkeypatch):
   monkeypatch.setattr(
     "app.platform_auto_update.STATE_PATH", tmp_path / "auto-update.json",

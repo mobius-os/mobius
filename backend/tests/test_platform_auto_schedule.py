@@ -87,10 +87,27 @@ def test_invalid_choices_are_refused():
     AutoUpdateSchedule(day_of_month=32)
 
 
-def test_choices_saved_by_earlier_versions_are_ignored_not_fatal():
-  schedule = AutoUpdateSchedule.model_validate(_weekly().model_dump() | {
-    "on_conflict": "stop", "restart": "at_time", "container": "ask",
-    "agent": {"provider": "claude", "model": "claude-opus-4-8"},
+_OLD_CHOICES = {
+  "restart": "at_time", "agent": {"provider": "claude", "model": "claude-opus-4-8"},
+}
+
+
+@pytest.mark.parametrize("declined", [{"container": "ask"}, {"on_conflict": "stop"},
+                                      {"container": "ask", "on_conflict": "stop"}])
+def test_a_schedule_that_declined_what_a_run_now_does_reads_as_off(declined):
+  # An owner who said "wait for me" must not have the container replaced or an
+  # agent started by a schedule that carried over from an earlier version.
+  schedule = AutoUpdateSchedule.model_validate(
+    _weekly().model_dump() | _OLD_CHOICES | declined | {"enabled": True},
+  )
+
+  assert schedule.enabled is False
+  assert next_slot(schedule, datetime(2026, 12, 6, 2, 1, tzinfo=UTC)) is None
+
+
+def test_other_choices_saved_by_earlier_versions_are_ignored_and_keep_it_on():
+  schedule = AutoUpdateSchedule.model_validate(_weekly().model_dump() | _OLD_CHOICES | {
+    "on_conflict": "agent", "container": "automatic",
   })
 
   assert schedule.enabled is True
