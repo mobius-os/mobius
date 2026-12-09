@@ -57,6 +57,13 @@ async function open(page, { touch = false, holdEditor = null } = {}) {
   return editor
 }
 const text = page => page.evaluate(() => window.composerFixture.text())
+// The fixture sets React state from outside React's event handling, so the
+// new text lands a moment later. Wait for it before anything that reads the
+// box, or that read sees the previous draft.
+async function replaceDraft(page, value) {
+  await page.evaluate(next => window.composerFixture.replace(next), value)
+  await expect.poll(() => text(page)).toBe(value)
+}
 const select = (page, from, to = from) => page.evaluate(([a,b])=>window.composerFixture.select(a,b), [from,to])
 const paste = (page, values) => page.evaluate(values => {
   const data = new DataTransfer()
@@ -534,7 +541,7 @@ test('the Slash commands entry opens the menu over a draft and puts the command 
   await page.evaluate(() => window.composerFixture.slashCommands())
   await expect(page.getByRole('listbox', { name: 'Commands' })).toBeVisible()
   await expect.poll(() => text(page)).toBe('/')
-  await page.evaluate(() => window.composerFixture.replace(''))
+  await replaceDraft(page, '')
 
   // With a draft the draft is never replaced; the chosen command leads it.
   await page.keyboard.insertText('keep working on this')
@@ -557,7 +564,7 @@ test('the Slash commands entry opens the menu over a draft and puts the command 
   await expect.poll(() => text(page)).toBe('/goal keep working on this')
 
   // Any edit closes the menu without touching the draft.
-  await page.evaluate(() => window.composerFixture.replace('another draft'))
+  await replaceDraft(page, 'another draft')
   await page.evaluate(() => window.composerFixture.slashCommands())
   await expect(menu).toBeVisible()
   await page.keyboard.insertText('!')
@@ -570,26 +577,26 @@ test('the Slash commands entry opens the menu over a draft and puts the command 
 
   // Sending forgets the menu: the same text put back later (a recall or a
   // failed send restored) sends as written, with no command put in front.
-  await page.evaluate(() => window.composerFixture.replace('fix the bug'))
+  await replaceDraft(page, 'fix the bug')
   await page.evaluate(() => window.composerFixture.slashCommands())
   await expect(menu).toBeVisible()
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect.poll(() => text(page)).toBe('')
-  await page.evaluate(() => window.composerFixture.replace('fix the bug'))
+  await replaceDraft(page, 'fix the bug')
   await expect(menu).toHaveCount(0)
   await page.keyboard.press('Enter')
   await expect.poll(() => page.evaluate(() => window.composerFixture.submissions.slice(-2)))
     .toEqual(['fix the bug', 'fix the bug'])
 
   // Leading space doesn't hide a command the draft already starts with.
-  await page.evaluate(() => window.composerFixture.replace(' /compact keep the plan'))
+  await replaceDraft(page, ' /compact keep the plan')
   await page.evaluate(() => window.composerFixture.slashCommands())
   await expect(menu).toHaveCount(0)
   await expect.poll(() => text(page)).toBe(' /compact keep the plan')
 
   // Commands are matched in exact case: `/Goal` is text, so a command can
   // still lead it.
-  await page.evaluate(() => window.composerFixture.replace('/Goal is a word here'))
+  await replaceDraft(page, '/Goal is a word here')
   await page.evaluate(() => window.composerFixture.slashCommands())
   await expect(menu).toBeVisible()
   await menu.getByRole('option', { name: /\/btw/ }).click()
