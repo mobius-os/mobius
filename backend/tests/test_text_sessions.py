@@ -104,6 +104,11 @@ def _file(client, auth, project):
   return client.get(f"/api/projects/{project}/file?path=n.txt", headers=auth).json()["content"]
 
 
+def _file_changes(client, auth, project, path="n.txt"):
+  return [c for c in client.get(f"/api/projects/{project}/changes?after=0", headers=auth).json()["changes"]
+          if c["path"] == path]
+
+
 def _eventually(check, timeout=5.0):
   deadline = time.monotonic() + timeout
   while True:
@@ -274,12 +279,70 @@ def test_people_taking_turns_are_credited_one_checkpoint_each(live, auth, monkey
     time.sleep(0.3)
     _push(mo, 1, [9, [0, "B"]], "mo-1")
     assert _until(mo, "push-result")["ok"] is True
-  _eventually(lambda: _file(client, auth, project) == "Aone\ntwo\nB")
-  changes = [c for c in client.get(f"/api/projects/{project}/changes?after=0", headers=auth).json()["changes"]
-             if c["path"] == "n.txt"]
+  # The write path puts the file on disk before it records the change, so
+  # wait for the record itself, not for the file's text.
+  _eventually(lambda: _file_changes(client, auth, project)[-1]["revision"] == _rev("Aone\ntwo\nB"))
+  changes = _file_changes(client, auth, project)
   assert [(c["revision"], c["display_name"]) for c in changes[-2:]] == [
     (_rev("Aone\ntwo\n"), "test"), (_rev("Aone\ntwo\nB"), "Mo"),
   ]
+
+
+def test_a_push_cancelled_while_it_is_stored_still_reaches_the_session(live, auth, monkeypatch):
+  """An editor whose connection is cancelled mid-push (its access ended)
+  leaves the change both stored and applied, so the next push is on a new
+  version rather than colliding with the stored one."""
+  from tests.cancel_helpers import BlockedWorker, cancel_while_worker_blocked
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "TURN_GAP_S", 60)
+  client = live
+  project, _member, _mo = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/document") as owner:
+    _open(owner, _token(auth))
+    session = text_sessions._sessions[(project, "n.txt")]
+    worker = BlockedWorker(wraps=text_sessions._store_updates)
+    monkeypatch.setattr(text_sessions, "_store_updates", worker)
+
+    async def _cancel_mid_store():
+      return await cancel_while_worker_blocked(session.lock, lambda: text_sessions.push(
+        session, 0, [{"clientID": "mo-1", "changes": [[0, "A"], 8]}], "member:mo", "Mo",
+      ), worker)
+    assert isinstance(client.portal.call(_cancel_mid_store), BaseException)
+    assert (session.version, session.text) == (1, "Aone\ntwo\n")
+    assert _until(owner, "updates")["version"] == 1
+    _push(owner, 1, [9, [0, "B"]], "owner-1")
+    assert _until(owner, "push-result") == {"type": "push-result", "ok": True, "version": 2}
+
+
+def test_a_typed_file_moved_onto_a_deleted_files_path_keeps_its_typing(live, auth, db, monkeypatch):
+  """An open file moved onto the path of a deleted co-edited file replaces
+  what that file's session left there, carrying its own accepted typing."""
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 0.2)
+  client = live
+  project, _member, _mo = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/document") as owner:
+    _open(owner, _token(auth))
+    _push(owner, 0, [[0, "A"], 8], "owner-1")
+    assert _accepted(owner)["ok"] is True
+  _eventually(lambda: (project, "n.txt") not in text_sessions._sessions)
+  # Deleted with no session open: its stored state is still at the path.
+  assert client.delete(f"/api/projects/{project}/file?path=n.txt", headers=auth).status_code in (200, 204)
+  assert db.query(models.TextSessionUpdate).filter_by(project_id=project, path="n.txt").count() == 1
+
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)  # typing not yet written when it moves
+  assert client.put(f"/api/projects/{project}/file?path=b.txt", headers=auth,
+                    json={"content": "bee\n", "expected_revision": None}).status_code == 200
+  with client.websocket_connect(f"/api/projects/{project}/document") as owner:
+    _open(owner, _token(auth), "b.txt")
+    _push(owner, 0, [[0, "X"], 4], "owner-2")
+    assert _accepted(owner)["ok"] is True
+    moved = client.post(f"/api/projects/{project}/move", headers=auth, json={"from_path": "b.txt", "to_path": "n.txt"})
+    assert moved.status_code == 200, moved.text
+    _eventually(lambda: (project, "n.txt") in text_sessions._sessions)
+    client.portal.call(_checkpoint_now, text_sessions._sessions[(project, "n.txt")])
+  assert _file(client, auth, project) == "Xbee\n"
+  db.expire_all()
+  assert db.query(models.TextSessionUpdate).filter_by(project_id=project, path="b.txt").count() == 0
 
 
 def test_people_typing_at_the_same_moment_share_one_checkpoint_naming_them_all(live, auth, monkeypatch):
@@ -484,16 +547,23 @@ def test_a_renamed_file_takes_its_session_along(live, auth, monkeypatch):
   assert client.get(f"/api/projects/{project}/file?path=n.txt", headers=auth).status_code == 404
 
 
-def test_deleting_the_file_ends_its_session(live, auth):
+def test_deleting_the_file_ends_its_session_and_forgets_its_state(live, auth, db):
   client = live
   project, _member, _mo = _shared(client, auth)
   with client.websocket_connect(f"/api/projects/{project}/document") as owner:
     _open(owner, _token(auth))
+    _push(owner, 0, [[0, "A"], 8], "owner-1")
+    assert _accepted(owner)["ok"] is True
+    client.portal.call(_checkpoint_now, text_sessions._sessions[(project, "n.txt")])
     assert client.delete(f"/api/projects/{project}/file?path=n.txt", headers=auth).status_code in (200, 204)
     with pytest.raises(WebSocketDisconnect) as closed:
       while True:
         owner.receive_text()
   assert closed.value.code == 4410
+  # Its stored state went with it: nothing to replay into a later file there.
+  db.expire_all()
+  for model in (models.TextSessionCheckpoint, models.TextSessionUpdate):
+    assert db.query(model).filter_by(project_id=project, path="n.txt").count() == 0
 
 
 def test_a_member_made_a_viewer_stops_typing_at_once(live, auth):

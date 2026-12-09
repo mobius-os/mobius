@@ -244,8 +244,13 @@ async def document_stream(websocket: WebSocket, project_id: str) -> None:
     done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     close_code = listener.close_code
     for task in done:
-      if not task.cancelled() and isinstance(task.exception(), text_sessions.SessionClosed):
+      error = None if task.cancelled() else task.exception()
+      if isinstance(error, text_sessions.SessionClosed):
         close_code = text_sessions.CLOSE_SESSION_ENDED
+      elif error is not None and not isinstance(error, WebSocketDisconnect):
+        # Closed with 1011 and the editor reconnects; a failure here is
+        # otherwise invisible.
+        log.error("co-editing connection for %s in %s failed", opening.path, project_id, exc_info=error)
   except WebSocketDisconnect:
     pass
   finally:

@@ -323,7 +323,7 @@ def _load(project_id: str, root: Path, path: str) -> Session:
     session.checkpoint_revision = disk_revision
     on_disk, session.line_break = to_session(raw.decode("utf-8"))
     if on_disk != session.text:
-      _adopt(session, on_disk)
+      _take_in(session, on_disk)
     _save_checkpoint(session)
   return session
 
@@ -504,22 +504,32 @@ async def push(session: Session, version: int, updates: list, actor_key: str, di
       raise MalformedPush(str(exc)) from exc
     if size > MAX_SESSION_BYTES:
       return PushResult(False, session.version, refused="too_large")
-    start = session.version
-    await settled.run_settled(_store_updates, session, start, updates, actor_key, display_name)
-    session.text = text
-    for offset, update in enumerate(updates):
-      session.recent.append((start + offset + 1, update["clientID"], update["changes"]))
-      _carry_cursors(session, update["changes"])
-    session.recent = session.recent[-UPDATE_LOG_KEEP:]
-    session.version = start + len(updates)
-    session.authors.setdefault(actor_key, [display_name, 0])[1] += len(updates)
-    now = time.monotonic()
-    session.dirty_since = session.dirty_since or now
-    session.last_change = now
-    _broadcast(session, {"type": "updates", "version": session.version, "updates": [
-      {"clientID": update["clientID"], "changes": update["changes"]} for update in updates
-    ]})
-    return PushResult(True, session.version)
+    # One settled section: an editor's connection cancelled mid-push (its
+    # access ended) must not leave the change stored but not applied, or the
+    # next push would claim the same version and every editor be refused.
+    return await settled.settle(
+      _accept(session, text, updates, actor_key, display_name), what="Storing typed changes")
+
+
+async def _accept(session: Session, text: str, updates: list, actor_key: str, display_name: str) -> PushResult:
+  """Store accepted changes, then apply and send them (the caller holds the
+  session lock and settles this whole)."""
+  start = session.version
+  await asyncio.to_thread(_store_updates, session, start, updates, actor_key, display_name)
+  session.text = text
+  for offset, update in enumerate(updates):
+    session.recent.append((start + offset + 1, update["clientID"], update["changes"]))
+    _carry_cursors(session, update["changes"])
+  session.recent = session.recent[-UPDATE_LOG_KEEP:]
+  session.version = start + len(updates)
+  session.authors.setdefault(actor_key, [display_name, 0])[1] += len(updates)
+  now = time.monotonic()
+  session.dirty_since = session.dirty_since or now
+  session.last_change = now
+  _broadcast(session, {"type": "updates", "version": session.version, "updates": [
+    {"clientID": update["clientID"], "changes": update["changes"]} for update in updates
+  ]})
+  return PushResult(True, session.version)
 
 
 async def pull(session: Session, after: int) -> dict:
@@ -557,10 +567,18 @@ def _stored_updates(session: Session, after: int) -> list:
 
 async def _checkpoint(session: Session) -> None:
   """Write the session's text through the write path (the caller holds the
-  session lock). What the write path combined in comes back as a change."""
+  session lock). What the write path combined in comes back as a change.
+
+  Settled as a whole, like every lock-held section here that changes both
+  the database and the session: a cancelled caller (a closing editor, a
+  shutdown) never releases the lock while a step still runs, and never
+  leaves the file written but the session's record of it stale."""
+  if session.authors:
+    await settled.settle(_write_checkpoint(session), what="Writing a co-edited file")
+
+
+async def _write_checkpoint(session: Session) -> None:
   from app import project_mutations as pm
-  if not session.authors:
-    return
   content = to_file(session.text, session.line_break).encode("utf-8")
   actor_key = max(session.authors, key=lambda key: session.authors[key][1])
   display_name = ", ".join(name for name, _count in session.authors.values())[:256]
@@ -576,7 +594,7 @@ async def _checkpoint(session: Session) -> None:
     return
   await asyncio.to_thread(_publish, session.project_id, outcome)
   if outcome.moved_from:
-    _follow_move(session, outcome.path)
+    await _follow_move(session, outcome.path)
   # The file now holds exactly one text: the session's own, or what the
   # write path combined it with (a newer agent or outside change). The
   # session continues from that text, never from its own snapshot, so a
@@ -593,7 +611,7 @@ async def _checkpoint(session: Session) -> None:
   if outcome.change_id is not None:
     session.own_changes.add(outcome.change_id)
   if landed != session.text:
-    _adopt(session, landed)
+    await _adopt(session, landed)
   await asyncio.to_thread(_save_checkpoint, session)
 
 
@@ -617,20 +635,29 @@ def _landed(session: Session, outcome, content: bytes) -> tuple[bytes, str]:
   return raw, project_versions.keep(session.project_id, raw)
 
 
-def _adopt(session: Session, text: str) -> None:
-  """Take an outside text in as the server's own change to every editor."""
+def _take_in(session: Session, text: str) -> list:
+  """Store an outside text as the server's own change, then apply it to the
+  session; returns the change. Runs in a worker thread (or while loading)."""
   changes = changes_between(session.text, text)
-  session.version += 1
-  session.text = text
-  _carry_cursors(session, changes)
-  session.recent.append((session.version, "server", changes))
-  session.recent = session.recent[-UPDATE_LOG_KEEP:]
+  version = session.version + 1
   with SessionLocal() as db:
     db.add(models.TextSessionUpdate(
-      project_id=session.project_id, path=session.path, version=session.version,
+      project_id=session.project_id, path=session.path, version=version,
       client_id="server", changes=json.dumps(changes), actor_key="system", display_name="Möbius",
     ))
     db.commit()
+  session.version = version
+  session.text = text
+  session.recent.append((version, "server", changes))
+  session.recent = session.recent[-UPDATE_LOG_KEEP:]
+  return changes
+
+
+async def _adopt(session: Session, text: str) -> None:
+  """Take an outside text in as the server's own change to every editor (the
+  caller holds the session lock, in a settled section)."""
+  changes = await asyncio.to_thread(_take_in, session, text)
+  _carry_cursors(session, changes)
   _broadcast(session, {"type": "updates", "version": session.version,
                        "updates": [{"clientID": "server", "changes": changes}]})
 
@@ -687,29 +714,33 @@ async def _take_outside(session: Session) -> None:
   cursor, revision, moves = await asyncio.to_thread(_outside_changes, session)
   session.feed_cursor = cursor
   async with session.lock:
-    for path in moves:
-      _follow_move(session, path)
-    if revision is None:
-      return
-    if session.authors:
-      # The write path combines the session's typing with it (or, deleted,
-      # brings the file back with the typing).
-      await _checkpoint(session)
-      return
-    try:
-      raw = (session.root / session.path).read_bytes()
-    except OSError:
-      if revision == "deleted":
-        _gone(session)  # nothing unsaved here: the session simply ends
-      return
-    if not line_merge.is_text(raw):
-      _fail(session)
-      return
-    session.checkpoint_revision = await settled.run_settled(project_versions.keep, session.project_id, raw)
-    text, session.line_break = to_session(raw.decode("utf-8"))
-    if text != session.text:
-      _adopt(session, text)
-    await settled.run_settled(_save_checkpoint, session)
+    await settled.settle(_take_outside_held(session, revision, moves), what="Taking a file's outside change in")
+
+
+async def _take_outside_held(session: Session, revision: str | None, moves: list[str]) -> None:
+  for path in moves:
+    await _follow_move(session, path)
+  if revision is None:
+    return
+  if session.authors:
+    # The write path combines the session's typing with it (or, deleted,
+    # brings the file back with the typing).
+    await _write_checkpoint(session)
+    return
+  try:
+    raw = (session.root / session.path).read_bytes()
+  except OSError:
+    if revision == "deleted":
+      await _gone(session)  # nothing unsaved here: the session simply ends
+    return
+  if not line_merge.is_text(raw):
+    _fail(session)
+    return
+  session.checkpoint_revision = await asyncio.to_thread(project_versions.keep, session.project_id, raw)
+  text, session.line_break = to_session(raw.decode("utf-8"))
+  if text != session.text:
+    await _adopt(session, text)
+  await asyncio.to_thread(_save_checkpoint, session)
 
 
 async def _tend(session: Session) -> None:
@@ -754,9 +785,10 @@ async def _unload(session: Session) -> bool:
   return True
 
 
-def _follow_move(session: Session, path: str) -> None:
+async def _follow_move(session: Session, path: str) -> None:
   """The file was renamed or moved: the session moves with it; its open
-  editors carry on (a new editor naming either path joins it)."""
+  editors carry on (a new editor naming either path joins it). The caller
+  holds the session lock, in a settled section."""
   if path == session.path:
     return
   old = session.key
@@ -767,20 +799,41 @@ def _follow_move(session: Session, path: str) -> None:
   lock = _opening.pop(old, None)
   if lock is not None:
     _opening.setdefault(session.key, lock)
+  await asyncio.to_thread(_move_state, session.project_id, old[1], path)
+
+
+def _move_state(project_id: str, old: str, new: str) -> None:
+  """A path's stored session state belongs to the file there now: what a
+  file deleted from ``new`` left is replaced by the moving file's own
+  checkpoint and changes, together, so neither is replayed over the other."""
   with SessionLocal() as db:
-    if db.get(models.TextSessionCheckpoint, (session.project_id, path)) is None:
-      db.query(models.TextSessionCheckpoint).filter_by(project_id=session.project_id, path=old[1]).update(
-        {"path": path}, synchronize_session=False)
-    db.query(models.TextSessionUpdate).filter_by(project_id=session.project_id, path=old[1]).update(
-      {"path": path}, synchronize_session=False)
+    _delete_state(db, project_id, new)
+    db.query(models.TextSessionCheckpoint).filter_by(project_id=project_id, path=old).update(
+      {"path": new}, synchronize_session=False)
+    db.query(models.TextSessionUpdate).filter_by(project_id=project_id, path=old).update(
+      {"path": new}, synchronize_session=False)
     db.commit()
 
 
-def _gone(session: Session) -> None:
-  """The file was deleted: the session ends, its editors are told."""
+def _delete_state(db, project_id: str, path: str) -> None:
+  for model in (models.TextSessionCheckpoint, models.TextSessionUpdate):
+    db.query(model).filter_by(project_id=project_id, path=path).delete(synchronize_session=False)
+
+
+def _forget_state(project_id: str, path: str) -> None:
+  with SessionLocal() as db:
+    _delete_state(db, project_id, path)
+    db.commit()
+
+
+async def _gone(session: Session) -> None:
+  """The file was deleted with nothing unsaved: the session ends, its
+  editors are told, and its stored state goes with the file, so it can
+  never be replayed into a file that later takes the path."""
   session.closed = True
   if _sessions.get(session.key) is session:
     _sessions.pop(session.key, None)
+  await asyncio.to_thread(_forget_state, session.project_id, session.path)
   _end_all(session, CLOSE_DELETED)
   _drop_key_lock(session.key)
 

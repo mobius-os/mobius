@@ -19,7 +19,7 @@
 import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from '@codemirror/collab'
 import { ChangeSet, EditorState, Text, Transaction } from '@codemirror/state'
 import { exactLines } from './lineBreaks.js'
-import { mergeText } from './textMerge.js'
+import { lineEdits, mergeText } from './textMerge.js'
 
 export const LIVE_RETRY_MIN_MS = 500
 export const LIVE_RETRY_MAX_MS = 10_000
@@ -27,9 +27,13 @@ export const LIVE_RETRY_MAX_MS = 10_000
 // arrived mean the server does not offer co-editing.
 const GIVE_UP_AFTER = 4
 // Closed for good, and why, as the caller learns it. 4400: a message the
-// server could not take; 4401/4403: access ended; 4404: this file is edited
-// the ordinary way; 4410: the file was deleted.
-const FINAL_REASONS = { 4400: 'unavailable', 4401: 'ended', 4403: 'ended', 4404: 'unavailable', 4410: 'deleted' }
+// server could not take; 4404: this file is edited the ordinary way; 4410:
+// the file was deleted.
+const FINAL_REASONS = { 4400: 'unavailable', 4404: 'unavailable', 4410: 'deleted' }
+// Access refused (4401 at hello, 4403 or an `ended` frame later). A
+// short-lived bearer may simply have expired: it is renewed and the editor
+// reconnects once; only a renewed one refused too means access ended.
+const ACCESS_REFUSED = new Set([4401, 4403])
 // How long a closed editor keeps its connection to get unconfirmed typing confirmed.
 const FLUSH_MS = 15_000
 // Typing unconfirmed this long means the connection is not working even if
@@ -51,10 +55,12 @@ function textOf(value) { return Text.of(value.split('\n')) }
  * replace(text, extension, lineBreak), lineBreakChanges?(lineBreak) }`,
  * where `enable` adds the collaboration extension in place and `replace`
  * starts a fresh state with it. `opened` is the text the editor was opened
- * with (what typing before the session answered was based on).
+ * with (what typing before the session answered was based on). `token()`
+ * gives the bearer each connection opens with (or a promise of it);
+ * `renewToken()` renews it after the server refused it.
  */
 export function openLiveDocument({
-  url, token, path, host, opened,
+  url, token, renewToken = token, path, host, opened,
   onUp = () => {}, onPending = () => {}, onEnd = () => {}, onPeers = () => {},
   WebSocketImpl = globalThis.WebSocket,
   setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
@@ -82,6 +88,7 @@ export function openLiveDocument({
   let you = null
   let lastCursor = null
   let cursorTimer = null
+  let accessRetried = false // since the last document: renewed once already
 
   const state = () => editor.state()
   const currentText = () => state().doc.toString()
@@ -212,24 +219,35 @@ export function openLiveDocument({
       editor.enable(collabFor(version))
     } else {
       editor.replace(text, collabFor(version), lineBreak)
-      if (merge && merge.text !== text) editor.dispatch({ changes: { from: 0, to: text.length, insert: merge.text } })
+      if (merge) typeOnTop(text, merge.text)
     }
     enabled = true
     onUp(currentText())
     cursorSoon()
   }
 
-  // Too far behind: start again from the server's text and put unconfirmed typing on top.
+  // This editor's typing put back on the session's text as the lines it
+  // changed, never as one replacement of the whole text: collab rebases a
+  // whole-text replacement over anyone else's change at the same moment,
+  // which would push their typing to the end of the file.
+  const typeOnTop = (text, merged) => {
+    if (merged !== text) editor.dispatch({ changes: lineEdits(text, merged) })
+  }
+
+  // Too far behind: start again from the server's text and put unconfirmed
+  // typing on top; typing that changed the same lines as someone else goes
+  // to an ordinary save instead, as in `join`.
   const reset = (text, version, lineBreak) => {
     const mine = currentText()
     const base = mirror ? mirror.toString() : opened
-    const unconfirmed = pending()
+    const merge = pending() ? mergeText(base, mine, text) : null
+    if (merge && merge.clashes.length) {
+      finish('conflict', { base, text: mine })
+      return
+    }
     mirror = textOf(text)
     editor.replace(text, collabFor(version), lineBreak)
-    if (unconfirmed) {
-      const merged = mergeText(base, mine, text).text
-      if (merged !== text) editor.dispatch({ changes: { from: 0, to: text.length, insert: merged } })
-    }
+    if (merge) typeOnTop(text, merge.text)
     awaiting = null
   }
 
@@ -256,6 +274,7 @@ export function openLiveDocument({
     switch (message?.type) {
       case 'doc':
         refused = 0
+        accessRetried = false
         retryMs = LIVE_RETRY_MIN_MS
         you = message.you ?? null
         lastCursor = null
@@ -295,7 +314,9 @@ export function openLiveDocument({
         finish('unavailable')
         return
       case 'ended':
-        finish('ended')
+        // The server closes with 4403 next; renew the bearer now.
+        dropSocket()
+        accessRefused()
         return
       default:
         return
@@ -304,9 +325,7 @@ export function openLiveDocument({
     report()
   }
 
-  // Leave a connection that is not delivering and open a new one at once.
-  const freshStart = () => {
-    lastFreshStart = now()
+  const dropSocket = () => {
     const stale = socket
     socket = null
     open = false
@@ -314,17 +333,39 @@ export function openLiveDocument({
     awaiting = null
     if (stale) { try { stale.close() } catch { /* already closed */ } }
     clearTimer(timer)
+  }
+
+  // Leave a connection that is not delivering and open a new one at once.
+  const freshStart = () => {
+    lastFreshStart = now()
+    dropSocket()
     connect()
+  }
+
+  // Refused access: once per document, renew the bearer and reconnect (from
+  // this editor's version, keeping its typing); refused again, access ended.
+  const accessRefused = () => {
+    if (accessRetried) { finish('ended'); return }
+    accessRetried = true
+    Promise.resolve().then(renewToken).then(
+      () => { if (!finished && socket === null) connect() },
+      () => finish('ended'),
+    )
   }
 
   const connect = () => {
     if (finished || typeof WebSocketImpl !== 'function') { finish('unavailable'); return }
     const current = new WebSocketImpl(url)
     socket = current
+    const hello = bearer => {
+      if (socket === current && open) current.send(JSON.stringify({ type: 'hello', token: bearer, path }))
+    }
     current.onopen = () => {
       if (socket !== current) return
       open = true
-      current.send(JSON.stringify({ type: 'hello', token: token(), path }))
+      const bearer = token()
+      if (typeof bearer?.then === 'function') bearer.then(hello, () => { if (socket === current) finish('ended') })
+      else hello(bearer)
     }
     current.onmessage = event => { if (socket === current) onMessage(event) }
     current.onclose = event => {
@@ -335,6 +376,7 @@ export function openLiveDocument({
       awaiting = null
       if (finished) return
       if (FINAL_REASONS[event?.code]) { finish(FINAL_REASONS[event.code]); return }
+      if (ACCESS_REFUSED.has(event?.code)) { accessRefused(); return }
       if (!enabled && ++refused >= GIVE_UP_AFTER) { finish('unavailable'); return }
       if (flushTimer !== null && !enabled) { finish('closed'); return }
       timer = setTimer(connect, retryMs)
