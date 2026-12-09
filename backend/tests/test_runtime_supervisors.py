@@ -431,7 +431,6 @@ async def test_capacity_tick_releases_accumulated_cache_after_the_boot_pass(
   import app.broadcast as broadcast_module
   import app.capacity_monitor as capacity_module
   import app.chat as chat_module
-  import app.chat_writer as chat_writer_module
   import app.file_cache as file_cache_module
   import app.resource_pressure as pressure_module
   import app.runtime_supervisors as supervisors_module
@@ -462,9 +461,6 @@ async def test_capacity_tick_releases_accumulated_cache_after_the_boot_pass(
   monkeypatch.setattr(
     pressure_module, "resource_status",
     lambda *_a, **_k: {"pressure": {"disk": {"state": "normal"}}},
-  )
-  monkeypatch.setattr(
-    chat_writer_module, "rearm_transcript_conversion", lambda *_a: False,
   )
   monkeypatch.setattr(file_cache_module, "reclaim_accumulated_cache", release)
 
