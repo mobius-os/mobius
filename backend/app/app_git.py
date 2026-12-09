@@ -499,6 +499,7 @@ def _run(
   timeout: int = _GIT_TIMEOUT,
   env: dict[str, str] | None = None,
   text: bool = True,
+  input: str | bytes | None = None,
 ) -> subprocess.CompletedProcess:
   """Runs `git -C <repo> <args>` with the fixed Mobius identity.
 
@@ -518,11 +519,12 @@ def _run(
   ]
   with subprocess.Popen(
     cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text,
+    stdin=None if input is None else subprocess.PIPE,
     start_new_session=True,
     env={**_git_env(repo, read_only=read_only), **(env or {})},
   ) as process:
     try:
-      stdout, stderr = process.communicate(timeout=timeout)
+      stdout, stderr = process.communicate(input, timeout=timeout)
     except subprocess.TimeoutExpired:
       # Git removes its locks on SIGTERM; stop transport children with it.
       try:
@@ -546,7 +548,7 @@ def _run_with_index(
   *args: str,
   check: bool = True,
   read_only: bool = False,
-  input: str | bytes | None = None,
+  input: str | None = None,
 ) -> subprocess.CompletedProcess:
   """Run Git against a temporary index while sharing this repo's object DB."""
   env = _git_env(repo, read_only=read_only)
@@ -559,7 +561,7 @@ def _run_with_index(
     *args,
   ]
   return subprocess.run(
-    cmd, capture_output=True, text=not isinstance(input, bytes), timeout=_GIT_TIMEOUT,
+    cmd, capture_output=True, text=True, timeout=_GIT_TIMEOUT,
     check=check, env=env, input=input,
   )
 
@@ -1031,10 +1033,10 @@ def merge_refs(
   app updates, provenance proofs, and the platform updater's conflict fallback.
   It never moves a ref, index, or working tree.
   """
-  tree, stages = _merged_tree_and_stages(
+  tree, stages, conflicted = _merged_tree_and_stages(
     Path(source_dir), left, right, merge_base, allow_unrelated_histories, read_only,
   )
-  if stages:
+  if conflicted:
     return MergeResult(
       status="conflict", conflict_paths=list(stages), conflict_tree_oid=tree,
     )
@@ -1044,8 +1046,12 @@ def merge_refs(
 def _merged_tree_and_stages(
   repo: Path, left: str, right: str, base: str | None,
   unrelated: bool = False, read_only: bool = False,
-) -> tuple[str, dict[str, list[str]]]:
-  """The merged working files and unresolved index entries from the same Git decision."""
+) -> tuple[str, dict[str, list[str]], bool]:
+  """The merged tree, its unresolved index entries, and Git's conflict verdict.
+
+  Git can report a conflict with no unmerged entries (for example a directory
+  rename split between two destinations), so the verdict is returned separately.
+  """
   args = ["merge-tree", "--write-tree", "--no-messages", "-z"]
   if base is not None:
     args.extend(("--merge-base", base))
@@ -1059,9 +1065,9 @@ def _merged_tree_and_stages(
   for row in rows:
     meta, path = row.split("\t", 1)
     stages.setdefault(path, []).append(meta)
-  if not tree or bool(stages) != bool(proc.returncode):
-    raise RuntimeError("git merge-tree returned an incomplete merge result")
-  return tree, stages
+  if not tree:
+    raise RuntimeError("git merge-tree returned no merged tree")
+  return tree, stages, proc.returncode == 1
 
 
 def _change_is_subsumed(
@@ -4821,14 +4827,15 @@ def start_conflict_merge(
       repo, *merge_args, check=False,
     )
   else:
-    tree, stages = _merged_tree_and_stages(repo, local_sha, upstream_sha, merge_base)
+    tree, stages, _conflicted = _merged_tree_and_stages(
+      repo, local_sha, upstream_sha, merge_base,
+    )
     if not stages:
       return []
     try:
       # Install the exact preview, including its clean renames, modes and
       # delete/modify survivors. Replace stage zero only on unresolved paths.
       merge_trees_into_worktree(repo, local_sha, tree)
-      index = _git_control_path(repo, "index")
       records = []
       marker_paths = []
       for path, entries in stages.items():
@@ -4837,13 +4844,16 @@ def start_conflict_merge(
         sides = {entry.split()[2] for entry in entries if entry.startswith("100")}
         if {"2", "3"} <= sides:
           marker_paths.append(path)
-      _run_with_index(repo, index, "update-index", "-z", "--index-info", input=os.fsencode("".join(records)))
+      _run(
+        repo, "update-index", "-z", "--index-info",
+        input=os.fsencode("".join(records)), text=False,
+      )
       if marker_paths:
         # Keep the resolver's familiar ours/theirs labels on text conflicts.
-        _run_with_index(
-          repo, index, "--literal-pathspecs", "checkout", "--conflict=merge",
+        _run(
+          repo, "--literal-pathspecs", "checkout", "--conflict=merge",
           "--pathspec-from-file=-", "--pathspec-file-nul",
-          input=os.fsencode("\0".join(marker_paths) + "\0"),
+          input=os.fsencode("\0".join(marker_paths) + "\0"), text=False,
         )
       _run(repo, "update-ref", "ORIG_HEAD", local_sha)
       _git_control_path(repo, "MERGE_HEAD").write_text(upstream_sha + "\n")
