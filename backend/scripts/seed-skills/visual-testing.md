@@ -58,10 +58,21 @@ capture a different width, override the environment variables for that one
 invocation (`VIEWPORT_WIDTH=390 VIEWPORT_HEIGHT=844 bash
 "$SCRIPTS_DIR/agent-screenshot.sh" …`). The helper's auth probe requires the
 server to be reachable: it cannot capture while the backend is down, by design.
-A capture narrower than 1024 px swaps the browser for one without the desktop
-pointer settings, so your next plain `agent-browser` command restarts the
-session on a blank page. Take the phone-width capture last, after your
-interaction and desktop captures, or prepare the page again afterwards.
+Desktop pointer settings apply from 1024 px wide. An override that crosses
+1024 px from the owner's width, in either direction, relaunches the shared
+browser with the other launch settings, and only the helper's own process sees
+them, so your next plain `agent-browser` command relaunches it again on a blank
+page. Take that capture last, after your interaction and owner-width captures,
+or prepare the page again afterwards. To interact at the other width, the
+helper prints the `AGENT_BROWSER_EXECUTABLE_PATH` value it launched with; give
+your own `agent-browser` commands that value until you return to the owner's
+width. That is the one exception to keeping `AGENT_BROWSER_*` unchanged above:
+the printed value matches the browser the helper left running.
+
+A hidden page (a background tab or minimized window) cannot paint, so a
+capture never waits on one: a normal capture relaunches the browser once, and
+`--current-page` stops and tells you to close the other tabs and select the
+page with `agent-browser tab <id>`.
 
 Font fidelity: if the container's fontconfig lacks a sans-serif alias (a fresh
 container before setup restores it), generic `sans-serif`/`system-ui` stacks
