@@ -4,6 +4,7 @@ import ArrowUpRight from 'lucide-react/dist/esm/icons/arrow-up-right.mjs'
 import AppIcon from '../AppIcon.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { appSourceQueries } from '../../hooks/queries.js'
+import { publishAppSourceChanges } from '../../lib/appSourceProject.js'
 import ApplyAppSourceButton from './ApplyAppSourceButton.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import './Projects.css'
@@ -34,12 +35,15 @@ export default function AppSourceWorkspace({ app, onOpenApp, requiresApply = fal
     invalidate: queryClient => appSourceQueries.invalidate(queryClient, appId),
   }), [appId])
 
+  // Saved typing waiting for Build & update app (publishAppSourceChanges).
+  const [typingUnpublished, setTypingUnpublished] = useState(false)
   async function applySourceChange() {
     if (!app.source_dir) throw new Error('This app source cannot be applied.')
     try {
       await jsonOrThrow(await api.apps.applySource({
         source_dir: app.source_dir,
       }), 'App update failed:')
+      setTypingUnpublished(false)
     } finally {
       await appSourceQueries.invalidate(queryClient, appId)
     }
@@ -52,12 +56,12 @@ export default function AppSourceWorkspace({ app, onOpenApp, requiresApply = fal
           <AppIcon item={app} label={app.name} className="app-source-workspace__icon" />
           <span><strong>{app.name}</strong><small>Source</small></span>
         </div>
-        {requiresApply && <ApplyAppSourceButton app={app} onError={setError} className="app-source-workspace__open" />}
+        {(requiresApply || typingUnpublished) && <ApplyAppSourceButton app={app} onError={setError} onApplied={() => setTypingUnpublished(false)} className="app-source-workspace__open" />}
         <button type="button" className="app-source-workspace__open" onClick={onOpenApp}>
           Open app <ArrowUpRight size={14} aria-hidden="true" />
         </button>
       </header>
-      {requiresApply && <p className="project-source-notice">Saved changes require Build & update app.</p>}
+      {(requiresApply || typingUnpublished) && <p className="project-source-notice">Saved changes require Build & update app.</p>}
       {error && <p className="projects-error" role="alert">{error}</p>}
       <div className="project-workspace__view">
         <ProjectFinder
@@ -65,7 +69,10 @@ export default function AppSourceWorkspace({ app, onOpenApp, requiresApply = fal
           projectName={`${app.name} source`}
           sourceDescription="Open app to use the running version."
           fileSource={fileSource}
-          onSourceChanged={requiresApply ? undefined : applySourceChange}
+          onSourceChanged={requiresApply ? undefined : publishAppSourceChanges({
+            publish: applySourceChange,
+            holdTyping: () => setTypingUnpublished(true),
+          })}
         />
       </div>
     </section>
