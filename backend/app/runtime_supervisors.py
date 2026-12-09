@@ -744,6 +744,9 @@ class RuntimeSupervisors:
     if os.environ.get("MOBIUS_TEST_RUNTIME") != "1":
       from app.live_copy_sync import supervise as supervise_live_copies
       self._spawn("live-copy-sync", supervise_live_copies())
+      # Projects opened from another Möbius keep their access fresh.
+      from app.remote_project_access import supervise as supervise_remote_access
+      self._spawn("remote-project-access", supervise_remote_access())
       # The owner's direct writes to a shared project's folder (a terminal,
       # an editor, a script) are recorded, kept and reach its copies at once.
       from app.project_direct_edits import supervise_shared_projects

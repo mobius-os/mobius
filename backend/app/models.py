@@ -1731,9 +1731,12 @@ class ReceivedProjectInvite(Base):
   remote_project_id = Column(String(64), nullable=True)
   access_token_sealed = Column(Text, nullable=True)
   access_expires_at = Column(DateTime, nullable=True)
-  # The inviting Möbius said (in its ``/check`` answer) that accepting
-  # works in a live copy here.
+  # Accepted into a live copy here, before invitees stopped getting them.
+  # Nothing sets it any more; it stays until those copies are retired.
   live_copy = Column(Boolean, nullable=False, default=False, server_default=false())
+  # The inviting Möbius said (in its ``/check`` answer) that the project is
+  # opened from there and its access renewed there (remote_project_access).
+  remote_project = Column(Boolean, nullable=False, default=False, server_default=false())
 
 
 class ProjectInviteRedemption(Base):
