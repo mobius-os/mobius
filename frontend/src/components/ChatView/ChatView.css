@@ -3889,6 +3889,18 @@
   background: var(--surface-2);
 }
 
+.chat__attach-thumb-pending {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  overflow: hidden;
+  padding: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
 .chat__attach-thumb-button {
   display: inline-flex;
   width: 100%;

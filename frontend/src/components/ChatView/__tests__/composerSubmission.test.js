@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-import { blocksAttachmentSubmission, chatAttachmentPayload } from '../chatAttachmentPayload.js'
+import { blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from '../chatAttachmentPayload.js'
 import { hasSendablePayload, queueAwaitsOwnerSend } from '../composerSubmission.js'
 
 test('plain text remains sendable without an attachment', () => {
@@ -106,5 +106,8 @@ test('an image in the browser is sendable on its own and is not serialized as an
   assert.equal(hasSendablePayload('', chips), true)
   assert.equal(blocksAttachmentSubmission(chips), false)
   assert.deepEqual(chatAttachmentPayload(chips), { attachments: [], files: [{ name: 'photo.png', blob }] })
+  assert.deepEqual(deferredFileMetadata(chatAttachmentPayload(chips).files), [{
+    name: 'photo.png', size: blob.size, mime_type: 'image/png', pending_upload: true,
+  }])
   assert.equal(blocksAttachmentSubmission([...chips, { name: 'failed.png', status: 'error' }]), true)
 })

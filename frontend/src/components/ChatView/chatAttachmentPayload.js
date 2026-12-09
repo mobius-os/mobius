@@ -11,7 +11,7 @@ export function chatAttachmentPayload(chips = []) {
 }
 
 export function deferredFileMetadata(files = []) {
-  return files.map(file => ({ name: file.name, size: file.blob.size, mime_type: file.blob.type }))
+  return files.map(file => ({ name: file.name, size: file.blob.size, mime_type: file.blob.type, pending_upload: true }))
 }
 
 export function blocksAttachmentSubmission(chips = []) {

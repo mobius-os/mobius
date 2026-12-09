@@ -42,6 +42,14 @@ export function documentAttachmentIdentity(file, chatId) {
   return `${chatId}:${file.name}:${file.sha256 || ''}`
 }
 
+// Local queued bytes have no server name yet. The canonical upload may also
+// rename a file, so only a resolved reference can produce a media URL.
+export function attachmentMediaHref(file, chatId, tokenParam, preview = false) {
+  if (!tokenParam || file.pending_upload) return null
+  const lane = file.kind === 'generated' ? 'generated-files' : 'uploads'
+  return `${BASE}/api${chatPath(chatId)}/${lane}/${encodeURIComponent(file.name)}${tokenParam}${preview ? '&preview=true' : ''}`
+}
+
 export default function Attachments({ attachments, chatId, mediaDimensions, pending = false }) {
   const hasAttachments = Array.isArray(attachments) && attachments.length > 0
 
@@ -87,14 +95,9 @@ export default function Attachments({ attachments, chatId, mediaDimensions, pend
           ) : (
             <AttachImage
               key={i}
-              src={tokenParam
-                ? `${BASE}/api${chatPath(chatId)}/${
-                  img.kind === 'generated' ? 'generated-files' : 'uploads'
-                }/${encodeURIComponent(img.name)}${tokenParam}${
-                  img.kind === 'generated' ? '&preview=true' : ''
-                }`
-                : ''}
+              src={attachmentMediaHref(img, chatId, tokenParam, img.kind === 'generated') || ''}
               alt={img.name}
+              pendingName={img.pending_upload ? img.name : null}
               onError={refreshTokenParam}
             />
           ))}
@@ -107,15 +110,16 @@ export default function Attachments({ attachments, chatId, mediaDimensions, pend
         const identity = documentAttachmentIdentity(f, chatId)
         const previewOpen = expandedNames.has(identity)
         const canPreview = generatedFileCanPreview(f)
-        const hrefFor = param => `${BASE}/api/chats/${encodeURIComponent(chatId)}/${
-          isGenerated ? 'generated-files' : 'uploads'
-        }/${encodeURIComponent(f.name)}${param}${canPreview && !hasChatPreview ? '&preview=true' : ''}`
+        const hrefFor = param => attachmentMediaHref(f, chatId, param, canPreview && !hasChatPreview)
         const content = (
           <>
             <FileDocument width={12} height={12} aria-hidden="true" />
             <span className="chat__attach-file-name">{f.name}</span>
             <span className="chat__attach-file-size">{Math.round(f.size / 1024)}KB</span>
           </>
+        )
+        if (f.pending_upload) return (
+          <span key={identity} className="chat__attach-file" aria-disabled="true">{content}</span>
         )
         if (hasChatPreview) return <DocumentAttachment
           key={identity}
@@ -190,12 +194,13 @@ function FileLink({ chatId, hrefFor, tokenParam, download, children }) {
   )
 }
 
-function AttachImage({ src, alt, onError }) {
+function AttachImage({ src, alt, onError, pendingName }) {
   return (
     // Authorization controls when the image bytes can render, not when the
     // message gets its layout. Keeping this frame mounted transfers the fixed
     // attachment-card geometry from composer to transcript in one send paint.
-    <span className="chat__attach-thumb-frame" aria-hidden={!src || undefined}>
+    <span className="chat__attach-thumb-frame" aria-hidden={!src && !pendingName || undefined}>
+      {pendingName && <span className="chat__attach-thumb-pending">{pendingName}</span>}
       {src && (
         <ImagePreviewButton
           src={src}

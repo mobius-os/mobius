@@ -25,6 +25,8 @@ const {
   generatedFileIsMarkdown,
   generatedFileIsPdf,
   documentAttachmentIdentity,
+  attachmentMediaHref,
+  default: Attachments,
 } = await vite.ssrLoadModule(
   '/src/components/ChatView/Attachments.jsx',
 )
@@ -147,6 +149,37 @@ test('only browser-safe generated documents open as previews', () => {
   assert.equal(generatedFileIsPdf({
     kind: 'generated', mime_type: 'application/pdf', previewable: false,
   }), false)
+})
+
+test('queued local attachments never fetch a placeholder server name, even with a token', () => {
+  const pendingText = { name: 'draft.txt', size: 5, mime_type: 'text/plain', pending_upload: true }
+  const pendingImage = { name: 'draft.png', size: 5, mime_type: 'image/png', pending_upload: true }
+  for (const token of [null, '?token=cached']) {
+    assert.equal(attachmentMediaHref(pendingText, 'chat-one', token), null)
+    assert.equal(attachmentMediaHref(pendingImage, 'chat-one', token), null)
+  }
+  const textHtml = renderToStaticMarkup(createElement(Attachments, {
+    attachments: [pendingText], chatId: 'chat-one', pending: true,
+  }))
+  const imageHtml = renderToStaticMarkup(createElement(Attachments, {
+    attachments: [pendingImage], chatId: 'chat-one', pending: true,
+  }))
+  assert.match(textHtml, /draft\.txt/)
+  assert.match(imageHtml, /draft\.png/)
+  for (const html of [textHtml, imageHtml]) {
+    assert.doesNotMatch(html, /<a|<button|uploads\//)
+  }
+})
+
+test('uploaded attachment uses its canonical renamed URL once a token exists', () => {
+  const uploaded = { name: 'server renamed.txt', size: 5, mime_type: 'text/plain' }
+  assert.equal(attachmentMediaHref(uploaded, 'chat-one', null), null)
+  const href = attachmentMediaHref(uploaded, 'chat-one', '?token=fresh')
+  assert.match(href, /\/uploads\/server%20renamed\.txt\?token=fresh$/)
+  assert.doesNotMatch(href, /draft\.txt/)
+  const generated = { name: 'report.pdf', kind: 'generated' }
+  assert.match(attachmentMediaHref(generated, 'chat-one', '?token=fresh', true),
+    /\/generated-files\/report\.pdf\?token=fresh&preview=true$/)
 })
 
 test('document reader state is isolated by chat and captured attachment bytes', () => {
