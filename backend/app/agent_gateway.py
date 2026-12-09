@@ -406,6 +406,14 @@ async def summary_relay(chat_id: str, provider: str) -> str | None:
   if member is None:
     return None
   url, secret = member
+  # The summary's provider CLI connects to this address itself, so it cannot
+  # be pinned the way ``_guest_relay`` pins a run's requests. Check where the
+  # name points now, as a run does, so a relay name moved onto an internal
+  # address is refused here too, saying no more than an unreachable relay.
+  try:
+    await asyncio.to_thread(validate_url_safe, url)
+  except HTTPException as exc:
+    raise GatewayError(502, RELAY_UNREACHABLE) from exc
   ticket = await _relay_ticket(url, secret, f"summary:{uuid.uuid4()}", provider)
   if ticket is None:
     raise GatewayError(503, "The guest's Möbius could not start this summary's relay.")

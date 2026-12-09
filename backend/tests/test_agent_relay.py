@@ -603,6 +603,7 @@ def test_a_guests_chat_is_summarized_through_their_own_mobius(client, auth, db, 
   member.relay_url = "https://guest.example"
   member.relay_secret_sealed = _seal("s" * 40)
   db.commit()
+  _resolve_to(monkeypatch, _PUBLIC_IP)
   asked = []
 
   async def fake_ticket(url, secret, run, provider):
@@ -637,6 +638,32 @@ def test_a_guests_chat_is_summarized_through_their_own_mobius(client, auth, db, 
   env = compaction._relay_claude_env("https://guest.example/r", "/tmp/empty")
   assert env["ANTHROPIC_BASE_URL"] == "https://guest.example/r"
   assert env["CLAUDE_CONFIG_DIR"] == "/tmp/empty"
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "169.254.169.254"])
+def test_a_summary_is_refused_when_the_relay_name_now_points_inside(client, auth, db, monkeypatch, address):
+  """A summary's CLI connects to the relay itself, so its address is checked
+  again before it is handed out, as a run's is."""
+  import asyncio
+
+  from app.routes.project_handle_invites import _seal
+
+  project = _project(client, auth)
+  member = _member(db, project["id"])
+  chat = _guest_chat(db, project["id"], member)
+  member.relay_url = "https://guest.example"
+  member.relay_secret_sealed = _seal("s" * 40)
+  db.commit()
+
+  async def no_ticket(*_):
+    raise AssertionError("asked the relay for a ticket")
+
+  monkeypatch.setattr(agent_gateway, "_relay_ticket", no_ticket)
+  _resolve_to(monkeypatch, address)
+  with pytest.raises(agent_gateway.GatewayError) as refused:
+    asyncio.run(agent_gateway.summary_relay(chat.id, "claude"))
+  assert refused.value.status == 502
+  assert refused.value.message == agent_gateway.RELAY_UNREACHABLE
 
 
 def test_a_link_guests_or_owners_chat_is_summarized_with_this_mobiuss_login(client, auth, db, monkeypatch):
