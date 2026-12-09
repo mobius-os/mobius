@@ -309,8 +309,17 @@ def _named_values(value, key: str, found: set[str]) -> set[str]:
   return found
 
 
+def _regular_file(path: Path) -> bool:
+  """A real file of the chat's own, never a link to something elsewhere.
+
+  The serving routes refuse a symlink that leaves the chat's folder; a copy
+  would turn it into an ordinary file the branch then serves.
+  """
+  return path.is_file() and not path.is_symlink()
+
+
 def _copy_bare_files(source_dir: Path, target_dir: Path, names) -> set[str]:
-  """Plain-copy each bare-named file of ``names`` that exists; returns those copied.
+  """Plain-copy each bare-named regular file of ``names``; returns those copied.
 
   Only a bare name may become a path, and a copy (never a link) means editing
   a file in the branch cannot change the source's.
@@ -319,7 +328,7 @@ def _copy_bare_files(source_dir: Path, target_dir: Path, names) -> set[str]:
   for name in names:
     if (
       not isinstance(name, str) or name in ("", "..") or Path(name).name != name
-      or not (source_dir / name).is_file()
+      or not _regular_file(source_dir / name)
     ):
       continue
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -459,7 +468,7 @@ def branch_chat(
         source_file = generated_files.stored_dir(data_dir, source.id) / record.path
       except OSError:
         continue
-      if not source_file.is_file():
+      if not _regular_file(source_file):
         continue
       shutil.copy2(source_file, generated_files.stored_dir(data_dir, branch.id, create=True) / record.path)
       db.add(models.GeneratedFile(

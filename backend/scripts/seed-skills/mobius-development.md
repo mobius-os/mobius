@@ -98,9 +98,14 @@ The app container has no Docker (see `platform-reference`), which is not a
 reason to hide or skip validation. Inside Möbius:
 
 - run `scripts/test.sh --fast` for the cheap hermetic contracts and
-  `scripts/wt-pytest.sh <focused tests>` for the changed behavior. Run
-  frontend suites, coverage included, through `scripts/wt-npm.sh` too; it
-  keeps their bulky scratch off the small data volume. To re-check one
+  `scripts/wt-pytest.sh <focused tests>` for the changed behavior. When
+  backend tests fail and you need to know whether your change broke them,
+  `scripts/wt-pytest-compare.py --base <rev> -- <wt-pytest arguments>`
+  reruns only the failures on a temporary checkout of `<rev>` (space-checked,
+  removed afterwards) and sorts them into newly broken, already broken,
+  skipped and never ran. Run frontend suites, coverage included, through
+  `scripts/wt-npm.sh` too; it keeps their bulky scratch off the small data
+  volume. To re-check one
   frontend file, use `scripts/wt-npm.sh run -s test:lib:file -- <path>` (or
   `test:hooks:file` for hook tests) rather than the whole suite. That
   scratch lives on the container's own disk, which Railway's Free and Trial

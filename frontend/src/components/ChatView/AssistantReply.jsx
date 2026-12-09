@@ -27,6 +27,7 @@ function AssistantReply({
   isLastMsg = true,
   footer = null,
   copy,
+  copyPending = false,
   metaVisible = false,
   onRevealMeta,
   onFooterIntent,
@@ -109,6 +110,7 @@ function AssistantReply({
     // row's own time is when it began).
     timestamp={settled ? (endedAt ?? presentationRows[0].message.ts) : null}
     timeIsStart={endedAt == null}
+    copyPending={settled && copyPending}
     copy={settled && copy ? readCopy : undefined}
     // Branching continues from the whole settled reply: its last row, named
     // by the id the server stored it under.

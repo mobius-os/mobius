@@ -7,6 +7,7 @@ import ProjectActions from './ProjectActions.jsx'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import ProjectInvitations from './ProjectInvitations.jsx'
+import RemoteProject from './RemoteProject.jsx'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
@@ -75,6 +76,8 @@ export default function ProjectsDirectory({
 }) {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState(readSort)
+  // A project shared from another Möbius, open here (RemoteProject).
+  const [remote, setRemote] = useState(null)
   const visible = useMemo(() => sortProjects(projects.filter(project =>
     [project.name, project.template?.name, project.template?.source_app_name].filter(Boolean)
       .join(' ').toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())), sort), [projects, query, sort])
@@ -87,6 +90,12 @@ export default function ProjectsDirectory({
   function clearSearch() {
     setQuery('')
   }
+
+  if (remote) return (
+    <section className="projects-directory" aria-label={remote.project_name}>
+      <RemoteProject invite={remote} onClose={() => setRemote(null)} />
+    </section>
+  )
 
   return (
     <section className="projects-directory" aria-label="Projects">
@@ -120,7 +129,7 @@ export default function ProjectsDirectory({
               <ProjectCreateMenu showLabel templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} className="projects-add-menu" />
             </div>
           </header>
-          <ProjectInvitations />
+          <ProjectInvitations onOpenRemote={setRemote} />
           {status === 'loading' ? (
             <p className="projects-empty" role="status">Loading projects…</p>
           ) : status === 'error' ? (
