@@ -104,10 +104,22 @@ def _clean_path(path: str) -> str:
   return "/" + "/".join(segments) if segments else ""
 
 
-async def _forward(request: Request, invite_id: str, path: str, db: Session) -> Response:
-  remote = remote_for(db, invite_id)
-  # A forwarded call can take up to a minute; hold no database connection.
-  db.close()
+def _accepted_remote(
+  invite_id: str, _: models.Owner = Depends(get_current_owner), db: Session = Depends(get_db),
+) -> Remote:
+  """The forwarded project, looked up in a worker thread.
+
+  FastAPI runs a plain function dependency off the event loop, so a slow read
+  here slows only this request. A forwarded call can take up to a minute, so the
+  connection goes back to the pool before it starts.
+  """
+  try:
+    return remote_for(db, invite_id)
+  finally:
+    db.close()
+
+
+async def _forward(request: Request, remote: Remote, invite_id: str, path: str) -> Response:
   suffix = _clean_path(path)
   body = await request.body()
   if len(body) > MAX_REQUEST_BYTES:
@@ -135,18 +147,16 @@ _METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 
 @router.api_route("/{invite_id}", methods=_METHODS, dependencies=[Depends(reject_cross_site)])
 async def forward_project(
-  invite_id: str, request: Request,
-  _: models.Owner = Depends(get_current_owner), db: Session = Depends(get_db),
+  invite_id: str, request: Request, remote: Remote = Depends(_accepted_remote),
 ):
-  return await _forward(request, invite_id, "", db)
+  return await _forward(request, remote, invite_id, "")
 
 
 @router.api_route("/{invite_id}/{path:path}", methods=_METHODS, dependencies=[Depends(reject_cross_site)])
 async def forward_project_route(
-  invite_id: str, path: str, request: Request,
-  _: models.Owner = Depends(get_current_owner), db: Session = Depends(get_db),
+  invite_id: str, path: str, request: Request, remote: Remote = Depends(_accepted_remote),
 ):
-  return await _forward(request, invite_id, path, db)
+  return await _forward(request, remote, invite_id, path)
 
 
 # -- the change stream ------------------------------------------------------------
