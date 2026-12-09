@@ -1,6 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Document, Hamburger, Members, Pulse } from '@openai/apps-sdk-ui/components/Icon'
+import { Members } from '@openai/apps-sdk-ui/components/Icon'
+// Lucide's per-file icons load with the project screen; an SDK icon would join
+// the shared Icon chunk every first paint downloads.
+import Activity from 'lucide-react/dist/esm/icons/activity.mjs'
+import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
+import Menu from 'lucide-react/dist/esm/icons/menu.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
@@ -449,7 +454,7 @@ export default function ProjectWorkspace({
         // An action, never a place: like the Möbius sidebar's, never highlighted.
         canEdit && { id: 'new', label: creatingChat ? 'Creating chat…' : 'New chat', Icon: NewChatNavIcon, disabled: creatingChat, onClick: fromDrawer(() => void createChat()) },
         // Files steps the sidebar into the project's file tree.
-        { id: 'files', label: 'Files', Icon: Document, onClick: () => setFilesIn(true) },
+        { id: 'files', label: 'Files', Icon: FileText, onClick: () => setFilesIn(true) },
       ].filter(Boolean)}
       artifacts={(
         <ProjectArtifactRows
@@ -477,7 +482,7 @@ export default function ProjectWorkspace({
           items: [
             // Sharing and Settings are the owner's: a member sees neither.
             !member && { id: 'share', label: 'Share', Icon: Members, popup: 'dialog', onClick: fromDrawer(() => openSettings('people')) },
-            { id: 'activity', label: 'Activity', Icon: Pulse, end: activeWorkCount || null, onClick: fromDrawer(() => { activityHistory.open(); setActivityOpen(true) }) },
+            { id: 'activity', label: 'Activity', Icon: Activity, end: activeWorkCount || null, onClick: fromDrawer(() => { activityHistory.open(); setActivityOpen(true) }) },
             // General (rename, delete), People and Version control.
             !member && { id: 'settings', label: 'Settings', Icon: SettingsNavIcon, popup: 'dialog', onClick: fromDrawer(() => openSettings('general')) },
           ].filter(Boolean),
@@ -499,7 +504,7 @@ export default function ProjectWorkspace({
       {compact && (
         <div className="project-workspace__bar">
           <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}>
-            <Hamburger width={20} height={20} aria-hidden="true" />
+            <Menu width={20} height={20} aria-hidden="true" />
           </button>
           <div className="project-workspace__identity">
             {renaming && !member ? renameForm

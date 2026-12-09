@@ -1,7 +1,8 @@
 /* The project sidebar's results as ordinary rows under Files: each with its
    icon, name and when it was built; past three, a small Results label with
    See all. */
-import { Cube } from '@openai/apps-sdk-ui/components/Icon'
+// A per-file icon, loaded with the project screen rather than at first paint.
+import Box from 'lucide-react/dist/esm/icons/box.mjs'
 import ArtifactIdentityIcon from './ArtifactIdentityIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
 import { artifactRowStatus } from '../../lib/projectArtifacts.js'
@@ -43,7 +44,7 @@ export default function ProjectArtifactRows({ artifacts, activeId = '', onOpen, 
     return (
       <div className="project-nav__artifacts">
         <button type="button" className={`drawer__item project-nav__row project-nav__row--muted${pageOpen ? ' drawer__item--active' : ''}`} aria-current={pageOpen ? 'page' : undefined} onClick={onOpenAll}>
-          <span className="drawer__item-icon" aria-hidden="true"><Cube width="1em" height="1em" className="navigation-action-icon" /></span>
+          <span className="drawer__item-icon" aria-hidden="true"><Box width="1em" height="1em" className="navigation-action-icon" /></span>
           <span className="drawer__item-text">Results</span>
         </button>
       </div>
