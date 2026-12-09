@@ -43,7 +43,9 @@ async def federation_request(
   url: str,
   *,
   json: Any = None,
+  content: bytes | None = None,
   params: Mapping[str, Any] | None = None,
+  headers: Mapping[str, str] | None = None,
   max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
   response_format: Literal["json", "binary"] = "json",
   timeout_seconds: float = 10.0,
@@ -54,6 +56,8 @@ async def federation_request(
   caller may intentionally make another call, but it must pass through this
   function and validation again.  JSON responses are syntax-, media-type-,
   and top-level-shape checked before they leave the transport boundary.
+  ``headers`` may carry request metadata such as a peer-issued bearer token;
+  they never override the pinned Host.
   """
   if max_response_bytes < 1:
     raise ValueError("max_response_bytes must be positive")
@@ -76,7 +80,9 @@ async def federation_request(
     timeout=timeout_seconds,
     trust_env=False,
   ) as client:
-    request = client.build_request(method, pinned_url, json=json)
+    request = client.build_request(
+      method, pinned_url, json=json, content=content, headers=headers,
+    )
     request.headers["host"] = host_header
     request.extensions["sni_hostname"] = sni_host
     upstream = await client.send(request, stream=True)
