@@ -28,6 +28,10 @@ const updates = readFileSync(
 const updateCss = readFileSync(
   new URL('../../components/SettingsView/PlatformUpdates.css', import.meta.url), 'utf8',
 )
+const walletCss = readFileSync(
+  new URL('../../components/SettingsView/WalletSection.css', import.meta.url),
+  'utf8',
+)
 const requests = readFileSync(
   new URL('../../components/SettingsView/usePlatformUpdates.js', import.meta.url), 'utf8',
 )
@@ -55,8 +59,8 @@ test('version details distinguish served Möbius from its container identity', (
   assert.match(updates, /platformVersionIdentity\(versionPlatform, version\)/)
   assert.match(updates, /containerVersionIdentity\(version\)/)
   assert.match(updates, /contained_upstream_committed_at/)
-  assert.match(updates, /<dt>Code<\/dt>/)
-  assert.match(updates, /<dt>Container<\/dt>/)
+  assert.match(updates, /settings-item__sub[^"]*">Code <span className="platform-updates__version">\{/)
+  assert.match(updates, /settings-item__sub[^"]*">Container <span className="platform-updates__version">\{/)
   assert.match(updates, /mobiusVersion\.primarySha/)
   assert.match(updates, /containerVersion\.sha/)
   assert.doesNotMatch(updates, /Current with upstream|Last checked|upstream_checked_at/)
@@ -86,6 +90,9 @@ function mountUpdates(t) {
   let restarts = 0
   t.mock.timers.enable({ apis: ['setTimeout'] })
   t.mock.method(performance, 'now', () => now)
+  // The view's update repair listens for a page restore on window.
+  const stubbedWindow = !globalThis.window
+  if (stubbedWindow) globalThis.window = new EventTarget()
   const update = {
     platform: {
       state: 'restart_needed', needs_restart: true, available: false,
@@ -95,7 +102,10 @@ function mountUpdates(t) {
     clearError() {}, restart() { restarts++ },
   }
   const view = renderHook(() => PlatformUpdatesView({ update }))
-  t.after(() => view.unmount())
+  t.after(() => {
+    view.unmount()
+    if (stubbedWindow) delete globalThis.window
+  })
   return {
     view,
     restarts: () => restarts,
@@ -181,7 +191,15 @@ test('provider rows keep six-dot background priority without reorder chrome', ()
   assert.match(view, /<GripVertical size=\{18\} strokeWidth=\{2\}/)
   assert.doesNotMatch(view, /settings-agent-group__reorder|>Reorder<|model-trigger__caret/)
   assert.match(view, /background-task priority/)
-  assert.match(css, /\.settings-bg-row\s*\{[^}]*background:\s*var\(--surface\);/s)
+  // A row paints its own opaque fill (the held row lifts off the list while
+  // dragging); it uses the list's one fill: the page colour in dark, the card
+  // surface in light.
+  assert.match(css, /\.settings-bg-row\s*\{[^}]*background:\s*var\(--settings-list-fill, var\(--surface\)\);/s)
+  assert.match(pageCss, /\.settings-list\s*\{[^}]*--settings-list-fill:\s*var\(--surface\);[^}]*background:\s*var\(--settings-list-fill\);/s)
+  assert.match(pageCss, /\[data-theme="dark"\] \.settings-list \{ --settings-list-fill: var\(--bg\); \}/)
+  // Fills painted inside a list use the same one fill, so dark shows no grey band.
+  assert.match(css, /\.settings-bg-row__effort-dot\s*\{[^}]*background:\s*var\(--settings-list-fill, var\(--surface\)\);/s)
+  assert.match(walletCss, /\.wallet-day__title\s*\{[^}]*background:\s*var\(--settings-list-fill, var\(--surface\)\);/s)
   assert.match(css, /\.settings-bg-row__effort-visual\s*\{[^}]*min-width:\s*68px;/s)
   assert.doesNotMatch(view, /dropPosition|settings-bg-row--drop-before|settings-bg-row--drop-after/)
   assert.doesNotMatch(css, /settings-bg-row--drop-before|settings-bg-row--drop-after/)
@@ -276,16 +294,22 @@ test('Settings keeps spacious grouped lists and full model summaries', () => {
   assert.match(providerPage, /<ModelSheet[\s\S]*onEffortChange=\{onEffortChange\}/)
 })
 
-test('compact Updates pairs its status with actions without redundant success copy', () => {
+test('Updates is a grouped list: the update row and the restart row, each with its action', () => {
   assert.match(updates, /platform-updates__heading[\s\S]*role="status"/)
   assert.doesNotMatch(updates, /No action needed\./)
   assert.match(updates, /Confirm restart/)
   assert.match(updates, /className={`settings__btn settings__btn--sm/)
-  // Dedicated restart is vertically centered to the right of both versions.
-  assert.match(updates, /platform-updates__version-row">[\s\S]*<dl className="platform-updates__versions">[\s\S]*<\/dl>[\s\S]*: 'Restart'/)
-  assert.match(updateCss, /\.platform-updates__version-row\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto;[^}]*align-items:\s*center;/s)
-  assert.match(updateCss, /\.platform-updates > \.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
-  assert.doesNotMatch(updateCss, /\.platform-updates > \.platform-updates__actions\s*\{[^}]*flex-direction:\s*column;/s)
+  // The same list and row classes as the other Settings sections, two rows.
+  assert.match(updates, /className="settings-list platform-updates"/)
+  assert.equal((updates.match(/className="settings-item platform-updates__row"/g) || []).length, 2)
+  // Both versions describe the update, not the Restart action.
+  assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code [^\n]+\n\s*<span className="settings-item__sub[^"]*">Container /)
+  assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Briefly pauses active chats<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
+  assert.match(updates, /pressRestart\('dedicated'\)[\s\S]*?<div className="settings-item-panel platform-updates__notes">\s*\{confirmRestart === 'dedicated' && <p[^>]*>Restarting briefly pauses active chats/)
+  // Row notes collapse when there is nothing to say.
+  assert.match(updateCss, /\.platform-updates__notes:empty\s*\{\s*display:\s*none;/)
+  assert.match(updateCss, /\.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
+  assert.doesNotMatch(updateCss, /\.platform-updates__actions\s*\{[^}]*flex-direction:\s*column;/s)
   assert.doesNotMatch(updateCss, /platform-updates__maintenance/)
 })
 
@@ -293,7 +317,9 @@ test('compact Updates pairs its status with actions without redundant success co
 test('Updates offers one repair-or-next-step action and hides raw error dumps', () => {
   // The repair path is folded into the single primary action, not a second
   // button competing with "Review update".
-  assert.match(updates, /platform-updates__actions">\s*\{repairReason \? \([\s\S]*?<UpdateRepairAction[\s\S]*?buttonRef=\{actionRef\}[\s\S]*?\) : \(\s*<button ref=\{actionRef\}/)
+  assert.match(updates, /platform-updates__actions">\s*\{repairReason \? \(\s*<button ref=\{actionRef\}[^>]*onClick=\{repair\.start\}[\s\S]*?\) : \(\s*<button ref=\{actionRef\}/)
+  // Its failure note sits in the row's notes panel, never in the actions.
+  assert.match(updates, /platform-updates__notes">\s*\{repairReason && repair\.failed && <UpdateRepairFailedNote \/>\}/)
   assert.doesNotMatch(updates, /Finish installed update|Review all updates|Check for more/)
   // Raw npm/build/rollback error text is not shown in Settings; it goes to the
   // repair chat instead. Human-facing activation guidance stays visible.
@@ -311,8 +337,8 @@ test('provider actions keep their full labels on one line without a width cap', 
 test('simple Updates keeps versions and dedicated restart visible outside optional details', () => {
   const visible = updates.slice(0, updates.indexOf('{review && ('))
   assert.match(visible, />Updates<\/h2>/)
-  assert.match(visible, /<dt>Code<\/dt>/)
-  assert.match(visible, /<dt>Container<\/dt>/)
+  assert.match(visible, /settings-item__sub[^"]*">Code <span className="platform-updates__version">\{/)
+  assert.match(visible, /settings-item__sub[^"]*">Container <span className="platform-updates__version">\{/)
   assert.match(visible, /pressRestart\('dedicated'\)/)
 })
 
@@ -344,4 +370,13 @@ test('every Settings layout scrolls its last rows clear of the device bottom bar
 
 test('AI providers shows the Möbius logo through the shared colour mark, not a Settings-only override', () => {
   assert.doesNotMatch(css, /\.csp__mobius-logo/)
+})
+
+test('the Updates row keeps its status readable on a phone: actions wrap and stack', () => {
+  // The status keeps a readable width beside the actions; two actions or a
+  // long label move under it instead of squeezing it to a few letters.
+  assert.match(updateCss, /\.platform-updates__row \{ flex-wrap: wrap;/)
+  assert.match(updateCss, /\.platform-updates__row > \.settings-item__body \{ flex: 1 1 160px; \}/)
+  assert.match(updateCss, /\.platform-updates__actions \{ flex: 0 1 auto; min-width: 0; flex-wrap: wrap;/)
+  assert.match(updateCss, /@container settings \(max-width: 340px\) \{[\s\S]*?\.platform-updates__row \{ flex-direction: column;/)
 })

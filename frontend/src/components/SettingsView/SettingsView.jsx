@@ -32,6 +32,7 @@ import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
+import SidebarSettings from './SidebarSettings.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
@@ -1273,6 +1274,8 @@ export default function SettingsView({
         <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
+
+        <SidebarSettings />
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat} inertBoundaryRef={settingsBoundaryRef} />
 

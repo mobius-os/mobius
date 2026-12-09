@@ -8,7 +8,7 @@ import { formatUpstreamCommitDate } from '../../lib/platformProvenance.js'
 import usePlatformUpdates from './usePlatformUpdates.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import UpdateReviewModal from './UpdateReviewModal.jsx'
-import UpdateRepairAction from './UpdateRepairAction.jsx'
+import { UpdateRepairFailedNote, useUpdateRepair } from './UpdateRepairAction.jsx'
 import AutomaticUpdatesRow from './AutomaticUpdatesRow.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import './PlatformUpdates.css'
@@ -57,6 +57,9 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
     : !conflict && platformUpdateRepairReason({ platform, rebuild, error: update.error, errorCode: update.errorCode })
+  // The repair's button sits with the row's actions; its failure note sits in
+  // the row's notes panel, where it has the full width to wrap.
+  const repair = useUpdateRepair({ platform, rebuild, error: update.error, errorCode: update.errorCode, enabled: !!repairReason })
 
   useEffect(() => {
     if (!confirmRestart || busy) return
@@ -130,107 +133,122 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
           <h2 id="platform-updates-title" className="settings-group__title">Updates</h2>
         </div>
       </div>
-      <div className="settings-card platform-updates">
-      <div className="platform-updates__heading">
-        <p className="platform-updates__status" role="status">{status}</p>
+      <div className="settings-list platform-updates">
+        <div className="settings-item platform-updates__row">
+          <span className="settings-item__body platform-updates__heading">
+            <span className="settings-item__title settings-item__title--wrap" role="status">{status}</span>
+            <span className="settings-item__sub settings-item__sub--wrap">Code <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel}{mobiusVersion.primarySha && <> · {mobiusVersion.primarySha}</>}</span></span>
+            <span className="settings-item__sub settings-item__sub--wrap">Container <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel}{containerVersion.sha && <> · {containerVersion.sha}</>}</span></span>
+          </span>
+          <span className="settings-item__trail platform-updates__actions">
+            {repairReason ? (
+              <button ref={actionRef} type="button" className="settings__btn settings__btn--sm" disabled={busy || repair.repairActive} onClick={repair.start}>
+                {repair.repairActive ? 'Opening chat…' : 'Ask Möbius'}
+              </button>
+            ) : (
+              <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} onClick={primary.act}>
+                {busy ? (phase === 'checking' ? 'Checking…' : phase === 'restarting' ? 'Restarting…' : phase === 'cancelling' ? 'Cancelling…' : 'Updating…') : primary.label}
+              </button>
+            )}
+            {recoveryRequired && (
+              <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
+                disabled={busy} onClick={update.check}>
+                {phase === 'checking' ? 'Checking recovery status…' : 'Check recovery status'}
+              </button>
+            )}
+            {platform?.unfinished_update?.cancellable && !busy && !recoveryRequired && (
+              <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.cancel}>Cancel update</button>
+            )}
+          </span>
+        </div>
+        <div className="settings-item-panel platform-updates__notes">
+          {repairReason && repair.failed && <UpdateRepairFailedNote />}
+          {newerBehind && !stall && !repairReason && !busy && !recoveryRequired && (
+            <div className="platform-updates__description">
+              <p role="status">A version newer than the update in progress is available.{newerBehind.cancellable
+                ? ' You can finish this one, or cancel it and update straight to the latest instead.'
+                : ' It will be offered once this update finishes.'}</p>
+              {newerBehind.cancellable && (
+                <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={retry}>Cancel and update to latest</button>
+              )}
+            </div>
+          )}
+          {stall && !repairReason && !busy && (
+            <div className="platform-updates__description">
+              <p role="status">{stall.message}</p>
+              {stall.canResume && onOpenChat && (
+                <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.resume}>Resume</button>
+              )}
+              {stall.canRetry && (
+                <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={retry}>Retry</button>
+              )}
+            </div>
+          )}
+          {packageWarning && !review && (
+            <Alert color="warning" variant="soft" title={packageWarning.title} description={packageWarning.message} />
+          )}
+          {repairReason && !review && !update.reconnecting && (
+            <div className="platform-updates__description">
+              <p>{repairReason}</p>
+              {(platform?.activation?.guidance || []).map(line => <p key={line}>{line}</p>)}
+            </div>
+          )}
+          {confirmRestart === 'primary' && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}
+          {!busy && !conflict && !settling && !unfinished && !recoveryRequired && level === 'live' && platform?.image_build_applied === false && (
+            <p className="platform-updates__description">{available && platform.update_contains_image_release
+              ? 'The container is updated, but the code update is still required. Review the update to bring them together while keeping your local changes.'
+              : !platform.served_sha
+                ? 'The running code could not be identified, so it cannot be confirmed against this container.'
+                : 'The running code does not include this container\'s own revision. Check for updates: if none is offered, the container was built outside the official releases (such as a fork or test build) and nothing needs doing.'}</p>
+          )}
+          {settling && !busy && !activeRebuild && !recoveryRequired && (
+            <div className="platform-updates__description">
+              <p>The new container is running this update. Möbius keeps the previous version ready until the replacement is confirmed; other updates wait until then.</p>
+              {rebuild && rebuild.state !== 'succeeded' && (
+                <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.keepSettling}>Keep this version</button>
+              )}
+            </div>
+          )}
+          {!busy && !unavailable && !conflict && !recoveryRequired && restartNeeded && !platform?.unfinished_update && (
+            <p className="platform-updates__description">Your changes are ready. You can add more updates before restarting once.</p>
+          )}
+          {activeRebuild && rebuild.status_unavailable && (
+            <p className="platform-updates__description">Reconnecting to Möbius. The update is still running.</p>
+          )}
+          {rebuildAwaitingHostHelper(rebuild) && !update.reconnecting && (
+            <div className="platform-updates__description">
+              <p role="status">{rebuild.message}</p>
+              <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
+                disabled={phase !== 'idle'} onClick={update.withdrawHostRequest}>
+                {phase === 'cancelling' ? 'Withdrawing…' : 'Withdraw request'}
+              </button>
+            </div>
+          )}
+          {update.reconnecting && (
+            <p className="platform-updates__description" role="status">{update.slow
+              ? 'Taking longer than usual. Still checking; there is no need to restart again.'
+              : 'The page will refresh when Möbius is ready.'}</p>
+          )}
+          {update.checkResult && <p className="platform-updates__description" role="status">{update.checkResult}</p>}
+          {!review && update.notice && <p className="platform-updates__description" role="status">{update.notice}</p>}
+          {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
+        </div>
+        <div className="settings-item platform-updates__row">
+          <span className="settings-item__body">
+            <span className="settings-item__title">Restart</span>
+            <span className="settings-item__sub settings-item__sub--wrap">Briefly pauses active chats</span>
+          </span>
+          <span className="settings-item__trail">
+            <button className="settings__btn settings__btn--outline settings__btn--sm" disabled={busy} onClick={() => pressRestart('dedicated')}>
+              {phase === 'restarting' ? 'Restarting…' : confirmRestart === 'dedicated' ? 'Confirm restart' : 'Restart'}
+            </button>
+          </span>
+        </div>
+        <div className="settings-item-panel platform-updates__notes">
+          {confirmRestart === 'dedicated' && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}
+        </div>
+        {automatic}
       </div>
-      <div className="platform-updates__actions">
-        {repairReason ? (
-          <UpdateRepairAction platform={platform} rebuild={rebuild} error={update.error} errorCode={update.errorCode}
-            disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
-        ) : (
-          <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} onClick={primary.act}>
-            {busy ? (phase === 'checking' ? 'Checking…' : phase === 'restarting' ? 'Restarting…' : phase === 'cancelling' ? 'Cancelling…' : 'Updating…') : primary.label}
-          </button>
-        )}
-        {recoveryRequired && (
-          <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
-            disabled={busy} onClick={update.check}>
-            {phase === 'checking' ? 'Checking recovery status…' : 'Check recovery status'}
-          </button>
-        )}
-        {platform?.unfinished_update?.cancellable && !busy && !recoveryRequired && (
-          <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.cancel}>Cancel update</button>
-        )}
-      </div>
-      {newerBehind && !stall && !repairReason && !busy && !recoveryRequired && (
-        <div className="platform-updates__description">
-          <p role="status">A version newer than the update in progress is available.{newerBehind.cancellable
-            ? ' You can finish this one, or cancel it and update straight to the latest instead.'
-            : ' It will be offered once this update finishes.'}</p>
-          {newerBehind.cancellable && (
-            <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={retry}>Cancel and update to latest</button>
-          )}
-        </div>
-      )}
-      {stall && !repairReason && !busy && (
-        <div className="platform-updates__description">
-          <p role="status">{stall.message}</p>
-          {stall.canResume && onOpenChat && (
-            <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.resume}>Resume</button>
-          )}
-          {stall.canRetry && (
-            <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={retry}>Retry</button>
-          )}
-        </div>
-      )}
-      {packageWarning && !review && (
-        <Alert color="warning" variant="soft" title={packageWarning.title} description={packageWarning.message} />
-      )}
-      {repairReason && !review && !update.reconnecting && (
-        <div className="platform-updates__description">
-          <p>{repairReason}</p>
-          {(platform?.activation?.guidance || []).map(line => <p key={line}>{line}</p>)}
-        </div>
-      )}
-      <div className="platform-updates__version-row">
-        <dl className="platform-updates__versions">
-          <dt>Code</dt><dd>{formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel} {mobiusVersion.primarySha && <code>{mobiusVersion.primarySha}</code>}</dd>
-          <dt>Container</dt><dd>{formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel} {containerVersion.sha && <code>{containerVersion.sha}</code>}</dd>
-        </dl>
-        <button className="settings__btn settings__btn--outline settings__btn--sm" disabled={busy} onClick={() => pressRestart('dedicated')}>
-          {phase === 'restarting' ? 'Restarting…' : confirmRestart === 'dedicated' ? 'Confirm restart' : 'Restart'}
-        </button>
-      </div>
-      {confirmRestart && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}
-      {!busy && !conflict && !settling && !unfinished && !recoveryRequired && level === 'live' && platform?.image_build_applied === false && (
-        <p className="platform-updates__description">{available && platform.update_contains_image_release
-          ? 'The container is updated, but the code update is still required. Review the update to bring them together while keeping your local changes.'
-          : !platform.served_sha
-            ? 'The running code could not be identified, so it cannot be confirmed against this container.'
-            : 'The running code does not include this container\'s own revision. Check for updates: if none is offered, the container was built outside the official releases (such as a fork or test build) and nothing needs doing.'}</p>
-      )}
-      {settling && !busy && !activeRebuild && !recoveryRequired && (
-        <div className="platform-updates__description">
-          <p>The new container is running this update. Möbius keeps the previous version ready until the replacement is confirmed; other updates wait until then.</p>
-          {rebuild && rebuild.state !== 'succeeded' && (
-            <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.keepSettling}>Keep this version</button>
-          )}
-        </div>
-      )}
-      {!busy && !unavailable && !conflict && !recoveryRequired && restartNeeded && !platform?.unfinished_update && (
-        <p className="platform-updates__description">Your changes are ready. You can add more updates before restarting once.</p>
-      )}
-      {activeRebuild && rebuild.status_unavailable && (
-        <p className="platform-updates__description">Reconnecting to Möbius. The update is still running.</p>
-      )}
-      {rebuildAwaitingHostHelper(rebuild) && !update.reconnecting && (
-        <div className="platform-updates__description">
-          <p role="status">{rebuild.message}</p>
-          <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
-            disabled={phase !== 'idle'} onClick={update.withdrawHostRequest}>
-            {phase === 'cancelling' ? 'Withdrawing…' : 'Withdraw request'}
-          </button>
-        </div>
-      )}
-      {update.reconnecting && (
-        <p className="platform-updates__description" role="status">{update.slow
-          ? 'Taking longer than usual. Still checking; there is no need to restart again.'
-          : 'The page will refresh when Möbius is ready.'}</p>
-      )}
-      {update.checkResult && <p className="platform-updates__description" role="status">{update.checkResult}</p>}
-      {!review && update.notice && <p className="platform-updates__description" role="status">{update.notice}</p>}
-      {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
       {review && (
         <UpdateReviewModal intent={review} platform={platform} rebuild={rebuild} onClose={closeReview}
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
@@ -239,8 +257,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
           onResolve={update.resolve} onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} applyNotice={update.notice} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
-      {automatic}
-      </div>
+      {repair.agentPicker}
     </section>
   )
 }
