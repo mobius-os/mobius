@@ -3,6 +3,20 @@
   font-size: 12px;
 }
 
+/* Who else has the file open, in the colour of their cursor. */
+.project-source-editor__peers { display: inline-flex; gap: 4px; min-width: 0; overflow: hidden; }
+.project-source-editor__peers > span {
+  max-width: 120px;
+  overflow: hidden;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: white;
+  background: var(--peer-color);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .project-source-editor__scroll-hint { display: none; }
 
 @container project-finder (max-width: 679px) {

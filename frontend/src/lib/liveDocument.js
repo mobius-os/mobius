@@ -11,9 +11,13 @@
 // file cannot be co-edited, access ended, the connection stays down), `onEnd`
 // hands back the text and what it was typed on, and the caller saves it the
 // ordinary way, which combines it with the file line by line.
+//
+// Presence: this editor's cursor goes to the server as it moves (at the
+// version it has, its own unconfirmed typing taken out), and everyone else's
+// arrives as `peers` (`onPeers`), with positions in this editor's text.
 
 import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from '@codemirror/collab'
-import { ChangeSet, EditorState, Text } from '@codemirror/state'
+import { ChangeSet, EditorState, Text, Transaction } from '@codemirror/state'
 import { exactLines } from './lineBreaks.js'
 import { mergeText } from './textMerge.js'
 
@@ -35,6 +39,8 @@ export const STALL_RECONNECT_MS = 15_000
 // typing to the ordinary save, so the editor never stays on "Typing…".
 export const STALL_HANDOFF_MS = 60_000
 const STALL_CHECK_MS = 5_000
+// A moving cursor is sent at most this often.
+const CURSOR_MS = 120
 
 function textOf(value) { return Text.of(value.split('\n')) }
 
@@ -49,7 +55,7 @@ function textOf(value) { return Text.of(value.split('\n')) }
  */
 export function openLiveDocument({
   url, token, path, host, opened,
-  onUp = () => {}, onPending = () => {}, onEnd = () => {},
+  onUp = () => {}, onPending = () => {}, onEnd = () => {}, onPeers = () => {},
   WebSocketImpl = globalThis.WebSocket,
   setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
   clearTimer = id => globalThis.clearTimeout(id),
@@ -73,6 +79,9 @@ export function openLiveDocument({
   let pendingSince = null
   let lastFreshStart = null
   let stallTimer = null
+  let you = null
+  let lastCursor = null
+  let cursorTimer = null
 
   const state = () => editor.state()
   const currentText = () => state().doc.toString()
@@ -103,6 +112,43 @@ export function openLiveDocument({
   }
   const send = message => { if (open) socket.send(JSON.stringify(message)) }
 
+  // This editor's own typing not yet confirmed, as one change set (or null).
+  const unconfirmedChanges = () => sendableUpdates(state())
+    .reduce((all, update) => (all ? all.compose(update.changes) : update.changes), null)
+  const sendCursor = () => {
+    if (!enabled || !open) return
+    let { anchor, head } = state().selection.main
+    const unconfirmed = unconfirmedChanges()
+    if (unconfirmed) {
+      // At the synced version: without the typing the server has not seen.
+      const back = unconfirmed.invertedDesc
+      anchor = back.mapPos(anchor)
+      head = back.mapPos(head)
+    }
+    const version = getSyncedVersion(state())
+    const key = `${version}:${anchor}:${head}`
+    if (key === lastCursor) return
+    lastCursor = key
+    send({ type: 'cursor', version, anchor, head })
+  }
+  const cursorSoon = () => {
+    if (cursorTimer !== null || finished) return
+    cursorTimer = setTimer(() => { cursorTimer = null; sendCursor() }, CURSOR_MS)
+  }
+  // Everyone else here, with positions carried from the synced version over
+  // this editor's unconfirmed typing. A list from another version keeps its
+  // names only (its positions arrive again with the next move).
+  const showPeers = message => {
+    const current = message.version === getSyncedVersion(state())
+    const unconfirmed = current ? unconfirmedChanges() : null
+    const at = position => (unconfirmed ? unconfirmed.mapPos(position) : position)
+    onPeers(message.peers.filter(peer => peer.id !== you).map(({ id, actor, name, anchor, head }) => (
+      current && Number.isInteger(anchor) && Number.isInteger(head)
+        ? { id, actor, name, anchor: at(anchor), head: at(head) }
+        : { id, actor, name }
+    )))
+  }
+
   // `override`: what to hand back instead of the editor's own state.
   const finish = (reason, override = null) => {
     if (finished) return
@@ -111,6 +157,8 @@ export function openLiveDocument({
     clearTimer(retryTimer)
     if (stallTimer !== null) clearTimer(stallTimer)
     if (flushTimer !== null) clearTimer(flushTimer)
+    if (cursorTimer !== null) clearTimer(cursorTimer)
+    onPeers([])
     const handoff = override ? { reason, pending: true, ...override } : {
       reason,
       pending: pending(),
@@ -168,6 +216,7 @@ export function openLiveDocument({
     }
     enabled = true
     onUp(currentText())
+    cursorSoon()
   }
 
   // Too far behind: start again from the server's text and put unconfirmed typing on top.
@@ -194,8 +243,11 @@ export function openLiveDocument({
       changes: ChangeSet.fromJSON(update.changes),
     }))
     for (const update of updates) mirror = update.changes.apply(mirror)
+    const waiting = sendableUpdates(state()).length
     editor.dispatch(receiveUpdates(state(), updates))
     if (awaiting !== null && getSyncedVersion(state()) >= awaiting) awaiting = null
+    // Own typing confirmed: others now see the cursor after it.
+    if (sendableUpdates(state()).length < waiting) cursorSoon()
   }
 
   const onMessage = event => {
@@ -205,6 +257,8 @@ export function openLiveDocument({
       case 'doc':
         refused = 0
         retryMs = LIVE_RETRY_MIN_MS
+        you = message.you ?? null
+        lastCursor = null
         if (!enabled) join(message.text, message.version, message.line_break)
         else send({ type: 'pull', version: getSyncedVersion(state()) })
         break
@@ -214,6 +268,9 @@ export function openLiveDocument({
       case 'reset':
         if (enabled) reset(message.text, message.version, message.line_break)
         break
+      case 'peers':
+        if (enabled) showPeers(message)
+        return
       case 'push-result':
         inFlight = false
         if (!message.ok && message.refused) {
@@ -287,8 +344,13 @@ export function openLiveDocument({
 
   connect()
   return {
-    // The editor changed (typing): send it and update the pending state.
-    changed() { push(); report() },
+    // The editor changed: send its typing, update the pending state, and
+    // share where its cursor went (not for changes that came from others).
+    changed(update) {
+      push()
+      report()
+      if (update?.transactions.some(tr => !tr.annotation(Transaction.remote) && (tr.selection || tr.docChanged))) cursorSoon()
+    },
     pending,
     // The editor is closing: keep the connection only until its typing is
     // confirmed, then end (handing back anything that never was).

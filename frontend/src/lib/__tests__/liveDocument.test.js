@@ -80,6 +80,7 @@ function manualTimers() {
 // An editor without a view: the same state transitions a browser's would make.
 function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTimers(), events = [], now } = {}) {
   let state = EditorState.create({ doc: opened })
+  const peers = []
   const host = {
     state: () => state,
     dispatch: spec => { state = state.update(spec).state },
@@ -91,14 +92,18 @@ function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTime
     onUp: text => events.push(['up', text]),
     onPending: pending => events.push(['pending', pending]),
     onEnd: handoff => events.push(['end', handoff]),
+    onPeers: list => peers.push(list),
     WebSocketImpl: FakeSocket, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
     ...(now ? { now } : {}),
   })
   return {
-    doc, events, timers,
+    doc, events, timers, peers,
     text: () => state.doc.toString(),
-    // Typing: a local transaction, then the editor's update notice.
-    type(from, insert, to = from) { host.dispatch({ changes: { from, to, insert } }); doc.changed() },
+    // Typing: a local transaction (the caret after it), then the editor's update notice.
+    type(from, insert, to = from) {
+      state = state.update({ changes: { from, to, insert }, selection: { anchor: from + insert.length } }).state
+      doc.changed({ transactions: [{ selection: true, docChanged: true, annotation: () => undefined }] })
+    },
   }
 }
 
@@ -424,4 +429,66 @@ test('a co-editing editor follows the session to exact lines and keeps them', ()
     assert.equal(state.doc.toString(), text)
     resolve()
   }))
+})
+
+// -- presence -------------------------------------------------------------------------
+
+test('the cursor goes out at the synced version, without typing the server has not seen', () => {
+  const { server, FakeSocket } = fakeServer()
+  const sent = []
+  const original = server.handle
+  server.handle = (socket, message) => { sent.push(message); original(socket, message) }
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.timers.runAll()
+  server.flush()
+  assert.deepEqual(sent.filter(m => m.type === 'cursor').at(-1), { type: 'cursor', version: 0, anchor: 0, head: 0 })
+  server.blackhole = true // the next push is not answered yet
+  a.type(0, 'AB') // the caret ends after "AB" in this editor
+  a.timers.pending.filter(entry => entry.ms === 120).forEach(entry => entry.fn())
+  server.flush()
+  // The server has not seen "AB": the caret is where it was typed.
+  assert.deepEqual(sent.filter(m => m.type === 'cursor').at(-1), { type: 'cursor', version: 0, anchor: 0, head: 0 })
+})
+
+test('others appear with their cursors carried over this editor’s unconfirmed typing, itself left out', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  const socket = server.sockets[0]
+  socket.receive({ type: 'doc', version: 0, text: 'one\ntwo\n', you: 7 })
+  server.blackhole = true
+  a.type(0, 'AB')
+  server.flush()
+  socket.receive({ type: 'peers', version: 0, peers: [
+    { id: 7, actor: 'owner', name: 'Me' },
+    { id: 9, actor: 'member:1', name: 'Mo', anchor: 4, head: 7 },
+  ] })
+  assert.deepEqual(a.peers.at(-1), [{ id: 9, actor: 'member:1', name: 'Mo', anchor: 6, head: 9 }])
+})
+
+test('a list from another version keeps names but not positions', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  server.sockets[0].receive({ type: 'peers', version: 5, peers: [{ id: 9, actor: 'member:1', name: 'Mo', anchor: 1, head: 1 }] })
+  assert.deepEqual(a.peers.at(-1), [{ id: 9, actor: 'member:1', name: 'Mo' }])
+})
+
+test('changes from others do not send this editor’s cursor again', () => {
+  const { server, FakeSocket } = fakeServer()
+  const sent = []
+  const original = server.handle
+  server.handle = (socket, message) => { if (socket === server.sockets[0]) sent.push(message); original(socket, message) }
+  const a = editor(server, FakeSocket)
+  const b = editor(server, FakeSocket)
+  server.flush()
+  a.timers.runAll()
+  server.flush()
+  const before = sent.filter(m => m.type === 'cursor').length
+  b.type(8, 'B')
+  server.flush()
+  a.timers.runAll()
+  server.flush()
+  assert.equal(sent.filter(m => m.type === 'cursor').length, before)
 })

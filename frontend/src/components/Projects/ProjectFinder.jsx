@@ -20,6 +20,7 @@ import ProjectFileTree, { CODE_EXTS, entryIcon, extensionOf } from './ProjectFil
 import { api, getToken, jsonOrThrow, projectDocumentUrl } from '../../api/client.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { saveTypedText, textRevision } from '../../lib/projectTextSave.js'
+import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
 import { refreshSourceViews } from '../../lib/projectArtifacts.js'
@@ -378,6 +379,8 @@ export default function ProjectFinder({
   const liveUpRef = useRef(null)
   const liveOffRef = useRef(new Set())
   const [livePending, setLivePending] = useState(false)
+  // Who else has the shown file open (each person once).
+  const [peers, setPeers] = useState([])
   const editorChanged = useCallback(text => {
     setContent(text)
     if (liveUpRef.current && liveUpRef.current === liveFileRef.current?.selected) setBaseline(text)
@@ -413,9 +416,14 @@ export default function ProjectFinder({
           setContent(text); setBaseline(text); setRemoteChange(null)
         },
         onPending: pending => { if (liveUpRef.current === selected) setLivePending(pending) },
+        onPeers: list => {
+          if (liveFileRef.current?.selected !== selected) return
+          setPeers([...new Map(list.map(peer => [peer.actor, peer])).values()])
+        },
         onDetach: () => {
           if (liveUpRef.current === selected) liveUpRef.current = null
           setLivePending(false)
+          setPeers([])
         },
         onEnd: handoff => { void liveEnded(selected, handoff) },
       }
@@ -1284,6 +1292,13 @@ export default function ProjectFinder({
                   )}
                   {fileKind === 'text' && editing && (
                     <>
+                      {peers.length > 0 && (
+                        <span className="project-source-editor__peers" aria-label={`Also here: ${peers.map(peer => peer.name).join(', ')}`}>
+                          {peers.map(peer => (
+                            <span key={peer.actor} title={peer.name} style={{ '--peer-color': peerColor(peer.actor) }}>{peer.name}</span>
+                          ))}
+                        </span>
+                      )}
                       <span className="project-source-editor__state" role="status">{busy ? 'Saving…' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
                       <button type="button" disabled={busy} onClick={() => void saveFile({ finish: true })}>Done</button>
                     </>

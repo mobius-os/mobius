@@ -17,6 +17,7 @@ import {
 import { tags as t } from '@lezer/highlight'
 import { lineEdits } from '../../lib/textMerge.js'
 import { exactLines, lineBreakOf, toEditorText, toFileText } from '../../lib/lineBreaks.js'
+import { peerCursors, showPeers } from './peerCursors.js'
 
 const syntax = HighlightStyle.define([
   { tag: [t.keyword, t.operatorKeyword, t.modifier, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.bool, t.null, t.self], color: 'var(--syn-keyword)' },
@@ -119,6 +120,7 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
       if (update.transactions.length) onUpdate?.(update)
     }),
     live.of([]),
+    peerCursors,
   ]
   const stateFor = (text, more = {}) => EditorState.create({ doc: toEditorText(text, style), extensions: [...extensions, separator()], ...more })
   const view = new EditorView({ parent, state: stateFor(doc) })
@@ -163,6 +165,7 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
       state: () => view.state,
       dispatch: spec => view.dispatch(spec),
       enable: extension => view.dispatch({ effects: live.reconfigure(extension) }),
+      showPeers: peers => showPeers(view, peers),
       // The session's style: true when the editor must start again from
       // the session's text (it splits lines differently).
       lineBreakChanges(next) {
