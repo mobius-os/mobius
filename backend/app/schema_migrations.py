@@ -7954,6 +7954,23 @@ def _retire_transcript_mirror(eng) -> None:
     raw_connection.close()
 
 
+def _add_received_invite_remote_project(eng) -> None:
+  """A received invitation says whether its project is opened from the
+  inviting Möbius with nothing copied. Older rows: false."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "received_project_invites" not in set(inspector.get_table_names()):
+    return
+  have = {c["name"] for c in inspector.get_columns("received_project_invites")}
+  if "remote_project" not in have:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE received_project_invites "
+        "ADD COLUMN remote_project BOOLEAN NOT NULL DEFAULT 0"
+      ))
+
+
 def _add_text_sessions(eng) -> None:
   """Co-editing sessions keep their accepted typing and where they last wrote
   the file, so a restart loses nothing (``text_sessions``)."""
@@ -8128,6 +8145,7 @@ _SCHEMA_MIGRATIONS = (
   ("0122_embed_delegation_lineage", _add_embed_delegation_lineage),
   ("0123_app_chat_list_covering_index", _add_app_chat_list_covering_index),
   ("0123_retire_transcript_mirror", _retire_transcript_mirror),
+  ("0124_received_invite_remote_project", _add_received_invite_remote_project),
   ("0128_text_sessions", _add_text_sessions),
 )
 
