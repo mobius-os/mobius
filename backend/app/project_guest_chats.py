@@ -25,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import chat_writer, models, providers
+from app.chat_visibility import coerce_agent_settings
 from app.config import get_settings
 from app.timeutil import now_naive_utc
 
@@ -168,6 +169,25 @@ def create(
   db.flush()
   db.add(models.ProjectGuestChat(chat_id=chat.id, member_id=str(member.id)))
   return chat
+
+
+def on_choice(chat: models.Chat, choice: tuple[str, dict]) -> bool:
+  """Whether ``chat`` already runs on ``choice``'s provider and model."""
+  provider, agent_settings = choice
+  return (
+    (chat.provider or "claude") == provider
+    and coerce_agent_settings(chat.agent_settings_json).get("model") == agent_settings.get("model")
+  )
+
+
+def adopt_choice(chat: models.Chat, choice: tuple[str, dict]) -> None:
+  """Move a chat nobody has written in yet onto ``choice``, as if it had
+  started there: it has no session, so nothing carries over. The caller
+  commits."""
+  provider, agent_settings = choice
+  chat.provider = provider
+  chat.session_id = None
+  chat.agent_settings_json = {**agent_settings, "drawer_hidden": True}
 
 
 def set_shared(db: Session, chat_id: str, shared: bool) -> None:

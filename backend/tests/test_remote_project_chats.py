@@ -259,3 +259,31 @@ def test_a_new_chat_starts_on_the_members_own_model(client, auth, db, peers, joi
     json={"provider": "nonsense", "model": "x"},
   )
   assert refused.status_code == 422
+
+
+def test_a_new_chat_refuses_a_model_a_project_chat_cannot_run(client, auth, db, peers, joined):
+  start = f"/api/remote-projects/{joined['invite']}/guest-chats"
+  # Project chats run confined, which Gemini doesn't support.
+  gemini = client.post(start, headers=auth, json={"provider": "gemini", "model": "gemini-4-neon"})
+  assert gemini.status_code == 422
+  assert "Claude, Codex or Möbius" in gemini.json()["detail"]
+  # A model that belongs to another provider is refused, as the chat picker refuses it.
+  mismatched = client.post(start, headers=auth, json={"provider": "codex", "model": "claude-opus-5-5"})
+  assert mismatched.status_code == 422
+  # Nothing was started on this Möbius's own choice instead.
+  assert db.query(models.ProjectGuestChat).count() == 0
+
+
+def test_an_untouched_chat_follows_the_members_current_model(client, auth, db, peers, joined):
+  start = f"/api/remote-projects/{joined['invite']}/guest-chats"
+  first = client.post(start, headers=auth, json={"provider": "claude", "model": "claude-opus-5-5"})
+  assert first.status_code == 201, first.text
+  again = client.post(start, headers=auth, json={"provider": "codex", "model": "gpt-5.5"})
+  assert again.status_code == 201, again.text
+  # Still one blank chat, now on the member's current choice.
+  assert again.json()["id"] == first.json()["id"]
+  db.expire_all()
+  chat = db.get(models.Chat, again.json()["id"])
+  assert chat.provider == "codex"
+  assert chat.agent_settings_json["model"] == "gpt-5.5"
+  assert chat.agent_settings_json["drawer_hidden"] is True

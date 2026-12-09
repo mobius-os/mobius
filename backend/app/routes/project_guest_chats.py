@@ -68,6 +68,25 @@ def _view(chat: models.Chat, row: models.ProjectGuestChat, author: models.Projec
   }
 
 
+def _own_choice(provider: str, model: str) -> tuple[str, dict]:
+  """A @handle member's own provider and model for a new chat. The chat runs
+  confined in the project's room, which takes Claude, Codex and Möbius models
+  only, so anything else is refused up front, never swapped for this
+  Möbius's choice, which the member's subscription may not cover."""
+  from app.agent_roles import ROOM_PROVIDERS
+  if (
+    provider not in ROOM_PROVIDERS
+    or not model
+    or providers._model_belongs_to_other_provider(model, provider)
+  ):
+    raise HTTPException(
+      422,
+      "Chats in a shared project run on Claude, Codex or Möbius models. "
+      "Choose one in your own model settings, then start the chat again.",
+    )
+  return provider, {"model": model}
+
+
 @router.get("/{project_id}/guest-chats")
 def list_guest_chats(
   project_id: str,
@@ -93,11 +112,14 @@ def start_guest_chat(
     raise HTTPException(403, "A viewer can read shared chats but not start one.")
   choice = None
   if member.handle and body is not None and body.provider and body.model:
-    if body.provider not in providers.PROVIDERS or not body.model.strip():
-      raise HTTPException(422, "Unknown provider or model.")
-    choice = (body.provider, {"model": body.model.strip()})
+    choice = _own_choice(body.provider, body.model.strip())
   for chat, row, author in project_guest_chats.visible_to(db, member):
     if author.id == member.id and not chat.has_messages:
+      # The member may have changed their own model since; the blank chat
+      # follows, so it starts where a new one would.
+      if choice is not None and not project_guest_chats.on_choice(chat, choice):
+        project_guest_chats.adopt_choice(chat, choice)
+        db.commit()
       return _view(chat, row, author, member)
   chat = project_guest_chats.create(db, project, member, choice=choice)
   db.commit()
