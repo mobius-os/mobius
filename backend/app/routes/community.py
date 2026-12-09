@@ -12,7 +12,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -498,6 +498,49 @@ async def list_community_apps(
       "sort": None if sort == "updated" else sort,
     },
   )
+
+
+# The registry's own entry id shape (mobius.you store_catalog.ENTRY_ID); checked
+# here only so the id cannot leave the catalogue path.
+_CATALOG_ENTRY_ID = re.compile(r"^(?:community:)?[A-Za-z0-9][A-Za-z0-9_:.-]{0,199}$")
+_CATALOG_QUERY_MAX_CHARS = 2048
+
+
+async def _catalog_response(path: str, query: str = "") -> JSONResponse:
+  try:
+    payload, status, _headers = await community_broker.read_catalog(path, query)
+  except CommunityBrokerError as exc:
+    raise _broker_error(exc) from exc
+  # Public data, but answered on an owner-authenticated route: only this
+  # browser may keep it, for as long as the registry's own shared cache does.
+  return JSONResponse(payload, status_code=status, headers={"Cache-Control": "private, max-age=60"})
+
+
+@router.get("/catalog/search")
+async def search_store_catalog(
+  request: Request,
+  _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
+) -> JSONResponse:
+  """Search the Store catalogue (official and community apps) on the registry.
+
+  The query string passes through as it is: the registry owns the search
+  options and validates them, so adding one needs no Möbius release.
+  """
+  query = request.url.query
+  if len(query) > _CATALOG_QUERY_MAX_CHARS:
+    raise HTTPException(414, "The search is too long.")
+  return await _catalog_response("search", query)
+
+
+@router.get("/catalog/apps/{entry_id:path}")
+async def get_store_catalog_entry(
+  entry_id: str,
+  _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
+) -> JSONResponse:
+  """One Store catalogue entry in full: listing, permissions and version."""
+  if not _CATALOG_ENTRY_ID.fullmatch(entry_id):
+    raise HTTPException(400, "App id is invalid.")
+  return await _catalog_response(f"apps/{entry_id}")
 
 
 @router.get("/publications", dependencies=[Depends(require_account_owner)])

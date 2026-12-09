@@ -23,6 +23,8 @@ from app.runtime_identity import broker_async_transport, broker_socket_path
 
 
 COMMUNITY_PREFIX = "/v1/community"
+# The registry's public Store catalogue (official and community apps).
+CATALOG_PREFIX = "/api/store/v2/"
 
 
 def community_base_url(environ: Mapping[str, str]) -> str:
@@ -186,26 +188,51 @@ class CommunityBrokerClient:
         503, "The Möbius community service could not be reached.",
       ) from exc
     if response.is_error:
-      error = payload.get("error") if isinstance(payload, dict) else None
-      if isinstance(error, dict):
-        detail = str(error.get("message") or "The community request failed.")
-        code = str(error.get("code") or "community_error")
-        retry_after = error.get("retry_after")
-      else:
-        detail = str(
-          payload.get("detail") or payload.get("error")
-          or "The community request failed."
-        ) if isinstance(payload, dict) else "The community request failed."
-        code = "community_error"
-        retry_after = None
-      try:
-        retry_after = int(retry_after or response_headers.get("retry-after") or 0) or None
-      except (TypeError, ValueError):
-        retry_after = None
-      raise CommunityBrokerError(
-        response.status_code, detail, code, retry_after,
-      )
+      raise _registry_error(response, payload, response_headers)
     return payload, response.status_code, response_headers
+
+  async def read_catalog(self, path: str, query: str = "") -> tuple[Any, int, dict[str, str]]:
+    """GET one public Store catalogue route of the registry this instance follows.
+
+    The catalogue is public and the same for everyone, so this goes straight
+    to the registry without the identity broker and sends nothing about the
+    owner. ``query`` passes through unchanged: the registry validates it, so a
+    new search option needs no platform release.
+    """
+    target = CATALOG_PREFIX + path + (f"?{query}" if query else "")
+    try:
+      async with _client(self.transport, COMMUNITY_BASE_URL) as client:
+        response = await client.get(target, headers={"Accept": "application/json"})
+      payload, response_headers = _decode_response(response)
+    except httpx.HTTPError as exc:
+      raise CommunityBrokerError(
+        503, "The Möbius Store catalogue could not be reached.",
+      ) from exc
+    if response.is_error:
+      raise _registry_error(response, payload, response_headers)
+    return payload, response.status_code, response_headers
+
+
+def _registry_error(
+  response: httpx.Response, payload: Any, response_headers: dict[str, str],
+) -> CommunityBrokerError:
+  error = payload.get("error") if isinstance(payload, dict) else None
+  if isinstance(error, dict):
+    detail = str(error.get("message") or "The community request failed.")
+    code = str(error.get("code") or "community_error")
+    retry_after = error.get("retry_after")
+  else:
+    detail = str(
+      payload.get("detail") or payload.get("error")
+      or "The community request failed."
+    ) if isinstance(payload, dict) else "The community request failed."
+    code = "community_error"
+    retry_after = None
+  try:
+    retry_after = int(retry_after or response_headers.get("retry-after") or 0) or None
+  except (TypeError, ValueError):
+    retry_after = None
+  return CommunityBrokerError(response.status_code, detail, code, retry_after)
 
 
 community_broker = CommunityBrokerClient()

@@ -211,6 +211,7 @@ const CONTROL_TOOLS = new Map([
   ['request_secret', 'AskControl'],
   ['request_key', 'AskControl'],
   ['list_apps', 'AppControl'],
+  ['store_search', 'AppControl'],
   ['apply_app', 'AppControl'],
   ['checkpoint_chat', 'NoteControl'],
   ['screenshot', 'ScreenControl'],
@@ -261,6 +262,7 @@ const CONTROL_CALLS = new Map([
   ['notify_owner', ['Notifying you:', 'Notified you:', 'title']],
   ['open_item', ['Opening it for you', 'Opened it for you']],
   ['list_apps', ['Listing apps', 'Listed apps']],
+  ['store_search', ['Searching the App Store for', 'Searched the App Store for', 'query']],
   ['apply_app', ['Applying app', 'Applied app', 'source_dir']],
   ['screenshot', ['Taking a screenshot of', 'Took a screenshot of', 'route']],
 ])

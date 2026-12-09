@@ -2094,3 +2094,40 @@ def test_a_retired_card_tool_call_names_its_replacement_and_saves_nothing(monkey
   text = result["content"][0]["text"]
   assert "owner_input" in text and f"kind {kind}" in text and "nothing was saved" in text
   assert calls == []
+
+
+def test_store_search_asks_only_for_official_apps_and_marks_installed_ones(monkeypatch):
+  control = _control_module()
+  sent = []
+
+  def call(method, path, payload=None, *, timeout=10):
+    sent.append(path)
+    if path.startswith("/api/community/catalog/search?"):
+      return {
+        "items": [
+          {"id": "habits", "name": "Habits", "tagline": "Build routines.", "category": "health",
+           "install": {"kind": "manifest", "manifest_url": "https://raw.githubusercontent.com/mobius-os/app-habits/main/mobius.json"},
+           "rating": None},
+          {"id": "workout", "name": "Workout", "tagline": "Log every set.", "category": "health",
+           "install": {"kind": "manifest", "manifest_url": "https://raw.githubusercontent.com/mobius-os/app-workout/main/mobius.json"}},
+        ],
+        "corrected": {"workuot": "workout"},
+      }
+    return [{"id": 3, "slug": "habits", "name": "Habits"}]
+
+  monkeypatch.setattr(control, "_agent_api_json", call)
+
+  result = control._call_store_search({"query": "track my workuot", "limit": 50})
+
+  assert sent[0] == "/api/community/catalog/search?q=track+my+workuot&channel=official&limit=10"
+  assert [(row["id"], row["installed"]) for row in result["results"]] == [("habits", True), ("workout", False)]
+  assert result["results"][1]["manifest_url"].endswith("app-workout/main/mobius.json")
+  assert result["corrected"] == {"workuot": "workout"}
+  assert result["scope"] == "official Möbius apps only"
+
+
+def test_store_search_cannot_be_widened_to_community_apps_by_the_agent():
+  control = _control_module()
+  with pytest.raises(ValueError, match="does not take: channel"):
+    control._call_store_search({"query": "slack bot", "channel": "community"})
+  assert "channel" not in control._TOOL_DEFINITIONS[control.STORE_SEARCH_TOOL]["inputSchema"]["properties"]

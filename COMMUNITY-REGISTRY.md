@@ -56,53 +56,32 @@ records above must be safe.
 
 ### Public catalog
 
-`GET /v1/community/catalog`
+`GET /api/store/v2/search` and `GET /api/store/v2/apps/<id>` on the registry
+(mobius.you `services/mobius_launch/store_catalog.py`).
 
-Query fields:
+One read model holds official and community apps alike. An app is official
+only because the official catalogue lists it; a registry listing of the same
+repository adds its ratings and installs to that entry, and a listing from
+another repository that reuses an official manifest id is left out.
 
-- `q`, `category`, `channel`, `publisher`, `sort`
-- opaque `cursor` and bounded `limit`
-- optional `updated_since` for lightweight refresh
+Search query fields: `q`, `channel` (`official` or `community`), `category`
+(comma-separated slugs), `sort` (`relevance`, `rating`, `installs`,
+`trending`, `new`, `updated`), bounded `limit` and an opaque `cursor`.
+Browsing is a search without `q`. The response carries `items` (cards with
+install coordinates, rating, install band and dates), `total`, `facets`
+(counts per category and channel), `sort`, `next_cursor`, and `corrected` when
+a misspelled word was corrected.
 
-Response:
+Both routes are anonymous and cacheable (`Cache-Control: public, max-age=60,
+stale-while-revalidate=300`, ETag). They carry no viewer state. Install counts
+stay private: cards carry the band, and the installs and trending sorts keep
+the registry's public minimums.
 
-```json
-{
-  "items": [
-    {
-      "id": "app_...",
-      "slug": "example",
-      "name": "Example",
-      "summary": "...",
-      "channel": "community",
-      "categories": ["Productivity"],
-      "publisher": {"id": "pub_...", "name": "...", "verified": false},
-      "rating": {"average": 4.7, "count": 41},
-      "installs": 1200,
-      "latest_revision": {
-        "id": "rev_...",
-        "version": "1.4.0",
-        "source_commit": "...",
-        "manifest_url": "...",
-        "artifact": {
-          "media_type": "application/vnd.mobius.app.module.v1",
-          "sha256": "...",
-          "bytes": 184221,
-          "runtime_abi": "mobius-module-v1",
-          "download_url": "..."
-        }
-      }
-    }
-  ],
-  "next_cursor": "...",
-  "catalog_revision": "cat_..."
-}
-```
-
-This response is anonymous and cacheable at the CDN. Use an ETag derived from
-`catalog_revision`, short freshness, and `stale-while-revalidate`. Search and
-filter parameters are part of the cache key. Do not mix user rating or install
-eligibility into it.
+A Möbius instance reaches them through `/api/community/catalog/search` and
+`/api/community/catalog/apps/<id>`. These pass the query through unchanged to
+the registry the instance follows, so a new search option needs no platform
+release. The agents' `store_search` tool uses the same route and always asks
+for `channel=official`.
 
 ### Identity overlay
 

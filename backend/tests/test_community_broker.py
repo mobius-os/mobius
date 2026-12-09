@@ -234,3 +234,37 @@ def test_public_store_reads_follow_the_launcher_the_instance_links_with():
     "MOBIUS_IDENTITY_ISSUER": staging,
     "MOBIUS_COMMUNITY_REGISTRY_URL": "https://registry.example",
   }) == "https://registry.example"
+
+
+@pytest.mark.asyncio
+async def test_catalogue_reads_go_straight_to_the_registry_with_the_query_unchanged():
+  seen = []
+
+  async def handler(request: httpx.Request) -> httpx.Response:
+    seen.append((str(request.url), dict(request.headers)))
+    return httpx.Response(200, json={"items": [{"id": "habits"}], "total": 1})
+
+  client = CommunityBrokerClient(transport=httpx.MockTransport(handler))
+  payload, status, _headers = await client.read_catalog(
+    "search", "q=habit+tracker&channel=official&future_option=1",
+  )
+
+  assert (status, payload["total"]) == (200, 1)
+  # The query passes through as the client sent it, options the platform does
+  # not know included, and nothing about the owner travels with it.
+  assert [url for url, _ in seen] == [
+    "https://www.mobius.you/api/store/v2/search?q=habit+tracker&channel=official&future_option=1",
+  ]
+  assert "authorization" not in seen[0][1]
+  assert "x-mobius-request-id" not in seen[0][1]
+
+
+@pytest.mark.asyncio
+async def test_a_catalogue_refusal_keeps_the_registrys_reason():
+  async def handler(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(400, json={"error": {"code": "invalid_request", "message": "Sort must be one of …"}})
+
+  client = CommunityBrokerClient(transport=httpx.MockTransport(handler))
+  with pytest.raises(CommunityBrokerError) as refused:
+    await client.read_catalog("search", "sort=popular")
+  assert (refused.value.status_code, refused.value.code) == (400, "invalid_request")

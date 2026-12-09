@@ -1462,3 +1462,41 @@ def test_existing_github_revisions_must_use_the_root_manifest():
     community.ExistingGitHubRevisionIn(
       **body, manifest_path="apps/pocket-list/mobius.json",
     )
+
+
+@pytest.mark.asyncio
+async def test_store_catalogue_search_passes_its_query_through(monkeypatch):
+  calls = []
+
+  async def read_catalog(path, query=""):
+    calls.append((path, query))
+    return {"items": [], "total": 0}, 200, {}
+
+  monkeypatch.setattr(community.community_broker, "read_catalog", read_catalog)
+  request = SimpleNamespace(url=SimpleNamespace(query="q=notes&sort=rating&new_option=x"))
+
+  response = await community.search_store_catalog(request, None)
+
+  assert calls == [("search", "q=notes&sort=rating&new_option=x")]
+  assert response.status_code == 200
+  assert response.headers["cache-control"] == "private, max-age=60"
+
+
+@pytest.mark.asyncio
+async def test_store_catalogue_entry_ids_cannot_leave_the_catalogue_path(monkeypatch):
+  async def read_catalog(path, query=""):
+    raise AssertionError("nothing should be read")
+
+  monkeypatch.setattr(community.community_broker, "read_catalog", read_catalog)
+  for entry_id in ("../v1/community/publications", "a/b", "", "community:../x/.."):
+    with pytest.raises(HTTPException) as refused:
+      await community.get_store_catalog_entry(entry_id, None)
+    assert refused.value.status_code == 400, entry_id
+
+
+@pytest.mark.asyncio
+async def test_a_long_store_catalogue_search_is_refused(monkeypatch):
+  request = SimpleNamespace(url=SimpleNamespace(query="q=" + "x" * 3000))
+  with pytest.raises(HTTPException) as refused:
+    await community.search_store_catalog(request, None)
+  assert refused.value.status_code == 414
