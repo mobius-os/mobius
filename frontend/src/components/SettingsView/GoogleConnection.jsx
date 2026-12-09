@@ -3,13 +3,18 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, ChevronDown, Copy } from '@openai/apps-sdk-ui/components/Icon'
 import {
+  APPROVAL_RULES_KEY,
   GOOGLE_ACCOUNT_CONNECTIONS_URL,
   GOOGLE_STATUS_KEY,
   anyConnected,
+  appRules,
   connectGoogle,
   disconnectGoogle,
+  fetchApprovalRules,
   fetchGoogleConnection,
+  setApprovalRules,
   signInCompleted,
+  toolLabel,
 } from '../../lib/googleConnection.js'
 
 // Google's brand mark; the icon set has no honest equivalent.
@@ -101,6 +106,93 @@ function SetupForm({ status, busy, message, onSubmit, onOpenKey }) {
         </SetupStep>
       </ol>
     </form>
+  )
+}
+
+// One app's automatic approvals: a row that opens its per-action checklist,
+// with "Allow all" beside it so the whole app can be switched without opening.
+function AppApprovals({ app, saving, onChange }) {
+  const [open, setOpen] = useState(false)
+  const allRef = useRef(null)
+  const rules = appRules(app)
+  const allowed = rules.filter(rule => rule.enabled).length
+  const every = allowed === rules.length
+  const some = allowed > 0 && !every
+  useEffect(() => { if (allRef.current) allRef.current.indeterminate = some }, [some])
+  const bodyId = `settings-google-approvals-${app.id}`
+  const allId = `${app.id}:all`
+  const summary = !allowed ? 'Always asks' : every ? `All ${rules.length} allowed` : `${allowed} of ${rules.length} allowed`
+
+  return (
+    <div className="settings-google__approval-app">
+      <div className="settings-google__approval-head">
+        <button type="button" className="settings-google__approval-toggle" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen(value => !value)}>
+          <span className="settings-google__approval-name">
+            <span className="settings-item__title">{app.name}</span>
+            <span className="settings-item__sub">{summary}</span>
+          </span>
+          <ChevronDown className="settings-item__chevron" width={18} height={18} aria-hidden="true" />
+        </button>
+        <label className="settings-github__check">
+          <input ref={allRef} type="checkbox" checked={every} disabled={!!saving} onChange={event => void onChange(app, rules, event.target.checked, allId)} />
+          Allow all{saving === allId ? '…' : ''}
+        </label>
+      </div>
+      {open ? (
+        <div className="settings-google__approval-body" id={bodyId}>
+          {app.services.map(service => (
+            <div className="settings-google__approval-service" key={service.service}>
+              <span className="settings-item__sub">{service.name}</span>
+              <div className="settings-google__approval-tools">
+                {service.tools.map(({ tool, enabled }) => {
+                  const id = `${app.id}:${service.service}:${tool}`
+                  return (
+                    <label className="settings-github__check" key={tool}>
+                      <input type="checkbox" checked={enabled} disabled={!!saving} onChange={event => void onChange(app, [{ service: service.service, tool }], event.target.checked, id)} />
+                      {toolLabel(tool)}{saving === id ? '…' : ''}
+                    </label>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+// Automatic approval: for an app's own chats (a Slack bridge, say), Möbius
+// answers Google's "needs your OK" with Allow once for the ticked tools, and
+// the chat still shows the answered card. Only the owner's own click changes one.
+function AutoApprovals({ active }) {
+  const queryClient = useQueryClient()
+  const query = useQuery({ queryKey: APPROVAL_RULES_KEY, queryFn: fetchApprovalRules, enabled: active, staleTime: 10_000 })
+  const [saving, setSaving] = useState('')
+  const [message, setMessage] = useState('')
+  const apps = query.data || []
+  if (!query.isError && !apps.length) return null
+
+  const change = async (app, rules, enabled, id) => {
+    setSaving(id)
+    setMessage('')
+    try {
+      queryClient.setQueryData(APPROVAL_RULES_KEY, await setApprovalRules({ appId: app.id, rules, enabled }))
+    } catch (error) {
+      setMessage(error.message)
+    } finally {
+      setSaving('')
+    }
+  }
+
+  return (
+    <div className="settings-google__approvals">
+      <h3 className="settings-google__step-title">Automatic approval</h3>
+      <p className="settings-google__step-text">Google asks for your OK before some actions. For the ones ticked here, Möbius allows them for that app without asking you, and its chat still shows what went through. Anyone who can use the app can then send mail or change meetings as you.</p>
+      {query.isError ? <p className="settings-message settings-message--error" role="status">{query.error?.message || 'Could not load automatic approvals.'}</p> : null}
+      {apps.map(app => <AppApprovals key={app.id} app={app} saving={saving} onChange={change} />)}
+      {message ? <p className="settings-message settings-message--error" role="status">{message}</p> : null}
+    </div>
   )
 }
 
@@ -282,6 +374,7 @@ export default function GoogleConnection({ active = true, expanded, onToggle, on
           ) : null}
         </dl>
         <LockedNotice status={status} onOpenKey={onOpenKey} />
+        {connected ? <AutoApprovals active={active} /> : null}
         <div className="settings-actions">
           {signInAction ? (
             <button type="button" className={`settings__btn settings__btn--sm${missing.length ? '' : ' settings__btn--outline'}`} disabled={busy} onClick={() => signIn({ clientId: status.clientId, clientSecret: '' })}>{busy ? 'Opening Google…' : signInAction}</button>

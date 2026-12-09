@@ -2496,6 +2496,30 @@ class GeneratedFile(Base):
   created_at = Column(DateTime, default=lambda: datetime.now(UTC))
 
 
+class ConnectionAutoApproval(Base):
+  """One owner rule: answer a managed connection's held action for an app's chats.
+
+  Services such as Google's Workspace servers hold some actions (sending mail,
+  changing a meeting) until a person confirms them (``connector_confirmations``).
+  With a rule, a held call of ``tool`` on ``service`` (``google/gmail``) from
+  one of the app's own chats is answered "allow once" without a card, and the
+  chat records an answered card instead (``connection_auto_approvals``). Only
+  the owner's own input sets one. A rule names the app by its permanent
+  ``install_id``, so it never passes to another app that reuses the row id.
+  """
+
+  __tablename__ = "connection_auto_approvals"
+  __table_args__ = (
+    UniqueConstraint("app_install_id", "service", "tool", name="uq_connection_auto_approval"),
+  )
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  app_install_id = Column(String(32), nullable=False, index=True)
+  service = Column(String(128), nullable=False)
+  tool = Column(String(128), nullable=False)
+  created_at = Column(DateTime, nullable=False, default=lambda: now_naive_utc())
+
+
 class Connector(Base):
   """Owner-managed remote MCP endpoint shared by both agent providers."""
 

@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 log = logging.getLogger(__name__)
 
 CONFIRMATION_TIMEOUT_SECONDS = 300
+# Beside the option an owner rule chose (connection_auto_approvals).
+RULE_NOTE = "Chosen by your automatic approval rule in Settings."
 MAX_CONFIRMATION_ROUNDS = 3
 PROTOCOL_VERSION = "2026-07-28"
 CLIENT_META = {
@@ -280,19 +282,90 @@ async def ask_owner(
   service, not Möbius, decides what a cancelled action returns.
   """
   options = sorted(request.options, key=_is_refusal)  # refusals last
-  # The service's preview (say a recipient, subject and the email itself) sits
-  # in the chat's quote box, apart from the question it belongs to.
-  body = f"**{request.question}**" + (f"\n\n{_quoted(request.message)}" if request.message else "")
-  label = await _ask_in_chat(chat_id, {
-    "header": f"{service} needs your OK",
-    "question": body,
-    "options": [{"label": o["label"], "description": _option_note(o, provider)} for o in options],
-  })
+  label = await _ask_in_chat(chat_id, _card(request, options, service, provider))
   chosen = next((o for o in options if o["label"] == label), None)
   log.info("connection confirmation %s for %s", "answered" if chosen else "cancelled", service)
   if chosen is None:
     return {"action": "cancel"}
   return {"action": "accept", "content": {request.field: chosen["value"]}}
+
+
+def _card(request: ConfirmationRequest, options: list[dict], service: str, provider: str, *, rule_choice: dict | None = None) -> dict:
+  # The service's preview (say a recipient, subject and the email itself) sits
+  # in the chat's quote box, apart from the question it belongs to.
+  body = f"**{request.question}**" + (f"\n\n{_quoted(request.message)}" if request.message else "")
+  return {
+    "header": f"{service} needs your OK",
+    "question": body,
+    "options": [{
+      "label": o["label"],
+      "description": RULE_NOTE if o is rule_choice else _option_note(o, provider),
+    } for o in options],
+  }
+
+
+def allow_once_option(request: ConfirmationRequest) -> dict | None:
+  """The service's one-time allow, which an owner rule answers with; None when
+  it offers none (only "always" choices, say), so the owner is still asked."""
+  return next((
+    o for o in request.options
+    if not _is_refusal(o) and "ALWAYS" not in o["value"].upper()
+    and o["value"].upper().startswith(("ALLOW", "ACCEPT", "APPROVE"))
+  ), None)
+
+
+async def answer_by_rule(
+  request: ConfirmationRequest,
+  *,
+  chat_id: str | None,
+  service: str,
+  provider: str,
+  option: dict,
+) -> dict:
+  """Answer a held action with ``option`` under the owner's rule, recording
+  the card in the chat already answered so the owner sees what went through.
+
+  The record never holds the call: when another card already waits in the
+  chat, or the card cannot be saved, the answer stands and only the record
+  is skipped (logged).
+  """
+  log.info("connection confirmation answered by the owner's rule for %s", service)
+  try:
+    await _record_answered(chat_id, _card(
+      request, sorted(request.options, key=_is_refusal), service, provider, rule_choice=option,
+    ), option["label"])
+  except Exception:
+    log.warning("the rule's answer could not be recorded chat_id=%s", chat_id, exc_info=True)
+  return {"action": "accept", "content": {request.field: option["value"]}}
+
+
+async def _record_answered(chat_id: str | None, question: dict, label: str) -> None:
+  """Save ``question`` as an owner-only card already answered with ``label``."""
+  from uuid import uuid4
+
+  from app import questions
+  from app.chat_event_sink import get_active_sink
+  from app.chat_writer import AnswerQuestion, await_ack, get_writer
+  from app.owner_input import publish_owner_input_changed
+
+  sink = get_active_sink(chat_id) if chat_id else None
+  waiting = questions.get(chat_id) if chat_id else None
+  if sink is None or (waiting is not None and not waiting.future.done()):
+    log.info("the rule's answer is not recorded: no turn, or a card already waits chat_id=%s", chat_id)
+    return
+  question_id = str(uuid4())
+  await sink.publish_question({
+    "type": "question",
+    "question_id": question_id,
+    "questions": [{**question, "multiSelect": False, OWNER_ONLY: True}],
+  })
+  answers = {question["question"]: label}
+  await await_ack(get_writer().submit(AnswerQuestion(
+    chat_id=chat_id, run_token=getattr(sink, "run_token", None) or "",
+    question_id=question_id, answers=answers, answer_actor="system",
+  )))
+  sink.publish({"type": "answers_applied", "question_id": question_id, "answers": answers})
+  publish_owner_input_changed(chat_id, None, question_id=None)
 
 
 async def ask_owner_to_grant(

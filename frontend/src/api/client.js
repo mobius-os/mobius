@@ -1714,6 +1714,11 @@ export const api = {
     signInClosed: (id, options = {}) => apiFetch(`/connector-confirmations/sign-in/${encodeURIComponent(id)}/closed`, {
       ...options, method: 'POST',
     }),
+    // The owner's rules that answer an app's held actions without a card.
+    rules: (options = {}) => apiFetch('/connector-confirmations/rules', options),
+    setRules: (change, options = {}) => apiFetch('/connector-confirmations/rules', {
+      ...options, method: 'PUT', body: JSON.stringify(change),
+    }),
   },
   // Settings › Google: Gmail, Calendar and Drive through the owner's personal-mode client.
   googleConnection: {

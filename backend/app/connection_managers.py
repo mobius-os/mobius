@@ -43,6 +43,7 @@ class Service(Protocol):
   key: str   # stable within its manager, e.g. "calendar"
   url: str   # the MCP server
   name: str  # e.g. "Gmail"
+  holds: tuple[str, ...]  # tools the service holds for the owner's OK
 
   def allows_tool(self, tool: str, granted_scopes) -> bool: ...
   def permission_for(self, tool: str) -> Permission | None: ...

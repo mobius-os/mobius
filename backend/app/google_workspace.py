@@ -44,6 +44,9 @@ class Service:
   # tool -> the scopes that allow it, narrowest first; a tool Google adds later
   # and this table does not know yet stays visible, and Google still enforces it.
   tools: dict[str, tuple[str, ...]] = field(default_factory=dict)
+  # Tools Google holds for the owner's OK, which an owner rule may answer
+  # (connection_auto_approvals); Google still decides when it holds one.
+  holds: tuple[str, ...] = ()
 
   @property
   def scopes(self) -> tuple[str, ...]:
@@ -139,13 +142,13 @@ SERVICES = (
     Permission("Read", "gmail.readonly"),
     Permission("Drafts and sending", "gmail.compose"),
     Permission("Full access", "gmail.modify"),
-  ), _GMAIL_TOOLS),
+  ), _GMAIL_TOOLS, ("send_message", "reply", "forward")),
   Service("calendar", "Google Calendar", "https://calendarmcp.googleapis.com/mcp/v1", (
     Permission("View events", "calendar.events.readonly"),
     Permission("Edit events", "calendar.events"),
     Permission("See your calendars", "calendar.calendarlist.readonly"),
     Permission("See free and busy times", "calendar.events.freebusy"),
-  ), _CALENDAR_TOOLS),
+  ), _CALENDAR_TOOLS, ("create_event", "update_event", "delete_event")),
   Service("drive", "Google Drive", "https://drivemcp.googleapis.com/mcp/v1", (
     Permission("Read", "drive.readonly"),
     Permission("Files used with Möbius", "drive.file"),

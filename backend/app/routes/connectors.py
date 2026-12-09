@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app import access_signal
 from app import connection_managers
+from app import connection_auto_approvals as auto_approvals
 from app import connector_confirmations as confirmations
 from app import connectors as core
 from app import connector_oauth as connector_oauth_mod
@@ -868,6 +869,12 @@ async def _broker_managed_exchange(
     )
 
 
+def _rule_covers(chat_id: str | None, name: str, tool: str) -> bool:
+  """Whether the owner's rule answers this held call (connection_auto_approvals)."""
+  with SessionLocal() as db:
+    return auto_approvals.rule_covers(db, chat_id, name, tool)
+
+
 async def _managed_call(
   request: Request,
   connector_id: int,
@@ -929,12 +936,27 @@ async def _managed_call(
         headers=headers,
       )
     held_request, state = held
-    answer = await confirmations.ask_owner(
-      held_request,
-      chat_id=chat_id,
-      service=snapshot.name or "This connection",
-      provider=manager.connection,
+    rule_option = (
+      confirmations.allow_once_option(held_request)
+      if service is not None and await asyncio.to_thread(
+        _rule_covers, chat_id, auto_approvals.service_name(manager, service), tool,
+      ) else None
     )
+    if rule_option is not None:
+      answer = await confirmations.answer_by_rule(
+        held_request,
+        chat_id=chat_id,
+        service=snapshot.name or "This connection",
+        provider=manager.connection,
+        option=rule_option,
+      )
+    else:
+      answer = await confirmations.ask_owner(
+        held_request,
+        chat_id=chat_id,
+        service=snapshot.name or "This connection",
+        provider=manager.connection,
+      )
     waited = True
     # The owner may have disconnected while deciding, and the access token may
     # have aged past its refresh margin: recheck both before replaying.
