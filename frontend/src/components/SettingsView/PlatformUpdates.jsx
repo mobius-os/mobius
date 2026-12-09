@@ -9,7 +9,7 @@ import usePlatformUpdates from './usePlatformUpdates.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import UpdateReviewModal from './UpdateReviewModal.jsx'
 import UpdateRepairAction from './UpdateRepairAction.jsx'
-import AutomaticUpdatesRow from './AutomaticUpdatesRow.jsx'
+import AutomaticUpdatesRows from './AutomaticUpdatesRows.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import './PlatformUpdates.css'
 
@@ -18,7 +18,7 @@ const RESTART_CONFIRM_MIN_MS = 500
 export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
-  const automatic = <AutomaticUpdatesRow active={active} />
+  const automatic = <AutomaticUpdatesRows active={active} />
   return <><PlatformUpdatesView update={update} onOpenChat={onOpenChat} inertBoundaryRef={inertBoundaryRef} automatic={automatic} />{agentPicker}</>
 }
 
@@ -135,6 +135,9 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
         <p className="platform-updates__status" role="status">{status}</p>
       </div>
       <div className="platform-updates__actions">
+        <button className="settings__btn settings__btn--outline settings__btn--sm" disabled={busy} onClick={() => pressRestart('dedicated')}>
+          {phase === 'restarting' ? 'Restarting…' : confirmRestart === 'dedicated' ? 'Confirm restart' : 'Restart'}
+        </button>
         {repairReason ? (
           <UpdateRepairAction platform={platform} rebuild={rebuild} error={update.error} errorCode={update.errorCode}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
@@ -188,9 +191,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
           <dt>Code</dt><dd>{formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel} {mobiusVersion.primarySha && <code>{mobiusVersion.primarySha}</code>}</dd>
           <dt>Container</dt><dd>{formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel} {containerVersion.sha && <code>{containerVersion.sha}</code>}</dd>
         </dl>
-        <button className="settings__btn settings__btn--outline settings__btn--sm" disabled={busy} onClick={() => pressRestart('dedicated')}>
-          {phase === 'restarting' ? 'Restarting…' : confirmRestart === 'dedicated' ? 'Confirm restart' : 'Restart'}
-        </button>
+        {automatic}
       </div>
       {confirmRestart && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}
       {!busy && !conflict && !settling && !unfinished && !recoveryRequired && level === 'live' && platform?.image_build_applied === false && (
@@ -238,7 +239,6 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
           onResolve={update.resolve} onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
-      {automatic}
       </div>
     </section>
   )

@@ -16,7 +16,7 @@ BERLIN = "Europe/Berlin"
 
 
 def _weekly(**fields) -> AutoUpdateSchedule:
-  return AutoUpdateSchedule(**{"enabled": True, "frequency": "weekly", "weekdays": [6],
+  return AutoUpdateSchedule(**{"enabled": True, "frequency": "weekly", "weekday": 6,
                                "time": "03:00", "timezone": BERLIN, **fields})
 
 
@@ -43,11 +43,11 @@ def test_wall_clock_time_survives_daylight_saving_change():
   assert next_slot(_weekly(), july) == datetime(2026, 7, 5, 1, 0, tzinfo=UTC)
 
 
-def test_monthly_and_several_weekdays():
+def test_monthly_and_a_midweek_day():
   moment = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
   monthly = AutoUpdateSchedule(enabled=True, frequency="monthly", day_of_month=15,
                                time="04:30", timezone="UTC")
-  midweek = _weekly(weekdays=[2, 4])
+  midweek = _weekly(weekday=2)
 
   assert next_slot(monthly, moment) == datetime(2026, 12, 15, 4, 30, tzinfo=UTC)
   assert next_slot(midweek, moment) == datetime(2026, 12, 2, 2, 0, tzinfo=UTC)
@@ -80,7 +80,7 @@ def test_invalid_choices_are_refused():
   with pytest.raises(ValidationError):
     AutoUpdateSchedule(timezone="Mars/Olympus")
   with pytest.raises(ValidationError):
-    AutoUpdateSchedule(weekdays=[7])
+    AutoUpdateSchedule(weekday=7)
   with pytest.raises(ValidationError):
     AutoUpdateSchedule(time="25:00")
   with pytest.raises(ValidationError):
@@ -95,3 +95,10 @@ def test_choices_saved_by_earlier_versions_are_ignored_not_fatal():
 
   assert schedule.enabled is True
   assert not hasattr(schedule, "on_conflict")
+
+
+def test_several_weekdays_saved_by_earlier_versions_read_as_the_first():
+  schedule = AutoUpdateSchedule.model_validate({"enabled": True, "frequency": "weekly", "weekdays": [4, 2]})
+
+  assert schedule.weekday == 2
+  assert "weekdays" not in schedule.model_dump()

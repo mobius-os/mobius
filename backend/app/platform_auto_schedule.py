@@ -13,7 +13,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 # A run missed while the server was down still runs if the server returns
@@ -31,26 +31,29 @@ class AutoUpdateSchedule(BaseModel):
   restart waits until no chat is working, and container updates run too.
 
   Earlier versions also saved choices for those three and a chosen agent;
-  they are ignored when read, so a saved schedule stays on."""
+  they are ignored when read, so a saved schedule stays on. They also allowed
+  several weekdays; a saved list now reads as its first day."""
 
   model_config = ConfigDict(extra="ignore")
 
   enabled: bool = False
   frequency: Literal["daily", "weekly", "monthly"] = "weekly"
   # Monday is 0, as in ``date.weekday()``.
-  weekdays: list[int] = Field(default_factory=lambda: [6], min_length=1, max_length=7)
+  weekday: int = Field(default=6, ge=0, le=6)
   # A month without this day (the 31st in April, the 30th in February) runs
   # on its last day, so the update still happens once that month.
   day_of_month: int = Field(default=1, ge=1, le=31)
   time: str = Field(default="03:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
   timezone: str = Field(default="UTC", min_length=1, max_length=64)
 
-  @field_validator("weekdays")
+  @model_validator(mode="before")
   @classmethod
-  def _valid_weekdays(cls, value: list[int]) -> list[int]:
-    if any(day < 0 or day > 6 for day in value):
-      raise ValueError("weekdays are 0 (Monday) to 6 (Sunday)")
-    return sorted(set(value))
+  def _one_weekday(cls, data: object) -> object:
+    if not isinstance(data, dict) or "weekday" in data or "weekdays" not in data:
+      return data
+    days = data["weekdays"]
+    rest = {key: value for key, value in data.items() if key != "weekdays"}
+    return {**rest, "weekday": min(days)} if isinstance(days, list) and days else rest
 
   @field_validator("timezone")
   @classmethod
@@ -67,7 +70,7 @@ def _runs_on(schedule: AutoUpdateSchedule, day: date) -> bool:
     case "daily":
       return True
     case "weekly":
-      return day.weekday() in schedule.weekdays
+      return day.weekday() == schedule.weekday
     case _:
       return day.day == min(schedule.day_of_month, monthrange(day.year, day.month)[1])
 

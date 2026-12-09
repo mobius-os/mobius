@@ -275,9 +275,12 @@ test('compact Updates pairs its status with actions without redundant success co
   assert.doesNotMatch(updates, /No action needed\./)
   assert.match(updates, /Confirm restart/)
   assert.match(updates, /className={`settings__btn settings__btn--sm/)
-  // Dedicated restart is vertically centered to the right of both versions.
-  assert.match(updates, /platform-updates__version-row">[\s\S]*<dl className="platform-updates__versions">[\s\S]*<\/dl>[\s\S]*: 'Restart'/)
-  assert.match(updateCss, /\.platform-updates__version-row\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto;[^}]*align-items:\s*center;/s)
+  // Dedicated restart sits left of the one next action; the version rows keep
+  // a third column for the automatic updates' Schedule button.
+  assert.match(updates, /platform-updates__actions">\s*<button className="settings__btn settings__btn--outline settings__btn--sm"[^\n]*pressRestart\('dedicated'\)[\s\S]*?: 'Restart'\}\s*<\/button>\s*\{repairReason \?/)
+  assert.match(updates, /platform-updates__version-row">\s*<dl className="platform-updates__versions">[\s\S]*<\/dl>\s*\{automatic\}/)
+  assert.match(updateCss, /\.platform-updates__version-row\s*\{[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\) auto;[^}]*align-items:\s*center;/s)
+  assert.match(updateCss, /\.platform-updates__versions\s*\{[^}]*grid-template-columns:\s*subgrid;/s)
   assert.match(updateCss, /\.platform-updates > \.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
   assert.doesNotMatch(updateCss, /\.platform-updates > \.platform-updates__actions\s*\{[^}]*flex-direction:\s*column;/s)
   assert.doesNotMatch(updateCss, /platform-updates__maintenance/)
@@ -287,7 +290,8 @@ test('compact Updates pairs its status with actions without redundant success co
 test('Updates offers one repair-or-next-step action and hides raw error dumps', () => {
   // The repair path is folded into the single primary action, not a second
   // button competing with "Review update".
-  assert.match(updates, /platform-updates__actions">\s*\{repairReason \? \([\s\S]*?<UpdateRepairAction[\s\S]*?buttonRef=\{actionRef\}[\s\S]*?\) : \(\s*<button ref=\{actionRef\}/)
+  // The dedicated Restart comes first; it is not a repair or next step.
+  assert.match(updates, /platform-updates__actions">\s*<button [^\n]*pressRestart\('dedicated'\)[\s\S]*?<\/button>\s*\{repairReason \? \([\s\S]*?<UpdateRepairAction[\s\S]*?buttonRef=\{actionRef\}[\s\S]*?\) : \(\s*<button ref=\{actionRef\}/)
   assert.doesNotMatch(updates, /Finish installed update|Review all updates|Check for more/)
   // Raw npm/build/rollback error text is not shown in Settings; it goes to the
   // repair chat instead. Human-facing activation guidance stays visible.

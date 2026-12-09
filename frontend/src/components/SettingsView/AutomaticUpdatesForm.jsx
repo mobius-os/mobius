@@ -1,18 +1,17 @@
-/** The choices inside the Automatic updates row: when to run. What happens on overlap, restart and container is fixed and only stated. */
+/** The Schedule panel's choices: on or off, how often, and one centred line with the day and time. */
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { ordinal } from '../../lib/dateTimeFormat.js'
-import { DAY_NAMES, deviceTimeZone } from '../../lib/platformAutoUpdate.js'
+import { DAY_NAMES } from '../../lib/platformAutoUpdate.js'
 
-// Fixed for every automatic update, so it is stated rather than chosen.
-const HANDLING = 'An agent fixes overlaps, restarts when no chat is working, container updates run too.'
 const FREQUENCIES = [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]
-// One small control for the one-of-three frequency choice.
-function Segmented({ label, name, value, options, onChange }) {
+
+function Frequency({ schedule, save }) {
   return (
-    <div className="auto-update__segments" role="radiogroup" aria-label={label}>
-      {options.map(([option, text]) => (
+    <div className="auto-update__segments" role="radiogroup" aria-label="How often">
+      {FREQUENCIES.map(([option, text]) => (
         <label key={option}>
-          <input type="radio" name={name} value={option} checked={value === option} onChange={() => onChange(option)} />
+          <input type="radio" name="auto-update-frequency" value={option} checked={schedule.frequency === option}
+            onChange={() => save({ frequency: option })} />
           {text}
         </label>
       ))}
@@ -20,16 +19,13 @@ function Segmented({ label, name, value, options, onChange }) {
   )
 }
 
-function Days({ schedule, save }) {
-  function toggle(day, on) {
-    const days = on ? [...schedule.weekdays, day] : schedule.weekdays.filter(each => each !== day)
-    if (days.length) save({ weekdays: [...new Set(days)].sort() })
-  }
+function Weekday({ schedule, save }) {
   return (
-    <div className="auto-update__days" role="group" aria-label="On these days">
+    <div className="auto-update__days" role="radiogroup" aria-label="Day of the week">
       {DAY_NAMES.map((name, day) => (
         <label key={name} title={name}>
-          <input type="checkbox" aria-label={name} checked={schedule.weekdays.includes(day)} onChange={event => toggle(day, event.target.checked)} />
+          <input type="radio" name="auto-update-weekday" aria-label={name} checked={schedule.weekday === day}
+            onChange={() => save({ weekday: day })} />
           {name.slice(0, 2)}
         </label>
       ))}
@@ -37,38 +33,34 @@ function Days({ schedule, save }) {
   )
 }
 
-// How often spans the panel.
-function Frequency({ schedule, save }) {
+function DayOfMonth({ schedule, save }) {
   return (
-    <div className="auto-update__field">
-      <span className="settings-field__label">How often</span>
-      <Segmented label="How often" name="auto-update-frequency" value={schedule.frequency} options={FREQUENCIES}
-        onChange={frequency => save({ frequency })} />
-    </div>
-  )
-}
-
-// One centred line reads as a sentence: "Every day at 03:00", "On Mo Tu … Su at 03:00", "1st of each month at 03:00".
-// Every frequency is this one line, so switching never resizes the panel.
-function When({ schedule, save }) {
-  const word = text => <span className="auto-update__word">{text}</span>
-  const day = (
-    <select className="settings-input auto-update__day" aria-label="Day of the month" value={schedule.day_of_month}
+    <select className="auto-update__day" aria-label="Day of the month" value={schedule.day_of_month}
       onChange={event => save({ day_of_month: Number(event.target.value) })}>
       {Array.from({ length: 31 }, (_, index) => <option key={index + 1} value={index + 1}>{ordinal(index + 1)}</option>)}
     </select>
   )
+}
+
+// The whole pill opens the system time picker; typing still works where a
+// browser has no picker.
+function openPicker(event) {
+  try { event.currentTarget.showPicker() } catch { /* typing is the fallback */ }
+}
+
+// "at 03:00", "Mo … Su at 03:00", "1st of each month at 03:00": one line for each frequency.
+function When({ schedule, save }) {
+  const word = text => <span className="auto-update__word">{text}</span>
   const lead = {
-    daily: word('Every day at'),
-    weekly: <>{word('On')}<Days schedule={schedule} save={save} />{word('at')}</>,
-    monthly: <>{day}{word('of each month at')}</>,
+    daily: null,
+    weekly: <Weekday schedule={schedule} save={save} />,
+    monthly: <><DayOfMonth schedule={schedule} save={save} />{word('of each month')}</>,
   }[schedule.frequency]
   return (
     <div className="auto-update__when">
-      {lead}
-      <input type="time" className="settings-input auto-update__time" aria-label="Time" value={schedule.time}
+      {lead}{word('at')}
+      <input type="time" className="auto-update__time" aria-label="Time" value={schedule.time} onClick={openPicker}
         onChange={event => event.target.value && save({ time: event.target.value })} />
-      <small>{deviceTimeZone()}</small>
     </div>
   )
 }
@@ -86,7 +78,6 @@ export default function AutomaticUpdatesForm({ view, save }) {
         <legend className="auto-update__hidden">Schedule</legend>
         <Frequency schedule={schedule} save={save} />
         <When schedule={schedule} save={save} />
-        <p className="auto-update__hint">{HANDLING}</p>
       </fieldset>
     </div>
   )

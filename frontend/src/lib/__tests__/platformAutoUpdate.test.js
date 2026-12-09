@@ -1,21 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { lastRunSummary, runTimeLabel, scheduleRule } from '../platformAutoUpdate.js'
+import { lastRunSummary, runDateLabel, runTimeLabel, scheduleRule } from '../platformAutoUpdate.js'
 
-const weekly = { enabled: true, frequency: 'weekly', weekdays: [6], day_of_month: 1, time: '03:00', timezone: 'Europe/Berlin' }
+const weekly = { enabled: true, frequency: 'weekly', weekday: 6, day_of_month: 1, time: '03:00', timezone: 'Europe/Berlin' }
 
 test('schedule rule reads as one plain sentence', () => {
   assert.equal(scheduleRule(weekly), 'Every Sunday at 03:00')
-  assert.equal(scheduleRule({ ...weekly, weekdays: [0, 2, 6] }), 'Every Monday, Wednesday and Sunday at 03:00')
+  assert.equal(scheduleRule({ ...weekly, weekday: 2 }), 'Every Wednesday at 03:00')
   assert.equal(scheduleRule({ ...weekly, frequency: 'daily' }), 'Every day at 03:00')
   assert.equal(scheduleRule({ ...weekly, frequency: 'monthly', day_of_month: 15 }), 'On the 15th of each month at 03:00')
-  assert.equal(scheduleRule({ ...weekly, enabled: false }), 'Off. Möbius updates only when you press Update.')
+  assert.equal(scheduleRule({ ...weekly, enabled: false }), 'Off')
 })
 
 test('run times show in the schedule time zone, not the viewer clock', () => {
   assert.equal(runTimeLabel('2026-12-06T02:00:00+00:00', 'Europe/Berlin'), 'Sun 6 Dec at 03:00')
   assert.equal(runTimeLabel('2026-12-06T02:00:00+00:00', 'UTC'), 'Sun 6 Dec at 02:00')
   assert.equal(runTimeLabel(null, 'UTC'), '')
+  assert.equal(runDateLabel('2026-12-05T23:30:00+00:00', 'Europe/Berlin'), 'Sun 6 Dec')
 })
 
 test('last run shows the server wording with a tone for its dot', () => {
