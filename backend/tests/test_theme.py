@@ -18,6 +18,30 @@ from app.theme import (
 )
 
 
+def _chromium_dump_dom(chromium, page):
+  """The JSON a test page writes into its <body>, read with headless Chromium.
+
+  A cold headless start can take well over 30 s on a loaded CI runner, so
+  allow 90 s and retry once on a timeout: a hung launch is the runner, not
+  the theme. Every assertion stays with the caller.
+  """
+  import json
+  import subprocess
+  command = [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
+             "--disable-dev-shm-usage", "--dump-dom", page.as_uri()]
+  for attempt in range(2):
+    try:
+      result = subprocess.run(command, capture_output=True, text=True,
+                              timeout=90, check=True)
+      break
+    except subprocess.TimeoutExpired:
+      if attempt:
+        raise
+  match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
+  assert match, result.stdout
+  return json.loads(match.group(1))
+
+
 def test_ensure_core_vars_injects_missing():
   """If the theme defines only some variables, missing core
   variables get filled in from DEFAULT_THEME so the shell can't
@@ -1311,7 +1335,6 @@ def test_bom_migration_serves_owner_accent_and_toggle_in_chromium(tmp_path, monk
   import json
   import logging
   import shutil
-  import subprocess
   import types
 
   from app.startup import _migrate_saved_theme
@@ -1365,14 +1388,7 @@ def test_bom_migration_serves_owner_accent_and_toggle_in_chromium(tmp_path, monk
       "paintText:b.color,paintBg:b.backgroundColor,"
       "paintFill,scheme:s.colorScheme})"
       "})</script>", encoding="utf-8")
-    result = subprocess.run(
-      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
-       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
-      capture_output=True, text=True, timeout=30, check=True,
-    )
-    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
-    assert match, result.stdout
-    return json.loads(match.group(1))
+    return _chromium_dump_dom(chromium, page)
 
   dark = computed()
   assert dark["accent"] == "#ff00aa"
@@ -1404,7 +1420,6 @@ def test_rootless_signed_theme_preview_save_reload_restart_and_chromium(tmp_path
   """The disk signature is not a selector prefix or an interior CSS token."""
   import json
   import shutil
-  import subprocess
   import types
 
   from app import theme
@@ -1436,13 +1451,7 @@ def test_rootless_signed_theme_preview_save_reload_restart_and_chromium(tmp_path
       "accent:root.getPropertyValue('--accent').trim(),"
       "badge:badge.color})"
       "})</script>", encoding="utf-8")
-    result = subprocess.run(
-      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
-       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
-      capture_output=True, text=True, timeout=30, check=True)
-    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
-    assert match, result.stdout
-    return json.loads(match.group(1))
+    return _chromium_dump_dom(chromium, page)
 
   data_dir = str(tmp_path)
   dark = computed(theme.load_effective_theme(data_dir).css)
@@ -1562,7 +1571,6 @@ def test_space_before_feff_file_backed_chromium_parity(tmp_path):
   """Browser paint agrees with the untrimmed disk source across a switch."""
   import json
   import shutil
-  import subprocess
 
   from app import theme
 
@@ -1580,13 +1588,7 @@ def test_space_before_feff_file_backed_chromium_parity(tmp_path):
       "document.body.textContent=JSON.stringify({"
       "accent:getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()"
       "})})</script>", encoding="utf-8")
-    result = subprocess.run(
-      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
-       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
-      capture_output=True, text=True, timeout=30, check=True)
-    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
-    assert match, result.stdout
-    return json.loads(match.group(1))["accent"]
+    return _chromium_dump_dom(chromium, page)["accent"]
 
   path = _write_theme(tmp_path, " \ufeff:root {--accent:#ff00aa};\n")
   data_dir = str(tmp_path)
@@ -1619,7 +1621,6 @@ def test_feff_selector_boundary_and_generated_prefix_in_chromium(tmp_path):
   into a file signature. Ordinary selectors and a real BOM remain controls."""
   import json
   import shutil
-  import subprocess
 
   from app import theme
 
@@ -1637,13 +1638,7 @@ def test_feff_selector_boundary_and_generated_prefix_in_chromium(tmp_path):
       "document.body.textContent=JSON.stringify({color:"
       "getComputedStyle(document.querySelector('.badge')).color})"
       "})</script>", encoding="utf-8")
-    result = subprocess.run(
-      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
-       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
-      capture_output=True, text=True, timeout=30, check=True)
-    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
-    assert match, result.stdout
-    return json.loads(match.group(1))["color"]
+    return _chromium_dump_dom(chromium, page)["color"]
 
   path = tmp_path / "shared" / "theme.css"
   path.parent.mkdir()

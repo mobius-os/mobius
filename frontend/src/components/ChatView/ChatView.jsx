@@ -447,7 +447,6 @@ export default function ChatView({
   // True while this chat is filed under Archived; the notice offers Restore.
   archived = false,
   onRestoreArchived,
-  onVoiceListeningChange,
   showPicker = true,
   embedded = false,
   // An embedded chat whose session may not send (someone else's shared
@@ -2528,12 +2527,6 @@ export default function ChatView({
     onTranscript: handleComposerInputChange,
     inputRef,
   })
-  // Report only WHETHER dictation is live (the shell tracks a single boolean,
-  // not which chat) — this ChatView is single-mount, so it is the sole source.
-  useEffect(() => {
-    onVoiceListeningChange?.(listening)
-    return () => { onVoiceListeningChange?.(false) }
-  }, [listening, onVoiceListeningChange])
 
   // Ref mirror of stopVoice (peer of onMessageStartRef /
   // onFirstMessageRef above). useVoiceInput may not memoize its
