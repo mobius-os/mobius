@@ -168,6 +168,49 @@ def test_removing_the_project_stops_the_host_and_its_runs(client, auth, db, monk
   assert client.post(f"/api/agent-relay/{ticket}/v1/messages", json={}).status_code == 403
 
 
+def _commits_on_the_event_loop(send):
+  """Run ``send``; report every commit made while an event loop was running
+  in its thread."""
+  import asyncio
+
+  from sqlalchemy import event
+  from sqlalchemy.orm import Session
+
+  on_loop = []
+
+  def record(_session):
+    try:
+      asyncio.get_running_loop()
+    except RuntimeError:
+      return
+    on_loop.append(True)
+
+  event.listen(Session, "before_commit", record)
+  try:
+    result = send()
+  finally:
+    event.remove(Session, "before_commit", record)
+  return result, on_loop
+
+
+def test_a_model_request_counts_itself_off_the_event_loop(client, db, monkeypatch):
+  # Every model request commits its count; on the loop that commit would stall
+  # every other request and stream while it waits for the database.
+  _relay_reaches_the_provider(monkeypatch)
+  _grant_row, secret = _grant(db)
+  _accepted_invite(db)
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+
+  response, on_loop = _commits_on_the_event_loop(
+    lambda: client.post(f"/api/agent-relay/{ticket}/v1/messages", json={}),
+  )
+
+  assert response.status_code == 200, response.text
+  assert on_loop == []
+  db.expire_all()
+  assert db.get(models.AgentRelayTicket, ticket).requests == 1
+
+
 def test_removing_one_of_two_invitations_to_a_project_keeps_its_relay(client, auth, db):
   _grant(db)
   first = _accepted_invite(db)
@@ -432,6 +475,23 @@ def test_register_with_host_sends_the_secret(db, monkeypatch):
   assert seen["headers"]["Authorization"] == "Bearer tok"
   assert seen["json"]["secret"]
   assert agent_relay.grant_for_secret(db, seen["json"]["secret"]) is not None
+
+
+def test_register_with_host_records_the_secret_off_the_event_loop(db, monkeypatch):
+  import asyncio
+
+  import httpx
+
+  async def accepted(method, url, **_):
+    return httpx.Response(200, json={"ok": True})
+
+  monkeypatch.setattr(agent_relay, "federation_request", accepted)
+  ok, on_loop = _commits_on_the_event_loop(
+    lambda: asyncio.run(agent_relay.register_with_host("peer.example", "proj-1", "tok")),
+  )
+  assert ok is True
+  assert on_loop == []
+  assert db.query(models.AgentRelayGrant).count() == 1
 
 
 def test_register_with_host_keeps_the_old_secret_when_the_host_refuses(db, monkeypatch):

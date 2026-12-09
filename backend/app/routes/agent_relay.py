@@ -18,9 +18,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app import agent_gateway, agent_relay, models
+from app import agent_gateway, agent_relay, models, settled
 from app.config import get_settings
-from app.database import get_db
+from app.database import SessionLocal, get_db
 
 router = APIRouter(prefix="/api/agent-relay", tags=["agent-relay"])
 
@@ -92,25 +92,32 @@ async def _relay(upstream: agent_gateway.Upstream, body: bytes):
   )
 
 
+def _admit(ticket_id: str) -> str | JSONResponse:
+  """The provider a ticket's model request goes to, counting the request, or
+  the refusal to send back.
+
+  Runs in a worker thread with its own session: it commits on every model
+  request, and a commit on the event loop would stall every other request
+  and stream while it waits for the database."""
+  with SessionLocal() as db:
+    row = agent_relay.ticket(db, ticket_id)
+    grant = db.get(models.AgentRelayGrant, row.grant_id) if row is not None else None
+    if grant is None:
+      return _error(403, "This relay ticket is not valid.")
+    if not agent_relay.grant_current(db, grant):
+      # The guest removed the project here or its access ran out.
+      return _error(403, "This Möbius no longer relays for that project.")
+    if not agent_relay.ticket_allows(db, row):
+      return _error(403, "This relay ticket has expired.")
+    return row.provider
+
+
 @router.post("/{ticket_id}/{path:path}")
-async def relay_model_request(
-  ticket_id: str,
-  path: str,
-  request: Request,
-  db: Session = Depends(get_db),
-):
+async def relay_model_request(ticket_id: str, path: str, request: Request):
   """One model request of a guest's run, with the guest's own login added."""
-  row = agent_relay.ticket(db, ticket_id)
-  grant = db.get(models.AgentRelayGrant, row.grant_id) if row is not None else None
-  if grant is None:
-    return _error(403, "This relay ticket is not valid.")
-  if not agent_relay.grant_current(db, grant):
-    # The guest removed the project here or its access ran out.
-    return _error(403, "This Möbius no longer relays for that project.")
-  if not agent_relay.ticket_allows(db, row):
-    return _error(403, "This relay ticket has expired.")
-  provider = row.provider
-  db.close()
+  provider = await settled.run_settled(_admit, ticket_id)
+  if isinstance(provider, JSONResponse):
+    return provider
   raw = await request.body()
   try:
     target = agent_gateway.endpoint_for(provider, path)

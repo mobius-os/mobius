@@ -27,7 +27,7 @@ from fastapi import HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, settled
 from app.database import SessionLocal
 from app.federation_transport import FederationTransportError, federation_request
 from app.timeutil import now_naive_utc
@@ -203,10 +203,16 @@ async def register_with_host(host: str, remote_project_id: str, token: str) -> b
     return False
   if response.status_code != 200:
     return False
+  await settled.run_settled(_record_secret, host, remote_project_id, secret)
+  return True
+
+
+def _record_secret(host: str, remote_project_id: str, secret: str) -> None:
+  """Keep the secret a host accepted, in a worker thread: a commit on the
+  event loop would stall every other request while it waits."""
   with SessionLocal() as db:
     set_grant_secret(db, host, remote_project_id, secret)
     db.commit()
-  return True
 
 
 def _unregistered() -> list[tuple[str, str, str]]:
