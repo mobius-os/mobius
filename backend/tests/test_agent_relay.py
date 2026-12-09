@@ -45,6 +45,50 @@ def _grant(db, secret="s" * 40):
   return grant, secret
 
 
+def _accepted_invite(db, remote_project_id="proj-1", host="peer.example", expires_in=None):
+  from datetime import timedelta
+
+  from app.routes.project_handle_invites import _seal
+  from app.timeutil import now_naive_utc
+
+  now = now_naive_utc()
+  row = models.ReceivedProjectInvite(
+    id=str(uuid.uuid4()), delivery_key=str(uuid.uuid4()), role="editor",
+    from_handle="host", from_host=host,
+    project_name="Shared", status="accepted", remote_project=True,
+    remote_project_id=remote_project_id, access_token_sealed=_seal("tok-" + host),
+    access_expires_at=now + (expires_in or timedelta(days=30)),
+    received_at=now, expires_at=now + timedelta(days=1),
+  )
+  db.add(row)
+  db.commit()
+  return row
+
+
+def _relay_reaches_the_provider(monkeypatch):
+  """Stand in for the provider, so a relay request that passes every check
+  answers 200."""
+  from fastapi.responses import JSONResponse
+
+  from app.routes import agent_relay as relay_routes
+
+  async def provider_upstream(provider, target, query, headers, *, data_dir):
+    return agent_gateway.Upstream("https://provider.example/" + target, {})
+
+  async def relay(upstream, body):
+    return JSONResponse({"relayed": upstream.url})
+
+  monkeypatch.setattr(agent_gateway, "provider_upstream", provider_upstream)
+  monkeypatch.setattr(relay_routes, "_relay", relay)
+
+
+def _ask_ticket(client, secret):
+  return client.post(
+    "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude"},
+    headers={"X-Mobius-Relay": secret},
+  )
+
+
 def test_grant_secret_round_trip(db):
   grant, secret = _grant(db)
   assert agent_relay.grant_for_secret(db, secret).id == grant.id
@@ -89,6 +133,7 @@ def test_expired_ticket_is_refused(db):
 
 def test_ticket_route_needs_the_secret(client, db):
   _row, secret = _grant(db)
+  _accepted_invite(db)
   ok = client.post(
     "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude"},
     headers={"X-Mobius-Relay": secret},
@@ -105,6 +150,55 @@ def test_ticket_route_needs_the_secret(client, db):
 def test_relay_route_refuses_an_unknown_ticket(client):
   response = client.post("/api/agent-relay/not-a-ticket/v1/messages", json={})
   assert response.status_code == 403
+
+
+def test_removing_the_project_stops_the_host_and_its_runs(client, auth, db, monkeypatch):
+  _relay_reaches_the_provider(monkeypatch)
+  _grant_row, secret = _grant(db)
+  invite = _accepted_invite(db)
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+  assert client.post(f"/api/agent-relay/{ticket}/v1/messages", json={}).status_code == 200
+
+  assert client.delete(f"/api/project-invites/{invite.id}", headers=auth).status_code == 204
+  db.expire_all()
+  assert db.query(models.AgentRelayGrant).count() == 0
+  assert db.query(models.AgentRelayTicket).count() == 0
+  # The host's secret no longer asks for tickets, and the run in progress stops.
+  assert _ask_ticket(client, secret).status_code == 403
+  assert client.post(f"/api/agent-relay/{ticket}/v1/messages", json={}).status_code == 403
+
+
+def test_removing_one_of_two_invitations_to_a_project_keeps_its_relay(client, auth, db):
+  _grant(db)
+  first = _accepted_invite(db)
+  _accepted_invite(db)
+  assert client.delete(f"/api/project-invites/{first.id}", headers=auth).status_code == 204
+  db.expire_all()
+  assert db.query(models.AgentRelayGrant).count() == 1
+
+
+def test_expired_access_stops_the_host_and_its_runs(client, db, monkeypatch):
+  from datetime import timedelta
+
+  from app.timeutil import now_naive_utc
+
+  _relay_reaches_the_provider(monkeypatch)
+  _grant_row, secret = _grant(db)
+  invite = _accepted_invite(db)
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+
+  invite.access_expires_at = now_naive_utc() - timedelta(minutes=1)
+  db.commit()
+  assert _ask_ticket(client, secret).status_code == 403
+  refused = client.post(f"/api/agent-relay/{ticket}/v1/messages", json={})
+  assert refused.status_code == 403
+  assert "no longer relays" in refused.json()["error"]["message"]
+
+
+def test_a_grant_without_an_accepted_invitation_is_refused(client, db):
+  _grant_row, secret = _grant(db)
+  _accepted_invite(db, remote_project_id="another-project")
+  assert _ask_ticket(client, secret).status_code == 403
 
 
 # --- the host's Möbius: registration and the gateway ------------------------
@@ -178,6 +272,7 @@ def test_gateway_forwards_a_guest_run_to_the_guest(client, auth, db, monkeypatch
     return "ticket-1"
 
   monkeypatch.setattr(agent_gateway, "_relay_ticket", fake_ticket)
+  _resolve_to(monkeypatch, _PUBLIC_IP)
   key = AgentKey(
     app_id=0, role="edit", tools=frozenset({"ask", "web"}), provider="claude",
     chat=chat.id, run="run-1", project=project["id"],
@@ -187,8 +282,127 @@ def test_gateway_forwards_a_guest_run_to_the_guest(client, auth, db, monkeypatch
   upstream = asyncio.run(
     agent_gateway.upstream(key, "v1/messages", "", {}, data_dir="/tmp")
   )
-  assert upstream.url == "https://guest.example/api/agent-relay/ticket-1/v1/messages"
+  # Sent to the address checked just now, as the guest's host name.
+  assert upstream.url == f"https://{_PUBLIC_IP}/api/agent-relay/ticket-1/v1/messages"
+  assert upstream.host_header == "guest.example"
+  assert upstream.sni_hostname == "guest.example"
   assert "Authorization" not in upstream.headers
+
+
+_PUBLIC_IP = "93.184.216.34"
+
+
+def _resolve_to(monkeypatch, address):
+  import socket
+
+  def getaddrinfo(host, port, *_args, **_kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, 0))]
+
+  monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+
+def _guest_run(client, auth, db, monkeypatch):
+  from app.routes.project_handle_invites import _seal
+
+  project = _project(client, auth)
+  member = _member(db, project["id"])
+  chat = _guest_chat(db, project["id"], member)
+  member.relay_url = "https://guest.example"
+  member.relay_secret_sealed = _seal("s" * 40)
+  db.commit()
+
+  async def fake_ticket(url, secret, key):
+    return "ticket-1"
+
+  monkeypatch.setattr(agent_gateway, "_relay_ticket", fake_ticket)
+  return AgentKey(
+    app_id=0, role="edit", tools=frozenset({"ask"}), provider="claude",
+    chat=chat.id, run="run-1", project=project["id"],
+  )
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "10.0.0.5", "169.254.169.254"])
+def test_a_relay_name_now_pointing_inside_is_refused(client, auth, db, monkeypatch, address):
+  import asyncio
+
+  key = _guest_run(client, auth, db, monkeypatch)
+  # Checked when registered; resolves to an internal address by the time a run asks.
+  _resolve_to(monkeypatch, address)
+  with pytest.raises(agent_gateway.GatewayError) as refused:
+    asyncio.run(agent_gateway.upstream(key, "v1/messages", "", {}, data_dir="/tmp"))
+  assert refused.value.status == 502
+  assert refused.value.message == agent_gateway.RELAY_UNREACHABLE
+
+
+def test_the_relay_request_goes_to_the_pinned_address(client, auth, db, monkeypatch):
+  import asyncio
+
+  import httpx
+
+  from app.routes import agent_gateway as gateway_routes
+
+  key = _guest_run(client, auth, db, monkeypatch)
+  _resolve_to(monkeypatch, _PUBLIC_IP)
+  upstream = asyncio.run(
+    agent_gateway.upstream(key, "v1/messages", "", {"host": "evil.example"}, data_dir="/tmp")
+  )
+
+  real_client = httpx.AsyncClient
+  seen, options = [], []
+
+  def client_factory(**kwargs):
+    options.append(kwargs.copy())
+    return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+  def handler(request):
+    seen.append(request)
+    return httpx.Response(200, json={"ok": True})
+
+  monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+
+  async def send():
+    reply = await gateway_routes._relay(upstream, b"{}", key=key, path="v1/messages", removed=[])
+    async for _ in reply.body_iterator:
+      pass
+    return reply
+
+  reply = asyncio.run(send())
+  assert reply.status_code == 200
+  assert seen[0].url.host == _PUBLIC_IP
+  assert seen[0].headers["host"] == "guest.example"
+  assert seen[0].extensions["sni_hostname"] == "guest.example"
+  assert options[0]["trust_env"] is False
+  assert options[0]["follow_redirects"] is False
+
+
+@pytest.mark.parametrize("failure", ["ConnectError", "ConnectTimeout"])
+def test_an_unreachable_relay_does_not_say_why(client, auth, db, monkeypatch, failure):
+  import asyncio
+  import json
+
+  import httpx
+
+  from app.routes import agent_gateway as gateway_routes
+
+  key = _guest_run(client, auth, db, monkeypatch)
+  _resolve_to(monkeypatch, _PUBLIC_IP)
+  upstream = asyncio.run(
+    agent_gateway.upstream(key, "v1/messages", "", {}, data_dir="/tmp")
+  )
+  real_client = httpx.AsyncClient
+
+  def handler(request):
+    raise getattr(httpx, failure)("nope", request=request)
+
+  monkeypatch.setattr(
+    httpx, "AsyncClient",
+    lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+  )
+  reply = asyncio.run(
+    gateway_routes._relay(upstream, b"{}", key=key, path="v1/messages", removed=[])
+  )
+  assert reply.status_code == 502
+  assert json.loads(reply.body)["error"]["message"] == agent_gateway.RELAY_UNREACHABLE
 
 
 def test_gateway_leaves_a_non_guest_run_alone(db, monkeypatch):
@@ -290,14 +504,51 @@ def test_a_handle_guest_has_chats_only_once_their_relay_is_registered(client, au
   assert client.get(f"/api/projects/{project}/guest-chats", headers=headers).status_code == 200
 
 
-def test_a_host_holds_a_bounded_number_of_live_tickets(db, monkeypatch):
-  monkeypatch.setattr(agent_relay, "MAX_LIVE_TICKETS", 2)
+def test_a_host_starts_a_bounded_number_of_runs_at_a_time(db, monkeypatch):
+  from datetime import timedelta
+
+  from app.timeutil import now_naive_utc
+
+  monkeypatch.setattr(agent_relay, "MAX_NEW_TICKETS", 2)
   grant, _secret = _grant(db)
-  for run in ("run-1", "run-2"):
-    agent_relay.create_ticket(db, grant, run=run, provider="claude")
+  first = agent_relay.create_ticket(db, grant, run="run-1", provider="claude")
+  agent_relay.create_ticket(db, grant, run="run-2", provider="claude")
   db.commit()
   with pytest.raises(agent_relay.TooManyTickets):
     agent_relay.create_ticket(db, grant, run="run-3", provider="claude")
+  # Runs started earlier stop counting once the window passes, though their
+  # tickets are still live.
+  first.created_at = now_naive_utc() - agent_relay.TICKET_RATE_WINDOW - timedelta(minutes=1)
+  db.commit()
+  agent_relay.create_ticket(db, grant, run="run-3", provider="claude")
+  assert agent_relay.ticket_allows(db, first) is True
+
+
+def test_the_ticket_route_says_when_too_many_runs_started(client, db, monkeypatch):
+  monkeypatch.setattr(agent_relay, "MAX_NEW_TICKETS", 1)
+  _grant_row, secret = _grant(db)
+  _accepted_invite(db)
+  assert _ask_ticket(client, secret).status_code == 200
+  assert _ask_ticket(client, secret).status_code == 429
+
+
+def test_the_host_passes_the_guests_run_limit_on(monkeypatch):
+  import asyncio
+
+  import httpx
+
+  async def busy(method, url, **_):
+    return httpx.Response(429, json={"detail": "Too many runs"})
+
+  monkeypatch.setattr("app.federation_transport.federation_request", busy)
+  key = AgentKey(
+    app_id=0, role="edit", tools=frozenset(), provider="claude",
+    chat="chat-busy", run="run-busy", project="p",
+  )
+  with pytest.raises(agent_gateway.GatewayError) as refused:
+    asyncio.run(agent_gateway._relay_ticket("https://guest.example", "s" * 40, key))
+  assert refused.value.status == 429
+  assert refused.value.message == agent_gateway.RELAY_BUSY
 
 
 def test_an_unconfirmed_relay_is_registered_later(db, monkeypatch):

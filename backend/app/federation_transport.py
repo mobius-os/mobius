@@ -38,6 +38,15 @@ def _json_object(body: bytes, content_type: str) -> None:
     raise FederationTransportError("Peer response must be a JSON object.")
 
 
+def pin_request(request: httpx.Request, host_header: str, sni_host: str) -> httpx.Request:
+  """Keep a request built for a ``validate_url_safe`` pinned URL speaking to
+  the original host: its Host header and the TLS server name the certificate
+  is checked against. A caller's own Host header never overrides it."""
+  request.headers["host"] = host_header
+  request.extensions["sni_hostname"] = sni_host
+  return request
+
+
 async def federation_request(
   method: str,
   url: str,
@@ -80,11 +89,10 @@ async def federation_request(
     timeout=timeout_seconds,
     trust_env=False,
   ) as client:
-    request = client.build_request(
-      method, pinned_url, json=json, content=content, headers=headers,
+    request = pin_request(
+      client.build_request(method, pinned_url, json=json, content=content, headers=headers),
+      host_header, sni_host,
     )
-    request.headers["host"] = host_header
-    request.extensions["sni_hostname"] = sni_host
     upstream = await client.send(request, stream=True)
     try:
       if 300 <= upstream.status_code < 400:
