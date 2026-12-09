@@ -1123,8 +1123,9 @@ Original selection is immutable:
 Frozen prompts and model selection for this run:
 {json.dumps(frozen)}
 Mandatory: never raw push, merge, enqueue, mark ready, convert to draft, close,
-request reviewers, post public comments/reviews or broaden scope. Every push, the
-merge and every PR status change is the owner's own tap: you propose, they decide.
+request reviewers, post public comments/reviews or broaden scope. Every push, merge
+and draft readiness decision remains the owner’s own tap. Close, moving back to
+draft and asking for review or approval require separate explicit owner approval.
 A changed repository, actor, branch, external head drift, force-push, unrelated
 edit, unsafe result or unclear public receipt blocks the item. Use a saved owner
 question card in this owning chat to clarify; do not infer consent.

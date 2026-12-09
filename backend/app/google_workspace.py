@@ -167,6 +167,7 @@ async def _add_permission(db, scope: str) -> str:
 # all, Google's incremental consent to add a permission, and servers that
 # hold actions reaching other people (sending, sharing) for the owner's OK.
 connection_managers.register(connection_managers.Manager(
+  key="google",
   name="Settings › Google",
   settings_section="google",
   connection="Google",

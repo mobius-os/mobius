@@ -519,13 +519,27 @@
   color: inherit;
 }
 
+/* A title too long for its row fades out over its last 24px, as the Apps row
+   does, rather than ending in an ellipsis; titles ending short of that band
+   are unaffected. */
 .drawer__item-text {
   flex: 1;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
 }
+
+/* Trailing status column: one fixed width so markers of different shapes
+   centre on the same vertical line. Collapses when there is no marker. */
+.drawer__status-slot {
+  flex: 0 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.drawer__status-slot:empty { display: none; }
 
 .drawer__item-text--unread {
   font-weight: 600;
@@ -552,6 +566,14 @@
   height: 28px;
   border-radius: 8px;
   font-size: 9px;
+}
+
+.drawer__pin-chat-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 28px;
+  height: 28px;
+  font-size: 18px;
 }
 
 /* ── Context-menu row ──────────────────────────────── */
@@ -910,7 +932,7 @@
 
 /* ── Row status dots ───────────────────────────────── */
 
-/* 6px accent dot in front of a row label. Marks chats whose agent
+/* 6px accent dot in a row's trailing status column. Marks chats whose agent
    is mid-turn so a user switching to another chat still sees the
    background build progressing in the drawer.
 
@@ -932,7 +954,6 @@
   flex-shrink: 0;
   width: 6px;
   height: 6px;
-  margin-right: 2px;
   border-radius: 50%;
   background: var(--accent);
 }
@@ -944,15 +965,14 @@
   flex: 0 0 8px;
   width: 8px;
   height: 8px;
-  margin-right: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--accent);
 }
 
-/* The owner-input handoff is the one diamond-shaped row marker; it leads the
-   title so it reads as "you are needed here". */
+/* The owner-input handoff is the one diamond-shaped row marker, so it reads
+   as "you are needed here" without relying on colour. */
 .drawer__attention-diamond {
   display: inline-block;
   flex-shrink: 0;
@@ -986,7 +1006,6 @@
   box-sizing: border-box;
   width: 6px;
   height: 6px;
-  margin-right: 2px;
   border-radius: 50%;
   background: transparent;
   border: 1.5px solid var(--green);
@@ -1003,7 +1022,6 @@
   box-sizing: border-box;
   width: 6px;
   height: 6px;
-  margin-right: 2px;
   border-radius: 50%;
   background: var(--danger);
 }
@@ -1017,7 +1035,6 @@
   justify-content: center;
   width: 10px;
   height: 10px;
-  margin-right: 0;
   color: var(--text);
   border: 1px solid var(--text-dim);
   border-radius: 2px;
@@ -1109,158 +1126,41 @@
   padding: 0;
 }
 
-.drawer__apps-card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px 6px 12px;
-  margin-bottom: 4px;
-}
+/* Expanded, keep the collapsed row's fixed gaps so the icons already on the
+   first row stay put and new ones only add rows below. */
+.drawer__apps-card .icon-strip__grid--expanded { justify-content: start; }
 
-.drawer__apps-card-title {
-  margin: 0;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 600;
-  color: var(--text);
-}
+.drawer__apps-card .icon-strip__tile--active { background: var(--surface); }
 
-.drawer__apps-card-count {
-  margin-left: 6px;
-  font-weight: 500;
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.drawer__apps-card-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 4px;
-  border: none;
-  background: none;
-  color: var(--muted);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-}
-
-.drawer__apps-card-chevron { transition: transform 0.22s cubic-bezier(0.2, 0, 0, 1); }
-.drawer__apps-card-chevron--open { transform: rotate(180deg); }
-
-.drawer__apps-card-grid {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, 48px);
-  grid-auto-rows: 48px;
-  /* Keep the tap targets whole and spread complete rows across the drawer. */
-  gap: 8px;
-  justify-content: space-between;
-  padding: 0 4px;
-}
-
-/* Collapsed: one sideways-scrolling row of every app. */
-.drawer__apps-card-grid--row {
-  display: flex;
-  justify-content: flex-start;
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  /* Sideways finger pans scroll this row natively. */
-  touch-action: pan-x pan-y;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-  --apps-fade: 40px;
-}
-.drawer__apps-card-grid--row::-webkit-scrollbar { display: none; }
-.drawer__apps-card-grid--row > li {
-  flex: 0 0 auto;
-}
-.drawer__apps-card-grid--fade-end {
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--apps-fade)), transparent);
-  mask-image: linear-gradient(to right, #000 calc(100% - var(--apps-fade)), transparent);
-}
-.drawer__apps-card-grid--fade-start {
-  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - var(--apps-fade)), transparent);
-  mask-image: linear-gradient(to left, #000 calc(100% - var(--apps-fade)), transparent);
-}
-.drawer__apps-card-grid--fade-start.drawer__apps-card-grid--fade-end {
-  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--apps-fade), #000 calc(100% - var(--apps-fade)), transparent);
-  mask-image: linear-gradient(to right, transparent, #000 var(--apps-fade), #000 calc(100% - var(--apps-fade)), transparent);
-}
-
-.drawer__apps-card-tile {
-  position: relative;
-  user-select: none;
-  width: 48px;
-  height: 48px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: none;
-  border-radius: 12px;
-  background: none;
-  color: var(--muted);
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-  transition: background-color 0.12s;
-}
-
-.drawer__apps-card-tile--active { background: var(--surface); }
-
-/* The image itself never receives the press, so a long hold opens the app
-   menu rather than the OS image callout. */
-.drawer__apps-card-tile .app-icon { pointer-events: none; }
-
-.drawer__apps-card-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  font-size: 15px;
-}
-
+/* One status marker per app tile, top-right, speaking the chat rows' symbol
+   vocabulary: purple disc = building, amber diamond = needs you, green ring =
+   new. A --bg halo separates it from the icon artwork. */
 .drawer__apps-card-dot {
   position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 9px;
-  height: 9px;
+  top: 1px;
+  right: 1px;
+  width: 13px;
+  height: 13px;
   border-radius: 50%;
-  border: 2px solid var(--bg);
-  box-sizing: content-box;
-}
-.drawer__apps-card-dot--needs,
-.drawer__apps-card-dot--new { background: var(--accent); }
-.drawer__apps-card-dot--building { left: 2px; right: auto; background: var(--green); }
-
-/* App name label above the hovered / keyboard-focused icon. It lives in the
-   section, outside the scrolling row, so the row is never clipped around it
-   and every pixel of the row (gaps included) still scrolls. */
-.drawer__apps-tip {
-  position: absolute;
-  z-index: 3;
-  padding: 4px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
   background: var(--bg);
-  color: var(--text);
-  font-size: 12px;
-  line-height: 16px;
-  white-space: nowrap;
-  pointer-events: none;
+  display: grid;
+  place-items: center;
 }
-
-@media (hover: hover) and (pointer: fine) {
-  .drawer__apps-card-tile:hover { background: var(--surface); }
-  .drawer__apps-card-toggle:hover { color: var(--text); }
+.drawer__apps-card-dot::after {
+  content: "";
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .drawer__apps-card-chevron { transition: none; }
+.drawer__apps-card-dot--building::after { background: var(--accent); }
+.drawer__apps-card-dot--new::after { border: 1.5px solid var(--green); }
+.drawer__apps-card-dot--needs::after {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 1px;
+  transform: rotate(45deg);
+  background: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
 
 .drawer__apps-card-rename {

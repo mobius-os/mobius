@@ -4,6 +4,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
+import { formatTime } from '../dateTimeFormat.js'
 
 import {
   bankedResetCredits,
@@ -17,10 +18,45 @@ import { providerExtraUsage, rowUsage, signInExpiryNotice } from '../../componen
 
 // Settings and its provider page rendered with real React and a seeded cache.
 const vite = await createSsrRenderServer()
-const { default: SettingsView } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
-const { default: ProviderPage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderPage.jsx')
+const { default: SettingsView, modelsForProvider, normalizeBackgroundAgents } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
+const { default: ProviderPage, backgroundModelEffort } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderPage.jsx')
 const { default: ProviderUsage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderUsage.jsx')
+const { default: BrainUsageButton } = await vite.ssrLoadModule('/src/components/ChatView/BrainUsageButton.jsx')
+const { default: ChatSettingsPanel } = await vite.ssrLoadModule('/src/components/ChatView/ChatSettingsPanel.jsx')
+const { settingsQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 after(() => vite.close())
+
+test('background model picker keeps the catalogue default through Settings projection', () => {
+  const registry = { providers: { mobius: [
+    { id: 'flow', label: 'Flow', effort_levels: ['low', 'high', 'max'], default_effort: 'low' },
+    { id: 'reflect', label: 'Reflect', effort_levels: ['none', 'low', 'high', 'max'], default_effort: 'low' },
+  ] } }
+  const rows = modelsForProvider(registry, 'mobius')
+  assert.equal(rows[1].default_effort, 'low')
+  const providerEfforts = [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }]
+  assert.equal(backgroundModelEffort(providerEfforts, rows[1], undefined), 'low')
+  assert.equal(backgroundModelEffort(providerEfforts, rows[1], 'none'), 'none')
+  assert.equal(backgroundModelEffort(providerEfforts, rows[0], 'none'), 'low')
+  assert.equal(backgroundModelEffort(providerEfforts, rows[1], 'max'), 'max')
+})
+
+test('reloading background agents honours the model effort default, never a synthetic medium', () => {
+  const registry = { defaults: { mobius: 'reflect' }, providers: { mobius: [
+    { id: 'reflect', label: 'Reflect', effort_levels: ['none', 'low', 'high', 'max'], default_effort: 'low' },
+    { id: 'quiet', label: 'Quiet', effort_levels: [] },
+  ] } }
+  // A low-default model saved without a stored effort resolves to its own
+  // default, not the synthetic provider "medium" the old picker injected.
+  const picked = row => normalizeBackgroundAgents(
+    { providers: [{ provider: 'mobius', ...row, enabled: true }] }, 'mobius', registry,
+  ).find(r => r.provider === 'mobius')
+  assert.equal(picked({ model: 'reflect' }).effort, 'low')
+  // An explicit saved effort survives a reload untouched.
+  assert.equal(picked({ model: 'reflect', effort: 'max' }).effort, 'max')
+  // A model that takes no effort stays cleared on reload: a previously
+  // persisted null is not resurrected into a provider default.
+  assert.equal(picked({ model: 'quiet', effort: null }).effort, '')
+})
 
 
 test('plan providers follow typed weekly meaning, not display labels or other limits', () => {
@@ -77,6 +113,49 @@ test('weekly is gauged only when no 5-hour window is reported', () => {
     state: 'ready',
     windows: [{ kind: 'weekly', used_percent: 40 }],
   }), null)
+})
+
+function renderBrainUsage(provider, windows) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(settingsQueries.providerUsage.keyFor(provider), { state: 'ready', windows })
+  try {
+    return renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(BrainUsageButton, { provider }, ({ providerUsage }) =>
+        createElement(ChatSettingsPanel, { provider, providerUsage, chatId: 'brain-usage' }),
+      ),
+    ))
+  } finally {
+    client.clear()
+  }
+}
+
+test('the Brain shows the active Claude 5-hour reset in local time next to its usage', () => {
+  const resetsAt = new Date(Date.now() + 60 * 60_000).toISOString()
+  const weeklyResetsAt = new Date(Date.now() + 4 * 86_400_000).toISOString()
+  const html = renderBrainUsage('claude', [
+    { kind: 'five_hour', used_percent: 25, resets_at: resetsAt },
+    { kind: 'weekly', used_percent: 10, resets_at: weeklyResetsAt },
+  ])
+  assert.ok(html.includes('25% 5-hour usage · resets <time'))
+  const reset = html.match(/<time datetime="([^"]+)">(?:today|tomorrow) at (\d{2}:\d{2})<\/time>/i)
+  assert.deepEqual(reset?.slice(1), [resetsAt, formatTime(resetsAt)])
+  assert.ok(html.includes('10% weekly usage'))
+  assert.ok(!html.includes(weeklyResetsAt))
+})
+
+test('the Brain omits reset copy for Codex and for missing, invalid, or passed Claude 5-hour resets', () => {
+  const future = new Date(Date.now() + 60 * 60_000).toISOString()
+  const past = new Date(Date.now() - 60 * 60_000).toISOString()
+  const window = (kind, resets_at) => ({ kind, used_percent: 25, resets_at })
+  assert.doesNotMatch(renderBrainUsage('codex', [window('five_hour', future)]), / · resets /)
+  for (const windows of [
+    [window('weekly', future)],
+    [window('five_hour', null)],
+    [window('five_hour', 'unknown')],
+    [window('five_hour', past)],
+  ]) {
+    assert.doesNotMatch(renderBrainUsage('claude', windows), / · resets /)
+  }
 })
 
 test('Codex names its 10,080-minute allowance as a 7-day window', () => {

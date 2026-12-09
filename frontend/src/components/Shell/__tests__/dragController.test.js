@@ -1,4 +1,6 @@
 import test from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import {
   POINTER_SLOP, PRESS_DRAG_HOLD_MS, PRESS_MENU_HOLD_MS,
@@ -49,6 +51,43 @@ test('touchTabMoveIntent reserves every pre-hold tab move for scrolling', () => 
   assert.equal(touchTabMoveIntent(0, 8.1), 'scroll', 'vertical jitter does not bypass the hold')
   assert.equal(touchTabMoveIntent(8.1, 0), 'scroll', 'horizontal pull scrolls over a tab body')
   assert.equal(PRE_HOLD_MOVE_PX, 8)
+})
+
+test('an Apps-row icon pans its row on a sideways mouse drag and lifts when moved off it', () => {
+  const strip = { strip: true }
+  assert.equal(drawerRowMoveIntent(0, 0, strip), 'pending', 'a click has no drag owner')
+  assert.equal(drawerRowMoveIntent(POINTER_SLOP, 0, strip), 'pending', 'exact slop is pending')
+  assert.equal(drawerRowMoveIntent(0, POINTER_SLOP, strip), 'pending', 'vertical boundary is the same')
+  assert.equal(drawerRowMoveIntent(0, POINTER_SLOP + 0.1, strip), 'workspace')
+  assert.equal(drawerRowMoveIntent(POINTER_SLOP + 0.1, 0, strip), 'yield')
+  assert.equal(drawerRowMoveIntent(3, 0, strip), 'pending')
+  assert.equal(drawerRowMoveIntent(9, 2, strip), 'yield', 'sideways right pans the row')
+  assert.equal(drawerRowMoveIntent(-9, 2, strip), 'yield', 'sideways left pans the row')
+  assert.equal(drawerRowMoveIntent(2, 9, strip), 'workspace', 'moving off the row lifts the icon')
+  assert.equal(drawerRowMoveIntent(0, 8, strip), 'workspace', 'the first vertical lift owns later turns')
+  assert.equal(drawerRowMoveIntent(22, 8, strip), 'yield',
+    'a later direction is different, so both handlers must latch their first decision')
+  assert.equal(drawerRowMoveIntent(8, 0, strip), 'yield', 'a first horizontal move owns later turns')
+  assert.equal(drawerRowMoveIntent(9, 2, { ...strip, isTouch: true, held: true }), 'workspace',
+    'a held touch still lifts the icon')
+})
+
+test('Apps-row mouse pan is directional and yields rightward lift at the start or without overflow', () => {
+  const row = { scrollWidth: 500, clientWidth: 200, scrollLeft: 100 }
+  const intent = (dx, dy = 0) => drawerRowMoveIntent(dx, dy, { strip: true, stripScroll: row })
+  assert.equal(intent(9), 'yield')
+  assert.equal(intent(-9), 'yield')
+  row.scrollLeft = 0
+  assert.equal(intent(9), 'workspace', 'rightward cannot pan past the start')
+  assert.equal(intent(-9), 'yield', 'leftward still pans from the start')
+  row.scrollLeft = 300
+  assert.equal(intent(-9), 'cancel', 'leftward cannot pan past the end')
+  assert.equal(intent(9), 'yield', 'rightward pans from the end')
+  row.scrollWidth = row.clientWidth
+  row.scrollLeft = 0
+  assert.equal(intent(9), 'workspace', 'no overflow retains workspace lift')
+  assert.equal(intent(-9), 'cancel', 'no overflow has no leftward pan')
+  assert.equal(intent(0, 9), 'workspace', 'vertical lift does not depend on overflow')
 })
 
 test('drawerRowMoveIntent resolves one gesture without competing owners', () => {
@@ -523,3 +562,200 @@ test('phone edge bands are proportional thirds; desktop is an uncapped quarter',
   const desktop = edgeBands({ x: 0, y: 0, w: 400, h: 800 })
   assert.equal(desktop.h, 800 * 0.25)
 })
+
+// Exercise the real shell binding under its existing zero-dependency hook loader.
+// This file is also run by the lib loader, so launch a single isolated child for
+// hook tests rather than swapping React underneath the pure controller tests.
+if (!process.env.MOBIUS_SHELL_HOOK_CHILD) {
+  test('shell primary-button lifecycle regressions', () => {
+    execFileSync(process.execPath, [
+      '--disable-warning=ExperimentalWarning',
+      '--loader=./src/components/ChatView/hooks/__tests__/react-loader.mjs',
+      '--test', 'src/components/Shell/__tests__/dragController.test.js',
+    ], { cwd: fileURLToPath(new URL('../../../..', import.meta.url)),
+      env: { ...process.env, MOBIUS_SHELL_HOOK_CHILD: '1' }, stdio: 'pipe' })
+  })
+} else {
+  const { renderHook } = await import('../../ChatView/hooks/__tests__/react-hook-shim.mjs')
+  const { default: useWorkspaceDrag } = await import('../useWorkspaceDrag.js')
+  const { seedFromFlatTabs } = paneModel
+function eventSurface() {
+  const listeners = new Map()
+  return {
+    addEventListener(type, callback) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type).add(callback)
+    },
+    removeEventListener(type, callback) { listeners.get(type)?.delete(callback) },
+    listenerCount(type) { return listeners.get(type)?.size || 0 },
+    fire(type, event) {
+      for (const callback of [...(listeners.get(type) || [])]) callback(event)
+    },
+  }
+}
+
+function harness(t, {
+  pinned = true,
+  acceptReorder = true,
+  dragKey = 'chat:pin',
+  drawerKey,
+  otherGestures = [],
+  inSidewaysRow = false,
+  pointerType = 'touch',
+  workspaceDrag = false,
+} = {}) {
+  const restorers = []
+  const window = eventSurface()
+  const overlays = []
+  const document = {
+    ...eventSurface(),
+    body: { style: {}, appendChild(node) { overlays.push(node) } },
+    documentElement: { currentCSSZoom: 1, clientWidth: 1000, clientHeight: 700,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 700 }) },
+    createElement: () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} },
+      removed: false, remove() { this.removed = true }, offsetWidth: 50 }),
+    getElementById: () => null,
+  }
+  for (const [name, value] of Object.entries({ window, document })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name)
+    Object.defineProperty(globalThis, name, { configurable: true, value })
+    restorers.push(() => {
+      if (original) Object.defineProperty(globalThis, name, original)
+      else delete globalThis[name]
+    })
+  }
+  let now = 0
+  let id = 0
+  const timers = new Map()
+  const frames = new Map()
+  t.mock.method(performance, 'now', () => now)
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    timers.set(++id, { callback, at: now + delay })
+    return id
+  })
+  t.mock.method(globalThis, 'clearTimeout', id => timers.delete(id))
+  for (const [name, value] of Object.entries({
+    requestAnimationFrame(callback) { frames.set(++id, callback); return id },
+    cancelAnimationFrame(id) { frames.delete(id) },
+  })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name)
+    Object.defineProperty(globalThis, name, { configurable: true, value })
+    restorers.push(() => {
+      if (original) Object.defineProperty(globalThis, name, original)
+      else delete globalThis[name]
+    })
+  }
+  const scroller = {
+    scrollTop: 200, clientHeight: 700, clientWidth: 340, currentCSSZoom: 1,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 340, height: 700 }),
+  }
+  const source = {
+    ...eventSurface(),
+    dataset: drawerKey ? { dragKey, drawerKey } : { dragKey }, style: {}, blur() {},
+    hasAttribute: name => name === 'data-pinned-key' && pinned,
+    captured: false,
+    setPointerCapture() { this.captured = true },
+    releasePointerCapture() { this.captured = false },
+    hasPointerCapture() { return this.captured },
+    closest(selector) {
+      if (selector === '[data-drag-key]') return source
+      if (selector === '#navigation-drawer') return {}
+      if (selector === '.drawer__scroll') return scroller
+      if (selector === '[data-drawer-hscroll]') return inSidewaysRow ? {} : null
+      return null
+    },
+  }
+  const actions = { reorders: [], menus: [] }
+  const content = { currentCSSZoom: 1, clientWidth: 1000, clientHeight: 700,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 700 }),
+    closest: () => ({ querySelector: () => null }), appendChild() {} }
+  const ws = workspaceDrag ? seedFromFlatTabs([{ kind: 'chat', id: 'open' }]) : null
+  const hook = renderHook(useWorkspaceDrag, {
+    dragActiveRef: { current: false },
+    contentElRef: { current: content },
+    workspaceStateRef: { current: { ws } },
+    sceneInputsRef: { current: { projection: { visibleLeaves: ['p0'],
+      rects: { p0: { x: 0, y: 0, w: 1000, h: 700 } } },
+      mode: 'wide', contentRect: { x: 0, y: 0, w: 1000, h: 700 } } },
+    labelForTabRef: { current: () => 'Pinned' },
+    drawerRowGesturesRef: { current: new Map([[drawerKey || dragKey, { current: {
+      beginReorder: args => { actions.reorders.push(args); return acceptReorder },
+      openMenu: point => actions.menus.push(point),
+    } }], ...otherGestures]) },
+  })
+  t.after(() => {
+    hook.unmount()
+    actions.reorders.forEach(session => session.releaseHeldTouchPan?.())
+    for (const restore of restorers.reverse()) restore()
+  })
+  function advance(ms) {
+    const end = now + ms
+    while (true) {
+      const next = [...timers].filter(([, timer]) => timer.at <= end)
+        .sort((a, b) => a[1].at - b[1].at)[0]
+      if (!next) break
+      timers.delete(next[0]); now = next[1].at; next[1].callback()
+    }
+    now = end
+  }
+  function pointer(type, dx = 0, dy = 0, overrides = {}) {
+    const event = {
+      target: source, pointerId: 1, pointerType, isPrimary: true,
+      button: 0, clientX: 100 + dx, clientY: 400 + dy,
+      preventDefault() {},
+      ...overrides,
+    }
+    if (type === 'pointerdown') window.fire(type, event) // capture precedes document
+    ;(type === 'pointerdown' ? document : window).fire(type, event)
+  }
+  return { scroller, source, actions, pointer, advance, frames, hook, window, overlays }
+}
+
+test('a mouse chord retires an unmoved shell session before right-only travel', t => {
+  const h = harness(t, { pointerType: 'mouse', pinned: false })
+  h.pointer('pointerdown', 0, 0, { buttons: 1 })
+  assert.equal(h.source.listenerCount('touchmove'), 0)
+  h.pointer('pointerdown', 0, 0, { button: 2, buttons: 3 })
+  assert.equal(h.window.listenerCount('pointermove'), 0, 'secondary down cannot keep a pending primary session')
+  // Chromium keeps the same pointer stream through the second button press;
+  // there is no primary pointerup until the last button is released.
+  h.pointer('pointermove', 0, 80, { buttons: 2, button: -1 })
+  assert.equal(h.window.listenerCount('pointermove'), 0, 'the pending session is gone')
+  assert.equal(h.overlays.length, 0, 'no chip, preview, or shield was created')
+  assert.equal(h.actions.reorders.length, 0)
+  assert.equal(h.actions.menus.length, 0)
+  h.pointer('pointerup', 0, 80, { buttons: 0, button: 2 })
+  h.pointer('pointerdown', 0, 0, { buttons: 1 })
+  assert.equal(h.window.listenerCount('pointermove'), 1, 'the next primary interaction still starts')
+  h.pointer('pointerup', 0, 0, { buttons: 0 })
+})
+
+test('a mouse primary release during a chord cannot become a drop', t => {
+  const h = harness(t, { pointerType: 'mouse', pinned: false })
+  h.pointer('pointerdown', 0, 0, { buttons: 1 })
+  h.pointer('pointerup', 0, 0, { button: 0, buttons: 2 })
+  assert.equal(h.window.listenerCount('pointermove'), 0)
+  assert.equal(h.actions.reorders.length, 0)
+  h.pointer('pointerdown', 0, 0, { buttons: 1 })
+  assert.equal(h.window.listenerCount('pointermove'), 1)
+  h.pointer('pointerup', 0, 0, { buttons: 0 })
+})
+
+test('right-only movement tears down an established shell drag and capture', t => {
+  const h = harness(t, { pointerType: 'mouse', workspaceDrag: true, pinned: false })
+  h.pointer('pointerdown', 0, 0, { buttons: 1 })
+  h.pointer('pointermove', 10, 0, { buttons: 1, button: -1 })
+  assert.equal(h.source.captured, true, 'the workspace drag armed')
+  assert.equal(h.overlays.length, 3, 'drag overlays were mounted')
+  h.pointer('pointermove', 10, 60, { buttons: 2, button: -1 })
+  assert.equal(h.source.captured, false)
+  assert.equal(h.window.listenerCount('pointermove'), 0)
+  assert.ok(h.overlays.every(node => node.removed), 'chip, preview, and shield were removed')
+  h.pointer('pointerup', 10, 60, { buttons: 0, button: 2 })
+  h.pointer('pointerdown', 0, 0, { buttons: 1 })
+  assert.equal(h.window.listenerCount('pointermove'), 1)
+  h.pointer('pointerup', 0, 0, { buttons: 0 })
+})
+
+
+}

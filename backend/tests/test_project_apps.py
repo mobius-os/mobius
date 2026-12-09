@@ -57,7 +57,7 @@ def test_game_project_app_discovery_build_and_independent_source(client, auth, d
   artifact = client.get(f'/api/projects/{project_id}/artifacts', headers=auth).json()['artifacts'][0]
   assert artifact['status'] == 'error' and artifact['has_output']
   assert client.get(url, headers=auth).content == last_good
-  assert not list((root / 'artifacts/game').glob('.build-*'))
+  assert not list((Path(os.environ['DATA_DIR']) / 'run' / 'project-builds').iterdir())
 
   (root / 'scene.game.json').write_bytes(initial)
   provider.deleted_at = now_naive_utc()
@@ -76,14 +76,18 @@ def test_failed_publication_restores_previous_creation(tmp_path, monkeypatch):
   staged = tmp_path / 'staged'
   staged.mkdir()
   (staged / 'index.html').write_text('new')
-  rename = Path.rename
-  def fail_new(self, target):
-    if self == staged:
+  rename = os.rename
+  def fail_new(source, target, **kwargs):
+    if source == staged:
       raise OSError('publication failed')
-    return rename(self, target)
-  monkeypatch.setattr(Path, 'rename', fail_new)
-  with pytest.raises(OSError, match='publication failed'):
-    project_builders._publish_build_output(staged, output)
+    return rename(source, target, **kwargs)
+  monkeypatch.setattr(os, 'rename', fail_new)
+  artifact_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+  try:
+    with pytest.raises(OSError, match='publication failed'):
+      project_builders._publish_build_output(staged, artifact_fd)
+  finally:
+    os.close(artifact_fd)
   assert (output / 'index.html').read_text() == 'previous'
 
 

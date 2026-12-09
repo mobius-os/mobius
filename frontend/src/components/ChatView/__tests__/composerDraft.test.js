@@ -287,3 +287,28 @@ test('only one stored-handoff consumer may deliver the same queued Send', () => 
   assert.equal(consumeComposerHandoff('chat-a', 'One send', { autoSend: true, storage }), false)
   assert.equal(readComposerDraft('chat-a', storage).input, 'One send', 'claiming delivery does not delete the recoverable draft')
 })
+
+test('reload recovers an image picked while offline before Send, including a photo-only draft', async () => {
+  const previous = globalThis.sessionStorage
+  globalThis.sessionStorage = storageStub()
+  const chat = 'chat-offline-photo'
+  try {
+    persistComposerDraft(chat, '', [{
+      id: 'preview', name: 'photo.png', status: 'deferred',
+      sourceFile: new Blob(['pixels'], { type: 'image/png' }),
+    }])
+    await flushComposerDraftPersistence()
+    _clearComposerDraftMemoryForTests()
+    assert.equal(readComposerDraft(chat).attachments.length, 0, 'Web Storage only holds metadata')
+    const restored = await readComposerDraftAsync(chat)
+    assert.equal(restored.attachments.length, 1)
+    assert.equal(restored.attachments[0].name, 'photo.png')
+    assert.equal(restored.attachments[0].status, 'deferred')
+    assert.equal(await restored.attachments[0].sourceFile.text(), 'pixels')
+  } finally {
+    clearComposerDraft(chat)
+    await flushComposerDraftPersistence()
+    if (previous === undefined) delete globalThis.sessionStorage
+    else globalThis.sessionStorage = previous
+  }
+})

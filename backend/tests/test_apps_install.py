@@ -2234,7 +2234,7 @@ async def test_package_download_encodes_literal_declared_names(monkeypatch):
   """Declared names are literal paths; HTTP installs must request them encoded."""
   requested = []
 
-  async def fake_get(_client, url, _max_bytes, _hops=0):
+  async def fake_get(_client, url, _max_bytes, **_kwargs):
     requested.append(url)
     return b"x"
 
@@ -3349,6 +3349,143 @@ JSX_MULTI = (
   "  return <div>{title}{footer}{a}{b}{c}{d}{e}</div>\n"
   "}\n"
 )
+
+
+def test_app_update_leaves_the_database_writable_until_its_final_commit(
+  client, auth, db, bypass_url_validation,
+):
+  """An update's slow phase (git, merge, file writes, compile) must not hold
+  SQLite's database-wide write lock: chat saves and every other writer run
+  behind a 5-second busy timeout, and a batch of updates once made them fail
+  with "database is locked". This update renames the app and replaces its
+  service aliases, the row changes that used to be written early."""
+  import sqlite3
+  from app.database import engine
+
+  base = "https://packages.test/x/app-lock-probe/main/"
+
+  def manifest(version, name, aliases):
+    return {
+      "id": "lock-probe", "name": name, "version": version,
+      "description": "Update write-lock probe", "entry": "index.jsx",
+      "permissions": {"cross_app_access": "none", "share_with_apps": "none"},
+      "service": {
+        "id": "lock-probe", "entry": "service.py", "access": "public",
+        "aliases": aliases,
+      },
+      "source_files": ["service.py"],
+      "runtime": {"imports": ["react"], "esm_deps": []},
+    }
+
+  def post(body):
+    responses = {
+      base + "mobius.json": (200, json.dumps(body).encode()),
+      base + "index.jsx": (200, JSX.encode()),
+      base + "service.py": (200, b"def handle(req):\n    return {}\n"),
+    }
+    with patch(
+      "app.install.httpx.AsyncClient",
+      side_effect=_fake_async_client(responses),
+    ):
+      return client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": base + "mobius.json",
+      })
+
+  first = post(manifest("1.0.0", "Lock Probe", ["lock-old", "lock-kept"]))
+  assert first.status_code == 201, first.text
+  app_id = first.json()["id"]
+
+  def another_writer_can_commit() -> bool:
+    conn = sqlite3.connect(engine.url.database, timeout=0)
+    try:
+      conn.execute("BEGIN IMMEDIATE")
+      conn.execute("ROLLBACK")
+      return True
+    except sqlite3.OperationalError as exc:
+      assert "locked" in str(exc)
+      return False
+    finally:
+      conn.close()
+
+  observed = []
+  real_activate = install._activate_install_source
+
+  async def activate_then_probe(*args, **kwargs):
+    result = await real_activate(*args, **kwargs)
+    observed.append(another_writer_can_commit())
+    return result
+
+  with patch.object(install, "_activate_install_source", activate_then_probe):
+    second = post(manifest("2.0.0", "Lock Probe Renamed", ["lock-kept", "lock-new"]))
+
+  assert second.status_code == 201, second.text
+  assert second.json()["mode"] == "update"
+  assert observed == [True]
+  db.expire_all()
+  assert db.get(models.App, app_id).name == "Lock Probe Renamed"
+  aliases = db.query(models.AppServiceAlias).filter_by(app_id=app_id).all()
+  assert sorted(alias.service_id for alias in aliases) == ["lock-kept", "lock-new"]
+
+
+def test_app_rename_leaves_the_database_writable_until_its_final_commit(
+  client, auth, db, bypass_url_validation,
+):
+  """A ``previous_id`` rename must also stage its identity migration. The
+  adopt-previous-id path flushed the new slug/source_dir early, so SQLite's
+  database-wide write lock was held across git, merge, file writes and compile
+  — exactly the contention the update path already avoids. This renames the
+  app (slug + source_dir move) and probes writability after the slow phase."""
+  import sqlite3
+
+  from app.database import engine
+
+  base = "https://rename-lock.test/repo/"
+
+  r1 = _install_simple(
+    client, auth, base, _simple_manifest("rename-lock-old"),
+  )
+  assert r1.status_code == 201, r1.text
+  app_id = r1.json()["id"]
+
+  def another_writer_can_commit() -> bool:
+    conn = sqlite3.connect(engine.url.database, timeout=0)
+    try:
+      conn.execute("BEGIN IMMEDIATE")
+      conn.execute("ROLLBACK")
+      return True
+    except sqlite3.OperationalError as exc:
+      assert "locked" in str(exc)
+      return False
+    finally:
+      conn.close()
+
+  observed = []
+  real_activate = install._activate_install_source
+
+  async def activate_then_probe(*args, **kwargs):
+    result = await real_activate(*args, **kwargs)
+    observed.append(another_writer_can_commit())
+    return result
+
+  with patch.object(install, "_activate_install_source", activate_then_probe):
+    renamed = _install_simple(
+      client, auth, base,
+      _simple_manifest(
+        "rename-lock-new", version="2.0.0", previous_id="rename-lock-old",
+      ),
+    )
+
+  assert renamed.status_code == 201, renamed.text
+  assert renamed.json()["mode"] == "update"
+  assert renamed.json()["id"] == app_id
+  assert renamed.json()["slug"] == "rename-lock-new"
+  # The rename's slow phase ran with the write lock free; before the fix the
+  # early row flush held it here and this observed False.
+  assert observed == [True]
+  db.expire_all()
+  app = db.get(models.App, app_id)
+  assert app.slug == "rename-lock-new"
+  assert app.source_dir.endswith("/apps/rename-lock-new")
 
 
 def _install_v1(client, auth, base, manifest, jsx):
@@ -4646,7 +4783,7 @@ def test_cancelled_resolver_batch_drains_worker_before_releasing_source(
   db.add(app)
   db.commit()
 
-  async def history_complete(source_dir):
+  async def history_complete(source_dir, **_):
     return None
 
   monkeypatch.setattr(routes, "_complete_history", history_complete)
@@ -4959,6 +5096,154 @@ def test_interrupted_or_legacy_finish_converges_by_rerunning(
   finished = _finish(client, auth, app_dir, replay)
   assert finished.status_code == 200, finished.text
   assert "LEGACY TITLE" in (app_dir / "index.jsx").read_text()
+
+
+def _park_review_from_an_earlier_release(
+  app_id, app_dir, *, accepted_overrides=None, reviewed_digest=None,
+  installed_before=(), saved_review=False,
+):
+  """Rewind the app's accepted access and its parked review to how an earlier
+  release serialized them: before ``location_history_read`` existed, so the
+  contract omits it instead of spelling out ``false``. The access is unchanged;
+  only its hash differs from the one the current release computes.
+
+  ``installed_before`` also drops keys from the accepted contract alone: the
+  app was installed by a release older still than the one that parked the
+  update. ``saved_review`` keeps the reviewed contract in the receipt, as
+  receipts parked from now on do; otherwise the receipt predates that."""
+  from app.app_capabilities import capability_digest
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    app = db.get(models.App, app_id)
+    earlier = json.loads(json.dumps(app.capability_contract))
+    del earlier["data"]["location_history_read"]
+    earlier.update(accepted_overrides or {})
+    accepted = json.loads(json.dumps(earlier))
+    for key in installed_before:
+      del accepted["data"][key]
+    app.capability_contract = accepted
+    db.commit()
+  receipt_path = pending_update.pending_update_receipt_file(app_dir)
+  receipt = json.loads(receipt_path.read_text())
+  receipt["capability_digest"] = reviewed_digest or capability_digest(earlier)
+  if saved_review:
+    receipt["capability_contract"] = earlier
+  else:
+    receipt.pop("capability_contract", None)
+  receipt_path.write_text(json.dumps(receipt))
+
+
+def test_review_from_an_earlier_release_still_finishes_the_same_access(
+  client, auth, bypass_url_validation,
+):
+  """A later release that spells out more no-grant capabilities changes the
+  review hash, not what the app may do, so the parked update still finishes."""
+  base = "https://earlier-review.test/repo/"
+  app_id, app_dir, replay = _conflicted_app(client, auth, base, "earlier-review")
+  _resolve_in(
+    pending_update.pending_update_worktree(app_dir),
+    {"index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE")},
+  )
+  _park_review_from_an_earlier_release(app_id, app_dir)
+
+  finished = _finish(client, auth, app_dir, replay)
+
+  assert finished.status_code == 200, finished.text
+  assert finished.json()["mode"] == "updated"
+  assert finished.json()["app"]["version"] == "2.0.0"
+  assert "RESOLVED TITLE" in (app_dir / "index.jsx").read_text()
+  assert not pending_update.pending_update_receipt_file(app_dir).exists()
+
+
+def test_conflicted_update_receipt_saves_the_contract_its_digest_hashes(
+  client, auth, bypass_url_validation,
+):
+  from app.app_capabilities import capability_digest
+
+  base = "https://saved-review.test/repo/"
+  _app_id, app_dir, _replay = _conflicted_app(client, auth, base, "saved-review")
+  receipt = json.loads(
+    pending_update.pending_update_receipt_file(app_dir).read_text(),
+  )
+
+  assert isinstance(receipt["capability_contract"], dict)
+  assert capability_digest(receipt["capability_contract"]) == receipt["capability_digest"]
+
+
+@pytest.mark.parametrize("saved_review", [True, False], ids=["saved", "legacy"])
+def test_review_from_an_earlier_release_finishes_after_an_older_install(
+  client, auth, bypass_url_validation, saved_review,
+):
+  """The app was installed before ``channels_manage`` existed and its update
+  was parked before ``location_history_read`` did, so its accepted contract and
+  the review are in different formats. The receipt's saved contract still
+  proves the review covers the same access; a receipt parked before contracts
+  were saved can only be checked against the accepted contract, which no
+  longer matches, so it stays parked for a fresh review."""
+  base = f"https://older-install-{saved_review}.test/repo/".lower()
+  app_id, app_dir, replay = _conflicted_app(
+    client, auth, base, f"older-install-{str(saved_review).lower()}",
+  )
+  _resolve_in(
+    pending_update.pending_update_worktree(app_dir),
+    {"index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE")},
+  )
+  _park_review_from_an_earlier_release(
+    app_id, app_dir,
+    installed_before=("channels_manage",), saved_review=saved_review,
+  )
+
+  finished = _finish(client, auth, app_dir, replay)
+
+  if saved_review:
+    assert finished.status_code == 200, finished.text
+    assert finished.json()["app"]["version"] == "2.0.0"
+    assert not pending_update.pending_update_receipt_file(app_dir).exists()
+  else:
+    assert finished.status_code == 409, finished.text
+    assert finished.json()["detail"]["code"] == "capability_changed"
+    assert pending_update.pending_update_receipt_file(app_dir).exists()
+
+
+@pytest.mark.parametrize(
+  "review", ["granted_less", "not_the_accepted_access", "saved_granted_less"],
+)
+def test_review_from_an_earlier_release_never_covers_access_it_did_not_name(
+  client, auth, bypass_url_validation, review,
+):
+  """The earlier hash is only recognised as a contract it exactly hashes (the
+  receipt's saved review or the app's accepted access), never inverted: an
+  update granting more than that access, or a review hash that is not that
+  access, still needs a fresh review and keeps the update parked."""
+  from app.app_capabilities import capability_digest
+  from app.database import SessionLocal
+
+  base = f"https://earlier-review-{review.replace('_', '-')}.test/repo/"
+  app_id, app_dir, replay = _conflicted_app(client, auth, base, f"earlier-{review}")
+  _resolve_in(
+    pending_update.pending_update_worktree(app_dir),
+    {"index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE")},
+  )
+  if review in ("granted_less", "saved_granted_less"):
+    # Accepted and reviewed before the app had its scheduled job.
+    _park_review_from_an_earlier_release(
+      app_id, app_dir, accepted_overrides={"background": None},
+      saved_review=review == "saved_granted_less",
+    )
+  else:
+    _park_review_from_an_earlier_release(
+      app_id, app_dir, reviewed_digest=capability_digest({"another": "review"}),
+    )
+
+  refused = _finish(client, auth, app_dir, replay)
+
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["code"] == "capability_changed"
+  with SessionLocal() as db:
+    assert db.get(models.App, app_id).version == "1.0.0"
+  assert pending_update.pending_update_receipt_file(app_dir).exists()
+  assert "LOCAL TITLE" in (app_dir / "index.jsx").read_text()
 
 
 def _conflicted_app_with_local_file(client, auth, base, slug):
@@ -9191,7 +9476,8 @@ def test_known_origin_check_never_falls_back_to_http(tmp_path):
   ) as http_get:
     with pytest.raises(RuntimeError, match="offline"):
       asyncio.run(_fetch_update_commit(
-        tmp_path, "https://raw.githubusercontent.com/acme/source/main/mobius.json",
+        tmp_path, "https://raw.githubusercontent.com/acme/source/main/mobius.json", None,
+        github_sign_in=True,
       ))
   http_get.assert_not_called()
 
@@ -9434,7 +9720,7 @@ def test_update_check_final_fence_preserves_concurrent_pending_conflict(
   upstream_v2 = JSX_MULTI.replace("ORIGINAL TITLE", "UPSTREAM TITLE")
   manifest_v2 = {**manifest_v1, "version": "2.0.0"}
 
-  def advance_during_fetch(_repo, _manifest_url):
+  def advance_during_fetch(_repo, _manifest_url, _source_identity, **_):
     recorded_tree = {"index.jsx": upstream_v2.encode()}
     if recorded_manifest is not None:
       recorded_tree["mobius.json"] = recorded_manifest
@@ -9593,6 +9879,29 @@ def test_update_check_changed_file_is_true(
   assert res.json()["update_available"] is True
 
 
+def test_update_check_highlights_widening_without_applying_the_release(
+  client, auth, bypass_url_validation,
+):
+  base = "https://uc-access-change.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "uc-access-change"}
+  installed = _install_v1(client, auth, base, manifest, JSX)
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+
+  proposed = {
+    **manifest, "version": "2.0.0",
+    "permissions": {**manifest.get("permissions", {}), "chat_log_access": "summary"},
+  }
+  response = _update_check(client, auth, base, app_id, proposed, JSX)
+  assert response.status_code == 200, response.text
+  assert response.json()["update_available"] is True
+  assert response.json()["access_change"] == "widens"
+
+  current = client.get(f"/api/apps/{app_id}", headers=auth).json()
+  assert current["version"] == manifest["version"]
+  assert current["chat_log_access"] != "summary"
+
+
 def test_update_check_version_unchanged_content_changed_is_true(
   client, auth, bypass_url_validation,
 ):
@@ -9611,6 +9920,7 @@ def test_update_check_version_unchanged_content_changed_is_true(
   payload = res.json()
   assert payload["update_available"] is True
   assert payload["upstream_version"] == payload["local_version"] == "1.0.0"
+  assert payload["access_change"] == "unchanged"
 
 
 def test_update_check_added_file_is_true(
@@ -9753,7 +10063,7 @@ def test_update_check_releases_db_connection_before_remote_fetch(
 
   entered = []
 
-  def _slow_remote_fetch(_repo, _url):
+  def _slow_remote_fetch(_repo, _url, _source_identity, **_):
     entered.append(True)
     assert checked_out_connections() <= baseline, (
       "update-check kept its request DB connection checked out while "
@@ -11496,7 +11806,7 @@ def test_install_preview_sizes_files_while_reading_the_installed_contract(
   manifest = {**_MANIFEST_WITHOUT_FILES, "id": "preview-size-overlap"}
   sizing_started = threading.Event()
 
-  async def sizing(_manifest, _raw_base):
+  async def sizing(_manifest, _raw_base, *, github_sign_in=False):
     sizing_started.set()
     return 1234
 
@@ -11554,8 +11864,8 @@ def test_file_size_cache_forgets_the_oldest_size_past_its_bound(
 ):
   monkeypatch.setattr(install, "_FILE_SIZE_CACHE_MAX", 2)
   for name, size in (("a", 1), ("b", 2), ("a", 3), ("c", 4)):
-    install._remember_file_size(f"https://x.test/{name}", size)
-  assert {url.rsplit("/", 1)[1]: size for url, (_t, size) in install._FILE_SIZE_CACHE.items()} == {
+    install._remember_file_size((f"https://x.test/{name}", False), size)
+  assert {url.rsplit("/", 1)[1]: size for (url, _), (_t, size) in install._FILE_SIZE_CACHE.items()} == {
     "a": 3, "c": 4,
   }
 
@@ -11574,7 +11884,7 @@ def test_staged_clone_binds_identity_before_its_one_package_read(
   work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
   _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
 
-  async def resolve(_client, resolved_manifest, source_url):
+  async def resolve(_client, resolved_manifest, source_url, *, github_sign_in=False):
     assert resolved_manifest["package_id"] == manifest["package_id"]
     return "github:42", None, source_url
 
@@ -11633,7 +11943,7 @@ def test_staged_clone_binds_identity_when_only_the_bounded_read_fails(
   _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
   resolved = []
 
-  async def resolve(_client, resolved_manifest, source_url):
+  async def resolve(_client, resolved_manifest, source_url, *, github_sign_in=False):
     resolved.append(resolved_manifest["package_id"])
     return "github:42", None, source_url
 

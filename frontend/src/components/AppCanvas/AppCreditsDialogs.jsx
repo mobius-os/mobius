@@ -97,7 +97,7 @@ export function AppCreditsPaymentDialog({
           title={refusal ? refusal.title : 'Confirm your purchase'} />
         <div className="canvas-credits__amount">
           <span className="canvas-credits__figure">{figure}</span>
-          <span className="canvas-credits__unit">credits</span>
+          <span className="canvas-credits__unit">in credits</span>
         </div>
         <ul className="app-consent__list">
           <li className="app-consent__row">
@@ -125,7 +125,7 @@ export function AppCreditsPaymentDialog({
           <>
             {ceiling && (
               <p className="app-consent__meta">
-                If the creator’s price rises first, {name} pays at most {ceiling} credits.
+                If the creator’s price rises first, {name} pays at most {ceiling} in credits.
               </p>
             )}
             <p className="app-consent__meta">Nothing is paid until you confirm.</p>
@@ -138,7 +138,7 @@ export function AppCreditsPaymentDialog({
               <button type="button" className="app-consent__btn app-consent__btn--primary"
                 onPointerDown={pay.onPointerDown} onClick={pay.onClick}
                 disabled={busy} aria-disabled={pay.armed ? undefined : true}>
-                {busy ? 'Paying…' : `Pay ${figure} credits`}
+                {busy ? 'Paying…' : `Pay ${figure} in credits`}
               </button>
             </div>
           </>

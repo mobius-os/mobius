@@ -69,10 +69,18 @@
 //     .hidden getter, .subscribe(cb), and .holdToToggle(el) (long-press an
 //     element — e.g. the app's own logo — to toggle). Sessional; standalone
 //     ignores it. See src/lib/immersive.js + AppCanvas.jsx.
+//     set(true, { mode: 'menu' }) keeps a shell-owned drawer button in the
+//     top-left of a compact app header. Subscribe with (hidden, appliedMode)
+//     to check whether the workspace accepted 'menu' before combining chrome.
 //   window.mobius.capabilities.available(name, version?)
 //   window.mobius.capabilities.open(name, input)  -> capability session
 //     session.ready, session.result, session.on(event, cb), finish(), cancel()
 //   window.mobius.capabilities.invoke(name, input, {signal?}) -> one-shot result
+//   window.mobius.live.join(room, {public?, name?, max?}) -> room handle; see live.js for the full contract
+//     room.send(data, to?), room.onMessage(({from, role, data}) => ...), room.onPresence(members => ...),
+//     room.onStatus(status => ...), room.sync(), room.close(); room.status/error/you/members.
+//     Roles ('owner' | 'guest') are server-asserted. Rooms are private (owner frames only)
+//     unless joined with {public: true}; a public room admits guests only while an owner frame hosts it.
 //   window.mobius.projects.list()                    -> projects created by this app
 //   window.mobius.projects.create({templateId,name}) -> create and open a native project
 //   window.mobius.projects.open(projectId)           -> open one of this app's projects
@@ -111,6 +119,7 @@ import { makeFileExport } from './fileExport.js'
 import { makeOwnerGrant } from './ownerGrant.js'
 import { makeProjects } from './projects.js'
 import { makeVisibility } from './visibility.js'
+import { liveTokenMatchesRuntime, makeLive } from './live.js'
 import { tokenMatchesRuntime } from './token.js'
 import { makeActivity } from './activity.js'
 
@@ -123,6 +132,7 @@ export * from './immersive.js'
 export * from './projects.js'
 export * from './visibility.js'
 export * from './activity.js'
+export * from './live.js'
 
 
 // ── P1-A: probed-online reactive backing ─────────────────────────────────────
@@ -206,7 +216,9 @@ export const runtimeFeatures = Object.freeze({
   appActivity: true,
   authoritativeVersionedReads: true,
   frameVisibility: true,
+  immersiveMenu: true,
   idleDocument: true,
+  liveRooms: true,
   navLocation: true,
   projects: true,
 })
@@ -233,6 +245,7 @@ export function init({
     _runtimeContext.chat?._destroy?.()
     _runtimeContext.fileExport?._destroy?.()
     _runtimeContext.ownerGrant?._destroy?.()
+    _runtimeContext.live?._destroy?.()
   }
 
   const tokenRef = { current: getToken }
@@ -252,6 +265,14 @@ export function init({
     visibility: _visibility,
   })
   const projects = makeProjects()
+  // Live rooms also serve the public page, whose frame holds a public-app
+  // token for this app; liveTokenMatchesRuntime admits exactly that besides
+  // the frame's own app token.
+  const liveToken = async (options) => {
+    const token = await tokenRef.current(options)
+    return liveTokenMatchesRuntime(token, appId, appInstanceId) ? token : null
+  }
+  const live = makeLive({ appId, getToken: liveToken })
   const chat = makeChat({ appId, getToken: scopedToken, storage })
   const fileExport = makeFileExport()
   const ownerGrant = makeOwnerGrant()
@@ -299,9 +320,10 @@ export function init({
     fileExport,
     ownerGrant,
     projects,
+    live,
   }
   window.mobius = api
-  _runtimeContext = { identityKey, tokenRef, storage, signal, capabilities, projects, chat, fileExport, ownerGrant, api }
+  _runtimeContext = { identityKey, tokenRef, storage, signal, capabilities, projects, chat, fileExport, ownerGrant, live, api }
   storage._drain()    // flush anything left from a previous offline session
   storage._drainSignals() // independently flush retained telemetry
   // Ask for durable storage so the offline mirror + queued blob writes survive

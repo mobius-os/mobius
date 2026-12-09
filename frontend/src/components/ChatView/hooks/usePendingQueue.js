@@ -1,5 +1,6 @@
+import { deferredFileMetadata } from '../chatAttachmentPayload.js'
 import { useState, useRef, useCallback, useLayoutEffect } from 'react'
-import { listIntents, retireIntent, subscribeOutboxChanges } from '../chatOutbox.js'
+import { listIntents, outboxUploadedAttachments, retireIntent, subscribeOutboxChanges } from '../chatOutbox.js'
 import { cidOf } from '../messageIdentity.js'
 
 /**
@@ -604,7 +605,10 @@ export default function usePendingQueue(initialServerList = [], {
         localMessageCidsRef.current.add(cid)
         add({
           role: 'user', content: record.body.content,
-          attachments: record.body.attachments, cid, ts: record.createdAt,
+          attachments: record.files?.length
+            ? [...outboxUploadedAttachments(record), ...deferredFileMetadata(record.files)]
+            : record.body.attachments,
+          cid, ts: record.createdAt,
           queued: true, localOnly: true, serverTs: false,
           dispatchStarted: record.dispatchStarted,
           recoveryAvailable: record.recovery === 'rejected',

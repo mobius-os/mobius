@@ -48,7 +48,7 @@
   border: 1px solid var(--border-light);
   border-radius: 9px;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
   font: inherit;
   font-size: 12px;
   font-weight: 600;
