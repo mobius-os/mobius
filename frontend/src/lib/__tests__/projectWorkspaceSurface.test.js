@@ -185,14 +185,6 @@ test('theme belongs beside Files, and collaboration and activity remain distinct
 })
 
 
-test('a live copy shows its sync with the sharer instead of Share', () => {
-  const markup = renderWorkspace({}, undefined, { template: { live_copy: { from_handle: 'ana' } } })
-  assert.match(markup, /Syncing with @ana/)
-  assert.doesNotMatch(markup, /aria-label="Share project"/)
-  assert.match(markup, /aria-label="Project activity"/)
-})
-
-
 test('source control uses aggregate and per-file line counts, not prose status', () => {
   const markup = renderWorkspace({}, {
     available: true, branch: 'main', repository_scope: 'project',

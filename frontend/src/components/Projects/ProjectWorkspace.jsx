@@ -18,7 +18,6 @@ import ProjectCollaborationPanel from './ProjectCollaborationPanel.jsx'
 import ProjectActivityPanel from './ProjectActivityPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
-import LiveCopyStatus from './LiveCopyStatus.jsx'
 import './Projects.css'
 
 // A project is one ordered workspace: artifacts and conversations give context
@@ -51,9 +50,6 @@ export default function ProjectWorkspace({
   const member = membership != null
   const canEdit = !member || roleAllows(membership.role, 'editor')
   const isAppProject = !!(linkedApp || linkedProjectAppId(project))
-  // A project shared with this Möbius by @handle and accepted as a live copy:
-  // an ordinary project here, kept in step with theirs (live_copy_sync).
-  const liveCopy = project.template?.live_copy || null
   const [error, setError] = useState('')
   const [renaming, setRenaming] = useState(false)
   const [renameValue, setRenameValue] = useState(project.name)
@@ -235,9 +231,7 @@ export default function ProjectWorkspace({
         </div>
 
         <div className="project-workspace__actions">
-          {member ? null : liveCopy
-            ? <LiveCopyStatus className="project-workspace__collaborate" projectId={project.id} handle={liveCopy.from_handle} />
-            : <button type="button" className="project-workspace__collaborate" aria-label="Share project" aria-expanded={collaborationOpen} onClick={() => { collaborationHistory.open(); setCollaborationOpen(true) }}><Users width={17} height={17} aria-hidden="true" /><span>Share</span></button>}
+          {!member && <button type="button" className="project-workspace__collaborate" aria-label="Share project" aria-expanded={collaborationOpen} onClick={() => { collaborationHistory.open(); setCollaborationOpen(true) }}><Users width={17} height={17} aria-hidden="true" /><span>Share</span></button>}
           <button type="button" className="project-workspace__collaborate" aria-label="Project activity" aria-expanded={activityOpen} onClick={() => { activityHistory.open(); setActivityOpen(true) }}><span>Activity{activeWorkCount ? ` · ${activeWorkCount}` : ''}</span></button>
         </div>
 

@@ -33,9 +33,7 @@ async function openInNewTab(loadUrl) {
 // Invitations other people sent to this Möbius by @handle, and the projects
 // they have shared that were accepted here. The project stays on their Möbius:
 // nothing is copied. When their Möbius offers remote projects, it opens here
-// in its own tab (`onOpenRemote`); otherwise it opens on theirs in a new tab. A live copy
-// accepted before invitees stopped getting them is an ordinary project in the
-// Projects list.
+// in its own tab (`onOpenRemote`); otherwise it opens on theirs in a new tab.
 export default function ProjectInvitations({ onOpenRemote }) {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')

@@ -8,10 +8,9 @@ export const receivedInvitesQuery = {
   queryFn: async () => jsonOrThrow(await api.projects.receivedInvites(), 'Invitations failed:'),
 }
 
-// An accepted project that lives on its owner's Möbius. One accepted earlier
-// as a live copy is an ordinary project here instead.
+// An accepted project, which lives on its owner's Möbius.
 export function isSharedWithYou(row) {
-  return row?.status === 'accepted' && !row.local_project_id
+  return row?.status === 'accepted'
 }
 
 // The projects that open inside this Möbius (a remote project), by their id

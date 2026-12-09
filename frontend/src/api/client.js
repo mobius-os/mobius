@@ -1482,11 +1482,6 @@ export const api = {
     openReceivedProject: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}/open`, { method: 'POST' },
     ),
-    // A live copy of a project shared with this Möbius by @handle.
-    liveCopy: (projectId) => apiFetch(`/live-copies/${encodeURIComponent(projectId)}`),
-    syncLiveCopy: (projectId) => apiFetch(
-      `/live-copies/${encodeURIComponent(projectId)}/sync`, { method: 'POST' },
-    ),
     // Notes about this person's edits that a newer clashing edit replaced.
     clashes: (projectId, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/clashes`, { signal },
