@@ -286,6 +286,8 @@ const EMBED_BOOTSTRAP_TIMEOUT_MS = 15000
 // `embedUrls` lets a host other than an app open existing chats in the same
 // embedded chat: a project member's page mints its grants from the project
 // (``routes/project_guest_chats``). Defaults to the app's own chat routes.
+// An optional `apiRoot(chatId)` resolves where the frame sends its calls
+// instead of `/api`, for a chat that lives on another Möbius.
 const APP_EMBED_URLS = {
   capability: chatId => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
   sessions: (chatId, instanceId) => (
@@ -900,8 +902,11 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
       const targetChatId = chatId
       const targetInstanceId = instanceId
       return makeEmbedAuthorizationHandoff({
-        mint: () => mintEmbedCapability(targetChatId, targetInstanceId),
-        post: ({ authorizationId, capability }) => {
+        mint: async () => ({
+          capability: await mintEmbedCapability(targetChatId, targetInstanceId),
+          apiRoot: embedUrls.apiRoot ? await embedUrls.apiRoot(targetChatId) : undefined,
+        }),
+        post: ({ authorizationId, capability: grant }) => {
           if (
             targetFrame !== iframe
             || targetChatId !== chatId
@@ -916,9 +921,10 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
             instanceId: targetInstanceId,
             chatId: targetChatId,
             authorizationId,
-            bootstrapCapability: capability,
+            bootstrapCapability: grant.capability,
             picker: pickerOn,
           }
+          if (grant.apiRoot) msg.apiRoot = grant.apiRoot
           if (quickActions && quickActions.length > 0) msg.quickActions = quickActions
           if (guidance) msg.guidance = guidance
           targetFrame.contentWindow.postMessage(msg, '*')

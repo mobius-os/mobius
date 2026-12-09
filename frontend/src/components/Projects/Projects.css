@@ -431,6 +431,10 @@
 .project-workspace__title:hover { background: var(--surface); }
 .project-workspace__title span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-workspace__title:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* A project someone else owns: not renamable here, with whose it is beneath. */
+.project-workspace__title--member { height: auto; display: grid; line-height: 1.2; cursor: default; }
+.project-workspace__title--member:hover { background: transparent; }
+.project-workspace__title--member small { overflow: hidden; color: var(--muted); font-size: 11px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
 .project-workspace__rename { min-width: 0; max-width: 190px; }
 .project-workspace__rename input {
   width: 100%;
