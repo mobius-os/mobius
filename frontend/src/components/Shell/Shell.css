@@ -218,6 +218,17 @@
   border-radius: 4px;
 }
 
+/* The logo and wordmark as one object for the navigation tap pulse. */
+.shell__brand-mark {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  pointer-events: none;
+  /* Keep the pivot at the mark's centre even when the desktop rail adds or
+     removes the wordmark. The button and its focus ring never scale. */
+  transform-origin: 14px center;
+}
+
 .shell__logo {
   width: 28px;
   height: 28px;
@@ -1025,49 +1036,28 @@
   from { scale: 0.84; }
   to { scale: 1; }
 }
-/* Navigation tap pulse: the same squeeze-and-spring on every drawer toggle,
-   open and close alike. The mark squeezes; the wordmark follows gently,
-   anchored at the logo side so it never slides. Both leaves stay on their own
-   compositor layer (will-change below): opening mounts the whole drawer in the
-   same frame, and a pulse that needed the main thread froze through that work
-   on a phone, so the text only moved on close. A hold-owned beat or the
-   ignite/snap flourish suppresses the pulse so a builder toggle never
-   double-animates. */
-.shell__logo,
-.shell__wordmark {
+/* Navigation tap pulse: one squeeze-and-spring on the whole brand mark (logo
+   and wordmark together) on every drawer toggle, open and close alike. The
+   mark stays on its own compositor layer (will-change below): opening mounts
+   the whole drawer in the same frame, and a pulse that needed the main thread
+   froze through that work on a phone. A hold-owned beat or the ignite/snap
+   flourish suppresses the pulse so a builder toggle never double-animates. */
+.shell__brand-mark {
   will-change: scale;
 }
-.shell__brand.is-tap-pulse-a:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__logo {
-  animation: shell-logo-tap-a 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
+.shell__brand.is-tap-pulse-a:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__brand-mark {
+  animation: shell-brand-tap-a 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
 }
-.shell__brand.is-tap-pulse-b:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__logo {
-  animation: shell-logo-tap-b 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
+.shell__brand.is-tap-pulse-b:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__brand-mark {
+  animation: shell-brand-tap-b 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
 }
-.shell__brand.is-tap-pulse-a:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__wordmark {
-  animation: shell-wordmark-tap-a 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
-}
-.shell__brand.is-tap-pulse-b:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__wordmark {
-  animation: shell-wordmark-tap-b 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
-}
-@keyframes shell-logo-tap-a {
-  0% { scale: 1; }
-  30% { scale: 0.86; }
-  68% { scale: 1.05; }
-  100% { scale: 1; }
-}
-@keyframes shell-logo-tap-b {
-  0% { scale: 1; }
-  30% { scale: 0.86; }
-  68% { scale: 1.05; }
-  100% { scale: 1; }
-}
-@keyframes shell-wordmark-tap-a {
+@keyframes shell-brand-tap-a {
   0% { scale: 1; }
   30% { scale: 0.93; }
   68% { scale: 1.025; }
   100% { scale: 1; }
 }
-@keyframes shell-wordmark-tap-b {
+@keyframes shell-brand-tap-b {
   0% { scale: 1; }
   30% { scale: 0.93; }
   68% { scale: 1.025; }
@@ -1126,8 +1116,7 @@
   .shell__brand.is-beat-held-b .shell__logo { animation: none; }
   /* !important: the pulse selectors (several :not() guards) and the per-tongue
      nth-child rules outrank these, and reduced motion must always win. */
-  .shell__brand .shell__logo,
-  .shell__brand .shell__wordmark,
+  .shell__brand .shell__brand-mark,
   .shell__flame,
   .shell__flame::before,
   .shell__flame-tongue { animation: none !important; }
