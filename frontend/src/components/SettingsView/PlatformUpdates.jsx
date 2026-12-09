@@ -1,5 +1,5 @@
 /** One next action for updating Möbius, with visible versions and a direct restart control. */
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { platformUpdateStatusLabel, platformActivationLevel, platformPackageWarning, platformUpdateStall, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 import { rebuildIsActive, rebuildAwaitingHostHelper, rebuildStatusLine } from '../../lib/containerRebuild.js'
@@ -10,15 +10,15 @@ import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import UpdateReviewModal from './UpdateReviewModal.jsx'
 import UpdateRepairAction from './UpdateRepairAction.jsx'
 import AutomaticUpdatesRow from './AutomaticUpdatesRow.jsx'
+import { ChatPreviewSurface } from '../Shell/AppChatPreview.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import './PlatformUpdates.css'
 
 const RESTART_CONFIRM_MIN_MS = 500
-const BackgroundChatPreview = lazy(() => import('../ChatView/BackgroundChatPreview.jsx'))
 
 export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef, previewHostRef }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
-  const update = usePlatformUpdates({ active, refreshToken, chooseAgent })
+  const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
   const automatic = <AutomaticUpdatesRow active={active} chooseAgent={chooseAgent} />
   return <><PlatformUpdatesView update={update} active={active} onOpenChat={onOpenChat}
     inertBoundaryRef={inertBoundaryRef} previewHostRef={previewHostRef} automatic={automatic} />{agentPicker}</>
@@ -264,10 +264,9 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       )}
       {automatic}
       </div>
-      {active && previewChatId && <Suspense fallback={null}>
-        <BackgroundChatPreview key={previewChatId} chatId={previewChatId} hostRef={previewHostRef}
-          opener={actionRef} fallbackTitle="Finishing the update" onOpenChat={onOpenChat} onClose={closePreview} />
-      </Suspense>}
+      {active && previewChatId && <ChatPreviewSurface key={previewChatId} label="update-repair-preview"
+        chatId={previewChatId} hostRef={previewHostRef} opener={actionRef} fallbackTitle="Finishing the update"
+        onOpenChat={onOpenChat} onClose={closePreview} />}
     </section>
   )
 }

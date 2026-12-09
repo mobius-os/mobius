@@ -6,16 +6,28 @@
 import { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 
-// The chat renderer loads only when an app actually previews a chat.
+// The chat renderer loads only when a preview actually opens.
 const BackgroundChatPreview = lazy(() => import('../ChatView/BackgroundChatPreview.jsx'))
 
-// `previews` maps an app id (as a string) to the chat id it is previewing. An
-// app that left the screen before its request settled (an open-existing-chat
-// check is async) gets no preview, so none pops up when it returns.
-export function showAppChatPreview(previews, appId, chatId, visibleAppIds) {
+/** The read-only chat preview (Settings' update repair, an app's chat), with
+ *  its deferred code. A failed download shows a notice that closes the
+ *  preview, in the pane it opened in, rather than reaching the shell's
+ *  top-level error boundary. Props go to BackgroundChatPreview. */
+export function ChatPreviewSurface({ label, hostRef, onClose, ...props }) {
+  // A pane that mounts together with its preview (an app pane moved to a new
+  // layout) attaches its element only after this commit, so the panel waits
+  // for it rather than portalling into nothing.
+  const [hostReady, setHostReady] = useState(false)
+  useEffect(() => { setHostReady(!!hostRef.current) }, [hostRef])
+  return <LazySurface label={label} onDismiss={onClose}>
+    {hostReady && <BackgroundChatPreview {...props} hostRef={hostRef} onClose={onClose} />}
+  </LazySurface>
+}
+
+// `previews` maps an app id (as a string) to the chat id it is previewing.
+export function showAppChatPreview(previews, appId, chatId) {
   const key = String(appId)
-  if (!visibleAppIds.has(key) || previews[key] === chatId) return previews
-  return { ...previews, [key]: chatId }
+  return previews[key] === chatId ? previews : { ...previews, [key]: chatId }
 }
 
 export function closeAppChatPreview(previews, appId) {
@@ -39,8 +51,13 @@ export function useAppChatPreviews(visibleAppIds) {
     visibleAppIdsRef.current = visibleAppIds
     setPreviews(current => keepVisibleAppChatPreviews(current, visibleAppIds))
   }, [visibleAppIds])
+  // An app that left the screen before its request settled (an
+  // open-existing-chat check is async) gets no preview, so none pops up when
+  // it returns. Returns whether the preview was shown.
   const show = useCallback((appId, chatId) => {
-    setPreviews(current => showAppChatPreview(current, appId, chatId, visibleAppIdsRef.current))
+    if (!visibleAppIdsRef.current.has(String(appId))) return false
+    setPreviews(current => showAppChatPreview(current, appId, chatId))
+    return true
   }, [])
   const close = useCallback(appId => {
     setPreviews(current => closeAppChatPreview(current, appId))
@@ -61,8 +78,6 @@ export function useAppChatPreviews(visibleAppIds) {
 
 export default function AppChatPreview({ appId, chatId, hostRef, onOpenChat, onClose }) {
   const close = useCallback(() => onClose(appId), [onClose, appId])
-  // A failed download shows a notice the owner can close, inside this pane.
-  return <LazySurface label="app-chat-preview" onDismiss={close}>
-    <BackgroundChatPreview chatId={chatId} hostRef={hostRef} onOpenChat={onOpenChat} onClose={close} />
-  </LazySurface>
+  return <ChatPreviewSurface label="app-chat-preview" chatId={chatId} hostRef={hostRef}
+    onOpenChat={onOpenChat} onClose={close} />
 }

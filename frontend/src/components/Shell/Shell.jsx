@@ -3165,8 +3165,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (request.type === 'moebius:open-chat' && request.preview) {
         // Read-only, inside the requesting app's own pane; the panel's Open
         // chat link is the way into the full conversation.
-        const preview = () => showAppChatPreview(appId, request.chatId)
-        return request.requireExisting ? openExistingChat(request, preview) : preview()
+        if (!request.requireExisting) return void showAppChatPreview(appId, request.chatId)
+        // An app hidden while the chat's existence was checked shows nothing,
+        // so it must not hear that the chat opened.
+        let shown = false
+        const result = await openExistingChat(request, () => { shown = showAppChatPreview(appId, request.chatId) })
+        return result.outcome === 'opened' && !shown ? { outcome: 'unavailable' } : result
       }
       if (request.type === 'moebius:open-chat') {
         const open = draft => {

@@ -1,6 +1,6 @@
 // Opt in only these two component modules to the existing hook harness. The
 // ordinary Vite test loader still compiles their real JSX and dependencies.
-const shim = new URL('./confirmationReact.mjs', import.meta.url).href
+const shim = new URL('../../components/ChatView/hooks/__tests__/react-hook-shim.mjs', import.meta.url).href
 const boundaries = new URL('./confirmationBoundaries.mjs', import.meta.url).href
 const notifications = '/components/NotificationsView/NotificationsView.jsx'
 const updates = '/components/SettingsView/PlatformUpdates.jsx'

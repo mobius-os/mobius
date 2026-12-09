@@ -54,7 +54,7 @@ async function reloadShell() {
   } catch { return false }
 }
 
-export default function usePlatformUpdates({ active, refreshToken, chooseAgent }) {
+export default function usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent }) {
   const queryClient = useQueryClient()
   const versionQuery = versionQueries.current.useQuery()
   // Persisted status is display provenance only. Update actions continue to
@@ -309,9 +309,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   }
 
   // Return the confirmed chat to the caller; refreshing status must not
-  // delay showing a chat that already exists.
+  // delay showing a chat that already exists. A Settings that cannot open a
+  // chat does not start a repair it could never show.
   async function resolve(selectedAgent) {
-    if (pending.current || busy) return null
+    if (pending.current || busy || !onOpenChat) return null
     if (platform?.conflict_chat_id) return platform.conflict_chat_id
     pending.current = true
     try {

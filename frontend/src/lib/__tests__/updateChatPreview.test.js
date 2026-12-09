@@ -5,13 +5,14 @@ import { act, createElement as h } from 'react'
 import { click, mount, unmountAll } from '../../components/ChatView/__tests__/mountedRender.js'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
-const vite = await createSsrRenderServer({ plugins: [{
+const fixturePlugin = {
   name: 'update-preview-transcript-fixture',
   transform(_source, id) {
     if (id.endsWith('/ChatView/MsgContent.jsx')) return 'export default function Message() { return null }'
     if (id.endsWith('/SettingsView/UpdateReviewModal.jsx')) return 'export default function Review() { return null }'
   },
-}] })
+}
+const vite = await createSsrRenderServer({ plugins: [fixturePlugin] })
 const { PlatformUpdatesView } = await vite.ssrLoadModule('/src/components/SettingsView/PlatformUpdates.jsx')
 await vite.ssrLoadModule('/src/components/ChatView/BackgroundChatPreview.jsx')
 const originalFetch = globalThis.fetch
@@ -21,14 +22,14 @@ afterEach(() => {
 })
 after(() => vite.close())
 
-function fixture(width, override = {}) {
+function fixture(width, override = {}, View = PlatformUpdatesView) {
   const opened = []
   const hostRef = { current: null }
   const update = {
     platform: { state: 'conflict', conflict_chat_id: 'repair-1', ...override },
     phase: 'idle', resolve: async () => 'repair-1', resume: async () => 'repair-2',
   }
-  const settings = (active = true) => h(PlatformUpdatesView, {
+  const settings = (active = true) => h(View, {
     update, active, previewHostRef: hostRef, onOpenChat: id => opened.push(id),
   })
   const wrap = node => h('div', null,
@@ -103,9 +104,8 @@ test('a removed repair chat is reported without a broken Open chat action', asyn
 test('an app preview reads its chat inside the app pane and Open chat navigates', async () => {
   const { default: AppChatPreview, showAppChatPreview, closeAppChatPreview, keepVisibleAppChatPreviews } =
     await vite.ssrLoadModule('/src/components/Shell/AppChatPreview.jsx')
-  const visible = new Set(['7'])
-  let previews = showAppChatPreview({}, 7, 'repair-1', visible)
-  assert.equal(showAppChatPreview(previews, '7', 'repair-1', visible), previews)
+  let previews = showAppChatPreview({}, 7, 'repair-1')
+  assert.equal(showAppChatPreview(previews, '7', 'repair-1'), previews)
   assert.deepEqual(keepVisibleAppChatPreviews(previews, new Set(['8'])), {})
   assert.deepEqual(closeAppChatPreview(previews, 7), {})
 
@@ -134,17 +134,19 @@ test('an app hidden before its open-existing-chat check settles gets no preview 
   }
   const view = mount(h(Harness, { visible: new Set(['7']) }))
   view.rerender(h(Harness, { visible: new Set() }))
-  // The existence check resolves only after the app left the screen.
-  act(() => api.show(7, 'repair-1'))
+  // The existence check resolves only after the app left the screen; Shell
+  // reports `unavailable` rather than `opened` when show() declines.
+  act(() => assert.equal(api.show(7, 'repair-1'), false))
   assert.deepEqual(api.previews, {})
   view.rerender(h(Harness, { visible: new Set(['7']) }))
   assert.deepEqual(api.previews, {})
-  act(() => api.show(7, 'repair-1'))
+  act(() => assert.equal(api.show(7, 'repair-1'), true))
   assert.deepEqual(api.previews, { 7: 'repair-1' })
 })
 
-test('an app preview whose code fails to load shows a notice that closes, inside its pane', async () => {
-  const failing = await createSsrRenderServer({ plugins: [{
+// Both previews share one deferred import, served here as a chunk that fails.
+async function withFailingPreviewChunk(run) {
+  const failing = await createSsrRenderServer({ plugins: [fixturePlugin, {
     name: 'failing-preview-chunk',
     transform(_source, id) {
       if (id.endsWith('/ChatView/BackgroundChatPreview.jsx')) return 'throw new Error("chunk failed")'
@@ -152,20 +154,43 @@ test('an app preview whose code fails to load shows a notice that closes, inside
   }] })
   const quiet = console.error
   console.error = () => {}
-  try {
-    const { default: AppChatPreview } = await failing.ssrLoadModule('/src/components/Shell/AppChatPreview.jsx')
-    const closed = []
-    const view = mount(h('div', { className: 'pane' }, h(AppChatPreview, {
-      appId: 7, chatId: 'repair-1', hostRef: { current: null }, onOpenChat: () => {}, onClose: id => closed.push(id),
-    })))
-    const alert = () => view.container.querySelector('[role="alert"]')
-    for (let i = 0; i < 40 && !alert(); i += 1) await act(() => new Promise(resolve => setTimeout(resolve, 10)))
-    assert.match(alert()?.textContent || '', /Couldn't open this panel/)
-    assert.ok(view.container.querySelector('.pane').contains(alert()))
-    click(view.container.querySelectorAll('button').find(node => node.textContent === 'Close'))
-    assert.deepEqual(closed, [7])
-  } finally {
+  try { await run(failing) } finally {
     console.error = quiet
     await failing.close()
   }
+}
+async function findAlert(view) {
+  const alert = () => view.container.querySelector('[role="alert"]')
+  for (let i = 0; i < 40 && !alert(); i += 1) await act(() => new Promise(resolve => setTimeout(resolve, 10)))
+  assert.match(alert()?.textContent || '', /Couldn't open this panel/)
+  return alert()
+}
+const closeButton = view => view.container.querySelectorAll('button').find(node => node.textContent === 'Close')
+
+test('an app preview whose code fails to load shows a notice that closes, inside its pane', async () => {
+  await withFailingPreviewChunk(async failing => {
+    const { default: AppChatPreview } = await failing.ssrLoadModule('/src/components/Shell/AppChatPreview.jsx')
+    const closed = []
+    const hostRef = { current: null }
+    const view = mount(h(AppChatPreview, {
+      appId: 7, chatId: 'repair-1', hostRef, onOpenChat: () => {}, onClose: id => closed.push(id),
+    }), { wrap: node => h('div', { className: 'pane', ref: el => { hostRef.current = el } }, node) })
+    assert.ok(view.container.querySelector('.pane').contains(await findAlert(view)))
+    click(closeButton(view))
+    assert.deepEqual(closed, [7])
+  })
+})
+
+test('a Settings repair preview whose code fails to load shows a notice that closes, in Settings', async () => {
+  await withFailingPreviewChunk(async failing => {
+    const { PlatformUpdatesView: FailingView } = await failing.ssrLoadModule('/src/components/SettingsView/PlatformUpdates.jsx')
+    const { view, opened, hostRef, button } = fixture(1400, {}, FailingView)
+    click(button('Finish in chat'))
+    assert.ok(hostRef.current.contains(await findAlert(view)))
+    assert.ok(view.container.querySelector('.settings'), 'Settings stays rendered')
+    click(closeButton(view))
+    assert.equal(view.container.querySelector('[role="alert"]'), null)
+    assert.ok(button('Finish in chat'), 'the action is available again')
+    assert.deepEqual(opened, [])
+  })
 })

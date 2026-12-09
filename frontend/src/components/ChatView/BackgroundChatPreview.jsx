@@ -1,7 +1,7 @@
 /* A background chat the owner usually reads rather than continues (an update's
    repair chat, an app's resolver chat) in the integrated preview panel, opened
    in the pane that asked for it without navigating away. */
-import { BASE } from '../../api/client.js'
+import { sharedBrowserShellHref } from '../../lib/sharedBrowserWorkspace.js'
 import IntegratedChatPanel, { PreviewTranscript } from './IntegratedChatPanel.jsx'
 import { useChatPreview } from './useChatPreview.js'
 
@@ -12,7 +12,7 @@ export default function BackgroundChatPreview({ chatId, hostRef, opener, fallbac
   const awaitingOwner = detail?.pending_question_id || detail?.owner_requests?.length
   const status = awaitingOwner ? 'Waiting for your answer'
     : detail?.running ? 'Working' : null
-  const href = `${BASE}/shell?chat=${encodeURIComponent(chatId)}`
+  const href = sharedBrowserShellHref(`/shell?chat=${encodeURIComponent(chatId)}`)
 
   return <IntegratedChatPanel host={hostRef.current} hostRef={hostRef} opener={opener}
     title={detail?.title || fallbackTitle} status={status}
