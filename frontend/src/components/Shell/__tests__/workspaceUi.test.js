@@ -1589,7 +1589,7 @@ test('round4-3: the null-slot landing is passive and interactive New Chat uses C
   assert.match(composerPopover, /\{!embedded && onOpenChanges && \(/,
     'the canonical New Chat Brain exposes Changes')
   assert.match(composerPopover,
-    /\{!embedded && \(onOpenUsage \|\| onOpenSummary \|\| onOpenInspector\) && \(/,
+    /\{\(onOpenUsage \|\| onOpenSummary \|\| onOpenInspector\) && \(/,
     'the full canonical option set cannot be stranded behind a temporary composer')
   assert.doesNotMatch(newChatLanding, /ChatInputBar|ComposerPopover|inputRef/,
     'the passive landing must never become a second interactive owner')
