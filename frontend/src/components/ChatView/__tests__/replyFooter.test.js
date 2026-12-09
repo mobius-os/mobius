@@ -455,6 +455,21 @@ test('a visible steer closes the preceding section without settling the continui
   assert.equal(footerCopyParts(working, { messages }), null)
 })
 
+test('a steer committed before the stream’s cut keeps the live reply working above it', () => {
+  // A DB refresh can commit the steer while the live row still holds its
+  // slot above it: that reply is still being written, so it must not settle
+  // (and offer Copy on partial rows) until the cut arrives.
+  const steer = { role: 'user', id: 'steer', content: 'Also do this', steered: true, kind: 'steer', ts: turn.ts }
+  const messages = [ownerRow, row('run'), steer]
+  const replyGroups = assistantReplyGroups(messages, { activeIndex: 1 })
+  const options = { messages, replyGroups, liveIndex: 1, lastVisibleIndex: 2, turnStarting: true, runningRoot: 'run' }
+  const [live] = replyFooters(options).byGroup.values()
+  assert.equal(live.state, 'working')
+  assert.equal(footerHasCopy(live, { messages }), false)
+  const [settled] = replyFooters({ ...options, liveIndex: -1 }).byGroup.values()
+  assert.equal(settled.state, 'settled', 'once the cut lands the steer closes it')
+})
+
 test('whether Copy shows agrees with the displayed text for answers joined across a steer or a continuation', () => {
   const steer = { role: 'user', hidden: true, steered: true, source_work_id: 'run', kind: 'peer_message' }
   const text = content => ({ type: 'text', content })

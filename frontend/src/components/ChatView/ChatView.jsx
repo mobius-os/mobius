@@ -222,7 +222,7 @@ import {
 import { beginFinishedReplyHandoff, reconcileFinishedReplyHandoff } from './finishedReplyHandoff.js'
 import { assistantReplyGroups } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
-import { footerCopyParts, footerHasCopy, replyFooters } from './replyFooter.js'
+import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from './replyFooter.js'
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
 import { olderHistoryBatches } from './olderHistoryBatches.js'
 import {
@@ -6555,7 +6555,7 @@ export default function ChatView({
       // Each complete answer keeps its own footer; only one the running turn
       // is still writing, or briefly the one it is leaving, has no controls.
       footer={groupFooter?.state ?? null}
-      copyPending={groupFooter?.truncated && stretchStartRows == null}
+      copyPending={footerCopyPending(groupFooter, stretchStartRows)}
       copy={footerHasCopy(groupFooter, {
         startRows: stretchStartRows, messages: peerTimeline.messages, liveQuestionId: answerableQuestionId,
       })

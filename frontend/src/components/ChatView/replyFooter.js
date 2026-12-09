@@ -61,7 +61,7 @@ function earlierReplyRows(groups) {
  *    at the bottom, drop everything above it (the block of open requests the
  *    owner just submitted) until the Thinking row arrives.
  *  An earlier answer is settled unless the running run wrote part of it and
- *  no visible owner message follows it. `branchReady` says whether Branch
+ *  either no visible owner message follows it or it holds the live reply. `branchReady` says whether Branch
  *  may continue from it.
  *
  *  Each footer also lists `sourceRows`, the rows of its earlier replies whose
@@ -86,7 +86,11 @@ export function replyFooters({
     const continues = runningRoot ? writtenByRun : questionPending
     let next = group.end + 1
     while (messages[next]?.hidden) next += 1
-    const closedByOwner = isOwnerUserMessage(messages[next])
+    // The live reply is never closed by an owner row after it: a DB refresh
+    // can commit a steer before the stream's cut reaches the socket, and
+    // ChatView keeps the live row in its slot above that steer meanwhile.
+    const holdsLive = liveIndex >= 0 && groups.some(item => item.start <= liveIndex && liveIndex <= item.end)
+    const closedByOwner = !holdsLive && isOwnerUserMessage(messages[next])
     const state = group !== currentGroup ? (writtenByRun && !closedByOwner ? 'working' : 'settled')
       : !turnStarting ? 'settled'
         : continues || (liveIndex >= 0 && end !== settledEnd) || !thinkingShown ? 'working' : null
@@ -150,6 +154,12 @@ export function footerCopyParts(footer, { positions, liveQuestionId, ...context 
   return groups && stretchProse(groups, positions, liveQuestionId)
 }
 
+/** Whether Copy waits for the answer's start: it may have begun before the
+ *  loaded page and `startRows` (see useStretchPrefix) is not read yet. */
+export function footerCopyPending(footer, startRows) {
+  return !!footer?.truncated && startRows == null
+}
+
 /** Whether a settled answer offers Copy: the same replies Copy reads (see
  *  stretchReplies), each read by replyProse on its stored rows. Presentation
  *  only joins and regroups a reply's prose, so it cannot decide whether there
@@ -160,7 +170,7 @@ export function footerCopyParts(footer, { positions, liveQuestionId, ...context 
  *  and the open question. */
 const copyableByAnswer = new WeakMap()
 export function footerHasCopy(footer, { startRows = null, messages, liveQuestionId = null } = {}) {
-  if (footer?.state !== 'settled' || (footer.truncated && !startRows)) return false
+  if (footer?.state !== 'settled' || footerCopyPending(footer, startRows)) return false
   const inputs = footer.truncated ? [startRows, ...messages.slice(0, footer.group.end + 1)]
     : footer.groups.map(group => group.presentationRows)
   const prior = copyableByAnswer.get(footer.group.presentationRows)
