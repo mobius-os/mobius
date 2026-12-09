@@ -9,6 +9,7 @@ live check fail.  PID reuse is guarded by Linux ``/proc`` start ticks.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -16,7 +17,10 @@ import sys
 import time
 from pathlib import Path
 
+from app import settled
 from app.config import get_settings
+
+log = logging.getLogger(__name__)
 
 
 def runner_script() -> Path:
@@ -125,3 +129,23 @@ def terminate_app_jobs(app_id: int, *, grace_seconds: float = 5.0) -> int:
   except OSError:
     pass
   return signalled
+
+
+async def stop_jobs_with_revoked_credentials(app_id: int) -> None:
+  """Stop the app's running jobs after a change that refuses their tokens.
+
+  A job's app token names the app's ``token_nonce`` and the consent
+  acceptance it was minted under (``app_consent.session_id``). An update that
+  leaves the app awaiting review, a new acceptance, taking access back, or a
+  data wipe (new nonce) makes the backend refuse that token from then on, yet
+  a long-running job would keep retrying with it and hold the per-app run
+  lock, so no fresh run could start until it gave up on its own. Ending it
+  lets the next scheduled run mint a valid credential (or, while the app is
+  dormant, wait for the owner's answer). Call it after the change commits,
+  or before it when a live job could undo the change, as with a data wipe.
+  Best effort: a failure is logged and the token's lifetime still bounds it.
+  """
+  try:
+    await settled.run_settled(terminate_app_jobs, app_id)
+  except Exception:
+    log.exception("Could not stop app %s jobs after their credential was revoked", app_id)

@@ -95,6 +95,7 @@ import {
 import { detailToMessage } from '../../lib/errorDetail.js'
 import { orderPickerModels } from '../../lib/modelPickerOrder.js'
 import { formatRoundedTokenCount } from './brainUsage.js'
+import { formatResetTime } from './resetTime.js'
 import { providerInfoFor, providerOrderFor } from './providerRegistry.jsx'
 import ModelPickerRow, { providerSetupLink } from './ModelPickerRow.jsx'
 import Spinner from '../ui/Spinner.jsx'
@@ -549,6 +550,13 @@ export default function ChatSettingsPanel({
   const allowanceUsageLabel = providerUsage?.allowanceSummary
     || providerUsage?.allowanceLabel
     || 'Usage'
+  const allowanceResetsAt = providerUsage?.allowanceResetsAt
+  const allowanceResetLabel = (
+    selectedProvider === 'claude'
+    && providerUsage?.provider === 'claude'
+    && providerUsage.allowanceKind === 'five_hour'
+    && Date.parse(allowanceResetsAt) > Date.now()
+  ) ? formatResetTime(allowanceResetsAt) : null
   const weeklyUsageLabel = providerUsage?.weeklyAllowanceSummary || null
   const extraUsageLabel = providerUsage?.extraUsageSummary || null
   const contextUsageLabel = (
@@ -565,9 +573,12 @@ export default function ChatSettingsPanel({
           className="csp__usage-key"
           aria-label="Brain fill shows provider allowance and context tokens consumed"
         >
-          <span className="csp__usage-key-item">
+          <span className="csp__usage-key-item csp__usage-key-item--provider">
             <span className="csp__usage-key-line csp__usage-key-line--provider" aria-hidden="true" />
-            <span>{allowanceUsageLabel}</span>
+            <span>
+              {allowanceUsageLabel}
+              {allowanceResetLabel && <> · resets <time dateTime={allowanceResetsAt}>{allowanceResetLabel}</time></>}
+            </span>
           </span>
           {weeklyUsageLabel && (
             <span className="csp__usage-key-item">

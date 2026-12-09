@@ -1,5 +1,6 @@
 import os
 import re
+from pathlib import Path
 
 import pytest
 os.environ.setdefault("SECRET_KEY", "test-secret-key-exactly-32-chars!!")
@@ -15,6 +16,30 @@ from app.theme import (
   reset_theme_override,
   EffectiveTheme,
 )
+
+
+def _chromium_dump_dom(chromium, page):
+  """The JSON a test page writes into its <body>, read with headless Chromium.
+
+  A cold headless start can take well over 30 s on a loaded CI runner, so
+  allow 90 s and retry once on a timeout: a hung launch is the runner, not
+  the theme. Every assertion stays with the caller.
+  """
+  import json
+  import subprocess
+  command = [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
+             "--disable-dev-shm-usage", "--dump-dom", page.as_uri()]
+  for attempt in range(2):
+    try:
+      result = subprocess.run(command, capture_output=True, text=True,
+                              timeout=90, check=True)
+      break
+    except subprocess.TimeoutExpired:
+      if attempt:
+        raise
+  match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
+  assert match, result.stdout
+  return json.loads(match.group(1))
 
 
 def test_ensure_core_vars_injects_missing():
@@ -440,6 +465,79 @@ def test_reset_theme_idempotent_when_no_override(tmp_path):
   (tmp_path / "shared").mkdir()
   result = reset_theme_override(str(tmp_path))
   assert result == {"reset": False, "reason": "no override"}
+
+
+def test_reset_after_a_light_switch_serves_dark_mode(tmp_path):
+  """The reset theme is DEFAULT_THEME, the dark palette, so its mode must be
+  dark too rather than the light mode the switch saved."""
+  from app.theme import set_theme_mode, theme_with_toggle
+  (tmp_path / "shared").mkdir()
+  assert set_theme_mode(str(tmp_path), "light") is True
+  assert reset_theme_override(str(tmp_path))["reset"] is True
+  data = theme_with_toggle(str(tmp_path))
+  assert (data["bg"], data["mode"]) == ("#000000", "dark")
+  assert data["toggle"]["mode"] == "light"
+
+
+@pytest.mark.parametrize("unusable", [
+  pytest.param(None, id="removed"),
+  pytest.param(b"", id="empty"),
+  pytest.param(b"\xef\xbb\xbf \r\n", id="bom-and-whitespace-only"),
+  pytest.param(b"/* \xa9 */ :root { --bg: #ffffff; }", id="not-utf8"),
+])
+def test_default_theme_is_served_as_dark_after_a_light_switch(tmp_path, unusable):
+  """Whenever DEFAULT_THEME paints in place of theme.css, its mode is dark,
+  whatever an earlier light switch saved, so the toggle offers light."""
+  from app.theme import get_theme_mode, set_theme_mode, theme_with_toggle
+  (tmp_path / "shared").mkdir()
+  assert set_theme_mode(str(tmp_path), "light") is True
+  theme_css = tmp_path / "shared" / "theme.css"
+  if unusable is None:
+    theme_css.unlink()
+  else:
+    theme_css.write_bytes(unusable)
+  data = theme_with_toggle(str(tmp_path))
+  assert (data["bg"], data["mode"]) == ("#000000", "dark")
+  assert data["toggle"]["mode"] == "light"
+  assert get_theme_mode(str(tmp_path)) == "dark"
+
+
+def test_switch_refuses_a_non_utf8_theme_css_and_keeps_it(tmp_path):
+  """The switch cannot read a theme.css that is not UTF-8, so, as for other
+  unreadable CSS, it refuses instead of replacing the owner's file."""
+  from app.theme import UnreadableThemeCss, set_theme_mode
+  (tmp_path / "shared").mkdir()
+  latin1 = b"/* \xa9 */\n:root { --bg: #ffffff; --accent: #ff0066; }\n"
+  theme_css = tmp_path / "shared" / "theme.css"
+  theme_css.write_bytes(latin1)
+  with pytest.raises(UnreadableThemeCss, match="not UTF-8"):
+    set_theme_mode(str(tmp_path), "light")
+  assert theme_css.read_bytes() == latin1
+  assert not (tmp_path / "shared" / "theme-mode").exists()
+  assert not list((tmp_path / "shared").glob("theme.css.bak-*"))
+
+
+def test_theme_migrations_skip_a_non_utf8_theme_css(tmp_path):
+  """Boot migrations leave a theme.css that is not UTF-8 alone, not crash."""
+  from app.theme import migrate_retired_default_palette, migrate_theme_surface2_token
+  (tmp_path / "shared").mkdir()
+  latin1 = b"/* \xa9 */ :root { --bg: #0d0d0d; --surface: #171717; --surface-2: #212121; --surface2: #111; }"
+  (tmp_path / "shared" / "theme.css").write_bytes(latin1)
+  assert migrate_theme_surface2_token(str(tmp_path)) is False
+  assert migrate_retired_default_palette(str(tmp_path)) is False
+  assert (tmp_path / "shared" / "theme.css").read_bytes() == latin1
+
+
+def test_delete_after_a_light_switch_serves_dark_mode(client, auth):
+  """DELETE of the storage theme.css serves the dark default as dark."""
+  assert client.post("/api/theme/mode", headers=auth, json={"mode": "light"}).status_code == 200
+  try:
+    assert client.delete("/api/storage/shared/theme.css", headers=auth).status_code == 204
+    body = client.get("/api/theme", headers=auth).json()
+    assert (body["bg"], body["mode"]) == ("#000000", "dark")
+  finally:
+    from app.config import get_settings
+    (Path(get_settings().data_dir) / "shared" / "theme-mode").unlink(missing_ok=True)
 
 
 def test_api_theme_reset_endpoint_idempotent(client, auth):
@@ -1237,7 +1335,6 @@ def test_bom_migration_serves_owner_accent_and_toggle_in_chromium(tmp_path, monk
   import json
   import logging
   import shutil
-  import subprocess
   import types
 
   from app.startup import _migrate_saved_theme
@@ -1291,14 +1388,7 @@ def test_bom_migration_serves_owner_accent_and_toggle_in_chromium(tmp_path, monk
       "paintText:b.color,paintBg:b.backgroundColor,"
       "paintFill,scheme:s.colorScheme})"
       "})</script>", encoding="utf-8")
-    result = subprocess.run(
-      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
-       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
-      capture_output=True, text=True, timeout=30, check=True,
-    )
-    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
-    assert match, result.stdout
-    return json.loads(match.group(1))
+    return _chromium_dump_dom(chromium, page)
 
   dark = computed()
   assert dark["accent"] == "#ff00aa"
@@ -1330,7 +1420,6 @@ def test_rootless_signed_theme_preview_save_reload_restart_and_chromium(tmp_path
   """The disk signature is not a selector prefix or an interior CSS token."""
   import json
   import shutil
-  import subprocess
   import types
 
   from app import theme
@@ -1362,13 +1451,7 @@ def test_rootless_signed_theme_preview_save_reload_restart_and_chromium(tmp_path
       "accent:root.getPropertyValue('--accent').trim(),"
       "badge:badge.color})"
       "})</script>", encoding="utf-8")
-    result = subprocess.run(
-      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
-       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
-      capture_output=True, text=True, timeout=30, check=True)
-    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
-    assert match, result.stdout
-    return json.loads(match.group(1))
+    return _chromium_dump_dom(chromium, page)
 
   data_dir = str(tmp_path)
   dark = computed(theme.load_effective_theme(data_dir).css)
@@ -1488,7 +1571,6 @@ def test_space_before_feff_file_backed_chromium_parity(tmp_path):
   """Browser paint agrees with the untrimmed disk source across a switch."""
   import json
   import shutil
-  import subprocess
 
   from app import theme
 
@@ -1506,13 +1588,7 @@ def test_space_before_feff_file_backed_chromium_parity(tmp_path):
       "document.body.textContent=JSON.stringify({"
       "accent:getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()"
       "})})</script>", encoding="utf-8")
-    result = subprocess.run(
-      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
-       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
-      capture_output=True, text=True, timeout=30, check=True)
-    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
-    assert match, result.stdout
-    return json.loads(match.group(1))["accent"]
+    return _chromium_dump_dom(chromium, page)["accent"]
 
   path = _write_theme(tmp_path, " \ufeff:root {--accent:#ff00aa};\n")
   data_dir = str(tmp_path)
@@ -1545,7 +1621,6 @@ def test_feff_selector_boundary_and_generated_prefix_in_chromium(tmp_path):
   into a file signature. Ordinary selectors and a real BOM remain controls."""
   import json
   import shutil
-  import subprocess
 
   from app import theme
 
@@ -1563,13 +1638,7 @@ def test_feff_selector_boundary_and_generated_prefix_in_chromium(tmp_path):
       "document.body.textContent=JSON.stringify({color:"
       "getComputedStyle(document.querySelector('.badge')).color})"
       "})</script>", encoding="utf-8")
-    result = subprocess.run(
-      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
-       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
-      capture_output=True, text=True, timeout=30, check=True)
-    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
-    assert match, result.stdout
-    return json.loads(match.group(1))["color"]
+    return _chromium_dump_dom(chromium, page)["color"]
 
   path = tmp_path / "shared" / "theme.css"
   path.parent.mkdir()

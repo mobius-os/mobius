@@ -1252,15 +1252,23 @@
     margin: 0;
   }
 
+  /* Each rail glyph sits exactly where the expanded drawer draws the same
+     action's glyph, so opening and closing the drawer never nudges an icon.
+     Spell the offsets in the drawer's own terms (58px header, 8px body inset,
+     11px item padding, 12px bottom inset, a 20px glyph in a 40px button) minus
+     this bar's 12px padding: desktop density rounds every length separately,
+     and only matching terms round to matching positions. */
   .shell__rail-actions {
-    width: 100%;
+    align-self: stretch;
     flex: 1;
     min-height: 0;
     display: flex;
     flex-direction: column;
-    align-items: center;
+    align-items: flex-start;
     gap: 0;
-    margin-top: 54px;
+    margin-top: calc(58px + 8px - 12px);
+    margin-bottom: calc(max(12px, env(safe-area-inset-bottom)) - 12px);
+    margin-left: calc(8px + 11px - (40px - 20px) / 2 - 12px);
   }
 
   .shell__rail-action {

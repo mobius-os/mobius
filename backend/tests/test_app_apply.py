@@ -1638,6 +1638,29 @@ def test_store_local_package_apply_explicitly_accepts_manifest_authority(
   assert row.capability_contract["agent"]["skills"] == ["guide.md"]
 
 
+def test_store_local_package_that_awaits_review_stops_the_apps_running_job(
+  client, auth, db,
+):
+  from tests.test_app_consent import _leased_job, _stopped
+
+  source = _source()
+  app_id = _apply(client, auth, source).json()["app"]["id"]
+  row = db.query(models.App).populate_existing().filter_by(id=app_id).one()
+  row.manifest_url = "https://store.example/demo/mobius.json"
+  row.accepted_consent = app_consent.platform_acceptance(row.capability_contract)
+  db.commit()
+  assert not app_consent.dormant(row)
+  job = _leased_job(app_id)
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest["permissions"] = {"github_access": True}
+  (source / "mobius.json").write_text(json.dumps(manifest))
+
+  updated = _apply(client, auth, source, accept_local_package=True)
+
+  assert updated.status_code == 200, updated.text
+  assert _stopped(job)
+
+
 def test_store_local_package_revokes_omitted_privileged_permissions(
   client, auth, db,
 ):

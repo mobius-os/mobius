@@ -123,7 +123,8 @@ export function goalStatusLabel(goal) {
     }[goal.pause_reason]
     if (paused) return paused
   }
-  if (goal.handoff?.kind === 'owner_input') return 'Waiting for you'
+  // Every question it waits on is muted: still waiting on the owner, quietly.
+  if (goal.handoff?.kind === 'owner_input') return goal.handoff.muted ? 'Waiting (muted)' : 'Waiting for you'
   if (goal.handoff?.kind === 'automatic') return 'Waiting'
   return goal.status === 'paused' ? 'Interrupted' : null
 }

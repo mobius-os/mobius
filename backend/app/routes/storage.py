@@ -146,15 +146,14 @@ def _check_cross_app(
 
   mode: 'read' or 'write'.
   """
-  # The target app row must exist for any storage access. NOTE: a SOFT-DELETED
-  # (tombstoned) app's row is preserved, so this existence check alone does NOT
-  # block access to an uninstalled app's /data/apps/<id> tree. The real guard
-  # against a stale APP token reaching a tombstoned app lives at the token
-  # layer: deps._enforce_app_scope filters `deleted_at IS NULL` and checks
-  # token_nonce, so an uninstalled app's token can't resolve to an app_id and
-  # never reaches here. Only an OWNER token can address a tombstoned app's
-  # preserved storage (intended — owner-owned, useful for recovery). Load the
-  # row once up front so every branch below can assume it's real.
+  # The target app row must exist for any storage access. A SOFT-DELETED
+  # (tombstoned) app's row and /data/apps/<id> tree are preserved for recovery.
+  # Only an OWNER token may address that preserved storage (owner-owned, useful
+  # for recovery). The uninstalled app's own token is already refused at the
+  # token layer (deps._enforce_app_scope filters `deleted_at IS NULL` and checks
+  # token_nonce); every other app token is refused here, because uninstalling
+  # ends the app's sharing. Load the row once up front so every branch below
+  # can assume it's real.
   target = (
     db.query(models.App).filter(models.App.id == target_app_id).first()
   )
@@ -162,6 +161,8 @@ def _check_cross_app(
     raise HTTPException(status_code=404, detail="App not found.")
   if principal.app_id is None:
     return target  # owner token
+  if target.deleted_at is not None:
+    raise HTTPException(status_code=404, detail="App not found.")
   if principal.app_id == target_app_id:
     return target  # app accessing its own data
   need = _LEVELS[mode]

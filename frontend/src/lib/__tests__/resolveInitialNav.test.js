@@ -44,6 +44,13 @@ test('return-view settings → settings + seedHome, no app', () => {
   assert.equal(r.seedHome, true)
 })
 
+test('return-view settings page → the same Settings page', () => {
+  const r = resolveInitialNav({ returnView: { view: 'settings', page: 'keys' } })
+  assert.equal(r.view, 'settings')
+  assert.equal(r.page, 'keys')
+  assert.equal('page' in resolveInitialNav({ returnView: { view: 'settings' } }), false)
+})
+
 test('deep-link to a specific chat → NO seed (a chat view is never trapped)', () => {
   // A chat view has no back-sentinel and sets no canvas restore key, and the
   // seed would resolve to the chat you're already on (a dead Back press). So we

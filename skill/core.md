@@ -121,9 +121,9 @@ helper tools are switched off; do not substitute a provider CLI. To discover or
 message agents in other Möbius chats—including
 top-level chat agents—use the `mobius_control` peer network
 (`list_agent_peers`, then `send_agent_message`; `read_agent_message` reads a
-note whole when context carried only its excerpt). These are offered only while
-another agent is live, in a Project, or as a delegated helper; when they are absent,
-no peer is reachable, so record any hand-off in this chat's note. Do not fall back to the
+note whole when context carried only its excerpt). They are always offered;
+when `list_agent_peers` returns no peers, none is reachable, so record any
+hand-off in this chat's note. Do not fall back to the
 ordinary chat-message API for agent-to-agent coordination: that creates an
 owner-style queued message rather than a peer note. Direct peer notes can cross
 chat and provider boundaries; broadcasts remain within the current project or
@@ -432,6 +432,9 @@ mapi -X PATCH /api/apps/<app-id> -H 'Content-Type: application/json' -d '{...}'
 **Agent settings** live in `/data/shared/agent-settings.json` (for example
 `{"model": "claude-sonnet-4-6", "effort": "high"}`); use the exact model string
 from the composer's `+` picker and prefer leaving effort unset.
+`tool_output_retention_days` (default 30) is how many idle days a chat keeps
+the full text of long tool outputs before only the excerpt remains; `"forever"`
+keeps them all.
 
 **The workspace.** Chats and mini-apps tile into panes on wide screens; a phone
 shows one at a time. Express intent and the shell handles layout. To open

@@ -178,7 +178,7 @@ def test_caller_identity_is_honoured_only_inside_a_helper_host(monkeypatch, tmp_
   control = _control(monkeypatch, CHAT_ID="host-chat", AGENT_TOKEN="host-token")
   seen = []
   monkeypatch.setitem(control._TOOL_HANDLERS, control.LIST_AGENTS_TOOL,
-                      lambda args: seen.append(control.os.environ["CHAT_ID"]) or {})
+                      lambda args: seen.append(control._run_environ()["CHAT_ID"]) or {})
 
   control._call_tool({"name": control.LIST_AGENTS_TOOL,
                       "arguments": {control.CALLER_ENV_ARGUMENT: str(env_file)}})
@@ -187,7 +187,9 @@ def test_caller_identity_is_honoured_only_inside_a_helper_host(monkeypatch, tmp_
                       "arguments": {control.CALLER_ENV_ARGUMENT: str(env_file)}})
 
   assert seen == ["host-chat", "helper-chat"]
-  assert control.os.environ["CHAT_ID"] == "host-chat"  # restored after the call
+  # Bound to the one call, never written into the shared host's environment.
+  assert control._run_environ()["CHAT_ID"] == "host-chat"
+  assert control.os.environ["CHAT_ID"] == "host-chat"
 
 
 def test_codex_host_tool_server_adopts_its_turn_identity_file(monkeypatch, tmp_path):

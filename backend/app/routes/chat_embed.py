@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
-from app import auth, browser_access, models
+from app import app_consent, auth, browser_access, models
 from app.browser_access import BrowserLineage
 from app.config import get_settings
 from app.database import get_db
@@ -46,6 +46,9 @@ PARTICIPANT_OPERATIONS = (
 )
 # Someone else's shared project member chat: read and follow it, no more.
 READER_OPERATIONS = ("chat:read", "chat:stream", "chat:media")
+# An app's own chat: a participant that may also read the chat's token and
+# cost accounting. Project guests and readers never see the owner's spend.
+APP_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:usage")
 
 
 class EmbedInstanceBody(BaseModel):
@@ -101,6 +104,13 @@ def mint_embed_capability(
     app_id=principal.app_id, app_nonce=app.token_nonce,
     browser_grant_id=principal.browser_grant_id,
     browser_session_id=principal.browser.session_id if principal.browser else None,
+    # Keep the minting token's agent lineage (auth.create_app_token): the
+    # session must stay that helper's or agent's, never clean owner input.
+    delegation_id=principal.delegation_id,
+    delegation_chat=principal.delegation_chat,
+    via_agent_chat=principal.via_agent_chat,
+    # The app token was already matched to this acceptance (_enforce_app_scope).
+    consent_id=app_consent.session_id(app),
   )
 
 
@@ -109,6 +119,8 @@ def mint_grant(
   app_id: int | None = None, app_nonce: str | None = None,
   project_member_id: str | None = None,
   browser_grant_id: str | None = None, browser_session_id: str | None = None,
+  delegation_id: str | None = None, delegation_chat: str | None = None,
+  via_agent_chat: str | None = None, consent_id: str | None = None,
 ) -> dict:
   """Store one one-use grant for an app's or a project member's embedded
   chat, prune day-old ones, commit, and return what the opener hands the
@@ -134,8 +146,15 @@ def mint_grant(
     owner_epoch=owner_epoch,
     browser_grant_id=browser_grant_id,
     browser_session_id=browser_session_id,
+    delegation_id=delegation_id,
+    delegation_chat=delegation_chat,
+    via_agent_chat=via_agent_chat,
+    consent_id=consent_id,
     role=role,
-    operations_json=list(PARTICIPANT_OPERATIONS if role == "participant" else READER_OPERATIONS),
+    operations_json=list(
+      APP_OPERATIONS if app_id is not None
+      else PARTICIPANT_OPERATIONS if role == "participant" else READER_OPERATIONS
+    ),
     expires_at=expires_at,
   ))
   db.commit()
@@ -238,6 +257,9 @@ def exchange_embed_capability(
     "instance_id": grant.instance_id,
     "role": grant.role,
     "operations": list(grant.operations_json or []),
+    "delegation_id": grant.delegation_id,
+    "delegation_chat": grant.delegation_chat,
+    "via_agent_chat": grant.via_agent_chat,
   }
   db.commit()
 
@@ -253,6 +275,9 @@ def exchange_embed_capability(
     operations=claims["operations"],
     expires_delta=SESSION_TTL,
     browser=browser,
+    delegation_id=claims["delegation_id"],
+    delegation_chat=claims["delegation_chat"],
+    via_agent_chat=claims["via_agent_chat"],
   )
   return {
     "token": token,
