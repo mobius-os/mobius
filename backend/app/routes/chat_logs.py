@@ -130,6 +130,11 @@ def list_chat_logs(
   if before_recency is not None and before_recency.tzinfo is not None:
     before_recency = before_recency.astimezone(UTC).replace(tzinfo=None)
 
+  # Pin one snapshot before the id query so it and _load_page read the same
+  # data: next_before is built from the loaded rows, and a different snapshot
+  # could repeat rows on the next keyset page or list a just-deleted chat.
+  transcript_rows.pin_read_snapshot(db)
+
   # Page over ids alone: every column of this query is in the drawer's
   # covering index. Selecting whole chats here made SQLite fetch every live
   # chat's row, and with it that chat's inline legacy transcript, before it
@@ -156,7 +161,6 @@ def list_chat_logs(
   page_ids = [chat_id for (chat_id,) in base.limit(limit + 1)]
   has_more = len(page_ids) > limit
   rows = _load_page(db, page_ids[:limit])
-  transcript_rows.pin_read_snapshot(db)
 
   items = []
   for c in rows:

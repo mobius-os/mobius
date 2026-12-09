@@ -569,3 +569,40 @@ def test_chat_logs_list_pages_by_covering_index_and_loads_only_the_page(
   assert any("COVERING INDEX ix_chats_drawer_v2" in line for line in plan), plan
   loads = [item for item in statements if item is not (ordering, params) and "chats.id IN" in item[0]]
   assert len(loads) == 1 and len(loads[0][1]) == 2, loads
+
+
+def test_chat_logs_list_takes_one_snapshot_before_its_first_read(
+  client, owner_token, db,
+):
+  """The id query and the page load must read the same SQLite snapshot.
+
+  Under Python's legacy sqlite3 transaction mode a SELECT starts no
+  transaction, so the snapshot is pinned with an explicit BEGIN. It has to
+  come before the id query: next_before is built from the loaded rows, and a
+  second snapshot could repeat rows on the next keyset page.
+  """
+  from sqlalchemy import event
+
+  from app.database import engine
+
+  for index in range(3):
+    _seed_chat(db, chat_id=f"snap{index}")
+  statements = []
+
+  def record(_conn, _cursor, statement, *_args):
+    statements.append(statement.lstrip())
+
+  event.listen(engine, "before_cursor_execute", record)
+  try:
+    r = client.get(
+      "/api/chat-logs?limit=2", headers={"Authorization": f"Bearer {owner_token}"},
+    )
+  finally:
+    event.remove(engine, "before_cursor_execute", record)
+
+  assert r.status_code == 200, r.text
+  begin = statements.index("BEGIN")
+  chat_reads = [
+    i for i, s in enumerate(statements) if s.startswith("SELECT") and "FROM chats" in s
+  ]
+  assert chat_reads and begin < chat_reads[0], statements
