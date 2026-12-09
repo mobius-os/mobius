@@ -1208,8 +1208,6 @@ export default function SettingsView({
           </div>
         </section>}
 
-        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
-
         <section
           className={`settings-group settings-ai${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
           id="settings-ai-providers"
@@ -1271,6 +1269,8 @@ export default function SettingsView({
           )}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
+
+        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
