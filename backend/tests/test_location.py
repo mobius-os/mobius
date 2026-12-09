@@ -279,3 +279,91 @@ def test_apps_cannot_delete_history_even_with_history_read(client, auth, db):
   granted = _app_headers(client, auth, history_read=True)
   assert client.delete("/api/location/positions", headers=granted).status_code in (401, 403)
   assert db.query(models.LocationPosition).count() == 1
+
+
+def _guest_bearers(client, auth, db):
+  """A shared-browser guest's own session, an agent it started, and an app it
+  opened that holds the history grant: each acts for the guest."""
+  from app import auth as tokens, models
+  from app.browser_access import BrowserLineage, redeem_invitation
+  from tests.browser_access_fixtures import link_grant
+  from test_app_fixtures import create_local_app
+
+  owner = db.query(models.Owner).one()
+  grant, invitation = link_grant(db, owner, "Guest")
+  _secret, session, _grant, _owner = redeem_invitation(db, invitation)
+  direct = BrowserLineage(grant.id, session.id)
+  app_id = create_local_app(client, auth, name="guest-location", description="t")["id"]
+  db.expire_all()
+  app = db.query(models.App).filter(models.App.id == app_id).one()
+  app.capability_contract = {"schema": 1, "data": {"location_history_read": True}}
+  db.commit()
+  bearers = {
+    "guest": tokens.create_access_token(
+      {"sub": owner.username}, token_epoch=owner.token_epoch, browser=direct),
+    "guest_agent": tokens.create_agent_token(
+      "guest-chat", owner.username, owner.token_epoch, browser=BrowserLineage(grant.id)),
+    "guest_app": tokens.create_app_token(
+      app.id, owner.username, owner.token_epoch, app_nonce=app.token_nonce, browser=direct),
+  }
+  return {who: {"Authorization": f"Bearer {token}"} for who, token in bearers.items()}
+
+
+_LOCATION_REQUESTS = (
+  ("POST", "/api/location/batch", {"positions": [_pos(1_700_000_050_000, lat=1.0)]}),
+  ("GET", "/api/location/positions", None),
+  ("DELETE", "/api/location/positions", None),
+  ("GET", "/api/location/tracking", None),
+  ("PUT", "/api/location/tracking",
+   {"device_id": "phone-a", "enabled": False, "options": {}, "reported_at": 2_000}),
+)
+
+
+def test_a_guest_and_work_it_started_never_reach_the_owners_location(client, auth, db):
+  from app import deps, models
+
+  client.post("/api/location/batch", headers=auth, json={"positions": [_pos(1_700_000_000_000)]})
+  assert _report(client, auth, "phone-a", True, 1_000).status_code == 200
+  bearers = _guest_bearers(client, auth, db)
+  for who, headers in bearers.items():
+    for method, path, body in _LOCATION_REQUESTS:
+      response = client.request(method, path, headers=headers, json=body)
+      assert response.status_code == 403, (who, method, path, response.text)
+      # An app never writes location; the owner-only gate refuses it first.
+      if not (who == "guest_app" and method in ("POST", "PUT", "DELETE")):
+        assert response.json()["detail"] == deps.LOCATION_OWNER_ONLY, (who, method, path)
+  # Nothing was injected, erased or spoofed, and the owner still sees it all.
+  db.expire_all()
+  assert [p.device_timestamp_ms for p in db.query(models.LocationPosition)] == [1_700_000_000_000]
+  assert client.get("/api/location/positions", headers=auth).json()["count"] == 1
+  assert client.get("/api/location/tracking", headers=auth).json()["enabled"] is True
+  # The owner's own app keeps its reviewed read grant.
+  granted = _app_headers(client, auth, history_read=True)
+  assert client.get("/api/location/positions", headers=granted).json()["count"] == 1
+  assert client.get("/api/location/tracking", headers=granted).status_code == 200
+
+
+def test_full_access_never_lends_a_guest_the_owners_location(client, auth, db, monkeypatch):
+  """Full access lifts installation controls for one account guest, never the
+  owner's own phone trail."""
+  from app import browser_access as access, deps, models
+  from app.config import get_settings
+  from tests.test_browser_access_routes import account_guest
+
+  monkeypatch.setattr(get_settings(), "frontend_origin", "https://shared.example")
+  client.post("/api/location/batch", headers=auth, json={"positions": [_pos(1_700_000_000_000)]})
+  assert _report(client, auth, "phone-a", True, 1_000).status_code == 200
+  grant_id, bearer = account_guest("alice")
+  grant = db.get(access.BrowserAccessGrant, grant_id)
+  grant.full_access = True
+  db.commit()
+  session = db.query(access.BrowserAccessSession).filter_by(grant_id=grant_id).one()
+  owner = db.query(models.Owner).one()
+  assert access.has_full_access(db, access.BrowserLineage(grant_id, session.id), owner.id)
+  headers = {"Authorization": f"Bearer {bearer}"}
+  for method, path, body in _LOCATION_REQUESTS:
+    response = client.request(method, path, headers=headers, json=body)
+    assert response.status_code == 403, (method, path, response.text)
+    assert response.json()["detail"] == deps.LOCATION_OWNER_ONLY, (method, path)
+  db.expire_all()
+  assert [p.device_timestamp_ms for p in db.query(models.LocationPosition)] == [1_700_000_000_000]

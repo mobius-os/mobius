@@ -135,6 +135,8 @@ from app.routes import (
   project_clashes_router,
   project_agent_router,
   live_copy_source_router,
+  project_member_access_router,
+  remote_projects_router,
   project_change_stream_router,
   project_guest_chats_router,
   live_copies_router,
@@ -267,7 +269,7 @@ def _init_db():
     try:
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
-      # The previous release's change detection depends on these triggers.
+      # Search entries and deleted-chat cleanup depend on these triggers.
       ensure_transcript_triggers(engine)
       gaps = mapped_schema_gaps(engine)
       if gaps:
@@ -1192,6 +1194,8 @@ app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
 app.include_router(project_agent_router)
 app.include_router(live_copy_source_router)
+app.include_router(project_member_access_router)
+app.include_router(remote_projects_router)
 app.include_router(project_change_stream_router)
 app.include_router(project_guest_chats_router)
 app.include_router(live_copies_router)

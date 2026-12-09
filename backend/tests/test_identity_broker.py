@@ -1141,6 +1141,182 @@ def test_capability_request_wraps_exact_signed_request_binding(broker):
   )
 
 
+class _GatewayAndLauncher:
+  """The launcher's capability route and the gateway, as the broker sees them."""
+
+  def __init__(self, *, advertise: bool):
+    self.advertise = advertise
+    self.refuse_direct = False
+    self.capability_requests: list[dict] = []
+    self.gateway_tokens: list[str] = []
+
+  def __call__(self, request: httpx.Request) -> httpx.Response:
+    if request.url.path == "/identity/capabilities":
+      self.capability_requests.append(json.loads(request.content))
+      return httpx.Response(200, json={"capability": "header.payload.signature"})
+    token = request.headers["authorization"].removeprefix("Bearer ")
+    self.gateway_tokens.append(token)
+    headers = {"x-mobius-gateway-direct": "v1"} if self.advertise else {}
+    if token.startswith("mxa1.") and (self.refuse_direct or not self.advertise):
+      return httpx.Response(
+        401, headers=headers,
+        json={"error": {"code": "identity_link_unavailable"}},
+      )
+    return httpx.Response(200, headers=headers, json={"object": "list"})
+
+
+def _direct_broker(broker, *, advertise: bool) -> _GatewayAndLauncher:
+  fake = _GatewayAndLauncher(advertise=advertise)
+  broker.client.close()
+  broker.client = httpx.Client(transport=httpx.MockTransport(fake))
+  broker.state = {
+    "issuer": "https://www.mobius.you",
+    "subject": "user_example",
+    "key_generation": 3,
+  }
+  return fake
+
+
+def _read_models(broker) -> httpx.Response:
+  response = broker.proxy(
+    method="GET", path="/v1/models", body=b"",
+    headers={"x-mobius-request-id": "models-request-0001"},
+    allow_private_routes=False,
+  )
+  response.read()
+  response.close()
+  return response
+
+
+def test_gateway_direct_request_is_used_once_the_gateway_advertises_it(broker):
+  fake = _direct_broker(broker, advertise=True)
+
+  assert _read_models(broker).status_code == 200
+  assert len(fake.capability_requests) == 1  # nothing advertised yet
+  assert _read_models(broker).status_code == 200
+  assert len(fake.capability_requests) == 1  # no launcher round trip
+
+  token = fake.gateway_tokens[-1]
+  assert token.startswith("mxa1.")
+  envelope = json.loads(broker_module._unb64(token.removeprefix("mxa1.")))
+  claims = envelope["claims"]
+  # Its own audience: the launcher never exchanges it for a capability.
+  assert claims["aud"] == "mobius-agent-gateway-direct"
+  assert claims["scope"] == "models:read"
+  assert claims["method"] == "GET"
+  assert claims["path"] == "/v1/models"
+  assert claims["body_sha256"] == hashlib.sha256(b"").hexdigest()
+  assert claims["request_id"] == "models-request-0001"
+  assert claims["instance_id"] == broker.instance_id
+  assert claims["key_generation"] == 3
+  assert claims["key_thumbprint"] == broker.thumbprint()
+  assert claims["exp"] - claims["iat"] == 60
+  broker.key.public_key().verify(
+    broker_module._unb64(envelope["signature"]),
+    json.dumps(claims, sort_keys=True, separators=(",", ":")).encode(),
+  )
+
+
+def test_broker_keeps_launcher_capabilities_for_a_gateway_without_direct_support(
+  broker,
+):
+  fake = _direct_broker(broker, advertise=False)
+  for _ in range(3):
+    assert _read_models(broker).status_code == 200
+  assert len(fake.capability_requests) == 3
+  assert not any(token.startswith("mxa1.") for token in fake.gateway_tokens)
+  assert all(
+    request["assertion"]["claims"]["aud"] == "mobius-agent-gateway"
+    for request in fake.capability_requests
+  )
+
+
+def test_broker_falls_back_to_a_capability_when_the_gateway_refuses_direct(
+  broker, monkeypatch,
+):
+  fake = _direct_broker(broker, advertise=True)
+  clock = [1000.0]
+  monkeypatch.setattr(broker_module.time, "monotonic", lambda: clock[0])
+  _read_models(broker)
+  fake.refuse_direct = True
+
+  refused_then_recovered = _read_models(broker)
+  assert refused_then_recovered.status_code == 200
+  assert fake.gateway_tokens[-2].startswith("mxa1.")
+  assert fake.gateway_tokens[-1] == "header.payload.signature"
+  assert len(fake.capability_requests) == 2
+
+  # The broker does not keep paying for refused direct attempts...
+  _read_models(broker)
+  assert fake.gateway_tokens[-1] == "header.payload.signature"
+  assert len(fake.capability_requests) == 3
+  # ...and tries again once the pause is over.
+  fake.refuse_direct = False
+  clock[0] += broker_module.GATEWAY_DIRECT_PAUSE_SECONDS
+  _read_models(broker)
+  assert fake.gateway_tokens[-1].startswith("mxa1.")
+  assert len(fake.capability_requests) == 3
+
+
+def test_broker_never_resends_a_request_the_gateway_already_forwarded(broker):
+  """A model-service 401 relayed after reservation is returned, not retried."""
+  fake = _direct_broker(broker, advertise=True)
+  _read_models(broker)
+  original = fake.__call__
+
+  def relayed_upstream_refusal(request: httpx.Request) -> httpx.Response:
+    if request.headers["authorization"].startswith("Bearer mxa1."):
+      fake.gateway_tokens.append(request.headers["authorization"])
+      return httpx.Response(
+        401,
+        headers={
+          "x-mobius-gateway-direct": "v1",
+          "x-mobius-reservation-id": "reservation-0001",
+        },
+        json={"error": {"code": "upstream_rejected_request"}},
+      )
+    return original(request)
+
+  broker.client.close()
+  broker.client = httpx.Client(transport=httpx.MockTransport(relayed_upstream_refusal))
+  assert _read_models(broker).status_code == 401
+  assert len(fake.capability_requests) == 1
+  assert len(fake.gateway_tokens) == 2
+  # Not a direct refusal, so direct requests carry on.
+  assert broker._use_gateway_direct()
+
+
+def test_broker_stops_direct_requests_when_the_gateway_stops_advertising(broker):
+  fake = _direct_broker(broker, advertise=True)
+  _read_models(broker)
+  _read_models(broker)
+  assert fake.gateway_tokens[-1].startswith("mxa1.")
+  fake.advertise = False  # e.g. the gateway was rolled back
+  assert _read_models(broker).status_code == 200  # refused, then capability
+  assert _read_models(broker).status_code == 200
+  assert fake.gateway_tokens[-1] == "header.payload.signature"
+
+
+def test_direct_requests_are_only_for_the_gateway(broker, monkeypatch):
+  _direct_broker(broker, advertise=True)
+  broker.gateway_direct = True
+  capabilities = []
+  monkeypatch.setattr(
+    broker, "_capability",
+    lambda **kwargs: capabilities.append(kwargs) or "header.payload.signature",
+  )
+  response = broker.proxy(
+    method="POST", path="/v1/contributions", body=b'{"draft":true}',
+    headers={
+      "x-mobius-request-id": "contribution:12345678",
+      "idempotency-key": "mobius-pr:1234567890abcdef",
+    },
+    allow_private_routes=True,
+  )
+  response.close()
+  assert capabilities[0]["audience"] == "mobius-contribution-relay"
+
+
 def test_community_proxy_binds_canonical_query_and_rejects_route_expansion(
   broker, monkeypatch,
 ):

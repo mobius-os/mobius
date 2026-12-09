@@ -181,6 +181,11 @@ async def answer_side_question(
   ]
   _ANSWERING.add(plan.chat_id)
   try:
+    from app.claude_sdk_runner import await_claude_release
+
+    # A Claude turn that just ended may still be closing its process, which
+    # flushes the last entries of the session this question forks.
+    await await_claude_release(session_ids=(plan.session_id,))
     # The chat's own session lives under its working directory (/data), so
     # the fork must start there; with no tools it cannot touch any file.
     proc = await asyncio.create_subprocess_exec(

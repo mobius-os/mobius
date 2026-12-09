@@ -13,6 +13,7 @@ import { forgetNativePush } from '../../lib/nativePush.js'
 import { stopLocationForSignOut } from '../../lib/nativeLocation.js'
 import { handOffExplicitSignOut } from '../../lib/nativeSession.js'
 import { stopShellInstallPassPreparation } from '../../lib/shellInstallPass.js'
+import { rememberSettingsPage } from '../../lib/navigationPersistence.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import {
   PROVIDER_AVAILABILITY_PHASE,
@@ -313,6 +314,9 @@ export default function SettingsView({
   // once per visit, and a checkout keeps being watched across the two pages.
   const wallet = useWallet({ active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
+  useEffect(() => {
+    if (active) rememberSettingsPage(detailPage)
+  }, [active, detailPage])
 
   useEffect(() => {
     // Mirror the full query value so a cache invalidation that
@@ -1204,8 +1208,6 @@ export default function SettingsView({
           </div>
         </section>}
 
-        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
-
         <section
           className={`settings-group settings-ai${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
           id="settings-ai-providers"
@@ -1267,6 +1269,8 @@ export default function SettingsView({
           )}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
+
+        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 

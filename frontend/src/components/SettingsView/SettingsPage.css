@@ -322,6 +322,9 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.settings-google__fallback summary { width: fit-content; color: var(--muted); font-size: 13px; cursor: pointer; }
+.settings-google__fallback[open] summary,
+.settings-google__fallback .settings-google__step-text { margin-bottom: 8px; }
 .settings-google__key-link {
   padding: 0;
   border: 0;

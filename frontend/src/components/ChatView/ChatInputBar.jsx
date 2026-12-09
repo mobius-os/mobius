@@ -51,10 +51,10 @@
  * ║      paths.                                                       ║
  * ║                                                                  ║
  * ║   5. ATTACH CARD CLASSIFIER (`classifyFile`) drives the badge    ║
- * ║      colour (PDF red, DOC blue, others muted). `stripExt`        ║
- * ║      removes the trailing .ext for DISPLAY ONLY — the agent      ║
- * ║      receives the full original filename via the attachment      ║
- * ║      metadata. Card is uniform 96×96 (square, matching image).   ║
+ * ║      colour (PDF red, DOC blue, others muted). The card shows    ║
+ * ║      the full filename, extension included. Full-size cards      ║
+ * ║      are 96×96 (square, matching images); compact file cards     ║
+ * ║      widen and show the name on one line instead.                ║
  * ║                                                                  ║
  * ║   6. SEND BUTTON has both onClick AND onTouchEnd; touchend       ║
  * ║      preventDefault is what makes "tap-and-go" send instantly    ║
@@ -128,6 +128,7 @@ import { hasSendablePayload } from './composerSubmission.js'
 import {
   assistantClipboardText,
   insertClipboardText,
+  literalMarkdownPasteText,
   queueClipboardTextUndoably,
 } from './markdownClipboard.js'
 import {
@@ -618,16 +619,15 @@ export default function ChatInputBar({
 
     const textarea = e.currentTarget
     const { start: selectionStart, end: selectionEnd } = editorSelection(textarea)
-    // A web address pasted over selected text links that text; the plain-text
-    // chord (Cmd/Ctrl+Shift+V) always pastes exactly what was copied.
-    const linkText = preferPlainText ? null : linkPasteText(
-      editorText(textarea).slice(selectionStart, selectionEnd),
-      e.clipboardData?.getData?.('text/plain'),
-    )
-    const pastedText = linkText ?? assistantClipboardText(
-      e.clipboardData,
-      preferPlainText,
-    )
+    // The plain-text chord pastes exactly the copied characters, never
+    // formatting. Otherwise a web address pasted over selected text links
+    // that text, and copied Möbius text keeps its Markdown.
+    const pastedText = preferPlainText
+      ? literalMarkdownPasteText(e.clipboardData)
+      : linkPasteText(
+        editorText(textarea).slice(selectionStart, selectionEnd),
+        e.clipboardData?.getData?.('text/plain'),
+      ) ?? assistantClipboardText(e.clipboardData)
     if (pastedText === null) return
 
     e.preventDefault()
