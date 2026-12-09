@@ -42,7 +42,7 @@ export function documentAttachmentIdentity(file, chatId) {
   return `${chatId}:${file.name}:${file.sha256 || ''}`
 }
 
-export default function Attachments({ attachments, chatId, mediaDimensions }) {
+export default function Attachments({ attachments, chatId, mediaDimensions, pending = false }) {
   const hasAttachments = Array.isArray(attachments) && attachments.length > 0
 
   // Fetch a short-lived media token for this chat. Owner JWTs must not appear
@@ -129,7 +129,7 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
             return next
           })}
         />
-        if (!tokenParam) return isGenerated ? (
+        if (!tokenParam) return isGenerated || pending ? (
           <span key={i} className="chat__attach-file" aria-disabled="true">
             {content}
           </span>

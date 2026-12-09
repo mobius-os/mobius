@@ -28,118 +28,144 @@ function readChatOutbox(page) {
   }))
 }
 
-test('offline Send survives reload and drains into the chat once after reconnect', async ({ page, context }) => {
-  const chat = { id: CHAT, title: 'Offline outbox fixture', provider: 'claude',
-    ...testChatAgentSettings(), ...runtimeSnapshot(), recovery_run_id: null,
-    active_assistant_message_id: null, updated_at: '2026-09-12T00:00:00Z' }
-  const chatPath = `/api/chats/${chat.id}`
-  const messagePath = `${chatPath}/messages`
-  let serverReachable = true
-  let networkUp = false
-  let delivered = null
-  const attemptedBodies = []
-  const acceptedBodies = []
+for (const withFile of [false, true]) {
+  test(`first offline send ${withFile ? 'with a file' : 'without files'} survives reload and is delivered once`, async ({ page, context }) => {
+    const chat = { id: CHAT, title: 'Offline outbox fixture', provider: 'claude',
+      ...testChatAgentSettings(), ...runtimeSnapshot(), recovery_run_id: null,
+      active_assistant_message_id: null, updated_at: '2026-09-12T00:00:00Z' }
+    const chatPath = `/api/chats/${chat.id}`
+    const messagePath = `${chatPath}/messages`
+    let serverReachable = true
+    let networkUp = false
+    const file = { name: 'offline-note.txt', mime_type: 'text/plain', size: 5 }
+    let uploaded = 0
+    let delivered = null
+    const attemptedBodies = []
+    const acceptedBodies = []
 
-  const detail = () => ({ ...chat, messages: delivered ? [{
-    role: 'user', content: delivered.content, cid: delivered.cid, ts: delivered.ts,
-  }] : [], total: delivered ? 1 : 0, offset: 0 })
-  await page.route('**/api/**', async route => {
-    const url = new URL(route.request().url())
-    if (url.pathname === messagePath && route.request().method() === 'POST') {
-      const body = route.request().postDataJSON()
-      attemptedBodies.push(body)
-      if (!networkUp) return route.abort('internetdisconnected')
-      acceptedBodies.push(body)
-      delivered = { ...body, ts: Date.now() }
-      return route.fulfill({ status: 202, json: { status: 'started' } })
+    const detail = () => ({ ...chat, messages: delivered ? [{
+      role: 'user', content: delivered.content, attachments: delivered.attachments, cid: delivered.cid, ts: delivered.ts,
+    }] : [], total: delivered ? 1 : 0, offset: 0 })
+    await page.route('**/api/**', async route => {
+      const url = new URL(route.request().url())
+      if (url.pathname === `${chatPath}/uploads` && route.request().method() === 'POST') {
+        if (!networkUp) return route.abort('internetdisconnected')
+        expect(route.request().postDataBuffer().toString()).toContain('hello')
+        uploaded++
+        return route.fulfill({ json: [file] })
+      }
+      if (url.pathname === messagePath && route.request().method() === 'POST') {
+        const body = route.request().postDataJSON()
+        attemptedBodies.push(body)
+        if (!networkUp) return route.abort('internetdisconnected')
+        acceptedBodies.push(body)
+        delivered = { ...body, ts: Date.now() }
+        return route.fulfill({ status: 202, json: { status: 'started' } })
+      }
+      // Unknown fixture mutations must never reach the real server, including
+      // workspace bookkeeping when this spec uses an authenticated helper.
+      if (!['GET', 'HEAD'].includes(route.request().method())) {
+        return route.fulfill({ json: {} })
+      }
+      if (!serverReachable) return route.abort('internetdisconnected')
+      if (url.pathname === '/api/ready') return route.fulfill({ json: { ready: true, boot_id: 'offline-fixture-boot' } })
+      if (url.pathname === '/api/chats') return route.fulfill({ json: [detail()] })
+      if (url.pathname === chatPath || url.pathname === `${chatPath}/runtime`) return route.fulfill({ json: detail() })
+      if (url.pathname === `${chatPath}/stream`) return route.fulfill({ status: 204, body: '' })
+      return route.continue()
+    })
+    await installMockAgentProvider(page)
+    await serveRecoveryBuild(page)
+    await page.addInitScript(() => sessionStorage.setItem('mobius:visual-content-only', '1'))
+
+    await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(chat.id)}`, {
+      waitUntil: 'domcontentloaded',
+    })
+    const surface = page.locator('[data-chat-surface="painted"]')
+    const input = surface.getByRole('textbox', { name: 'Message Möbius…' })
+    const send = surface.getByRole('button', { name: 'Send', exact: true })
+    const message = `offline intent ${Date.now()}`
+    await input.fill(message)
+    await expect(send).toBeEnabled()
+
+    serverReachable = false
+    await context.setOffline(true)
+    await expect(page.locator('.shell__connection-status')).toHaveCount(1)
+    await expect(page.locator('.shell__connection-status')).toHaveText(/Offline/i, {
+      // The shared reachability owner first confirms a failure; an assertion
+      // shorter than its deliberate grace races that contract.
+      timeout: FAILURE_GRACE_MS + PROBE_TIMEOUT_MS + 5000,
+    })
+    await expect(surface.getByText("You're offline — chat needs a connection.")).toHaveCount(0)
+
+    if (withFile) {
+      await surface.locator('input[data-attach="composer"]').setInputFiles({
+        name: file.name, mimeType: file.mime_type, buffer: Buffer.from('hello'),
+      })
+      await expect(surface.getByRole('button', { name: `Remove ${file.name}` })).toBeVisible()
     }
-    // Unknown fixture mutations must never reach the real server, including
-    // workspace bookkeeping when this spec uses an authenticated helper.
-    if (!['GET', 'HEAD'].includes(route.request().method())) {
-      return route.fulfill({ json: {} })
-    }
-    if (!serverReachable) return route.abort('internetdisconnected')
-    if (url.pathname === '/api/ready') return route.fulfill({ json: { ready: true, boot_id: 'offline-fixture-boot' } })
-    if (url.pathname === '/api/chats') return route.fulfill({ json: [detail()] })
-    if (url.pathname === chatPath || url.pathname === `${chatPath}/runtime`) return route.fulfill({ json: detail() })
-    if (url.pathname === `${chatPath}/stream`) return route.fulfill({ status: 204, body: '' })
-    return route.continue()
+    await send.click()
+    const queued = surface.locator('.queued__row').filter({ hasText: message })
+    const inline = surface.locator('.chat__msg--first-sending').filter({ hasText: message })
+    await expect(inline).toBeVisible()
+    if (withFile) await expect(inline).toContainText(file.name)
+    await expect(inline).toContainText('Waiting for connection')
+    await expect(queued).toHaveCount(0)
+    await expectComposerValue(input, '')
+    await expect(surface.locator('.chat__msg--user')).toHaveCount(1)
+    expect(attemptedBodies).toHaveLength(0)
+
+    await expect.poll(() => readChatOutbox(page), { timeout: 5000 }).toHaveLength(1)
+    const retained = await readChatOutbox(page)
+    expect(retained[0]).toMatchObject({
+      chatId: String(chat.id),
+      type: 'message',
+      body: { content: message },
+    })
+    expect(retained[0].cid).toBeTruthy()
+    expect(retained[0].body.cid).toBe(retained[0].cid)
+
+    // Restore document reachability while the message transport remains down,
+    // then reload the complete shell. The durable outbox
+    // row must retain automatic retry ownership without reviving the sent draft; an
+    // authoritative empty transcript is not proof that the retained send failed.
+    serverReachable = true
+    await context.setOffline(false)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await expect(inline).toBeVisible()
+    if (withFile) await expect(inline).toContainText(file.name)
+    await expect(queued).toHaveCount(0)
+    await expect(inline).toHaveAttribute('data-cid', retained[0].cid)
+    await expectComposerValue(input, '')
+    await expect.poll(() => readChatOutbox(page), { timeout: 5000 }).toHaveLength(1)
+
+    networkUp = true
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('online'))
+      window.dispatchEvent(new Event('focus'))
+    })
+    await expect(page.locator('.shell__connection-status')).toHaveCount(0)
+    await expect.poll(() => acceptedBodies, { timeout: 5000 }).toHaveLength(1)
+    expect(acceptedBodies[0]).toEqual(withFile ? { ...retained[0].body, attachments: [file] } : retained[0].body)
+    await expect.poll(() => readChatOutbox(page), { timeout: 5000 }).toHaveLength(0)
+
+    await expect(surface.locator('.chat__msg--user')).toHaveCount(1)
+    await expect(surface.locator('.chat__msg--user')).toContainText(message)
+    await expect(inline).toHaveCount(0)
+    await expect(surface.locator('.chat__msg--user')).toHaveAttribute('data-cid', retained[0].cid)
+    await expectComposerValue(input, '')
+    await expect(queued).toHaveCount(0)
+
+    // Focus and online recovery are both valid drain triggers. Once the exact cid
+    // is retired, repeating either trigger must not manufacture another POST.
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('online'))
+      window.dispatchEvent(new Event('focus'))
+    })
+    await page.waitForTimeout(250)
+    expect(acceptedBodies).toHaveLength(1)
+    expect(uploaded).toBe(withFile ? 1 : 0)
+    expect(new Set(attemptedBodies.map(body => body.cid)))
+      .toEqual(new Set([retained[0].cid]))
   })
-  await installMockAgentProvider(page)
-  await serveRecoveryBuild(page)
-  await page.addInitScript(() => sessionStorage.setItem('mobius:visual-content-only', '1'))
-
-  await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(chat.id)}`, {
-    waitUntil: 'domcontentloaded',
-  })
-  const surface = page.locator('[data-chat-surface="painted"]')
-  const input = surface.getByRole('textbox', { name: 'Message Möbius…' })
-  const send = surface.getByRole('button', { name: 'Send', exact: true })
-  const message = `offline intent ${Date.now()}`
-  await input.fill(message)
-  await expect(send).toBeEnabled()
-
-  serverReachable = false
-  await context.setOffline(true)
-  await expect(page.locator('.shell__connection-status')).toHaveCount(1)
-  await expect(page.locator('.shell__connection-status')).toHaveText(/Offline/i, {
-    // The shared reachability owner first confirms a failure; an assertion
-    // shorter than its deliberate grace races that contract.
-    timeout: FAILURE_GRACE_MS + PROBE_TIMEOUT_MS + 5000,
-  })
-  await expect(surface.getByText("You're offline — chat needs a connection.")).toHaveCount(0)
-
-  await send.click()
-  const queued = surface.locator('.queued__row').filter({ hasText: message })
-  await expect(queued).toBeVisible()
-  await expectComposerValue(input, '')
-  await expect(surface.locator('.chat__msg--user')).toHaveCount(0)
-  expect(attemptedBodies).toHaveLength(0)
-
-  await expect.poll(() => readChatOutbox(page), { timeout: 5000 }).toHaveLength(1)
-  const retained = await readChatOutbox(page)
-  expect(retained[0]).toMatchObject({
-    chatId: String(chat.id),
-    type: 'message',
-    body: { content: message },
-  })
-  expect(retained[0].cid).toBeTruthy()
-  expect(retained[0].body.cid).toBe(retained[0].cid)
-
-  // Restore document reachability while the message transport remains down,
-  // then reload the complete shell. The durable outbox
-  // row must retain automatic retry ownership without reviving the sent draft; an
-  // authoritative empty transcript is not proof that the retained send failed.
-  serverReachable = true
-  await context.setOffline(false)
-  await page.reload({ waitUntil: 'domcontentloaded' })
-  await expect(queued).toBeVisible()
-  await expectComposerValue(input, '')
-  await expect.poll(() => readChatOutbox(page), { timeout: 5000 }).toHaveLength(1)
-
-  networkUp = true
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event('online'))
-    window.dispatchEvent(new Event('focus'))
-  })
-  await expect(page.locator('.shell__connection-status')).toHaveCount(0)
-  await expect.poll(() => acceptedBodies, { timeout: 5000 }).toHaveLength(1)
-  expect(acceptedBodies[0]).toEqual(retained[0].body)
-  await expect.poll(() => readChatOutbox(page), { timeout: 5000 }).toHaveLength(0)
-
-  await expect(surface.locator('.chat__msg--user')).toHaveCount(1)
-  await expect(surface.locator('.chat__msg--user')).toContainText(message)
-  await expectComposerValue(input, '')
-  await expect(queued).toHaveCount(0)
-
-  // Focus and online recovery are both valid drain triggers. Once the exact cid
-  // is retired, repeating either trigger must not manufacture another POST.
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event('online'))
-    window.dispatchEvent(new Event('focus'))
-  })
-  await page.waitForTimeout(250)
-  expect(acceptedBodies).toHaveLength(1)
-  expect(new Set(attemptedBodies.map(body => body.cid)))
-    .toEqual(new Set([retained[0].cid]))
-})
+}

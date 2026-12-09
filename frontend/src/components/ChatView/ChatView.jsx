@@ -92,6 +92,7 @@ import {
 } from './chatOutbox.js'
 import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import usePendingQueue from './hooks/usePendingQueue.js'
+import { firstInlinePendingMessage } from './firstSendProjection.js'
 import useResume from './hooks/useResume.js'
 import { previousVisibleMessage } from './recoveryCard.js'
 import { sendRecoveryResume } from './helperRecovery.js'
@@ -104,6 +105,7 @@ import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import useComposerDraftState from './hooks/useComposerDraftState.js'
 import useChatRuntimePolicy from './hooks/useChatRuntimePolicy.js'
 import useOffscreenNudge, { useNudgeTargetRef } from './hooks/useOffscreenNudge.js'
+import useVisibleQuestionSubmit from './hooks/useVisibleQuestionSubmit.js'
 import { composerAdjacentActionProps } from './composerAdjacentAction.js'
 import ChatInputBar from './ChatInputBar.jsx'
 import CompactionProgress from './CompactionProgress.jsx'
@@ -3556,7 +3558,13 @@ export default function ChatView({
       || pendingQueue.pendingMessagesRef.current.length > 0
     )
     const directSteer = opts.directSteer === true && queuesBehindActiveTurn && !deliveryDeferred
-    if (queuesBehindActiveTurn && !directSteer) {
+    const firstInlineSend = deliveryDeferred && !sendingRef.current
+      && !isStreamingRef.current && !serverRunningRef.current
+      && pendingQueue.pendingMessagesRef.current.length === 0
+      && messagesRef.current.every(message => message.hidden || (
+        message.role !== 'user' && message.role !== 'assistant'
+      ))
+    if (queuesBehindActiveTurn && !directSteer && !firstInlineSend) {
       // Queueing changes the footer immediately (new chip, cleared composer)
       // but adds no transcript row yet. Freeze the exact visible message
       // before that layout change. The captured submit intent above is kept
@@ -3672,6 +3680,7 @@ export default function ChatView({
       const queuedPinIntent = sendPinIntent
       rememberSendIntent(cid, queuedPinIntent)
       pendingQueue.add(queuedMsg, { inFlight: true })
+      if (firstInlineSend) landSentMessage(cid, { intent: queuedPinIntent })
       if (directSteer) {
         // Arm the pin before the reserved row's first render so steering has
         // the same immediate visual acknowledgement as a fresh send. The
@@ -5700,13 +5709,14 @@ export default function ChatView({
   // frame, idle or mid-reply, presents immediately at the reader's position;
   // the activation verdict and stream catch-up reconcile beneath it into the
   // same active assistant row. Sending stays blocked until activation settles.
+  const firstPendingOnEmptyHistory = firstInlinePendingMessage(messages, pendingQueue.visiblePendingMessages)
   const transcriptPaintable = (
     initialEntryPhase === 'cached'
     || initialEntryPhase === 'stream-catchup'
     || initialEntryPhase === 'ready'
-  ) && revealed
+  ) && (revealed || (!!firstPendingOnEmptyHistory && initialEntryPhase === 'ready'))
   const { showEmpty, showLoadError, displayReady } = chatEntryFrame({
-    messageCount: messages.length,
+    messageCount: messages.length + (firstPendingOnEmptyHistory ? 1 : 0),
     loading,
     loadError,
     activationRetrying,
@@ -6081,16 +6091,6 @@ export default function ChatView({
     revealElement: revealPendingQuestion, contentVersion: messages,
   })
   const resumeNudgeShown = hasPendingResume && resumeCardOffscreen
-  const jumpToLatestVisible = hasUnloadedNewer || jumpToLatestShown({
-    // A send-owned PIN_USER_MSG is the expected latest-turn location, not a
-    // reader escape. Its keyboard-close reachability floor can temporarily
-    // extend the physical tail before the viewport grows, so suppress the
-    // navigation affordance until either the pin hands off or the reader
-    // scrolls into an ordinary anchor.
-    awayFromTail: awayFromLatest && !following && !pinning,
-    questionNudgeShown: questionNudgeShown || ownerRequestNudgeShown,
-    resumeNudgeShown,
-  })
   const followLatestIncludingUnloaded = useCallback(async () => {
     if (!hasUnloadedNewer) {
       followLatest()
@@ -6120,12 +6120,6 @@ export default function ChatView({
       loadingLatestRef.current = false
     }
   }, [hasUnloadedNewer, followLatest, chatId, queryClient, applyMessagesToView, applyOwnerProjection])
-  const offscreenControlsVisible = questionNudgeShown
-    || ownerRequestNudgeShown
-    || blockNudgeShown
-    || resumeNudgeShown
-    || jumpToLatestVisible
-
   // The ONE active <li> carries this data-key for both DB and live payloads.
   // ANCHOR_AT resolves `[data-key]`, so source selection must never change it.
   // The first committed source owns the key: a DB-first bridge seeds the
@@ -6338,6 +6332,12 @@ export default function ChatView({
     () => projectActiveSteerPrefix(settledMessages, activeSteerPrefix),
     [settledMessages, activeSteerPrefix],
   )
+  const firstInlinePending = firstInlinePendingMessage(
+    displayedMessages, pendingQueue.visiblePendingMessages,
+  )
+  const trayPendingMessages = firstInlinePending
+    ? pendingQueue.visiblePendingMessages.filter(message => cidOf(message) !== cidOf(firstInlinePending))
+    : pendingQueue.visiblePendingMessages
   const projectedTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
@@ -6445,6 +6445,26 @@ export default function ChatView({
     hasOwnSubmission: ownerOwnSubmission,
     hasReplyText: assistantReplyPaintsText(ownerReplyTextSource),
   })
+  const finalQuestionSubmitVisible = useVisibleQuestionSubmit(
+    scrollRef, footRef, isTouchPrimary() && (ownerRequestsNow.length > 0 || hasPendingQuestion),
+    ownerRequestsNow.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl,
+  )
+  const jumpToLatestVisible = hasUnloadedNewer || (!finalQuestionSubmitVisible && jumpToLatestShown({
+    // A send-owned PIN_USER_MSG is the expected latest-turn location, not a
+    // reader escape. Its keyboard-close reachability floor can temporarily
+    // extend the physical tail before the viewport grows, so suppress the
+    // navigation affordance until either the pin hands off or the reader
+    // scrolls into an ordinary anchor.
+    awayFromTail: awayFromLatest && !following && !pinning,
+    questionNudgeShown: questionNudgeShown || ownerRequestNudgeShown,
+    resumeNudgeShown,
+  }))
+  const offscreenControlsVisible = questionNudgeShown
+    || ownerRequestNudgeShown
+    || blockNudgeShown
+    || resumeNudgeShown
+    || jumpToLatestVisible
+
   // Answer records, unlike the open block, still use the server-owned anchor.
   const ownerRecordPlaces = useMemo(() => recordPlaces(displayedMessages, { rootOf: assistantReplyRoot }), [displayedMessages])
   const ownerBlockAt = ownerPinned ? ownerPinAt : ownerBlockAfter
@@ -6969,6 +6989,17 @@ export default function ChatView({
           // A fresh branch with nothing after its copied history yet.
           branchOriginAtEnd && branchOriginRow,
 
+          firstInlinePending && (() => {
+            const cid = cidOf(firstInlinePending)
+            return <li key={cid} className="chat__msg chat__msg--user chat__msg--first-sending"
+              data-cid={cid} aria-busy="true">
+              <MsgContent msg={firstInlinePending} chatId={chatId} messageKey={cid} />
+              <span className="chat__first-send-status" role="status">
+                {deliveryReady ? 'Sending…' : 'Waiting for connection'}
+              </span>
+            </li>
+          })(),
+
           thinkingShown && (
             <li key="pending-reply" className="chat__msg chat__msg--assistant chat__msg--pending-reply">
               {/* The placeholder occupies the same wrapper and shared header as
@@ -7173,7 +7204,7 @@ export default function ChatView({
           onRetry={retry}
         />
         <QueuedMessages
-            items={pendingQueue.visiblePendingMessages}
+            items={trayPendingMessages}
             onCancel={cid => {
               // The row leaves the tray at once, so the chat box returns to
               // the draft now; the unsaved edit stays with the message, so a

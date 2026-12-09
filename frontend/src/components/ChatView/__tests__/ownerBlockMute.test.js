@@ -86,6 +86,72 @@ const blockFacts = page => block(page).evaluate(row => {
   }
 })
 
+test('phone arrow yields to a visible final owner Submit, but returns for clipping and newer rows', { skip }, async () => {
+  const [, viewport, mobile] = SIZES[0]
+  await withPage(viewport, mobile, '&readable=1', async page => {
+    const submit = block(page).locator('.owner-requests__foot .qcard__submit')
+    const arrow = page.locator('.chat__jump-latest')
+    await submit.waitFor()
+    // Tail space makes this a genuine away-from-latest reading position
+    // without adding a transcript message after the standing owner block.
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.chat__scroll')
+      const spacer = document.createElement('div')
+      spacer.id = 'qa-tail-space'
+      spacer.style.height = '900px'
+      scroller.append(spacer)
+    })
+    await submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -500, bubbles: true }))
+      scroller.scrollTop += node.getBoundingClientRect().bottom
+        - document.querySelector('.chat__foot').getBoundingClientRect().top + 40
+    })
+    const geometry = () => submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      const target = node.getBoundingClientRect()
+      return { top: target.top, bottom: target.bottom,
+        scrollTop: scroller.scrollTop, scrollHeight: scroller.scrollHeight,
+        viewportTop: scroller.getBoundingClientRect().top,
+        footTop: document.querySelector('.chat__foot').getBoundingClientRect().top }
+    })
+    const visible = await geometry()
+    assert.ok(visible.top >= visible.viewportTop && visible.bottom < visible.footTop - 20,
+      `Submit should fit above composer: ${JSON.stringify(visible)}`)
+    assert.equal(await arrow.count(), 0, 'visible final Submit owns the phone footer')
+    if (process.env.QA_SHOTS_DIR) {
+      await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
+      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, 'phone-owner-submit-visible.png') })
+    }
+
+    await submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -140, bubbles: true }))
+      scroller.scrollTop -= 140
+    })
+    const clipped = await geometry()
+    assert.ok(clipped.bottom > clipped.footTop, `Submit should be clipped: ${JSON.stringify(clipped)}`)
+    await arrow.waitFor({ state: 'visible' })
+    if (process.env.QA_SHOTS_DIR) {
+      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, 'phone-owner-submit-clipped.png') })
+    }
+
+    await submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 140, bubbles: true }))
+      scroller.scrollTop += 140
+      const newer = document.createElement('li')
+      newer.className = 'chat__msg'
+      newer.textContent = 'Newer transcript row'
+      node.closest('.chat__list').append(newer)
+    })
+    await arrow.waitFor({ state: 'visible' })
+    if (process.env.QA_SHOTS_DIR) {
+      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, 'phone-owner-newer-row.png') })
+    }
+  })
+})
+
 for (const [device, viewport, mobile] of SIZES) {
   // Captures for the readability change: the same open block at rest, every
   // entry shape at once. Only written when QA_SHOTS_DIR is set.
