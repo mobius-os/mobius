@@ -1702,6 +1702,13 @@ class ChatWriterActor:
     # fence that keeps a dying run from touching a successor. Touched only on
     # the consumer thread, so no lock.
     self._run_token_owner: dict[str, str] = {}
+    # (chat_id, reply id) -> cid of the last owner row that started that reply
+    # segment: the run-start rows for a run's first reply, the accepted rows
+    # for a steer's next segment. Only a superseded run's late first save
+    # reads it, and that save comes from a sink in this same process, so the
+    # origin stays out of the transcript rows. Bounded; a forgotten origin
+    # only means that late save appends.
+    self._reply_origins: dict[tuple[str, str], str] = {}
     # Serializes the check-and-set in `start()` so two concurrent callers
     # can't both pass the `_thread is None` check and each spawn a consumer
     # thread (which would violate the single-consumer invariant and corrupt
@@ -2317,6 +2324,7 @@ class ChatWriterActor:
       self._inflight_ack = pending.ack
       result = self._persist_live_message(
         db, pending.chat_id, pending.snapshot, pending.thinking_stashes,
+        pending.run_token,
       )
       _safe_set_result(pending.ack, result)
       self._inflight_ack = None
@@ -2332,11 +2340,11 @@ class ChatWriterActor:
       # Fire-and-forget like PersistTranscript: an unwritten error state is
       # repaired by a later Finalize/snapshot; never raises.
       return self._persist_live_message(
-        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes,
+        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes, cmd.run_token,
       )
     if isinstance(cmd, PersistTranscriptBarrier):
       result = self._persist_live_message(
-        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes,
+        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes, cmd.run_token,
       )
       if result is not True:
         raise _PersistFailed("PersistTranscriptBarrier did not persist")
@@ -2345,7 +2353,7 @@ class ChatWriterActor:
       # Defensive: a directly-enqueued PersistTranscript (no current path
       # does this) still commits its own snapshot.
       return self._persist_live_message(
-        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes,
+        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes, cmd.run_token,
       )
     if isinstance(cmd, QuestionCommit):
       # Save-before-broadcast: the commit MUST land before the ack resolves
@@ -2543,10 +2551,21 @@ class ChatWriterActor:
 
   def _persist_live_message(
     self, db, chat_id: str, snapshot: dict, thinking_stashes: list | None = None,
+    run_token: str = "",
   ) -> bool:
-    """Replace only the bounded in-flight assistant snapshot."""
+    """Replace only the bounded in-flight assistant snapshot.
+
+    A superseded run's snapshot keeps only its thinking sidecars: the chat's
+    live reply and assistant identity belong to the newer run, and the old
+    run's own reply is kept by its Finalize.
+    """
     if hasattr(db, "record_commit"):
       return self._commit_snapshot(db, snapshot)
+    if self._run_superseded(db, chat_id, run_token):
+      if thinking_stashes and _active_chat(db, chat_id) is not None:
+        self._stage_thinking_stashes(db, thinking_stashes)
+        return _commit_or_rollback(db)
+      return True
     if thinking_stashes:
       if _active_chat(db, chat_id) is None:
         return True
@@ -2664,19 +2683,10 @@ class ChatWriterActor:
     chat = _active_chat(db, chat_id)
     if chat is None:
       raise _PersistFailed("Finalize did not persist (noop)")
-    # A terminal save can reach the writer after a newer run started, or even
-    # finished (a stopped turn's teardown still preparing this save when the
-    # owner sent again). The reply is still kept, under its own identity, but
-    # the chat's live reply, assistant identity and question now belong to the
-    # newer run. The in-process owner names a run only while it is in flight,
-    # so the durable run order decides too.
-    owner = self._run_token_owner.get(chat_id)
-    run = db.get(models.ChatRun, run_token) if run_token else None
-    superseded = bool(run_token) and (
-      (owner is not None and owner != run_token)
-      or (run is not None and run.chat_id == chat_id
-          and not self._run_is_latest(db, run))
-    )
+    # A superseded run's reply is still kept, under its own identity, but the
+    # chat's live reply, assistant identity and question belong to the newer
+    # run.
+    superseded = self._run_superseded(db, chat_id, run_token)
     # Native questions end with their provider turn. A continuation card is
     # deliberately handed off BY ending the turn, so keep its exact committed
     # marker. Never reconstruct it from an old snapshot: an early answer or
@@ -2718,15 +2728,15 @@ class ChatWriterActor:
     # assistant identity stay with the newer run. Its run's first reply, saved
     # for the first time, goes right after the owner rows that started its
     # exact assistant segment (the run-start rows for the initial segment).
+    late = None
+    if superseded:
+      reply_id = terminal_snapshot.get("id")
+      late = _SupersededSave(origin_cid=(
+        self._reply_origins.get((chat_id, str(reply_id)))
+        if assistant_message_run_id(reply_id) == run_token else None
+      ))
     outcome = finalize_response_outcome(
-      db, chat_id, terminal_snapshot, commit=False,
-      claim_surface=not superseded,
-      origin_reply_id=(
-        terminal_snapshot.get("id")
-        if superseded and terminal_snapshot.get("id") is not None
-        and assistant_message_run_id(terminal_snapshot.get("id")) == run_token
-        else None
-      ),
+      db, chat_id, terminal_snapshot, commit=False, superseded=late,
     )
     if outcome is _WriteOutcome.NOOP:
       # The sink only submits Finalize with non-empty blocks, so a NOOP here
@@ -4157,7 +4167,7 @@ class ChatWriterActor:
     if not resuming:
       _stamp_past_owner_requests(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
-      _stamp_started_run([cmd.user_msg], cmd.run_token)
+      self._remember_reply_origin(cmd.chat_id, cmd.run_token, [cmd.user_msg])
       existing.append(cmd.user_msg)
     if not resuming:
       transcript_rows.append(db, chat, cmd.user_msg)
@@ -4583,7 +4593,7 @@ class ChatWriterActor:
     stored_rows = [] if control_only else _pending_messages_for_transcript(
       [source], existing,
     )
-    _stamp_started_run(stored_rows, cmd.run_token)
+    self._remember_reply_origin(cmd.chat_id, cmd.run_token, stored_rows)
     try:
       history = [
         schemas.ChatMessage(
@@ -5492,9 +5502,9 @@ class ChatWriterActor:
     _stamp_provider_batch(stored_messages)
     # The sink owns the next segment's exact identity. Keep the steer command's
     # empty run_token: it must not claim ownership of a different run's writes.
-    if cmd.reply_segment_id:
-      for row in stored_messages:
-        row[_REPLY_SEGMENT_KEY] = cmd.reply_segment_id
+    self._remember_reply_origin(
+      cmd.chat_id, cmd.reply_segment_id, stored_messages,
+    )
     transcript_rows.append_many(db, chat, stored_messages)
     # The cut, not the fast-forwarding POST, owns delivery. Prefer the current
     # durable row's provenance. Stop may have removed it after the route's
@@ -5544,15 +5554,9 @@ class ChatWriterActor:
     chat.activity_at = datetime.now(UTC)
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendSteeredUserMessage did not persist")
-    # The origin marker is transcript metadata, not part of the cut event's
-    # public user message. Keep the durable row while returning its UI shape.
-    returned_messages = [
-      {key: value for key, value in row.items() if key != _REPLY_SEGMENT_KEY}
-      for row in stored_messages
-    ]
     return {
-      "stored": returned_messages[-1] if returned_messages else None,
-      "stored_messages": returned_messages,
+      "stored": stored_messages[-1] if stored_messages else None,
+      "stored_messages": stored_messages,
       "pending": list(chat.pending_messages or []),
       "pending_revision": chat.pending_revision,
     }
@@ -6063,7 +6067,7 @@ class ChatWriterActor:
     stored_messages = _pending_messages_for_transcript(
       promoted_group, existing,
     )
-    _stamp_started_run(stored_messages, durable_run_token)
+    self._remember_reply_origin(cmd.chat_id, durable_run_token, stored_messages)
     returned_promoted = {
       **agent_pending,
       "_run_token": durable_run_token,
@@ -7324,6 +7328,40 @@ class ChatWriterActor:
     from app.run_state import run_is_latest
     return run_is_latest(db, run)
 
+  def _run_superseded(self, db, chat_id: str, run_token: str) -> bool:
+    """True when a newer run owns ``chat_id``: every run-tied save asks this.
+
+    A save can reach the writer after a newer run started, or even finished
+    (a stopped turn's teardown still preparing it when the owner sent again).
+    The in-process owner names a run only while it is in flight, so the
+    durable run order decides too. An empty token is not run-tied.
+    """
+    if not run_token:
+      return False
+    owner = self._run_token_owner.get(chat_id)
+    if owner is not None and owner != run_token:
+      return True
+    run = db.get(models.ChatRun, run_token)
+    return bool(
+      run is not None and run.chat_id == chat_id
+      and not self._run_is_latest(db, run)
+    )
+
+  _REPLY_ORIGIN_LIMIT = 512
+
+  def _remember_reply_origin(
+    self, chat_id: str, reply_id: str | None, rows: list[dict],
+  ) -> None:
+    """Record the owner row a reply segment follows (see `_reply_origins`)."""
+    anchor = cid_of(rows[-1]) if rows else None
+    if not reply_id or anchor is None:
+      return
+    origins = self._reply_origins
+    origins.pop((chat_id, reply_id), None)
+    origins[(chat_id, reply_id)] = anchor
+    while len(origins) > self._REPLY_ORIGIN_LIMIT:
+      origins.pop(next(iter(origins)))
+
   def _run_is_current(self, db, run, owner, run_token: str) -> bool:
     """True while ``run`` is still running, latest, and not fenced by another
     run's in-process owner token."""
@@ -8243,17 +8281,16 @@ def _ensure_unique_row_ts(db, chat, message: dict, pending: list | None = None) 
     message["ts"] = max_ts + 1
 
 
-# The run a transcript row started. A run start stamps the owner rows it
-# appends (an owner send, a promoted queue group, a continuation's source), so
-# a run's first-segment save can find its origin from durable rows. A steer
-# separately stamps its exact next-segment identity on the accepted user rows.
-_STARTED_RUN_KEY = "_started_run"
-_REPLY_SEGMENT_KEY = "_reply_segment"
+@dataclass(frozen=True)
+class _SupersededSave:
+  """A save from a run a newer run superseded (`_run_superseded`).
 
+  It writes only its own row and leaves the chat's live reply and assistant
+  identity to the newer run. `origin_cid` names the owner row its reply
+  segment follows, if known.
+  """
 
-def _stamp_started_run(rows: list[dict], run_token: str) -> None:
-  for row in rows:
-    row[_STARTED_RUN_KEY] = run_token
+  origin_cid: str | None = None
 
 
 def _is_numeric_ts(ts) -> bool:
@@ -8261,9 +8298,9 @@ def _is_numeric_ts(ts) -> bool:
 
 
 def _insert_after_origin(
-  db, chat, message: dict, reply_id: str, reserved_ts=None,
+  db, chat, message: dict, origin_cid: str, reserved_ts=None,
 ) -> bool:
-  """Insert `message` right after the owner rows that originated `reply_id`.
+  """Insert `message` right after the owner row `origin_cid`.
 
   A superseded run's reply saved for the first time belongs where that segment
   began, before the turns that followed it, not after them. Its display ts
@@ -8278,8 +8315,8 @@ def _insert_after_origin(
   anchor = next((
     index for index in range(len(messages) - 1, -1, -1)
     if isinstance(messages[index], dict)
-    and (messages[index].get(_REPLY_SEGMENT_KEY) == reply_id
-         or messages[index].get(_STARTED_RUN_KEY) == reply_id)
+    and messages[index].get("role") == "user"
+    and cid_of(messages[index]) == origin_cid
   ), None)
   if anchor is None or anchor == len(messages) - 1:
     return False
@@ -8317,7 +8354,6 @@ def _append_in_ts_order(db, chat, message: dict) -> None:
   if not _is_numeric_ts(ts) or transcript_rows.max_timestamp(db, chat) <= ts:
     transcript_rows.append(db, chat, message)
     return
-  from app.chat_message_identity import assistant_message_run_id
   run_id = assistant_message_run_id(message.get("id"))
   rows = transcript_rows.metadata(db, chat)
   index = len(rows)
@@ -8342,7 +8378,7 @@ def _append_in_ts_order(db, chat, message: dict) -> None:
 
 def _apply_last_assistant_message(
   db, chat_id: str, message: dict, *, commit: bool = True,
-  claim_surface: bool = True, origin_reply_id: str | None = None,
+  superseded: _SupersededSave | None = None,
 ):
   """Core assistant-message write, returning a `_WriteOutcome`.
 
@@ -8353,12 +8389,10 @@ def _apply_last_assistant_message(
   must-persist command maps it to a raised ack.
 
   By default the written message also claims the chat: its live reply is
-  cleared and its identity becomes the active assistant. `claim_surface=False`
-  writes the row only, for a superseded run whose chat belongs to a newer run;
-  its first write never takes the ts that newer run reserved for its reply.
-  `origin_reply_id` puts that first write right after the owner rows that
-  originated the exact reply segment, instead of at the transcript's end
-  (see `_insert_after_origin`).
+  cleared and its identity becomes the active assistant. A `superseded` save
+  writes the row only: its first write never takes the ts the newer run
+  reserved for its reply, and goes right after its `origin_cid` row instead
+  of at the transcript's end when it can (see `_insert_after_origin`).
   """
   if not chat_id:
     return _WriteOutcome.NOOP
@@ -8379,7 +8413,7 @@ def _apply_last_assistant_message(
   # the owning run is still writing. A superseded run never owns that row (it
   # may be a newer run's or a compaction briefing), so it rewrites only the
   # row carrying its own id and otherwise writes a new row.
-  if existing_message is not None and not claim_surface and (
+  if existing_message is not None and superseded is not None and (
     message.get("id") is None
     or str(existing_message.get("id")) != str(message.get("id"))
   ):
@@ -8436,11 +8470,11 @@ def _apply_last_assistant_message(
     # ts to that run.
     reserved_ts = (
       live.get("ts")
-      if not claim_surface and live is not None and not same_live_segment
+      if superseded is not None and live is not None and not same_live_segment
       else None
     )
-    if origin_reply_id is not None and _insert_after_origin(
-      db, chat, message, origin_reply_id, reserved_ts,
+    if superseded is not None and superseded.origin_cid and _insert_after_origin(
+      db, chat, message, superseded.origin_cid, reserved_ts,
     ):
       pass
     elif live_ts:
@@ -8452,7 +8486,7 @@ def _apply_last_assistant_message(
         ts = int(reserved_ts) + 1
       message["ts"] = ts
       transcript_rows.append(db, chat, message)
-  if claim_surface:
+  if superseded is None:
     chat.live_assistant = None
     message_owner_id = _assistant_message_id(message)
     if message_owner_id is not None:
@@ -8583,7 +8617,7 @@ def update_live_assistant(
 
 def finalize_response_outcome(
   db, chat_id: str, assistant_message: dict, *, commit: bool = True,
-  claim_surface: bool = True, origin_reply_id: str | None = None,
+  superseded: _SupersededSave | None = None,
 ):
   """End-of-response cleanup, returning a `_WriteOutcome`.
 
@@ -8603,8 +8637,7 @@ def finalize_response_outcome(
     return _WriteOutcome.NOOP
   finalize_blocks(assistant_blocks)
   return _apply_last_assistant_message(
-    db, chat_id, terminal_message, commit=commit, claim_surface=claim_surface,
-    origin_reply_id=origin_reply_id,
+    db, chat_id, terminal_message, commit=commit, superseded=superseded,
   )
 
 

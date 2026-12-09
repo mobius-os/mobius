@@ -538,9 +538,9 @@ def test_a_late_first_save_after_a_compaction_leaves_the_briefing_alone(
 def test_a_late_save_with_no_origin_appends_after_a_compaction_briefing(
   client, auth,
 ):
-  """With no owner row naming A (it started before rows were stamped), A's
-  late first save has nowhere to anchor. It appends as its own row after the
-  briefing instead of overwriting it."""
+  """With A's origin forgotten (the writer keeps a bounded in-process record),
+  A's late first save has nowhere to anchor. It appends as its own row after
+  the briefing instead of overwriting it."""
   from app.chat_writer import Finalize, FinishRun
 
   cid, old, new = "late-save-compacted-unanchored", "rt-unanch-old", "rt-unanch-new"
@@ -551,15 +551,8 @@ def test_a_late_save_with_no_origin_appends_after_a_compaction_briefing(
   _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
   _submit(FinishRun(chat_id=cid, run_token=new, terminal_status="completed"))
   _drain_actor()
-  from app import transcript_rows
-  from app.chat_writer import _STARTED_RUN_KEY
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, cid)
-    rows = transcript_rows.read_all(db, chat)
-    for row in rows:
-      row.pop(_STARTED_RUN_KEY, None)
-    transcript_rows.replace_all(db, chat, rows)
-    db.commit()
+  from app.chat_writer import get_writer
+  get_writer()._reply_origins.clear()
   _compact(cid, "the briefing")
   briefing = _load(cid)["messages"][-1]
   before = _surface(cid)
@@ -623,3 +616,75 @@ def test_the_owning_run_still_adopts_a_trailing_id_less_reply():
 
   assert _transcript(cid) == [("user", "first"), ("assistant", "reply")]
   assert _surface(cid) == (None, token)
+
+
+def test_reply_origins_stay_out_of_the_stored_and_served_rows(client, auth):
+  """The writer remembers where each reply segment began without writing
+  that into the transcript: neither a stored row nor the chat a reload reads
+  carries any private key from a run start, a steer or a late save."""
+  import asyncio
+  from app.chat import create_broadcast
+  from app.chat_event_sink import ChatEventSink
+  from app.chat_writer import Finalize
+
+  cid, old, new = "late-save-private", "rt-private-old", "rt-private-new"
+  first = _future_ms()
+  _seed_chat(cid)
+  _start(cid, old, "first", first)
+  sink = ChatEventSink(create_broadcast(cid), cid, run_token=old)
+  asyncio.run(sink.split_for_steer(
+    {"role": "user", "content": "steer", "cid": "steer-private", "ts": first + 10},
+    [],
+  ))
+  segment_id = sink.assistant_message_id
+  _start(cid, new, "second", first + 100)
+  _submit(Finalize(chat_id=cid, run_token=old, snapshot=_reply(old, "old reply")))
+  _submit(Finalize(chat_id=cid, run_token=old,
+                   snapshot=_reply(segment_id, "after steer")))
+
+  assert _reloaded(client, auth, cid) == [
+    ("user", "first"), ("assistant", "old reply"), ("user", "steer"),
+    ("assistant", "after steer"), ("user", "second"),
+  ]
+  served = client.get(f"/api/chats/{cid}", headers=auth).json()["messages"]
+  for rows in (_load(cid)["messages"], served):
+    assert [sorted(k for k in row if k.startswith("_")) for row in rows] == [
+      [] for _ in rows
+    ]
+
+
+def test_live_saves_from_a_superseded_run_leave_the_newer_run_alone():
+  """Every run-tied live save, not only Finalize, obeys the same rule: a
+  barrier, a stream snapshot or an error state from the old run arriving
+  after a newer run started must not replace the newer run's live reply or
+  take its assistant identity."""
+  from app.chat_writer import (
+    PersistError, PersistTranscript, PersistTranscriptBarrier, get_writer,
+  )
+
+  cid, old, new = "late-live-save", "rt-live-old", "rt-live-new"
+  _seed_chat(cid)
+  _start(cid, old, "first")
+  _start(cid, new, "second")
+  before = _surface(cid)
+  assert (before[0] or {}).get("id") == new and before[1] == new
+
+  assert _submit(PersistTranscriptBarrier(
+    chat_id=cid, run_token=old, snapshot=_reply(old, "old barrier"),
+  )) is True
+  assert _surface(cid) == before
+  get_writer().submit(PersistTranscript(
+    chat_id=cid, run_token=old, snapshot=_reply(old, "old stream"),
+  ))
+  _submit(PersistError(
+    chat_id=cid, run_token=old, snapshot=_reply(old, "old error"),
+  ))
+  _drain_actor()
+  assert _surface(cid) == before
+  assert _transcript(cid) == [("user", "first"), ("user", "second")]
+
+  assert _submit(PersistTranscriptBarrier(
+    chat_id=cid, run_token=new, snapshot=_reply(new, "new barrier"),
+  )) is True
+  live, owner = _surface(cid)
+  assert (live["id"], _text(live), owner) == (new, "new barrier", new)
