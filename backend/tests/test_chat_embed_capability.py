@@ -446,3 +446,166 @@ def test_an_embed_reads_its_own_dependency_text_and_no_other(client, owner_token
   assert "private-source" not in own.text and "Private" not in own.text
   assert client.get("/api/chat-waits/dependencies/other-dependency/text",
                     headers=headers).status_code in (403, 404)
+
+
+def _app_token_for(client, bearer, app_id):
+  response = client.post(
+    "/api/auth/app-token", json={"app_id": app_id},
+    headers={"Authorization": f"Bearer {bearer}"},
+  )
+  assert response.status_code == 200, response.text
+  return response.json()["token"]
+
+
+def _embed_from(client, app_token, chat_id, instance_id):
+  response = _exchange(client, _mint(client, app_token, chat_id, instance_id), instance_id)
+  assert response.status_code == 200, response.text
+  return response.json()
+
+
+def test_embed_session_keeps_the_minting_agents_lineage(client, owner_token, chat):
+  """An embed opened from a helper's or agent's app token stays that agent's:
+  the one-use exchange must not launder it into owner input."""
+  app_id, owner_app_token = _make_app(client, owner_token, "embed-lineage")
+  chat_id = _make_chat(client, owner_app_token)
+
+  owner_embed = _embed_from(client, owner_app_token, chat_id, "embed-owner-0001")
+  owner_claims = auth.decode_access_token(owner_embed["token"])
+  for claim in ("delegation_id", "delegation_chat", "via_agent_chat"):
+    assert claim not in owner_claims
+
+  helper = auth.create_agent_token(
+    chat.id, "test", 0, delegation_id="deleg-embed", delegation_chat=chat.id,
+  )
+  helper_embed = _embed_from(
+    client, _app_token_for(client, helper, app_id), chat_id, "embed-helper-0001",
+  )
+  claims = auth.decode_access_token(helper_embed["token"])
+  assert claims["delegation_id"] == "deleg-embed"
+  assert claims["delegation_chat"] == chat.id
+  resume = {"content": "continue", "continuation": "manual",
+            "resume_run_id": "run-1", "allow_low_storage": True}
+  refused = client.post(
+    f"/api/chats/{chat_id}/messages", json=resume, headers=_embed_headers(helper_embed),
+  )
+  assert refused.status_code == 403
+  assert refused.json()["detail"] == "Delegated agents cannot perform owner-confirmed controls."
+
+  agent = auth.create_agent_token(chat.id, "test", 0)
+  agent_embed = _embed_from(
+    client, _app_token_for(client, agent, app_id), chat_id, "embed-agent-0001",
+  )
+  assert auth.decode_access_token(agent_embed["token"])["via_agent_chat"] == chat.id
+  answered = client.post(
+    f"/api/chats/{chat_id}/question-answers", json={"answers": {"q": "yes"}},
+    headers=_embed_headers(agent_embed),
+  )
+  assert answered.status_code == 409
+  assert answered.json()["detail"] == "Agent card answers require an exact question_id."
+  # The owner's own embed is still owner input.
+  owner_answer = client.post(
+    f"/api/chats/{chat_id}/question-answers", json={"answers": {"q": "yes"}},
+    headers=_embed_headers(owner_embed),
+  )
+  assert owner_answer.status_code != 409
+
+
+def test_consent_revocation_ends_embed_sessions_and_pending_grants(
+  client, owner_token, db,
+):
+  """Taking back a Store app's acceptance ends its embedded chat at once:
+  live sessions, their media tokens, and grants minted before the revoke.
+  Accepting again never revives them, the same as the app's own tokens."""
+  from app import app_consent
+  from app.deps import chat_embed_session_is_active
+  from tests.test_app_consent import _app, _contract
+
+  owner_headers = {"Authorization": f"Bearer {owner_token}"}
+  contract = _contract(github_access=True)
+  app = _app(db, "embedconsent", contract=contract,
+             accepted=app_consent.platform_acceptance(contract))
+  minted = client.post(
+    "/api/auth/app-token", json={"app_id": app.id}, headers=owner_headers,
+  )
+  assert minted.status_code == 200, minted.text
+  app_token = minted.json()["token"]
+  chat_id = _make_chat(client, app_token)
+  live = _exchange(client, _mint(client, app_token, chat_id, "embed-consent-live"),
+                   "embed-consent-live")
+  assert live.status_code == 200, live.text
+  session = live.json()
+  headers = _embed_headers(session)
+  pending = _mint(client, app_token, chat_id, "embed-consent-pending")
+  reaccept_pending = _mint(client, app_token, chat_id, "embed-consent-reaccept")
+  assert client.post(
+    f"/api/chats/{chat_id}/uploads",
+    files={"files": ("note.txt", b"hello", "text/plain")}, headers=headers,
+  ).status_code == 200
+  media_token = client.post(
+    f"/api/chats/{chat_id}/media-token", headers=headers,
+  ).json()["token"]
+  session_id = auth.decode_access_token(session["token"])["embed_session"]
+  assert chat_embed_session_is_active(session_id)
+
+  revoked = client.delete(f"/api/apps/{app.id}/consent", headers=owner_headers)
+  assert revoked.status_code == 200, revoked.text
+
+  assert client.get(f"/api/chats/{chat_id}", headers=headers).status_code == 401
+  assert client.post(
+    f"/api/chats/{chat_id}/media-token", headers=headers,
+  ).status_code == 401
+  assert client.get(
+    f"/api/chats/{chat_id}/uploads/note.txt?token={media_token}",
+  ).status_code == 401
+  assert not chat_embed_session_is_active(session_id)
+  assert _exchange(client, pending, "embed-consent-pending").status_code == 401
+
+  digest = client.get(f"/api/apps/{app.id}/consent", headers=owner_headers).json()["digest"]
+  accepted = client.post(
+    f"/api/apps/{app.id}/consent", json={"digest": digest}, headers=owner_headers,
+  )
+  assert accepted.status_code == 200, accepted.text
+
+  assert client.get(f"/api/chats/{chat_id}", headers=headers).status_code == 401
+  assert client.get(
+    f"/api/chats/{chat_id}/uploads/note.txt?token={media_token}",
+  ).status_code == 401
+  assert not chat_embed_session_is_active(session_id)
+  assert _exchange(client, reaccept_pending, "embed-consent-reaccept").status_code == 401
+  fresh = client.post("/api/auth/app-token", json={"app_id": app.id}, headers=owner_headers)
+  assert fresh.status_code == 200, fresh.text
+  reopened = _exchange(
+    client, _mint(client, fresh.json()["token"], chat_id, "embed-consent-new"),
+    "embed-consent-new",
+  )
+  assert reopened.status_code == 200, reopened.text
+  assert client.get(
+    f"/api/chats/{chat_id}", headers=_embed_headers(reopened.json()),
+  ).status_code == 200
+
+
+def test_an_app_reads_its_own_chats_usage_through_the_embed_session(
+  client, owner_token, db,
+):
+  _, app_token, chat_id, _, session = _session(client, owner_token)
+  assert "chat:usage" in session["operations"]
+  db.add(models.ChatRun(
+    id="usage-embed-run", root_run_id="usage-embed-run", chat_id=chat_id,
+    status="completed", provider="claude", input_tokens=120, output_tokens=30,
+    total_tokens=150, cost_usd=0.25,
+  ))
+  db.commit()
+
+  response = client.get(f"/api/chats/{chat_id}/usage", headers=_embed_headers(session))
+  assert response.status_code == 200, response.text
+  payload = response.json()
+  assert payload["totals"]["cost_usd"] == 0.25
+  assert [run["id"] for run in payload["runs"]] == ["usage-embed-run"]
+
+  # The app's own token stays refused; the session reaches only its chat.
+  app_headers = {"Authorization": f"Bearer {app_token}"}
+  assert client.get(f"/api/chats/{chat_id}/usage", headers=app_headers).status_code == 403
+  other = _make_chat(client, app_token, title="Another chat")
+  assert client.get(
+    f"/api/chats/{other}/usage", headers=_embed_headers(session),
+  ).status_code == 403

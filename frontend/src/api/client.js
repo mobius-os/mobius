@@ -1042,6 +1042,12 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/input-requests/answers`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
+    // Mute or unmute the open requests shown: `{ muted, requests: [{ request_id, revision }] }`.
+    // Only whether they need the owner changes; they stay open as they are.
+    ownerMute: (chatId, body) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/mute`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
     // Restart now on one restart request, at the revision shown.
     ownerRestart: (chatId, requestId, revision) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,
@@ -1177,6 +1183,8 @@ export const api = {
       body: JSON.stringify(body),
     }),
     revoke: (name) => apiFetch(`/keys/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+    // Signs a sign-in key out: the vault revokes its refresh token and forgets it.
+    signOut: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/oauth2/disconnect`, { method: 'POST' }),
     reveal: (name, part) => apiFetch(`/keys/${encodeURIComponent(name)}/value${part && part !== 'value' ? `?part=${encodeURIComponent(part)}` : ''}`),
     // Sends one request with the key added by the vault (`host/path?query`).
     use: (name, destination, init = {}) => apiFetch(`/keys/use/${encodeURIComponent(name)}/${destination}`, init),
@@ -1483,6 +1491,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // Takes the chat out of the project, back to the owner's ordinary chats; the chat is kept.
+    unlinkChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
+      { method: 'DELETE' },
+    ),
     files: (projectId, path = '', { signal, recursive = false } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/files?path=${encodeURIComponent(path)}${recursive ? '&recursive=true' : ''}`,
       { signal },
@@ -1914,6 +1927,21 @@ export const api = {
         { method: 'DELETE' },
       ),
       'Could not dismiss notification:',
+    ),
+  },
+  // What uses memory, by chat (owner only); Stop ends one chat's work and
+  // keeps the chat.
+  memory: {
+    consumers: async () => jsonOrThrow(
+      await apiFetch('/memory/consumers'),
+      'Could not read memory use:',
+    ),
+    stop: async (chatId) => jsonOrThrow(
+      await apiFetch(
+        `/memory/consumers/${encodeURIComponent(chatId)}/stop`,
+        { method: 'POST' },
+      ),
+      'Could not stop that work:',
     ),
   },
   admin: {

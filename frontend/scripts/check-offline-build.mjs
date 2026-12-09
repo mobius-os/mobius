@@ -9,7 +9,9 @@
 // window.mobius offline.
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import { DOCUMENT_REVISION_MARK, UNPRECACHED_WORKERS } from './precache-policy.mjs'
+import {
+  DOCUMENT_REVISION_MARK, isPrecacheExcluded, UNPRECACHED_WORKERS,
+} from './precache-policy.mjs'
 
 const buildDir = path.resolve(process.argv[2] || 'dist')
 const sw = readFileSync(path.join(buildDir, 'sw.js'), 'utf8')
@@ -52,6 +54,15 @@ if (unstampedDocument) {
     + 'its headers would freeze at install time',
   )
 }
+// Every install downloads the whole precache; test/repro pages and
+// install-only icons must never ride along (scripts/precache-policy.mjs).
+const excludedPrecached = [...sw.matchAll(/"url":"([^"]+)"/g)]
+  .map(([, url]) => url)
+  .filter(isPrecacheExcluded)
+if (excludedPrecached.length) {
+  throw new Error(`precache includes excluded files: ${excludedPrecached.join(', ')}`)
+}
+
 const manifest = JSON.parse(
   readFileSync(path.join(buildDir, 'manifest.webmanifest'), 'utf8'),
 )

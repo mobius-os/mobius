@@ -1,6 +1,7 @@
 import { startMicrophoneCapture } from './microphoneCapture.js'
 import { startCameraCapture } from './cameraCapture.js'
 import { readCameraPreviewRect } from './cameraPreview.js'
+import { createCallProvider, MEDIA_CALL } from './callSession.js'
 import {
   createDeviceAssetCacheProvider,
   DEVICE_ASSET_CACHE,
@@ -200,6 +201,7 @@ export function builtInCapabilityProviders(options = {}) {
     [DEVICE_STORAGE]: createDeviceStorageProvider(options.deviceStorage),
     [CAMERA_CAPTURE]: createCameraProvider(options.camera),
     [LOCATION_TRACKING]: createLocationTrackingProvider(options.locationTracking),
+    [MEDIA_CALL]: createCallProvider(options.call),
     [MICROPHONE_CAPTURE]: createMicrophoneProvider(options.microphone),
     [SPEECH]: createSpeechProvider(options.speech),
     [SPEECH_MODELS]: createSpeechModelsProvider({

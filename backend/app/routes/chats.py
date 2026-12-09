@@ -111,7 +111,6 @@ from app.run_state import (
 )
 from app.schemas import ChatCompactRequest, ChatPatch, ChatProviderSwitch
 from app.timeutil import now_naive_utc, SOFT_DELETE_TTL
-from app.platform_restart import continuation_hold
 from app.tool_output_storage import (
   TOOL_OUTPUT_STORAGE_PREFIX,
   decode_tool_output,
@@ -230,8 +229,6 @@ def _lifecycle_projection_key(
     runtime_revision,
     *([list(row) for row in rows] for rows in (waits, goals, dependencies, helpers)),
     helper_runs,
-    # A restart receipt shows update state that lives on disk, not in a row.
-    continuation_hold(waits),
   ]
   if include_foreign_context:
     # Dependency cards name their source chat, and question cards name the
@@ -1074,7 +1071,8 @@ def _chat_detail_response(
   }
   response["handoff"] = project_handoff(
     owner_input=questions.owner_waiting(
-      response["pending_question_id"], bool(response["owner_requests"]), running=running,
+      response["pending_question_id"],
+      any(not entry.get("muted") for entry in response["owner_requests"]), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=response["waits"],
@@ -2238,7 +2236,8 @@ def get_chat_runtime(
   }
   response["handoff"] = project_handoff(
     owner_input=questions.owner_waiting(
-      response["pending_question_id"], bool(response["owner_requests"]), running=running,
+      response["pending_question_id"],
+      any(not entry.get("muted") for entry in response["owner_requests"]), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running, waits=response["waits"],
     helper_count=response["background_helpers"]["count"],
@@ -2695,24 +2694,24 @@ def get_chat_context_sizes(
 @router.get("/{chat_id}/usage")
 def get_chat_usage(
   chat_id: str,
-  _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
   """Return provider-neutral token accounting for every durable chat run.
+
+  The owner reads any chat's; an app reads its own chat's through that
+  chat's embedded session, which carries ``chat:usage``.
 
   Historical rows created before usage capture remain visible with null
   counters, so callers can distinguish zero usage from missing coverage.
   ``coverage.runs_by_quality`` and each run's ``usage_quality`` (one of
   ``usage_metrics.USAGE_QUALITIES``) say whether the totals are a complete
   aggregate or a lower bound; both fields are additive.
-  This owner-only diagnostic is deliberately independent of the transcript:
-  benchmark tooling can read it without parsing user-visible messages.
+  It is deliberately independent of the transcript: benchmark tooling can
+  read it without parsing user-visible messages.
   """
-  get_active_chat_or_404(
-    db,
-    chat_id,
-    load_fields=(models.Chat.id,),
-  )
+  require_chat_embed_operation(principal, "chat:usage")
+  require_active_chat_access(db, chat_id, principal)
   runs = (
     db.query(models.ChatRun)
     .filter(models.ChatRun.chat_id == chat_id)
@@ -4025,6 +4024,11 @@ def _add_app_chat(
     )
   except ValueError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
+  if agent_settings is None:
+    raise HTTPException(
+      status_code=422,
+      detail="The selected model is unavailable. Refresh models and choose a current model.",
+    )
   chat = chat_writer.create_chat(
     id=str(uuid.uuid4()),
     title=body.title or "New chat",

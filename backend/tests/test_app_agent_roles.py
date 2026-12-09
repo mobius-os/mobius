@@ -78,7 +78,7 @@ def _agent_row(declaration=None, **kwargs):
     ({**_role("admin"), "allow_tools": []}, "admin scope omits it"),
     (_role("edit", reason=""), "agent.reason"),
     (_role("edit", reason="x" * 81), "agent.reason"),
-    ({**_role("edit"), "extra": True}, "scope, allow_tools and reason"),
+    ({**_role("edit"), "extra": True}, "scope, allow_tools, reason and connections"),
   ],
 )
 def test_a_malformed_agent_declaration_is_refused_with_its_reason(declaration, problem):
@@ -369,6 +369,18 @@ def test_inline_content_still_reaches_the_model():
   ]
   body, _ = agent_gateway.prepare_body(_key("read"), _body(input=inline))
   assert json.loads(body)["input"] == inline
+
+
+def test_a_tool_with_a_parameter_named_type_reaches_the_model():
+  tool = {
+    "name": "pick",
+    "input_schema": {
+      "type": "object",
+      "properties": {"type": {"type": "string", "enum": ["header", "query"]}},
+    },
+  }
+  body, _ = agent_gateway.prepare_body(_key("edit"), _body(tools=[tool]))
+  assert json.loads(body)["tools"] == [tool]
 
 
 @pytest.mark.parametrize(

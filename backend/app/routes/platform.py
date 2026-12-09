@@ -39,6 +39,7 @@ from app.config import get_settings
 from app.update_chat import UpdateAgentChoice
 from app.database import SessionLocal, get_db
 from app.deps import (
+  authorize_current_owner_detached,
   get_current_owner, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control,
   reject_cross_site,
@@ -151,12 +152,15 @@ async def _owner_status(read_status, *, stall: bool = True, **kwargs) -> Platfor
 
 @router.get("/status")
 async def get_platform_status(
-  _: models.Owner = Depends(get_current_owner),
+  _: str = Depends(authorize_current_owner_detached),
 ) -> PlatformStatus:
   """Read-only update availability for Settings. Railway resolves its published
-  GHCR release identity; self-hosting remains a cheap local read. A managed
-  release lookup failure is explicit so Settings never calls an unknown release
-  current. Local Git diagnostic failures are equally explicit.
+  GHCR release identity, reusing one verified within
+  ``RECENT_RELEASE_MAX_AGE_SECONDS`` (``POST /check`` always looks it up
+  live); self-hosting remains a cheap local read. A managed release lookup
+  failure is explicit so Settings never calls an unknown release current.
+  Local Git diagnostic failures are equally explicit. Authentication releases
+  its database session before the release lookup and Git reads begin.
 
   Does NOT clear the restart flag here: a restart-needed set by an owner Apply
   must persist (the running uvicorn still has the old code) until an actual boot
@@ -164,7 +168,7 @@ async def get_platform_status(
   process the moment the on-disk tree looks reconciled."""
   try:
     if platform_activation.deployment_kind() == "railway":
-      release = await deployment_control.latest_official_release()
+      release = await deployment_control.recent_official_release()
       return await _owner_status(
         platform_update.platform_status, target_sha=release["build_sha"],
       )
@@ -187,12 +191,14 @@ async def get_platform_status(
 
 @router.post("/check", dependencies=[Depends(reject_cross_site)])
 async def check_platform_updates(
-  _: models.Owner = Depends(get_current_owner),
+  _: str = Depends(authorize_current_owner_detached),
 ) -> PlatformStatus:
   """Owner-triggered "Check for updates": fetch origin, then return the fresh
   availability. `GET /status` is fetch-free (cheap), so this is the on-demand
-  refresh. A failed check is a 503 so Settings cannot mistake stale tracking
-  data for an authoritative "No updates found" result."""
+  refresh: it always asks the account service live, which also refreshes the
+  release passive status reads reuse. A failed check is a 503 so Settings
+  cannot mistake stale tracking data for an authoritative "No updates found"
+  result."""
   try:
     if platform_activation.deployment_kind() == "railway":
       release = await deployment_control.latest_official_release()

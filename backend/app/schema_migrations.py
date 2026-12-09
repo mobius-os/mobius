@@ -5871,6 +5871,23 @@ def _add_embed_browser_lineage(eng) -> None:
         conn.execute(text(f"ALTER TABLE chat_embed_grants ADD COLUMN {name} {sqltype}"))
 
 
+def _add_embed_delegation_lineage(eng) -> None:
+  """Embedded app chats retain the agent lineage and app acceptance of the
+  token that opened them. Existing grants keep no acceptance, so a live
+  session of an app with a recorded acceptance ends and is opened again."""
+  from sqlalchemy import inspect as sa_inspect, text
+  if not sa_inspect(eng).has_table("chat_embed_grants"):
+    return
+  columns = {c["name"] for c in sa_inspect(eng).get_columns("chat_embed_grants")}
+  with eng.begin() as conn:
+    for name, sqltype in (
+      ("delegation_id", "VARCHAR(64)"), ("delegation_chat", "VARCHAR(64)"),
+      ("via_agent_chat", "VARCHAR(64)"), ("consent_id", "VARCHAR(64)"),
+    ):
+      if name not in columns:
+        conn.execute(text(f"ALTER TABLE chat_embed_grants ADD COLUMN {name} {sqltype}"))
+
+
 def _add_browser_account_grants(eng) -> None:
   from sqlalchemy import inspect as sa_inspect, text
   if not sa_inspect(eng).has_table("browser_access_grants"):
@@ -7610,6 +7627,17 @@ def _add_channel_feeds(eng) -> None:
         "BOOLEAN NOT NULL DEFAULT 0"
       ))
 
+def _add_claim_work_report(eng) -> None:
+  """Keep legacy evidence unchanged; only new reports have reader summaries."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "agent_work_claims" not in inspector.get_table_names():
+    return
+  if "work_report" not in {c["name"] for c in inspector.get_columns("agent_work_claims")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE agent_work_claims ADD COLUMN work_report JSON"))
+
 
 def _add_project_trust_and_repository(eng) -> None:
   """Keep a project that has been shared confined until the owner trusts it
@@ -7789,6 +7817,65 @@ def _add_chat_agent_access(eng) -> None:
       conn.execute(text("ALTER TABLE chats ADD COLUMN agent_access JSON NULL"))
 
 
+def _seed_historical_session_links(eng) -> None:
+  """Link each chat's current provider session to its chat, once.
+
+  Releases before ``chat_session_links`` kept only ``chats.session_id``; the
+  runners record every later sighting themselves, so this seeding is
+  upgrade-only. It used to rescan every chat on each boot, and in SQLite
+  reading ``provider``/``session_id`` walks each row's whole transcript
+  overflow chain first. Existing links always win; a pair several chats claim
+  is ambiguous and stays unlinked. NOT EXISTS makes a retry after a crash
+  before the ledger insert add nothing twice.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if not {"chats", "chat_session_links"} <= set(sa_inspect(eng).get_table_names()):
+    return
+  with eng.begin() as conn:
+    added = conn.execute(text(
+      "INSERT INTO chat_session_links "
+      "(provider, session_id, chat_id, first_seen_at, last_seen_at) "
+      "SELECT c.provider, c.session_id, MIN(c.id), :now, :now FROM chats c "
+      "WHERE c.provider IS NOT NULL AND c.provider <> '' "
+      "AND c.session_id IS NOT NULL AND c.session_id <> '' "
+      "AND NOT EXISTS (SELECT 1 FROM chat_session_links l "
+      "WHERE l.provider = c.provider AND l.session_id = c.session_id) "
+      "GROUP BY c.provider, c.session_id HAVING COUNT(*) = 1"
+    ), {"now": datetime.now(UTC).replace(tzinfo=None)}).rowcount
+  if added:
+    logging.getLogger(__name__).info(
+      "seeded %s historical chat session link(s)", added,
+    )
+
+
+def _add_chat_unsnapshotted_prompt_index(eng) -> None:
+  """Let boot find chats without a prompt snapshot without reading transcripts.
+
+  Every boot looks for started chats still lacking a system-prompt snapshot
+  (``system_prompts.backfill_started_chat_prompt_snapshots``). Without an
+  index SQLite visits every chat row's page, from a cold disk on each restart.
+  This partial index holds only unsnapshotted chats (normally empty drafts) in
+  the sweep's order. Other databases need no such index; it is only an
+  optimization, so a schema lacking a column skips it.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if eng.dialect.name != "sqlite":
+    return
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("chats")}
+  if not {"id", "created_at", "system_prompt_snapshot_id"} <= columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chats_prompt_unsnapshotted "
+      "ON chats (created_at, id) WHERE system_prompt_snapshot_id IS NULL"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7928,6 +8015,13 @@ _SCHEMA_MIGRATIONS = (
   ("0115_owner_block_projection", _add_owner_block_projection),
   ("0116_chat_embed_member_grants", _let_project_members_embed_chats),
   ("0117_chat_agent_access", _add_chat_agent_access),
+  ("0118_claim_work_report", _add_claim_work_report),
+  ("0120_seed_historical_session_links", _seed_historical_session_links),
+  ("0121_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
+  ("0122_embed_delegation_lineage", _add_embed_delegation_lineage),
+  # Main's numbering skips 0119, so the drop keeps it; it is appended after
+  # main's ledger and runs once wherever it has not. Full IDs are identities,
+  # not sequence positions.
   ("0119_drop_transcript_mirror", _drop_transcript_mirror),
 )
 

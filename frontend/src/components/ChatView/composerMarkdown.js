@@ -1,6 +1,14 @@
 /** Inline Markdown presentation: decorate source without changing the message or fetching its URLs. */
 import { Decoration, ViewPlugin, WidgetType } from '@codemirror/view'
-import { syntaxTree } from '@codemirror/language'
+import { LanguageSupport, syntaxTree } from '@codemirror/language'
+import { markdownLanguage } from '@codemirror/lang-markdown'
+
+// The composer only reads the Markdown syntax tree. `markdown()` would also
+// bundle HTML/CSS/JavaScript language support and tag autocompletion, none of
+// which the composer shows: it has no completion UI, its paste handler links
+// URLs itself, and embedded HTML is never presented. Using the language
+// directly keeps those grammars out of the download.
+export const composerMarkdownLanguage = new LanguageSupport(markdownLanguage)
 
 class ListBullet extends WidgetType {
   toDOM() {

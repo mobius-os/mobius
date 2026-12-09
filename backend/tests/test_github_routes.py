@@ -3317,6 +3317,110 @@ def test_ordinary_send_survives_a_source_divergence_after_ready(
   assert submitted == [record["id"]]
 
 
+def test_a_sent_draft_marks_ready_after_its_checkout_is_released(
+  client, owner_token, monkeypatch,
+):
+  """Send releases a draft's review files; Ready works from GitHub alone."""
+  _write_token(login="octocat", user_id=42)
+  app_id, app_token = _app_token(client, owner_token, github_access=True)
+  headers = {"Authorization": f"Bearer {app_token}"}
+  data_dir = Path(get_settings().data_dir)
+  source = data_dir / "apps" / "released-draft-source"
+  worktree = data_dir / "contrib" / "released-draft" / "worktree"
+
+  def git(repo, *args):
+    return subprocess.run(
+      ["git", "-c", "user.name=octocat",
+       "-c", "user.email=42+octocat@users.noreply.github.com", *args],
+      cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+  source.mkdir(parents=True)
+  git(source, "init", "-q", "-b", "main")
+  (source / "index.jsx").write_text("export default 1\n")
+  git(source, "add", "index.jsx")
+  git(source, "commit", "-q", "-m", "base")
+  base = git(source, "rev-parse", "HEAD")
+  git(source, "worktree", "add", "-q", "-b", "fix/released-draft", str(worktree))
+  git(source, "worktree", "lock", "--reason", "Contribute review released-draft",
+      str(worktree))
+  (worktree / "index.jsx").write_text("export default 2\n")
+  git(worktree, "commit", "-q", "-am", "reviewed fix", "-m",
+      "Co-authored-by: Möbius Agent <mobius-agent@users.noreply.github.com>")
+  head = git(worktree, "rev-parse", "HEAD")
+  diff_text = git(
+    worktree, "-c", "core.quotePath=false", "diff", "--no-ext-diff",
+    "--no-color", "--binary", "--full-index", "--src-prefix=a/",
+    "--dst-prefix=b/", f"{base}..{head}",
+  ) + "\n"
+  record = {
+    "id": "released-draft", "type": "pr", "repo": "mobius-os/app-demo",
+    "status": "prepared", "title": "Reviewed fix",
+    "branch": "fix/released-draft", "quality_review": _all_clear_review(head),
+    "plan": {
+      "action": "pr", "repo": "mobius-os/app-demo", "title": "Reviewed fix",
+      "body_draft": "Reviewed fix body.", "branch": "fix/released-draft",
+      "repo_path": str(worktree), "base_sha": base, "head_sha": head,
+      "diff_sha256": hashlib.sha256(diff_text.encode()).hexdigest(),
+      "source_repo_path": str(source), "source_sha": base,
+    },
+  }
+  _write_contribution(app_id, record["id"], record, diff_text)
+  url = "https://github.com/mobius-os/app-demo/pull/58"
+
+  def submit(candidate, _diff_path, **kwargs):
+    assert kwargs["publication_stage"] == "draft"
+    return url, 58, {
+      "head_repository": "octocat/app-demo",
+      "last_submit_push_sha": head,
+      "last_submit_stage": "pushed",
+      "last_submit_upstream_branch": "main",
+    }
+
+  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
+  monkeypatch.setattr(
+    github_routes, "_record_pending_equivalence_locked",
+    lambda *_args, **_kwargs: asyncio.sleep(0),
+  )
+  sent = client.post(
+    f"/api/github/contributions/{app_id}/{record['id']}/submit",
+    headers=headers, json={"publication_stage": "draft"},
+  )
+  assert sent.status_code == 200, sent.text
+  assert sent.json()["record"]["status"] == "draft"
+  assert not worktree.exists()
+  assert git(source, "rev-parse", "fix/released-draft") == head
+
+  sent_record = {**sent.json()["record"]}
+  monkeypatch.setattr(
+    "app.github_contributions.shutil.which", lambda name: f"/bin/{name}",
+  )
+  reads = 0
+
+  def fake_gh(_cwd, *args, check=True):
+    nonlocal reads
+    if args[:2] == ("api", "repos/mobius-os/app-demo/pulls/58"):
+      reads += 1
+      return _cp(json.dumps(_personal_pr_live(sent_record, draft=reads == 1)))
+    if args[:2] == ("api", "graphql"):
+      return _cp(json.dumps({"data": {"markPullRequestReadyForReview": {
+        "pullRequest": {"id": "PR_kwDO_ready_58", "isDraft": False,
+                        "headRefOid": head, "url": url},
+      }}}))
+    pytest.fail(f"unexpected gh call: {args}")
+
+  monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
+  ready = client.post(
+    f"/api/github/contributions/{app_id}/{record['id']}/ready",
+    headers=headers, json={"expected_head_sha": head},
+  )
+
+  assert ready.status_code == 200, ready.text
+  assert ready.json()["record"]["publication_stage"] == "ready"
+  assert ready.json()["record"]["last_ready_head_sha"] == head
+  assert not worktree.exists()
+
+
 def test_owner_contribute_button_publishes_a_diverged_ordinary_review(
   client, owner_token, monkeypatch,
 ):

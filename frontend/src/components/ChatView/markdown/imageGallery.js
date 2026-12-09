@@ -5,7 +5,7 @@
  * prose between them form a gallery. A lone image and images mixed into prose
  * keep the existing paragraph rendering.
  */
-function paragraphImages(token) {
+export function paragraphImages(token) {
   if (token?.type !== 'paragraph' || !Array.isArray(token.tokens)) return null
 
   const images = []

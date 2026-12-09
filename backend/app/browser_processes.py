@@ -22,6 +22,16 @@ BROWSER_EXECUTABLES = frozenset({'chrome', 'chrome-headless-shell', 'chromium',
 BROWSERS = BROWSER_EXECUTABLES | {'chrome_crashpad_handler', 'crashpad_handler'}
 
 
+def is_browser_argv0(argv0: str) -> bool:
+  """Whether argv0 names a browser or the agent-browser daemon.
+
+  argv0 is the name to read, not ``comm``: the kernel truncates ``comm`` to 15
+  characters (``agent-browser-l``). Chrome rewrites a helper's argv into one
+  space-joined string, so only the part before the first space is the path.
+  """
+  return Path(argv0.split(' ', 1)[0]).name in DAEMONS | BROWSERS
+
+
 class SessionResetError(RuntimeError):
   """Cleanup could not establish or release exact ownership."""
 
@@ -111,8 +121,7 @@ def _browser_inventory(proc_root: Path) -> tuple[dict, bool]:
       # argv cannot establish browser identity, but an argv0 naming an
       # unrelated program can exclude it before an unreadable exe poisons
       # the exact-owner inventory (for example, the root Python broker).
-      argv0 = args[0].split(' ', 1)[0] if args else ''
-      if argv0 and Path(argv0).name not in DAEMONS | BROWSERS:
+      if args and not is_browser_argv0(args[0]):
         continue
       exe = Path(os.readlink(entry / 'exe')).name
       if exe not in DAEMONS | BROWSERS:
