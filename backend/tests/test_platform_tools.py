@@ -315,7 +315,7 @@ def _control_module():
 @pytest.mark.parametrize("state", ["promoted", "active"])
 def test_promote_goal_tool_returns_goal_identity_not_execution_root(monkeypatch, state):
   control = _control_module()
-  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective: {
+  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks=None, **_env: {
     "state": state,
     "objective": objective,
     "goal_id": "goal-1",
@@ -353,7 +353,7 @@ def test_helper_adoption_field_is_only_on_coordinator_task_schemas():
 def test_promote_goal_with_tasks_publishes_the_plan_in_the_same_call(monkeypatch):
   control = _control_module()
   sent = []
-  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks: (
+  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks, **_env: (
     sent.append((objective, tasks)) or {
     "state": "promoted", "objective": objective,
     "goal_id": "goal-1", "root_run_id": "root-1", "run_id": "run-1",
@@ -534,7 +534,7 @@ def test_platform_control_tools_are_marked_always_loaded(monkeypatch):
 def test_promote_goal_tool_preserves_helper_rejection(monkeypatch):
   control = _control_module()
 
-  def reject(_objective):
+  def reject(_objective, _tasks=None, **_env):
     raise SystemExit("goal promotion failed: wrong physical run")
 
   monkeypatch.setattr(control._GOALS, "promote_goal", reject)
@@ -851,7 +851,7 @@ def test_control_protocol_declares_wait_through_the_canonical_client(monkeypatch
   control = _control_module()
   calls = []
 
-  def fake_call(method, path, payload=None):
+  def fake_call(method, path, payload=None, **_env):
     calls.append((method, path, payload))
     return {"id": "wait-1", "status": "armed"}
 
@@ -925,7 +925,7 @@ def test_top_level_control_cancels_exact_wait_through_the_canonical_client(
   control = _control_module()
   calls = []
 
-  def fake_call(method, path, payload=None):
+  def fake_call(method, path, payload=None, **_env):
     calls.append((method, path, payload))
     return {"id": "wait-1", "status": "cancelled"}
 
