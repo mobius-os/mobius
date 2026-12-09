@@ -15,7 +15,11 @@ export default function RemoteProject({ invite, onClose }) {
   useLayoutEffect(() => {
     const release = routeRemoteProject(projectId, invite.id)
     setRouted(true)
-    return () => { setRouted(false); release() }
+    // On unmount React runs this layout cleanup before the workspace's own
+    // effect cleanups, and those still talk to the host (ProjectFinder
+    // releases its work claim). Keep the route until they have run; the
+    // release is identity-checked, so a quick reopen stays routed.
+    return () => { setRouted(false); window.setTimeout(release, 0) }
   }, [projectId, invite.id])
   if (!routed) return null
   return (

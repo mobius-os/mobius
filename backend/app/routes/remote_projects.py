@@ -16,6 +16,11 @@ project come from the accepted invitation, never from the request.
 ``/api/remote-projects/{invite}/changes/stream`` relays the project's change
 stream (``project_change_stream`` there): the browser says hello with its
 own login, and this side says hello to the host with the token instead.
+The owner's login and the invitation are checked again every ``RECHECK_S``
+while the relay is open: a bad login closes it with ``CLOSE_UNAUTHORIZED``,
+access that ended here (invitation removed, expired, no longer remote) with
+``CLOSE_ACCESS_ENDED``. The host's ``CLOSE_TOO_MANY`` is passed on so the
+browser backs off.
 
 The host's answers are passed on as they are, with two exceptions: its 401
 (the token stopped working) becomes 403, so the browser does not mistake it
@@ -52,13 +57,17 @@ router = APIRouter(prefix="/api/remote-projects", tags=["remote-projects"])
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 TIMEOUT_S = 60.0
-_REQUEST_HEADERS = ("content-type", "accept")
+# If-Match / If-None-Match carry a raw-body save's revision check (the host
+# refuses a member's file-bytes save without one).
+_REQUEST_HEADERS = ("content-type", "accept", "if-match", "if-none-match")
 _RESPONSE_HEADERS = ("content-type", "content-disposition", "cache-control", "etag", "last-modified")
 _PEER_ERRORS = (FederationTransportError, ValueError, httpx.HTTPError, HTTPException)
 
 HELLO_TIMEOUT_S = 10.0
+RECHECK_S = 15.0
 CLOSE_UNAUTHORIZED = 4401
 CLOSE_ACCESS_ENDED = 4403
+CLOSE_TOO_MANY = 4429
 CLOSE_UNREACHABLE = 4502
 
 
@@ -152,6 +161,14 @@ def _owner_remote(token: str, invite_id: str) -> Remote:
     return remote_for(db, invite_id)
 
 
+def _refusal_code(exc: HTTPException) -> int:
+  """4401 only when the browser's own login is not good enough (bad, signed
+  out, an agent key, not the owner); 4403 when the remote access ended here:
+  the invitation is gone (404), expired (410) or its sender no longer offers
+  remote projects (409), none of which a reconnect with the same login fixes."""
+  return CLOSE_UNAUTHORIZED if exc.status_code in (401, 403) else CLOSE_ACCESS_ENDED
+
+
 @router.websocket("/{invite_id}/changes/stream")
 async def remote_change_stream(websocket: WebSocket, invite_id: str) -> None:
   """Relay the host's change stream. Same protocol as the host's own:
@@ -169,7 +186,11 @@ async def remote_change_stream(websocket: WebSocket, invite_id: str) -> None:
     if not isinstance(token, str) or not token or (after is not None and (type(after) is not int or after < 0)):
       raise ValueError("bad hello")
     remote = await asyncio.to_thread(_owner_remote, token, invite_id)
-  except (asyncio.TimeoutError, ValueError, KeyError, TypeError, WebSocketDisconnect, HTTPException):
+  except HTTPException as exc:
+    if websocket.client_state == WebSocketState.CONNECTED:
+      await websocket.close(code=_refusal_code(exc))
+    return
+  except (asyncio.TimeoutError, ValueError, KeyError, TypeError, WebSocketDisconnect):
     if websocket.client_state == WebSocketState.CONNECTED:
       await websocket.close(code=CLOSE_UNAUTHORIZED)
     return
@@ -177,7 +198,7 @@ async def remote_change_stream(websocket: WebSocket, invite_id: str) -> None:
   try:
     async with federation_websocket(f"{remote.base}/changes/stream") as upstream:
       await upstream.send(json.dumps({"type": "hello", "token": remote.token, "after": after}))
-      code = await _pump(websocket, upstream)
+      code = await _pump(websocket, upstream, token, invite_id)
   except WebSocketDisconnect:
     return
   except Exception as exc:  # noqa: BLE001 - unreachable, refused or closed: the browser reconnects
@@ -186,21 +207,30 @@ async def remote_change_stream(websocket: WebSocket, invite_id: str) -> None:
     await websocket.close(code=code)
 
 
-async def _pump(websocket: WebSocket, upstream) -> int:
-  """Pass the host's frames on until either side leaves. Returns the close
-  code for the browser."""
+async def _pump(websocket: WebSocket, upstream, token: str, invite_id: str) -> int:
+  """Pass the host's frames on until either side leaves or access here ends.
+  Returns the close code for the browser."""
   gone = asyncio.ensure_future(_until_disconnected(websocket))
+  guard = asyncio.ensure_future(_guard(token, invite_id))
   try:
     while True:
       frame = asyncio.ensure_future(upstream.recv())
-      await asyncio.wait({frame, gone}, return_when=asyncio.FIRST_COMPLETED)
+      await asyncio.wait({frame, gone, guard}, return_when=asyncio.FIRST_COMPLETED)
       if gone.done():
         frame.cancel()
         raise WebSocketDisconnect()
+      if guard.done():
+        frame.cancel()
+        code = guard.result()
+        if code == CLOSE_ACCESS_ENDED:
+          await websocket.send_text(json.dumps({"type": "ended"}))
+        return code
       try:
         raw = frame.result()
       except Exception:  # noqa: BLE001 - the host closed the stream
         code = getattr(upstream, "close_code", None)
+        if code == CLOSE_TOO_MANY:
+          return CLOSE_TOO_MANY
         return CLOSE_ACCESS_ENDED if code in (CLOSE_UNAUTHORIZED, CLOSE_ACCESS_ENDED) else CLOSE_UNREACHABLE
       try:
         message = json.loads(raw) if isinstance(raw, str) else None
@@ -213,6 +243,17 @@ async def _pump(websocket: WebSocket, upstream) -> int:
         return CLOSE_ACCESS_ENDED
   finally:
     gone.cancel()
+    guard.cancel()
+
+
+async def _guard(token: str, invite_id: str) -> int:
+  """Return the close code once the owner's login or the remote access ends."""
+  while True:
+    await asyncio.sleep(RECHECK_S)
+    try:
+      await asyncio.to_thread(_owner_remote, token, invite_id)
+    except HTTPException as exc:
+      return _refusal_code(exc)
 
 
 async def _until_disconnected(websocket: WebSocket) -> None:

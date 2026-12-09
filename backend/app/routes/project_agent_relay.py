@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-import anyio
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
@@ -45,13 +44,15 @@ def _relay_url(value: str) -> str:
 
 
 @router.post("/{project_id}/agent-relay", dependencies=[Depends(reject_cross_site)])
-async def register_agent_relay(
+def register_agent_relay(
   project_id: str,
   body: RelayRegistration,
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
-  """A guest's Möbius registers as the relay for their runs in this project."""
+  """A guest's Möbius registers as the relay for their runs in this project.
+  A plain def: the address check resolves DNS and the save commits, both in
+  a worker thread rather than on the event loop."""
   if principal.is_owner or not principal.member_id:
     raise HTTPException(403, "Only a project guest registers a relay.")
   member = db.get(models.ProjectMember, principal.member_id)
@@ -64,7 +65,7 @@ async def register_agent_relay(
   # This Möbius will send a guest's model requests to that address, so it must
   # be a public one: checked the same way every federation call is.
   try:
-    await anyio.to_thread.run_sync(validate_url_safe, url)
+    validate_url_safe(url)
   except HTTPException as exc:
     raise HTTPException(422, "That relay address is not usable.") from exc
   member.relay_url = url

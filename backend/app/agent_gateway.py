@@ -28,8 +28,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from fastapi import HTTPException
 
 from app.agent_roles import AgentKey, provider_web
+from app.net_utils import validate_url_safe
 
 # The wire format each room provider speaks, and the endpoints it may use.
 WIRE = {"claude": "anthropic", "codex": "responses", "mobius": "responses"}
@@ -74,6 +76,15 @@ class GatewayError(Exception):
 class Upstream:
   url: str
   headers: dict[str, str]
+  # Set for a peer's address (a guest's relay): ``url`` then names the IP
+  # ``validate_url_safe`` checked, and the request keeps the original Host and
+  # TLS server name (``federation_transport.pin_request``).
+  host_header: str | None = None
+  sni_hostname: str | None = None
+
+  @property
+  def pinned(self) -> bool:
+    return self.sni_hostname is not None
 
 
 def endpoint_for(provider: str, path: str) -> str:
@@ -314,8 +325,16 @@ def _relay_member(chat: str):
       raise GatewayError(403, str(exc)) from exc
 
 
+RELAY_UNREACHABLE = "The guest's Möbius is unreachable."
+RELAY_BUSY = (
+  "Too many of your runs started here recently, so your own Möbius is "
+  "pausing new ones. Try again shortly."
+)
+
+
 async def _relay_ticket(url: str, secret: str, run: str, provider: str) -> str | None:
-  """This run's ticket on the guest's Möbius, asked for once per run."""
+  """This run's ticket on the guest's Möbius, asked for once per run. Passes
+  the guest's limit on how fast runs start through as a 429 of its own."""
   cache_key = f"{url}|{run}"
   async with _relay_tickets_lock:
     cached = _relay_tickets.get(cache_key)
@@ -329,8 +348,10 @@ async def _relay_ticket(url: str, secret: str, run: str, provider: str) -> str |
       json={"run": run, "provider": provider},
       headers={"X-Mobius-Relay": secret}, timeout_seconds=15.0,
     )
-  except (FederationTransportError, ValueError, httpx.HTTPError):
+  except (FederationTransportError, ValueError, httpx.HTTPError, HTTPException):
     return None
+  if response.status_code == 429:
+    raise GatewayError(429, RELAY_BUSY)
   if response.status_code != 200:
     return None
   try:
@@ -361,7 +382,19 @@ async def _guest_relay(
       503, "The guest's Möbius could not start this run's relay."
     )
   suffix = f"?{query}" if query else ""
-  return Upstream(f"{url}/api/agent-relay/{ticket}/{path}{suffix}", _forwarded(headers))
+  # The address was checked when the guest registered it, but its name could
+  # point anywhere since: check it again and connect to the address checked,
+  # as every other call to a peer does. A refusal says no more than an
+  # unreachable relay, so it cannot be used to probe internal addresses.
+  try:
+    pinned_url, host_header, sni_host = await asyncio.to_thread(
+      validate_url_safe, f"{url}/api/agent-relay/{ticket}/{path}{suffix}"
+    )
+  except HTTPException as exc:
+    raise GatewayError(502, RELAY_UNREACHABLE) from exc
+  return Upstream(
+    pinned_url, _forwarded(headers), host_header=host_header, sni_hostname=sni_host,
+  )
 
 
 async def summary_relay(chat_id: str, provider: str) -> str | None:

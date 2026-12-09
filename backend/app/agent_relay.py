@@ -9,7 +9,8 @@ checks a per-run ticket, adds the guest's own login, and calls the provider
 The host proves itself with a relay secret this Möbius generated and gave it
 when the guest accepted the invitation (``routes/project_agent_relay``). The
 secret only asks for a ticket; the ticket is what a model request presents,
-and it is bound to one run, provider and expiry.
+and it is bound to one run, provider and expiry. Both stop working once the
+guest removes the project here or its access runs out (``grant_current``).
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from datetime import timedelta
 
 import httpx
 from fastapi import HTTPException
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app import models, project_guest_chats
@@ -37,13 +39,16 @@ log = logging.getLogger(__name__)
 TICKET_TTL = timedelta(hours=12)
 # Model requests one ticket may carry, so a leaked ticket cannot run forever.
 TICKET_MAX_REQUESTS = 4000
-# Runs one host may have tickets for at once, so a host that misbehaves
-# cannot spend the guest's subscription without bound.
-MAX_LIVE_TICKETS = 200
+# Runs one host may start within ``TICKET_RATE_WINDOW``, so a host that
+# misbehaves cannot spend the guest's subscription without bound. Every turn
+# and helper run asks for its own ticket, so this limits how fast runs start,
+# not how many have run: a finished run stops counting once the window passes.
+MAX_NEW_TICKETS = 120
+TICKET_RATE_WINDOW = timedelta(hours=1)
 
 
 class TooManyTickets(Exception):
-  """The host already holds as many live tickets as it may."""
+  """The host has started as many runs recently as it may."""
 
 
 def _unseal(value: str | None) -> str | None:
@@ -63,6 +68,44 @@ def grant_for_secret(db: Session, secret: str) -> models.AgentRelayGrant | None:
   return db.query(models.AgentRelayGrant).filter(
     models.AgentRelayGrant.secret_hash == _hash(secret),
   ).first()
+
+
+def grant_current(db: Session, grant: models.AgentRelayGrant) -> bool:
+  """Whether the guest still has the project this grant relays for: an
+  accepted remote-project invitation from that host whose access has not
+  run out. Checked at every use, so removing the project here or losing its
+  access stops the host's runs at once, including those in progress."""
+  now = now_naive_utc()
+  invites = models.ReceivedProjectInvite
+  return db.query(invites.id).filter(
+    invites.status == "accepted",
+    invites.remote_project.is_(True),
+    invites.from_host == grant.host,
+    invites.remote_project_id == grant.remote_project_id,
+    invites.access_token_sealed.isnot(None),
+    or_(invites.access_expires_at.is_(None), invites.access_expires_at > now),
+  ).first() is not None
+
+
+def forget_grant(db: Session, host: str, remote_project_id: str) -> None:
+  """Drop a host's grant and its tickets once no accepted invitation to that
+  project is left here, so the secret it holds stops working."""
+  invites = models.ReceivedProjectInvite
+  if db.query(invites.id).filter(
+    invites.status == "accepted",
+    invites.from_host == host,
+    invites.remote_project_id == remote_project_id,
+  ).first() is not None:
+    return
+  for grant in db.query(models.AgentRelayGrant).filter(
+    models.AgentRelayGrant.host == host,
+    models.AgentRelayGrant.remote_project_id == remote_project_id,
+  ).all():
+    db.query(models.AgentRelayTicket).filter(
+      models.AgentRelayTicket.grant_id == grant.id,
+    ).delete(synchronize_session=False)
+    db.delete(grant)
+  db.flush()
 
 
 def set_grant_secret(
@@ -94,7 +137,8 @@ def create_ticket(
   db: Session, grant: models.AgentRelayGrant, *, run: str, provider: str,
 ) -> models.AgentRelayTicket:
   """One run's ticket, made when the host asks for it; refused
-  (``TooManyTickets``) while the host holds ``MAX_LIVE_TICKETS``."""
+  (``TooManyTickets``) once the host has been given ``MAX_NEW_TICKETS``
+  within ``TICKET_RATE_WINDOW``."""
   now = now_naive_utc()
   tickets = db.query(models.AgentRelayTicket).filter(
     models.AgentRelayTicket.grant_id == grant.id,
@@ -103,7 +147,9 @@ def create_ticket(
   tickets.filter(
     models.AgentRelayTicket.expires_at <= now,
   ).delete(synchronize_session=False)
-  if tickets.count() >= MAX_LIVE_TICKETS:
+  if tickets.filter(
+    models.AgentRelayTicket.created_at > now - TICKET_RATE_WINDOW,
+  ).count() >= MAX_NEW_TICKETS:
     raise TooManyTickets()
   row = models.AgentRelayTicket(
     id=str(uuid.uuid4()), grant_id=grant.id, run=run, provider=provider,
