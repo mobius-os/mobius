@@ -269,7 +269,7 @@ def _init_db():
     try:
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
-      # The previous release's change detection depends on these triggers.
+      # Search entries and deleted-chat cleanup depend on these triggers.
       ensure_transcript_triggers(engine)
       gaps = mapped_schema_gaps(engine)
       if gaps:

@@ -77,6 +77,22 @@ def _migration_versions_before(target: str) -> list[str]:
   return versions[:versions.index(target)]
 
 
+def _fill_previous_release_transcripts(eng):
+  """Earlier migrations read the previous release's ``chats.messages``, which
+  0123 retires. A test database built from the current models gets that
+  column back, holding each chat's rows exactly as release 1's mirror did."""
+  with eng.begin() as conn:
+    columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}
+    if "messages" not in columns:
+      conn.exec_driver_sql("ALTER TABLE chats ADD COLUMN messages JSON NOT NULL DEFAULT '[]'")
+    for (chat_id,) in conn.exec_driver_sql(
+        "SELECT DISTINCT chat_id FROM chat_messages").fetchall():
+      bodies = [body for (body,) in conn.exec_driver_sql(
+        "SELECT body FROM chat_messages WHERE chat_id = ? ORDER BY seq", (chat_id,))]
+      conn.exec_driver_sql("UPDATE chats SET messages = ? WHERE id = ?",
+                           ("[" + ", ".join(bodies) + "]", chat_id))
+
+
 def _insert_bare_chat(eng, chat_id, **values):
   """A chats row as an earlier release writes it: the current ORM would also
   insert (and return) columns that release's table does not have yet."""
@@ -135,7 +151,7 @@ def test_previous_release_database_upgrades_to_current_orm(tmp_path):
 def test_transcript_rows_run_after_the_chat_note_migrations(tmp_path, monkeypatch, start):
   """The previous release ledgers 0083_swap_chat_note_sections and
   0086_drop_chat_note_backup; 0087_transcript_rows then runs alone, after
-  them, and converts what that release wrote."""
+  them, and 0123 converts what that release wrote before retiring its column."""
   from app import transcript_rows
 
   monkeypatch.setenv("DATA_DIR", str(tmp_path))
@@ -148,6 +164,9 @@ def test_transcript_rows_run_after_the_chat_note_migrations(tmp_path, monkeypatc
       connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
   eng = create_engine(f"sqlite:///{db_path}")
   models.Base.metadata.create_all(bind=eng)
+  if start == "fresh":
+    with eng.begin() as conn:  # That release created its transcript column.
+      conn.execute(text("ALTER TABLE chats ADD COLUMN messages JSON NOT NULL DEFAULT '[]'"))
   versions = [version for version, _migration in migrations._SCHEMA_MIGRATIONS]
   transcript_migration = versions.index("0087_transcript_rows")
   assert versions[transcript_migration - 2:transcript_migration + 1] == [
@@ -163,8 +182,7 @@ def test_transcript_rows_run_after_the_chat_note_migrations(tmp_path, monkeypatc
   with eng.begin() as conn:  # The previous release writes only the legacy value.
     conn.execute(text("UPDATE chats SET messages = :m WHERE id = 'kept'"),
                  {"m": json.dumps([{"role": "user", "content": "previous"}])})
-  transcript_tables = [models.ChatMessage.__table__, models.ChatTranscriptState.__table__,
-                       models.ChatTranscriptDamage.__table__]
+  transcript_tables = [models.ChatMessage.__table__, models.ChatTranscriptDamage.__table__]
   models.Base.metadata.drop_all(bind=eng, tables=transcript_tables)  # Unknown to that release.
 
   models.Base.metadata.create_all(bind=eng)  # This release's boot order.
@@ -176,11 +194,10 @@ def test_transcript_rows_run_after_the_chat_note_migrations(tmp_path, monkeypatc
   with eng.connect() as conn:
     triggers = {name for (name,) in conn.execute(text(
       "SELECT name FROM sqlite_master WHERE type = 'trigger'"))}
+    columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}
   assert set(migrations.TRANSCRIPT_TRIGGERS) <= triggers
+  assert "messages" not in columns
   with Session(eng) as db:
-    assert transcript_rows.unconverted_count(db) == 1
-    assert transcript_rows.convert(db, "kept")
-    db.commit()
     assert transcript_rows.read_all(db, "kept") == [{"role": "user", "content": "previous"}]
   eng.dispose()
 
@@ -1285,6 +1302,7 @@ def test_agent_lifecycle_width_migration_is_postgres_only_and_idempotent():
 def test_run_migrations_removes_only_persisted_codex_prompt_summaries(tmp_path):
   eng = create_engine(f"sqlite:///{tmp_path / 'lifecycle-privacy.db'}")
   models.Base.metadata.create_all(eng)
+  _fill_previous_release_transcripts(eng)
   common = (
     "INSERT INTO agent_lifecycle_events ("
     "event_key, chat_id, provider, provider_agent_id, agent_id, activation_id, "
@@ -1934,6 +1952,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0121_chat_unsnapshotted_prompt_index",
     "0122_embed_delegation_lineage",
     "0123_app_chat_list_covering_index",
+    "0123_retire_transcript_mirror",
     "0124_received_invite_remote_project",
     "0125_project_member_relay",
     "0126_drop_live_copies",
@@ -2272,19 +2291,18 @@ def test_chat_retention_repair_reclaims_broken_workflow_graph(
   app = models.App(
     name="Repair", slug="repair", source_dir=str(source_dir),
   )
-  # A previous-release retention fixture: a chats row only, with no rows or
-  # conversion marker, as that release wrote it.
+  # A previous-release retention fixture: a chats row only, with no rows.
   controller = models.Chat(
-    id=controller_id, title="Controller", legacy_messages=[], provider="codex",
+    id=controller_id, title="Controller", provider="codex",
   )
   child = models.Chat(
-    id=child_id, title="Child", legacy_messages=[], provider="codex",
+    id=child_id, title="Child", provider="codex",
   )
   nested = models.Chat(
-    id=nested_id, title="Nested", legacy_messages=[], provider="codex",
+    id=nested_id, title="Nested", provider="codex",
   )
   survivor = models.Chat(
-    id=survivor_id, title="Survivor", legacy_messages=[], provider="codex",
+    id=survivor_id, title="Survivor", provider="codex",
   )
   missing_run = models.ChatRun(
     id="missing-run", root_run_id="missing-run", chat_id=survivor_id,
@@ -3080,6 +3098,7 @@ def test_legacy_chat_models_pin_only_established_unselected_chats(
     session.add_all(rows)
     session.commit()
 
+  _fill_previous_release_transcripts(eng)
   with eng.begin() as conn:
     conn.execute(text(
       "CREATE TABLE schema_migrations ("
@@ -3165,6 +3184,7 @@ def test_legacy_chat_models_never_invent_a_provider_default(
     ])
     session.commit()
 
+  _fill_previous_release_transcripts(eng)
   migrations._pin_established_legacy_chat_models(eng)
   migrations._pin_established_legacy_chat_models(eng)
 
@@ -3710,6 +3730,7 @@ def test_goal_migration_backfills_only_the_running_turns_initiating_goal(
       started_at=started_at,
     ))
     session.commit()
+  _fill_previous_release_transcripts(eng)
   with eng.begin() as conn:
     conn.execute(text("ALTER TABLE chat_runs DROP COLUMN goal_objective"))
 
@@ -4067,6 +4088,7 @@ def test_active_chat_model_migrations_pin_lazy_drafts_and_scoped_rows(
       },
     ))
     session.commit()
+  _fill_previous_release_transcripts(eng)
   with eng.begin() as conn:
     conn.execute(text(
       "CREATE TABLE schema_migrations ("
@@ -4185,6 +4207,7 @@ def test_active_chat_model_migration_never_reassigns_queued_provider_state(
       },
     ))
     session.commit()
+  _fill_previous_release_transcripts(eng)
   with eng.begin() as conn:
     conn.execute(text(
       "CREATE TABLE schema_migrations ("
@@ -4225,6 +4248,7 @@ def test_active_chat_model_migration_honors_unknown_picker_model_provider_pair(
       created_by_app_id=7, agent_settings_json=None,
     ))
     session.commit()
+  _fill_previous_release_transcripts(eng)
   with eng.begin() as conn:
     conn.execute(text(
       "CREATE TABLE schema_migrations ("
@@ -4302,6 +4326,7 @@ def test_post_explicit_model_repair_pins_all_later_gaps_without_provider_handoff
       },
     ))
     session.commit()
+  _fill_previous_release_transcripts(eng)
   with eng.begin() as conn:
     conn.execute(text(
       "CREATE TABLE schema_migrations ("
