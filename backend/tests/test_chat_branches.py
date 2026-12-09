@@ -342,6 +342,34 @@ def test_refused_claude_fork_reruns_the_same_turn_on_the_text_reseed(client, aut
   assert branch.session_id == "new-session"
 
 
+def test_refused_claude_fork_retry_waits_for_the_first_attempts_release(client, auth, db, monkeypatch):
+  # The refused attempt ends on its own, so its process release runs in the
+  # background. That release reaps every process with this run's marker,
+  # which the retry shares: the retry must start only after it has finished.
+  from app.claude_sdk_runner import _release_in_background
+
+  source_id, _sid = _forkable_source(client, auth, db)
+  branch_id = client.post(f"/api/chats/{source_id}/branch", json={"through_id": "run-a1"}, headers=auth).json()["id"]
+  events = []
+
+  async def _slow_release():
+    await asyncio.sleep(0.2)
+    events.append("first release ended")
+
+  async def _runner(**kwargs):
+    if kwargs["fork_from"] is not None:
+      events.append("first attempt")
+      _release_in_background(kwargs["chat_id"], {None}, _slow_release())
+      return {"session_id": None, "cost_usd": 0.0,
+              "error": "Command failed with exit code 1: No message found with message.uuid of: cut-here"}
+    events.append("retry")
+    return {"session_id": "new-session", "cost_usd": 0.0, "error": None}
+
+  _first_turn_prompt(client, auth, db, monkeypatch, branch_id, "Paris instead", runner=_runner)
+
+  assert events == ["first attempt", "first release ended", "retry"]
+
+
 @pytest.mark.parametrize("result", [
   {"session_id": None, "error": "You've hit your usage limit · resets 5pm"},
   {"session_id": None, "error": "Invalid API key · Please run /login"},
