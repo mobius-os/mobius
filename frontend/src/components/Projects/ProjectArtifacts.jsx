@@ -8,8 +8,10 @@ import { projectQueries } from '../../hooks/queries.js'
 import {
   artifactStatusPill,
   artifactTypeName,
+  dropBuildLogsOfBuilding,
   isBuilding,
   normalizeArtifacts,
+  settleBuildLog,
 } from '../../lib/projectArtifacts.js'
 import AppIcon from '../AppIcon.jsx'
 import ApplyAppSourceButton from './ApplyAppSourceButton.jsx'
@@ -65,6 +67,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
       .filter(artifact => watchingIds.has(artifact.id) && !building.has(artifact.id) && artifact.status === 'ok')
       .map(artifact => artifact.id)
     if (!sameIds(watchingIds, building)) setWatchingIds(building)
+    setLogs(current => dropBuildLogsOfBuilding(current, building))
     setReadyIds(current => {
       const next = new Set([...current].filter(id => !building.has(id)))
       for (const id of finished) next.add(id)
@@ -98,9 +101,9 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
     setLogs(current => ({ ...current, [artifact.id]: { loading: true } }))
     try {
       const body = await jsonOrThrow(await api.projects.artifactLog(projectId, artifact.id), 'Build log failed:')
-      setLogs(current => ({ ...current, [artifact.id]: { text: body.log || '', truncated: !!body.truncated } }))
+      setLogs(current => settleBuildLog(current, artifact.id, { text: body.log || '', truncated: !!body.truncated }))
     } catch (cause) {
-      setLogs(current => ({ ...current, [artifact.id]: { error: cause?.message || 'The build log could not be read.' } }))
+      setLogs(current => settleBuildLog(current, artifact.id, { error: cause?.message || 'The build log could not be read.' }))
     }
   }
 

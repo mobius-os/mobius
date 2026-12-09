@@ -5,7 +5,7 @@ import { api, BASE, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
 import {
   artifactEntryPath,
-  artifactPreviewRevision,
+  pinnedPreviewRevision,
   artifactPreviewKind,
   artifactStatus,
   artifactStatusPill,
@@ -58,15 +58,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
   const [error, setError] = useState('')
   const surfaceRef = useRef(null)
   const [canFullscreen] = useState(() => typeof document !== 'undefined' && !!document.fullscreenEnabled)
-  const successfulPreviewRevision = artifactPreviewRevision(artifact)
-  const previewVersionRef = useRef('')
-  // Keep the last successful output mounted while its replacement builds.
-  // The next durable completion revision replaces it even if the transient
-  // building state was coalesced out of the query stream.
-  if (successfulPreviewRevision) {
-    previewVersionRef.current = successfulPreviewRevision
-  }
-  const previewVersion = previewVersionRef.current
+  const previewVersion = usePinnedPreviewRevision(artifact)
 
   async function build() {
     if (busy || isBuilding(artifact)) return
@@ -155,6 +147,16 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
 // A result's built output: a website, a PDF or an image. The viewer shows it
 // with its controls; a `thumbnail` shows only the page, takes no input, may
 // not go full screen and never stores what its page writes.
+// The output revision a preview shows: the last successful build, kept
+// mounted while its replacement builds or after a failed build. The next
+// durable completion revision replaces it even if the transient building
+// state was coalesced out of the query stream.
+export function usePinnedPreviewRevision(artifact) {
+  const shownRef = useRef('')
+  shownRef.current = pinnedPreviewRevision(shownRef.current, artifact)
+  return shownRef.current
+}
+
 export function ResultPreview({ projectId, artifact, version, thumbnail = false }) {
   const artifactId = artifact.id
   const entryPath = artifactEntryPath(artifact)

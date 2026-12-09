@@ -19,7 +19,7 @@ import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectC
 import ProjectFileTree, { CODE_EXTS, entryIcon, extensionOf } from './ProjectFileTree.jsx'
 import { api, jsonOrThrow, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken } from '../../api/client.js'
 import { mergeText } from '../../lib/textMerge.js'
-import { saveTypedText, textRevision } from '../../lib/projectTextSave.js'
+import { saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -347,11 +347,12 @@ export default function ProjectFinder({
   // Done) instead of retrying the same failure.
   const failedTextRef = useRef(null)
 
-  // Per file with unsaved typing that has taken in someone else's edit: the
-  // revision (and text) that typing started from. Every save sends it, so the
-  // server checks the combination against the edits it took in and records
-  // a clash, telling the person whose lines were replaced, rather than
-  // silently overwriting them. Cleared once the typing is saved.
+  // Per file with unsaved typing that replaced someone else's lines when it
+  // took their edit in: the revision (and text) that typing started from.
+  // Every save sends it, so the server checks the combination against the
+  // edit it replaced and records a clash, telling the person whose lines were
+  // replaced, rather than silently overwriting them. Typing that combined
+  // cleanly continues from the newer version instead. Cleared once saved.
   const typedFromRef = useRef({})
   const noteTypedFrom = useCallback((path, typedRevision, text) => {
     if (path && typedRevision && !typedFromRef.current[path]) typedFromRef.current[path] = { revision: typedRevision, text }
@@ -660,8 +661,14 @@ export default function ProjectFinder({
       if (!force && live?.dirty) {
         // Someone else's edit arrives while this editor has typing not saved
         // yet: take it in around the typing; autosave writes the combination.
-        noteTypedFrom(selectedAtStart, live.revision, live.baseline)
-        setContent(mergeText(live.baseline, live.content, data.content).text)
+        // Where only a choice can keep both, the changed-elsewhere card asks.
+        const combined = takeInNewerText(source, { text: live.content, base: live.baseline }, data.content)
+        if (!combined) {
+          setRemoteChange({ content: data.content, revision: nextRevision })
+          return
+        }
+        if (combined.clashed) noteTypedFrom(selectedAtStart, live.revision, live.baseline)
+        setContent(combined.text)
         setBaseline(data.content)
         setRevision(nextRevision)
         setRemoteChange(null)
@@ -862,10 +869,12 @@ export default function ProjectFinder({
     await refreshSourceViews(queryClient, source, projectQueries.keys.artifacts(projectId))
   }, [source, queryClient, projectId])
 
-  async function refreshOutputAfterSourceChange(changedPath) {
+  // `typing`: the change is typing that saved itself mid-edit, not a
+  // finished action (an upload, a move, a new file).
+  async function refreshOutputAfterSourceChange(changedPath, { typing = false } = {}) {
     if (!onSourceChanged) return
     try {
-      await onSourceChanged(changedPath)
+      await onSourceChanged(changedPath, { typing })
     } catch (cause) {
       setError(cause?.message || 'The source changed, but its output could not update.')
     }
@@ -943,13 +952,14 @@ export default function ProjectFinder({
       window.clearTimeout(afterSaveTimer.current)
       afterSaveTimer.current = window.setTimeout(() => {
         void refetchWorkspace()
-        void refreshOutputAfterSourceChange(path)
+        void refreshOutputAfterSourceChange(path, { typing: true })
         // A change that landed while this save was in flight shows up now.
         void refreshSelectedFromRemote().catch(() => {})
       }, AFTER_SAVE_MS)
     } catch (cause) {
       if (cause?.code === 'file_moved') followMove(path, cause.movedTo)
       else if (cause?.code === 'file_removed') setRemoteChange({ deleted: true })
+      else if (cause?.code === 'file_changed') setRemoteChange(cause.latest)
       else {
         failedTextRef.current = text
         setError(cause?.message || 'Could not save that file.')
@@ -1340,8 +1350,10 @@ export default function ProjectFinder({
               {remoteChange && (
                 <div className="project-finder__conflict" role="alert">
                   <div>
-                    <strong>This file was removed elsewhere</strong>
-                    <span>Your text is still here. Keep it as a new file, or close it.</span>
+                    <strong>{remoteChange.deleted ? 'This file was removed elsewhere' : 'This file changed elsewhere'}</strong>
+                    <span>{remoteChange.deleted
+                      ? 'Your text is still here. Keep it as a new file, or close it.'
+                      : 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'}</span>
                   </div>
                   <div>
                     <button type="button" disabled={busy} onClick={() => void saveConflictCopy()}>
@@ -1353,10 +1365,17 @@ export default function ProjectFinder({
                       onClick={() => {
                         setRemoteChange(null)
                         setEditing(false)
-                        forgetRemoved(selected)
+                        if (remoteChange.deleted) {
+                          forgetRemoved(selected)
+                          return
+                        }
+                        delete typedFromRef.current[selected]
+                        setContent(remoteChange.content)
+                        setBaseline(remoteChange.content)
+                        setRevision(remoteChange.revision)
                       }}
                     >
-                      Close file
+                      {remoteChange.deleted ? 'Close file' : 'Load latest'}
                     </button>
                   </div>
                 </div>
