@@ -28,6 +28,7 @@ from app.chat import (
   run_chat,
 )
 from app import chat_queue
+from app.settled import run_settled
 from app.chat_writer import (
   AnswerQuestion,
   AppendPending,
@@ -1058,8 +1059,10 @@ async def send_message(
     principal.scope == "owner" and is_owner_input_principal(principal)
     and body.continuation != "manual" and not body.force_steer
   )
-  was_archived = bool(
-    restore and get_active_chat_for_principal(db, chat_id, principal).archived_at
+  # Chat row reads run off the event loop: SQLite stores the transcript
+  # inline, so reading a row walks the chat's whole history.
+  was_archived = restore and await run_settled(
+    lambda: bool(get_active_chat_for_principal(db, chat_id, principal).archived_at),
   )
   if (
     owner_may_message_helper(principal) and body.continuation != "manual"
@@ -1112,7 +1115,7 @@ async def _send_message_impl(
       status_code=403,
       detail="Only the installation owner can continue past a resource floor.",
     )
-  chat = get_active_chat_for_principal(db, chat_id, principal)
+  chat = await run_settled(get_active_chat_for_principal, db, chat_id, principal)
   agent_exact_retry = False
   if is_card_answer and not is_owner_input_principal(principal):
     if not body.question_id:
@@ -2595,7 +2598,7 @@ async def stream_chat(
   # Gate before touching the broadcast. Raises 404 (missing/deleted) or
   # 403 (app token, foreign chat) — matching send_message's surface.
   require_chat_embed_operation(principal, "chat:stream")
-  require_active_chat_access(db, chat_id, principal)
+  await run_settled(require_active_chat_access, db, chat_id, principal)
   embed_session_id = (
     principal.embed_session_id if principal.scope == "chat_embed" else None
   )
