@@ -185,10 +185,43 @@ def evaluate_alert(current_tier: str | None, previous_tier: str | None) -> bool:
   return current_rank > previous_rank
 
 
-def alert_notification_id(tier: str, *, day: str | None = None) -> str:
-  """Deterministic per-tier-per-day id so retries within a day de-duplicate."""
+# Each watched volume's key in the alert state, and the snapshot field holding
+# its current tier. The data volume keeps the original "tier" key so a state
+# file written before the system disk was watched still reads correctly.
+ALERT_VOLUMES: dict[str, str] = {
+  "tier": "alert_tier",
+  "system_tier": "system_alert_tier",
+}
+
+
+def alert_tiers(snapshot: dict[str, Any]) -> dict[str, str | None]:
+  """Every watched volume's current tier, keyed as the alert state keys it."""
+  return {key: snapshot.get(field) for key, field in ALERT_VOLUMES.items()}
+
+
+def escalated_tiers(
+  current: dict[str, str | None], previous: dict[str, Any],
+) -> dict[str, str]:
+  """The volumes whose tier worsened since the last delivered alert."""
+  return {
+    key: tier for key, tier in current.items()
+    if tier and evaluate_alert(tier, previous.get(key))
+  }
+
+
+def alert_notification_id(
+  tier: str | None, *, system_tier: str | None = None, day: str | None = None,
+) -> str:
+  """Deterministic per-volume-tier-per-day id so retries within a day
+  de-duplicate, while the system disk escalating to a tier the data volume
+  already announced today still gets its own notification."""
   day = day or datetime.now(UTC).strftime("%Y%m%d")
-  return f"capacity-{tier}-{day}"
+  parts = ["capacity"]
+  if tier:
+    parts.append(tier)
+  if system_tier:
+    parts += ["system", system_tier]
+  return "-".join([*parts, day])
 
 
 # Hosts quote volume sizes in decimal GB, and owners compare this alert with
@@ -202,7 +235,40 @@ def _size(value: int) -> str:
 
 
 def alert_body(snapshot: dict[str, Any], forecast_result: dict[str, Any] | None) -> str:
-  """The owner-facing alert: how much is left, what happens next, what to do."""
+  """The owner-facing alert: how much is left, what happens next, what to do.
+
+  It describes every watched volume that is low, so an alert raised by one
+  volume still shows the whole picture.
+  """
+  parts: list[str] = []
+  system_low = bool(snapshot.get("system_alert_tier"))
+  if snapshot.get("alert_tier") or not system_low:
+    parts += _data_alert_parts(snapshot, forecast_result)
+  if system_low:
+    parts += _system_alert_parts(snapshot)
+  return " ".join(parts)
+
+
+def _system_alert_parts(snapshot: dict[str, Any]) -> list[str]:
+  root = (snapshot.get("mounts") or {}).get("host_root") or {}
+  free, total = root.get("free_bytes"), root.get("total_bytes")
+  if isinstance(free, int) and isinstance(total, int) and total > 0:
+    left = f"has {_size(free)} of {_size(total)} left"
+  elif isinstance(free, int):
+    left = f"has {_size(free)} left"
+  else:
+    left = "is running low"
+  return [
+    f"The system disk, where temporary files and tools are written, {left}.",
+    "When it fills, agents and tools that need temporary files fail;"
+    " chats are not paused and nothing is deleted.",
+    "Free space on the host or ask Möbius in a chat what is using it.",
+  ]
+
+
+def _data_alert_parts(
+  snapshot: dict[str, Any], forecast_result: dict[str, Any] | None,
+) -> list[str]:
   free = snapshot.get("data_free_bytes")
   total = snapshot.get("data_total_bytes")
   if isinstance(free, int) and isinstance(total, int) and total > 0:
@@ -237,7 +303,7 @@ def alert_body(snapshot: dict[str, Any], forecast_result: dict[str, Any] | None)
   if isinstance(tte, (int, float)) and tte > 0:
     parts.append(f"At the current rate it fills in about {tte / 3600:.1f}h.")
   parts.append("Ask Möbius in a chat to free up space, or grow the volume.")
-  return " ".join(parts)
+  return parts
 
 
 def sample_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -251,4 +317,5 @@ def sample_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     "data_total_bytes": snapshot.get("data_total_bytes"),
     "host_root_free_bytes": host_root.get("free_bytes"),
     "alert_tier": snapshot.get("alert_tier"),
+    "system_alert_tier": snapshot.get("system_alert_tier"),
   }
