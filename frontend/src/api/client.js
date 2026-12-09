@@ -487,22 +487,48 @@ function jsonContentType(body) {
   return body instanceof FormData ? {} : { 'Content-Type': 'application/json' }
 }
 
-// Projects that live on another Möbius, opened from this one: their project
-// calls go to this Möbius's forwarding route (backend routes/remote_projects),
-// which reaches the host with the member's own token. Registered only while
-// the project is on screen.
-const remoteProjects = new Map()
+// A project that lives on another Möbius, opened from this one, is known
+// here as `remote-<invitation id>`: its own id on its host could equal a
+// project's here. Its project calls go to this Möbius's forwarding route
+// (backend routes/remote_projects), which reaches the host with the member's
+// own token.
+const REMOTE_PROJECT_PREFIX = 'remote-'
 
-export function routeRemoteProject(projectId, inviteId) {
-  const id = String(projectId)
-  const invite = String(inviteId)
-  remoteProjects.set(id, invite)
-  return () => { if (remoteProjects.get(id) === invite) remoteProjects.delete(id) }
+export function remoteProjectId(inviteId) {
+  return `${REMOTE_PROJECT_PREFIX}${String(inviteId)}`
+}
+
+// The accepted invitation a remote project's id here names, or null for a
+// project of this Möbius.
+export function remoteProjectInvite(projectId) {
+  const value = String(projectId ?? '')
+  return value.startsWith(REMOTE_PROJECT_PREFIX) && value.length > REMOTE_PROJECT_PREFIX.length
+    ? value.slice(REMOTE_PROJECT_PREFIX.length)
+    : null
+}
+
+// Where this document's API calls go. Normally this Möbius's own `/api`. An
+// embedded chat from a remote project instead uses the root its opener got
+// from routes/remote_project_chats, which passes the calls to the host. A
+// document has one root: it holds one chat.
+const REMOTE_CHAT_ROOT = /^\/api\/remote-project-chats\/[^/?#]+\/[^/?#]+$/
+let apiRootPath = '/api'
+
+export function setRemoteChatApiRoot(root) {
+  if (typeof root !== 'string' || !REMOTE_CHAT_ROOT.test(root)) throw new Error('Not a remote chat root')
+  apiRootPath = root
+}
+
+// The URL for an absolute `/api/...` path in this document.
+export function apiUrl(path) {
+  const local = BASE && path.startsWith(`${BASE}/`) ? path.slice(BASE.length) : path
+  if (!/^\/api(?=[/?#]|$)/.test(local)) throw new Error(`Not an API path: ${path}`)
+  return `${BASE}${apiRootPath}${local.slice(4)}`
 }
 
 export function remoteProjectPath(path) {
   const match = /^\/projects\/([^/?#]+)(.*)$/.exec(path)
-  const invite = match && remoteProjects.get(decodeURIComponent(match[1]))
+  const invite = match && remoteProjectInvite(decodeURIComponent(match[1]))
   return invite ? `/remote-projects/${encodeURIComponent(invite)}${match[2]}` : path
 }
 
@@ -510,7 +536,7 @@ export function remoteProjectPath(path) {
 // for a project on another Möbius: the forwarding route relays only its change
 // stream, so such a project's files are saved rather than co-edited.
 export function projectDocumentUrl(projectId, location = globalThis.location, base = BASE) {
-  if (remoteProjects.has(String(projectId))) return null
+  if (remoteProjectInvite(projectId)) return null
   const scheme = location?.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${scheme}//${location?.host}${base}/api/projects/${encodeURIComponent(projectId)}/document`
 }
@@ -603,7 +629,7 @@ export async function apiFetch(requestPath, options = {}) {
 
   let res
   try {
-    res = await fetch(`${BASE}/api${path}`, { ...fetchOptions, headers, signal })
+    res = await fetch(apiUrl(`/api${path}`), { ...fetchOptions, headers, signal })
     // HTTP status is application evidence, not transport evidence. Even a 401
     // or 500 proves that this live server answered and must repair a stale
     // Offline/Checking verdict before the caller handles the status itself.
@@ -1427,8 +1453,9 @@ export const api = {
     ),
     // A member's own assistant chats (routes/project_guest_chats).
     guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
-    startGuestChat: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+    startGuestChat: (projectId, choice) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
       method: 'POST',
+      ...(choice ? { body: JSON.stringify(choice) } : {}),
     }),
     updateGuestChat: (projectId, chatId, patch) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
@@ -1463,11 +1490,6 @@ export const api = {
     ),
     openReceivedProject: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}/open`, { method: 'POST' },
-    ),
-    // A live copy of a project shared with this Möbius by @handle.
-    liveCopy: (projectId) => apiFetch(`/live-copies/${encodeURIComponent(projectId)}`),
-    syncLiveCopy: (projectId) => apiFetch(
-      `/live-copies/${encodeURIComponent(projectId)}/sync`, { method: 'POST' },
     ),
     // Notes about this person's edits that a newer clashing edit replaced.
     clashes: (projectId, { signal } = {}) => apiFetch(

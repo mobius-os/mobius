@@ -268,9 +268,9 @@ async def import_copy(body: CopyImport, _: models.Owner = Depends(get_current_ow
 def create_project_from_files(db, *, project_id: str, name: str, project_type: str, files: list[tuple[str, bytes]], origin: dict) -> tuple[models.Project, str | None]:
   """Create a local project holding exactly ``files``, typed by this Möbius's
   own template of the same identity. ``origin`` is recorded in the template
-  snapshot (``source_copy`` for an imported copy, ``live_copy`` for a live
-  copy). The caller holds ``PROJECT_LIFECYCLE_LOCK``; the project's chats and
-  builders are never taken from the shared files."""
+  snapshot (``source_copy`` for an imported copy). The caller holds
+  ``PROJECT_LIFECYCLE_LOCK``; the project's chats and builders are never
+  taken from the shared files."""
   locator = Path('projects') / project_id
   root = Path(get_settings().data_dir) / locator
   # Shared bytes never supply executable builder contracts: resolve only

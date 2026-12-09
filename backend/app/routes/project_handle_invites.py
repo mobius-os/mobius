@@ -19,8 +19,7 @@ Accepting: the receiver redeems the secret with the sender's Möbius
            receiver keeps that token fresh (``remote_project_access``).
 
 ``/check`` also lists ``features``; a receiver that does not know it ignores
-it and opens the shared workspace as before. Live copies made before
-invitees stopped getting them (``live_copy_sync``) still open here.
+it and opens the shared workspace as before.
 
 A lost answer never proves the peer did nothing. Delivery is idempotent and
 retried; an invitation whose delivery can't be confirmed stays live for its
@@ -49,7 +48,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import auth, live_copy_sync, models
+from app import agent_relay, auth, models
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
@@ -591,7 +590,7 @@ def list_received_invites(
   rows = db.query(models.ReceivedProjectInvite).filter(
     models.ReceivedProjectInvite.status.in_(("pending", "accepted")),
   ).order_by(models.ReceivedProjectInvite.received_at.desc()).all()
-  return [{**_view(row, now), **_copy_view(db, row)} for row in rows]
+  return [{**_view(row, now), **_remote_view(row)} for row in rows]
 
 
 def offered_features() -> list[str]:
@@ -606,28 +605,18 @@ def _record_features(row: models.ReceivedProjectInvite, details: CheckedInvite) 
   row.remote_project = REMOTE_PROJECT in details.features
 
 
-def _earlier_copy(db: Session, row: models.ReceivedProjectInvite) -> str | None:
-  """A live copy this invitation was accepted into before invitees stopped
-  getting them. An invitation from a Möbius offering remote projects never
-  has one, even if an older copy of the same project is still here."""
-  if row.status != "accepted" or row.remote_project:
-    return None
-  return live_copy_sync.copy_for_invite(db, row)
-
-
-def _copy_view(db: Session, row: models.ReceivedProjectInvite) -> dict[str, Any]:
-  """Where an accepted invitation opens: a remote project (by its id on the
-  sender's Möbius, reached through ``remote_projects``) or an earlier copy."""
+def _remote_view(row: models.ReceivedProjectInvite) -> dict[str, Any]:
+  """Whether an accepted invitation opens here as a remote project (by its
+  id on the sender's Möbius, reached through ``remote_projects``)."""
   remote = bool(row.remote_project) and row.status == "accepted"
   return {
     "remote_project": bool(row.remote_project),
     "remote_project_id": row.remote_project_id if remote else None,
-    "local_project_id": _earlier_copy(db, row),
   }
 
 
 def _accepted(db: Session, row: models.ReceivedProjectInvite, now: datetime) -> dict[str, Any]:
-  return {**_view(row, now), **_copy_view(db, row), "open_url": _open_url(row)}
+  return {**_view(row, now), **_remote_view(row), "open_url": _open_url(row)}
 
 
 @router.post("/{invite_id}/accept", dependencies=[Depends(reject_cross_site)])
@@ -703,6 +692,11 @@ async def accept_received_invite(
   row.invite_secret_sealed = None
   row.redeem_key_sealed = None
   db.commit()
+  if row.remote_project:
+    # The guest's agent there runs on their own subscription, through this
+    # Möbius. A host that can't be reached now is registered later
+    # (``remote_project_access``).
+    await agent_relay.register_with_host(row.from_host, row.remote_project_id, access.access_token)
   return _accepted(db, row, now)
 
 
@@ -741,11 +735,7 @@ def open_received_project(
   db: Session = Depends(get_db),
 ):
   row = _row(db, invite_id)
-  local = _earlier_copy(db, row)
-  if local:
-    # The copy stays usable here even after access to the shared one ended.
-    return {"local_project_id": local, "url": None}
-  return {"local_project_id": None, "url": _open_url(row)}
+  return {"url": _open_url(row)}
 
 
 @router.post("/{invite_id}/decline", dependencies=[Depends(reject_cross_site)])
@@ -771,6 +761,13 @@ def remove_received_invite(
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
-  db.delete(_row(db, invite_id))
+  row = _row(db, invite_id)
+  host, remote_project_id = row.from_host, row.remote_project_id
+  db.delete(row)
+  db.flush()
+  if remote_project_id:
+    # The host's relay secret for this project stops working with it, and so
+    # do the tickets of runs still in progress there.
+    agent_relay.forget_grant(db, host, str(remote_project_id))
   db.commit()
   return Response(status_code=204)

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { ChangeSet, EditorState, Text } from '@codemirror/state'
 import { exactLines } from '../lineBreaks.js'
 import { openLiveDocument, STALL_HANDOFF_MS, STALL_RECONNECT_MS } from '../liveDocument.js'
-import { projectDocumentUrl, routeRemoteProject } from '../../api/client.js'
+import { projectDocumentUrl, remoteProjectId } from '../../api/client.js'
 
 // A stand-in for the server's session (text_sessions.py): it orders pushes,
 // answers each, and sends accepted changes to every editor. Frames travel
@@ -114,12 +114,8 @@ test('the document URL follows the page scheme and host', () => {
 
 test('a project on another Möbius offers no co-editing session, since only its change stream is forwarded', () => {
   const location = { protocol: 'https:', host: 'me.example' }
-  const release = routeRemoteProject('p-remote', 'invite-1')
-  try {
-    assert.equal(projectDocumentUrl('p-remote', location, ''), null)
-  } finally {
-    release()
-  }
+  assert.equal(projectDocumentUrl(remoteProjectId('invite-1'), location, ''), null)
+  // Only a remote project's own id form is routed away.
   assert.equal(projectDocumentUrl('p-remote', location, ''), 'wss://me.example/api/projects/p-remote/document')
 })
 
