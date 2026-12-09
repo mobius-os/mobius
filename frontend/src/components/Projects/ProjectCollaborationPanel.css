@@ -83,7 +83,6 @@
 .project-collab__section-head h3 { margin: 0; font-size: 12px; }
 .project-collab__section-head > span { color: var(--muted); font-size: 10px; }
 
-.project-collab__person,
 .project-collab__agent,
 .project-collab__claim {
   min-height: 47px;
@@ -105,17 +104,12 @@
   font-size: 11px;
   font-weight: 750;
 }
-.project-collab__person > span:nth-child(2),
 .project-collab__agent > span:nth-child(2),
 .project-collab__claim > span:nth-child(2) { min-width: 0; display: grid; gap: 1px; }
-.project-collab__person strong,
 .project-collab__agent strong,
 .project-collab__claim strong { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.project-collab__person small,
 .project-collab__agent small,
 .project-collab__claim small { overflow: hidden; color: var(--muted); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
-.project-collab__online,
-.project-collab__offline,
 .project-collab__agent i,
 .project-collab__claim i {
   overflow: hidden;
@@ -127,173 +121,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.project-collab__online { color: var(--green); }
-
-.project-collab__member-actions { display: flex; align-items: center; gap: 4px; }
-.project-collab__role-picker {
-  min-height: 34px;
-  padding: 0 26px 0 9px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-  color: var(--text);
-  background-color: var(--surface);
-  font: inherit;
-  font-size: 10px;
-  font-weight: 650;
-  cursor: pointer;
-}
-.project-collab__remove,
-.project-collab__pending button {
-  width: 32px;
-  height: 32px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 0;
-  border-radius: 8px;
-  color: var(--muted);
-  background: transparent;
-  cursor: pointer;
-}
-@media (pointer: coarse) {
-  .project-collab__role-picker { min-height: 44px; }
-  .project-collab__remove { width: 44px; height: 44px; }
-}
-.project-collab__remove:hover,
-.project-collab__pending button:hover {
-  color: var(--danger);
-  background: color-mix(in srgb, var(--danger) 9%, transparent);
-}
-
-.project-collab__invite-toggle {
-  min-height: 36px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin: 8px 3px 0;
-  padding: 0 10px;
-  border: 1px solid var(--border-light);
-  border-radius: 9px;
-  color: var(--text);
-  background: var(--surface);
-  font: inherit;
-  font-size: 10px;
-  font-weight: 650;
-  cursor: pointer;
-}
-.project-collab__invite {
-  display: grid;
-  gap: 10px;
-  margin-top: 10px;
-  padding: 12px;
-  border-radius: 12px;
-  background: var(--surface);
-}
-.project-collab__invite label { display: grid; gap: 4px; color: var(--muted); font-size: 10px; font-weight: 650; }
-.project-collab__invite input,
-.project-collab__invite-result input {
-  min-width: 0;
-  min-height: 38px;
-  padding: 7px 9px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-  color: var(--text);
-  background: transparent;
-  font: inherit;
-  font-size: 11px;
-}
-.project-collab__invite > div,
-.project-collab__invite-result > div { display: flex; gap: 7px; }
-.project-collab__invite > div > button,
-.project-collab__invite-result button {
-  min-height: 36px;
-  padding: 7px 10px;
-  border: 0;
-  border-radius: 8px;
-  color: var(--text);
-  background: var(--surface-2);
-  font: inherit;
-  font-size: 10px;
-  font-weight: 700;
-  cursor: pointer;
-}
-.project-collab__invite > div > button:first-child { color: var(--accent-fg); background: var(--accent-fill, var(--accent)); }
-.project-collab__invite > .project-collab__invite-via {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 3px;
-  padding: 3px;
-  border-radius: 10px;
-  border: 1px solid var(--border-light);
-  background: transparent;
-}
-.project-collab__invite > .project-collab__invite-via > button[role="radio"] {
-  min-height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: 8px;
-  color: var(--muted);
-  background: transparent;
-  font: inherit;
-  font-size: 10px;
-  font-weight: 700;
-  cursor: pointer;
-}
-.project-collab__invite > .project-collab__invite-via > button[role="radio"][aria-checked="true"] {
-  color: var(--text);
-  background: var(--surface-2);
-}
-.project-collab__invite-hint { color: var(--muted); font-size: 9px; font-weight: 500; }
-.project-collab__invite-roles { min-width: 0; margin: 0; padding: 0; border: 0; }
-.project-collab__invite-roles legend { margin-bottom: 5px; color: var(--muted); font-size: 10px; font-weight: 650; }
-.project-collab__invite-roles > div { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
-.project-collab__invite-roles button {
-  min-width: 0;
-  min-height: 56px;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
-  gap: 6px;
-  padding: 8px;
-  border: 1px solid var(--border-light);
-  border-radius: 9px;
-  color: var(--text);
-  background: transparent;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.project-collab__invite-roles button[aria-checked="true"] {
-  border-color: color-mix(in srgb, var(--text) 30%, var(--border-light));
-  background: var(--surface-2);
-}
-.project-collab__invite-roles button > svg { color: var(--accent); }
-.project-collab__invite-roles button > span { min-width: 0; display: grid; }
-.project-collab__invite-roles strong { font-size: 10px; }
-.project-collab__invite-roles small { overflow: hidden; color: var(--muted); font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
-
-.project-collab__invite-result {
-  display: grid;
-  gap: 5px;
-  margin-top: 10px;
-  padding: 12px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
-}
-.project-collab__invite-result strong { font-size: 11px; }
-.project-collab__invite-result p { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.45; }
-.project-collab__invite-result input { flex: 1; }
-.project-collab__invite-result button { display: flex; align-items: center; gap: 5px; }
-.project-collab__pending { display: grid; gap: 5px; margin-top: 12px; }
-.project-collab__pending > small { color: var(--muted); font-size: 9px; font-weight: 700; }
-.project-collab__pending > div { min-height: 39px; display: flex; align-items: center; gap: 8px; padding: 3px; }
-.project-collab__pending > div > span { display: grid; flex: 1; }
-.project-collab__pending strong { font-size: 10px; }
-.project-collab__pending small { color: var(--muted); font-size: 9px; }
 
 .project-collab__agents,
 .project-collab__claims { display: grid; gap: 1px; }
@@ -329,29 +156,8 @@
 
 @media (max-width: 520px) {
   .project-collab { border-left: 0; }
-  .project-collab__invite-roles > div { grid-template-columns: 1fr; }
-  .project-collab__invite-roles button { min-height: 48px; }
 }
 
-/* Source distribution and shared editing are separate, deliberate choices. */
-.project-sharing__group h3 { margin: 0 0 8px; font-size: 14px; }
-.project-sharing__choice {
-  display: flex; flex-direction: column; align-items: flex-start;
-  width: 100%; padding: 14px 12px; gap: 5px; text-align: start;
-  border: 0; border-radius: 12px; background: transparent; color: var(--text); cursor: pointer;
-}
-.project-sharing__choice:hover { background: var(--surface); }
-.project-sharing__choice strong { font-size: 16px; }
-.project-sharing__choice span, .project-sharing__description { font-size: 14px; line-height: 1.55; }
-.project-sharing__choice small { font-size: 12px; color: var(--muted); }
-.project-sharing__back {
-  display: inline-flex; align-items: center; gap: 6px; padding: 10px 0;
-  border: 0; background: transparent; color: var(--text); cursor: pointer; font-size: 14px;
-}
-.project-sharing__choice:focus-visible, .project-sharing__back:focus-visible {
-  outline: 2px solid var(--accent); outline-offset: 2px;
-}
-.project-sharing__description { margin: 12px 0 18px; overflow-wrap: anywhere; }
 .project-sharing__github { display: grid; gap: 14px; padding-block: 12px; }
 .project-sharing__github p { margin: 0; font-size: 14px; line-height: 1.55; }
 .project-sharing__github a { color: var(--text); text-underline-offset: 3px; overflow-wrap: anywhere; }
@@ -368,3 +174,143 @@
 .project-sharing__github details { font-size: 14px; line-height: 1.55; }
 .project-sharing__github summary { cursor: pointer; }
 .project-sharing__github ol { padding-inline-start: 22px; }
+
+/* Project settings › People: invite by @handle, everyone with access in one
+   card, then other ways to share. */
+.share-panel {
+  --share-raised: var(--surface-2);
+  color: var(--text);
+  font-size: 14px;
+}
+.share-pane__label { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 28px 0 8px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.share-pane__label small { font-size: 12px; font-weight: 500; opacity: .8; }
+/* Invite bar: the handle field, then the primary action. */
+.share-invite { display: flex; gap: 8px; }
+.share-invite__field {
+  flex: 1; min-width: 0; min-height: 44px;
+  display: flex; align-items: center; gap: 8px;
+  padding: 0 4px 0 12px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: transparent; color: var(--muted);
+  transition: border-color .15s, box-shadow .15s;
+}
+.share-invite__field:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 70%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-dim);
+}
+.share-invite__field input {
+  flex: 1; min-width: 0; height: 42px; padding: 0;
+  border: 0; outline: 0; background: transparent;
+  color: var(--text); font: inherit; font-size: 14px;
+}
+.share-invite__field input::placeholder { color: var(--muted); opacity: .8; }
+.share-button {
+  min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 0 16px; flex: 0 0 auto;
+  border: 1px solid var(--border); border-radius: 12px;
+  color: var(--text); background: var(--share-raised);
+  font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer;
+  transition: background .15s, border-color .15s, opacity .15s;
+}
+.share-button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--text) 22%, var(--border)); }
+.share-button--primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); }
+.share-button--primary:hover:not(:disabled) { border-color: var(--accent-hover, var(--accent)); background: var(--accent-hover, var(--accent)); }
+.share-button:disabled { opacity: .45; cursor: default; }
+.share-note { display: flex; align-items: center; gap: 6px; margin: 8px 2px 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.share-note--ok { color: var(--green); }
+.share-error { margin: 14px 0 0; padding: 10px 12px; border-radius: 10px; color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); font-size: 13px; }
+
+.share-way__body.share-link-box { padding: 0 14px 14px; border-top: 0; }
+.share-link-box .share-link { margin-top: 0; }
+/* More ways to share: one row each, opening its controls in place */
+.share-way { border: 1px solid var(--border-light); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.share-way__head {
+  width: 100%; display: grid; grid-template-columns: 38px minmax(0, 1fr) auto; align-items: center; gap: 12px;
+  padding: 12px 14px; border: 0; color: var(--text); background: transparent;
+  font: inherit; text-align: start; cursor: pointer;
+}
+.share-way__head:disabled { cursor: default; opacity: .7; }
+.share-way__head:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
+.share-way__head:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 12px; }
+.share-way__icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 10px; background: var(--share-raised); }
+.share-way__copy { min-width: 0; display: grid; gap: 2px; }
+.share-way__copy strong { font-size: 14px; font-weight: 600; }
+.share-way__copy small { color: var(--muted); font-size: 12.5px; line-height: 1.4; }
+.share-way__status { display: inline-flex; align-items: center; gap: 6px; margin-top: 2px; color: var(--muted); font-size: 12px; }
+.share-way__status i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); opacity: .55; }
+.share-way__status i.is-on { background: var(--green); opacity: 1; }
+.share-way__chevron { color: var(--muted); transition: transform .15s; }
+.share-way.is-open .share-way__chevron { transform: rotate(90deg); }
+.share-way__body { padding: 0 16px 14px; border-top: 1px solid var(--border-light); }
+.share-way__body .project-copy > section:first-child { padding-top: 14px; }
+.share-way__body .project-copy__boundary { margin-top: 0; background: var(--share-raised); font-size: 13.5px; }
+/* People with access: one card, a divider between people */
+.share-card { margin-top: 14px; border: 1px solid var(--border-light); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.share-card > * + * { border-top: 1px solid var(--border-light); }
+.share-card .share-way { border: 0; border-radius: 0; background: transparent; }
+.share-card > .share-way + .share-way { border-top: 1px solid var(--border-light); }
+.share-people { display: grid; margin: 14px 0 0; padding: 0; list-style: none; }
+.share-people > li {
+  min-height: 56px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center; gap: 12px; padding: 8px 14px;
+}
+.share-people__end { display: flex; align-items: center; gap: 4px; }
+.share-people__role { color: var(--muted); font-size: 13px; }
+.share-people__remove { opacity: 0; transition: opacity .12s; }
+.share-people > li:hover .share-people__remove, .share-people__remove:focus-visible { opacity: 1; }
+@media (hover: none) {
+  .share-people__remove { opacity: 1; }
+}
+.share-avatar {
+  position: relative; width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto;
+  border-radius: 50%; color: var(--text); background: var(--share-raised);
+  font-size: 12px; font-weight: 700; letter-spacing: .02em;
+}
+.share-avatar img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
+.share-avatar--pending { color: var(--muted); background: transparent; border: 1px dashed color-mix(in srgb, var(--muted) 60%, transparent); }
+.share-people__who { min-width: 0; display: grid; gap: 2px; }
+.share-people__who strong { display: flex; align-items: center; gap: 7px; overflow: hidden; font-size: 14px; font-weight: 550; white-space: nowrap; text-overflow: ellipsis; }
+.share-people__who em {
+  padding: 1px 7px; border-radius: 999px; color: var(--muted); background: var(--share-raised);
+  font-size: 11px; font-style: normal; font-weight: 600;
+}
+.share-people__who small { overflow: hidden; color: var(--muted); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.share-people > li.is-pending .share-people__who strong { color: color-mix(in srgb, var(--text) 80%, var(--muted)); }
+.share-icon-button {
+  width: 34px; height: 34px; display: grid; place-items: center; padding: 0; flex: 0 0 auto;
+  border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer;
+}
+.share-icon-button:hover:not(:disabled) { color: var(--text); background: var(--share-raised); }
+.share-link { display: flex; gap: 8px; margin-top: 10px; }
+.share-link input {
+  flex: 1; min-width: 0; min-height: 44px; box-sizing: border-box; padding: 0 12px;
+  border: 1px solid transparent; border-radius: 12px;
+  color: var(--muted); background: var(--share-raised); font: inherit; font-size: 13px;
+  text-overflow: ellipsis;
+}
+.share-link input:focus { outline: none; border-color: color-mix(in srgb, var(--text) 30%, var(--border)); color: var(--text); }
+.share-link .share-button { min-height: 44px; background: transparent; }
+.share-link .share-button:hover:not(:disabled) { background: var(--share-raised); }
+.share-link .share-button.is-done { color: var(--green); }
+.share-panel :is(button, input, summary, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.share-invite__field input:focus-visible { outline: none; }
+@media (pointer: coarse) {
+  .share-icon-button { width: 44px; height: 44px; }
+}
+@media (max-width: 520px) {
+  .share-invite { flex-wrap: wrap; }
+  .share-invite > .share-button { flex: 1 1 100%; }
+}
+/* Invitations join as editors, so the invite field has no role picker. */
+.share-invite__field { padding-right: 12px; }
+/* Once private again, the owner trusts a project that has been shared. */
+.share-trust { display: grid; gap: 8px; justify-items: start; }
+.share-trust p { margin: 0; }
+/* A member's role: the owner picks it here; it reads as plain text otherwise. */
+.share-people__role-picker {
+  min-height: 32px; padding: 0 8px; border: 1px solid var(--border-light); border-radius: 8px;
+  color: var(--text); background: transparent; font: inherit; font-size: 13px; cursor: pointer;
+}
+.share-people__role-picker:hover:not(:disabled) { background: var(--surface-2); }
+.share-people__role-picker:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.share-people__who small.is-online { color: var(--green-text); }
