@@ -3,8 +3,8 @@
    recognised by what it shows. It loads only once near the screen and takes
    no input. */
 import { useEffect, useRef, useState } from 'react'
-import { artifactPreviewKind, artifactPreviewRevision } from '../../lib/projectArtifacts.js'
-import { ResultPreview } from './ArtifactWorkspace.jsx'
+import { artifactPreviewKind } from '../../lib/projectArtifacts.js'
+import { ResultPreview, usePinnedPreviewRevision } from './ArtifactWorkspace.jsx'
 import ArtifactIdentityIcon from './ArtifactIdentityIcon.jsx'
 import './ResultThumbnail.css'
 
@@ -19,6 +19,7 @@ export default function ResultThumbnail({ projectId, artifact }) {
   const boxRef = useRef(null)
   const [scale, setScale] = useState(0)
   const [seen, setSeen] = useState(false)
+  const version = usePinnedPreviewRevision(artifact)
   useEffect(() => {
     const box = boxRef.current
     if (!box) return undefined
@@ -39,7 +40,7 @@ export default function ResultThumbnail({ projectId, artifact }) {
     <div ref={boxRef} className="result-thumbnail" aria-hidden="true" inert>
       {canShowThumbnail(artifact) && seen && scale > 0 ? (
         <div className="result-thumbnail__stage" style={{ width: STAGE_WIDTH, height: STAGE_HEIGHT, transform: `scale(${scale})` }}>
-          <ResultPreview projectId={projectId} artifact={artifact} version={artifactPreviewRevision(artifact) || ''} thumbnail />
+          <ResultPreview projectId={projectId} artifact={artifact} version={version} thumbnail />
         </div>
       ) : (
         <div className="result-thumbnail__empty"><ArtifactIdentityIcon artifact={artifact} size={34} /></div>
