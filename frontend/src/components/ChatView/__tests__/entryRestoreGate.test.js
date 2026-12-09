@@ -206,8 +206,14 @@ test('mode handoff carries an already-following tail; durable restore does not',
     scrollEl: paintedScrollEl(partedRow('m-1', 140, [1300])),
     phase: 'ready',
   }
-  assert.equal(entryRestoreDecision({ ...args, handoffMode: follow }).mode.kind, 'FOLLOW_BOTTOM')
-  assert.equal(entryRestoreDecision({ ...args, saved: follow }).mode.kind, 'ANCHOR_AT')
+  const handedOver = entryRestoreDecision({ ...args, handoffMode: follow })
+  assert.equal(handedOver.mode.kind, 'FOLLOW_BOTTOM')
+  assert.equal(handedOver.liveTailHandoff, true, 'the live-follow event keys on the handoff origin')
+  const restored = entryRestoreDecision({ ...args, saved: follow })
+  assert.equal(restored.mode.kind, 'ANCHOR_AT')
+  assert.equal(restored.liveTailHandoff, undefined)
+  const anchored = entryRestoreDecision({ ...args, handoffMode: { kind: 'ANCHOR_AT', key: 'm-1', offset: 0 } })
+  assert.equal(anchored.liveTailHandoff, undefined, 'an anchor handoff restores like any coordinate')
 })
 
 test('a retained world waits for the captured message rather than revealing its stale window', () => {

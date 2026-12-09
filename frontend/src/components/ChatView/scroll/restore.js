@@ -86,6 +86,8 @@ export function _validateSavedMode(saved, messages, scrollEl) {
  *                                          — cannot resolve yet; keep waiting
  *   { action: 'commit', mode, resolved, savedPresent }
  *                                          — concrete restore coordinate
+ *   A same-chat mode flip's live tail also sets `liveTailHandoff`, so the
+ *   caller can hand over live follow that an ordinary restore never grants.
  */
 export function entryRestoreDecision({ mode, saved, handoffMode, messages, scrollEl, phase }) {
   const coordinate = handoffMode || saved
@@ -106,7 +108,7 @@ export function entryRestoreDecision({ mode, saved, handoffMode, messages, scrol
   const restored = _validateSavedMode(coordinate, messages, scrollEl)
   // Unlike a durable restore, a same-chat mode flip hasn't left the live tail.
   if (handoffMode?.kind === 'FOLLOW_BOTTOM' && restored.kind !== 'INITIAL') {
-    return { action: 'commit', mode: handoffMode, resolved: true, savedPresent }
+    return { action: 'commit', mode: handoffMode, resolved: true, savedPresent, liveTailHandoff: true }
   }
   // No addressable row yet — revealing now would strand the reader at the top.
   if (restored.kind === 'INITIAL') {

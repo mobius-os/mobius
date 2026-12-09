@@ -276,6 +276,7 @@ export default function useScrollMode({
   onCachedCoordinateReady,
   ownsReadingPosition,
   readingHandoff = null,
+  onReadingHandoffApplied,
 }) {
   const messageCount = messages.length
   const [revealed, setRevealed] = useState(false)
@@ -1260,11 +1261,11 @@ export default function useScrollMode({
       }
       if (readingHandoff && readingHandoff !== lastReadingHandoffRef.current) {
         lastReadingHandoffRef.current = readingHandoff
-        readingHandoff.finish()
+        onReadingHandoffApplied?.(readingHandoff)
       }
       readerLocationExplicitRef.current = decision.resolved
       savedLocationUnresolvedRef.current = decision.savedPresent && !decision.resolved
-      transitionMode(decision.mode, decision.mode.kind === 'FOLLOW_BOTTOM'
+      transitionMode(decision.mode, decision.liveTailHandoff
         ? 'lifecycle:same-chat-tail-handoff' : 'lifecycle:restore')
       if (initialEntryPhaseRef.current === 'cache-validating') {
         onCachedCoordinateReady?.()
@@ -2575,6 +2576,7 @@ export default function useScrollMode({
     rememberAppliedMode,
     ownsReadingPosition,
     readingHandoff,
+    onReadingHandoffApplied,
     pinModeActive,
     chatRef,
     footRef,

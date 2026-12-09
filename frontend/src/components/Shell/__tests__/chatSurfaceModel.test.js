@@ -10,6 +10,7 @@ import {
   deriveChatSurfaceLayers,
   deriveChatSurfaceOwners,
   oneChatModeHandoff,
+  oneChatSurfaceKey,
   standardContentSurface,
 } from '../chatSurfaceModel.js'
 import { seedFromFlatTabs, setSingleScreen, setViewMode, SINGLE_SLOT_PANE } from '../paneModel.js'
@@ -251,4 +252,16 @@ test('only a same-chat mode flip transfers the position between chat worlds', ()
   assert.equal(oneChatModeHandoff(elsewhere, setViewMode(elsewhere, 'panes')), null)
   const two = setViewMode(setSingleScreen(seedFromFlatTabs([tab, { kind: 'chat', id: 'b' }]), tab), 'single')
   assert.equal(oneChatModeHandoff(two, setViewMode(two, 'panes')), null)
+})
+
+test('a pending mode handoff stays addressed only while that one chat is all the screen shows', () => {
+  const tab = { kind: 'chat', id: 'a' }
+  const standard = setViewMode(setSingleScreen(seedFromFlatTabs([tab]), tab), 'single')
+  assert.equal(oneChatSurfaceKey(standard), 'standard:chat:a')
+  assert.equal(oneChatSurfaceKey(setViewMode(standard, 'panes')), 'builder:chat:a')
+  assert.equal(oneChatSurfaceKey(setSingleScreen(standard, { kind: 'chat', id: 'b' })), 'standard:chat:b',
+    'another chat is another surface, so the pending handoff no longer matches')
+  const two = setViewMode(setSingleScreen(seedFromFlatTabs([tab, { kind: 'chat', id: 'b' }]), tab), 'panes')
+  assert.equal(oneChatSurfaceKey(two), null)
+  assert.equal(oneChatSurfaceKey({ viewMode: 'single', singleScreen: null }), null)
 })

@@ -12,17 +12,27 @@ export function chatSurfaceKey(world, chatId) {
   return `${world}:chat:${chatId}`
 }
 
+/** The surface of the one chat a workspace shows when that chat is all it
+ * holds: Standard's single chat screen, or a Builder with that chat as its only
+ * tab. Null for anything else. */
+export function oneChatSurfaceKey(workspace) {
+  const chatId = workspace?.singleScreen?.kind === 'chat' ? workspace.singleScreen.id : null
+  if (chatId == null) return null
+  if (workspace.viewMode !== 'panes') return chatSurfaceKey(STANDARD_CHAT_WORLD, chatId)
+  const tabs = flatten(workspace)
+  return tabs.length === 1 && tabs[0].kind === 'chat' && String(tabs[0].id) === String(chatId)
+    ? chatSurfaceKey(BUILDER_CHAT_WORLD, chatId)
+    : null
+}
+
 /** For a direct same-chat mode flip only. Different chats keep their own views. */
 export function oneChatModeHandoff(workspace, destination) {
   if (workspace.viewMode === destination.viewMode) return null
-  const tabs = flatten(destination.viewMode === 'panes' ? destination : workspace)
-  const chatId = workspace.singleScreen?.kind === 'chat' ? workspace.singleScreen.id : null
-  if (chatId == null || tabs.length !== 1 || tabs[0].kind !== 'chat'
-      || String(tabs[0].id) !== String(chatId)
-      || String(destination.singleScreen?.id) !== String(chatId)) return null
-  const to = destination.viewMode === 'panes' ? BUILDER_CHAT_WORLD : STANDARD_CHAT_WORLD
-  const from = to === BUILDER_CHAT_WORLD ? STANDARD_CHAT_WORLD : BUILDER_CHAT_WORLD
-  return { from: chatSurfaceKey(from, chatId), to: chatSurfaceKey(to, chatId) }
+  const from = oneChatSurfaceKey(workspace)
+  const to = oneChatSurfaceKey(destination)
+  return from && to && String(workspace.singleScreen.id) === String(destination.singleScreen.id)
+    ? { from, to }
+    : null
 }
 
 /**
