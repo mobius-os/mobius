@@ -429,6 +429,34 @@ test('the Changes list gives each file its letter and Discard, and Discard all p
     files: async () => new Response('{"entries":[]}'), gitStatus: async () => new Response('{}'), gitDiff: async () => new Response('{}'), readFile: async () => new Response('{}'),
   } }, status)
   assert.doesNotMatch(readOnly, /Discard/)
+  // A project inside a shared repository has no Discard: it always refuses
+  // until the project starts its own versioning.
+  const shared = renderFinder({}, { ...status, repository_scope: 'shared' })
+  assert.match(shared, /git-badge--modified" title="Modified">M</)
+  assert.doesNotMatch(shared, /Discard/)
+})
+
+test('Discard sends the rows the owner was shown, never a request for every change', async () => {
+  const { readFileSync } = await import('node:fs')
+  const finder = readFileSync(new URL('../../components/Projects/ProjectFinder.jsx', import.meta.url), 'utf8')
+  const client = readFileSync(new URL('../../api/client.js', import.meta.url), 'utf8')
+  assert.match(finder, /onClick=\{\(\) => discardChanges\(gitChanges\.map\(change => change\.path\)\)\}>Discard all changes/)
+  assert.doesNotMatch(finder, /discardChanges\(null\)/)
+  assert.doesNotMatch(client, /discardChanges: \(projectId, paths = null\)/)
+  // A discard that landed but left Git's index staged says so, and a failed
+  // one still refreshes the list, since files may have changed.
+  const discard = finder.slice(finder.indexOf('const discardChanges ='), finder.indexOf('async function saveFile('))
+  assert.match(discard, /if \(result\?\.staging_error\) setDiscardError\(result\.staging_error\)/)
+  assert.match(discard, /catch \(cause\) \{[^]*?await refetchWorkspace\(\)\.catch/)
+})
+
+test('side-by-side diff lines wrap instead of being cut off', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync(new URL('../../components/Projects/Projects.css', import.meta.url), 'utf8')
+  const text = css.match(/\.project-split-diff__text \{([^}]*)\}/)[1]
+  assert.match(text, /white-space: pre-wrap/)
+  assert.match(text, /overflow-wrap: anywhere/)
+  assert.doesNotMatch(text, /text-overflow|overflow: hidden|white-space: pre;/)
 })
 
 test('saved changes read side by side, the last commit beside the file now', async () => {

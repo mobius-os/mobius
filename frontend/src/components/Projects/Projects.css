@@ -1531,7 +1531,9 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-split-diff__row { display: grid; grid-template-columns: 46px minmax(0, 1fr) 46px minmax(0, 1fr); }
 .project-split-diff__num { padding: 0 8px; color: color-mix(in srgb, var(--muted) 60%, transparent); text-align: right; user-select: none; }
 .project-split-diff__num:nth-child(3) { border-left: 1px solid var(--border-light); }
-.project-split-diff__text { padding: 0 12px 0 6px; overflow: hidden; color: var(--text); font: inherit; white-space: pre; text-overflow: ellipsis; }
+/* Long lines wrap, as in the inline diff; each row is one grid row, so a
+   wrapped pair stays side by side. */
+.project-split-diff__text { padding: 0 12px 0 6px; min-width: 0; color: var(--text); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .project-split-diff--del { background: color-mix(in srgb, var(--danger) 13%, transparent); }
 .project-split-diff--add { background: color-mix(in srgb, var(--green) 13%, transparent); }
 .project-split-diff--del mark { border-radius: 2px; color: inherit; background: color-mix(in srgb, var(--danger) 40%, transparent); }
