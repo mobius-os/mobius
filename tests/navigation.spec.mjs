@@ -591,15 +591,17 @@ test.describe('Navigation basics', () => {
     const navigation = page.getByRole('navigation', {
       name: 'Primary navigation',
     })
+    // The status marker trails the title (#2290), so the row is announced
+    // title first, then its state: "<title> Your input is needed".
     const waiting = navigation.getByRole('button', {
-      name: `Your input is needed ${chats[0].title}`,
+      name: `${chats[0].title} Your input is needed`,
       exact: true,
     })
     await expect(waiting.locator('.drawer__owner-input-dot')).toBeVisible()
     await expect(waiting.locator('.drawer__streaming-dot')).toHaveCount(0)
 
     const working = navigation.getByRole('button', {
-      name: `Currently streaming ${chats[1].title}`,
+      name: `${chats[1].title} Currently streaming`,
       exact: true,
     })
     await expect(working.locator('.drawer__streaming-dot')).toBeVisible()
@@ -2115,6 +2117,10 @@ test.describe('Drawer touch lifecycle', () => {
         pointerType: 'mouse',
         isPrimary: true,
         button: 0,
+        // A real primary-button drag reports the held button on every event.
+        // A move with buttons=0 is a released (or chorded) mouse, which the
+        // workspace drag retires before it can arm.
+        buttons: 1,
         clientX: box.left + 40,
         clientY: box.top + box.height / 2,
       }

@@ -875,10 +875,10 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
     assert "refs/heads/integration/" not in job
   assert "github.event_name != 'pull_request'" not in backend
   assert "if: github.event_name != 'pull_request'" in e2e
-  # e2e is split 4-way to reduce elapsed browser-suite time for merge-group
-  # and manually dispatched runs.
+  # e2e is split 3-way to reduce elapsed browser-suite time for merge-group
+  # and manually dispatched runs without crowding the shared runner pool.
   assert "fail-fast: false" in e2e
-  assert "shard: [1, 2, 3, 4]" in e2e
+  assert "shard: [1, 2, 3]" in e2e
   # The production boot transaction runs once per run in its own job, in
   # parallel with the shards, never on a shard.
   e2e_boot = test_workflow.split("\n  e2e-boot:\n", 1)[1].split("\n  e2e:\n", 1)[0]

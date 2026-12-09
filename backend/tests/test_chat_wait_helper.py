@@ -25,7 +25,7 @@ def test_stdin_arguments_save_a_quoted_command_without_shell_nesting(monkeypatch
   captured = []
   monkeypatch.setattr(
     control._WAITS, "_call",
-    lambda *args: captured.append(args) or {"kind": "command"},
+    lambda *args, **_env: captured.append(args) or {"kind": "command"},
   )
   monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
     "description": "Ready", "command": command,
@@ -41,7 +41,7 @@ def test_a_wait_with_both_a_command_and_a_timer_is_refused_before_any_request(
 ):
   control = _control(monkeypatch)
   monkeypatch.setattr(
-    control._WAITS, "_call", lambda *args: pytest.fail("must not connect"),
+    control._WAITS, "_call", lambda *args, **_env: pytest.fail("must not connect"),
   )
 
   status = control._cli_call(["call", "declare_wait", "--args-json", json.dumps({
@@ -56,7 +56,7 @@ def test_a_wait_with_both_a_command_and_a_timer_is_refused_before_any_request(
 def test_an_empty_command_beside_a_timer_still_arms_the_timer(monkeypatch):
   control = _control(monkeypatch)
   captured = []
-  monkeypatch.setattr(control._WAITS, "_call", lambda *args: captured.append(args) or {"kind": "timer"})
+  monkeypatch.setattr(control._WAITS, "_call", lambda *args, **_env: captured.append(args) or {"kind": "timer"})
 
   assert control._cli_call(["call", "declare_wait", "--args-json", json.dumps({
     "description": "Later", "command": "", "delay_secs": 120,
@@ -77,7 +77,7 @@ def test_malformed_stdin_arguments_are_a_usage_error(monkeypatch, capsys):
 def test_standard_check_details_cross_the_tool_boundary_without_shell_scripting(monkeypatch):
   control = _control(monkeypatch)
   captured = []
-  monkeypatch.setattr(control._WAITS, "_call", lambda *args: captured.append(args) or {"kind": "github_checks"})
+  monkeypatch.setattr(control._WAITS, "_call", lambda *args, **_env: captured.append(args) or {"kind": "github_checks"})
   args = {"description": "Checks finish", "github_checks": {
     "repository": "owner/repo", "pull_request": 7, "head_sha": "a" * 40},
     "deadline_secs": 600}
@@ -91,7 +91,7 @@ def test_standard_check_details_cross_the_tool_boundary_without_shell_scripting(
 def test_wait_for_decision_is_exact_top_level_operation_not_an_external_poll(monkeypatch):
   control = _control(monkeypatch)
   captured = []
-  monkeypatch.setattr(control._WAITS, "_call", lambda *args: captured.append(args) or {"status": "waiting"})
+  monkeypatch.setattr(control._WAITS, "_call", lambda *args, **_env: captured.append(args) or {"status": "waiting"})
   assert control.WAIT_FOR_DECISION_TOOL in platform_tools.OWNER_CONTROL_TOOL_NAMES
   assert control.WAIT_FOR_DECISION_TOOL not in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
   assert control._call_wait_for_decision({"chat_id": "source", "question_id": "card"}) == {"status": "waiting"}

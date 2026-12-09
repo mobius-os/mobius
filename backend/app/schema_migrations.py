@@ -7675,6 +7675,37 @@ def _add_chat_unsnapshotted_prompt_index(eng) -> None:
     ))
 
 
+def _add_app_chat_list_covering_index(eng) -> None:
+  """Serve an app's chat list (``GET /api/app-chats``) from an index.
+
+  SQLite stores each row's transcript JSON inline, before the columns that
+  list reads, so reading them from the rows walks every chat's whole history;
+  an app that owns a thousand chats read tens of MiB per call. The index leads
+  with the list's own filter and covers every column it projects. Other
+  databases store large values out of line and need no such index; the index
+  is only an optimization, so a schema lacking a column skips it.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  covered = (
+    "created_by_app_id", "deleted_at", "id", "title", "title_locked",
+    "created_at", "updated_at", "activity_at", "has_messages",
+    "pending_question_id", "provider", "agent_settings_json", "agent_access",
+  )
+  if eng.dialect.name != "sqlite":
+    return
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  if not set(covered) <= {c["name"] for c in inspector.get_columns("chats")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chats_app_list "
+      f"ON chats ({', '.join(covered)})"
+    ))
+
+
 def _retire_transcript_mirror(eng) -> None:
   """Release 2 of per-message transcript storage: drop ``chats.messages``.
 
@@ -8066,6 +8097,7 @@ _SCHEMA_MIGRATIONS = (
   ("0120_seed_historical_session_links", _seed_historical_session_links),
   ("0121_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
   ("0122_embed_delegation_lineage", _add_embed_delegation_lineage),
+  ("0123_app_chat_list_covering_index", _add_app_chat_list_covering_index),
   ("0123_retire_transcript_mirror", _retire_transcript_mirror),
 )
 

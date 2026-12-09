@@ -79,7 +79,8 @@ def list_for_chat(db: Session, chat_id: str) -> list[tuple]:
       defer(models.App.jsx_source),
       defer(models.App.icon_png),
       defer(models.App.icon_override_png),
-      defer(models.App.project_templates_json),
+      # Not project_templates_json: AppOut reads it, so deferring it adds a
+      # lazy SELECT per row (see routes.apps._live_apps_for_drawer).
     )
     .filter(
       models.ChatAppArtifact.chat_id == str(chat_id),

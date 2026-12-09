@@ -11,11 +11,13 @@ import {
   Play,
   Stop,
 } from '@openai/apps-sdk-ui/components/Icon'
+import { itemDisplayName } from '../../lib/itemDisplayName.js'
 import { projectSourceAction } from '../../lib/projectSourceAction.js'
 import { api, reservePinnedIntent } from '../../api/client.js'
 import { appQueries, chatQueries, projectQueries } from '../../hooks/queries.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import {
+  ChatNavIcon,
   NewChatNavIcon,
   ProjectsNavIcon,
   SettingsNavIcon,
@@ -1537,7 +1539,8 @@ const DrawerRow = memo(function DrawerRow({
   drawerRowGesturesRef,
 }) {
   const id = item.id
-  const label = kind === 'chat' ? item.title : item.name
+  const name = kind === 'chat' ? item.title : item.name
+  const label = itemDisplayName(kind, name)
   const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
   const { badgeLabel, attentionDot } = drawerRowUnread(kind, item, attention)
@@ -1611,10 +1614,10 @@ const DrawerRow = memo(function DrawerRow({
     const editor = (
       <InlineRenameInput
         className="drawer__rename-input"
-        initialValue={label}
+        initialValue={name}
         maxLength={drawerNameMaxLength(kind)}
         ariaLabel={variant === 'card' ? 'Rename app' : `Rename ${kind}`}
-        onSubmit={next => actions.submitRename(kind, id, label, next)}
+        onSubmit={next => actions.submitRename(kind, id, name, next)}
         onCancel={actions.cancelRename}
       />
     )
@@ -1903,6 +1906,11 @@ const DrawerRow = memo(function DrawerRow({
         {kind === 'app' && (
           <AppIcon item={item} label={label} className="drawer__app-icon" />
         )}
+        {kind === 'chat' && pinned && (
+          <span className="drawer__pin-chat-icon" aria-hidden="true">
+            <ChatNavIcon />
+          </span>
+        )}
         <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
         {badgeLabel && (
           // The app's own unread count (see appBadge.js).
@@ -1957,7 +1965,8 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const surface = menu?.surface || 'drawer'
   const pinned = !!item?.pinned_at
   const archived = kind === 'chat' && !!item?.archived_at
-  const label = item ? (kind === 'chat' ? item.title : item.name) : ''
+  const name = item ? (kind === 'chat' ? item.title : item.name) : ''
+  const label = item ? itemDisplayName(kind, name) : ''
 
   return (
     <DrawerItemActionMenu
@@ -1978,7 +1987,7 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       onClose={actions.closeMenu}
       onPin={() => actions.pin(kind, id, !pinned)}
       onArchive={kind === 'chat' ? () => actions.archive(id, !archived) : undefined}
-      onCopy={() => actions.copyName(label)}
+      onCopy={() => actions.copyName(name)}
       onRename={() => actions.startRename(kind, id, surface)}
       onInstall={() => actions.install(item)}
       onShare={() => actions.share(item)}

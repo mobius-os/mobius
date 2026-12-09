@@ -294,12 +294,16 @@ jobs:
 
   backend-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Every job waits for one of the organization's shared hosted runners and
+    # spends about a minute starting pytest and collecting the suite. Five
+    # shards of about eight minutes keep the backend check level with the
+    # other required checks without queueing twice as many jobs.
+    timeout-minutes: 25
     strategy:
       # Report every shard's own failures rather than cancelling siblings.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -572,7 +576,7 @@ jobs:
     # do execute.
     if: github.event_name != 'pull_request'
     # A cold hosted build can spend roughly 20 minutes populating the GHA cache
-    # before Playwright starts. Leave enough room for one shard's quarter of the
+    # before Playwright starts. Leave enough room for one shard's third of the
     # browser suite and its diagnostic uploads instead of cancelling a healthy
     # run mid-test.
     timeout-minutes: 40
@@ -587,7 +591,10 @@ jobs:
       # reason to take down the others' results.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # Each shard first spends a few minutes building the image and
+        # installing browsers. Three shards run about seven minutes of tests
+        # each, well inside the 12-minute Playwright cap below.
+        shard: [1, 2, 3]
 
     steps:
       - uses: actions/checkout@v7

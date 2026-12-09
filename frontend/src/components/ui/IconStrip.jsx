@@ -17,13 +17,18 @@ export function updateIconStripEdges(row) {
   row.style.setProperty('--fade-end', `${end}px`)
 }
 
-export function IconStripToggle({ expanded, controls, onToggle }) {
+// `itemsLabel` names what the strip holds ("installed apps", "artifacts") so
+// the accessible name says what Show all reveals. The visible "Show less" fits
+// both strips: the Artifacts toggle also appears when every icon already fits,
+// so collapsing does not always show fewer items.
+export function IconStripToggle({ expanded, controls, itemsLabel, onToggle }) {
   return (
     <button
       type="button"
       className="icon-strip__toggle"
       aria-expanded={expanded}
       aria-controls={controls}
+      aria-label={!expanded && itemsLabel ? `Show all ${itemsLabel}` : undefined}
       onClick={onToggle}
     >
       {expanded ? 'Show less' : 'Show all'}

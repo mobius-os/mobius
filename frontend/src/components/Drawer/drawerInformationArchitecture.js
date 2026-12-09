@@ -1,5 +1,6 @@
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { isGeneratedTouchClick } from '../../lib/drawerLifecycle.js'
+import { itemDisplayName } from '../../lib/itemDisplayName.js'
 
 // Normalize to a bare UTC wall-clock string so values from different sources
 // compare consistently: optimistic client stamps are ISO-with-`Z`, while the
@@ -284,7 +285,7 @@ export function appTileMarker({ needsYou = false, fresh = false, building = fals
 // "Needs you" outranks "New"; building is announced alongside either, since
 // the label has room for both even where the icon shows only one marker.
 export function appTileLabel(name, { needsYou = false, fresh = false, building = false } = {}) {
-  const parts = [name || 'App']
+  const parts = [itemDisplayName('app', name)]
   if (needsYou) parts.push('needs you')
   else if (fresh) parts.push('new')
   if (building) parts.push('building')

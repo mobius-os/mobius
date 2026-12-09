@@ -1,13 +1,20 @@
 /* ── Markdown block components ─────────────────────── */
 
 .md-blocks {
+  --md-block-gap: 0.75rem;
   display: grid;
   grid-template-columns: 1fr;
-  gap: 0.75rem;
+  gap: var(--md-block-gap);
 }
 
 .md-blocks > * {
   min-width: 0;
+}
+
+.md-owner-blank-lines {
+  line-height: var(--reading-leading, 1.7);
+  /* The surrounding grid already supplies a gap on each side. */
+  height: max(0px, calc(var(--md-blank-lines) * 1lh - 2 * var(--md-block-gap)));
 }
 
 .md-paragraph {
