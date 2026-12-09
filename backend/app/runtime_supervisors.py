@@ -550,6 +550,22 @@ class RuntimeSupervisors:
           raise
         except Exception as exc:
           self.log.error("agent scratch retention failed: %s", exc, exc_info=True)
+        # The same hourly idle-data pass releases complete tool outputs of
+        # long-idle chats in bounded batches (owner window; see the module).
+        try:
+          from app.tool_output_retention import sweep_tool_output_retention
+          released = await asyncio.to_thread(
+            sweep_tool_output_retention, self.settings.data_dir,
+          )
+          if released["released"]:
+            self.log.info(
+              "tool output retention released %d row(s) (%s)",
+              released["released"], released["status"],
+            )
+        except asyncio.CancelledError:
+          raise
+        except Exception as exc:
+          self.log.error("tool output retention failed: %s", exc, exc_info=True)
         await asyncio.sleep(60 * 60)
 
     async def capacity_monitor_loop():
@@ -617,13 +633,6 @@ class RuntimeSupervisors:
                 "capacity alert tier=%s free=%s", result["tier"],
                 (result["snapshot"] or {}).get("data_free_bytes"),
               )
-          # This tick observes the disk; a transcript conversion that paused
-          # for disk resumes when this observation says pressure recovered.
-          from app.chat_writer import rearm_transcript_conversion
-          from app.resource_pressure import resource_status
-          disk_state = resource_status(data_dir)["pressure"]["disk"].get("state")
-          if rearm_transcript_conversion(str(disk_state)):
-            self.log.info("transcript conversion resumed after disk pressure recovered")
         except asyncio.CancelledError:
           raise
         except Exception as exc:

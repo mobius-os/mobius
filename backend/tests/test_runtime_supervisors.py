@@ -425,7 +425,6 @@ def _patch_capacity_loop(monkeypatch, events, tick_calls=None):
   import app.broadcast as broadcast_module
   import app.capacity_monitor as capacity_module
   import app.chat as chat_module
-  import app.chat_writer as chat_writer_module
   import app.resource_pressure as pressure_module
   import app.runtime_supervisors as supervisors_module
 
@@ -448,9 +447,6 @@ def _patch_capacity_loop(monkeypatch, events, tick_calls=None):
   monkeypatch.setattr(
     pressure_module, "resource_status",
     lambda *_a, **_k: {"pressure": {"disk": {"state": "normal"}}},
-  )
-  monkeypatch.setattr(
-    chat_writer_module, "rearm_transcript_conversion", lambda *_a: False,
   )
 
 

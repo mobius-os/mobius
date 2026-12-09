@@ -27,7 +27,7 @@ from sqlalchemy import (
 from sqlalchemy import inspect as sa_inspect
 
 from sqlalchemy.types import TypeDecorator
-from sqlalchemy.orm import column_property, deferred, relationship
+from sqlalchemy.orm import column_property, relationship
 
 from app.database import Base
 from app.shell_install_pass import ShellInstallPassGrant
@@ -233,17 +233,8 @@ class Chat(Base):
   # by_agent=true) then never overwrites it. A clear-title PATCH resets it to false so the name
   # drops back to the agent summary / first message and gets re-derived.
   title_locked = Column(Boolean, nullable=False, default=False)
-  # The previous release's whole-transcript JSON. Message rows are the
-  # authority; while this column exists, transcript_rows rewrites it from the
-  # rows in the same transaction as every row change, so the previous image
-  # can be rolled back to at any time. Never loaded or ORM-updated. It has no
-  # default of either kind: the legacy NOT NULL column is supplied by
-  # chat_writer.create_chat while it exists, and a database whose column the
-  # next release dropped must never see it in an INSERT (or its RETURNING).
-  # See TRANSCRIPT_STORAGE_DESIGN.md.
-  legacy_messages = deferred(Column(
-    "messages", JSON, nullable=False, info={"legacy_transcript": True},
-  ))
+  # The transcript itself is its ChatMessage rows (transcript_rows); the
+  # previous whole-transcript column was retired by migration 0123.
   # Drawer/list reads need only to know whether a transcript is empty. Keeping
   # that fact beside scalar metadata avoids transcript reads in chat lists.
   # Row mutations update this flag through chat_writer's domain commands.
@@ -2453,7 +2444,9 @@ class ToolOutput(Base):
   are correctly EXCLUDED from the nightly `/data` git safety-net (we do not want
   megabytes of tool output versioned every night), and the rows ride the chat
   lifecycle for free — soft-delete keeps them (a recovered chat re-shows its
-  outputs), the hard-purge sweep drops them with their chat. Written via the
+  outputs), the hard-purge sweep drops them with their chat, and
+  `tool_output_retention` releases those of long-idle chats under the owner's
+  window (the transcript excerpt stays). Written via the
   single-writer actor's `StashToolOutput` command as an insert/upsert on the
   composite PK (race-immune; see chat_writer.py). The TEXT payload is a
   self-describing compressed frame; the read boundary also accepts legacy
@@ -2887,25 +2880,14 @@ class ChatMessage(Base):
   body = Column(TranscriptJSONText, nullable=False)
 
 
-class ChatTranscriptState(Base):
-  """Release-1 conversion marker: a row means this chat's rows are authoritative.
-
-  While the previous release's ``chats.messages`` exists, the schema trigger
-  ``chats_messages_written`` deletes the row whenever any writer updates that
-  column, and transcript_rows re-inserts it after its own mirror update. A
-  chat without a row is converted from ``chats.messages`` before its rows are
-  used. Unused once the column is gone (the next release drops this table).
-  """
-  __tablename__ = "chat_transcript_state"
-  chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True)
-
-
 class ChatTranscriptDamage(Base):
-  """Exact bytes of a legacy transcript that was not a JSON message list.
+  """Exact bytes of a legacy transcript value its rows do not reproduce.
 
-  Written in the same transaction that replaces the chat's rows with a visible
-  recovery placeholder, so the original is never lost. Removed only with its
-  chat.
+  A value that was not a JSON message list is written in the same
+  transaction that replaced the chat's rows with a visible recovery
+  placeholder; migration 0123 also keeps any legacy value the rows did not
+  reproduce when it retired the column. So the original is never lost.
+  Removed only with its chat.
   """
   __tablename__ = "chat_transcript_damage"
   id = Column(Integer, primary_key=True, autoincrement=True)

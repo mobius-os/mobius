@@ -3118,9 +3118,7 @@ def _source_chat_metadata(app_id: int, source_root: str) -> list[dict]:
       models.Chat.id,
     ), selectinload(models.Chat.live_snapshot)).filter(
       models.Chat.deleted_at.is_(None),
-      or_(models.Chat.id.in_(transcript_rows.chats_with_flag(
-        db, transcript_rows.EDIT_PREVIEW, '"edit_preview"',
-      )),
+      or_(models.Chat.id.in_(transcript_rows.chats_with_flag(transcript_rows.EDIT_PREVIEW)),
           models.Chat.live_snapshot.has(
             cast(models.ChatLiveAssistant.snapshot, Text).contains('"edit_preview"'))),
     ).yield_per(20)
