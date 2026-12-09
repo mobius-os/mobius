@@ -13,13 +13,14 @@ Receiver:  ``/inbox`` trusts nothing in the envelope. It resolves the claimed
            Only then does it store the invite and notify its owner.
 Accepting: the receiver redeems the secret with the sender's Möbius
            (``/redeem``) and keeps the returned project-only access token, so
-           the Projects list can reopen the shared workspace later. When the
-           sender's Möbius offers ``live_copy``, the receiver instead works in
-           a live copy: an ordinary local project kept in step with the shared
-           one (``live_copy_sync``), opened in its own Projects screen.
+           the Projects list can reopen the shared workspace later. Nothing
+           is copied: the project stays on the sender's Möbius. When the
+           sender offers ``remote_project`` (``project_member_access``), the
+           receiver keeps that token fresh (``remote_project_access``).
 
 ``/check`` also lists ``features``; a receiver that does not know it ignores
-it and opens the shared workspace as before.
+it and opens the shared workspace as before. Live copies made before
+invitees stopped getting them (``live_copy_sync``) still open here.
 
 A lost answer never proves the peer did nothing. Delivery is idempotent and
 retried; an invitation whose delivery can't be confirmed stays live for its
@@ -31,7 +32,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import logging
 import re
 import secrets
 import time
@@ -57,7 +57,7 @@ from app.deps import (
 )
 from app.federation_transport import FederationTransportError, federation_request
 from app.push import notify_owner_async
-from app.routes.live_copy_source import FEATURE as LIVE_COPY
+from app.routes.project_member_access import FEATURE as REMOTE_PROJECT
 from app.routes.identity import _HANDLE_RE, owner_handle, resolve_handle_hosts
 from app.routes.projects import (
   _INVITE_TTL, _invite_hash, _issue_project_invite, _live_project,
@@ -87,7 +87,6 @@ PEER_TIMEOUT_S = 12.0
 # HTTPException; to callers here that is one more unreachable peer.
 PEER_ERRORS = (FederationTransportError, ValueError, httpx.HTTPError, HTTPException)
 
-log = logging.getLogger(__name__)
 # Failures that prove a request never reached the peer, so it changed nothing
 # there. Any other failure, or a 5xx, may have come after the peer acted.
 NOT_SENT = (ValueError, HTTPException, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -148,8 +147,8 @@ class CheckedInvite(PeerAnswer):
   role: Role
   expires_at: datetime
   invitee: str | None = None
-  # What the sender offers beyond the invitation itself; a sender without
-  # live copies omits it.
+  # What the sender offers beyond the invitation itself; an older sender
+  # omits it.
   features: list[str] = Field(default_factory=list, max_length=32)
 
 
@@ -592,54 +591,36 @@ def list_received_invites(
   rows = db.query(models.ReceivedProjectInvite).filter(
     models.ReceivedProjectInvite.status.in_(("pending", "accepted")),
   ).order_by(models.ReceivedProjectInvite.received_at.desc()).all()
-  return [{**_view(row, now), **_live_copy_view(db, row)} for row in rows]
+  return [{**_view(row, now), **_copy_view(db, row)} for row in rows]
 
 
 def offered_features() -> list[str]:
-  """What this Möbius offers an invitee's own Möbius. ``live_copy``: the
-  invitee may work in a live copy on their Möbius (live_copy_source)."""
-  return [LIVE_COPY]
+  """What this Möbius offers an invitee's own Möbius. ``remote_project``:
+  the invitee opens the project from here and renews its access here
+  (project_member_access)."""
+  return [REMOTE_PROJECT]
 
 
 def _record_features(row: models.ReceivedProjectInvite, details: CheckedInvite) -> None:
   """Keep what the sender offers in ``details``."""
-  row.live_copy = LIVE_COPY in details.features
+  row.remote_project = REMOTE_PROJECT in details.features
 
 
-def _live_copy_view(db: Session, row: models.ReceivedProjectInvite) -> dict[str, Any]:
-  """Whether accepting works in a live copy here, and that copy once made."""
-  return {
-    "live_copy": bool(row.live_copy),
-    "local_project_id": live_copy_sync.copy_for_invite(db, row) if row.status == "accepted" else None,
-  }
+def _earlier_copy(db: Session, row: models.ReceivedProjectInvite) -> str | None:
+  """A live copy this invitation was accepted into before invitees stopped
+  getting them. An invitation from a Möbius offering remote projects never
+  has one, even if an older copy of the same project is still here."""
+  if row.status != "accepted" or row.remote_project:
+    return None
+  return live_copy_sync.copy_for_invite(db, row)
 
 
-async def _open_live_copy(db: Session, row: models.ReceivedProjectInvite) -> dict[str, Any]:
-  """Where an accepted invitation opens: its live copy here (made now if
-  the sender offers one), else the shared workspace on the sender's Möbius."""
-  local = live_copy_sync.copy_for_invite(db, row)
-  link = db.get(models.ProjectLiveCopy, local) if local is not None else None
-  # A copy made from an earlier invitation (removed or expired, then invited
-  # again) continues with this invitation's access instead of staying ended.
-  # Only a newer acceptance takes over: opening an old one changes nothing.
-  linked = db.get(models.ReceivedProjectInvite, link.invite_id) if link is not None and link.invite_id else None
-  relink = link is not None and link.invite_id != row.id and (
-    linked is None or (row.responded_at or row.received_at) > (linked.responded_at or linked.received_at)
-  )
-  if (local is None or relink) and row.live_copy:
-    try:
-      local = await live_copy_sync.create_live_copy(row.id)
-    except live_copy_sync.CopyUnavailable as exc:
-      return {"local_project_id": None, "live_copy_error": f"Couldn’t make your copy: {exc}"}
-    except Exception:
-      # The invitation is accepted either way; the hosted workspace still opens.
-      log.exception("live copy for invitation %s could not be made", row.id)
-      return {"local_project_id": None, "live_copy_error": "Couldn’t make your copy here."}
-  return {"local_project_id": local, "live_copy_error": None}
+def _copy_view(db: Session, row: models.ReceivedProjectInvite) -> dict[str, Any]:
+  return {"remote_project": bool(row.remote_project), "local_project_id": _earlier_copy(db, row)}
 
 
 def _accepted(db: Session, row: models.ReceivedProjectInvite, now: datetime) -> dict[str, Any]:
-  return {**_view(row, now), **_live_copy_view(db, row), "open_url": _open_url(row)}
+  return {**_view(row, now), **_copy_view(db, row), "open_url": _open_url(row)}
 
 
 @router.post("/{invite_id}/accept", dependencies=[Depends(reject_cross_site)])
@@ -715,8 +696,7 @@ async def accept_received_invite(
   row.invite_secret_sealed = None
   row.redeem_key_sealed = None
   db.commit()
-  opened = await _open_live_copy(db, row)
-  return {**_accepted(db, row, now), **opened}
+  return _accepted(db, row, now)
 
 
 async def _check_details(host: str, secret: str) -> CheckedInvite | None:
@@ -748,17 +728,17 @@ def _open_url(row: models.ReceivedProjectInvite) -> str:
 
 
 @router.post("/{invite_id}/open", dependencies=[Depends(reject_cross_site)])
-async def open_received_project(
+def open_received_project(
   invite_id: str,
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
   row = _row(db, invite_id)
-  opened = await _open_live_copy(db, row) if row.status == "accepted" else {}
-  if opened.get("local_project_id"):
+  local = _earlier_copy(db, row)
+  if local:
     # The copy stays usable here even after access to the shared one ended.
-    return {**opened, "url": None}
-  return {**opened, "url": _open_url(row)}
+    return {"local_project_id": local, "url": None}
+  return {"local_project_id": None, "url": _open_url(row)}
 
 
 @router.post("/{invite_id}/decline", dependencies=[Depends(reject_cross_site)])
