@@ -1520,6 +1520,7 @@ class ChatEventSink:
         AppendSteeredUserMessage(
           chat_id=self.chat_id,
           run_token="",
+          reply_segment_id=self.assistant_message_id,
           user_msgs=user_msgs,
           consume_pending_cids=consume_pending_cids,
           active_model=(
