@@ -1,4 +1,9 @@
-"""A collaborator invited by @handle works in a live copy on their own Möbius.
+"""Live copies made before invitees stopped getting them keep working.
+
+Accepting an invitation no longer makes a copy (``test_remote_projects``); a
+copy accepted earlier still syncs until copies are retired. The fixture makes
+one the way accepting used to, from an invitation of a sender that did not
+offer remote projects.
 
 Both Möbius instances are this one test server. The inviting owner's project
 and the invitee's live copy are two projects here; every outbound peer request
@@ -22,6 +27,7 @@ from app.routes import project_handle_invites as invites
 from app.routes.projects import _project_root
 
 HOST = "ana.example"
+OFFERED_FEATURES = invites.offered_features
 
 
 @pytest.fixture
@@ -77,8 +83,9 @@ def sync(project_id, *, sweep=False):
 
 
 @pytest.fixture
-def shared(client, auth, db, peers):
-  """Ana's project shared with @bob, accepted into a live copy."""
+def shared(client, auth, db, peers, monkeypatch):
+  """Ana's project shared with @bob, accepted earlier into a live copy."""
+  monkeypatch.setattr(invites, "offered_features", lambda: [])
   project = client.post("/api/projects", headers=auth, json={"name": "Garden", "template_id": "blank"}).json()
   _write(client, auth, project["id"], "notes.txt", "one\ntwo\nthree\n")
   _write(client, auth, project["id"], "src/app.js", "console.log('hi')\n")
@@ -89,14 +96,15 @@ def shared(client, auth, db, peers):
   })
   assert sent.status_code == 200, sent.text
   invite = client.get("/api/project-invites", headers=auth).json()[0]
-  assert invite["live_copy"] is True and invite["local_project_id"] is None
   peers["me"] = "bob"
   accepted = client.post(f"/api/project-invites/{invite['id']}/accept", headers=auth)
   assert accepted.status_code == 200, accepted.text
-  body = accepted.json()
-  assert body["local_project_id"] and body["live_copy_error"] is None
+  local = asyncio.run(live_copy_sync.create_live_copy(invite["id"]))
+  row = db.get(models.ReceivedProjectInvite, invite["id"])
+  row.live_copy = True
+  db.commit()
   member = db.query(models.ProjectMember).filter_by(project_id=project["id"]).one()
-  return {"remote": project["id"], "local": body["local_project_id"], "invite": invite["id"], "member": member.id}
+  return {"remote": project["id"], "local": local, "invite": invite["id"], "member": member.id}
 
 
 def _remote_changes(db, project_id):
@@ -106,7 +114,7 @@ def _remote_changes(db, project_id):
 
 # -- starting a copy -------------------------------------------------------------
 
-def test_accepting_makes_a_local_project_holding_a_snapshot_of_the_shared_files(client, auth, db, shared):
+def test_a_copy_is_a_local_project_holding_a_snapshot_of_the_shared_files(client, auth, db, shared):
   local = db.get(models.Project, shared["local"])
   assert local is not None and local.name == "Garden"
   assert local.template_snapshot_json["live_copy"] == {"from_handle": "ana"}
@@ -132,20 +140,6 @@ def test_the_token_never_appears_in_live_copy_views(client, auth, db, shared):
   token = invites._unseal(db.get(models.ReceivedProjectInvite, shared["invite"]).access_token_sealed)
   for url in (f"/api/live-copies/{shared['local']}", "/api/project-invites", f"/api/projects/{shared['local']}"):
     assert token not in client.get(url, headers=auth).text
-
-
-def test_a_sender_without_live_copies_keeps_the_hosted_workspace(client, auth, db, peers, monkeypatch):
-  monkeypatch.setattr(invites, "offered_features", lambda: [])
-  project = client.post("/api/projects", headers=auth, json={"name": "Old", "template_id": "blank"}).json()
-  client.post("/api/project-invites/send", headers=auth, json={"project_id": project["id"], "handle": "@bob"})
-  invite = client.get("/api/project-invites", headers=auth).json()[0]
-  assert invite["live_copy"] is False
-  before = db.query(models.Project).count()
-  accepted = client.post(f"/api/project-invites/{invite['id']}/accept", headers=auth).json()
-  assert accepted["local_project_id"] is None
-  assert accepted["open_url"].startswith(f"https://{HOST}/shared/project/{project['id']}#access=")
-  assert db.query(models.Project).count() == before
-  assert client.post(f"/api/project-invites/{invite['id']}/open", headers=auth).json()["url"].startswith("https://")
 
 
 # -- pulling ----------------------------------------------------------------------
@@ -408,10 +402,11 @@ def test_removed_access_ends_syncing_and_keeps_the_copys_files(client, auth, db,
   assert live_copy_sync._active_copy_ids() == set()
 
 
-def test_removed_then_invited_again_the_copy_syncs_again(client, auth, db, peers, shared):
+def test_invited_again_after_removal_the_project_opens_on_the_senders_mobius(client, auth, db, peers, shared, monkeypatch):
   assert client.delete(f"/api/projects/{shared['remote']}/members/{shared['member']}", headers=auth).status_code in (200, 204)
   assert sync(shared["local"]).state == "ended"
   peers["me"] = "ana"
+  monkeypatch.setattr(invites, "offered_features", OFFERED_FEATURES)
   sent = client.post("/api/project-invites/send", headers=auth, json={
     "project_id": shared["remote"], "handle": "@bob", "role": "editor",
   })
@@ -420,20 +415,13 @@ def test_removed_then_invited_again_the_copy_syncs_again(client, auth, db, peers
   fresh = next(row for row in client.get("/api/project-invites", headers=auth).json() if row["status"] == "pending")
   accepted = client.post(f"/api/project-invites/{fresh['id']}/accept", headers=auth)
   assert accepted.status_code == 200, accepted.text
-  # The same copy, now on the new invitation's access, and syncing again.
-  assert accepted.json()["local_project_id"] == shared["local"]
+  # The new invitation opens the project where it lives; the ended copy
+  # stays an ordinary local project and is not taken over.
+  assert accepted.json()["local_project_id"] is None
+  assert accepted.json()["open_url"].startswith(f"https://{HOST}/shared/project/{shared['remote']}#access=")
   db.expire_all()
   link = db.get(models.ProjectLiveCopy, shared["local"])
-  assert link.invite_id == fresh["id"] and link.state != "ended"
-  assert shared["local"] in live_copy_sync._active_copy_ids()
-  _write(client, auth, shared["remote"], "notes.txt", "one\ntwo\nthree\nback\n",
-         project_versions.revision_of(b"one\ntwo\nthree\n"))
-  sync(shared["local"])
-  assert (_root(db, shared["local"]) / "notes.txt").read_text() == "one\ntwo\nthree\nback\n"
-  # Opening the old, revoked invitation never takes the copy back to it.
-  client.post(f"/api/project-invites/{shared['invite']}/open", headers=auth)
-  db.expire_all()
-  assert db.get(models.ProjectLiveCopy, shared["local"]).invite_id == fresh["id"]
+  assert link.invite_id == shared["invite"] and link.state == "ended"
 
 
 # -- owner-side routes ----------------------------------------------------------------
