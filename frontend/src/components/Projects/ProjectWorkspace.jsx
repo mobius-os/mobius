@@ -1,17 +1,21 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChatCompose as MessageSquarePlus, Members as Users } from '@openai/apps-sdk-ui/components/Icon'
+import { Document, Hamburger, Members, Pulse } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
+import { NewChatNavIcon } from '../navigationIcons.js'
 import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
 import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
 import ProjectThemeResource, { ProjectThemeSourceView } from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
-import ProjectArtifacts from './ProjectArtifacts.jsx'
+import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
+import ArtifactWorkspace from './ArtifactWorkspace.jsx'
+import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
+import ProjectArtifactRows from './ProjectArtifactRows.jsx'
 import ProjectChatList from './ProjectChatList.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
-import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
+import ProjectNav from './ProjectNav.jsx'
 import ProjectCollaborationPanel from './ProjectCollaborationPanel.jsx'
 import ProjectActivityPanel from './ProjectActivityPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
@@ -19,9 +23,18 @@ import ProjectClashes from './ProjectClashes.jsx'
 import LiveCopyStatus from './LiveCopyStatus.jsx'
 import './Projects.css'
 
-// A project is one ordered workspace: artifacts and conversations give context
-// to the source tree below them, while the selected file owns the preview pane.
-// An artifact itself is not viewed here: it opens in its own independent tab.
+// Below this width the project's sidebar becomes a drawer behind a menu button.
+const COMPACT_WIDTH = 520
+// An App project's own app leads its results in the sidebar; it opens the app.
+const LINKED_APP_ROW = 'linked-app'
+
+// A project in front is its own workspace: its sidebar, drawn like the Möbius
+// sidebar (New chat, Files, its results, its starter prompts, Share and
+// Activity, then its chats), beside its own strip of tabs. Its chats, its
+// results, Files and the Results page all open as those tabs, so the project
+// covers the Möbius tab strips while it is in front (Shell.jsx).
+//
+// Tab ids: 'results', 'files', 'chat:<id>', 'artifact:<id>'.
 export default function ProjectWorkspace({
   project,
   linkedApp,
@@ -30,8 +43,15 @@ export default function ProjectWorkspace({
   liveChatById,
   onCreateChat,
   pinnedChatIds,
+  ownerInputChatIds,
   chatActions,
-  onOpenArtifact,
+  allowOpenInNewTab = true,
+  // (chatId, { active }) => the shell's chat view for one of this project's chats.
+  renderChat,
+  // { tab, key }: the shell asking this project to show one of its tabs.
+  requestedTab = null,
+  visible = true,
+  onBack,
   entryFile,
   onEntryFileHandled,
   startRenaming = false,
@@ -55,6 +75,14 @@ export default function ProjectWorkspace({
   const activityHistory = useHistoryDismiss(() => setActivityOpen(false))
   const [gitOpen, setGitOpen] = useState(false)
   const [requestedFile, setRequestedFile] = useState(null)
+  // The project's own tabs, in strip order, and the one in front.
+  // A project the shell opens for a chat, result or file starts on that tab.
+  const firstTab = requestedTab?.tab || (entryFile ? 'files' : '')
+  const [tabs, setTabs] = useState(() => (firstTab ? [firstTab] : []))
+  const [activeTab, setActiveTab] = useState(firstTab)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [workspaceEl, setWorkspaceEl] = useState(null)
+  const compact = useNarrowerThan(workspaceEl, COMPACT_WIDTH)
   const renameInputRef = useRef(null)
   const queryClient = useQueryClient()
 
@@ -67,6 +95,7 @@ export default function ProjectWorkspace({
     initialData: Array.isArray(project.chats) ? project.chats : undefined,
   })
   const chats = chatsQuery.data || []
+  const artifacts = useQuery(projectArtifactsQuery(project.id)).data || []
   const claimsQuery = useQuery({
     queryKey: projectQueries.keys.workClaims(project.id),
     queryFn: async () => jsonOrThrow(
@@ -88,7 +117,33 @@ export default function ProjectWorkspace({
     setError('')
     setRenaming(false)
     setRequestedFile(null)
+    setDrawerOpen(false)
   }, [project.id])
+  // A file the shell asks to open shows on Files; a chat or result it asks
+  // for opens as its tab.
+  useEffect(() => { if (entryFile) openTab('files') }, [entryFile])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { if (requestedTab?.tab) openTab(requestedTab.tab) }, [requestedTab?.key])
+  // A chat that leaves the project (deleted, removed) closes its tab.
+  const chatIdsKey = chatsQuery.isSuccess ? chats.map(row => String(row.id)).join('\n') : null
+  useEffect(() => {
+    if (chatIdsKey == null) return
+    const known = new Set(chatIdsKey.split('\n'))
+    const gone = tabs.filter(id => id.startsWith('chat:') && !known.has(id.slice(5)))
+    gone.forEach(closeTab)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatIdsKey])
+  // A project opens on a chat, as a new Möbius chat does: its untouched blank,
+  // or a new one (the shell's New chat reuses the blank).
+  const openedOnChatRef = useRef(false)
+  useEffect(() => { openedOnChatRef.current = false }, [project.id])
+  useEffect(() => {
+    if (!visible || openedOnChatRef.current || tabs.length || entryFile || requestedTab) return
+    openedOnChatRef.current = true
+    void createChat()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, project.id, tabs.length])
+  useEffect(() => { if (!compact) setDrawerOpen(false) }, [compact])
 
   useEffect(() => {
     if (!renaming) setRenameValue(project.name)
@@ -101,6 +156,21 @@ export default function ProjectWorkspace({
     const frame = requestAnimationFrame(() => renameInputRef.current?.select())
     return () => cancelAnimationFrame(frame)
   }, [project.id, project.name, startRenaming])
+
+  function openTab(id) {
+    setTabs(current => (current.includes(id) ? current : [...current, id]))
+    setActiveTab(id)
+  }
+
+  function closeTab(id) {
+    setTabs(current => {
+      const index = current.indexOf(id)
+      if (index < 0) return current
+      const next = current.filter(tab => tab !== id)
+      setActiveTab(active => (active === id ? (next[index] || next[index - 1] || '') : active))
+      return next
+    })
+  }
 
   async function saveProjectName() {
     if (renameBusy) return
@@ -147,7 +217,7 @@ export default function ProjectWorkspace({
     try {
       const id = await buildProjectFileArtifact(api.projects, jsonOrThrow, project.id, path, builder)
       queryClient.invalidateQueries({ queryKey: projectQueries.keys.artifacts(project.id) })
-      onOpenArtifact?.(id)
+      openTab(`artifact:${id}`)
     } catch (cause) {
       setError(cause?.message || 'Could not build that file.')
     }
@@ -173,128 +243,254 @@ export default function ProjectWorkspace({
     if (failed) throw failed.reason
   }
 
-  return (
-    <section className="project-workspace" aria-label={`${project.name} project`}>
-      <div className="project-workspace__bar">
-        <div className="project-workspace__identity">
-          <ProjectIdentityIcon project={project} size={32} />
-          {renaming ? (
-            <form className="project-workspace__rename" onSubmit={event => { event.preventDefault(); renameInputRef.current?.blur() }}>
-              <input
-                ref={renameInputRef}
-                value={renameValue}
-                maxLength={256}
-                aria-label="Project name"
-                disabled={renameBusy}
-                onChange={event => setRenameValue(event.target.value)}
-                onBlur={() => void saveProjectName()}
-                onKeyDown={event => {
-                  if (event.key !== 'Escape' || renameBusy) return
-                  event.preventDefault()
-                  setRenameValue(project.name)
-                  setRenaming(false)
-                  onRenameEnd?.()
-                }}
-              />
-            </form>
-          ) : (
-            <button
-              type="button"
-              className="project-workspace__title"
-              title="Rename project"
-              aria-label={`Rename ${project.name}`}
-              onClick={() => { setRenameValue(project.name); setRenaming(true) }}
-            >
-              <span>{project.name}</span>
-            </button>
-          )}
-        </div>
+  // A row that opens something leaves a phone's drawer.
+  const fromDrawer = action => (...args) => { setDrawerOpen(false); return action(...args) }
+  const openFromDrawer = fromDrawer(openTab)
+  const renameForm = (
+    <form className="project-workspace__rename" onSubmit={event => { event.preventDefault(); renameInputRef.current?.blur() }}>
+      <input
+        ref={renameInputRef}
+        value={renameValue}
+        maxLength={256}
+        aria-label="Project name"
+        disabled={renameBusy}
+        onChange={event => setRenameValue(event.target.value)}
+        onBlur={() => void saveProjectName()}
+        onKeyDown={event => {
+          if (event.key !== 'Escape' || renameBusy) return
+          event.preventDefault()
+          setRenameValue(project.name)
+          setRenaming(false)
+          onRenameEnd?.()
+        }}
+      />
+    </form>
+  )
+  const renameButton = className => (
+    <button
+      type="button"
+      className={className}
+      title="Rename project"
+      aria-label={`Rename ${project.name}`}
+      onClick={() => { setDrawerOpen(false); setRenameValue(project.name); setRenaming(true) }}
+    >
+      {project.name}
+    </button>
+  )
 
-        <div className="project-workspace__actions">
-          {liveCopy
-            ? <LiveCopyStatus className="project-workspace__collaborate" projectId={project.id} handle={liveCopy.from_handle} />
-            : <button type="button" className="project-workspace__collaborate" aria-label="Share project" aria-expanded={collaborationOpen} onClick={() => { collaborationHistory.open(); setCollaborationOpen(true) }}><Users width={17} height={17} aria-hidden="true" /><span>Share</span></button>}
-          <button type="button" className="project-workspace__collaborate" aria-label="Project activity" aria-expanded={activityOpen} onClick={() => { activityHistory.open(); setActivityOpen(true) }}><span>Activity{activeWorkCount ? ` · ${activeWorkCount}` : ''}</span></button>
+  function tabTitle(id) {
+    if (id === 'results') return 'Results'
+    if (id === 'files') return 'Files'
+    if (id.startsWith('chat:')) {
+      const chatId = id.slice(5)
+      const row = chats.find(chat => String(chat.id) === chatId)
+      return liveChatById?.get(chatId)?.title || row?.title || 'New chat'
+    }
+    return artifacts.find(artifact => String(artifact.id) === id.slice(9))?.name || 'Result'
+  }
+  // Nothing open: the same empty state a new Möbius chat shows.
+  const chatWaiting = (
+    <div className="chat chat--empty project-tabs__waiting">
+      <div className="chat__empty-wrap">
+        <div className="chat__empty">
+          <p className="chat__empty-title">What’s on your mind?</p>
+          <button type="button" className="chat__empty-action" disabled={creatingChat} onClick={() => void createChat()}>{creatingChat ? 'Starting…' : 'Start a chat'}</button>
         </div>
-
       </div>
+    </div>
+  )
 
-      {isAppProject && !linkedApp && <p className="project-source-notice">The linked app is unavailable. Source files are preserved; updating is unavailable.</p>}
-      {error && <p className="projects-error" role="alert">{error}</p>}
-      <ProjectClashes projectId={project.id} />
+  // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
+  // reopens them.
+  const listedChats = chats
+    .map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))
+    .filter(chat => chat.has_messages || chat.running || pinnedChatIds?.has(String(chat.id)))
+  const chatsSection = (
+    <section className="project-nav__chats" aria-labelledby={`project-chats-heading-${project.id}`}>
+      <h3 id={`project-chats-heading-${project.id}`} className="drawer__label">Chats</h3>
+      {chatsQuery.isLoading ? (
+        <p className="project-nav__empty" role="status">Loading chats…</p>
+      ) : chatsQuery.isError ? (
+        <div className="project-nav__empty" role="alert"><p>Chats are unavailable.</p><button type="button" onClick={() => chatsQuery.refetch()}>Try again</button></div>
+      ) : listedChats.length === 0 ? (
+        <p className="project-nav__empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
+      ) : (
+        <ProjectChatList
+          chats={listedChats}
+          pinnedChatIds={pinnedChatIds}
+          ownerInputChatIds={ownerInputChatIds}
+          chatActions={projectChatActions}
+          activeChatId={activeTab.startsWith('chat:') ? activeTab.slice(5) : ''}
+          onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
+          onError={setError}
+        />
+      )}
+    </section>
+  )
 
-      <div className="project-workspace__view">
-        <div className="project-workspace__files" inert={themeOpen || undefined} aria-hidden={themeOpen || undefined}>
-        <ProjectFinder
-          projectId={project.id}
-          projectName={project.name}
-          artifactTypes={project.template?.artifact_types}
-          onBuildFile={buildFileAsArtifact}
-          excludedBuilders={isAppProject ? ['app'] : []}
-          sourceDescription={isAppProject ? 'Open app to use the running version. Save edits here, then Build & update app when ready.' : undefined}
-          onSourceChanged={isAppProject ? undefined : rebuildRegisteredArtifacts}
-          requestedFile={requestedFile}
-          entryFile={entryFile}
-          onEntryFileHandled={onEntryFileHandled}
-          onOpenGit={() => setGitOpen(true)}
-          resources={<ProjectThemeResource onOpen={() => { themeHistory.open(); setThemeOpen(true) }} />}
-          overview={(
-            <div className="project-overview" aria-label="Project overview">
-              <section className="project-overview__section" aria-labelledby={`project-artifacts-heading-${project.id}`}>
-                <header className="project-overview__heading">
-                  <h2 id={`project-artifacts-heading-${project.id}`}>Results</h2>
-                </header>
+  const projectNav = (
+    <ProjectNav
+      project={project}
+      title={!compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
+      onAllProjects={onBack ? fromDrawer(onBack) : null}
+      items={[
+        // An action, never a place: like the Möbius sidebar's, never highlighted.
+        { id: 'new', label: creatingChat ? 'Creating chat…' : 'New chat', Icon: NewChatNavIcon, disabled: creatingChat, onClick: fromDrawer(() => void createChat()) },
+        { id: 'files', label: 'Files', Icon: Document, current: activeTab === 'files', onClick: () => openFromDrawer('files') },
+      ]}
+      artifacts={(
+        <ProjectArtifactRows
+          artifacts={linkedApp ? [{ id: LINKED_APP_ROW, name: linkedApp.name, builder: 'app', app: linkedApp }, ...artifacts] : artifacts}
+          activeId={activeTab.startsWith('artifact:') ? activeTab.slice(9) : ''}
+          onOpen={fromDrawer(artifactId => (artifactId === LINKED_APP_ROW ? onOpenApp?.() : openTab(`artifact:${artifactId}`)))}
+          pageOpen={activeTab === 'results'}
+          onOpenAll={() => openFromDrawer('results')}
+        />
+      )}
+      groups={[
+        {
+          id: 'starters',
+          title: 'Start a chat',
+          items: (project.template?.actions || []).map(action => ({
+            id: `starter:${action.id}`,
+            label: action.name,
+            disabled: creatingChat,
+            onClick: fromDrawer(() => void createChat({ title: action.name, prompt: action.prompt })),
+          })),
+        },
+        {
+          id: 'project',
+          title: 'Project',
+          items: [
+            // A live copy follows its owner's project, so it is not shared from here.
+            !liveCopy && { id: 'share', label: 'Share', Icon: Members, onClick: fromDrawer(() => { collaborationHistory.open(); setCollaborationOpen(true) }) },
+            { id: 'activity', label: 'Activity', Icon: Pulse, end: activeWorkCount || null, onClick: fromDrawer(() => { activityHistory.open(); setActivityOpen(true) }) },
+          ].filter(Boolean),
+        },
+      ]}
+      chats={chatsSection}
+      footer={liveCopy ? <LiveCopyStatus projectId={project.id} handle={liveCopy.from_handle} /> : null}
+      overlay={compact ? { open: drawerOpen, onClose: () => setDrawerOpen(false) } : null}
+    />
+  )
+
+  return (
+    <section ref={setWorkspaceEl} className={`project-workspace${compact ? ' project-workspace--compact' : ''}`} aria-label={`${project.name} project`}>
+      {compact && (
+        <div className="project-workspace__bar">
+          <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}>
+            <Hamburger width={20} height={20} aria-hidden="true" />
+          </button>
+          <div className="project-workspace__identity">
+            {renaming ? renameForm
+              : activeTab.startsWith('chat:') || activeTab.startsWith('artifact:') ? <span className="project-workspace__title">{tabTitle(activeTab)}</span>
+                : renameButton('project-workspace__title')}
+          </div>
+        </div>
+      )}
+
+      <div className="project-workspace__frame">
+        {!compact && projectNav}
+        <div className="project-workspace__page">
+          {!compact && tabs.length > 0 && (
+            <div className="shell__tabstrip project-tabs__strip" role="tablist" aria-label="Project tabs" onKeyDown={event => stripKeyDown(event, tabs, closeTab)} onWheel={scrollStripWheel}>
+              {tabs.map(id => (
+                <PaneTab
+                  key={id}
+                  tab={{ kind: id.startsWith('chat:') ? 'chat' : id.startsWith('artifact:') ? 'artifact' : 'page', id }}
+                  label={tabTitle(id)}
+                  active={id === activeTab}
+                  role="tab"
+                  tabIndex={id === activeTab ? 0 : -1}
+                  onActivate={() => setActiveTab(id)}
+                  onClose={() => closeTab(id)}
+                />
+              ))}
+            </div>
+          )}
+          {isAppProject && !linkedApp && <p className="project-source-notice">The linked app is unavailable. Source files are preserved; updating is unavailable.</p>}
+          {error && <p className="projects-error" role="alert">{error}</p>}
+          <ProjectClashes projectId={project.id} />
+
+          <div className="project-tabs__body">
+            {!activeTab && chatWaiting}
+            {activeTab === 'results' && (
+              <div className="project-workspace__results">
+                <h2>Results</h2>
                 <ProjectArtifacts
                   projectId={project.id}
                   linkedApp={linkedApp}
                   onOpenApp={onOpenApp}
-                  onOpen={artifactId => onOpenArtifact?.(artifactId)}
-                  onEditSource={path => setRequestedFile({ path, key: Date.now() })}
+                  onOpen={artifactId => openTab(`artifact:${artifactId}`)}
+                  onEditSource={path => { openTab('files'); setRequestedFile({ path, key: Date.now() }) }}
                 />
-              </section>
-
-              <section className="project-overview__section" aria-labelledby={`project-chats-heading-${project.id}`}>
-                <header className="project-overview__heading">
-                  <h2 id={`project-chats-heading-${project.id}`}>Chats</h2>
-                  <button
-                    type="button"
-                    className="project-overview__action"
-                    aria-label={creatingChat ? 'Creating chat…' : 'New chat'}
-                    title="New chat"
-                    disabled={creatingChat}
-                    onClick={() => void createChat()}
-                  >
-                    <MessageSquarePlus width={16} height={16} aria-hidden="true" /><span>New chat</span>
-                  </button>
-                </header>
-                {project.template?.actions?.length > 0 && <div className="project-overview__prompts" aria-label="Project app suggestions">{project.template.actions.map(action => (
-                  <button type="button" key={action.id} disabled={creatingChat} onClick={() => void createChat({ title: action.name, prompt: action.prompt })}>{action.name}</button>
-                ))}<small>Opens a draft for you to review and send.</small></div>}
-                {chatsQuery.isLoading ? (
-                  <p className="projects-empty" role="status">Loading chats…</p>
-                ) : chatsQuery.isError ? (
-                  <div className="projects-empty" role="alert"><p>Chats are unavailable.</p><button type="button" onClick={() => chatsQuery.refetch()}>Try again</button></div>
-                ) : chats.length === 0 ? (
-                  <p className="projects-empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
-                ) : (
-                  <ProjectChatList
-                    chats={chats.map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))}
-                    pinnedChatIds={pinnedChatIds}
-                    chatActions={projectChatActions}
-                    onOpenChat={chat => onOpenChat?.(chat)}
-                    onError={setError}
+              </div>
+            )}
+            {tabs.includes('files') && (
+              <div className="project-workspace__view" hidden={activeTab !== 'files'}>
+                <div className="project-workspace__files" inert={themeOpen || undefined} aria-hidden={themeOpen || undefined}>
+                <ProjectFinder
+                  projectId={project.id}
+                  projectName={project.name}
+                  artifactTypes={project.template?.artifact_types}
+                  onBuildFile={buildFileAsArtifact}
+                  excludedBuilders={isAppProject ? ['app'] : []}
+                  sourceDescription={isAppProject ? 'Open app to use the running version. Save edits here, then Build & update app when ready.' : undefined}
+                  onSourceChanged={isAppProject ? undefined : rebuildRegisteredArtifacts}
+                  requestedFile={requestedFile}
+                  entryFile={entryFile}
+                  onEntryFileHandled={onEntryFileHandled}
+                  onOpenGit={() => setGitOpen(true)}
+                  resources={<ProjectThemeResource onOpen={() => { themeHistory.open(); setThemeOpen(true) }} />}
+                />
+                </div>
+                {themeOpen && <div className="project-workspace__resource-view"><ProjectThemeSourceView projectId={project.id} linkedApp={isAppProject} onClose={themeHistory.close} /></div>}
+              </div>
+            )}
+            {/* Chats and results keep their state across tab switches; an
+                off-screen project releases a running result. */}
+            {tabs.filter(id => id.startsWith('chat:')).map(id => (
+              <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
+                {renderChat?.(id.slice(5), { active: id === activeTab })}
+              </div>
+            ))}
+            {tabs.filter(id => id.startsWith('artifact:')).map(id => (
+              <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
+                {visible && (
+                  <ArtifactWorkspace
+                    projectId={project.id}
+                    project={project}
+                    artifactId={id.slice(9)}
+                    onOpenApp={() => onOpenApp?.()}
+                    allowOpenInNewTab={allowOpenInNewTab}
                   />
                 )}
-              </section>
-            </div>
-          )}
-        />
+              </div>
+            ))}
+          </div>
         </div>
-        {themeOpen && <div className="project-workspace__resource-view"><ProjectThemeSourceView projectId={project.id} linkedApp={isAppProject} onClose={themeHistory.close} /></div>}
       </div>
+      {compact && projectNav}
       {collaborationOpen && <ProjectCollaborationPanel project={project} onClose={collaborationHistory.close} onOpenGithub={() => { collaborationHistory.close(); setGitOpen(true) }} />}
       {activityOpen && <ProjectActivityPanel project={project} onClose={activityHistory.close} />}
       {gitOpen && <ProjectGitPanel project={project} onOpenChat={onOpenChat} onClose={() => setGitOpen(false)} />}
     </section>
   )
+}
+
+// Whether `element` is narrower than `width`, kept current as it resizes. A
+// project can sit in a narrow pane on a wide screen, so this follows the
+// project's own width rather than the window's. Measured before paint, so a
+// narrow pane never flashes the wide layout.
+function useNarrowerThan(element, width) {
+  const [narrow, setNarrow] = useState(false)
+  useLayoutEffect(() => {
+    if (!element || typeof ResizeObserver === 'undefined') return undefined
+    const measure = () => setNarrow(element.getBoundingClientRect().width < width)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [element, width])
+  return narrow
 }

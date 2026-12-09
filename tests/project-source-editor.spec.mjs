@@ -25,10 +25,14 @@ test('artifact source opens in Code, preserves drafts, and supports Save and Can
       await route.fulfill({ json: [
         { id: 'first', name: 'First', source: 'index.html', status: 'ready' },
         { id: 'second', name: 'Second', source: 'other.md', status: 'ready' },
+        { id: 'third', name: 'Third', source: 'other.md', status: 'ready' },
+        { id: 'fourth', name: 'Fourth', source: 'other.md', status: 'ready' },
       ] })
     })
     await page.route(`**/api/projects/${project.id}/artifacts/*/build`, route => route.fulfill({ json: {} }))
     await page.goto(`${BASE}/shell/?project=${project.id}`)
+    // Past three results the sidebar folds them into See all: the Results page.
+    await page.getByRole('button', { name: 'See all', exact: true }).click()
     await page.getByRole('button', { name: 'Edit source of First' }).click()
     const editor = page.getByRole('textbox', { name: 'Edit index.html' })
     await expect(editor).toHaveValue('<h1>Original</h1>')

@@ -1342,3 +1342,52 @@
     display: none;
   }
 }
+
+/* A project in front owns the whole workspace on desktop: its own sidebar
+   takes the place of the Möbius rail and docked sidebar (Shell.jsx
+   projectFocus). The saved sidebar preference is untouched and returns when
+   the project leaves the front. */
+@media (min-width: 1024px) {
+  .shell--project-focus::before,
+  .shell--project-focus .shell__bar,
+  .shell--project-focus .drawer--persistent { display: none; }
+  .shell--project-focus > .shell__tabstrip,
+  .shell--project-focus > .shell__content { margin-left: 0; }
+}
+
+/* A project in front shows only its own tabs: it covers the content area,
+   including where the Möbius tab strips sit, and those strips step aside. */
+.shell--project-open .shell__tabstrip:not(.project-tabs__strip),
+.shell--project-open .workspace__chrome { visibility: hidden; pointer-events: none; }
+.shell__view.shell__project-view--covering {
+  inset: 0;
+  width: auto;
+  height: auto;
+  z-index: 6;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+/* A project chat tab: the chat view fills the project's page. */
+.shell__project-chat { position: relative; height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.shell__project-chat > * { flex: 1 1 auto; min-height: 0; }
+
+/* Phone: inside a project the project's own bar replaces the Möbius bar. The
+   bar keeps only the top safe area; its search and notification panels stay
+   mounted (they are fixed overlays) and sit below the project's bar. */
+.shell--project-phone {
+  --shell-bar-height: 56px;
+}
+.shell--project-phone .shell__bar {
+  height: env(safe-area-inset-top, 0px);
+  min-height: 0;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.shell--project-phone .shell__bar > :not(.shell__bar-actions),
+.shell--project-phone .shell__bar-actions > :not(.notification-center),
+.shell--project-phone .notification-center .global-search-button,
+.shell--project-phone .notification-center .notification-bell {
+  display: none;
+}

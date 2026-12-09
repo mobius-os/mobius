@@ -824,3 +824,17 @@ test('shell reconciles both durable drawer lists whenever the system stream reco
     'open chats and durable running chats reconcile even when run events were missed')
   assert.match(shellSource, /useSystemEventStream\(handleSystemEvent, \{\s*onOpen: reconcileSystemStateOnOpen[,\s]/)
 })
+
+test('a project in front covers the Möbius strips and hosts its own chats as its tabs', () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  const shellCss = readFileSync(new URL('../Shell.css', import.meta.url), 'utf8')
+  // A project chat opens inside its project, never as a companion pane.
+  const openChat = shellSource.slice(shellSource.indexOf('function openProjectChat('), shellSource.indexOf('function backToProjects('))
+  assert.match(openChat, /dispatchWorkspace\(\{ type: 'CLOSE_TAB', tabKey: chatKey \}\)[^]*openProject\(project\)[^]*setProjectTabRequest\(\{ projectId: String\(project\.id\), tab: `chat:\$\{chatId\}`/)
+  assert.doesNotMatch(openChat, /splitPaneWithTab|navTo\('chat'/)
+  // An App's source workspace has no project sidebar, so it never covers.
+  assert.match(shellSource, /const projectOpen = activeView === 'project' && !parseAppSourceProjectId\(activeProjectId\)/)
+  assert.match(shellSource, /const desktopSidebarReserved = persistentDrawer && desktopSidebarOpen && !projectFocus/)
+  assert.match(shellSource, /const covering = projectOpen && !sourceApp && visible/)
+  assert.match(shellCss, /\.shell--project-open \.shell__tabstrip:not\(\.project-tabs__strip\)/)
+})

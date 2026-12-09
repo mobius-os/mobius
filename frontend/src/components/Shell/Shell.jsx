@@ -409,9 +409,18 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const navigationOpen = persistentDrawer ? desktopSidebarOpen : drawerOpen
   const modalDrawerOpen = !persistentDrawer && drawerOpen
   const [appsDirectoryHost, setAppsDirectoryHost] = useState(null)
+  // A project in front is its own workspace: it covers the content area and
+  // the Möbius tab strips (it shows only its own tabs), and on desktop its own
+  // sidebar takes the place of the Möbius sidebar and rail. The pane tree, the
+  // tabs and the saved sidebar preference are untouched, so leaving the
+  // project returns to the same workspace.
+  const projectOpen = activeView === 'project' && !parseAppSourceProjectId(activeProjectId)
+  const projectFocus = persistentDrawer && projectOpen
+  // On a phone the project's own bar replaces the Möbius bar.
+  const projectPhone = projectOpen && !desktopSidebarMode
   // This is the single semantic owner of reserved desktop navigation space.
   // Both the root class and the content-geometry transaction below read it.
-  const desktopSidebarReserved = persistentDrawer && desktopSidebarOpen
+  const desktopSidebarReserved = persistentDrawer && desktopSidebarOpen && !projectFocus
   // Live mirrors for async project cleanup (closeRemovedProject).
   const activeProjectIdRef = useRef(activeProjectId)
   activeProjectIdRef.current = activeProjectId
@@ -1635,6 +1644,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const [projectRenameId, setProjectRenameId] = useState(null)
   const [projectEntryFile, setProjectEntryFile] = useState(null)
   const [projectChatMeta, setProjectChatMeta] = useState({})
+  // { projectId, tab, key }: the shell asking a project to show one of its
+  // own tabs ('chat:<id>' or 'artifact:<id>').
+  const [projectTabRequest, setProjectTabRequest] = useState(null)
   const projectChatLookup = useMemo(() => {
     const next = { ...projectChatMeta }
     for (const project of projects) {
@@ -1731,7 +1743,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const row = projectById.get(projectId) || project
     if (alreadyOpen || linkedProjectAppId(row) || sourceAppByWorkspaceId.has(projectId)) return
     const target = projectEntryTarget(row)
-    if (target?.kind === 'result') openArtifact(row, target.artifactId)
+    if (target?.kind === 'result') setProjectTabRequest({ projectId, tab: `artifact:${target.artifactId}`, key: Date.now() })
     else if (target?.kind === 'file') setProjectEntryFile({ projectId, path: target.path, key: Date.now() })
   }
 
@@ -1781,62 +1793,26 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       },
     }))
     knownExistingOffListChatIdsRef.current.add(chatId)
-    navTo('chat', { chatId })
-    dispatchWorkspace({
-      type: 'APPLY_PLACEMENT',
-      resolve: (current) => {
-        let next = paneModel.setViewMode(current, 'panes')
-        const chatTab = tabModel.makeTab('chat', chatId)
-        const chatKey = tabModel.tabKey(chatTab)
-        const projectKey = tabModel.tabKey(tabModel.projectTab(project.id))
-        const projectPane = paneModel.paneOf(next, projectKey)
-        if (!projectPane) return paneModel.openTab(next, chatTab)
-        const phone = paneModel.modeForRect(contentRectRef.current) === 'phone'
-        const companionPane = Object.entries(projectChatLookup)
-          .filter(([existingChatId, meta]) => (
-            existingChatId !== chatId
-            && meta.projectId === String(project.id)
-          ))
-          .map(([existingChatId]) => paneModel.paneOf(
-            next,
-            tabModel.tabKey(tabModel.makeTab('chat', existingChatId)),
-          ))
-          .find(pane => pane && pane.id !== projectPane.id)
-        const chatPane = paneModel.paneOf(next, chatKey)
-        if (chatPane) {
-          if (!phone && chatPane.id === projectPane.id) {
-            next = companionPane
-              ? paneModel.moveTab(next, chatKey, { paneId: companionPane.id })
-              : paneModel.moveTab(next, chatKey, {
-                paneId: projectPane.id,
-                edge: 'right',
-              })
-          }
-          const owner = paneModel.paneOf(next, chatKey)
-          if (!owner) return next
-          next = paneModel.setActiveTab(next, owner.id, chatKey)
-          return paneModel.focusPane(next, owner.id)
-        }
-        if (phone) {
-          next = paneModel.openTab(next, chatTab, { paneId: projectPane.id })
-        } else {
-          if (companionPane) {
-            next = paneModel.openTab(next, chatTab, { paneId: companionPane.id })
-          } else {
-            const split = paneModel.splitPaneWithTab(next, chatTab, {
-              paneId: projectPane.id,
-              edge: 'right',
-              focus: true,
-            })
-            next = split === next
-              ? paneModel.openTab(next, chatTab, { paneId: projectPane.id })
-              : split
-          }
-        }
-        const owner = paneModel.paneOf(next, chatKey)
-        return owner ? paneModel.focusPane(next, owner.id) : next
-      },
-    })
+    // A project chat lives inside its project: it opens as one of the
+    // project's own tabs. Close any shell tab still showing it so the chat has
+    // exactly one mounted view, bring the project to the front, then ask it to
+    // show the chat.
+    const chatKey = tabModel.tabKey(tabModel.makeTab('chat', chatId))
+    if (paneModel.paneOf(workspaceStateRef.current.ws, chatKey)) {
+      dispatchWorkspace({ type: 'CLOSE_TAB', tabKey: chatKey })
+    }
+    openProject(project)
+    setProjectTabRequest({ projectId: String(project.id), tab: `chat:${chatId}`, key: Date.now() })
+  }
+
+  // A project's Back returns to the Projects list with navigation visible:
+  // the list is where the sidebar lives, so a collapsed one reopens.
+  function backToProjects() {
+    if (persistentDrawer && !desktopSidebarOpen) {
+      primeDesktopSidebarContentRect(true)
+      setDesktopSidebarOpen(true)
+    }
+    navTo('projects')
   }
 
   // One created project chat joins the project's caches before it opens.
@@ -2290,13 +2266,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const handleToggleNavigation = useCallback(() => {
     if (persistentDrawer) {
       const nextOpen = !desktopSidebarOpen
-      primeDesktopSidebarContentRect(nextOpen)
+      // A project in front keeps the sidebar's space either way.
+      primeDesktopSidebarContentRect(nextOpen && !projectFocus)
       setDesktopSidebarOpen(nextOpen)
       return
     }
     drawerOpen ? closeDrawer() : openDrawer()
   }, [
     persistentDrawer,
+    projectFocus,
     desktopSidebarOpen,
     primeDesktopSidebarContentRect,
     setDesktopSidebarOpen,
@@ -4996,6 +4974,44 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }, [chats, activeChatId, activeView, chatsQuery.isSuccess,
       chatsQuery.isFetchedAfterMount, requestEmptySingleNewChat, workspaceStateRef])
 
+  // A project's chat tab hosts the same chat view a shell pane would, wired to
+  // the same shell services. The project keeps the tab mounted while hidden,
+  // so `active` pauses its runtime instead of unmounting it.
+  function renderProjectChat(chatId, { active, paneId }) {
+    return (
+      <div className="shell__project-chat" data-chat-id={chatId} data-chat-surface={active ? 'painted' : undefined}>
+        <PaneChatView
+          chatId={chatId}
+          paneId={paneId}
+          onBranchChat={handleBranchChat}
+          artifactsAppId={artifactsAppId}
+          runtimeActive={active}
+          keepTranscriptPainted={false}
+          focusedPresentation={false}
+          paneContentHeight={null}
+          externalRunSignal={chatRunSignalFor(chatId)}
+          composerRequest={active ? composerRequest : null}
+          onComposerRequestHandled={active ? handleComposerRequestHandled : null}
+          onSystemEvent={handleSystemEvent}
+          markStreamingStart={markStreamingStart}
+          markStreamingEnd={markStreamingEnd}
+          refreshApps={refreshApps}
+          refreshChats={refreshChats}
+          markChatOwnerActivity={markChatOwnerActivity}
+          loadTheme={loadTheme}
+          openAppWithIntent={openAppWithIntent}
+          onInternalNav={handleChatInternalNav}
+          onOpenProviderSettings={openProviderSettings}
+          onChatMissing={handlePaneChatMissing}
+          onFirstMessage={handlePaneChatFirstMessage}
+          archived={archivedChatIds.has(String(chatId))}
+          setChatArchived={setChatArchived}
+          onDisplayReady={null}
+        />
+      </div>
+    )
+  }
+
   return (
     <WaitingPaymentsPushedContext.Provider value>
     <HistoryDismissProvider
@@ -5016,7 +5032,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       data-mode-phase={modeView.active?.phase || modeState.transition?.phase || 'idle'}
       data-mode-epoch={modeView.active?.id || modeState.transition?.id || undefined}
       data-workspace-visual-state={workspaceVisualState}
-      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${desktopSidebarReserved ? ' shell--drawer-docked' : ''}`}>
+      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${projectFocus ? ' shell--project-focus' : desktopSidebarReserved ? ' shell--drawer-docked' : ''}${projectOpen ? ' shell--project-open' : ''}${projectPhone ? ' shell--project-phone' : ''}`}>
       <a
         className="shell__skip-link"
         href="#main-content"
@@ -5680,6 +5696,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             }
             : null
           const visible = !!(paned || fullBleed)
+          // The project in front covers the whole content area, including the
+          // Möbius tab strips (shell--project-open).
+          const covering = projectOpen && !sourceApp && visible && (key === focusedActiveKey || fullBleed)
           return (
             <div
               key={key}
@@ -5688,10 +5707,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               aria-labelledby={paned ? paneTabDomId(paned.paneId, key) : undefined}
               data-tab-key={paned ? key : undefined}
               data-mode-pane-vt={paned ? paned.paneId : undefined}
-              className={paned
+              className={`${paned
                 ? 'shell__view shell__view--paned shell__project-view'
-                : `shell__view shell__project-view ${fullBleed ? 'shell__view--active' : ''}`}
-              style={pos || undefined}
+                : `shell__view shell__project-view ${fullBleed ? 'shell__view--active' : ''}`}${covering ? ' shell__project-view--covering' : ''}`}
+              style={covering ? undefined : (pos || undefined)}
               inert={!visible || undefined}
               aria-hidden={!visible ? 'true' : undefined}
               onPointerDownCapture={paned && !modeBeatActive
@@ -5720,8 +5739,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                       ? createProjectChat(project, options)
                       : newProjectChat(project))}
                     pinnedChatIds={pinnedChatIds}
+                    ownerInputChatIds={ownerInputChatIds}
                     chatActions={projectChatActions(project)}
-                    onOpenArtifact={artifactId => openArtifact(project, artifactId)}
+                    allowOpenInNewTab={!sharedBrowserAccess}
+                    renderChat={(chatId, { active }) => renderProjectChat(chatId, {
+                      active: active && visible,
+                      paneId: paned?.paneId ?? null,
+                    })}
+                    requestedTab={String(projectTabRequest?.projectId) === String(project.id) ? projectTabRequest : null}
+                    visible={visible}
+                    onBack={backToProjects}
                     entryFile={projectEntryFile?.projectId === String(project.id) ? projectEntryFile : null}
                     onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === String(project.id) ? null : current))}
                     startRenaming={String(projectRenameId) === String(project.id)}

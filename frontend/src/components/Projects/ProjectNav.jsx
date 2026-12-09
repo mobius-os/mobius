@@ -1,0 +1,102 @@
+/* A project's own navigation, one component for both layouts. On desktop it
+   is the project's sidebar; on a phone it is a drawer over the project
+   (`overlay`: a scrim, swipe left or Escape to close). Either way it is drawn
+   with the Möbius sidebar's own rows and labels (Drawer.css). Its header is one
+   row the height of the Möbius bar (back to All projects, the project's icon
+   and name), so New chat sits where it does in the Möbius sidebar. */
+import { useEffect, useRef } from 'react'
+import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
+import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
+import './ProjectNav.css'
+
+// One row: icon, label and a quiet count at its end.
+function NavRow({ item }) {
+  const { label, Icon, current, end, onClick, disabled } = item
+  return (
+    <button
+      type="button"
+      className={`drawer__item project-nav__row${current ? ' drawer__item--active' : ''}`}
+      aria-current={current ? 'page' : undefined}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      {Icon && <span className="drawer__item-icon" aria-hidden="true"><Icon width="1em" height="1em" className="navigation-action-icon" /></span>}
+      <span className="drawer__item-text">{label}</span>
+      {end != null && end !== '' && <span className="drawer__item-count">{end}</span>}
+    </button>
+  )
+}
+
+export default function ProjectNav({
+  project,
+  // The name, or the rename field while renaming.
+  title,
+  onAllProjects = null,
+  // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled }].
+  items,
+  // The project's results, right under its rows (ProjectArtifactRows).
+  artifacts = null,
+  // Labelled groups of rows: [{ id, title, items }]; empty groups hide.
+  groups = [],
+  // The project's chats, below its groups.
+  chats = null,
+  // A status line at the bottom (a live copy's).
+  footer = null,
+  // A phone's drawer: { open, onClose }.
+  overlay = null,
+}) {
+  const touchRef = useRef(null)
+  const onCloseRef = useRef(overlay?.onClose)
+  onCloseRef.current = overlay?.onClose
+  const overlayOpen = !!overlay?.open
+  useEffect(() => {
+    if (!overlayOpen) return undefined
+    const onKey = event => { if (event.key === 'Escape') onCloseRef.current?.() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [overlayOpen])
+
+  const nav = (
+    <nav
+      className={`project-nav${overlay ? ' project-nav--overlay' : ''}`}
+      aria-label={`${project.name} project`}
+      {...(overlay ? {
+        onTouchStart: event => { touchRef.current = event.touches[0]?.clientX ?? null },
+        onTouchEnd: event => {
+          const start = touchRef.current
+          touchRef.current = null
+          if (start != null && start - (event.changedTouches[0]?.clientX ?? start) > 70) overlay.onClose()
+        },
+      } : {})}
+    >
+      <div className="project-nav__header">
+        {onAllProjects && (
+          <button type="button" className="project-nav__icon project-nav__home" aria-label="All projects" title="All projects" onClick={onAllProjects}>
+            <ChevronLeft width={18} height={18} aria-hidden="true" />
+          </button>
+        )}
+        <ProjectIdentityIcon project={project} size={30} />
+        <div className="project-nav__name">{title}</div>
+      </div>
+      <div className="project-nav__scroll">
+        {items.map(item => <NavRow key={item.id} item={item} />)}
+        {artifacts}
+        {groups.filter(group => group.items.length).map(group => (
+          <section key={group.id} className="project-nav__group" aria-label={group.title}>
+            <h3 className="drawer__label">{group.title}</h3>
+            {group.items.map(item => <NavRow key={item.id} item={item} />)}
+          </section>
+        ))}
+        {chats}
+      </div>
+      {footer && <div className="project-nav__footer">{footer}</div>}
+    </nav>
+  )
+  if (!overlay) return nav
+  return (
+    <div className={`project-nav-overlay${overlayOpen ? ' is-open' : ''}`} aria-hidden={!overlayOpen} inert={!overlayOpen || undefined}>
+      <button type="button" className="project-nav-overlay__scrim" tabIndex={-1} aria-label="Close project menu" onClick={overlay.onClose} />
+      {nav}
+    </div>
+  )
+}
