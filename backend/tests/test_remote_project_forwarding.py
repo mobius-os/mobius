@@ -108,6 +108,27 @@ def test_the_project_is_read_and_written_on_the_host_with_the_members_token(clie
   assert change is not None and change.actor_key == f"member:{joined['member']}"
 
 
+def test_the_invitation_is_looked_up_off_the_event_loop(client, auth, peers, joined, monkeypatch):
+  # Every remote-project screen goes through this lookup: on the event loop, one
+  # slow read under disk pressure would freeze every request and stream.
+  seen = []
+  real_remote_for = remote_projects.remote_for
+
+  def remote_for(db, invite_id):
+    try:
+      asyncio.get_running_loop()
+      seen.append("event loop")
+    except RuntimeError:
+      seen.append("worker")
+    return real_remote_for(db, invite_id)
+
+  monkeypatch.setattr(remote_projects, "remote_for", remote_for)
+  base = f"/api/remote-projects/{joined['invite']}"
+  assert client.get(base, headers=auth).status_code == 200
+  assert client.get(f"{base}/file", params={"path": "notes.txt"}, headers=auth).status_code == 200
+  assert seen == ["worker", "worker"]
+
+
 def test_an_upload_keeps_its_create_only_check_on_the_host(client, auth, db, peers, joined):
   url = f"/api/remote-projects/{joined['invite']}/file-bytes"
   upload = {**auth, "Content-Type": "application/octet-stream", "If-None-Match": "*"}
