@@ -6,6 +6,7 @@ looped back into the app with the headers and body the forwarder sent.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from datetime import timedelta
 from urllib.parse import urlsplit
@@ -107,6 +108,19 @@ def test_the_project_is_read_and_written_on_the_host_with_the_members_token(clie
   assert change is not None and change.actor_key == f"member:{joined['member']}"
 
 
+def test_an_upload_keeps_its_create_only_check_on_the_host(client, auth, db, peers, joined):
+  url = f"/api/remote-projects/{joined['invite']}/file-bytes"
+  upload = {**auth, "Content-Type": "application/octet-stream", "If-None-Match": "*"}
+  created = client.put(url, params={"path": "upload.txt"}, headers=upload, content=b"first\n")
+  assert created.status_code == 200, created.text
+  on_host = f"/api/projects/{joined['project']}/file"
+  assert client.get(on_host, params={"path": "upload.txt"}, headers=auth).json()["content"] == "first\n"
+  # A second create-only upload of the same path is refused, not an overwrite.
+  again = client.put(url, params={"path": "upload.txt"}, headers=upload, content=b"second\n")
+  assert again.status_code == 409, again.text
+  assert client.get(on_host, params={"path": "upload.txt"}, headers=auth).json()["content"] == "first\n"
+
+
 def test_the_hosts_answer_decides_what_a_role_may_do(client, auth, db, peers):
   viewer = _joined(client, auth, db, peers, role="viewer")
   refused = client.put(f"/api/remote-projects/{viewer['invite']}/file", params={"path": "notes.txt"}, headers=auth,
@@ -157,8 +171,9 @@ class _ClosedByHost(Exception):
 
 
 class _Upstream:
-  def __init__(self, frames, close_code):
+  def __init__(self, frames, close_code, stay_open=False):
     self.frames, self.close_code, self.sent = list(frames), close_code, []
+    self.stay_open = stay_open
 
   async def send(self, raw):
     self.sent.append(raw)
@@ -166,12 +181,14 @@ class _Upstream:
   async def recv(self):
     if self.frames:
       return self.frames.pop(0)
+    if self.stay_open:
+      await asyncio.Event().wait()  # the host has nothing more to say
     raise _ClosedByHost(self.close_code)
 
 
-def _fake_stream(monkeypatch, frames, close_code=4403):
+def _fake_stream(monkeypatch, frames, close_code=4403, stay_open=False):
   opened = {}
-  upstream = _Upstream(frames, close_code)
+  upstream = _Upstream(frames, close_code, stay_open)
 
   @contextlib.asynccontextmanager
   async def stream(url, **_):
@@ -207,3 +224,61 @@ def test_only_the_owner_opens_a_relayed_change_stream(client, auth, db, peers, j
     with pytest.raises(WebSocketDisconnect) as closed:
       browser.receive_text()
   assert closed.value.code == remote_projects.CLOSE_UNAUTHORIZED
+
+
+def _hello(browser, token):
+  browser.send_text(f'{{"type": "hello", "token": "{token}", "after": null}}')
+
+
+def _closed_with(browser):
+  with pytest.raises(WebSocketDisconnect) as closed:
+    while True:
+      browser.receive_text()
+  return closed.value.code
+
+
+def test_access_ended_here_is_refused_at_hello_as_access_not_login(client, auth, db, peers, joined, monkeypatch):
+  _fake_stream(monkeypatch, [])
+  owner_token = auth["Authorization"].split(" ", 1)[1]
+  row = db.get(models.ReceivedProjectInvite, joined["invite"])
+  row.access_expires_at = now_naive_utc() - timedelta(seconds=5)
+  db.commit()
+  with client.websocket_connect(f"/api/remote-projects/{joined['invite']}/changes/stream") as browser:
+    _hello(browser, owner_token)
+    assert _closed_with(browser) == remote_projects.CLOSE_ACCESS_ENDED
+  with client.websocket_connect("/api/remote-projects/nope/changes/stream") as browser:
+    _hello(browser, owner_token)
+    assert _closed_with(browser) == remote_projects.CLOSE_ACCESS_ENDED
+
+
+def test_the_hosts_too_many_streams_is_passed_on(client, auth, db, peers, joined, monkeypatch):
+  _fake_stream(monkeypatch, [], close_code=remote_projects.CLOSE_TOO_MANY)
+  owner_token = auth["Authorization"].split(" ", 1)[1]
+  with client.websocket_connect(f"/api/remote-projects/{joined['invite']}/changes/stream") as browser:
+    _hello(browser, owner_token)
+    assert _closed_with(browser) == remote_projects.CLOSE_TOO_MANY
+
+
+def test_signing_out_everywhere_closes_an_open_relay(client, auth, db, peers, joined, monkeypatch):
+  monkeypatch.setattr(remote_projects, "RECHECK_S", 0.05)
+  _fake_stream(monkeypatch, ['{"type": "ping"}'], stay_open=True)
+  owner_token = auth["Authorization"].split(" ", 1)[1]
+  with client.websocket_connect(f"/api/remote-projects/{joined['invite']}/changes/stream") as browser:
+    _hello(browser, owner_token)
+    assert browser.receive_json() == {"type": "ping"}
+    owner = db.query(models.Owner).one()
+    owner.token_epoch += 1
+    db.commit()
+    assert _closed_with(browser) == remote_projects.CLOSE_UNAUTHORIZED
+
+
+def test_removing_the_invitation_closes_an_open_relay(client, auth, db, peers, joined, monkeypatch):
+  monkeypatch.setattr(remote_projects, "RECHECK_S", 0.05)
+  _fake_stream(monkeypatch, ['{"type": "ping"}'], stay_open=True)
+  owner_token = auth["Authorization"].split(" ", 1)[1]
+  with client.websocket_connect(f"/api/remote-projects/{joined['invite']}/changes/stream") as browser:
+    _hello(browser, owner_token)
+    assert browser.receive_json() == {"type": "ping"}
+    assert client.delete(f"/api/project-invites/{joined['invite']}", headers=auth).status_code == 204
+    assert browser.receive_json() == {"type": "ended"}
+    assert _closed_with(browser) == remote_projects.CLOSE_ACCESS_ENDED
