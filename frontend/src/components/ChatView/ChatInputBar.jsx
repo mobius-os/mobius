@@ -128,6 +128,7 @@ import { hasSendablePayload } from './composerSubmission.js'
 import {
   assistantClipboardText,
   insertClipboardText,
+  literalMarkdownPasteText,
   queueClipboardTextUndoably,
 } from './markdownClipboard.js'
 import {
@@ -618,16 +619,15 @@ export default function ChatInputBar({
 
     const textarea = e.currentTarget
     const { start: selectionStart, end: selectionEnd } = editorSelection(textarea)
-    // A web address pasted over selected text links that text; the plain-text
-    // chord (Cmd/Ctrl+Shift+V) always pastes exactly what was copied.
-    const linkText = preferPlainText ? null : linkPasteText(
-      editorText(textarea).slice(selectionStart, selectionEnd),
-      e.clipboardData?.getData?.('text/plain'),
-    )
-    const pastedText = linkText ?? assistantClipboardText(
-      e.clipboardData,
-      preferPlainText,
-    )
+    // The plain-text chord pastes exactly the copied characters, never
+    // formatting. Otherwise a web address pasted over selected text links
+    // that text, and copied Möbius text keeps its Markdown.
+    const pastedText = preferPlainText
+      ? literalMarkdownPasteText(e.clipboardData)
+      : linkPasteText(
+        editorText(textarea).slice(selectionStart, selectionEnd),
+        e.clipboardData?.getData?.('text/plain'),
+      ) ?? assistantClipboardText(e.clipboardData)
     if (pastedText === null) return
 
     e.preventDefault()

@@ -496,6 +496,23 @@ export function assistantClipboardText(clipboardData, preferPlainText = false) {
   return preferPlainText ? plain : markdown
 }
 
+/** Paste without formatting into an editor that renders Markdown as it is
+ * typed (the chat composer): the clipboard's text/plain as literal text, with
+ * every character Markdown would reinterpret escaped, so a copied list's
+ * `- ` or a quote's `> ` reads as typed rather than becoming formatting there
+ * or in the sent message. It cannot rely on the Möbius Markdown carrier:
+ * browsers' own paste-and-match-style exposes only text/plain. Null when the
+ * clipboard holds no text. */
+export function literalMarkdownPasteText(clipboardData) {
+  const plain = String(clipboardData?.getData?.('text/plain') || '').replace(/\r\n?/g, '\n')
+  if (!plain) return null
+  // Web addresses stay exactly as copied: Markdown autolinks them, and an
+  // escape inside one would become part of the link target.
+  return plain.split(/((?:https?:\/\/|www\.)\S+)/).map((part, index) => (
+    index % 2 ? part : escapeMarkdownText(part, index ? null : '')
+  )).join('')
+}
+
 export function insertClipboardText(value, selectionStart, selectionEnd, text) {
   const current = String(value || '')
   const inserted = String(text || '')
