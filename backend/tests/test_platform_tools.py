@@ -315,7 +315,7 @@ def _control_module():
 @pytest.mark.parametrize("state", ["promoted", "active"])
 def test_promote_goal_tool_returns_goal_identity_not_execution_root(monkeypatch, state):
   control = _control_module()
-  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective: {
+  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks=None, **_env: {
     "state": state,
     "objective": objective,
     "goal_id": "goal-1",
@@ -353,7 +353,7 @@ def test_helper_adoption_field_is_only_on_coordinator_task_schemas():
 def test_promote_goal_with_tasks_publishes_the_plan_in_the_same_call(monkeypatch):
   control = _control_module()
   sent = []
-  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks: (
+  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks, **_env: (
     sent.append((objective, tasks)) or {
     "state": "promoted", "objective": objective,
     "goal_id": "goal-1", "root_run_id": "root-1", "run_id": "run-1",
@@ -534,7 +534,7 @@ def test_platform_control_tools_are_marked_always_loaded(monkeypatch):
 def test_promote_goal_tool_preserves_helper_rejection(monkeypatch):
   control = _control_module()
 
-  def reject(_objective):
+  def reject(_objective, _tasks=None, **_env):
     raise SystemExit("goal promotion failed: wrong physical run")
 
   monkeypatch.setattr(control._GOALS, "promote_goal", reject)
@@ -669,15 +669,16 @@ def test_isolated_owner_control_does_not_advertise_peer_tools(monkeypatch):
 
 
 def test_peer_tool_refusal_names_the_gate_and_the_alternative(monkeypatch):
-  """A parent without peer tools learns why and what to use instead."""
-  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "isolated-owner-run")
+  """An agent without peer tools (a confined room) learns why and what to use instead."""
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "confined-run")
   monkeypatch.setenv("MOBIUS_COORDINATION_ENABLED", "0")
   control = _control_module()
 
   refused = control._call_tool_as_caller("list_agent_peers", {})
   assert refused["isError"] is True
   text = refused["content"][0]["text"]
-  assert "another agent is live" in text
+  assert "confined agent" in text
+  assert "another agent is live" not in text
   assert "message_agent" in text
 
   other = control._call_tool_as_caller("unknown_tool", {})
@@ -723,6 +724,11 @@ def test_constitution_routes_each_agent_network_to_its_owner():
   assert "built-in helper tools" in " ".join(core.split()) and "switched off" in core
   assert "other Möbius chats" in core
   assert core.index("`list_agent_peers`") < core.index("`send_agent_message`")
+  # Owner chats always have the peer tools (chat._coordination_tools_enabled);
+  # an empty peer list, not a missing tool, means nobody is reachable.
+  flat = " ".join(core.split())
+  assert "They are always offered; when `list_agent_peers` returns no peers" in flat
+  assert "offered only while another agent is live" not in flat
   assert "ordinary chat-message API" in core
 
 
@@ -851,7 +857,7 @@ def test_control_protocol_declares_wait_through_the_canonical_client(monkeypatch
   control = _control_module()
   calls = []
 
-  def fake_call(method, path, payload=None):
+  def fake_call(method, path, payload=None, **_env):
     calls.append((method, path, payload))
     return {"id": "wait-1", "status": "armed"}
 
@@ -925,7 +931,7 @@ def test_top_level_control_cancels_exact_wait_through_the_canonical_client(
   control = _control_module()
   calls = []
 
-  def fake_call(method, path, payload=None):
+  def fake_call(method, path, payload=None, **_env):
     calls.append((method, path, payload))
     return {"id": "wait-1", "status": "cancelled"}
 
