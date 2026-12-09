@@ -193,6 +193,9 @@ OWNER_UPDATE_FETCH_REFSPEC = (
 # earlier answer or a clean committed candidate). Keep the one parked side
 # reachable while it waits; the next park overwrites it.
 _CONFLICT_RIGHT_REF = "refs/mobius/platform-conflict-right"
+# Git's merge of the parked inputs, which the resolver checks its answer
+# against; a tree no commit holds, so it is kept reachable the same way.
+_CONFLICT_MERGED_REF = "refs/mobius/platform-conflict-merged"
 # The local commit chain most recently replaced by a net-tree update.
 _PRE_UPDATE_REF = "refs/mobius/platform-pre-update"
 
@@ -3584,7 +3587,9 @@ def _git_merge_tree(
   except RuntimeError:
     log.warning("platform: could not record Git's merge for the resolver", exc_info=True)
     return None
-  return merged.merged_tree_oid or merged.conflict_tree_oid
+  tree = merged.merged_tree_oid or merged.conflict_tree_oid
+  _git("update-ref", _CONFLICT_MERGED_REF, tree, repo=repo)
+  return tree
 
 
 def _conflict_units(
@@ -7433,8 +7438,14 @@ def _platform_conflict_resolver_message(
       "Git has already merged every other change, so do not read either "
       "side's whole diff. For each marked file, read what each side changed "
       f"from their common base: `git diff {base} {source} -- <file>` (local) "
-      f"and `git diff {base} {right} -- <file>` (incoming). "
-      + _beyond_git_merge_check(merged) + "Use tests from both input "
+      f"and `git diff {base} {right} -- <file>` (incoming). When a side's "
+      "change there depends on other files (a renamed function, a new field, "
+      "a migration), find them with `git grep` in the candidate and read "
+      "their side diffs the same way. After resolving and staging, "
+      "check each marked file against both inputs, so neither side's intended "
+      f"change is undone: `git diff --cached {source} -- <file>` (what changes "
+      f"for local) and `git diff --cached {right} -- <file>` (what changes "
+      "for incoming). " + _beyond_git_merge_check(merged) + "Use tests from both input "
       "snapshots as evidence of intended behavior; adapt tests when needed "
       "without dropping their protections. Verify the affected contracts from "
       "both sides in the candidate (`scripts/wt-pytest.sh <tests>` for Python; "
@@ -7506,7 +7517,7 @@ def _beyond_git_merge_check(merged: str | None) -> str:
   if not merged:
     return ""
   return (
-    "After resolving and staging, list what your answer changes beyond "
+    "Then list what your answer changes beyond "
     f"Git's merge: `git diff --cached --name-status {merged} --`. Expect only "
     "the marked files. Any other file listed, above all a deleted one, is "
     "something Git had merged cleanly from one side: keep your change only "

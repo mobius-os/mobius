@@ -3204,6 +3204,8 @@ def test_resolver_reviews_both_exact_inputs_including_saved_working_edits(
 
   assert f"git diff {parked['base']} {source} -- <file>" in content
   assert f"git diff {parked['base']} {parked['right']} -- <file>" in content
+  assert f"git diff --cached {source} -- <file>" in content
+  assert f"git diff --cached {parked['right']} -- <file>" in content
   assert f"git diff --cached --name-status {parked['merged']} --" in content
   assert "PR status is not evidence" in content
   assert "tests from both input snapshots" in content
@@ -3229,8 +3231,8 @@ def test_resolver_skips_the_beyond_merge_check_without_a_recorded_merge(
 ):
   content = pu._platform_conflict_resolver_message("e" * 40, [], parked_resolution)
 
-  assert "-- <file>" in content
-  assert "git diff --cached" not in content
+  assert "git diff --cached" in content and "-- <file>" in content
+  assert "--name-status" not in content
   assert "tests from both input snapshots" in content
 
 
@@ -3260,8 +3262,11 @@ def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
   assert result.conflict_paths == [code]
   commands = [part.replace("<file>", code).split() for part in message.split("`")
               if part.startswith("git diff ")]
-  assert len(commands) == 3
-  local_side, incoming_side, beyond_merge = commands
+  assert len(commands) == 5
+  local_side, incoming_side, answer_vs_local, answer_vs_incoming, beyond_merge = commands
+  merged = result.overlay["merged"]
+  # Kept reachable while it waits, like the parked incoming side.
+  assert _git(platform, "rev-parse", pu._CONFLICT_MERGED_REF).stdout.strip() == merged
 
   # The next release is now published; it must not replace either review input.
   newer = _advance_origin(origin, edits={
@@ -3278,6 +3283,9 @@ def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
   # Choosing upstream loses native steering AND the test that would catch it.
   _git(candidate, "read-tree", "--reset", "-u", target)
   assert f"D\t{local_test}" in listed()
+  # Inside the marked file, the per-file check shows local's change undone.
+  assert "-VALUE = ('native', False)" in _git(candidate, *answer_vs_local[1:]).stdout
+  assert _git(candidate, *answer_vs_incoming[1:]).stdout == ""
   restore = next(part for part in message.split("`") if part.startswith("git restore "))
   _git(candidate, *restore.replace("<file>", local_test).split()[1:])
   assert (candidate / local_test).read_text() == local_contract
