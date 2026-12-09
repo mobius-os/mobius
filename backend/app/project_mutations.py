@@ -2,9 +2,9 @@
 
 Every writer describes what it wants as ``Change`` entries, each naming the
 version it started from (``base_revision``), and hands them over with who it
-is: the browser editor's save, delete and move, or a live copy forwarding
-its edits (``routes.live_copy_source``). Each file is decided on its own,
-under the project's source lock, by one rule:
+is: the browser editor's save, delete and move, or a multi-file changeset
+(``routes.projects``). Each file is decided on its own, under the project's
+source lock, by one rule:
 
 - the file still holds the base: the change applies;
 - it already holds the change: nothing to do (``unchanged``), which is what

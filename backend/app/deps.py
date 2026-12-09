@@ -1202,6 +1202,40 @@ def chat_embed_session_is_active(session_id: str | None) -> bool:
     db.close()
 
 
+def _embedded_chat_lifecycle(principal: Principal) -> bool:
+  """Whether an embedded chat session may use a chat lifecycle control: only
+  with ``chat:lifecycle``, which only a project member who pays for their own
+  chat holds (``routes/chat_embed.OWN_SUBSCRIPTION_OPERATIONS``). False for
+  any other caller, who passes the owner's own gate instead."""
+  if principal.scope != "chat_embed":
+    return False
+  require_chat_embed_operation(principal, "chat:lifecycle")
+  return True
+
+
+def get_chat_lifecycle_principal(
+  principal: Principal = Depends(get_chat_view_principal),
+) -> Principal:
+  """``get_current_owner_for_lifecycle_control`` for condensing a chat or
+  switching its provider, also admitting that chat's own embedded session when
+  it holds ``chat:lifecycle``. The route binds the session to its one chat
+  (``resource_access.get_active_chat_for_principal``)."""
+  if not _embedded_chat_lifecycle(principal):
+    get_current_owner_for_lifecycle_control(principal)
+  return principal
+
+
+def get_chat_lifecycle_observer(
+  principal: Principal = Depends(get_chat_view_principal),
+) -> Principal:
+  """``get_current_owner_for_full_access_control`` for reading or pausing a
+  chat's condensing, also admitting the session ``get_chat_lifecycle_principal``
+  admits."""
+  if not _embedded_chat_lifecycle(principal):
+    get_current_owner_for_full_access_control(principal)
+  return principal
+
+
 def get_owner_app_or_chat_embed_for_models(
   principal: Principal = Depends(get_chat_view_principal),
 ) -> models.Owner:

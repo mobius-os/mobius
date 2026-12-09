@@ -1,6 +1,6 @@
 import { questionAnswerPatch } from './questionSubmission.js'
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { getAuthHeaders, getToken, BASE, chatPath } from '../../api/client.js'
+import { getAuthHeaders, getToken, apiUrl, chatPath } from '../../api/client.js'
 import {
   isChatStreamSystemEvent,
   shouldForwardChatStreamSystemEvent,
@@ -912,7 +912,7 @@ export default function useStreamConnection(chatId, {
 
     try {
       const res = await fetch(
-        `${BASE}/api${chatPath(chatIdRef.current)}/stream`,
+        apiUrl(`/api${chatPath(chatIdRef.current)}/stream`),
         {
           headers: {
             ...getAuthHeaders(),
@@ -1951,7 +1951,7 @@ export default function useStreamConnection(chatId, {
         const sendTimer = setTimeout(() => sendCtrl.abort(), SEND_POST_TIMEOUT_MS)
         try {
           return await fetch(
-            `${BASE}/api/chats/${encodeURIComponent(String(requestOwner.chatId))}/messages`,
+            apiUrl(`/api/chats/${encodeURIComponent(String(requestOwner.chatId))}/messages`),
             {
               method: 'POST',
               headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
