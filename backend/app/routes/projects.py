@@ -355,8 +355,8 @@ class FileWrite(BaseModel):
   # that truly intends to discard a concurrent revision must opt into force.
   expected_revision: str | None = Field(default=None, max_length=64)
   # Optional: the revision this text was typed on, when the writer took in
-  # someone's newer save before saving (a live copy). The server then checks
-  # the combination itself (``project_mutations``).
+  # someone's newer save before saving. The server then checks the
+  # combination itself (``project_mutations``).
   opened_revision: str | None = Field(default=None, max_length=64)
 
   @field_validator("expected_revision", "opened_revision")
@@ -1879,11 +1879,6 @@ def _issue_project_invite(
   invitation shows it to the owner, and a Möbius-handle invitation delivers it
   to the invitee's own Möbius.
   """
-  copy = db.get(models.ProjectLiveCopy, project.id)
-  if copy is not None:
-    # A live copy is kept in step with someone else's project: people
-    # invited here would be editing theirs without their say.
-    raise HTTPException(409, f"This is a live copy of @{copy.from_handle}’s project. Only they can invite people to it.")
   active_count = db.query(models.ProjectInvite).filter(
     models.ProjectInvite.project_id == project.id,
     models.ProjectInvite.revoked_at.is_(None),
@@ -3067,9 +3062,8 @@ async def apply_project_changeset(
   db: Session = Depends(get_db),
 ):
   """Several files changed together, landed as one transaction through the
-  project's write path (``project_mutations``): a collaborator's live copy
-  sends each local multi-file change this way, so nobody here ever sees part
-  of it. Each entry names the version it was made from; edits made here
+  project's write path (``project_mutations``), so nobody here ever sees
+  part of it. Each entry names the version it was made from; edits made here
   meanwhile are combined, same-line edits recorded as clashes. Answers each
   file's outcome, with the combined content where it differs from what was
   sent."""
@@ -3163,7 +3157,7 @@ async def delete_project_file(
   project_id: str,
   path: str = Query(min_length=1, max_length=2048),
   # Optional compare-and-delete: remove the file only while it is still this
-  # revision (a live copy deleting what it last saw).
+  # revision (a writer deleting what it last saw).
   expected_revision: str | None = Query(default=None, max_length=72),
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),

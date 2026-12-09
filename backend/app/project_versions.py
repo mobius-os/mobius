@@ -13,8 +13,8 @@ Contract for writers (callers hold the project's source lock):
 
 - ``keep_file(project_id, target)`` before replacing or deleting a file, and
   ``keep(project_id, content)`` (or ``keep_file`` after writing) for every
-  revision a record names. Every revision a ``ProjectChange``, clash or
-  live-copy base names is therefore readable with ``read``.
+  revision a record names. Every revision a ``ProjectChange`` or clash
+  names is therefore readable with ``read``.
 - Blobs are written (fsynced, renamed, folder fsynced) before the record that
   names them commits, so a crash leaves at worst an orphan, never a record
   that points at nothing.
@@ -172,8 +172,8 @@ class SweepResult:
 def referenced_revisions(db, project_id: str) -> set[str]:
   """Every revision a retained record of this project names: change rows
   (saved, replaced and typed-on revisions), clashes (all their versions,
-  whatever their state), a live copy's agreed bases, and co-editing
-  sessions' checkpoints (a session is rebuilt from its last one)."""
+  whatever their state), and co-editing sessions' checkpoints (a session is
+  rebuilt from its last one)."""
   from app import models
   found: set[str | None] = set()
   for row in db.query(
@@ -186,11 +186,6 @@ def referenced_revisions(db, project_id: str) -> set[str]:
     clash.project_id == project_id,
   ):
     found.update(row)
-  found.update(
-    revision for (revision,) in db.query(models.ProjectLiveCopyFile.revision).filter(
-      models.ProjectLiveCopyFile.project_id == project_id,
-    )
-  )
   found.update(revision for (revision,) in db.query(models.TextSessionCheckpoint.revision).filter(
     models.TextSessionCheckpoint.project_id == project_id,
   ))
