@@ -1777,6 +1777,11 @@ class ReceivedProjectInvite(Base):
   # The inviting Möbius said (in its ``/check`` answer) that the project is
   # opened from there and its access renewed there (remote_project_access).
   remote_project = Column(Boolean, nullable=False, default=False, server_default=false())
+  # Retired live copies leave ``live_copy`` (server default false) and the
+  # ``project_live_copies`` and ``project_live_copy_files`` tables unmapped
+  # but in place: the previous release still maps them, and its schema check
+  # refuses to serve a database that lacks them. Drop them only once no
+  # rollback target maps them.
 
 
 class ProjectInviteRedemption(Base):
