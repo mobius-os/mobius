@@ -441,6 +441,18 @@ function deploymentOrigin(value) {
 }
 
 /**
+ * The mobius.you a deployment card was created on, for a developer's Möbius
+ * with a staging setup; null everywhere else, so ordinary owners see no tag.
+ * Production is this Möbius's own default launcher, so it is where this one was
+ * created; every other card comes from the launcher in use now.
+ */
+export function deploymentEnvironment(card, launcherSide) {
+  if (!launcherSide?.available) return null
+  if (!card.current) return { side: launcherSide.side, using: '' }
+  return { side: 'production', using: launcherSide.side === 'staging' ? 'staging' : '' }
+}
+
+/**
  * One card per deployment: the bridge's deployments (this one first), each
  * matched to its Railway instance by id or https origin, then any Railway
  * instance the bridge did not list.

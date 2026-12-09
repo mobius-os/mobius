@@ -1,5 +1,5 @@
-/* Settings › Accounts › Möbius: a developer's switch between the production and staging account service. Renders nothing unless this Möbius has a staging configuration. */
-import { useEffect, useState } from 'react'
+/* Settings › Accounts › Möbius: a developer's switch between the production and staging account service. Renders nothing unless this Möbius has a staging configuration; the page reads the side once and passes it in. */
+import { useState } from 'react'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useSideSwitchWatch } from './useSideSwitchWatch.js'
 
@@ -7,20 +7,11 @@ const LABEL = { production: 'Production', staging: 'Staging' }
 
 const other = side => (side === 'staging' ? 'production' : 'staging')
 
-export default function LauncherSideSection() {
-  const [status, setStatus] = useState(null)
+export default function LauncherSideSection({ status }) {
   const [confirming, setConfirming] = useState(false)
   const [target, setTarget] = useState(null)
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
-
-  useEffect(() => {
-    let live = true
-    api.platform.launcherSide().then(jsonOrThrow)
-      .then(value => { if (live) setStatus(value) })
-      .catch(() => {})
-    return () => { live = false }
-  }, [])
 
   const stuck = useSideSwitchWatch(target)
 

@@ -178,6 +178,15 @@
 .mobius-account__deploy-mark { background: var(--surface-2); padding: 6px; }
 .mobius-account__deploy-mark img { object-fit: contain; }
 .mobius-account__here { color: var(--accent-text, var(--accent)); font-weight: 500; }
+/* Developer instances only: the mobius.you each deployment was created on. Staging
+   matches the shell's STAGING mark; production stays quiet. The border keeps the
+   tag outlined in forced-colors mode, and the word itself carries the meaning. */
+.mobius-account__env { border: 1px solid color-mix(in srgb, var(--muted) 45%, transparent); background: transparent; color: var(--muted); }
+.mobius-account__env--staging {
+  border-color: color-mix(in srgb, var(--warning) 55%, transparent);
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning-text, color-mix(in srgb, var(--warning) 70%, var(--text)));
+}
 .mobius-account__live { display: inline-flex; align-items: center; gap: 6px; }
 .mobius-account__deploy-panel { display: grid; gap: 14px; padding-left: 62px; }
 .mobius-account__deploy-panel > .settings-item-panel__text { margin: 0; }

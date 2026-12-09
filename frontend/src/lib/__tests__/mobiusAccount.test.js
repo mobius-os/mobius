@@ -8,6 +8,7 @@ import {
   dashboardUrl,
   deploymentCanOpen,
   deploymentCanRecover,
+  deploymentEnvironment,
   deploymentIsBuilding,
   deploymentNeedsTracking,
   deploymentPresentation,
@@ -74,6 +75,18 @@ test('this deployment comes first and Railway instances join their bridge card b
   const cards = mergeDeployments([{ ...here, current: false, id: 'x', url: 'https://x.example.com' }, here], [mine, other])
   assert.deepEqual(cards.map(card => card.id), ['local', 'x', 'mob_other1'])
   assert.equal(cards[0].railway.id, mine.id)
+})
+
+test('only a developer Möbius with a staging setup tags where each deployment was created', () => {
+  const other = { ...here, current: false, id: 'x' }
+  assert.equal(deploymentEnvironment(other, null), null)
+  assert.equal(deploymentEnvironment(here, { available: false, side: 'production' }), null)
+  const onStaging = { available: true, side: 'staging' }
+  assert.deepEqual(deploymentEnvironment(other, onStaging), { side: 'staging', using: '' })
+  assert.deepEqual(deploymentEnvironment(here, onStaging), { side: 'production', using: 'staging' })
+  const onProduction = { available: true, side: 'production' }
+  assert.deepEqual(deploymentEnvironment(other, onProduction), { side: 'production', using: '' })
+  assert.deepEqual(deploymentEnvironment(here, onProduction), { side: 'production', using: '' })
 })
 
 test('unknown cost is hidden rather than shown as zero', () => {
