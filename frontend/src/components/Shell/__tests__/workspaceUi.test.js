@@ -1149,7 +1149,7 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   assert.match(drawer, /projectChip \? ' drawer__row--project-owned'/)
   assert.match(
     drawerCss,
-    /\.drawer__row--project-owned\.drawer__row--active::before\s*\{[^}]*background:\s*var\(--drawer-selected\)/,
+    /\n\.drawer__row--project-owned\.drawer__row--active \{[^}]*background:\s*var\(--drawer-selected\);\s*background-clip: padding-box;/,
   )
   assert.match(
     drawerCss,
@@ -1161,13 +1161,20 @@ test('a selected Recent is a bold title on the composer pigment with a one-pixel
   const active = drawerCss.match(/\n\.drawer__item\.drawer__item--active \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(active, /color: var\(--text\);/)
   assert.match(active, /font-weight: 600;/)
-  const surface = drawerCss.match(/\n\.drawer__item\.drawer__item--active,\n\.drawer__row--project-owned\.drawer__row--active \{[^}]*\}/)?.[0] || ''
-  assert.match(surface, /background: transparent;/)
-  // The pigment and its rim are one rounded shape inside the row's padding box.
+  // The pigment is the row's own background (the contrast audit reads it
+  // there), clipped to the padding box so the row gutters stay clear.
+  const fill = active.match(/background: var\(--drawer-selected, (.+)\);\s*background-clip: padding-box;/)?.[1]
+  assert.ok(fill, 'the selected row is visible at a glance')
+  // Its fallback is the composer's own recipe, so the audit measures the
+  // pigment that actually paints.
+  const indexCss = readFileSync(new URL('../../../index.css', import.meta.url), 'utf8')
+  assert.equal(fill, indexCss.match(/--composer-fill: ([^;]+);/)?.[1])
+  // The rim traces the padding box's 10px-by-8px corner, so pigment and rim
+  // are one rounded shape.
   const paint = drawerCss.match(/\.drawer__row--project-owned\.drawer__row--active::before \{([^}]+)\}/)?.[1] || ''
   assert.match(paint, /inset: 0;/)
-  assert.match(paint, /border-radius: inherit;/)
-  assert.match(paint, /background: var\(--drawer-selected\);/, 'the selected row is visible at a glance')
+  assert.match(paint, /border-radius: 10px \/ 8px;/)
+  assert.doesNotMatch(paint, /background/, 'the rim never paints a second fill')
   assert.match(paint, /border: 1px solid var\(--surface-rim\);/)
   assert.match(paint, /border-top-color: var\(--surface-rim-light\);/)
   assert.match(drawerCss, /--drawer-selected: var\(--composer-fill\);/)
@@ -1195,8 +1202,8 @@ test('a selected Recent is a bold title on the composer pigment with a one-pixel
     assert.doesNotMatch(hover, /background:/, selector)
   }
   // It is declared after the pointer hover rule with the same specificity, so
-  // hovering the selected row never swaps its fill for the lighter hover.
-  assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active,') > drawerCss.indexOf('.drawer__item:hover {'))
+  // hovering the selected row never swaps its fill for the hover fill.
+  assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active {') > drawerCss.indexOf('.drawer__item:hover {'))
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
   // Forced colours paint transparent borders: the gutters are hidden on the
   // canvas and the forced ::before rim alone marks the selection.

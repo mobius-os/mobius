@@ -484,22 +484,27 @@
 
 /* The selected row is the open chat's bold title on the composer's frosted
    pigment with a one-pixel raised rim: no accent wash or accent text, but
-   visible at a glance. It stays the same under the pointer, so hover (the
-   lighter --surface) never competes with it. A project-owned chat paints the
-   same surface around both its controls. */
+   visible at a glance. It stays the same under the pointer, so the --surface
+   hover never competes with it. A project-owned chat paints the same surface
+   around both its controls. The fill is the row's own background, clipped to
+   the padding box so the transparent row gutters stay clear. The fallback
+   restates the composer's recipe from index.css so the theme contrast audit,
+   which knows only the palette, measures the title on the real pigment. */
 .drawer__item.drawer__item--active {
   color: var(--text);
   font-weight: 600;
+  background: var(--drawer-selected, color-mix(in srgb, var(--surface-2) 60%, transparent));
+  background-clip: padding-box;
 }
 .drawer__item.drawer__item--active,
 .drawer__row--project-owned.drawer__row--active {
   position: relative;
   isolation: isolate;
-  background: transparent;
 }
 
-/* The padding box excludes the transparent row gutters. Paint the pigment
-   and its one-pixel rim on one rounded shape, without a second contour. */
+/* The one-pixel rim traces the fill's padding-box edge: the 10px corner
+   less the 2px top and bottom gutters is 10px across and 8px down, so the
+   rim and the pigment are one rounded shape without a second contour. */
 .drawer__item.drawer__item--active:not(.drawer__row--project-owned > .drawer__item)::before,
 .drawer__row--project-owned.drawer__row--active::before {
   content: "";
@@ -507,8 +512,7 @@
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  border-radius: inherit;
-  background: var(--drawer-selected);
+  border-radius: 10px / 8px;
   border: 1px solid var(--surface-rim);
   border-top-color: var(--surface-rim-light);
 }
@@ -630,6 +634,8 @@
 
 .drawer__row--project-owned.drawer__row--active {
   color: var(--text);
+  background: var(--drawer-selected);
+  background-clip: padding-box;
 }
 
 .drawer__row--project-owned.drawer__row--active .drawer__item {
