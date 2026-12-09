@@ -1,12 +1,11 @@
 /* A project's own navigation (ProjectNav): the project's sidebar on desktop,
    its drawer on a phone. Rows and labels are the Möbius sidebar's own
-   (Drawer.css); this file lays out the header and the list around them. */
+   (Drawer.css); this file lays out the levels around them. */
 .project-nav {
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 0 8px 8px;
   overflow: hidden;
   border-right: 1px solid var(--border-light);
   background: var(--bg);
@@ -16,6 +15,57 @@
   font-family: var(--font);
   font-weight: 400;
 }
+/* Two levels side by side: the project, and one level in (Files). Stepping
+   in moves the track; there is only ever one navigation. */
+.project-nav__track {
+  flex: 1;
+  min-height: 0;
+  width: 200%;
+  display: flex;
+}
+.project-nav.is-in .project-nav__track { transform: translateX(-50%); }
+.project-nav__level {
+  width: 50%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 8px 8px;
+}
+.project-nav__level--in { padding-top: 10px; }
+.project-nav__top {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+}
+/* Prefixed so these outrank the workspace's `button { font: inherit }`. */
+.project-nav .project-nav__back {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 0 10px 0 6px;
+  border: 0;
+  border-radius: 10px;
+  color: var(--muted);
+  background: transparent;
+  font: 400 14px/20px var(--font);
+  cursor: pointer;
+}
+.project-nav__back span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-nav__back:hover { color: var(--text); background: var(--surface); }
+.project-nav__subtitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  margin: 4px 0 6px;
+  padding: 0 12px;
+}
+.project-nav__subtitle h2 { margin: 0; color: var(--text); font: 600 17px/22px var(--font); }
+.project-nav__sub { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
+
 .project-nav__icon {
   flex: 0 0 auto;
   width: 34px;
@@ -134,14 +184,33 @@
   bottom: 0;
   left: 0;
   width: min(340px, 86%);
-  padding: 0 10px max(16px, env(safe-area-inset-bottom));
   border-right: 0;
   transform: translateX(-102%);
   transition: transform .22s cubic-bezier(0.2, 0, 0, 1);
 }
 .project-nav-overlay.is-open .project-nav--overlay { transform: none; box-shadow: 0 0 40px rgba(0, 0, 0, .3); }
+.project-nav--overlay .project-nav__level { padding: 0 10px max(16px, env(safe-area-inset-bottom)); }
+.project-nav--overlay .project-nav__level--in { padding-top: 4px; }
+.project-nav--overlay .project-nav__top { min-height: 52px; }
+.project-nav--overlay .project-nav__back { min-height: 44px; }
 .project-nav--overlay .project-nav__icon { width: 44px; height: 44px; }
 @media (prefers-reduced-motion: reduce) {
   .project-nav-overlay__scrim,
   .project-nav--overlay { transition: none; }
 }
+
+/* Files, one level in: the project's file tree (ProjectFinder) in the
+   sidebar, its rows sized like the sidebar's own. */
+.project-nav__files { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.project-finder-side { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.project-finder-side .project-finder__explorer-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+.project-finder-side .project-finder__explorer-scroll::-webkit-scrollbar { display: none; }
+.project-finder-side .project-finder__bar { padding: 0 2px 0 4px; border: 0; }
+.project-finder-side .project-tree__row { min-height: 34px; border-radius: 8px; }
+.project-finder-side .project-tree__row--active .project-tree__name { color: var(--accent-text, var(--accent)); }
+.project-finder-side .project-tree__main { padding-left: calc(8px + var(--tree-depth, 0) * 14px); font-size: 14px; }
+.project-finder-side .project-finder__list { padding: 0 0 12px; }
+.project-finder-side .project-finder__resources { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border-light); }
+.project-finder-side .project-inline-create { margin: 0 2px 8px; }
+.project-nav--overlay .project-finder-side .project-tree__row { min-height: 44px; }
+.project-nav:not(.project-nav--overlay) .project-finder-side .project-finder__tool { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }

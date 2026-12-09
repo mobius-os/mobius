@@ -11,16 +11,27 @@ const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const { default: ProjectWorkspace } = await vite.ssrLoadModule(
   '/src/components/Projects/ProjectWorkspace.jsx',
 )
+const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
+const { default: ProjectThemeResource } = await vite.ssrLoadModule('/src/components/Projects/ProjectThemeResource.jsx')
 
 after(() => vite.close())
 
-// A file the shell asks to open (search, a link) shows the Files page.
+// A file the shell asks to open (search, a link) opens as the project's tab.
 const OPEN_FILE = { projectId: 'project-1', path: 'notes.md', key: 1 }
 // The shell asking the project to show its Results page.
 const RESULTS = { requestedTab: { tab: 'results', key: 1 } }
 
 function sidebarOf(markup) {
   return markup.slice(markup.indexOf('class="project-nav"'), markup.indexOf('</nav>'))
+}
+
+// The project's files on their own: the tree and its explorer, which a project
+// draws into its sidebar (a portal that server rendering does not reach).
+function renderFinder(props = {}, status) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  if (status) client.setQueryData(['projects', 'git', 'project-1', 'status'], status)
+  return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(ProjectFinder, { projectId: 'project-1', projectName: 'Research notes', ...props })))
 }
 
 function renderWorkspace(props = {}, status, projectFields = {}) {
@@ -65,7 +76,7 @@ test('the project sidebar lists New chat, Files, Results, the project actions, t
   // Until its first chat opens, the page shows a new Möbius chat's empty state.
   const page = markup.slice(markup.indexOf('</nav>'))
   assert.match(page, /What’s on your mind\?/)
-  assert.doesNotMatch(page, /role="tablist"|aria-label="Folder location"/)
+  assert.doesNotMatch(page, /role="tablist"|project-finder/)
   assert.doesNotMatch(renderWorkspace(), /aria-label="All projects"/)
 })
 
@@ -88,19 +99,29 @@ test('the project shows its chats, results, Files and Results as its own tabs', 
   assert.match(sidebarOf(results), /aria-current="page"[^>]*><span class="drawer__item-icon"[^]*?>Results</)
 })
 
-test('the file explorer owns filtering and creation while the workspace has no redundant action header', () => {
+test('Files steps the sidebar into the project\'s files, and an open file is one of its tabs', () => {
   const markup = renderWorkspace({ entryFile: OPEN_FILE })
-  assert.match(sidebarOf(markup), /aria-current="page"><span class="drawer__item-icon" aria-hidden="true">.*?<\/span><span class="drawer__item-text">Files</)
-  assert.match(markup, /class="project-finder__explorer"/)
-  assert.match(markup, /aria-label="Research notes workspace"/)
-  assert.match(markup, /role="toolbar" aria-label="File actions"/)
-  for (const label of ['New file', 'New folder', 'Upload']) {
-    assert.match(markup, new RegExp(`aria-label="${label}"`))
-  }
-  assert.match(markup, /placeholder="Filter files"/)
+  // One level in: Back to the project and the Files title, where the tree draws.
+  const inside = markup.slice(markup.indexOf('project-nav__level--in'))
+  assert.match(inside, /class="project-nav__back"[^]*?<span>Research notes<\/span>/)
+  assert.match(inside, /<h2>Files<\/h2>[^]*?class="project-nav__files"/)
+  const strip = markup.slice(markup.indexOf('<div class="shell__tabstrip project-tabs__strip"'), markup.indexOf('project-tabs__body'))
+  assert.match(strip, /class="shell__tab shell__tab--active" data-kind="file"[^]*?>notes.md</)
+  // The open file is the Finder's pane; its tree is not on the page.
+  assert.match(markup, /class="project-finder project-finder--in-project"/)
+  assert.doesNotMatch(markup, /class="project-finder__explorer"/)
   assert.doesNotMatch(markup, /project-workspace__header|project-workspace__bar/)
   assert.doesNotMatch(markup, /Actions for Research notes/)
   assert.doesNotMatch(markup, /project-build-button/)
+})
+
+test('the file explorer owns filtering and creation in one row above the tree', () => {
+  const markup = renderFinder()
+  assert.match(markup, /class="project-finder__explorer"/)
+  assert.match(markup, /aria-label="Research notes workspace"/)
+  const bar = markup.slice(markup.indexOf('project-finder__bar'), markup.indexOf('project-finder__list'))
+  assert.match(bar, /placeholder="Filter files"/)
+  assert.match(bar, /aria-label="Add to Files"[^>]*aria-haspopup="menu"/)
 })
 
 
@@ -185,7 +206,6 @@ test('linked app Projects open and explicitly build the real app without a dupli
   assert.match(markup, />Results<\/h2>/)
   assert.match(markup, /Open running Clock/)
   assert.doesNotMatch(markup, /draft preview/)
-  assert.match(renderWorkspace({ linkedApp: { id: 123, name: 'Clock', source_dir: '/data/apps/clock' }, entryFile: OPEN_FILE }), /Möbius theme reference/)
   assert.doesNotMatch(markup, /Editing the app’s linked source|class="project-source-notice"/)
   assert.doesNotMatch(renderWorkspace(), />Build &amp; update app<\/button>/)
 })
@@ -217,7 +237,7 @@ test('unavailable linked apps keep source accessible without falling back to dup
     template: { imported_from: { kind: 'app', id: '12', management: 'linked' } },
   }, entryFile: OPEN_FILE })
   assert.match(markup, /linked app is unavailable/)
-  assert.match(markup, /aria-label="File actions"/)
+  assert.match(markup, /data-kind="file"[^]*?>notes.md</)
   assert.doesNotMatch(markup, />Build &amp; update app<\/button>/)
 })
 
@@ -236,8 +256,9 @@ test('old duplicate preview links lead to the installed app rather than an inert
 
 
 test('theme belongs beside Files, and collaboration and activity remain distinct actions', () => {
+  const files = renderFinder({ resources: React.createElement(ProjectThemeResource, { onOpen() {} }) })
+  assert.ok(files.indexOf('Möbius theme reference') > files.indexOf('class="project-finder__list"'))
   const markup = renderWorkspace({ entryFile: OPEN_FILE })
-  assert.ok(markup.indexOf('Möbius theme reference') > markup.indexOf('aria-label="Folder location"'))
   const sidebar = sidebarOf(markup)
   assert.match(sidebar, /drawer__item-text">Share<\/span>/)
   assert.match(sidebar, /drawer__item-text">Activity<\/span>/)
@@ -255,7 +276,7 @@ test('a live copy shows its sync with the sharer instead of Share', () => {
 
 
 test('source control uses aggregate and per-file line counts, not prose status', () => {
-  const markup = renderWorkspace({ entryFile: OPEN_FILE }, {
+  const markup = renderFinder({}, {
     available: true, branch: 'main', repository_scope: 'project',
     line_stats: { available: true, additions: 12, deletions: 3 },
     changes: [{ path: 'index.jsx', status: 'modified', additions: 12, deletions: 3 }],
@@ -267,7 +288,7 @@ test('source control uses aggregate and per-file line counts, not prose status',
 })
 
 test('a clean working tree shows zero line changes', () => {
-  const markup = renderWorkspace({ entryFile: OPEN_FILE }, { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} })
+  const markup = renderFinder({}, { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} })
   assert.match(markup, /0 additions and 0 deletions/)
   assert.doesNotMatch(markup, /Commit changes/)
 })
@@ -281,7 +302,7 @@ test('app actions live with their icon and output, GitHub and branch live with C
   assert.match(sidebar, /Share/)
   assert.match(sidebar, /Activity/)
   assert.match(renderWorkspace({ linkedApp, ...RESULTS }, status), /project-artifacts__app-icon/)
-  const markup = renderWorkspace({ linkedApp, entryFile: OPEN_FILE }, status)
+  const markup = renderFinder({ onOpenGit() {} }, status)
   const changes = markup.slice(markup.indexOf('project-finder__changes'), markup.indexOf('project-finder__search'))
   assert.match(changes, /main/)
   assert.match(changes, /GitHub/)
@@ -309,7 +330,7 @@ test('main-pane diff failures and binary changes have honest states', async () =
 })
 
 test('a shared repository of new files explains the summary while retaining expanded counts and versioning', () => {
-  const markup = renderWorkspace({ entryFile: OPEN_FILE }, {
+  const markup = renderFinder({}, {
     available: true, repository_scope: 'shared', branch: 'main', truncated: false,
     line_stats: { available: true, additions: 121, deletions: 0 },
     changes: [{ path: 'index.html', status: 'untracked', additions: 121, deletions: 0 }],
@@ -331,7 +352,7 @@ test('tracked changes and project-owned repositories retain their ordinary line 
     { repository_scope: 'project', counts: { untracked: 1 } },
     { repository_scope: 'shared', counts: { untracked: 1 }, truncated: true },
   ]) {
-    const markup = renderWorkspace({ entryFile: OPEN_FILE }, {
+    const markup = renderFinder({}, {
       available: true, changes: [], line_stats: { available: true, additions: 121, deletions: 2 }, ...status,
     })
     const summary = markup.slice(markup.indexOf('project-finder__changes'), markup.indexOf('</summary>', markup.indexOf('project-finder__changes')))

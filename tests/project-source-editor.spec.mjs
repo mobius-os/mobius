@@ -1,4 +1,4 @@
-/** The artifact shortcut edits source directly without silently discarding drafts. */
+/** The artifact shortcut edits source in the file's tab without discarding another file's draft. */
 import { expect, test } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 
@@ -42,8 +42,11 @@ test('artifact source opens in Code, preserves drafts, and supports Save and Can
     await editor.fill('<h1>Draft</h1>')
     await expect(page.getByText('Editing · unsaved changes', { exact: true })).toBeVisible()
 
-    page.once('dialog', dialog => dialog.dismiss())
+    // Another file opens in a tab of its own; the draft waits in its tab.
+    await page.getByRole('tab', { name: /^Results/ }).click()
     await page.getByRole('button', { name: 'Edit source of Second' }).click()
+    await expect(page.getByRole('textbox', { name: 'Edit other.md' })).toHaveValue('# Other')
+    await page.getByRole('tab', { name: /^index\.html •/ }).click()
     await expect(editor).toHaveValue('<h1>Draft</h1>')
     page.once('dialog', dialog => dialog.dismiss())
     await page.getByRole('button', { name: 'Cancel', exact: true }).click()
@@ -53,6 +56,7 @@ test('artifact source opens in Code, preserves drafts, and supports Save and Can
     await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
     await expect(page.locator('.project-finder__surface')).toContainText('<h1>Original</h1>')
 
+    await page.getByRole('tab', { name: /^Results/ }).click()
     await page.getByRole('button', { name: 'Edit source of First' }).click()
     await editor.fill('<h1>Saved</h1>')
     await page.getByRole('button', { name: 'Save', exact: true }).click()
