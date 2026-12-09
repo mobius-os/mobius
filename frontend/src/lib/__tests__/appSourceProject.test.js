@@ -5,6 +5,7 @@ import {
   projectImportSource,
   linkedProjectAppId,
   parseAppSourceProjectId,
+  publishAppSourceChanges,
 } from '../appSourceProject.js'
 
 test('app source workspaces have collision-free shell identities', () => {
@@ -31,4 +32,16 @@ test('only explicitly linked app Projects are associated with an installed app f
   assert.equal(linkedProjectAppId({ template: { imported_from: { kind: 'artifact', id: 123, management: 'linked' } } }), null)
   assert.equal(linkedProjectAppId({ template: { imported_from: { kind: 'app', id: '', management: 'linked' } } }), null)
   assert.equal(linkedProjectAppId({ id: 'plain' }), null)
+})
+
+test('typing that saved itself never publishes the running app; a finished action does', async () => {
+  const calls = []
+  const onSourceChanged = publishAppSourceChanges({
+    publish: async () => calls.push('publish'),
+    holdTyping: () => calls.push('hold'),
+  })
+  await onSourceChanged('index.jsx', { typing: true })
+  assert.deepEqual(calls, ['hold'])
+  await onSourceChanged('upload.png')
+  assert.deepEqual(calls, ['hold', 'publish'])
 })

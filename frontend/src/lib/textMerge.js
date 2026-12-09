@@ -7,11 +7,10 @@
 //
 // Lines are compared with their line ending, so joining the pieces always
 // reproduces the exact text. Where both sides changed the same lines, the
-// newest typing (`mine`) wins. The editor's save names the revision its typing
-// started from, and the server checks the combination against the edits it
-// took in, in the same request, and a clash tells only the person whose lines
-// were replaced. Nothing is ever
-// held back for a choice.
+// newest typing (`mine`) wins, and the editor's save names the revision its
+// typing started from so the server records the clash and tells only the
+// person whose lines were replaced (projectTextSave.js). A source whose server
+// cannot record clashes asks for a choice instead.
 
 /** Lines of `text`, each keeping its trailing "\n" (the last may lack one). */
 export function splitLines(text) {
