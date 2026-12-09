@@ -201,6 +201,11 @@ def reply_fork(
   ended_at = run.ended_at.replace(tzinfo=None) if run.ended_at.tzinfo else run.ended_at
   try:
     if run.provider == "claude":
+      from app.claude_sdk_runner import wait_for_session_release_blocking
+
+      # A reply that just finished may still be closing its process, which
+      # writes the reply's last entries to this transcript on exit.
+      wait_for_session_release_blocking(run.provider_session_id)
       at = claude_fork_point(
         _top_level_provider_dir("claude", data_dir), top_level_chat_cwd(data_dir),
         run.provider_session_id, started_at, ended_at,
