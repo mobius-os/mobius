@@ -277,6 +277,12 @@ test('an Edit source request is handled once, and the theme view gives way to a 
   const request = finder.slice(finder.indexOf('const requestedPath ='), finder.indexOf('}, [requestedFile, source.id])'))
   assert.match(request, /if \(!requestedPath\) return[^]*?onRequestedFileHandled\?\.\(\)[^]*?openFileAt\(requestedPath\)/)
   assert.match(workspace, /onRequestedFileHandled=\{\(\) => setRequestedFile\(null\)\}/)
+  // A file stops counting as loaded once another tab is in front, so Edit
+  // source on it again loads it into the editor; a restored draft, already
+  // edited, leaves no pending edit for a later plain load.
+  const load = finder.slice(finder.indexOf('if (!selected) {\n      setFileKind'), finder.indexOf('const controller = new AbortController()'))
+  assert.match(load, /if \(!selected\) \{[^]*?loadedFileRef\.current = null[^]*?return undefined/)
+  assert.match(load, /if \(draft\) \{[^]*?pendingEditRef\.current = null[^]*?return undefined/)
   // The theme reference covers the tab body, so showing any tab closes it, and
   // on a phone it opens from the drawer with the drawer closed.
   const openTab = workspace.slice(workspace.indexOf('function openTab('), workspace.indexOf('function closeTab('))
