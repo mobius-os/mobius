@@ -5737,7 +5737,7 @@ class ChatWriterActor:
       return None
     source = NoteRecoverySource(
       messages=copy.deepcopy(transcript_rows.read_all(db, chat)), note=note,
-      generation=cmd.generation,
+      generation=cmd.generation, chat_id=chat.id,
       provider=chat.provider or "claude", session_id=chat.session_id,
       agent_settings=copy.deepcopy(chat.agent_settings_json or {}),
     )

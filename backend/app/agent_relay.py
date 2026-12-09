@@ -27,7 +27,7 @@ from fastapi import HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app import models, settled
+from app import models, project_guest_chats, settled
 from app.database import SessionLocal
 from app.federation_transport import FederationTransportError, federation_request
 from app.timeutil import now_naive_utc
@@ -255,6 +255,15 @@ NOT_CONNECTED = (
 
 class RelayNotConnected(Exception):
   """A guest who must pay with their own subscription has no relay here."""
+
+
+def pays_own_way(chat_id: str) -> bool:
+  """Whether this chat's runs are carried by its author's own subscription:
+  the chat of a guest who joined by @handle. This Möbius's own sign-in then
+  plays no part in them; the guest's Möbius checks its own login."""
+  with SessionLocal() as db:
+    member = project_guest_chats.member_of(db, chat_id)
+    return member is not None and bool(member.handle)
 
 
 def guest_relay(member: models.ProjectMember) -> tuple[str, str] | None:

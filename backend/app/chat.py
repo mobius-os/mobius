@@ -29,6 +29,7 @@ from starlette.concurrency import run_in_threadpool
 from app import transcript_rows
 from app import (
   activity,
+  agent_relay,
   auth,
   browser_processes,
   browser_profiles,
@@ -7119,7 +7120,12 @@ async def _run_chat_impl_with_db(
   # For the mobius provider this probes the local broker over a Unix socket,
   # so run it off the event loop — a slow or hung broker must not stall this
   # single-worker ASGI loop and the other turns and SSE streams sharing it.
-  auth_error = await run_in_threadpool(provider.check_auth, settings.data_dir)
+  # A guest who joined by @handle pays with their own subscription, so this
+  # Möbius need not be signed in to the provider they chose (agent_relay).
+  if await run_in_threadpool(agent_relay.pays_own_way, chat_id):
+    auth_error = None
+  else:
+    auth_error = await run_in_threadpool(provider.check_auth, settings.data_dir)
   if _run_generation_superseded(chat_id, run_gen):
     _log_superseded_run(chat_id, "provider-check-auth")
     return chat_queue.TerminalDisposition.STALE_NO_ACTION

@@ -500,6 +500,30 @@ export function routeRemoteProject(projectId, inviteId) {
   return () => { if (remoteProjects.get(id) === invite) remoteProjects.delete(id) }
 }
 
+// The project's invitation while it is routed here, or null.
+export function remoteProjectInvite(projectId) {
+  return remoteProjects.get(String(projectId)) || null
+}
+
+// Where this document's API calls go. Normally this Möbius's own `/api`. An
+// embedded chat from a remote project instead uses the root its opener got
+// from routes/remote_project_chats, which passes the calls to the host. A
+// document has one root: it holds one chat.
+const REMOTE_CHAT_ROOT = /^\/api\/remote-project-chats\/[^/?#]+\/[^/?#]+$/
+let apiRootPath = '/api'
+
+export function setRemoteChatApiRoot(root) {
+  if (typeof root !== 'string' || !REMOTE_CHAT_ROOT.test(root)) throw new Error('Not a remote chat root')
+  apiRootPath = root
+}
+
+// The URL for an absolute `/api/...` path in this document.
+export function apiUrl(path) {
+  const local = BASE && path.startsWith(`${BASE}/`) ? path.slice(BASE.length) : path
+  if (!/^\/api(?=[/?#]|$)/.test(local)) throw new Error(`Not an API path: ${path}`)
+  return `${BASE}${apiRootPath}${local.slice(4)}`
+}
+
 export function remoteProjectPath(path) {
   const match = /^\/projects\/([^/?#]+)(.*)$/.exec(path)
   const invite = match && remoteProjects.get(decodeURIComponent(match[1]))
@@ -594,7 +618,7 @@ export async function apiFetch(requestPath, options = {}) {
 
   let res
   try {
-    res = await fetch(`${BASE}/api${path}`, { ...fetchOptions, headers, signal })
+    res = await fetch(apiUrl(`/api${path}`), { ...fetchOptions, headers, signal })
     // HTTP status is application evidence, not transport evidence. Even a 401
     // or 500 proves that this live server answered and must repair a stale
     // Offline/Checking verdict before the caller handles the status itself.
@@ -1418,8 +1442,9 @@ export const api = {
     ),
     // A member's own assistant chats (routes/project_guest_chats).
     guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
-    startGuestChat: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+    startGuestChat: (projectId, choice) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
       method: 'POST',
+      ...(choice ? { body: JSON.stringify(choice) } : {}),
     }),
     updateGuestChat: (projectId, chatId, patch) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,

@@ -138,6 +138,7 @@ from app.routes import (
   live_copy_source_router,
   project_member_access_router,
   remote_projects_router,
+  remote_project_chats_router,
   project_change_stream_router,
   project_guest_chats_router,
   live_copies_router,
@@ -1198,6 +1199,7 @@ app.include_router(project_agent_relay_router)
 app.include_router(live_copy_source_router)
 app.include_router(project_member_access_router)
 app.include_router(remote_projects_router)
+app.include_router(remote_project_chats_router)
 app.include_router(project_change_stream_router)
 app.include_router(project_guest_chats_router)
 app.include_router(live_copies_router)

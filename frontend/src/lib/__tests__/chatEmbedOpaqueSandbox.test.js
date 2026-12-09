@@ -46,7 +46,7 @@ test('embed route bypasses IndexedDB-backed query persistence in opaque app fram
 })
 
 test('runtime INIT carries a one-use bootstrap rather than an owner or app token', () => {
-  assert.match(runtimeSource, /bootstrapCapability: capability/)
+  assert.match(runtimeSource, /bootstrapCapability: grant\.capability/)
   assert.match(runtimeSource, /authorizationId/)
   assert.match(runtimeSource, /targetFrame\.contentWindow\.postMessage\(msg, '\*'\)/)
   assert.match(runtimeSource, /e\.source !== iframe\.contentWindow/)
