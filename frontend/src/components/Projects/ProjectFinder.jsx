@@ -99,7 +99,10 @@ export default function ProjectFinder({
   overview,
   resources,
   fileSource,
+  // A one-shot request to open a file in the editor; the Finder reports it
+  // handled so a later remount does not replay it.
   requestedFile,
+  onRequestedFileHandled,
   entryFile,
   onEntryFileHandled,
   onOpenGit,
@@ -337,6 +340,7 @@ export default function ProjectFinder({
     if (!requestedPath) return
     pendingEditRef.current = requestedPath
     setViewSelection({ sourceId: source.id, path: requestedPath, mode: 'code' })
+    onRequestedFileHandled?.()
     if (selected === requestedPath && loadedFileRef.current === requestedPath) {
       if (!readOnly && fileKind === 'text' && !windowed) setEditing(true)
       pendingEditRef.current = null
