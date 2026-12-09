@@ -454,6 +454,41 @@ def test_inviting_an_expired_person_again_sends_a_fresh_invitation(
   assert [item["expired"] for item in github.invitations[key]] == [False]
 
 
+def test_sent_invites_distinguish_github_evidence_from_missing_status(
+  client, auth, github, snapshot, pocket_list,
+):
+  _share(client, auth, pocket_list.id)
+  path = f"/api/private-shares/{pocket_list.id}/people"
+  key = "sharer/mobius-pocket-list"
+  assert client.post(path, headers=auth, json={"login": "friend"}).status_code == 200
+  assert client.post(path, headers=auth, json={"login": "pal"}).status_code == 200
+
+  def get_share():
+    response = client.get("/api/private-shares", headers=auth)
+    assert response.status_code == 200, response.text
+    return response.json()["shares"][0]
+
+  def sent(share):
+    return {entry["login"]: entry["status"] for entry in share["sent_invites"]}
+
+  assert sent(get_share()) == {"Friend": "invited", "pal": "invited"}
+  friend, pal = github.invitations[key]
+  pal["expired"] = True
+  github.invitations[key] = [pal]
+  github.collaborators[key] = [friend["invitee"], {"login": "manual-collaborator"}]
+  assert sent(get_share()) == {"Friend": "joined", "pal": "expired"}
+
+  github.invitations[key] = []
+  share = get_share()
+  assert sent(share) == {"Friend": "joined", "pal": "closed"}
+  assert {entry["login"] for entry in share["people"]} == {"Friend", "manual-collaborator"}
+
+  del github.repos[key]
+  share = get_share()
+  assert share["people_available"] is False
+  assert sent(share) == {"Friend": "unknown", "pal": "unknown"}
+
+
 def test_removing_a_person_cancels_their_invitation_and_access(
   client, auth, github, snapshot, pocket_list,
 ):
