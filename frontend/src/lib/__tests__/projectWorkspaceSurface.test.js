@@ -27,9 +27,10 @@ function sidebarOf(markup) {
 
 // The project's files on their own: the tree and its explorer, which a project
 // draws into its sidebar (a portal that server rendering does not reach).
-function renderFinder(props = {}, status) {
+function renderFinder(props = {}, status, rootEntries) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   if (status) client.setQueryData(['projects', 'git', 'project-1', 'status'], status)
+  if (rootEntries) client.setQueryData(['projects', 'files', 'project-1', ''], { entries: rootEntries })
   return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
     React.createElement(ProjectFinder, { projectId: 'project-1', projectName: 'Research notes', ...props })))
 }
@@ -255,6 +256,36 @@ test('old duplicate preview links lead to the installed app rather than an inert
 })
 
 
+test('the file tree is a list of buttons whose folder button says whether it is open', () => {
+  const markup = renderFinder({}, null, [
+    { name: 'drafts', path: 'drafts', type: 'directory' },
+    { name: 'notes.md', path: 'notes.md', type: 'file', size: 12 },
+  ])
+  assert.match(markup, /class="project-tree" role="group" aria-label="Project files"/)
+  // No ARIA tree it would not behave like: no arrow keys, no nested groups.
+  assert.doesNotMatch(markup, /role="tree"|role="treeitem"|aria-selected/)
+  assert.match(markup, /<button type="button" class="project-tree__main"[^>]*title="drafts"[^>]*aria-expanded="false"/)
+  assert.doesNotMatch(markup, /title="notes.md"[^>]*aria-expanded/)
+})
+
+test('an Edit source request is handled once, and the theme view gives way to a tab', async () => {
+  const { readFileSync } = await import('node:fs')
+  const finder = readFileSync(new URL('../../components/Projects/ProjectFinder.jsx', import.meta.url), 'utf8')
+  const workspace = readFileSync(new URL('../../components/Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
+  // A remounted Finder must not replay a request: reopening a file tab the
+  // person closed is the failure this guards.
+  const request = finder.slice(finder.indexOf('const requestedPath ='), finder.indexOf('}, [requestedFile, source.id])'))
+  assert.match(request, /if \(!requestedPath\) return[^]*?onRequestedFileHandled\?\.\(\)[^]*?openFileAt\(requestedPath\)/)
+  assert.match(workspace, /onRequestedFileHandled=\{\(\) => setRequestedFile\(null\)\}/)
+  // The theme reference covers the tab body, so showing any tab closes it, and
+  // on a phone it opens from the drawer with the drawer closed.
+  const openTab = workspace.slice(workspace.indexOf('function openTab('), workspace.indexOf('function closeTab('))
+  assert.match(openTab, /if \(themeOpen\) themeHistory\.close\(\)/)
+  assert.match(openTab, /useEffect\(\(\) => \{\n\s*if \(themeOpen\) themeHistory\.close\(\)[^]*?\}, \[activeTab\]\)/)
+  assert.match(workspace, /onActivate=\{\(\) => openTab\(id\)\}/)
+  assert.match(workspace, /ProjectThemeResource onOpen=\{\(\) => \{ setDrawerOpen\(false\);/)
+})
+
 test('theme belongs beside Files, and collaboration and activity remain distinct actions', () => {
   const files = renderFinder({ resources: React.createElement(ProjectThemeResource, { onOpen() {} }) })
   assert.ok(files.indexOf('Möbius theme reference') > files.indexOf('class="project-finder__list"'))
@@ -398,6 +429,34 @@ test('the Changes list gives each file its letter and Discard, and Discard all p
     files: async () => new Response('{"entries":[]}'), gitStatus: async () => new Response('{}'), gitDiff: async () => new Response('{}'), readFile: async () => new Response('{}'),
   } }, status)
   assert.doesNotMatch(readOnly, /Discard/)
+  // A project inside a shared repository has no Discard: it always refuses
+  // until the project starts its own versioning.
+  const shared = renderFinder({}, { ...status, repository_scope: 'shared' })
+  assert.match(shared, /git-badge--modified" title="Modified">M</)
+  assert.doesNotMatch(shared, /Discard/)
+})
+
+test('Discard sends the rows the owner was shown, never a request for every change', async () => {
+  const { readFileSync } = await import('node:fs')
+  const finder = readFileSync(new URL('../../components/Projects/ProjectFinder.jsx', import.meta.url), 'utf8')
+  const client = readFileSync(new URL('../../api/client.js', import.meta.url), 'utf8')
+  assert.match(finder, /onClick=\{\(\) => discardChanges\(gitChanges\.map\(change => change\.path\)\)\}>Discard all changes/)
+  assert.doesNotMatch(finder, /discardChanges\(null\)/)
+  assert.doesNotMatch(client, /discardChanges: \(projectId, paths = null\)/)
+  // A discard that landed but left Git's index staged says so, and a failed
+  // one still refreshes the list, since files may have changed.
+  const discard = finder.slice(finder.indexOf('const discardChanges ='), finder.indexOf('async function saveFile('))
+  assert.match(discard, /if \(result\?\.staging_error\) setDiscardError\(result\.staging_error\)/)
+  assert.match(discard, /catch \(cause\) \{[^]*?await refetchWorkspace\(\)\.catch/)
+})
+
+test('side-by-side diff lines wrap instead of being cut off', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync(new URL('../../components/Projects/Projects.css', import.meta.url), 'utf8')
+  const text = css.match(/\.project-split-diff__text \{([^}]*)\}/)[1]
+  assert.match(text, /white-space: pre-wrap/)
+  assert.match(text, /overflow-wrap: anywhere/)
+  assert.doesNotMatch(text, /text-overflow|overflow: hidden|white-space: pre;/)
 })
 
 test('saved changes read side by side, the last commit beside the file now', async () => {

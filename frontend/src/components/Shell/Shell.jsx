@@ -1803,13 +1803,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     setProjectTabRequest({ projectId: String(project.id), tab: `chat:${chatId}`, key: Date.now() })
   }
 
-  // A project's Back returns to the Projects list with navigation visible:
-  // the list is where the sidebar lives, so a collapsed one reopens.
+  // A project's Back returns to the Projects list. The Möbius sidebar comes
+  // back as the owner last left it: its open state is a saved preference, so
+  // leaving a project never rewrites it.
   function backToProjects() {
-    if (persistentDrawer && !desktopSidebarOpen) {
-      primeDesktopSidebarContentRect(true)
-      setDesktopSidebarOpen(true)
-    }
     navTo('projects')
   }
 
@@ -4973,14 +4970,19 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       chatsQuery.isFetchedAfterMount, requestEmptySingleNewChat, workspaceStateRef])
 
   // A project's chat tab hosts the same chat view a shell pane would, wired to
-  // the same shell services. The project keeps the tab mounted while hidden,
-  // so `active` pauses its runtime instead of unmounting it.
+  // the same shell services (keep its props in step with the pane's
+  // PaneChatView below). The project keeps the tab mounted while hidden, so
+  // `active` pauses its runtime instead of unmounting it.
   function renderProjectChat(chatId, { active, paneId }) {
+    // As in a pane: a settings overlay or a modal drawer owns focus, so the
+    // composer request waits until the chat is interactive again.
+    const interactive = active && !settingsOverlay && !modalDrawerOpen
     return (
       <div className="shell__project-chat" data-chat-id={chatId} data-chat-surface={active ? 'painted' : undefined}>
         <PaneChatView
           chatId={chatId}
           paneId={paneId}
+          onNewChatCommand={handleNewChatCommand}
           onBranchChat={handleBranchChat}
           artifactsAppId={artifactsAppId}
           runtimeActive={active}
@@ -4988,8 +4990,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           focusedPresentation={false}
           paneContentHeight={null}
           externalRunSignal={chatRunSignalFor(chatId)}
-          composerRequest={active ? composerRequest : null}
-          onComposerRequestHandled={active ? handleComposerRequestHandled : null}
+          composerRequest={interactive ? composerRequest : null}
+          onComposerRequestHandled={interactive ? handleComposerRequestHandled : null}
           onSystemEvent={handleSystemEvent}
           markStreamingStart={markStreamingStart}
           markStreamingEnd={markStreamingEnd}

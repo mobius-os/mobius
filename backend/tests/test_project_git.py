@@ -697,16 +697,23 @@ def test_discard_all_takes_every_kind_of_change_back_and_leaves_the_rest(client,
   (root / "new.txt").write_text("brand new\n")
   (root / "staged.txt").write_text("staged\n")
   _git(root, "add", "staged.txt", "edit.txt")
+  listed = [row["path"] for row in client.get(
+    f"/api/projects/{project['id']}/git/status", headers=auth,
+  ).json()["changes"]]
+  # Created after the owner's list was read: Discard all never touches it.
+  (root / "unseen.txt").write_text("an agent's work\n")
 
   response = client.post(
-    f"/api/projects/{project['id']}/git/discard", headers=auth, json={"paths": None},
+    f"/api/projects/{project['id']}/git/discard", headers=auth, json={"paths": listed},
   )
 
   assert response.status_code == 200, response.text
   body = response.json()
   assert body["changed"] == 5
-  assert body["changes"] == []
-  assert _git(root, "status", "--porcelain") == ""
+  assert body["staging_error"] is None
+  assert [row["path"] for row in body["changes"]] == ["unseen.txt"]
+  assert (root / "unseen.txt").read_text() == "an agent's work\n"
+  assert _git(root, "status", "--porcelain") == "?? unseen.txt"
   assert (root / "edit.txt").read_text() == "edit\n"
   assert (root / "gone.txt").read_text() == "gone\n"
   assert (root / "run.sh").stat().st_mode & 0o111
@@ -724,6 +731,52 @@ def test_discard_all_takes_every_kind_of_change_back_and_leaves_the_rest(client,
   )}) == 1
 
 
+def test_discard_needs_the_listed_paths(client, auth, db):
+  project, root = _committed_project(client, auth, db, {"a.txt": "a\n"})
+  (root / "a.txt").write_text("changed\n")
+  discard = f"/api/projects/{project['id']}/git/discard"
+  for body in ({}, {"paths": None}, {"paths": []}):
+    assert client.post(discard, headers=auth, json=body).status_code == 422
+  assert (root / "a.txt").read_text() == "changed\n"
+
+
+def test_a_landed_discard_is_published_and_reported_when_git_keeps_it_staged(
+  client, auth, db, monkeypatch,
+):
+  from app.routes import projects as project_routes
+
+  project, root = _committed_project(client, auth, db, {"a.txt": "a\n"})
+  (root / "a.txt").write_text("staged edit\n")
+  _git(root, "add", "a.txt")
+  published = []
+  monkeypatch.setattr(project_routes, "_publish_project_change", lambda _id, row: published.append(row.path))
+  # Another Git process (an agent's add or commit) holding the index.
+  (root / ".git" / "index.lock").write_text("")
+  try:
+    response = client.post(
+      f"/api/projects/{project['id']}/git/discard", headers=auth, json={"paths": ["a.txt"]},
+    )
+  finally:
+    (root / ".git" / "index.lock").unlink()
+
+  assert response.status_code == 200, response.text
+  body = response.json()
+  assert body["changed"] == 1
+  assert body["staging_error"].startswith("Changes discarded, but Git's staging area could not be updated")
+  assert (root / "a.txt").read_text() == "a\n"
+  assert published == ["a.txt"]
+  assert _git(root, "status", "--porcelain") == "MM a.txt"  # the edit stays staged
+
+  # Discarding again, with the index free, only unstages it.
+  again = client.post(
+    f"/api/projects/{project['id']}/git/discard", headers=auth, json={"paths": ["a.txt"]},
+  )
+  assert again.status_code == 200, again.text
+  assert again.json()["staging_error"] is None
+  assert _git(root, "status", "--porcelain") == ""
+  assert (root / "a.txt").read_text() == "a\n"
+
+
 def test_discard_refuses_without_a_commit_a_conflict_or_the_owner(client, auth, db):
   from urllib.parse import urlsplit
 
@@ -735,7 +788,7 @@ def test_discard_refuses_without_a_commit_a_conflict_or_the_owner(client, auth, 
   discard = f"/api/projects/{project['id']}/git/discard"
   _write_file(client, auth, project["id"], "a.txt", "a\n")
   _git(root, "init", "-b", "main")
-  no_commit = client.post(discard, headers=auth, json={"paths": None})
+  no_commit = client.post(discard, headers=auth, json={"paths": ["a.txt"]})
   assert no_commit.status_code == 409
   assert "Commit something first" in no_commit.json()["detail"]
   assert (root / "a.txt").read_text() == "a\n"
@@ -766,6 +819,6 @@ def test_discard_refuses_without_a_commit_a_conflict_or_the_owner(client, auth, 
     "invite": urlsplit(invite.json()["join_url"]).fragment, "display_name": "Mo",
   })
   member = {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
-  refused = client.post(discard, headers=member, json={"paths": None})
+  refused = client.post(discard, headers=member, json={"paths": ["a.txt"]})
   assert refused.status_code in (401, 403)
   assert (root / "a.txt").read_text() == "changed\n"
