@@ -739,16 +739,13 @@ class RuntimeSupervisors:
     # period.
     from app.project_versions import supervise as supervise_project_versions
     self._spawn("project-versions", supervise_project_versions())
-    # Live copies of projects shared with this owner sync from boot on. The
-    # test runtime drives passes directly instead of reaching peers.
+    # The test runtime drives these directly instead of reaching peers.
     if os.environ.get("MOBIUS_TEST_RUNTIME") != "1":
-      from app.live_copy_sync import supervise as supervise_live_copies
-      self._spawn("live-copy-sync", supervise_live_copies())
       # Projects opened from another Möbius keep their access fresh.
       from app.remote_project_access import supervise as supervise_remote_access
       self._spawn("remote-project-access", supervise_remote_access())
       # The owner's direct writes to a shared project's folder (a terminal,
-      # an editor, a script) are recorded, kept and reach its copies at once.
+      # an editor, a script) are recorded, kept and reach its members at once.
       from app.project_direct_edits import supervise_shared_projects
       self._spawn("shared-project-direct-edits", supervise_shared_projects())
     self._spawn("repair-checkout-gc", self._repair_checkout_gc_loop())

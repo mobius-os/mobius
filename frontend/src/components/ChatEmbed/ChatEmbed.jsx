@@ -33,8 +33,10 @@ export default function ChatEmbed() {
   const [picker, setPicker] = useState(true)
   const [quickActions, setQuickActions] = useState(null)
   const [guidance, setGuidance] = useState(null)
-  // A reader (someone else's shared project chat) may not send.
-  const [readOnly, setReadOnly] = useState(false)
+  // What the server-verified session may do: a reader (someone else's shared
+  // project chat) may not send; a project member's own chat they pay for may
+  // also be condensed and moved to another provider (chat:lifecycle).
+  const [operations, setOperations] = useState([])
   const authorizedRef = useRef(false)
   const parentRef = useRef(typeof window !== 'undefined' ? window.parent : null)
   const instanceIdRef = useRef(null)
@@ -173,7 +175,7 @@ export default function ChatEmbed() {
         }
 
         setEphemeralAuthSession(session.token, msg.instanceId)
-        setReadOnly(!(session.operations || []).includes('chat:send'))
+        setOperations(Array.isArray(session.operations) ? session.operations : [])
         chatIdRef.current = session.chat_id
         setChatId(session.chat_id)
         setPicker(typeof msg.picker === 'boolean' ? msg.picker : true)
@@ -287,7 +289,8 @@ export default function ChatEmbed() {
           key={chatId}
           chatId={chatId}
           embedded
-          readOnly={readOnly}
+          readOnly={!operations.includes('chat:send')}
+          embedOperations={operations}
           showPicker={picker}
           guidance={guidance}
           quickActions={quickActions}

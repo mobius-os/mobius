@@ -3,14 +3,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import { api, apiFetch, BASE, getToken, jsonOrThrow, remoteProjectInvite, remoteProjectPath } from '../../api/client.js'
+import { guestChatByline, guestChatsKey, guestChatsQuery, startGuestChat } from '../../lib/projectGuestChats.js'
 import { makeChat } from '../../runtime/chat.js'
 
-// A project member's own assistant chats, and those others shared, on the
-// shared project page. A chat opens in the ordinary embedded chat; its grant
-// comes from the project (routes/project_guest_chats) instead of an app.
-// In a remote project the grant comes through this Möbius like every other
-// project call, and the frame sends its chat calls to the host through
-// routes/remote_project_chats.
+// A project member's own assistant chats, and those others shared. A chat
+// opens in the ordinary embedded chat; its grant comes from the project
+// (routes/project_guest_chats) instead of an app. In a remote project the
+// grant comes through this Möbius like every other project call, and the
+// frame sends its chat calls to the host through routes/remote_project_chats.
 
 function initials(name) {
   return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
@@ -36,24 +36,8 @@ function embedUrlsFor(projectId) {
   }
 }
 
-// In a remote project the member's runs are paid for by this Möbius's own
-// subscription, so a new chat starts on this Möbius's model choice.
-async function ownChoice(projectId) {
-  if (!remoteProjectInvite(projectId)) return undefined
-  const prefs = await jsonOrThrow(await api.owner.modelPrefs.get(), 'New chat failed:')
-  const selected = prefs?.selected_agent
-  return selected?.provider && selected?.model ? { provider: selected.provider, model: selected.model } : undefined
-}
-
-function guestChatsKey(projectId) {
-  return ['projects', 'guest-chats', projectId]
-}
-
 function useGuestChats(projectId) {
-  return useQuery({
-    queryKey: guestChatsKey(projectId),
-    queryFn: async () => jsonOrThrow(await api.projects.guestChats(projectId), 'Chats failed:'),
-  })
+  return useQuery(guestChatsQuery(projectId))
 }
 
 export function GuestChatList({ projectId, canStart, onOpen, onError }) {
@@ -64,7 +48,7 @@ export function GuestChatList({ projectId, canStart, onOpen, onError }) {
   async function start() {
     setStarting(true)
     try {
-      const chat = await jsonOrThrow(await api.projects.startGuestChat(projectId, await ownChoice(projectId)), 'New chat failed:')
+      const chat = await startGuestChat(projectId)
       await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
       onOpen(chat)
     } catch (cause) {
@@ -87,14 +71,17 @@ export function GuestChatList({ projectId, canStart, onOpen, onError }) {
           <button type="button" key={chat.id} onClick={() => onOpen(chat)}>
             <span>{initials(chat.author)}</span>
             <strong>{chat.title}</strong>
-            <small>{chat.mine ? (chat.shared ? 'You · shared with the project' : 'You · only you see it') : `${chat.author} · shared with the project`}</small>
+            <small>{guestChatByline(chat)}</small>
           </button>
         ))}</div>}
     </section>
   )
 }
 
-export function GuestChatPane({ projectId, chat, canWrite, onBack, onError }) {
+// One chat in the embedded chat frame, under a bar with its title, Back, and
+// its author's Share and Delete. `onDeleted` (default `onBack`) runs once
+// the chat is gone.
+export function GuestChatPane({ projectId, chat, canWrite, onBack, onDeleted = onBack, onError }) {
   const queryClient = useQueryClient()
   const mountRef = useRef(null)
   const onErrorRef = useRef(onError)
@@ -144,7 +131,7 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack, onError }) {
       const response = await api.projects.deleteGuestChat(projectId, chat.id)
       if (!response.ok) throw new Error('Could not delete the chat.')
       await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-      onBack()
+      onDeleted()
     } catch (cause) {
       onError(cause?.message || 'Could not delete the chat.')
     }

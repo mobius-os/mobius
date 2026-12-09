@@ -487,22 +487,24 @@ function jsonContentType(body) {
   return body instanceof FormData ? {} : { 'Content-Type': 'application/json' }
 }
 
-// Projects that live on another Möbius, opened from this one: their project
-// calls go to this Möbius's forwarding route (backend routes/remote_projects),
-// which reaches the host with the member's own token. Registered only while
-// the project is on screen.
-const remoteProjects = new Map()
+// A project that lives on another Möbius, opened from this one, is known
+// here as `remote-<invitation id>`: its own id on its host could equal a
+// project's here. Its project calls go to this Möbius's forwarding route
+// (backend routes/remote_projects), which reaches the host with the member's
+// own token.
+const REMOTE_PROJECT_PREFIX = 'remote-'
 
-export function routeRemoteProject(projectId, inviteId) {
-  const id = String(projectId)
-  const invite = String(inviteId)
-  remoteProjects.set(id, invite)
-  return () => { if (remoteProjects.get(id) === invite) remoteProjects.delete(id) }
+export function remoteProjectId(inviteId) {
+  return `${REMOTE_PROJECT_PREFIX}${String(inviteId)}`
 }
 
-// The project's invitation while it is routed here, or null.
+// The accepted invitation a remote project's id here names, or null for a
+// project of this Möbius.
 export function remoteProjectInvite(projectId) {
-  return remoteProjects.get(String(projectId)) || null
+  const value = String(projectId ?? '')
+  return value.startsWith(REMOTE_PROJECT_PREFIX) && value.length > REMOTE_PROJECT_PREFIX.length
+    ? value.slice(REMOTE_PROJECT_PREFIX.length)
+    : null
 }
 
 // Where this document's API calls go. Normally this Möbius's own `/api`. An
@@ -526,7 +528,7 @@ export function apiUrl(path) {
 
 export function remoteProjectPath(path) {
   const match = /^\/projects\/([^/?#]+)(.*)$/.exec(path)
-  const invite = match && remoteProjects.get(decodeURIComponent(match[1]))
+  const invite = match && remoteProjectInvite(decodeURIComponent(match[1]))
   return invite ? `/remote-projects/${encodeURIComponent(invite)}${match[2]}` : path
 }
 
@@ -1479,11 +1481,6 @@ export const api = {
     ),
     openReceivedProject: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}/open`, { method: 'POST' },
-    ),
-    // A live copy of a project shared with this Möbius by @handle.
-    liveCopy: (projectId) => apiFetch(`/live-copies/${encodeURIComponent(projectId)}`),
-    syncLiveCopy: (projectId) => apiFetch(
-      `/live-copies/${encodeURIComponent(projectId)}/sync`, { method: 'POST' },
     ),
     // Notes about this person's edits that a newer clashing edit replaced.
     clashes: (projectId, { signal } = {}) => apiFetch(

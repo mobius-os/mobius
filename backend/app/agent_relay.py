@@ -262,8 +262,16 @@ def pays_own_way(chat_id: str) -> bool:
   the chat of a guest who joined by @handle. This Möbius's own sign-in then
   plays no part in them; the guest's Möbius checks its own login."""
   with SessionLocal() as db:
-    member = project_guest_chats.member_of(db, chat_id)
-    return member is not None and bool(member.handle)
+    return project_guest_chats.pays_own_way(db, chat_id)
+
+
+def sign_in_error(provider, data_dir: str, chat_id: str) -> str | None:
+  """Why this Möbius cannot run ``provider`` for this chat, or None. A chat
+  that pays its own way is never held to this Möbius's sign-in: its author's
+  Möbius checks its own login when the run reaches it."""
+  if pays_own_way(chat_id):
+    return None
+  return provider.check_auth(data_dir)
 
 
 def guest_relay(member: models.ProjectMember) -> tuple[str, str] | None:
