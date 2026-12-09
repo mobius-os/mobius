@@ -76,6 +76,7 @@ test('Show all reveals a named list even when the icons already fit', () => {
     const row = container.querySelector('ul')
     const toggle = () => container.querySelector('[aria-expanded]')
     assert.match(toggle().textContent, /Show all/)
+    assert.equal(toggle().getAttribute('aria-label'), 'Show all artifacts')
     assert.equal(toggle().getAttribute('aria-controls'), row.id)
     const artwork = [...row.querySelectorAll('.icon-strip__icon')].map(icon => icon.outerHTML)
     const firstButton = row.querySelector('button')
@@ -83,6 +84,7 @@ test('Show all reveals a named list even when the icons already fit', () => {
     click(toggle())
     assert.equal(toggle().getAttribute('aria-expanded'), 'true')
     assert.match(toggle().textContent, /Show less/)
+    assert.equal(toggle().getAttribute('aria-label'), null, 'the visible "Show less" is the name')
     assert.ok(row.matches('.composer-popover__artifact-list'))
     const names = [...row.querySelectorAll('.composer-popover__row-title')]
     assert.deepEqual(names.map(node => node.textContent), ['Reflection', 'Launch plan'])
