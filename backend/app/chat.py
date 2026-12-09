@@ -1721,6 +1721,7 @@ async def _interrupt_and_park_live_turns(
   timeout: float,
   restart_nonce: str = "",
   label: str,
+  transition_lock_held: bool = False,
 ) -> list[dict[str, str]]:
   """Interrupt each chat's live turn and move its exact run to a durable park.
 
@@ -1817,7 +1818,7 @@ async def _interrupt_and_park_live_turns(
       # restart nonce intact for authenticated startup recovery.
       if sink is not None:
         try:
-          await sink.finalize()
+          await sink.finalize(transition_lock_held=transition_lock_held)
         except Exception:
           log.warning(
             "%s terminal snapshot failed; authenticated boot "
@@ -1926,6 +1927,7 @@ async def pause_live_turns_for_storage(spare_chat_ids: frozenset[str]) -> int:
       parked_until=parked_until,
       timeout=RESTART_HANDLE_STOP_TIMEOUT_SECS,
       label="storage-pause",
+      transition_lock_held=True,
     )
     return len(parked)
   finally:
@@ -4893,7 +4895,7 @@ async def _recover_oversized_turn(*, sink, chat_id: str, run_gen: int | None):
               "Your conversation and previous session are unchanged. "
               "No automatic retry was started; review the saved handoff or compact manually."
             )})
-            await sink.finalize()
+            await sink.finalize(transition_lock_held=True)
             await _finish_run_strict(chat_id, sink.run_token or "", terminal_status="failed")
           discard_starting(chat_id)
           forget_chat_if_current(chat_id, run_gen)
@@ -5057,6 +5059,8 @@ async def _complete_turn(
     and not parked
     and not sink._last_error
     and not blocks_have_renderable_content(sink.assistant_blocks)
+    # A reply that was only a chat-note block is hidden, not lost.
+    and not sink.wrote_note_text
   )
   sink._lost_reply_marker = lost_reply
   ending_status = (
@@ -6594,6 +6598,11 @@ async def _run_chat_impl_with_db(
   if turn_reads.helper_context:
     user_message = f"{turn_reads.helper_context}\n\n{user_message}"
 
+  # Every agent but a confined app or project agent keeps its chat's note by
+  # writing chat-note blocks in its reply text (app.silent_chat_note); its sink
+  # saves them and hides them from the owner.
+  silent_chat_note = bool(chat_id) and room_role is None
+
   # Waiting is not a lock: owner messages do not cancel an armed condition.
   # Only the top-level chat owns durable waits; delegated children return any
   # future condition to this parent instead. A result that lands after this
@@ -6958,11 +6967,12 @@ async def _run_chat_impl_with_db(
     elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner
       # accepts later must not meet an earlier prompt. A helper adds its task
-      # framing after the role.
+      # framing after the role, without the chat-note instruction: a room
+      # agent keeps no chat note.
       from app.agent_roles import system_prompt as room_system_prompt
       system_prompt = room_system_prompt(
         room_role, app_id=room_app.id, app_name=room_app.name, room=app_room,
-        app_prompt=run_policy.system_prompt if run_policy is not None else custom_prompt,
+        app_prompt=run_policy.task_prompt if run_policy is not None else custom_prompt,
       )
     elif run_policy is not None:
       system_prompt = exact_prompt_for_chat(
@@ -7043,6 +7053,19 @@ async def _run_chat_impl_with_db(
       exc_info=True,
     )
     connector_turn_plan = None
+
+  # The chat-note instruction when this chat's prompt does not carry it (it
+  # started before the instruction existed, or a custom prompt replaced the
+  # constitution), plus a one-time report of blocks the last turn could not
+  # save.
+  if silent_chat_note:
+    from app.silent_chat_note import turn_context as note_turn_context
+    note_context = await asyncio.to_thread(
+      note_turn_context, settings.data_dir, chat_id, run_token,
+      system_prompt=system_prompt,
+    )
+    if note_context:
+      user_message = f"{note_context}\n\n{user_message}"
 
   # This is deliberately request-scoped rather than part of the immutable
   # snapshot persisted above. On resumed turns `startup_context` is empty.
@@ -7219,6 +7242,7 @@ async def _run_chat_impl_with_db(
       run_token=run_token,
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
+      silent_chat_note=silent_chat_note,
     )
     register_active_sink(chat_id, sink)
     runner_result: dict = {}
@@ -7438,6 +7462,7 @@ async def _run_chat_impl_with_db(
       run_token=run_token,
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
+      silent_chat_note=silent_chat_note,
     )
     register_active_sink(chat_id, sink)
     # As in the Codex path, do not pin a pooled connection while the provider

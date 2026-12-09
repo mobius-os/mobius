@@ -873,7 +873,10 @@ def test_core_prompt_asks_the_working_agent_to_keep_its_note_current():
   section = core.split("## Sessions and chat continuity", 1)[1].split("###", 1)[0]
   normalized = " ".join(section.split())
 
-  assert "`checkpoint_chat`" in section
+  # The block is the one way to save, stated verbatim (app.silent_chat_note).
+  from app.silent_chat_note import INSTRUCTION
+  assert INSTRUCTION in section
+  assert "checkpoint_chat" not in core
   assert "sentence case" in normalized
   assert "Set it in your first turn" in normalized
   assert "A name the owner chose always wins" in normalized
@@ -886,7 +889,8 @@ def test_core_prompt_asks_the_working_agent_to_keep_its_note_current():
   assert "without erasing its meaning or unresolved threads" in normalized
   assert "not an execution diary" in normalized
   assert "`## Summary` holds the chat summary and `## Digest` the full digest" in normalized
-  assert "one concise checkpoint before ending a substantive turn" in normalized
+  assert "one concise save at the end of a substantive turn" in normalized
+  assert "Save earlier, in the text before the call" in normalized
   assert "Never postpone necessary recovery saves until compaction" in normalized
   assert "Send `title` and `chat_summary` only when they need changing" in normalized
   assert "rather than saving after each tool or intermediate result" in normalized

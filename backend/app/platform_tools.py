@@ -32,7 +32,6 @@ KEY_TOOL_NAME = "request_key"
 DELETION_CONFIRMATION_TOOL_NAME = "request_deletion_confirmation"
 SETTLE_DELETIONS_TOOL_NAME = "settle_deletions"
 DELETION_TOOL_NAMES = (DELETION_CONFIRMATION_TOOL_NAME, SETTLE_DELETIONS_TOOL_NAME)
-CHECKPOINT_CHAT_TOOL_NAME = "checkpoint_chat"
 NOTIFY_OWNER_TOOL_NAME = "notify_owner"
 OPEN_ITEM_TOOL_NAME = "open_item"
 # Edits the chat's durable owner-input request list without ending the turn:
@@ -83,14 +82,13 @@ OWNER_CONTROL_TOOL_NAMES = (
   OWNER_INPUT_TOOL_NAME,
   KEY_TOOL_NAME,
   *WORK_OWNERSHIP_TOOL_NAMES,
-  CHECKPOINT_CHAT_TOOL_NAME,
   NOTIFY_OWNER_TOOL_NAME,
   OPEN_ITEM_TOOL_NAME,
   *APP_BUILD_TOOL_NAMES,
 )
 DELEGATED_CONTROL_TOOL_NAMES = (
   *HELPER_TOOL_NAMES, ASK_PARENT_TOOL_NAME, *PEER_TOOL_NAMES,
-  *WORK_OWNERSHIP_TOOL_NAMES, CHECKPOINT_CHAT_TOOL_NAME, READ_GOAL_TOOL_NAME,
+  *WORK_OWNERSHIP_TOOL_NAMES, READ_GOAL_TOOL_NAME,
   UPDATE_GOAL_TASKS_TOOL_NAME,
   *APP_BUILD_TOOL_NAMES,
 )
@@ -103,10 +101,6 @@ APP_AGENT_TOOLS_ENV = "MOBIUS_AGENT_TOOLS"
 APP_AGENT_APP_TOOLS_ENV = "MOBIUS_AGENT_APP_TOOLS"
 OPEN_PAGE_TOOL_NAME = "open_page"
 APP_SCREENSHOT_TOOL_NAME = "app_screenshot"
-# Bookkeeping whose successful call has nothing for the owner to act on. The
-# chat folds it into the surrounding activity (agent_activity.is_routine_tool);
-# apps declare the same for their own tools with `tools[].routine`.
-ROUTINE_CONTROL_TOOL_NAMES = frozenset({CHECKPOINT_CHAT_TOOL_NAME})
 # Above app_tools.TOOL_TIMEOUT_SECONDS and the control server's own HTTP wait,
 # so the innermost limit is the one that reports.
 CONTROL_TOOL_TIMEOUT_SECONDS = 630
