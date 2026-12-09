@@ -167,7 +167,9 @@ def _install_start_fakes(
   def fake_create_task(coro):
     scheduled.append(coro)
     coro.close()
-    return SimpleNamespace()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    return done
 
   monkeypatch.setattr(chat_start, "await_ack", fake_await_ack)
   monkeypatch.setattr(chat_start, "run_chat", fake_run_chat)

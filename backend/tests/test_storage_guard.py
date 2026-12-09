@@ -40,10 +40,10 @@ class Recorder:
     self.release_frees = release_frees
     self.calls: list[tuple] = []
 
-  async def reclaim(self, _data_dir, tier):
+  async def reclaim(self, _data_dir, tier, skip):
     self.calls.append(("reclaim", tier))
     self.volume.free += self.reclaim_frees
-    return self.reclaim_frees
+    return storage_guard.ReclaimOutcome(self.reclaim_frees, storage_guard.RECLAIM_COMPONENTS)
 
   def stop(self, spare_markers):
     self.calls.append(("stop", spare_markers))
@@ -532,3 +532,160 @@ def test_the_test_runtime_starts_no_acting_storage_guard(monkeypatch):
 
   assert ticks == []
   assert not reserve.exists()
+
+@pytest.mark.asyncio
+async def test_failed_component_is_retried_after_its_delay_without_resweeping_success(
+  tmp_path, no_continued_turns,
+):
+  volume = Volume(CRITICAL)
+  recorder = Recorder(volume)
+  now = [0.0]
+  guard = _guard(tmp_path, volume, recorder, clock=lambda: now[0])
+  calls = []
+
+  async def reclaim(_data_dir, tier, skip):
+    calls.append((tier, skip))
+    return storage_guard.ReclaimOutcome(0, storage_guard.RECLAIM_COMPONENTS
+      if len(calls) > 2 else frozenset({"scratch"}))
+
+  guard.effects.reclaim = reclaim
+  await guard.tick()
+  await guard.tick()
+  assert calls == [("critical", frozenset())]
+  for _ in range(3):
+    now[0] += storage_guard.RECLAIM_RETRY_SECS
+    await guard.tick()
+  assert calls == [("critical", frozenset())] + [("critical", frozenset({"scratch"}))] * 2
+  assert guard._reclaim_completed["critical"] == storage_guard.RECLAIM_COMPONENTS
+  assert guard._reclaim_completed["constrained"] == storage_guard.RECLAIM_COMPONENTS
+  assert recorder.names().count("pause") == 5
+
+
+@pytest.mark.asyncio
+async def test_reclaim_wrapper_reports_partial_and_failed(tmp_path, monkeypatch):
+  from app import agent_scratch, agent_workspaces, provider_session_retention
+  async def fail(*, idle_seconds):
+    raise OSError("scratch failed")
+  async def workspaces(_idle_seconds):
+    return 5
+  monkeypatch.setattr(agent_scratch, "sweep_idle_scratch", fail)
+  monkeypatch.setattr(agent_workspaces, "reclaim_idle", workspaces)
+  monkeypatch.setattr(provider_session_retention, "sweep_stale_provider_sessions",
+    lambda _d: {"reclaimed_bytes": 17})
+  result = await storage_guard._reclaim_disposable(str(tmp_path), "constrained")
+  assert result.state == "partial" and result.completed == {"workspaces", "sessions"}
+  assert result.reclaimed_bytes == 22
+  async def workspaces_fail(_idle_seconds):
+    raise OSError("workspaces failed")
+  monkeypatch.setattr(agent_workspaces, "reclaim_idle", workspaces_fail)
+  monkeypatch.setattr(provider_session_retention, "sweep_stale_provider_sessions",
+    lambda _d: (_ for _ in ()).throw(OSError("sessions failed")))
+  result = await storage_guard._reclaim_disposable(str(tmp_path), "constrained")
+  assert result.state == "failed" and result.completed == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_reduced_reserve_is_truthful_and_remains_eligible_for_resize(
+  tmp_path, monkeypatch, no_continued_turns,
+):
+  disk_reserve.arm(tmp_path, target_bytes=1 * MIB, disk_usage=lambda _: SimpleNamespace(free=COMFORTABLE))
+  old = disk_reserve.held_bytes(tmp_path)
+  volume = Volume(COMFORTABLE)
+  recorder = Recorder(volume)
+  now = [0.0]
+  guard = _guard(tmp_path, volume, recorder, clock=lambda: now[0])
+  monkeypatch.setattr(storage_guard, "_guard", guard)
+  attempts = []
+  def arm(*_args, **_kwargs):
+    attempts.append(1)
+    return disk_reserve.ArmOutcome("no_room", old, "staging failed") if len(attempts) == 1 else disk_reserve.ArmOutcome("armed", 245 * MIB)
+  guard.effects.arm_reserve = arm
+  first = await guard.tick()
+  assert first.reserve == "no_room" and guard.reserve_state == "reduced"
+  assert storage_guard.reserve_report(tmp_path)["state"] == "reduced"
+  assert storage_guard.reserve_report(tmp_path)["held_bytes"] == old
+  await guard.tick()
+  assert len(attempts) == 1
+  now[0] = storage_guard.ARM_RETRY_SECS
+  second = await guard.tick()
+  assert len(attempts) == 2 and second.reserve == "armed"
+
+
+@pytest.mark.asyncio
+async def test_real_scratch_skip_and_session_entry_errors_remain_retryable(tmp_path, monkeypatch):
+  import os
+  from pathlib import Path
+  from app import agent_scratch, provider_session_retention
+  root = tmp_path / "agent-scratch"
+  root.mkdir()
+  stale = root / "stale"
+  stale.write_bytes(b"x")
+  os.utime(stale, (1, 1))
+  monkeypatch.setattr(agent_scratch, "agent_scratch_root", lambda: root)
+  original_unlink = Path.unlink
+  def blocked_unlink(path, *args, **kwargs):
+    if path == stale:
+      raise PermissionError("blocked")
+    return original_unlink(path, *args, **kwargs)
+  monkeypatch.setattr(Path, "unlink", blocked_unlink)
+  session_calls = []
+  def sessions(_data_dir):
+    session_calls.append(1)
+    return {"errors": 1 if len(session_calls) == 1 else 0}
+  monkeypatch.setattr(provider_session_retention, "sweep_stale_provider_sessions", sessions)
+  first = await storage_guard._reclaim_disposable(str(tmp_path), "constrained")
+  assert first.state == "partial" and first.completed == {"workspaces"}
+  assert stale.exists()
+  monkeypatch.setattr(Path, "unlink", original_unlink)
+  second = await storage_guard._reclaim_disposable(str(tmp_path), "constrained", first.completed)
+  assert second.state == "complete" and not stale.exists()
+  assert len(session_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_partial_critical_completion_carries_to_constrained_without_resweep(
+  tmp_path, no_continued_turns,
+):
+  volume = Volume(CRITICAL)
+  recorder = Recorder(volume)
+  now = [0.0]
+  guard = _guard(tmp_path, volume, recorder, clock=lambda: now[0])
+  calls = []
+  async def reclaim(_data_dir, tier, skip):
+    calls.append((tier, skip))
+    return storage_guard.ReclaimOutcome(0, frozenset({"scratch"}))
+  guard.effects.reclaim = reclaim
+  await guard.tick()
+  volume.free = CONSTRAINED
+  await guard.tick()
+  assert calls == [("critical", frozenset())]
+  now[0] = storage_guard.RECLAIM_RETRY_SECS
+  await guard.tick()
+  assert calls == [("critical", frozenset()), ("constrained", frozenset({"scratch"}))]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stores', [
+  {'complete': False, 'logs': {'status': 'schema_unrecognized'}},
+  {'complete': False, 'logs': {'status': 'busy'}},
+  {'status': 'failed'},
+])
+async def test_optional_store_upkeep_does_not_repeat_clean_rollout_sweep(
+  tmp_path, monkeypatch, no_continued_turns, stores,
+):
+  from app import agent_scratch, provider_session_retention
+  volume = Volume(CONSTRAINED)
+  recorder = Recorder(volume)
+  guard = _guard(tmp_path, volume, recorder)
+  guard.effects.reclaim = storage_guard._reclaim_disposable
+  async def scratch(*, idle_seconds):
+    return {'bytes': 0, 'errors': 0}
+  calls = []
+  def sessions(_data_dir):
+    calls.append(1)
+    return {'status': 'completed', 'errors': 0, 'truncated': False, 'stores': stores}
+  monkeypatch.setattr(agent_scratch, 'sweep_idle_scratch', scratch)
+  monkeypatch.setattr(provider_session_retention, 'sweep_stale_provider_sessions', sessions)
+  await guard.tick()
+  await guard.tick()
+  assert len(calls) == 1
+  assert guard._reclaim_completed['constrained'] == storage_guard.RECLAIM_COMPONENTS

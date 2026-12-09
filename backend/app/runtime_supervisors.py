@@ -570,11 +570,12 @@ class RuntimeSupervisors:
         await asyncio.sleep(60 * 60)
 
     async def capacity_monitor_loop():
-      # Outcome #7: see a full /data COMING, not just when admission refuses
-      # turns. Each tick samples headroom, records the bounded history ring,
-      # forecasts time-to-exhaustion, and pushes ONE owner alert per tier
-      # escalation (storm-suppressed). The blocking snapshot/tick runs off the
-      # event loop; only the async push runs here.
+      # Outcome #7: see a full /data (or a separate full system disk) COMING,
+      # not just when admission refuses turns. Each tick samples headroom,
+      # records the bounded history ring, forecasts time-to-exhaustion, and
+      # pushes ONE owner alert per tier escalation (storm-suppressed). The
+      # blocking snapshot/tick runs off the event loop; only the async push
+      # runs here.
       from app import models, push
       from app.capacity_monitor import (
         record_alert_delivery,
@@ -632,11 +633,13 @@ class RuntimeSupervisors:
               ).first() is not None
             if delivered:
               await asyncio.to_thread(
-                record_alert_delivery, data_dir, result["tier"],
+                record_alert_delivery, data_dir, result["tiers"],
               )
+              snapshot = result["snapshot"] or {}
               self.log.warning(
-                "capacity alert tier=%s free=%s", result["tier"],
-                (result["snapshot"] or {}).get("data_free_bytes"),
+                "capacity alert tiers=%s data_free=%s system_free=%s",
+                result["tiers"], snapshot.get("data_free_bytes"),
+                ((snapshot.get("mounts") or {}).get("host_root") or {}).get("free_bytes"),
               )
         except asyncio.CancelledError:
           raise

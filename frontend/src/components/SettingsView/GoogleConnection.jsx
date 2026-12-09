@@ -36,6 +36,21 @@ function SetupStep({ number, title, children }) {
   )
 }
 
+// An address the owner copies: the redirect URI for Google's form, or the setup
+// link itself when tapping it opens nothing.
+function CopyValue({ value }) {
+  const [copied, setCopied] = useState(false)
+  const copy = () => navigator.clipboard?.writeText(value).then(() => setCopied(true), () => {})
+  return (
+    <div className="settings-google__uri">
+      <code>{value}</code>
+      <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={copy}>
+        <Copy width={14} height={14} aria-hidden="true" />{copied ? 'Copied' : 'Copy'}
+      </button>
+    </div>
+  )
+}
+
 // First connect: the owner's own Google Cloud client, then one Google consent screen.
 // With a vault password, Keys locks the client: Google then works only for
 // the hour after each unlock, so the owner is asked to unlock it for good.
@@ -56,9 +71,7 @@ function LockedNotice({ status, onOpenKey }) {
 function SetupForm({ status, busy, message, onSubmit, onOpenKey }) {
   const [clientId, setClientId] = useState(status.clientId)
   const [clientSecret, setClientSecret] = useState('')
-  const [copied, setCopied] = useState(false)
   const savedSecret = !!status.clientKey && clientId.trim() === status.clientId
-  const copy = () => navigator.clipboard?.writeText(status.redirectUri).then(() => setCopied(true), () => {})
   const submit = event => {
     event.preventDefault()
     onSubmit({ clientId: clientId.trim(), clientSecret: clientSecret.trim() })
@@ -69,15 +82,17 @@ function SetupForm({ status, busy, message, onSubmit, onOpenKey }) {
       <ol className="settings-google__steps">
         <SetupStep number={1} title="Create your Personal client">
           <p className="settings-google__step-text">Sign in with the Google account you want to connect, create a client named <strong>Möbius</strong>, and add this address under <strong>Authorized redirect URIs</strong>.</p>
-          <div className="settings-google__uri">
-            <code>{status.redirectUri}</code>
-            <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={copy}>
-              <Copy width={14} height={14} aria-hidden="true" />{copied ? 'Copied' : 'Copy'}
-            </button>
-          </div>
+          <CopyValue value={status.redirectUri} />
           <a className="settings__btn settings__btn--sm settings-google__link-btn" href={status.setupUrl} target="_blank" rel="noopener noreferrer">
             Open Google Cloud<ArrowUpRight width={14} height={14} aria-hidden="true" />
           </a>
+          {/* An installed web app or an in-app browser can swallow a new-tab link,
+              and Google Cloud must open where the right Google account is signed in. */}
+          <details className="settings-google__fallback">
+            <summary>Link not opening?</summary>
+            <p className="settings-google__step-text">Copy it and open it in the browser where you’re signed in to that Google account.</p>
+            <CopyValue value={status.setupUrl} />
+          </details>
         </SetupStep>
         <SetupStep number={2} title="Save the client securely">
           <p className="settings-google__step-text">Copy the client ID and secret from Google’s page. Möbius stores them encrypted in Keys as {status.vaultKey}.</p>
