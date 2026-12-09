@@ -33,9 +33,11 @@ async function openInNewTab(loadUrl) {
 
 // Invitations other people sent to this Möbius by @handle, and the projects
 // they have shared that were accepted here. The project stays on their Möbius:
-// nothing is copied, and it opens there. A live copy accepted before invitees
-// stopped getting them is an ordinary project in the Projects list.
-export default function ProjectInvitations() {
+// nothing is copied. When their Möbius offers remote projects, it opens here
+// (`onOpenRemote`); otherwise it opens on theirs in a new tab. A live copy
+// accepted before invitees stopped getting them is an ordinary project in the
+// Projects list.
+export default function ProjectInvitations({ onOpenRemote }) {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const query = useQuery({
@@ -65,12 +67,16 @@ export default function ProjectInvitations() {
     }
   }
 
-  const accept = row => act(row, 'accept', () => openInNewTab(async () => (
-    await jsonOrThrow(await api.projects.acceptReceivedInvite(row.id), 'Accept failed:')
-  ).open_url))
-  const open = row => act(row, 'open', () => openInNewTab(async () => (
-    await jsonOrThrow(await api.projects.openReceivedProject(row.id), 'Open failed:')
-  ).url))
+  const accept = row => act(row, 'accept', row.remote_project
+    ? async () => onOpenRemote?.(await jsonOrThrow(await api.projects.acceptReceivedInvite(row.id), 'Accept failed:'))
+    : () => openInNewTab(async () => (
+      await jsonOrThrow(await api.projects.acceptReceivedInvite(row.id), 'Accept failed:')
+    ).open_url))
+  const open = row => act(row, 'open', row.remote_project
+    ? async () => onOpenRemote?.(row)
+    : () => openInNewTab(async () => (
+      await jsonOrThrow(await api.projects.openReceivedProject(row.id), 'Open failed:')
+    ).url))
   const decline = row => act(row, 'decline', async () => {
     await jsonOrThrow(await api.projects.declineReceivedInvite(row.id), 'Decline failed:')
   })
@@ -115,7 +121,7 @@ export default function ProjectInvitations() {
                   <strong>{row.project_name}</strong>
                   <small>{row.access_expired ? `Access expired · ask @${row.from_handle} to invite you again` : `@${row.from_handle}’s project · ${roleLabel(row.role)}`}</small>
                 </span>
-                {!row.access_expired && <ExternalLink className="project-invitations__external" size={15} aria-label="Opens in a new tab" />}
+                {!row.access_expired && !row.remote_project && <ExternalLink className="project-invitations__external" size={15} aria-label="Opens in a new tab" />}
               </button>
               <button
                 type="button"

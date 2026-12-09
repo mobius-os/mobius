@@ -889,6 +889,7 @@ def claude_mcp_config_handle(
   plan: ConnectorTurnPlan | None,
   *,
   extra_servers: dict[str, dict] | None = None,
+  directory: str | None = None,
 ) -> Iterator[ClaudeMcpConfigHandle | None]:
   """Yield an anonymous 0600 MCP config handle for Claude startup only.
 
@@ -902,6 +903,7 @@ def claude_mcp_config_handle(
   There is no named capability file left behind after a crash or restart.
   ``extra_servers`` carries non-secret platform controls through the same one
   config surface so they coexist with optional remote connectors.
+  ``directory`` places the file on a chosen disk instead of the default /tmp.
   """
   servers = dict(plan.claude_servers if plan else {})
   # Platform-owned local controls win the deliberately disjoint reserved key
@@ -911,7 +913,7 @@ def claude_mcp_config_handle(
     yield None
     return
   payload = json.dumps({"mcpServers": servers}, separators=(",", ":")).encode()
-  with tempfile.TemporaryFile(prefix="mobius-mcp-", suffix=".json") as handle:
+  with tempfile.TemporaryFile(prefix="mobius-mcp-", suffix=".json", dir=directory) as handle:
     os.fchmod(handle.fileno(), 0o600)
     handle.write(payload)
     handle.flush()
