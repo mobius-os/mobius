@@ -180,10 +180,19 @@ export default function ProjectWorkspace({
     return () => cancelAnimationFrame(frame)
   }, [project.id, project.name, startRenaming])
 
+  // Showing a tab, even the one already in front, closes the theme reference
+  // view that covers the tab body.
   function openTab(id) {
+    if (themeOpen) themeHistory.close()
     setTabs(current => (current.includes(id) ? current : [...current, id]))
     setActiveTab(id)
   }
+  // A tab in front changing any other way (its tab closed, a file moved)
+  // closes it too.
+  useEffect(() => {
+    if (themeOpen) themeHistory.close()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab])
 
   function closeTab(id) {
     const unsaved = id.startsWith('file:') && unsavedFiles.has(id.slice(5))
@@ -464,7 +473,7 @@ export default function ProjectWorkspace({
                   active={id === activeTab}
                   role="tab"
                   tabIndex={id === activeTab ? 0 : -1}
-                  onActivate={() => setActiveTab(id)}
+                  onActivate={() => openTab(id)}
                   onClose={() => closeTab(id)}
                 />
               ))}
@@ -502,8 +511,9 @@ export default function ProjectWorkspace({
                     sourceDescription={isAppProject ? 'Open app to use the running version. Save edits here, then Build & update app when ready.' : undefined}
                     onSourceChanged={isAppProject ? undefined : rebuildRegisteredArtifacts}
                     requestedFile={requestedFile}
+                    onRequestedFileHandled={() => setRequestedFile(null)}
                     onOpenGit={() => setGitOpen(true)}
-                    resources={<ProjectThemeResource onOpen={() => { themeHistory.open(); setThemeOpen(true) }} />}
+                    resources={<ProjectThemeResource onOpen={() => { setDrawerOpen(false); themeHistory.open(); setThemeOpen(true) }} />}
                     file={activeFile}
                     openFiles={filePaths}
                     onOpenFile={path => { setDrawerOpen(false); openTab(`file:${path}`) }}

@@ -286,9 +286,9 @@ class DiscardStep:
   staged: bool
 
 
-def discard_plan(root: Path, paths: list[str] | None, *, max_bytes: int) -> list[DiscardStep]:
-  """What taking changes back to the last commit does, for every changed
-  project file (only ``paths`` when given; unchanged paths are ignored). A
+def discard_plan(root: Path, paths: list[str], *, max_bytes: int) -> list[DiscardStep]:
+  """What taking changes back to the last commit does for the changed project
+  files among ``paths`` (unchanged paths are ignored). A
   new file goes away, a removed one comes back, a changed one gets the
   commit's content. It changes nothing; the caller lands the steps through
   the project's write path and then ``unstage``s them."""
@@ -304,11 +304,11 @@ def discard_plan(root: Path, paths: list[str] | None, *, max_bytes: int) -> list
   status = project_status(root)
   if status["truncated"]:
     raise GitProjectError("This project has too many changes to discard here.")
-  wanted = set(paths) if paths is not None else None
+  wanted = set(paths)
   steps = []
   for row in status["changes"]:
     path = row["path"]
-    if wanted is not None and path not in wanted:
+    if path not in wanted:
       continue
     if row["status"] == "conflict":
       raise GitProjectError(f"Finish the merge of {path} before discarding its changes.")

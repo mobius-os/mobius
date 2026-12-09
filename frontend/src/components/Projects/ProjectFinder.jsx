@@ -107,7 +107,10 @@ export default function ProjectFinder({
   overview,
   resources,
   fileSource,
+  // A one-shot request to open a file in the editor; the Finder reports it
+  // handled so a later remount does not replay it.
   requestedFile,
+  onRequestedFileHandled,
   entryFile,
   onEntryFileHandled,
   onOpenGit,
@@ -432,6 +435,7 @@ export default function ProjectFinder({
     if (!requestedPath) return
     pendingEditRef.current = requestedPath
     setViewSelection({ sourceId: source.id, path: requestedPath, mode: 'code' })
+    onRequestedFileHandled?.()
     if (selected === requestedPath && loadedFileRef.current === requestedPath) {
       if (!readOnly && fileKind === 'text' && !windowed) setEditing(true)
       pendingEditRef.current = null
@@ -879,16 +883,24 @@ export default function ProjectFinder({
     } finally { setVersionBusy(false) }
   }
 
-  // Discard takes changed files (one, or all with null) back to the last commit.
-  const discardChanges = !readOnly && source.discardGit ? async paths => {
-    const what = paths ? `changes to ${paths[0]}` : `all ${gitTotal} changes`
-    if (!window.confirm(`Discard ${what}? ${paths ? 'It goes' : 'Every changed file goes'} back to the last commit.`)) return
+  // Discard takes the listed changed files back to the last commit: one row,
+  // or every row shown. Only the files the owner saw are sent, so a change
+  // made since the list was read is never discarded unseen. Only a project's
+  // own repository can discard; a shared one always refuses.
+  const canDiscard = !readOnly && gitStatus?.repository_scope === 'project' && !!source.discardGit
+  const discardChanges = canDiscard ? async paths => {
+    const one = paths.length === 1
+    if (!window.confirm(`Discard ${one ? `changes to ${paths[0]}` : `all ${paths.length} changes`}? ${one ? 'It goes' : 'Every changed file goes'} back to the last commit.`)) return
     setDiscardBusy(true); setDiscardError('')
     try {
-      await jsonOrThrow(await source.discardGit(paths), 'Discard failed:')
+      const result = await jsonOrThrow(await source.discardGit(paths), 'Discard failed:')
+      // The files are back, but Git still lists them as staged.
+      if (result?.staging_error) setDiscardError(result.staging_error)
       await refetchWorkspace()
     } catch (cause) {
       setDiscardError(cause?.message || 'Could not discard these changes.')
+      // A failure can still have changed files; show the list as it is now.
+      await refetchWorkspace().catch(() => {})
     } finally { setDiscardBusy(false) }
   } : null
 
@@ -1142,7 +1154,7 @@ export default function ProjectFinder({
                 <ProjectChangeDiff key={change.path} change={change} active={selected === change.path && fileView === 'changes'} onOpenFile={openChange} onDiscard={discardChanges} busy={discardBusy || versionBusy} />
               ))}
             {gitStatus.truncated && <small>Showing a partial change list.</small>}
-            {discardChanges && gitTotal > 1 && <button type="button" className="project-finder__discard-all" disabled={discardBusy || versionBusy} onClick={() => discardChanges(null)}>Discard all changes</button>}
+            {discardChanges && gitChanges.length > 1 && <button type="button" className="project-finder__discard-all" disabled={discardBusy || versionBusy} onClick={() => discardChanges(gitChanges.map(change => change.path))}>Discard all changes</button>}
             {discardError && <p className="projects-error" role="alert">{discardError}</p>}
           </div>
         </>
