@@ -406,6 +406,50 @@ def test_list_apps_does_not_hydrate_source_or_icon_payloads(client, auth, db):
   assert "apps.icon_override_png AS apps_icon_override_png" not in projection
 
 
+def test_list_apps_query_count_does_not_grow_with_installed_apps(client, auth, db):
+  """The shell lists apps on every load. Building each AppOut must not lazily
+  load a deferred column per app: that ran one SELECT per app on the server's
+  event loop (the list handler is async), stalling every other request."""
+
+  def add_apps(prefix, count):
+    for n in range(count):
+      db.add(models.App(
+        source_dir=f"/tmp/mobius-tests/{prefix}-{n}",
+        name=f"{prefix} {n}",
+        jsx_source="export default function App() { return null }",
+        slug=f"{prefix}-{n}",
+        manifest_url=f"https://example.test/{prefix}-{n}/mobius.json",
+        capability_contract={"schema": 6},
+        project_templates_json=[{"id": "starter"}] if n % 2 else None,
+      ))
+    db.commit()
+
+  def count_list_queries():
+    statements = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _many):
+      statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+      response = client.get("/api/apps/", headers=auth)
+    finally:
+      event.remove(engine, "before_cursor_execute", capture)
+    assert response.status_code == 200, response.text
+    return len(response.json()), statements
+
+  add_apps("few", 2)
+  few_apps, few = count_list_queries()
+  add_apps("many", 6)
+  many_apps, many = count_list_queries()
+
+  assert many_apps == few_apps + 6
+  assert len(many) == len(few), [s for s in many if s not in few]
+  assert not any(
+    s.lstrip().startswith("SELECT apps.project_templates_json") for s in many
+  )
+
+
 @pytest.mark.parametrize("base", [
   "https://raw.githubusercontent.com/example/app/main",
   "https://raw.githubusercontent.com/example/app/main/mobius.json?ref=main",

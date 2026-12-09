@@ -669,15 +669,16 @@ def test_isolated_owner_control_does_not_advertise_peer_tools(monkeypatch):
 
 
 def test_peer_tool_refusal_names_the_gate_and_the_alternative(monkeypatch):
-  """A parent without peer tools learns why and what to use instead."""
-  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "isolated-owner-run")
+  """An agent without peer tools (a confined room) learns why and what to use instead."""
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "confined-run")
   monkeypatch.setenv("MOBIUS_COORDINATION_ENABLED", "0")
   control = _control_module()
 
   refused = control._call_tool_as_caller("list_agent_peers", {})
   assert refused["isError"] is True
   text = refused["content"][0]["text"]
-  assert "another agent is live" in text
+  assert "confined agent" in text
+  assert "another agent is live" not in text
   assert "message_agent" in text
 
   other = control._call_tool_as_caller("unknown_tool", {})
@@ -723,6 +724,11 @@ def test_constitution_routes_each_agent_network_to_its_owner():
   assert "built-in helper tools" in " ".join(core.split()) and "switched off" in core
   assert "other Möbius chats" in core
   assert core.index("`list_agent_peers`") < core.index("`send_agent_message`")
+  # Owner chats always have the peer tools (chat._coordination_tools_enabled);
+  # an empty peer list, not a missing tool, means nobody is reachable.
+  flat = " ".join(core.split())
+  assert "They are always offered; when `list_agent_peers` returns no peers" in flat
+  assert "offered only while another agent is live" not in flat
   assert "ordinary chat-message API" in core
 
 
