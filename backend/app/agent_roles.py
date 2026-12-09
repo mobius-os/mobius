@@ -850,49 +850,24 @@ class Room:
     return str(path)
 
   def codex_overrides(self, provider_overrides: list[str]) -> list[str]:
-    """The provider's own Codex settings, with the model reached via the gateway.
-
-    A provider with its own Codex model provider entry (Möbius models) keeps
-    it with the gateway as its address; the built-in OpenAI login gets one.
-    """
-    named = next(
-      (
-        json.loads(o.split("=", 1)[1])
-        for o in provider_overrides
-        if o.startswith("model_provider=")
-      ),
-      None,
-    )
-    entry = f"model_providers.{named or 'mobius_gateway'}"
-    out = []
+    """The provider's own Codex settings, with the model reached via the gateway."""
+    staged = []
     for override in provider_overrides:
-      if override.startswith(
-        ("web_search=", f"{entry}.base_url=", f"{entry}.env_key=")
-      ):
-        continue
       if override.startswith("model_catalog_json="):
         # The provider's catalog lives outside the room; the room reads a copy.
         copy = self.config / "catalog.json"
-        staged = self.config / "catalog.json.tmp"
-        staged.write_bytes(Path(json.loads(override.split("=", 1)[1])).read_bytes())
-        staged.replace(copy)
+        tmp = self.config / "catalog.json.tmp"
+        tmp.write_bytes(Path(json.loads(override.split("=", 1)[1])).read_bytes())
+        tmp.replace(copy)
         override = f"model_catalog_json={json.dumps(str(copy))}"
-      out.append(override)
-    if named is None:
-      out += [
-        'model_provider="mobius_gateway"',
-        f'{entry}.name="Möbius"',
-        f'{entry}.wire_api="responses"',
-      ]
-    out += [
-      f'{entry}.base_url="{self.url}{GATEWAY_PATH}/v1"',
-      f'{entry}.env_key="AGENT_TOKEN"',
-    ]
+      staged.append(override)
+    out = codex_model_at(staged, f"{self.url}{GATEWAY_PATH}/v1", "AGENT_TOKEN")
     if not self.web:
       return [*out, 'web_search="disabled"']
     return [
       *out,
-      f"{entry}.supports_standalone_web_search=true",
+      f"model_providers.{_codex_named_provider(provider_overrides) or 'mobius_gateway'}"
+      ".supports_standalone_web_search=true",
       "features.standalone_web_search=true",
       "suppress_unstable_features_warning=true",
       'web_search="live"',
@@ -1064,3 +1039,37 @@ async def stop_runs_not_under(db: Any, chats: Any, current: Any) -> bool:
         stopped = False
     stopped_all = stopped_all and stopped
   return stopped_all
+
+
+def _codex_named_provider(provider_overrides: list[str]) -> str | None:
+  return next(
+    (
+      json.loads(o.split("=", 1)[1])
+      for o in provider_overrides
+      if o.startswith("model_provider=")
+    ),
+    None,
+  )
+
+
+def codex_model_at(provider_overrides: list[str], base_url: str, env_key: str) -> list[str]:
+  """The provider's own Codex settings with its model reached at
+  ``base_url``, with the key Codex sends read from ``env_key``.
+
+  A provider with its own Codex model provider entry (Möbius models) keeps
+  it with that address; the built-in OpenAI login gets one. Web search is
+  left to the caller.
+  """
+  named = _codex_named_provider(provider_overrides)
+  entry = f"model_providers.{named or 'mobius_gateway'}"
+  out = [
+    override for override in provider_overrides
+    if not override.startswith(("web_search=", f"{entry}.base_url=", f"{entry}.env_key="))
+  ]
+  if named is None:
+    out += [
+      'model_provider="mobius_gateway"',
+      f'{entry}.name="Möbius"',
+      f'{entry}.wire_api="responses"',
+    ]
+  return [*out, f'{entry}.base_url="{base_url}"', f'{entry}.env_key="{env_key}"']

@@ -6,6 +6,7 @@ import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import ProjectThemeResource from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
+import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import ProjectArtifacts from './ProjectArtifacts.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import { GuestChatList, GuestChatPane } from './GuestChats.jsx'
@@ -13,20 +14,16 @@ import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import './Projects.css'
 import './ProjectShare.css'
 
-const ROLE_LEVEL = { viewer: 0, editor: 1, maintainer: 2, owner: 3 }
-
 function initials(name) {
   return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
 }
 
-// A member's view of a project someone else owns: its files, results, chats
-// and people, within the member's role. It opens on the owner's Möbius (the
-// shared tab, ProjectShare) and inside the member's own Möbius for a remote
-// project (RemoteProject), where the API client sends its calls on to the
-// owner's Möbius. `exit` is the header button: { label, icon, onClick }.
-// `embedded` fits it to a shell surface instead of the whole page; `chats`
-// is false where member chats are not available yet.
-export default function SharedProjectWorkspace({ projectId, projectSeed, exit, embedded = false, chats = true }) {
+// A member's view of a project someone else owns, on the owner's Möbius (the
+// shared tab, ProjectShare): its files, results, chats and people, within the
+// member's role. (Inside the member's own Möbius, a remote project opens in
+// the ordinary project screen instead: RemoteProject.) `exit` is the header
+// button: { label, icon, onClick }.
+export default function SharedProjectWorkspace({ projectId, projectSeed, exit }) {
   const queryClient = useQueryClient()
   const [error, setError] = useState('')
   const [artifactId, setArtifactId] = useState('')
@@ -73,47 +70,12 @@ export default function SharedProjectWorkspace({ projectId, projectSeed, exit, e
   const project = projectQuery.data
   const collaboration = collaborationQuery.data || {}
   const role = collaboration.role || 'viewer'
-  const canEdit = ROLE_LEVEL[role] >= ROLE_LEVEL.editor
-  const canCommit = ROLE_LEVEL[role] >= ROLE_LEVEL.maintainer
+  const canEdit = roleAllows(role, 'editor')
   const members = collaboration.members || []
   const claims = claimsQuery.data?.claims || []
   const claimsByActor = new Map(claims.map(claim => [String(claim.actor_key), claim]))
   const online = members.filter(member => member.online).length
-  const fileSource = useMemo(() => ({
-    id: `shared:${projectId}:${role}`,
-    readOnly: !canEdit,
-    liveSync: true,
-    filesKey: nextPath => ['shared-project', projectId, 'files', nextPath],
-    gitStatusKey: () => ['shared-project', projectId, 'git', 'status'],
-    gitDiffKey: nextPath => ['shared-project', projectId, 'git', 'diff', nextPath],
-    files: (nextPath, options) => api.projects.files(projectId, nextPath, options),
-    gitStatus: options => api.projects.gitStatus(projectId, options),
-    gitDiff: (nextPath, options) => api.projects.gitDiff(projectId, nextPath, options),
-    ...(canCommit ? {
-      initGit: () => api.projects.initGit(projectId),
-      commitGit: payload => api.projects.commitGit(projectId, payload),
-    } : {}),
-    readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),
-    changes: (after, options) => api.projects.changes(projectId, after, options),
-    claimWork: payload => api.projects.claimWork(projectId, payload),
-    releaseWork: () => api.projects.releaseWork(projectId),
-    ...(canEdit ? {
-      writeFile: (nextPath, content, expectedRevision, options) => (
-        api.projects.writeFile(projectId, nextPath, content, expectedRevision, options)
-      ),
-      keepVersion: (revision, text) => api.projects.keepVersion(projectId, revision, text),
-      writeBytes: (nextPath, bytes, expectedRevision) => (
-        api.projects.writeBytes(projectId, nextPath, bytes, expectedRevision)
-      ),
-      createFolder: nextPath => api.projects.createFolder(projectId, nextPath),
-      deleteFile: nextPath => api.projects.deleteFile(projectId, nextPath),
-      move: payload => api.projects.move(projectId, payload),
-    } : {}),
-    invalidate: client => Promise.all([
-      client.invalidateQueries({ queryKey: ['shared-project', projectId, 'files'] }),
-      client.invalidateQueries({ queryKey: ['shared-project', projectId, 'git'] }),
-    ]),
-  }), [projectId, role, canEdit, canCommit])
+  const fileSource = useMemo(() => memberFileSource(projectId, role), [projectId, role])
 
   async function buildFileAsArtifact(path, builder) {
     if (!canEdit) return
@@ -143,21 +105,19 @@ export default function SharedProjectWorkspace({ projectId, projectSeed, exit, e
     if (failed) throw failed.reason
   }
 
-  const shell = `project-share${embedded ? ' project-share--embedded' : ''}`
-  if (projectQuery.isLoading || collaborationQuery.isLoading) return <div className={`${shell} project-share--center`}><p role="status">Opening project…</p></div>
+  if (projectQuery.isLoading || collaborationQuery.isLoading) return <div className="project-share project-share--center"><p role="status">Opening project…</p></div>
   if (!project || projectQuery.isError || collaborationQuery.isError) return (
-    <div className={`${shell} project-share--center`}>
+    <div className="project-share project-share--center">
       <section className="project-share__join" role="alert">
         <h1>Couldn’t open this project</h1>
         <span>{projectQuery.error?.message || collaborationQuery.error?.message || 'Try the invitation again.'}</span>
-        {embedded && exit && <button type="button" onClick={exit.onClick}>{exit.label}</button>}
       </section>
     </div>
   )
 
   const ExitIcon = exit?.icon
   return (
-    <main className={shell}>
+    <main className="project-share">
       <header className="project-share__header">
         <ProjectIdentityIcon project={project} size={36} />
         <div><strong>{project.name}</strong><small>{role} · {online} online</small></div>
@@ -178,7 +138,7 @@ export default function SharedProjectWorkspace({ projectId, projectSeed, exit, e
               ? <p className="project-source-notice">You’re editing the app’s shared source. The owner builds and updates the running app. Private app data is not shared here.</p>
               : <section><div className="project-share__section-head"><h2>Results</h2></div><ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} /></section>}
             {linkedProjectAppId(project) && project.artifacts?.length > 0 && <ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} />}
-            {chats && <GuestChatList projectId={projectId} canStart={canEdit} onOpen={setOpenChat} onError={setError} />}
+            <GuestChatList projectId={projectId} canStart={canEdit} onOpen={setOpenChat} onError={setError} />
             <ProjectThemeResource projectId={projectId} linkedApp={!!linkedProjectAppId(project)} />
             <section><div className="project-share__section-head"><h2>People</h2><span>{online} online</span></div><div className="project-share__people">{members.map(member => { const claim = claimsByActor.get(member.id === 'owner' ? 'owner' : `member:${member.id}`); return <div key={member.id}><span>{initials(member.display_name)}</span><strong>{member.you ? `${member.display_name} · You` : member.display_name}</strong><small>{claim?.summary || `${member.role}${member.online ? ' · online' : ''}`}</small></div> })}{claims.filter(claim => claim.actor_kind === 'agent').map(claim => <div key={claim.id}><span>AI</span><strong>{claim.display_name}</strong><small>{claim.summary}</small></div>)}</div></section>
           </div>}
