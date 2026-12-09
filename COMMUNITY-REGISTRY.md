@@ -67,10 +67,11 @@ another repository that reuses an official manifest id is left out.
 Search query fields: `q`, `channel` (`official` or `community`), `category`
 (comma-separated slugs), `sort` (`relevance`, `rating`, `installs`,
 `trending`, `new`, `updated`), bounded `limit` and an opaque `cursor`.
-Browsing is a search without `q`. The response carries `items` (cards with
-install coordinates, rating, install band and dates), `total`, `facets`
-(counts per category and channel), `sort`, `next_cursor`, and `corrected` when
-a misspelled word was corrected.
+Browsing is a search without `q`. Words match in any order, by prefix (a few
+typed letters find an app) and by English stem; there is no spelling
+correction. The response carries `items` (cards with install coordinates,
+rating, install band and dates), `total`, `facets` (counts per category and
+channel), `sort` and `next_cursor`.
 
 Both routes are anonymous and cacheable (`Cache-Control: public, max-age=60,
 stale-while-revalidate=300`, ETag). They carry no viewer state. Install counts
@@ -80,8 +81,10 @@ the registry's public minimums.
 A Möbius instance reaches them through `/api/community/catalog/search` and
 `/api/community/catalog/apps/<id>`. These pass the query through unchanged to
 the registry the instance follows, so a new search option needs no platform
-release. The agents' `store_search` tool uses the same route and always asks
-for `channel=official`.
+release; a registry that does not serve the catalogue yet answers
+`catalog_unavailable`. The agents' `store_search` tool uses the same route,
+always asks for `channel=official`, and counts an app as installed when it came
+from the same GitHub repository.
 
 ### Identity overlay
 

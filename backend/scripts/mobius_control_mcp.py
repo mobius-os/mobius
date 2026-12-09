@@ -26,7 +26,7 @@ from html.parser import HTMLParser
 from types import ModuleType
 from typing import Any, Callable, TextIO
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -1519,6 +1519,22 @@ def _call_list_apps(arguments: dict[str, Any]) -> list[dict[str, Any]]:
   return compact
 
 
+def _github_repository(url: Any) -> str | None:
+  """``owner/repo`` (lowercase) of a raw.githubusercontent.com address, else None.
+
+  An installed app's manifest_url is ``…/owner/repo/<ref>#manifest-id=<id>``
+  and a catalogue card's is ``…/owner/repo/<ref>/mobius.json``: the repository
+  is what both share, whatever the ref, the app's slug or its manifest id.
+  """
+  if not isinstance(url, str):
+    return None
+  parts = urlsplit(url)
+  segments = [segment for segment in parts.path.split("/") if segment]
+  if parts.scheme != "https" or parts.hostname != "raw.githubusercontent.com" or len(segments) < 2:
+    return None
+  return f"{segments[0]}/{segments[1]}".lower()
+
+
 def _call_store_search(arguments: dict[str, Any]) -> dict[str, Any]:
   _require_args(STORE_SEARCH_TOOL, arguments, {"query", "category", "limit"}, ("query",))
   try:
@@ -1531,10 +1547,14 @@ def _call_store_search(arguments: dict[str, Any]) -> dict[str, Any]:
   found = _agent_api_json(
     "GET", "/api/community/catalog/search?" + urlencode(query), timeout=30,
   )
+  # Installed means installed from the same repository: a slug or manifest id
+  # can differ from the catalogue id (Workout is listed as "gym"), and a
+  # hand-built app may share a name ("notes") with an official one.
   installed = {
-    app.get("slug") for app in _agent_api_json("GET", "/api/apps/", timeout=30)
+    _github_repository(app.get("manifest_url"))
+    for app in _agent_api_json("GET", "/api/apps/", timeout=30)
     if isinstance(app, dict)
-  }
+  } - {None}
   results = []
   for item in found.get("items") or []:
     install = item.get("install") or {}
@@ -1544,14 +1564,10 @@ def _call_store_search(arguments: dict[str, Any]) -> dict[str, Any]:
       "name": item.get("name"),
       "tagline": item.get("tagline"),
       "category": item.get("category"),
-      "installed": item.get("id") in installed,
+      "installed": _github_repository(install.get("manifest_url")) in installed,
       "manifest_url": install.get("manifest_url"),
     })
-  return {
-    "results": results,
-    **({"corrected": found["corrected"]} if found.get("corrected") else {}),
-    "scope": "official Möbius apps only",
-  }
+  return {"results": results, "scope": "official Möbius apps only"}
 
 
 def _call_apply_app(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -2297,7 +2313,8 @@ _TOOL_DEFINITIONS = {
     "name": STORE_SEARCH_TOOL,
     "description": (
       "Search the official Möbius App Store for apps that fit a need, in plain "
-      "words (\"track my workouts\"). Returns a few rows: id, name, tagline, "
+      "words (\"track my workouts\") or the first letters of a name. Returns "
+      "a few rows: id, name, tagline, "
       "category, whether it is installed, and its manifest_url. Use it before "
       "building an app for a general need; suggest a fitting app instead of "
       "rebuilding it. Installing still needs the owner's approval. Covers "

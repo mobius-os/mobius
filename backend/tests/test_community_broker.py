@@ -268,3 +268,14 @@ async def test_a_catalogue_refusal_keeps_the_registrys_reason():
   with pytest.raises(CommunityBrokerError) as refused:
     await client.read_catalog("search", "sort=popular")
   assert (refused.value.status_code, refused.value.code) == (400, "invalid_request")
+
+
+@pytest.mark.asyncio
+async def test_a_registry_without_the_catalogue_says_so_instead_of_failing_to_parse():
+  async def handler(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(404, text="<html>Not Found</html>", headers={"content-type": "text/html"})
+
+  client = CommunityBrokerClient(transport=httpx.MockTransport(handler))
+  with pytest.raises(CommunityBrokerError) as refused:
+    await client.read_catalog("search", "q=notes")
+  assert (refused.value.status_code, refused.value.code) == (404, "catalog_unavailable")

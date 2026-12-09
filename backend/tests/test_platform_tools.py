@@ -2099,31 +2099,32 @@ def test_a_retired_card_tool_call_names_its_replacement_and_saves_nothing(monkey
 def test_store_search_asks_only_for_official_apps_and_marks_installed_ones(monkeypatch):
   control = _control_module()
   sent = []
+  raw = "https://raw.githubusercontent.com/mobius-os"
 
   def call(method, path, payload=None, *, timeout=10):
     sent.append(path)
     if path.startswith("/api/community/catalog/search?"):
-      return {
-        "items": [
-          {"id": "habits", "name": "Habits", "tagline": "Build routines.", "category": "health",
-           "install": {"kind": "manifest", "manifest_url": "https://raw.githubusercontent.com/mobius-os/app-habits/main/mobius.json"},
-           "rating": None},
-          {"id": "workout", "name": "Workout", "tagline": "Log every set.", "category": "health",
-           "install": {"kind": "manifest", "manifest_url": "https://raw.githubusercontent.com/mobius-os/app-workout/main/mobius.json"}},
-        ],
-        "corrected": {"workuot": "workout"},
-      }
-    return [{"id": 3, "slug": "habits", "name": "Habits"}]
+      return {"items": [
+        {"id": "habits", "name": "Habits", "tagline": "Build routines.", "category": "health",
+         "install": {"kind": "manifest", "manifest_url": f"{raw}/app-habits/main/mobius.json"}},
+        # The catalogue lists Workout as "gym"; its manifest id is "workout".
+        {"id": "gym", "name": "Workout", "tagline": "Log every set.", "category": "health",
+         "install": {"kind": "manifest", "manifest_url": f"{raw}/app-workout/main/mobius.json"}},
+      ]}
+    return [
+      {"id": 3, "slug": "workout", "manifest_url": f"{raw}/App-Workout/main#manifest-id=workout"},
+      # Built here, so it shares the official Habits' name but not its source.
+      {"id": 4, "slug": "habits", "manifest_url": None},
+    ]
 
   monkeypatch.setattr(control, "_agent_api_json", call)
 
-  result = control._call_store_search({"query": "track my workuot", "limit": 50})
+  result = control._call_store_search({"query": "track my workouts", "limit": 50})
 
-  assert sent[0] == "/api/community/catalog/search?q=track+my+workuot&channel=official&limit=10"
-  assert [(row["id"], row["installed"]) for row in result["results"]] == [("habits", True), ("workout", False)]
+  assert sent[0] == "/api/community/catalog/search?q=track+my+workouts&channel=official&limit=10"
+  assert [(row["id"], row["installed"]) for row in result["results"]] == [("habits", False), ("gym", True)]
   assert result["results"][1]["manifest_url"].endswith("app-workout/main/mobius.json")
-  assert result["corrected"] == {"workuot": "workout"}
-  assert result["scope"] == "official Möbius apps only"
+  assert result == {"results": result["results"], "scope": "official Möbius apps only"}
 
 
 def test_store_search_cannot_be_widened_to_community_apps_by_the_agent():
