@@ -15,7 +15,7 @@
  * tokens on ?token= — owner JWTs are explicitly rejected.
  */
 
-import { BASE, apiFetch, getAuthSessionCacheKey, chatPath } from './client.js'
+import { apiFetch, apiUrl, getAuthSessionCacheKey, chatPath } from './client.js'
 import { saveFileAs } from '../lib/saveFile.js'
 import { closeAuthWindow, navigateAuthWindow } from '../utils/authWindow.js'
 
@@ -91,7 +91,7 @@ async function mintMediaToken(chatId, authKey) {
  */
 export async function buildMediaUrl(path, chatId) {
   const param = await mediaTokenParam(chatId)
-  return `${BASE}${path}${param}`
+  return `${apiUrl(path)}${param}`
 }
 
 /**

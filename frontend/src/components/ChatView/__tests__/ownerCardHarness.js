@@ -31,6 +31,7 @@ const vite = await createSsrRenderServer({
             savedState: (...args) => call('savedState', args),
           } }
           export const BASE = ''
+          export const apiUrl = path => path
           export const getAuthHeaders = () => ({})
           export const getAuthSessionCacheKey = () => 'owner'
           export const chatPath = chatId => '/chats/' + encodeURIComponent(chatId)

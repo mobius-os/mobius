@@ -297,15 +297,6 @@ test('theme belongs beside Files, and collaboration and activity remain distinct
 })
 
 
-test('a live copy shows its sync with the sharer instead of Share', () => {
-  const markup = renderWorkspace({}, undefined, { template: { live_copy: { from_handle: 'ana' } } })
-  assert.match(markup, /Syncing with @ana/)
-  const sidebar = sidebarOf(markup)
-  assert.doesNotMatch(sidebar, />Share</)
-  assert.match(sidebar, /drawer__item-text">Activity<\/span>/)
-})
-
-
 test('source control uses aggregate and per-file line counts, not prose status', () => {
   const markup = renderFinder({}, {
     available: true, branch: 'main', repository_scope: 'project',
@@ -391,4 +382,106 @@ test('tracked changes and project-owned repositories retain their ordinary line 
     assert.match(summary, /121 additions and 2 deletions/)
     assert.doesNotMatch(summary, /New files/)
   }
+})
+
+// ── A remote project: the ordinary screen, within the member's role ─────────
+const { guestChatsKey } = await vite.ssrLoadModule('/src/lib/projectGuestChats.js')
+const { memberFileSource } = await vite.ssrLoadModule('/src/lib/projectMembership.js')
+
+function renderMemberWorkspace(role, { chats = [], status, props = {} } = {}) {
+  const projectId = 'remote-invite-1'
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(guestChatsKey(projectId), chats)
+  if (status) client.setQueryData(['projects', 'git', projectId, 'status'], status)
+  return renderToStaticMarkup(
+    React.createElement(
+      QueryClientProvider,
+      { client },
+      React.createElement(ProjectWorkspace, {
+        project: {
+          id: projectId, name: 'Garden', project_type: 'blank',
+          template: { actions: [{ id: 'plan', name: 'Plan beds', prompt: 'Plan' }] },
+        },
+        membership: { role, ownerHandle: 'ana', members: [] },
+        ...props,
+        onCreateChat() {},
+        onOpenArtifact() {},
+        onOpenChat() {},
+      }),
+    ),
+  )
+}
+
+// The file tree lives in the sidebar while Files is stepped in, so a
+// member's file actions are read from the Finder itself.
+function renderMemberFinder(role) {
+  return renderFinder({
+    fileSource: memberFileSource('project-1', role),
+    resources: React.createElement(ProjectThemeResource, { onOpen() {} }),
+  })
+}
+
+test('a remote project opens in the ordinary project workspace, without its owner’s own controls', () => {
+  const markup = renderMemberWorkspace('editor', {
+    chats: [
+      { id: 'c1', title: 'Beds', mine: true, shared: false, author: 'Sam' },
+      { id: 'c2', title: 'Paths', mine: false, shared: true, author: 'Ana' },
+    ],
+    status: { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} },
+    props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } },
+  })
+  const sidebar = sidebarOf(markup)
+  // The same workspace as any project: its sidebar, Files, theme, Activity.
+  assert.match(sidebar, /drawer__item-text">Files<\/span>/)
+  assert.match(sidebar, /drawer__item-text">Activity<\/span>/)
+  assert.match(sidebar, /@ana’s project · Editor/)
+  // Renaming, sharing, Settings and the GitHub connection are the owner's.
+  assert.doesNotMatch(markup, /aria-label="Rename Garden"/)
+  assert.doesNotMatch(sidebar, /drawer__item-text">Share</)
+  assert.doesNotMatch(sidebar, /drawer__item-text">Settings</)
+  assert.doesNotMatch(markup, />GitHub</)
+  // Its Chats are the member's own and those shared with the project.
+  assert.match(sidebar, /drawer__item-text">New chat<\/span>/)
+  assert.match(sidebar, /Beds<\/span><small class="project-chat-row__status">You · only you see it/)
+  assert.match(sidebar, /Paths<\/span><small class="project-chat-row__status">Ana · shared with the project/)
+  assert.doesNotMatch(markup, /Plan beds/)
+  // An editor adds files (New file, New folder, Upload), beside the theme reference.
+  const files = renderMemberFinder('editor')
+  assert.match(files, /Möbius theme reference/)
+  assert.match(files, /aria-label="Add to Files"/)
+})
+
+test('a viewer of a remote project reads it but neither writes nor starts chats', () => {
+  const markup = renderMemberWorkspace('viewer', { props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } } })
+  assert.match(markup, /@ana’s project · Viewer/)
+  assert.doesNotMatch(markup, /New chat|Start a chat/)
+  const files = renderMemberFinder('viewer')
+  assert.doesNotMatch(files, /aria-label="Add to Files"/)
+  assert.match(markup, /Chats others share with the project appear here\./)
+})
+
+test('a remote project’s chat opens in its own tab, with its author’s Share and Delete', async () => {
+  const { RemoteProjectChat } = await vite.ssrLoadModule('/src/components/Projects/RemoteProject.jsx')
+  const { projectCollaborationKey } = await vite.ssrLoadModule('/src/lib/projectMembership.js')
+  const projectId = 'remote-invite-1'
+  const render = chatId => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(guestChatsKey(projectId), [
+      { id: 'c1', title: 'Beds', mine: true, shared: false, author: 'Sam' },
+      { id: 'c2', title: 'Paths', mine: false, shared: true, author: 'Ana' },
+    ])
+    client.setQueryData(projectCollaborationKey(projectId), { role: 'editor', members: [] })
+    return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+      React.createElement(RemoteProjectChat, { projectId, chatId, onOpenProject() {}, onClose() {} })))
+  }
+  const mine = render('c1')
+  assert.match(mine, /<h2>Beds<\/h2>/)
+  assert.match(mine, />Share with the project</)
+  assert.match(mine, />Delete</)
+  assert.match(mine, /class="project-share__chat-frame"/)
+  // Someone else's shared chat: read, never shared or deleted by this member.
+  const theirs = render('c2')
+  assert.match(theirs, /<h2>Paths<\/h2>/)
+  assert.doesNotMatch(theirs, />Delete</)
+  assert.match(render('gone'), /This chat is no longer shared with you\./)
 })

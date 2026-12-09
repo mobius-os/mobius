@@ -43,8 +43,6 @@ export default function ProjectNav({
   groups = [],
   // The project's chats, below its groups.
   chats = null,
-  // A status line at the bottom (a live copy's).
-  footer = null,
   // One level in: { title, onBack, aside, content }; `inside` shows it.
   sub = null,
   inside = false,
@@ -97,7 +95,6 @@ export default function ProjectNav({
             ))}
             {chats}
           </div>
-          {footer && <div className="project-nav__footer">{footer}</div>}
         </div>
         <div className="project-nav__level project-nav__level--in" inert={inside ? undefined : true} aria-hidden={inside ? undefined : 'true'}>
           <div className="project-nav__top">

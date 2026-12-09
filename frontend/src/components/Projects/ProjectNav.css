@@ -154,14 +154,6 @@
   .project-chat-row .drawer__item-text { line-height: calc(20 / 14); }
 }
 .project-nav__empty { margin: 4px 12px; color: var(--muted); font-size: 13px; line-height: 1.5; }
-.project-nav__footer {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 4px 2px;
-  border-top: 1px solid var(--border-light);
-  font-size: 13px;
-}
 .project-nav :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* ── A phone's drawer: the same navigation over the project ─────────────── */
