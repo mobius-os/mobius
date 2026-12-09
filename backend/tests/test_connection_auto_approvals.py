@@ -18,6 +18,7 @@ from app.chat_writer import create_chat
 from app.config import get_settings
 from tests.test_app_owner_connections import _contract
 from tests.test_connector_confirmations import _call, _connection, gmail, owner  # noqa: F401 (fixtures)
+from tests.test_owner_input_notification import card_sink, pushes  # noqa: F401 (fixtures)
 
 
 def _app(db, slug, contract):
@@ -149,6 +150,24 @@ def test_a_removed_app_loses_its_rules(db):
   assert not auto_approvals.rule_covers(db, "rule-removed-chat", "google/gmail", "send_message")
 
 
+def test_deleting_the_app_for_good_removes_its_rules(client, auth, db):
+  from datetime import timedelta
+
+  from app.routes import apps as apps_route
+  from app.timeutil import now_naive_utc
+
+  app = _bridge(db, "rule-purged")
+  auto_approvals.set_rules(db, app, [("google/gmail", "send_message")], True)
+  install_id = app.install_id
+  app.deleted_at = now_naive_utc() - apps_route.APP_SOFT_DELETE_TTL - timedelta(seconds=1)
+  db.commit()
+
+  assert client.get("/api/apps/", headers=auth).status_code == 200
+  db.expire_all()
+  assert db.query(models.App).filter_by(install_id=install_id).first() is None
+  assert db.query(models.ConnectionAutoApproval).filter_by(app_install_id=install_id).count() == 0
+
+
 def test_only_a_one_time_allow_is_chosen():
   def request(*values):
     return confirmations.ConfirmationRequest(
@@ -160,6 +179,10 @@ def test_only_a_one_time_allow_is_chosen():
   )["value"] == "ALLOW_ONCE"
   assert confirmations.allow_once_option(request("ALLOW_TOOL_ALWAYS", "DENY_ONCE")) is None
   assert confirmations.allow_once_option(request("DENY_ONCE")) is None
+  # A broader allow a service might add is never taken for once.
+  assert confirmations.allow_once_option(
+    request("ALLOW_FOR_SESSION", "ALLOW_CONVERSATION", "DENY_ONCE"),
+  ) is None
 
 
 # --- setting rules ------------------------------------------------------------------
@@ -233,29 +256,33 @@ def test_the_app_itself_cannot_set_a_rule(client, auth, db):
   assert db.query(models.ConnectionAutoApproval).count() == 0
 
 
-def test_the_rules_card_is_saved_already_answered(monkeypatch):
+def test_the_rules_card_is_saved_already_answered_without_notifying(
+  chat, monkeypatch, card_sink, pushes,
+):
+  """Through the real sink: one write saves the card with its answer, and the
+  owner gets no "needs your answer" notification or push for it."""
   import asyncio
-  from types import SimpleNamespace
 
-  from app import chat_event_sink, chat_writer
-  from tests.test_connector_confirmations import FakeSink
+  from app import chat_event_sink
+  from app.database import SessionLocal
+  from tests.test_owner_input_notification import _card_notifications
 
-  sink, written = FakeSink(), []
-  monkeypatch.setattr(chat_event_sink, "get_active_sink", lambda chat_id: sink)
-  monkeypatch.setattr("app.owner_input.publish_owner_input_changed", lambda *a, **k: None)
-  monkeypatch.setattr(chat_writer, "get_writer", lambda: SimpleNamespace(submit=written.append))
-
-  async def no_wait(_ack):
-    return None
-
-  monkeypatch.setattr(chat_writer, "await_ack", no_wait)
+  monkeypatch.setattr(chat_event_sink, "get_active_sink", lambda chat_id: card_sink)
   question = {"header": "Gmail needs your OK", "question": "**Send it?**", "options": [{"label": "Allow once"}]}
 
-  asyncio.run(confirmations._record_answered("chat-rule", question, "Allow once"))
+  async def record():
+    await confirmations._record_answered(chat.id, question, "Allow once")
+    await asyncio.gather(*list(card_sink._side_tasks))
 
-  (card,) = sink.cards
+  asyncio.run(record())
+
+  from app import transcript_rows
+
+  with SessionLocal() as fresh:
+    saved = fresh.get(models.Chat, chat.id)
+    messages = [saved.live_assistant or {}] + [m for _seq, m in transcript_rows.reverse_iter(fresh, saved)]
+    (card,) = [b for m in messages for b in m.get("blocks") or [] if b.get("type") == "question"]
+    assert saved.pending_question_id is None
   assert confirmations.owner_only_card(card)
-  (answer,) = written
-  assert answer.question_id == card["question_id"]
-  assert answer.answers == {"**Send it?**": "Allow once"} and answer.answer_actor == "system"
-  assert sink.events[-1]["type"] == "answers_applied"
+  assert card["answers"] == {"**Send it?**": "Allow once"}
+  assert _card_notifications(chat.id) == [] and pushes == []

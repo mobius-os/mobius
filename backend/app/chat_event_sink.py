@@ -1677,6 +1677,39 @@ class ChatEventSink:
     # immediately after.
     self._last_save = time.monotonic()
 
+  async def publish_answered_question(self, event: ChatEvent, answers: dict) -> None:
+    """Save a card already answered, then show it; it never asks anyone.
+
+    For a choice made for the owner, such as an automatic approval rule
+    (``connector_confirmations.answer_by_rule``): the card only records what
+    went through. Unlike ``publish_question`` it never opens, so it does not
+    park the chat or notify the owner, and the card and its answers land in
+    one write. A failed write removes the card again and raises, and nothing
+    is shown.
+    """
+    assert event.get("type") == "question", "only a question card can be answered"
+    question_id = event.get("question_id")
+    assert question_id and answers, "an answered card needs its question_id and answers"
+    applied = {"type": "answers_applied", "question_id": question_id, "answers": answers}
+    process_event(event, self.assistant_blocks)
+    process_event(applied, self.assistant_blocks)
+    snapshot, stashes = self._deferred_snapshot(self.assistant_blocks)
+    try:
+      await _await_ack(get_writer().submit(PersistTranscriptBarrier(
+        chat_id=self.chat_id, run_token=self.run_token or "", snapshot=snapshot,
+        thinking_stashes=stashes,
+      )))
+    except Exception:
+      self.assistant_blocks[:] = [
+        block for block in self.assistant_blocks
+        if not (block.get("type") == "question" and block.get("question_id") == question_id)
+      ]
+      raise
+    self._last_save = time.monotonic()
+    self._publish_activity_frontier()
+    self.bc.publish(event)
+    self.bc.publish(applied)
+
   def _request_finish_turn_after_owner_card(self, question_id: str) -> None:
     """Claim the clean turn end synchronously, then signal it asynchronously.
 

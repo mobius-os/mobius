@@ -12,9 +12,17 @@ say) to act without that card sets a rule here: for one app, one service
 - **Only that app's chats.** A rule covers a chat the app created, while the
   app is installed and still allowed that connection (``agent_roles``); every
   other chat, and every tool without a rule, still shows the card.
-- **Allow once, each time.** The rule answers with the service's one-time
-  allow, never its "always" choices, so switching the rule off brings the card
-  back at once. A service that offers no one-time allow is still asked.
+- **Allow once, each time.** The rule answers with the service's explicit
+  one-time allow (``ALLOW_ONCE``), never an "always" or any broader choice, so
+  switching the rule off brings the card back at once. A service that offers
+  no one-time allow is still asked.
+- **Kept with the installation.** A rule names the app's ``install_id``. It
+  stays while the app cannot use it (deleted but still recoverable, an update
+  waiting for the owner's OK, or one that dropped the connection), covers
+  nothing meanwhile, and applies again when the same installation gets the
+  connection back: a restore, or an update that re-adds it and the owner
+  accepts. Deleting the app for good (``routes.apps._hard_delete_app``)
+  removes its rules.
 - **Seen in the chat.** The chat records the card already answered, so the
   owner, and apps reading the transcript, see what went through.
 """

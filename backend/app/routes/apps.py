@@ -639,6 +639,12 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
   db.query(models.Project).filter(
     models.Project.source_app_id == deleted_app_id,
   ).update({models.Project.source_app_id: None}, synchronize_session=False)
+  # The owner's automatic approval rules name this installation, which no
+  # later install reuses: kept through the recovery window, gone with the app.
+  if app.install_id:
+    db.query(models.ConnectionAutoApproval).filter(
+      models.ConnectionAutoApproval.app_install_id == app.install_id,
+    ).delete(synchronize_session=False)
   db.delete(app)
   db.commit()
   get_system_broadcast().publish(

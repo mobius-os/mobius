@@ -2505,7 +2505,8 @@ class ConnectionAutoApproval(Base):
   one of the app's own chats is answered "allow once" without a card, and the
   chat records an answered card instead (``connection_auto_approvals``). Only
   the owner's own input sets one. A rule names the app by its permanent
-  ``install_id``, so it never passes to another app that reuses the row id.
+  ``install_id``, so it never passes to another app that reuses the row id;
+  deleting the app for good removes its rules.
   """
 
   __tablename__ = "connection_auto_approvals"

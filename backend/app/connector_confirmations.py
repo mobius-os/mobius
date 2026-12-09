@@ -306,11 +306,16 @@ def _card(request: ConfirmationRequest, options: list[dict], service: str, provi
 
 def allow_once_option(request: ConfirmationRequest) -> dict | None:
   """The service's one-time allow, which an owner rule answers with; None when
-  it offers none (only "always" choices, say), so the owner is still asked."""
+  it offers none, so the owner is still asked.
+
+  Only an explicit once (``ALLOW_ONCE``) counts: a broader allow a service may
+  add later (for a session or a conversation, say) is never taken for once.
+  """
   return next((
     o for o in request.options
     if not _is_refusal(o) and "ALWAYS" not in o["value"].upper()
     and o["value"].upper().startswith(("ALLOW", "ACCEPT", "APPROVE"))
+    and o["value"].upper().endswith("_ONCE")
   ), None)
 
 
@@ -345,27 +350,19 @@ async def _record_answered(chat_id: str | None, question: dict, label: str) -> N
 
   from app import questions
   from app.chat_event_sink import get_active_sink
-  from app.chat_writer import AnswerQuestion, await_ack, get_writer
-  from app.owner_input import publish_owner_input_changed
 
   sink = get_active_sink(chat_id) if chat_id else None
   waiting = questions.get(chat_id) if chat_id else None
   if sink is None or (waiting is not None and not waiting.future.done()):
     log.info("the rule's answer is not recorded: no turn, or a card already waits chat_id=%s", chat_id)
     return
-  question_id = str(uuid4())
-  await sink.publish_question({
+  # One write, already answered: the card never opens, so the owner gets no
+  # "needs your answer" push and no unanswered card is left if this stops.
+  await sink.publish_answered_question({
     "type": "question",
-    "question_id": question_id,
+    "question_id": str(uuid4()),
     "questions": [{**question, "multiSelect": False, OWNER_ONLY: True}],
-  })
-  answers = {question["question"]: label}
-  await await_ack(get_writer().submit(AnswerQuestion(
-    chat_id=chat_id, run_token=getattr(sink, "run_token", None) or "",
-    question_id=question_id, answers=answers, answer_actor="system",
-  )))
-  sink.publish({"type": "answers_applied", "question_id": question_id, "answers": answers})
-  publish_owner_input_changed(chat_id, None, question_id=None)
+  }, {question["question"]: label})
 
 
 async def ask_owner_to_grant(
