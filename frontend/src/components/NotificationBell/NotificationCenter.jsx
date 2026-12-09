@@ -2,6 +2,8 @@
    their local interaction never asks the workspace shell to render again. */
 import {
   forwardRef,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -9,11 +11,15 @@ import {
   useState,
 } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import GlobalSearch, { GlobalSearchButton } from '../GlobalSearch/GlobalSearch.jsx'
-import KeyboardShortcutsDialog from '../KeyboardShortcuts/KeyboardShortcutsDialog.jsx'
-import NotificationsView from '../NotificationsView/NotificationsView.jsx'
+import GlobalSearchButton from '../GlobalSearch/GlobalSearchButton.jsx'
 import NotificationBell from './NotificationBell.jsx'
 import useNotificationCenter from './useNotificationCenter.js'
+
+// These dialogs are never visible on first paint. Keep the bell, search
+// trigger and event actions eager; fetch each dialog only when opened.
+const GlobalSearch = lazy(() => import('../GlobalSearch/GlobalSearch.jsx'))
+const KeyboardShortcutsDialog = lazy(() => import('../KeyboardShortcuts/KeyboardShortcutsDialog.jsx'))
+const NotificationsView = lazy(() => import('../NotificationsView/NotificationsView.jsx'))
 
 const NotificationCenter = forwardRef(function NotificationCenter(
   {
@@ -119,7 +125,7 @@ const NotificationCenter = forwardRef(function NotificationCenter(
         onClick={toggleNotifications}
       />
       {open && (
-        <NotificationsView
+        <Suspense fallback={null}><NotificationsView
           active
           onOpenTarget={openTarget}
           onClearAll={clearAll}
@@ -133,19 +139,19 @@ const NotificationCenter = forwardRef(function NotificationCenter(
           onUpdateLater={deferUpdate}
           sessionNotices={sessionNotices}
           onNoticeAction={runNoticeAction}
-        />
+        /></Suspense>
       )}
       {searchOpen && (
-        <GlobalSearch
+        <Suspense fallback={null}><GlobalSearch
           onClose={() => setSearchOpen(false)}
           onOpenTarget={openTarget}
-        />
+        /></Suspense>
       )}
       {shortcutsOpen && (
-        <KeyboardShortcutsDialog
+        <Suspense fallback={null}><KeyboardShortcutsDialog
           commands={commands}
           onClose={() => setShortcutsOpen(false)}
-        />
+        /></Suspense>
       )}
     </div>
   )

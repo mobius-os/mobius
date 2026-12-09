@@ -1,33 +1,5 @@
 /* Search stays full-screen on phones and becomes a wide, bounded dialog on web. */
 
-.global-search-button {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-}
-
-.global-search-button--active {
-  background: var(--surface);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .global-search-button:hover { background: var(--surface); }
-}
-
-.global-search-button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .global-search__overlay {
   position: fixed;
   inset: 0;

@@ -13,10 +13,7 @@ import { requestChatSearchReveal } from '../../lib/chatSearchReveal.js'
 import { formatDateTime } from '../../lib/dateTimeFormat.js'
 import AppIcon from '../AppIcon.jsx'
 import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
-import {
-  SHELL_SHORTCUTS,
-  shortcutLabel,
-} from '../../lib/keyboardShortcuts.js'
+import { SHELL_SHORTCUTS, shortcutLabel } from '../../lib/keyboardShortcuts.js'
 import { searchSnippetPresentation } from '../../lib/searchTermHighlight.js'
 import { formatRelativeTime } from '../../lib/relativeTime.js'
 import {
@@ -181,25 +178,6 @@ function GlobalSearchResult({
           </time>
         )}
       </span>
-    </button>
-  )
-}
-
-export function GlobalSearchButton({ active = false, buttonRef, onClick }) {
-  const shortcut = shortcutLabel(SHELL_SHORTCUTS.openSearch)
-  const label = active ? 'Close search' : 'Search and commands'
-  return (
-    <button
-      ref={buttonRef}
-      type="button"
-      className={`global-search-button${active ? ' global-search-button--active' : ''}`}
-      aria-label={label}
-      aria-expanded={active}
-      aria-controls="global-search-dialog"
-      title={`${label} (${shortcut})`}
-      onClick={onClick}
-    >
-      <MagnifyingGlassSearch width={19} height={19} aria-hidden="true" />
     </button>
   )
 }

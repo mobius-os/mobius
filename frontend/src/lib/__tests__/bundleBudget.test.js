@@ -21,3 +21,9 @@ test('the first-paint closure follows minified static imports but not dynamic on
 test('the composer editor and KaTeX are kept out of the first paint', () => {
   for (const name of ['codemirror', 'MarkdownComposer', 'katex']) assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
 })
+
+test('optional shell dialogs stay out of the first paint', () => {
+  for (const name of ['GlobalSearch', 'KeyboardShortcutsDialog', 'NotificationsView']) {
+    assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
+  }
+})
