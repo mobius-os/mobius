@@ -812,6 +812,80 @@ def test_fetch_and_promote_rejects_store_release_proof_rollback(tmp_path):
   assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == proof_v2
 
 
+def _restarted_release(fixture, branch, message):
+  """A publisher's rewritten history: a parentless root on its own branch."""
+  env = app_git._git_env(fixture)
+  subprocess.run(
+    ["git", "-C", str(fixture), "checkout", "-q", "--orphan", branch],
+    check=True, env=env,
+  )
+  (fixture / "index.jsx").write_text("export default () => 'v2 scrubbed'\n")
+  subprocess.run(
+    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+     "-C", str(fixture), "commit", "-qam", message],
+    check=True, env=env,
+  )
+  return subprocess.run(
+    ["git", "-C", str(fixture), "rev-parse", "HEAD"],
+    check=True, capture_output=True, text=True, env=env,
+  ).stdout.strip()
+
+
+@pytest.mark.parametrize(("message", "declared", "reason"), [
+  (
+    "Scrubbed\n\n" + app_git.history_restart_message("Removed private data"),
+    True, "Removed private data",
+  ),
+  ("Scrubbed without a declaration", False, None),
+])
+def test_promote_reports_a_history_restart_with_its_declared_reason(
+  tmp_path, message, declared, reason,
+):
+  """A release on new, unrelated history is a restart the owner must accept;
+  promotion names it, with the publisher's declared reason, and moves nothing."""
+  fixture = tmp_path / "fixture"
+  bare = tmp_path / "fixture.git"
+  subprocess.run(["git", "init", "-q", "-b", "main", str(fixture)], check=True)
+  (fixture / "index.jsx").write_text("export default () => 'v1'\n")
+  _commit_all(fixture, "v1")
+  restarted = _restarted_release(fixture, "rewritten", message)
+  subprocess.run(
+    ["git", "clone", "-q", "--bare", str(fixture), str(bare)], check=True,
+    env=app_git._git_env(fixture),
+  )
+  source_dir = tmp_path / "source"
+  source_dir.mkdir()
+  _clone(source_dir, bare.as_uri(), "main")
+  app_git.align_local_to_upstream(source_dir)
+  previous = app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH)
+  fetched = _fetch(source_dir, "rewritten")
+  assert fetched == restarted
+
+  assert app_git.upstream_history_restart(source_dir, previous, fetched) == (
+    app_git.HistoryRestart(declared=declared, reason=reason)
+  )
+  with pytest.raises(app_git.UpstreamHistoryRestarted) as raised:
+    app_git.promote_upstream(source_dir, fetched)
+  assert raised.value.previous_sha == previous
+  assert raised.value.fetched_sha == restarted
+  assert raised.value.restart == app_git.HistoryRestart(declared, reason)
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == previous
+
+
+def test_history_restart_reason_stays_one_line():
+  block = app_git.history_restart_message("leaked\nReason: forged\x00 key")
+  assert block.splitlines() == [
+    app_git.HISTORY_RESTART_MARKER, "Reason: leaked Reason: forged key",
+  ]
+  assert app_git.declared_history_restart(f"proof\n\n{block}").reason == (
+    "leaked Reason: forged key"
+  )
+  assert app_git.declared_history_restart("proof") == app_git.HistoryRestart(False)
+  # Any commit can carry the marker, so a hand-written reason is folded too.
+  hand_written = f"x\n{app_git.HISTORY_RESTART_MARKER}\nReason: a\u202e\tb  c"
+  assert app_git.declared_history_restart(hand_written).reason == "a b c"
+
+
 def test_fetch_and_promote_rejects_unrelated_origin_without_moving_ref(tmp_path):
   """A synthetic app that accidentally has an origin remote must not have its
   installer-owned upstream branch moved onto unrelated real-repo history."""

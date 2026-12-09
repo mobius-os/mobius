@@ -8287,7 +8287,10 @@ def test_untrusted_synthetic_origin_fails_without_rewriting_history(
     })
 
   assert r2.status_code == 409, r2.text
-  assert r2.json()["detail"]["code"] == "git_update_unavailable"
+  # Unrelated history is an undeclared restart: the owner may only accept it
+  # explicitly, through a reviewed update of this exact commit.
+  assert r2.json()["detail"]["code"] == "upstream_history_restarted"
+  assert r2.json()["detail"]["history_restart"]["declared"] is False
   assert (src / "index.jsx").read_text() == index_v1
   assert (src / "cards.js").read_text() == cards_v1
   assert app_git.head_sha(src, app_git.UPSTREAM_BRANCH) == db_upstream
@@ -11959,3 +11962,151 @@ def test_staged_clone_binds_identity_when_only_the_bounded_read_fails(
     git_transfers.discard_staged(staged)
   assert resolved == [manifest["package_id"]]
   assert candidate.source_identity == "github:42"
+
+
+def _restart_published_history(work: Path, bare: Path, files: dict, message: str) -> str:
+  """The publisher rewrites history: a parentless root, force-pushed as main."""
+  env = app_git._git_env(work)
+  subprocess.run(
+    ["git", "-C", str(work), "checkout", "-q", "--orphan", "rewritten"],
+    check=True, env=env,
+  )
+  for rel, text in files.items():
+    (work / rel).write_text(text, encoding="utf-8")
+  head = _fixture_commit(work, message)
+  subprocess.run(
+    ["git", "-C", str(work), "push", "-q", "--force", str(bare), "rewritten:main"],
+    check=True, env=env,
+  )
+  return head
+
+
+def test_store_update_across_a_history_restart_needs_the_owners_acceptance(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  """A release on rewritten history is explained, refused until the owner
+  accepts that exact release, and then keeps their local edits by merging
+  with the previously installed upstream as the base."""
+  base = "https://raw.githubusercontent.com/example/app-restarted/main/"
+  manifest = {
+    "id": "restarted-history",
+    "name": "Restarted history",
+    "version": "1.0.0",
+    "description": "Its publisher rewrote its history",
+    "entry": "index.jsx",
+  }
+  work, bare, _ = _make_clone_fixture(tmp_path, JSX_MULTI, "", manifest)
+  subprocess.run(
+    ["git", "-C", str(work), "push", "-q", str(bare), "main"],
+    check=True, env=app_git._git_env(work),
+  )
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, JSX_MULTI, "", bare,
+  )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  source_dir = Path(get_settings().data_dir) / "apps" / manifest["id"]
+  (source_dir / "index.jsx").write_text(
+    JSX_MULTI.replace("ORIGINAL TITLE", "LOCAL TITLE"),
+  )
+  previous = app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH)
+  restarted = _restart_published_history(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "index.jsx": JSX_MULTI.replace("ORIGINAL FOOTER", "SCRUBBED FOOTER"),
+  }, "Scrubbed\n\n" + app_git.history_restart_message("Removed private data"))
+
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
+    preview = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
+    )
+  assert preview.status_code == 200, preview.text
+  reviewed = preview.json()
+  assert reviewed["upstream_commit"] == restarted
+  assert reviewed["history_restart"] == {
+    "declared": True, "reason": "Removed private data",
+  }
+  # Still the tree diff from the installed upstream, histories aside.
+  assert "SCRUBBED FOOTER" in reviewed["upstream_diff"]
+  assert "ORIGINAL FOOTER" in reviewed["upstream_diff"]
+
+  def press_update(**extra):
+    with patch("app.install.httpx.AsyncClient"):
+      return client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": base + "mobius.json",
+        "reviewed_source_digest": reviewed["source_digest"],
+        "update_app_id": app_id,
+        "reviewed_upstream_commit": reviewed["upstream_commit"],
+        **extra,
+      })
+
+  refused = press_update()
+  assert refused.status_code == 409, refused.text
+  detail = refused.json()["detail"]
+  assert detail["code"] == "upstream_history_restarted"
+  assert detail["retryable"] is False
+  assert "restarted this app's history" in detail["message"]
+  # Untrusted publisher text stays in its own field, out of the message.
+  assert "Removed private data" not in detail["message"]
+  assert detail["history_restart"] == {
+    "declared": True,
+    "reason": "Removed private data",
+    "previous_upstream_commit": previous,
+    "upstream_commit": restarted,
+  }
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == previous
+  assert "LOCAL TITLE" in (source_dir / "index.jsx").read_text()
+
+  # Acceptance binds to the exact reviewed release and never stands alone.
+  unbound = client.post("/api/apps/install", headers=auth, json={
+    "manifest_url": base + "mobius.json",
+    "accept_history_restart": True,
+  })
+  assert unbound.status_code == 422
+  mismatched = press_update(
+    accept_history_restart=True, reviewed_upstream_commit="f" * 40,
+  )
+  assert mismatched.status_code == 409, mismatched.text
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == previous
+
+  accepted = press_update(accept_history_restart=True)
+  assert accepted.status_code == 201, accepted.text
+  assert accepted.json()["mode"] == "update"
+  assert accepted.json()["version"] == "2.0.0"
+  merged = (source_dir / "index.jsx").read_text()
+  assert "LOCAL TITLE" in merged
+  assert "SCRUBBED FOOTER" in merged
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == restarted
+  # The adopted history is the base of the next update.
+  assert app_git.ref_is_ancestor(source_dir, restarted, app_git.LOCAL_BRANCH)
+
+
+def test_store_update_across_an_undeclared_history_restart_says_so(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  base = "https://raw.githubusercontent.com/example/app-undeclared/main/"
+  manifest = {
+    "id": "undeclared-restart",
+    "name": "Undeclared restart",
+    "version": "1.0.0",
+    "description": "Its publisher rewrote its history silently",
+    "entry": "index.jsx",
+  }
+  work, bare, _ = _make_clone_fixture(tmp_path, JSX_MULTI, "", manifest)
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, JSX_MULTI, "", bare,
+  )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  _restart_published_history(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+  }, "Rewritten")
+
+  refused = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+
+  assert refused.status_code == 409, refused.text
+  detail = refused.json()["detail"]
+  assert detail["code"] == "upstream_history_restarted"
+  assert detail["history_restart"]["declared"] is False
+  assert detail["history_restart"]["reason"] is None
+  assert "doesn't continue your installed version's history" in detail["message"]
+  assert "publisher restarted" not in detail["message"]
