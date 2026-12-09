@@ -1163,7 +1163,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   min-height: 0;
   padding: 0;
 }
-.project-artifacts__list { width: 100%; display: grid; gap: 1px; }
+.project-artifacts__list { width: 100%; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
 .project-artifacts__row {
   width: 100%;
   display: grid;
@@ -1227,6 +1227,51 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-artifacts__chevron { flex: 0 0 auto; color: var(--muted); opacity: .5; }
 .project-artifacts .projects-empty { min-height: 0; }
 .project-artifacts__empty { font-size: 12px; line-height: 1.4; }
+/* A result card: its live thumbnail, its name and status, its actions, and
+   the build log when it is open. */
+.project-artifacts__card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border-light);
+  border-radius: 12px;
+  background: var(--bg);
+}
+.project-artifacts__card:hover { border-color: var(--border); }
+.project-artifacts__thumb {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border-light);
+  background: transparent;
+  cursor: pointer;
+}
+.project-artifacts__meta { min-width: 0; display: flex; align-items: center; gap: 2px; padding: 4px; }
+.project-artifacts__card .project-artifacts__main { min-height: 44px; }
+.project-artifacts__tools { flex: 0 0 auto; display: flex; align-items: center; }
+.project-artifacts__card .project-artifacts__action { min-width: 40px; }
+.project-artifacts__action--text { padding: 0 8px; }
+.project-artifacts__action--danger:hover { color: var(--danger-text); }
+.project-artifacts__log {
+  margin: 0 8px 8px;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.project-artifacts__log p { margin: 0; padding: 8px 10px; color: var(--muted); font-size: 12px; }
+.project-artifacts__log pre {
+  margin: 0;
+  max-height: 260px;
+  overflow: auto;
+  padding: 10px;
+  font: 11px/1.55 var(--mono);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 /* ── Status pill ────────────────────────────────────────────────────────────── */
 .artifact-pill {
   flex: 0 0 auto;
@@ -1290,6 +1335,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .artifact-workspace__edit:focus-visible,
 .artifact-workspace__open-project:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .artifact-workspace__surface { flex: 1; min-height: 0; display: flex; }
+.artifact-workspace__surface:fullscreen { background: var(--bg); }
 .artifact-preview { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .artifact-preview__frame { flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
 .artifact-preview--image { align-items: center; justify-content: center; overflow: auto; padding: 18px; }

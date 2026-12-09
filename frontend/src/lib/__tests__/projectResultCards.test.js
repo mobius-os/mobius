@@ -1,0 +1,69 @@
+/* Result cards: live thumbnails, the build log and delete; the viewer's full screen. */
+import test, { after } from 'node:test'
+import assert from 'node:assert/strict'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createSsrRenderServer } from './ssrRenderServer.mjs'
+
+const vite = await createSsrRenderServer()
+const { default: ProjectArtifacts } = await vite.ssrLoadModule('/src/components/Projects/ProjectArtifacts.jsx')
+const { default: ArtifactWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ArtifactWorkspace.jsx')
+const { default: ProjectPreviewFrame } = await vite.ssrLoadModule('/src/components/Projects/ProjectPreviewFrame.jsx')
+const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
+after(() => vite.close())
+
+const RESULTS = [
+  { id: 'site', name: 'Site', builder: 'website', preview: 'html', status: 'ok', has_output: true, output_rel: 'artifacts/site/output/index.html', source: 'index.html' },
+  { id: 'paper', name: 'Paper', builder: 'latex', preview: 'pdf', status: 'error', has_output: false, source: 'paper.tex' },
+]
+
+function render(element, projectId, rows) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.artifacts(projectId), rows)
+  return renderToStaticMarkup(React.createElement(QueryClientProvider, { client }, element))
+}
+
+function cardOf(markup, name) {
+  const start = markup.indexOf(`aria-label="Open ${name}"`)
+  const cardStart = markup.lastIndexOf('class="project-artifacts__card"', start)
+  const next = markup.indexOf('class="project-artifacts__card"', start)
+  return markup.slice(cardStart, next === -1 ? undefined : next)
+}
+
+test('each result is a card led by its thumbnail, with build log only after a failed build', () => {
+  const markup = render(React.createElement(ProjectArtifacts, { projectId: 'p', onEditSource() {} }), 'p', RESULTS)
+  const site = cardOf(markup, 'Site')
+  const paper = cardOf(markup, 'Paper')
+  for (const card of [site, paper]) {
+    assert.match(card, /class="project-artifacts__thumb" tabindex="-1" aria-hidden="true"/)
+    assert.match(card, /class="result-thumbnail" aria-hidden="true" inert=""/)
+  }
+  assert.doesNotMatch(site, /Build log/)
+  assert.match(paper, /aria-expanded="false"[^>]*>.*Build log/)
+  assert.match(site, /aria-label="Delete Site"/)
+  assert.match(site, /aria-label="Edit source of Site"/)
+})
+
+test('those who cannot build see no build or delete action', () => {
+  const markup = render(React.createElement(ProjectArtifacts, { projectId: 'p', canBuild: false }), 'p', RESULTS)
+  assert.doesNotMatch(markup, /aria-label="(Delete|Rebuild|Build) /)
+  assert.match(markup, /Build log/)
+})
+
+test('the viewer offers full screen only where the browser supports it', () => {
+  const view = () => render(React.createElement(ArtifactWorkspace, { projectId: 'p', artifactId: 'site', readOnly: true }), 'p', RESULTS)
+  assert.doesNotMatch(view(), />Full screen</)
+  globalThis.document = { fullscreenEnabled: true }
+  try {
+    assert.match(view(), /role="toolbar" aria-label="Result actions"><button type="button">Full screen</)
+  } finally {
+    delete globalThis.document
+  }
+})
+
+test('a result frame may go full screen; other previews may not', () => {
+  const frame = props => render(React.createElement(ProjectPreviewFrame, { projectId: 'p', sourcePath: 'index.html', title: 'Site', srcDoc: '<p>hi</p>', ...props }), 'p', [])
+  assert.match(frame({ allowFullscreen: true }), /sandbox="allow-scripts" allow="fullscreen"/)
+  assert.doesNotMatch(frame({}), /allow="fullscreen"/)
+})

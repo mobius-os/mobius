@@ -26,7 +26,8 @@ import './ArtifactViewerControls.css'
 // renders in a sandboxed iframe with NO allow-same-origin (its JS can never
 // read the parent token); PDFs render through pdfjs; images use a private
 // object URL. The preview hot-swaps when a build finishes, and the viewer
-// offers a back bar whenever its host provides project navigation.
+// offers a back bar whenever its host provides project navigation. Full screen
+// shows the result alone on the whole screen; Escape returns.
 export default function ArtifactWorkspace({ projectId, project, onOpenApp, artifactId, projectName, onOpenProject, readOnly = false, allowOpenInNewTab = false }) {
   const artifactsQuery = useQuery({
     queryKey: projectQueries.keys.artifacts(projectId),
@@ -55,6 +56,8 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
   const [busy, setBusy] = useState(false)
   const pill = artifactStatusPill(artifact, { building: busy })
   const [error, setError] = useState('')
+  const surfaceRef = useRef(null)
+  const [canFullscreen] = useState(() => typeof document !== 'undefined' && !!document.fullscreenEnabled)
   const successfulPreviewRevision = artifactPreviewRevision(artifact)
   const previewVersionRef = useRef('')
   // Keep the last successful output mounted while its replacement builds.
@@ -100,12 +103,17 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
     )
   }
 
-  // Rebuild and Open in new tab sit beside the status in the header; a surface
-  // without a header shows them as their own strip.
-  const resultActions = hasOutput && ['pdf', 'html'].includes(preview) && (!readOnly || (preview === 'html' && allowOpenInNewTab)) && (
+  // Rebuild, Open in new tab and Full screen sit beside the status in the
+  // header; a surface without a header shows them as their own strip.
+  const viewable = hasOutput && !!entryPath && ['html', 'pdf', 'image'].includes(preview)
+  const rebuild = hasOutput && ['pdf', 'html'].includes(preview) && !readOnly
+  const openInNewTab = hasOutput && preview === 'html' && allowOpenInNewTab
+  const fullscreen = viewable && canFullscreen
+  const resultActions = (rebuild || openInNewTab || fullscreen) && (
     <div className="artifact-viewer__actions" role="toolbar" aria-label="Result actions">
-      {!readOnly && <button type="button" disabled={busy || isBuilding(artifact)} onClick={build}>{busy || isBuilding(artifact) ? 'Building…' : 'Rebuild'}</button>}
-      {preview === 'html' && allowOpenInNewTab && <a href={`${BASE}/shell/?${new URLSearchParams({ project: projectId, result: artifactId })}`} target="_blank" rel="noopener noreferrer">Open in new tab</a>}
+      {rebuild && <button type="button" disabled={busy || isBuilding(artifact)} onClick={build}>{busy || isBuilding(artifact) ? 'Building…' : 'Rebuild'}</button>}
+      {openInNewTab && <a href={`${BASE}/shell/?${new URLSearchParams({ project: projectId, result: artifactId })}`} target="_blank" rel="noopener noreferrer">Open in new tab</a>}
+      {fullscreen && <button type="button" onClick={() => void surfaceRef.current?.requestFullscreen?.().catch(() => {})}>Full screen</button>}
     </div>
   )
 
@@ -126,7 +134,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
 
       {hasOutput && status === 'error' && <p className="projects-error" role="status">The latest build failed. Showing the last successful Result.</p>}
       {!onOpenProject && resultActions}
-      <div className="artifact-workspace__surface">
+      <div className="artifact-workspace__surface" ref={surfaceRef}>
         {!hasOutput ? (
           <div className="project-document__empty" role="status">
             <Hammer width={42} height={42} aria-hidden="true" />
@@ -134,18 +142,29 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
             <p>{status === 'building' ? 'The preview will appear here when it is ready.' : status === 'error' ? 'The last build failed. Fix the source and build again.' : 'Build this Result to see it here.'}</p>
             {!readOnly && <button type="button" className="project-build-button" disabled={busy || status === 'building'} onClick={build}><Hammer width={16} height={16} aria-hidden="true" /><span>Build</span></button>}
           </div>
-        ) : !entryPath || !['html', 'pdf', 'image'].includes(preview) ? (
+        ) : !viewable ? (
           <div className="project-document__empty" role="alert"><h2>Result declaration unavailable</h2><p>This Project does not declare how to open its built output.</p></div>
-        ) : preview === 'pdf' ? (
-          <PdfPreview projectId={projectId} artifactId={artifactId} entryPath={entryPath} version={previewVersion} name={name} />
-        ) : preview === 'image' ? (
-          <ImagePreview projectId={projectId} artifactId={artifactId} entryPath={entryPath} version={previewVersion} name={name} />
-        ) : preview === 'html' ? (
-          <WebsitePreview projectId={projectId} artifactId={artifactId} sourcePath={artifact.source || entryPath} entryPath={entryPath} version={previewVersion} name={name} />
-        ) : null}
+        ) : (
+          <ResultPreview projectId={projectId} artifact={artifact} version={previewVersion} />
+        )}
       </div>
     </section>
   )
+}
+
+// A result's built output: a website, a PDF or an image. The viewer shows it
+// with its controls; a `thumbnail` shows only the page, takes no input, may
+// not go full screen and never stores what its page writes.
+export function ResultPreview({ projectId, artifact, version, thumbnail = false }) {
+  const artifactId = artifact.id
+  const entryPath = artifactEntryPath(artifact)
+  const name = artifact.name || artifactId
+  const preview = artifactPreviewKind(artifact)
+  if (!entryPath) return null
+  if (preview === 'pdf') return <PdfPreview projectId={projectId} artifactId={artifactId} entryPath={entryPath} version={version} name={name} thumbnail={thumbnail} />
+  if (preview === 'image') return <ImagePreview projectId={projectId} artifactId={artifactId} entryPath={entryPath} version={version} name={name} />
+  if (preview === 'html') return <WebsitePreview projectId={projectId} artifactId={artifactId} sourcePath={artifact.source || entryPath} entryPath={entryPath} version={version} name={name} thumbnail={thumbnail} />
+  return null
 }
 
 // The static-site preview. The shell fetches the built output over the
@@ -156,7 +175,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
 // the owner token). Uninlined/remote refs are CSP-blocked so a missing local
 // dependency stays visible rather than silently loading. A superseded fetch is
 // aborted; `version` re-assembles after a rebuild (the hot-swap).
-function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version, name }) {
+function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version, name, thumbnail }) {
   const [doc, setDoc] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -206,11 +225,11 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
   if (loading && !doc) return <div className="project-document__empty" role="status"><p>Loading Result…</p></div>
   return (
     <div className="artifact-viewer__website">
-      <div className="artifact-viewer__actions" role="toolbar" aria-label="Website preview controls">
+      {!thumbnail && <div className="artifact-viewer__actions" role="toolbar" aria-label="Website preview controls">
         <button type="button" onClick={() => setReload(value => value + 1)}>Reload</button>
         <button type="button" aria-pressed={width === 'phone'} onClick={() => setWidth('phone')}>Phone</button>
         <button type="button" aria-pressed={width === 'desktop'} onClick={() => setWidth('desktop')}>Desktop</button>
-      </div>
+      </div>}
       <div className={`artifact-preview artifact-preview--${width}`}>
         <ProjectPreviewFrame
           key={`${artifactId}:${version}:${reload}`}
@@ -219,6 +238,8 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
           title={`${name} preview`}
           className="artifact-preview__frame"
           srcDoc={doc}
+          allowFullscreen={!thumbnail}
+          readOnlyStorage={thumbnail}
         />
       </div>
     </div>
@@ -228,7 +249,7 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
 // The PDF preview: fetch compiled bytes through the authenticated output route
 // (pdfjs cannot send the Bearer itself) and render via pdfjs.
 // A superseded fetch is aborted; `version` re-fetches after a rebuild.
-function PdfPreview({ projectId, artifactId, entryPath, version, name }) {
+function PdfPreview({ projectId, artifactId, entryPath, version, name, thumbnail }) {
   const [data, setData] = useState(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -254,6 +275,7 @@ function PdfPreview({ projectId, artifactId, entryPath, version, name }) {
 
   if (error) return <div className="project-document__empty" role="alert"><h2>Couldn’t load the document</h2><p>{error}</p></div>
   if (loading && !data) return <div className="project-document__empty" role="status"><p>Rendering document…</p></div>
+  if (thumbnail) return <ProjectPdfPreview data={data} title="Result document" defaultFit="page" />
   const defaultFit = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 700px)').matches ? 'width' : 'page'
   return <ProjectPdfPreview data={data} title="Result document" defaultFit={defaultFit} controls
     onDownload={() => saveBlobAs(new Blob([data], { type: 'application/pdf' }), entryPath.split('/').pop() || `${name}.pdf`)} />
