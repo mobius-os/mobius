@@ -120,6 +120,27 @@ export function mergeChatListPage(cached, page) {
 }
 
 /**
+ * A session's first Recents read: keep no Recents row past the page that
+ * neither came back nor claims to be always shown. Paging restarts at that
+ * page, so older rows a persisted cache carries from an earlier session would
+ * otherwise stay unrefreshed until the owner scrolled past them all. Returns
+ * the kept rows and the dropped ids.
+ */
+export function withoutRowsPastFirstPage(rows, page) {
+  const kept = []
+  const dropped = []
+  const returned = new Set((page.rows || []).map(row => String(row?.id)))
+  for (const row of rows) {
+    const past = page.next && rowSegment(row) === 'recents'
+      && comparePositions(rowPosition(row, 'recents'), page.next) < 0
+    if (past && !returned.has(String(row?.id)) && !chatRowClaimsAlwaysShown(row)) {
+      dropped.push(String(row?.id))
+    } else kept.push(row)
+  }
+  return { rows: kept, dropped }
+}
+
+/**
  * Where a segment's paging stands after a read lands. A first read sets the
  * continuation cursor only while it is the deepest page loaded; once the owner
  * has scrolled further, the deeper cursor stays so no page is skipped or read

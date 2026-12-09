@@ -8,7 +8,9 @@
  *
  * - the query's read (`fetchChatList`) is the first Recents page plus every
  *   always-shown chat, and the first Archived page once Archived was opened.
- *   Focus and reconnect revalidation therefore never re-read older pages;
+ *   Focus and reconnect revalidation therefore never re-read older pages.
+ *   A session's first read drops persisted Recents rows past its page that
+ *   need no attention, since paging restarts there;
  * - `loadMoreChatList` appends the next page of one segment as the owner
  *   scrolls, with its position kept in the unpersisted paging query;
  * - `fillAbsentChatRows` reads by id a chat some surface shows (an open tab,
@@ -28,6 +30,7 @@ import {
   chatListCursorPosition,
   chatListPagingAfter,
   mergeChatListPage,
+  withoutRowsPastFirstPage,
 } from '../lib/chatListPages.js'
 
 export const chatListKey = ['chats']
@@ -140,6 +143,12 @@ export async function fetchChatList({ client, signal, timeoutMs, cache } = {}) {
       for (const id of filed.covered) covered.add(id)
     }
     if (unverified.length) rows = withRefreshedChatRows(rows, unverified, verified)
+    if (readPaging(client).recents.depth === 0) {
+      const trimmed = withoutRowsPastFirstPage(rows, recentsPage)
+      rows = trimmed.rows
+      // A surface still showing a dropped chat may read its row again.
+      for (const id of trimmed.dropped) askedAbsentRows.get(client)?.delete(id)
+    }
     landListRead(read, covered)
     writePaging(client, 'recents', state => chatListPagingAfter(state, {
       first: true, nextCursor: recents.nextCursor,

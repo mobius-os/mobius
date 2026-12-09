@@ -98,7 +98,34 @@ test('a first read settles a formerly running chat outside its page by id', asyn
     const rows = await chatQueries.list.fetch({ client })
 
     assert.deepEqual(requests, ['', 'ids=old'])
-    assert.equal(rows.find(row => row.id === 'old').running, false)
+    // Settled as idle and past the page, a session's first read drops it.
+    assert.deepEqual(ids(rows), ['top'])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("a session's first read drops persisted rows past its page unless they need attention", async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    const { chatQueries } = await import('../queries.js')
+    const client = new QueryClient()
+    const [top, edge] = [chat('top', 9), chat('edge', 8)]
+    const stale = chat('stale', 2)
+    const waiting = chat('waiting', 1, { waiting: true })
+    const pinned = chat('pinned', 0, { pinned_at: '2026-01-01T00:00:00' })
+    // Rows an earlier session loaded from older pages, now persisted.
+    client.setQueryData(chatQueries.keys.all, [top, edge, stale, waiting, pinned])
+    serve({ pages: { '': { rows: [top, edge, waiting, pinned], next: cursorAt(edge) } } })
+
+    const rows = await chatQueries.list.fetch({ client })
+
+    assert.deepEqual(ids(rows).sort(), ['edge', 'pinned', 'top', 'waiting'])
+
+    // Once paging has started, a revalidation keeps the older loaded pages.
+    client.setQueryData(chatQueries.keys.all, [...rows, stale])
+    const again = await chatQueries.list.fetch({ client })
+    assert.ok(ids(again).includes('stale'))
   } finally {
     globalThis.fetch = originalFetch
   }
