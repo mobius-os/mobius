@@ -46,6 +46,12 @@ export default function ProjectWorkspace({
   onOpenChat,
   liveChatById,
   onCreateChat,
+  // () => the chat this project opens on when it comes to the front with no
+  // tabs, made the project's own without navigating; it opens here as a tab.
+  onStartChat,
+  // (chatId | null) => tells the shell which chat this project shows on
+  // screen, so the shell treats it as visible like a pane's chat.
+  onChatOnScreenChange,
   pinnedChatIds,
   ownerInputChatIds,
   chatActions,
@@ -55,6 +61,8 @@ export default function ProjectWorkspace({
   // { tab, key }: the shell asking this project to show one of its tabs.
   requestedTab = null,
   visible = true,
+  // The project is the focused view, covering the content area (Shell.jsx).
+  inFront = false,
   onBack,
   entryFile,
   onEntryFileHandled,
@@ -84,6 +92,8 @@ export default function ProjectWorkspace({
   const firstTab = requestedTab?.tab || (entryFile?.path ? `file:${entryFile.path}` : '')
   const [tabs, setTabs] = useState(() => (firstTab ? [firstTab] : []))
   const [activeTab, setActiveTab] = useState(firstTab)
+  const tabsRef = useRef(tabs)
+  tabsRef.current = tabs
   const [drawerOpen, setDrawerOpen] = useState(false)
   // Files, one level into the sidebar: its tree draws into `filesNode`.
   const [filesIn, setFilesIn] = useState(false)
@@ -156,16 +166,30 @@ export default function ProjectWorkspace({
     gone.forEach(removeTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatIdsKey])
-  // A project opens on a chat, as a new Möbius chat does: its untouched blank,
-  // or a new one (the shell's New chat reuses the blank).
+  // A project in front opens on a chat, as a new Möbius chat does: its
+  // untouched blank, or a new one. Only the focused project does: one merely
+  // visible beside a focused pane (a restored split) waits until the owner
+  // focuses it, and the chat opens here without moving focus.
   const openedOnChatRef = useRef(false)
   useEffect(() => { openedOnChatRef.current = false }, [project.id])
   useEffect(() => {
-    if (!visible || openedOnChatRef.current || tabs.length || entryFile || requestedTab) return
+    if (!inFront || openedOnChatRef.current || tabs.length || entryFile || requestedTab) return
     openedOnChatRef.current = true
-    void createChat()
+    void withChatCreation(async () => {
+      const chat = await onStartChat?.()
+      // Something the owner opened meanwhile stays in front.
+      if (chat?.id != null && !tabsRef.current.length) openTab(`chat:${chat.id}`)
+    })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, project.id, tabs.length])
+  }, [inFront, project.id, tabs.length])
+  // The chat in front while the project is visible is on screen.
+  const chatOnScreen = visible && activeTab.startsWith('chat:') ? activeTab.slice(5) : null
+  useEffect(() => {
+    if (!chatOnScreen) return undefined
+    onChatOnScreenChange?.(chatOnScreen)
+    return () => onChatOnScreenChange?.(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatOnScreen])
   useEffect(() => { if (!compact) setDrawerOpen(false) }, [compact])
 
   useEffect(() => {
@@ -233,12 +257,16 @@ export default function ProjectWorkspace({
     }
   }
 
-  async function createChat(options) {
+  function createChat(options) {
+    return withChatCreation(() => onCreateChat?.(options))
+  }
+
+  async function withChatCreation(action) {
     if (creatingChat) return
     setCreatingChat(true)
     setError('')
     try {
-      await onCreateChat?.(options)
+      await action()
     } catch (cause) {
       setError(cause?.message || 'Could not create a project chat.')
     } finally {
