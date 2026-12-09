@@ -441,7 +441,7 @@
   align-items: center;
   gap: 8px;
   /* 4px padding inside the 2px edges below keeps a 6px inset, so a row with
-     a 28px pinned icon still fits its 40px slot. */
+     a 28px app icon still fits its 40px slot. */
   padding: 4px 12px;
   background: none;
   /* A transparent top and bottom edge insets the fill, so two highlighted
