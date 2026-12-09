@@ -217,6 +217,12 @@ class Chat(Base):
         "deleted_at IS NULL AND CAST(pending_messages AS TEXT) != '[]'"
       ),
     ).ddl_if(dialect="sqlite"),
+    # Boot's prompt-snapshot backfill reads only these rows (migration 0121
+    # adds it to existing databases, create_all to fresh ones).
+    Index(
+      "ix_chats_prompt_unsnapshotted", "created_at", "id",
+      sqlite_where=text("system_prompt_snapshot_id IS NULL"),
+    ).ddl_if(dialect="sqlite"),
   )
 
   id = Column(String(64), primary_key=True)
@@ -574,11 +580,11 @@ class ChatFailureActivity(Base):
 
 
 class Delegation(Base):
-  """Immutable control plane for one durable delegated task.
+  """Durable control plane for one delegated task.
 
   The child conversation is an ordinary hidden ``Chat`` and its
   physical execution state remains authoritative in ``ChatRun``. This row
-  stores the immutable intent/policy needed to attach retries, constrain the
+  stores the persisted intent/policy needed to attach retries, constrain the
   SDK runner, and relate the child back to its parent logical run. Ordinary
   status is derived from the child run; retired source-attached work rows
   keep only their stored pre-run outcome.
@@ -605,7 +611,7 @@ class Delegation(Base):
   # audit history can outlive an unusual run-row repair without orphaning the
   # child chat or weakening the idempotency key.
   parent_root_run_id = Column(String(64), nullable=False, index=True)
-  # Immutable ownership snapshot at spawn; nested helpers inherit this ID.
+  # Ownership at spawn, or an explicit same-chat Goal/task adoption while live.
   # NULL legacy ambiguity must never attach to a later Goal.
   goal_id = Column(String(64), nullable=True, index=True)
   # Snapshot the spawning physical run's browser initiator. A logical Goal can
@@ -1044,6 +1050,15 @@ class ChatEmbedGrant(Base):
   # databases may also keep a retired, unused browser_grant_epoch.
   browser_grant_id = Column(String(64), nullable=True)
   browser_session_id = Column(String(64), nullable=True)
+  # The minting app token's agent lineage (deps.Principal), carried into the
+  # session so an embed opened by a helper or agent never becomes owner input.
+  # All NULL for an embed the owner opened.
+  delegation_id = Column(String(64), nullable=True)
+  delegation_chat = Column(String(64), nullable=True)
+  via_agent_chat = Column(String(64), nullable=True)
+  # The app acceptance (app_consent.session_id) the embed was opened under. As
+  # with an app token's claim, a later acceptance never revives this session.
+  consent_id = Column(String(64), nullable=True)
   role = Column(String(32), nullable=False, default="participant")
   operations_json = Column(JSON, nullable=False, default=list)
   created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(UTC))
@@ -1869,6 +1884,7 @@ class AgentWorkClaim(Base):
   released_at = Column(DateTime, nullable=True)
   completed_at = Column(DateTime, nullable=True)
   outcome = Column(Text, nullable=True)
+  work_report = Column(JSON, nullable=True)
 
 
 class AgentWorkClaimRevocation(Base):

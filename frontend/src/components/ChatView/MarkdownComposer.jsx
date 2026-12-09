@@ -1,23 +1,76 @@
 /** Controlled Markdown editor; the source stays plain Markdown while its presentation follows the caret. */
 import { useLayoutEffect, useRef } from 'react'
-import { Annotation, EditorState, Prec, Compartment } from '@codemirror/state'
+import { Annotation, EditorState, Prec, Compartment, Transaction } from '@codemirror/state'
 import { EditorView, keymap, placeholder } from '@codemirror/view'
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
-import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
-import { composerMarkdown } from './composerMarkdown.js'
+import { defaultKeymap, history, historyKeymap, isolateHistory } from '@codemirror/commands'
+import { composerMarkdown, composerMarkdownLanguage } from './composerMarkdown.js'
 import { syncComposerTallState } from './composerTextareaSizing.js'
+import { attachMarkdownEditor } from './textEditor.js'
 import './MarkdownComposer.css'
 
 // Marks a value set from outside (send, history, restored draft, voice) so
 // it is not reported back as typing.
 const controlledValue = Annotation.define()
 
+/**
+ * Scroll only the editor's own scroller so the caret is visible.
+ *
+ * CodeMirror reveals the caret for typing, but a value or caret placed from
+ * outside (a restored draft on return to a chat, a sent message cleared, a
+ * caret moved to the end) and a box that shrinks under it (the keyboard
+ * opening halves the room) leave the scroller where it was: the box showed
+ * the top of a long draft while the caret sat below its fold. Its own
+ * scrollIntoView effect would also scroll the shell's fixed layers, so only
+ * the editor scroller moves here.
+ */
+export function revealComposerCaret(view, isWanted) {
+  if (!view || view.destroyed) return
+  view.requestMeasure({
+    key: 'composer-reveal-caret',
+    read(editor) {
+      // This measure is deferred, and reveals share one key so only the last
+      // is pending. A resize queues one while the caret is being followed, but
+      // the reader can scroll away before it runs; re-check that intent here,
+      // at write time, so a stale reveal never overrides a fresh reader scroll.
+      if (isWanted && !isWanted()) return null
+      const scroller = editor.scrollDOM
+      if (!scroller.clientHeight) return null
+      const head = editor.state.selection.main.head
+      return {
+        atEnd: head === editor.state.doc.length,
+        caret: editor.coordsAtPos(head),
+        box: scroller.getBoundingClientRect(),
+        top: scroller.scrollTop,
+        // The content's own padding stays visible below the last line.
+        pad: parseFloat(getComputedStyle(editor.contentDOM).paddingBottom) || 0,
+      }
+    },
+    write(measured, editor) {
+      if (!measured) return
+      const scroller = editor.scrollDOM
+      const { atEnd, caret, box, top, pad } = measured
+      // The final line may still have estimated coordinates while CodeMirror
+      // measures a newly mounted or replaced long document. The scroller's
+      // actual extent is authoritative for a caret at the end.
+      if (atEnd) { scroller.scrollTop = scroller.scrollHeight; return }
+      if (!caret) {
+        return
+      }
+      if (caret.bottom + pad > box.bottom) scroller.scrollTop = top + caret.bottom + pad - box.bottom
+      else if (caret.top < box.top) scroller.scrollTop = top - (box.top - caret.top)
+    },
+  })
+}
+
+// `initialSelection` and `takeFocus` let the plain textarea that stands in
+// while this editor loads hand over its caret and focus (ComposerEditor.jsx).
 export default function MarkdownComposer({ inputRef, value, onChange, onInputIntent, onKeyDown, onKeyUp,
-  onPaste, onFocus, onBlur, spellCheck, ...attributes }) {
+  onPaste, onFocus, onBlur, spellCheck, initialSelection, takeFocus, ...attributes }) {
   const hostRef = useRef(null)
   const viewRef = useRef(null)
   const attributesRef = useRef(new Compartment())
   const historyRef = useRef(new Compartment())
+  const followCaretRef = useRef(true)
   const props = useRef(null)
   props.current = { value, onChange, onInputIntent, onKeyDown, onKeyUp, onPaste, onFocus, onBlur }
   const makeAttributes = () => ({
@@ -37,15 +90,19 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
       }
     }
     const extensions = [
-      markdown({ base: markdownLanguage, addKeymap: false }),
+      composerMarkdownLanguage,
       historyRef.current.of(history()), keymap.of([...historyKeymap, ...defaultKeymap]),
       EditorView.lineWrapping, placeholder('Message Möbius…'), composerMarkdown,
       Prec.highest(EditorView.domEventHandlers(handlers)),
       attributesRef.current.of(EditorView.contentAttributes.of(JSON.parse(contentAttributes))),
     ]
     const initial = props.current.value
+    const clamp = position => Math.max(0, Math.min(Number.isInteger(position) ? position : initial.length, initial.length))
+    const selection = initialSelection
+      ? { anchor: clamp(initialSelection.anchor), head: clamp(initialSelection.head) }
+      : { anchor: initial.length }
     const view = new EditorView({
-      state: EditorState.create({ doc: initial, selection: { anchor: initial.length }, extensions }),
+      state: EditorState.create({ doc: initial, selection, extensions }),
       parent: hostRef.current,
       dispatchTransactions(transactions, editor) {
         // Paste/formatting/undo can be editor transactions without a DOM input
@@ -57,6 +114,16 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
           props.current.onInputIntent?.({ type: 'input', target: editor.contentDOM })
         }
         editor.update(transactions)
+        // Editing or moving the caret means the owner is working at it again.
+        // A value or caret set from outside carries no user event and no
+        // scroll request of its own, so reveal it here.
+        if (transactions.some(transaction => transaction.selection || transaction.docChanged)) {
+          followCaretRef.current = true
+          if (transactions.some(transaction => (transaction.selection || transaction.docChanged)
+              && !transaction.scrollIntoView && !transaction.annotation(Transaction.userEvent))) {
+            revealComposerCaret(editor)
+          }
+        }
         if (typeof ResizeObserver === 'undefined') {
           editor.requestMeasure({
             read: () => editor.dom.offsetHeight,
@@ -67,11 +134,72 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
     })
     viewRef.current = view
     inputRef.current = view.contentDOM
+    const detach = attachMarkdownEditor(view.contentDOM, {
+      view,
+      replaceSelection: text => view.dispatch({
+        ...view.state.replaceSelection(text),
+        annotations: isolateHistory.of('full'),
+        userEvent: 'input.paste',
+        scrollIntoView: true,
+      }),
+    })
+    if (takeFocus) view.focus()
+    // A remount (returning to this chat) starts at the end of the draft; show
+    // that end rather than the top of a long draft. An editor taking over from
+    // the stand-in textarea starts at the caret handed over instead; reveal
+    // and follow that the same way: CodeMirror keeps the selection's line
+    // rendered wherever it sits, and the content observer below re-reveals it
+    // as estimated line heights settle.
+    followCaretRef.current = true
+    revealComposerCaret(view)
+    // The keyboard opening or closing, an attachment, or a split pane resizes
+    // the box under the caret. Keep the caret in view when the owner was at
+    // it; a scroll they made away from it, up or down, to read is respected.
+    let boxHeight = view.scrollDOM.clientHeight
+    let lastScrollTop = view.scrollDOM.scrollTop
+    const caretIsVisible = () => {
+      const caret = view.coordsAtPos(view.state.selection.main.head)
+      if (!caret) return false
+      const box = view.scrollDOM.getBoundingClientRect()
+      return caret.bottom <= box.bottom + 1 && caret.top >= box.top - 1
+    }
+    const onScroll = () => {
+      const scroller = view.scrollDOM
+      // Resize can move the viewport without reader input, but a reader scroll
+      // and a resize can land in the same frame. A resize only clamps the
+      // scroller up as the box grows and never moves it on its own while the
+      // box shrinks, so treat any move past the 1px tolerance as the reader's
+      // whether they scrolled up to earlier text or down past the caret. The
+      // caret-visibility check below then keeps following only when it holds.
+      if (scroller.clientHeight === boxHeight || Math.abs(scroller.scrollTop - lastScrollTop) > 1) {
+        followCaretRef.current = caretIsVisible()
+      }
+      lastScrollTop = scroller.scrollTop
+    }
+    view.scrollDOM.addEventListener('scroll', onScroll, { passive: true })
     const observer = typeof ResizeObserver === 'undefined' ? null
-      : new ResizeObserver(() => syncComposerTallState(view.contentDOM, view.dom.offsetHeight))
+      : new ResizeObserver(() => {
+        syncComposerTallState(view.contentDOM, view.dom.offsetHeight)
+        const height = view.scrollDOM.clientHeight
+        // ResizeObserver may run before the queued scroll event. Check the
+        // position here as well so a deliberate same-frame scroll in either
+        // direction wins; a grow that merely clamps the scroller leaves the
+        // caret in view, so that guard keeps the follow.
+        if (Math.abs(view.scrollDOM.scrollTop - lastScrollTop) > 1 && !caretIsVisible()) {
+          followCaretRef.current = false
+        }
+        if (height === boxHeight && !followCaretRef.current) return
+        boxHeight = height
+        if (followCaretRef.current) revealComposerCaret(view, () => followCaretRef.current)
+      })
     observer?.observe(view.dom)
+    // CodeMirror can refine a long document's estimated height after the
+    // initial reveal. Follow its measured content size, not a retry timer.
+    observer?.observe(view.contentDOM)
     return () => {
+      view.scrollDOM.removeEventListener('scroll', onScroll)
       observer?.disconnect()
+      detach()
       if (inputRef.current === view.contentDOM) inputRef.current = null
       viewRef.current = null
       view.destroy()

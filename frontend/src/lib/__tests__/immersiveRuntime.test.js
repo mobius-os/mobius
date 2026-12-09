@@ -52,3 +52,35 @@ test('holdToToggle is idempotent and cleanup restores the target', () => {
   assert.equal(element.listeners.get('pointerdown').length, 1)
   rewired()
 })
+
+test('compact menu stays opt-in and waits for a verified host echo', (t) => {
+  const posted = []
+  const parent = { postMessage: (msg, origin) => posted.push([msg, origin]) }
+  const win = { ...target(), parent }
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: win })
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor)
+    else delete globalThis.window
+  })
+
+  const immersive = makeImmersive({ appId: 7 })
+  const updates = []
+  immersive.subscribe((...state) => updates.push(state))
+  const receive = (source, data) => win.listeners.get('message')[0]({ source, data })
+
+  assert.equal(immersive.set(true, { mode: 'menu' }), false)
+  assert.deepEqual(posted.pop(), [{ type: 'moebius:immersive-menu', value: true, appId: 7 }, '*'])
+  const accepted = { type: 'moebius:immersive-state', value: true, mode: 'menu' }
+  receive({}, accepted)
+  assert.deepEqual(updates, [[false, null]])
+  receive(parent, accepted)
+  assert.deepEqual(updates.at(-1), [true, 'menu'])
+  assert.equal(immersive.hidden, true)
+
+  receive(parent, { type: 'moebius:immersive-state', value: false })
+  assert.deepEqual(updates.at(-1), [false, null])
+  // The older bar API remains optimistic and uses its original wire message.
+  assert.equal(immersive.set(true), true)
+  assert.deepEqual(posted.pop(), [{ type: 'moebius:immersive', value: true, mode: 'bar', appId: 7 }, '*'])
+})

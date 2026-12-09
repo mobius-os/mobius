@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
-import { settingsQueries } from '../../hooks/queries.js'
+import { modelQueries, settingsQueries } from '../../hooks/queries.js'
 import ProviderUsage from '../../components/SettingsView/ProviderUsage.jsx'
 import {
   clampUsagePercent,
@@ -52,13 +52,25 @@ test('account change clears only that provider reading before refetch', async ()
   client.setQueryData(settingsQueries.providerUsage.keyFor('claude'), {
     state: 'ready', windows: [{ used_percent: 80 }],
   })
-  await settingsQueries.providerUsage.reset(client, 'codex')
+  await modelQueries.providersChanged(client, 'codex')
   assert.equal(client.getQueryData(settingsQueries.providerUsage.keyFor('codex')), undefined)
   assert.equal(
     client.getQueryData(settingsQueries.providerUsage.keyFor('claude')).windows[0].used_percent,
     80,
   )
-  assert.match(shellSource, /model_providers_changed[\s\S]*providerUsage\.reset\(queryClient, ev\.provider\)/)
+  assert.equal(client.getQueryState(settingsQueries.providerUsage.keyFor('claude')).isInvalidated, false)
+  assert.match(shellSource, /model_providers_changed[\s\S]*modelQueries\.providersChanged\(queryClient, ev\.provider\)/)
+})
+
+test('a connection turned back on reloads the settings its background rows come from', async () => {
+  // Settings lists background rows only for selectable providers. A draft
+  // built while a connection was off holds a placeholder for it; saving that
+  // after the connection is back on would replace the owner's saved row.
+  const client = new QueryClient()
+  const hiddenWhileOff = { background_agents: { providers: [{ provider: 'claude', enabled: true }] } }
+  client.setQueryData(settingsQueries.owner.key, hiddenWhileOff)
+  await modelQueries.providersChanged(client, 'mobius')
+  assert.equal(client.getQueryState(settingsQueries.owner.key).isInvalidated, true)
 })
 
 test('Brain usage refetches when a chat mounts and on window focus', () => {

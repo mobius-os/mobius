@@ -19,11 +19,15 @@ so a future bundle (or a general app replacing one) plugs in the same way:
 - **Held actions.** ``holds_actions`` marks servers that pause an action for
   the owner's confirmation (MCP form elicitation), so the relay declares the
   capability, asks the owner and gives agents' calls time to wait.
+- **Names apps declare.** Each service has a stable name,
+  ``<manager key>/<service key>`` (``google/calendar``), which an app lists in
+  its manifest's ``agent.connections`` so its agents may use that one
+  connection (``agent_roles``). A new service is nameable without code.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -36,6 +40,7 @@ class Permission(Protocol):
 
 
 class Service(Protocol):
+  key: str   # stable within its manager, e.g. "calendar"
   url: str   # the MCP server
   name: str  # e.g. "Gmail"
 
@@ -45,6 +50,7 @@ class Service(Protocol):
 
 @dataclass(frozen=True)
 class Manager:
+  key: str               # stable, names its services for apps, e.g. "google"
   name: str              # where the owner manages them, e.g. "Settings › Google"
   settings_section: str  # its Settings section id (lib/settingsSections.js)
   connection: str        # what the owner calls the bundle, e.g. "Google"
@@ -76,6 +82,25 @@ def managers() -> list[Manager]:
 
 def manager_for(url: str | None) -> Manager | None:
   return next((m for m in managers() if m.service(url) is not None), None)
+
+
+def service_names() -> list[str]:
+  """Every managed service by the name an app declares it with (``google/calendar``)."""
+  return [f"{m.key}/{s.key}" for m in managers() for s in m.services]
+
+
+def service_named(name: str) -> Service | None:
+  manager_key, _, service_key = name.partition("/")
+  return next(
+    (s for m in managers() if m.key == manager_key for s in m.services if s.key == service_key),
+    None,
+  )
+
+
+def services_named(names: Iterable[str]) -> list[Service]:
+  """The registered services these declared names stand for, in order. A name
+  no longer registered is skipped: it grants nothing and has no label."""
+  return [service for service in map(service_named, names) if service is not None]
 
 
 def public(url: str | None) -> dict | None:

@@ -26,11 +26,62 @@ explicit scope. Never call raw `gh` mutations or `git push` as a substitute
 for the guarded endpoint. Read the complete diff and verify tests and current
 repository protections. An unanswered choice is not approval.
 
-Pushing code, merging and every PR status change (open for review, back to
-draft, close, ask for re-review) are always the owner's own taps in
-Contribute: an agent proposes, the owner decides. The one thing the owner may
-hand to the agent is sending a Review's verdict, and only by choosing that
-when starting the review. The owner's own PR is never reviewed in public.
+Pushing code, merging and opening a draft for review still require the owner's
+own controls. Closing a PR and the four related actions below need explicit
+owner approval for the exact action. Review verdicts keep their separate
+opt-in; the owner’s own PR is never reviewed in public.
+
+## Working copies for review and repair
+
+A checkout the server provides (a takeover or repair checkout below) is the
+one to use. For any copy you make yourself to read, test or fix a PR, keep
+the owner's small data disk in mind: full clones, fresh installs and stray
+test output from one review batch have filled it.
+
+- **Check space first** (`df -h /data`). Under 1 GB free, review from the
+  diff and read-only `gh` alone, and say so.
+- **One lean history per repository per batch**, made before any fan-out in
+  one folder `$W` (in `$TMPDIR` or the task's work folder) and shared by
+  every helper. When this machine has a clone of the same project (the live
+  platform, an installed app's source, a checkout under `/data/worktrees`),
+  borrow its history, and pin every PR head in it before helpers start:
+  `git clone -q --no-checkout --filter=blob:none --reference <local clone> https://github.com/<repo>.git "$W/repo"`,
+  then `git -C "$W/repo" fetch -q origin pull/<n>/head:pr-<n>` for each PR
+  (works for forks).
+- **One checkout per PR, never a shared one.** Two helpers in one working
+  tree collide on `index.lock`, or one silently swaps the other's files to a
+  different PR. Give each PR a linked worktree of that history inside the
+  same folder: `git -C "$W/repo" worktree add -q --detach "$W/pr-<n>" pr-<n>`.
+  It fetches missing files on demand, so merging the base works too. Never
+  add a worktree of the local clone itself: its registration would outlive
+  the scratch sweep that removes the checkout.
+- **Reuse installed packages.** Run with what is already installed; only
+  when the PR changes dependencies or a test needs a missing package, make
+  `python3 -m venv --system-site-packages "$W/venv"` and install just that.
+  For Node, hard-link the existing tree instead of a fresh install. For
+  Möbius, do this once per batch, before any test, into the shared history
+  together with the platform's lockfile, never into a PR checkout:
+  `mkdir -p "$W/repo/frontend" && cp -al /data/platform/frontend/node_modules "$W/repo/frontend/" && cp /data/platform/frontend/package-lock.json "$W/repo/frontend/"`.
+  `scripts/wt-pytest.sh` treats `$W/repo` as every PR worktree's main
+  checkout, so it still compares each PR's lockfile with the borrowed tree
+  and refuses one that locks different bundler versions. A tree inside the
+  PR checkout would skip that check. Without the link the runner stops and
+  suggests `npm ci`; do not follow that. If it refuses, the PR changes the
+  backend's Node tools, so install as above; tests that never compile an app
+  can run with `MOBIUS_WT_PYTEST_NODE_DRIFT=1` and a warning.
+- **Keep test output off the data disk.** `$TMPDIR`, and so `$W`, is on it.
+  For Möbius use `scripts/wt-pytest.sh`, which keeps its runtime and
+  `TMPDIR` under `/tmp`. Otherwise make `T="$(mktemp -d /tmp/pytest.XXXXXX)"`,
+  run `TMPDIR="$T" pytest --basetemp "$T/base" …`, then `rm -rf "$T"`.
+- **Keep unpublished fixes before cleaning up.** Bundle only the commits
+  nothing has pushed, never the whole branch (that carries the project's
+  full history, tens of MB):
+  `git -C "$W/pr-<n>" bundle create <durable folder>/<name>.bundle <branch> ^pr-<n> ^origin/<base>`,
+  in a folder under `/data` outside `$TMPDIR`, and name it in the chat note.
+  Restoring it needs those base commits, which a fetch of the PR head and
+  its base branch provides.
+- **Delete the copy** (`rm -rf "$W"`, checkouts and history together) as
+  soon as its results are delivered.
 
 ## Freeze a private preview
 
@@ -118,7 +169,8 @@ reverse of every newer commit.
 
 Stop revokes future actions. It cannot undo a merge already confirmed by
 GitHub. A queued item is not merged; use a durable Wait owned by the review
-conversation, then observe again. Do not leave an in-memory poll running.
+conversation (the `waiting` skill's `pr-merged.sh --queued` command), then
+observe again. Do not leave an in-memory poll running.
 
 Contribute's `contributing` skill covers local proposal publication and app
 workspace presentation; this guide is the single core review execution guide.
@@ -282,10 +334,31 @@ conversation's durable Wait; these routes do not create automatic waits.
 
 ## Draft readiness is the owner's tap
 
-No grant lets an agent mark a draft ready for review. The owner opens it in
-Contribute (Open for review), and likewise moves a PR back to draft, closes
-it or asks for a re-review, each at the exact head they saw and each checked
-by the PR machine.
+The owner opens a draft for review in Contribute.
+
+## Chat-approved status actions
+
+Close, return to draft, request review, request re-review and ask for approval can also
+be requested from an ordinary owner chat, even for a PR outside a review run. Say
+“needs your explicit approval,” not “the agent cannot do this.” Do not treat
+permission to merge one PR as permission to close another.
+
+1. Read the current PR head. POST to `/api/github/pulls/status-approval` with
+   `{"action":"close","payload":{"repo":"owner/repo","number":123,"head_sha":"<full SHA>"}}`.
+   Other action names are `draft`, `request-review`, `request-reviewers` (re-review)
+   and `ask-approval`. Add `reviewers` (GitHub logins) for either review request,
+   or `people` and `note` (exact public text) for an approval note.
+2. Keep the payload and returned approval ID in the owning chat. This creates
+   its exact, one-use owner approval and claims the action; do not make another
+   approval card. A peer-held or completed claim is not permission. Explain
+   what the owner will approve; continue other work and end the turn normally.
+3. After the owner selects approval, POST the identical body to
+   `/api/github/pulls/status-approval/{approval_id}/apply` from the same chat.
+   On decline release its work claim; send nothing. A changed head or payload
+   requires new approval. A confirmed answer includes the head observed after the
+   write; mention if it differs. Finish the claim with the actual outcome. If
+   confirmation is lost, check GitHub read-only; never replay an uncertain write.
+   This path grants no merge, ready-for-review, review verdict or branch deletion.
 
 Readiness attempts that older builds armed still settle only through
 `/observe`, and fence every other public action until then. A confirmed

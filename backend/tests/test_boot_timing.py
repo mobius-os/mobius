@@ -24,7 +24,7 @@ def _stopwatch_with_clock(monkeypatch, ticks, **kwargs):
 def test_laps_partition_the_boot_so_no_second_is_counted_twice(monkeypatch):
   watch = _stopwatch_with_clock(monkeypatch, [100.0, 101.5, 104.0, 104.25])
 
-  watch.lap("prepare")
+  assert watch.lap("prepare") == 1.5  # the caller can act on the step's length
   watch.lap("migrate")
   watch.lap("serve")
 

@@ -34,6 +34,7 @@ def stage_pending_conflict_update(
   capability_digest: str,
   candidate_digest: str,
   merge_base_override: str | None = None,
+  capability_contract: dict | None = None,
 ) -> None:
   """Persist everything explicit resolution needs to finish an update.
 
@@ -45,6 +46,10 @@ def stage_pending_conflict_update(
   previous complete candidate or the new complete candidate, never a gap. A
   newer conflicting release supersedes any resolution parked for an older one;
   the same release conflicting again keeps the resolver's checkout.
+
+  ``capability_contract`` is the contract ``capability_digest`` hashes, kept so
+  a later release that serializes contracts differently can still recognise
+  the reviewed access instead of stranding the update.
   """
   repo = Path(source_dir)
   git_dir = repo / ".git"
@@ -67,6 +72,7 @@ def stage_pending_conflict_update(
     "manifest": manifest,
     "raw_base": raw_base,
     "capability_digest": capability_digest,
+    "capability_contract": capability_contract,
     "candidate_digest": candidate_digest,
     "merge_base_override": merge_base_override,
   }, ensure_ascii=False, sort_keys=True) + "\n")
@@ -247,6 +253,10 @@ def checked_pending_conflict_update_receipt(
   ):
     raise PendingReceiptUnreadable(f"invalid pending receipt in {source_dir}")
   receipt["merge_base_override"] = merge_base_override
+  # Evidence only, checked against capability_digest wherever it is used; a
+  # receipt parked before it was saved has none.
+  if not isinstance(receipt.get("capability_contract"), dict):
+    receipt["capability_contract"] = None
   return receipt
 
 

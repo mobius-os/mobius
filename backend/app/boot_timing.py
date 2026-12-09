@@ -57,10 +57,13 @@ class BootStopwatch:
       age = None
     return cls(process_age_seconds=age)
 
-  def lap(self, name: str) -> None:
+  def lap(self, name: str) -> float:
+    """Record the step that just finished and return how long it took."""
     now = time.monotonic()
-    self.laps.append((name, now - self._mark))
+    seconds = now - self._mark
+    self.laps.append((name, seconds))
     self._mark = now
+    return seconds
 
   @property
   def total_seconds(self) -> float:

@@ -7,7 +7,9 @@ import {
   KATEX_WOFF2_FILES,
   PDFJS_ASSET_VERSION,
   RETAINED_RUNTIME_ASSETS,
+  retainedAssetPrecacheUrl,
 } from '../../sw-precache-assets.js'
+import { KATEX_STYLESHEET } from '../../components/ChatView/markdown/math.js'
 
 const packageJson = JSON.parse(readFileSync(
   new URL('../../../package.json', import.meta.url),
@@ -35,17 +37,31 @@ test('retained runtime precache covers the complete PDF and KaTeX URL payload', 
   assert.equal(KATEX_WOFF2_FILES.length, 20)
   assert.equal(new Set(KATEX_WOFF2_FILES).size, KATEX_WOFF2_FILES.length)
 
+  // Both URL contracts resolve to a precached entry; the stable alias reads
+  // the versioned copy rather than installing the same bytes twice.
+  const precachedEntry = url => byUrl.get(retainedAssetPrecacheUrl(url) ?? url)
   for (const base of [
     '/vendor/katex',
     `/vendor/katex@${KATEX_ASSET_VERSION}`,
   ]) {
-    assert.ok(byUrl.has(`${base}/katex.min.css`), `${base} stylesheet`)
+    assert.ok(precachedEntry(`${base}/katex.min.css`), `${base} stylesheet`)
     for (const font of KATEX_WOFF2_FILES) {
-      assert.ok(byUrl.has(`${base}/fonts/${font}`), `${base}/${font}`)
+      assert.ok(precachedEntry(`${base}/fonts/${font}`), `${base}/${font}`)
     }
   }
 
-  assert.equal(RETAINED_RUNTIME_ASSETS.length, 43)
+  assert.equal(RETAINED_RUNTIME_ASSETS.length, 22)
+  assert.equal(RETAINED_RUNTIME_ASSETS.filter(entry => entry.url.startsWith('/vendor/katex/')).length, 0)
+})
+
+test('only the KaTeX stable alias is mapped onto its versioned precache entry', () => {
+  assert.equal(
+    retainedAssetPrecacheUrl('/vendor/katex/fonts/KaTeX_Main-Regular.woff2'),
+    `/vendor/katex@${KATEX_ASSET_VERSION}/fonts/KaTeX_Main-Regular.woff2`,
+  )
+  assert.equal(retainedAssetPrecacheUrl(`/vendor/katex@${KATEX_ASSET_VERSION}/katex.min.css`), null)
+  assert.equal(retainedAssetPrecacheUrl('/vendor/katexx/katex.min.css'), null)
+  assert.equal(retainedAssetPrecacheUrl('/vendor/pdfjs/pdf.worker.mjs'), null)
 })
 
 test('only stable aliases need explicit cache revisions', () => {
@@ -76,6 +92,11 @@ test('precache versions match the package graph and the shell has one bitmap log
 test('the shell loads KaTeX CSS through the stable alias, never a pinned version', () => {
   // The image ships only the current versioned folder plus the alias, so a
   // version literal here would 404 after the next KaTeX bump.
-  assert.match(shellHtml, /href="\/vendor\/katex\/katex\.min\.css"/)
+  assert.equal(KATEX_STYLESHEET, '/vendor/katex/katex.min.css')
   assert.doesNotMatch(shellHtml, /vendor\/katex@/)
+})
+
+test('KaTeX CSS is not render-blocking in the shell document', () => {
+  // Loaded with the KaTeX chunk on the first mathematical content instead.
+  assert.doesNotMatch(shellHtml, /<link[^>]+katex/i)
 })

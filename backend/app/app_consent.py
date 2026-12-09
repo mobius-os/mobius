@@ -165,6 +165,28 @@ def _agent_row(agent: dict[str, Any]) -> dict[str, Any] | None:
   }
 
 
+def _connections_row(agent: dict[str, Any]) -> dict[str, Any] | None:
+  """The owner's MCP connections its agents may use (``agent.connections``).
+
+  ``scope`` names each one, so an update that adds a connection asks again
+  and one that drops a connection asks nothing."""
+  from app.agent_roles import role_from_contract
+  from app.connection_managers import services_named
+
+  role = role_from_contract({"agent": agent})
+  names = [service.name for service in services_named(role.connections if role else ())]
+  if not names:
+    return None
+  listed = " and ".join(filter(None, (", ".join(names[:-1]), names[-1])))
+  return _row(
+    "agent_connections", f"Use your {listed}",
+    f"Its agents can use your {listed} connection{'s' if len(names) > 1 else ''} "
+    "as you, with the permissions you gave Möbius. They cannot use your other "
+    "connections.",
+    scope=list(role.connections),
+  )
+
+
 def _agent_tool(name: str, private_data: bool) -> dict[str, Any]:
   """One declared tool as the popup lists it. A tool that sends things outside
   Möbius (web, keys) beside private data could carry app data out; ``warning``
@@ -247,6 +269,9 @@ def rows_from_contract(
   agent_row = _agent_row(agent)
   if agent_row is not None:
     rows.append(agent_row)
+  connections_row = _connections_row(agent)
+  if connections_row is not None:
+    rows.append(connections_row)
   if agent.get("system_prompt"):
     rows.append(_row(
       "agent_prompt", "Add instructions to your agent chats",
@@ -549,6 +574,23 @@ def dormant(app: models.App) -> bool:
   """Whether the app must do nothing until the owner answers: its tokens,
   jobs, service, agent tools and prompt fragment are all held back."""
   return status(app) == "required"
+
+
+async def enforce_current_grant(db: Session, app: models.App) -> bool:
+  """End what the app is still running under a grant it no longer has.
+
+  Call it after a change to the app's grant commits: an install or apply, or
+  an owner edit of its access. Agent turns outside the current grant stop and,
+  while the app awaits review, so do its jobs, whose credentials are refused
+  from then on. Returns False when an agent turn could not be stopped.
+  """
+  from app.agent_roles import stop_runs_outside_grant
+  from app.app_jobs import stop_jobs_with_revoked_credentials
+
+  agents_stopped = await stop_runs_outside_grant(db, app.id)
+  if dormant(app):
+    await stop_jobs_with_revoked_credentials(app.id)
+  return agents_stopped
 
 
 def never_accepted(app: models.App) -> bool:

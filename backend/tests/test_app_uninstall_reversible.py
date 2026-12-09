@@ -356,6 +356,81 @@ def test_trash_then_recover_keeps_the_installation_its_key_grants_name(
   assert borrows(_app_token(client, auth, app_id))
 
 
+def test_trashed_apps_model_settings_survive_saves_until_permanent_delete(
+  client, auth, db, bypass_url_validation, monkeypatch,
+):
+  """A trashed app's background row and switch wait for its recovery, but a
+  permanent delete frees the id, so a later app must not inherit them."""
+  from app import key_vault, providers
+
+  async def forget(app_id):
+    return None
+  monkeypatch.setattr(key_vault, "forget_app", forget)
+  app_id = _install(client, auth)["id"]
+  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
+  data_dir = get_settings().data_dir
+  app_row = {"provider": f"app-{app_id}", "model": "old-model", "effort": "high", "enabled": True}
+  claude = {"provider": "claude", "model": "claude-opus-4-8", "effort": "low", "enabled": True}
+  providers.write_agent_settings(data_dir, {
+    "background_agents": {"providers": [app_row, claude]},
+    "model_providers_enabled": {f"app-{app_id}": False, "mobius": False},
+  })
+  saved = client.post(
+    "/api/settings", json={"background_agents": {"providers": [claude]}}, headers=auth,
+  )
+  assert saved.status_code == 200, saved.text
+  assert providers._load_agent_settings(data_dir)["background_agents"] == {
+    "providers": [app_row, claude],
+  }
+
+  assert client.delete(f"/api/apps/{app_id}/permanent", headers=auth).status_code == 204
+
+  stored = providers._load_agent_settings(data_dir)
+  assert stored["background_agents"] == {"providers": [claude]}
+  assert stored["model_providers_enabled"] == {"mobius": False}
+
+
+def test_a_draft_from_before_recovery_keeps_the_recovered_apps_row(
+  client, auth, db, bypass_url_validation, monkeypatch,
+):
+  """Settings hid the app's row while it was in the trash, so a draft built
+  then omits it. Saving that draft after recovery must keep the saved row."""
+  from app import providers
+
+  app_id = _install(client, auth)["id"]
+  data_dir = get_settings().data_dir
+  provider_id = f"app-{app_id}"
+  app_row = {"provider": provider_id, "model": "m1", "effort": "high", "enabled": True}
+  claude = {"provider": "claude", "model": "claude-opus-4-8", "effort": "medium", "enabled": True}
+  providers.write_agent_settings(data_dir, {
+    "background_agents": {"providers": [app_row, claude]},
+  })
+  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
+  shown = client.get("/api/settings", headers=auth).json()["background_agents"]["providers"]
+  assert provider_id not in [row["provider"] for row in shown]
+  receipt = db.query(models.Notification).filter_by(title="App deleted").one()
+  recovered = client.post(
+    f"/api/apps/{app_id}/recover", headers=auth, json={"notification_id": receipt.id},
+  )
+  assert recovered.status_code == 200, recovered.text
+  # The recovered app's model connection is selectable again.
+  real_selectable = providers.provider_selectable
+  monkeypatch.setattr(
+    providers, "provider_selectable",
+    lambda d, provider: provider == provider_id or real_selectable(d, provider),
+  )
+
+  draft = [{**row, "effort": "low"} if row["provider"] == "claude" else row for row in shown]
+  saved = client.post(
+    "/api/settings", json={"background_agents": {"providers": draft}}, headers=auth,
+  )
+
+  assert saved.status_code == 200, saved.text
+  stored = providers._load_agent_settings(data_dir)["background_agents"]["providers"]
+  assert stored[0] == app_row
+  assert stored[1] == {**claude, "effort": "low"}
+
+
 def test_permanent_delete_keeps_the_apps_data_while_the_vault_is_down(
   client, auth, db, bypass_url_validation, monkeypatch,
 ):
@@ -593,6 +668,74 @@ def test_delete_app_data_wipes_storage_and_keeps_app(
   listed = client.get("/api/apps/", headers=auth).json()
   assert app_id in [a["id"] for a in listed]
   assert client.get(f"/api/apps/{app_id}", headers=auth).status_code == 200
+
+
+def test_delete_app_data_stops_the_job_holding_the_old_token(
+  client, auth, bypass_url_validation,
+):
+  """The wipe's new nonce refuses a running job's token, so the job is ended
+  instead of holding the app's run lock until its token expires."""
+  from tests.test_app_consent import _leased_job, _stopped
+
+  app_id = _install(client, auth)["id"]
+  job = _leased_job(app_id)
+  assert client.delete(f"/api/apps/{app_id}/data", headers=auth).status_code == 204
+  assert _stopped(job)
+
+
+def test_delete_app_data_stops_a_running_job_before_erasing(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """A job writes its job-state folder inside the erased tree directly, so it
+  must be gone before the erase starts, or it could recreate files there."""
+  from app import app_jobs
+  from app.routes import apps as apps_routes
+  from tests.test_app_consent import _leased_job, _stopped
+
+  app_id = _install(client, auth)["id"]
+  job = _leased_job(app_id)
+  alive_at_erase = []
+  erase = apps_routes._rmtree_strict
+
+  def spy(path):
+    alive_at_erase.append(app_jobs._start_ticks(job.pid) is not None)
+    erase(path)
+
+  monkeypatch.setattr(apps_routes, "_rmtree_strict", spy)
+  assert client.delete(f"/api/apps/{app_id}/data", headers=auth).status_code == 204
+  assert _stopped(job)
+  assert alive_at_erase == [False]
+
+
+def test_a_job_token_minted_during_a_data_wipe_waits_for_the_new_nonce(
+  client, auth, db, bypass_url_validation,
+):
+  """A run starting while a wipe holds the app's storage lock gets its token
+  only after the new nonce commits, so it cannot write into the tree while it
+  is being erased or keep a token the wipe refuses."""
+  import asyncio
+  from types import SimpleNamespace
+
+  from app import auth as app_auth, fs_locks, models, schemas
+  from app.routes.auth import create_app_job_token_endpoint
+
+  app_id = _install(client, auth)["id"]
+  owner = db.query(models.Owner).one()
+  app = db.get(models.App, app_id)
+
+  async def mint_during_wipe():
+    async with fs_locks.app_storage_lock(app_id):  # held by the wipe
+      mint = asyncio.create_task(create_app_job_token_endpoint(
+        schemas.AppTokenRequest(app_id=app_id), owner, SimpleNamespace(chat_id=None), db,
+      ))
+      await asyncio.sleep(0.05)
+      assert not mint.done()
+      app.token_nonce = "rotated-by-the-wipe"
+      db.commit()
+    return await mint
+
+  token = asyncio.run(mint_during_wipe())["token"]
+  assert app_auth.decode_access_token(token)["app_nonce"] == "rotated-by-the-wipe"
 
 
 def test_delete_app_data_404s_tombstoned(client, auth, db, bypass_url_validation):

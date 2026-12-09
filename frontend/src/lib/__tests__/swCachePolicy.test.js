@@ -86,6 +86,9 @@ test('runtime cache cleanup evicts old offline app caches', () => {
   // device does not keep serving a cached frame whose CSP blocks Wasm.
   assert.equal(isStaleRuntimeCache('mobius-offline-apps-v6'), true)
   assert.equal(isStaleRuntimeCache('mobius-offline-apps-v7'), true)
+  // v8 stored frames whose connect-src had no wss:// form, which blocks the
+  // live-room WebSocket for as long as the cached frame is served.
+  assert.equal(isStaleRuntimeCache('mobius-offline-apps-v8'), true)
   assert.equal(isStaleRuntimeCache(OFFLINE_APPS_CACHE), false)
   assert.equal(isStaleRuntimeCache('mobius-standalone'), true)
   assert.equal(isStaleRuntimeCache('mobius-standalone-v1'), true)

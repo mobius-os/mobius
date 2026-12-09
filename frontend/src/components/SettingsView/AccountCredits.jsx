@@ -38,7 +38,9 @@ export default function AccountCredits({ wallet }) {
       {/* Last on the page: it can run long, so nothing sits below it. */}
       {wallet.summary.balance && (
         <RecentActivity>
-          <ActivityWindow pairing={wallet.summary.pairing ?? null} refreshKey={wallet.summary.balance.balance_micro ?? null} />
+          <ActivityWindow pairing={wallet.summary.pairing ?? null}
+            refreshKey={wallet.summary.balance.balance_micro ?? null}
+            currency={wallet.summary.balance.currency} />
         </RecentActivity>
       )}
     </>

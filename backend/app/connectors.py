@@ -815,12 +815,15 @@ def build_turn_plan(
   owner_epoch: int | None,
   browser_grant_id: str | None,
   chat_id: str | None = None,
+  only_urls: frozenset[str] | None = None,
 ) -> ConnectorTurnPlan | None:
   """Snapshot allowed, enabled rows while ``db`` is still live.
 
   The policy and physical-run lineage are required arguments so a new caller
   cannot accidentally mint an unbound broker token. A future delegated grant
-  can opt in only at the call site that owns that policy.
+  can opt in only at the call site that owns that policy. ``only_urls``, when
+  given, keeps only the connections to those servers (an app's declared
+  connections, ``agent_roles.owner_connection_urls``).
   """
   if db is None or not include_owner_connectors:
     return None
@@ -842,6 +845,8 @@ def build_turn_plan(
   codex_servers: dict[str, dict] = {}
   codex_env: dict[str, str] = {}
   for row in rows:
+    if only_urls is not None and str(row.url) not in only_urls:
+      continue
     try:
       server_key = f"mobius_connector_{row.id}_{slugify(row.slug)}"
       broker_url = _broker_url(row.id)
