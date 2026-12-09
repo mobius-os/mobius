@@ -17,7 +17,7 @@ scope was cancelled or already admitted a first turn, even after the request
 itself has timed out and a retry sent another command.
 """
 
-from sqlalchemy import func, update
+from sqlalchemy import case, func, update
 from sqlalchemy.orm import Session
 
 from app import models
@@ -32,6 +32,23 @@ def chat_scope(chat: models.Chat) -> str | None:
   """The app-defined scope a chat was created under, if any."""
   value = coerce_agent_settings(chat.agent_settings_json).get("chat_scope")
   return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def chat_scope_is(scope: str):
+  """SQL predicate selecting the chats whose ``chat_scope`` is ``scope``.
+
+  The query-side twin of ``chat_scope(chat) == scope``, so a scoped lookup
+  reads only its own chats instead of every chat the app owns. They agree
+  because the one writer (``routes.chats._merge_app_chat_settings``) stores
+  the scope already stripped, inside a JSON object. ``json_valid`` guards the
+  extract: SQLite raises on malformed JSON, which ``chat_scope`` treats as
+  unscoped.
+  """
+  settings = models.Chat.agent_settings_json
+  return case(
+    (func.json_valid(settings) == 1, func.json_extract(settings, "$.chat_scope")),
+    else_=None,
+  ) == scope
 
 
 class ScopedStartRefused(Exception):

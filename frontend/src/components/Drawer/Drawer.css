@@ -602,14 +602,6 @@
   font-size: 9px;
 }
 
-.drawer__pin-chat-icon {
-  display: grid;
-  place-items: center;
-  flex: 0 0 28px;
-  height: 28px;
-  font-size: 18px;
-}
-
 /* ── Context-menu row ──────────────────────────────── */
 
 .drawer__row {

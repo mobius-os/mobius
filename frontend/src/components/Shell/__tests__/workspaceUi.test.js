@@ -1210,10 +1210,10 @@ test('the Pinned heading is styled by its own modifier, not by excluding the swi
   assert.doesNotMatch(drawerCss, /\.drawer__label:not\(\.drawer__tabs\)/)
 })
 
-test('mixed recents reserve artwork for apps without redundant chat icons', () => {
+test('pinned and recent drawer rows show app artwork but no leading chat icons', () => {
   assert.match(drawer, /kind === 'app'[\s\S]*?<AppIcon/)
   // Section headings may carry an icon; chat rows never do.
-  assert.doesNotMatch(drawer, /drawer__chat-icon|<Chat\b|<Clock\b(?![^>]*drawer__section-icon)|<PinFilled\b/)
+  assert.doesNotMatch(drawer, /drawer__(?:pin-)?chat-icon|<Chat(?:NavIcon)?\b|<Clock\b(?![^>]*drawer__section-icon)|<PinFilled\b/)
 })
 
 test('New chat and Apps share one compact navigation rhythm', () => {

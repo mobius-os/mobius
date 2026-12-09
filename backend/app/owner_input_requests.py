@@ -1498,7 +1498,7 @@ def validated_answer_site(db: Session, chat: models.Chat, claimed: str | None) -
   from app import transcript_rows
   from app.chat_message_identity import assistant_message_run_id
 
-  history = transcript_rows.history(chat)  # one bounded snapshot, including legacy chats
+  history = transcript_rows.history(chat)  # one bounded snapshot
   terminal = frozenset({"completed", "failed", "stopped", "interrupted"})
 
   def run_states(roots: list[str]) -> dict[str, tuple[str, str]]:
@@ -1516,22 +1516,18 @@ def validated_answer_site(db: Session, chat: models.Chat, claimed: str | None) -
     ))
 
   if claimed is not None:
-    if history.legacy is not None:
-      saved = any(isinstance(msg, dict) and msg.get("role") == "assistant"
-        and assistant_message_run_id(msg.get("id")) == claimed for msg in history.legacy)
-    else:
-      # message_key has a (chat_id, message_key) index. Root segments share
-      # this JSON-string prefix; verify candidates because malformed suffixes
-      # are exact identities rather than children of the claimed root.
-      exact = json.dumps(claimed)
-      prefix = json.dumps(f"{claimed}:assistant:")[:-1]
-      ids = db.execute(select(models.ChatMessage.message_id).where(
-        models.ChatMessage.chat_id == chat.id, models.ChatMessage.role == "assistant",
-        or_(models.ChatMessage.message_key == exact,
-          and_(models.ChatMessage.message_key >= prefix,
-            models.ChatMessage.message_key < prefix + "\uffff")),
-      )).scalars()
-      saved = any(assistant_message_run_id(message_id) == claimed for message_id in ids)
+    # message_key has a (chat_id, message_key) index. Root segments share
+    # this JSON-string prefix; verify candidates because malformed suffixes
+    # are exact identities rather than children of the claimed root.
+    exact = json.dumps(claimed)
+    prefix = json.dumps(f"{claimed}:assistant:")[:-1]
+    ids = db.execute(select(models.ChatMessage.message_id).where(
+      models.ChatMessage.chat_id == chat.id, models.ChatMessage.role == "assistant",
+      or_(models.ChatMessage.message_key == exact,
+        and_(models.ChatMessage.message_key >= prefix,
+          models.ChatMessage.message_key < prefix + "\uffff")),
+    )).scalars()
+    saved = any(assistant_message_run_id(message_id) == claimed for message_id in ids)
     states = run_states([claimed])
     if not saved or states.get(claimed, (chat.id, None))[0] != chat.id:
       raise AnswerInvalid("That answer place changed; try again.")
