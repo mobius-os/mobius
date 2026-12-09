@@ -1516,7 +1516,7 @@ def test_a_dispatch_that_never_starts_reports_claudes_reason_scrubbed(tmp_path):
 
   assert turn.dispatch_error == "not_called"
   assert "No work was launched" in turn.summary
-  assert "Claude reported: server_error: API Error: 529 Overloaded" in turn.summary
+  assert "Claude reported: server_error: API Error: 529 Over-loaded" in turn.summary
   assert secret not in turn.summary
 
 
@@ -1588,3 +1588,89 @@ def test_a_helper_host_that_cannot_start_returns_claudes_reason(tmp_path, monkey
   assert result["error"].startswith("The helper host could not start this helper.")
   assert "exit code 1" in result["error"]
   assert "Invalid API key" in result["error"]
+
+
+@pytest.mark.parametrize("dispatch_error, summary", [
+  ("reply_timeout", "Claude did not confirm this helper request in time. "
+                    "Some work may have started; Möbius will not replay it automatically."),
+  ("launch_failed", "Claude failed to dispatch this helper request. "
+                    "Möbius will not replay it automatically."),
+])
+@pytest.mark.parametrize("cause", [
+  "rate_limit: API Error: Repeated 529 Overloaded errors",
+  "API Error: 429 Too Many Requests",
+  "You've hit your weekly limit · resets 3pm (UTC)",
+  "usage_limit reached; quota exhausted",
+  "The selected model is at capacity",
+])
+def test_a_reported_cause_never_makes_a_no_replay_failure_a_retried_limit(
+  tmp_path, dispatch_error, summary, cause,
+):
+  """chat._park_exit parks (and the sweep later resumes) any failure whose
+  text reads as a limit or a busy model. A failure that may already have
+  started work must not be replayed because Claude's reason mentioned one."""
+  from app import chat
+
+  text = claude_host.with_reported_cause(summary, cause)
+  assert "Claude reported:" in text
+  assert classify_provider_error(text) is ProviderErrorKind.OTHER
+  assert not chat._is_model_capacity_error_text(text)
+
+  events = []
+  sink = type("Sink", (), {"publish": lambda _self, event: events.append(event)})()
+  assert chat._park_exit(sink, {"error": text}, text)["parked"] is False
+
+
+def test_a_start_failure_reports_only_the_attempt_that_failed(tmp_path, monkeypatch):
+  """A saved session that no longer resumes leaves "No conversation found" on
+  stderr; the fresh attempt's own failure must not be blamed on it."""
+  import claude_agent_sdk
+
+  attempts = []
+
+  class _Client:
+    def __init__(self, host):
+      self.host = host
+
+    async def connect(self):
+      attempts.append(list(self.host.stderr_tail))
+      line = "No conversation found" if not attempts[1:] else "Error: Invalid API key"
+      self.host.stderr_tail.append(line)
+      raise RuntimeError("exit code 1")
+
+  monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", _Client)
+  host = claude_host.ClaudeHelperHost(
+    _key(), options_factory=lambda host, _resume, _stack: host,
+    session_file=tmp_path / "host.json",
+  )
+  (tmp_path / "host.json").write_text('{"session_id": "gone"}')
+
+  with pytest.raises(claude_host.HelperHostStartError) as raised:
+    asyncio.run(host.start())
+
+  assert attempts == [[], []]
+  assert "Invalid API key" in str(raised.value)
+  assert "No conversation found" not in str(raised.value)
+
+
+def test_the_dispatcher_reply_is_recorded_only_after_this_requests_echo(tmp_path):
+  """An injected turn (a sibling's task notification) answered before this
+  request's echo is not this request's reply."""
+  from claude_agent_sdk.types import AssistantMessage, TextBlock, UserMessage
+
+  host = _claude_host(tmp_path)
+  host._dispatcher_turn = _turn(tmp_path)
+
+  def reply(text):
+    return AssistantMessage(content=[TextBlock(text=text)], model="claude")
+
+  class _Stream:
+    async def receive_messages(self):
+      yield reply("a sibling's notification reply")
+      assert host.dispatcher_last is None
+      yield UserMessage(content="SPAWN d1", origin=None)
+      yield reply("this request's reply")
+
+  host._client = _Stream()
+  asyncio.run(host._read())
+  assert host.dispatcher_last == "this request's reply"
