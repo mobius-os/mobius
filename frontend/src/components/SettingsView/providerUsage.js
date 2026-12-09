@@ -218,6 +218,7 @@ function allowanceForKind(provider, snapshot, kind, now) {
     kind,
     label,
     usedPercent: currentUsedPercent(window, now),
+    ...(typeof window?.resets_at === 'string' ? { resetsAt: window.resets_at } : {}),
     expiresAt: typeof window?.expires_at === 'string' ? window.expires_at : null,
     ...(snapshot.stale === true ? { stale: true } : {}),
   }

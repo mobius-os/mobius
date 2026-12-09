@@ -613,7 +613,7 @@ def create_app_token_endpoint(
 
 
 @router.post("/app-job-token", dependencies=[Depends(reject_cross_site)])
-def create_app_job_token_endpoint(
+async def create_app_job_token_endpoint(
   body: schemas.AppTokenRequest,
   owner: models.Owner = Depends(get_current_owner_for_lifecycle_control),
   principal: Principal = Depends(get_principal),
@@ -622,30 +622,36 @@ def create_app_job_token_endpoint(
   """Mint a narrower-lifetime app token for one supervised job run."""
   from datetime import timedelta
 
-  app = (
-    db.query(models.App)
-    .filter(models.App.id == body.app_id, models.App.deleted_at.is_(None))
-    .first()
-  )
-  if not app:
-    raise HTTPException(status_code=404, detail="App not found.")
-  # Nothing of a Store app runs before the owner accepts what it asks for.
-  if app_consent.dormant(app):
-    raise HTTPException(status_code=409, detail={
-      "code": "consent_required",
-      "message": "This app has not been accepted yet.",
-    })
-  return {
-    "token": auth.create_app_token(
-      body.app_id,
-      owner.username,
-      owner.token_epoch,
-      app_nonce=app.token_nonce,
-      consent=app_consent.session_id(app),
-      expires_delta=timedelta(hours=2),
-      via_agent_chat=principal.chat_id,
+  from app import fs_locks
+
+  # A data wipe stops the app's jobs and erases its storage under this lock.
+  # A run minting meanwhile waits, then gets the new nonce, so it can never
+  # write into the tree while it is being erased.
+  async with fs_locks.app_storage_lock(body.app_id):
+    app = (
+      db.query(models.App)
+      .filter(models.App.id == body.app_id, models.App.deleted_at.is_(None))
+      .first()
     )
-  }
+    if not app:
+      raise HTTPException(status_code=404, detail="App not found.")
+    # Nothing of a Store app runs before the owner accepts what it asks for.
+    if app_consent.dormant(app):
+      raise HTTPException(status_code=409, detail={
+        "code": "consent_required",
+        "message": "This app has not been accepted yet.",
+      })
+    return {
+      "token": auth.create_app_token(
+        body.app_id,
+        owner.username,
+        owner.token_epoch,
+        app_nonce=app.token_nonce,
+        consent=app_consent.session_id(app),
+        expires_delta=timedelta(hours=2),
+        via_agent_chat=principal.chat_id,
+      )
+    }
 
 
 # -- Provider discovery ---------------------------------------------------

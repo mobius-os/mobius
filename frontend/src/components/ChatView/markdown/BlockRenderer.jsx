@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { MemoBlock } from './blocks.jsx'
 import InlineContent from './InlineContent.jsx'
 import { createAppendTokenizer, inlineTokens } from './markdownParser.js'
-import { groupMarkdownImages } from './imageGallery.js'
+import { groupMarkdownImages, paragraphImages } from './imageGallery.js'
 import ImageGallery from './ImageGallery.jsx'
 import AppLinkCard from './AppLinkCard.jsx'
 import { appLinkCardFromParagraph } from './appLinkCard.js'
@@ -20,6 +20,17 @@ export function InlineMarkdown({ text }) {
   return <InlineContent tokens={tokens} />
 }
 
+// Render typed blank lines at their full height. A single blank line between
+// image-only paragraphs still joins them into the usual image gallery.
+function ownerBlankLineBlocks(tokens) {
+  return tokens.map((token, i) => {
+    if (token.type !== 'space' || i === 0 || i === tokens.length - 1) return token
+    const blankLines = (token.raw.match(/\n/g)?.length ?? 0) - 1
+    if (blankLines < 1) return token
+    if (blankLines === 1 && paragraphImages(tokens[i - 1]) && paragraphImages(tokens[i + 1])) return token
+    return { type: 'ownerBlankLines', blankLines }
+  })
+}
 
 /**
  * Saved and live content share a tree so liveness changes preserve existing DOM.
@@ -41,12 +52,12 @@ export function StandardMarkdown({
   // Cursor and liveness changes reuse the already-tokenized content, and a
   // streamed answer's growing text re-lexes only its unfinished tail.
   const [tokenizeAppended] = useState(createAppendTokenizer)
-  const tokens = useMemo(
-    () => groupMarkdownImages(markdownRange
+  const tokens = useMemo(() => {
+    const blocks = markdownRange
       ? markdownRangeTokens(markdownRange)
-      : tokenizeAppended(text, { writtenByOwner, literalTags, math })),
-    [text, markdownRange, writtenByOwner, literalTags, math, tokenizeAppended],
-  )
+      : tokenizeAppended(text, { writtenByOwner, literalTags, math })
+    return groupMarkdownImages(writtenByOwner ? ownerBlankLineBlocks(blocks) : blocks)
+  }, [text, markdownRange, writtenByOwner, literalTags, math, tokenizeAppended])
   const fraction = Number(renderFraction)
   const visibleTokens = Number.isFinite(fraction) && fraction > 0 && fraction < 1
     ? tokens.slice(0, Math.max(1, Math.ceil(tokens.length * fraction)))
@@ -60,6 +71,10 @@ export function StandardMarkdown({
       aria-atomic={isStreaming ? 'false' : undefined}
     >
       {visibleTokens.map((token, i) => {
+        if (token.type === 'ownerBlankLines') {
+          return <div key={i} className="md-owner-blank-lines" aria-hidden="true"
+            style={{ '--md-blank-lines': token.blankLines }} />
+        }
         const appCard = appLinkCardFromParagraph(token, globalThis.window?.location?.href)
         if (appCard) {
           return <AppLinkCard key={i} card={appCard} onInternalNav={onInternalNav} />

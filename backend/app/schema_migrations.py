@@ -5874,6 +5874,23 @@ def _add_embed_browser_lineage(eng) -> None:
         conn.execute(text(f"ALTER TABLE chat_embed_grants ADD COLUMN {name} {sqltype}"))
 
 
+def _add_embed_delegation_lineage(eng) -> None:
+  """Embedded app chats retain the agent lineage and app acceptance of the
+  token that opened them. Existing grants keep no acceptance, so a live
+  session of an app with a recorded acceptance ends and is opened again."""
+  from sqlalchemy import inspect as sa_inspect, text
+  if not sa_inspect(eng).has_table("chat_embed_grants"):
+    return
+  columns = {c["name"] for c in sa_inspect(eng).get_columns("chat_embed_grants")}
+  with eng.begin() as conn:
+    for name, sqltype in (
+      ("delegation_id", "VARCHAR(64)"), ("delegation_chat", "VARCHAR(64)"),
+      ("via_agent_chat", "VARCHAR(64)"), ("consent_id", "VARCHAR(64)"),
+    ):
+      if name not in columns:
+        conn.execute(text(f"ALTER TABLE chat_embed_grants ADD COLUMN {name} {sqltype}"))
+
+
 def _add_browser_account_grants(eng) -> None:
   from sqlalchemy import inspect as sa_inspect, text
   if not sa_inspect(eng).has_table("browser_access_grants"):
@@ -7835,6 +7852,10 @@ _SCHEMA_MIGRATIONS = (
   ("0118_claim_work_report", _add_claim_work_report),
   ("0120_seed_historical_session_links", _seed_historical_session_links),
   ("0121_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
+  ("0122_embed_delegation_lineage", _add_embed_delegation_lineage),
+  # Main's 0122 is another migration: this index keeps its own ID (full IDs
+  # are identities, not sequence positions) and is appended after main's
+  # ledger, so it runs once wherever it has not.
   ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
 )
 

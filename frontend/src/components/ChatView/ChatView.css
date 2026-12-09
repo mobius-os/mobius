@@ -755,7 +755,7 @@
    a little closer than in a reply. pre-wrap stays with plain bubble text;
    code blocks keep their own white-space. */
 .chat__text--user .md-blocks {
-  gap: 0.5rem;
+  --md-block-gap: 0.5rem;
   white-space: normal;
 }
 

@@ -1198,6 +1198,40 @@ def diff_contracts(
   }
 
 
+def earlier_review_covers(
+  reviewed_digest: str,
+  *,
+  reviewed: dict[str, Any] | None,
+  reviewed_project_builders: bool,
+  candidate: dict[str, Any],
+  candidate_project_builders: bool,
+) -> bool:
+  """Whether a review whose digest no longer matches still covers ``candidate``.
+
+  A review digest hashes the contract as the release that showed it serialized
+  it. A later release that spells out capabilities added since (as explicit
+  no-grants) changes that hash without changing what the app may do, which
+  would otherwise strand every review taken before it, such as a parked
+  update's. A digest can be recognised but never inverted: ``reviewed`` is a
+  claimed reviewed contract (the one a pending-update receipt saved, or the
+  app's accepted contract), and it counts only when it is exactly what the
+  digest hashes and the candidate grants exactly that access.
+  """
+  if (
+    not isinstance(reviewed, dict)
+    or reviewed_project_builders != candidate_project_builders
+    or access_review_digest(
+      reviewed, project_builders=reviewed_project_builders,
+    ) != reviewed_digest
+  ):
+    return False
+  difference = diff_contracts(reviewed, candidate)
+  return not (
+    difference["widens"]
+    or any(difference[key] for key in ("added", "removed", "changed"))
+  )
+
+
 def _agent_role_widens(installed: dict[str, Any], candidate: dict[str, Any]) -> bool:
   """Whether the app's agents reach more. Dropping the scope is full access; its
   reason is explanatory copy and grants nothing."""
