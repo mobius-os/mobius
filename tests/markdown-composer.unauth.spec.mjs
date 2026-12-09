@@ -478,12 +478,18 @@ test('the Slash commands entry opens the menu over a draft and puts the command 
   await expect(menu).toBeVisible()
   await expect(menu.getByRole('option')).toHaveCount(5)
   // /context takes no text, so it cannot lead the draft.
-  await expect(menu.getByRole('option', { name: /\/context/ })).toContainText('can’t lead this draft')
-  await menu.getByRole('option', { name: /\/context/ }).click()
-  await expect.poll(() => text(page)).toBe('keep working on this')
+  const context = menu.getByRole('option', { name: /\/context/ })
+  await expect(context).toContainText('can’t lead this draft')
+  await expect(context).toHaveAttribute('aria-disabled', 'true')
   await menu.getByRole('option', { name: /\/goal/ }).click()
   await expect.poll(() => text(page)).toBe('/goal keep working on this')
   await expect(menu).toHaveCount(0)
+
+  // A draft that already leads with a command keeps it alone, with no second
+  // command put in front.
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => text(page)).toBe('/goal keep working on this')
 
   // Any edit closes the menu without touching the draft.
   await page.evaluate(() => window.composerFixture.replace('another draft'))

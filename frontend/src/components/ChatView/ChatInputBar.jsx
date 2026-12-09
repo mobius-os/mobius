@@ -106,6 +106,7 @@ import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import ComposerMicIcon from './ComposerMicIcon.jsx'
 import SlashMenu from './SlashMenu.jsx'
 import {
+  SLASH_COMMANDS,
   applySlashCommand,
   chatCommandRejection,
   matchSlashCommands,
@@ -139,6 +140,14 @@ import {
 
 
 
+
+/** Whether the draft's first word is already a command, as in `/goal …`. */
+function draftLeadsWithCommand(text) {
+  const word = text.match(/^\/([a-z]+)(?:\s|$)/i)?.[1]?.toLowerCase()
+  return !!word && SLASH_COMMANDS.some(command => (
+    command.name === word || command.aliases?.includes(word)
+  ))
+}
 
 /** The primary action button — Steer / Send / Stop / Mic —
  *  auto-resolved from the bar's input/sending/listening/uploading state.
@@ -400,12 +409,6 @@ export default function ChatInputBar({
   const [slashIndex, setSlashIndex] = useState(0)
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashInputFocused, setSlashInputFocused] = useState(false)
-  // Focus events are the usual signal, but text arriving in the focused
-  // editor proves focus too: a focus handoff that never reaches the editor's
-  // focus handler must not leave the menus silently closed while typing.
-  const composerFocused = slashInputFocused || (
-    !!inputRef?.current && inputRef.current.ownerDocument?.activeElement === inputRef.current
-  )
   // The Brain menu's Slash commands entry with a draft in the box: the menu
   // lists every command, and accepting one puts it in front of the draft.
   // It belongs to that exact draft, so any edit closes it.
@@ -413,7 +416,7 @@ export default function ChatInputBar({
   const slashPrefixing = slashPrefixDraft !== null && slashPrefixDraft === input && input !== ''
   const slashCandidates = slashPrefixing ? matchSlashCommands('/') : matchSlashCommands(input)
   const slashMatches = visibleSlashCommands(slashCandidates, {
-    focused: composerFocused,
+    focused: slashInputFocused,
     dismissed: slashDismissed,
   })
   // Clamped rather than trusted: the list shrinks as the query narrows, and a
@@ -451,7 +454,7 @@ export default function ChatInputBar({
     enabled: !!projectRef && mention !== null,
     staleTime: 15_000,
   })
-  const mentionMatches = (mention !== null && composerFocused && !mentionDismissed)
+  const mentionMatches = (mention !== null && slashInputFocused && !mentionDismissed)
     ? matchMentionFiles(mention.query, mentionFilesQuery.data?.entries)
     : []
   const mentionActiveIndex = Math.min(mentionIndex, Math.max(mentionMatches.length - 1, 0))
@@ -497,23 +500,6 @@ export default function ChatInputBar({
     }
   }, [attachTriggerRef, attachmentsDisabled, inputRef])
 
-  // The Brain menu's Slash commands entry starts an empty message with "/",
-  // which opens the slash menu the same way typing it does. A draft is never
-  // replaced: with one in the box the menu opens over it, and the chosen
-  // command goes in front of the draft (a long message becomes `/goal …`).
-  useLayoutEffect(() => {
-    if (!slashTriggerRef) return
-    slashTriggerRef.current = () => {
-      setSlashDismissed(false)
-      if (!input) handleComposerChange('/')
-      else if (matchSlashCommands(input).length === 0) setSlashPrefixDraft(input)
-      focusComposerElement(inputRef?.current)
-    }
-    return () => {
-      if (slashTriggerRef.current) slashTriggerRef.current = null
-    }
-  })
-
   // Typing, dictation, paste, and the menus edit whatever the box holds — the
   // draft or a browsed message — without leaving history (contract 8).
   function noteComposerEdit() {
@@ -555,6 +541,33 @@ export default function ChatInputBar({
     draftAside,
   })
   const { open: openInComposer, setAside: setAsideFromComposer, escape, openedQueuedKey } = composerHistory
+  const noteHistoryEdit = composerHistory.noteEdit
+
+  // The Brain menu's Slash commands entry starts an empty message with "/",
+  // which opens the slash menu the same way typing it does. A draft is never
+  // replaced: with one in the box the menu opens over it, and the chosen
+  // command goes in front of the draft (a long message becomes `/goal …`).
+  // A draft that already leads with a command, or is one being typed, is left
+  // alone: a second command in front (`/btw /goal …`) would turn the first
+  // into plain text.
+  useLayoutEffect(() => {
+    if (!slashTriggerRef) return undefined
+    slashTriggerRef.current = () => {
+      setSlashDismissed(false)
+      if (!input) {
+        // handleComposerChange('/'), spelled out so this effect's
+        // dependencies are exactly what it reads.
+        pendingComposerCaretRef.current = null
+        noteHistoryEdit()
+        if (listeningRef?.current) onManualVoiceEdit?.('/')
+        onInputChange('/')
+      } else if (matchSlashCommands(input).length === 0 && !draftLeadsWithCommand(input)) {
+        setSlashPrefixDraft(input)
+      }
+      focusComposerElement(inputRef?.current)
+    }
+    return () => { slashTriggerRef.current = null }
+  }, [slashTriggerRef, input, inputRef, noteHistoryEdit, listeningRef, onManualVoiceEdit, onInputChange])
   const editingFiles = openedQueuedKey ? queuedEditFiles.filter(file => file.group === openedQueuedKey) : []
   const activeFiles = openedQueuedKey ? editingFiles : pendingFiles
   const startedWithFiles = composerHistory.position?.kind === 'started' && editingFiles.length > 0
