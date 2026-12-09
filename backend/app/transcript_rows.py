@@ -9,11 +9,11 @@ leaves commit/rollback to that command. The one sanctioned direct append is
 request-closure/claim-release transaction, so the closed status and its
 unanswered history row commit or roll back together. Sending that append to
 the separate writer actor after commit could leave either half missing.
+A ``before_commit`` hook keeps each changed chat's ``has_messages`` and
+``updated_at`` in the same transaction.
 
-The rows are the only copy of a transcript. The ``before_commit`` hook below
-keeps each changed chat's ``has_messages`` and ``updated_at`` in step with its
-rows in the same commit (no caller can skip it).
-
+The rows are the only copy (TRANSCRIPT_STORAGE_DESIGN.md): migration 0123
+retired the previous release's whole-transcript ``chats.messages`` column.
 Search entries and purge cleanup are maintained by schema triggers (see
 ``schema_migrations._add_transcript_rows``) and need no code here.
 """
@@ -21,12 +21,11 @@ Search entries and purge cleanup are maintained by schema triggers (see
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 
 from sqlalchemy import (
-  DateTime, Text, bindparam, delete, event, func, insert, inspect, select, text, update,
+  DateTime, Text, and_, bindparam, delete, event, func, insert, inspect, select, text, update,
 )
 from sqlalchemy.orm import Session, object_session
 
@@ -43,6 +42,8 @@ ATTACHMENTS = 128
 SIDE_QUESTION_OWED = 256
 
 _PROSE_ROLES = ("user", "assistant")
+# Set by chat_writer on the actor's own Session.
+WRITER_SESSION = "transcript_writer"
 _DIRTY = "transcript_dirty"
 # New chats whose initial rows this transaction wrote; settled at commit.
 _NEW_TRANSCRIPTS = "transcript_new_chats"
@@ -60,8 +61,8 @@ def _is_goal_tool(block) -> bool:
 def attributes(body) -> dict:
   """Lookup projections of one body; the body itself stays authoritative.
 
-  Total over arbitrary JSON: transcripts written by earlier releases may hold
-  any value anywhere, and a projection must never be the reason a write fails.
+  Total over arbitrary JSON: transcripts may hold any value anywhere, and a
+  projection must never be the reason a transcript cannot be stored.
   """
   if not isinstance(body, dict):
     return {"message_key": None, "message_id": None, "client_id": None,
@@ -116,16 +117,14 @@ def _id(chat) -> str:
   return chat if isinstance(chat, str) else chat.id
 
 
-def _writable_id(db, chat) -> str:
-  """The chat id a mutation targets, with a chat created in this session
-  flushed first so its initial rows exist before positions are read."""
-  chat_id = _id(chat)
+def _flushed(db, chat) -> str:
+  """The chat's id, with a chat created in this session flushed first."""
   if not isinstance(chat, str) and inspect(chat).pending:
-    db.flush()
-  return chat_id
+    db.flush()  # Its initial rows are written by that flush (below).
+  return _id(chat)
 
 
-# -- Chat scalars: one write path --------------------------------------------
+# -- Changed chats' scalars: one write path ---------------------------------
 
 def _changed(db, chat) -> None:
   db.info.setdefault(_DIRTY, set()).add(_id(chat))
@@ -138,19 +137,18 @@ _SCALARS = text(
 
 
 @event.listens_for(Session, "before_commit")
-def _refresh_changed_chat_scalars(session) -> None:
-  """Derive each changed chat's ``has_messages`` and ``updated_at`` from its
-  rows, in the commit that changes them. One update per changed chat per root
-  commit.
+def _settle_changed_transcripts(session) -> None:
+  """Update each changed chat's ``has_messages`` and ``updated_at``.
 
-  The changed set belongs to the root transaction (cleared only when it
-  ends, below), so a rolled-back savepoint or a failed and retried commit
-  still refreshes every chat the committing transaction changed. Refreshing a
-  chat whose savepoint change was rolled back is harmless: the scalars are
-  derived from the rows as they commit.
+  One small update per changed chat per root commit; the transcript itself
+  is only ever its rows. The changed set belongs to the root transaction
+  (cleared only when it ends, below), so a rolled-back savepoint or a failed
+  and retried commit still settles every chat the committing transaction
+  changed. Settling a chat whose savepoint change was rolled back is
+  harmless: the scalars are derived from the rows as they commit.
   """
   if session.in_nested_transaction():
-    return  # A savepoint release; the root commit refreshes.
+    return  # A savepoint release; the root commit settles.
   session.flush()
   dirty = session.info.get(_DIRTY)
   if not dirty:
@@ -212,7 +210,7 @@ def _write_new_chat_transcripts(session, _context, _instances) -> None:
 
 
 def append(db, chat, message) -> int:
-  chat_id = _writable_id(db, chat)
+  chat_id = _flushed(db, chat)
   seq = _size(db, chat_id)
   _insert(db, chat_id, seq, [message])
   _changed(db, chat_id)
@@ -220,7 +218,7 @@ def append(db, chat, message) -> int:
 
 
 def append_many(db, chat, messages) -> None:
-  chat_id = _writable_id(db, chat)
+  chat_id = _flushed(db, chat)
   _insert(db, chat_id, _size(db, chat_id), list(messages))
   _changed(db, chat_id)
 
@@ -232,7 +230,7 @@ def _stored_text(db, chat_id: str, seq: int):
 
 
 def update_at(db, chat, index: int, body) -> None:
-  chat_id = _writable_id(db, chat)
+  chat_id = _flushed(db, chat)
   stored = _stored_text(db, chat_id, index)
   if stored is None:
     raise IndexError(index)
@@ -267,7 +265,7 @@ def _rewrite(db, chat_id: str, messages: list) -> bool:
 
 def replace_all(db, chat, messages) -> None:
   """Explicit whole-history operations rewrite only positions that changed."""
-  chat_id = _writable_id(db, chat)
+  chat_id = _flushed(db, chat)
   if _rewrite(db, chat_id, list(messages)):
     _changed(db, chat_id)
 
@@ -289,12 +287,12 @@ def pin_read_snapshot(db) -> None:
 
 
 def count(db, chat) -> int:
-  return _size(db, _id(chat))
+  return _size(db, _flushed(db, chat))
 
 
 def at(db, chat, index: int):
   """The body at ``index`` (negative from the end); None outside the range."""
-  chat_id = _id(chat)
+  chat_id = _flushed(db, chat)
   if index < 0:
     index += _size(db, chat_id)
   if index < 0:
@@ -320,20 +318,23 @@ def _stream(db, chat_id: str, *, descending: bool = False,
 
 
 def iterate(db, chat) -> Iterator:
-  return (body for _seq, body in _stream(db, _id(chat)))
+  return (body for _seq, body in _stream(db, _flushed(db, chat)))
 
 
 def reverse_iter(db, chat) -> Iterator[tuple[int, object]]:
-  return _stream(db, _id(chat), descending=True)
+  return _stream(db, _flushed(db, chat), descending=True)
 
 
 def read_all(db, chat) -> list:
-  return [body for _seq, body in _stream(db, _id(chat))]
+  return [body for _seq, body in _stream(db, _flushed(db, chat))]
 
 
 def assistant_index(db, chat, message) -> int:
   """Position of the assistant row this message updates, or -1 to append."""
-  chat_id = _id(chat)
+  return _assistant_index(db, _flushed(db, chat), message)
+
+
+def _assistant_index(db, chat_id: str, message) -> int:
   key = message.get("id") if isinstance(message, dict) else None
   if key is not None:
     found = db.execute(select(_M.seq).where(
@@ -355,7 +356,7 @@ def assistant_index(db, chat, message) -> int:
 def client_message_seq(db, chat, client_id: str, *, role: str = "user") -> int | None:
   """Position of the first ``role`` row whose cid (``cid_of``) matches."""
   return db.execute(select(_M.seq).where(
-    _M.chat_id == _id(chat), _M.role == role, _M.client_id == client_id,
+    _M.chat_id == _flushed(db, chat), _M.role == role, _M.client_id == client_id,
   ).order_by(_M.seq).limit(1)).scalar()
 
 
@@ -363,10 +364,10 @@ def attachment_bodies(db, chat) -> list:
   """Bodies of the rows that name attachments (on the message or a block).
 
   Upload release asks whether anything still names a file; only these rows
-  can, so a chat never decodes the rest of its history.
+  can, so a chat's other history is never decoded.
   """
   return list(db.execute(select(_M.body).where(
-    _M.chat_id == _id(chat), _M.flags.op("&")(ATTACHMENTS) != 0,
+    _M.chat_id == _flushed(db, chat), _M.flags.op("&")(ATTACHMENTS) != 0,
   ).order_by(_M.seq)).scalars())
 
 
@@ -377,13 +378,8 @@ def owed_side_questions(db, chat) -> list[tuple[int, dict]]:
   never decodes the rest of a chat's history.
   """
   return [tuple(row) for row in db.execute(select(_M.seq, _M.body).where(
-    _M.chat_id == _id(chat), _M.flags.op("&")(SIDE_QUESTION_OWED) != 0,
+    _M.chat_id == _flushed(db, chat), _M.flags.op("&")(SIDE_QUESTION_OWED) != 0,
   ).order_by(_M.seq)).all()]
-
-
-def _numeric_ts(value) -> bool:
-  return (isinstance(value, (int, float)) and not isinstance(value, bool)
-          and not (isinstance(value, float) and not math.isfinite(value)))
 
 
 def max_timestamp(db, chat):
@@ -392,7 +388,7 @@ def max_timestamp(db, chat):
     "SELECT ts FROM chat_messages WHERE chat_id = :id "
     "AND json_type(ts) IN ('integer', 'real') "
     "ORDER BY CAST(ts AS REAL) DESC LIMIT 1"
-  ), {"id": _id(chat)}).scalar()
+  ), {"id": _flushed(db, chat)}).scalar()
   return 0 if value is None else json.loads(value)
 
 
@@ -407,7 +403,10 @@ def _coordinates(message_id, client_id, role, ts, flags) -> dict:
 
 def metadata(db, chat) -> list[dict]:
   """Identity and lifecycle coordinates without hydrating ordinary bodies."""
-  chat_id = _id(chat)
+  return _metadata(db, _flushed(db, chat))
+
+
+def _metadata(db, chat_id: str) -> list[dict]:
   result, goal_rows = [], []
   for seq, message_id, client_id, role, ts, flags in db.execute(select(
     _M.seq, _M.message_id, _M.client_id, _M.role, _M.ts, _M.flags,
@@ -441,7 +440,7 @@ class History(Sequence):
     self.db = object_session(chat)
     if self.db is None:
       raise RuntimeError("Transcript reads require the chat's database session")
-    self.size = _size(self.db, chat.id)
+    self.size = _size(self.db, _flushed(self.db, chat))
 
   def __len__(self):
     return self.size
@@ -478,25 +477,37 @@ class History(Sequence):
   def __reversed__(self):
     return (body for _seq, body in self.items_reversed())
 
+  def assistant_index(self, message) -> int:
+    """``assistant_index`` for this chat."""
+    return _assistant_index(self.db, self.chat.id, message)
+
+  def metadata(self) -> list[dict]:
+    """``metadata`` for this chat."""
+    return _metadata(self.db, self.chat.id)
+
 
 def assistant_bodies_by_chat(db, chat_ids) -> dict[str, list[dict]]:
   """Batch assistant bodies, newest first.
 
   Failed-helper status projections must not issue a transcript SELECT per
-  child, so one statement reads only the assistant rows of every chat asked
-  for; a chat with none maps to an empty list.
+  child; this reads only assistant rows, in one statement.
   """
   ids = list(dict.fromkeys(chat_ids))
   if not ids:
     return {}
+  message = models.ChatMessage
   rows = db.execute(
-    select(_M.chat_id, _M.body)
-    .where(_M.chat_id.in_(ids), _M.role == "assistant")
-    .order_by(_M.chat_id, _M.seq.desc())
+    select(models.Chat.id, message.seq, message.body)
+    .outerjoin(message, and_(
+      message.chat_id == models.Chat.id,
+      message.role == "assistant",
+    ))
+    .where(models.Chat.id.in_(ids))
+    .order_by(models.Chat.id, message.seq.desc())
   )
   result: dict[str, list[dict]] = {chat_id: [] for chat_id in ids}
-  for chat_id, body in rows:
-    if isinstance(body, dict):
+  for chat_id, seq, body in rows:
+    if seq is not None and isinstance(body, dict):
       result[chat_id].append(body)
   return result
 

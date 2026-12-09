@@ -233,6 +233,8 @@ class Chat(Base):
   # by_agent=true) then never overwrites it. A clear-title PATCH resets it to false so the name
   # drops back to the agent summary / first message and gets re-derived.
   title_locked = Column(Boolean, nullable=False, default=False)
+  # The transcript itself is its ChatMessage rows (transcript_rows); the
+  # previous whole-transcript column was retired by migration 0123.
   # Drawer/list reads need only to know whether a transcript is empty. Keeping
   # that fact beside scalar metadata avoids transcript reads in chat lists.
   # Row mutations update this flag through chat_writer's domain commands.
@@ -2442,7 +2444,9 @@ class ToolOutput(Base):
   are correctly EXCLUDED from the nightly `/data` git safety-net (we do not want
   megabytes of tool output versioned every night), and the rows ride the chat
   lifecycle for free — soft-delete keeps them (a recovered chat re-shows its
-  outputs), the hard-purge sweep drops them with their chat. Written via the
+  outputs), the hard-purge sweep drops them with their chat, and
+  `tool_output_retention` releases those of long-idle chats under the owner's
+  window (the transcript excerpt stays). Written via the
   single-writer actor's `StashToolOutput` command as an insert/upsert on the
   composite PK (race-immune; see chat_writer.py). The TEXT payload is a
   self-describing compressed frame; the read boundary also accepts legacy
@@ -2826,9 +2830,9 @@ class TranscriptJSONText(TypeDecorator):
   """Exact JSON text for transcript bodies.
 
   SQLite gives a column declared JSON numeric affinity, which turns 1.0 into
-  1 and loses large-integer precision. TEXT keeps the encoder's exact bytes
-  (default ``json.dumps`` output; a JSON null body is the text ``null``), which
-  is what ``transcript_rows`` compares to skip rewriting an unchanged row.
+  1 and loses large-integer precision. TEXT keeps the encoder's exact bytes;
+  the legacy mirror concatenates these bytes, so they must be default
+  ``json.dumps`` output (a JSON null body is the text ``null``).
   """
   impl = Text
   cache_ok = True
@@ -2854,7 +2858,7 @@ class ChatMessage(Base):
   Projections are lookup hints derived from ``body`` by
   ``transcript_rows.attributes``. ``body`` stays the last column so scans of
   the small projections never read a large body's overflow pages. Deleting a
-  chat removes its rows through the ``chats_deleted`` trigger.
+  chat removes its rows through the ``chats_deleted`` trigger (both images).
   """
   __tablename__ = "chat_messages"
   __table_args__ = (
@@ -2877,12 +2881,13 @@ class ChatMessage(Base):
 
 
 class ChatTranscriptDamage(Base):
-  """Exact bytes of a legacy transcript that was not a JSON message list.
+  """Exact bytes of a legacy transcript value its rows do not reproduce.
 
-  Release 1's conversion wrote one in the same transaction that replaced the
-  chat's rows with a visible recovery placeholder, so the original is never
-  lost. Nothing writes them any more; they stay for recovery and are removed
-  only with their chat.
+  A value that was not a JSON message list is written in the same
+  transaction that replaced the chat's rows with a visible recovery
+  placeholder; migration 0123 also keeps any legacy value the rows did not
+  reproduce when it retired the column. So the original is never lost.
+  Removed only with its chat.
   """
   __tablename__ = "chat_transcript_damage"
   id = Column(Integer, primary_key=True, autoincrement=True)

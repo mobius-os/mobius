@@ -20,24 +20,6 @@ class ReflectionEvidenceTests(unittest.TestCase):
     text = SCRIPT.read_text(encoding="utf-8")
     self.assertIn("REFLECTION EVIDENCE BUNDLE", text)
     self.assertNotIn("MANAGER-SESSION EVIDENCE BUNDLE", text)
-  def test_focus_chat_counts_the_chats_message_rows(self):
-    import sqlite3
-    con = sqlite3.connect(":memory:")
-    con.executescript(
-      "create table chats (id text primary key, title text, provider text, "
-      "created_at text, updated_at text, session_id text);"
-      "create table chat_runs (id text, chat_id text, status text, started_at text);"
-      "create table chat_messages (chat_id text, seq integer, body text);"
-      "insert into chats values ('focus', 'Focused', 'codex', '2026-12-01', '2026-12-02', null);"
-      "insert into chat_runs values ('r1', 'focus', 'completed', '2026-12-01');"
-      "insert into chat_messages values ('focus', 0, '{}'), ('focus', 1, '{}'), ('other', 0, '{}');"
-    )
-    output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-      reflection_evidence.section_focus_chat(con, "focus", {"source_dir": "/tmp/reflection"})
-
-    self.assertIn("provider: codex   messages: 2   run: completed", output.getvalue())
-
   def test_skill_section_labels_old_aggregate_counts_as_legacy_unknown(self):
     output = io.StringIO()
     with (

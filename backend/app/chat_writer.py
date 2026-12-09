@@ -84,7 +84,7 @@ def create_chat(**fields) -> models.Chat:
   """Construct one chat with its initial transcript attached.
 
   The only way to create a chat. The caller adds it to its Session; flushing
-  inserts its rows (transcript_rows), so the chat and its rows commit together.
+  inserts its rows (transcript_rows), so chat and rows commit together.
   """
   messages = fields.pop("messages", [])
   chat = models.Chat(**fields)
@@ -2060,10 +2060,18 @@ class ChatWriterActor:
           timeout,
         )
 
+  def _open_session(self):
+    db = self._session_factory()
+    # Transcript conversion runs inline on this session (transcript_rows).
+    info = getattr(db, "info", None)
+    if info is not None:
+      info[transcript_rows.WRITER_SESSION] = True
+    return db
+
   # -- consumer (the writer thread) --------------------------------------
   def _run(self) -> None:
     try:
-      self._db = self._session_factory()
+      self._db = self._open_session()
       # Prove the session can actually execute before advertising ready, so
       # "ready" means "provably usable" rather than "the factory returned an
       # object". A bare SELECT 1 forces the lazy connection to open and reads
@@ -2241,7 +2249,7 @@ class ChatWriterActor:
       old.close()
     except Exception:
       log.exception("chat writer close failed during session recreate")
-    self._db = self._session_factory()
+    self._db = self._open_session()
     # Same readiness contract as `_run`: prove the replacement session executes
     # before re-advertising ready. A raising probe propagates to the consumer's
     # outer `except BaseException` → `_go_fatal`, leaving readiness clear rather

@@ -276,14 +276,7 @@ database externally, then the partner approves one normal restart so boot can
 verify the database and start those owners coherently. Do not hand-edit the
 in-memory readiness verdict or try to start skipped owners piecemeal.
 
-`reason: transcript_conversion_incomplete` means a chat is still kept only in
-the older transcript format that this release drops, so it refused before
-changing the database. Nothing is lost and no repair is needed: update to
-release `f51eaad01b431ef59627c3b53d7621a77e22c65e` (the last release that converts chats; it finishes in the
-background at its next boot), then update again. An update that would hit this
-fails its startup check with the same reason instead.
-
-Dropping that older format leaves free pages in the database file, and only a
+Dropping the older transcript format, or deleting chats, leaves free pages in the database file, and only a
 `VACUUM` returns them to the volume. It blocks every writer and needs about
 twice the compacted database free, so it is never automatic.
 `python3 /data/platform/backend/scripts/compact-database.py` only reports what

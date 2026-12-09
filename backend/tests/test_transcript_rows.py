@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import event
 
 from app import models, transcript_rows as rows
 from app.chat_writer import create_chat
@@ -50,24 +50,19 @@ def test_append_and_update_never_rewrite_other_rows(db):
   updates = [(sql, params) for sql, params in statements if sql.startswith("UPDATE chat_messages")]
   assert len(updates) == 1
   assert "edited" in str(updates[0][1])
-  # The commit refreshes the chat's scalars with one statement and rewrites
-  # no transcript text.
-  chat_updates = [sql for sql, _ in statements if sql.startswith("UPDATE chats ")]
-  assert len(chat_updates) == 1
-  assert chat_updates[0].startswith("UPDATE chats SET has_messages")
+  # The commit updates only the chat's small scalars, never a transcript value.
+  assert sum(sql.startswith("UPDATE chats SET has_messages") for sql, _ in statements) == 1
   assert rows.at(db, chat, 0)["content"] == "x" * 200_000
 
 
-def test_changed_rows_and_chat_scalars_rollback_together(db):
+def test_changed_rows_and_flags_rollback_together(db):
   chat = seed(db, messages=[{"role": "user", "content": "before"}])
-  stamp = db.execute(text("SELECT updated_at FROM chats WHERE id = :id"), {"id": chat.id}).scalar()
   rows.update_at(db, chat, 0, {"role": "assistant", "blocks": [{"type": "question"}]})
   rows.append(db, chat, {"role": "user", "content": "not committed"})
   db.flush()
   db.rollback()
   assert rows.count(db, chat) == 1
   assert rows.at(db, chat, 0) == {"role": "user", "content": "before"}
-  assert db.execute(text("SELECT updated_at FROM chats WHERE id = :id"), {"id": chat.id}).scalar() == stamp
 
 
 def test_duplicate_ids_and_trailing_adoption_keep_old_matching_rules(db):

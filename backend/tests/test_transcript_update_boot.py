@@ -1,9 +1,9 @@
-"""The update's first boot: recovery, sweeps, resumed turns and helper reads.
+"""The update's first boot: recovery, sweeps and resumed turns.
 
 These began as reproductions in the update-path audit (F1) and the helper
-isolation review (R-A), when chats written by the previous release had to be
-converted before they could be read. Every chat is read from its rows now, so
-each scenario simply works on the boot an update starts.
+isolation review (R-A), when chats the previous release wrote last were not
+yet converted to message rows. Migration 0123 now converts every such chat
+before the server starts, so each scenario runs on rows alone.
 """
 
 import hashlib
@@ -52,7 +52,7 @@ def _boot_context():
 @pytest.mark.asyncio
 async def test_first_boot_recovers_a_running_turn_an_orphan_and_a_helper(caplog, monkeypatch):
   """A turn running across the update, an auto-resume orphan and an attached
-  helper, behind 200 earlier chats."""
+  helper, behind many earlier chats."""
   cid, nonce = "boot-running-turn", "boot-nonce"
   _seed(cid, messages=[
     {"role": "user", "content": "do work", "ts": 1},
@@ -165,7 +165,7 @@ async def test_a_resumed_parent_turn_reads_its_helpers():
 
 
 def test_an_event_loop_reader_of_a_helper_just_works():
-  """R-A's regression: no reader has to remember to do anything first."""
+  """R-A's regression: an event-loop reader of a helper needs no writer step."""
   import asyncio
 
   from app.delegations import derived_status

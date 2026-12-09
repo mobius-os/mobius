@@ -12,6 +12,9 @@ from app.timeutil import now_naive_utc
 import pytest
 
 
+import pytest
+
+
 def _make_chat(db, title, texts, role="user"):
   # Distinct, increasing ts per message: ts is the drawer's reveal anchor and
   # is unique within a chat in production data.

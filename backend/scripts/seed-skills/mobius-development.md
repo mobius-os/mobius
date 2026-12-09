@@ -26,9 +26,8 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
 - **Chat persistence.** Transcript-row and `Chat.pending_messages` mutations
   go through `chat_writer.py` domain commands, using `transcript_rows.py` inside
   that transaction; create chats only through `chat_writer.create_chat`. The
-  rows are the only copy of a transcript (migration `0119` dropped the legacy
-  `chats.messages` column): never add a second copy of one, or a reader that
-  falls back to it. Read `TRANSCRIPT_STORAGE_DESIGN.md` before changing chat
+  rows are a chat's only transcript copy (the legacy `chats.messages` column
+  is retired). Read `TRANSCRIPT_STORAGE_DESIGN.md` before changing chat
   persistence.
 - **Local platform commits.** Updates carry local commits as labelled units
   and retire a unit's unchanged files once the release merges its pull

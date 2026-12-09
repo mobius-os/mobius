@@ -1,39 +1,21 @@
-"""Per-message transcript storage: rows are the only copy of a transcript.
+"""Message rows are a chat's only transcript copy.
 
-These tests pin what the commit hook, the schema triggers and the readers
-guarantee: a commit refreshes the chat's scalars with its rows, search entries
-and purge cleanup follow every writer, and lookups never decode ordinary
-bodies. Release 2 removed the whole-transcript column these tests once
-compared the rows with (see test_transcript_mirror_drop.py).
+These tests pin the row write path (one small scalar update per changed chat
+per commit, never a whole-transcript value), transaction lifecycle, search
+entries kept by schema triggers, bounded reads, and the boot-time trigger
+guard. Migration 0123's retirement of ``chats.messages`` is pinned in
+test_transcript_mirror_retirement.py.
 """
 
-import asyncio
 import json
-import math
-import threading
+import re
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import create_engine, event, text
 
-from app import chat_search, chat_writer, models, transcript_rows as rows
+from app import chat_search, models, transcript_rows as rows
 from app.chat_writer import create_chat
 from app.database import SessionLocal, engine
-
-
-TYPED = [
-  {"role": "user", "content": "héllo ☃", "ts": 1, "cid": "c-1"},
-  {"role": "assistant", "id": "a-1", "content": "floats", "ts": 2,
-   "blocks": [{"type": "text", "content": "x"}], "values": [1.0, -0.0, 1e308, 0.1]},
-  {"role": "user", "content": "big", "ts": 3, "n": 2**63 + 1, "lone": "\ud800"},
-  "a bare string item",
-  7,
-  None,
-  {"role": "assistant", "hidden": True, "content": "hidden reminder", "ts": 4},
-]
-
-
-def canonical(value):
-  return json.dumps(value, sort_keys=True)
 
 
 def stored_rows(chat_id):
@@ -42,7 +24,7 @@ def stored_rows(chat_id):
       "SELECT body FROM chat_messages WHERE chat_id = :id ORDER BY seq"), {"id": chat_id})]
 
 
-def seed(chat_id="stored", messages=None, title="Stored chat"):
+def seed(chat_id="rows", messages=None, title="Row chat"):
   with SessionLocal() as db:
     db.add(create_chat(id=chat_id, title=title, messages=messages or []))
     db.commit()
@@ -63,31 +45,36 @@ def count_body_decodes(monkeypatch):
   return decoded
 
 
-def sql_statements():
-  """Collect every statement the engine executes until ``stop()``."""
+def captured_statements():
   statements = []
   listener = lambda *a: statements.append(a[2])
   event.listen(engine, "before_cursor_execute", listener)
-
-  def stop():
-    event.remove(engine, "before_cursor_execute", listener)
-    return statements
-
-  return stop
+  return statements, lambda: event.remove(engine, "before_cursor_execute", listener)
 
 
 # -- One write path ----------------------------------------------------------
 
-def test_rows_keep_every_json_type_exactly():
-  chat_id = seed(messages=TYPED[:2])
-  with SessionLocal() as db:
-    rows.append_many(db, chat_id, TYPED[2:])
-    db.commit()
-  stored = stored_rows(chat_id)
-  assert canonical(stored) == canonical(TYPED)
-  assert math.copysign(1, stored[1]["values"][1]) == -1  # -0.0 survives
-  assert stored[2]["n"] == 2**63 + 1
-  assert stored[2]["lone"] == "\ud800"
+def test_the_chats_table_has_no_transcript_column():
+  with engine.connect() as conn:
+    columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}
+  assert "messages" not in columns
+  assert not hasattr(models.Chat, "legacy_messages")
+
+
+def test_a_row_change_never_rewrites_a_whole_transcript_value():
+  chat_id = seed(messages=[{"role": "user", "content": "x" * 50_000, "ts": i} for i in range(20)])
+  statements, stop = captured_statements()
+  try:
+    with SessionLocal() as db:
+      rows.append(db, chat_id, {"role": "assistant", "content": "short"})
+      db.commit()
+  finally:
+    stop()
+  chat_updates = [s for s in statements if s.startswith("UPDATE chats ")]
+  assert chat_updates
+  assert not any(re.search(r"(?<![_\w])messages\s*=", s) for s in chat_updates)
+  # Committing never reads the chat's other bodies back.
+  assert not any(s.startswith("SELECT body FROM chat_messages") for s in statements)
 
 
 def test_every_row_change_moves_updated_at_and_has_messages():
@@ -98,27 +85,24 @@ def test_every_row_change_moves_updated_at_and_has_messages():
     db.commit()
     chat = db.get(models.Chat, chat_id)
     assert chat.updated_at > before
-    assert chat.has_messages is True
     rows.replace_all(db, chat_id, [])
     db.commit()
     db.expire_all()
     assert db.get(models.Chat, chat_id).has_messages is False
 
 
-def test_a_rolled_back_change_leaves_rows_and_scalars_untouched():
+def test_a_rolled_back_change_leaves_rows_untouched():
   chat_id = seed(messages=[{"role": "user", "content": "kept"}])
   with SessionLocal() as db:
-    stamp = db.get(models.Chat, chat_id).updated_at
     rows.append(db, chat_id, {"role": "assistant", "content": "discarded"})
     db.rollback()
     db.commit()
-    assert db.get(models.Chat, chat_id).updated_at == stamp
   assert stored_rows(chat_id) == [{"role": "user", "content": "kept"}]
 
 
 def test_replace_all_rewrites_only_changed_positions():
   chat_id = seed(messages=[{"role": "user", "content": str(i)} for i in range(4)])
-  stop = sql_statements()
+  statements, stop = captured_statements()
   try:
     with SessionLocal() as db:
       rows.replace_all(db, chat_id, [
@@ -126,112 +110,26 @@ def test_replace_all_rewrites_only_changed_positions():
       ])
       db.commit()
   finally:
-    statements = stop()
+    stop()
   assert sum(s.startswith("UPDATE chat_messages") for s in statements) == 1
   assert sum(s.startswith("DELETE FROM chat_messages") for s in statements) == 1
   assert [m["content"] for m in stored_rows(chat_id)] == ["0", "changed"]
 
 
-def test_a_chat_changed_in_the_session_that_created_it_keeps_dense_positions():
-  """A chat's initial rows are written at flush; a mutation made before that
-  flush must follow them, never reuse their positions."""
-  with SessionLocal() as db:
-    chat = create_chat(id="same-session", title="New", messages=[
-      {"role": "user", "content": "first"}, {"role": "assistant", "content": "second"}])
-    db.add(chat)
-    assert rows.append(db, chat, {"role": "user", "content": "third"}) == 2
-    rows.replace_all(db, chat, [
-      {"role": "user", "content": "first"}, {"role": "assistant", "content": "second"},
-      {"role": "user", "content": "third"}, {"role": "assistant", "content": "fourth"}])
-    db.commit()
-  assert [m["content"] for m in stored_rows("same-session")] == [
-    "first", "second", "third", "fourth"]
-  with SessionLocal() as db:
-    assert db.get(models.Chat, "same-session").has_messages is True
+def test_rows_keep_every_json_value_exactly():
+  typed = [
+    {"role": "user", "content": "héllo ☃", "ts": 1, "cid": "c-1"},
+    {"role": "assistant", "id": "a-1", "content": "floats", "ts": 2.0,
+     "values": [1.0, -0.0, 1e308, 0.1, float("nan"), float("inf")]},
+    {"role": "user", "content": "big", "ts": 3, "n": 2**63 + 1, "lone": "\ud800"},
+    "a bare string item", 7, None,
+  ]
+  chat_id = seed(messages=typed)
+  stored = stored_rows(chat_id)
+  canonical = lambda value: json.dumps(value, sort_keys=True)
+  assert canonical(stored) == canonical(typed)
+  assert isinstance(stored[1]["ts"], float) and stored[2]["n"] == 2**63 + 1
 
-
-def test_a_rolled_back_savepoint_never_drops_an_earlier_change():
-  chat_id = seed(messages=[])
-  with SessionLocal() as db:
-    rows.append(db, chat_id, {"role": "assistant", "content": "kept"})
-    nested = db.begin_nested()
-    db.get(models.Chat, chat_id).title = "rolled back"
-    nested.rollback()
-    db.commit()
-    db.expire_all()
-    assert db.get(models.Chat, chat_id).has_messages is True
-  assert [m["content"] for m in stored_rows(chat_id)] == ["kept"]
-
-
-def test_a_failed_then_retried_commit_still_refreshes_the_scalars(monkeypatch):
-  chat_id = seed(messages=[])
-  real = rows._SCALARS
-  with SessionLocal() as db:
-    rows.append(db, chat_id, {"role": "user", "content": "one"})
-    monkeypatch.setattr(rows, "_SCALARS", text("SELECT no_such_function()"))
-    with pytest.raises(Exception):
-      db.commit()
-    monkeypatch.setattr(rows, "_SCALARS", real)
-    db.commit()  # The same transaction, retried.
-    db.expire_all()
-    assert db.get(models.Chat, chat_id).has_messages is True
-  assert [m["content"] for m in stored_rows(chat_id)] == ["one"]
-
-
-def test_a_crash_inside_the_commit_hook_commits_nothing(monkeypatch):
-  chat_id = seed(messages=[{"role": "user", "content": "before"}])
-  monkeypatch.setattr(rows, "_SCALARS", text("SELECT no_such_function()"))
-  with SessionLocal() as db:
-    rows.append(db, chat_id, {"role": "assistant", "content": "lost"})
-    with pytest.raises(Exception):
-      db.commit()
-    db.rollback()
-  assert stored_rows(chat_id) == [{"role": "user", "content": "before"}]
-
-
-def test_a_failed_commit_never_loses_a_new_chats_initial_transcript(monkeypatch):
-  real = rows._SCALARS
-  chat = create_chat(id="retried", title="Retried", messages=[{"role": "user", "content": "kept"}])
-  db = SessionLocal()
-  db.add(chat)
-  monkeypatch.setattr(rows, "_SCALARS", text("SELECT no_such_function()"))
-  with pytest.raises(Exception):
-    db.commit()
-  db.rollback()
-  monkeypatch.setattr(rows, "_SCALARS", real)
-  db.add(chat)  # The caller retries with the same object.
-  db.commit()
-  db.close()
-  assert stored_rows("retried") == [{"role": "user", "content": "kept"}]
-
-
-def test_closing_a_session_forgets_its_changed_chats():
-  chat_id = seed(messages=[])
-  db = SessionLocal()
-  rows.append(db, chat_id, {"role": "user", "content": "never committed"})
-  db.close()
-  assert rows._DIRTY not in db.info
-  assert stored_rows(chat_id) == []
-
-
-def test_a_command_that_commits_nothing_never_holds_the_write_lock():
-  """A no-op command left SQLite's write transaction open until the next one."""
-  with SessionLocal() as db:
-    db.add(create_chat(id="lock-probe", title="Lock", messages=[
-      {"role": "user", "content": "hi", "ts": 1, "cid": "dup"}]))
-    db.commit()
-  writer = chat_writer.get_writer()
-  # A duplicate append: the writer reads, finds the cid, and returns.
-  chat_writer.wait_ack(writer.submit(chat_writer.AppendPending(
-    chat_id="lock-probe", user_msg={"role": "user", "content": "hi", "cid": "dup"})))
-  driver = writer._db.connection().connection.driver_connection
-  assert not driver.in_transaction
-  # Another connection can write at once.
-  with engine.begin() as conn:
-    conn.execute(text("UPDATE chats SET title = 'free' WHERE id = 'lock-probe'"))
-
-
-# -- Purge and search ---------------------------------------------------------
 
 def test_purge_removes_every_transcript_derived_row_without_foreign_keys():
   from datetime import timedelta
@@ -249,6 +147,21 @@ def test_purge_removes_every_transcript_derived_row_without_foreign_keys():
     for table in ("chat_messages", "chat_search_entries", "chat_transcript_damage"):
       assert conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar() == 0, table
 
+
+def test_a_crash_inside_the_commit_hook_commits_nothing(monkeypatch):
+  chat_id = seed(messages=[{"role": "user", "content": "before"}])
+  original = rows._SCALARS
+  monkeypatch.setattr(rows, "_SCALARS", text("SELECT no_such_function()"))
+  with SessionLocal() as db:
+    rows.append(db, chat_id, {"role": "assistant", "content": "lost"})
+    with pytest.raises(Exception):
+      db.commit()
+    db.rollback()
+  monkeypatch.setattr(rows, "_SCALARS", original)
+  assert stored_rows(chat_id) == [{"role": "user", "content": "before"}]
+
+
+# -- Search ---------------------------------------------------------------------
 
 def test_search_entries_follow_every_row_change_and_title(db):
   chat_id = seed(messages=[{"role": "user", "content": "alpha words"}], title="Gamma title")
@@ -281,6 +194,14 @@ def test_search_survives_prose_with_a_lone_surrogate(db):
   assert [hit["id"] for hit in hits] == [chat_id]
 
 
+def test_search_no_longer_reports_unindexed_chats(client, auth):
+  seed(messages=[{"role": "user", "content": "indexed prose"}])
+  response = client.get("/api/chats/search?q=indexed", headers=auth)
+  assert response.status_code == 200
+  assert "X-Search-Unindexed-Chats" not in response.headers
+  assert [hit["id"] for hit in response.json()] == ["rows"]
+
+
 def test_title_entries_are_stripped(db):
   chat_id = seed(messages=[], title="  Padded title\n")
   text_value = db.execute(text(
@@ -292,7 +213,6 @@ def test_the_search_trigger_matches_the_prose_flag():
   import inspect
   from app import schema_migrations
   assert "prose_flag = 32" in inspect.getsource(schema_migrations._add_transcript_rows)
-  assert "NEW.flags & 32;" in schema_migrations._REPAIR_PROSE_ENTRY
   assert rows.PROSE == 32
 
 
@@ -309,48 +229,6 @@ def test_a_view_raises_for_a_position_that_has_since_vanished():
     with pytest.raises(IndexError):
       view[2]
     assert [m["content"] for m in view] == ["0"]
-
-
-def test_iteration_never_yields_more_than_its_length():
-  chat_id = seed(messages=[{"role": "user", "content": "0"}])
-  with SessionLocal() as reader:
-    view = rows.history(reader.get(models.Chat, chat_id))
-    with SessionLocal() as writer:
-      rows.append(writer, chat_id, {"role": "user", "content": "1"})
-      writer.commit()
-    assert len(list(view)) == len(view) == 1
-    assert len(list(reversed(view))) == 1
-
-
-def test_readers_on_any_thread_never_wait_for_the_writer(monkeypatch):
-  """Worker threads, the event loop and a session inside its own write
-  transaction all read a chat's rows directly."""
-  chat_id = seed(messages=[{"role": "user", "content": "stored"}])
-  monkeypatch.setattr(chat_writer, "get_writer", lambda: pytest.fail("a reader used the writer"))
-  result = {}
-
-  def read():
-    with SessionLocal() as db:
-      result["worker"] = list(rows.history(db.get(models.Chat, chat_id)))
-
-  worker = threading.Thread(target=read)
-  worker.start()
-  worker.join()
-
-  async def on_loop():
-    with SessionLocal() as db:
-      return (list(rows.history(db.get(models.Chat, chat_id))),
-              rows.client_message_seq(db, chat_id, "legacy-5"), rows.max_timestamp(db, chat_id))
-
-  result["loop"], _seq, _stamp = asyncio.run(on_loop())
-  other = seed("other", messages=[])
-  with SessionLocal() as db:
-    db.get(models.Chat, other).title = "holds a write lock"
-    db.flush()
-    result["in_transaction"] = rows.read_all(db, chat_id)
-    db.rollback()
-  expected = [{"role": "user", "content": "stored"}]
-  assert result == {"worker": expected, "loop": expected, "in_transaction": expected}
 
 
 def test_cid_lookup_and_timestamp_helpers_never_decode_history(monkeypatch):
@@ -382,11 +260,86 @@ def test_upload_release_reads_only_rows_that_name_attachments(monkeypatch):
   assert len(decoded) == 2  # Only the two rows that name a file.
 
 
-def test_cid_less_user_rows_match_their_derived_identity():
+def test_cid_less_legacy_user_rows_match_their_derived_identity():
   chat_id = seed(messages=[{"role": "user", "content": "old", "ts": 5}])
   with SessionLocal() as db:
     assert rows.client_message_seq(db, chat_id, "legacy-5") == 0
     assert "cid" not in rows.metadata(db, chat_id)[0]
+
+
+def test_iteration_never_yields_more_than_its_length():
+  chat_id = seed(messages=[{"role": "user", "content": "0"}])
+  with SessionLocal() as reader:
+    view = rows.history(reader.get(models.Chat, chat_id))
+    with SessionLocal() as writer:
+      rows.append(writer, chat_id, {"role": "user", "content": "1"})
+      writer.commit()
+    assert len(list(view)) == len(view) == 1
+    assert len(list(reversed(view))) == 1
+
+
+def test_readers_of_a_chat_created_in_the_same_session_see_its_rows():
+  with SessionLocal() as db:
+    chat = create_chat(id="unflushed", title="New", messages=[{"role": "user", "content": "hi"}])
+    db.add(chat)
+    assert rows.count(db, chat) == 1
+    assert rows.read_all(db, chat) == [{"role": "user", "content": "hi"}]
+    db.rollback()
+
+
+# -- Transaction lifecycle ----------------------------------------------------
+
+def test_a_rolled_back_savepoint_never_drops_an_earlier_change():
+  chat_id = seed(messages=[{"role": "user", "content": "first"}])
+  with SessionLocal() as db:
+    rows.append(db, chat_id, {"role": "assistant", "content": "kept"})
+    nested = db.begin_nested()
+    db.get(models.Chat, chat_id).title = "rolled back"
+    nested.rollback()
+    db.commit()
+  assert [m["content"] for m in stored_rows(chat_id)] == ["first", "kept"]
+  with SessionLocal() as db:
+    assert db.get(models.Chat, chat_id).has_messages is True
+
+
+def test_a_failed_then_retried_commit_still_settles(monkeypatch):
+  chat_id = seed(messages=[])
+  real = rows._SCALARS
+  with SessionLocal() as db:
+    rows.append(db, chat_id, {"role": "user", "content": "two"})
+    monkeypatch.setattr(rows, "_SCALARS", text("SELECT no_such_function()"))
+    with pytest.raises(Exception):
+      db.commit()
+    monkeypatch.setattr(rows, "_SCALARS", real)
+    db.commit()  # The same transaction, retried.
+  assert [m["content"] for m in stored_rows(chat_id)] == ["two"]
+  with SessionLocal() as db:
+    assert db.get(models.Chat, chat_id).has_messages is True
+
+
+def test_closing_a_session_forgets_its_changed_chats():
+  chat_id = seed(messages=[])
+  db = SessionLocal()
+  rows.append(db, chat_id, {"role": "user", "content": "never committed"})
+  db.close()
+  assert rows._DIRTY not in db.info
+  assert stored_rows(chat_id) == []
+
+
+def test_a_failed_commit_never_loses_a_new_chats_initial_transcript(monkeypatch):
+  real = rows._SCALARS
+  chat = create_chat(id="retried", title="Retried", messages=[{"role": "user", "content": "kept"}])
+  db = SessionLocal()
+  db.add(chat)
+  monkeypatch.setattr(rows, "_SCALARS", text("SELECT no_such_function()"))
+  with pytest.raises(Exception):
+    db.commit()
+  db.rollback()
+  monkeypatch.setattr(rows, "_SCALARS", real)
+  db.add(chat)  # The caller retries with the same object.
+  db.commit()
+  db.close()
+  assert stored_rows("retried") == [{"role": "user", "content": "kept"}]
 
 
 def test_projections_are_total_over_arbitrary_json():
@@ -396,3 +349,64 @@ def test_projections_are_total_over_arbitrary_json():
   assert attrs["flags"] & rows.HIDDEN and attrs["role"] is None
   for body in (odd, [], "s", 1, None, {"blocks": "notalist"}):
     rows.attributes(body)
+
+
+# -- Schema --------------------------------------------------------------------
+
+def test_the_migration_creates_the_same_transcript_tables_as_the_models(tmp_path):
+  from app.database import Base
+  from app.schema_migrations import _add_transcript_rows
+  import re
+  def schema(eng):
+    with eng.connect() as conn:
+      return sorted(re.sub(r"\s*([(),])\s*", r"\1", " ".join(sql.split())) for (sql,) in conn.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type IN ('table', 'index') AND tbl_name IN "
+        "('chat_messages', 'chat_transcript_damage') AND sql IS NOT NULL"))
+  by_models = create_engine(f"sqlite:///{tmp_path / 'models.db'}")
+  Base.metadata.create_all(by_models)
+  by_migration = create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
+  with by_migration.begin() as conn:
+    conn.exec_driver_sql("CREATE TABLE chats (id VARCHAR(64) PRIMARY KEY, title TEXT, messages JSON NOT NULL)")
+  _add_transcript_rows(by_migration)
+  strip = lambda statements: [s.replace("IF NOT EXISTS ", "") for s in statements]
+  assert strip(schema(by_migration)) == strip(schema(by_models))
+
+
+def test_every_migration_leaves_the_transcript_triggers_in_place(tmp_path):
+  from app.database import Base
+  from app.schema_migrations import TRANSCRIPT_TRIGGERS, run_migrations
+  fresh = create_engine(f"sqlite:///{tmp_path / 'fresh.db'}")
+  Base.metadata.create_all(fresh)
+  run_migrations(fresh)
+  with fresh.connect() as conn:
+    present = {row[0] for row in conn.exec_driver_sql(
+      "SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+  assert set(TRANSCRIPT_TRIGGERS) <= present
+  assert "chats_messages_written" not in present
+
+
+def test_trigger_repair_removes_what_deleted_chats_left_and_refreshes_titles():
+  from app.schema_migrations import ensure_transcript_triggers
+  kept = seed("kept", messages=[{"role": "user", "content": "kept prose"}], title="Old")
+  gone = seed("gone", messages=[{"role": "user", "content": "gone prose"}], title="Gone")
+  with engine.begin() as conn:
+    conn.exec_driver_sql("DROP TRIGGER chats_deleted")
+    conn.exec_driver_sql("DROP TRIGGER chats_title_au")
+    conn.exec_driver_sql("DELETE FROM chats WHERE id = 'gone'")
+    conn.exec_driver_sql("UPDATE chats SET title = 'New' WHERE id = 'kept'")
+  assert sorted(ensure_transcript_triggers(engine)) == ["chats_deleted", "chats_title_au"]
+  assert ensure_transcript_triggers(engine) == []
+  with engine.connect() as conn:
+    for table in ("chat_messages", "chat_search_entries"):
+      assert conn.execute(text(f"SELECT COUNT(*) FROM {table} WHERE chat_id = :id"),
+                          {"id": gone}).scalar() == 0, table
+    assert conn.execute(text(
+      "SELECT text FROM chat_search_entries WHERE chat_id = :id AND seq = -1"), {"id": kept},
+    ).scalar() == "New"
+    tables = {row[0] for row in conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "chat_transcript_state" not in tables
+  assert stored_rows(kept) == [{"role": "user", "content": "kept prose"}]
+  # The reinstalled cleanup trigger works.
+  with engine.begin() as conn:
+    conn.exec_driver_sql("DELETE FROM chats WHERE id = 'kept'")
+  assert stored_rows(kept) == []

@@ -5,6 +5,7 @@ from app.chat_writer import create_chat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import uuid
+import pytest
 
 from app import browser_profiles, chat_retention, chat_search, models
 from app.chat_retention import purge_expired_chat_tombstones

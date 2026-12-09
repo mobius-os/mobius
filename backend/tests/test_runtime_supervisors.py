@@ -432,6 +432,7 @@ async def test_capacity_tick_releases_accumulated_cache_after_the_boot_pass(
   import app.capacity_monitor as capacity_module
   import app.chat as chat_module
   import app.file_cache as file_cache_module
+  import app.resource_pressure as pressure_module
   import app.runtime_supervisors as supervisors_module
   from app.config import get_settings
 
@@ -457,6 +458,10 @@ async def test_capacity_tick_releases_accumulated_cache_after_the_boot_pass(
   monkeypatch.setattr(supervisors_module, "CAPACITY_MONITOR_INTERVAL_SECS", 0)
   monkeypatch.setattr(chat_module, "sweep_reset_parks", no_chats)
   monkeypatch.setattr(capacity_module, "run_capacity_tick", capacity_tick)
+  monkeypatch.setattr(
+    pressure_module, "resource_status",
+    lambda *_a, **_k: {"pressure": {"disk": {"state": "normal"}}},
+  )
   monkeypatch.setattr(file_cache_module, "reclaim_accumulated_cache", release)
 
   supervisors = _supervisors()

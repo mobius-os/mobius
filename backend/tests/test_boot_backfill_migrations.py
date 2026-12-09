@@ -19,7 +19,6 @@ import app.schema_migrations as migrations
 import app.startup as startup
 from app import models
 from app.schema_migrations import run_migrations, schema_migration_history
-from tests.test_db_migrations import _without_the_mirror_drop
 
 
 PREVIOUS_RELEASE_SCHEMA = Path(__file__).parent / "fixtures" / "schema_0013.sql"
@@ -93,9 +92,6 @@ def test_first_boot_after_upgrade_seeds_historical_session_links_once(
   tmp_path, monkeypatch, start,
 ):
   eng = _release_before_seed(tmp_path, monkeypatch, start)
-  # The chats above sit only in the old transcript column, which is how that
-  # release wrote them; this test is about the seeding, not the mirror drop.
-  _without_the_mirror_drop(monkeypatch)
   try:
     run_migrations(eng)
 

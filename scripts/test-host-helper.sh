@@ -15,8 +15,7 @@
 # exactly as Settings does, and every check runs and asserts the code the
 # container actually serves (/tmp/serving-source, /tmp/serving-sha, and the
 # uvicorn process's working directory):
-#   3. the worker swaps in the prepared target: it keeps every chat, drops the
-#      whole-transcript column and writes;
+#   3. the worker swaps in the prepared target: it converts and writes;
 #   4. the previous image keeps serving the target source (a restart-loadable
 #      release): every transcript stays exact; beside that admitted app, raw
 #      Compose conflicts and the target's own helper-managed deploy reconciles
@@ -24,8 +23,8 @@
 #   5. a committed served tree that fails the import probe makes the
 #      entrypoint serve the previous image's baked code, which reads every
 #      transcript exactly and writes;
-#   6. the source is repaired and the target image returns and reads exactly
-#      what the previous code wrote. No live host may be used for either mode.
+#   6. the source is repaired and the target image returns: exactly the
+#      previous code's changes were marked, and they re-convert exactly. No live host may be used for either mode.
 # Both SHAs must have published official images. Run on a disposable systemd
 # host with Docker Compose (a CI runner); it installs root-owned units there.
 #
@@ -516,17 +515,24 @@ tprobe() {  # <command>: runs in the code the server runs; any error fails at on
   fi
   printf '%s\n' "$output"
 }
-tleftovers() {  # <expected json list>: the previous release's purge left nothing behind
-  # Releases from message rows on write through their own rows, so no chat is
-  # left for the target to convert (it refuses to start while one is). The
-  # conversion markers no longer exist; a previous release recreates its empty
-  # table, which says nothing.
-  local state
-  state=$(tprobe unconverted)
-  python3 - "$state" "$1" <<'PY' || fail "the previous release left chats behind: $state (expected $1)"
+tconverge() {  # waits only on a valid "still pending" answer
+  local answer
+  while :; do
+    answer=$(tprobe pending)
+    case $answer in
+      '{"pending": 0}') return 0 ;;
+      '{"pending": '[1-9]*'}') sleep 1 ;;
+      *) fail "unexpected conversion answer: $answer" ;;
+    esac
+  done
+}
+tmarks() {  # <expected json list>: chats without a conversion marker, exactly
+  local marks
+  marks=$(tprobe unconverted)
+  python3 - "$marks" "$1" <<'PY' || fail "unconverted chats differ: $marks (expected $1)"
 import json, sys
 state, expected = json.loads(sys.argv[1]), json.loads(sys.argv[2])
-assert expected == [], expected
+assert state["unconverted"] == expected, state["unconverted"]
 assert set(state["purged_leftovers"].values()) == {0}, state["purged_leftovers"]
 PY
 }
@@ -568,9 +574,6 @@ done
 docker exec "$(app_container)" test -s /data/service-token.txt || fail "the instance has no service token"
 if [[ $TRANSCRIPTS == 1 ]]; then
   tprobe seed >/dev/null
-  # The target refuses to start while any chat is unconverted, and the previous
-  # release converts only at boot: convert the seeded damaged chat now.
-  tprobe convert >/dev/null
   tprobe dump >"$TPROOF/seeded.json"
 fi
 
@@ -638,11 +641,12 @@ replaced_with "$TARGET"
 [[ $(docker inspect -f '{{.Id}}' "$(app_container)") != "$before" ]] || fail "container was not replaced"
 if [[ $TRANSCRIPTS == 1 ]]; then
   serves_source platform "$TARGET"
+  tconverge
   tprobe dump >"$TPROOF/converted.json"
-  tsame "the target kept every chat exactly" "$TPROOF/seeded.json" "$TPROOF/converted.json"
-  [[ $(tprobe schema | python3 -c 'import json,sys; print(json.load(sys.stdin)["legacy_column"])') == False ]] \
-    || fail "the target did not drop the whole-transcript column"
+  tsame "the target converted every chat exactly" "$TPROOF/seeded.json" "$TPROOF/converted.json"
+  [[ $(tprobe mirror-exact) == '{"differ": []}' ]] || fail "a converted chat's legacy bytes are not its rows"
   tprobe write-new >/dev/null
+  [[ $(tprobe mirror-exact) == '{"differ": []}' ]] || fail "a mirror after target writes is not byte-exact"
   tprobe dump >"$TPROOF/target.json"
 fi
 if [[ $REPLAY == 1 ]]; then
@@ -823,6 +827,7 @@ if [[ $TRANSCRIPTS == 1 ]]; then
   esac
   tprobe dump >"$TPROOF/previous-image.json"
   tsame "the previous image keeps every transcript exact" "$TPROOF/target.json" "$TPROOF/previous-image.json"
+  [[ $(tprobe mirror-exact) == '{"differ": []}' ]] || fail "a mirror is not byte-exact on the previous image"
 
   echo "5. a broken served tree falls back to the previous image's baked code"
   repaired=$(docker exec -u mobius "$(app_container)" git -C /data/platform rev-parse HEAD)
@@ -844,7 +849,9 @@ if [[ $TRANSCRIPTS == 1 ]]; then
   tsame "the previous code reads every transcript exactly" "$TPROOF/target.json" "$TPROOF/baked.json"
   wrote=$(tprobe write-old)
   tprobe dump >"$TPROOF/previous-wrote.json"
-  tleftovers "$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["expect_unconverted"]))' "$wrote")"
+  # The schema triggers mark exactly the chats a pre-rows previous release
+  # changed; a row-based previous release keeps every chat converted.
+  tmarks "$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["expect_unconverted"]))' "$wrote")"
 
   echo "6. the source is repaired and the target release returns"
   docker exec -u mobius "$(app_container)" git -C /data/platform reset -q --hard "$repaired" \
@@ -853,8 +860,10 @@ if [[ $TRANSCRIPTS == 1 ]]; then
   wait_status "$nonce" succeeded
   replaced_with "$TARGET"
   serves_source platform "$TARGET"
+  tconverge
   tprobe dump >"$TPROOF/final.json"
-  tsame "the target reads the previous code's writes" "$TPROOF/previous-wrote.json" "$TPROOF/final.json"
+  [[ $(tprobe mirror-exact) == '{"differ": []}' ]] || fail "a re-converted chat's legacy bytes are not its rows"
+  tsame "the target re-converted the previous code's writes" "$TPROOF/previous-wrote.json" "$TPROOF/final.json"
   echo "host helper: transcripts survived target -> previous image -> previous code -> target"
 fi
 echo "host helper: worker revision $seeded -> $expected arrived with the image, replaced the container, and is active"

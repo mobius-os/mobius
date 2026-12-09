@@ -52,8 +52,7 @@ from app.database import (
   set_database_request_label,
 )
 from app.schema_migrations import (
-  TranscriptConversionIncomplete, ensure_transcript_triggers, mapped_schema_gaps,
-  require_converted_transcripts, run_migrations,
+  ensure_transcript_triggers, mapped_schema_gaps, run_migrations,
 )
 from app.http_caching import strip_range
 from app.frontend_assets import (
@@ -265,14 +264,9 @@ def _init_db():
 
   for attempt in range(10):
     try:
-      # Before create_all or any migration writes: a database that still keeps
-      # a chat only in chats.messages is left exactly as it is, so the release
-      # that converts it can be run again.
-      with engine.connect() as conn:
-        require_converted_transcripts(conn)
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
-      # Search entries and purge cleanup depend on these triggers.
+      # Search entries and deleted-chat cleanup depend on these triggers.
       ensure_transcript_triggers(engine)
       gaps = mapped_schema_gaps(engine)
       if gaps:
@@ -284,9 +278,6 @@ def _init_db():
           + ", ".join(gaps)
         )
       return DatabaseBootResult(schema_gaps=tuple(gaps))
-    except TranscriptConversionIncomplete as exc:
-      logging.getLogger(__name__).critical("%s", exc)
-      return DatabaseBootResult(failure_reason="transcript_conversion_incomplete")
     except OperationalError as e:
       if attempt < 9 and _database_init_error_is_transient(e):
         delay = min(2 ** attempt, 10)

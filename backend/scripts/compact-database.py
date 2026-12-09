@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Give the database's free pages back to the filesystem. Explicit, never automatic.
 
-Dropping a column (migration 0119 drops ``chats.messages``) or deleting chats
+Dropping a column (migration 0123 drops ``chats.messages``) or deleting chats
 leaves free pages inside ``ultimate.db``; SQLite keeps the file at its
 high-water mark until a ``VACUUM`` rewrites it. A VACUUM blocks every writer
 for its whole run (minutes on a multi-gigabyte database) and, in WAL mode,

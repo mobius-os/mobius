@@ -6370,229 +6370,24 @@ def _add_transcript_rows(eng, *, reconvert_all: bool = False) -> None:
     )
 
 
-class TranscriptConversionIncomplete(RuntimeError):
-  """The database cannot lose ``chats.messages`` yet: release 1's conversion
-  has not finished, or the two copies of a chat disagree."""
-
-
-# The last release before this one that converts chats (release 1). Every
-# refusal that release can cure names it, so the owner knows what to run.
-_CHECKPOINT_RELEASE = "f51eaad01b431ef59627c3b53d7621a77e22c65e"
-
-
-def require_converted_transcripts(conn) -> None:
-  """Raise ``TranscriptConversionIncomplete`` unless dropping ``chats.messages``
-  would lose nothing; writes nothing.
-
-  Applies only while that column exists. A chat's rows are authoritative when
-  it has a ``chat_transcript_state`` row (release 1 inserts it, and the
-  release before it deletes it by writing the chat), so a chat without one, or
-  a database without the table (it never ran release 1), still keeps its
-  transcript only in the column. A chat whose conversion failed has no row
-  either, so it holds the drop back until its failure is fixed. The markers
-  are only evidence while trigger ``chats_messages_written`` is there to
-  delete them: without it a write by the release before could have gone
-  unnoticed, so no marker can be trusted.
-  """
-  if conn.dialect.name != "sqlite":
-    return
-  if "messages" not in {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}:
-    return
-  marked = conn.exec_driver_sql(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_transcript_state'"
-  ).first() is not None
-  pending = conn.exec_driver_sql(
-    "SELECT COUNT(*) FROM chats c"
-    + (" WHERE NOT EXISTS (SELECT 1 FROM chat_transcript_state s WHERE s.chat_id = c.id)"
-       if marked else "")
-  ).scalar()
-  if pending:
-    raise TranscriptConversionIncomplete(
-      f"{pending} chat(s) are not converted to per-message storage yet, and this "
-      "release drops the whole-transcript column they are still stored in. "
-      f"Nothing was changed. Update to release {_CHECKPOINT_RELEASE}, the last "
-      "release that converts chats, and keep it running until it has converted "
-      "every chat (it does so in the background when it starts, and its "
-      "/api/debug/status names any chat that failed), then update again."
-    )
-  detecting = conn.exec_driver_sql(
-    "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'chats_messages_written'"
-  ).first() is not None
-  if not detecting and conn.exec_driver_sql("SELECT 1 FROM chats LIMIT 1").first() is not None:
-    raise TranscriptConversionIncomplete(
-      "The trigger that notices the previous release writing a chat is missing, "
-      "so no chat's conversion can be trusted, and this release drops the "
-      "column that holds anything that release wrote since. Nothing was "
-      f"changed. Run release {_CHECKPOINT_RELEASE} once (it reinstalls the "
-      "trigger and converts every chat again when it starts), then update again."
-    )
-
-
-def _require_matching_copies(conn) -> None:
-  """Refuse while a chat's rows and its ``chats.messages`` value disagree on
-  how many messages it holds; writes nothing.
-
-  A converted chat's two copies are written in one commit, so they only differ
-  after something outside the platform changed one of them, and this release
-  cannot know which is right. An empty chat has no rows and ``'[]'``. A value
-  that is not a JSON array counts as different, whatever it holds. Validity is
-  asked as RFC 8259 or JSON5 text (``json_valid(x, 3)``), because Python's
-  ``json.dumps`` writes ``NaN`` and ``Infinity``, which a transcript can hold
-  and only the JSON5 reading accepts.
-  """
-  differing = conn.exec_driver_sql(
-    "SELECT COUNT(*) FROM chats c WHERE "
-    "CASE WHEN json_valid(c.messages, 3) AND json_type(c.messages) = 'array' "
-    "THEN json_array_length(c.messages) END "
-    "IS NOT (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id)"
-  ).scalar()
-  if differing:
-    raise TranscriptConversionIncomplete(
-      f"{differing} chat(s) hold a different number of messages in their rows "
-      "than in the whole-transcript column, and this release will not choose "
-      "between the two copies. Nothing was changed. Compare them and repair "
-      "the one that is wrong (deleting a chat's chat_transcript_state row "
-      f"makes release {_CHECKPOINT_RELEASE} convert it again from the "
-      "column), then update again."
-    )
-
-
-def _drop_transcript_mirror(eng) -> None:
-  """Release 2 of per-message transcript storage: remove the previous
-  release's whole-transcript copy and everything that kept or detected it.
-
-  One atomic transaction, started with the write lock so the precondition and
-  the drop see the same database. It first refuses
-  (``require_converted_transcripts``) while any chat still lives only in
-  ``chats.messages``, or while a chat's rows and that value disagree on how
-  many messages it holds (``_require_matching_copies``); nothing is changed
-  then. Otherwise it drops
-
-  * trigger ``chats_messages_written`` (detected the previous release's
-    writes to the column) and table ``chat_transcript_state`` (its markers);
-  * the search index of the release before message rows: ``chat_search_fts``,
-    ``chat_search_docs`` (with its triggers and index) and
-    ``chat_search_state``; and
-  * the column itself. SQLite rewrites each ``chats`` row without it, which
-    discards the value and frees its overflow pages; the transaction writes
-    about as many bytes to the WAL as the column held, and needs that much
-    free disk.
-
-  ``chats_deleted`` is recreated without the lines that cleaned the dropped
-  tables. ``chat_transcript_damage`` and every other transcript object stay.
-  The file does not shrink: SQLite keeps the freed pages until a VACUUM,
-  which needs about twice the compacted database free and blocks every writer,
-  so boot never runs it (``backend/scripts/compact-database.py``). Rerunning
-  on a migrated database changes nothing. SQLite only.
-  """
-  from sqlalchemy import inspect as sa_inspect
-
-  if eng.dialect.name != "sqlite":
-    raise RuntimeError(
-      f"transcript rows require SQLite; unsupported database: {eng.dialect.name}"
-    )
-  if "chats" not in sa_inspect(eng).get_table_names():
-    return  # A partial schema without chats has no transcripts to own.
-  with eng.connect() as conn:
-    try:
-      conn.exec_driver_sql("BEGIN IMMEDIATE")
-      require_converted_transcripts(conn)
-      legacy = "messages" in {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}
-      if legacy:
-        _require_matching_copies(conn)
-      for statement in (
-        "DROP TRIGGER IF EXISTS chats_messages_written",
-        "DROP TRIGGER IF EXISTS chats_deleted",
-        "CREATE TRIGGER chats_deleted AFTER DELETE ON chats BEGIN "
-        "DELETE FROM chat_messages WHERE chat_id = OLD.id; "
-        "DELETE FROM chat_search_entries WHERE chat_id = OLD.id; "
-        "DELETE FROM chat_transcript_damage WHERE chat_id = OLD.id; END",
-        "DROP TABLE IF EXISTS chat_transcript_state",
-        "DROP TABLE IF EXISTS chat_search_fts",
-        "DROP TABLE IF EXISTS chat_search_docs",
-        "DROP TABLE IF EXISTS chat_search_state",
-      ):
-        conn.exec_driver_sql(statement)
-      if legacy:
-        conn.exec_driver_sql("ALTER TABLE chats DROP COLUMN messages")
-      conn.commit()
-    except BaseException as exc:
-      conn.rollback()
-      if any(full in str(exc).lower() for full in ("disk is full", "disk i/o error")):
-        logging.getLogger(__name__).critical(
-          "dropping chats.messages failed for lack of disk space or an I/O "
-          "error, and nothing was changed: the drop writes to the WAL about as "
-          "many bytes as the column holds (roughly the size of every "
-          "transcript), so free at least that much on the data volume and "
-          "restart: %s", exc,
-        )
-      raise
-
-
-# Triggers that keep transcript-derived data correct. Losing one (a later
-# table rebuild drops a table's triggers) would silently leave search entries
-# stale or a purged chat's rows behind.
+# Triggers that keep transcript-derived data correct for every writer. Losing
+# one (a later table rebuild drops a table's triggers) would silently leave
+# search entries or a deleted chat's rows behind.
 TRANSCRIPT_TRIGGERS = (
   "chats_deleted", "chats_title_ai", "chats_title_au",
   "chat_messages_ai", "chat_messages_ad", "chat_messages_au",
   "chat_search_entries_ai", "chat_search_entries_ad",
 )
 
-# Boot repair's copy of the schema 0087 and 0119 leave for search entries and
-# their triggers. The ledger hashes those migrations' code and everything it
-# references, so repair cannot share their definitions; a test compares this
-# DDL with a migrated database's.
-_REPAIR_WHITESPACE = "char(32, 9, 10, 11, 12, 13)"
-_REPAIR_PROSE_ENTRY = (
-  "INSERT INTO chat_search_entries (chat_id, seq, ts, role, text) "
-  "SELECT NEW.chat_id, NEW.seq, "
-  "CASE WHEN json_type(NEW.ts) = 'integer' THEN CAST(NEW.ts AS INTEGER) END, "
-  "NEW.role, json_extract(NEW.body, '$.content') WHERE NEW.flags & 32; "
-)
-_REPAIR_TITLE_ENTRY = (
-  "DELETE FROM chat_search_entries WHERE chat_id = NEW.id AND seq = -1; "
-  "INSERT INTO chat_search_entries (chat_id, seq, text) "
-  f"SELECT NEW.id, -1, trim(NEW.title, {_REPAIR_WHITESPACE}) "
-  f"WHERE coalesce(trim(NEW.title, {_REPAIR_WHITESPACE}), '') <> ''; "
-)
-_TRANSCRIPT_REPAIR_STATEMENTS = (
-  "CREATE TABLE IF NOT EXISTS chat_search_entries ("
-  "id INTEGER PRIMARY KEY, chat_id VARCHAR(64) NOT NULL, seq INTEGER NOT NULL, "
-  "ts BIGINT, role TEXT, text TEXT NOT NULL)",
-  "CREATE UNIQUE INDEX IF NOT EXISTS ix_chat_search_entries_position "
-  "ON chat_search_entries (chat_id, seq)",
-  "CREATE VIRTUAL TABLE IF NOT EXISTS chat_search_entries_fts USING fts5("
-  "text, content='chat_search_entries', content_rowid='id', "
-  "tokenize='unicode61 remove_diacritics 2')",
-  "CREATE TRIGGER IF NOT EXISTS chat_search_entries_ai AFTER INSERT ON chat_search_entries "
-  "BEGIN INSERT INTO chat_search_entries_fts(rowid, text) VALUES (NEW.id, NEW.text); END",
-  "CREATE TRIGGER IF NOT EXISTS chat_search_entries_ad AFTER DELETE ON chat_search_entries "
-  "BEGIN INSERT INTO chat_search_entries_fts(chat_search_entries_fts, rowid, text) "
-  "VALUES ('delete', OLD.id, OLD.text); END",
-  "CREATE TRIGGER IF NOT EXISTS chat_messages_ai AFTER INSERT ON chat_messages "
-  f"BEGIN {_REPAIR_PROSE_ENTRY}END",
-  "CREATE TRIGGER IF NOT EXISTS chat_messages_ad AFTER DELETE ON chat_messages "
-  "BEGIN DELETE FROM chat_search_entries WHERE chat_id = OLD.chat_id AND seq = OLD.seq; END",
-  "CREATE TRIGGER IF NOT EXISTS chat_messages_au AFTER UPDATE ON chat_messages "
-  "BEGIN DELETE FROM chat_search_entries WHERE chat_id = OLD.chat_id AND seq = OLD.seq; "
-  f"{_REPAIR_PROSE_ENTRY}END",
-  "CREATE TRIGGER IF NOT EXISTS chats_title_ai AFTER INSERT ON chats "
-  f"BEGIN {_REPAIR_TITLE_ENTRY}END",
-  "CREATE TRIGGER IF NOT EXISTS chats_title_au AFTER UPDATE OF title ON chats "
-  f"BEGIN {_REPAIR_TITLE_ENTRY}END",
-  "CREATE TRIGGER IF NOT EXISTS chats_deleted AFTER DELETE ON chats BEGIN "
-  "DELETE FROM chat_messages WHERE chat_id = OLD.id; "
-  "DELETE FROM chat_search_entries WHERE chat_id = OLD.id; "
-  "DELETE FROM chat_transcript_damage WHERE chat_id = OLD.id; END",
-)
-
 
 def ensure_transcript_triggers(eng) -> list[str]:
-  """Reinstall missing transcript triggers and repair what they would have
-  maintained; boot-time. Returns the names it found missing (normally none).
+  """Reinstall missing transcript triggers; boot-time, after migrations.
 
-  The ledger never reruns 0087 or 0119, so this one-``sqlite_master``-read
-  check is what keeps the triggers present.
+  The ledger never reruns 0087 or 0123, so this one-``sqlite_master``-read
+  check is what keeps the triggers present. 0087's frozen DDL reinstalls
+  the search triggers; rerunning the idempotent 0123 then gives
+  ``chats_deleted`` its current body and drops what 0087 recreates for the
+  retired mirror. Returns the names it found missing (normally none).
   """
   from sqlalchemy import inspect as sa_inspect
 
@@ -6607,9 +6402,8 @@ def ensure_transcript_triggers(eng) -> list[str]:
     logging.getLogger(__name__).warning(
       "reinstalling missing transcript triggers: %s", ", ".join(missing),
     )
-    with eng.begin() as conn:
-      for statement in _TRANSCRIPT_REPAIR_STATEMENTS:
-        conn.exec_driver_sql(statement)
+    _add_transcript_rows(eng)
+    _retire_transcript_mirror(eng)
     _repair_transcript_derived_rows(eng)
   return missing
 
@@ -6618,20 +6412,25 @@ def _repair_transcript_derived_rows(eng) -> None:
   """Bring derived rows back in line after triggers were missing.
 
   Chats hard-deleted while ``chats_deleted`` was missing left their rows,
-  search entries and damage records behind, and titles changed while a title
-  trigger was missing left stale entries. Both are derived data, so they are
-  removed and the title entries rebuilt from ``chats``.
+  search entries and damage records behind, and titles changed while a
+  title trigger was missing left stale entries. Both are derived data, so
+  they are removed and the title entries rebuilt from ``chats``; prose
+  entries follow their rows.
   """
+  whitespace = "char(32, 9, 10, 11, 12, 13)"
   with eng.begin() as conn:
     for table in ("chat_messages", "chat_search_entries", "chat_transcript_damage"):
       conn.exec_driver_sql(
         f"DELETE FROM {table} WHERE chat_id NOT IN (SELECT id FROM chats)"
       )
     conn.exec_driver_sql("DELETE FROM chat_search_entries WHERE seq = -1")
+    # 0087's own title rebuild, kept as a copy: the ledger hashes 0087's code
+    # and everything it references, so the two cannot share one definition.
+    # Rebuilding in this transaction keeps the DELETE and the INSERT atomic.
     conn.exec_driver_sql(
       "INSERT INTO chat_search_entries (chat_id, seq, text) "
-      f"SELECT id, -1, trim(title, {_REPAIR_WHITESPACE}) FROM chats "
-      f"WHERE coalesce(trim(title, {_REPAIR_WHITESPACE}), '') <> ''"
+      f"SELECT id, -1, trim(title, {whitespace}) FROM chats "
+      f"WHERE coalesce(trim(title, {whitespace}), '') <> ''"
     )
 
 
@@ -7876,6 +7675,285 @@ def _add_chat_unsnapshotted_prompt_index(eng) -> None:
     ))
 
 
+def _add_app_chat_list_covering_index(eng) -> None:
+  """Serve an app's chat list (``GET /api/app-chats``) from an index.
+
+  SQLite stores each row's transcript JSON inline, before the columns that
+  list reads, so reading them from the rows walks every chat's whole history;
+  an app that owns a thousand chats read tens of MiB per call. The index leads
+  with the list's own filter and covers every column it projects. Other
+  databases store large values out of line and need no such index; the index
+  is only an optimization, so a schema lacking a column skips it.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  covered = (
+    "created_by_app_id", "deleted_at", "id", "title", "title_locked",
+    "created_at", "updated_at", "activity_at", "has_messages",
+    "pending_question_id", "provider", "agent_settings_json", "agent_access",
+  )
+  if eng.dialect.name != "sqlite":
+    return
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  if not set(covered) <= {c["name"] for c in inspector.get_columns("chats")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chats_app_list "
+      f"ON chats ({', '.join(covered)})"
+    ))
+
+
+def _retire_transcript_mirror(eng) -> None:
+  """Release 2 of per-message transcript storage: drop ``chats.messages``.
+
+  0087 made message rows the authority and kept the previous release's
+  whole-transcript column as a mirror the commit hook rewrote on every
+  transcript change (TRANSCRIPT_STORAGE_DESIGN.md). This contraction, in
+  three steps, each resumable after an interruption:
+
+  1. Convert every chat still without a conversion marker (the previous
+     release wrote it last), one chat per transaction, exactly as release 1's
+     ``transcript_rows.convert``: the rows become the decoded legacy list and
+     are read back and compared before the marker is written; bytes that are
+     not a message list keep their exact copy in ``chat_transcript_damage``
+     and the rows hold the visible recovery placeholder. Refuses before
+     converting anything when the data disk cannot hold the new rows.
+  2. In one write transaction, check that every chat's rows reproduce its
+     legacy value (byte-exact, or the same JSON once decoded). A value they do
+     not reproduce is kept in ``chat_transcript_damage`` before anything is
+     dropped, so no stored transcript byte is lost.
+  3. In that same transaction: drop the change-detection trigger, the
+     conversion markers and the pre-rows search index, recreate
+     ``chats_deleted`` without them, drop the column and set ``has_messages``
+     from the rows. The column only disappears together with its markers, so
+     no committed state lets the previous release read an emptied value.
+     Freed pages are not zeroed through the WAL (``secure_delete=FAST``), so
+     this transaction writes a few pages per thousand freed, not the column.
+
+  Release 1 serves a database without the column from its rows alone
+  (``legacy_present``), so rolling back one release stays safe. A release
+  before 0087 maps the column and refuses this database at its own schema
+  check. Dropping the column frees its pages for reuse inside the file; the
+  file shrinks only after a VACUUM, which this does not run.
+  """
+  import shutil
+  from datetime import UTC, datetime
+
+  if eng.dialect.name != "sqlite":
+    return  # Transcript rows are SQLite-only (0087 refuses anything else).
+  null_value = "The stored transcript is JSON null"
+  placeholder = [{
+    "role": "assistant",
+    "content": "This chat's stored transcript is damaged. "
+               "Its original bytes have been preserved for recovery.",
+    "blocks": [{"type": "text",
+                "content": "Damaged transcript — original preserved for recovery."}],
+    "transcript_damage": True,
+  }]
+  # transcript_rows' flags and its projection when this migration was written.
+  hidden_flag, goal_flag, prose_flag, derived_cid_flag = 8, 16, 32, 64
+  edit_preview_flag, attachments_flag, side_question_flag = 1, 128, 256
+  goal_tools = ("mobius_control:update_goal", "mcp__mobius_control__update_goal")
+
+  def parse(raw: bytes):
+    try:
+      messages = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+      return placeholder, f"The stored transcript is not valid JSON: {exc}"
+    if messages is None:
+      return [], null_value
+    if not isinstance(messages, list):
+      return placeholder, "The stored transcript is not a message list"
+    return messages, None
+
+  def projected(body) -> tuple:
+    if not isinstance(body, dict):
+      return None, None, None, None, None, 0
+    hidden = bool(body.get("hidden"))
+    flags = hidden_flag if hidden else 0
+    if body.get("attachments"):
+      flags |= attachments_flag
+    blocks = body.get("blocks")
+    for block in blocks if isinstance(blocks, list) else []:
+      if not isinstance(block, dict):
+        continue
+      if block.get("attachments"):
+        flags |= attachments_flag
+      if block.get("type") == "tool" and isinstance(block.get("edit_preview"), dict):
+        flags |= edit_preview_flag
+      tool = block.get("tool")
+      if block.get("type") == "tool" and isinstance(tool, str) and tool in goal_tools:
+        flags |= goal_flag
+    if body.get("kind") == "side_question" and body.get("delivered_to_agent") is not True:
+      flags |= side_question_flag
+    role = body.get("role") if isinstance(body.get("role"), str) else None
+    content = body.get("content")
+    if not hidden and role in ("user", "assistant") and isinstance(content, str) and content.strip():
+      flags |= prose_flag
+    client_id = body.get("cid") or None
+    if client_id is None and role == "user" and body.get("ts") is not None:
+      client_id = f"legacy-{body['ts']}"
+    if client_id is not None and not body.get("cid"):
+      flags |= derived_cid_flag
+    message_id = body.get("id")
+    encoded = lambda value: None if value is None else json.dumps(value)
+    return (None if message_id is None else json.dumps(str(message_id)), encoded(message_id),
+            encoded(client_id), role, encoded(body.get("ts")), flags)
+
+  def bodies(cursor, chat_id: str) -> list[str]:
+    return [body for (body,) in cursor.execute(
+      "SELECT body FROM chat_messages WHERE chat_id = ? ORDER BY seq", (chat_id,),
+    )]
+
+  def preserve(cursor, chat_id: str, raw: bytes, error: str) -> None:
+    kept = cursor.execute(
+      "SELECT 1 FROM chat_transcript_damage WHERE chat_id = ? AND raw = ?", (chat_id, raw),
+    ).fetchone()
+    if kept is None:
+      cursor.execute(
+        "INSERT INTO chat_transcript_damage (chat_id, raw, error, recorded_at) "
+        "VALUES (?, ?, ?, ?)",
+        (chat_id, raw, error, datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ")),
+      )
+
+  raw_connection = eng.raw_connection()
+  cursor = raw_connection.cursor()
+  try:
+    tables = {name for (name,) in cursor.execute(
+      "SELECT name FROM sqlite_master WHERE type = 'table'"
+    )}
+    if "chats" not in tables or "chat_messages" not in tables:
+      return
+    legacy = "messages" in {row[1] for row in cursor.execute("PRAGMA table_info(chats)")}
+    unconverted = (
+      "SELECT c.id FROM chats c WHERE NOT EXISTS "
+      "(SELECT 1 FROM chat_transcript_state s WHERE s.chat_id = c.id)"
+    )
+    if legacy:
+      pending = cursor.execute(
+        "SELECT COALESCE(SUM(length(CAST(c.messages AS BLOB))), 0) FROM chats c "
+        f"WHERE c.id IN ({unconverted})"
+      ).fetchone()[0]
+      if pending:
+        path = next((file for _seq, name, file in cursor.execute("PRAGMA database_list")
+                     if name == "main"), "")
+        free = shutil.disk_usage(os.path.dirname(path) or ".").free if path else None
+        # Rows, search entries and indexes measured 1.09x the legacy bytes.
+        needed = pending * 5 // 4 + 64 * 1024 * 1024
+        if free is not None and free < needed:
+          raise RuntimeError(
+            "transcript_conversion_incomplete: converting the remaining chats needs "
+            f"about {needed // 1_000_000} MB free on the data disk, {free // 1_000_000} MB "
+            "is free; nothing was changed. Free space, then restart."
+          )
+      after = ""
+      while True:
+        row = cursor.execute(unconverted + " AND c.id > ? ORDER BY c.id LIMIT 1", (after,)).fetchone()
+        if row is None:
+          break
+        after = row[0]
+        cursor.execute("BEGIN IMMEDIATE")
+        try:
+          stored = cursor.execute(
+            "SELECT CAST(c.messages AS BLOB) FROM chats c WHERE c.id = ? AND NOT EXISTS "
+            "(SELECT 1 FROM chat_transcript_state s WHERE s.chat_id = c.id)", (after,),
+          ).fetchone()
+          if stored is None:
+            raw_connection.rollback()
+            continue
+          raw = bytes(stored[0] or b"")
+          messages, error = parse(raw)
+          cursor.execute("DELETE FROM chat_messages WHERE chat_id = ?", (after,))
+          cursor.executemany(
+            "INSERT INTO chat_messages (chat_id, seq, message_key, message_id, client_id, "
+            "role, ts, flags, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(after, seq, *projected(body), json.dumps(body)) for seq, body in enumerate(messages)],
+          )
+          if bodies(cursor, after) != [json.dumps(body) for body in messages]:
+            raise RuntimeError(f"transcript conversion of chat {after} did not read back exactly")
+          if error is not None and error != null_value:
+            preserve(cursor, after, raw, error)
+          # has_messages follows below, once the row is small: updating it
+          # here would rewrite this chat's whole legacy value.
+          cursor.execute("INSERT INTO chat_transcript_state (chat_id) VALUES (?)", (after,))
+          raw_connection.commit()
+        except BaseException:
+          raw_connection.rollback()
+          raise
+
+    # This build zeroes every freed page (SECURE_DELETE), which would write
+    # the whole retired column through the WAL once more in one transaction:
+    # about the column's size of extra disk at the worst moment. FAST still
+    # zeroes deleted content in pages it writes anyway, and every freed
+    # transcript byte also lives on in the chat's rows.
+    secure_delete = cursor.execute("PRAGMA secure_delete").fetchone()[0]
+    cursor.execute("PRAGMA secure_delete = FAST")
+    try:
+      cursor.execute("BEGIN IMMEDIATE")
+      if legacy:
+        if cursor.execute(unconverted + " LIMIT 1").fetchone() is not None:
+          raise RuntimeError(
+            "transcript_conversion_incomplete: a chat was written without rows "
+            "during the contraction; restart to convert it"
+          )
+        for (chat_id,) in cursor.execute("SELECT id FROM chats ORDER BY id").fetchall():
+          raw = bytes(cursor.execute(
+            "SELECT CAST(messages AS BLOB) FROM chats WHERE id = ?", (chat_id,),
+          ).fetchone()[0] or b"")
+          joined = "[" + ", ".join(bodies(cursor, chat_id)) + "]"
+          if raw == joined.encode():
+            continue
+          try:
+            decoded = json.loads(raw)
+          except (ValueError, UnicodeError):
+            decoded = raw  # Bytes never encode equal to the joined rows.
+          try:
+            same = json.dumps([] if decoded is None else decoded) == joined
+          except TypeError:
+            same = False
+          if not same:
+            preserve(cursor, chat_id, raw,
+                     "chats.messages differed from the chat's message rows when it was retired")
+      cursor.execute("DROP TRIGGER IF EXISTS chats_messages_written")
+      # Recreated first: dropping the column re-checks every trigger on chats.
+      cursor.execute("DROP TRIGGER IF EXISTS chats_deleted")
+      cursor.execute(
+        "CREATE TRIGGER chats_deleted AFTER DELETE ON chats BEGIN "
+        "DELETE FROM chat_messages WHERE chat_id = OLD.id; "
+        "DELETE FROM chat_search_entries WHERE chat_id = OLD.id; "
+        "DELETE FROM chat_transcript_damage WHERE chat_id = OLD.id; END"
+      )
+      for statement in (
+        "DROP TRIGGER IF EXISTS chat_search_docs_ai",
+        "DROP TRIGGER IF EXISTS chat_search_docs_ad",
+        "DROP TABLE IF EXISTS chat_search_fts",
+        "DROP TABLE IF EXISTS chat_search_docs",
+        "DROP TABLE IF EXISTS chat_search_state",
+        "DROP TABLE IF EXISTS chat_transcript_state",
+      ):
+        cursor.execute(statement)
+      if legacy:
+        cursor.execute("ALTER TABLE chats DROP COLUMN messages")
+        cursor.execute(
+          "UPDATE chats SET has_messages = EXISTS "
+          "(SELECT 1 FROM chat_messages m WHERE m.chat_id = chats.id) "
+          "WHERE has_messages IS NOT EXISTS "
+          "(SELECT 1 FROM chat_messages m WHERE m.chat_id = chats.id)"
+        )
+      raw_connection.commit()
+    except BaseException:
+      raw_connection.rollback()
+      raise
+    finally:
+      cursor.execute(f"PRAGMA secure_delete = {int(secure_delete)}")
+  finally:
+    cursor.close()
+    raw_connection.close()
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8019,10 +8097,8 @@ _SCHEMA_MIGRATIONS = (
   ("0120_seed_historical_session_links", _seed_historical_session_links),
   ("0121_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
   ("0122_embed_delegation_lineage", _add_embed_delegation_lineage),
-  # Main's numbering skips 0119, so the drop keeps it; it is appended after
-  # main's ledger and runs once wherever it has not. Full IDs are identities,
-  # not sequence positions.
-  ("0119_drop_transcript_mirror", _drop_transcript_mirror),
+  ("0123_app_chat_list_covering_index", _add_app_chat_list_covering_index),
+  ("0123_retire_transcript_mirror", _retire_transcript_mirror),
 )
 
 

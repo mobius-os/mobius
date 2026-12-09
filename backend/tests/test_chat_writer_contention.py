@@ -433,10 +433,10 @@ def test_hot_terminal_write_updates_only_owned_message(actor, command, provider)
 
   writes = [sql for sql in statements if sql.lstrip().startswith(
     ("update", "insert", "delete"))]
-  # One owned row, plus the commit's single scalar refresh for the chat
-  # (has_messages and updated_at; no transcript text is read or rewritten).
+  # One owned row, plus the commit's one small scalar update for the chat
+  # (has_messages, updated_at); no whole-transcript value is rebuilt.
   assert [sql.split()[1] for sql in writes] == ["chat_messages", "chats"], statements
-  assert writes[1].startswith("update chats set has_messages"), writes
+  assert "set has_messages" in writes[1], writes
   assert all("message_key" in sql or "seq =" in sql or "ts" in sql or "max(" in sql
              for sql in statements if sql.lstrip().startswith("select")), statements
   assert len(_load_chat()["messages"]) == 201

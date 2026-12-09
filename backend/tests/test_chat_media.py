@@ -17,34 +17,29 @@ from app.config import get_settings
 from app.schema_migrations import _move_chat_media_out_of_generated
 
 
-def _give_previous_release_column(bind) -> None:
-  """Add the whole-transcript column the release before 0119 kept.
-
-  0084 rewrites that column on databases that still have it; the models no
-  longer map it, so a test of 0084 gives its database the column itself.
-  """
-  with bind.begin() as conn:
+def _add_previous_release_column(eng) -> None:
+  """0084 rewrote the previous release's ``chats.messages``, which 0123 has
+  since retired; these tests give their database that column back."""
+  with eng.begin() as conn:
     conn.exec_driver_sql("ALTER TABLE chats ADD COLUMN messages JSON NOT NULL DEFAULT '[]'")
 
 
 @pytest.fixture(autouse=True)
-def _shared_database_has_the_previous_release_column():
+def _previous_release_transcript_column():
   from app.database import engine
-  _give_previous_release_column(engine)
-  yield
-  with engine.begin() as conn:
-    conn.exec_driver_sql("ALTER TABLE chats DROP COLUMN messages")
-
-
-def _write_legacy_value(session, chat_id, messages) -> None:
-  session.execute(text("UPDATE chats SET messages = :m WHERE id = :id"),
-                  {"m": json.dumps(messages), "id": chat_id})
+  _add_previous_release_column(engine)
+  try:
+    yield
+  finally:
+    with engine.begin() as conn:
+      conn.exec_driver_sql("ALTER TABLE chats DROP COLUMN messages")
 
 
 def _write_legacy(chat, messages) -> None:
   """The previous release's stored value: 0084 rewrites this legacy column."""
   from sqlalchemy.orm import object_session
-  _write_legacy_value(object_session(chat), chat.id, messages)
+  object_session(chat).execute(text("UPDATE chats SET messages = :m WHERE id = :id"),
+                               {"m": json.dumps(messages), "id": chat.id})
 
 
 def _legacy_of(chat):
@@ -52,6 +47,14 @@ def _legacy_of(chat):
   object_session(chat).expire(chat)
   return json.loads(object_session(chat).execute(
     text("SELECT messages FROM chats WHERE id = :id"), {"id": chat.id}).scalar())
+
+
+def _add_legacy_chat(session, chat_id, title, messages) -> None:
+  chat = models.Chat(id=chat_id, title=title)
+  session.add(chat)
+  session.flush()
+  _write_legacy(chat, messages)
+  session.commit()
 
 
 def _chat_root(chat_id: str) -> Path:
@@ -162,13 +165,10 @@ def test_retry_after_interrupted_cleanup_finishes_the_move(db, chat):
 def _legacy_chat(session, data_dir: Path, image: bytes, media: bytes | None):
   """Add a chat linking ``generated/img.png``; optionally pre-seed ``media/``."""
   chat_id = str(uuid.uuid4())
-  session.add(models.Chat(id=chat_id, title="Legacy"))
-  session.flush()
-  _write_legacy_value(session, chat_id, [{
+  _add_legacy_chat(session, chat_id, "Legacy", [{
     "role": "assistant",
     "content": f"/api/chats/{chat_id}/generated/img.png",
   }])
-  session.commit()
   chat_root = data_dir / "chats" / chat_id
   (chat_root / "generated").mkdir(parents=True)
   (chat_root / "generated" / "img.png").write_bytes(image)
@@ -213,7 +213,7 @@ def test_collision_does_not_block_database_startup(tmp_path, monkeypatch):
   monkeypatch.setenv("DATA_DIR", str(data_dir))
   eng = create_engine(f"sqlite:///{tmp_path / 'boot.db'}")
   models.Base.metadata.create_all(eng)
-  _give_previous_release_column(eng)
+  _add_previous_release_column(eng)
   migrations._ensure_migration_ledger(eng)
   for version, _migration in migrations._SCHEMA_MIGRATIONS:
     if version != "0084_chat_media_directory":
@@ -245,7 +245,7 @@ def test_unreadable_legacy_file_does_not_block_database_startup(
   monkeypatch.setenv("DATA_DIR", str(data_dir))
   eng = create_engine(f"sqlite:///{tmp_path / 'boot.db'}")
   models.Base.metadata.create_all(eng)
-  _give_previous_release_column(eng)
+  _add_previous_release_column(eng)
   migrations._ensure_migration_ledger(eng)
   for version, _migration in migrations._SCHEMA_MIGRATIONS:
     if version != "0084_chat_media_directory":
@@ -296,7 +296,7 @@ def test_unenterable_chat_folder_does_not_block_database_startup(
   monkeypatch.setenv("DATA_DIR", str(data_dir))
   eng = create_engine(f"sqlite:///{tmp_path / 'boot.db'}")
   models.Base.metadata.create_all(eng)
-  _give_previous_release_column(eng)
+  _add_previous_release_column(eng)
   migrations._ensure_migration_ledger(eng)
   for version, _migration in migrations._SCHEMA_MIGRATIONS:
     if version != "0084_chat_media_directory":
@@ -335,10 +335,7 @@ def test_rewrite_bumps_updated_at_only_for_rewritten_chats(db):
   data_dir = Path(get_settings().data_dir)
   legacy = _legacy_chat(db, data_dir, b"img", media=None)
   current = str(uuid.uuid4())
-  db.add(models.Chat(id=current, title="Current"))
-  db.flush()
-  _write_legacy_value(db, current, [{"content": f"/api/chats/{current}/media/img.png"}])
-  db.commit()
+  _add_legacy_chat(db, current, "Current", [{"content": f"/api/chats/{current}/media/img.png"}])
   # Leftover generated/ copy puts the current chat on the work list too.
   for name in ("generated", "media"):
     (_chat_root(current) / name).mkdir(parents=True)
@@ -392,7 +389,7 @@ def test_upgrade_runs_the_move_once_and_later_boots_skip_the_scan(
   monkeypatch.setenv("DATA_DIR", str(data_dir))
   eng = create_engine(f"sqlite:///{tmp_path / 'upgrade.db'}")
   models.Base.metadata.create_all(eng)
-  _give_previous_release_column(eng)
+  _add_previous_release_column(eng)
   migrations._ensure_migration_ledger(eng)
   for version, _migration in migrations._SCHEMA_MIGRATIONS:
     if version != "0084_chat_media_directory":
@@ -401,10 +398,7 @@ def test_upgrade_runs_the_move_once_and_later_boots_skip_the_scan(
   chat_id = str(uuid.uuid4())
   old_url = f"/api/chats/{chat_id}/generated/old.png"
   with Session(eng) as session:
-    session.add(models.Chat(id=chat_id, title="Legacy"))
-    session.flush()
-    _write_legacy_value(session, chat_id, [{"role": "assistant", "content": old_url}])
-    session.commit()
+    _add_legacy_chat(session, chat_id, "Legacy", [{"role": "assistant", "content": old_url}])
   old_dir = data_dir / "chats" / chat_id / "generated"
   old_dir.mkdir(parents=True)
   (old_dir / "old.png").write_bytes(b"old-image")

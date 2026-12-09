@@ -84,13 +84,6 @@ def test_database_initialization_failure_has_the_database_code():
   assert result["reason_code"] == ar.CODE_DATABASE_DEGRADED
 
 
-def test_a_database_that_release_two_refused_has_the_database_code():
-  result = _readiness(
-    boot_degraded={"reason": "transcript_conversion_incomplete"},
-  )
-  assert result["reason_code"] == ar.CODE_DATABASE_DEGRADED
-
-
 def test_constrained_disk_blocks_but_unknown_disk_warns():
   constrained = _readiness(disk="constrained")
   unknown = _readiness(disk="unknown")

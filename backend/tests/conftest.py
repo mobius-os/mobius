@@ -116,7 +116,9 @@ if (
     returncode=2,
   )
 
-from app.schema_migrations import _add_transcript_rows, _drop_transcript_mirror
+from app.schema_migrations import (
+  _add_transcript_rows, _create_chat_search_tables, _retire_transcript_mirror,
+)
 from app.main import app
 from app.routes import auth as auth_module
 from app.routes.auth import _limiter as auth_limiter
@@ -273,15 +275,18 @@ def _test_schema():
   Base.metadata.drop_all(bind=engine)
   Base.metadata.create_all(bind=engine)
   # Tests do not enter FastAPI's production lifespan, which normally runs
-  # numbered migrations after create_all. Search entries deliberately have no
-  # ORM model, so install their migration-owned schema (and the triggers that
-  # keep it current) as the two transcript migrations leave it.
+  # numbered migrations after create_all. Search tables deliberately have no
+  # ORM model, so install their migration-owned schema explicitly here.
+  _create_chat_search_tables(engine)
   _add_transcript_rows(engine)
-  _drop_transcript_mirror(engine)
+  _retire_transcript_mirror(engine)
   yield
   with engine.begin() as connection:
     connection.exec_driver_sql("DROP TABLE IF EXISTS chat_search_entries_fts")
     connection.exec_driver_sql("DROP TABLE IF EXISTS chat_search_entries")
+    connection.exec_driver_sql("DROP TABLE IF EXISTS chat_search_fts")
+    connection.exec_driver_sql("DROP TABLE IF EXISTS chat_search_docs")
+    connection.exec_driver_sql("DROP TABLE IF EXISTS chat_search_state")
   Base.metadata.drop_all(bind=engine)
 
 
@@ -497,9 +502,9 @@ def chat(db, owner_token):
 def healthy_data_disk(monkeypatch):
   """A data disk with room to spare, whatever the host's real free space.
 
-  Work that is deferred or refused under disk pressure must not make a test
-  depend on how full the test host is. A test of the floor itself replaces
-  this stub with its own pressure.
+  Background transcript conversion pauses at the "constrained" disk tier, so
+  a test that runs it must not depend on how full the test host is. A test of
+  the floor itself replaces this stub with its own pressure.
   """
   from app import resource_pressure
   monkeypatch.setattr(resource_pressure, "resource_status",

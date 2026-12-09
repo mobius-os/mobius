@@ -1,32 +1,28 @@
-"""Run the earlier releases' own code against databases release 2 touched.
+"""Run the previous release's own code against a database this release upgraded.
 
-  python3 scripts/test-transcript-previous-code.py <previous-git-ref> [<before-rows-git-ref>]
+  python3 scripts/test-transcript-previous-code.py <previous-git-ref>
 
 A Docker-free companion to scripts/test-transcript-rollback.sh for a checkout
-that has the earlier releases in its history. ``previous-git-ref`` is the
-release before this one (release 1: message rows, with ``chats.messages`` kept
-as their mirror). ``before-rows-git-ref`` is the release before message rows
-(release 0); by default it is the parent of the commit that introduced
-``transcript_rows.py``, and the check is skipped when history does not reach it.
-Each release's backend is exported, then processes running each release's code
-alternate on disposable SQLite files; releases 0 and 1 read and write through
-scripts/transcript_rollback_probe.py, as in the image proofs:
+that has the previous release in its history. It exports that release's
+backend (release 1 of per-message transcript storage: rows plus the
+``chats.messages`` mirror), then alternates processes running each release's
+code on one disposable SQLite file; the previous release reads and writes
+through scripts/transcript_rollback_probe.py, as in the image proofs:
 
-1. release 1 creates the schema, seeds typed chats (a damaged one converted to
-   its placeholder) and leaves every chat converted.
-2. A copy has one chat written by release 0 afterwards, so it lives only in
-   ``chats.messages``. This release refuses to boot it (``transcript_conversion_
-   incomplete``) and changes nothing in the file; once release 1 converts the
-   chat, this release boots it.
-3. On the first database, this release migrates (``chats.messages`` and its
-   markers and triggers are gone), every transcript equals release 1's, and it
-   writes through writer commands.
-4. Release 1 boots that database (its own schema check passes), reads every
-   chat exactly as this release left it, and writes: an append, a new chat, a
-   rename and a purge, none of which leave anything behind.
-5. This release boots it again and reads exactly what release 1 left.
-6. Release 0 refuses it by its own schema check (the missing ``chats.messages``)
-   and changes nothing in the file.
+1. the previous release creates its schema and seeds typed and bulk chats,
+   then the database is left as a rollback can leave it: one chat written
+   last by a release without rows (no conversion marker) and one damaged
+   legacy value, neither converted yet; it records what it reads;
+2. this release boots its schema (create_all, every migration): 0123 converts
+   those chats, keeps the damaged bytes and retires the column; every chat
+   must read exactly as the previous release read it (the damaged one as its
+   recovery placeholder);
+3. the previous release boots its own ``_init_db`` (create_all, migration
+   ledger, mapped-schema check) and must find the database serviceable, read
+   every chat exactly as this release does, then write: an append, a new
+   chat, a rename and a purge;
+4. this release must read everything the previous release wrote, exactly,
+   and nothing of the purged chat may remain.
 
 Prints one JSON report and exits non-zero on the first broken contract.
 """
@@ -35,7 +31,6 @@ import json
 import os
 import secrets
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -44,20 +39,73 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / "scripts" / "transcript_rollback_probe.py"
 
-SEED = r'''
+PREVIOUS_SEED = r'''
+import json, sqlite3
+from app.database import Base, engine, SessionLocal
+from app.schema_migrations import run_migrations
+from app.chat_writer import create_chat
+from app import models, transcript_rows as rows
+Base.metadata.create_all(bind=engine)
+run_migrations(engine)
+typed = [{"role": "user", "content": "héllo", "ts": 1, "cid": "c1"},
+         {"role": "assistant", "id": "a1", "content": "x", "ts": 2,
+          "v": [1.0, -0.0, 2**63 + 1, float("nan"), float("inf"), float("-inf")]},
+         "bare", 7, None]
+with SessionLocal() as db:
+  db.add(create_chat(id="typed", title="Typed", messages=typed))
+  # The probe's first round appends to, renames and purges bulk-0013..0015.
+  for i in range(30):
+    db.add(create_chat(id=f"bulk-{i:04d}", title=f"Bulk {i}",
+                       messages=[{"role": "user", "content": f"q{i}", "ts": i}]))
+  db.add(create_chat(id="damaged", title="Damaged", messages=[]))
+  db.commit()
+  rows.append(db, "typed", {"role": "assistant", "id": "a2", "content": "appended", "ts": 3})
+  db.commit()
+with sqlite3.connect(engine.url.database) as conn:
+  # A release without rows wrote these last; the trigger drops their markers.
+  conn.execute("UPDATE chats SET messages = ? WHERE id = 'bulk-0000'",
+               (json.dumps([{"role": "user", "content": "written without rows"}]),))
+  conn.execute("UPDATE chats SET messages = ? WHERE id = 'damaged'", (b"{broken",))
+with SessionLocal() as db:
+  view = {c.id: {"title": c.title, "messages": rows.read_all(db, c)} for c in db.query(models.Chat)}
+print(json.dumps({"unconverted": rows.unconverted_count(SessionLocal()), "view": view}))
+'''
+
+THIS_UPGRADE = r'''
+import json, sqlite3
+from app.database import Base, engine, SessionLocal
+from app.schema_migrations import mapped_schema_gaps, run_migrations
+from app import models, transcript_rows as rows
+Base.metadata.create_all(bind=engine)
+run_migrations(engine)
+with sqlite3.connect(engine.url.database) as conn:
+  columns = [row[1] for row in conn.execute("PRAGMA table_info(chats)")]
+  damage = {chat_id: bytes(raw).decode("latin-1")
+            for chat_id, raw in conn.execute("SELECT chat_id, raw FROM chat_transcript_damage")}
+with SessionLocal() as db:
+  view = {c.id: {"title": c.title, "messages": rows.read_all(db, c)} for c in db.query(models.Chat)}
+print(json.dumps({"legacy_column": "messages" in columns, "gaps": mapped_schema_gaps(engine),
+                  "damage": damage, "view": view}))
+'''
+
+PREVIOUS_BOOT = r'''
 import json
 from app.main import _init_db
 boot = _init_db()
 assert boot.serviceable, boot
-print(json.dumps({"serviceable": True}))
+print(json.dumps({"serviceable": True, "schema_gaps": list(boot.schema_gaps)}))
 '''
 
-BOOT = r'''
-import json
-from app.main import _init_db
-boot = _init_db()
-print(json.dumps({"serviceable": boot.serviceable, "reason": boot.reason,
-                  "schema_gaps": list(boot.schema_gaps)}))
+THIS_VIEW = r'''
+import json, sys
+from app.database import SessionLocal
+from app import models, transcript_rows as rows
+from sqlalchemy import text
+with SessionLocal() as db:
+  leftovers = {t: db.execute(text(f"SELECT COUNT(*) FROM {t} WHERE chat_id = :id"), {"id": sys.argv[1]}).scalar()
+               for t in ("chat_messages", "chat_search_entries", "chat_transcript_damage")}
+  view = {c.id: {"title": c.title, "messages": rows.read_all(db, c)} for c in db.query(models.Chat)}
+print(json.dumps({"leftovers": leftovers, "view": view}))
 '''
 
 
@@ -75,139 +123,64 @@ def canonical(view: dict) -> dict:
   return {k: json.dumps(v, sort_keys=True) for k, v in view.items()}
 
 
-def snapshot(path: Path) -> dict:
-  """Everything in the database a refused boot must leave exactly as it was."""
-  with sqlite3.connect(path) as conn:
-    tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
-    return {
-      "schema": conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall(),
-      "data": {table: sorted(conn.execute(f'SELECT * FROM "{table}"').fetchall(), key=repr)
-               for table in tables if not table.startswith("chat_search_entries_fts")},
-    }
-
-
-def export(ref: str, destination: Path) -> Path:
-  destination.mkdir()
-  archive = subprocess.run(["git", "-C", str(ROOT), "archive", ref, "backend"],
-                           capture_output=True, check=True).stdout
-  subprocess.run(["tar", "-x", "-C", str(destination)], input=archive, check=True)
-  return destination / "backend"
-
-
-def release_before_rows() -> str | None:
-  """The parent of the commit that introduced message rows, when history has it."""
-  added = subprocess.run(
-    ["git", "-C", str(ROOT), "log", "--first-parent", "--diff-filter=A", "--format=%H", "--",
-     "backend/app/transcript_rows.py"], capture_output=True, text=True).stdout.split()
-  if not added:
-    return None
-  parent = subprocess.run(["git", "-C", str(ROOT), "rev-parse", f"{added[-1]}^"],
-                          capture_output=True, text=True)
-  return parent.stdout.strip() if parent.returncode == 0 else None
-
-
-def main(previous_ref: str, before_rows_ref: str | None) -> dict:
+def main(previous_ref: str) -> dict:
   work = Path(tempfile.mkdtemp(prefix="transcript-previous-"))
   try:
-    return _run_rounds(previous_ref, before_rows_ref or release_before_rows(), work)
+    return _run(previous_ref, work)
   finally:
     shutil.rmtree(work, ignore_errors=True)
 
 
-def _run_rounds(previous_ref: str, before_rows_ref: str | None, work: Path) -> dict:
-  one = export(previous_ref, work / "release-1")
-  zero = export(before_rows_ref, work / "release-0") if before_rows_ref else None
-  two = ROOT / "backend"
+def _run(previous_ref: str, work: Path) -> dict:
+  previous = work / "previous"
+  previous.mkdir()
+  archive = subprocess.run(["git", "-C", str(ROOT), "archive", previous_ref, "backend"],
+                           capture_output=True, check=True).stdout
+  subprocess.run(["tar", "-x", "-C", str(previous)], input=archive, check=True)
   env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST")}
   env.update(DATABASE_URL=f"sqlite:///{work / 'shared.db'}", DATA_DIR=str(work / "data"),
-             SECRET_KEY=secrets.token_hex(32), MOEBIUS_SKIP_BOOTSTRAP="1", PROBE_ROUND="1",
-             MOBIUS_TEST_DATABASE_ISOLATED="1")
+             SECRET_KEY=secrets.token_hex(32), MOEBIUS_SKIP_BOOTSTRAP="1", PROBE_ROUND="1")
   (work / "data").mkdir()
-  report = {"previous_ref": previous_ref, "before_rows_ref": before_rows_ref}
-  probe = lambda backend, command: run(backend, env, str(PROBE), command)
+  this_backend, previous_backend = ROOT / "backend", previous / "backend"
+  report = {"previous_ref": previous_ref}
 
-  # 1. Release 1 seeds and converts everything.
-  run(one, env, "-c", SEED)
-  probe(one, "seed")
-  report["release_1_converted"] = probe(one, "convert")["converted"]
-  seeded = probe(one, "dump")
-  assert probe(one, "pending") == {"pending": 0}
-  assert probe(one, "mirror-exact") == {"differ": []}
+  seeded = run(previous_backend, env, "-c", PREVIOUS_SEED)
+  report["unconverted_before_upgrade"] = seeded["unconverted"]
+  upgraded = run(this_backend, env, "-c", THIS_UPGRADE)
+  report["legacy_column_after_upgrade"] = upgraded["legacy_column"]
+  report["schema_gaps_after_upgrade"] = upgraded["gaps"]
+  report["damage_kept"] = upgraded["damage"]
+  expected = dict(seeded["view"])
+  placeholder = upgraded["view"].get("damaged", {}).get("messages") or [{}]
+  expected["damaged"] = upgraded["view"].get("damaged")
+  report["damaged_reads_as_placeholder"] = placeholder[0].get("transcript_damage") is True
+  upgrade_mismatched = sorted(k for k, v in canonical(expected).items()
+                              if canonical(upgraded["view"]).get(k) != v)
+  report["upgrade_reads_every_chat_exactly"] = not upgrade_mismatched
 
-  # 2. A chat release 0 wrote after conversion: refused, and untouched.
-  refused_db = work / "refused.db"
-  shutil.copy(work / "shared.db", refused_db)
-  with sqlite3.connect(refused_db) as conn:
-    conn.execute("UPDATE chats SET messages = ? WHERE id = 'bulk-0000'",
-                 (json.dumps([{"role": "user", "content": "written by release 0"}]),))
-  refused_env = {**env, "DATABASE_URL": f"sqlite:///{refused_db}"}
-  before = snapshot(refused_db)
-  refusal = run(two, refused_env, "-c", BOOT)
-  report["unconverted_refused"] = {"serviceable": refusal["serviceable"], "reason": refusal["reason"]}
-  report["refusal_changed_nothing"] = snapshot(refused_db) == before
-  run(one, refused_env, str(PROBE), "convert")
-  report["converted_database_boots"] = run(two, refused_env, "-c", BOOT)["serviceable"]
-  report["release_0_write_survived"] = run(two, refused_env, str(PROBE), "dump")["bulk-0000"]["messages"] == [
-    {"role": "user", "content": "written by release 0"}]
-
-  # 3. Release 2 migrates the first database and keeps every transcript.
-  boot = run(two, env, "-c", BOOT)
-  report["migrated"] = boot["serviceable"]
-  schema = probe(two, "schema")
-  report["column_dropped"] = not schema["legacy_column"]
-  report["old_tables_gone"] = not {"chat_transcript_state", "chat_search_docs", "chat_search_state",
-                                   "chat_search_fts"} & set(schema["tables"])
-  report["mirror_trigger_gone"] = "chats_messages_written" not in schema["triggers"]
-  migrated = probe(two, "dump")
-  report["every_transcript_exact_after_migration"] = canonical(migrated) == canonical(seeded)
-  probe(two, "write-new")
-  candidate = probe(two, "dump")
-
-  # 4. Release 1 runs on the migrated database.
-  report["release_1_boots_migrated_database"] = run(one, env, "-c", BOOT)["serviceable"]
-  report["release_1_reads_every_chat_exactly"] = canonical(probe(one, "dump")) == canonical(candidate)
-  wrote = probe(one, "write-old")
-  previous_after = probe(one, "dump")
-  leftovers = probe(one, "unconverted")
-  report["release_1_wrote"] = wrote
-  report["release_1_purge_leftovers"] = leftovers["purged_leftovers"]
-
-  # 5. Release 2 returns and reads exactly what release 1 left.
-  report["release_2_returns"] = run(two, env, "-c", BOOT)["serviceable"]
-  report["nothing_lost"] = canonical(probe(two, "dump")) == canonical(previous_after)
-  with sqlite3.connect(work / "shared.db") as conn:
-    # Release 1's create_all recreates its marker table; nothing reads it.
-    stray = conn.execute("SELECT name FROM sqlite_master WHERE name = 'chat_transcript_state'").fetchall()
-    report["release_1_recreated_its_marker_table"] = bool(stray)
-    report["stray_marker_table_empty"] = not stray or conn.execute(
-      "SELECT COUNT(*) FROM chat_transcript_state").fetchone()[0] == 0
-
-  # 6. Release 0 refuses the database by its own schema check.
-  if zero is not None:
-    before = snapshot(work / "shared.db")
-    refused = run(zero, env, "-c", BOOT)
-    report["release_0"] = {"serviceable": refused["serviceable"], "reason": refused["reason"],
-                           "schema_gaps": refused["schema_gaps"]}
-    report["release_0_changed_nothing"] = snapshot(work / "shared.db") == before
-
-  expected_ok = [
-    report["unconverted_refused"] == {"serviceable": False, "reason": "transcript_conversion_incomplete"},
-    report["refusal_changed_nothing"], report["converted_database_boots"],
-    report["release_0_write_survived"], report["migrated"], report["column_dropped"],
-    report["old_tables_gone"], report["mirror_trigger_gone"],
-    report["every_transcript_exact_after_migration"], report["release_1_boots_migrated_database"],
-    report["release_1_reads_every_chat_exactly"], set(report["release_1_purge_leftovers"].values()) == {0},
-    report["release_2_returns"], report["nothing_lost"], report["stray_marker_table_empty"],
-  ]
-  if zero is not None:
-    expected_ok += [report["release_0"]["serviceable"] is False,
-                    "chats.messages" in report["release_0"]["schema_gaps"],
-                    report["release_0_changed_nothing"]]
-  report["ok"] = all(expected_ok)
+  report["previous_boot"] = run(previous_backend, env, "-c", PREVIOUS_BOOT)
+  previous_view = run(previous_backend, env, str(PROBE), "dump")
+  previous_mismatched = sorted(k for k, v in canonical(upgraded["view"]).items()
+                               if canonical(previous_view).get(k) != v)
+  report["previous_reads_every_chat_exactly"] = not previous_mismatched
+  wrote = run(previous_backend, env, str(PROBE), "write-old")
+  report["previous_wrote"] = wrote
+  previous_after = run(previous_backend, env, str(PROBE), "dump")
+  returned = run(this_backend, env, "-c", THIS_VIEW, wrote["purged"])
+  report["purge_leftovers"] = returned["leftovers"]
+  report["nothing_lost"] = canonical(returned["view"]) == canonical(previous_after)
+  ok = (seeded["unconverted"] == 2 and not upgraded["legacy_column"] and not upgraded["gaps"]
+        and upgraded["damage"] == {"damaged": "{broken"} and report["damaged_reads_as_placeholder"]
+        and not upgrade_mismatched and not report["previous_boot"]["schema_gaps"]
+        and not previous_mismatched and wrote["expect_unconverted"] == []
+        and set(returned["leftovers"].values()) == {0} and report["nothing_lost"])
+  report["ok"] = ok
+  if upgrade_mismatched or previous_mismatched:
+    report["mismatched"] = (upgrade_mismatched + previous_mismatched)[:5]
   return report
 
 
 if __name__ == "__main__":
-  outcome = main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)
+  outcome = main(sys.argv[1])
   print(json.dumps(outcome, indent=2))
   sys.exit(0 if outcome["ok"] else 1)

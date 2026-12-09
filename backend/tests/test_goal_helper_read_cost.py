@@ -215,22 +215,24 @@ def test_per_turn_helper_context_batches_status_reads_and_keeps_questions(
     assert len(items) == width
     assert {item['status'] for item in items} == {status}
     assert len(statements) <= (3 if status == 'running' else 4)
+    if status != 'needs_review':
+      assert not any('chats.messages' in statement for statement in statements)
     if status == 'needs_input':
       assert all(item['question']['question'] == 'Which option?' for item in items)
 
 
-def test_batch_assistant_reader_returns_each_chats_assistant_rows_newest_first_in_one_statement(db, chat):
-  older = {'id': 'run-1', 'role': 'assistant', 'result': 'First report'}
-  newer = {'id': 'run-2', 'role': 'assistant', 'result': 'Second report'}
-  user = {'role': 'user', 'content': 'not an assistant row'}
-  other = create_chat(id='other-helper', title='Other', messages=[user])
-  db.add(other)
+def test_batch_assistant_reader_reads_every_chats_assistant_rows_in_one_statement(db, chat):
+  first = {'id': 'first-run', 'role': 'assistant', 'result': 'First report'}
+  second = {'id': 'second-run', 'role': 'assistant', 'result': 'Second report'}
+  other_chat = create_chat(id='second-helper', title='Second', messages=[
+    {'role': 'user', 'content': 'question'}, second,
+  ])
+  db.add(other_chat)
   db.flush()
-  replace_all(db, chat, [older, user, newer])
+  replace_all(db, chat, [first])
   db.commit()
-  chat_id, other_id = chat.id, other.id
+  chat_id, other_id = chat.id, other_chat.id
   with _selects(db) as statements:
-    bodies = transcript_rows.assistant_bodies_by_chat(
-      db, [chat_id, other_id, 'no-such-chat', chat_id])
-  assert bodies == {chat_id: [newer, older], other_id: [], 'no-such-chat': []}
+    bodies = transcript_rows.assistant_bodies_by_chat(db, [chat_id, other_id, 'missing'])
+  assert bodies == {chat_id: [first], other_id: [second], 'missing': []}
   assert len(statements) == 1

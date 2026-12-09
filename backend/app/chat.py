@@ -265,6 +265,8 @@ def _take_park_handoff(chat_id: str, run_gen: int) -> bool:
 # utility arms its SIGKILL backstop at DRAIN_TIMEOUT + grace; the existing short
 # hard-kill stays as the crash floor once SIGTERM is sent.
 DRAIN_TIMEOUT = 25.0
+# The SDK gives a closing CLI five seconds to flush its session after EOF.
+_RESTART_RELEASE_JOIN_SECONDS = 6.0
 # Provider interrupts run together, not serially. Five live turns exposed that
 # the old two-second-per-handle loop was both too short for ordinary Codex
 # teardown and spent the drain budget on early chats while later chats waited.
@@ -1979,6 +1981,7 @@ async def drain_all_for_restart(
   """
   begin_drain()
   log = _get_logger()
+  drain_deadline = asyncio.get_running_loop().time() + timeout
   restart_runs = list(prepared_runs or [])
   if prepared_runs is None:
     try:
@@ -2007,6 +2010,14 @@ async def drain_all_for_restart(
     restart_nonce=restart_nonce,
     label="drain-for-restart",
   )
+  # Turns that finished just before the restart may still be closing their
+  # Claude process, which flushes the session the resumed chat will need.
+  # Bounded by what is left of the drain's own budget.
+  from app.claude_sdk_runner import join_claude_releases
+  await join_claude_releases(timeout=max(0.0, min(
+    _RESTART_RELEASE_JOIN_SECONDS,
+    drain_deadline - asyncio.get_running_loop().time() - 1.0,
+  )))
   if parked_runs:
     log.info(
       "drain-for-restart parked %d exact turn(s): %s",
@@ -6220,26 +6231,18 @@ def _read_turn_context(
     )
 
 
-def _should_enable_coordination_tools(
-  *,
-  chat_id: str,
-  delegated: bool,
-  project_id: str | None,
-  coordination_context: str,
-  alive_chat_ids: set[str],
-) -> bool:
-  """Offer peer tools only when this turn has a peer it can use them with.
+def _coordination_tools_enabled(room_role) -> bool:
+  """Whether this turn's agent is offered the peer tools.
 
-  Delegations and Projects retain their coordination surface even while peers
-  are temporarily idle. Ordinary isolated chats regain it automatically when
-  another agent is live or a durable peer event is injected.
+  Every owner agent has them, whether or not another agent is live right now.
+  The tool list opens the provider's cached prompt, so offering them only
+  while a peer happened to be running changed that list between turns of one
+  session and made the provider reprocess the whole conversation uncached;
+  the three tools cost far less than one such miss. With no peer live,
+  discovery simply lists none. A confined agent's room offers only the tools
+  its role declares.
   """
-  return bool(
-    delegated
-    or project_id
-    or coordination_context
-    or (alive_chat_ids - {chat_id})
-  )
+  return room_role is None
 
 
 async def _refuse_delegated_write_replay(
@@ -6534,13 +6537,7 @@ async def _run_chat_impl_with_db(
     coordination_message_through = coordination_delivery.delivered_through
     if coordination_context:
       user_message = f"{coordination_context}\n\n{user_message}"
-  coordination_tools_enabled = room_role is None and _should_enable_coordination_tools(
-    chat_id=chat_id,
-    delegated=run_policy is not None,
-    project_id=(chat_row.project_id if chat_row is not None else None),
-    coordination_context=coordination_context,
-    alive_chat_ids=registry.all_alive_chat_ids(),
-  )
+  coordination_tools_enabled = _coordination_tools_enabled(room_role)
 
   # Helper completion is durable activity, not human conversation. Ordinary
   # turns intentionally receive every available result in this chat;
@@ -7403,7 +7400,15 @@ async def _run_chat_impl_with_db(
     # stored chats and the 30-day-expired ones. The check is done here
     # (not in the runner) because the chat's transcript is already in
     # scope — _resumable lives in claude_sdk_runner and is imported.
-    from app.claude_sdk_runner import _resumable, fork_rejected, run_claude_sdk_turn
+    from app.claude_sdk_runner import (
+      _resumable, await_claude_release, fork_rejected, run_claude_sdk_turn,
+    )
+    # This chat's previous turn may still be closing its process, which
+    # flushes the session transcript this turn resumes or forks.
+    await await_claude_release(
+      chat_id=chat_id,
+      session_ids=(session_id, (branch_fork or {}).get("session_id")),
+    )
     claude_session_id = session_id
     # A helper on a shared host resumes through its host (or is reseeded
     # there); only a private Claude session needs a resumable transcript.
@@ -7513,6 +7518,10 @@ async def _run_chat_impl_with_db(
           except Exception:
             # Only costs a later first turn the same refused attempt.
             log.warning("forgetting the refused fork failed chat_id=%s", chat_id, exc_info=True)
+          # The refused attempt's process may still be closing in the
+          # background. Its release reaps every process carrying this run's
+          # marker, which the retry shares, so let it finish first.
+          await await_claude_release(chat_id=chat_id)
           if _run_generation_superseded(chat_id, run_gen):
             # Stopped between the attempts: end as stopped, without a retry.
             _log_superseded_run(chat_id, "claude-branch-fork-retry")
