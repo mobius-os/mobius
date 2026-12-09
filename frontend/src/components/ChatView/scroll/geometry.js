@@ -716,10 +716,14 @@ export function applyMode(scrollEl, mode) {
       // Follow the one physical tail. While reply reservation remains, real
       // output consumes it without changing this target; once it is exhausted,
       // the same target advances with the stream.
-      scrollEl.scrollTop = Math.max(
-        0,
-        scrollEl.scrollHeight - scrollEl.clientHeight,
-      )
+      //
+      // The tail is the browser's own scroll clamp, so ask for the full
+      // scrollHeight and let it clamp. `scrollHeight - clientHeight` is built
+      // from two independently rounded integers: on a fractional layout (the
+      // desktop shell runs at zoom 0.9) it can land up to a layout pixel short
+      // of the real end, and every follow write then lifted a reader resting
+      // at the true bottom by that much (two device pixels on a 2x display).
+      scrollEl.scrollTop = scrollEl.scrollHeight
       return
     case 'ANCHOR_AT': {
       const el = _anchorEl(scrollEl, mode)
@@ -881,6 +885,47 @@ export function anchorModeDisplaced(scrollEl, mode) {
 
 
 
+// The browser lays the transcript out in fractions of a pixel, then snaps
+// offsetHeight and clientHeight to whole pixels and scroll offsets to device
+// pixels. A reservation built from the snapped integers can end a fraction of a
+// pixel short of the pin target (the list reads up to half a pixel taller than
+// it is). The first pin then clamps one device pixel low, and the next
+// legitimate reapply of the same pin (turn settle, keyboard, resize) finishes
+// the move once growth has made the target reachable: the sent row visibly
+// nudges after it landed. The reservation is therefore measured on the
+// fractional layout boxes and reaches the device pixel the browser will
+// actually scroll to. One layout unit absorbs the spacer's own snapping.
+const LAYOUT_UNIT_PX = 1 / 64
+
+function _reservationMetrics(scrollEl, listEl) {
+  const scrollRect = typeof scrollEl.getBoundingClientRect === 'function'
+    ? scrollEl.getBoundingClientRect()
+    : null
+  const listRect = typeof listEl.getBoundingClientRect === 'function'
+    ? listEl.getBoundingClientRect()
+    : null
+  if (!(scrollRect?.height > 0) || !(listRect?.height > 0)) {
+    return {
+      viewH: scrollEl.clientHeight,
+      listH: listEl.offsetHeight,
+      reachable: target => target,
+    }
+  }
+  const space = captureLayoutSpace(scrollEl)
+  // Borders and a horizontal scrollbar are outside the scrollport.
+  const chrome = Math.max(0, (scrollEl.offsetHeight || 0) - (scrollEl.clientHeight || 0))
+  const view = scrollEl.ownerDocument?.defaultView || globalThis
+  const devicePixelsPerLayoutPx = space.zoom * (Number(view?.devicePixelRatio) || 1)
+  return {
+    viewH: clientLengthToLayout(scrollRect.height, space) - chrome,
+    listH: clientLengthToLayout(listRect.height, space),
+    reachable: target => (
+      Math.ceil(target * devicePixelsPerLayoutPx - 1e-6) / devicePixelsPerLayoutPx
+      + LAYOUT_UNIT_PX
+    ),
+  }
+}
+
 /** Spacer height needed so the latest user message can sit near the
  *  top of the viewport, with the PIN_OFFSET breathing room above it, or so a
  *  held reading anchor remains reachable through composer/content reflow.
@@ -899,7 +944,9 @@ export function anchorModeDisplaced(scrollEl, mode) {
  *  the target is reachable. PIN_BOTTOM_ROOM is extra reservable room BELOW
  *  the pin, ON TOP of what's needed to reach it. It defaults to 0: the
  *  spacer reserves *exactly* enough for the message to sit at the top, so
- *  maxScrollTop == pinTarget and the row rests with its top flush to the
+ *  maxScrollTop == pinTarget (rounded up to the device pixel the browser
+ *  scrolls to, measured on fractional layout boxes; see
+ *  `_reservationMetrics`) and the row rests with its top flush to the
  *  viewport top — "just enough for the message to be on top", with no extra
  *  blank the reader can scroll into below the last content. (This restores
  *  the pre-cushion behavior; a >0 value re-adds breathing room if the exact
@@ -928,16 +975,20 @@ export function _computeSpacerH(
   { pinViewportHeight = 0 } = {},
 ) {
   if (!scrollEl || !listEl) return 0
-  const activeViewH = scrollEl.clientHeight
+  const { viewH: activeViewH, listH, reachable } = _reservationMetrics(scrollEl, listEl)
   // A fresh mobile send dismisses the software keyboard. The browser can grow
   // the scroll box (and clamp scrollTop) one frame before ResizeObserver can
   // enlarge the dynamic spacer. While a pin owns the row, reserve against the
   // largest same-width viewport already observed so that imminent growth is
   // reachable before it happens. FOLLOW_BOTTOM and ordinary anchors keep using
   // the active box and therefore retain their responsive keyboard behavior.
+  // The ceiling is a pixel-snapped observation: it applies only while it is
+  // larger than the active box, never as a rounding of the same box.
   const questionSubmission = isQuestionSubmissionMode(mode)
-  const viewH = mode?.kind === 'PIN_USER_MSG' || questionSubmission
-    ? Math.max(activeViewH, Number(pinViewportHeight) || 0)
+  const ceiling = Number(pinViewportHeight) || 0
+  const viewH = (mode?.kind === 'PIN_USER_MSG' || questionSubmission)
+      && ceiling > scrollEl.clientHeight
+    ? Math.max(activeViewH, ceiling)
     : activeViewH
   const holdsSubmission = questionSubmission || mode?.submissionLayoutHold === true
   const anchorEl = holdsSubmission ? _anchorEl(scrollEl, mode) : null
@@ -945,14 +996,14 @@ export function _computeSpacerH(
     ? Math.max(0, _scrollTopOf(scrollEl, anchorEl) - mode.offset)
     : 0
   const anchorRoom = anchorEl
-    ? Math.max(0, viewH + anchorTarget - listEl.offsetHeight)
+    ? Math.max(0, viewH + reachable(anchorTarget) - listH)
     : 0
   if (questionSubmission) return anchorRoom
   const pinTarget = lastUserMsgEl
     ? Math.max(0, lastUserMsgEl.offsetTop - PIN_OFFSET)
     : 0
   const pinRoom = lastUserMsgEl
-    ? Math.max(0, viewH + pinTarget - listEl.offsetHeight + PIN_BOTTOM_ROOM)
+    ? Math.max(0, viewH + reachable(pinTarget) - listH + PIN_BOTTOM_ROOM)
     : 0
   return Math.max(anchorRoom, pinRoom)
 }

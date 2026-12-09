@@ -9,11 +9,11 @@ substantially more memory than this small control surface needs.
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
-import contextlib
+from collections import ChainMap
+from collections.abc import Mapping
+import contextvars
 import hashlib
 import importlib.util
-import io
 import subprocess
 import http.client
 import json
@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from html.parser import HTMLParser
 from types import ModuleType
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -96,29 +96,18 @@ PROMOTE_GOAL_DESCRIPTION = (
   "advances and completes it."
 )
 UPDATE_GOAL_DESCRIPTION = (
-  "Advance this chat's Goal in one call. tasks edits the plan as one "
-  "revision: a known id changes only the fields given (for example status "
-  "completed with a result, and the next task running), a new id adds a task. "
-  "next_action records the exact next step. complete records only the verified "
-  "original outcome. If unreachable, first ask the owner an actionable question; "
-  "a temporary owner action or approval keeps the Goal open with its open owner_input request. "
-  "defer means a deliberate manual hold: no automatic continuation until a "
-  "later owner request. Waiting for an event is not a hold: keep the Goal open "
-  "and register its exact handoff (an owner_input request, including kind "
-  "restart for this chat's activation, a peer dependency, declare_wait, or a "
-  "helper result). Finish independent authorized work first. Use defer only on "
-  "the owner's choice to pause the remaining work; resolve existing helpers, "
-  "owner requests and Waits first. It preserves "
-  "the original Goal and releases its claims without claiming success or failure. "
-  "Only a genuinely unreachable outcome uses cannot_complete with reason, "
-  "efforts/partial results, and unmet_outcome; cancel means the owner called it "
-  "off. Settle every task honestly and wait for helpers before any outcome. "
-  "Tasks and outcome commit atomically; refusal saves neither. No proof-of-prose "
-  "approval validator substitutes for the agent's judgment. With no arguments it returns the current "
-  "plan; a plan too long for one result ends by naming its next page, read with "
-  "update_goal(offset=...) alone. goal_id explicitly resumes a named retained Goal instead of the presented "
-  "one, including a held Goal only when the owner asked to continue that work. "
-  "Do not create a replacement Goal or reattach an unrelated follow-up."
+  "Advance this chat's Goal in one call (read goal-planning). tasks edits the "
+  "plan as one revision: a known id changes only the fields given, a new id "
+  "adds a task. next_action records the next step. Task edits and an outcome "
+  "commit atomically; refusal saves neither. Outcomes: complete only after "
+  "verifying the original outcome; cannot_complete only when it is genuinely "
+  "unreachable, after asking the owner; cancel when the owner called it off; "
+  "defer only when the owner chose a manual hold. Waiting for an event is not "
+  "a hold: keep the Goal open with its registered handoff (an owner_input "
+  "request, including kind restart, a declare_wait, a peer dependency or a "
+  "helper result). No outcome while helpers are active. With no arguments it "
+  "returns the plan, paged by offset. goal_id resumes a named retained Goal; "
+  "never create a replacement."
 )
 READ_GOAL_DESCRIPTION = (
   "Expand one task of your own Goal in full. Briefs summarize other tasks as "
@@ -133,26 +122,16 @@ READ_GOAL_DESCRIPTION = (
   "offset). Read-only: it never resumes, attaches or changes a Goal."
 )
 DECLARE_WAIT_DESCRIPTION = (
-  "Persist this top-level chat's one cross-turn wait: the chat resumes by "
-  "itself when an external condition is met or a timer fires, including "
-  "across server restarts. Await ordinary commands and helpers in-turn; a "
-  "delegated child returns a future condition to its parent instead. Never "
-  "poll for an approval or owner action. Use wait_for_decision for another "
-  "chat's saved card, or record an owner_input request in your own. "
-  "Something must actually be advancing the condition: "
-  "internal work needs an acknowledged durable executor first. Give exactly "
-  "one of github_checks, command or delay_secs. Prefer github_checks for a "
-  "published pull request at an exact head: it follows the checks GitHub "
-  "shows on the pull request (manual workflow dispatches on the same commit "
-  "are not included) without shell scripting. Prefer a command when readiness is observable in "
-  "other ways; use a timer when elapsed time is the condition or no safe "
-  "read-only check is available. A command is a read-only check: exit 0 "
-  "means met, silent exit 1 means not yet, anything else wakes the chat as a "
-  "failed check. It does not inherit turn-only API credentials or "
-  "environment, so use a stable read-only interface, not the live database. "
-  "Intervals have a 60-second minimum (default 300). A command wait names its "
-  "condition_owner and a deadline, normally 2–3× the expected duration; the "
-  "deadline wakes this chat to inspect the stall. Polling uses no model tokens."
+  "Persist this top-level chat's one cross-turn wait (read waiting): the chat "
+  "resumes by itself when the condition is met or a timer fires, including "
+  "across server restarts. Await commands and helpers in-turn. Never poll for "
+  "an approval or owner action: record an owner_input request, or use "
+  "wait_for_decision for another chat's card. Give exactly one of "
+  "github_checks (best for a published pull-request head), command or "
+  "delay_secs. Prefer a command when readiness is observable in other ways; "
+  "use a timer when no safe read-only check is available. A command exits 0 "
+  "when met, silent exit 1 when not yet; it does not inherit turn-only API "
+  "credentials or environment."
 )
 CANCEL_WAIT_DESCRIPTION = (
   "Withdraw one exact armed wait or owed follow-up owned by this top-level chat when the owner's "
@@ -247,8 +226,7 @@ _CONTEXT_BUDGET = _helper_module("../app/context_budget.py", "mobius_context_bud
 
 def _promote_goal(objective: str, tasks: list[dict] | None = None) -> dict:
   try:
-    payload = (_GOALS.promote_goal(objective) if tasks is None
-               else _GOALS.promote_goal(objective, tasks))
+    payload = _GOALS.promote_goal(objective, tasks, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
   return {
@@ -287,6 +265,7 @@ def _declare_wait(
       interval_secs=interval_secs,
       deadline_secs=deadline_secs,
       github_checks=github_checks,
+      env=_run_environ(),
     )
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
@@ -294,14 +273,14 @@ def _declare_wait(
 
 def _cancel_wait(wait_id: str) -> dict:
   try:
-    return _WAITS.cancel_wait(wait_id)
+    return _WAITS.cancel_wait(wait_id, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
 
 
 def _agent_api_settings() -> tuple[str, str]:
-  base = (os.environ.get("API_BASE_URL") or "").rstrip("/")
-  token = os.environ.get("AGENT_TOKEN") or ""
+  base = (_run_environ().get("API_BASE_URL") or "").rstrip("/")
+  token = _run_environ().get("AGENT_TOKEN") or ""
   missing = [
     name for name, value in (
       ("API_BASE_URL", base),
@@ -485,7 +464,7 @@ def _initialize_result(params: Any) -> dict[str, Any]:
 def _app_agent_tools() -> tuple[str, ...] | None:
   """The Möbius tools a confined app agent's app declared, or None for any
   other agent."""
-  names = os.environ.get(_PLATFORM_TOOLS.APP_AGENT_TOOLS_ENV)
+  names = _run_environ().get(_PLATFORM_TOOLS.APP_AGENT_TOOLS_ENV)
   if names is None:
     return None
   return tuple(name for name in names.split(",") if name in _TOOL_DEFINITIONS)
@@ -493,14 +472,14 @@ def _app_agent_tools() -> tuple[str, ...] | None:
 
 def _app_agent_app_tools() -> frozenset[str]:
   """Other apps' tools a confined app agent's app declared."""
-  names = os.environ.get(_PLATFORM_TOOLS.APP_AGENT_APP_TOOLS_ENV) or ""
+  names = _run_environ().get(_PLATFORM_TOOLS.APP_AGENT_APP_TOOLS_ENV) or ""
   return frozenset(name for name in names.split(",") if name)
 
 
 def _available_tool_names() -> tuple[str, ...]:
   return _PLATFORM_TOOLS.expected_control_tool_names(
-    top_level=bool(os.environ.get("MOBIUS_RUN_TOKEN")),
-    coordination_enabled=os.environ.get("MOBIUS_COORDINATION_ENABLED") != "0",
+    top_level=bool(_run_environ().get("MOBIUS_RUN_TOKEN")),
+    coordination_enabled=_run_environ().get("MOBIUS_COORDINATION_ENABLED") != "0",
     app_agent_tools=_app_agent_tools(),
   )
 
@@ -543,8 +522,8 @@ def _validated_app_tool_listings(payload: Any) -> list[dict[str, Any]]:
 
 def _app_tool_listings() -> list[dict[str, Any]]:
   """Discovery only: a shared Claude host has metadata, not a run bearer."""
-  path = os.environ.get(APP_TOOL_CATALOGUE_FILE_ENV)
-  if path and os.environ.get(HELPER_HOST_ENV):
+  path = _run_environ().get(APP_TOOL_CATALOGUE_FILE_ENV)
+  if path and _run_environ().get(HELPER_HOST_ENV):
     try:
       catalogue = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -614,7 +593,7 @@ def _call_promote_goal(arguments: dict[str, Any]) -> dict | str:
   # The plan was saved with the promotion; this empty update only reads it.
   try:
     payload = _agent_api_call(
-      "POST", f"/api/chats/{quote(os.environ.get('CHAT_ID') or '', safe='')}/goal/update", {},
+      "POST", f"/api/chats/{quote(_run_environ().get('CHAT_ID') or '', safe='')}/goal/update", {},
     )
   except RuntimeError:
     return promoted
@@ -622,7 +601,7 @@ def _call_promote_goal(arguments: dict[str, Any]) -> dict | str:
 
 
 def _update_goal(arguments: dict[str, Any]) -> str:
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("missing environment: CHAT_ID")
   payload = _agent_api_call(
@@ -711,7 +690,7 @@ def _call_update_goal(arguments: dict[str, Any]) -> str:
 def _call_update_goal_tasks(arguments: dict[str, Any]) -> dict:
   if set(arguments) != {"tasks"}:
     raise ValueError("update_goal_tasks needs only tasks")
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("missing environment: CHAT_ID")
   return _agent_api_call(
@@ -723,7 +702,7 @@ def _call_read_goal(arguments: dict[str, Any]) -> dict | str:
   unknown = set(arguments) - {"task", "field"}
   if unknown:
     raise ValueError(f"read_goal does not take: {', '.join(sorted(unknown))}")
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("missing environment: CHAT_ID")
   query = {key: arguments[key] for key in ("task", "field")
@@ -745,7 +724,7 @@ def _call_read_goal(arguments: dict[str, Any]) -> dict | str:
 
 def _call_owner_input(arguments: dict[str, Any]) -> dict:
   """Edit this chat's owner-input request list; the result is the open list."""
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("owner_input needs the current agent-run environment")
   return _agent_api_json(
@@ -759,7 +738,7 @@ def _call_request_key(arguments: dict[str, Any]) -> dict:
     {"key", "reason", "sites", "inject", "parts", "message"}
   ):
     raise ValueError("request_key needs key and reason, and may take sites, inject, parts and message")
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("request_key needs the current agent-run environment")
   try:
@@ -856,7 +835,7 @@ def _call_wait_for_decision(arguments: dict[str, Any]) -> dict:
   ):
     raise ValueError("wait_for_decision needs exact chat_id and question_id strings")
   try:
-    return _WAITS.wait_for_decision(**arguments)
+    return _WAITS.wait_for_decision(**arguments, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
 
@@ -1046,11 +1025,28 @@ def _load_caller_env_file() -> None:
 _load_caller_env_file()
 
 
+# The environment of the agent run a request serves. Requests run
+# concurrently in this one process, so a helper turn's identity is bound to
+# its own request here and never written into os.environ. Every read of run
+# identity goes through _run_environ(); helper libraries receive it as env.
+_RUN_ENVIRON: contextvars.ContextVar[Mapping[str, str]] = contextvars.ContextVar(
+  "mobius_run_environ", default=os.environ,
+)
+
+
+def _run_environ() -> Mapping[str, str]:
+  """This request's run environment: the process's, overlaid by its caller's."""
+  return _RUN_ENVIRON.get()
+
+
 class _CallerEnv:
   """Claude host: one server serves every helper, so identity is per call.
 
   The host's hook stamps the calling helper's env file into the arguments
-  (the model never supplies it). Honored only inside a helper host.
+  (the model never supplies it). Honored only inside a helper host. A shared
+  host's own environment holds no turn identity (helper_hosts.split_env), so
+  a read that missed this binding fails closed instead of borrowing another
+  helper's.
   """
 
   def __init__(self, arguments: dict[str, Any]):
@@ -1059,19 +1055,14 @@ class _CallerEnv:
       _parse_env_file(path)
       if isinstance(path, str) and os.environ.get(HELPER_HOST_ENV) else {}
     )
-    self._saved: dict[str, str | None] = {}
 
   def __enter__(self) -> None:
-    for name, value in self._values.items():
-      self._saved[name] = os.environ.get(name)
-      os.environ[name] = value
+    self._token = _RUN_ENVIRON.set(
+      ChainMap(self._values, os.environ) if self._values else os.environ,
+    )
 
   def __exit__(self, *_exc: Any) -> None:
-    for name, value in self._saved.items():
-      if value is None:
-        os.environ.pop(name, None)
-      else:
-        os.environ[name] = value
+    _RUN_ENVIRON.reset(self._token)
 
 
 _RETIRED_MODELS = {
@@ -1086,7 +1077,7 @@ _RETIRED_MODELS = {
 def _helper_selection(arguments: dict[str, Any]) -> tuple[str, str | None, str | None]:
   """Resolve one helper from this turn, optional owner prefs, and live registry."""
   capability = _agent_api_call("GET", "/api/delegations/capabilities")
-  provider = arguments.get("provider") or os.environ.get("MOBIUS_AGENT_PROVIDER")
+  provider = arguments.get("provider") or _run_environ().get("MOBIUS_AGENT_PROVIDER")
   if not isinstance(provider, str) or not provider:
     raise RuntimeError("Calling agent provider is unavailable; choose a provider explicitly.")
   connections = capability.get("connections") or {}
@@ -1109,11 +1100,11 @@ def _helper_selection(arguments: dict[str, Any]) -> tuple[str, str | None, str |
       f"{provider.title()} helpers are paused in the Subagents app; pass "
       "a provider explicitly if the owner asked for it."
     )
-  same_provider = provider == os.environ.get("MOBIUS_AGENT_PROVIDER")
+  same_provider = provider == _run_environ().get("MOBIUS_AGENT_PROVIDER")
   legacy_model = config.get("default") if provider == "codex" and not isinstance(prefs, dict) else None
   wanted = (
     arguments.get("model") or pref.get("default_model") or legacy_model
-    or (os.environ.get("MOBIUS_AGENT_MODEL") if same_provider else None)
+    or (_run_environ().get("MOBIUS_AGENT_MODEL") if same_provider else None)
     or (capability.get("defaults") or {}).get(provider)
   )
   if isinstance(wanted, str):
@@ -1141,13 +1132,13 @@ def _helper_selection(arguments: dict[str, Any]) -> tuple[str, str | None, str |
       raise ValueError(f"Model {wanted!r} is not in the current {provider} registry. Available: {available}.")
   effort = (
     arguments.get("effort") or pref.get("default_effort")
-    or (os.environ.get("MOBIUS_AGENT_EFFORT") if same_provider else None)
+    or (_run_environ().get("MOBIUS_AGENT_EFFORT") if same_provider else None)
   )
   return provider, wanted, effort
 
 
 def _this_chat() -> str:
-  chat_id = (os.environ.get("CHAT_ID") or "").strip()
+  chat_id = (_run_environ().get("CHAT_ID") or "").strip()
   if not chat_id:
     raise RuntimeError("This run is not attached to a chat.")
   return chat_id
@@ -1292,7 +1283,7 @@ def _call_ask_parent(arguments: dict[str, Any]) -> dict:
   options = arguments.get("options", [])
   if not isinstance(options, list) or not all(isinstance(item, str) for item in options):
     raise ValueError("options must be a list of strings")
-  delegation_id = (os.environ.get("MOBIUS_DELEGATION_ID") or "").strip()
+  delegation_id = (_run_environ().get("MOBIUS_DELEGATION_ID") or "").strip()
   if not delegation_id:
     raise RuntimeError("This run is not a delegated helper.")
   result = _agent_api_call(
@@ -1340,7 +1331,7 @@ def _call_checkpoint_chat(arguments: dict[str, Any]) -> str:
 
 
 def _chat_id() -> str:
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("missing environment: CHAT_ID")
   return chat_id
@@ -1509,7 +1500,7 @@ def _call_apply_app(arguments: dict[str, Any]) -> dict[str, Any]:
   if not source.is_absolute() or not source.is_dir():
     raise ValueError("source_dir must be an existing absolute directory")
   payload: dict[str, Any] = {
-    "source_dir": str(source.resolve()), "chat_id": os.environ.get("CHAT_ID") or None,
+    "source_dir": str(source.resolve()), "chat_id": _run_environ().get("CHAT_ID") or None,
   }
   if arguments.get("accept_local_package"):
     payload["accept_local_package"] = True
@@ -1562,7 +1553,7 @@ def _call_screenshot(arguments: dict[str, Any]) -> ToolContent:
     done = subprocess.run(
       command, capture_output=True, text=True, timeout=SCREENSHOT_TIMEOUT_SECONDS,
       env={
-        **os.environ,
+        **_run_environ(),
         "MOBIUS_SCREENSHOT_BUDGET_SECONDS": str(SCREENSHOT_CAPTURE_BUDGET_SECONDS),
       },
     )
@@ -1600,10 +1591,10 @@ def _call_app_screenshot(arguments: dict[str, Any]) -> ToolContent:
   viewport: dict[str, Any] = {
     key: int(value)
     for key, name in (("width", "VIEWPORT_WIDTH"), ("height", "VIEWPORT_HEIGHT"))
-    if (value := os.environ.get(name, "")).isdigit()
+    if (value := _run_environ().get(name, "")).isdigit()
   }
   try:
-    viewport["pixelRatio"] = float(os.environ["VIEWPORT_PIXEL_RATIO"])
+    viewport["pixelRatio"] = float(_run_environ()["VIEWPORT_PIXEL_RATIO"])
   except (KeyError, ValueError):
     pass
   shot = _agent_api_call(
@@ -1947,26 +1938,16 @@ _TOOL_DEFINITIONS = {
   REQUEST_KEY_TOOL: {
     "name": REQUEST_KEY_TOOL,
     "description": (
-      "Ask the owner to let you use a saved key, by name, on exact sites (or "
-      "to provide a key you need that is not saved yet). If you may already "
-      "use the key there, or the owner already said no, it answers at once "
-      "with no card: state answered_without_card and the vault's answer "
-      "(granted, paused or denied), and your turn continues. The same happens, "
-      "with a note and status pending, when a request for that key is already "
-      "waiting elsewhere: answer.sites is what it asks and the note says where "
-      "the owner answers it (Settings › Keys, and the card in the chat "
-      "waiting_chat_id names, if that chat still shows one); tell the owner "
-      "and ask again after they answer it. A key you may use there that the "
-      "owner locked with the vault password saves an Unlock card instead "
-      "(answer.status locked): the owner types the password on it, never "
-      "in chat. Otherwise it "
-      "saves a key card in this chat and returns a receipt, NOT an answer. "
-      "Saving the card ends this turn, the one owner card that does (ask "
+      "Ask the owner to let you use a saved key, by name, on exact sites, or "
+      "to provide a key that is not saved yet (read secure-input first). When "
+      "the vault can answer at once (granted, paused, denied, or pending "
+      "elsewhere) it returns answered_without_card and your turn continues: "
+      "tell the owner what it said. A locked key you may use gets an Unlock "
+      "card, where the owner types the password, never in chat. Otherwise it "
+      "saves a key card and ends this turn, the one owner card that does (ask "
       "everything else with owner_input): put your closing message in "
-      "`message`. "
-      "The owner answers on the card (and pastes a new key there, never into "
-      "chat); the answer resumes you as Allow or Not now. Only the owner's own "
-      "answer widens where a key goes. Delegated helpers ask their parent."
+      "`message`. The answer resumes you as Allow or Not now; a new key is "
+      "pasted on the card, never into chat."
     ),
     "inputSchema": {
       "type": "object",
@@ -1993,24 +1974,10 @@ _TOOL_DEFINITIONS = {
         "inject": {
           "type": "object",
           "description": (
-            "How the key is sent, for a new key or one nothing sends yet "
-            "(Allow then sets it; a key already in use keeps its own); "
-            "default Authorization: Bearer. One value: {type: header, name, "
-            "prefix?} or {type: query, name}. Several parts (list them in "
-            "parts): {type: basic, username, password} naming two parts, or "
-            "{type: slots, slots: [...]} with up to 8 slots, each {type: header, "
-            "name, template} where template names parts like \"Token {id}:{secret}\", "
-            "{type: query, name, part}, or {type: body, format: json|form, field, part}. "
-            "Signed by the vault: {type: aws_sigv4, access_key_id, secret_access_key, "
-            "session_token?, region, service: s3} (S3-compatible storage only: S3, R2, B2, MinIO; "
-            "region auto for R2), or {type: jwt_bearer, private_key, alg?: RS256|ES256, key_id?, "
-            "claims: {iss?, sub?, aud?, scope?}, lifetime_secs?, exchange?: {kind: google} "
-            "| {kind: github, installation_id}}: a Google service account pastes its whole "
-            "JSON file as private_key and names claims.scope; a GitHub App names claims.iss. "
-            "A user's sign-in the vault renews: {type: oauth2_refresh, client_id, client_secret, "
-            "refresh_token, token_endpoint, revoke_endpoint?, client_auth?: post|basic} naming parts, "
-            "with only client_id (secret: false) and client_secret in parts: signing in fills "
-            "refresh_token, through POST /api/keys/<key>/oauth2/exchange."
+            "How a new key, or one nothing sends yet, is sent; default "
+            "Authorization: Bearer, or {type: header, name, prefix?} / "
+            "{type: query, name}. Multi-part, signed (aws_sigv4, jwt_bearer) "
+            "and sign-in (oauth2_refresh) shapes are in secure-input."
           ),
           "properties": {
             "type": {"type": "string", "enum": [
@@ -2066,9 +2033,7 @@ _TOOL_DEFINITIONS = {
           "type": "array", "minItems": 1, "maxItems": 8,
           "description": (
             "For a new key with several parts: each part the owner pastes on "
-            "the card, never its value. secret defaults to true; mark an id, "
-            "username or region secret: false so it is shown and not redacted. "
-            "At least one part is secret, and inject sends only listed parts."
+            "the card, never its value. Mark an id or username secret: false."
           ),
           "items": {
             "type": "object",
@@ -2654,14 +2619,13 @@ def _call_tool(params: Any) -> dict[str, Any]:
     return _call_tool_as_caller(name, arguments)
 
 
-# The turn's tool set is fixed when the turn starts, so a parent that spawns
-# helpers mid-turn still has no peer tools; say so instead of leaving it to
-# discovery calls.
+# Owner and helper agents always have the peer tools; only a confined agent,
+# whose room offers just its role's tools, reaches this. Say so instead of
+# leaving it to discovery calls.
 _PEER_TOOLS_ABSENT_MESSAGE = (
-  "Peer tools are offered only while another agent is live, in a Project, or "
-  "as a delegated helper, and this turn started without one. No peer is "
-  "reachable now; use message_agent for a finished or asking helper, and "
-  "record hand-offs in the chat note."
+  "Peer tools are not offered to this confined agent, whose role grants only "
+  "its own tools. No peer is reachable from here; use message_agent for a "
+  "finished or asking helper, and record hand-offs in the chat note."
 )
 
 
@@ -2789,108 +2753,154 @@ def _write_message(stream: TextIO, message: dict[str, Any]) -> None:
 
 
 MAX_IN_FLIGHT_REQUESTS = 8
-WORKER_TIMEOUT_SECONDS = 620
+# Slightly above the longest transport deadline a tool sets (an app tool's
+# 615 s), so a tool's own timeout error is what normally arrives.
+REQUEST_TIMEOUT_SECONDS = 620
+REQUEST_TIMED_OUT_MESSAGE = (
+  "Request timed out; outcome is unknown. Check state before retrying."
+)
+REQUEST_FAILED_MESSAGE = (
+  "Request failed; outcome is unknown. Check state before retrying."
+)
 
 
-def _dispatch_in_child(message: Any) -> dict[str, Any] | None:
-  """Run a request with its own process environment, including _CallerEnv."""
+def _answer_request(message: Any) -> dict[str, Any] | None:
+  """Answer one request in this process; nothing it raises ends the server.
+
+  Tool failures are already tool results. An exception reaching here is a
+  defect, answered without its text. A helper library's SystemExit ends only
+  this request, whose outcome is then unknown.
+  """
   message_id = message.get("id") if isinstance(message, dict) else None
   try:
-    completed = subprocess.run(
-      [sys.executable, str(Path(__file__).resolve()), "--dispatch-message"],
-      input=json.dumps(message, ensure_ascii=False), text=True,
-      capture_output=True, check=False, timeout=WORKER_TIMEOUT_SECONDS,
-    )
-    if completed.returncode != 0:
-      raise RuntimeError("request worker exited unsuccessfully")
-    response = json.loads(completed.stdout)
-    if (
-      not isinstance(response, dict)
-      or response.get("jsonrpc") != "2.0"
-      or response.get("id") != message_id
-      or ("result" in response) == ("error" in response)
-    ):
-      raise ValueError("request worker returned an invalid response")
-    return response
-  except subprocess.TimeoutExpired:
-    return _error(
-      message_id, -32603,
-      "Request worker timed out; outcome is unknown. Check state before retrying.",
-    )
-  except (OSError, ValueError, RuntimeError):
-    return _error(
-      message_id, -32603,
-      "Request worker failed; outcome is unknown. Check state before retrying.",
-    )
-
-
-def _dispatch_message_cli() -> int:
-  """Private one-request worker; keep handler stdout off the protocol pipe."""
-  message: Any = None
-  try:
-    message = json.loads(sys.stdin.read())
-    with contextlib.redirect_stdout(io.StringIO()):
-      response = _dispatch_message(message)
+    return _dispatch_message(message)
   except Exception:
-    message_id = message.get("id") if isinstance(message, dict) else None
-    response = _error(message_id, -32603, "Internal error")
-  print(json.dumps(response, ensure_ascii=False, separators=(",", ":")))
-  return 0
+    return _error(message_id, -32603, "Internal error")
+  except BaseException:
+    return _error(message_id, -32603, REQUEST_FAILED_MESSAGE)
+
+
+class _AcceptedRequest:
+  """One request running on its own thread, answered exactly once.
+
+  Its handler's response or, at REQUEST_TIMEOUT_SECONDS, an outcome-unknown
+  error is sent, whichever comes first. A thread cannot be killed, so a
+  request past its deadline keeps its in-flight slot until the handler
+  returns; its late response is dropped.
+  """
+
+  def __init__(
+    self, message: Any,
+    send: Callable[[dict[str, Any] | None], None],
+    release_slot: Callable[[], None],
+  ):
+    self._message = message
+    self._send = send
+    self._release_slot = release_slot
+    self._claim = threading.Lock()
+    self._claimed = False
+    self.answered = threading.Event()
+
+  def start(self) -> None:
+    threading.Thread(target=self._run, name="mobius-control-request", daemon=True).start()
+
+  def _run(self) -> None:
+    message_id = self._message.get("id") if isinstance(self._message, dict) else None
+    deadline = threading.Timer(
+      REQUEST_TIMEOUT_SECONDS, self._answer,
+      (_error(message_id, -32603, REQUEST_TIMED_OUT_MESSAGE),),
+    )
+    deadline.daemon = True
+    try:
+      deadline.start()
+      response = _answer_request(self._message)
+    except RuntimeError:  # No thread for the deadline: never run unbounded.
+      response = _error(message_id, -32603, "Internal error")
+    finally:
+      deadline.cancel()
+      self._release_slot()
+    self._answer(response)
+
+  def _answer(self, response: dict[str, Any] | None) -> None:
+    with self._claim:
+      if self._claimed:
+        return
+      self._claimed = True
+    try:
+      self._send(response)
+    finally:
+      self.answered.set()
 
 
 def serve(input_stream: TextIO, output_stream: TextIO) -> None:
-  """Serve newline-delimited JSON-RPC until the provider closes stdin."""
+  """Serve newline-delimited JSON-RPC until the provider closes stdin.
+
+  Requests run concurrently on threads of this process: each one binds its
+  caller's identity per request (_CallerEnv), and stdout is the protocol
+  stream alone (_claim_protocol_streams). EOF drains accepted requests.
+  """
   write_lock = threading.Lock()
   slots = threading.BoundedSemaphore(MAX_IN_FLIGHT_REQUESTS)
+  accepted: list[_AcceptedRequest] = []
 
   def send(response: dict[str, Any] | None) -> None:
     if response is not None:
       with write_lock:
         _write_message(output_stream, response)
 
-  def finish(future: Any, message_id: Any) -> None:
+  # The reader stays responsive while requests wait on slow tools.
+  for raw_line in input_stream:
+    if not raw_line.strip():
+      continue
     try:
-      try:
-        response = future.result()
-      except Exception:
-        response = _error(message_id, -32603, "Internal error")
-      send(response)
-    finally:
+      message = json.loads(raw_line)
+    except json.JSONDecodeError:
+      send(_error(None, -32700, "Parse error"))
+      continue
+    # Notifications have no response and no local state to update.
+    if isinstance(message, dict) and "id" not in message and message.get("jsonrpc") == "2.0" and isinstance(message.get("method"), str):
+      continue
+    if isinstance(message, dict) and message.get("jsonrpc") == "2.0" and message.get("method") in ("initialize", "ping"):
+      send(_answer_request(message))
+      continue
+    message_id = message.get("id") if isinstance(message, dict) else None
+    if not slots.acquire(blocking=False):
+      send(_error(message_id, -32000, "Server busy; request was not executed."))
+      continue
+    request = _AcceptedRequest(message, send, slots.release)
+    try:
+      request.start()
+    except Exception:
       slots.release()
+      send(_error(message_id, -32603, "Internal error"))
+      continue
+    accepted = [item for item in accepted if not item.answered.is_set()]
+    accepted.append(request)
+  for request in accepted:
+    request.answered.wait()
 
-  # The reader stays responsive while workers wait on slow tools; EOF drains
-  # accepted requests before returning. Each worker gets a separate process,
-  # because _CallerEnv changes os.environ and cannot be shared across threads.
-  with ThreadPoolExecutor(max_workers=MAX_IN_FLIGHT_REQUESTS) as workers:
-    for raw_line in input_stream:
-      if not raw_line.strip():
-        continue
-      try:
-        message = json.loads(raw_line)
-      except json.JSONDecodeError:
-        send(_error(None, -32700, "Parse error"))
-        continue
-      # Notifications have no response and no local state to update.
-      if isinstance(message, dict) and "id" not in message and message.get("jsonrpc") == "2.0" and isinstance(message.get("method"), str):
-        continue
-      if isinstance(message, dict) and message.get("jsonrpc") == "2.0" and message.get("method") in ("initialize", "ping"):
-        try:
-          response = _dispatch_message(message)
-        except Exception:
-          response = _error(message.get("id"), -32603, "Internal error")
-        send(response)
-        continue
-      message_id = message.get("id") if isinstance(message, dict) else None
-      if not slots.acquire(blocking=False):
-        send(_error(message_id, -32000, "Server busy; request was not executed."))
-        continue
-      try:
-        workers.submit(_dispatch_in_child, message).add_done_callback(
-          lambda future, message_id=message_id: finish(future, message_id)
-        )
-      except Exception:
-        slots.release()
-        send(_error(message_id, -32603, "Internal error"))
+
+def _claim_protocol_streams() -> tuple[TextIO, TextIO]:
+  """The JSON-RPC input and output, private to the protocol.
+
+  Requests run in this process, so a stray print() or a subprocess inheriting
+  the standard streams must neither write into nor read from the protocol
+  pipes: descriptors 0 and 1 are pointed at /dev/null once the protocol holds
+  its own copies.
+  """
+  sys.stdout.flush()
+  return _private_stream(sys.stdin, "r"), _private_stream(sys.stdout, "w")
+
+
+def _private_stream(stream: TextIO, mode: str) -> TextIO:
+  descriptor = stream.fileno()
+  private = os.fdopen(
+    os.dup(descriptor), mode, encoding=stream.encoding, errors=stream.errors,
+  )
+  devnull = os.open(os.devnull, os.O_RDONLY if mode == "r" else os.O_WRONLY)
+  os.dup2(devnull, descriptor)
+  os.close(devnull)
+  return private
 
 
 def _cli_call(argv: list[str]) -> int:
@@ -2939,8 +2949,6 @@ if __name__ == "__main__":
   # Stdio server mode is intentionally argument-free. Any argument means a
   # human/provider invoked the CLI seam and must receive bounded validation;
   # a typo must not silently become a server waiting forever on stdin.
-  if sys.argv[1:] == ["--dispatch-message"]:
-    raise SystemExit(_dispatch_message_cli())
   if len(sys.argv) > 1:
     raise SystemExit(_cli_call(sys.argv[1:]))
-  serve(sys.stdin, sys.stdout)
+  serve(*_claim_protocol_streams())

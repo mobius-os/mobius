@@ -26,10 +26,9 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
 - **Chat persistence.** Transcript-row and `Chat.pending_messages` mutations
   go through `chat_writer.py` domain commands, using `transcript_rows.py` inside
   that transaction; create chats only through `chat_writer.create_chat`. The
-  legacy `chats.messages` column is a mirror the commit hook derives from the
-  rows: never read or write it directly; `transcript_rows` readers serve an
-  unconverted chat from it themselves. Read `TRANSCRIPT_STORAGE_DESIGN.md`
-  before changing chat persistence.
+  rows are a chat's only transcript copy (the legacy `chats.messages` column
+  is retired). Read `TRANSCRIPT_STORAGE_DESIGN.md` before changing chat
+  persistence.
 - **Local platform commits.** Updates carry local commits as labelled units
   and retire a unit's unchanged files once the release merges its pull
   request. Contribute records that itself; when you open a pull request for a
@@ -99,9 +98,14 @@ The app container has no Docker (see `platform-reference`), which is not a
 reason to hide or skip validation. Inside Möbius:
 
 - run `scripts/test.sh --fast` for the cheap hermetic contracts and
-  `scripts/wt-pytest.sh <focused tests>` for the changed behavior. Run
-  frontend suites, coverage included, through `scripts/wt-npm.sh` too; it
-  keeps their bulky scratch off the small data volume. To re-check one
+  `scripts/wt-pytest.sh <focused tests>` for the changed behavior. When
+  backend tests fail and you need to know whether your change broke them,
+  `scripts/wt-pytest-compare.py --base <rev> -- <wt-pytest arguments>`
+  reruns only the failures on a temporary checkout of `<rev>` (space-checked,
+  removed afterwards) and sorts them into newly broken, already broken,
+  skipped and never ran. Run frontend suites, coverage included, through
+  `scripts/wt-npm.sh` too; it keeps their bulky scratch off the small data
+  volume. To re-check one
   frontend file, use `scripts/wt-npm.sh run -s test:lib:file -- <path>` (or
   `test:hooks:file` for hook tests) rather than the whole suite. That
   scratch lives on the container's own disk, which Railway's Free and Trial

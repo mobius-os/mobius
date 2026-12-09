@@ -507,6 +507,8 @@ def _run(
   read_only: bool = False,
   timeout: int = _GIT_TIMEOUT,
   env: dict[str, str] | None = None,
+  text: bool = True,
+  input: str | bytes | None = None,
 ) -> subprocess.CompletedProcess:
   """Runs `git -C <repo> <args>` with the fixed Mobius identity.
 
@@ -525,12 +527,13 @@ def _run(
     *args,
   ]
   with subprocess.Popen(
-    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text,
+    stdin=None if input is None else subprocess.PIPE,
     start_new_session=True,
     env={**_git_env(repo, read_only=read_only), **(env or {})},
   ) as process:
     try:
-      stdout, stderr = process.communicate(timeout=timeout)
+      stdout, stderr = process.communicate(input, timeout=timeout)
     except subprocess.TimeoutExpired:
       # Git removes its locks on SIGTERM; stop transport children with it.
       try:
@@ -1039,35 +1042,41 @@ def merge_refs(
   app updates, provenance proofs, and the platform updater's conflict fallback.
   It never moves a ref, index, or working tree.
   """
-  repo = Path(source_dir)
-  args = ["merge-tree", "--write-tree", "--name-only", "-z"]
-  if merge_base is not None:
-    args.extend(("--merge-base", merge_base))
-  if allow_unrelated_histories:
-    args.append("--allow-unrelated-histories")
-  args.extend((left, right))
-  proc = _run(
-    repo, *args, check=False, read_only=read_only,
+  tree, stages, conflicted = _merged_tree_and_stages(
+    Path(source_dir), left, right, merge_base, allow_unrelated_histories, read_only,
   )
-  if proc.returncode > 1:
-    detail = proc.stderr.strip() or proc.stdout.strip()
-    raise RuntimeError(
-      f"git merge-tree failed (rc={proc.returncode}): {detail}"
-    )
-  lines = proc.stdout.split("\0")
-  tree_oid = lines[0].strip() if lines else ""
-  if not tree_oid:
-    raise RuntimeError("git merge-tree returned no merged tree")
-  if proc.returncode == 1:
-    paths: list[str] = []
-    for line in lines[1:]:
-      if not line:
-        break
-      paths.append(line)
+  if conflicted:
     return MergeResult(
-      status="conflict", conflict_paths=paths, conflict_tree_oid=tree_oid,
+      status="conflict", conflict_paths=list(stages), conflict_tree_oid=tree,
     )
-  return MergeResult(status="clean", merged_tree_oid=tree_oid)
+  return MergeResult(status="clean", merged_tree_oid=tree)
+
+
+def _merged_tree_and_stages(
+  repo: Path, left: str, right: str, base: str | None,
+  unrelated: bool = False, read_only: bool = False,
+) -> tuple[str, dict[str, list[str]], bool]:
+  """The merged tree, its unresolved index entries, and Git's conflict verdict.
+
+  Git can report a conflict with no unmerged entries (for example a directory
+  rename split between two destinations), so the verdict is returned separately.
+  """
+  args = ["merge-tree", "--write-tree", "--no-messages", "-z"]
+  if base is not None:
+    args.extend(("--merge-base", base))
+  if unrelated:
+    args.append("--allow-unrelated-histories")
+  proc = _run(repo, *args, left, right, check=False, read_only=read_only, text=False)
+  if proc.returncode not in (0, 1):
+    raise RuntimeError(f"git merge-tree failed (rc={proc.returncode}): {os.fsdecode(proc.stderr).strip()}")
+  tree, *rows = os.fsdecode(proc.stdout).rstrip("\0").split("\0")
+  stages: dict[str, list[str]] = {}
+  for row in rows:
+    meta, path = row.split("\t", 1)
+    stages.setdefault(path, []).append(meta)
+  if not tree:
+    raise RuntimeError("git merge-tree returned no merged tree")
+  return tree, stages, proc.returncode == 1
 
 
 def _change_is_subsumed(
@@ -4893,8 +4902,8 @@ def start_conflict_merge(
 
   When ``merge_base`` is supplied, it is the proven semantic base returned by
   :func:`merge_with_equivalent_changes`. Git's ordinary merge command cannot
-  accept an explicit base, so this path performs the same three-tree merge in
-  the real index with ``read-tree -m -u``, writes conflict markers, and records
+  accept an explicit base, so this path installs the preview tree and its unresolved
+  stages directly in the worktree and index, writes conflict markers, and records
   the normal MERGE_HEAD/ORIG_HEAD state. Abort/finalize therefore remain the
   same as an ordinary merge while already-landed contribution conflicts stay
   eliminated for both platform and app resolvers.
@@ -4924,66 +4933,40 @@ def start_conflict_merge(
       repo, *merge_args, check=False,
     )
   else:
-    verdict = merge_refs(
-      repo, local_branch, upstream_branch, merge_base=merge_base,
+    tree, stages, _conflicted = _merged_tree_and_stages(
+      repo, local_sha, upstream_sha, merge_base,
     )
-    if verdict.status != "conflict" or not verdict.conflict_paths:
+    if not stages:
       return []
     try:
-      # read-tree resolves every clean path directly and leaves only residual
-      # conflicts as staged 1/2/3 entries. The follow-up checkout writes the
-      # familiar markers without collapsing the unmerged index, so binary
-      # conflicts stay unresolved until someone explicitly stages a side.
-      merge_trees_into_worktree(repo, merge_base, local_branch, upstream_branch)
-      # read-tree prepares the exact three-stage index but deliberately does
-      # only trivial whole-blob resolution. Run Git's standard content driver
-      # so disjoint hunks inside one file merge cleanly; a nonzero result is
-      # expected while any genuine conflict remains and is classified below.
+      # Install the exact preview, including its clean renames, modes and
+      # delete/modify survivors. Replace stage zero only on unresolved paths.
+      merge_trees_into_worktree(repo, local_sha, tree)
+      records = []
+      marker_paths = []
+      for path, entries in stages.items():
+        records.append(f"0 {'0' * len(tree)}\t{path}\0")
+        records.extend(f"{entry}\t{path}\0" for entry in entries)
+        sides = {entry.split()[2] for entry in entries if entry.startswith("100")}
+        if {"2", "3"} <= sides:
+          marker_paths.append(path)
       _run(
-        repo, "merge-index", "-o", "git-merge-one-file", "-a", check=False,
+        repo, "update-index", "-z", "--index-info",
+        input=os.fsencode("".join(records)), text=False,
       )
-      stages_by_path: dict[str, set[int]] = {}
-      for row in _run(repo, "ls-files", "-u", "-z").stdout.split("\0"):
-        if "\t" not in row:
-          continue
-        meta, path = row.split("\t", 1)
-        try:
-          stage = int(meta.rsplit(" ", 1)[1])
-        except (IndexError, ValueError):
-          continue
-        stages_by_path.setdefault(path, set()).add(stage)
-      # git-merge-one-file predates Git's modern merge engine and leaves a
-      # stage-1-only entry when both sides deleted the same path (it can even
-      # misdescribe this as a delete/mode conflict). The off-tree verdict
-      # correctly treats that as clean, so finish that unambiguous deletion
-      # before exposing the real residual set.
-      for path, stages in stages_by_path.items():
-        if stages == {1}:
-          _run(repo, "update-index", "--force-remove", "--", path)
-      unresolved = sorted(
-        path for path, stages in stages_by_path.items() if stages != {1}
-      )
-      if unresolved:
-        # Limit marker checkout to paths that remain unmerged. A blanket "."
-        # also consults Git's resolve-undo cache and can resurrect conflicts
-        # that merge-index just resolved cleanly inside the same file. Render
-        # each path independently because delete/modify and binary conflicts
-        # legitimately have no pair of text blobs from which Git can write
-        # markers. Their nonzero checkout is expected: the three-stage index
-        # remains the authoritative unresolved state while other text paths
-        # still receive familiar markers for the resolver.
-        for path in unresolved:
-          _run(
-            repo, "checkout", "--conflict=merge", "--", path, check=False,
-          )
+      if marker_paths:
+        # Keep the resolver's familiar ours/theirs labels on text conflicts.
+        _run(
+          repo, "--literal-pathspecs", "checkout", "--conflict=merge",
+          "--pathspec-from-file=-", "--pathspec-file-nul",
+          input=os.fsencode("\0".join(marker_paths) + "\0"), text=False,
+        )
       _run(repo, "update-ref", "ORIG_HEAD", local_sha)
       _git_control_path(repo, "MERGE_HEAD").write_text(upstream_sha + "\n")
       _git_control_path(repo, "MERGE_MSG").write_text(
         f"Merge {upstream_branch} with reviewed contribution base\n"
       )
-      merged = subprocess.CompletedProcess(
-        args=("git", "read-tree"), returncode=1, stdout="", stderr="",
-      )
+      return list(stages)
     except Exception:
       _run(repo, "reset", "--hard", local_sha, check=False)
       for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"):

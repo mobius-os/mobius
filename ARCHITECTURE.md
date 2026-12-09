@@ -1871,11 +1871,11 @@ reveal preserve their live one-use behavior, not a persisted secret path.
 Transcripts are position-addressed `ChatMessage` rows; `transcript_rows.py`
 is the transaction-local read/write primitive. Optional message IDs never
 replace `(chat_id, seq)`. Creation goes through `chat_writer.create_chat`.
-While the previous release's `chats.messages` column exists, the commit hook
-in `transcript_rows.py` rewrites it from the rows of every chat changed in the
-transaction, so that release can always be rolled back to; chats it wrote are
-converted on demand or in the background, never before readiness. Search
-entries and purge cleanup are schema triggers. See
+The rows are each chat's only transcript copy: migration
+`0123_retire_transcript_mirror` converted any chat still without rows and
+retired the earlier whole-transcript `chats.messages` column, so a commit
+touches only the changed rows plus one small `has_messages`/`updated_at`
+update. Search entries and purge cleanup are schema triggers. See
 `TRANSCRIPT_STORAGE_DESIGN.md`.
 
 
@@ -2199,10 +2199,14 @@ merges and replies, project pushes, Reviewer posts, Store listings, reviews
 and install receipts) are refused to any bearer carrying a guest's lineage:
 the guest's session and the apps, services, agents and helpers it starts,
 whatever access the guest holds (`deps.require_account_owner`,
-`require_account_owner_control`). The apps a guest uses may still read GitHub
-through the owner's connection, as part of the shared workspace, and resolve
-handles in the public directory. This is an API boundary, not a sandbox
-around what a guest-started agent or a guest-edited app can later do.
+`require_account_owner_control`). The owner's phone location history (all
+`/api/location` routes, including an app's `location_history_read`) is refused
+to that lineage the same way (`deps.get_location_owner` for writes,
+`get_owner_or_app_with_location_history_read` for reads). The apps a guest uses
+may still read GitHub through the owner's connection, as part of the shared
+workspace, and resolve handles in the public directory. This is an API
+boundary, not a sandbox around what a guest-started agent or a guest-edited app
+can later do.
 
 The owner may turn on **Full access** for one account grant (`full_access`,
 off by default; a one-time link is a bare cookie and never holds it). It lifts

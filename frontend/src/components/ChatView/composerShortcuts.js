@@ -34,15 +34,15 @@ export function isInlineEditorSubmit(event, { isTouchPrimary = false } = {}) {
   return action === 'submit' || action === 'submit-steer'
 }
 
-/** Paste-without-formatting chord. ClipboardEvent does not reliably retain
- * keyboard modifiers, so the composer snapshots this during keydown and lets
- * the subsequent paste event consume it. */
+/** Paste-without-formatting chord: Cmd/Ctrl+Shift+V, and macOS's Paste and
+ * Match Style, ⌥⇧⌘V (Safari, Chrome's menu), whose Option turns the key into
+ * another character, so the physical key decides there. ClipboardEvent does
+ * not reliably retain keyboard modifiers, so the composer snapshots this
+ * during keydown and lets the subsequent paste event consume it. */
 export function isPlainTextPasteShortcut(event) {
-  return !!(
-    String(event?.key || '').toLowerCase() === 'v'
-    && event?.shiftKey
-    && (event?.metaKey || event?.ctrlKey)
-  )
+  const isV = String(event?.key || '').toLowerCase() === 'v'
+    || (!!event?.altKey && event?.code === 'KeyV')
+  return !!(isV && event?.shiftKey && (event?.metaKey || event?.ctrlKey))
 }
 
 // Chat box formatting: Cmd/Ctrl+B bold, I italic, E code. Cmd/Ctrl+K stays

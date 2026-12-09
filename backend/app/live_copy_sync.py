@@ -83,6 +83,7 @@ from fastapi import HTTPException
 from app import file_checks, fs_locks, line_merge, models, project_scan, project_versions, settled, storage_io, workspace_files
 from app.database import SessionLocal
 from app.federation_transport import FederationTransportError, federation_request, federation_websocket
+from app.remote_project_access import store_token
 from app.timeutil import now_naive_utc
 
 log = logging.getLogger(__name__)
@@ -594,27 +595,6 @@ def _set_state(project_id: str, state: str, detail: str | None = None, *, cursor
     db.commit()
 
 
-def _token_expiry(token: str) -> datetime | None:
-  """Read a renewed token's ``exp`` for display; the issuing host still
-  enforces it."""
-  try:
-    part = token.split(".")[1]
-    claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
-    return datetime.fromtimestamp(int(claims["exp"]), UTC).replace(tzinfo=None)
-  except (IndexError, KeyError, TypeError, ValueError):
-    return None
-
-
-def _store_token(invite_id: str, token: str) -> None:
-  from app.routes.project_handle_invites import _seal
-  with SessionLocal() as db:
-    invite = db.get(models.ReceivedProjectInvite, invite_id)
-    if invite is not None and invite.status == "accepted":
-      invite.access_token_sealed = _seal(token)
-      invite.access_expires_at = _token_expiry(token)
-      db.commit()
-
-
 async def _renewed(copy: _Copy, peer: Peer) -> Peer:
   """The peer to use, with a fresh token when this one expires soon."""
   if copy.expires_at is None or copy.invite_id is None or copy.expires_at - now_naive_utc() > RENEW_WITHIN:
@@ -624,7 +604,7 @@ async def _renewed(copy: _Copy, peer: Peer) -> Peer:
   except (PeerUnavailable, PeerRefused) as exc:
     log.info("live copy %s could not renew access yet: %s", copy.project_id, exc)
     return peer
-  await asyncio.to_thread(_store_token, copy.invite_id, token)
+  await asyncio.to_thread(store_token, copy.invite_id, token)
   return Peer(copy.host, copy.remote_project_id, token)
 
 

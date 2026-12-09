@@ -5,20 +5,26 @@ inside a Möbius image; scripts/test-transcript-previous-code.py runs it with
 an exported release's backend. Either way it runs a release's own code, so
 each release reads and writes the shared database exactly as that release
 does. Commands print JSON. "candidate" means a release that stores
-per-message rows and keeps ``chats.messages`` as their mirror; "previous" is
-the release rolled back to, with or without rows of its own.
+per-message rows (release 1 kept ``chats.messages`` as their mirror; release
+2 retired that column); "previous" is the release rolled back to, with or
+without rows of its own.
 
   python3 transcript_rollback_probe.py <command>
 
   seed          previous: typed fixture chats, a damaged and a deleted one
   dump          either: every chat's decoded transcript, keyed by chat id
-  pending       candidate: chats whose rows are not yet authoritative
+  pending       candidate: chats whose rows are not yet authoritative (always
+                0 once the column is retired: a release-2 migration converts
+                every chat before the server starts)
   write-new     candidate: writer-command edits, a new chat, a rename, a purge
   write-old     previous: an append, a new chat, a rename, a purge; reports the
                 chats left unconverted and the chat purged
   unconverted   any image, server stopped: ids without a conversion marker
+                (none once the column is retired)
   mirror-exact  candidate: converted chats whose legacy bytes are not exactly
-                '[' + ', '.join(row bodies) + ']' (must be none)
+                '[' + ', '.join(row bodies) + ']' (must be none; vacuous once
+                the column is retired)
+  damage        any image: chat id -> preserved damaged bytes (latin-1)
 
 Callers compare dumps as canonical text (json.dumps with sorted keys), so
 1 / 1.0 / True, -0.0 / 0.0 and NaN are all distinguished.
@@ -51,8 +57,14 @@ def database_path():
 
 
 def candidate():
+  """Whether this release stores per-message rows (release 1 or later)."""
   from app import models
-  return hasattr(models.Chat, "legacy_messages")
+  return hasattr(models, "ChatMessage")
+
+
+def legacy_column():
+  with sqlite3.connect(database_path()) as conn:
+    return "messages" in {row[1] for row in conn.execute("PRAGMA table_info(chats)")}
 
 
 def session():
@@ -76,11 +88,16 @@ def seed():
         {"role": "user", "content": f"bulk question {i}", "ts": 10 + i},
         {"role": "assistant", "id": f"bulk-a-{i}", "content": "answer " * 50, "ts": 11 + i},
       ]))
-    db.add(new_chat("damaged", "Damaged", []))
+    legacy = legacy_column()
+    # Without the legacy column there are no damaged bytes to seed; the chat
+    # then holds what conversion leaves for them, the recovery placeholder.
+    db.add(new_chat("damaged", "Damaged", [] if legacy else [
+      {"role": "assistant", "content": "damaged", "transcript_damage": True}]))
     db.add(new_chat("tombstoned", "Deleted soon", [{"role": "user", "content": "deleted prose"}]))
     db.commit()
-  with sqlite3.connect(database_path()) as conn:
-    conn.execute("UPDATE chats SET messages = ? WHERE id = 'damaged'", (b"{not json",))
+  if legacy:
+    with sqlite3.connect(database_path()) as conn:
+      conn.execute("UPDATE chats SET messages = ? WHERE id = 'damaged'", (b"{not json",))
   return {"seeded": BULK + 3}
 
 
@@ -104,6 +121,8 @@ def dump():
 
 def pending():
   from app import transcript_rows
+  if not hasattr(transcript_rows, "unconverted_count"):
+    return {"pending": 0}  # Release 2: the migration converted every chat.
   with session() as db:
     return {"pending": transcript_rows.unconverted_count(db)}
 
@@ -111,12 +130,16 @@ def pending():
 def unconverted():
   with sqlite3.connect(database_path()) as conn:
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    leftovers = {table: conn.execute(f"SELECT COUNT(*) FROM {table} WHERE chat_id = 'bulk-{ROUND * 10 + 5:04d}'").fetchone()[0]
+                 for table in ("chat_messages", "chat_search_entries", "chat_transcript_damage")}
+    if not legacy_column():
+      # Retired column: rows are every chat's only copy, so none can be
+      # unconverted (release 1 may still recreate an empty marker table).
+      return {"unconverted": [], "purged_leftovers": leftovers}
     if "chat_transcript_state" not in tables:
       return {"unconverted": None}
     rows = conn.execute("SELECT id FROM chats c WHERE NOT EXISTS "
                         "(SELECT 1 FROM chat_transcript_state s WHERE s.chat_id = c.id) ORDER BY id")
-    leftovers = {table: conn.execute(f"SELECT COUNT(*) FROM {table} WHERE chat_id = 'bulk-{ROUND * 10 + 5:04d}'").fetchone()[0]
-                 for table in ("chat_messages", "chat_search_entries", "chat_transcript_damage")}
     return {"unconverted": [row[0] for row in rows], "purged_leftovers": leftovers}
 
 
@@ -189,6 +212,8 @@ def write_old():
 
 
 def mirror_exact():
+  if not legacy_column():
+    return {"differ": []}  # No mirror left to compare.
   with sqlite3.connect(database_path()) as conn:
     differ = []
     for chat_id, raw in conn.execute(
@@ -202,7 +227,16 @@ def mirror_exact():
     return {"differ": differ}
 
 
-COMMANDS = {"mirror-exact": mirror_exact, "seed": seed, "dump": dump, "pending": pending, "write-new": write_new,
+def damage():
+  with sqlite3.connect(database_path()) as conn:
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "chat_transcript_damage" not in tables:
+      return {}
+    return {chat_id: bytes(raw).decode("latin-1") for chat_id, raw in conn.execute(
+      "SELECT chat_id, raw FROM chat_transcript_damage ORDER BY id")}
+
+
+COMMANDS = {"damage": damage, "mirror-exact": mirror_exact, "seed": seed, "dump": dump, "pending": pending, "write-new": write_new,
             "write-old": write_old, "unconverted": unconverted}
 
 if __name__ == "__main__":
