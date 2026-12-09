@@ -679,7 +679,11 @@ def _room_command(
     room += ["--ro", str(path)]
   for path in read_write:
     room += ["--rw", str(path)]
-  for name in sorted(set(env) - _SAFE_SCRIPT_ENV_KEYS):
+  # The fence keeps only its own basics: the safe names it lacks would be
+  # dropped, and without XDG_CACHE_HOME every build would refetch into a
+  # temporary home instead of the project's mounted cache.
+  kept = (set(env) - _SAFE_SCRIPT_ENV_KEYS) | (set(env) & {"XDG_CACHE_HOME"})
+  for name in sorted(kept):
     room += ["--keep-env", name]
   return [*room, "--", *cmd]
 

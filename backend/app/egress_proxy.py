@@ -68,12 +68,33 @@ async def _reply(writer: asyncio.StreamWriter, status: str, reason: str) -> None
     writer.close()
 
 
-async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+class _Tunnel:
+  """When either direction of one tunnel last moved bytes. A download is
+  quiet one way for as long as it lasts (the client sent its request), so
+  only a tunnel quiet both ways for ``IDLE_TIMEOUT_S`` is idle."""
+
+  def __init__(self) -> None:
+    self.moved_at = asyncio.get_running_loop().time()
+
+  def idle_for(self) -> float:
+    return asyncio.get_running_loop().time() - self.moved_at
+
+
+async def _pipe(
+  reader: asyncio.StreamReader, writer: asyncio.StreamWriter, tunnel: _Tunnel,
+) -> None:
   try:
-    while chunk := await asyncio.wait_for(reader.read(65536), IDLE_TIMEOUT_S):
+    while (wait := IDLE_TIMEOUT_S - tunnel.idle_for()) > 0:
+      try:
+        chunk = await asyncio.wait_for(reader.read(65536), wait)
+      except asyncio.TimeoutError:
+        continue  # the loop ends unless the other direction moved meanwhile
+      if not chunk:
+        break
+      tunnel.moved_at = asyncio.get_running_loop().time()
       writer.write(chunk)
       await writer.drain()
-  except (asyncio.TimeoutError, ConnectionError):
+  except ConnectionError:
     pass
   finally:
     writer.close()
@@ -124,7 +145,8 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
   log.info("allowed %s (%s)", host, addresses[0])
   writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
   await writer.drain()
-  await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
+  tunnel = _Tunnel()
+  await asyncio.gather(_pipe(reader, up_writer, tunnel), _pipe(up_reader, writer, tunnel))
 
 
 async def serve(parent: int) -> None:

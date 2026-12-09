@@ -684,6 +684,7 @@ def test_a_shared_projects_build_runs_in_a_room(client, auth, db):
     f"cat {secret} >> \"$out\" 2>/dev/null || true\n"
     f"kill -0 {os.getpid()} 2>/dev/null && echo signalled >> \"$out\"\n"
     "echo \"proxy=$HTTPS_PROXY\" >> \"$out\"\n"
+    "test -d \"$XDG_CACHE_HOME\" && echo cache=kept >> \"$out\"\n"
     "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", 9), 1)' "
     "2>/dev/null && echo connected >> \"$out\"\n"
     "exit 0\n"
@@ -698,7 +699,18 @@ def test_a_shared_projects_build_runs_in_a_room(client, auth, db):
   output = client.get(
     f"/api/projects/{project['id']}/artifacts/deck/output/preview.html", headers=auth,
   ).text
-  assert output == "<h1>In project</h1>proxy=http://127.0.0.1:18129\n"
+  assert output == "<h1>In project</h1>proxy=http://127.0.0.1:18129\ncache=kept\n"
+
+
+def test_a_rooms_build_keeps_its_project_cache(tmp_path):
+  """The fence keeps only its own basics, which lack XDG_CACHE_HOME: without
+  it a confined build refetches everything through the exit every time."""
+  env = {"PATH": "/usr/bin", "XDG_CACHE_HOME": str(tmp_path / "cache"), "PROJECT_ROOT": "/p"}
+  cmd = project_builders._room_command(
+    ["true"], env=env, root=tmp_path, read_only=[], read_write=[], home=tmp_path,
+  )
+  kept = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--keep-env"}
+  assert kept == {"XDG_CACHE_HOME", "PROJECT_ROOT", "HTTPS_PROXY", "https_proxy"}
 
 
 def test_a_shared_projects_build_fails_closed_without_rooms(

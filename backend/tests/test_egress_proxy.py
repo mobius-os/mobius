@@ -103,3 +103,62 @@ def test_the_process_reports_its_port_and_logs_to_the_data_folder(tmp_path):
     proc.kill()
     proc.wait()
   assert "refused GET http://example.com/" in (tmp_path / "logs" / "room-downloads.log").read_text()
+
+
+def _tunnel_to(monkeypatch, upstream_handler):
+  """Runs one CONNECT through ``handle`` to a real loopback server driven by
+  ``upstream_handler``, while the client sends nothing after its request and
+  never closes. Returns what the client received after the 200."""
+  monkeypatch.setattr(
+    socket, "getaddrinfo",
+    lambda *_a, **_k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 443))],
+  )
+  real_open_connection = asyncio.open_connection
+
+  async def run():
+    server = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setattr(
+      egress_proxy.asyncio, "open_connection",
+      lambda _address, _port: real_open_connection("127.0.0.1", port),
+    )
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+    writer = _Writer()
+    try:
+      await asyncio.wait_for(egress_proxy.handle(reader, writer), 10)
+    finally:
+      server.close()
+    return bytes(writer.data).split(b"\r\n\r\n", 1)[1]
+
+  return asyncio.run(run())
+
+
+def test_a_long_download_is_not_cut_while_only_the_server_streams(monkeypatch):
+  # The client sent its request and now only reads, for several idle
+  # timeouts: the quiet direction must not end a tunnel that is moving.
+  monkeypatch.setattr(egress_proxy, "IDLE_TIMEOUT_S", 0.3)
+  chunks = [b"%04d" % i for i in range(30)]
+
+  async def stream(_reader, writer):
+    try:
+      for chunk in chunks:  # 30 x 0.05 s = five idle timeouts, never pausing 0.3 s
+        writer.write(chunk)
+        await writer.drain()
+        await asyncio.sleep(0.05)
+    finally:
+      writer.close()
+
+  assert _tunnel_to(monkeypatch, stream) == b"".join(chunks)
+
+
+def test_a_tunnel_quiet_both_ways_still_closes(monkeypatch):
+  monkeypatch.setattr(egress_proxy, "IDLE_TIMEOUT_S", 0.3)
+  upstream_closed = []
+
+  async def silent(reader, writer):
+    upstream_closed.append(await reader.read() == b"")
+    writer.close()
+
+  assert _tunnel_to(monkeypatch, silent) == b""
+  assert upstream_closed == [True]
