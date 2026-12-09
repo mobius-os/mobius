@@ -29,7 +29,7 @@ from app import chat_writer
 from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
-  project_builders, project_mutations, project_versions, schemas,
+  project_builders, project_mutations, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -212,6 +212,20 @@ class ProjectCommit(BaseModel):
     value = value.strip()
     if not value:
       raise ValueError("message must not be blank")
+    return value
+
+
+class ProjectDiscard(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  # The changed files to take back to the last commit; null: every one.
+  paths: list[str] | None = Field(default=None, max_length=1000)
+
+  @field_validator("paths")
+  @classmethod
+  def bound_paths(cls, value: list[str] | None) -> list[str] | None:
+    if value is not None and any(not path or len(path) > 2048 for path in value):
+      raise ValueError("each path must be 1 to 2048 characters")
     return value
 
 
@@ -2707,6 +2721,67 @@ async def commit_project_git(
       return await settled.run_settled(
         project_git.commit_project, _project_root(project), body.message, body.expected_head,
       )
+
+
+@router.post(
+  "/{project_id}/git/discard", dependencies=[Depends(reject_cross_site)],
+)
+async def discard_project_git_changes(
+  project_id: str,
+  body: ProjectDiscard,
+  owner: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Take changed files back to the last commit: every changed file, or
+  ``paths``. It lands through the project's write path as one changeset, so
+  open pages and live copies follow and what each file held stays in its
+  versions (``project_versions``). Nothing is committed."""
+  project = _live_project(db, project_id)
+  root = _project_root(project)
+  paths = None
+  if body.paths is not None:
+    paths = [_resolve_project_path(project, path)[1].relative_to(root).as_posix() for path in body.paths]
+  with _project_git(db, project):
+    async with fs_locks.source_dir_lock(str(root)):
+      try:
+        changed, outcomes = await settled.run_settled(
+          _discard_to_last_commit, str(project.id), root, paths,
+          actor_key="owner", display_name=owner.username or "Owner",
+        )
+      except project_writes.ChangedMeanwhile:
+        raise HTTPException(409, "A file changed while its changes were being discarded. Try again.") from None
+      status = await settled.run_settled(project_git.project_status, root)
+  _publish_landed(db, project.id, outcomes)
+  return {**status, "changed": changed}
+
+
+def _discard_to_last_commit(
+  project_id: str, root: Path, paths: list[str] | None, *, actor_key: str, display_name: str,
+) -> tuple[int, list[project_mutations.Outcome]]:
+  """The discard itself, under the caller's source lock: plan from Git, land
+  the files as one changeset, then unstage them. Returns how many files went
+  back and the changeset's outcomes."""
+  steps = project_git.discard_plan(root, paths, max_bytes=project_versions.MAX_VERSION_BYTES)
+  changes = []
+  for step in steps:
+    if step.current is None and step.committed is None:
+      continue  # a new file only Git's index still holds: unstaging drops it
+    base = None
+    if step.current is not None:
+      # Kept first: should the file change again before it lands, the two
+      # edits combine from this version rather than one replacing the other.
+      base = project_versions.keep(project_id, step.current)
+    changes.append(project_mutations.Change(
+      path=step.path, content=step.committed, base_revision=base,
+      executable=step.executable if step.committed is not None else None,
+    ))
+  _txn, outcomes = project_mutations.apply_changes(
+    project_id=project_id, root=root, changes=changes, actor_key=actor_key, display_name=display_name,
+  ) if changes else ("", [])
+  staged = [step.path for step in steps if step.staged]
+  if staged:
+    project_git.unstage(root, staged)
+  return len(steps), outcomes
 
 
 @router.get("/{project_id}/git/diff")

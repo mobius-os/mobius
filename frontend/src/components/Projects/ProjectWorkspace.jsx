@@ -10,6 +10,8 @@ import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.j
 import ProjectThemeResource, { ProjectThemeSourceView } from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
+import { gitChangeCount } from '../../lib/projectGit.js'
+import { ChangesCount } from './ProjectChangeDiff.jsx'
 import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
@@ -85,6 +87,8 @@ export default function ProjectWorkspace({
   const [drawerOpen, setDrawerOpen] = useState(false)
   // Files, one level into the sidebar: its tree draws into `filesNode`.
   const [filesIn, setFilesIn] = useState(false)
+  // Which level of Files: the tree, or (from its count) the project's changes.
+  const [filesView, setFilesView] = useState('files')
   const [filesNode, setFilesNode] = useState(null)
   const [unsavedFiles, setUnsavedFiles] = useState(() => new Set())
   const [workspaceEl, setWorkspaceEl] = useState(null)
@@ -110,6 +114,13 @@ export default function ProjectWorkspace({
     refetchInterval: 10_000,
   })
   const activeWorkCount = claimsQuery.data?.claims?.length || 0
+  // The same status the Finder reads (one shared query): its changed files.
+  const gitStatusQuery = useQuery({
+    queryKey: ['projects', 'git', project.id, 'status'],
+    queryFn: async ({ signal }) => jsonOrThrow(await api.projects.gitStatus(project.id, { signal }), 'Changes failed:'),
+    staleTime: 5_000,
+  })
+  const changedFiles = gitChangeCount(gitStatusQuery.data)
   const collaborationQuery = useQuery({
     queryKey: ['projects', 'collaboration', project.id],
     queryFn: async () => jsonOrThrow(
@@ -374,7 +385,7 @@ export default function ProjectWorkspace({
         // An action, never a place: like the Möbius sidebar's, never highlighted.
         { id: 'new', label: creatingChat ? 'Creating chat…' : 'New chat', Icon: NewChatNavIcon, disabled: creatingChat, onClick: fromDrawer(() => void createChat()) },
         // Files steps the sidebar into the project's file tree.
-        { id: 'files', label: 'Files', Icon: Document, onClick: () => setFilesIn(true) },
+        { id: 'files', label: 'Files', Icon: Document, end: changedFiles ? `${changedFiles} changed` : null, onClick: () => { setFilesView('files'); setFilesIn(true) } },
       ]}
       artifacts={(
         <ProjectArtifactRows
@@ -408,8 +419,15 @@ export default function ProjectWorkspace({
       ]}
       chats={chatsSection}
       footer={liveCopy ? <LiveCopyStatus projectId={project.id} handle={liveCopy.from_handle} /> : null}
-      sub={{
+      sub={filesView === 'changes' ? {
+        title: 'Changes',
+        backLabel: 'Files',
+        onBack: () => setFilesView('files'),
+        content: <div ref={setFilesNode} className="project-nav__files" />,
+      } : {
         title: 'Files',
+        // Files names its changes beside the title; they open Changes.
+        aside: <ChangesCount count={changedFiles} onClick={() => setFilesView('changes')} />,
         onBack: () => setFilesIn(false),
         content: <div ref={setFilesNode} className="project-nav__files" />,
       }}
@@ -493,6 +511,7 @@ export default function ProjectWorkspace({
                     onFilesMoved={moveFileTabs}
                     onFilesRemoved={closeFileTabs}
                     onUnsavedChange={setUnsavedFiles}
+                    explorerView={filesView}
                   />
                 </div>
               </div>

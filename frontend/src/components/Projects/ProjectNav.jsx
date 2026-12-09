@@ -2,7 +2,7 @@
    is the project's sidebar; on a phone it is a drawer over the project
    (`overlay`: a scrim, swipe left or Escape to close). Either way it is drawn
    with the Möbius sidebar's own rows and labels (Drawer.css), and steps in one
-   level at a time (`sub`: Files), with Back to the project. Its header is one
+   level at a time (`sub`: Files, then Changes), with Back to the level above. Its header is one
    row the height of the Möbius bar (back to All projects, the project's icon
    and name), so New chat sits where it does in the Möbius sidebar. */
 import { useEffect, useRef } from 'react'
@@ -43,7 +43,7 @@ export default function ProjectNav({
   chats = null,
   // A status line at the bottom (a live copy's).
   footer = null,
-  // One level in: { title, onBack, aside, content }; `inside` shows it.
+  // One level in: { title, backLabel, onBack, aside, content }; `inside` shows it.
   sub = null,
   inside = false,
   // A phone's drawer: { open, onClose }.
@@ -100,7 +100,7 @@ export default function ProjectNav({
         <div className="project-nav__level project-nav__level--in" inert={inside ? undefined : true} aria-hidden={inside ? undefined : 'true'}>
           <div className="project-nav__top">
             <button type="button" className="project-nav__back" onClick={sub?.onBack}>
-              <ChevronLeft width={18} height={18} aria-hidden="true" /><span>{project.name}</span>
+              <ChevronLeft width={18} height={18} aria-hidden="true" /><span>{sub?.backLabel || project.name}</span>
             </button>
           </div>
           <div className="project-nav__subtitle"><h2>{sub?.title || ''}</h2>{sub?.aside}</div>

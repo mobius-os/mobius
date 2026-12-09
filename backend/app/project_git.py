@@ -274,6 +274,87 @@ def commit_project(root: Path, message: str, expected_head: str | None = None) -
   return project_status(root)
 
 
+@dataclass(frozen=True)
+class DiscardStep:
+  """One changed file going back to the last commit: what it holds now and
+  what the commit holds (None where the file is absent), and whether Git's
+  index holds a change of it too."""
+  path: str
+  current: bytes | None
+  committed: bytes | None
+  executable: bool
+  staged: bool
+
+
+def discard_plan(root: Path, paths: list[str] | None, *, max_bytes: int) -> list[DiscardStep]:
+  """What taking changes back to the last commit does, for every changed
+  project file (only ``paths`` when given; unchanged paths are ignored). A
+  new file goes away, a removed one comes back, a changed one gets the
+  commit's content. It changes nothing; the caller lands the steps through
+  the project's write path and then ``unstage``s them."""
+  root = root.resolve()
+  context = _discover(root)
+  if context is None:
+    raise GitProjectError("Start versioning before discarding changes.")
+  if context.repo != root:
+    raise GitProjectError("This project is inside a shared repository and cannot discard changes here.")
+  code, _output, _truncated = _run_git(context.repo, "rev-parse", "-q", "--verify", "HEAD^{commit}", limit=512)
+  if code != 0:
+    raise GitProjectError("Commit something first: there is no commit to go back to.")
+  status = project_status(root)
+  if status["truncated"]:
+    raise GitProjectError("This project has too many changes to discard here.")
+  wanted = set(paths) if paths is not None else None
+  steps = []
+  for row in status["changes"]:
+    path = row["path"]
+    if wanted is not None and path not in wanted:
+      continue
+    if row["status"] == "conflict":
+      raise GitProjectError(f"Finish the merge of {path} before discarding its changes.")
+    target = root / path
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+      raise GitProjectError(f"{path} is not a regular file, so it cannot be discarded here.")
+    if target.exists() and target.stat().st_size > max_bytes:
+      raise GitProjectError(f"{path} is too large to discard here.")
+    committed, executable = _committed_file(context, path, max_bytes)
+    current = target.read_bytes() if target.exists() else None
+    steps.append(DiscardStep(path, current, committed, executable, row["staged"]))
+  return steps
+
+
+def _committed_file(context: _GitContext, path: str, max_bytes: int) -> tuple[bytes | None, bool]:
+  """A file's content in HEAD and whether it is executable there; (None,
+  False) when HEAD does not have it."""
+  code, output, _truncated = _run_git(
+    context.repo, "ls-tree", "-z", "-l", "HEAD", "--", f":(literal){path}", limit=4096,
+  )
+  record = output.split(b"\0")[0] if code == 0 else b""
+  if not record:
+    return None, False
+  mode, kind, blob, size = record.split(b"\t", 1)[0].split()
+  if kind != b"blob" or mode not in (b"100644", b"100755"):
+    raise GitProjectError(f"{path} is not a regular file in the last commit, so it cannot be discarded here.")
+  if int(size) > max_bytes:
+    raise GitProjectError(f"{path} is too large to discard here.")
+  code, content, truncated = _run_git(
+    context.repo, "cat-file", "blob", blob.decode("ascii"), limit=max_bytes + 1,
+  )
+  if code != 0 or truncated:
+    raise GitProjectError(f"Git could not read {path} from the last commit.")
+  return content, mode == b"100755"
+
+
+def unstage(root: Path, paths: list[str]) -> None:
+  """Take ``paths`` out of Git's index, back to the last commit's entries,
+  so a discarded file is not left staged."""
+  for start in range(0, len(paths), 100):
+    _run_git_write(
+      root.resolve(), "reset", "-q", "HEAD", "--",
+      *(f":(literal){path}" for path in paths[start:start + 100]),
+    )
+
+
 def _owned_context(root: Path) -> _GitContext:
   root = root.resolve()
   context = _discover(root)

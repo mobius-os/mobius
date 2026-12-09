@@ -168,7 +168,7 @@ function TreeRow({ entry, depth, open, tree }) {
         <span className={`project-tree__name${annotation?.status ? ` project-tree__name--${annotation.status}` : ''}`}>{entry.name}</span>
         {!isDir && Number.isFinite(entry.size) && <small className="project-tree__size">{formatSize(entry.size)}</small>}
         {!isDir && tree.unsaved?.has(entry.path) && <span className="project-tree__unsaved" title="Unsaved changes" aria-label="Unsaved changes" />}
-        {annotation && <span className={`project-finder__git-badge project-finder__git-badge--${annotation.kind}`} title={annotation.label} aria-label={annotation.label}>{annotation.code}</span>}
+        {annotation && <span className={`project-finder__git-badge project-finder__git-badge--${annotation.status || annotation.kind}`} title={annotation.label} aria-label={annotation.label}>{annotation.code}</span>}
       </button>
       {hasMenu && (
         <button

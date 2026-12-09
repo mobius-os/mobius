@@ -361,3 +361,53 @@ test('tracked changes and project-owned repositories retain their ordinary line 
     assert.doesNotMatch(summary, /New files/)
   }
 })
+
+
+test('Files names its changed files, which open Changes one level further in', () => {
+  const status = {
+    available: true, branch: 'main', repository_scope: 'project',
+    changes: [{ path: 'a.md', status: 'modified', additions: 1, deletions: 0 }, { path: 'b.md', status: 'untracked', additions: 2, deletions: 0 }],
+    counts: { modified: 1, untracked: 1 },
+  }
+  const markup = renderWorkspace({ entryFile: OPEN_FILE }, status)
+  assert.match(sidebarOf(markup), /drawer__item-text">Files<\/span><span class="drawer__item-count">2 changed</)
+  const inside = markup.slice(markup.indexOf('project-nav__level--in'))
+  assert.match(inside, /<h2>Files<\/h2><button type="button" class="project-changes-count" aria-label="2 changed, show changes">/)
+})
+
+test('the Changes list gives each file its letter and Discard, and Discard all past one', () => {
+  const status = {
+    available: true, branch: 'main', repository_scope: 'project', head: 'abc',
+    line_stats: { available: true, additions: 3, deletions: 1 },
+    changes: [
+      { path: 'a.md', status: 'modified', additions: 1, deletions: 1 },
+      { path: 'new.md', status: 'untracked', additions: 2, deletions: 0 },
+    ],
+    counts: { modified: 1, untracked: 1 },
+  }
+  const changes = renderFinder({}, status)
+  assert.match(changes, /git-badge--modified" title="Modified">M</)
+  assert.match(changes, /git-badge--untracked" title="Added">A</)
+  assert.match(changes, /aria-label="Discard changes to a.md"/)
+  assert.match(changes, />Discard all changes</)
+  assert.match(changes, /Commit changes/)
+  // Viewers who may not change the files see no Discard.
+  const readOnly = renderFinder({ fileSource: {
+    id: 'viewer', readOnly: true,
+    filesKey: path => ['projects', 'files', 'viewer', path], gitStatusKey: () => ['projects', 'git', 'project-1', 'status'], gitDiffKey: path => ['d', path],
+    files: async () => new Response('{"entries":[]}'), gitStatus: async () => new Response('{}'), gitDiff: async () => new Response('{}'), readFile: async () => new Response('{}'),
+  } }, status)
+  assert.doesNotMatch(readOnly, /Discard/)
+})
+
+test('saved changes read side by side, the last commit beside the file now', async () => {
+  const { ProjectFileDiff } = await vite.ssrLoadModule('/src/components/Projects/ProjectChangeDiff.jsx')
+  const markup = renderToStaticMarkup(React.createElement(ProjectFileDiff, {
+    changed: true, layout: 'split',
+    query: { data: { patch: 'diff --git a/note.md b/note.md\n--- a/note.md\n+++ b/note.md\n@@ -1 +1 @@\n-before line\n+after line\n', truncated: false } },
+  }))
+  assert.match(markup, /aria-label="Side-by-side diff for note.md"/)
+  assert.match(markup, /<span>Last commit<\/span><span>Now<\/span>/)
+  assert.match(markup, /project-split-diff--del"><mark>before<\/mark> line/)
+  assert.match(markup, /project-split-diff--add"><mark>after<\/mark> line/)
+})
