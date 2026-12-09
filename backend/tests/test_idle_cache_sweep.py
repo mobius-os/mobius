@@ -260,10 +260,13 @@ def test_sweep_roots_leave_the_database_secrets_and_lock_files_alone(tmp_path):
 def test_the_image_is_swept_only_for_the_programs_this_containers_tools_fault_in(tmp_path):
   groups = sweep_roots(_tree(tmp_path, "contrib"))
 
-  assert groups["programs"] == (
-    Path(sysconfig.get_path("stdlib")), Path("/usr/lib"), Path("/usr/local/bin"),
-  )
-  everything = [str(root) for group in groups.values() for root in group]
+  stdlib = Path(sysconfig.get_path("stdlib"))
+  assert groups["programs"] == (stdlib, Path("/usr/lib"), Path("/usr/local/bin"))
+  # The interpreter's own folder is wherever this Python lives (CI's setup-python
+  # keeps it under /opt); the equality above already pins it, so leave it out.
+  everything = [
+    str(root) for group in groups.values() for root in group if root != stdlib
+  ]
   assert not any(root.startswith(("/opt", "/app", "/usr/bin", "/usr/share")) for root in everything)
 
 

@@ -1295,6 +1295,7 @@ async def test_registered_startup_recovery_shows_interrupted_revision_and_restar
 ):
   from types import SimpleNamespace
   from app import startup
+  from app.boot_timing import BootStopwatch
 
   first = inputs.start_run(db, chat.id, "rt-registered-old")
   assert inputs.edit(client, chat.id, first, op="add", key="wording", prompt="Old?").status_code == 200
@@ -1314,7 +1315,7 @@ async def test_registered_startup_recovery_shows_interrupted_revision_and_restar
   task = next(task for task in startup.DATABASE_STARTUP_TASKS
               if task.name == "report unshown owner requests")
   ctx = SimpleNamespace(logger=SimpleNamespace(warning=lambda *_: None, error=lambda *_: None),
-                        failed_tasks=[])
+                        failed_tasks=[], stopwatch=BootStopwatch())
   await startup.run_startup_tasks(ctx, (task,))
   assert ctx.failed_tasks == []
   with SessionLocal() as session:
