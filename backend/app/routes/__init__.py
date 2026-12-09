@@ -131,13 +131,11 @@ project_handle_invites_router = _load("project_handle_invites")
 project_clashes_router = _load("project_clashes")
 project_agent_router = _load("project_agent")
 project_agent_relay_router = _load("project_agent_relay")
-live_copy_source_router = _load("live_copy_source")
 project_member_access_router = _load("project_member_access")
 remote_projects_router = _load("remote_projects")
 remote_project_chats_router = _load("remote_project_chats")
 project_change_stream_router = _load("project_change_stream")
 project_guest_chats_router = _load("project_guest_chats")
-live_copies_router = _load("live_copies")
 shared_apps_router = _load("shared_apps")
 
 __all__ = [
@@ -218,13 +216,11 @@ __all__ = [
   "project_clashes_router",
   "project_agent_router",
   "project_agent_relay_router",
-  "live_copy_source_router",
   "project_member_access_router",
   "remote_projects_router",
   "remote_project_chats_router",
   "project_change_stream_router",
   "project_guest_chats_router",
-  "live_copies_router",
   "connect_offers_router",
   "shared_apps_router",
 ]

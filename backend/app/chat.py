@@ -7122,6 +7122,7 @@ async def _run_chat_impl_with_db(
   # single-worker ASGI loop and the other turns and SSE streams sharing it.
   # A guest who joined by @handle pays with their own subscription, so this
   # Möbius need not be signed in to the provider they chose (agent_relay).
+  # The generation re-check below covers a Stop landing in either await.
   if await run_in_threadpool(agent_relay.pays_own_way, chat_id):
     auth_error = None
   else:

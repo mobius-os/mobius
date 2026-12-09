@@ -87,6 +87,13 @@ def member_of(db: Session, chat_id: str) -> models.ProjectMember | None:
   return db.get(models.ProjectMember, found.member_id) if found is not None else None
 
 
+def pays_own_way(db: Session, chat_id: str) -> bool:
+  """Whether this chat is the own chat of a member who joined by @handle,
+  whose runs their own subscription carries (``agent_relay``)."""
+  member = member_of(db, chat_id)
+  return member is not None and bool(member.handle)
+
+
 def may_write(member: models.ProjectMember) -> bool:
   """Whether the member may write in their own chats: its agent edits the
   project, so only a member who may edit it."""
