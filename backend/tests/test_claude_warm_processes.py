@@ -442,3 +442,29 @@ async def test_an_owner_turn_is_measured_again_on_the_owners_line(warm, tmp_path
     holds=agent_admission.TurnStartHolds(),
   )
   assert deferral is None and client.disconnected
+
+
+@pytest.mark.asyncio
+async def test_each_turn_sets_its_own_out_of_memory_preference(warm, tmp_path, monkeypatch):
+  from app.process_groups import AGENT_OOM_SCORE_ADJ, OWNER_TURN_OOM_SCORE_ADJ
+
+  preferences: list[int] = []
+
+  def record_priority(pgid, *, logger, label, oom_score_adj=AGENT_OOM_SCORE_ADJ):
+    preferences.append(oom_score_adj)
+    return True
+
+  monkeypatch.setattr(claude_sdk_runner, "_claude_process_group_id", lambda client: 4242)
+  monkeypatch.setattr(claude_sdk_runner, "lower_process_group_priority", record_priority)
+  await _turn(tmp_path, session_id=None, owner_turn=True)
+  await _turn(tmp_path, turn=2, owner_turn=False)
+  await _turn(tmp_path, turn=3, owner_turn=True)
+
+  [client] = warm.clients
+  assert client.connects == 1
+  # Each turn's own preference, and the most killable one while parked.
+  assert preferences == [
+    OWNER_TURN_OOM_SCORE_ADJ, AGENT_OOM_SCORE_ADJ,
+    AGENT_OOM_SCORE_ADJ, AGENT_OOM_SCORE_ADJ,
+    OWNER_TURN_OOM_SCORE_ADJ, AGENT_OOM_SCORE_ADJ,
+  ]

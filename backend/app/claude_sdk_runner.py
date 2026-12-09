@@ -670,6 +670,10 @@ async def _keep_warm_process(
     or not client_is_idle(process.client)
   ):
     return False
+  # Idle, it is only a speed-up: the first process an out-of-memory event takes.
+  lower_process_group_priority(
+    process.process_group_id, logger=log, label="Kept Claude CLI",
+  )
   process.router.unbind()
   return claude_warm.POOL.park(process, session_id=session_id)
 
@@ -2456,14 +2460,16 @@ async def run_claude_sdk_turn(
         process_group_id = warm_process.process_group_id
       else:
         process_group_id = _claude_process_group_id(client)
-        lower_process_group_priority(
-          process_group_id,
-          logger=log,
-          label="Claude CLI",
-          oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
-        )
         if warm_process is not None:
           warm_process.process_group_id = process_group_id
+      # A kept process serves owner and automatic turns alike, so each turn
+      # sets the out-of-memory preference its own commands inherit.
+      lower_process_group_priority(
+        process_group_id,
+        logger=log,
+        label="Claude CLI",
+        oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
+      )
       active_client.set_process_group_id(process_group_id)
       if not active_client.accepts_native_prompt:
         # Stopped or superseded while connecting: end here, through the
