@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Document, Hamburger, Members, Pulse } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -7,6 +7,8 @@ import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
 import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
+import { guestChatByline, guestChatsQuery } from '../../lib/projectGuestChats.js'
+import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import ProjectThemeResource, { ProjectThemeSourceView } from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
@@ -19,7 +21,6 @@ import ProjectNav from './ProjectNav.jsx'
 import ProjectActivityPanel from './ProjectActivityPanel.jsx'
 import ProjectSettings from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
-import LiveCopyStatus from './LiveCopyStatus.jsx'
 import './Projects.css'
 
 // Below this width the project's sidebar becomes a drawer behind a menu button.
@@ -34,6 +35,14 @@ const LINKED_APP_ROW = 'linked-app'
 // covers the Möbius tab strips while it is in front (Shell.jsx).
 //
 // Tab ids: 'results', 'files', 'chat:<id>', 'artifact:<id>'.
+//
+// `membership` is set for a project someone else owns that this Möbius's
+// owner joined (a remote project, RemoteProject): `{ role, ownerHandle,
+// members }`. The workspace then offers what that role may do on the owner's
+// Möbius and leaves out the owner's own controls (renaming, sharing, settings,
+// the owner's chats and agents, the GitHub connection); its Chats are the
+// member's own and those others shared (routes/project_guest_chats), and they
+// open in the shell's own tabs.
 export default function ProjectWorkspace({
   project,
   linkedApp,
@@ -64,12 +73,12 @@ export default function ProjectWorkspace({
   startRenaming = false,
   onRename,
   onRenameEnd,
+  membership = null,
   onDelete,
 }) {
+  const member = membership != null
+  const canEdit = !member || roleAllows(membership.role, 'editor')
   const isAppProject = !!(linkedApp || linkedProjectAppId(project))
-  // A project shared with this Möbius by @handle and accepted as a live copy:
-  // an ordinary project here, kept in step with theirs (live_copy_sync).
-  const liveCopy = project.template?.live_copy || null
   const [error, setError] = useState('')
   const [renaming, setRenaming] = useState(false)
   const [renameValue, setRenameValue] = useState(project.name)
@@ -97,16 +106,23 @@ export default function ProjectWorkspace({
   const renameInputRef = useRef(null)
   const queryClient = useQueryClient()
 
-  const chatsQuery = useQuery({
+  const ownerChatsQuery = useQuery({
     queryKey: projectQueries.keys.chats(project.id),
     queryFn: async () => {
       const rows = await jsonOrThrow(await api.projects.chats(project.id), 'Project chats failed:')
       return Array.isArray(rows) ? rows : []
     },
     initialData: Array.isArray(project.chats) ? project.chats : undefined,
+    enabled: !member,
   })
+  const memberChatsQuery = useQuery({ ...guestChatsQuery(project.id), enabled: member })
+  const chatsQuery = member ? memberChatsQuery : ownerChatsQuery
   const chats = chatsQuery.data || []
   const artifacts = useQuery(projectArtifactsQuery(project.id)).data || []
+  const fileSource = useMemo(
+    () => (member ? memberFileSource(project.id, membership.role) : undefined),
+    [member, project.id, membership?.role],
+  )
   const claimsQuery = useQuery({
     queryKey: projectQueries.keys.workClaims(project.id),
     queryFn: async () => jsonOrThrow(
@@ -306,6 +322,13 @@ export default function ProjectWorkspace({
       {project.name}
     </button>
   )
+  // A member's project is the owner's to rename: its name, and whose it is.
+  const memberTitle = className => (
+    <div className={`${className} project-workspace__title--member`}>
+      <span>{project.name}</span>
+      <small>{`@${membership.ownerHandle}’s project · ${membership.role[0].toUpperCase()}${membership.role.slice(1)}`}</small>
+    </div>
+  )
 
   function tabTitle(id) {
     if (id === 'results') return 'Results'
@@ -323,7 +346,7 @@ export default function ProjectWorkspace({
       <div className="chat__empty-wrap">
         <div className="chat__empty">
           <p className="chat__empty-title">What’s on your mind?</p>
-          <button type="button" className="chat__empty-action" disabled={creatingChat} onClick={() => void createChat()}>{creatingChat ? 'Starting…' : 'Start a chat'}</button>
+          {canEdit && <button type="button" className="chat__empty-action" disabled={creatingChat} onClick={() => void createChat()}>{creatingChat ? 'Starting…' : 'Start a chat'}</button>}
         </div>
       </div>
     </div>
@@ -340,9 +363,23 @@ export default function ProjectWorkspace({
       {chatsQuery.isLoading ? (
         <p className="project-nav__empty" role="status">Loading chats…</p>
       ) : chatsQuery.isError ? (
-        <div className="project-nav__empty" role="alert"><p>Chats are unavailable.</p><button type="button" onClick={() => chatsQuery.refetch()}>Try again</button></div>
-      ) : listedChats.length === 0 ? (
-        <p className="project-nav__empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
+        <div className="project-nav__empty" role="alert"><p>{member && chatsQuery.error?.message ? chatsQuery.error.message : 'Chats are unavailable.'}</p><button type="button" onClick={() => chatsQuery.refetch()}>Try again</button></div>
+      ) : (member ? chats : listedChats).length === 0 ? (
+        <p className="project-nav__empty">{!member
+          ? 'Describe what you want to make in a new chat. It can work with all the files in this project.'
+          : canEdit
+            ? 'Ask your assistant about this project. Your chats are yours unless you share them.'
+            : 'Chats others share with the project appear here.'}</p>
+      ) : member ? (
+        // A member's chats live on the owner's Möbius and open in their own tab.
+        <div className="project-chats__list">
+          {chats.map(chat => (
+            <button type="button" key={chat.id} className="drawer__item project-chat-row" onClick={fromDrawer(() => onOpenChat?.(chat))}>
+              <span className="drawer__item-text">{chat.title}</span>
+              <small className="project-chat-row__status">{guestChatByline(chat)}</small>
+            </button>
+          ))}
+        </div>
       ) : (
         <ProjectChatList
           chats={listedChats}
@@ -360,13 +397,13 @@ export default function ProjectWorkspace({
   const projectNav = (
     <ProjectNav
       project={project}
-      title={!compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
+      title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
       onAllProjects={onBack ? fromDrawer(onBack) : null}
       items={[
         // An action, never a place: like the Möbius sidebar's, never highlighted.
-        { id: 'new', label: creatingChat ? 'Creating chat…' : 'New chat', Icon: NewChatNavIcon, disabled: creatingChat, onClick: fromDrawer(() => void createChat()) },
+        canEdit && { id: 'new', label: creatingChat ? 'Creating chat…' : 'New chat', Icon: NewChatNavIcon, disabled: creatingChat, onClick: fromDrawer(() => void createChat()) },
         { id: 'files', label: 'Files', Icon: Document, current: activeTab === 'files', onClick: () => openFromDrawer('files') },
-      ]}
+      ].filter(Boolean)}
       artifacts={(
         <ProjectArtifactRows
           artifacts={linkedApp ? [{ id: LINKED_APP_ROW, name: linkedApp.name, builder: 'app', app: linkedApp }, ...artifacts] : artifacts}
@@ -380,7 +417,7 @@ export default function ProjectWorkspace({
         {
           id: 'starters',
           title: 'Start a chat',
-          items: (project.template?.actions || []).map(action => ({
+          items: (member ? [] : project.template?.actions || []).map(action => ({
             id: `starter:${action.id}`,
             label: action.name,
             disabled: creatingChat,
@@ -391,16 +428,15 @@ export default function ProjectWorkspace({
           id: 'project',
           title: 'Project',
           items: [
-            // A live copy follows its owner's project, so it is not shared from here.
-            !liveCopy && { id: 'share', label: 'Share', Icon: Members, popup: 'dialog', onClick: fromDrawer(() => openSettings('people')) },
+            // Sharing and Settings are the owner's: a member sees neither.
+            !member && { id: 'share', label: 'Share', Icon: Members, popup: 'dialog', onClick: fromDrawer(() => openSettings('people')) },
             { id: 'activity', label: 'Activity', Icon: Pulse, end: activeWorkCount || null, onClick: fromDrawer(() => { activityHistory.open(); setActivityOpen(true) }) },
             // General (rename, delete), People and Version control.
-            { id: 'settings', label: 'Settings', Icon: SettingsNavIcon, popup: 'dialog', onClick: fromDrawer(() => openSettings('general')) },
+            !member && { id: 'settings', label: 'Settings', Icon: SettingsNavIcon, popup: 'dialog', onClick: fromDrawer(() => openSettings('general')) },
           ].filter(Boolean),
         },
       ]}
       chats={chatsSection}
-      footer={liveCopy ? <LiveCopyStatus projectId={project.id} handle={liveCopy.from_handle} /> : null}
       overlay={compact ? { open: drawerOpen, onClose: () => setDrawerOpen(false) } : null}
     />
   )
@@ -413,9 +449,9 @@ export default function ProjectWorkspace({
             <Hamburger width={20} height={20} aria-hidden="true" />
           </button>
           <div className="project-workspace__identity">
-            {renaming ? renameForm
+            {renaming && !member ? renameForm
               : activeTab.startsWith('chat:') || activeTab.startsWith('artifact:') ? <span className="project-workspace__title">{tabTitle(activeTab)}</span>
-                : renameButton('project-workspace__title')}
+                : member ? memberTitle('project-workspace__title') : renameButton('project-workspace__title')}
           </div>
         </div>
       )}
@@ -439,9 +475,9 @@ export default function ProjectWorkspace({
               ))}
             </div>
           )}
-          {isAppProject && !linkedApp && <p className="project-source-notice">The linked app is unavailable. Source files are preserved; updating is unavailable.</p>}
+          {isAppProject && !linkedApp && !member && <p className="project-source-notice">The linked app is unavailable. Source files are preserved; updating is unavailable.</p>}
           {error && <p className="projects-error" role="alert">{error}</p>}
-          <ProjectClashes projectId={project.id} />
+          {canEdit && <ProjectClashes projectId={project.id} />}
 
           <div className="project-tabs__body">
             {!activeTab && chatWaiting}
@@ -452,6 +488,7 @@ export default function ProjectWorkspace({
                   projectId={project.id}
                   linkedApp={linkedApp}
                   onOpenApp={onOpenApp}
+                  canBuild={canEdit}
                   onOpen={artifactId => openTab(`artifact:${artifactId}`)}
                   onEditSource={path => { openTab('files'); setRequestedFile({ path, key: Date.now() }) }}
                 />
@@ -464,14 +501,17 @@ export default function ProjectWorkspace({
                   projectId={project.id}
                   projectName={project.name}
                   artifactTypes={project.template?.artifact_types}
-                  onBuildFile={buildFileAsArtifact}
+                  fileSource={fileSource}
+                  onBuildFile={canEdit ? buildFileAsArtifact : undefined}
                   excludedBuilders={isAppProject ? ['app'] : []}
-                  sourceDescription={isAppProject ? 'Open app to use the running version. Save edits here, then Build & update app when ready.' : undefined}
-                  onSourceChanged={isAppProject ? undefined : rebuildRegisteredArtifacts}
+                  sourceDescription={!isAppProject ? undefined : member
+                    ? 'These are the app’s linked files. Save your edits for the owner to build and update.'
+                    : 'Open app to use the running version. Save edits here, then Build & update app when ready.'}
+                  onSourceChanged={isAppProject || !canEdit ? undefined : rebuildRegisteredArtifacts}
                   requestedFile={requestedFile}
                   entryFile={entryFile}
                   onEntryFileHandled={onEntryFileHandled}
-                  onOpenGit={liveCopy ? undefined : () => openSettings('version-control')}
+                  onOpenGit={member ? undefined : () => openSettings('version-control')}
                   resources={<ProjectThemeResource onOpen={() => { themeHistory.open(); setThemeOpen(true) }} />}
                 />
                 </div>
@@ -493,6 +533,7 @@ export default function ProjectWorkspace({
                     project={project}
                     artifactId={id.slice(9)}
                     onOpenApp={() => onOpenApp?.()}
+                    readOnly={!canEdit}
                     allowOpenInNewTab={allowOpenInNewTab}
                   />
                 )}
@@ -502,13 +543,13 @@ export default function ProjectWorkspace({
         </div>
       </div>
       {compact && projectNav}
-      {activityOpen && <ProjectActivityPanel project={project} onClose={activityHistory.close} />}
+      {activityOpen && <ProjectActivityPanel project={project} membership={membership} onClose={activityHistory.close} />}
       {settingsSection && <ProjectSettings
         project={project}
         section={settingsSection}
         onSection={setSettingsSection}
         onClose={settingsHistory.close}
-        canShare={!liveCopy}
+        canShare={!member}
         onRename={onRename}
         onDelete={onDelete}
         onOpenChat={onOpenChat}

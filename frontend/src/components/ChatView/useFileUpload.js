@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { getDeliveryReadySnapshot } from '../../lib/connectivityStore.js'
-import { getAuthHeaders, getAuthSessionCacheKey, BASE, chatPath } from '../../api/client.js'
+import { getAuthHeaders, getAuthSessionCacheKey, apiUrl, chatPath } from '../../api/client.js'
 
 /**
  * Hook encapsulating file upload state and API calls for chat attachments.
@@ -164,7 +164,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     // The server deletes only drafts no sent message or answer has claimed,
     // so a stale chip or late cleanup can never delete a file in use.
     if (!file?.name || !authorityIsCurrent()) return
-    fetch(`${BASE}/api${chatPath(chatId)}/uploads/${encodeURIComponent(file.name)}`, {
+    fetch(apiUrl(`/api${chatPath(chatId)}/uploads/${encodeURIComponent(file.name)}`), {
       method: 'DELETE', headers: getAuthHeaders(),
     }).catch(() => {})
   }, [chatId, authorityIsCurrent])
@@ -231,7 +231,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
       store.uploadLimit = {
         chatId,
         authority,
-        promise: fetch(`${BASE}/api${chatPath(chatId)}/upload-limits`, {
+        promise: fetch(apiUrl(`/api${chatPath(chatId)}/upload-limits`), {
           headers: getAuthHeaders(),
           ...(deferUnavailable ? { signal: AbortSignal.timeout(15_000) } : {}),
         }).then(async res => {
@@ -294,7 +294,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
         // Content-Type header is sent here (apiFetch also leaves FormData alone).
         const fd = new FormData()
         fd.append('files', admitted[i])
-        const res = await fetch(`${BASE}/api${chatPath(chatId)}/uploads`, {
+        const res = await fetch(apiUrl(`/api${chatPath(chatId)}/uploads`), {
           method: 'POST',
           headers: getAuthHeaders(),
           body: fd,

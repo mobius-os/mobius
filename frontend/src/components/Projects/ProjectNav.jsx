@@ -42,8 +42,6 @@ export default function ProjectNav({
   groups = [],
   // The project's chats, below its groups.
   chats = null,
-  // A status line at the bottom (a live copy's).
-  footer = null,
   // A phone's drawer: { open, onClose }.
   overlay = null,
 }) {
@@ -91,7 +89,6 @@ export default function ProjectNav({
         ))}
         {chats}
       </div>
-      {footer && <div className="project-nav__footer">{footer}</div>}
     </nav>
   )
   if (!overlay) return nav

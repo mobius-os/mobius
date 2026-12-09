@@ -5,11 +5,15 @@ A member lists, starts, shares and deletes their chats here, and opens one
 ``embed-capability`` mints the same one-time grant an app mints for its
 chats (``routes/chat_embed``), naming the member instead of an app. The
 author's session may do what an app's embedded chat may; a reader's only
-reads. Everything else a chat does goes through the ordinary chat routes
-under that session.
+reads. An author who joined by @handle pays for their chat, so their session
+may also read its usage, condense it and switch its provider
+(``chat_embed.OWN_SUBSCRIPTION_OPERATIONS``). Everything else a chat does goes
+through the ordinary chat routes under that session.
 
-A member who joined by @handle works in a live copy on their own Möbius,
-with their own assistant there, so these routes are for link guests.
+A link guest's chats run on this Möbius's subscription. A member who joined
+by @handle pays with their own: their runs' model requests go through their
+own Möbius (``agent_relay``), so their chats open only once it has
+registered as their relay.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import models, project_guest_chats
+from app import agent_relay, models, project_guest_chats, providers
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
 from app.routes.chat_embed import EmbedInstanceBody, mint_grant
@@ -31,14 +35,23 @@ class ShareBody(BaseModel):
   shared: bool
 
 
+class StartBody(BaseModel):
+  """A member who pays with their own subscription starts on their own
+  Möbius's model choice; anyone else on this Möbius's."""
+  provider: str | None = None
+  model: str | None = None
+
+
 def _member(db: Session, project_id: str, principal: ProjectPrincipal) -> tuple[models.Project, models.ProjectMember]:
   from app.routes.projects import _project_for
   project = _project_for(db, project_id, principal, "viewer")
   member = db.get(models.ProjectMember, principal.member_id) if principal.member_id else None
   if member is None:
     raise HTTPException(403, "Only a project member has chats here.")
-  if member.handle:
-    raise HTTPException(403, "Your own Möbius runs your assistant for this project.")
+  try:
+    agent_relay.guest_relay(member)
+  except agent_relay.RelayNotConnected as exc:
+    raise HTTPException(403, str(exc)) from exc
   return project, member
 
 
@@ -57,6 +70,25 @@ def _view(chat: models.Chat, row: models.ProjectGuestChat, author: models.Projec
   }
 
 
+def _own_choice(provider: str, model: str) -> tuple[str, dict]:
+  """A @handle member's own provider and model for a new chat. The chat runs
+  confined in the project's room, which takes Claude, Codex and Möbius models
+  only, so anything else is refused up front, never swapped for this
+  Möbius's choice, which the member's subscription may not cover."""
+  from app.agent_roles import ROOM_PROVIDERS
+  if (
+    provider not in ROOM_PROVIDERS
+    or not model
+    or providers._model_belongs_to_other_provider(model, provider)
+  ):
+    raise HTTPException(
+      422,
+      "Chats in a shared project run on Claude, Codex or Möbius models. "
+      "Choose one in your own model settings, then start the chat again.",
+    )
+  return provider, {"model": model}
+
+
 @router.get("/{project_id}/guest-chats")
 def list_guest_chats(
   project_id: str,
@@ -71,6 +103,7 @@ def list_guest_chats(
 @router.post("/{project_id}/guest-chats", status_code=201, dependencies=[Depends(reject_cross_site)])
 def start_guest_chat(
   project_id: str,
+  body: StartBody | None = None,
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
@@ -79,10 +112,18 @@ def start_guest_chat(
   project, member = _member(db, project_id, principal)
   if not project_guest_chats.may_write(member):
     raise HTTPException(403, "A viewer can read shared chats but not start one.")
+  choice = None
+  if member.handle and body is not None and body.provider and body.model:
+    choice = _own_choice(body.provider, body.model.strip())
   for chat, row, author in project_guest_chats.visible_to(db, member):
     if author.id == member.id and not chat.has_messages:
+      # The member may have changed their own model since; the blank chat
+      # follows, so it starts where a new one would.
+      if choice is not None and not project_guest_chats.on_choice(chat, choice):
+        project_guest_chats.adopt_choice(chat, choice)
+        db.commit()
       return _view(chat, row, author, member)
-  chat = project_guest_chats.create(db, project, member)
+  chat = project_guest_chats.create(db, project, member, choice=choice)
   db.commit()
   return _view(chat, project_guest_chats.row(db, chat.id), member, member)
 
