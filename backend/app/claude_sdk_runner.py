@@ -611,18 +611,23 @@ def _cli_identity(cli_path: str) -> list:
   return identity
 
 
-def _connector_identity(connector_plan) -> list | None:
+def _connector_identity(connector_plan) -> dict | None:
   """Connected services by identity; their capabilities are minted per turn.
 
   As in a helper host, a warm process keeps the capabilities minted for the
   turn that started it (valid for 24 h; claude_warm.MAX_AGE_SECONDS is 12 h).
+  They act for that turn's lineage, so a turn of another lineage (a browser
+  grant instead of the owner, or a newer owner epoch) needs a new process.
   """
   if connector_plan is None:
     return None
-  return sorted(
-    (name, server.get("url") if isinstance(server, dict) else None)
-    for name, server in (connector_plan.claude_servers or {}).items()
-  )
+  return {
+    "lineage": list(connector_plan.lineage),
+    "servers": sorted(
+      (name, server.get("url") if isinstance(server, dict) else None)
+      for name, server in (connector_plan.claude_servers or {}).items()
+    ),
+  }
 
 
 def _app_tool_catalogue() -> dict[str, Any]:

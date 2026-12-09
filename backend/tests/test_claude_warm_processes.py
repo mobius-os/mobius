@@ -468,3 +468,26 @@ async def test_each_turn_sets_its_own_out_of_memory_preference(warm, tmp_path, m
     AGENT_OOM_SCORE_ADJ, AGENT_OOM_SCORE_ADJ,
     OWNER_TURN_OOM_SCORE_ADJ, AGENT_OOM_SCORE_ADJ,
   ]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_of_another_lineage_never_reuses_connection_capabilities(warm, tmp_path):
+  from app.connectors import ConnectorTurnPlan
+
+  def plan(browser_grant_id):
+    return ConnectorTurnPlan(
+      claude_servers={"mobius_connector_1_mail": {
+        "type": "http", "url": "http://127.0.0.1:9/api/connectors/1/broker",
+        "headers": {"Authorization": "Bearer capability"},
+      }},
+      lineage=(1, 0, browser_grant_id),
+    )
+
+  await _turn(tmp_path, session_id=None, connector_plan=plan(None))
+  await _turn(tmp_path, turn=2, connector_plan=plan(None))
+  # The same chat's next turn comes from a granted browser instead.
+  await _turn(tmp_path, turn=3, connector_plan=plan("grant-1"))
+
+  owner_process, grant_process = warm.clients
+  assert owner_process.queries == ["message 1", "message 2"]
+  assert owner_process.disconnected and grant_process.queries == ["message 3"]

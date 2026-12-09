@@ -150,6 +150,9 @@ class ConnectorTurnPlan:
   claude_servers: dict[str, dict] = field(default_factory=dict, repr=False)
   codex_config: dict | None = field(default=None, repr=False)
   codex_env: dict[str, str] = field(default_factory=dict, repr=False)
+  # The run lineage the capabilities are bound to (owner epoch, browser
+  # grant): non-secret ids, so a process kept across turns can compare them.
+  lineage: tuple = field(default=(), repr=False)
 
 
 @dataclass
@@ -881,6 +884,7 @@ def build_turn_plan(
     claude_servers=claude_servers,
     codex_config={"mcp_servers": codex_servers},
     codex_env=codex_env,
+    lineage=(owner_id, owner_epoch, browser_grant_id),
   )
 
 
