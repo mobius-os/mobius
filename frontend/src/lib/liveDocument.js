@@ -85,7 +85,8 @@ export function openLiveDocument({
   let pendingSince = null
   let lastFreshStart = null
   let stallTimer = null
-  let you = null
+  let you = null // this connection's listener id
+  let me = null // this person's actor: their other tabs are not "others"
   let lastCursor = null
   let cursorTimer = null
   let accessRetried = false // since the last document: renewed once already
@@ -149,7 +150,7 @@ export function openLiveDocument({
     const current = message.version === getSyncedVersion(state())
     const unconfirmed = current ? unconfirmedChanges() : null
     const at = position => (unconfirmed ? unconfirmed.mapPos(position) : position)
-    onPeers(message.peers.filter(peer => peer.id !== you).map(({ id, actor, name, anchor, head }) => (
+    onPeers(message.peers.filter(peer => peer.id !== you && (me === null || peer.actor !== me)).map(({ id, actor, name, anchor, head }) => (
       current && Number.isInteger(anchor) && Number.isInteger(head)
         ? { id, actor, name, anchor: at(anchor), head: at(head) }
         : { id, actor, name }
@@ -249,6 +250,11 @@ export function openLiveDocument({
     editor.replace(text, collabFor(version), lineBreak)
     if (merge) typeOnTop(text, merge.text)
     awaiting = null
+    // A fresh state shows no one's cursor and has this one's caret where it
+    // was, unmapped: sending it again also brings everyone's back (the
+    // server answers every cursor with the list).
+    lastCursor = null
+    cursorSoon()
   }
 
   const receive = message => {
@@ -277,9 +283,14 @@ export function openLiveDocument({
         accessRetried = false
         retryMs = LIVE_RETRY_MIN_MS
         you = message.you ?? null
+        me = message.actor ?? null
         lastCursor = null
         if (!enabled) join(message.text, message.version, message.line_break)
-        else send({ type: 'pull', version: getSyncedVersion(state()) })
+        else {
+          send({ type: 'pull', version: getSyncedVersion(state()) })
+          // A new connection starts with no cursor on the server.
+          cursorSoon()
+        }
         break
       case 'updates':
         if (enabled) receive(message)

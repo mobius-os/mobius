@@ -577,3 +577,70 @@ test('changes from others do not send this editor’s cursor again', () => {
   server.flush()
   assert.equal(sent.filter(m => m.type === 'cursor').length, before)
 })
+
+test('the same person’s other tabs are not listed as others', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  const socket = server.sockets[0]
+  socket.receive({ type: 'doc', version: 0, text: 'one\ntwo\n', you: 7, actor: 'owner' })
+  socket.receive({ type: 'peers', version: 0, peers: [
+    { id: 7, actor: 'owner', name: 'Me' },
+    { id: 8, actor: 'owner', name: 'Me', anchor: 0, head: 0 }, // another tab of mine
+    { id: 9, actor: 'member:1', name: 'Mo', anchor: 1, head: 1 },
+  ] })
+  assert.deepEqual(a.peers.at(-1), [{ id: 9, actor: 'member:1', name: 'Mo', anchor: 1, head: 1 }])
+})
+
+// A server that answers every cursor with the list, as text_sessions.py does.
+function countingCursors(server) {
+  const cursors = []
+  const original = server.handle
+  server.handle = (socket, message) => {
+    if (message.type === 'cursor') {
+      cursors.push({ socket, ...message })
+      server.deliver(socket, { type: 'peers', version: server.version, peers: [
+        { id: 9, actor: 'member:1', name: 'Mo', anchor: 1, head: 1 },
+      ] })
+    }
+    original(socket, message)
+  }
+  return cursors
+}
+
+test('after a reconnect the cursor goes out again on the new connection', () => {
+  const { server, FakeSocket } = fakeServer()
+  const cursors = countingCursors(server)
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.timers.runAll()
+  server.flush()
+  assert.equal(cursors.filter(c => c.socket === server.sockets[0]).length, 1)
+  server.sockets[0].drop(4409) // its session ended
+  a.timers.runAll() // reconnect
+  server.flush()
+  a.timers.runAll()
+  server.flush()
+  assert.equal(cursors.filter(c => c.socket === server.sockets[1]).length, 1)
+})
+
+test('an editor reset from far behind sends its cursor again, and everyone shows again', () => {
+  const { server, FakeSocket } = fakeServer()
+  const cursors = countingCursors(server)
+  const a = editor(server, FakeSocket)
+  const b = editor(server, FakeSocket)
+  server.flush()
+  a.timers.runAll()
+  server.flush()
+  const before = cursors.filter(c => c.socket === server.sockets[0]).length
+  b.type(0, 'B')
+  server.flush()
+  a.peers.length = 0
+  server.sockets[0].receive({ type: 'reset', version: server.version, text: server.text.toString() })
+  a.timers.runAll()
+  server.flush()
+  const after = cursors.filter(c => c.socket === server.sockets[0])
+  assert.equal(after.length, before + 1)
+  assert.equal(after.at(-1).version, server.version)
+  assert.deepEqual(a.peers.at(-1), [{ id: 9, actor: 'member:1', name: 'Mo', anchor: 1, head: 1 }])
+})

@@ -52,6 +52,7 @@ const peersField = StateField.define({
   provide: field => EditorView.decorations.from(field),
 })
 
+// Names are white on the person's colour; peerColor keeps that at AA contrast.
 const peersTheme = EditorView.baseTheme({
   '.cm-peer-caret': { position: 'relative', borderLeft: '2px solid', marginLeft: '-1px', marginRight: '-1px' },
   '.cm-peer-label': {

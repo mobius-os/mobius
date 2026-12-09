@@ -387,9 +387,10 @@ def announce(session: Session) -> None:
 
 
 def map_position(position: int, changes: list) -> int:
-  """Where a position (UTF-16 units) is after one change set (JSON): text
-  inserted at it goes after it; inside replaced text it moves to the end of
-  the replacement."""
+  """Where a position (UTF-16 units) is after one change set (JSON), as
+  CodeMirror's ``mapPos`` puts it: text inserted at it goes after it; inside
+  replaced or deleted text it moves to the start of the replacement, and only
+  from the very end of that text to after the replacement."""
   old = new = 0
   for part in changes:
     if isinstance(part, int):
@@ -397,12 +398,13 @@ def map_position(position: int, changes: list) -> int:
         return new + position - old
       old, new = old + part, new + part
       continue
+    removed = part[0]
     inserted = len(_units("\n".join(part[1:]))) // 2 if len(part) > 1 else 0
-    if position == old and not part[0]:
+    if position < old + removed or (position == old and not removed):
       return new
-    if position <= old + part[0]:
+    if position == old + removed:
       return new + inserted
-    old, new = old + part[0], new + inserted
+    old, new = old + removed, new + inserted
   return new + position - old
 
 

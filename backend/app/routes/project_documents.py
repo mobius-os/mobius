@@ -24,7 +24,8 @@
   at the version it has); server, to every open editor whenever someone
   arrives, leaves or moves: ``{"type": "peers", "version", "peers": [{"id",
   "actor", "name", "anchor"?, "head"?}]}``, positions at ``version``. The
-  ``doc`` frame carries the editor's own ``id`` (``you``).
+  ``doc`` frame carries the editor's own ``id`` (``you``) and person
+  (``actor``), so an editor leaves out the same person's other tabs.
 
 Access ends a connection at once (close ``CLOSE_ACCESS_ENDED``, after an
 ``ended`` frame): routes that change access call ``recheck_access``, every
@@ -232,7 +233,7 @@ async def document_stream(websocket: WebSocket, project_id: str) -> None:
     async with session.lock:
       await websocket.send_text(json.dumps({
         "type": "doc", "version": session.version, "text": session.text, "line_break": session.line_break,
-        "you": listener.id,
+        "you": listener.id, "actor": listener.actor,
       }))
       text_sessions.announce(session)
     tasks = [

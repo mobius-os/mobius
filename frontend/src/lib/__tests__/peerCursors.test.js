@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { EditorState } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { peerCursors, showPeers } from '../../components/Projects/peerCursors.js'
-import { peerColor } from '../peerColor.js'
+import { PEER_COLORS, peerColor } from '../peerColor.js'
 
 // showPeers only dispatches an effect: drive it on a state, without a view.
 function withPeers(state, peers) {
@@ -32,5 +32,24 @@ test('a peer’s caret and selection show where they are and move with typing', 
 
 test('each person keeps one colour', () => {
   assert.equal(peerColor('member:1'), peerColor('member:1'))
-  assert.match(peerColor('owner'), /^hsl\(\d+ 70% 45%\)$/)
+  assert.ok(PEER_COLORS.includes(peerColor('owner')))
+})
+
+// WCAG relative luminance of an `hsl(h s% l%)` colour.
+function luminance(hsl) {
+  const [h, s, l] = hsl.match(/[\d.]+/g).map(Number)
+  const a = (s / 100) * Math.min(l / 100, 1 - l / 100)
+  const channel = n => {
+    const k = (n + h / 30) % 12
+    const c = l / 100 - a * Math.max(-1, Math.min(k - 3, 9 - k, 1))
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(4)
+}
+
+test('white names on every person’s colour reach WCAG AA contrast for small text', () => {
+  for (const color of PEER_COLORS) {
+    const ratio = 1.05 / (luminance(color) + 0.05)
+    assert.ok(ratio >= 4.5, `${color}: ${ratio.toFixed(2)}:1`)
+  }
 })

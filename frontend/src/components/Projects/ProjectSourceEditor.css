@@ -3,7 +3,8 @@
   font-size: 12px;
 }
 
-/* Who else has the file open, in the colour of their cursor. */
+/* Who else has the file open, in the colour of their cursor (white text:
+   lib/peerColor.js keeps every colour at AA contrast with it). */
 .project-source-editor__peers { display: inline-flex; gap: 4px; min-width: 0; overflow: hidden; }
 .project-source-editor__peers > span {
   max-width: 120px;

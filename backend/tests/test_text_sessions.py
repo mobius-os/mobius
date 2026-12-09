@@ -581,13 +581,20 @@ def test_a_member_made_a_viewer_stops_typing_at_once(live, auth):
 
 # -- presence ----------------------------------------------------------------------------
 
-def test_positions_follow_a_change_like_codemirror_maps_them():
-  assert map_position(5, [2, [0, "xy"], 6]) == 7  # after an insertion before it
-  assert map_position(2, [2, [0, "xy"], 6]) == 2  # text typed at a cursor goes after it
-  assert map_position(4, [2, [4, "Z"], 2]) == 3  # inside replaced text: the end of the replacement
-  assert map_position(1, [2, [4], 2]) == 1
-  assert map_position(7, [2, [4], 2]) == 3
-  assert map_position(0, [[0, "a😀"], 3]) == 0
+# Every position's mapping as ``ChangeSet.fromJSON(changes).mapPos`` gives it
+# (@codemirror/state 6.7.6): text typed at a position goes after it; a
+# position inside replaced or deleted text goes to its start, and only one at
+# its end goes after the replacement.
+@pytest.mark.parametrize("changes,mapped", [
+  ([2, [4, "Z"], 4], [0, 1, 2, 2, 2, 2, 3, 4, 5, 6, 7]),
+  ([2, [0, "ab"], 4], [0, 1, 2, 5, 6, 7, 8]),
+  ([[3, "xy"], 3], [0, 0, 0, 2, 3, 4, 5]),
+  ([2, [2], 2], [0, 1, 2, 2, 2, 3, 4]),
+  ([1, [2, "Q"], 1, [1, "R", "S"], 1], [0, 1, 1, 2, 3, 6, 7]),
+  ([[0, "a😀"], 3], [0, 4, 5, 6]),
+])
+def test_positions_follow_a_change_as_codemirror_maps_them(changes, mapped):
+  assert [map_position(position, changes) for position in range(len(mapped))] == mapped
 
 
 def test_everyone_sees_who_is_in_the_file_and_where_their_cursor_is(live, auth):
@@ -595,13 +602,14 @@ def test_everyone_sees_who_is_in_the_file_and_where_their_cursor_is(live, auth):
   project, _member, mo_token = _shared(client, auth)
   with client.websocket_connect(f"/api/projects/{project}/document") as owner, \
       client.websocket_connect(f"/api/projects/{project}/document") as mo:
-    me = _open(owner, _token(auth))["you"]
-    _open(mo, mo_token)
+    doc = _open(owner, _token(auth))
+    me = doc["you"]
+    assert _open(mo, mo_token)["actor"] != doc["actor"]  # each editor learns its own person
     peers = _until(owner, "peers")
     while len(peers["peers"]) < 2:
       peers = _until(owner, "peers")
     assert [peer["name"] for peer in peers["peers"]] == ["test", "Mo"]
-    assert peers["peers"][0]["id"] == me
+    assert (peers["peers"][0]["id"], peers["peers"][0]["actor"]) == (me, doc["actor"])
 
     owner.send_text(json.dumps({"type": "cursor", "version": 0, "anchor": 4, "head": 7}))
     seen = _until(mo, "peers")
