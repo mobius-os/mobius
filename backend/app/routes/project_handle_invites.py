@@ -616,7 +616,14 @@ def _earlier_copy(db: Session, row: models.ReceivedProjectInvite) -> str | None:
 
 
 def _copy_view(db: Session, row: models.ReceivedProjectInvite) -> dict[str, Any]:
-  return {"remote_project": bool(row.remote_project), "local_project_id": _earlier_copy(db, row)}
+  """Where an accepted invitation opens: a remote project (by its id on the
+  sender's Möbius, reached through ``remote_projects``) or an earlier copy."""
+  remote = bool(row.remote_project) and row.status == "accepted"
+  return {
+    "remote_project": bool(row.remote_project),
+    "remote_project_id": row.remote_project_id if remote else None,
+    "local_project_id": _earlier_copy(db, row),
+  }
 
 
 def _accepted(db: Session, row: models.ReceivedProjectInvite, now: datetime) -> dict[str, Any]:
