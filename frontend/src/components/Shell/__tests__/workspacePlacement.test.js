@@ -838,3 +838,41 @@ test('a project in front covers the Möbius strips and hosts its own chats as it
   assert.match(shellSource, /const covering = projectOpen && !sourceApp && visible/)
   assert.match(shellCss, /\.shell--project-open \.shell__tabstrip:not\(\.project-tabs__strip\)/)
 })
+
+// Prop names of the first `<PaneChatView ... />` element in `source`.
+function paneChatViewPropNames(source) {
+  const start = source.indexOf('<PaneChatView')
+  const end = source.indexOf('/>', start)
+  assert.ok(start >= 0 && end > start, 'PaneChatView element found')
+  return new Set([...source.slice(start, end).matchAll(/^\s+([A-Za-z]+)=/gm)].map(match => match[1]))
+}
+
+test('a project chat tab gets the same chat services as a shell pane, /new included', () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  const projectChat = shellSource.slice(
+    shellSource.indexOf('function renderProjectChat('),
+    shellSource.indexOf('\n  }\n', shellSource.indexOf('function renderProjectChat(')),
+  )
+  const paneChat = shellSource.slice(shellSource.indexOf('const chatSurfaceInteractive = surfaceVisible'))
+  const projectProps = paneChatViewPropNames(projectChat)
+  // Draft-first New chat lives only in the Möbius workspace: a project
+  // creates its chats through the project before opening them.
+  const paneOnly = new Set(['newChatSession', 'onNewChatSubmit', 'onNewChatRetry'])
+  const missing = [...paneChatViewPropNames(paneChat)]
+    .filter(name => !paneOnly.has(name) && !projectProps.has(name))
+  assert.deepEqual(missing, [], 'project chat tabs miss pane chat props')
+  assert.match(projectChat, /onNewChatCommand=\{handleNewChatCommand\}/)
+  // A settings overlay or modal drawer keeps the composer request pending,
+  // exactly as for a pane.
+  assert.match(projectChat, /const interactive = active && !settingsOverlay && !modalDrawerOpen/)
+  assert.match(projectChat, /composerRequest=\{interactive \? composerRequest : null\}/)
+  assert.match(projectChat, /onComposerRequestHandled=\{interactive \? handleComposerRequestHandled : null\}/)
+})
+
+test("leaving a project with Back keeps the owner's saved sidebar preference", () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  const start = shellSource.indexOf('function backToProjects(')
+  const back = shellSource.slice(start, shellSource.indexOf('\n  }\n', start))
+  assert.match(back, /navTo\('projects'\)/)
+  assert.doesNotMatch(back, /setDesktopSidebarOpen/)
+})
