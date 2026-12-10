@@ -1101,9 +1101,13 @@ export function AccountSection({ identity, intent, onIntent, onDisconnected, das
   const [error, setError] = useState('')
   const panelRef = useRef(null)
   const confirming = intent === 'disconnect' || intent === 'reconnect'
-  // Unlinking makes the account delete the vault's email reset share: say so first.
-  const recoveryQuery = useVaultRecovery({ enabled: confirming && identity.account_mode !== 'managed' })
-  const recoveryWarning = disconnectRecoveryWarning(recoveryQuery.data)
+  // Unlinking makes the account delete the vault's email reset share: say so
+  // first. Asked afresh when the confirmation opens; until a fresh answer
+  // says there is nothing to lose, the warning is given conditionally.
+  const linked = identity.account_mode !== 'managed'
+  const recoveryQuery = useVaultRecovery({ enabled: confirming && linked, fresh: true })
+  const recoveryKnown = recoveryQuery.isSuccess && !recoveryQuery.isFetching
+  const recoveryWarning = linked ? disconnectRecoveryWarning(recoveryKnown ? recoveryQuery.data : null) : ''
   useEffect(() => {
     if (confirming) panelRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
   }, [confirming])
@@ -1169,7 +1173,7 @@ export function AccountSection({ identity, intent, onIntent, onDisconnected, das
               <p className="settings-item-panel__text settings-field__hint--error" role="note">{recoveryWarning}</p>
             )}
             <div className="settings-actions">
-              <button type="button" className="settings__btn settings__btn--danger settings__btn--sm" disabled={pending || recoveryQuery.isLoading} onClick={disconnect}>
+              <button type="button" className="settings__btn settings__btn--danger settings__btn--sm" disabled={pending} onClick={disconnect}>
                 {pending ? (reconnecting ? 'Preparing…' : 'Disconnecting…') : (reconnecting ? 'Disconnect and sign in again' : 'Disconnect')}
               </button>
               <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={pending} onClick={() => { setError(''); onIntent(null) }}>Keep connected</button>

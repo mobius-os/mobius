@@ -13,7 +13,7 @@ import { api, isSharedBrowserAuth, jsonOrThrow } from '../../api/client.js'
 import {
   BEARER, relativeTime, savedByApp, replaceWarning, siteLine, sentToLine, usedByLine, lastUseByCaller, usedByRows, newKeyName, requestFormKey, shownRequests, requestAppName, requestAppPaused, usageWhat,
   REQUESTS_SHOWN, VAULT_DOWN, keyParts, partLabel, signInState,
-  recoveryAction, recoveryHint, recoveryRow, resetCodeDigits, resetCodeError,
+  recoveryActions, recoveryHint, recoveryRow, resetCodeDigits, resetCodeError,
 } from '../../lib/keysSettingsText.js'
 import { keyFileDropProps } from '../../lib/keyFileDrop.js'
 import KeyRequest from './KeyRequest.jsx'
@@ -1103,20 +1103,22 @@ export function VaultPassword({ lock, anyLocked, recovery, onSaved, initialMode 
  * vault password. On means the vault keeps one share of a recovery key and
  * the owner's mobius.you account the other.
  */
-export function EmailResetRow({ recovery, initialOpen = false }) {
+export function EmailResetRow({ recovery, initialOpen = null }) {
   const queryClient = useQueryClient()
-  const [open, setOpen] = useState(initialOpen)
+  // The action the owner chose ('on' or 'off'), fixed while its form is open:
+  // a status refresh meanwhile never turns a Turn off into a Turn on.
+  const [chosen, setChosen] = useState(initialOpen)
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const passwordId = useId()
   const { title, sub } = recoveryRow(recovery)
   // Turn off follows the vault's own half, so it stays while the account is out of reach.
-  const action = recoveryAction(recovery)
-  const turningOff = action === 'off'
+  const actions = recoveryActions(recovery)
+  const turningOff = chosen === 'off'
 
   function close() {
-    setOpen(false)
+    setChosen(null)
     setPassword('')
     setError('')
   }
@@ -1147,13 +1149,22 @@ export function EmailResetRow({ recovery, initialOpen = false }) {
           <span className="settings-item__title">{title}</span>
           <span className="settings-item__sub settings-item__sub--wrap">{sub}</span>
         </span>
-        {action && !open && (
-          <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => setOpen(true)}>
-            {turningOff ? 'Turn off' : 'Turn on'}
-          </button>
+        {!chosen && actions.length > 0 && (
+          <span className="settings-keys-recovery__actions">
+            {actions.map(action => (
+              <button
+                key={action}
+                type="button"
+                className="settings__btn settings__btn--outline settings__btn--sm"
+                onClick={() => setChosen(action)}
+              >
+                {action === 'off' ? 'Turn off' : 'Turn on'}
+              </button>
+            ))}
+          </span>
         )}
       </div>
-      {open && (
+      {chosen && (
         <form className="settings-item-panel settings-keys-form" onSubmit={submit} autoComplete="off">
           <label className="settings-field" htmlFor={passwordId}>
             <span className="settings-field__label">Vault password</span>

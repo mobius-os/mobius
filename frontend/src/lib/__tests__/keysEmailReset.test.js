@@ -14,13 +14,14 @@ import {
 import { AccountSection } from '../../components/SettingsView/MobiusAccountPage.jsx'
 import { KEYS_QUERY, RECOVERY_QUERY } from '../../components/SettingsView/keysQueries.js'
 import {
-  disconnectRecoveryWarning, recoveryAction, recoveryHint, recoveryRow, resetCodeDigits, resetCodeError,
+  disconnectRecoveryWarning, recoveryActions, recoveryHint, recoveryRow, resetCodeDigits, resetCodeError,
 } from '../keysSettingsText.js'
 
 const LOCK = { password_set: true, unlock_minutes: 60, min_password: 10, recovery: true }
 const ON = { available: true, enabled: true, configured: true, email_hint: 'o•••@example.com', reason: null }
 const OFF = { ...ON, enabled: false, configured: false }
 const OUTAGE = { available: false, enabled: false, configured: true, email_hint: null, reason: 'unavailable' }
+const UNCONFIRMED = { ...ON, enabled: false, configured: true }
 
 function render(component, props, recovery, lock = LOCK) {
   const client = new QueryClient()
@@ -89,10 +90,10 @@ test('the Keys page shows the Email reset row with Turn on or Turn off', () => {
 })
 
 test('turning email reset on or off asks for the vault password', () => {
-  const on = render(EmailResetRow, { recovery: OFF, initialOpen: true })
+  const on = render(EmailResetRow, { recovery: OFF, initialOpen: 'on' })
   assert.match(on, /Vault password/)
   assert.match(on, /Turn on email reset/)
-  const off = render(EmailResetRow, { recovery: ON, initialOpen: true })
+  const off = render(EmailResetRow, { recovery: ON, initialOpen: 'off' })
   assert.match(off, /Turn off email reset/)
 })
 
@@ -124,14 +125,11 @@ test('Turn off stays on the Keys page while the account is out of reach, driven 
   assert.match(outage, /can’t be reached to check it/)
   assert.match(outage, />Turn off</)
   assert.doesNotMatch(page({ ...OUTAGE, configured: false }), />Turn on<|>Turn off</)
-  assert.equal(recoveryAction(OUTAGE), 'off')
-  assert.equal(recoveryAction(ON), 'off')
-  assert.equal(recoveryAction(OFF), 'on')
-  // Set up here, but the account doesn't hold its half: turning on again finishes it.
-  assert.equal(recoveryAction({ ...OFF, configured: true }), 'on')
-  assert.equal(recoveryRow({ ...OFF, configured: true }).title, 'Email reset isn’t finished')
-  assert.equal(recoveryAction(null), null)
-  const off = render(EmailResetRow, { recovery: OUTAGE, initialOpen: true })
+  assert.deepEqual(recoveryActions(OUTAGE), ['off'])
+  assert.deepEqual(recoveryActions(ON), ['off'])
+  assert.deepEqual(recoveryActions(OFF), ['on'])
+  assert.deepEqual(recoveryActions(null), [])
+  const off = render(EmailResetRow, { recovery: OUTAGE, initialOpen: 'off' })
   assert.match(off, /Turn off email reset/)
   const pending = recoveryRow({ ...OUTAGE, configured: false, account_cleanup_pending: true })
   assert.equal(pending.title, 'Email reset is off')
@@ -167,9 +165,8 @@ test('replacing the lock says it turns email reset off, and offers it again', ()
 })
 
 test('disconnecting the account warns that email reset goes and needs the vault password again', () => {
-  assert.equal(disconnectRecoveryWarning(null), '')
   assert.equal(disconnectRecoveryWarning(OFF), '')
-  for (const recovery of [ON, OUTAGE]) {
+  for (const recovery of [ON, OUTAGE, UNCONFIRMED]) {
     assert.match(disconnectRecoveryWarning(recovery), /turns off email reset of your vault password/)
     assert.match(disconnectRecoveryWarning(recovery), /Signing in again, even to the same account, doesn’t turn it back on/)
     assert.match(disconnectRecoveryWarning(recovery), /vault password in Settings › Keys/)
@@ -177,8 +174,52 @@ test('disconnecting the account warns that email reset goes and needs the vault 
   const section = (recovery, intent) => render(AccountSection, {
     identity: { account_mode: 'linked' }, intent, onIntent() {}, onDisconnected() {}, dashboard: '',
   }, recovery)
-  assert.match(section(ON, 'disconnect'), /turns off email reset of your vault password/)
-  assert.match(section(ON, 'reconnect'), /turns off email reset of your vault password/)
-  assert.doesNotMatch(section(OFF, 'disconnect'), /email reset/)
+  // Opening the confirmation asks afresh; until that answer is in, the
+  // consequence is said conditionally (a cached answer may be from before
+  // another tab turned email reset on).
+  for (const recovery of [ON, OFF, null]) {
+    for (const intent of ['disconnect', 'reconnect']) {
+      const shown = section(recovery, intent)
+      assert.match(shown, /If email reset of your vault password is on, this turns it off/)
+      assert.match(shown, /doesn’t turn it back on; that takes your vault password/)
+      assert.doesNotMatch(shown, /disabled=""/, 'Disconnect never waits on the lookup')
+    }
+  }
   assert.doesNotMatch(section(ON, null), /email reset/, 'only once the owner chose to disconnect')
+  assert.doesNotMatch(render(AccountSection, {
+    identity: { account_mode: 'managed' }, intent: 'disconnect', onIntent() {}, onDisconnected() {}, dashboard: '',
+  }, ON), /email reset/)
+})
+
+test('without a fresh answer, the disconnect warning still names what may be lost', () => {
+  const unknown = disconnectRecoveryWarning(null)
+  assert.match(unknown, /If email reset of your vault password is on, this turns it off: your account deletes its half/)
+  assert.match(unknown, /Signing in again, even to the same account, doesn’t turn it back on/)
+})
+
+test('an email reset set up here but not confirmed by the account offers Turn on and Turn off', () => {
+  assert.deepEqual(recoveryActions(UNCONFIRMED), ['on', 'off'])
+  const row = recoveryRow(UNCONFIRMED)
+  assert.equal(row.title, 'Email reset isn’t confirmed')
+  assert.match(row.sub, /hasn’t confirmed it holds the matching half/)
+  assert.doesNotMatch(row.sub, /doesn’t hold its half/, 'the account may hold it: unconfirmed, not absent')
+  assert.match(recoveryHint(UNCONFIRMED), /isn’t confirmed/)
+  const page = render(KeysPage, { onOpenKey() {}, onAddKey() {}, onOpenChat() {} }, UNCONFIRMED)
+  assert.match(page, />Turn on</)
+  assert.match(page, />Turn off</)
+})
+
+test('the email reset form keeps the action the owner chose when the status changes', () => {
+  // Opened as Turn off during an outage; the account answers again with the
+  // setup unconfirmed, where Turn on comes first: the form still turns off.
+  const off = render(EmailResetRow, { recovery: UNCONFIRMED, initialOpen: 'off' })
+  assert.match(off, />Turn off email reset</)
+  assert.doesNotMatch(off, /Turn on email reset/)
+  assert.match(off, /a forgotten password can’t be reset/)
+  // Opened as Turn on; a refresh then says it is on, which offers only Turn off.
+  const on = render(EmailResetRow, { recovery: ON, initialOpen: 'on' })
+  assert.match(on, />Turn on email reset</)
+  assert.doesNotMatch(on, /Turn off email reset/)
+  // While a form is open, the row offers no other action to switch to.
+  assert.doesNotMatch(on, />Turn off</)
 })

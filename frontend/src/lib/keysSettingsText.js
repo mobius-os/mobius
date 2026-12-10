@@ -365,7 +365,7 @@ export function recoveryHint(recovery) {
   if (!recovery || recovery.enabled) return ''
   if (recovery.available) {
     return recovery.configured
-      ? 'Email reset isn’t finished: your Möbius account doesn’t hold its half. Turn it on again from the Keys page.'
+      ? 'Email reset isn’t confirmed, so a forgotten password can’t be reset by email yet. Turn it on again from the Keys page.'
       : 'Email reset is off, so a forgotten password can’t be reset. Turn it on from the Keys page.'
   }
   if (recovery.reason === 'relink_needed') {
@@ -385,13 +385,15 @@ export function recoveryHint(recovery) {
 /**
  * What the Email reset row offers: 'on' while the account can take a share
  * and email reset isn't on, 'off' while the vault keeps its half (even with
- * the account out of reach: turning off starts in the vault), else null.
+ * the account out of reach: turning off starts in the vault). A setup the
+ * account hasn't confirmed offers both: finish it, or revoke it here.
  */
-export function recoveryAction(recovery) {
-  if (!recovery) return null
-  if (recovery.available && !recovery.enabled) return 'on'
-  if (recovery.enabled || recovery.configured) return 'off'
-  return null
+export function recoveryActions(recovery) {
+  if (!recovery) return []
+  const actions = []
+  if (recovery.available && !recovery.enabled) actions.push('on')
+  if (recovery.enabled || recovery.configured) actions.push('off')
+  return actions
 }
 
 /** The Keys page's Email reset row: its title and one quiet line. */
@@ -411,7 +413,10 @@ export function recoveryRow(recovery) {
   }
   if (recovery.available) {
     return recovery.configured
-      ? { title: 'Email reset isn’t finished', sub: 'Your Möbius account doesn’t hold its half. Turn it on again with your vault password.' }
+      ? {
+        title: 'Email reset isn’t confirmed',
+        sub: 'It’s set up here, but your Möbius account hasn’t confirmed it holds the matching half. Turn it on again to finish, or turn it off.',
+      }
       : { title: 'Email reset is off', sub: 'Turn it on so a code emailed to you can reset a forgotten password.' }
   }
   if (recovery.configured) {
@@ -420,14 +425,21 @@ export function recoveryRow(recovery) {
   return { title: 'Email reset', sub: recoveryHint(recovery) }
 }
 
+const AFTER_DISCONNECT = 'Signing in again, even to the same account, doesn’t turn it back on; that takes your vault password in Settings › Keys.'
+
 /**
  * What disconnecting the Möbius account costs while email reset is set up:
  * the account deletes its half, and signing in again, even to the same
- * account, does not bring it back. '' when there is nothing to lose.
+ * account, does not bring it back. '' only when a fresh answer says there
+ * is nothing to lose; without one (``null``: loading, refreshing or failed)
+ * the consequence is said conditionally, since unlinking doesn't wait for it.
  */
 export function disconnectRecoveryWarning(recovery) {
-  if (!recovery?.enabled && !recovery?.configured) return ''
-  return 'This also turns off email reset of your vault password: your account deletes its half. Signing in again, even to the same account, doesn’t turn it back on; that takes your vault password in Settings › Keys.'
+  if (!recovery) {
+    return `If email reset of your vault password is on, this turns it off: your account deletes its half. ${AFTER_DISCONNECT}`
+  }
+  if (!recovery.enabled && !recovery.configured) return ''
+  return `This also turns off email reset of your vault password: your account deletes its half. ${AFTER_DISCONNECT}`
 }
 
 /** What a refused reset code says: attempts left, or ask for a new code. */

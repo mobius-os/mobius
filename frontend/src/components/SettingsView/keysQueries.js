@@ -44,11 +44,13 @@ export const RECOVERY_QUERY = ['settings', 'keys-recovery']
  * Whether a forgotten vault password can be reset by an emailed code
  * (``available``, else ``reason``) and whether that is on. Owner only.
  */
-export function useVaultRecovery({ enabled = true } = {}) {
+export function useVaultRecovery({ enabled = true, fresh = false } = {}) {
   return useQuery({
     queryKey: RECOVERY_QUERY,
     queryFn: async ({ signal }) => jsonOrThrow(await api.keys.recovery({ signal }), 'Email reset'),
-    staleTime: 30_000,
+    // ``fresh``: asked again on every mount, for a decision that must not rest
+    // on an answer from before (another tab may have changed it).
+    staleTime: fresh ? 0 : 30_000,
     retry: false,
     enabled: enabled && !isSharedBrowserAuth(),
   })

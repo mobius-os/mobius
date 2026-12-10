@@ -216,3 +216,11 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.25em;
 }
+/* An unconfirmed email reset offers Turn on and Turn off side by side. */
+.settings-keys-recovery__actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
