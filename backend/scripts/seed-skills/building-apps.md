@@ -1177,7 +1177,9 @@ await publicWrite(...) // the same request as always
 
 The action ids are `merge`, `open_for_review`, `back_to_draft`, `close`,
 `ask_rereview`, `ask_approval`, `verdict` and `repair` (scope `{run_id}`),
-`follow` (scope `{record_id}`) and `respond_post`. The shell draws its own sheet outside your frame, and the server
+`follow` (scope `{record_id}`), `respond_post`, and `connection` (body
+`{connection}`, for an optional connection; always required, with or
+without `owner_confirm`). The shell draws its own sheet outside your frame, and the server
 writes its words from what it knows, so pass identifiers, never text for the
 owner to read. The promise resolves `true` once the owner tapped Confirm,
 `false` if they cancelled or the frame was hidden, and rejects with the
@@ -1614,6 +1616,27 @@ the app's permission popup, and Möbius enforces it outside the agent:
   `agent_access` gets none. A Store app asks the owner for them, and again
   when an update adds one. A Möbius older than this field refuses the
   manifest.
+- **Ask for a connection when a feature needs it.** A connection only one
+  optional feature uses (email from a chat bridge, meetings) belongs in
+  `"optional_connections": ["google/gmail"]` beside `connections`, never in
+  both. It is not in the first-open popup, never pauses the app, and its chats
+  get it only once the owner allows it, typically on the app's own
+  integrations or settings screen:
+  1. `GET /api/apps/<id>/connections` (the app's token) lists each with
+     `allowed`, `connected` (set up in Möbius at all), `managed_in` and
+     `settings_section` (for "Connect it in Settings › Google").
+  2. To turn one on, ask the shell:
+     `window.mobius.ownerGrant.request('connection', {}, {connection: 'google/gmail'})`
+     (see Owner confirmation below), then
+     `POST /api/apps/<id>/connections` with that same body. Without the
+     owner's tap it is refused `403 owner_grant_required`, whatever the
+     manifest says.
+  3. `DELETE /api/apps/<id>/connections` with the body turns it off without
+     asking; the app's running agent turns that had it stop.
+  A Store update that moves a connection from `connections` to
+  `optional_connections` keeps the owner's earlier yes. Revoking the app's
+  access or reinstalling it forgets every answer. A Möbius older than this
+  field refuses the manifest.
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.

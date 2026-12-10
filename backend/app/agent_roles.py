@@ -205,6 +205,9 @@ class AgentRole:
   tools: tuple[str, ...]  # agent.allow_tools
   reason: str
   connections: tuple[str, ...] = ()  # agent.connections (Admin only)
+  # agent.optional_connections: asked for when a feature needs them, not at
+  # first open (app_consent.granted_connections holds the owner's answers).
+  optional_connections: tuple[str, ...] = ()
 
   @property
   def spec(self) -> Role:
@@ -279,7 +282,9 @@ def _checked_tools(tools: Any, where: str) -> list[str]:
 _CONNECTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*$")
 
 
-def _checked_connections(connections: Any, scope: str, *, registered: bool) -> list[str]:
+def _checked_connections(
+  connections: Any, scope: str, *, registered: bool, field: str = "connections",
+) -> list[str]:
   """``registered`` checks each name against the live registry (a manifest
   being validated). A stored contract only needs well-formed names: a service
   that is no longer registered is simply skipped where names become URLs or
@@ -293,13 +298,13 @@ def _checked_connections(connections: Any, scope: str, *, registered: bool) -> l
     for name in connections
   ):
     raise ValueError(
-      "mobius.json `agent.connections` may list " + ", ".join(known) + "."
+      f"mobius.json `agent.{field}` may list " + ", ".join(known) + "."
     )
   if len(set(connections)) != len(connections):
-    raise ValueError("mobius.json `agent.connections` lists a connection twice.")
+    raise ValueError(f"mobius.json `agent.{field}` lists a connection twice.")
   if connections and ROLES[scope].confined:
     raise ValueError(
-      "mobius.json `agent.connections` needs the admin scope: confined agents "
+      f"mobius.json `agent.{field}` needs the admin scope: confined agents "
       "cannot reach your connections."
     )
   return sorted(connections)
@@ -311,11 +316,11 @@ def normalize_declaration(value: Any, *, registered: bool = True) -> dict[str, A
   ``registered=False`` reads an already accepted contract: connection names
   need only be well formed (``_checked_connections``)."""
   if not isinstance(value, dict) or set(value) - {
-    "scope", "allow_tools", "reason", "connections",
+    "scope", "allow_tools", "reason", "connections", "optional_connections",
   }:
     raise ValueError(
-      "mobius.json `agent` must be an object with scope, allow_tools, reason "
-      "and connections."
+      "mobius.json `agent` must be an object with scope, allow_tools, reason, "
+      "connections and optional_connections."
     )
   scope = value.get("scope")
   if not isinstance(scope, str) or scope not in ROLES:
@@ -338,12 +343,23 @@ def normalize_declaration(value: Any, *, registered: bool = True) -> dict[str, A
   connections = _checked_connections(
     value.get("connections", []), scope, registered=registered
   )
+  optional = _checked_connections(
+    value.get("optional_connections", []), scope, registered=registered,
+    field="optional_connections",
+  )
+  if set(optional) & set(connections):
+    raise ValueError(
+      "mobius.json `agent.optional_connections` repeats a connection from "
+      "`agent.connections`; list each in one of them."
+    )
   declared = {"scope": scope, "allow_tools": tools, "reason": reason.strip()}
   if scope == "admin":
     del declared["allow_tools"]
+  # Each is present only when named, so other declarations' contracts are unchanged.
   if connections:
-    # Present only when named, so other declarations' contracts are unchanged.
     declared["connections"] = connections
+  if optional:
+    declared["optional_connections"] = optional
   return declared
 
 
@@ -366,7 +382,7 @@ def role_from_contract(contract: Any) -> AgentRole | None:
     return _NARROWEST
   return AgentRole(
     norm["scope"], tuple(norm.get("allow_tools", ())), norm["reason"],
-    tuple(norm.get("connections", ())),
+    tuple(norm.get("connections", ())), tuple(norm.get("optional_connections", ())),
   )
 
 
@@ -430,7 +446,8 @@ def confined_role_for_chat(app: Any, chat: Any) -> AgentRole | None:
 
 
 def connections_for_chat(app: Any, chat: Any) -> tuple[str, ...]:
-  """The owner connections one of an app's chats may use, by name.
+  """The owner connections one of an app's chats may use, by name: the ones
+  it declares, and the optional ones the owner has allowed.
 
   Only an unconfined (Admin) app's own chats, while the app is installed and
   its current declaration is accepted, and never a chat the app started with
@@ -442,7 +459,9 @@ def connections_for_chat(app: Any, chat: Any) -> tuple[str, ...]:
   if getattr(chat, "agent_access", None) is not None or app_consent.dormant(app):
     return ()
   role = role_from_contract(getattr(app, "capability_contract", None))
-  return role.connections if role is not None and not role.confined else ()
+  if role is None or role.confined:
+    return ()
+  return tuple(sorted({*role.connections, *app_consent.granted_connections(app)}))
 
 
 def owner_connection_urls(db: Any, chat: Any, run_policy: Any) -> frozenset[str] | None:

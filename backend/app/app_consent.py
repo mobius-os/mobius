@@ -686,11 +686,69 @@ def build_request(db: Session, app: models.App) -> dict[str, Any]:
 
 
 def accept(app: models.App, digest: str, *, via: str = "owner") -> bool:
-  """Record acceptance if the digest still names the app's current request."""
+  """Record acceptance if the digest still names the app's current request.
+
+  The optional connections the owner allowed survive it: they were asked for
+  one by one, so a new answer to the first-open request does not undo them."""
   rows = current_rows(app)
   if digest != request_digest(rows):
     return False
+  kept = granted_connections(app)
   app.accepted_consent = _record(rows, via)
+  if kept:
+    app.accepted_consent = {**app.accepted_consent, "granted_connections": list(kept)}
+  return True
+
+
+# --- optional connections ------------------------------------------------------
+#
+# ``agent.optional_connections`` names owner connections an app's agents may
+# use only once the owner allows each one, when the feature that needs it is
+# switched on, so they are never a row of the first-open request and never make
+# the app dormant. The owner's yes is stored on the acceptance record beside
+# the rows: revoking the app's access or reinstalling it forgets it too.
+
+
+def optional_connections(app: Any) -> tuple[str, ...]:
+  """The connections the app may ask for one at a time (Admin apps only)."""
+  from app.agent_roles import role_from_contract
+
+  role = role_from_contract(getattr(app, "capability_contract", None))
+  return role.optional_connections if role is not None and not role.confined else ()
+
+
+def granted_connections(app: Any) -> tuple[str, ...]:
+  """The optional connections the owner allowed, among those still declared.
+
+  Before the owner answers any one by one, a connection an earlier version
+  declared outright and the owner accepted counts as allowed, so moving it
+  to ``optional_connections`` asks nothing again."""
+  record = getattr(app, "accepted_consent", None)
+  declared = optional_connections(app)
+  if not isinstance(record, dict) or not declared:
+    return ()
+  stored = record.get("granted_connections")
+  if isinstance(stored, list):
+    allowed = {name for name in stored if isinstance(name, str)}
+  else:
+    allowed = set((accepted_rows(app) or {}).get("agent_connections", {}).get("scope", ()))
+  return tuple(name for name in declared if name in allowed)
+
+
+def set_connection(app: models.App, name: str, allowed: bool) -> bool:
+  """Allow or withdraw one optional connection; False if the app does not declare it.
+
+  A never-answered Store app has no acceptance to add it to: the caller
+  refuses first (``dormant``)."""
+  if name not in optional_connections(app):
+    return False
+  granted = set(granted_connections(app))
+  granted = granted | {name} if allowed else granted - {name}
+  record = app.accepted_consent if isinstance(app.accepted_consent, dict) else {}
+  app.accepted_consent = {
+    **record,
+    "granted_connections": [n for n in optional_connections(app) if n in granted],
+  }
   return True
 
 

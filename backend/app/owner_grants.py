@@ -39,6 +39,9 @@ AGENT_TTL = timedelta(minutes=15)
 RETENTION = timedelta(days=1)
 # Actions spent by the agent run of the chat the grant names, not by an app's route.
 AGENT_SPENDS = frozenset({"respond_post"})
+# Actions an app token can never take without the owner's tap, whatever its
+# manifest declares: allowing one of the owner's connections.
+ALWAYS_CONFIRMED = frozenset({"connection"})
 
 OWNER_GRANT_REQUIRED = {
   "code": "owner_grant_required",
@@ -145,11 +148,16 @@ def _spender(principal: Principal, app_id: int, action: str) -> str | None:
   return f"app:{app_id}" if principal.app_id == app_id and principal.scope == "app" and not lineage else None
 
 
-def _needs_no_grant(db: Session, principal: Principal) -> bool:
-  """The owner's own session, and an app token of an app that has not declared ``owner_confirm``."""
+def _needs_no_grant(db: Session, principal: Principal, action: str) -> bool:
+  """The owner's own session, and an app token of an app that has not declared
+  ``owner_confirm``, except for an ``ALWAYS_CONFIRMED`` action."""
   if is_owner_hands(principal):
     return True
-  return principal.scope == "app" and principal.app_id is not None and not declares_owner_confirm(db, principal.app_id)
+  return (
+    action not in ALWAYS_CONFIRMED
+    and principal.scope == "app" and principal.app_id is not None
+    and not declares_owner_confirm(db, principal.app_id)
+  )
 
 
 def consume_owner_grant(db: Session, principal: Principal, app_id: int | None, action: str,
@@ -164,12 +172,12 @@ def consume_owner_grant(db: Session, principal: Principal, app_id: int | None, a
   the owner confirms again.
 
   The owner's own session needs no grant for a route action: it is the session
-  that mints them. An app token needs one only when its app declares
-  ``owner_confirm``; any other app token is left to the route's own guards, as
-  before. Every other caller is refused. An agent spends only the actions in
+  that mints them. An app token needs one when its app declares
+  ``owner_confirm``, and always for an ``ALWAYS_CONFIRMED`` action; any other
+  app token is left to the route's own guards, as before. Every other caller is refused. An agent spends only the actions in
   AGENT_SPENDS, and only for its own chat, which ``body`` names.
   """
-  if action not in AGENT_SPENDS and _needs_no_grant(db, principal):
+  if action not in AGENT_SPENDS and _needs_no_grant(db, principal, action):
     return
   spender = _spender(principal, app_id, action)
   spent = spender is not None and _spend(

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import activity, app_consent, credits_confirmations, models
+from app import activity, app_connections, app_consent, credits_confirmations, models, owner_grants
 from app.app_skills import deactivate_app_skills, restore_app_skills
 from app.app_jobs import launch_app_job, stop_jobs_with_revoked_credentials
 from app.broadcast import get_system_broadcast
@@ -128,6 +128,78 @@ async def revoke_consent(
       detail="Access was taken back, but some of the app's agents did not stop. Try again.",
     )
   return {"status": app_consent.status(app), "app_id": app.id}
+
+
+# --- Optional connections, asked for when a feature needs them ----------------
+
+
+def _own_app_or_owner(principal: Principal, app_id: int) -> None:
+  """The app itself (its frame or its job, never an agent acting for it), or the owner."""
+  own_app = (principal.scope == "app" and principal.app_id == app_id
+             and not (principal.chat_id or principal.run_id or principal.delegation_id))
+  owner = (principal.scope == "owner" and principal.app_agent is None
+           and is_installation_owner_control(principal))
+  if not own_app and not owner:
+    raise HTTPException(status_code=403, detail="Only the app itself or you can see this.")
+
+
+@router.get("/{app_id}/connections")
+def read_connections(
+  app_id: int,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """Where each of the app's optional connections stands."""
+  _own_app_or_owner(principal, app_id)
+  return app_connections.status(db, app_connections.live_app(db, app_id))
+
+
+@router.post("/{app_id}/connections", dependencies=[Depends(reject_cross_site)])
+def allow_connection(
+  app_id: int,
+  body: app_connections.ConnectionChoice,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """Allow one optional connection. The app spends the owner's tap on the
+  confirm sheet (owner grant ``connection``); the owner's own session needs none."""
+  app = app_connections.live_app(db, app_id)
+  app_connections.require_optional(app, body.connection)
+  owner_grants.consume_owner_grant(db, principal, app_id, "connection", body)
+  app_consent.set_connection(app, body.connection, True)
+  db.commit()
+  activity.log_event("app_connection", app_id=app.id, slug=app.slug,
+                     action="allowed", connection=body.connection)
+  return app_connections.status(db, app)
+
+
+@router.delete("/{app_id}/connections", dependencies=[Depends(reject_cross_site)])
+async def withdraw_connection(
+  app_id: int,
+  body: app_connections.ConnectionChoice,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """Withdraw one optional connection. It narrows, so it needs no confirmation;
+  the app's agent turns that started with it stop."""
+  _own_app_or_owner(principal, app_id)
+  app = app_connections.live_app(db, app_id)
+  if not app_consent.set_connection(app, body.connection, False):
+    raise HTTPException(status_code=422, detail={
+      "code": "connection_not_declared",
+      "message": f"{app.name} does not list {body.connection} in agent.optional_connections.",
+    })
+  db.commit()
+  from app.agent_roles import stop_runs_outside_grant
+  agents_stopped = await stop_runs_outside_grant(db, app.id)
+  activity.log_event("app_connection", app_id=app.id, slug=app.slug,
+                     action="withdrawn", connection=body.connection)
+  if not agents_stopped:
+    raise HTTPException(
+      status_code=503,
+      detail="It is turned off, but some of the app's agents did not stop. Try again.",
+    )
+  return app_connections.status(db, app)
 
 
 # --- Every credits charge waits for the owner's Pay ---------------------------
