@@ -30,6 +30,7 @@ import contextlib
 import dataclasses
 import json
 import logging
+import re
 import shlex
 import time
 import uuid
@@ -41,6 +42,7 @@ from app import helper_hosts
 from app.helper_hosts import Host, HostKey, TurnEnvFile
 from app.memory_observability import cgroup_oom_kill_count, process_was_oom_killed
 from app.runtime_types import prompt_not_sent_result
+from app.silent_chat_note import split_notes
 from app.usage_metrics import normalize_claude_helper_usage
 
 log = logging.getLogger(__name__)
@@ -193,7 +195,8 @@ class HelperReport:
       self._place_hook_handback()
     if later_work:
       self.closing = False
-    if text.strip() and not self.closing:
+    # Text that is only a chat-note block is no report: keep the last real one.
+    if split_notes(text, final=True).visible.strip() and not self.closing:
       self.candidate, self.candidate_is_handback = text, False
     for block in tool_uses:
       if block.name == HANDBACK_TOOL:
@@ -293,6 +296,56 @@ class HelperTurn:
     self.done.set()
 
 
+REPORTED_CAUSE_CHARS = 500
+
+# The words chat._park_exit (via provider_errors) reads as a usage limit, a
+# throttle or a busy model, each of which parks the turn for an automatic
+# retry. A reported cause is diagnosis only: most of these failures say Möbius
+# will not replay them because work may already have started, so the cause
+# must never turn them into a retry. Each match is reworded to stay readable.
+_RETRY_WORDING = re.compile(
+  r"\b429\b|overloaded|quota|resets"
+  r"|(?:rate|usage|weekly|session)[_ ]limit|too many requests|at capacity",
+  re.IGNORECASE,
+)
+# Single words are split where a hyphen still reads naturally ("Over-loaded").
+_RETRY_WORD_SPLIT = {"overloaded": 4, "quota": 3, "resets": 2}
+
+
+def _without_retry_wording(text: str) -> str:
+  def reword(match: re.Match) -> str:
+    word = match.group(0)
+    if word == "429":
+      return "HTTP429"
+    split = _RETRY_WORD_SPLIT.get(word.lower())
+    if split is not None:
+      return f"{word[:split]}-{word[split:]}"
+    return re.sub(r"[_ ]", "-", word)
+  return _RETRY_WORDING.sub(reword, text)
+
+
+def with_reported_cause(summary: str, cause: str | None) -> str:
+  """Append Claude's own captured failure text (secret-scrubbed, bounded).
+
+  A fixed summary alone leaves the parent unable to tell a transient provider
+  overload from a broken setup, so it cannot judge whether a retry can work.
+  The tail is kept because the last stderr lines carry the reason. The cause
+  never makes the failure read as a retryable limit (see _RETRY_WORDING).
+  """
+  from app.chat_log_redaction import scrub_secrets
+
+  text = " ".join(scrub_secrets(cause or "").split())
+  if not text:
+    return summary
+  if len(text) > REPORTED_CAUSE_CHARS:
+    text = "…" + text[-REPORTED_CAUSE_CHARS:]
+  return f"{summary} Claude reported: {_without_retry_wording(text)}"
+
+
+class HelperHostStartError(RuntimeError):
+  """The host's Claude process could not start; its message is owner-facing."""
+
+
 # One Claude process hosts all of a parent's helpers, so one memory kill ends
 # them together; say so, or agents guess at an unrelated cause and retry the
 # same parallel load.
@@ -333,10 +386,11 @@ class ClaudeHelperHost(Host):
     self._dispatcher_turn: HelperTurn | None = None
     self._result_dispatch_id: str | None = None
     self._host_tasks: set[asyncio.Task] = set()
-    # The CLI's last stderr lines, logged if the host process ends.
+    # The CLI's last stderr lines from the current process, logged and
+    # reported if it fails to start or ends.
     self.stderr_tail: list[str] = []
-    # The dispatcher's last reply (or provider error), logged when a dispatch
-    # never starts its helper.
+    # The dispatcher's last reply (or provider error) to the request in
+    # flight, logged and reported when a dispatch never starts its helper.
     self.dispatcher_last: str | None = None
     self.session_id: str | None = None
     self.process_group_id: int | None = None
@@ -368,24 +422,41 @@ class ClaudeHelperHost(Host):
     except OSError:
       log.debug("helper host session not saved", exc_info=True)
 
-  async def start(self) -> None:
+  def _stderr_reason(self) -> str:
+    return " | ".join(self.stderr_tail[-8:])
+
+  async def _connect(self, resume: str | None):
     from claude_agent_sdk import ClaudeSDKClient
+    # Only this attempt's stderr explains its failure; an earlier attempt's
+    # lines (a stale "No conversation found") would misreport it.
+    self.stderr_tail.clear()
+    client = ClaudeSDKClient(self._options_factory(self, resume, self._stack))
+    await client.connect()
+    return client
+
+  async def start(self) -> None:
     from app.claude_sdk_runner import _claude_process_group_id
     from app.process_groups import lower_process_group_priority
     resume = self._saved_session()
-    options = self._options_factory(self, resume, self._stack)
-    client = ClaudeSDKClient(options)
     try:
-      await client.connect()
-    except Exception:
-      if resume is None:
-        raise
-      # A saved session that can no longer resume starts a fresh host.
-      log.info("helper host session %s not resumable; starting fresh", resume)
-      options = self._options_factory(self, None, self._stack)
-      client = ClaudeSDKClient(options)
-      await client.connect()
-      resume = None
+      try:
+        client = await self._connect(resume)
+      except Exception:
+        if resume is None:
+          raise
+        # A saved session that can no longer resume starts a fresh host.
+        log.info("helper host session %s not resumable; starting fresh", resume)
+        client = await self._connect(None)
+        resume = None
+    except Exception as exc:
+      log.warning(
+        "Claude helper host failed to start key=%s stderr=%s",
+        self.key.digest, self._stderr_reason(), exc_info=True,
+      )
+      raise HelperHostStartError(with_reported_cause(
+        "The helper host could not start this helper.",
+        " | ".join(filter(None, [str(exc), self._stderr_reason()])),
+      )) from exc
     self._client = client
     self.session_id = resume
     self._oom_kills_at_start = cgroup_oom_kill_count()
@@ -651,7 +722,11 @@ class ClaudeHelperHost(Host):
           session = getattr(message, "session_id", None)
           if session:
             self._save_session(session)
-          if isinstance(message, AssistantMessage):
+          # Only the reply after this request's own echo; an injected turn
+          # (a sibling's task notification) answered before it is not ours.
+          if (isinstance(message, AssistantMessage)
+              and self._dispatcher_turn is not None
+              and self._result_dispatch_id == self._dispatcher_turn.dispatch_id):
             text = _message_text(message)[:300]
             self.dispatcher_last = f"{error}: {text}" if error else text
           continue
@@ -695,7 +770,7 @@ class ClaudeHelperHost(Host):
       if not self._closed:
         log.warning(
           "Claude helper host exited key=%s stderr=%s",
-          self.key.digest, " | ".join(self.stderr_tail[-8:]),
+          self.key.digest, self._stderr_reason(),
         )
       self._fail_open_turns()
 
@@ -707,7 +782,9 @@ class ClaudeHelperHost(Host):
     summary = (
       HOST_OUT_OF_MEMORY
       if process_was_oom_killed(self._exit_code, oom_kills_before=self._oom_kills_at_start)
-      else "The helper host stopped unexpectedly."
+      else with_reported_cause(
+        "The helper host stopped unexpectedly.", self._stderr_reason(),
+      )
     )
     for turn in list(self._turn_by_dispatch.values()):
       if not turn.done.is_set():
@@ -848,6 +925,8 @@ class ClaudeHelperHost(Host):
         self._dispatcher_reply = replied
         self._dispatcher_turn = turn
         self._result_dispatch_id = None
+        # A failure reports only this attempt's reply (see _read).
+        self.dispatcher_last = None
         try:
           async with asyncio.timeout(DISPATCH_REPLY_TIMEOUT_SECONDS):
             await self._client.query(f"{verb} {turn.dispatch_id}")
@@ -858,8 +937,10 @@ class ClaudeHelperHost(Host):
               and not (turn.dispatch_tool_error and turn.dispatch_id in self._specs)):
             if not turn.started.is_set():
               turn.dispatch_error = "launch_failed"
-              turn.finish("failed", "Claude failed to dispatch this helper request. "
-                          "Möbius will not replay it automatically.")
+              turn.finish("failed", with_reported_cause(
+                "Claude failed to dispatch this helper request. "
+                "Möbius will not replay it automatically.", self.dispatcher_last,
+              ))
             return
           if turn.started.is_set():
             return
@@ -879,7 +960,7 @@ class ClaudeHelperHost(Host):
           log.warning("helper dispatch %s %s completed without its tool call key=%s "
                       "dispatcher_last=%r", turn.kind, turn.dispatch_id,
                       self.key.digest, self.dispatcher_last)
-          turn.finish("failed", summary)
+          turn.finish("failed", with_reported_cause(summary, self.dispatcher_last))
         except asyncio.CancelledError:
           raise
         except TimeoutError:
@@ -887,14 +968,20 @@ class ClaudeHelperHost(Host):
           if not turn.started.is_set() and not turn.done.is_set():
             self._specs.pop(turn.dispatch_id, None)
             turn.dispatch_error = "reply_timeout"
-            turn.finish("failed", "Claude did not confirm this helper request in time. "
-                        "Some work may have started; Möbius will not replay it automatically.")
-        except Exception:
+            turn.finish("failed", with_reported_cause(
+              "Claude did not confirm this helper request in time. "
+              "Some work may have started; Möbius will not replay it automatically.",
+              self.dispatcher_last,
+            ))
+        except Exception as exc:
           log.warning("helper dispatch query failed id=%s", turn.dispatch_id, exc_info=True)
           if not turn.started.is_set() and not turn.done.is_set():
             turn.dispatch_error = "launch_failed"
-            turn.finish("failed", "Claude could not confirm this helper request. "
-                        "Some work may have started; Möbius will not replay it automatically.")
+            turn.finish("failed", with_reported_cause(
+              "Claude could not confirm this helper request. "
+              "Some work may have started; Möbius will not replay it automatically.",
+              str(exc) or type(exc).__name__,
+            ))
           # Do not discard the saved session or close this host: already-started
           # helpers and their agent ids must remain reachable on later turns.
         finally:
@@ -1313,6 +1400,10 @@ async def run_claude_host_turn(
       if usage is not None:
         result["usage_metrics"] = usage
       return result
+  except HelperHostStartError as exc:
+    # Nothing was dispatched, so the parent may simply retry when the cause
+    # is transient; the reported cause is what lets it judge that.
+    return {"session_id": session_id, "cost_usd": None, "error": str(exc)}
   finally:
     if handle is not None:
       if registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK) is handle:
