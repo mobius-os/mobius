@@ -590,7 +590,7 @@
   color: var(--text);
   background: transparent;
 }
-.project-inline-create input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
+.project-inline-create input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .project-inline-create button {
   min-height: 36px;
   padding: 0 10px;
@@ -937,7 +937,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   color: var(--text);
   background: transparent;
 }
-.project-finder__rename input:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
+.project-finder__rename input:focus { outline: 0; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .project-finder__rename button {
   min-height: 32px;
   padding: 0 10px;
@@ -1075,7 +1075,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-sheet tbody tr:hover td { background: color-mix(in srgb, var(--text) 3%, var(--bg)); }
 .project-sheet input { width: 100%; min-height: 34px; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; outline: 0; color: var(--text); background: transparent; font: inherit; }
 .project-sheet input:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
-.project-sheet input:focus { border-color: var(--accent); background: transparent; box-shadow: 0 0 0 2px var(--accent-dim); }
+.project-sheet input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); background: transparent; box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .project-finder__code { flex: 1; min-height: 0; overflow: auto; }
 .project-finder__code pre {
   margin: 0;
@@ -1088,15 +1088,16 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 /* Compact, theme-adaptive syntax palette for the read view. The app's markdown
    code blocks ship no token colors; the Finder is a primary inspection surface,
-   so it earns a quiet one: each token kind is --text tinted with a little of a
-   theme role (accent, green, warning), low enough in chroma to stay neutral
-   chrome while keywords, strings and numbers remain distinguishable. Names
-   are plain --text in bold, comments --muted italic. */
+   so it earns a quiet one: strings and numbers are --text tinted with a little
+   of a status role (green, warning), low enough in chroma to stay neutral
+   chrome. Keywords take no hue (accent is kept for small marks): bold --text
+   faded toward --muted, so they stay distinct from bold names. Comments are
+   --muted italic. */
 .project-finder__code .hljs-keyword,
 .project-finder__code .hljs-selector-tag,
 .project-finder__code .hljs-literal,
 .project-finder__code .hljs-section,
-.project-finder__code .hljs-doctag { color: color-mix(in srgb, var(--accent-text, var(--accent)) 55%, var(--text)); }
+.project-finder__code .hljs-doctag { color: color-mix(in srgb, var(--muted) 45%, var(--text)); font-weight: 600; }
 .project-finder__code .hljs-string,
 .project-finder__code .hljs-regexp,
 .project-finder__code .hljs-attr,
@@ -1382,7 +1383,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .projects-directory__search { width:min(280px,46vw);display:flex;align-items:center;gap:8px;padding:0 4px 0 12px;min-height:40px;border:1px solid var(--border);border-radius:10px;color:var(--muted);background:var(--surface); }
 .projects-directory__search input { width:100%;min-width:0;min-height:38px;border:0;background:transparent;color:var(--text);outline:0;font-size:14px; }
 .projects-directory__search input::-webkit-search-cancel-button { display:none; }
-.projects-directory__search:focus-within { border-color:var(--accent); }
+.projects-directory__search:focus-within { border-color:var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow:0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .projects-directory__search-close { width:30px;height:30px;display:grid;place-items:center;padding:0;border:0;border-radius:7px;color:var(--muted);background:transparent;cursor:pointer; }
 .projects-directory__search-close:hover { color:var(--text);background:var(--surface-2); }
 .projects-directory__search input::placeholder { color:var(--muted); }

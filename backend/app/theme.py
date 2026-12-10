@@ -67,9 +67,10 @@ DEFAULT_THEME = """\
   /* Accent palette. --accent is the brand mark (KEEP the purple) and
      the all-purpose accent for dots, borders, focus rings and washes;
      --accent-dim is allowed to be translucent because it's used as a
-     glow, not as a fill. Button fills use the roles below. Text, labels
-     and links are never accent-coloured: they use --text / --muted, and
-     a link is marked by an underline. */
+     glow, not as a fill. Button fills use the roles below. The shell's
+     chrome uses the neutral roles by default: its text, labels and links
+     take --text / --muted (a link is marked by an underline), and accent
+     is reserved for small marks. */
   --accent: #8b6cf7;
   --accent-hover: #7c5ce6;
   --accent-dim: rgba(139, 108, 247, 0.14);
@@ -90,8 +91,8 @@ DEFAULT_THEME = """\
 
   /* Text-safe roles: >= 4.5:1 on --bg, --surface and --surface-2 of
      this mode. The status roles serve status labels. --accent-text is
-     kept for existing themes and icons, not for text or links: those use
-     --text (links underlined). */
+     kept for existing themes, apps and icons; the shell's own text and
+     links default to --text (links underlined). */
   --accent-text: #957cf8;
   --danger-text: #f87171;
   --green-text: #10b981;

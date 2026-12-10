@@ -223,7 +223,7 @@
 
 .notifications__update-badge {
   display: inline-block;
-  margin-left: 6px;
+  margin-left: 2px;
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--accent-dim);
