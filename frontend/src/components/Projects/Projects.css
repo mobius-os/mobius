@@ -450,12 +450,40 @@
   box-shadow: 0 0 0 2px var(--accent-dim);
 }
 .project-workspace__view { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; }
-.project-workspace__actions{display:flex;align-items:center;gap:6px}
+/* The project's sidebar beside its page; below COMPACT_WIDTH the sidebar is a
+   drawer over the page (ProjectNav overlay), opened from the bar's menu. */
+.project-workspace { position: relative; }
+.project-workspace__frame { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; }
+/* As wide as the Möbius sidebar it replaces (its saved width), within a third
+   of a narrower pane. */
+.project-workspace__frame > .project-nav { flex: 0 0 min(var(--desktop-sidebar-width, 320px), 34%); min-width: 232px; }
+.project-workspace__page { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.project-workspace__results { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 22px 28px 40px; }
+.project-workspace__results > h2 { margin-bottom: 14px; font-size: 17px; font-weight: 600; }
+.project-workspace__results > .project-artifacts { max-width: 760px; }
+.project-workspace__menu { align-self: center; flex: 0 0 auto; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer; }
+.project-workspace__menu:hover { color: var(--text); background: var(--surface); }
+.project-workspace--compact .project-workspace__results { padding: 16px 14px 32px; }
+/* A phone or narrow pane: one bar with the menu and the tab in front's name,
+   centred, in place of the Möbius bar. */
+.project-workspace--compact .project-workspace__bar { min-height: 56px; display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; align-items: center; padding: 0 6px; }
+.project-workspace--compact .project-workspace__identity { justify-content: center; }
+.project-workspace--compact .project-workspace__title { display: flex; align-items: center; justify-content: center; max-width: 100%; font-size: 15px; font-weight: 600; }
+/* The project's own tabs: the Möbius tab strip's look (.shell__tabstrip and
+   .shell__tab), above the tab in front. Chats and results stay mounted while
+   another tab is in front. */
+.project-tabs__body { flex: 1 1 auto; min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; }
+.project-tabs__body > .project-workspace__view,
+.project-tabs__panel { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.project-tabs__panel > * { flex: 1 1 auto; min-height: 0; }
+.project-tabs__body > [hidden] { display: none; }
+.project-tabs__waiting { flex: 1 1 auto; min-height: 0; }
+/* The workspace's `button { font: inherit }` would otherwise outrank the
+   Möbius tab's own size. */
+.project-workspace .project-tabs__strip .shell__tab-open { font-size: 12.5px; }
 .project-workspace__collaborate{align-self:center;min-height:44px;display:inline-flex;align-items:center;gap:6px;padding:0 9px;border:0;border-radius:9px;color:var(--muted);background:transparent;font-size:11px;font-weight:650;cursor:pointer}.project-workspace__collaborate:hover,.project-workspace__collaborate[aria-expanded="true"]{color:var(--text);background:var(--surface)}.project-workspace__collaborate:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 @container project-workspace (max-width: 520px) {
-  .project-workspace__bar { flex-wrap: wrap; gap: 0; }
   .project-workspace__identity { min-height: 44px; }
-  .project-workspace__actions { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 8px; }
   .project-workspace .project-workspace__collaborate { font-size: 12px; padding: 0 8px; white-space: nowrap; justify-content: flex-start; }
 }
 .app-source-workspace__bar {
@@ -594,84 +622,6 @@
 .projects-directory button:disabled,
 .project-workspace button:disabled { cursor: default; opacity: .5; }
 
-.project-overview { padding: 5px 7px 8px; border-bottom: 1px solid var(--border-light); }
-.project-overview__section { padding: 2px 2px 5px; }
-.project-overview__section + .project-overview__section { border-top: 1px solid var(--border-light); }
-.project-overview__heading {
-  min-height: 34px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 2px 4px;
-}
-.project-overview__heading h2 { font-size: 14px; font-weight: 650; letter-spacing: 0; }
-.project-overview__action {
-  min-height: 44px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 7px;
-  color: var(--muted);
-  background: transparent;
-  cursor: pointer;
-}
-.project-overview__action:hover { color: var(--text); background: var(--surface); }
-.project-overview__action:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.project-overview .projects-empty {
-  min-height: 0;
-  display: block;
-  padding: 4px 6px 7px;
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.4;
-  text-align: left;
-}
-.project-overview .projects-empty button { min-height: 44px; margin-top: 7px; padding-inline: 9px; }
-.project-overview .project-artifacts__copy small { display: block; }
-.project-overview .artifact-pill { padding-inline: 7px; font-size: 10px; }
-.project-chats__list { display: grid; gap: 1px; }
-.project-chats__row {
-  width: 100%;
-  min-height: 38px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: 8px;
-  color: var(--text);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-  /* A held row opens its actions menu, not the platform callout. */
-  -webkit-touch-callout: none;
-  user-select: none;
-}
-.project-chats__row:hover { background: var(--surface); }
-.project-chats__row--editing { cursor: default; }
-.project-chats__row--editing:hover { background: transparent; }
-.project-chats__rename {
-  min-width: 0;
-  flex: 1;
-  padding: 4px 7px;
-  border: 1px solid var(--accent);
-  border-radius: 6px;
-  color: var(--text);
-  background: var(--surface);
-  font: 600 12px var(--font);
-  outline: none;
-}
-.project-chats__row > svg { flex: 0 0 auto; color: var(--muted); }
-.project-chats__row > span { min-width: 0; display: grid; gap: 1px; }
-.project-chats__row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
-.project-chats__row small { color: var(--muted); font-size: 10px; }
-.project-chats__row small.project-chats__status--working { color: var(--accent-text, var(--accent)); }
-.project-chats__row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .project-finder__conflict {
   display: flex;
@@ -1380,10 +1330,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .project-workspace__bar { min-height: 45px; padding: 0 8px; }
   .project-workspace__identity { max-width: 100%; gap: 5px; }
   .project-workspace__title { max-width: 100%; padding-inline: 5px; font-size: 13px; }
-  .project-overview__section { padding-inline: 10px; }
-  .project-overview__heading { min-height: 40px; }
-  .project-overview__action { min-height: 44px; }
-  .project-chats__row,
   .project-artifacts__row,
   .project-artifacts__main { min-height: 44px; }
   .project-finder__explorer-head { min-height: 46px; padding: 3px 5px 3px 10px; }
@@ -1442,8 +1388,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-workspace .project-finder__tool { min-width:44px;min-height:44px; }
 .project-workspace .project-finder__placeholder p { max-width:42ch;line-height:1.6; }
 .project-workspace .project-finder__placeholder h2 { font-size:20px;font-weight:600; }
-.project-overview .projects-empty { font-size:12px;line-height:1.5;padding-bottom:12px; }
-.project-overview__action { font-size:12px; }
 .project-artifacts__row { margin-bottom:8px;background:var(--surface);padding:4px; }
 .projects-directory button:focus-visible,.project-workspace button:focus-visible { outline:2px solid var(--accent);outline-offset:-2px; }
 /* Projects list: Pinned and Recent, in two columns of quiet rows. */
@@ -1482,9 +1426,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .projects-sort__menu { right: 0; left: auto; width: min(200px, calc(100cqw - 24px)); }
 }
 
-.project-overview__prompts { display:flex;flex-wrap:wrap;gap:6px;padding:6px; }
-.project-overview__prompts button { min-height:44px;padding:0 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font-size:12px; }
-.project-overview__prompts small { flex-basis:100%;font-size:12px;line-height:1.5;color:var(--muted); }
 
 /* Draft source and inherited resources belong beside work, never in an empty-state panel. */
 .project-source-notice {
