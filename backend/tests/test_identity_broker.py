@@ -2576,3 +2576,60 @@ def test_broker_forwards_the_vault_email_reset_routes_identity_sends(method):
 ])
 def test_broker_email_reset_writes_stay_exact(method, path):
   assert broker_module._managed_upstream_path(method, "/managed" + path) is None
+
+
+def test_broker_forwards_the_revision_a_share_delete_names(broker):
+  # The share delete names the exact revision to remove in a JSON body: the
+  # broker reads a DELETE's body like any other and forwards it with its type.
+  seen = {}
+
+  class FakeClient:
+    def build_request(self, method, url, **kwargs):
+      seen.update(method=method, url=url, content=kwargs.get("content"), headers=kwargs["headers"])
+      return httpx.Request(method, url, content=kwargs.get("content"), headers=kwargs["headers"])
+
+    def send(self, request, *, stream):
+      return httpx.Response(204, request=request)
+
+    def close(self):
+      return None
+
+  broker.client.close()
+  broker.client = FakeClient()
+  broker.managed_credentials = ("https://account.example", "mob_example", "s" * 32)
+  body = b'{"revision":"gen-1234567890abcdef"}'
+  broker.proxy(
+    method="DELETE", path="/managed/api/instance/v1/identity/vault-recovery/share", body=body,
+    headers={"content-type": "application/json"}, allow_private_routes=True,
+  ).close()
+  assert seen["method"] == "DELETE" and seen["content"] == body
+  assert seen["url"] == "https://account.example/api/instance/v1/identity/vault-recovery/share"
+  assert seen["headers"]["Content-Type"] == "application/json"
+
+  socket_dir = Path(tempfile.mkdtemp(prefix="broker-", dir="/tmp"))
+  socket_path = socket_dir / "broker.sock"
+  received = []
+
+  class FakeBroker:
+    def proxy(self, *, method, path, body, headers, allow_private_routes):
+      received.append((method, path, body, headers.get("content-type")))
+      return httpx.Response(204, request=httpx.Request(method, "https://account.example" + path))
+
+  server = broker_module._UnixServer(str(socket_path), broker_module._Handler)
+  server.broker = FakeBroker()
+  server.is_unix = True
+  thread = threading.Thread(target=server.serve_forever, daemon=True)
+  thread.start()
+  try:
+    transport = httpx.HTTPTransport(uds=str(socket_path))
+    with httpx.Client(transport=transport, base_url="http://broker") as client:
+      answer = client.request("DELETE", "/managed/api/instance/v1/identity/vault-recovery/share",
+                              json={"revision": "gen-1234567890abcdef"})
+    assert answer.status_code == 204
+    assert received == [("DELETE", "/managed/api/instance/v1/identity/vault-recovery/share",
+                         b'{"revision":"gen-1234567890abcdef"}', "application/json")]
+  finally:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=2)
+    shutil.rmtree(socket_dir, ignore_errors=True)

@@ -384,6 +384,30 @@ def _two_locked_keys(vault):
   vault.put_key("other", {"locked": True}, actor="owner")
 
 
+def _held(vault, split):
+  """The server tells the vault the account holds ``split``'s B."""
+  return vault.account_holds_recovery({"revision": split["generation"], "held": True}, actor="owner")
+
+
+def _reset_with(vault, split, password=NEW_PASSWORD, *, share=None):
+  """Reset with the B the account handed back for ``split`` (as its revision)."""
+  return vault.reset_password_with_share(
+    {"share": share or split["share"], "revision": split["generation"], "password": password}, actor="owner")
+
+
+def _resets(vault, split, password=NEW_PASSWORD):
+  try:
+    return _reset_with(vault, split, password)
+  except kv.VaultError as exc:
+    if exc.status == 403:
+      return None
+    raise
+
+
+def _kept(vault):
+  return [split["generation"] for split in json.loads(vault.lock.path.read_bytes()).get("recovery", [])]
+
+
 def test_turning_email_reset_on_keeps_a_and_hands_out_b_once(vault):
   assert vault.lock_status()["recovery"] is False
   with pytest.raises(kv.VaultError, match="isn't the vault password"):
@@ -408,12 +432,11 @@ def test_turning_email_reset_on_keeps_a_and_hands_out_b_once(vault):
 def test_a_reset_with_b_keeps_every_locked_key_openable_under_the_new_password(tmp_path, vault):
   _two_locked_keys(vault)
   split = vault.enable_recovery(PASSWORD, actor="owner")
-  vault.hand_over_recovery(split["generation"], actor="owner")
-  share = split["share"]
-  answer = vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
-  assert answer["recovery"] is True and answer["share"] != share and len(_b(answer["share"])) == 32
+  _held(vault, split)
+  answer = _reset_with(vault, split)
+  assert answer["recovery"] is True and answer["share"] != split["share"] and len(_b(answer["share"])) == 32
   restarted = kv.Vault(tmp_path / "vault")
-  restarted.hand_over_recovery(answer["generation"], actor="owner")
+  _held(restarted, answer)
   with pytest.raises(kv.VaultError, match="isn't the vault password"):
     restarted.unlock_key("echo", PASSWORD, actor="owner")
   restarted.unlock_key("echo", NEW_PASSWORD, actor="owner")
@@ -422,25 +445,31 @@ def test_a_reset_with_b_keeps_every_locked_key_openable_under_the_new_password(t
   assert restarted.authorize("other", OWNER, "GET", "echo.example.com", "/anything/x").values["secret"] == NEWER
   # Once the fresh B' is with the account, the used B never opens the lock again.
   with pytest.raises(kv.VaultError, match="doesn't open this vault"):
-    restarted.reset_password_with_share({"share": share, "password": "yet another password"}, actor="owner")
-  restarted.reset_password_with_share({"share": answer["share"], "password": "yet another password"}, actor="owner")
+    _reset_with(restarted, split, "yet another password")
+  _reset_with(restarted, answer, "yet another password")
   restarted.unlock_key("echo", "yet another password", actor="owner")
   audit = vault.audit_path.read_text()
   assert "vault password reset with an emailed code" in audit
-  assert share not in audit and answer["share"] not in audit and NEW_PASSWORD not in audit
+  assert split["share"] not in audit and answer["share"] not in audit and NEW_PASSWORD not in audit
 
 
 def test_a_wrong_b_is_refused_and_changes_nothing(vault):
   vault.put_key("echo", {"locked": True}, actor="owner")
-  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  split = vault.enable_recovery(PASSWORD, actor="owner")
   before = vault.lock.path.read_bytes()
-  wrong = kv._b64url(bytes(32))
   with pytest.raises(kv.VaultError, match="doesn't open this vault") as refused:
-    vault.reset_password_with_share({"share": wrong, "password": NEW_PASSWORD}, actor="owner")
+    _reset_with(vault, split, share=kv._b64url(bytes(32)))
   assert refused.value.status == 403
-  for malformed in ("", "short", share + "A", share[:-1] + "=", 42, None):
+  # B of this split under a revision the lock doesn't keep opens nothing either.
+  with pytest.raises(kv.VaultError, match="doesn't open this vault"):
+    _reset_with(vault, {**split, "generation": "a-revision-from-elsewhere"})
+  for malformed in ("", "short", split["share"] + "A", split["share"][:-1] + "=", 42, None):
     with pytest.raises(kv.VaultError, match="Give the reset share") as bad:
-      vault.reset_password_with_share({"share": malformed, "password": NEW_PASSWORD}, actor="owner")
+      _reset_with(vault, {**split, "share": malformed})
+    assert bad.value.status == 400
+  for revision in (None, "", 42, "x" * 65):
+    with pytest.raises(kv.VaultError, match="revision") as bad:
+      _reset_with(vault, {**split, "generation": revision})
     assert bad.value.status == 400
   assert vault.lock.path.read_bytes() == before
   vault.unlock_key("echo", PASSWORD, actor="owner")
@@ -449,18 +478,18 @@ def test_a_wrong_b_is_refused_and_changes_nothing(vault):
 
 
 def test_a_too_short_new_password_is_refused_before_b_is_spent(vault):
-  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  split = vault.enable_recovery(PASSWORD, actor="owner")
   with pytest.raises(kv.VaultError, match="at least") as refused:
-    vault.reset_password_with_share({"share": share, "password": "short"}, actor="owner")
+    _reset_with(vault, split, "short")
   assert refused.value.status == 400
-  vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+  _reset_with(vault, split)
 
 
 def test_a_lock_without_email_reset_works_as_before_and_refuses_a_reset(tmp_path, vault):
   vault.put_key("echo", {"locked": True}, actor="owner")
   assert "recovery" not in json.loads(vault.lock.path.read_bytes())
   with pytest.raises(kv.VaultError, match="not turned on") as refused:
-    vault.reset_password_with_share({"share": kv._b64url(bytes(32)), "password": NEW_PASSWORD}, actor="owner")
+    _reset_with(vault, {"share": kv._b64url(bytes(32)), "generation": "any-revision"})
   assert refused.value.status == 409
   vault.set_lock_password({"password": NEW_PASSWORD, "current_password": PASSWORD}, actor="owner")
   assert kv.Vault(tmp_path / "vault").lock_status()["recovery"] is False
@@ -470,30 +499,32 @@ def test_a_lock_without_email_reset_works_as_before_and_refuses_a_reset(tmp_path
 def test_an_x25519_only_lock_gains_its_hybrid_half_before_email_reset_wraps_it(tmp_path, vault):
   vault = _make_lock_x25519_only(tmp_path)
   vault.put_key("echo", {"locked": True}, actor="owner")
-  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  split = vault.enable_recovery(PASSWORD, actor="owner")
   assert all(part["kem"] for part in _locked_parts(vault))
-  vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+  _reset_with(vault, split)
   restarted = kv.Vault(tmp_path / "vault")
   restarted.unlock_key("echo", NEW_PASSWORD, actor="owner")
   assert use(restarted, OWNER) == DUMMY
 
 
 def test_changing_the_password_keeps_email_reset_and_a_new_lock_drops_it(vault):
-  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  split = vault.enable_recovery(PASSWORD, actor="owner")
   vault.set_lock_password({"password": NEW_PASSWORD, "current_password": PASSWORD}, actor="owner")
   assert vault.lock_status()["recovery"] is True
-  answer = vault.reset_password_with_share({"share": share, "password": "after a change, a reset"}, actor="owner")
+  answer = _reset_with(vault, split, "after a change, a reset")
   # No key is locked, so a new lock may replace this one: it has no email reset.
   vault.set_lock_password({"password": "a whole new lock here", "replace": True}, actor="owner")
   assert vault.lock_status()["recovery"] is False
   with pytest.raises(kv.VaultError, match="not turned on"):
-    vault.reset_password_with_share({"share": answer["share"], "password": NEW_PASSWORD}, actor="owner")
+    _reset_with(vault, answer)
+  # Both splits it dropped are remembered: a share of either is removed from the account.
+  for dropped in (split, answer):
+    assert _held(vault, dropped)["forget"] == dropped["generation"]
 
 
 def test_turning_email_reset_off_needs_the_password_or_the_share_it_handed_out(vault):
   split = vault.enable_recovery(PASSWORD, actor="owner")
-  vault.hand_over_recovery(split["generation"], actor="owner")
-  share = split["share"]
+  _held(vault, split)
   with pytest.raises(kv.VaultError, match="isn't the vault password"):
     vault.disable_recovery({"password": "not the password at all"}, actor="owner")
   with pytest.raises(kv.VaultError, match="doesn't open this vault"):
@@ -502,41 +533,47 @@ def test_turning_email_reset_off_needs_the_password_or_the_share_it_handed_out(v
   assert vault.disable_recovery({"password": PASSWORD}, actor="owner")["recovery"] is False
   assert "recovery" not in json.loads(vault.lock.path.read_bytes())
   with pytest.raises(kv.VaultError, match="not turned on"):
-    vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
-  again = vault.enable_recovery(PASSWORD, actor="owner")["share"]
-  # The account refused that B: only its split goes.
-  assert vault.disable_recovery({"share": again}, actor="owner")["recovery"] is False
+    _reset_with(vault, split)
+  again = vault.enable_recovery(PASSWORD, actor="owner")
+  # The account wrote that B nowhere: only its split goes, and it is not
+  # remembered as one the account may hold.
+  assert vault.disable_recovery({"share": again["share"]}, actor="owner")["recovery"] is False
+  assert _held(vault, again)["forget"] is None and _held(vault, split)["forget"] == split["generation"]
   assert vault.disable_recovery({"password": PASSWORD}, actor="owner")["recovery"] is False, "idempotent"
   vault.check_password(PASSWORD, actor="owner", purpose="opened Settings › Keys")
 
 
-def test_each_split_has_a_generation_the_server_confirms_once_the_account_holds_b(vault):
+def test_a_split_is_confirmed_by_the_revision_the_account_holds(vault):
   first = vault.enable_recovery(PASSWORD, actor="owner")
   assert first["recovery"] is True and first["recovery_handed_over"] is False
-  assert isinstance(first["generation"], str) and len(first["generation"]) >= 16
+  assert first["recovery_generation"] is None
+  assert isinstance(first["generation"], str) and 16 <= len(first["generation"]) <= kv.MAX_RECOVERY_REVISION
   second = vault.enable_recovery(PASSWORD, actor="owner")
   assert second["generation"] != first["generation"]
-  # The first split's hand-over comes too late: the lock has split again.
-  with pytest.raises(kv.VaultError, match="changed meanwhile") as stale:
-    vault.hand_over_recovery(first["generation"], actor="owner")
-  assert stale.value.status == 409
-  for wrong in (None, "", 42, "x" * 22):
-    with pytest.raises(kv.VaultError, match="changed meanwhile"):
-      vault.hand_over_recovery(wrong, actor="owner")
-  assert vault.lock_status()["recovery_handed_over"] is False
-  assert vault.hand_over_recovery(second["generation"], actor="owner")["recovery_handed_over"] is True
+  # What the account holds without a share, or a revision kept nowhere here, confirms nothing.
+  for revision, held in ((second["generation"], False), (None, True), ("a-revision-from-elsewhere", True)):
+    answer = vault.account_holds_recovery({"revision": revision, "held": held}, actor="owner")
+    assert answer["recovery_handed_over"] is False and answer["forget"] is None
+  for wrong in ("", 42, "x" * 65):
+    with pytest.raises(kv.VaultError, match="revision"):
+      vault.account_holds_recovery({"revision": wrong, "held": True}, actor="owner")
+  assert _kept(vault) == [first["generation"], second["generation"]]
+  answer = _held(vault, second)
+  assert answer["recovery_handed_over"] is True and answer["recovery_generation"] == second["generation"]
+  # Both uploads replaced "no share": the first can never land now, so it goes.
+  assert _kept(vault) == [second["generation"]]
   # A password change keeps the split and what the account holds.
   vault.set_lock_password({"password": NEW_PASSWORD, "current_password": PASSWORD}, actor="owner")
-  assert vault.lock_status()["recovery_handed_over"] is True
-  # A reset makes a new split, not handed over until the server says so; the
-  # account still holds the used B meanwhile.
-  reset = vault.reset_password_with_share({"share": second["share"], "password": PASSWORD}, actor="owner")
+  assert vault.lock_status()["recovery_generation"] == second["generation"]
+  # A reset confirms the used split (the account held it) and makes a new
+  # one in its place, confirmed once the account holds that.
+  reset = _reset_with(vault, second, PASSWORD)
   assert reset["generation"] not in (first["generation"], second["generation"])
-  assert reset["recovery_handed_over"] is True
-  assert vault.lock.recovery_generation == reset["generation"]
+  assert reset["recovery_generation"] == second["generation"]
+  assert _held(vault, reset)["recovery_generation"] == reset["generation"]
+  assert _kept(vault) == [reset["generation"]]
   vault.disable_recovery({"password": PASSWORD}, actor="owner")
-  with pytest.raises(kv.VaultError, match="changed meanwhile"):
-    vault.hand_over_recovery(reset["generation"], actor="owner")
+  assert _held(vault, reset)["recovery_handed_over"] is False
 
 
 def _audit_fails(monkeypatch, vault):
@@ -553,14 +590,14 @@ def test_a_reset_that_is_saved_answers_its_new_share_even_if_the_audit_line_fail
   tmp_path, monkeypatch, capsys, vault,
 ):
   vault.put_key("echo", {"locked": True}, actor="owner")
-  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  split = vault.enable_recovery(PASSWORD, actor="owner")
   _audit_fails(monkeypatch, vault)
-  answer = vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+  answer = _reset_with(vault, split)
   assert len(_b(answer["share"])) == 32 and answer["recovery"] is True
   assert "saved, but could not audit 'vault password reset with an emailed code'" in capsys.readouterr().err
   # Committed: the new password opens, and the answered share is the one that resets next.
   kv.Vault(tmp_path / "vault").unlock_key("echo", NEW_PASSWORD, actor="owner")
-  vault.reset_password_with_share({"share": answer["share"], "password": "and once more after"}, actor="owner")
+  _reset_with(vault, answer, "and once more after")
   # Turning on, off and changing the password commit the same way.
   assert len(_b(vault.enable_recovery("and once more after", actor="owner", replace=True)["share"])) == 32
   assert vault.disable_recovery({"password": "and once more after"}, actor="owner")["recovery"] is False
@@ -570,7 +607,7 @@ def test_a_reset_that_is_saved_answers_its_new_share_even_if_the_audit_line_fail
 
 def test_a_reset_the_vault_could_not_save_changes_nothing(monkeypatch, vault):
   vault.put_key("echo", {"locked": True}, actor="owner")
-  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  split = vault.enable_recovery(PASSWORD, actor="owner")
   before = vault.lock.path.read_bytes()
 
   real = kv._atomic_write
@@ -582,115 +619,99 @@ def test_a_reset_the_vault_could_not_save_changes_nothing(monkeypatch, vault):
     return real(path, data)
   monkeypatch.setattr(kv, "_atomic_write", full_disk)
   with pytest.raises(OSError):
-    vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+    _reset_with(vault, split)
   full[0] = False
   assert vault.lock.path.read_bytes() == before
   vault.unlock_key("echo", PASSWORD, actor="owner")
   # The account's share still resets: nothing was spent but the code.
-  vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+  _reset_with(vault, split)
 
 
-def _clock(monkeypatch, start=1_800_000_000):
-  now = [start]
-  monkeypatch.setattr(kv, "_recovery_clock", lambda: now[0])
-  return now
-
-
-def _resets(vault, share, password=NEW_PASSWORD):
-  try:
-    return vault.reset_password_with_share({"share": share, "password": password}, actor="owner")
-  except kv.VaultError as exc:
-    if exc.status == 403:
-      return None
-    raise
-
-
-def test_a_split_whose_upload_may_still_land_keeps_opening_the_lock(monkeypatch, tmp_path, vault):
-  now = _clock(monkeypatch)
+def test_a_split_whose_upload_may_still_land_keeps_opening_the_lock(tmp_path, vault):
   vault.put_key("echo", {"locked": True}, actor="owner")
-  # The first upload timed out (never confirmed); a retry's upload was taken.
-  first = vault.enable_recovery(PASSWORD, actor="owner")
-  now[0] += 20
-  second = vault.enable_recovery(PASSWORD, actor="owner")
-  assert vault.hand_over_recovery(second["generation"], actor="owner")["recovery_handed_over"] is True
-  # The first upload lands late, replacing the second at the account: its B
-  # still resets, so "on" stays true whichever B the account ends up with.
-  answer = _resets(vault, first["share"])
-  assert answer is not None
+  working = vault.enable_recovery(PASSWORD, actor="owner")
+  _held(vault, working)
+  # A replacement whose upload timed out: the account holds the working B
+  # or the new one, and either resets.
+  pending = vault.enable_recovery(PASSWORD, actor="owner", replace=True, replaces=working["generation"])
+  assert vault.lock_status()["recovery_generation"] == working["generation"]
+  # Seen holding the working revision still: the replacement may yet land.
+  _held(vault, working)
+  assert _kept(vault) == [working["generation"], pending["generation"]]
+  assert _resets(vault, pending) is not None
   kv.Vault(tmp_path / "vault").unlock_key("echo", NEW_PASSWORD, actor="owner")
-
-
-def test_an_unconfirmed_split_goes_once_a_later_upload_began_after_it_could_land(monkeypatch, vault):
-  now = _clock(monkeypatch)
-  lost = vault.enable_recovery(PASSWORD, actor="owner")
-  now[0] += 30
-  taken = vault.enable_recovery(PASSWORD, actor="owner")
-  vault.hand_over_recovery(taken["generation"], actor="owner")
-  assert len(json.loads(vault.lock.path.read_bytes())["recovery"]) == 2
-  now[0] += kv.RECOVERY_SETTLE_SECS
-  later = vault.enable_recovery(PASSWORD, actor="owner", replace=True)
-  vault.hand_over_recovery(later["generation"], actor="owner")
-  kept = json.loads(vault.lock.path.read_bytes())["recovery"]
-  assert [split["generation"] for split in kept] == [later["generation"]]
-  assert _resets(vault, lost["share"]) is None and _resets(vault, taken["share"]) is None
-  assert _resets(vault, later["share"]) is not None
 
 
 def test_a_repeated_or_refused_turn_on_keeps_the_working_split(vault):
   working = vault.enable_recovery(PASSWORD, actor="owner")
-  vault.hand_over_recovery(working["generation"], actor="owner")
+  _held(vault, working)
   before = vault.lock.path.read_bytes()
   # A stale Turn on from another tab: already on, nothing changes or leaves the vault.
   again = vault.enable_recovery(PASSWORD, actor="owner")
   assert "share" not in again and again["recovery_handed_over"] is True
   assert vault.lock.path.read_bytes() == before
   # A replacement the account refused goes alone; the working B still resets.
-  refused = vault.enable_recovery(PASSWORD, actor="owner", replace=True)
+  refused = vault.enable_recovery(PASSWORD, actor="owner", replace=True, replaces=working["generation"])
   assert vault.lock_status()["recovery_handed_over"] is True, "on until the replacement is confirmed"
   vault.disable_recovery({"share": refused["share"]}, actor="owner")
-  assert vault.lock_status()["recovery_handed_over"] is True
-  assert _resets(vault, working["share"]) is not None
+  assert vault.lock_status()["recovery_generation"] == working["generation"]
+  assert _resets(vault, working) is not None
+  with pytest.raises(kv.VaultError, match="revision"):
+    vault.enable_recovery(PASSWORD, actor="owner", replace=True, replaces="x" * 65)
 
 
 def test_a_reset_whose_answer_was_lost_is_made_again_with_the_same_b(tmp_path, vault):
   vault.put_key("echo", {"locked": True}, actor="owner")
   split = vault.enable_recovery(PASSWORD, actor="owner")
-  vault.hand_over_recovery(split["generation"], actor="owner")
-  lost = _resets(vault, split["share"])
+  _held(vault, split)
+  lost = _resets(vault, split)
   # The server never saw that answer; the account still holds the used B.
-  again = _resets(vault, split["share"])
+  again = _resets(vault, split)
   assert again is not None and again["share"] != lost["share"]
   kv.Vault(tmp_path / "vault").unlock_key("echo", NEW_PASSWORD, actor="owner")
-  # Once the successor is with the account, the used B is spent.
-  vault.hand_over_recovery(again["generation"], actor="owner")
-  assert _resets(vault, split["share"], "a third new password") is None
-  assert _resets(vault, again["share"], "a third new password") is not None
+  # Once the successor is with the account, the used B is spent, and so is
+  # the lost answer's split (its upload replaced the used revision).
+  _held(vault, again)
+  assert _kept(vault) == [again["generation"]]
+  assert _resets(vault, split, "a third new password") is None
+  assert _resets(vault, again, "a third new password") is not None
 
 
-def test_turning_off_while_an_upload_may_land_holds_turn_on_for_a_while(monkeypatch, vault):
-  now = _clock(monkeypatch)
-  vault.enable_recovery(PASSWORD, actor="owner")  # its upload timed out
+def test_a_share_of_a_dropped_split_is_named_for_removal_and_nothing_else_is(vault):
+  pending = vault.enable_recovery(PASSWORD, actor="owner")  # its upload timed out
   vault.disable_recovery({"password": PASSWORD}, actor="owner")
-  assert json.loads(vault.lock.path.read_bytes())["recovery_settling_until"] == now[0] + kv.RECOVERY_SETTLE_SECS
-  with pytest.raises(kv.VaultError, match="Try again in a few minutes") as held:
-    vault.enable_recovery(PASSWORD, actor="owner")
-  assert held.value.status == 409
-  now[0] += kv.RECOVERY_SETTLE_SECS
+  stored = json.loads(vault.lock.path.read_bytes())
+  assert stored["recovery_dropped"] == [pending["generation"]] and "recovery_settling_until" not in stored
+  # Turning on again needs no wait: a late upload can't replace a newer share.
   on = vault.enable_recovery(PASSWORD, actor="owner")
-  assert "recovery_settling_until" not in json.loads(vault.lock.path.read_bytes())
-  # A confirmed split's upload is over: turning it off holds nothing.
-  vault.hand_over_recovery(on["generation"], actor="owner")
+  # The late upload landed after all (nothing newer was written yet).
+  assert _held(vault, pending)["forget"] == pending["generation"]
+  assert vault.lock_status()["recovery_handed_over"] is False
+  assert _held(vault, on)["forget"] is None
+  assert vault.lock_status()["recovery_generation"] == on["generation"]
+  # Only a share it held: a deleted one is not named again.
+  answer = vault.account_holds_recovery({"revision": pending["generation"], "held": False}, actor="owner")
+  assert answer["forget"] is None
+
+
+def test_the_splits_a_lock_keeps_and_the_ones_it_remembers_dropping_are_bounded(vault):
+  splits = [vault.enable_recovery(PASSWORD, actor="owner") for _ in range(kv.MAX_RECOVERY_SPLITS + 3)]
+  assert len(_kept(vault)) == kv.MAX_RECOVERY_SPLITS
+  assert _kept(vault)[-1] == splits[-1]["generation"]
+  assert _resets(vault, splits[0]) is None
   vault.disable_recovery({"password": PASSWORD}, actor="owner")
   vault.enable_recovery(PASSWORD, actor="owner")
-  # A new lock drops the splits the same way.
-  vault.set_lock_password({"password": "a whole new lock here", "replace": True}, actor="owner")
-  with pytest.raises(kv.VaultError, match="Try again in a few minutes"):
-    vault.enable_recovery("a whole new lock here", actor="owner")
+  vault.disable_recovery({"password": PASSWORD}, actor="owner")
+  dropped = json.loads(vault.lock.path.read_bytes())["recovery_dropped"]
+  assert len(dropped) == kv.MAX_RECOVERY_SPLITS
 
 
-def test_the_splits_a_lock_keeps_are_bounded(vault):
-  splits = [vault.enable_recovery(PASSWORD, actor="owner") for _ in range(kv.MAX_RECOVERY_SPLITS + 3)]
-  kept = json.loads(vault.lock.path.read_bytes())["recovery"]
-  assert len(kept) == kv.MAX_RECOVERY_SPLITS
-  assert kept[-1]["generation"] == splits[-1]["generation"]
-  assert _resets(vault, splits[0]["share"]) is None
+def test_a_lock_from_before_revisions_sheds_its_settling_time(vault):
+  split = vault.enable_recovery(PASSWORD, actor="owner")
+  stored = json.loads(vault.lock.path.read_bytes())
+  stored["recovery_settling_until"] = 1_900_000_000
+  vault.lock.path.write_text(json.dumps(stored))
+  vault.lock = kv.KeyLock(vault.lock.path)
+  _held(vault, split)
+  assert "recovery_settling_until" not in json.loads(vault.lock.path.read_bytes())
+  assert vault.enable_recovery(PASSWORD, actor="owner", replace=True)["share"]

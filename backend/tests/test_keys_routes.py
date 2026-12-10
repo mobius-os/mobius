@@ -2456,10 +2456,13 @@ _VAULT_RECOVERY = "/managed/api/instance/v1/identity/vault-recovery"
 
 
 class _Account:
-  """mobius.you's vault-recovery API for one managed deployment, in memory."""
+  """mobius.you's vault-recovery API for one managed deployment, in memory:
+  one share row, whose revision a delete keeps (a tombstone), written only
+  by a write naming the revision it holds."""
 
   def __init__(self):
     self.share = None
+    self.revision = None  # kept by a tombstone; None only while there is no row
     self.code = None
     self.attempts = 0
     self.calls = []
@@ -2467,12 +2470,23 @@ class _Account:
     self.landing = []  # writes that timed out but the account still makes: land() makes one
     self.delay = {}  # (method, suffix) -> seconds the next such call takes
     self.mail_delayed = False  # the provider hasn't taken the code email yet
+    self.before = {}  # (method, suffix) -> called once just before the next such call is handled
+
+  def holds(self, share, revision):
+    """The account holds ``share`` as ``revision`` (whatever wrote it)."""
+    self.share, self.revision, self.code = share, revision, None
+
+  def _conflict(self):
+    return 409, {"code": "revision_conflict", "detail": "The share changed meanwhile.", "revision": self.revision}
 
   def __call__(self, method, url, json=None):
     import httpx
     assert url.startswith(_VAULT_RECOVERY), url
     suffix = url.removeprefix(_VAULT_RECOVERY)
     self.calls.append((method, suffix))
+    hook = self.before.pop((method, suffix), None)
+    if hook is not None:
+      hook()
     failure = self.fail.get((method, suffix))
     if failure == "down":
       raise httpx.ConnectError("down")
@@ -2484,12 +2498,21 @@ class _Account:
       return failure, {"detail": "nope"}
     hint = "o•••@example.com"
     if (method, suffix) == ("GET", ""):
-      return 200, {"enabled": self.share is not None, "email_hint": hint}
+      return 200, {"enabled": self.share is not None, "email_hint": hint, "revision": self.revision}
     if (method, suffix) == ("PUT", "/share"):
       assert len(base64.urlsafe_b64decode(json["share"] + "=")) == 32
-      self.share, self.code = json["share"], None
-      return 200, {"enabled": True, "email_hint": hint}
+      if not isinstance(json.get("revision"), str) or "replaces" not in json:
+        return 422, {"detail": "Give the share's revision."}
+      if json["replaces"] != self.revision:
+        return self._conflict()
+      self.holds(json["share"], json["revision"])
+      return 200, {"enabled": True, "email_hint": hint, "revision": self.revision}
     if (method, suffix) == ("DELETE", "/share"):
+      assert isinstance(json.get("revision"), str), "a delete names the revision it removes"
+      if self.revision is None:
+        return 204, None
+      if json["revision"] != self.revision:
+        return self._conflict()
       self.share = self.code = None
       return 204, None
     if (method, suffix) == ("POST", "/code"):
@@ -2509,15 +2532,15 @@ class _Account:
           return 429, {"detail": "Too many attempts. Ask for a new code."}
         return 403, {"detail": "That code is wrong or has expired.", "attempts_left": 5 - self.attempts}
       self.code = None  # burned; the share stays until a new one replaces it
-      return 200, {"share": self.share}
+      return 200, {"share": self.share, "revision": self.revision}
     raise AssertionError(f"unexpected {method} {suffix}")
 
   def land(self):
-    """The oldest write that timed out reaches the account now."""
+    """The oldest write that timed out reaches the account now: its answer."""
     method, suffix, body = self.landing.pop(0)
     failure = self.fail.pop((method, suffix), None)
     try:
-      self(method, _VAULT_RECOVERY + suffix, body)
+      return self(method, _VAULT_RECOVERY + suffix, body)[0]
     finally:
       if failure is not None:
         self.fail[(method, suffix)] = failure
@@ -2643,7 +2666,8 @@ def test_a_self_hosted_moebius_offers_no_email_reset(client, auth, db, vault, mo
   assert vault.lock_status()["recovery"] is False, "nothing is split"
   # A vault that somehow keeps a split (made while testing, say) is set up but
   # never on here: no code is asked for, and Turn off still clears it.
-  vault.hand_over_recovery(vault.enable_recovery(LOCK_PASSWORD, actor="owner")["generation"], actor="owner")
+  split = vault.enable_recovery(LOCK_PASSWORD, actor="owner")
+  vault.account_holds_recovery({"revision": split["generation"], "held": True}, actor="owner")
   assert client.get("/api/keys/lock/recovery", headers=auth).json() == {**_MANAGED_ONLY, "configured": True}
   for path, body in (("/api/keys/lock/recovery/code", None),
                      ("/api/keys/lock/recovery/reset", {"code": "48291307", "password": RESET_PASSWORD})):
@@ -2836,30 +2860,48 @@ def test_a_turn_off_overlapping_a_turn_on_never_removes_the_share_it_left_on(
     assert _reset_with_code(client, auth, RESET_PASSWORD).json()["recovery_enabled"] is True
 
 
-def test_a_split_the_vault_never_confirmed_is_not_reported_on(client, auth, db, vault, monkeypatch, account):
+def test_a_split_whose_confirmation_was_lost_is_confirmed_by_its_revision(
+  client, auth, db, vault, monkeypatch, account,
+):
   _locked_shared(vault, monkeypatch)
   real = key_vault.vault_call
 
-  async def hand_over_lost(method, path, *args, **kwargs):
-    if path == "/lock/recovery/handed-over":
+  async def confirmation_lost(method, path, payload=None, **kwargs):
+    if path == "/lock/recovery/account" and payload.get("held") is True:
       raise key_vault.VaultUnavailable("The key vault is not running.")
-    return await real(method, path, *args, **kwargs)
+    return await real(method, path, payload, **kwargs)
 
-  monkeypatch.setattr(key_vault, "vault_call", hand_over_lost)
+  monkeypatch.setattr(key_vault, "vault_call", confirmation_lost)
   refused = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
   assert refused.status_code == 409 and "Try again" in refused.text
   # The account took B, so the vault keeps the split, set up but not on.
   assert account.share is not None and vault.lock_status()["recovery_handed_over"] is False
   monkeypatch.setattr(key_vault, "vault_call", real)
-  assert client.get("/api/keys/lock/recovery", headers=auth).json()["enabled"] is False
-  # A split whose hand-over never arrived (a crash between the two) is set up
-  # in the vault but not on: no code is sent for a share that may not match.
-  split = vault.enable_recovery(LOCK_PASSWORD, actor="owner")
-  account.share = split["share"]
+  # The account's revision names that split: the halves provably match.
   status = client.get("/api/keys/lock/recovery", headers=auth).json()
+  assert status["enabled"] is True and vault.lock_status()["recovery_generation"] == account.revision
+  assert _reset_with_code(client, auth, RESET_PASSWORD).json() == {"ok": True, "recovery_enabled": True}
+
+
+def test_status_matches_the_two_halves_by_revision(client, auth, db, vault, monkeypatch, account):
+  _recovery_ready(client, auth, db, vault, monkeypatch, account)
+  share, revision = account.share, account.revision
+  assert revision == vault.lock_status()["recovery_generation"]
+  assert _recovery_status(client, auth)["enabled"] is True
+  # A share this vault never made (nor dropped): not on, no code is sent for
+  # it, and it is never removed, since this Möbius didn't write it.
+  account.holds(base64.urlsafe_b64encode(bytes(32)).rstrip(b"=").decode(), "a-revision-from-elsewhere")
+  status = _recovery_status(client, auth)
   assert status["enabled"] is False and status["configured"] is True and status["available"] is True
   assert client.post("/api/keys/lock/recovery/code", headers=auth).status_code == 409
-  assert ("POST", "/code") not in account.calls
+  assert ("POST", "/code") not in account.calls and ("DELETE", "/share") not in account.calls
+  assert account.revision == "a-revision-from-elsewhere"
+  # The confirmed revision, deleted at the account: not on either.
+  account.holds(None, revision)
+  assert _recovery_status(client, auth)["enabled"] is False
+  account.holds(share, revision)
+  assert _recovery_status(client, auth)["enabled"] is True
+  assert _reset_with_code(client, auth, RESET_PASSWORD).json() == {"ok": True, "recovery_enabled": True}
 
 
 def test_turn_off_works_while_the_account_is_out_of_reach(client, auth, db, vault, monkeypatch, account):
@@ -2937,7 +2979,7 @@ def _recovery_status(client, auth):
   return client.get("/api/keys/lock/recovery", headers=auth).json()
 
 
-def test_a_share_upload_that_lands_after_its_retry_still_resets(client, auth, db, vault, monkeypatch, account):
+def test_a_late_share_upload_never_replaces_a_newer_one(client, auth, db, vault, monkeypatch, account):
   _locked_shared(vault, monkeypatch)
   vault.put_key("shared", {"locked": True})
   # The first upload times out here, but the account still makes it later.
@@ -2948,48 +2990,122 @@ def test_a_share_upload_that_lands_after_its_retry_still_resets(client, auth, db
   account.fail.clear()
   retry = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
   assert retry.status_code == 200 and retry.json()["enabled"] is True
-  newer = account.share
-  account.land()
-  assert account.share != newer, "the stale B replaced the newer one at the account"
+  newer = (account.share, account.revision)
+  assert account.land() == 409, "it replaces a revision the account no longer holds"
+  assert (account.share, account.revision) == newer
+  assert len(json.loads(vault.lock.path.read_bytes())["recovery"]) == 1, "the stale split can never land: gone"
   assert _recovery_status(client, auth)["enabled"] is True
-  # Whichever B the account holds opens the vault, so "on" was true.
   done = _reset_with_code(client, auth, RESET_PASSWORD)
   assert done.status_code == 200 and done.json() == {"ok": True, "recovery_enabled": True}, done.text
   assert client.post("/api/keys/shared/unlock", json={"password": RESET_PASSWORD}, headers=auth).status_code == 200
 
 
-def test_a_share_delete_that_lands_late_is_reported_off_and_turned_on_again(
+def test_a_late_upload_that_lands_is_confirmed_without_turning_on_again(
   client, auth, db, vault, monkeypatch, account,
 ):
-  _recovery_ready(client, auth, db, vault, monkeypatch, account)
-  account.fail[("DELETE", "/share")] = "late"
-  off = client.request("DELETE", "/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
-  assert off.status_code == 200 and off.json()["account_cleanup_pending"] is True
+  _locked_shared(vault, monkeypatch)
+  account.fail[("PUT", "/share")] = "late"
+  assert client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth).status_code == 503
   account.fail.clear()
-  on = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
-  assert on.status_code == 200 and on.json()["enabled"] is True
-  account.land()
-  assert account.share is None
-  status = _recovery_status(client, auth)
-  assert status["enabled"] is False and status["configured"] is True, "never reported on without the account's share"
-  # Turn on again makes a fresh split, since the account holds none.
-  assert client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth).json()["enabled"]
+  assert account.land() == 200
+  assert _recovery_status(client, auth)["enabled"] is True
+  assert vault.lock_status()["recovery_generation"] == account.revision
   assert _reset_with_code(client, auth, RESET_PASSWORD).json() == {"ok": True, "recovery_enabled": True}
 
 
-def test_turning_on_soon_after_turning_off_an_unconfirmed_upload_waits(client, auth, db, vault, monkeypatch, account):
+def test_a_turn_on_that_finds_a_newer_share_reads_it_again_instead_of_overwriting_it(
+  client, auth, db, vault, monkeypatch, account,
+):
+  _locked_shared(vault, monkeypatch)
+  account.fail[("PUT", "/share")] = "late"
+  client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  account.fail.clear()
+  # The retry read "no share"; the first upload lands just before its own.
+  account.before[("PUT", "/share")] = account.land
+  retry = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert retry.status_code == 200 and retry.json()["enabled"] is True, retry.text
+  landed = account.revision
+  assert vault.lock_status()["recovery_generation"] == landed
+  assert len(json.loads(vault.lock.path.read_bytes())["recovery"]) == 1, "the refused split goes"
+  assert _reset_with_code(client, auth, RESET_PASSWORD).json() == {"ok": True, "recovery_enabled": True}
+
+
+@pytest.mark.parametrize("turn_on_cleanup_late", [False, True], ids=["review-case", "both-deletes-late"])
+def test_a_delayed_delete_never_erases_a_newer_turn_on(
+  client, auth, db, vault, monkeypatch, account, turn_on_cleanup_late,
+):
+  _recovery_ready(client, auth, db, vault, monkeypatch, account)
+  # Turning off removes the account's share, but that delete is slow: it
+  # reaches the account only after the next Turn on (and so may the delete
+  # that Turn on sends first for the same share).
+  account.fail[("DELETE", "/share")] = "late"
+  off = client.request("DELETE", "/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert off.status_code == 200 and off.json()["account_cleanup_pending"] is True
+  if not turn_on_cleanup_late:
+    account.fail.clear()
+  on = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert on.status_code == 200 and on.json()["enabled"] is True, on.text
+  newer = (account.share, account.revision)
+  account.fail.clear()
+  assert [account.land() for _ in range(len(account.landing))] == [409] * (1 + turn_on_cleanup_late)
+  assert (account.share, account.revision) == newer, "each delete named the revision it meant to remove"
+  status = _recovery_status(client, auth)
+  assert status["enabled"] is True and status["configured"] is True
+  # The owner who has since forgotten the password still resets it.
+  assert _reset_with_code(client, auth, RESET_PASSWORD).json() == {"ok": True, "recovery_enabled": True}
+  assert client.post("/api/keys/shared/unlock", json={"password": RESET_PASSWORD}, headers=auth).status_code == 200
+
+
+def test_a_late_upload_from_a_reset_never_replaces_the_next_resets_share(
+  client, auth, db, vault, monkeypatch, account,
+):
+  _recovery_ready(client, auth, db, vault, monkeypatch, account)
+  used = account.revision
+  account.fail[("PUT", "/share")] = "late"
+  first = _reset_with_code(client, auth, RESET_PASSWORD)
+  assert first.json() == {"ok": True, "recovery_enabled": True}, "the account holds the used B or the new one"
+  assert account.revision == used
+  account.fail.clear()
+  second = _reset_with_code(client, auth, "a second password after")
+  assert second.json() == {"ok": True, "recovery_enabled": True}
+  newer = (account.share, account.revision)
+  assert account.land() == 409 and (account.share, account.revision) == newer
+  assert _recovery_status(client, auth)["enabled"] is True
+  assert _reset_with_code(client, auth, "and a third one after").json() == {"ok": True, "recovery_enabled": True}
+  assert client.post("/api/keys/shared/unlock", json={"password": "and a third one after"},
+                     headers=auth).status_code == 200
+
+
+def test_turning_on_right_after_turning_off_an_unconfirmed_upload_needs_no_wait(
+  client, auth, db, vault, monkeypatch, account,
+):
   _locked_shared(vault, monkeypatch)
   account.fail[("PUT", "/share")] = "late"
   client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
   account.fail.clear()
   off = client.request("DELETE", "/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
-  assert off.status_code == 200
-  # A B made before turning off may still land: none made now could stand for it.
-  held = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
-  assert held.status_code == 409 and "Try again in a few minutes" in held.text
-  account.land()
-  assert _recovery_status(client, auth)["enabled"] is False
-  assert account.share is None, "status removes a share that opens nothing"
+  assert off.status_code == 200 and off.json()["account_cleanup_pending"] is False
+  on = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert on.status_code == 200 and on.json()["enabled"] is True
+  newer = account.revision
+  assert account.land() == 409 and account.revision == newer
+  assert _recovery_status(client, auth)["enabled"] is True
+
+
+def test_a_dropped_splits_share_that_lands_late_is_removed_by_its_revision(
+  client, auth, db, vault, monkeypatch, account,
+):
+  _locked_shared(vault, monkeypatch)
+  account.fail[("PUT", "/share")] = "late"
+  client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  account.fail.clear()
+  assert client.request("DELETE", "/api/keys/lock/recovery", json={"password": LOCK_PASSWORD},
+                        headers=auth).status_code == 200
+  assert account.land() == 200, "nothing newer was written, so the late upload lands"
+  dropped = account.revision
+  status = _recovery_status(client, auth)
+  assert status["enabled"] is False and status["configured"] is False
+  assert account.share is None and account.revision == dropped, "removed by exactly its revision"
 
 
 def test_a_stale_turn_on_never_undoes_a_working_email_reset(client, auth, db, vault, monkeypatch, account):

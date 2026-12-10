@@ -850,30 +850,44 @@ is protected from that too, as long as it is locked.
   The vault opens the wrap with A XOR B, wraps the same private halves under
   the new password (same Argon2id parameters, a new salt), makes a fresh
   split and writes `lock.json` atomically; the new B replaces the used one
-  at the account. Each split has a random generation: once the account has
-  taken B, the server confirms that generation to the vault, so email reset
-  is on only while the account confirmed it took the B of a split the vault
-  keeps (a split never confirmed, say after a crash between the two steps,
-  is set up but off), and the server makes one such change at a time.
+  at the account. The server makes one such change at a time.
 
-  The account keeps one share, and each upload replaces it, but an upload
-  the server stopped waiting for (a timeout; the server waits out the
-  broker's whole upstream wait) may still land after a newer one, and the
-  account's answer says only that it holds a share, not which. So the lock
-  keeps every split whose B the account may hold, and any of them resets:
-  the confirmed split until a newer one is confirmed (a repeated or failed
-  Turn on never disturbs a working email reset; a Turn on while one works
-  changes nothing), the used split until its successor is confirmed (so a
-  reset whose answer was lost, or whose new B never reached the account, is
-  made again with the same B and another code), and a split whose upload
-  outcome is unknown until a confirmed upload began ten minutes after it
-  (at most eight splits). An upload the account refused outright drops only
-  its own split. Turning email reset off, or a new lock, drops every split;
-  if an unknown upload may still land, email reset can't be turned on again
-  for those ten minutes, so a late share never stands for a newer split
-  (status removes it from the account, which then holds a share for no
-  wrap). A delete that lands late leaves the account without a share, which
-  status reports as not on.
+  Each split has a random generation, which the account stores as its
+  share's revision; a delete keeps the revision (a tombstone), so a
+  revision never comes back once replaced or deleted. Every write to the
+  account names a revision: an upload the one it replaces (the revision the
+  account last reported), a delete the exact one it removes, and the account
+  makes the write only while it holds that revision (409 `revision_conflict`
+  otherwise). So a write the server stopped waiting for (a timeout; the
+  server waits out the broker's whole upstream wait) can land late without
+  undoing a newer one: a delayed delete from turning email reset off never
+  erases the share a later Turn on uploaded, and a late upload never
+  replaces a newer share. Whenever the server learns which revision the
+  account holds (an upload's answer, a read, a code redeemed) it tells the
+  vault (`/lock/recovery/account`), which confirms the split of that
+  generation, and email reset is on exactly while the account holds the
+  confirmed split's revision: the two halves provably match, and no code is
+  sent otherwise. When the two disagree the server reads again and matches
+  them rather than overwriting; a 409 on its own write is answered the same
+  way.
+
+  Each split also records the revision its upload replaces, and the lock
+  keeps only splits whose B the account may hold or still take: the
+  confirmed one until another is confirmed (a repeated or failed Turn on
+  never disturbs a working email reset; a Turn on while one works changes
+  nothing), the used one until its successor is (so a reset whose answer
+  was lost, or whose new B never reached the account, is made again with
+  the same B and another code), and one whose upload outcome is unknown
+  until a split is confirmed whose revision it doesn't replace: its upload
+  can never land then (at most eight). Reading that the account holds no
+  share, or one this vault doesn't keep, drops nothing. A late upload
+  that does land is confirmed by the next read, with no new Turn on. An
+  upload the account refused, or found a newer revision for, drops only its
+  own split. Turning email reset off, or a new lock, drops every split and
+  remembers their generations (the last eight): a share of one of them
+  that the account holds, then or after a late upload, opens nothing and is
+  removed by exactly that revision. A share whose revision this vault never
+  made is never removed, only replaced by the owner's next Turn on.
   A password reset already written answers its new B
   even if its audit line fails (reported like any change saved but not
   audited). A changed password keeps email reset; a new lock (below) has
