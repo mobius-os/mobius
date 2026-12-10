@@ -25,7 +25,7 @@
  * @param {object}  sources
  * @param {?object} sources.shellReload  Parsed `shell-reload` snapshot: {activeView, activeAppId, activeChatId} | null
  * @param {?object} sources.deepLink     Parsed deep-link URL: {view, appId?, chatId?} | null
- * @param {?object} sources.returnView   Parsed return-view: {view:'settings'} | null
+ * @param {?object} sources.returnView   Parsed return-view: {view:'settings', page?} | null
  * @param {?object} sources.restored     Parsed cold-restore: {view:'canvas', appId} | null
  * @param {?string} sources.storedChatId Last active chat id from localStorage | null
  * @returns {{view:string, appId:(number|null), chatId:(string|null), seedHome:boolean}}
@@ -60,7 +60,10 @@ export function resolveInitialNav({
       ...(deepLink.section ? { section: deepLink.section } : {}),
     }
   } else if (returnView?.view) {
-    dest = { view: returnView.view, appId: null, chatId: null }
+    dest = {
+      view: returnView.view, appId: null, chatId: null,
+      ...(returnView.page ? { page: returnView.page } : {}),
+    }
   } else if (restored?.view) {
     dest = { view: restored.view, appId: restored.appId ?? null, chatId: null }
   } else {
@@ -79,7 +82,7 @@ export function resolveInitialNav({
   // and the seed would resolve to the chat you're already on — a dead Back press
   // that just delays the PWA exit. Backing out of a root chat exits the PWA,
   // which is the standard, pre-existing behavior.
-  const seedHome = ['canvas', 'settings', 'projects', 'project', 'artifact'].includes(dest.view)
+  const seedHome = ['canvas', 'settings', 'projects', 'project', 'artifact', 'remote-chat'].includes(dest.view)
 
   return {
     view: dest.view,
@@ -89,5 +92,6 @@ export function resolveInitialNav({
     chatId: dest.chatId ?? homeChatId,
     seedHome,
     ...(dest.section ? { section: dest.section } : {}),
+    ...(dest.page ? { page: dest.page } : {}),
   }
 }

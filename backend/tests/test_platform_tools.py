@@ -20,34 +20,27 @@ def test_goal_copy_guidance_separates_owner_text_from_verification_evidence():
   assert 'plain-language outcome shown to the owner' in objective['description']
   assert 'verification criteria in tasks' in objective['description']
   assert 'Set true after verifying the whole outcome' in complete['description']
-  assert 'evidence in task results or the chat checkpoint' in complete['description']
+  assert 'evidence in task results or the chat note' in complete['description']
   assert 'No separate success summary' in complete['description']
   assert complete['type'] == 'boolean'
   assert complete['enum'] == [True]
   assert 'maxLength' not in complete
 
 
-def test_checkpoint_guidance_names_the_layers_and_leaves_them_uncapped():
+def test_no_agent_is_offered_a_chat_note_tool(monkeypatch):
+  """The note is saved only as a block in reply text (app.silent_chat_note),
+  so no authority level lists, configures or dispatches a tool for it."""
   control = _control_module()
-  definition = control._TOOL_DEFINITIONS["checkpoint_chat"]
-  description = definition["description"]
-  properties = definition["inputSchema"]["properties"]
-
-  assert "chat_summary replaces the Chat summary" in description
-  assert "digest_entry appends one entry to the Full digest" in description
-  assert "two short, connected paragraphs" in description
-  assert "important earlier outcomes" in description
-  assert "recent phase and open work" in description
-  assert "not an execution diary" in description
-  assert set(properties) == {"title", "chat_summary", "digest_entry"}
-  # Length is guided by the instructions, not enforced by a cap.
-  assert "maxLength" not in properties["chat_summary"]
-  assert "maxLength" not in properties["digest_entry"]
-  assert properties["chat_summary"]["description"].startswith("Chat summary.")
-  assert properties["digest_entry"]["description"].startswith("Full digest entry.")
-  # A save written for the old plain field names is refused, not misfiled.
-  with pytest.raises(ValueError, match="chat_summary, digest_entry"):
-    control._call_checkpoint_chat({"summary": "Facts written for the old meaning."})
+  assert "checkpoint_chat" not in control._TOOL_DEFINITIONS
+  assert "checkpoint_chat" not in control._TOOL_HANDLERS
+  for names in (
+    platform_tools.CONTROL_TOOL_NAMES, platform_tools.OWNER_CONTROL_TOOL_NAMES,
+    platform_tools.DELEGATED_CONTROL_TOOL_NAMES,
+  ):
+    assert "checkpoint_chat" not in names
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run")
+  result = control._call_tool_as_caller("checkpoint_chat", {"digest_entry": "x"})
+  assert result["isError"] is True
 
 
 def test_notify_owner_leaves_owner_input_cards_to_their_own_notification():
@@ -81,7 +74,7 @@ def test_helpers_are_builtin_without_subagents_app(monkeypatch, top_level, coord
   assert tuple(configured) == names == tuple(tool["name"] for tool in listed)
   assert set(platform_tools.HELPER_TOOL_NAMES) <= set(names)
   assert "Delegate to helper agents with spawn_agent" in control._initialize_result({})["instructions"]
-  assert "checkpoint_chat" in names and "claim_agent_work" in names
+  assert "claim_agent_work" in names and "checkpoint_chat" not in names
   assert ("list_agent_peers" in names) is (not top_level or coordination)
 
 
@@ -271,6 +264,19 @@ def test_codex_control_merges_without_mutating_remote_connector_snapshot():
   ) is None
 
 
+def test_codex_waits_for_the_control_server_so_listed_controls_are_callable():
+  """Without `required`, Codex ran a resumed turn's first code-mode exec before
+  this server listed its tools, so `tools.mcp__mobius_control__*` was not a
+  function (reproduced on Codex 0.167.2 with a slow tools/list). Connectors
+  stay optional: an unreachable remote must not block the turn."""
+  plan = SimpleNamespace(codex_config={"mcp_servers": {"search": {"url": "https://mcp.example/mcp"}}})
+
+  servers = platform_tools.codex_turn_mcp_config(plan, control_enabled=True)["mcp_servers"]
+
+  assert servers[platform_tools.CONTROL_SERVER_NAME]["required"] is True
+  assert "required" not in servers["search"]
+
+
 def test_isolated_owner_control_omits_peer_messaging_tools(monkeypatch):
   expected = platform_tools.OWNER_CONTROL_TOOL_NAMES
   assert platform_tools.expected_control_tool_names(
@@ -315,7 +321,7 @@ def _control_module():
 @pytest.mark.parametrize("state", ["promoted", "active"])
 def test_promote_goal_tool_returns_goal_identity_not_execution_root(monkeypatch, state):
   control = _control_module()
-  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective: {
+  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks=None, **_env: {
     "state": state,
     "objective": objective,
     "goal_id": "goal-1",
@@ -353,7 +359,7 @@ def test_helper_adoption_field_is_only_on_coordinator_task_schemas():
 def test_promote_goal_with_tasks_publishes_the_plan_in_the_same_call(monkeypatch):
   control = _control_module()
   sent = []
-  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks: (
+  monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective, tasks, **_env: (
     sent.append((objective, tasks)) or {
     "state": "promoted", "objective": objective,
     "goal_id": "goal-1", "root_run_id": "root-1", "run_id": "run-1",
@@ -534,7 +540,7 @@ def test_platform_control_tools_are_marked_always_loaded(monkeypatch):
 def test_promote_goal_tool_preserves_helper_rejection(monkeypatch):
   control = _control_module()
 
-  def reject(_objective):
+  def reject(_objective, _tasks=None, **_env):
     raise SystemExit("goal promotion failed: wrong physical run")
 
   monkeypatch.setattr(control._GOALS, "promote_goal", reject)
@@ -669,15 +675,16 @@ def test_isolated_owner_control_does_not_advertise_peer_tools(monkeypatch):
 
 
 def test_peer_tool_refusal_names_the_gate_and_the_alternative(monkeypatch):
-  """A parent without peer tools learns why and what to use instead."""
-  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "isolated-owner-run")
+  """An agent without peer tools (a confined room) learns why and what to use instead."""
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "confined-run")
   monkeypatch.setenv("MOBIUS_COORDINATION_ENABLED", "0")
   control = _control_module()
 
   refused = control._call_tool_as_caller("list_agent_peers", {})
   assert refused["isError"] is True
   text = refused["content"][0]["text"]
-  assert "another agent is live" in text
+  assert "confined agent" in text
+  assert "another agent is live" not in text
   assert "message_agent" in text
 
   other = control._call_tool_as_caller("unknown_tool", {})
@@ -723,6 +730,11 @@ def test_constitution_routes_each_agent_network_to_its_owner():
   assert "built-in helper tools" in " ".join(core.split()) and "switched off" in core
   assert "other Möbius chats" in core
   assert core.index("`list_agent_peers`") < core.index("`send_agent_message`")
+  # Owner chats always have the peer tools (chat._coordination_tools_enabled);
+  # an empty peer list, not a missing tool, means nobody is reachable.
+  flat = " ".join(core.split())
+  assert "They are always offered; when `list_agent_peers` returns no peers" in flat
+  assert "offered only while another agent is live" not in flat
   assert "ordinary chat-message API" in core
 
 
@@ -851,7 +863,7 @@ def test_control_protocol_declares_wait_through_the_canonical_client(monkeypatch
   control = _control_module()
   calls = []
 
-  def fake_call(method, path, payload=None):
+  def fake_call(method, path, payload=None, **_env):
     calls.append((method, path, payload))
     return {"id": "wait-1", "status": "armed"}
 
@@ -925,7 +937,7 @@ def test_top_level_control_cancels_exact_wait_through_the_canonical_client(
   control = _control_module()
   calls = []
 
-  def fake_call(method, path, payload=None):
+  def fake_call(method, path, payload=None, **_env):
     calls.append((method, path, payload))
     return {"id": "wait-1", "status": "cancelled"}
 

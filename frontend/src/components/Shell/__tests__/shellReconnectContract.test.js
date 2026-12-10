@@ -3,7 +3,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { QueryClient } from '@tanstack/react-query'
 import { api } from '../../../api/client.js'
-import { fetchFreshShellList } from '../shellListReconciliation.js'
+import { chatIdsKeepingRows, chatIdsToReconcileAfterReconnect, fetchFreshShellList } from '../shellListReconciliation.js'
+import { withProjectChatsOnScreen } from '../workspaceView.js'
 import {
   applyAppActivityEvent,
   applyAppActivitySeenEvent,
@@ -181,4 +182,30 @@ test('app_activity_seen clears the cached dot and stops a delayed older event re
     assert.equal(applyAppActivityEvent(client, appQueries.keys.all, activityEvent({ unseenActivityVersion: 5 }), seen), true)
     assert.equal(client.getQueryData(appQueries.keys.all)[0].unseen_activity_version, 5)
   } finally { client.clear() }
+})
+
+test('after a reconnect, the chat in front of a project catches up even when it is not running', () => {
+  // A run started and finished in the project chat while the stream was down.
+  const rows = [
+    { id: 'project-chat', running: false },
+    { id: 'hidden-idle', running: false },
+    { id: 'hidden-running', running: true },
+    { id: 'local-start', running: false },
+  ]
+  const onScreenChatIds = withProjectChatsOnScreen(new Set(['local-start']), ['project-chat'])
+  assert.deepEqual(chatIdsToReconcileAfterReconnect(rows, {
+    onScreenChatIds,
+    // A mounted stream still owns this start; re-reading it could retire the send.
+    locallyOwnedChatIds: new Set(['local-start']),
+  }), ['project-chat', 'hidden-running'])
+})
+
+test('an on-screen project chat keeps its cached row so reconnect catch-up can reach it', () => {
+  // The project's front chat is older than the first drawer page and needs no attention.
+  const visibleChatIds = withProjectChatsOnScreen(new Set(['pane-chat']), ['old-project-chat'])
+  assert.deepEqual(chatIdsKeepingRows({
+    openTabs: [{ kind: 'chat', id: 'tab-chat' }, { kind: 'app', id: 7 }, { kind: 'chat', id: 'pane-chat' }],
+    activeChatId: 'tab-chat',
+    visibleChatIds,
+  }), ['tab-chat', 'pane-chat', 'old-project-chat'])
 })

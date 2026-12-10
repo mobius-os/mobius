@@ -14,6 +14,7 @@ import secrets
 import shutil
 import subprocess
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -29,7 +30,7 @@ from app import chat_writer
 from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
-  project_builders, project_mutations, project_versions, schemas,
+  project_builders, project_mutations, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -215,6 +216,22 @@ class ProjectCommit(BaseModel):
     return value
 
 
+class ProjectDiscard(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  # The changed files to take back to the last commit: the ones the owner
+  # was shown. There is no "every change" form, so a file that changed after
+  # the list was read is never discarded unseen.
+  paths: list[str] = Field(min_length=1, max_length=1000)
+
+  @field_validator("paths")
+  @classmethod
+  def bound_paths(cls, value: list[str]) -> list[str]:
+    if any(not path or len(path) > 2048 for path in value):
+      raise ValueError("each path must be 1 to 2048 characters")
+    return value
+
+
 class ProjectRemoteConnect(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
@@ -338,8 +355,8 @@ class FileWrite(BaseModel):
   # that truly intends to discard a concurrent revision must opt into force.
   expected_revision: str | None = Field(default=None, max_length=64)
   # Optional: the revision this text was typed on, when the writer took in
-  # someone's newer save before saving (a live copy). The server then checks
-  # the combination itself (``project_mutations``).
+  # someone's newer save before saving. The server then checks the
+  # combination itself (``project_mutations``).
   opened_revision: str | None = Field(default=None, max_length=64)
 
   @field_validator("expected_revision", "opened_revision")
@@ -1862,11 +1879,6 @@ def _issue_project_invite(
   invitation shows it to the owner, and a Möbius-handle invitation delivers it
   to the invitee's own Möbius.
   """
-  copy = db.get(models.ProjectLiveCopy, project.id)
-  if copy is not None:
-    # A live copy is kept in step with someone else's project: people
-    # invited here would be editing theirs without their say.
-    raise HTTPException(409, f"This is a live copy of @{copy.from_handle}’s project. Only they can invite people to it.")
   active_count = db.query(models.ProjectInvite).filter(
     models.ProjectInvite.project_id == project.id,
     models.ProjectInvite.revoked_at.is_(None),
@@ -2709,6 +2721,88 @@ async def commit_project_git(
       )
 
 
+@router.post(
+  "/{project_id}/git/discard", dependencies=[Depends(reject_cross_site)],
+)
+async def discard_project_git_changes(
+  project_id: str,
+  body: ProjectDiscard,
+  owner: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Take the changed files in ``paths`` back to the last commit. It lands
+  through the project's write path as one changeset, so open pages and live
+  copies follow and what each file held stays in its versions
+  (``project_versions``). Nothing is committed. Once files have landed the
+  discard has happened: a later Git failure is reported with it, and the
+  landed changes are published either way."""
+  project = _live_project(db, project_id)
+  root = _project_root(project)
+  paths = [_resolve_project_path(project, path)[1].relative_to(root).as_posix() for path in body.paths]
+  landed: _DiscardLanded | None = None
+  try:
+    with _project_git(db, project):
+      async with fs_locks.source_dir_lock(str(root)):
+        try:
+          landed = await settled.run_settled(
+            _discard_to_last_commit, str(project.id), root, paths,
+            actor_key="owner", display_name=owner.username or "Owner",
+          )
+        except project_writes.ChangedMeanwhile:
+          raise HTTPException(409, "A file changed while its changes were being discarded. Try again.") from None
+        status = await settled.run_settled(project_git.project_status, root)
+  finally:
+    if landed is not None:
+      _publish_landed(db, project.id, landed.outcomes)
+  return {**status, "changed": landed.changed, "staging_error": landed.staging_error}
+
+
+@dataclass(frozen=True)
+class _DiscardLanded:
+  """A discard whose files have landed. ``staging_error`` is set when Git's
+  index could not be taken back afterwards: the files are back, but Git
+  still lists them as staged."""
+  changed: int
+  outcomes: list[project_mutations.Outcome]
+  staging_error: str | None = None
+
+
+def _discard_to_last_commit(
+  project_id: str, root: Path, paths: list[str], *, actor_key: str, display_name: str,
+) -> _DiscardLanded:
+  """The discard itself, under the caller's source lock: plan from Git, land
+  the files as one changeset, then unstage them."""
+  steps = project_git.discard_plan(root, paths, max_bytes=project_versions.MAX_VERSION_BYTES)
+  changes = []
+  for step in steps:
+    if step.current is None and step.committed is None:
+      continue  # a new file only Git's index still holds: unstaging drops it
+    base = None
+    if step.current is not None:
+      # Kept first: should the file change again before it lands, the two
+      # edits combine from this version rather than one replacing the other.
+      base = project_versions.keep(project_id, step.current)
+    changes.append(project_mutations.Change(
+      path=step.path, content=step.committed, base_revision=base,
+      executable=step.executable if step.committed is not None else None,
+    ))
+  _txn, outcomes = project_mutations.apply_changes(
+    project_id=project_id, root=root, changes=changes, actor_key=actor_key, display_name=display_name,
+  ) if changes else ("", [])
+  staged = [step.path for step in steps if step.staged]
+  try:
+    if staged:
+      project_git.unstage(root, staged)
+  except project_git.GitProjectError:
+    # Another Git process (an agent's add or commit) can hold the index.
+    # Discarding the same files again only unstages them.
+    return _DiscardLanded(len(steps), outcomes, (
+      "Changes discarded, but Git's staging area could not be updated. "
+      "Discard them again once other Git work in this project finishes."
+    ))
+  return _DiscardLanded(len(steps), outcomes)
+
+
 @router.get("/{project_id}/git/diff")
 def get_project_git_diff(
   project_id: str,
@@ -2960,9 +3054,8 @@ async def apply_project_changeset(
   db: Session = Depends(get_db),
 ):
   """Several files changed together, landed as one transaction through the
-  project's write path (``project_mutations``): a collaborator's live copy
-  sends each local multi-file change this way, so nobody here ever sees part
-  of it. Each entry names the version it was made from; edits made here
+  project's write path (``project_mutations``), so nobody here ever sees
+  part of it. Each entry names the version it was made from; edits made here
   meanwhile are combined, same-line edits recorded as clashes. Answers each
   file's outcome, with the combined content where it differs from what was
   sent."""
@@ -3056,7 +3149,7 @@ async def delete_project_file(
   project_id: str,
   path: str = Query(min_length=1, max_length=2048),
   # Optional compare-and-delete: remove the file only while it is still this
-  # revision (a live copy deleting what it last saw).
+  # revision (a writer deleting what it last saw).
   expected_revision: str | None = Query(default=None, max_length=72),
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),

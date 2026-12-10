@@ -803,9 +803,18 @@ def test_full_access_gate_sits_on_exactly_these_routes():
   from app import deps
   from app.main import app
   gates = {deps.require_owner_or_full_access_control, deps.get_current_owner_for_full_access_control}
+  # A dependency may apply the gate itself, as the chat lifecycle ones do for
+  # every caller but an embedded session holding ``chat:lifecycle``.
+  gate_calls = ("require_owner_or_full_access_control(", "get_current_owner_for_full_access_control(")
+
+  def applies_gate(call):
+    try:
+      return any(name in inspect.getsource(call) for name in gate_calls)
+    except (OSError, TypeError):
+      return False
 
   def uses(dependant):
-    return any(dep.call in gates or uses(dep) for dep in dependant.dependencies)
+    return any(dep.call in gates or applies_gate(dep.call) or uses(dep) for dep in dependant.dependencies)
 
   def api_routes():
     for route in app.routes:

@@ -308,38 +308,42 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
     } finally { pending.current = false }
   }
 
+  // Return the confirmed chat to the caller; refreshing status must not
+  // delay showing a chat that already exists. A Settings that cannot open a
+  // chat does not start a repair it could never show.
   async function resolve(selectedAgent) {
-    if (pending.current || busy || !onOpenChat) return
-    if (platform?.conflict_chat_id) { onOpenChat(platform.conflict_chat_id); return }
+    if (pending.current || busy || !onOpenChat) return null
+    if (platform?.conflict_chat_id) return platform.conflict_chat_id
     pending.current = true
     try {
       const agent = selectedAgent?.model ? selectedAgent : await chooseAgent()
-      if (!agent) return
+      if (!agent) return null
       setPhase('resolving'); setError('')
       const body = await responseBody(await api.platform.conflictResolverChat({ agent }))
-      // The confirmed chat is the result of this request. A secondary status
-      // read must not hold navigation hostage (or turn its failure into a gap).
-      if (body?.chat_id) onOpenChat(body.chat_id)
-      else setError('Möbius did not return a repair chat. Check the update status before trying again.')
       void refreshPlatform({ preserveCurrentOnFailure: true })
+      if (body?.chat_id) return body.chat_id
+      setError('Möbius did not return a repair chat. Check the update status before trying again.')
     } catch (cause) { setError(cause.message || 'Could not open the repair chat.') }
     finally { pending.current = false; setPhase('idle') }
+    return null
   }
 
   // A stalled resolver gets a new turn in its chat, or a new chat when it is gone.
   async function resume() {
-    if (pending.current || busy) return
+    if (pending.current || busy) return null
     pending.current = true
     try {
       // An existing update keeps its owning chat and agent across recovery.
       const agent = platform?.conflict_chat_id ? null : await chooseAgent()
-      if (!platform?.conflict_chat_id && !agent) return
+      if (!platform?.conflict_chat_id && !agent) return null
       setPhase('resolving'); setError('')
       const body = await responseBody(await api.platform.conflictResolverChat({ resume: true, ...(agent ? { agent } : {}) }))
-      if (body?.chat_id && onOpenChat) onOpenChat(body.chat_id)
       void refreshPlatform({ preserveCurrentOnFailure: true })
+      if (body?.chat_id) return body.chat_id
+      setError('Möbius did not return a repair chat. Check the update status before trying again.')
     } catch (cause) { setError(cause.message || 'Could not resume this update.') }
     finally { pending.current = false; setPhase('idle') }
+    return null
   }
 
   // Until an update is swapped in the live source is untouched, so dropping it

@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef } from 'react'
 import { Annotation, EditorState, Prec, Compartment, Transaction } from '@codemirror/state'
 import { EditorView, keymap, placeholder } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, isolateHistory } from '@codemirror/commands'
-import { composerMarkdown, composerMarkdownLanguage } from './composerMarkdown.js'
+import { composerEditingKeymap, composerMarkdown, composerMarkdownLanguage } from './composerMarkdown.js'
 import { syncComposerTallState } from './composerTextareaSizing.js'
 import { attachMarkdownEditor } from './textEditor.js'
 import './MarkdownComposer.css'
@@ -91,7 +91,7 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
     }
     const extensions = [
       composerMarkdownLanguage,
-      historyRef.current.of(history()), keymap.of([...historyKeymap, ...defaultKeymap]),
+      historyRef.current.of(history()), keymap.of([...composerEditingKeymap, ...historyKeymap, ...defaultKeymap]),
       EditorView.lineWrapping, placeholder('Message Möbius…'), composerMarkdown,
       Prec.highest(EditorView.domEventHandlers(handlers)),
       attributesRef.current.of(EditorView.contentAttributes.of(JSON.parse(contentAttributes))),

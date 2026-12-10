@@ -594,7 +594,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 
 ## In-product agent context — three layers
 
-The in-product agent is a first-class reader of this code, and its behavior has three layers. (1) **Base constitution** — the live platform checkout's `skill/core.md`; `chat._read_skill_text()` caches only this tracked platform text for the process lifetime, so edits and platform updates take effect after a server restart. `/app/skill/core.md` is only the image-baked degraded-boot fallback when the live checkout is unavailable. (2) **Installed-app contributions** — any app's manifest may declare one root-level `system_prompt` markdown file; install review is the consent. When a chat starts its first turn, live (`deleted_at IS NULL`) app fragments are composed in stable id order with its effective base constitution and stored as one content-addressed prompt snapshot. Each fragment is read from the app's applied revision (`source_commit`), not from the live fragment file in its worktree, so an unapplied or half-written edit changes no prompt. Every later turn, provider switch, and compaction uses those exact bytes. Install, update, explicit Apply, and uninstall affect chats started afterwards, while an existing chat keeps the prompt it began with. (3) **On-demand skills** — `/data/shared/skills/*.md`; platform skills reconcile against `.seed-skills.json` at server start, preserving local changes, while app-owned skills arrive through manifests and are deactivated/restored with their owner app. Independently of optional apps, every chat maintains its name, a short `## Summary`, and a cumulative `## Digest` under `/data/shared/memory/chats/<id>/index.md`. New sessions receive only recent descriptions + Summaries. The working agent writes that note through its run-bound `checkpoint_chat` tool; there is no turn-end summarizer. Compaction prefers the chat's cumulative Digest. The optional Memory app owns graph instructions, its skill, reader, seeds, builder, Git publisher, and retrieval telemetry; no router/fact note is injected. Uninstall changes future chat prompts and removes the skill/jobs while leaving existing prompt snapshots and core chat summaries intact.
+The in-product agent is a first-class reader of this code, and its behavior has three layers. (1) **Base constitution** — the live platform checkout's `skill/core.md`; `chat._read_skill_text()` caches only this tracked platform text for the process lifetime, so edits and platform updates take effect after a server restart. `/app/skill/core.md` is only the image-baked degraded-boot fallback when the live checkout is unavailable. (2) **Installed-app contributions** — any app's manifest may declare one root-level `system_prompt` markdown file; install review is the consent. When a chat starts its first turn, live (`deleted_at IS NULL`) app fragments are composed in stable id order with its effective base constitution and stored as one content-addressed prompt snapshot. Each fragment is read from the app's applied revision (`source_commit`), not from the live fragment file in its worktree, so an unapplied or half-written edit changes no prompt. Every later turn, provider switch, and compaction uses those exact bytes. Install, update, explicit Apply, and uninstall affect chats started afterwards, while an existing chat keeps the prompt it began with. (3) **On-demand skills** — `/data/shared/skills/*.md`; platform skills reconcile against `.seed-skills.json` at server start, preserving local changes, while app-owned skills arrive through manifests and are deactivated/restored with their owner app. Independently of optional apps, every chat maintains its name, a short `## Summary`, and a cumulative `## Digest` under `/data/shared/memory/chats/<id>/index.md`. New sessions receive only recent descriptions + Summaries. The working agent writes that note as chat-note blocks in its own reply text; there is no turn-end summarizer. Compaction prefers the chat's cumulative Digest. The optional Memory app owns graph instructions, its skill, reader, seeds, builder, Git publisher, and retrieval telemetry; no router/fact note is injected. Uninstall changes future chat prompts and removes the skill/jobs while leaving existing prompt snapshots and core chat summaries intact.
 
 Platform skill reconciliation is a server startup step, not part of the source
 updater or the image. The served checkout applies its own
@@ -1585,13 +1585,22 @@ serializer), and the FULL output is fetched only when the block is expanded (`GE
 Each chat maintains a **growing per-chat note** at
 `/data/shared/memory/chats/<chat-id>/index.md` — a one-line name (frontmatter
 `description`, mirroring the chat title), a short replaceable `## Summary`, and
-an append-only full `## Digest`. The **working agent authors it** as it works
-through the run-bound `checkpoint_chat` MCP tool: `title` renames the chat
-unless the owner locked a name, `chat_summary` replaces the Summary, and
-`digest_entry` appends one timestamped Digest entry. Neither layer has a length cap. `POST /api/chat/continuity/checkpoints` admits only
-the chat's live run (`AuthorizeCheckpoint` in the writer actor), then rewrites
-the file atomically under the chat's transition lock
-(`backend/app/chat_continuity.py`). There is no summarizer model, second store,
+an append-only full `## Digest`. The **working agent authors it** as it works,
+by writing a marked chat-note block (`[[mobius:chat-note]]` JSON
+`[[/mobius:chat-note]]`) in its reply text; there is no chat-note tool, so a
+save costs no extra model request. `ChatEventSink` withholds every block from
+the live stream and the transcript and saves each valid one as soon as its
+text item is complete (`backend/app/silent_chat_note.py`): `title` renames the
+chat unless the owner locked a name, `chat_summary` replaces the Summary, and
+`digest_entry` appends one timestamped Digest entry. Neither layer has a
+length cap. `save_checkpoint` admits only the chat's live run
+(`AuthorizeCheckpoint` in the writer actor), then rewrites the file atomically
+under the chat's transition lock (`backend/app/chat_continuity.py`); a
+malformed or refused block, or a marker left in the shown text (inside a
+fence or not alone on its line), is reported once at the chat's next turn. The
+instruction lives in `skill/core.md` and the helper prompt; a chat whose
+prompt snapshot predates it, or a custom prompt, receives it with each turn.
+Confined app and project agents keep no chat note. There is no summarizer model, second store,
 or format version; a missed save simply leaves the note older, and the
 transcript remains the source of truth. This note is **core continuity** — it
 exists and is useful even when the Memory app is not installed. Its consumers:
@@ -1675,7 +1684,7 @@ updating a matching tracked test in the same change.
 
 Stop only interrupts the running turn. It never resends or starts the owner's queue: the messages the owner typed stay queued and visible, the composer keeps the owner's draft, and those messages wait for the owner's next send. Two sends release them. An empty Send (`POST /messages` with `continuation: "queue"`, offered as "Send queued messages" on the queue tray, and by Enter in an empty composer, while no turn runs) releases them as owner input of that moment, so they take exactly a typed message's admission: they start now as the same combined turn the queue would drain into, released in the commit that starts it (`PromotePending.owner_send`), so a refused start leaves them held; or, while a turn, restart drain, activation or auto-resuming provider-limit park owns the chat (the rule the typed send shares, `chats_stream._input_must_queue`; the empty Send always waits for such a park, since it only releases the owner's own rows), they rejoin the ordinary queue (`ReleaseHeld`) and drain after that work. When nothing is held any more (another device already sent or cancelled the rows) the empty Send answers `duplicate` rather than an error. Released rows keep their queue order, so a hidden machine row queued ahead of them runs first. A typed message runs alone first, and the held messages drain after that turn, whether the chat was idle or another turn (for example a Wait or helper result) was running. A shared browser guest cannot send the owner's queue (403): it would run as the owner's work, outside the guest's revocable grant, and a guest's typed message never releases the owner's holds.
 
-`backend/app/chat.py:stop_chat_for` snapshots the generation, calls `bump_run_generation(chat_id)` before killing handles, registers `_clear_after_terminal_generation` when handles exist, then settles the queue under `chat_queue.get_lock()` through the writer's `HoldPending`. The owner's rows (`continuations.is_owner_typed`: visible rows not positively marked as another sender's, so rows queued before owner input was stamped count) survive, marked `held`. `AppendPending` marks a visible row the owner, an app or a guest did not send (an agent token's) with `_agent_input`. Stop drops a row an app, a browser guest or an agent queued, a queued helper result (its Delegation row still owes the result) and a retired Goal control; a helper's queued answer and other hidden machine carriers stay queued, unheld, with their own delivery semantics. It then cancels any live `app.questions` pending question and calls each runner handle's `stop(timeout=2.0)`. If every handle stops it unregisters them and finalizes the broadcast (discarding `_starting`); the stuck run-marker is cleared via the actor only on the no-handles path — active handles hand that clear to `run_chat`'s finally block. If any handle times out it leaves the registry entry and broadcast intact for runner-side teardown and returns `stopped=False`, and the frontend keeps the stream attached. The terminal setup-error cleanup (no owner, auth error, unsupported provider) settles the queue the same way.
+`backend/app/chat.py:stop_chat_for` snapshots the generation, calls `bump_run_generation(chat_id)` before killing handles, registers `_clear_after_terminal_generation` when handles exist (a Stop repeated while that same turn is still finishing (no newer turn holds the starting reservation or has replaced its broadcast) neither bumps nor rewrites it, so the stopped turn still saves its reply), then settles the queue under `chat_queue.get_lock()` through the writer's `HoldPending`. The owner's rows (`continuations.is_owner_typed`: visible rows not positively marked as another sender's, so rows queued before owner input was stamped count) survive, marked `held`. `AppendPending` marks a visible row the owner, an app or a guest did not send (an agent token's) with `_agent_input`. Stop drops a row an app, a browser guest or an agent queued, a queued helper result (its Delegation row still owes the result) and a retired Goal control; a helper's queued answer and other hidden machine carriers stay queued, unheld, with their own delivery semantics. It then cancels any live `app.questions` pending question and calls each runner handle's `stop(timeout=2.0)`. If every handle stops it unregisters them and finalizes the broadcast (discarding `_starting`); the stuck run-marker is cleared via the actor only on the no-handles path — active handles hand that clear to `run_chat`'s finally block. If any handle times out it leaves the registry entry and broadcast intact for runner-side teardown and returns `stopped=False`, and the frontend keeps the stream attached. The terminal setup-error cleanup (no owner, auth error, unsupported provider) settles the queue the same way.
 
 A held row is never promoted by itself and is not runnable work: `continuations.has_runnable_pending` (any row not held) replaces "the queue is non-empty" wherever that meant work waiting to run (busy and compaction checks, a compaction pause continuing, machine continuations, quiet card closes, the idle-queue sweep's head). `PromotePending` promotes only unheld rows. Holds are released in one way (`continuations.release_holds`, which also stamps the release time as the rows' owner input, so a Goal the Stop paused may resume) from three places, one per owner action: the empty Send that starts now (`PromotePending.owner_send`, atomic with its start), the empty Send that queues behind other work (`ReleaseHeld`), and `PromotePending` starting a row with positive owner proof (`continuations.releases_holds`: an owner-typed row carrying the `_owner_input_at` only the owner's send stamps; a legacy unstamped row is held but never releases), so the held rows drain after that message. Machine continuations (`StartContinuation`, which delivers Wait and Goal-dependency results) and peer steering skip held rows rather than wait behind them; automatic steering of a new owner message does not, so that message queues and releases the holds at its turn. A held row that reaches the transcript (a steer, a promotion) loses its `held` mark. An empty Send restores an archived chat like a typed one. The generation bump remains the key invariant: a dying `_run_chat_impl` rechecks ownership in its terminal path and after Stop resolves to `STALE_NO_ACTION` (or the Stop-handoff cleanup), never promoting pending or scheduling a continuation. By construction no client-side copy of the queue exists to lose or send twice.
 
@@ -1869,11 +1878,11 @@ reveal preserve their live one-use behavior, not a persisted secret path.
 Transcripts are position-addressed `ChatMessage` rows; `transcript_rows.py`
 is the transaction-local read/write primitive. Optional message IDs never
 replace `(chat_id, seq)`. Creation goes through `chat_writer.create_chat`.
-While the previous release's `chats.messages` column exists, the commit hook
-in `transcript_rows.py` rewrites it from the rows of every chat changed in the
-transaction, so that release can always be rolled back to; chats it wrote are
-converted on demand or in the background, never before readiness. Search
-entries and purge cleanup are schema triggers. See
+The rows are each chat's only transcript copy: migration
+`0123_retire_transcript_mirror` converted any chat still without rows and
+retired the earlier whole-transcript `chats.messages` column, so a commit
+touches only the changed rows plus one small `has_messages`/`updated_at`
+update. Search entries and purge cleanup are schema triggers. See
 `TRANSCRIPT_STORAGE_DESIGN.md`.
 
 
@@ -2197,10 +2206,14 @@ merges and replies, project pushes, Reviewer posts, Store listings, reviews
 and install receipts) are refused to any bearer carrying a guest's lineage:
 the guest's session and the apps, services, agents and helpers it starts,
 whatever access the guest holds (`deps.require_account_owner`,
-`require_account_owner_control`). The apps a guest uses may still read GitHub
-through the owner's connection, as part of the shared workspace, and resolve
-handles in the public directory. This is an API boundary, not a sandbox
-around what a guest-started agent or a guest-edited app can later do.
+`require_account_owner_control`). The owner's phone location history (all
+`/api/location` routes, including an app's `location_history_read`) is refused
+to that lineage the same way (`deps.get_location_owner` for writes,
+`get_owner_or_app_with_location_history_read` for reads). The apps a guest uses
+may still read GitHub through the owner's connection, as part of the shared
+workspace, and resolve handles in the public directory. This is an API
+boundary, not a sandbox around what a guest-started agent or a guest-edited app
+can later do.
 
 The owner may turn on **Full access** for one account grant (`full_access`,
 off by default; a one-time link is a bare cookie and never holds it). It lifts
