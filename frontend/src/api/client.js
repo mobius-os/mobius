@@ -1263,6 +1263,15 @@ export const api = {
       body: JSON.stringify({ password, ...(forGood ? { for_good: true } : {}) }),
     }),
     relock: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/relock`, { method: 'POST' }),
+    // Email reset of a forgotten vault password: a code from the owner's mobius.you account.
+    recovery: (options = {}) => apiFetch('/keys/lock/recovery', options),
+    turnOnRecovery: (password) => apiFetch('/keys/lock/recovery', { method: 'POST', body: JSON.stringify({ password }) }),
+    turnOffRecovery: (password) => apiFetch('/keys/lock/recovery', { method: 'DELETE', body: JSON.stringify({ password }) }),
+    sendResetCode: () => apiFetch('/keys/lock/recovery/code', { method: 'POST' }),
+    resetPassword: (code, password) => apiFetch('/keys/lock/recovery/reset', {
+      method: 'POST',
+      body: JSON.stringify({ code, password }),
+    }),
     usage: (name, limit = 8) => apiFetch(
       `/keys/usage?${new URLSearchParams({ key: name, limit: String(limit) })}`,
     ),

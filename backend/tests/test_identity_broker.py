@@ -2554,3 +2554,25 @@ def test_reclaim_still_rejects_two_known_names_with_same_inode(tmp_path, monkeyp
     broker_module._reclaim_private_state_after_compat_chown()
   assert adopted == []
   assert source.exists() and dest.exists()
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT", "DELETE", "POST"])
+def test_broker_forwards_the_vault_email_reset_routes_identity_sends(method):
+  # A served broker without PUT and DELETE on the share would leave a managed
+  # Möbius unable to turn email reset on, so the epoch rejects it.
+  path = "/api/instance/v1/identity/vault-recovery" + ("/share" if method in ("PUT", "DELETE") else "")
+  assert broker_module._managed_upstream_path(method, "/managed" + path) == path
+  for suffix in ("/code", "/redeem"):
+    assert broker_module._managed_upstream_path("POST", "/managed/api/instance/v1/identity/vault-recovery" + suffix)
+  assert broker_module.BROKER_ROUTE_EPOCH >= 13
+
+
+@pytest.mark.parametrize("method, path", [
+  ("PUT", "/api/instance/v1/identity"),
+  ("PUT", "/api/instance/v1/identity/vault-recovery"),
+  ("DELETE", "/api/instance/v1/identity/vault-recovery"),
+  ("DELETE", "/api/instance/v1/identity/profile"),
+  ("PUT", "/api/instance/v1/identity/vault-recovery/share/extra"),
+])
+def test_broker_email_reset_writes_stay_exact(method, path):
+  assert broker_module._managed_upstream_path(method, "/managed" + path) is None

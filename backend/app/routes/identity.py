@@ -52,7 +52,10 @@ router = APIRouter(
 
 _REMOTE_PATH = "/api/instance/v1/identity"
 _ACCOUNT_PATH = "/api/account/v1/identity"
-_LINK_SCOPES = {
+# What a link needs for everything but the vault's email reset. A grant made
+# before ``vault:recovery`` existed still does all of it, and an account
+# service is never asked to elevate one: the owner links again for it.
+_CORE_LINK_SCOPES = {
   "deployments:delete",
   "deployments:read",
   "identity:read",
@@ -60,7 +63,13 @@ _LINK_SCOPES = {
   "railway:read",
   "railway:write",
 }
+_VAULT_RECOVERY_SCOPE = "vault:recovery"
+_LINK_SCOPES = _CORE_LINK_SCOPES | {_VAULT_RECOVERY_SCOPE}
 _LINK_SCOPE = " ".join(sorted(_LINK_SCOPES))
+# Grants a completed link may carry: today's, or one from an account service
+# that does not offer email reset yet.
+_ACCEPTED_LINK_SCOPES = (frozenset(_LINK_SCOPES), frozenset(_CORE_LINK_SCOPES))
+_VAULT_RECOVERY_PATH = "/vault-recovery"
 _LINK_TTL = timedelta(minutes=10)
 _AVATAR_MAX_BYTES = 5 * 1024 * 1024
 _AVATAR_TYPES = {"image/jpeg", "image/png", "image/webp"}
@@ -99,6 +108,16 @@ class RailwayUpdates(BaseModel):
 
 class RailwayConnectStart(BaseModel):
   replace: bool = False
+
+
+def _accepted_link_scope(scope: object) -> bool:
+  """Whether a completed link's grant is one this Möbius takes, spelled
+  canonically (sorted, space-separated, no repeats)."""
+  return (
+    isinstance(scope, str)
+    and " ".join(sorted(set(scope.split()))) == scope
+    and frozenset(scope.split()) in _ACCEPTED_LINK_SCOPES
+  )
 
 
 def _link_fernet() -> Fernet:
@@ -394,12 +413,11 @@ def _linked_row(db: Session, owner_id: int) -> models.IdentityAccountLink | None
   ).one_or_none()
 
 
-async def _linked_remote(
-  db: Session, owner_id: int, method: str, suffix: str = "", **kwargs,
-) -> dict | None:
-  link = _linked_row(db, owner_id)
-  if link is None:
-    return None
+async def _linked_response(
+  db: Session, link: models.IdentityAccountLink, method: str, suffix: str = "", **kwargs,
+) -> httpx.Response | None:
+  """Call one linked account API with the link's grant; None once the grant
+  is gone (it could not be opened, or the account service refused it)."""
   try:
     token = _open(link.access_token_encrypted)
   except HTTPException:
@@ -422,12 +440,79 @@ async def _linked_remote(
     db.delete(link)
     db.commit()
     return None
+  return response
+
+
+async def _linked_remote(
+  db: Session, owner_id: int, method: str, suffix: str = "", **kwargs,
+) -> dict | None:
+  link = _linked_row(db, owner_id)
+  if link is None:
+    return None
+  response = await _linked_response(db, link, method, suffix, **kwargs)
+  if response is None:
+    return None
   _raise_remote_request_error(response)
   try:
     payload = response.json()
   except ValueError:
     raise HTTPException(502, "The Möbius account service returned an invalid response.")
   return _identity_contract(payload)
+
+
+class VaultRecoveryUnavailable(Exception):
+  """The owner's account cannot hold the vault's email reset share now.
+
+  ``reason`` is one of ``not_linked`` (no mobius.you account on this
+  Möbius), ``relink_needed`` (a link made before email reset existed: its
+  grant lacks ``vault:recovery`` and is never elevated) or ``unavailable``.
+  """
+
+  def __init__(self, reason: str) -> None:
+    super().__init__(reason)
+    self.reason = reason
+
+
+async def vault_recovery_remote(
+  db: Session, owner_id: int, method: str, suffix: str = "", *, json: dict | None = None,
+) -> httpx.Response:
+  """One call to the owner's mobius.you vault-recovery API: the managed
+  instance credential (through the identity broker) on a managed Möbius, the
+  account link's grant on a linked one. Returns the account service's answer
+  as is, apart from what makes it unusable (``VaultRecoveryUnavailable``).
+  Shares and codes travel in the body and are never logged here."""
+  kwargs = {"json": json} if json is not None else {}
+  if get_settings().mobius_sso_enabled:
+    try:
+      response = await _managed_response(method, _REMOTE_PATH + _VAULT_RECOVERY_PATH + suffix, **kwargs)
+    except HTTPException:
+      raise VaultRecoveryUnavailable("unavailable") from None
+  else:
+    link = _linked_row(db, owner_id)
+    if link is None:
+      raise VaultRecoveryUnavailable("not_linked")
+    if _VAULT_RECOVERY_SCOPE not in (link.scopes_json or []):
+      raise VaultRecoveryUnavailable("relink_needed")
+    try:
+      response = await _linked_response(db, link, method, _VAULT_RECOVERY_PATH + suffix, **kwargs)
+    except HTTPException:
+      raise VaultRecoveryUnavailable("unavailable") from None
+    if response is None:
+      raise VaultRecoveryUnavailable("not_linked")
+  if response.status_code == 403 and _remote_code(response) == "scope_missing":
+    raise VaultRecoveryUnavailable("relink_needed")
+  if response.status_code >= 500 or response.status_code in (401, 405):
+    raise VaultRecoveryUnavailable("unavailable")
+  return response
+
+
+def _remote_code(response: httpx.Response) -> str | None:
+  try:
+    payload = response.json()
+  except ValueError:
+    return None
+  code = payload.get("code") if isinstance(payload, dict) else None
+  return code if isinstance(code, str) else None
 
 
 async def _agent_remote(
@@ -827,7 +912,7 @@ async def _linked_railway_remote(
   link = _linked_row(db, owner_id)
   if link is None:
     return "signed_out", None
-  if not _LINK_SCOPES.issubset(set(link.scopes_json or [])):
+  if not _CORE_LINK_SCOPES.issubset(set(link.scopes_json or [])):
     return "reconnect", None
   try:
     token = _open(link.access_token_encrypted)
@@ -929,7 +1014,7 @@ async def _railway_proxy(
     link = _linked_row(db, owner_id)
     if link is None:
       raise HTTPException(409, "Sign in to manage Railway deployments.")
-    if not _LINK_SCOPES.issubset(set(link.scopes_json or [])):
+    if not _CORE_LINK_SCOPES.issubset(set(link.scopes_json or [])):
       raise HTTPException(
         409, "Reconnect this Möbius to approve Railway deployment access."
       )
@@ -1155,7 +1240,7 @@ async def _railway_connect_start(
     )
   else:
     link = _linked_row(db, owner_id)
-    if link is None or not _LINK_SCOPES.issubset(set(link.scopes_json or [])):
+    if link is None or not _CORE_LINK_SCOPES.issubset(set(link.scopes_json or [])):
       raise HTTPException(
         409, "Reconnect this Möbius to approve Railway deployment access."
       )
@@ -1459,6 +1544,7 @@ async def start_link(
     "code_challenge_method": "S256",
     "provider": provider,
     "client_origin": client_origin,
+    "scope": _LINK_SCOPE,
   })
   authorization_url = f"{get_settings().mobius_account_origin}/connect/mobius?{query}"
   verifier_encrypted = _seal(verifier)
@@ -1564,7 +1650,7 @@ async def complete_link(
   if (
     not isinstance(token, str)
     or len(token) < 32
-    or scope != _LINK_SCOPE
+    or not _accepted_link_scope(scope)
   ):
     raise HTTPException(502, "The Möbius account service returned an invalid account grant.")
   identity = _identity_contract(identity)

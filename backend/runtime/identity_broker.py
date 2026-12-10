@@ -227,6 +227,11 @@ MANAGED_EXACT_ROUTES = frozenset({
   ("POST", "/api/instance/v1/credits/key"),
   ("POST", "/api/instance/v1/railway/connect/start"),
   ("POST", "/api/instance/v1/railway/plan/refresh"),
+  # Email reset of the vault password: the owner's account keeps one share
+  # of this installation's recovery key (the identity family covers its
+  # GET and POST routes).
+  ("PUT", "/api/instance/v1/identity/vault-recovery/share"),
+  ("DELETE", "/api/instance/v1/identity/vault-recovery/share"),
 })
 # Opt-in read extensions, each spelled exactly ``<name>=1`` in canonical order.
 MANAGED_QUERY_ROUTES = {
@@ -252,8 +257,9 @@ MANAGED_USER_AGENT = "mobius-managed-deployment/1"
 # 5 = account review routes; 6 = shared access; 7 = recipient invitation response;
 # 8 = native push relay routes; 9 = Railway inventory read options;
 # 10 = community listing sort; 11 = Railway display-only cost read option;
-# 12 = managed credits key for one-tap credits pairing.
-BROKER_ROUTE_EPOCH = 12
+# 12 = managed credits key for one-tap credits pairing;
+# 13 = vault email reset share upload and removal.
+BROKER_ROUTE_EPOCH = 13
 
 # Declarative public forwarding policy. Callers never supply a target URL,
 # audience, or arbitrary upstream path. Contribution and community routes are

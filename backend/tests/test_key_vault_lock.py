@@ -357,3 +357,144 @@ def test_changing_the_password_of_an_old_lock_keeps_its_keys_openable(tmp_path, 
     restarted.unlock_key("echo", PASSWORD, actor="owner")
   restarted.unlock_key("echo", "a brand new password", actor="owner")
   assert use(restarted, OWNER) == DUMMY
+
+
+# -- email reset: a recovery wrap split between the lock and the account -------
+
+NEW_PASSWORD = "a password typed after a reset"
+
+
+def _b(text):
+  return base64.urlsafe_b64decode(text + "=")
+
+
+def _two_locked_keys(vault):
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  vault.put_key("other", {"parts": [{"name": "id", "secret": False, "value": "client-1"},
+                                    {"name": "secret", "value": NEWER}],
+                          "inject": {"type": "basic", "username": "id", "password": "secret"},
+                          "grants": {"apps": [], "agents": True, "sites": [SITE]}}, actor="owner")
+  vault.put_key("other", {"locked": True}, actor="owner")
+
+
+def test_turning_email_reset_on_keeps_a_and_hands_out_b_once(vault):
+  assert vault.lock_status()["recovery"] is False
+  with pytest.raises(kv.VaultError, match="isn't the vault password"):
+    vault.enable_recovery("not the password at all", actor="owner")
+  answer = vault.enable_recovery(PASSWORD, actor="owner")
+  share = _b(answer["share"])
+  assert len(share) == 32 and answer["recovery"] is True
+  stored = json.loads(vault.lock.path.read_bytes())
+  kept = base64.b64decode(stored["recovery"]["share"])
+  assert len(kept) == 32 and kept != share
+  raw = vault.lock.path.read_bytes()
+  assert answer["share"].encode() not in raw and base64.b64encode(share) not in raw
+  assert bytes(a ^ b for a, b in zip(kept, share)) not in raw
+  # A second turn-on is a fresh split: the first B stops working.
+  again = vault.enable_recovery(PASSWORD, actor="owner")
+  with pytest.raises(kv.VaultError, match="doesn't open this vault") as refused:
+    vault.reset_password_with_share({"share": answer["share"], "password": NEW_PASSWORD}, actor="owner")
+  assert refused.value.status == 403
+  assert again["share"] != answer["share"]
+  outcomes = [(e["outcome"], e.get("reason")) for e in vault.usage(key="(vault)")]
+  assert ("email reset turned on", None) in outcomes
+  assert ("denied", "wrong vault password (turning email reset on)") in outcomes
+
+
+def test_a_reset_with_b_keeps_every_locked_key_openable_under_the_new_password(tmp_path, vault):
+  _two_locked_keys(vault)
+  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  answer = vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+  assert answer["recovery"] is True and answer["share"] != share and len(_b(answer["share"])) == 32
+  restarted = kv.Vault(tmp_path / "vault")
+  with pytest.raises(kv.VaultError, match="isn't the vault password"):
+    restarted.unlock_key("echo", PASSWORD, actor="owner")
+  restarted.unlock_key("echo", NEW_PASSWORD, actor="owner")
+  restarted.unlock_key("other", NEW_PASSWORD, actor="owner")
+  assert use(restarted, OWNER) == DUMMY
+  assert restarted.authorize("other", OWNER, "GET", "echo.example.com", "/anything/x").values["secret"] == NEWER
+  # B is single use; the fresh B' resets again.
+  with pytest.raises(kv.VaultError, match="doesn't open this vault"):
+    restarted.reset_password_with_share({"share": share, "password": "yet another password"}, actor="owner")
+  restarted.reset_password_with_share({"share": answer["share"], "password": "yet another password"}, actor="owner")
+  restarted.unlock_key("echo", "yet another password", actor="owner")
+  audit = vault.audit_path.read_text()
+  assert "vault password reset with an emailed code" in audit
+  assert share not in audit and answer["share"] not in audit and NEW_PASSWORD not in audit
+
+
+def test_a_wrong_b_is_refused_and_changes_nothing(vault):
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  before = vault.lock.path.read_bytes()
+  wrong = kv._b64url(bytes(32))
+  with pytest.raises(kv.VaultError, match="doesn't open this vault") as refused:
+    vault.reset_password_with_share({"share": wrong, "password": NEW_PASSWORD}, actor="owner")
+  assert refused.value.status == 403
+  for malformed in ("", "short", share + "A", share[:-1] + "=", 42, None):
+    with pytest.raises(kv.VaultError, match="Give the reset share") as bad:
+      vault.reset_password_with_share({"share": malformed, "password": NEW_PASSWORD}, actor="owner")
+    assert bad.value.status == 400
+  assert vault.lock.path.read_bytes() == before
+  vault.unlock_key("echo", PASSWORD, actor="owner")
+  assert ("denied", "email reset share doesn't match") in [
+    (e["outcome"], e.get("reason")) for e in vault.usage(key="(vault)")]
+
+
+def test_a_too_short_new_password_is_refused_before_b_is_spent(vault):
+  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  with pytest.raises(kv.VaultError, match="at least") as refused:
+    vault.reset_password_with_share({"share": share, "password": "short"}, actor="owner")
+  assert refused.value.status == 400
+  vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+
+
+def test_a_lock_without_email_reset_works_as_before_and_refuses_a_reset(tmp_path, vault):
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  assert "recovery" not in json.loads(vault.lock.path.read_bytes())
+  with pytest.raises(kv.VaultError, match="not turned on") as refused:
+    vault.reset_password_with_share({"share": kv._b64url(bytes(32)), "password": NEW_PASSWORD}, actor="owner")
+  assert refused.value.status == 409
+  vault.set_lock_password({"password": NEW_PASSWORD, "current_password": PASSWORD}, actor="owner")
+  assert kv.Vault(tmp_path / "vault").lock_status()["recovery"] is False
+  vault.unlock_key("echo", NEW_PASSWORD, actor="owner")
+
+
+def test_an_x25519_only_lock_gains_its_hybrid_half_before_email_reset_wraps_it(tmp_path, vault):
+  vault = _make_lock_x25519_only(tmp_path)
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  assert all(part["kem"] for part in _locked_parts(vault))
+  vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+  restarted = kv.Vault(tmp_path / "vault")
+  restarted.unlock_key("echo", NEW_PASSWORD, actor="owner")
+  assert use(restarted, OWNER) == DUMMY
+
+
+def test_changing_the_password_keeps_email_reset_and_a_new_lock_drops_it(vault):
+  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  vault.set_lock_password({"password": NEW_PASSWORD, "current_password": PASSWORD}, actor="owner")
+  assert vault.lock_status()["recovery"] is True
+  answer = vault.reset_password_with_share({"share": share, "password": "after a change, a reset"}, actor="owner")
+  # No key is locked, so a new lock may replace this one: it has no email reset.
+  vault.set_lock_password({"password": "a whole new lock here"}, actor="owner")
+  assert vault.lock_status()["recovery"] is False
+  with pytest.raises(kv.VaultError, match="not turned on"):
+    vault.reset_password_with_share({"share": answer["share"], "password": NEW_PASSWORD}, actor="owner")
+
+
+def test_turning_email_reset_off_needs_the_password_or_the_share_it_handed_out(vault):
+  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  with pytest.raises(kv.VaultError, match="isn't the vault password"):
+    vault.disable_recovery({"password": "not the password at all"}, actor="owner")
+  with pytest.raises(kv.VaultError, match="doesn't open this vault"):
+    vault.disable_recovery({"share": kv._b64url(bytes(32))}, actor="owner")
+  assert vault.lock_status()["recovery"] is True
+  assert vault.disable_recovery({"password": PASSWORD}, actor="owner")["recovery"] is False
+  assert "recovery" not in json.loads(vault.lock.path.read_bytes())
+  with pytest.raises(kv.VaultError, match="not turned on"):
+    vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+  again = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  assert vault.disable_recovery({"share": again}, actor="owner")["recovery"] is False
+  assert vault.disable_recovery({"password": PASSWORD}, actor="owner")["recovery"] is False, "idempotent"
+  vault.check_password(PASSWORD, actor="owner", purpose="opened Settings › Keys")

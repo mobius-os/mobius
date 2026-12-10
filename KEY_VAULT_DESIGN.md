@@ -772,7 +772,8 @@ is protected from that too, as long as it is locked.
   wrapped together with AES-GCM under a key that Argon2id derives from the
   owner's vault password (`LOCK_KDF`, about 0.2 s and 128 MiB per guess, one
   guess at a time). Changing the password rewraps the same private halves,
-  so no locked key is resealed.
+  so no locked key is resealed. It may also hold an email reset wrap of the
+  same halves (`recovery`, see Forgotten password).
 - **Sealing.** A locked key's secret parts are sealed to both public halves:
   an ephemeral X25519 exchange and an ML-KEM-768 encapsulation feed one
   HKDF key (bound to the X25519 exchange and the ML-KEM ciphertext, as
@@ -824,9 +825,38 @@ is protected from that too, as long as it is locked.
   X25519 alone is resealed to the hybrid lock, still locked (audited as
   `resealed`). A part that seal can't open is left for its own unlock to
   report.
-- **Forgotten password.** It cannot be recovered. Without the current
-  password, a new one can be set only while no key is locked: delete the
-  locked keys, set a new password, add them again.
+- **Forgotten password.** The password itself is never recoverable, but
+  with **email reset** on, a new one can be set with a code the owner's
+  mobius.you account emails, and every locked key survives. Turning it on
+  (Settings › Keys, with the password; offered when the first password is
+  set) wraps the lock's private halves a second time, under a key HKDF
+  derives from a random 32-byte recovery key R, AES-GCM with a fresh nonce.
+  R is split as A XOR B and never stored: `lock.json` keeps the wrap and A
+  (an optional `recovery` field; a lock without it simply has no email
+  reset), and B leaves the vault once, for the server to hand to the
+  account (`PUT .../vault-recovery/share`, by the managed instance
+  credential or a link grant with the `vault:recovery` scope). If the
+  account does not take B, the vault drops the wrap again. Forgot your
+  password? on the Keys gate asks the account to email a 6-digit code; the
+  code and the new password (typed twice, checked before the code is spent)
+  make the account hand B back once, burning the code and deleting its copy.
+  The vault opens the wrap with A XOR B, wraps the same private halves under
+  the new password (same Argon2id parameters, a new salt), makes a fresh
+  split and writes `lock.json` atomically; the server hands the new B to the
+  account. A used B never opens the lock again. If that last hand-over
+  fails, the password is still reset and email reset is off (the vault
+  drops its wrap) until turned on again. A changed password keeps email
+  reset; a new lock (below) has none. Only the owner's own session turns it
+  on or off, asks for a code, or resets: agents and apps are refused, and
+  no code, password or share is logged. Neither half opens anything alone:
+  A with the vault's files, B with the account's database (where it is
+  encrypted at rest). Someone holding both this server (its files and its
+  account credential) and the owner's email inbox could reset the
+  password: the trade the owner accepts by turning it on.
+
+  Without email reset, a new password can be set without the current one
+  only while no key is locked: delete the locked keys, set a new password,
+  add them again.
 
 What it does not cover: while a key is unlocked its value is in the vault's
 memory, which root can read, and server code changed to capture the password

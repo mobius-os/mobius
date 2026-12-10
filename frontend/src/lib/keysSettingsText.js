@@ -355,6 +355,50 @@ export function shownRequests(pending, showAll) {
   return showAll ? pending : pending.slice(0, REQUESTS_SHOWN)
 }
 
+/**
+ * Why the vault password can't be reset by email here, in a short line; ''
+ * when it can (or while the answer loads, so nothing flickers).
+ */
+export function recoveryHint(recovery) {
+  if (!recovery || recovery.enabled) return ''
+  if (recovery.available) return 'Email reset is off, so a forgotten password can’t be reset. Turn it on from the Keys page.'
+  if (recovery.reason === 'relink_needed') return 'To reset a forgotten password by email, connect your Möbius account again in Settings.'
+  if (recovery.reason === 'not_linked') return 'Sign in to a Möbius account in Settings to reset a forgotten password by email.'
+  return 'Email reset can’t be reached right now.'
+}
+
+/** The Keys page's Email reset row: its title and one quiet line. */
+export function recoveryRow(recovery) {
+  if (!recovery) return { title: 'Email reset', sub: 'Checking…' }
+  if (recovery.enabled) {
+    return {
+      title: 'Email reset is on',
+      sub: `Forgot the password? A code sent to ${recovery.email_hint || 'your account’s email'} sets a new one. Locked keys stay locked.`,
+    }
+  }
+  if (recovery.available) {
+    return { title: 'Email reset is off', sub: 'Turn it on so a code emailed to you can reset a forgotten password.' }
+  }
+  return { title: 'Email reset', sub: recoveryHint(recovery) }
+}
+
+/** What a refused reset code says: attempts left, or ask for a new code. */
+export function resetCodeError(error) {
+  const detail = error?.detail
+  if (error?.code === 'wrong_code' && typeof detail?.attempts_left === 'number') {
+    const left = detail.attempts_left
+    return left > 0
+      ? `That code is wrong or has expired. ${left} ${left === 1 ? 'try' : 'tries'} left.`
+      : 'That code is wrong or has expired. Ask for a new code.'
+  }
+  return error?.message || 'The password couldn’t be reset.'
+}
+
+/** A typed reset code as the six digits it holds (spaces and dashes ignored). */
+export function resetCodeDigits(text) {
+  return String(text || '').replace(/[\s-]/g, '')
+}
+
 /** What every place a key request shows says while the vault is down. */
 export const VAULT_DOWN = 'The key vault isn’t running. It starts with Möbius; a restart usually brings it back.'
 

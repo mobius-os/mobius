@@ -1875,3 +1875,29 @@ def test_unlinking_drops_held_mobius_account_reads(client, auth, monkeypatch):
   response = client.delete("/api/identity/link", headers=auth)
   assert response.status_code == 204
   assert calls == [1]
+
+
+@pytest.mark.parametrize("scope, accepted", [
+  ("deployments:delete deployments:read identity:read identity:write railway:read railway:write "
+   "vault:recovery", True),
+  # An account service that does not offer email reset yet.
+  ("deployments:delete deployments:read identity:read identity:write railway:read railway:write", True),
+  ("identity:read identity:write", False),
+  ("vault:recovery deployments:delete deployments:read identity:read identity:write railway:read "
+   "railway:write", False),
+  ("deployments:delete deployments:read identity:read identity:write railway:read railway:write "
+   "vault:recovery admin:all", False),
+  (None, False),
+])
+def test_a_link_takes_todays_grant_or_one_without_email_reset(scope, accepted):
+  from app.routes.identity import _accepted_link_scope
+
+  assert _accepted_link_scope(scope) is accepted
+
+
+def test_a_new_link_asks_for_email_reset_too(client, auth):
+  granted = _app_auth(client, auth, granted=True)
+  started = client.post("/api/identity/link/start", json={"provider": "google"}, headers=granted)
+  assert started.status_code == 200, started.text
+  query = parse_qs(urlparse(started.json()["authorization_url"]).query)
+  assert "vault:recovery" in query["scope"][0].split()
