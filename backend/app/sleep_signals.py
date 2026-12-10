@@ -157,12 +157,9 @@ def _durable_turn_reasons(db: Session, live: LiveState) -> tuple[str, ...]:
 
 
 def _soonest_chat_wait(db: Session, now: datetime) -> DueItem | None:
-  owed = db.query(models.ChatWait.id).filter(
-    models.ChatWait.status.in_(("met", "expired", "failed")),
-    models.ChatWait.resume_delivered_at.is_(None),
-    models.ChatWait.result_disposition.is_(None),
-  ).first()
-  if owed is not None:
+  from app.chat_waits import has_automatically_resumable_wait
+
+  if has_automatically_resumable_wait(db):
     return DueItem("chat wait", now, "resume owed")
   # A restart card is woken by the boot-ready event, not the clock. Its row still
   # polls on an interval as a safety net, which would pin the instance awake for

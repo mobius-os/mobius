@@ -188,6 +188,36 @@ def test_a_resume_still_owed_makes_a_wait_due_now(chat, db):
   assert item.at == NOW and item.detail == "resume owed"
 
 
+@pytest.mark.parametrize("blocked_by", ["stopped_goal", "exhausted_retry"])
+def test_a_wait_that_needs_the_owner_does_not_hide_the_next_wait(chat, db, blocked_by):
+  now = now_naive_utc()
+  goal_id = None
+  if blocked_by == "stopped_goal":
+    goal_id = "held-goal"
+    db.add(models.ChatGoal(id=goal_id, chat_id=chat.id, objective="Held", status="stopped"))
+  else:
+    db.add_all([
+      models.ChatRun(id=f"wait-resume-owed{suffix}", chat_id=chat.id,
+                     status="failed", provider="claude")
+      for suffix in ("", ".retry")
+    ])
+  db.add_all([
+    models.ChatWait(id="owed", chat_id=chat.id, goal_id=goal_id, description="d",
+                    kind="timer", interval_secs=300, deadline_at=now,
+                    next_check_at=now, status="met"),
+    models.ChatWait(id="next", chat_id=chat.id, description="d",
+                    kind="timer", interval_secs=300, deadline_at=now + timedelta(days=1),
+                    next_check_at=now + timedelta(minutes=5), status="armed"),
+  ])
+  db.commit()
+
+  assert sleep_signals._soonest_chat_wait(db, NOW).detail == "timer wait"
+
+  db.get(models.ChatWait, "next").status = "met"
+  db.commit()
+  assert sleep_signals._soonest_chat_wait(db, NOW).detail == "resume owed"
+
+
 def test_waits_that_have_delivered_or_ended_are_not_due(chat, db):
   now = now_naive_utc()
   db.add_all([
