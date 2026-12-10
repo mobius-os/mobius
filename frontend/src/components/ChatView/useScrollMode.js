@@ -275,6 +275,8 @@ export default function useScrollMode({
   initialEntryPhase,
   onCachedCoordinateReady,
   ownsReadingPosition,
+  readingHandoff = null,
+  onReadingHandoffDone,
 }) {
   const messageCount = messages.length
   const [revealed, setRevealed] = useState(false)
@@ -298,6 +300,12 @@ export default function useScrollMode({
   // This is the sole durable-position authority: only the active surface may
   // persist, and a hidden surface must re-enter through INITIAL before restore.
   const readingPositionOwnerRef = useRef(ownsReadingPosition)
+  // Read by the scroll effect without reinstalling it. Cleared on use, so a
+  // handoff applies at most once even before Shell's release re-renders.
+  const readingHandoffRef = useRef(readingHandoff)
+  useLayoutEffect(() => {
+    readingHandoffRef.current = readingHandoff
+  }, [readingHandoff])
   // False only when mount had no deliberate reader location and therefore
   // used the automatic latest-message fallback. Passive lifecycle/viewport
   // changes must not promote that fallback into a saved reading position.
@@ -653,6 +661,13 @@ export default function useScrollMode({
         })
       }
       readingPositionOwnerRef.current = false
+      // This visit ended before the handoff applied; a later one uses the
+      // saved position instead.
+      const handoff = readingHandoffRef.current
+      if (handoff) {
+        readingHandoffRef.current = null
+        onReadingHandoffDone?.(handoff)
+      }
       return
     }
 
@@ -660,7 +675,7 @@ export default function useScrollMode({
     readerLocationExplicitRef.current = false
     savedLocationUnresolvedRef.current = false
     transitionMode({ kind: 'INITIAL' }, 'lifecycle:position-owner-enter')
-  }, [ownsReadingPosition, persistMode, transitionMode])
+  }, [ownsReadingPosition, persistMode, transitionMode, onReadingHandoffDone])
 
   const settleNonPin = useCallback(({
     retireFollow = false,
@@ -1244,6 +1259,8 @@ export default function useScrollMode({
       const decision = entryRestoreDecision({
         mode: modeRef.current,
         saved: readingPositionFor(chatId),
+        // Only the view that owns the reading position may spend it.
+        handoffMode: readingPositionOwnerRef.current ? readingHandoffRef.current?.mode : null,
         messages: messagesRef.current,
         scrollEl,
         phase: initialEntryPhaseRef.current,
@@ -1254,9 +1271,15 @@ export default function useScrollMode({
         savedLocationUnresolvedRef.current = decision.savedPresent
         return
       }
+      const handoff = readingPositionOwnerRef.current ? readingHandoffRef.current : null
+      if (handoff) {
+        readingHandoffRef.current = null
+        onReadingHandoffDone?.(handoff)
+      }
       readerLocationExplicitRef.current = decision.resolved
       savedLocationUnresolvedRef.current = decision.savedPresent && !decision.resolved
-      transitionMode(decision.mode, 'lifecycle:restore')
+      transitionMode(decision.mode, decision.liveTailHandoff
+        ? 'lifecycle:same-chat-tail-handoff' : 'lifecycle:restore')
       if (initialEntryPhaseRef.current === 'cache-validating') {
         onCachedCoordinateReady?.()
       }
@@ -2565,6 +2588,7 @@ export default function useScrollMode({
     onCachedCoordinateReady,
     rememberAppliedMode,
     ownsReadingPosition,
+    onReadingHandoffDone,
     pinModeActive,
     chatRef,
     footRef,

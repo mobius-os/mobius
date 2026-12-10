@@ -193,6 +193,7 @@ import useShellChatRunLifecycle from './useShellChatRunLifecycle.js'
 import * as modeMachine from './modeMachine.js'
 import { undoKeyPressed, isEditableTarget } from './workspaceOnboarding.js'
 import PaneChatView from './PaneChatView.jsx'
+import { captureChatModePosition } from '../ChatView/scroll/policy.js'
 import {
   BUILDER_CHAT_WORLD,
   FOCUSED_BUILDER_CHAT_SURFACE,
@@ -200,6 +201,8 @@ import {
   deriveAppToChatCover,
   deriveChatSurfaceLayers,
   deriveChatSurfaceOwners,
+  oneChatModeHandoff,
+  oneChatSurfaceKey,
   standardContentSurface,
 } from './chatSurfaceModel.js'
 import { deriveWorkspaceVisualState } from './visualReadiness.js'
@@ -2385,6 +2388,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // conversion (v2 deleted it) — its tab survives the flip and single mode paints
   // its own slot, never Settings. It never opens/closes the drawer, and the
   // reducer's SET_VIEW_MODE preserves the undo slot and never touches focus.
+  // The reading position one chat carries across a mode flip. Shell is its
+  // only owner: the incoming view reports it done (applied, unavailable, or
+  // that visit ended first), and a later flip replaces it.
+  const [chatModeHandoff, setChatModeHandoff] = useState(null)
+  const finishChatModeHandoff = useCallback((handoff) => {
+    setChatModeHandoff(current => (current === handoff ? null : current))
+  }, [])
+  // Leaving that one-chat screen before its view took the position drops it:
+  // returning later is a new visit with its own saved place.
+  const liveChatModeHandoff = chatModeHandoff?.to === oneChatSurfaceKey(workspace)
+    ? chatModeHandoff : null
+  useEffect(() => {
+    if (chatModeHandoff && !liveChatModeHandoff) setChatModeHandoff(null)
+  }, [chatModeHandoff, liveChatModeHandoff])
   const handleToggleViewMode = useCallback((cause) => {
     const ws = workspaceStateRef.current.ws
     const leavingBuilder = ws.viewMode !== 'single'
@@ -2408,10 +2425,27 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       cause,
       plan,
       update: () => {
+        // React may restore the incoming world before the outgoing world's
+        // layout effects save. Sample the painted chat before either changes.
+        const pair = oneChatModeHandoff(
+          workspaceStateRef.current.ws,
+          // The reducer's own destination: leaving Builder also hands Standard
+          // the focused Builder tab, which setViewMode alone would not.
+          paneModel.workspaceReducer(workspaceStateRef.current, { type: 'SET_VIEW_MODE', mode: to }).ws,
+        )
+        // Only this one chat is open, so its world's painted surface is it.
+        const mode = pair
+          ? captureChatModePosition(
+              contentElRef.current?.querySelector(`[data-chat-surface="painted"][data-chat-world="${
+                leavingBuilder ? BUILDER_CHAT_WORLD : STANDARD_CHAT_WORLD}"] .chat__scroll`),
+              (leavingBuilder ? -1 : 1) * paneModel.stripH(),
+            )
+          : null
+        setChatModeHandoff(mode ? { to: pair.to, mode } : null)
         dispatchWorkspace({ type: 'SET_VIEW_MODE', mode: to })
       },
     })
-  }, [dispatchWorkspace, modeView, projection, contentRect])
+  }, [dispatchWorkspace, modeView, projection, contentRect, contentElRef])
   // The single-tap navigation toggle passed to ShellBrand (which owns the logo
   // gesture and static Builder cue). The HOLD / swipe / Shift+Enter mode toggle is
   // handleToggleViewMode above, passed to ShellBrand as onToggleMode.
@@ -5721,6 +5755,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   && focusedPaneViewId != null
                   && String(layoutPaneId) === String(focusedPaneViewId)}
                 paneContentHeight={builderRect ? builderRect.h : null}
+                // Offered while the incoming view is still hidden, so its first
+                // load already targets the captured row; it applies only once
+                // that view owns the reading position.
+                readingHandoff={liveChatModeHandoff?.to === surfaceKey ? liveChatModeHandoff : null}
+                onReadingHandoffDone={finishChatModeHandoff}
                 // Select before the memo boundary. Passing the replacement Map
                 // would rerender every visible chat pane for another chat's run.
                 externalRunSignal={chatRunSignalFor(chatId)}

@@ -435,12 +435,32 @@ textarea:focus-visible {
    was REMOVED. It drew an outer rectangle around the pill + +
    button when the textarea was focused — visible as a "bounding
    box" larger than the pill itself. The composer contract
-   (ChatView.css invariant #6) says ONE focus halo, on
-   `.chat__pill:focus-within` only. Do not reintroduce a form-
-   level focus ring without re-reading that contract. */
+   (ChatView.css invariants #5 and #6) gives the pill and Brain one
+   lift whose shadow alone takes the focus tint. Do not reintroduce
+   a form-level focus ring without re-reading that contract. */
 
 .shell__wordmark {
   color: var(--text);
+}
+
+/* Shared raised surfaces: your own message bubble, the composer field and
+   Brain, and the selected drawer row. Light from above gives a raised
+   surface a slightly brighter top edge; on white it reads as one even
+   hairline instead. --composer-fill is the frosted pigment the composer and
+   a selected drawer row share. */
+.drawer, .chat__input-row {
+  --composer-fill: color-mix(in srgb, var(--surface-2) 60%, transparent);
+}
+:root {
+  --surface-rim: color-mix(in srgb, var(--text) 5%, transparent);
+  --surface-rim-light: color-mix(in srgb, var(--text) 9%, transparent);
+  --lift-edge: inset 0 1px 0 var(--surface-rim-light), inset 0 0 0 1px var(--surface-rim);
+  --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.45);
+}
+[data-theme="light"] {
+  --surface-rim: var(--surface-rim-light);
+  --lift-edge: inset 0 0 0 1px var(--surface-rim);
+  --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.08);
 }
 
 /* Gradient user message bubbles, white text. The light start is the action
@@ -449,7 +469,7 @@ textarea:focus-visible {
 .chat__text--user {
   background: linear-gradient(135deg, var(--accent-fill), var(--accent-fill-hover));
   color: var(--accent-fg);
-  box-shadow: 0 2px 14px -4px var(--accent-dim);
+  box-shadow: var(--lift);
 }
 
 /* Markdown in your own bubble uses the reply formatter, whose surfaces and
