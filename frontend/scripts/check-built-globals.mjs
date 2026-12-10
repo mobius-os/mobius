@@ -52,7 +52,7 @@ const ALLOWED_GLOBALS = new Set([
   'FontFace', 'getComputedStyle', 'GPUBufferUsage', 'Headers', 'history',
   'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLCanvasElement', 'HTMLElement',
   'HTMLFormElement', 'HTMLInputElement', 'Image', 'ImageData', 'ImageDecoder',
-  'indexedDB', 'IntersectionObserver', 'KeyboardEvent', 'localStorage', 'location', 'matchMedia',
+  'indexedDB', 'innerHeight', 'IntersectionObserver', 'KeyboardEvent', 'localStorage', 'location', 'matchMedia',
   'MessageChannel', 'MessageEvent', 'MutationObserver', 'navigation',
   'navigator', 'Node', 'NodeFilter', 'Notification', 'OffscreenCanvas', 'Path2D',
   'performance',

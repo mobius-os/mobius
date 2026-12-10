@@ -38,6 +38,9 @@ read both):
   {"ev":"provider_switch","ts", "chat_id", "provider", "from_provider"}
   {"ev":"chat_log_read",  "ts", "app_id", "scope", "count"}  # app read redacted logs
   {"ev":"slug_collision", "ts", "requested_slug", "assigned_slug", "source"}
+  {"ev":"silent_chat_note", "ts", "chat_id", "run_id", "provider", "applied":int,
+                           "failures":[{"outcome":"malformed|shown|refused","reason"}]}
+                           # one per model run that keeps a chat note (app.silent_chat_note)
   {"ev":"owner_grant",   "ts", "app_id", "action", "outcome":"minted|consumed|refused", "by"?}
                            # the owner's confirmation of one action (owner_grants.py); never the request itself
 

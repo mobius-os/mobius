@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, object_session
 from app import transcript_rows
 from app import activity, chat_archive, models, questions, schemas
 from app.broadcast import create_broadcast, get_broadcast, get_system_broadcast
+from app.chat_turn_tasks import spawn_chat_turn
 from app.chat_event_sink import active_sink_stream_snapshot
 from app.chat import (
   _future_auto_resuming_limit_park_for_chat,
@@ -272,6 +273,10 @@ def helper_chat_ref(db: Session, chat_id: str) -> dict | None:
 _OWNER_HELPER_REFUSALS = {
   "helper_stopped": "This helper was stopped. Ask its parent chat to start a new one.",
   "helper_cannot_resume": "This helper can't continue. Ask its parent chat to start a new one.",
+  "parent_helper_stopped": (
+    "The helper that started this one was stopped. Resume that helper's chat "
+    "first, then message this one."
+  ),
   "helper_awaiting_parent": (
     "This helper is waiting for its parent chat to answer a question. "
     "Message it once that is answered, or stop it."
@@ -2092,7 +2097,7 @@ async def _send_message_locked(
       new_msg, len(chat.pending_messages), chat.pending_revision,
     )
 
-  # From here until create_task, any exception must discard the
+  # From here until spawn_chat_turn, any exception must discard the
   # starting guard — otherwise the chat_id stays in the set forever and
   # the chat is stuck "starting" until process restart.  run_chat's
   # outer finally only fires after the task is scheduled.
@@ -2218,13 +2223,14 @@ async def _send_message_locked(
         "type": "chat_run_started",
         "chatId": chat_id,
       })
-      asyncio.create_task(
+      spawn_chat_turn(
         run_chat(
           msgs, chat_id=chat_id, session_id=session_id,
           provider_id=provider, run_gen=start_gen,
           attachments=body.attachments, timezone=body.timezone,
           viewport=body.viewport, run_token=run_token,
-        )
+        ),
+        chat_id=chat_id,
       )
     else:
       # A Stop raced during the StartTurn commit: it bumped the generation,

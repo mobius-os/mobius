@@ -1399,6 +1399,18 @@ async def sweep_due_waits(*, force_kind: str | None = None) -> int:
   return delivered
 
 
+def _activation_verdict(row_id: str) -> tuple[str, str] | None:
+  from app.database import SessionLocal
+  from app.platform_restart import activation_wait_verdict
+
+  with SessionLocal() as db:
+    current = db.query(models.ChatWait).filter(
+      models.ChatWait.id == row_id,
+      models.ChatWait.status == "armed",
+    ).first()
+    return None if current is None else activation_wait_verdict(db, current)
+
+
 async def _check_one(row_id: str) -> bool:
   """Record one check durably; return whether its result is ready for delivery."""
   from app.database import SessionLocal
@@ -1424,15 +1436,11 @@ async def _check_one(row_id: str) -> bool:
     met = due_at is not None and now >= due_at
     check_failed = False
   elif kind == "platform_activation":
-    with SessionLocal() as db:
-      current = db.query(models.ChatWait).filter(
-        models.ChatWait.id == row_id,
-        models.ChatWait.status == "armed",
-      ).first()
-      if current is None:
-        return False
-      from app.platform_restart import activation_wait_verdict
-      verdict, output = activation_wait_verdict(db, current)
+    # A met verdict compares the served tree with git; keep it off the loop.
+    checked = await asyncio.to_thread(_activation_verdict, row_id)
+    if checked is None:
+      return False
+    verdict, output = checked
     met = verdict == "met"
     check_failed = verdict == "failed"
     exit_code = 0 if met else (2 if check_failed else 1)

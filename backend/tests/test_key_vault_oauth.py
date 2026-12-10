@@ -804,3 +804,101 @@ def test_an_app_asks_for_a_sign_in_key_with_only_its_client(client, auth, db, ro
   })
   assert approved.status_code == 200, approved.text
   assert client.get("/api/keys/gmail/oauth2", headers=_app_auth(db, mail)).json()["signed_in"] is False
+
+
+# -- signing in where Möbius receives the provider's redirect -------------------------
+
+@pytest.fixture
+def https_origin(monkeypatch):
+  from app.config import get_settings
+
+  monkeypatch.setattr(get_settings(), "frontend_origin", "https://mobius.example.com")
+  return "https://mobius.example.com/api/keys/oauth2/return"
+
+
+def test_the_return_address_is_offered_only_with_https(client, auth, db, monkeypatch):
+  from app.config import get_settings
+
+  mail = _app(db)
+  monkeypatch.setattr(get_settings(), "frontend_origin", "http://localhost:5173")
+  assert client.get("/api/keys/oauth2/redirect", headers=_app_auth(db, mail)).json() == {"redirect_uri": None}
+  monkeypatch.setattr(get_settings(), "frontend_origin", "https://mobius.example.com")
+  assert client.get("/api/keys/oauth2/redirect", headers=_app_auth(db, mail)).json() == {
+    "redirect_uri": "https://mobius.example.com/api/keys/oauth2/return"}
+
+
+def test_an_app_starts_a_sign_in_that_mobius_finishes_without_the_app_seeing_the_code(
+  client, auth, db, routed, pushes, https_origin,
+):
+  mail = _app(db)
+  _granted(routed, mail)
+  app_auth = _app_auth(db, mail)
+  started = client.post("/api/keys/gmail/oauth2/start", headers=app_auth, json={})
+  assert started.status_code == 200, started.text
+  state = started.json()["state"]
+  assert started.json()["redirect_uri"] == https_origin
+  # The provider's redirect: a top-level navigation without any Möbius credential.
+  page = client.get("/api/keys/oauth2/return", params={"code": "4/fake-code", "state": state})
+  assert page.status_code == 200 and "Signed in" in page.text
+  assert "4/fake-code" not in page.text and "ya29" not in page.text
+  [exchange] = [r for r in _Provider.token_requests if r["form"].get("grant_type") == "authorization_code"]
+  assert exchange["form"]["redirect_uri"] == https_origin
+  assert routed.sign_in_status("gmail", ("owner", ""))["signed_in"] is True
+  assert [p["body"] for p in pushes] == ["The app “Mail” signed it in for “gmail”. Review it in Settings › Keys."]
+  # A state is used once.
+  again = client.get("/api/keys/oauth2/return", params={"code": "4/fake-code", "state": state})
+  assert "expired or was already used" in again.text
+  assert len([r for r in _Provider.token_requests if r["form"].get("grant_type") == "authorization_code"]) == 1
+
+
+def test_a_forged_or_cancelled_return_signs_nothing_in(client, auth, db, routed, pushes, https_origin):
+  mail = _app(db)
+  _granted(routed, mail)
+  forged = client.get("/api/keys/oauth2/return", params={"code": "4/fake-code", "state": "not-a-state"})
+  assert "expired or was already used" in forged.text
+  state = client.post("/api/keys/gmail/oauth2/start", headers=_app_auth(db, mail), json={}).json()["state"]
+  cancelled = client.get("/api/keys/oauth2/return", params={"error": "access_denied", "state": state})
+  assert "cancelled" in cancelled.text
+  assert routed.sign_in_status("gmail", ("owner", ""))["signed_in"] is False
+  assert pushes == []
+
+
+def test_only_a_caller_that_may_sign_the_key_in_starts_a_sign_in(client, auth, db, routed, https_origin):
+  mail = _app(db)
+  _granted(routed, mail, paused=True)
+  refused = client.post("/api/keys/gmail/oauth2/start", headers=_app_auth(db, mail), json={})
+  assert refused.status_code == 403
+
+
+def test_a_sign_in_cannot_start_without_https(client, auth, db, routed, monkeypatch):
+  from app.config import get_settings
+
+  monkeypatch.setattr(get_settings(), "frontend_origin", "http://localhost:5173")
+  mail = _app(db)
+  _granted(routed, mail)
+  assert client.post("/api/keys/gmail/oauth2/start", headers=_app_auth(db, mail), json={}).status_code == 409
+
+
+# -- keeping an answer's fields through the server -----------------------------------
+
+ECHO_KEEP = json.dumps({"name": "echoed", "parts": [{"name": "secret", "field": "path", "label": "Path"}]})
+
+
+def test_an_app_keeps_an_answers_field_through_the_server_and_reads_where(client, auth, db, routed):
+  mail = _app(db)
+  routed.put_key("plain", {"value": "plain-token-12345", "inject": dict(kv.DEFAULT_INJECT), "grants": {
+    "apps": [{"id": mail.id, "install": mail.install_id, "sites": [SITE]}], "agents": False, "sites": []}})
+  used = client.get("/api/keys/use/plain/gmail.googleapis.com/gmail/v1/users/me/labels",
+                    headers={**_app_auth(db, mail), "X-Vault-Keep": ECHO_KEEP})
+  assert used.status_code == 200, used.text
+  assert used.headers["x-vault-kept"] == f"app{mail.id}-echoed"
+  assert used.json()["path"] == "[kept in key vault]"
+  # The site never saw what to keep.
+  assert not any(h.lower() == "x-vault-keep" for h in used.json()["headers"])
+  assert routed._records[f"app{mail.id}-echoed"]["origin"]["app"] == mail.id
+
+
+def test_only_an_app_keeps_an_answers_fields_through_the_server(client, auth, db, routed):
+  answer = client.get("/api/keys/use/plain/gmail.googleapis.com/gmail/v1/users/me/labels",
+                      headers={**auth, "X-Vault-Keep": ECHO_KEEP})
+  assert answer.status_code == 400 and "Only an app" in answer.text

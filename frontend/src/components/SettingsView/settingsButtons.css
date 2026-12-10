@@ -1,14 +1,16 @@
 /* Settings' buttons (.settings__btn), shared by every Settings page and by the
-   key request cards that show outside Settings, in a chat and over an app. */
+   key request cards that show outside Settings, in a chat and over an app.
+   Primary is the neutral button fill with a faint ink edge and a bold label;
+   the outline variant is transparent at regular weight. */
 .settings__btn {
   align-self: flex-start;
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
-  border: none;
+  background: var(--btn-fill, var(--surface-2));
+  color: var(--text);
+  border: 1px solid var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
   border-radius: 8px;
   padding: 10px 18px;
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   transition: background 0.15s;
 }
@@ -22,7 +24,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .settings__btn:hover:not(:disabled):not([aria-disabled="true"]) {
-    background: var(--accent-fill-hover, var(--accent-hover));
+    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
   }
 }
 
@@ -53,6 +55,7 @@
   background: transparent;
   color: var(--text);
   border: 1px solid var(--border);
+  font-weight: 500;
   text-decoration: none;
   margin-top: 0;
 }

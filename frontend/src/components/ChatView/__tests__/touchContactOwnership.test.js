@@ -86,13 +86,16 @@ test('terminal pin settlement treats contact as wait, never as stale', () => {
 // ---------------------------------------------------------------------------
 
 test('the quiet-edge settlement defers while a finger is on the glass', () => {
-  assert.match(
-    ownerSource,
-    /const settleReaderScroll = \(\) => \{[\s\S]*?if \(touchContactActive\(\)\) return[\s\S]*?if \(!gesture\.dirty\) return/,
-    'settleReaderScroll must check live touch contact before committing a '
-    + 'settled mode; a mid-contact settle hands layout the viewport under '
-    + 'the reader\'s finger',
-  )
+  const start = ownerSource.indexOf('const settleReaderScroll = ({ exiting = false } = {}) => {')
+  const end = ownerSource.indexOf('const releasePendingGesture =', start)
+  assert.ok(start >= 0 && end > start)
+  const settle = ownerSource.slice(start, end)
+  const contactGate = settle.indexOf('if (touchContactActive()) return')
+  const geometry = settle.indexOf('anchorModeFromScroll(scrollEl)')
+  assert.ok(contactGate >= 0 && geometry > contactGate,
+    'contact must block settlement before any geometry or mode commit')
+  assert.match(settle, /if \(!gesture\.dirty\) \{[\s\S]*?return/,
+    'an untouched finger must not manufacture a reading anchor')
 })
 
 test('the no-scroll dead-man re-arms instead of releasing through live contact', () => {
@@ -128,11 +131,13 @@ test('contact is tracked through touch events, with window and visibility wedge 
 })
 
 test('the last lift restarts the quiet edge so one contact episode settles once', () => {
-  assert.match(
-    ownerSource,
-    /const onTouchContactChange = \(event\) => \{[\s\S]*?if \(gesture\.dirty\) \{[\s\S]*?setTimeout\(settleReaderScroll, GESTURE_SETTLE_MS\)/,
-    'a dirty gesture must settle from the lift, not from a mid-contact timer',
-  )
+  const start = ownerSource.indexOf('const onTouchContactChange = (event) => {')
+  const end = ownerSource.indexOf('const onWindowTouchContactEnd =', start)
+  assert.ok(start >= 0 && end > start)
+  const lift = ownerSource.slice(start, end)
+  assert.match(lift,
+    /if \(count > 0 \|\| !wasActive\) return[\s\S]*?if \(gesture\.dirty\) \{\s*scheduleReaderSettle\(\)/,
+    'only the last lift may start the post-contact quiet edge')
 })
 
 test('every commit-authority check inside the controller carries touch contact', () => {

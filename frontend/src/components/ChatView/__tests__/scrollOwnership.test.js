@@ -81,9 +81,16 @@ test('gesture scroll frames defer anchor, spacer, and persistence work until set
   )
   assert.match(
     hotPath,
-    /clearTimeout\(readerSettleTimer\)[\s\S]*?setTimeout\(settleReaderScroll, GESTURE_SETTLE_MS\)/,
-    'every browser should have one guaranteed trailing-edge settlement path',
+    /scheduleReaderSettle\(\)/,
+    'every scroll event must renew the guaranteed quiet edge',
   )
+  const scheduleStart = ownerSource.indexOf('const scheduleReaderSettle = () => {')
+  const scheduleEnd = ownerSource.indexOf('const discardPendingReaderSettle =', scheduleStart)
+  const schedulePath = ownerSource.slice(scheduleStart, scheduleEnd)
+  assert.ok(scheduleStart >= 0 && scheduleEnd > scheduleStart)
+  assert.match(schedulePath,
+    /clearTimeout\(readerSettleTimerRef\.current\)[\s\S]*?setTimeout\(\(\) => \{[\s\S]*?settlePendingReaderGestureRef\.current\?\.\(\)[\s\S]*?GESTURE_SETTLE_MS\)/,
+    'one gesture-owned timer must settle through the current controller bridge')
   assert.doesNotMatch(hotPath, /hasNativeScrollEnd/,
     'feature detection must not trust browsers to deliver an advertised scrollend')
   assert.match(
@@ -98,7 +105,7 @@ test('gesture scroll frames defer anchor, spacer, and persistence work until set
   assert.match(hotPath, /movementDirection:\s*scrollEscapeDir/,
     'upward reader movement must retire any earlier tail-arrival latch')
 
-  const settleStart = ownerSource.indexOf('const settleReaderScroll = () => {')
+  const settleStart = ownerSource.indexOf('const settleReaderScroll = ({ exiting = false } = {}) => {')
   const settleEnd = ownerSource.indexOf(
     'const releasePendingGesture = (sequence) => {',
     settleStart,
