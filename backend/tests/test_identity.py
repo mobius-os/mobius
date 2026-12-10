@@ -1843,7 +1843,7 @@ def test_linked_profile_mutation_uses_the_authoritative_response_once(
         "user_id": "usr_123",
         "email": "owner@example.com",
         "display_name": "Owner",
-        "handle": "new_handle",
+        "handle": "new-handle",
         "avatar_url": None,
       },
       "deployments": [],
@@ -1852,18 +1852,78 @@ def test_linked_profile_mutation_uses_the_authoritative_response_once(
   account_service(handler)
   response = client.patch(
     "/api/identity/profile",
-    json={"handle": "NEW_HANDLE"},
+    json={"handle": "New-Handle"},
     headers=granted,
   )
 
   assert response.status_code == 200, response.text
   assert response.json()["account_mode"] == "linked"
-  assert response.json()["profile"]["handle"] == "new_handle"
+  assert response.json()["profile"]["handle"] == "new-handle"
   assert calls == [(
     "PATCH",
     "https://www.mobius.you/api/account/v1/identity/profile",
-    {"handle": "new_handle"},
+    {"handle": "new-handle"},
   )]
+
+
+@pytest.mark.parametrize("handle", ["my_handle", "-abc", "abc-", "ab"])
+def test_profile_change_refuses_a_handle_mobius_you_would_refuse(
+  client, auth, account_service, handle,
+):
+  granted = _link_account(client, auth)
+  calls = []
+  account_service(lambda method, url, **kwargs: calls.append(url) or (200, {}))
+
+  response = client.patch(
+    "/api/identity/profile", json={"handle": handle}, headers=granted,
+  )
+
+  assert response.status_code == 422
+  assert response.json() == {
+    "detail": "Use 3–30 letters or numbers, with hyphens only between them.",
+  }
+  assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ("typed", "sent"), [("@Co-Worker", "co-worker"), ("old_name", "old_name")],
+)
+async def test_existing_hyphen_and_legacy_underscore_handles_resolve(
+  db, monkeypatch, typed, sent,
+):
+  from app.routes import identity
+
+  owner = models.Owner(username="owner", hashed_password="test")
+  db.add(owner)
+  db.flush()
+  db.add(models.IdentityAccountLink(
+    owner_id=owner.id,
+    access_token_encrypted=identity._seal("linked-account-token-" + "x" * 32),
+    scopes_json=["identity:read"],
+  ))
+  db.commit()
+  urls = []
+
+  class Client:
+    async def __aenter__(self):
+      return self
+
+    async def __aexit__(self, *_args):
+      return None
+
+    async def get(self, url, *, headers):
+      urls.append(url)
+      return httpx.Response(
+        200,
+        json={"handle": sent, "hosts": ["someone.example"]},
+        request=httpx.Request("GET", url),
+      )
+
+  monkeypatch.setattr(identity.httpx, "AsyncClient", lambda **_kwargs: Client())
+
+  assert await identity.resolve_handle_hosts(db, owner.id, typed) == ["someone.example"]
+  assert urls[0].endswith("/api/account/v1/identity/handles/" + sent)
 
 
 def test_unlinking_drops_held_mobius_account_reads(client, auth, monkeypatch):

@@ -22,7 +22,12 @@ export class MobiusAccessError extends Error {
 // never performs those itself; it only links there.
 export const ACCOUNT_CONFIRM_CODE = 'confirm_on_account'
 
-const HANDLE = /^[a-z0-9_]{3,30}$/
+// Any handle mobius.you may hold: its current rule, plus underscores from
+// handles claimed before it switched to address-safe names.
+const HANDLE = /^[a-z0-9_-]{3,30}$/
+// What mobius.you accepts for a new handle: 3–30 letters or numbers, with
+// hyphens only between them.
+const NEW_HANDLE = /^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])$/
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const RAILWAY_INSTANCE_ID = /^mob_[A-Za-z0-9_-]{3,80}$/
 const ACCOUNT_MODES = ['signed_out', 'linked', 'managed']
@@ -37,6 +42,10 @@ const DELETE_CONFIRMATION_FALLBACK = (
 )
 
 export const HANDLE_PATTERN = HANDLE
+export const NEW_HANDLE_PATTERN = NEW_HANDLE
+export const NEW_HANDLE_HINT = 'Use 3–30 letters or numbers, with hyphens only between them.'
+// Keeps only characters a new handle can contain, as the owner types.
+export const cleanHandleInput = text => text.toLowerCase().replace(/[^a-z0-9-]/g, '')
 export const AVATAR_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 export const AVATAR_MAX_BYTES = 5 * 1024 * 1024
 

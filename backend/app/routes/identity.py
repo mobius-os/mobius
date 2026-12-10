@@ -64,7 +64,12 @@ _LINK_SCOPE = " ".join(sorted(_LINK_SCOPES))
 _LINK_TTL = timedelta(minutes=10)
 _AVATAR_MAX_BYTES = 5 * 1024 * 1024
 _AVATAR_TYPES = {"image/jpeg", "image/png", "image/webp"}
-_HANDLE_RE = re.compile(r"^[a-z0-9_]{3,30}$")
+# Any handle mobius.you may hold: its current rule, plus underscores from
+# handles claimed before it switched to address-safe names.
+_HANDLE_RE = re.compile(r"^[a-z0-9_-]{3,30}$")
+# What mobius.you accepts for a new handle: 3–30 letters or numbers, with
+# hyphens only between them.
+_NEW_HANDLE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])$")
 # Account-service client errors the owner can act on. Any other non-success
 # status is an integration failure and surfaces as a 502.
 _REMOTE_CLIENT_ERRORS = {
@@ -730,8 +735,10 @@ async def update_profile(
   db: Session = Depends(get_db),
 ):
   handle = body.handle.strip().lower()
-  if not re.fullmatch(r"[a-z0-9_]{3,30}", handle):
-    raise HTTPException(422, "Use 3–30 letters, numbers, or underscores.")
+  if not _NEW_HANDLE_RE.fullmatch(handle):
+    raise HTTPException(
+      422, "Use 3–30 letters or numbers, with hyphens only between them.",
+    )
   if get_settings().mobius_sso_enabled:
     remote = await _managed_remote("PATCH", "/profile", json={"handle": handle})
     return _with_member_since(_managed_payload(remote, owner), owner)

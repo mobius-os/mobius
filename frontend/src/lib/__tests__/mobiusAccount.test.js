@@ -3,8 +3,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   ACCOUNT_CONFIRM_CODE,
+  HANDLE_PATTERN,
+  NEW_HANDLE_PATTERN,
   MobiusAccessError,
   accountState,
+  cleanHandleInput,
   dashboardUrl,
   deploymentCanOpen,
   deploymentCanRecover,
@@ -49,6 +52,19 @@ test('a linked outage never shows stale profile data, and provider names are dro
   assert.equal('display_name' in parsed.profile, false)
   assert.throws(() => parseIdentity({ ...linked, account_unavailable: true }), /linked-account/)
   assert.equal(accountState(parseIdentity({ ...linked, account_unavailable: true, profile: null })), 'unavailable')
+})
+
+test('a hyphenated or older underscore handle is still the account\'s handle', () => {
+  const linked = { account_mode: 'linked', account_unavailable: false, instance_id: null, profile, deployments: [here], member_since: null }
+  assert.equal(parseIdentity({ ...linked, profile: { ...profile, handle: 'ada-lovelace' } }).profile.handle, 'ada-lovelace')
+  assert.equal(parseIdentity({ ...linked, profile: { ...profile, handle: 'ada_l' } }).profile.handle, 'ada_l')
+  assert.ok(HANDLE_PATTERN.test('old_name') && HANDLE_PATTERN.test('co-worker'))
+})
+
+test('a new handle follows mobius.you: letters or numbers, hyphens only between them', () => {
+  for (const ok of ['ada', 'ada-lovelace', 'a1-b2-c3']) assert.ok(NEW_HANDLE_PATTERN.test(ok), ok)
+  for (const bad of ['ab', 'ada_l', '-ada', 'ada-', 'a'.repeat(31)]) assert.ok(!NEW_HANDLE_PATTERN.test(bad), bad)
+  assert.equal(cleanHandleInput('Ada_Love-Lace!'), 'adalove-lace')
 })
 
 test('a managed outage keeps only the locally bound user and email', () => {
