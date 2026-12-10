@@ -8,6 +8,7 @@ unique handles, avatar storage, and the cross-deployment inventory.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -26,14 +27,17 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import models
+from app import key_vault, models
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
+  Principal,
   get_handle_directory_reader,
   get_identity_reader,
   get_owner_or_app_with_identity_manage,
   get_owner_or_app_with_railway_manage,
+  get_principal,
+  is_owner_input_principal,
   require_nondelegated_owner_or_app_control,
   reject_cross_site,
 )
@@ -458,6 +462,13 @@ async def _linked_remote(
   except ValueError:
     raise HTTPException(502, "The Möbius account service returned an invalid response.")
   return _identity_contract(payload)
+
+
+# One change to the vault's email reset at a time (turning it on or off, a
+# reset, a new lock, an unlink): each changes the vault's half and then the
+# account's, and two interleaved could leave the account holding a share that
+# does not open the vault's wrap, or remove a newer share than they made.
+vault_recovery_changes = asyncio.Lock()
 
 
 class VaultRecoveryUnavailable(Exception):
@@ -1712,22 +1723,51 @@ async def complete_link(
 )
 async def delete_link(
   owner: models.Owner = Depends(get_owner_or_app_with_identity_manage),
+  principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ):
   try:
-    return await _delete_link(owner, db)
+    async with vault_recovery_changes:
+      return await _delete_link(owner, db, owners_own=is_owner_input_principal(principal))
   finally:
     # Like enroll, the link may change at the broker even when a later step
     # fails, so held account reads are dropped unconditionally.
     mobius_account_changed()
 
 
-async def _delete_link(owner: models.Owner, db: Session):
+_UNLINK_ENDS_EMAIL_RESET = (
+  "Disconnecting your Möbius account turns off email reset of the vault password, "
+  "so only you can do it, from Settings › Account."
+)
+
+
+async def _vault_recovery_handed_over() -> bool:
+  """Whether the account holds the B that opens the vault's email reset
+  wrap; True when the vault can't say, so the share is never lost unseen."""
+  try:
+    lock = await key_vault.vault_call("GET", "/lock")
+  except (key_vault.VaultUnavailable, key_vault.VaultTimeout, key_vault.VaultRefused):
+    return True
+  return lock.get("recovery_handed_over") is True
+
+
+async def _delete_link(owner: models.Owner, db: Session, *, owners_own: bool):
   if get_settings().mobius_sso_enabled:
     raise HTTPException(409, "Managed Möbius accounts cannot be unlinked here.")
   link = _linked_row(db, owner.id)
   if link is None:
     return Response(status_code=204)
+  # Revoking the grant makes the account delete this origin's email reset
+  # share. With email reset on that discards a working way back into the
+  # vault, which the Keys page lets only the owner's own session (and the
+  # vault password) do: an app's account-management grant or an agent may
+  # not do it by unlinking. With nothing to discard, unlink is as before.
+  if (
+    not owners_own
+    and _VAULT_RECOVERY_SCOPE in (link.scopes_json or [])
+    and await _vault_recovery_handed_over()
+  ):
+    raise HTTPException(403, _UNLINK_ENDS_EMAIL_RESET)
   # Unlink is a local sharing-policy event. One local transaction ends every
   # account grant before the remote token is destroyed and before any slower
   # cleanup can fail; legacy link invitations remain untouched.

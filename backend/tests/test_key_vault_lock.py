@@ -155,8 +155,15 @@ def test_changing_the_password_keeps_locked_keys_openable(vault):
 
 def test_a_forgotten_password_is_replaced_only_once_no_key_is_locked(vault):
   vault.put_key("echo", {"locked": True})
+  with pytest.raises(kv.VaultError, match="some keys are locked"):
+    vault.set_lock_password({"password": "fresh start passphrase", "replace": True}, actor="owner")
   vault.revoke_key("echo")
-  assert vault.set_lock_password({"password": "fresh start passphrase"}, actor="owner")["password_set"]
+  # A new lock is chosen explicitly: a missing current password is not a choice.
+  with pytest.raises(kv.VaultError, match="choose to replace the lock") as unchosen:
+    vault.set_lock_password({"password": "fresh start passphrase"}, actor="owner")
+  assert unchosen.value.status == 400
+  assert vault.set_lock_password({"password": "fresh start passphrase", "replace": True},
+                                 actor="owner")["password_set"]
 
 
 def test_short_passwords_are_refused(tmp_path):
@@ -477,7 +484,7 @@ def test_changing_the_password_keeps_email_reset_and_a_new_lock_drops_it(vault):
   assert vault.lock_status()["recovery"] is True
   answer = vault.reset_password_with_share({"share": share, "password": "after a change, a reset"}, actor="owner")
   # No key is locked, so a new lock may replace this one: it has no email reset.
-  vault.set_lock_password({"password": "a whole new lock here"}, actor="owner")
+  vault.set_lock_password({"password": "a whole new lock here", "replace": True}, actor="owner")
   assert vault.lock_status()["recovery"] is False
   with pytest.raises(kv.VaultError, match="not turned on"):
     vault.reset_password_with_share({"share": answer["share"], "password": NEW_PASSWORD}, actor="owner")
@@ -498,3 +505,81 @@ def test_turning_email_reset_off_needs_the_password_or_the_share_it_handed_out(v
   assert vault.disable_recovery({"share": again}, actor="owner")["recovery"] is False
   assert vault.disable_recovery({"password": PASSWORD}, actor="owner")["recovery"] is False, "idempotent"
   vault.check_password(PASSWORD, actor="owner", purpose="opened Settings › Keys")
+
+
+def test_each_split_has_a_generation_the_server_confirms_once_the_account_holds_b(vault):
+  first = vault.enable_recovery(PASSWORD, actor="owner")
+  assert first["recovery"] is True and first["recovery_handed_over"] is False
+  assert isinstance(first["generation"], str) and len(first["generation"]) >= 16
+  second = vault.enable_recovery(PASSWORD, actor="owner")
+  assert second["generation"] != first["generation"]
+  # The first split's hand-over comes too late: the lock has split again.
+  with pytest.raises(kv.VaultError, match="changed meanwhile") as stale:
+    vault.hand_over_recovery(first["generation"], actor="owner")
+  assert stale.value.status == 409
+  for wrong in (None, "", 42, "x" * 22):
+    with pytest.raises(kv.VaultError, match="changed meanwhile"):
+      vault.hand_over_recovery(wrong, actor="owner")
+  assert vault.lock_status()["recovery_handed_over"] is False
+  assert vault.hand_over_recovery(second["generation"], actor="owner")["recovery_handed_over"] is True
+  # A password change keeps the split and what the account holds.
+  vault.set_lock_password({"password": NEW_PASSWORD, "current_password": PASSWORD}, actor="owner")
+  assert vault.lock_status()["recovery_handed_over"] is True
+  # A reset makes a new split, not handed over until the server says so.
+  reset = vault.reset_password_with_share({"share": second["share"], "password": PASSWORD}, actor="owner")
+  assert reset["generation"] not in (first["generation"], second["generation"])
+  assert reset["recovery_handed_over"] is False
+  vault.disable_recovery({"password": PASSWORD}, actor="owner")
+  with pytest.raises(kv.VaultError, match="changed meanwhile"):
+    vault.hand_over_recovery(reset["generation"], actor="owner")
+
+
+def _audit_fails(monkeypatch, vault):
+  real = vault._append
+
+  def append(path, *args, **kwargs):
+    if path == vault.audit_path:
+      raise OSError(28, "No space left on device")
+    return real(path, *args, **kwargs)
+  monkeypatch.setattr(vault, "_append", append)
+
+
+def test_a_reset_that_is_saved_answers_its_new_share_even_if_the_audit_line_fails(
+  tmp_path, monkeypatch, capsys, vault,
+):
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  _audit_fails(monkeypatch, vault)
+  answer = vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+  assert len(_b(answer["share"])) == 32 and answer["recovery"] is True
+  assert "saved, but could not audit 'vault password reset with an emailed code'" in capsys.readouterr().err
+  # Committed: the new password opens, and the answered share is the one that resets next.
+  kv.Vault(tmp_path / "vault").unlock_key("echo", NEW_PASSWORD, actor="owner")
+  vault.reset_password_with_share({"share": answer["share"], "password": "and once more after"}, actor="owner")
+  # Turning on, off and changing the password commit the same way.
+  assert len(_b(vault.enable_recovery("and once more after", actor="owner")["share"])) == 32
+  assert vault.disable_recovery({"password": "and once more after"}, actor="owner")["recovery"] is False
+  vault.set_lock_password({"password": NEW_PASSWORD, "current_password": "and once more after"}, actor="owner")
+  kv.Vault(tmp_path / "vault").unlock_key("echo", NEW_PASSWORD, actor="owner")
+
+
+def test_a_reset_the_vault_could_not_save_changes_nothing(monkeypatch, vault):
+  vault.put_key("echo", {"locked": True}, actor="owner")
+  share = vault.enable_recovery(PASSWORD, actor="owner")["share"]
+  before = vault.lock.path.read_bytes()
+
+  real = kv._atomic_write
+  full = [True]
+
+  def full_disk(path, data):
+    if full[0]:
+      raise OSError(28, "No space left on device")
+    return real(path, data)
+  monkeypatch.setattr(kv, "_atomic_write", full_disk)
+  with pytest.raises(OSError):
+    vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")
+  full[0] = False
+  assert vault.lock.path.read_bytes() == before
+  vault.unlock_key("echo", PASSWORD, actor="owner")
+  # The account's share still resets: nothing was spent but the code.
+  vault.reset_password_with_share({"share": share, "password": NEW_PASSWORD}, actor="owner")

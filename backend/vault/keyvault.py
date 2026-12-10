@@ -1829,6 +1829,12 @@ class KeyLock:
   new password and makes a fresh split, so a used B never opens the lock
   again. A lock without ``recovery`` (any lock made before it) works as
   before.
+
+  Each split has a random ``generation``. The server hands B to the account
+  and then confirms that generation (``hand_over``), so the lock knows
+  whether the account holds the B for its current wrap: a split the account
+  never confirmed (a failed upload, a crash between the two steps) is set up
+  here but not on.
   """
 
   def __init__(self, path: Path) -> None:
@@ -1849,6 +1855,11 @@ class KeyLock:
   @property
   def has_recovery(self) -> bool:
     return self._stored is not None and isinstance(self._stored.get("recovery"), dict)
+
+  @property
+  def recovery_handed_over(self) -> bool:
+    """Whether the account confirmed it holds the B of the current split."""
+    return self.has_recovery and self._stored["recovery"].get("handed_over") is True
 
   def seal(self, value: bytes, bound_to: bytes) -> dict:
     """``value`` sealed so only the password opens it."""
@@ -1980,8 +1991,9 @@ class KeyLock:
 
   @classmethod
   def _split(cls, private: LockKeys) -> tuple[dict, bytes]:
-    """A fresh recovery wrap of ``private`` and the share B that opens it
-    with the A it keeps. R itself is wiped (as far as Python allows)."""
+    """A fresh recovery wrap of ``private`` (a new generation, not handed
+    over yet) and the share B that opens it with the A it keeps. R itself is
+    wiped (as far as Python allows)."""
     recovery_key = bytearray(secrets.token_bytes(RECOVERY_SHARE_BYTES))
     kept = secrets.token_bytes(RECOVERY_SHARE_BYTES)
     try:
@@ -1991,7 +2003,12 @@ class KeyLock:
     finally:
       recovery_key[:] = bytes(len(recovery_key))
     return {"share": base64.b64encode(kept).decode(), "nonce": base64.b64encode(nonce).decode(),
-            "wrapped": base64.b64encode(wrapped).decode()}, share
+            "wrapped": base64.b64encode(wrapped).decode(), "generation": _b64url(secrets.token_bytes(16)),
+            "handed_over": False}, share
+
+  @property
+  def recovery_generation(self) -> str | None:
+    return self._stored["recovery"].get("generation") if self.has_recovery else None
 
   def _private_for_share(self, share: bytes) -> LockKeys:
     """The private halves the email reset's wrap holds, given B (with
@@ -2017,9 +2034,10 @@ class KeyLock:
       raise VaultError(403, "That reset share doesn't open this vault.")
     return private
 
-  def add_recovery(self, private: LockKeys) -> bytes:
+  def add_recovery(self, private: LockKeys) -> tuple[bytes, str]:
     """Turn email reset on (or make a fresh split): returns B, the share
-    that leaves the vault. Any earlier B stops working."""
+    that leaves the vault, and the split's generation. Any earlier B stops
+    working."""
     with self._deriving:
       if not self._same_lock(private):
         raise VaultError(409, "The vault password changed meanwhile. Try again.")
@@ -2027,7 +2045,17 @@ class KeyLock:
         raise VaultError(409, "Give the vault password once more first.")
       recovery, share = self._split(private)
       self._write({**self._stored, "recovery": recovery})
-      return share
+      return share, recovery["generation"]
+
+  def hand_over(self, generation) -> None:
+    """Record that the account now holds the B of split ``generation``;
+    refused unless that is still the lock's current split."""
+    with self._deriving:
+      current = self.recovery_generation
+      if not isinstance(generation, str) or current is None or not hmac.compare_digest(current, generation):
+        raise VaultError(409, "Email reset changed meanwhile. Try again.")
+      if not self.recovery_handed_over:
+        self._write({**self._stored, "recovery": {**self._stored["recovery"], "handed_over": True}})
 
   def drop_recovery(self, share: bytes | None = None) -> None:
     """Turn email reset off; given ``share``, only while that B still opens
@@ -2039,17 +2067,18 @@ class KeyLock:
         self._private_for_share(share)
       self._write({key: value for key, value in self._stored.items() if key != "recovery"})
 
-  def reset_with_share(self, share: bytes, password) -> tuple[LockKeys, bytes]:
+  def reset_with_share(self, share: bytes, password) -> tuple[LockKeys, bytes, str]:
     """Set a new password given B instead of the old password: the same
     private halves, rewrapped under ``password`` with the same Argon2id
-    parameters, and a fresh split. Returns the halves and the new B."""
+    parameters, and a fresh split. Returns the halves, the new B and its
+    generation."""
     self.check_new_password(password)
     with self._deriving:
       private = self._private_for_share(share)
       kdf = {**LOCK_KDF, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
       recovery, fresh = self._split(private)
       self._save(self._kek(password, kdf), kdf, private, recovery=recovery)
-      return private, fresh
+      return private, fresh, recovery["generation"]
 
 
 class Vault:
@@ -2771,22 +2800,39 @@ class Vault:
   # -- the vault password and locked keys ------------------------------------
 
   def lock_status(self) -> dict:
+    """``recovery``: the lock holds an email reset wrap (set up here);
+    ``recovery_handed_over``: the account confirmed it holds that wrap's B."""
     return {"password_set": self.lock.is_set, "unlock_minutes": UNLOCK_SECS // 60,
-            "min_password": MIN_LOCK_PASSWORD, "recovery": self.lock.has_recovery}
+            "min_password": MIN_LOCK_PASSWORD, "recovery": self.lock.has_recovery,
+            "recovery_handed_over": self.lock.recovery_handed_over}
+
+  def _audit_saved(self, actor: str, outcome: str, *, reason: str | None = None) -> None:
+    """Audit a lock change that is already written. As for ``_change``, a
+    line that fails to append is reported on stderr: the change did take
+    effect, and the caller hears so (with what it needs to carry on)."""
+    try:
+      self.log_event("(vault)", actor, outcome, reason=reason)
+    except OSError as exc:
+      print(f"key vault: saved, but could not audit {outcome!r} by {actor!r} ({type(exc).__name__})",
+            file=sys.stderr, flush=True)
 
   def set_lock_password(self, body: dict, *, actor: str) -> dict:
     """Set the vault password, or change it given the current one.
 
     Changing it keeps the same lock, so every locked key stays locked and
-    opens with the new password. Without the current password a password can
-    be replaced only while no key is locked (a forgotten password: delete the
-    locked keys, then set a new one), since a new lock opens no old seal.
+    opens with the new password, and email reset stays on. Without the
+    current password a password can be replaced only when asked for
+    explicitly (``replace``) and while no key is locked (a forgotten
+    password: delete the locked keys, then set a new one), since a new lock
+    opens no old seal; a new lock has no email reset.
     """
     password, current = body.get("password"), body.get("current_password")
     if self.lock.is_set and current is not None:
       self.lock.set_password(password, self._verified_lock(current, actor=actor))
       outcome = "vault password changed"
     else:
+      if self.lock.is_set and body.get("replace") is not True:
+        raise VaultError(400, "Give the current vault password, or choose to replace the lock.")
       # Held so no key is locked under the old lock while it is replaced.
       with self._lock:
         if self.lock.is_set and any(record.get("locked") for record in self._records.values()):
@@ -2794,7 +2840,7 @@ class Vault:
         replacing = self.lock.is_set
         self.lock.set_password(password, None)
       outcome = "vault password replaced" if replacing else "vault password set"
-    self.log_event("(vault)", actor, outcome)
+    self._audit_saved(actor, outcome)
     return self.lock_status()
 
   def check_password(self, password, *, actor: str, purpose: str) -> dict:
@@ -2816,9 +2862,15 @@ class Vault:
     is on already): answers B, the one share that leaves the vault, for the
     server to hand to the owner's mobius.you account."""
     private = self._checked_lock(password, actor=actor, purpose="turning email reset on")
-    share = self.lock.add_recovery(private)
-    self.log_event("(vault)", actor, "email reset turned on")
-    return {"share": _b64url(share), **self.lock_status()}
+    share, generation = self.lock.add_recovery(private)
+    self._audit_saved(actor, "email reset turned on")
+    return {"share": _b64url(share), "generation": generation, **self.lock_status()}
+
+  def hand_over_recovery(self, generation, *, actor: str) -> dict:
+    """The server handed split ``generation``'s B to the account: email
+    reset is on from now (409 when the lock has split again meanwhile)."""
+    self.lock.hand_over(generation)
+    return self.lock_status()
 
   def disable_recovery(self, body: dict, *, actor: str) -> dict:
     """Turn email reset off given the vault password, or given the share
@@ -2838,7 +2890,7 @@ class Vault:
       self._checked_lock(body.get("password"), actor=actor, purpose="turning email reset off")
       self.lock.drop_recovery()
     if was_on:
-      self.log_event("(vault)", actor, "email reset turned off", reason=reason)
+      self._audit_saved(actor, "email reset turned off", reason=reason)
     return self.lock_status()
 
   def reset_password_with_share(self, body: dict, *, actor: str) -> dict:
@@ -2848,14 +2900,21 @@ class Vault:
     whose successor is answered for the server to hand back."""
     share = _recovery_share(body.get("share"))
     try:
-      private, fresh = self.lock.reset_with_share(share, body.get("password"))
+      private, fresh, generation = self.lock.reset_with_share(share, body.get("password"))
     except VaultError as exc:
       if exc.status == 403:
         self.log_event("(vault)", actor, "denied", status=403, reason="email reset share doesn't match")
       raise
-    self.log_event("(vault)", actor, "vault password reset with an emailed code")
-    self._reseal_to_hybrid(private, actor=actor)
-    return {"share": _b64url(fresh), **self.lock_status()}
+    # The new password is written: from here on, the answer (with the share
+    # that replaces the used one) is what the caller must get.
+    self._audit_saved(actor, "vault password reset with an emailed code")
+    try:
+      self._reseal_to_hybrid(private, actor=actor)
+    except OSError as exc:
+      # Left for the next unlock, which reseals as well.
+      print(f"key vault: password reset, but could not reseal to the hybrid lock ({type(exc).__name__})",
+            file=sys.stderr, flush=True)
+    return {"share": _b64url(fresh), "generation": generation, **self.lock_status()}
 
   def _checked_lock(self, password, *, actor: str, purpose: str) -> LockKeys:
     """``_verified_lock``, auditing a wrong password for ``purpose``."""
@@ -4312,6 +4371,9 @@ class VaultHandler(BaseHTTPRequestHandler):
       self._send_json(200, vault.enable_recovery(body.get("password"), actor=self._manager()))
     elif method == "DELETE" and parts == ["lock", "recovery"]:
       self._send_json(200, vault.disable_recovery(self._json_body(), actor=self._manager()))
+    elif method == "POST" and parts == ["lock", "recovery", "handed-over"]:
+      body = self._json_body()
+      self._send_json(200, vault.hand_over_recovery(body.get("generation"), actor=self._manager()))
     elif method == "POST" and parts == ["lock", "recovery", "reset"]:
       self._send_json(200, vault.reset_password_with_share(self._json_body(), actor=self._manager()))
     elif method == "POST" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "unlock":

@@ -848,18 +848,32 @@ is protected from that too, as long as it is locked.
   split and writes `lock.json` atomically; the new B replaces the used one
   at the account. A used B never opens the lock again. If that last hand-over
   fails, the password is still reset and email reset is off (the vault
-  drops its wrap) until turned on again. A changed password keeps email
-  reset; a new lock (below) has none. Only the owner's own session turns it
-  on or off, asks for a code, or resets: agents and apps are refused, and
-  no code, password or share is logged. Neither half opens anything alone:
+  drops its wrap) until turned on again. Each split has a random
+  generation: once the account has taken B, the server confirms that
+  generation to the vault, so email reset is on only while the account holds
+  the B of the vault's current wrap (a split never confirmed, say after a
+  crash between the two steps, is set up but off), and the server makes one
+  such change at a time, so overlapping ones can't cross the halves or
+  remove a newer share. A password reset already written answers its new B
+  even if its audit line fails (reported like any change saved but not
+  audited). A changed password keeps email reset; a new lock (below) has
+  none, and the account's share goes too. Turning it off drops the vault's
+  wrap first, so it works while the account is out of reach; the account's
+  share, which opens nothing then, is removed once it answers. Only the
+  owner's own session turns it on or off, asks for a code, or resets: agents
+  and apps are refused, and no code, password or share is logged. Unlinking
+  the account deletes its share, so while email reset is on only the
+  owner's own session may unlink (Settings › Account warns that turning it on
+  again takes the vault password); an app's account-management grant may
+  not. Neither half opens anything alone:
   A with the vault's files, B with the account's database (where it is
   encrypted at rest). Someone holding both this server (its files and its
   account credential) and the owner's email inbox could reset the
   password: the trade the owner accepts by turning it on.
 
   Without email reset, a new password can be set without the current one
-  only while no key is locked: delete the locked keys, set a new password,
-  add them again.
+  only while no key is locked, as an explicit new lock: delete the locked
+  keys, replace the lock, add them again.
 
 What it does not cover: while a key is unlocked its value is in the vault's
 memory, which root can read, and server code changed to capture the password
