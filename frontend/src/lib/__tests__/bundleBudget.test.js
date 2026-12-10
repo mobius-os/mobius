@@ -18,6 +18,6 @@ test('the first-paint closure follows minified static imports but not dynamic on
   assert.equal(withShell.has('assets/MarkdownComposer-f6.js'), false)
 })
 
-test('the composer editor and KaTeX are kept out of the first paint', () => {
-  for (const name of ['codemirror', 'MarkdownComposer', 'katex']) assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
+test('optional editor, math, and model picker stay out of first paint', () => {
+  for (const name of ['codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel']) assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
 })

@@ -34,7 +34,7 @@
  * the defensive next-frame blur for Android's occasional focus restoration.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Code,
@@ -45,7 +45,6 @@ import {
 import ChatAgentNetwork from './ChatAgentNetwork.jsx'
 import BrainUsageIcon from './BrainUsageIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
-import ChatSettingsPanel from './ChatSettingsPanel.jsx'
 import { providerSetupHandlers } from './ModelPickerRow.jsx'
 import ArtifactPickerSection from './ArtifactPickerSection.jsx'
 import {
@@ -72,6 +71,10 @@ import {
 import { formatUsageMenuText } from './chatUsageFormat.js'
 import { useChatChanges } from './useChatChanges.js'
 import './ChatWork.css'
+
+// The picker is not part of the chat's first paint; opening the Brain menu
+// is the first point at which its model catalogue and controls are needed.
+const ChatSettingsPanel = lazy(() => import('./ChatSettingsPanel.jsx'))
 
 export default function ComposerPopover({
   chatInfo,
@@ -479,27 +482,31 @@ export default function ComposerPopover({
           )}
           {chatReady && chatInfo && chatId && (
             <div className="composer-popover__section composer-popover__section--picker">
-              <ChatSettingsPanel
-                chatId={chatId}
-                chat={chatInfo}
-                provider={chatInfo.provider}
-                effective={resolvedChatSettings(chatInfo)}
-                hasAssistantTurns={hasAssistantTurns}
-                autoResumeEnabled={autoResumeEnabled}
-                autoResumeSaving={autoResumeSaving}
-                autoResumeError={autoResumeError}
-                onAutoResumeChange={onAutoResumeChange}
-                onChange={onChangeChatInfo}
-                {...providerSetupHandlers({
-                  embedded,
-                  onOpenProviderSettings,
-                  onOpenApp: onOpenAppArtifact,
-                  close: () => setOpen(false),
-                })}
-                providerSwitchState={providerSwitchState}
-                settingsSaveTailRef={settingsSaveTailRef}
-                providerUsage={providerUsage}
-              />
+              <Suspense fallback={
+                <div className="composer-popover__row" role="status">Loading chat settings…</div>
+              }>
+                <ChatSettingsPanel
+                  chatId={chatId}
+                  chat={chatInfo}
+                  provider={chatInfo.provider}
+                  effective={resolvedChatSettings(chatInfo)}
+                  hasAssistantTurns={hasAssistantTurns}
+                  autoResumeEnabled={autoResumeEnabled}
+                  autoResumeSaving={autoResumeSaving}
+                  autoResumeError={autoResumeError}
+                  onAutoResumeChange={onAutoResumeChange}
+                  onChange={onChangeChatInfo}
+                  {...providerSetupHandlers({
+                    embedded,
+                    onOpenProviderSettings,
+                    onOpenApp: onOpenAppArtifact,
+                    close: () => setOpen(false),
+                  })}
+                  providerSwitchState={providerSwitchState}
+                  settingsSaveTailRef={settingsSaveTailRef}
+                  providerUsage={providerUsage}
+                />
+              </Suspense>
             </div>
           )}
           {!embedded && onOpenChanges && (
