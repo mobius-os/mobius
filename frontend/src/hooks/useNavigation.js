@@ -1635,7 +1635,7 @@ export default function useNavigation({
       // the duplicate history position rather than a real shell route.
       if (destination?.kind === 'dismissible') {
         const entry = historyDismissalsRef.current.get(navEntryId(destination))
-        // File navigation opts into reconstruction while its owner is mounted;
+        // A surface may opt into reconstruction while its owner is mounted;
         // transient dialogs keep the deliberately one-way dismissal contract.
         if (entry?.onRestore) {
           restoreRoute(destination.route)
