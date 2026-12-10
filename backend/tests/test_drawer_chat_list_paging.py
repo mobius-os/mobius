@@ -105,12 +105,52 @@ def test_unseen_failures_on_hidden_chats_stay_out_of_the_first_read(client, auth
     ))
   db.commit()
 
-  # Helper chats collect unseen failures the owner never opens, so the
-  # unscoped read keeps only chats the drawer can show.
-  assert chat_failure_activity.unseen_versions(db) == {shown: 1}
+  # Helper chats collect unseen failures the owner never opens, so only the
+  # normally shown ones are added to the first read; the value itself is
+  # reported for every chat.
+  assert chat_failure_activity.drawer_unseen_chat_ids(db) == {shown}
+  assert chat_failure_activity.unseen_versions(db) == {hidden: 1, shown: 1}
   assert chat_failure_activity.unseen_versions(db, [hidden]) == {hidden: 1}
   first, _ = _page(client, auth, limit=5)
   assert first == [shown]
+  roster = client.get("/api/chats", headers=auth, params={"include_app_chats": "true"})
+  assert {row["id"]: row.get("unseen_failure_version") for row in roster.json()} == {
+    hidden: 1, shown: 1,
+  }
+
+
+def test_a_hidden_waiting_chat_keeps_its_failure_badge_on_every_read(client, auth, db):
+  asking = _chat(
+    db, minutes=0, pending_question_id="q-hidden",
+    agent_settings_json={"drawer_hidden": True},
+  )
+  db.add(models.ChatFailureActivity(
+    chat_id=asking, run_id="failed-run", failed_at=datetime.now(UTC),
+    activity_version=3, unseen=True,
+  ))
+  db.commit()
+
+  first = client.get("/api/chats", headers=auth, params={"limit": 5}).json()
+  by_id = client.get("/api/chats", headers=auth, params={"ids": [asking]}).json()
+
+  assert [row["id"] for row in first] == [asking]
+  assert first[0]["unseen_failure_version"] == by_id[0]["unseen_failure_version"] == 3
+
+
+def test_a_quiet_candidate_outside_page_one_waits_for_its_own_page(client, auth, db):
+  # A stopped Goal with no deferred hold is a loose attention candidate; once
+  # its handoff reads "none" it is an ordinary Recents row, not an extra.
+  stopped = _chat(db, minutes=0)
+  db.add(models.ChatGoal(
+    id=str(uuid.uuid4()), chat_id=stopped, objective="Ship it", status="stopped",
+  ))
+  recent = [_chat(db, minutes=10 + minute) for minute in range(3)][::-1]
+  db.commit()
+
+  first, cursor = _page(client, auth, limit=2)
+  assert first == recent[:2]
+  rest, cursor = _page(client, auth, limit=5, cursor=cursor)
+  assert rest == [recent[2], stopped] and cursor is None
 
 
 def test_archived_chats_page_separately_by_archive_time(client, auth, db):
@@ -204,3 +244,29 @@ def test_drawer_page_reads_only_the_covering_index(client, auth, db):
     assert any("COVERING INDEX ix_chats_drawer_v2" in row[-1] for row in plan), (
       statement, plan,
     )
+
+
+def test_every_runner_handle_writer_holds_the_lock_the_drawer_reads_under():
+  # The drawer reads alive chat ids from a worker thread under the admission
+  # lock, so turn-end and delete cleanup must write under it too.
+  import threading
+
+  from app.runner_registry import RunnerRegistry
+
+  class RecordingLock:
+    def __init__(self):
+      self.inner = threading.Lock()
+      self.entered = 0
+
+    def __enter__(self):
+      self.entered += 1
+      return self.inner.__enter__()
+
+    def __exit__(self, *exc):
+      return self.inner.__exit__(*exc)
+
+  registry = RunnerRegistry()
+  for cleanup in (registry.forget, registry.mark_deleted):
+    lock = registry._admission_lock = RecordingLock()
+    cleanup("chat-1")
+    assert lock.entered == 1, cleanup.__name__

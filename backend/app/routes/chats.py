@@ -1137,18 +1137,26 @@ class _DrawerAttention:
   helper_chat_ids: set[str]
   park_chat_ids: set[str]
   unseen_failures: dict[str, int]
+  # The normally shown chats among them: the ones worth adding to the read
+  # (every chat when reading all, else none: known rows add nothing).
+  listed_unseen_failures: set[str]
   goal_chat_ids: set[str]
 
   @classmethod
-  def read(cls, db: Session, chat_ids: list[str] | None) -> "_DrawerAttention":
+  def read(
+    cls, db: Session, chat_ids: list[str] | None, *,
+    request_chat_ids: set[str], secure_input_chats: frozenset[str],
+  ) -> "_DrawerAttention":
+    """``request_chat_ids`` and ``secure_input_chats`` come from the caller,
+    which already read them (any superset of ``chat_ids``' answer works)."""
     parked = db.query(models.ChatRun.chat_id).filter(
       models.ChatRun.status.in_(("parked", "resume_pending")),
     )
     if chat_ids is not None:
       parked = parked.filter(models.ChatRun.chat_id.in_(chat_ids))
     return cls(
-      secure_input_chats=secure_inputs.pending_chat_ids(),
-      request_chat_ids=waiting_chat_ids(db, chat_ids),
+      secure_input_chats=secure_input_chats,
+      request_chat_ids=request_chat_ids,
       durable_running=running_chat_ids(db, chat_ids),
       live_running=_global_stop_targets(),
       wait_chat_ids=outstanding_wait_chat_ids(db),
@@ -1157,6 +1165,9 @@ class _DrawerAttention:
       helper_chat_ids=background_helper_chat_ids(db, chat_ids),
       park_chat_ids={str(row[0]) for row in parked.distinct().all()},
       unseen_failures=chat_failure_activity.unseen_versions(db, chat_ids),
+      listed_unseen_failures=(
+        chat_failure_activity.drawer_unseen_chat_ids(db) if chat_ids is None else set()
+      ),
       goal_chat_ids=goal_handoff_candidate_chat_ids(db),
     )
 
@@ -1168,7 +1179,7 @@ class _DrawerAttention:
     return (
       self.secure_input_chats | self.request_chat_ids | self.durable_running
       | self.live_running | self.wait_chat_ids | self.helper_chat_ids
-      | self.park_chat_ids | set(self.unseen_failures) | self.goal_chat_ids
+      | self.park_chat_ids | self.listed_unseen_failures | self.goal_chat_ids
     )
 
 
@@ -1314,15 +1325,22 @@ def list_chats(
     record_memory_checkpoint_once("shell_chat_list_first_request")
   next_cursor = None
   scope = ids
+  page_ids: set[str] = set()
+  # Read the open requests and pending secure inputs once: the global sets
+  # answer any scoped membership check too.
+  shows_requests = waiting_chat_ids(db, None if drawer_page else ids)
+  secure_input_chats = secure_inputs.pending_chat_ids()
   if drawer_page:
     scope, next_cursor = _drawer_page(
       db, archived=archived,
       cursor=None if cursor is None else _parse_drawer_cursor(cursor), limit=limit,
-      shows_requests=waiting_chat_ids(db, None),
-      secure_input_chats=secure_inputs.pending_chat_ids(),
+      shows_requests=shows_requests,
+      secure_input_chats=secure_input_chats,
     )
+    page_ids = set(scope)
   attention = _DrawerAttention.read(
     db, None if first_drawer_read or scope is None else scope,
+    request_chat_ids=shows_requests, secure_input_chats=secure_input_chats,
   )
   if first_drawer_read:
     scope = [*scope, *_always_listed_chat_ids(db, attention)]
@@ -1396,8 +1414,6 @@ def list_chats(
     )
     .all()
   )
-  shows_requests = attention.request_chat_ids
-  secure_input_chats = attention.secure_input_chats
   if not include_app_chats:
     # Drawer history is the owner's browse list. Most app-attributed chats are
     # embedded app panels and stay hidden; an app can opt a spawned, first-class
@@ -1449,12 +1465,21 @@ def list_chats(
       park=park,
       goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),
     )
+    unseen_failure = attention.unseen_failures.get(chat.id)
+    if (
+      first_drawer_read and chat.id not in page_ids and chat.pinned_at is None
+      and handoff["kind"] == "none" and unseen_failure is None
+    ):
+      # Read as a possible attention row from a loose candidate set (a stopped
+      # Goal without a hold, a park with no handoff), but quiet: it belongs at
+      # its own place in Recents, which a later page lists.
+      continue
     result.append(_owner_chat_summary(
       chat,
       durable_running=chat.id in attention.durable_running,
       handoff=handoff,
       transient_owner_input_kind=owner_kind,
-      unseen_failure_version=attention.unseen_failures.get(chat.id),
+      unseen_failure_version=unseen_failure,
       project_ref=(
         {
           "id": chat.project_ref_id,

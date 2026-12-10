@@ -1354,9 +1354,9 @@ export default function Drawer({
                       dragActiveRef={dragActiveRef}
                       drawerRowGesturesRef={drawerRowGesturesRef}
                     />
-                  )) : chatsStatus === 'loading' || appsStatus === 'loading' || listPaging?.exhausted !== true ? (
-                    <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
-                  ) : chatsStatus === 'error' || appsStatus === 'error' ? (
+                  )) : chatsStatus === 'error' || appsStatus === 'error' ? (
+                    // A failed read wins over paging: a cold start that never
+                    // loads page one offers Retry, not "Loading…" forever.
                     <div className="drawer__list-status" role="alert">
                       <span>{showingArchived ? 'Archived chats' : 'Recents'} unavailable.</span>
                       <button
@@ -1369,6 +1369,8 @@ export default function Drawer({
                         Retry
                       </button>
                     </div>
+                  ) : chatsStatus === 'loading' || appsStatus === 'loading' || listPaging?.exhausted !== true ? (
+                    <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
                   ) : (
                     <EmptyMessage className="drawer__empty" fill="static">
                       <EmptyMessage.Description>

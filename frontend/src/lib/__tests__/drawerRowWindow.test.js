@@ -139,3 +139,12 @@ test('the paged chat list asks for more before the rendered window reaches its e
   assert.equal(drawerRowWindowNearsEnd({ start: 150, end: total - DRAWER_LOAD_AHEAD_ROWS }, total), true)
   assert.equal(drawerRowWindowNearsEnd({ start: 0, end: 0 }, 0), true, 'an empty list asks too')
 })
+
+test('an empty drawer list checks a failed read before paging or loading', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const drawer = await readFile(new URL('../../components/Drawer/Drawer.jsx', import.meta.url), 'utf8')
+  const error = drawer.indexOf("chatsStatus === 'error' || appsStatus === 'error' ?")
+  const loading = drawer.indexOf("listPaging?.exhausted !== true ?")
+  assert.ok(error > 0 && loading > 0)
+  assert.ok(error < loading, 'a cold start offline must reach "unavailable" and Retry')
+})
