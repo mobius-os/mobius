@@ -45,7 +45,7 @@ test('an unknown section falls back to General', () => {
   assert.match(render(card({ section: 'missing' })), /<h2>General<\/h2>/)
 })
 
-test('People lists everyone with access, with a role picker for members and invitations as editors', () => {
+test('People lists everyone with access: the owner, and members with no role to pick', () => {
   const markup = render(card({ section: 'people' }), [[['projects', 'collaboration', PROJECT.id], {
     role: 'owner',
     members: [
@@ -56,7 +56,8 @@ test('People lists everyone with access, with a role picker for members and invi
   }]])
   assert.match(markup, /aria-label="Their Möbius @handle"/)
   assert.match(markup, /Owner<em>You<\/em>[^]*share-people__role">Owner</)
-  assert.match(markup, /Sam<\/strong><small>Joined [^<]+<\/small>[^]*aria-label="Role for Sam"[^]*<option value="viewer" selected="">Viewer<\/option>/)
+  assert.match(markup, /Sam<\/strong><small>Joined [^<]+<\/small>[^]*share-people__role">Member</)
+  assert.doesNotMatch(markup, /Role for Sam|<select/)
   assert.match(markup, /Invite link<\/strong><small>Not joined yet[^]*Pending/)
   assert.match(markup, /Other ways to share[^]*Create an invite link[^]*Send a copy[^]*Work together with GitHub/)
 })
