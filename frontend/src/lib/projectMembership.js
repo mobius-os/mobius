@@ -1,7 +1,8 @@
 // What a member may do in a project someone else owns. The project's owner
 // decides every request (routes/projects `_project_for`); these only keep the
 // screen from offering what the member's role will be refused.
-import { api, projectDocumentUrl } from '../api/client.js'
+import { api } from '../api/client.js'
+import { keepProjectVersion, projectDocumentUrl, writeProjectFile } from '../api/projectFiles.js'
 
 const ROLE_LEVEL = { viewer: 0, editor: 1, maintainer: 2, owner: 3 }
 
@@ -38,9 +39,9 @@ export function memberFileSource(projectId, role) {
     releaseWork: () => api.projects.releaseWork(projectId),
     ...(canEdit ? {
       writeFile: (nextPath, content, expectedRevision, options) => (
-        api.projects.writeFile(projectId, nextPath, content, expectedRevision, options)
+        writeProjectFile(projectId, nextPath, content, expectedRevision, options)
       ),
-      keepVersion: (revision, text) => api.projects.keepVersion(projectId, revision, text),
+      keepVersion: (revision, text) => keepProjectVersion(projectId, revision, text),
       documentUrl: projectDocumentUrl(projectId),
       writeBytes: (nextPath, bytes, expectedRevision) => (
         api.projects.writeBytes(projectId, nextPath, bytes, expectedRevision)

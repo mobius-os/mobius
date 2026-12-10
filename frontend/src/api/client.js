@@ -532,30 +532,10 @@ export function remoteProjectPath(path) {
   return invite ? `/remote-projects/${encodeURIComponent(invite)}${match[2]}` : path
 }
 
-// The co-editing session of one project file (lib/liveDocument.js), or null
-// for a project on another Möbius: the forwarding route relays only its change
-// stream, so such a project's files are saved rather than co-edited.
-export function projectDocumentUrl(projectId, location = globalThis.location, base = BASE) {
-  if (remoteProjectInvite(projectId)) return null
-  const scheme = location?.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${scheme}//${location?.host}${base}/api/projects/${encodeURIComponent(projectId)}/document`
-}
-
-// The bearer a co-editing connection opens with (lib/liveDocument.js). A
-// shared browser's short-lived one is renewed first when it is about to
-// expire, as for any request; the server re-checks it while connected.
-export async function projectDocumentToken() {
-  if (sharedBrowserEnabled && (!sharedBrowserToken || Date.now() >= sharedBrowserExpiresAt - 30_000)) {
-    await renewSharedBrowserSession()
-  }
-  return getToken()
-}
-
-// After a co-editing connection's bearer was refused: a shared browser
-// renews it now (it rejects once the shared access really ended).
-export async function renewProjectDocumentToken() {
-  if (sharedBrowserEnabled) await renewSharedBrowserSession()
-  return getToken()
+// A shared browser's bearer is missing or about to expire, so the next use
+// renews it first (api/projectFiles.js; apiFetch checks the same inline).
+export function sharedBrowserRenewalDue() {
+  return sharedBrowserEnabled && (!sharedBrowserToken || Date.now() >= sharedBrowserExpiresAt - 30_000)
 }
 
 export async function apiFetch(requestPath, options = {}) {
@@ -1636,27 +1616,6 @@ export const api = {
     releaseWork: (projectId, chatId = null) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/work-claim${chatId ? `?chat_id=${encodeURIComponent(chatId)}` : ''}`,
       { method: 'DELETE' },
-    ),
-    // `openedRevision`: the revision the typing started from, before the
-    // editor took in anyone else's edits (the server checks the combination).
-    writeFile: (projectId, path, content, expectedRevision, { openedRevision } = {}) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({
-          content,
-          ...(expectedRevision !== undefined
-            ? { expected_revision: expectedRevision }
-            : {}),
-          ...(openedRevision ? { opened_revision: openedRevision } : {}),
-        }),
-      },
-    ),
-    // Hands the server a version it may not hold (a save was refused as
-    // `opened_revision_unavailable`): the text an editor's typing started from.
-    keepVersion: (projectId, revision, text) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(revision)}`,
-      { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: text },
     ),
     writeBytes: (projectId, path, bytes, expectedRevision = undefined) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/file-bytes?path=${encodeURIComponent(path)}`,

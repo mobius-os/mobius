@@ -12,14 +12,12 @@ import {
   buildEventArtifactId,
   buildEventProjectId,
   buildProjectFileArtifact,
-  dropBuildLogsOfBuilding,
   isArtifactBuildEvent,
   isBuilding,
   normalizeArtifacts,
-  pinnedPreviewRevision,
   queueArtifactBuildsAfterSourceChange,
-  settleBuildLog,
 } from '../projectArtifacts.js'
+import { dropBuildLogsOfBuilding, pinnedPreviewRevision, settleBuildLog } from '../projectArtifactViews.js'
 
 test('normalizeArtifacts reads a bare array or an envelope, and drops malformed rows', () => {
   assert.deepEqual(normalizeArtifacts([{ id: 'a' }, { id: 'b' }]).map(r => r.id), ['a', 'b'])

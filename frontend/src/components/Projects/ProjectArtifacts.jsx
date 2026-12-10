@@ -8,11 +8,10 @@ import { projectQueries } from '../../hooks/queries.js'
 import {
   artifactStatusPill,
   artifactTypeName,
-  dropBuildLogsOfBuilding,
   isBuilding,
   normalizeArtifacts,
-  settleBuildLog,
 } from '../../lib/projectArtifacts.js'
+import { dropBuildLogsOfBuilding, settleBuildLog } from '../../lib/projectArtifactViews.js'
 import AppIcon from '../AppIcon.jsx'
 import ApplyAppSourceButton from './ApplyAppSourceButton.jsx'
 import ResultThumbnail from './ResultThumbnail.jsx'

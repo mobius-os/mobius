@@ -5,7 +5,6 @@ import { api, BASE, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
 import {
   artifactEntryPath,
-  pinnedPreviewRevision,
   artifactPreviewKind,
   artifactStatus,
   artifactStatusPill,
@@ -13,6 +12,7 @@ import {
   isBuilding,
   normalizeArtifacts,
 } from '../../lib/projectArtifacts.js'
+import { pinnedPreviewRevision } from '../../lib/projectArtifactViews.js'
 import ProjectPdfPreview from './ProjectPdfPreview.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'

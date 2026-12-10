@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import { ChangeSet, EditorState, Text } from '@codemirror/state'
 import { exactLines } from '../lineBreaks.js'
 import { openLiveDocument, STALL_HANDOFF_MS, STALL_RECONNECT_MS } from '../liveDocument.js'
-import { projectDocumentUrl, remoteProjectId } from '../../api/client.js'
+import { remoteProjectId } from '../../api/client.js'
+import { projectDocumentUrl } from '../../api/projectFiles.js'
 
 // A stand-in for the server's session (text_sessions.py): it orders pushes,
 // answers each, and sends accepted changes to every editor. Frames travel

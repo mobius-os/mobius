@@ -119,3 +119,14 @@ export async function textRevision(text) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
 }
+
+// The editor's change hook (ProjectFinder `onSourceChanged`) for an app's
+// source that publishes on change. Typing saves itself on every pause, so it
+// never publishes by itself: half-written code would go live as its own
+// revision. It waits for Build & update app, which AppSourceWorkspace offers
+// while the source has saved changes the running app lacks; a finished
+// action (an upload, a move, a new file) still publishes, and with it any
+// typing saved before.
+export function publishAppSourceChanges(publish) {
+  return async (_path, { typing = false } = {}) => { if (!typing) await publish() }
+}

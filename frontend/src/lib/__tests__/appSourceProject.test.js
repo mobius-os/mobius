@@ -5,8 +5,8 @@ import {
   projectImportSource,
   linkedProjectAppId,
   parseAppSourceProjectId,
-  publishAppSourceChanges,
 } from '../appSourceProject.js'
+import { publishAppSourceChanges } from '../projectTextSave.js'
 
 test('app source workspaces have collision-free shell identities', () => {
   assert.equal(appSourceProjectId(63), 'app-source:63')

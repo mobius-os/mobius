@@ -17,7 +17,10 @@ import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import ProjectFileTree, { CODE_EXTS, entryIcon, extensionOf } from './ProjectFileTree.jsx'
-import { api, jsonOrThrow, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken } from '../../api/client.js'
+import { api, jsonOrThrow } from '../../api/client.js'
+import {
+  keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, writeProjectFile,
+} from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
 import { peerColor } from '../../lib/peerColor.js'
@@ -153,9 +156,9 @@ export default function ProjectFinder({
     claimWork: payload => api.projects.claimWork(projectId, payload),
     releaseWork: () => api.projects.releaseWork(projectId),
     writeFile: (nextPath, content, expectedRevision, options) => (
-      api.projects.writeFile(projectId, nextPath, content, expectedRevision, options)
+      writeProjectFile(projectId, nextPath, content, expectedRevision, options)
     ),
-    keepVersion: (revision, text) => api.projects.keepVersion(projectId, revision, text),
+    keepVersion: (revision, text) => keepProjectVersion(projectId, revision, text),
     // Co-editing of a shared project's text files (lib/liveDocument.js).
     documentUrl: projectDocumentUrl(projectId),
     writeBytes: (nextPath, bytes, expectedRevision) => (

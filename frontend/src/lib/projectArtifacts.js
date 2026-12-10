@@ -200,28 +200,6 @@ export function artifactPreviewRevision(artifact) {
   return String(artifact.updated_at || 'built-output')
 }
 
-// The output revision a preview keeps showing: the newest successful build,
-// else the one it already shows. A build in progress or a failed build has no
-// revision of its own, and switching to '' would remount the preview and
-// rerun a website's scripts mid-build, so the last good output stays mounted.
-export function pinnedPreviewRevision(shownRevision, artifact) {
-  return artifactPreviewRevision(artifact) || shownRevision || ''
-}
-
-// An open build log belongs to the build that wrote it. When its result
-// builds again the log is dropped, so a rebuild never sits beside the previous
-// build's failure. Returns `logs` itself when nothing changes.
-export function dropBuildLogsOfBuilding(logs, buildingIds) {
-  const kept = Object.entries(logs).filter(([id]) => !buildingIds.has(id))
-  return kept.length === Object.keys(logs).length ? logs : Object.fromEntries(kept)
-}
-
-// A build-log read settles only the panel still waiting for it: one closed,
-// or dropped by a new build, while the read was in flight stays closed.
-export function settleBuildLog(logs, artifactId, entry) {
-  return logs[artifactId]?.loading ? { ...logs, [artifactId]: entry } : logs
-}
-
 // A build-status system event addressed at THIS project. The backend event
 // shape is coordinated via the build spec's event section; this reads it
 // leniently (any of the plausible id field names) so a small naming difference
