@@ -510,3 +510,15 @@ test('a co-editing editor follows the session to exact lines and keeps them', ()
     resolve()
   }))
 })
+
+// The editor builds openLiveDocument's options itself, so a connection option
+// the page supplies (ProjectFinder's `live`) must be forwarded by name, or it
+// silently falls back to a default: renewToken once fell back to `token`.
+test('the code editor forwards every connection option the page gives it', async () => {
+  const { readFileSync } = await import('node:fs')
+  const editor = readFileSync(new URL('../../components/Projects/CodeEditor.jsx', import.meta.url), 'utf8')
+  const call = editor.slice(editor.indexOf('openLiveDocument({'), editor.indexOf('host: editorRef.current.liveHost'))
+  for (const option of ['url', 'token', 'renewToken', 'path']) {
+    assert.match(call, new RegExp(`\\b${option}: options\\.${option},`), option)
+  }
+})
