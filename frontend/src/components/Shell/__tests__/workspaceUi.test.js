@@ -1192,7 +1192,10 @@ test('a selected Recent is a full-contrast title on the composer pigment with a 
   // hovered neighbour keep a gap while the whole row stays the tap target.
   const row = drawerCss.match(/\n\.drawer__item \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(row, /color: var\(--drawer-row\);/, 'unselected titles sit one step below the selected title')
-  assert.match(drawerCss, /--drawer-row: var\(--shell-secondary-ink\);/)
+  assert.match(drawerCss, /\n\.drawer,\n\.project-nav \{[^}]*--drawer-heading: [^}]*--drawer-row: var\(--shell-secondary-ink\);/,
+    'the project sidebar reuses drawer rows and labels outside .drawer, so it carries the same text levels')
+  assert.match(drawerCss, /\n  \.drawer,\n  \.project-nav \{\n    --drawer-heading: /,
+    'the desktop heading level reaches the project sidebar too')
   assert.match(drawerCss, /\.drawer__row--project-owned:hover \.drawer__item \{[^}]*color: var\(--text\);/,
     'a hovered project-owned row brightens its title like any hovered row')
   assert.match(row, /border: 0 solid transparent;\s*border-block-width: 2px;\s*background-clip: padding-box;/)

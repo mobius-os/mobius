@@ -79,14 +79,19 @@
 
 /* ── Panel ─────────────────────────────────────────── */
 
+/* Three text levels: primary actions and the current destination at full
+   contrast, list titles one step quieter, section headings quieter still.
+   Selection and unread state change this ink, never the weight. The project
+   sidebar reuses the drawer's rows and labels, so it carries the same levels. */
+.drawer,
+.project-nav {
+  --drawer-heading: color-mix(in srgb, var(--text) 74%, var(--bg));
+  --drawer-row: var(--shell-secondary-ink);
+}
+
 .drawer {
   /* A selected row is painted with the composer's frosted pigment. */
   --drawer-selected: var(--composer-fill);
-  /* Three text levels: primary actions and the current destination at full
-     contrast, list titles one step quieter, section headings quieter still.
-     Selection and unread state change this ink, never the weight. */
-  --drawer-heading: color-mix(in srgb, var(--text) 74%, var(--bg));
-  --drawer-row: var(--shell-secondary-ink);
   z-index: 95;
   background: var(--bg);
   border-right: 1px solid var(--border-light);
@@ -940,7 +945,8 @@
    the same readable 15px scale at every width; section labels retain their own
    desktop treatment below. */
 @media (min-width: 1024px) {
-  .drawer {
+  .drawer,
+  .project-nav {
     --drawer-heading: light-dark(color-mix(in srgb, var(--text) 74%, var(--bg)), color-mix(in srgb, white 50%, var(--bg)));
   }
   .drawer__item--new,
