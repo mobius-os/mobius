@@ -125,7 +125,7 @@ test('dark desktop text uses native smoothing while phone and light keep graysca
   assert.equal(await smoothing(), 'antialiased')
 })
 
-test('desktop drawer selection adds ink without moving glyphs or rows', { skip }, async () => {
+test('drawer selection adds ink without moving glyphs or rows', { skip }, async () => {
   const drawer = () => page.evaluate(() => [...document.querySelectorAll('.drawer__item')].map(item => {
     const text = item.querySelector('.drawer__item-text')
     const style = getComputedStyle(text)
@@ -144,9 +144,10 @@ test('desktop drawer selection adds ink without moving glyphs or rows', { skip }
   assert.equal(active.textWidth, plain.textWidth)
   assert.equal(active.rowHeight, plain.rowHeight)
 
-  // Phone selection keeps its heavier weight.
+  // Phone selection changes ink and fill, not weight, so the title keeps its width.
   await open({ width: 390 })
-  const [, phoneActive] = await drawer()
-  assert.equal(phoneActive.weight, '600')
+  const [phonePlain, phoneActive] = await drawer()
+  assert.equal(phoneActive.weight, '400')
   assert.equal(phoneActive.stroke, '0px')
+  assert.equal(phoneActive.textWidth, phonePlain.textWidth)
 })

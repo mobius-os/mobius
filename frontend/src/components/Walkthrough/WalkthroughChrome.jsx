@@ -30,6 +30,6 @@ export function MobiusMenu() {
       <span className="icon-strip__title wt-menu__apps-title"><AppsNavIcon width={16} height={16} />Apps</span>
       <span className="wt-menu__apps-row"><i /><i /><i /><i /></span>
     </div>
-    <div className="wt-menu__foot drawer__item"><span className="drawer__item-icon"><SettingsNavIcon /></span><span className="drawer__item-text">Settings</span></div>
+    <div className="wt-menu__foot drawer__item drawer__item--settings"><span className="drawer__item-icon"><SettingsNavIcon /></span><span className="drawer__item-text">Settings</span></div>
   </nav>
 }
