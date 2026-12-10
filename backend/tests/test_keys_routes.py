@@ -351,6 +351,27 @@ def test_an_app_cannot_borrow_another_apps_grant(client, auth, db, vault):
   assert client.get(path, headers=_app_auth(db, weather)).status_code == 200
 
 
+def test_an_app_gives_up_a_key_only_it_uses_and_the_key_is_deleted(client, auth, db, vault, pushes):
+  weather = _app(db, "weather")
+  app_auth = _app_auth(db, weather)
+  client.post("/api/keys/requests", headers=app_auth, json=ASK)
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  client.post(f"/api/keys/requests/{request['id']}/approve", headers=auth,
+              json={"value": DUMMY, "ticket": request["ticket"], "sites": request["sites"]})
+
+  # Neither the owner, an agent nor another app gives it up for the app.
+  assert client.post("/api/keys/weather_api/give-up", headers=auth).status_code == 403
+  assert client.post("/api/keys/weather_api/give-up", headers=_agent_auth(db)).status_code == 403
+  other = _app_auth(db, _app(db, "other"))
+  assert client.post("/api/keys/weather_api/give-up", headers=other).status_code == 404
+
+  answer = client.post("/api/keys/weather_api/give-up", headers=app_auth)
+  assert answer.status_code == 200 and answer.json() == {"name": "weather_api", "deleted": True}
+  assert "weather_api" not in {k["name"] for k in client.get("/api/keys", headers=auth).json()["keys"]}
+  assert client.post("/api/keys/weather_api/give-up", headers=app_auth).status_code == 404
+  assert pushes == []
+
+
 def test_an_app_asks_for_exact_sites_only(client, auth, db, vault, pushes):
   app_auth = _app_auth(db, _app(db, "tenant"))
   wildcard = {**ASK, "sites": [{**SITE, "host": "*.supabase.co"}]}

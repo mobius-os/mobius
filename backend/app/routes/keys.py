@@ -420,6 +420,34 @@ async def sign_out(
   return answer
 
 
+@router.post("/{name}/give-up", dependencies=[Depends(reject_cross_site)])
+async def give_up_key(
+  name: str, principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+) -> dict:
+  """An app stops using a key, for instance because the account it belongs
+  to was deleted. Its grant goes; the key goes too when nobody else may use
+  it (no other app, not your agents, no site of yours), or, for a key the
+  app saved for itself, unless another app shares it. Answers
+  ``{name, deleted}``."""
+  if principal.browser is not None:
+    raise HTTPException(403, _SHARED_BROWSER_REFUSAL)
+  refuse_app_agent(principal, "give up keys; its app does")
+  if principal.app_id is None:
+    raise HTTPException(403, "Only apps give up keys they use; you delete keys in Settings › Keys.")
+  app = db.query(models.App).filter(
+    models.App.id == principal.app_id, models.App.deleted_at.is_(None),
+  ).first()
+  if app is None:
+    raise HTTPException(404, "App not found.")
+  try:
+    async with key_vault.for_live_app(app.id, authorized_app_nonce(principal, app)):
+      answer = await _relay("POST", f"/keys/{quote(name, safe='')}/give-up", caller=_caller(principal))
+  except key_vault.AppGone:
+    raise HTTPException(404, "App not found.") from None
+  activity.log_event("key_given_up", app_id=app.id, key=answer["name"], deleted=answer["deleted"])
+  return answer
+
+
 # -- signing in where Möbius receives the provider's redirect ----------------
 #
 # An app's frame has no address of its own for a provider to send the browser

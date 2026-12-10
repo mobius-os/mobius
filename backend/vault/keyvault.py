@@ -2548,6 +2548,40 @@ class Vault:
       self._audit_change(name, f"app:{app_id}:{install}", "revoked" if deleted else "released")
     return {"name": name, "deleted": deleted}
 
+  def give_up(self, name: str, app_id: int, install: str) -> dict:
+    """Let an app stop using key ``name``, in one locked step, for instance
+    because the account the key belongs to is gone.
+
+    A key the app created for itself is released as ``release_owned`` does:
+    deleted unless the owner shared it with other apps. Any other key loses
+    this app's grant and is deleted only when nobody else may use it: no
+    other app, not the owner's agents and no site the owner allowed it on.
+    Otherwise it stays, with the owner's settings, for those. Answers
+    ``{name, deleted}``; 404 when the app holds no grant on the key.
+    """
+    validate_name(name)
+    caller = f"app:{app_id}:{install}"
+    with self._change():
+      record = self._records.get(name)
+      if record is None or app_grant(record["grants"], app_id, install) is None:
+        raise VaultError(404, "This app doesn't use that key.")
+      origin = record.get("origin") or {}
+      if origin.get("app") == app_id and origin.get("install") == install:
+        deleted = self._release_locked(name, app_id)
+      else:
+        others = without_app(record["grants"], app_id)
+        deleted = not others and not record["grants"].get("agents") and not record["grants"].get("sites")
+        if deleted:
+          del self._records[name]
+          self._stats.pop(name, None)
+          self._unlocked.pop(name, None)
+        else:
+          record["grants"]["apps"] = others
+          self._drop_orphaned_origin(record)
+          self._touch(record)
+      self._audit_change(name, caller, "revoked" if deleted else "released")
+    return {"name": name, "deleted": deleted}
+
   @staticmethod
   def _touch(record: dict) -> None:
     record["updated_at"] = _now()
@@ -4236,6 +4270,11 @@ class VaultHandler(BaseHTTPRequestHandler):
       self._send_json(200, self._sign_in(parts[1], self._json_body()))
     elif method == "POST" and len(parts) == 4 and parts[:1] + parts[2:] == ["keys", "oauth2", "disconnect"]:
       self._send_json(200, self._sign_out(parts[1]))
+    elif method == "POST" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "give-up":
+      caller = parse_caller(self.headers.get("X-Vault-Caller"))
+      if caller[0] != "app":
+        raise VaultError(403, "Only an app gives up a key it uses; you delete keys in Settings › Keys.")
+      self._send_json(200, vault.give_up(parts[1], *app_caller(caller[1])))
     elif method == "GET" and parts == ["lock"]:
       self._send_json(200, vault.lock_status())
     elif method == "POST" and parts == ["lock", "check"]:

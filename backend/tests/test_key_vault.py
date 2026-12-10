@@ -901,6 +901,44 @@ def test_releasing_an_unshared_owned_key_deletes_it_and_never_touches_borrowed_k
   assert "echo" in {k["name"] for k in vault.list_keys()}
 
 
+def test_an_app_gives_up_a_key_and_it_is_deleted_only_when_nobody_else_may_use_it(vault):
+  # Only WEATHER may use "token": no other app, not the agents, no site of the owner's.
+  vault.put_key("token", {"value": DUMMY, "inject": HEADER_SLOT,
+                          "grants": {"apps": _apps(WEATHER), "agents": False, "sites": []}})
+  assert vault.give_up("token", WEATHER, install(WEATHER)) == {"name": "token", "deleted": True}
+  assert "token" not in {k["name"] for k in vault.list_keys()}
+
+  # "echo" is also the agents' and on the owner's own site: only WEATHER's grant goes.
+  assert vault.give_up("echo", WEATHER, install(WEATHER)) == {"name": "echo", "deleted": False}
+  [echo] = [k for k in vault.list_keys() if k["name"] == "echo"]
+  assert _ids(echo["grants"]) == [] and echo["grants"]["agents"] is True
+  assert vault.reveal("echo", ("owner", "")) == DUMMY
+
+  # Another app still uses it: kept for that app.
+  vault.put_key("shared", {"value": DUMMY, "inject": HEADER_SLOT,
+                           "grants": {"apps": _apps(WEATHER, 11), "agents": False, "sites": []}})
+  assert vault.give_up("shared", WEATHER, install(WEATHER))["deleted"] is False
+  [shared] = [k for k in vault.list_keys() if k["name"] == "shared"]
+  assert _ids(shared["grants"]) == [11]
+
+
+def test_giving_up_needs_the_apps_own_grant_in_its_own_installation(vault):
+  with pytest.raises(kv.VaultError, match="doesn't use that key"):
+    vault.give_up("echo", 8, install(8))
+  with pytest.raises(kv.VaultError, match="doesn't use that key"):
+    vault.give_up("echo", WEATHER, "f" * 32)  # a reused id's other installation
+  with pytest.raises(kv.VaultError, match="doesn't use that key"):
+    vault.give_up("missing", WEATHER, install(WEATHER))
+  assert _ids(next(k for k in vault.list_keys() if k["name"] == "echo")["grants"]) == [WEATHER]
+
+
+def test_giving_up_a_key_the_app_saved_for_itself_releases_it_as_its_own(vault):
+  # The app's own keys start shared with the agents; that alone doesn't keep them.
+  saved = vault.save_owned(9, install(9), "api.key", DUMMY)
+  assert vault.give_up(saved["name"], 9, install(9)) == {"name": saved["name"], "deleted": True}
+  assert saved["name"] not in {k["name"] for k in vault.list_keys()}
+
+
 def test_erasing_an_apps_data_erases_only_its_own_keys(vault):
   alone = vault.save_owned(WEATHER, install(WEATHER), "token", DUMMY)["name"]
   shared = vault.save_owned(WEATHER, install(WEATHER), "shared", DUMMY)["name"]
