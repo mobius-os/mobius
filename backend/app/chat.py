@@ -3430,7 +3430,10 @@ async def stop_chat(
 
 
 def _global_stop_targets() -> set[str]:
-  """Every chat with live work, for the global Stop sweep."""
+  """Every chat with live work in this process, for the global Stop sweep.
+
+  Also the drawer's in-process running read, which runs in a worker thread:
+  both sources are copied before iteration."""
   from app.broadcast import _broadcasts
   # Snapshot `_broadcasts` via `list()` first — iterating the live
   # mapping can raise RuntimeError if a concurrent task creates a

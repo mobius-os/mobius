@@ -63,6 +63,7 @@ import {
   drawerRowSpacerHeights,
   drawerRowWindow,
   drawerRowWindowForIndex,
+  drawerRowWindowNearsEnd,
   initialDrawerRowWindow,
   sameDrawerRowWindow,
 } from './drawerRowWindow.js'
@@ -121,6 +122,11 @@ export default function Drawer({
   onProjectsOpen,
   chats,
   chatsStatus = 'success',
+  // The chat list is paged (hooks/chatListQuery.js): each list tab's
+  // `{ depth, exhausted, loading, error }` (undefined before the first list
+  // read: nothing is exhausted yet), and the loader for its next page.
+  chatPaging,
+  onLoadMoreChats,
   onRetryChats,
   activeChatId,
   onChat,
@@ -270,6 +276,16 @@ export default function Drawer({
     [listItems, listWindow],
   )
   const listSpacers = drawerRowSpacerHeights(listWindow, listItems.length)
+  const listPaging = chatPaging?.[listTab]
+  const listNearsEnd = drawerRowWindowNearsEnd(listWindow, listItems.length)
+  // Ask for the shown list's next page as its end comes into view, and again
+  // whenever its paging changes, so loading continues while a page adds
+  // nothing visible (project and empty chats are not rows here). The loader
+  // skips a segment that is loading, exhausted or recently failed; a failure
+  // clears after a pause or a list revalidation, and the next ask retries.
+  useEffect(() => {
+    if (open && listNearsEnd) onLoadMoreChats?.(listTab)
+  }, [listNearsEnd, listPaging, listTab, onLoadMoreChats, open])
 
   // Keep one viewport-sized DOM window no matter how far the owner scrolls.
   // Top/bottom spacers preserve the exact numeric scroll position, so unlike
@@ -1338,9 +1354,9 @@ export default function Drawer({
                       dragActiveRef={dragActiveRef}
                       drawerRowGesturesRef={drawerRowGesturesRef}
                     />
-                  )) : chatsStatus === 'loading' || appsStatus === 'loading' ? (
-                    <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
-                  ) : chatsStatus === 'error' || appsStatus === 'error' ? (
+                  )) : chatsStatus === 'error' || appsStatus === 'error' ? (
+                    // A failed read wins over paging: a cold start that never
+                    // loads page one offers Retry, not "Loading…" forever.
                     <div className="drawer__list-status" role="alert">
                       <span>{showingArchived ? 'Archived chats' : 'Recents'} unavailable.</span>
                       <button
@@ -1353,6 +1369,8 @@ export default function Drawer({
                         Retry
                       </button>
                     </div>
+                  ) : chatsStatus === 'loading' || appsStatus === 'loading' || listPaging?.exhausted !== true ? (
+                    <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
                   ) : (
                     <EmptyMessage className="drawer__empty" fill="static">
                       <EmptyMessage.Description>

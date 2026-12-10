@@ -1038,7 +1038,10 @@ export const api = {
     },
   },
   chats: {
-    list: (options = {}) => apiFetch('/chats', options),
+    // One bounded drawer page; `query` continues it (lib/chatListPages.js).
+    // The first read stays the bare `/chats` the service worker keeps for
+    // offline launches.
+    list: (options = {}, query = '') => apiFetch(query ? `/chats?${query}` : '/chats', options),
     // The drawer rows for just these chats: same projection as `list`.
     rows: (ids, options = {}) => apiFetch(
       `/chats?${ids.map(id => `ids=${encodeURIComponent(id)}`).join('&')}`,
@@ -1856,11 +1859,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mode }),
     }),
-  },
-  storage: {
-    shared: {
-      getThemeMode: () => apiFetch('/storage/shared/theme-mode'),
-    },
   },
   notify: {
     send: (payload) => apiFetch('/notify', {

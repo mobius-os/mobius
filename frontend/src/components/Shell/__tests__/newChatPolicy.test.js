@@ -34,7 +34,7 @@ const chatViewSource = readFileSync(
   new URL('../../ChatView/ChatView.jsx', import.meta.url),
   'utf8',
 )
-const queriesSource = readFileSync(new URL('../../../hooks/queries.js', import.meta.url), 'utf8')
+const chatListSource = readFileSync(new URL('../../../lib/chatListPages.js', import.meta.url), 'utf8')
 const clientSource = readFileSync(new URL('../../../api/client.js', import.meta.url), 'utf8')
 
 const empty = (id, extra = {}) => ({
@@ -770,11 +770,12 @@ test('new-chat creation cancels stale list reads through a real AbortSignal', ()
   assert.ok(cancelAt >= 0 && cancelAt < createAt,
     'the stale drawer read must be cancelled before the create request')
   assert.match(
-    queriesSource,
-    /async function fetchChats\(\{ signal, timeoutMs, cache \} = \{\}\)/,
+    chatListSource,
+    /async function readFirstPagesOnce\(\{ client, signal, timeoutMs, cache \} = \{\}, landed\)/,
   )
-  assert.match(queriesSource, /api\.chats\.list\(\{ signal, timeoutMs, cache \}\)/)
-  assert.match(clientSource, /list: \(options = \{\}\) => apiFetch\('\/chats', options\)/)
+  assert.match(chatListSource, /const options = \{ signal, timeoutMs, cache \}/)
+  assert.match(chatListSource, /api\.chats\.list\(options, query\.toString\(\)\)/)
+  assert.match(clientSource, /list: \(options = \{\}, query = ''\) => apiFetch\(query \? `\/chats\?\$\{query\}` : '\/chats', options\)/)
 })
 
 test('the drawer transport aborts before creation can continue', async () => {
@@ -796,7 +797,9 @@ test('the drawer transport aborts before creation can continue', async () => {
   try {
     const controller = new AbortController()
     const list = chatQueries.list.fetch({ signal: controller.signal })
-    await Promise.resolve()
+    // The list's reads load with the first one, so the request starts a few
+    // turns later; abort it once it is on the wire.
+    while (!sequence.length) await new Promise(resolve => setTimeout(resolve, 0))
     controller.abort()
     await assert.rejects(list, /chats fetch failed: 499/)
     sequence.push('create-allowed')

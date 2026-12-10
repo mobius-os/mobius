@@ -202,6 +202,9 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
   const pointerPositionRef = useRef(null)
   const appsQuery = appQueries.list.useQuery()
   const chatsQuery = chatQueries.list.useQuery()
+  // Recent destinations resolve against the loaded drawer rows, which are
+  // paged; read any older recent chat's row by id.
+  chatQueries.list.useRowsPresent(recentSelectionRefs, chatsQuery.data)
   const projectsQuery = projectQueries.list.useQuery()
 
   useDialogFocus({

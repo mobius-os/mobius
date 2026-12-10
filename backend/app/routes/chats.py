@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -60,6 +61,7 @@ from app.chat_waits import (
 from app.config import get_settings
 from app.chat import (
   _finish_run,
+  _global_stop_targets,
   bump_run_generation,
   is_chat_running,
   is_chat_busy,
@@ -90,7 +92,12 @@ from app.settled import run_settled
 from app.delegations import (
   background_helper_chat_ids, delegation_statuses, serialize_background_helpers,
 )
-from app.goal_plans import presented_goal, presented_deferred_goals, presented_dependency_goals
+from app.goal_plans import (
+  goal_handoff_candidate_chat_ids,
+  presented_deferred_goals,
+  presented_dependency_goals,
+  presented_goal,
+)
 from app.helper_transcripts import read_helper_conversation
 from app.memory_observability import record_memory_checkpoint_once
 from app.owner_input import OwnerInputKind
@@ -1108,27 +1115,235 @@ def _chat_detail_response(
   return response
 
 
+@dataclass(frozen=True)
+class _DrawerAttention:
+  """The drawer state facts, each read from its own small table in one pass.
+
+  A chat that is running, waits on its owner, has a non-"none" handoff or an
+  unseen failure must be visible wherever it sits in Recents, so the first
+  drawer read takes these facts for every chat (the tables hold only the few
+  live rows) instead of per listed chat; ``chat_ids`` names the chats they
+  surface. A read of known rows scopes the costlier facts to those rows.
+  """
+
+  secure_input_chats: frozenset[str]
+  # Open requests the owner has been shown (owner_input_requests).
+  request_chat_ids: set[str]
+  durable_running: set[str]
+  # In-process runs are re-checked per row (``running``); this snapshot only
+  # finds them.
+  live_running: set[str]
+  wait_chat_ids: set[str]
+  helper_chat_ids: set[str]
+  park_chat_ids: set[str]
+  unseen_failures: dict[str, int]
+  # The normally shown chats among them: the ones worth adding to the read
+  # (every chat when reading all, else none: known rows add nothing).
+  listed_unseen_failures: set[str]
+  goal_chat_ids: set[str]
+
+  @classmethod
+  def read(
+    cls, db: Session, chat_ids: list[str] | None, *,
+    request_chat_ids: set[str], secure_input_chats: frozenset[str],
+  ) -> "_DrawerAttention":
+    """``request_chat_ids`` and ``secure_input_chats`` come from the caller,
+    which already read them (any superset of ``chat_ids``' answer works)."""
+    parked = db.query(models.ChatRun.chat_id).filter(
+      models.ChatRun.status.in_(("parked", "resume_pending")),
+    )
+    if chat_ids is not None:
+      parked = parked.filter(models.ChatRun.chat_id.in_(chat_ids))
+    return cls(
+      secure_input_chats=secure_input_chats,
+      request_chat_ids=request_chat_ids,
+      durable_running=running_chat_ids(db, chat_ids),
+      live_running=_global_stop_targets(),
+      wait_chat_ids=outstanding_wait_chat_ids(db),
+      # Helper wake eligibility is the costliest fact (per-helper checks), so
+      # it is the one most worth scoping when the rows are already known.
+      helper_chat_ids=background_helper_chat_ids(db, chat_ids),
+      park_chat_ids={str(row[0]) for row in parked.distinct().all()},
+      unseen_failures=chat_failure_activity.unseen_versions(db, chat_ids),
+      listed_unseen_failures=(
+        chat_failure_activity.drawer_unseen_chat_ids(db) if chat_ids is None else set()
+      ),
+      goal_chat_ids=goal_handoff_candidate_chat_ids(db),
+    )
+
+  def running(self, chat_id: str) -> bool:
+    return chat_id in self.durable_running or is_chat_running(chat_id)
+
+  def chat_ids(self) -> set[str]:
+    """Chats any of these facts could surface (a superset; rows settle it)."""
+    return (
+      self.secure_input_chats | self.request_chat_ids | self.durable_running
+      | self.live_running | self.wait_chat_ids | self.helper_chat_ids
+      | self.park_chat_ids | self.listed_unseen_failures | self.goal_chat_ids
+    )
+
+
+# The drawer's bounded read (see list_chats). A page is small enough to build
+# cheaply and large enough to fill a tall sidebar before the owner scrolls.
+DRAWER_PAGE_SIZE = 60
+_MAX_DRAWER_PAGE_SIZE = 200
+# The position after a page's last row, or absent when nothing follows. Its
+# value is ``<sort stamp>|<chat id>``: the stamp is the row's stored sort time
+# (``activity_at`` falling back to ``updated_at`` in Recents, ``archived_at``
+# in Archived), which the shell compares to its rows to know which part of
+# the list a response covered. The response body stays a plain row list.
+CHAT_LIST_NEXT_CURSOR_HEADER = "X-Chat-List-Next-Cursor"
+
+
+def _drawer_segment_order(archived: bool):
+  """A drawer segment's membership and its stored sort stamp as text.
+
+  Keyset paging compares the same text the ORDER BY sorts, so a legacy stamp
+  stored without fractional seconds still pages exactly once. Pinned chats are
+  not Recents rows: every first read returns all of them.
+  """
+  if archived:
+    return models.Chat.archived_at.is_not(None), cast(models.Chat.archived_at, Text)
+  return (
+    models.Chat.archived_at.is_(None) & models.Chat.pinned_at.is_(None),
+    cast(func.coalesce(models.Chat.activity_at, models.Chat.updated_at), Text),
+  )
+
+
+def _parse_drawer_cursor(raw: str) -> tuple[str, str]:
+  stamp, separator, chat_id = raw.partition("|")
+  try:
+    datetime.fromisoformat(stamp)
+  except ValueError:
+    stamp = ""
+  if not separator or not stamp or not chat_id:
+    raise HTTPException(status_code=422, detail="Malformed chat list cursor.")
+  return stamp, chat_id
+
+
+def _drawer_page(
+  db: Session,
+  *,
+  archived: bool,
+  cursor: tuple[str, str] | None,
+  limit: int,
+  shows_requests: set[str],
+  secure_input_chats: frozenset[str],
+) -> tuple[list[str], str | None]:
+  """One page of listed drawer rows after ``cursor``, and the cursor after it.
+
+  Reads only the ``ix_chats_drawer_v2`` covering index, in batches, keeping the
+  rows the drawer lists (``listed_in_owner_drawer``). Hidden app and helper
+  chats are most rows, so a page reads past them. A hidden chat that could be
+  waiting on its owner keeps its place in the page (``list_chats`` settles it
+  once running is known), so a later page never drops a surfaced row.
+  """
+  scope, sort_at = _drawer_segment_order(archived)
+  base = db.query(
+    models.Chat.id,
+    sort_at.label("sort_at"),
+    models.Chat.created_by_app_id,
+    models.Chat.agent_settings_json,
+    models.Chat.pending_question_id,
+  ).filter(
+    models.Chat.deleted_at.is_(None),
+    ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
+    scope,
+  ).order_by(
+    sort_at.desc(), models.Chat.id.desc(),
+  )
+  batch = max(2 * limit, 100)
+  listed = []
+  after = cursor
+  while len(listed) <= limit:
+    query = base
+    if after is not None:
+      query = query.filter(
+        (sort_at < after[0]) | ((sort_at == after[0]) & (models.Chat.id < after[1])),
+      )
+    rows = query.limit(batch).all()
+    listed.extend(row for row in rows if listed_in_owner_drawer(
+      row, waiting_on_owner=_owner_waiting_kind(
+        row, shows_requests, secure_input_chats, running=False,
+      ) is not None,
+    ))
+    if len(rows) < batch:
+      break
+    after = (rows[-1].sort_at, rows[-1].id)
+  page = listed[:limit]
+  next_cursor = (
+    f"{page[-1].sort_at}|{page[-1].id}" if len(listed) > limit else None
+  )
+  return [row.id for row in page], next_cursor
+
+
+def _always_listed_chat_ids(db: Session, attention: _DrawerAttention) -> set[str]:
+  """Chats the drawer shows wherever they sit: pins and anything needing note."""
+  marked = db.query(models.Chat.id).filter(
+    models.Chat.deleted_at.is_(None),
+    models.Chat.pinned_at.is_not(None) | models.Chat.pending_question_id.is_not(None),
+  ).all()
+  return {row[0] for row in marked} | attention.chat_ids()
+
+
 @router.get("")
 def list_chats(
   include_app_chats: bool = False,
   ids: list[str] | None = Query(default=None),
+  limit: int = Query(default=DRAWER_PAGE_SIZE, ge=1, le=_MAX_DRAWER_PAGE_SIZE),
+  cursor: str | None = Query(default=None, max_length=512),
+  archived: bool = False,
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
-  """Returns all active chats ordered by most recently updated.
+  """The owner's drawer rows, a page at a time, in drawer order.
+
+  Without ``cursor`` the answer is the first ``limit`` Recents rows (unpinned,
+  unarchived, newest owner activity first) plus every chat the drawer shows
+  wherever it sits: all pinned chats and every chat that is running, waits on
+  its owner, has a non-"none" handoff or an unseen failure (archived or not).
+  ``cursor`` (the ``X-Chat-List-Next-Cursor`` of the previous page) continues
+  Recents with just its next page. ``archived`` pages the Archived section the
+  same way, most recently archived first, without the always-shown chats.
 
   ``ids`` narrows the same projection to those chats so a run or wait event
-  can refresh its rows without re-reading the whole list. An id missing from
-  the answer is deleted or no longer visible; the caller drops that row.
+  can refresh its rows without re-reading the list. An id missing from the
+  answer is deleted or no longer visible; the caller drops that row.
+
+  ``include_app_chats`` returns the complete roster including hidden app and
+  helper chats, unpaged: owner apps (Workflows) reconcile against all of it.
   """
   if ids is not None and len(ids) > _MAX_CHAT_SUMMARY_IDS:
     raise HTTPException(
       status_code=422,
       detail=f"At most {_MAX_CHAT_SUMMARY_IDS} chat ids per request.",
     )
-  if ids is None:
-    # Startup memory evidence describes the complete drawer read, not a row refresh.
+  drawer_page = ids is None and not include_app_chats
+  first_drawer_read = drawer_page and cursor is None and not archived
+  if first_drawer_read:
+    # Startup memory evidence describes the drawer's first read, not a row refresh.
     record_memory_checkpoint_once("shell_chat_list_first_request")
+  next_cursor = None
+  scope = ids
+  page_ids: set[str] = set()
+  # Read the open requests and pending secure inputs once: the global sets
+  # answer any scoped membership check too.
+  shows_requests = waiting_chat_ids(db, None if drawer_page else ids)
+  secure_input_chats = secure_inputs.pending_chat_ids()
+  if drawer_page:
+    scope, next_cursor = _drawer_page(
+      db, archived=archived,
+      cursor=None if cursor is None else _parse_drawer_cursor(cursor), limit=limit,
+      shows_requests=shows_requests,
+      secure_input_chats=secure_input_chats,
+    )
+    page_ids = set(scope)
+  attention = _DrawerAttention.read(
+    db, None if first_drawer_read or scope is None else scope,
+    request_chat_ids=shows_requests, secure_input_chats=secure_input_chats,
+  )
+  if first_drawer_read:
+    scope = [*scope, *_always_listed_chat_ids(db, attention)]
 
   # Pinned chats sort first (newest pin at top of the pinned group),
   # then unpinned by owner-send recency. `activity_at` is the drawer
@@ -1186,8 +1401,11 @@ def list_chats(
     # A project member's own chats are theirs alone (project_guest_chats).
     ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
   )
-  if ids is not None:
-    q = q.filter(models.Chat.id.in_(ids))
+  if scope is not None:
+    # Match the id as an expression, not the bare column: given an id list
+    # SQLite may otherwise choose the primary-key index, whose row reads walk
+    # each chat's inline transcript, instead of scanning the covering index.
+    q = q.filter(cast(models.Chat.id, Text).in_(scope))
   chats = (
     q.order_by(
       models.Chat.pinned_at.is_(None),
@@ -1196,27 +1414,24 @@ def list_chats(
     )
     .all()
   )
-  # Read from the request rows, as every projection does; this also keeps
-  # every drawer column on one covering index (see
-  # test_chat_list_projects_summaries_without_hydrating_transcripts).
-  shows_requests = waiting_chat_ids(db, ids)
-  secure_input_chats = secure_inputs.pending_chat_ids()
   if not include_app_chats:
     # Drawer history is the owner's browse list. Most app-attributed chats are
     # embedded app panels and stay hidden; an app can opt a spawned, first-class
     # owner conversation into the drawer by setting owner_visible at creation.
-    # A hidden chat waiting on the owner is listed too (listed_in_owner_drawer).
-    # Running is not known yet, so keep every chat that could be waiting (the
-    # not-running reading is the wider one) and settle it once it is.
-    chats = [c for c in chats if listed_in_owner_drawer(c, waiting_on_owner=(
-      _owner_waiting_kind(c, shows_requests, secure_input_chats, running=False)
-      is not None
-    ))]
-  durable_running = running_chat_ids(db, (chat.id for chat in chats))
+    # A hidden chat waiting on the owner is listed too (listed_in_owner_drawer);
+    # the first drawer read always reads it (_always_listed_chat_ids), so paging
+    # never pushes it out. Running is not known yet, so keep every chat that
+    # could be waiting (the not-running reading is the wider one) and settle it
+    # once it is.
+    chats = [c for c in chats if listed_in_owner_drawer(
+      c, waiting_on_owner=_owner_waiting_kind(
+        c, shows_requests, secure_input_chats, running=False,
+      ) is not None,
+    )]
   owner_kinds = {
     chat.id: _owner_waiting_kind(
       chat, shows_requests, secure_input_chats,
-      running=chat.id in durable_running or is_chat_running(chat.id),
+      running=attention.running(chat.id),
     )
     for chat in chats
   }
@@ -1224,45 +1439,47 @@ def list_chats(
     chats = [c for c in chats if listed_in_owner_drawer(
       c, waiting_on_owner=owner_kinds[c.id] is not None,
     )]
-  wait_chat_ids = outstanding_wait_chat_ids(db)
-  helper_chat_ids = background_helper_chat_ids(db, (chat.id for chat in chats))
-  park_candidates = {
-    row[0] for row in db.query(models.ChatRun.chat_id).filter(
-      models.ChatRun.chat_id.in_([chat.id for chat in chats]),
-      models.ChatRun.status.in_(("parked", "resume_pending")),
-    ).distinct().all()
-  }
-  unseen_failures = chat_failure_activity.unseen_versions(
-    db, (chat.id for chat in chats),
-  )
-  if ids is None:
+  if first_drawer_read:
     record_memory_checkpoint_once(
       "shell_chat_list_first_response",
       chat_count=len(chats),
     )
-  dependency_goals = presented_dependency_goals(db, (chat.id for chat in chats))
-  deferred_goals = presented_deferred_goals(db, (chat.id for chat in chats))
+  dependency_goals = presented_dependency_goals(
+    db, (chat.id for chat in chats if chat.id in attention.goal_chat_ids),
+  )
+  deferred_goals = presented_deferred_goals(
+    db, (chat.id for chat in chats if chat.id in attention.goal_chat_ids),
+  )
   result = []
   for chat in chats:
     owner_kind = owner_kinds[chat.id]
     waits = [serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)] \
-      if chat.id in wait_chat_ids else []
-    park = continuation_handoff_for_chat(db, chat.id) if chat.id in park_candidates \
+      if chat.id in attention.wait_chat_ids else []
+    park = continuation_handoff_for_chat(db, chat.id) if chat.id in attention.park_chat_ids \
       else {"kind": "none", "reason": None}
     handoff = project_handoff(
       owner_input=bool(owner_kind),
-      running=chat.id in durable_running or is_chat_running(chat.id),
+      running=attention.running(chat.id),
       waits=waits,
-      helper_count=1 if chat.id in helper_chat_ids else 0,
+      helper_count=1 if chat.id in attention.helper_chat_ids else 0,
       park=park,
       goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),
     )
+    unseen_failure = attention.unseen_failures.get(chat.id)
+    if (
+      first_drawer_read and chat.id not in page_ids and chat.pinned_at is None
+      and handoff["kind"] == "none" and unseen_failure is None
+    ):
+      # Read as a possible attention row from a loose candidate set (a stopped
+      # Goal without a hold, a park with no handoff), but quiet: it belongs at
+      # its own place in Recents, which a later page lists.
+      continue
     result.append(_owner_chat_summary(
       chat,
-      durable_running=chat.id in durable_running,
+      durable_running=chat.id in attention.durable_running,
       handoff=handoff,
       transient_owner_input_kind=owner_kind,
-      unseen_failure_version=unseen_failures.get(chat.id),
+      unseen_failure_version=unseen_failure,
       project_ref=(
         {
           "id": chat.project_ref_id,
@@ -1274,9 +1491,12 @@ def list_chats(
       ),
     ))
   # Every row is already plain JSON (isoformat strings, dicts, lists), so skip
-  # FastAPI's generic re-encoding walk: on the full drawer list it cost about
-  # as much as building the rows.
-  return JSONResponse(result)
+  # FastAPI's generic re-encoding walk: on a long list it cost about as much as
+  # building the rows.
+  response = JSONResponse(result)
+  if next_cursor is not None:
+    response.headers[CHAT_LIST_NEXT_CURSOR_HEADER] = next_cursor
+  return response
 
 
 class ChatFailureSeenRequest(BaseModel):

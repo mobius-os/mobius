@@ -20,7 +20,7 @@ import logging
 from pathlib import Path
 import uuid
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, load_only
 
@@ -2968,10 +2968,14 @@ def parent_wake_blocker(
 
 
 def _self_resuming_helper_rows(
-  db: Session, parent_chat_ids: set[str],
+  db: Session, parent_chat_ids: set[str] | None,
 ) -> list[tuple[models.Delegation, str]]:
-  """Wake-enabled helper rows that still own a future parent continuation."""
-  if not parent_chat_ids:
+  """Wake-enabled helper rows that still own a future parent continuation.
+
+  ``None`` reads every parent: the few live helper rows are cheaper to scan
+  than binding thousands of drawer chat ids.
+  """
+  if parent_chat_ids is not None and not parent_chat_ids:
     return []
   candidate_run_statuses = tuple(
     set(models.NONTERMINAL_RUN_STATUSES) | WAKE_ELIGIBLE_RUN_STATUSES
@@ -2980,7 +2984,8 @@ def _self_resuming_helper_rows(
     db.query(models.Delegation)
     .outerjoin(models.ChatRun, models.ChatRun.id == _latest_child_run_id())
     .filter(
-      models.Delegation.parent_chat_id.in_(parent_chat_ids),
+      true() if parent_chat_ids is None
+      else models.Delegation.parent_chat_id.in_(parent_chat_ids),
       models.Delegation.notify_parent_on_complete.is_(True),
       models.Delegation.source_work_id.is_(None),
       models.Delegation.cancelled_at.is_(None),
@@ -3044,9 +3049,14 @@ def _delivered_to_live_parent_runs(
   ])
 
 
-def background_helper_chat_ids(db: Session, parent_chat_ids) -> set[str]:
-  """Chats that are idle while wake-enabled helpers own their next move."""
-  requested = {str(chat_id) for chat_id in parent_chat_ids if chat_id}
+def background_helper_chat_ids(db: Session, parent_chat_ids=None) -> set[str]:
+  """Chats that are idle while wake-enabled helpers own their next move.
+
+  Without ``parent_chat_ids`` this answers for every chat.
+  """
+  requested = None if parent_chat_ids is None else {
+    str(chat_id) for chat_id in parent_chat_ids if chat_id
+  }
   return {
     row.parent_chat_id
     for row, _status in _self_resuming_helper_rows(db, requested)
