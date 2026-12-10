@@ -206,3 +206,17 @@
 .project-finder-side .project-inline-create { margin: 0 2px 8px; }
 .project-nav--overlay .project-finder-side .project-tree__row { min-height: 44px; }
 .project-nav:not(.project-nav--overlay) .project-finder-side .project-finder__tool { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
+
+/* Changes, one level in: branch and line counts on one row, every line on
+   the same 12px edge as the "Changes" title above. */
+.project-finder__changes-view .project-finder__git-controls { flex-wrap: nowrap; padding: 4px 12px 12px; }
+.project-finder__changes-view .project-finder__git-controls .project-finder__diff-total { margin-left: auto; }
+.project-finder__changes-view .project-finder__git-controls .project-finder__git-summary { margin-right: 0; }
+.project-finder__changes-view .project-finder__commit { border-bottom: 0; }
+.project-finder__changes-view .project-finder__change-list { display: flex; flex-direction: column; padding: 0 4px; }
+.project-nav__subtitle .project-changes-count { margin-left: auto; }
+/* The workspace's `button { font: inherit }` would give these the sidebar's
+   15px; keep the Finder's own sizes. */
+.project-nav .project-finder-side .project-finder__version-action { font-size: 11px; font-weight: 650; }
+.project-nav .project-finder-side .project-finder__commit input { min-height: 34px; font-size: 13px; }
+.project-nav .project-finder-side .project-finder__commit button { min-height: 34px; font-size: 11px; font-weight: 700; }
