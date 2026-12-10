@@ -420,6 +420,10 @@ def _project_response(
     "last_opened_at": getattr(project, "last_opened_at", None),
     "pinned_at": getattr(project, "pinned_at", None),
     "chats": [_project_chat_response(chat) for chat in (chats or [])],
+    # Its results rebuild by themselves after any saved change
+    # (``project_autobuild``). A member's Möbius reaching an older host,
+    # which never says so, asks for the builds after each save itself.
+    "autobuild": True,
   }
 
 

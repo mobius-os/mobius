@@ -23,8 +23,14 @@ def append_project_change(
   txn_id: str | None = None,
   actor_key: str,
   display_name: str,
+  builds: bool = True,
 ) -> models.ProjectChange:
-  """Append one path-only event and deterministically retain the latest tail."""
+  """Append one path-only event and deterministically retain the latest tail.
+
+  ``builds=False`` records a change that only refreshes screens: an agent's
+  edits mid-turn (its workspace steps, ``project_watch``). Its results rebuild
+  once the turn settles (its last publish, ``agent_run_completed``), never on
+  a half-done step."""
   row = models.ProjectChange(
     project_id=project_id,
     kind=kind,
@@ -51,9 +57,7 @@ def append_project_change(
     ).delete(synchronize_session=False)
   # Every recorded change wakes the project's followers once this session
   # commits.
-  # An agent's edits seen mid-turn (project_watch) only refresh screens; the
-  # turn's end rebuilds its results once.
-  project_feed.note_appended(db, project_id, rebuild=kind != "agent_edited")
+  project_feed.note_appended(db, project_id, rebuild=builds)
   return row
 
 

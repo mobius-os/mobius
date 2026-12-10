@@ -8,8 +8,8 @@ record each save. Without this they would show up only when its turn ends
 ``QUIET_S``: if the files' fingerprint (``project_builders.source_fingerprint``,
 paths, sizes and times only) moved since the last look, one change-log row
 ``agent_edited`` is recorded for the project. That row wakes every follower
-and rebuilds its results like any change (``project_feed``), and reaches the
-owner's screens as a file change.
+(``project_feed``) and reaches the owner's screens as a file change; it never
+rebuilds results, which wait for the turn's end (``agent_run_completed``).
 
 A tool step's start takes the first look, so the first edit of a turn is
 seen too. Cheap and bounded: nothing for chats outside a project, one pending
@@ -121,6 +121,7 @@ def look(project_id: str, chat_id: str) -> bool:
       db, project_id=project_id, kind="agent_edited", path=None,
       actor_key=f"agent:{chat_id}",
       display_name=(chat.title if chat and chat.title else "Project agent"),
+      builds=False,
     )
     db.commit()
     _publish_project_change(project_id, row)

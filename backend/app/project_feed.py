@@ -19,8 +19,9 @@ reaches only followers that asked for topics, and the owner's own screens
 through the system broadcast.
 
 A committed change also tells ``project_autobuild`` so the project's results
-rebuild by themselves; an agent's edits seen mid-turn (``project_watch``) only
-wake screens, and its results rebuild once at the turn's end.
+rebuild by themselves; an agent's edits mid-turn (its workspace's steps,
+``project_watch``) only wake screens, and its results rebuild once at the
+turn's end (``append_project_change`` ``builds``).
 
 Cheap and bounded: one ``asyncio.Event`` per follower, and nothing at all for
 projects nobody follows.

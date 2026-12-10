@@ -12,7 +12,8 @@ result is rebuilt only when ``project_builders.is_out_of_date`` says the tree
 moved past it; a change that touched nothing it reads (a rename back, an
 agent turn that edited nothing) builds nothing. Any other result whose
 source file is there (never built, failed, or built before fingerprints) is
-built after each change, which may be the one that fixes it. Never in a
+built after each change, which may be the one that fixes it; so is every
+result of a tree too large to fingerprint, whose freshness is unknown. Never in a
 loop: only a change starts a round, and builds write only where fingerprints
 do not look. An app's own project publishes through its app and is left
 alone. Builds still run one at a time per project under the build
@@ -136,9 +137,12 @@ def _results(project_id: str) -> tuple[list[tuple[str, bool]], set[asyncio.Task]
   current = project_builders.source_fingerprint(root)
   # Only a successful build records what it read; anything else (never
   # built, failed, or built before fingerprints) is built after a change.
+  # A tree too large to fingerprint (``current`` None) cannot show a result
+  # current, so each change rebuilds it, as a save always did.
   return [
     (entry["id"], not (
       status == "ok"
+      and current is not None
       and isinstance(entry.get("built_fingerprint"), str)
       and not project_builders.is_out_of_date(entry, current)
     ))

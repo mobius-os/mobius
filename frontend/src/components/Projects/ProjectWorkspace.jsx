@@ -9,6 +9,7 @@ import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { buildProjectFileArtifact } from '../../lib/projectArtifacts.js'
+import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
 import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
@@ -313,6 +314,24 @@ export default function ProjectWorkspace({
     }
   }
 
+  // A save on an older host, which does not rebuild results by itself
+  // (hostRebuildsResults), queues them here instead.
+  async function rebuildRegisteredArtifacts() {
+    const artifacts = await jsonOrThrow(
+      await api.projects.artifacts(project.id),
+      'Artifact refresh failed:',
+    )
+    const outcomes = await queueArtifactBuildsAfterSourceChange(
+      artifacts,
+      async artifactId => jsonOrThrow(
+        await api.projects.buildArtifact(project.id, artifactId), 'Build failed:',
+      ),
+    )
+    await queryClient.invalidateQueries({ queryKey: projectQueries.keys.artifacts(project.id) })
+    const failed = outcomes.find(outcome => outcome.status === 'rejected')
+    if (failed) throw failed.reason
+  }
+
   // A row that opens something leaves a phone's drawer.
   const fromDrawer = action => (...args) => { setDrawerOpen(false); return action(...args) }
   const openFromDrawer = fromDrawer(openTab)
@@ -589,6 +608,7 @@ export default function ProjectWorkspace({
                     sourceDescription={!isAppProject ? undefined : member
                       ? 'These are the app’s linked files. Save your edits for the owner to build and update.'
                       : 'Open app to use the running version. Save edits here, then Build & update app when ready.'}
+                    onSourceChanged={isAppProject || !canEdit || hostRebuildsResults(project, { member }) ? undefined : rebuildRegisteredArtifacts}
                     requestedFile={requestedFile}
                     onRequestedFileHandled={() => setRequestedFile(null)}
                     onOpenGit={member ? undefined : () => openSettings('version-control')}

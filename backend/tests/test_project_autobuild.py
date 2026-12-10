@@ -56,6 +56,32 @@ def test_only_results_the_files_moved_past_are_rebuilt(client, auth, db, monkeyp
   assert started == ["stale", "failed", "never"]
 
 
+def test_a_tree_too_large_to_fingerprint_still_rebuilds_a_result_built_before(client, auth, db, monkeypatch):
+  """A result built while the tree could be fingerprinted keeps that old
+  fingerprint; once the tree grows past the cap its freshness is unknown, so
+  a change rebuilds it rather than reading it as current."""
+  started = []
+
+  async def built():
+    return None
+
+  def start(project_id, artifact_id):
+    started.append(artifact_id)
+    return asyncio.ensure_future(built())
+
+  monkeypatch.setattr(project_builders, "start_build", start)
+  project_id, current = _project(client, auth, db, [])
+  row = db.get(models.Project, project_id)
+  row.artifacts_json = [_entry("site", built_fingerprint=current)]
+  flag_modified(row, "artifacts_json")
+  db.commit()
+  assert asyncio.run(project_autobuild.rebuild_stale(project_id)) == []
+
+  monkeypatch.setattr(project_builders, "source_fingerprint", lambda _root: None)
+  assert asyncio.run(project_autobuild.rebuild_stale(project_id)) == ["site"]
+  assert started == ["site"]
+
+
 def test_a_change_is_rebuilt_once_the_project_is_quiet(monkeypatch):
   rounds = []
 

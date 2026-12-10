@@ -649,12 +649,14 @@ def _unread(seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> list[st
   return sorted(path for path in seen.unread if path in seen.unread_folders or _publishes(path, rules))
 
 
-async def publish(ws: Workspace) -> list:
+async def publish(ws: Workspace, *, builds: bool = False) -> list:
   """Publish the workspace's changes since their bases as one changeset:
   edits, new files, removals and renames (a file gone from one path with
   the same or a similar text at a new one moves, with its edits) all land together or not at all.
   Only a file the scan saw is missing is gone (``Scan.gone``): one it could
-  not look at is unknown and never published as removed."""
+  not look at is unknown and never published as removed. A publish mid-turn
+  refreshes everyone's screens but rebuilds no results (``builds``): the
+  agent may be between two edits that belong together."""
   from app import project_mutations as pm
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = await asyncio.to_thread(_read_bases, ws)
@@ -677,14 +679,14 @@ async def publish(ws: Workspace) -> list:
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
   modes = (await asyncio.to_thread(_read_executable, ws, bases), seen.executable)
   try:
-    return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes)
+    return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
   except pm.MoveBlocked:
     # The new name is taken in the project meanwhile: the old file goes and
     # the new one comes as separate changes (combined with the one there).
-    return await _publish_changes(ws, pm, bases, local, gone, stale, {}, modes)
+    return await _publish_changes(ws, pm, bases, local, gone, stale, {}, modes, builds)
 
 
-async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str], modes) -> list:
+async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str], modes, builds: bool) -> list:
   """``modes``: (the based files agreed executable, the files executable
   here). A file whose content or mode changed is published; the mode goes
   with it (``Change.executable``), so a chmod alone is a change too."""
@@ -722,7 +724,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
   try:
     _txn, outcomes = await pm.apply_changeset(
       project_id=ws.project_id, root=ws.root, changes=changes,
-      actor_key=ws.actor_key, display_name=ws.agent_name,
+      actor_key=ws.actor_key, display_name=ws.agent_name, builds=builds,
     )
   except pm.AuthorMayNotWrite:
     # A member's chat whose member may no longer edit (demoted or removed
@@ -1000,11 +1002,13 @@ def _agree(bases: dict[str, str], agreed: set[str], path: str, state: tuple[str,
     agreed.discard(path)
 
 
-async def step(ws: Workspace, *, take_in: bool = True) -> StepReport:
-  """Publish, then (between tool calls) take in. Serialized per workspace."""
+async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> StepReport:
+  """Publish, then (between tool calls) take in. Serialized per workspace.
+  ``builds``: the turn has settled, so what this publishes rebuilds the
+  project's results (``publish``)."""
   async with ws.lock:
     ws.kept_newer = []
-    published = await publish(ws)
+    published = await publish(ws, builds=builds)
     kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
     partial = ws.partial and not ws.told_partial
     ws.told_partial = ws.told_partial or ws.partial
@@ -1072,7 +1076,9 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
       watcher.cancel()
       await asyncio.gather(watcher, return_exceptions=True)
       try:
-        await step(ws, take_in=False)
+        # The turn's last publish rebuilds results; were it to publish
+        # nothing, the turn's ``agent_run_completed`` row still does.
+        await step(ws, take_in=False, builds=True)
         if not await asyncio.to_thread(_holds_unpublished, ws):
           await asyncio.to_thread(_clean_marker(ws).touch)
       except Exception:

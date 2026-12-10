@@ -1139,3 +1139,29 @@ def test_the_gateway_honors_a_requested_mode_on_identical_content(client, auth, 
     changes=[pm.Change("run.sh", b"echo bye\n", _rev("echo bye\n"))],
   )
   assert outcomes[0].result == pm.UNCHANGED and _mode(root / "run.sh")
+
+
+def test_a_confined_agents_step_publish_refreshes_screens_but_builds_only_when_the_turn_settles(
+  client, auth, db, monkeypatch,
+):
+  """A pause between two related edits must not build half-done output: a
+  step mid-turn publishes (everyone's screens refresh) without asking for a
+  rebuild; the turn's last publish asks for it."""
+  from app import project_feed
+  rebuilt, woken = [], []
+  monkeypatch.setattr(project_feed, "_source_changed", rebuilt.append)
+  monkeypatch.setattr(project_feed, "wake", woken.append)
+  monkeypatch.setattr(project_feed, "_deliver", lambda callback, *args: callback(*args))
+  project, _mo = _project(client, auth)
+  ws = _ws(db, project, "builder")
+  woken.clear()
+  rebuilt.clear()
+
+  (ws.folder / "app.py").write_text("one\ntwo\nthree\nfour\nfive\nsix\n")
+  _step(ws, take_in=False)
+  assert _rows(db, project)[-1].kind == "file_saved"
+  assert woken == [project] and rebuilt == []
+
+  (ws.folder / "README.md").write_text("# Team, done\n")
+  _step(ws, take_in=False, builds=True)
+  assert rebuilt == [project]

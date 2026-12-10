@@ -16,7 +16,13 @@ import {
   isBuilding,
   normalizeArtifacts,
 } from '../projectArtifacts.js'
-import { dropBuildLogsOfBuilding, pinnedPreviewRevision, settleBuildLog } from '../projectArtifactViews.js'
+import {
+  dropBuildLogsOfBuilding,
+  hostRebuildsResults,
+  pinnedPreviewRevision,
+  queueArtifactBuildsAfterSourceChange,
+  settleBuildLog,
+} from '../projectArtifactViews.js'
 
 test('normalizeArtifacts reads a bare array or an envelope, and drops malformed rows', () => {
   assert.deepEqual(normalizeArtifacts([{ id: 'a' }, { id: 'b' }]).map(r => r.id), ['a', 'b'])
@@ -216,4 +222,31 @@ test('a build log read does not reopen a panel closed or dropped while it loaded
   assert.equal(settleBuildLog(closed, 'paper', entry), closed)
   const reopenedWithText = { paper: { text: 'newer' } }
   assert.equal(settleBuildLog(reopenedWithText, 'paper', entry), reopenedWithText)
+})
+
+test('a save asks for builds only on a host that does not rebuild results by itself', () => {
+  // The owner's own Möbius rebuilds after any save.
+  assert.equal(hostRebuildsResults({ id: 'p' }), true)
+  // A member reaching a current host: it says so.
+  assert.equal(hostRebuildsResults({ id: 'remote-1', autobuild: true }, { member: true }), true)
+  // A member reaching an older host, which never says so: the save asks.
+  assert.equal(hostRebuildsResults({ id: 'remote-1' }, { member: true }), false)
+})
+
+test('a save on an older host queues every idle result and preserves build filters', async () => {
+  const queued = []
+  const outcomes = await queueArtifactBuildsAfterSourceChange({
+    artifacts: [
+      { id: 'site', status: 'idle' },
+      { id: 'busy', status: 'building' },
+      { id: 'missing', status: 'idle', source_missing: true },
+      { id: '' },
+    ],
+  }, async artifactId => {
+    queued.push(artifactId)
+  })
+
+  assert.deepEqual(queued, ['site'])
+  assert.equal(outcomes.length, 1)
+  assert.equal(outcomes[0].status, 'fulfilled')
 })
