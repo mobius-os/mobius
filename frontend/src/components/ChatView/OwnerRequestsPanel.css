@@ -649,15 +649,24 @@
 }
 
 /* A durable, non-interactive trace: each prompt is one short line. */
+/* Its header reads like the reply's own "Asked …" activity line: the calm UI
+   font, never the tool row's monospace (which narrow screens otherwise keep). */
+.owner-requests-row--aside .chat__tool-name { font-family: var(--font); }
 /* Its prompts are prose, not tool output: the UI font at the block's reading
-   size, in grey, inside the tool row's monospace frame (whose header keeps
-   its own style). */
+   size, in grey, inside the tool row's monospace frame. */
 .owner-requests__trace-list {
   list-style: none; margin: 0 0 0 30px; padding: 0;
   color: var(--muted); font-family: var(--font); font-size: 14px; line-height: 1.5;
 }
 /* The row is a start-aligned flex column, which sizes the trace to its
    unwrapped text; cap it at the column so a long prompt ellipsizes. */
-.owner-requests-row--aside > .chat__tool { max-width: 100%; }
+.owner-requests-row--aside > .chat__tool { max-width: 100%; box-sizing: border-box; }
+/* It sits outside the reply's activity column (.chat__tools), so it takes
+   that column's inset itself and its mark lines up with the reply's own
+   "Asked …" line. */
+.owner-requests-row--aside > .chat__tool { padding-left: 6px; }
+@media (min-width: 1024px) {
+  .chat:not(.chat-embed *) .owner-requests-row--aside > .chat__tool { padding-left: 8px; }
+}
 .owner-requests__trace-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .owner-requests__trace-kind { font-weight: 600; }
