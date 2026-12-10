@@ -211,11 +211,22 @@ OAUTH_ERRORS = frozenset({
 OAUTH_SCOPE_RE = re.compile(r"[A-Za-z0-9._:/~+=-]{1,256}(?: [A-Za-z0-9._:/~+=-]{1,256}){0,31}")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}")
 PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
+# A token endpoint that refuses in a 2xx answer (``{"ok": false, "error":
+# "invalid_code"}``, Slack's way) names a code of this shape; these ones
+# mean the sign-in itself is gone, so renewing asks to sign in again.
+OK_FALSE_ERROR_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+OK_FALSE_SIGN_IN_GONE = frozenset({"invalid_refresh_token", "invalid_grant", "token_revoked", "app_uninstalled"})
 NOT_SIGNED_IN = "This key isn't signed in yet."
 SIGN_IN_EXPIRED = "The sign-in for this key has expired or was revoked; sign in again."
 MAX_KEYS = 200
 # What the per-app secret store allowed; apps' own keys keep that bound.
 MAX_OWNED_PER_APP = 16
+# Keeping fields of an answer in a key (``X-Vault-Keep``): the answer is read
+# whole to find them, so it is bounded, and a kept secret reads as KEPT in it.
+MAX_KEEP_SPEC = 2048
+MAX_KEEP_ANSWER = 1024 * 1024
+KEEP_FIELD_RE = re.compile(r"[A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,64}){0,7}")
+KEPT = b"[kept in key vault]"
 MAX_SITES = 50
 MAX_LIST = 100
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
@@ -712,6 +723,60 @@ def validate_origin(raw) -> dict:
   if not isinstance(name, str) or not LEGACY_NAME_RE.fullmatch(name):
     raise VaultError(400, "Invalid origin secret name.")
   return {"app": app_id, "install": validate_install(raw.get("install"), app_id), "name": name}
+
+
+def validate_keep(raw) -> dict:
+  """What an app's borrow asks the vault to keep from the site's answer
+  (``X-Vault-Keep``): ``{name, parts: [{name, field, label?, secret?}]}``.
+
+  ``name`` is the app's own name for the key (as for ``save_owned``); each
+  part names the field of a JSON answer holding its value, as a dotted path
+  of object keys (``credentials.client_secret``). Parts are secret unless
+  marked ``secret: false``, and at least one is secret.
+  """
+  if isinstance(raw, str):
+    if len(raw) > MAX_KEEP_SPEC:
+      raise VaultError(400, "What to keep from the answer is too long.")
+    try:
+      raw = json.loads(raw)
+    except ValueError:
+      raise VaultError(400, "Say what to keep from the answer as JSON.") from None
+  if not isinstance(raw, dict) or not isinstance(raw.get("parts"), list):
+    raise VaultError(400, "Say what to keep from the answer: a name and its parts.")
+  name = raw.get("name")
+  if not isinstance(name, str) or not LEGACY_NAME_RE.fullmatch(name):
+    raise VaultError(400, "Name the key the answer's fields are kept in (letters, digits, . _ or -).")
+  specs = validate_part_specs([{k: v for k, v in item.items() if k != "field"} if isinstance(item, dict) else item
+                               for item in raw["parts"]])
+  for spec, item in zip(specs, raw["parts"]):
+    field = item.get("field")
+    if not isinstance(field, str) or not KEEP_FIELD_RE.fullmatch(field):
+      raise VaultError(400, f"Part {spec['name']} names the answer's field it is kept from, "
+                       "like credentials.client_secret.")
+    spec["field"] = field
+    spec.pop("multiline", None)
+  return {"name": name, "parts": specs}
+
+
+def kept_values(data: bytes, keep: dict) -> dict | None:
+  """The value of each part ``keep`` names in JSON answer ``data``, or None
+  unless every one is there as text a key can hold."""
+  try:
+    answer = json.loads(data)
+  except ValueError:
+    return None
+  values = {}
+  for part in keep["parts"]:
+    node = answer
+    for step in part["field"].split("."):
+      node = node.get(step) if isinstance(node, dict) else None
+    if not isinstance(node, str):
+      return None
+    try:
+      values[part["name"]] = validate_value(node)
+    except VaultError:
+      return None
+  return values
 
 
 def owned_name_candidates(app_id: int, secret_name: str):
@@ -2368,6 +2433,12 @@ class Vault:
       None,
     )
 
+  def _owned_count(self, app_id: int, install: str) -> int:
+    """How many keys app ``app_id`` (installation ``install``) holds of its own."""
+    return sum(1 for r in self._records.values()
+               if (r.get("origin") or {}).get("app") == app_id
+               and r["origin"].get("install") == install and origin_holds_grant(r))
+
   def save_owned(self, app_id: int, install: str, secret_name: str, value: str, sites=None) -> dict:
     """Save an app's own secret by its origin, in one locked step.
 
@@ -2391,10 +2462,7 @@ class Vault:
         self.put_key(name, {"value": value, "inject": record["inject"],
                             "grants": record["grants"], "origin": origin}, actor=actor)
         return {"name": name, "created": False}
-      owned = sum(1 for r in self._records.values()
-                  if (r.get("origin") or {}).get("app") == app_id
-                  and r["origin"].get("install") == install and origin_holds_grant(r))
-      if owned >= MAX_OWNED_PER_APP:
+      if self._owned_count(app_id, install) >= MAX_OWNED_PER_APP:
         raise VaultError(413, f"An app may store at most {MAX_OWNED_PER_APP} secrets.")
       for name in owned_name_candidates(app_id, secret_name):
         if name not in self._records:
@@ -2408,6 +2476,53 @@ class Vault:
           }, actor=actor)
           return {"name": name, "created": True}
     raise VaultError(409, f"No free vault name for {secret_name}.")
+
+  def keep_owned(self, app_id: int, install: str, keep: dict, values: dict) -> dict:
+    """Save the fields an app's borrow kept from the site's answer
+    (``validate_keep``, ``kept_values``) as that app's own key, in one
+    locked step.
+
+    It is ``save_owned`` with parts: the app could have saved those values
+    itself, and keeping them in the vault instead means it never holds them.
+    A new key starts as the app's, with no sites (sent nowhere), so the first
+    request the owner approves for it chooses how it is sent and where
+    (``sets_inject``); until then its recipe sends its first secret part as a
+    bearer token, as a key an app saves is. The key the app already kept
+    under ``keep["name"]`` gets the new values, keeping the owner's choices,
+    and loses every other part, a sign-in's refresh token included: new
+    credentials sign the key out.
+    """
+    origin = validate_origin({"app": app_id, "install": install, "name": keep["name"]})
+    actor = f"app:{app_id}:{install}"
+    parts = [{"name": part["name"], "label": part["label"], "secret": part["secret"],
+              "value": values[part["name"]]} for part in keep["parts"]]
+    with self._change():
+      name = self._owned_name(origin)
+      if name is not None:
+        record = self._records[name]
+        kept = {part["name"] for part in parts}
+        self.put_key(name, {
+          "parts": parts, "remove_parts": [p["name"] for p in record["parts"] if p["name"] not in kept],
+          "origin": origin,
+        }, actor=actor)
+        self._audit_change(name, actor, "kept from an answer")
+        return {"name": name, "created": False}
+      if self._owned_count(app_id, install) >= MAX_OWNED_PER_APP:
+        raise VaultError(413, f"An app may store at most {MAX_OWNED_PER_APP} secrets.")
+      first_secret = next(part["name"] for part in parts if part["secret"])
+      for name in owned_name_candidates(app_id, keep["name"]):
+        if name not in self._records:
+          self.put_key(name, {
+            "parts": parts,
+            "inject": {"type": "slots", "slots": [
+              {"type": "header", "name": "Authorization", "template": f"Bearer {{{first_secret}}}"}]},
+            "grants": {"apps": [{"id": app_id, "install": install, "sites": []}], "agents": True, "sites": []},
+            "origin": origin,
+            "create_only": True,
+          }, actor=actor)
+          self._audit_change(name, actor, "kept from an answer")
+          return {"name": name, "created": True}
+    raise VaultError(409, f"No free vault name for {keep['name']}.")
 
   def release_owned(self, app_id: int, install: str, secret_name: str) -> dict | None:
     """Let an app give up its own secret, in one locked step.
@@ -3800,6 +3915,23 @@ def _oauth2_error(data: bytes) -> str | None:
   return code if isinstance(code, str) and code in OAUTH_ERRORS else None
 
 
+def _ok_false_error(data: bytes, *sent: str) -> str | None:
+  """The error code of a token endpoint that refuses with a 2xx answer
+  saying ``ok: false`` (Slack's ``oauth.v2.access``): a short lowercase
+  code, or ``unknown`` when it names none or one that equals a secret it was
+  ``sent``. None for any other answer."""
+  try:
+    answer = json.loads(data[:MAX_TOKEN_ANSWER] or b"{}")
+  except ValueError:
+    return None
+  if not isinstance(answer, dict) or answer.get("ok") is not False:
+    return None
+  code = answer.get("error")
+  if not isinstance(code, str) or not OK_FALSE_ERROR_RE.fullmatch(code) or code in sent:
+    return "unknown"
+  return code
+
+
 def oauth2_access(host: str, answer: dict, now: float) -> tuple[str, float]:
   """The access token in a token endpoint's answer and when to stop using
   it: after ``expires_in`` seconds (an hour when it doesn't say, a day at
@@ -4063,6 +4195,7 @@ class VaultHandler(BaseHTTPRequestHandler):
     started = time.monotonic()
     deadline = BorrowDeadline(started)
     borrowing = False
+    self._keep = None
     try:
       try:
         caller = parse_caller(self.headers.get("X-Vault-Caller"))
@@ -4072,6 +4205,11 @@ class VaultHandler(BaseHTTPRequestHandler):
         if not HOST_RE.fullmatch(host) or host.startswith("*."):
           raise VaultError(400, "The destination must be a site name like api.example.com (HTTPS, port 443).")
         path = normalized_request_path(raw_path)
+        keep = self.headers.get("X-Vault-Keep")
+        if keep is not None:
+          if caller[0] != "app":
+            raise VaultError(400, "Only an app keeps an answer's fields in a key of its own.")
+          self._keep = (validate_keep(keep), app_caller(caller[1]))
         body = self._read_body()
         loan = self.vault.authorize(name, caller, method, host, path)
         bearer = self._bearer(name, loan, deadline) if loan.inject["type"] in TOKEN_RECIPES else None
@@ -4193,6 +4331,12 @@ class VaultHandler(BaseHTTPRequestHandler):
     if renewing and status >= 300 and _oauth2_error(data) == "invalid_grant":
       raise VaultError(409, SIGN_IN_EXPIRED, code="reauth_required")
     sent = [value for field, value in grant.items() if field not in ("grant_type", "redirect_uri")]
+    refused = _ok_false_error(data, *values.values(), *sent) if status < 300 else None
+    if refused is not None:
+      # Slack's style: a 200 answer saying ok: false with an error code.
+      if renewing and refused in OK_FALSE_SIGN_IN_GONE:
+        raise VaultError(409, SIGN_IN_EXPIRED, code="reauth_required")
+      raise VaultError(502, f"{host} refused the token ({refused}).")
     return host, _token_answer(host, status, data, *values.values(), *sent)
 
   def _sign_in(self, name: str, body: dict) -> dict:
@@ -4293,9 +4437,122 @@ class VaultHandler(BaseHTTPRequestHandler):
       )
 
     try:
-      self._stream_answer(name, response, inflater, echoes, record, sock, deadline)
+      if self._keep is not None:
+        self._kept_answer(name, response, inflater, echoes, record, sock, deadline)
+      else:
+        self._stream_answer(name, response, inflater, echoes, record, sock, deadline)
     finally:
       connection.close()
+
+  def _has_body(self, response) -> bool:
+    return self.command != "HEAD" and response.status not in (204, 304) and response.status >= 200
+
+  def _send_head(self, name, response, inflater: Inflater, echoes, has_body: bool, record, extra=()) -> bool:
+    """Send the answer's status and headers; False when the caller is gone.
+
+    The status goes out with its standard reason phrase and the site's
+    ``X-Vault-*`` headers are dropped: neither may speak for the vault.
+    ``extra`` are the vault's own headers about this answer.
+    """
+    self._answer_started = True
+    self.connection.settimeout(CALLER_SEND_TIMEOUT_SECS)
+    try:
+      self.send_response(response.status)
+      for header, header_value in inflater.headers:
+        lowered = header.lower()
+        if lowered in HOP_BY_HOP or lowered == "content-length" or lowered.startswith("x-vault-"):
+          continue
+        cleaned = redact(header_value.encode("latin-1", "replace"), echoes).decode("latin-1")
+        self.send_header(header, cleaned)
+      self.send_header("Transfer-Encoding" if has_body else "Content-Length", "chunked" if has_body else "0")
+      self.send_header("Connection", "close")
+      self.send_header("X-Vault-Key", name)
+      for header, header_value in extra:
+        self.send_header(header, header_value)
+      self.end_headers()
+    except OSError:
+      # The key was sent and the site answered: the use happened even though
+      # the caller no longer takes the answer, so it is still logged.
+      record("The caller stopped waiting before the answer arrived")
+      return False
+    return True
+
+  def _send_chunk(self, data: bytes, deadline: BorrowDeadline) -> None:
+    # One inflated piece can be megabytes, and a socket timeout bounds a whole
+    # write: sent in slices, the timeout catches a caller that stopped
+    # reading, not one that reads slowly.
+    for start in range(0, len(data), CALLER_SEND_SLICE):
+      part = data[start:start + CALLER_SEND_SLICE]
+      self.connection.settimeout(deadline.time_left(CALLER_SEND_TIMEOUT_SECS))
+      try:
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+        self.wfile.flush()
+      except TimeoutError:
+        deadline.raise_if_passed()
+        raise VaultError(504, "The caller stopped reading the answer.") from None
+
+  def _kept_answer(self, name, response, inflater: Inflater, echoes, record, sock, deadline: BorrowDeadline) -> None:
+    """Relay the site's answer whole, keeping the fields ``X-Vault-Keep``
+    named in the app's own key (``Vault.keep_owned``).
+
+    The answer is read to its end first (at most ``MAX_KEEP_ANSWER``), since
+    the fields can be anywhere in it. When it is a 2xx JSON answer holding
+    every field, they are saved, each secret one reads as ``KEPT`` wherever it
+    appears, and ``X-Vault-Kept`` names the key. Otherwise nothing is saved
+    and the answer passes as any borrow's would; when saving failed,
+    ``X-Vault-Keep-Refused`` says why, and the secret fields still never
+    reach the caller.
+    """
+    keep, (app_id, install) = self._keep
+    data = b""
+    if self._has_body(response):
+      try:
+        while not response.isclosed():
+          sock.settimeout(deadline.time_left(UPSTREAM_TIMEOUT_SECS))
+          piece = response.read1(64 * 1024)
+          if not piece:
+            break
+          data += inflater.feed(piece)
+          if len(data) > MAX_KEEP_ANSWER:
+            raise VaultError(502, f"The answer is over {MAX_KEEP_ANSWER // 1024} KiB, too large to keep fields from.")
+        if response.length:
+          raise http.client.IncompleteRead(b"", response.length)
+        deadline.raise_if_passed()
+        data += inflater.finish()
+      except VaultError as exc:
+        record(exc.reason)
+        self._send_json(502, {"error": "upstream", "reason": exc.reason}, denied=True, sent_key=name)
+        return
+      except (OSError, http.client.HTTPException) as exc:
+        reason = (f"The answer took longer than {BORROW_DEADLINE_SECS} seconds" if deadline.passed
+                  else f"The answer broke off ({type(exc).__name__})")
+        record(reason)
+        self._send_json(502, {"error": "upstream", "reason": reason}, denied=True, sent_key=name)
+        return
+    extra = []
+    values = kept_values(data, keep) if 200 <= response.status < 300 else None
+    if values is not None:
+      secret = [values[part["name"]] for part in keep["parts"] if part["secret"]]
+      try:
+        kept = self.vault.keep_owned(app_id, install, keep, values)
+        extra.append(("X-Vault-Kept", kept["name"]))
+      except VaultError as exc:
+        extra.append(("X-Vault-Keep-Refused", exc.reason.encode("ascii", "replace").decode("ascii")[:300]))
+      data = redact(data, secret_echoes(*secret), KEPT)
+    data = redact(data, echoes)
+    has_body = self._has_body(response)
+    if not self._send_head(name, response, inflater, echoes, has_body, record, extra):
+      return
+    record(None)
+    if not has_body:
+      return
+    try:
+      if data:
+        self._send_chunk(data, deadline)
+      self.wfile.write(b"0\r\n\r\n")
+      self.wfile.flush()
+    except (VaultError, OSError):
+      pass
 
   def _stream_answer(self, name, response, inflater: Inflater, echoes, record, sock, deadline: BorrowDeadline) -> None:
     """Relay the site's answer as it arrives, recording how it ended.
@@ -4311,25 +4568,8 @@ class VaultHandler(BaseHTTPRequestHandler):
     The status goes out with its standard reason phrase and the site's
     ``X-Vault-*`` headers are dropped: neither may speak for the vault.
     """
-    has_body = self.command != "HEAD" and response.status not in (204, 304) and response.status >= 200
-    self._answer_started = True
-    self.connection.settimeout(CALLER_SEND_TIMEOUT_SECS)
-    try:
-      self.send_response(response.status)
-      for header, header_value in inflater.headers:
-        lowered = header.lower()
-        if lowered in HOP_BY_HOP or lowered == "content-length" or lowered.startswith("x-vault-"):
-          continue
-        cleaned = redact(header_value.encode("latin-1", "replace"), echoes).decode("latin-1")
-        self.send_header(header, cleaned)
-      self.send_header("Transfer-Encoding" if has_body else "Content-Length", "chunked" if has_body else "0")
-      self.send_header("Connection", "close")
-      self.send_header("X-Vault-Key", name)
-      self.end_headers()
-    except OSError:
-      # The key was sent and the site answered: the use happened even though
-      # the caller no longer takes the answer, so it is still logged.
-      record("The caller stopped waiting before the answer arrived")
+    has_body = self._has_body(response)
+    if not self._send_head(name, response, inflater, echoes, has_body, record):
       return
     if not has_body:
       record(None)
@@ -4337,18 +4577,7 @@ class VaultHandler(BaseHTTPRequestHandler):
     redactor = StreamRedactor(echoes)
 
     def send(data: bytes) -> None:
-      # One inflated piece can be megabytes, and a socket timeout bounds a whole
-      # write: sent in slices, the timeout catches a caller that stopped
-      # reading, not one that reads slowly.
-      for start in range(0, len(data), CALLER_SEND_SLICE):
-        part = data[start:start + CALLER_SEND_SLICE]
-        self.connection.settimeout(deadline.time_left(CALLER_SEND_TIMEOUT_SECS))
-        try:
-          self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
-          self.wfile.flush()
-        except TimeoutError:
-          deadline.raise_if_passed()
-          raise VaultError(504, "The caller stopped reading the answer.") from None
+      self._send_chunk(data, deadline)
 
     try:
       # http.client closes the socket itself once a sized answer is complete.

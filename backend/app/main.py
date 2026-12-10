@@ -1045,14 +1045,15 @@ app.add_middleware(
   # A key borrow (/api/keys/use) relays the site's download and rate-limit
   # headers (routes/keys.py _RELAYED_RESPONSE_HEADERS; CORS has no prefixes,
   # so each family member is named), X-Vault-Denied (the vault, not the site,
-  # refused the request) and X-Vault-Location (where a site's redirect points,
-  # never followed for the app).
+  # refused the request), X-Vault-Location (where a site's redirect points,
+  # never followed for the app), and X-Vault-Kept / X-Vault-Keep-Refused (the
+  # key an answer's fields were kept in, or why they couldn't be).
   expose_headers=[
     "ETag", "X-Recovery-Notification-Id",
     "Content-Disposition", "Retry-After",
     "RateLimit", "RateLimit-Policy", "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
     "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
-    "X-Vault-Denied", "X-Vault-Location",
+    "X-Vault-Denied", "X-Vault-Location", "X-Vault-Kept", "X-Vault-Keep-Refused",
   ],
 )
 

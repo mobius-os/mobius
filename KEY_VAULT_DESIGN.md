@@ -580,6 +580,28 @@ each minted token to the key's redaction set.
       it (`signed out`) and forgets the cached access tokens; answers
       `{signed_in: false, revoked}`.
 
+    - **Where Möbius receives the redirect.** An app's frame has no address
+      a provider can send the browser back to, so the server lends one.
+      `GET /api/keys/oauth2/redirect` → `{redirect_uri}`
+      (`<origin>/api/keys/oauth2/return`, or null when this Möbius has no
+      HTTPS address); `POST /api/keys/<key>/oauth2/start` → `{state,
+      redirect_uri}`, after asking the vault that the caller may sign the key
+      in. The caller sends the owner to the consent page with those; the
+      provider's redirect lands on `/api/keys/oauth2/return` (public, a
+      top-level navigation), which exchanges the code in the vault as the
+      caller that started it and shows a page that posts
+      `{type: 'mobius-key-sign-in', ok}` to its opener. The code never
+      reaches the caller. `state` is sealed with the instance secret (no
+      stored record, restart-safe), names the key and the caller, lasts 15
+      minutes and is spent once per server process; an app's sign-in is
+      finished only while that installation is still live. The owner is
+      notified as for an exchange.
+    - A token endpoint that refuses in a 2xx answer saying `ok: false`
+      (Slack's `oauth.v2.access`) is read as a refusal naming its short
+      lowercase `error` code; renewing treats `invalid_refresh_token`,
+      `invalid_grant`, `token_revoked` and `app_uninstalled` as
+      `reauth_required`.
+
     These are open to the owner, top-level agents while the key's Agents
     switch is on and an app with a live (not paused) grant that has a site
     on the key; an app without one hears what a borrow without a grant
@@ -608,6 +630,42 @@ each minted token to the key's redaction set.
   added one provider at a time when someone needs one, not as a generic
   template. A generic HMAC recipe would let a caller choose the string to be
   signed, which makes the vault a signing oracle.
+
+### Keeping fields of an answer
+
+Some APIs create a credential and hand it back in their answer: Slack's
+`apps.manifest.create` answers with the new app's client id and secret,
+GitHub's App manifest flow with a client secret and private key. A borrow
+relays that answer whole (redaction hides only values the vault already
+knows), so the app would hold the new secret. Instead an app may send
+`X-Vault-Keep: {name, parts: [{name, field, label?, secret?}]}` with the
+borrow (apps only; the server forwards it and the site never sees it):
+
+- `field` is a dotted path of object keys in a JSON answer
+  (`credentials.client_secret`); parts are secret unless `secret: false`, at
+  least one is secret, at most `MAX_PARTS`, and the spec is at most 2048
+  characters.
+- The vault reads the answer whole (at most 1 MiB) before relaying it. On a
+  2xx JSON answer holding every field as text, it saves them as the app's
+  own key (`Vault.keep_owned`: origin `{app, install, name}`, the scoped name
+  `app<id>-<name>`, counted against `MAX_OWNED_PER_APP`) and every secret
+  value reads as `[kept in key vault]` wherever it appears in the answer.
+  `X-Vault-Kept` names the key. Plain parts stay readable (a client id the
+  app shows to a consent page). An answer missing a field, or not 2xx,
+  keeps nothing and passes as any borrow's would; when saving fails,
+  `X-Vault-Keep-Refused` says why and the secret still never reaches the app.
+- A new kept key is granted to the app and the agents with **no sites**, and
+  its recipe sends its first secret part as a bearer token, as a key an app
+  saves for itself is. Sent nowhere, the first request the owner approves
+  for it sets how it is sent and where (`sets_inject`): the app asks for the
+  key with its recipe (an `oauth2_refresh` sign-in, say) and sites, and the
+  card shows both. Keeping again under the same name replaces those parts,
+  keeps the owner's choices and removes every other part, so new
+  credentials sign a sign-in key out.
+
+This is no new power: the app could save those values as its own key
+anyway, and without keeping it would read them. Keeping only means it never
+holds them.
 
 ### Asking and approving
 
