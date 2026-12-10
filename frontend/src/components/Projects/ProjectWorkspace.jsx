@@ -10,8 +10,8 @@ import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { buildProjectFileArtifact } from '../../lib/projectArtifacts.js'
 import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
-import { guestChatsQuery } from '../../lib/projectGuestChats.js'
-import { GuestChatList } from './GuestChats.jsx'
+import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
+import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
@@ -127,8 +127,12 @@ export default function ProjectWorkspace({
     initialData: Array.isArray(project.chats) ? project.chats : undefined,
     enabled: !member,
   })
-  const memberChatsQuery = useQuery({ ...guestChatsQuery(project.id), enabled: member })
-  const chatsQuery = member ? memberChatsQuery : ownerChatsQuery
+  const guestListQuery = useQuery({ ...guestChatsQuery(project.id), enabled: member })
+  // The chats the owner's members shared with her project, which she reads.
+  const memberSharedQuery = useQuery({ ...memberChatsQuery(project.id), enabled: !member })
+  const memberShared = memberSharedQuery.data || []
+  const [chatsTab, setChatsTab] = useState('mine')
+  const chatsQuery = member ? guestListQuery : ownerChatsQuery
   const chats = chatsQuery.data || []
   const artifacts = useQuery(projectArtifactsQuery(project.id)).data || []
   const fileSource = useMemo(
@@ -177,6 +181,14 @@ export default function ProjectWorkspace({
     gone.forEach(removeTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatIdsKey])
+  // A member's chat the owner reads closes when they stop sharing it.
+  const sharedIdsKey = memberSharedQuery.isSuccess ? memberShared.map(row => String(row.id)).join('\n') : null
+  useEffect(() => {
+    if (sharedIdsKey == null) return
+    const known = new Set(sharedIdsKey.split('\n'))
+    tabs.filter(id => id.startsWith('shared:') && !known.has(id.slice(7))).forEach(removeTab)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sharedIdsKey])
   // A project in front opens on a chat, as a new Möbius chat does: its
   // untouched blank, or a new one. Only the focused project does: one merely
   // visible beside a focused pane (a restored split) waits until the owner
@@ -361,6 +373,9 @@ export default function ProjectWorkspace({
       const folder = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
       return twin && folder ? `${name} · ${folder}` : name
     }
+    if (id.startsWith('shared:')) {
+      return memberShared.find(chat => String(chat.id) === id.slice(7))?.title || 'Shared chat'
+    }
     if (id.startsWith('chat:')) {
       const chatId = id.slice(5)
       const row = chats.find(chat => String(chat.id) === chatId)
@@ -385,40 +400,67 @@ export default function ProjectWorkspace({
   const listedChats = chats
     .map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))
     .filter(chat => chat.has_messages || chat.running || pinnedChatIds?.has(String(chat.id)))
+  // My chats / Shared chats, as the Möbius sidebar's Recents / Archived. For a
+  // member, My chats are their own and Shared chats those others shared (the
+  // owner's included). For the owner, My chats are hers and Shared chats those
+  // her members shared, which she reads in a tab of their own ('shared:<id>').
+  const activeChatId = activeTab.startsWith('chat:') ? activeTab.slice(5)
+    : activeTab.startsWith('shared:') ? activeTab.slice(7) : ''
+  const sharedRows = member ? chats.filter(chat => !chat.mine) : memberShared
+  const listState = query => (query.isLoading ? (
+    <p className="project-nav__empty" role="status">Loading chats…</p>
+  ) : query.isError ? (
+    <div className="project-nav__empty" role="alert"><p>{member && query.error?.message ? query.error.message : 'Chats are unavailable.'}</p><button type="button" onClick={() => query.refetch()}>Try again</button></div>
+  ) : null)
+  const sharedEmpty = <p className="project-nav__empty">{member ? 'Chats others share with the project appear here.' : 'Chats your members share with the project appear here.'}</p>
   const chatsSection = (
-    <section className="project-nav__chats" aria-labelledby={`project-chats-heading-${project.id}`}>
-      <div className="project-nav__chats-head" hidden={member}>
-        <h3 id={`project-chats-heading-${project.id}`} className="drawer__label">Chats</h3>
+    <section className="project-nav__chats" aria-label="Chats">
+      <ProjectChatTabs
+        id={`project-chats-${project.id}`}
+        tab={chatsTab}
+        onTab={setChatsTab}
+      />
+      <div id={`project-chats-${project.id}-panel`} role="tabpanel" aria-labelledby={`project-chats-${project.id}-tab-${chatsTab}`}>
+        {chatsTab === 'mine' ? (
+          <>
+            {listState(chatsQuery) || (member ? (
+              // A member's chats live on the owner's Möbius and open in their own tab.
+              <GuestChatList
+                projectId={project.id}
+                chats={chats.filter(chat => chat.mine)}
+                activeChatId={activeChatId}
+                onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
+                onError={setError}
+                empty={<p className="project-nav__empty">{canEdit ? 'Ask your assistant about this project. Your chats are yours unless you share them.' : 'You can read the chats others share with the project.'}</p>}
+              />
+            ) : listedChats.length === 0 ? (
+              <p className="project-nav__empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
+            ) : (
+              <ProjectChatList
+                chats={listedChats}
+                pinnedChatIds={pinnedChatIds}
+                ownerInputChatIds={ownerInputChatIds}
+                chatActions={projectChatActions}
+                onShare={shareChat}
+                activeChatId={activeChatId}
+                onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
+                onError={setError}
+              />
+            ))}
+          </>
+        ) : (
+          listState(member ? chatsQuery : memberSharedQuery) || (
+            <GuestChatList
+              projectId={project.id}
+              chats={sharedRows}
+              activeChatId={activeChatId}
+              onOpenChat={fromDrawer(chat => (member ? onOpenChat?.(chat) : openTab(`shared:${chat.id}`)))}
+              onError={setError}
+              empty={sharedEmpty}
+            />
+          )
+        )}
       </div>
-      {chatsQuery.isLoading ? (
-        <p className="project-nav__empty" role="status">Loading chats…</p>
-      ) : chatsQuery.isError ? (
-        <div className="project-nav__empty" role="alert"><p>{member && chatsQuery.error?.message ? chatsQuery.error.message : 'Chats are unavailable.'}</p><button type="button" onClick={() => chatsQuery.refetch()}>Try again</button></div>
-      ) : member ? (
-        // A member's chats live on the owner's Möbius and open in their own
-        // tab: My chats, then those others shared.
-        <GuestChatList
-          projectId={project.id}
-          chats={chats}
-          canWrite={canEdit}
-          activeChatId={activeTab.startsWith('chat:') ? activeTab.slice(5) : ''}
-          onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
-          onError={setError}
-        />
-      ) : listedChats.length === 0 ? (
-        <p className="project-nav__empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
-      ) : (
-        <ProjectChatList
-          chats={listedChats}
-          pinnedChatIds={pinnedChatIds}
-          ownerInputChatIds={ownerInputChatIds}
-          chatActions={projectChatActions}
-          onShare={shareChat}
-          activeChatId={activeTab.startsWith('chat:') ? activeTab.slice(5) : ''}
-          onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
-          onError={setError}
-        />
-      )}
     </section>
   )
 
@@ -488,7 +530,7 @@ export default function ProjectWorkspace({
           </button>
           <div className="project-workspace__identity">
             {renaming && !member ? renameForm
-              : activeTab.startsWith('chat:') || activeTab.startsWith('artifact:') || activeTab.startsWith('file:') ? <span className="project-workspace__title">{tabTitle(activeTab)}</span>
+              : activeTab.startsWith('chat:') || activeTab.startsWith('shared:') || activeTab.startsWith('artifact:') || activeTab.startsWith('file:') ? <span className="project-workspace__title">{tabTitle(activeTab)}</span>
                 : member ? memberTitle('project-workspace__title') : renameButton('project-workspace__title')}
           </div>
         </div>
@@ -502,7 +544,7 @@ export default function ProjectWorkspace({
               {tabs.map(id => (
                 <PaneTab
                   key={id}
-                  tab={{ kind: id.startsWith('chat:') ? 'chat' : id.startsWith('artifact:') ? 'artifact' : id.startsWith('file:') ? 'file' : 'page', id }}
+                  tab={{ kind: id.startsWith('chat:') || id.startsWith('shared:') ? 'chat' : id.startsWith('artifact:') ? 'artifact' : id.startsWith('file:') ? 'file' : 'page', id }}
                   label={id.startsWith('file:') && unsavedFiles.has(id.slice(5)) ? `${tabTitle(id)} •` : tabTitle(id)}
                   active={id === activeTab}
                   role="tab"
@@ -564,6 +606,15 @@ export default function ProjectWorkspace({
             )}
             {/* Chats and results keep their state across tab switches; an
                 off-screen project releases a running result. */}
+            {/* A chat a member shared: the owner reads it, never writes in it. */}
+            {tabs.filter(id => id.startsWith('shared:')).map(id => {
+              const chat = memberShared.find(row => String(row.id) === id.slice(7))
+              return (
+                <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
+                  {chat && <div className="remote-project-chat"><GuestChatPane projectId={project.id} chat={chat} canWrite={false} owner onError={setError} /></div>}
+                </div>
+              )
+            })}
             {tabs.filter(id => id.startsWith('chat:')).map(id => (
               <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
                 {renderChat?.(id.slice(5), { active: id === activeTab })}

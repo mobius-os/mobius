@@ -149,10 +149,6 @@
 /* The project's chats: the Möbius sidebar's own rows under a Chats label. */
 .project-nav__chats { display: flex; flex-direction: column; gap: 1px; margin-top: 10px; }
 .project-nav__chats .project-chats__list { display: flex; flex-direction: column; gap: 1px; }
-/* A member's two sections, My chats and Shared chats, each headed like Chats. */
-.project-nav__chats .project-chats__group { display: flex; flex-direction: column; gap: 1px; }
-.project-nav__chats .project-chats__group + .project-chats__group { margin-top: 10px; }
-.project-nav__chats-head[hidden] { display: none; }
 .project-chat-row__status { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
 /* Chat titles share the Möbius sidebar's desktop chat-row line height. */
 @media (min-width: 1024px) {
@@ -232,3 +228,7 @@
 .project-nav .project-finder-side .project-finder__version-action { font-size: 11px; font-weight: 650; }
 .project-nav .project-finder-side .project-finder__commit input { min-height: 34px; font-size: 13px; }
 .project-nav .project-finder-side .project-finder__commit button { min-height: 34px; font-size: 11px; font-weight: 700; }
+
+/* My chats / Shared chats: the Möbius sidebar's Recents / Archived toggle. */
+.project-nav__chats-head { display: flex; align-items: center; gap: 6px; padding-right: 6px; }
+.project-nav__chats-head .drawer__tabs { display: flex; align-items: center; padding: 0 6px 0 2px; }

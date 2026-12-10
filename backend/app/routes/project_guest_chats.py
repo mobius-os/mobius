@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from app import agent_relay, models, project_feed, project_guest_chats, providers
 from app.database import get_db
-from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
+from app.deps import ProjectPrincipal, get_current_owner, get_project_principal, reject_cross_site
 from app.routes.chat_embed import EmbedInstanceBody, mint_grant
 from app.timeutil import now_naive_utc
 
@@ -234,6 +234,90 @@ def revoke_guest_chat_sessions(
   _project, member = _member(db, project_id, principal)
   count = db.query(models.ChatEmbedGrant).filter(
     models.ChatEmbedGrant.project_member_id == member.id,
+    models.ChatEmbedGrant.chat_id == chat_id,
+    models.ChatEmbedGrant.instance_id == instance_id,
+    models.ChatEmbedGrant.revoked_at.is_(None),
+  ).update({models.ChatEmbedGrant.revoked_at: now_naive_utc()}, synchronize_session=False)
+  db.commit()
+  return {"revoked": count}
+
+
+# The owner's side: chats her members shared with the project, which she reads
+# (never writes in) in the same embedded chat, through a grant naming neither
+# an app nor a member (``deps.chat_embed_owner_reader``). Their private chats
+# stay invisible to her and her agents.
+
+def _owner_project(db: Session, project_id: str) -> models.Project:
+  project = db.query(models.Project).filter(
+    models.Project.id == project_id, models.Project.deleted_at.is_(None),
+  ).first()
+  if project is None:
+    raise HTTPException(404, "Project not found.")
+  return project
+
+
+def _shared_member_chat(db: Session, project: models.Project, chat_id: str) -> models.Chat:
+  found = project_guest_chats.row(db, chat_id)
+  chat = db.get(models.Chat, chat_id)
+  if (
+    found is None or found.shared_at is None or chat is None
+    or chat.deleted_at is not None or chat.project_id != project.id
+  ):
+    raise HTTPException(404, "Chat not found.")
+  return chat
+
+
+@router.get("/{project_id}/member-chats")
+def list_member_shared_chats(
+  project_id: str,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """The chats the project's members shared with it, most recent first."""
+  project = _owner_project(db, project_id)
+  return [{
+    "id": chat.id,
+    "title": chat.title or "New chat",
+    "mine": False,
+    "author": author.display_name,
+    "shared": True,
+    "activity_at": chat.activity_at,
+  } for chat, author in project_guest_chats.shared_by_members(db, str(project.id))]
+
+
+@router.post("/{project_id}/member-chats/{chat_id}/embed-capability", dependencies=[Depends(reject_cross_site)])
+def mint_member_chat_capability(
+  project_id: str,
+  chat_id: str,
+  body: EmbedInstanceBody,
+  owner: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """A one-use grant for the owner to read one shared member chat."""
+  project = _owner_project(db, project_id)
+  _shared_member_chat(db, project, chat_id)
+  return mint_grant(
+    db, chat_id=chat_id, instance_id=body.instance_id,
+    owner_epoch=owner.token_epoch, role="reader",
+  )
+
+
+@router.delete(
+  "/{project_id}/member-chats/{chat_id}/embed-sessions/{instance_id}",
+  dependencies=[Depends(reject_cross_site)],
+)
+def revoke_member_chat_sessions(
+  project_id: str,
+  chat_id: str,
+  instance_id: str,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Close the owner's reader frame for good."""
+  _owner_project(db, project_id)
+  count = db.query(models.ChatEmbedGrant).filter(
+    models.ChatEmbedGrant.app_id.is_(None),
+    models.ChatEmbedGrant.project_member_id.is_(None),
     models.ChatEmbedGrant.chat_id == chat_id,
     models.ChatEmbedGrant.instance_id == instance_id,
     models.ChatEmbedGrant.revoked_at.is_(None),

@@ -65,10 +65,11 @@ function renderWorkspace(props = {}, status, projectFields = {}) {
 
 test('the project sidebar lists New chat, Files, Results, then Chats, beside the Results page', () => {
   const markup = renderWorkspace({ onBack() {} })
-  assert.doesNotMatch(markup, /role="tablist"|role="tab"|role="tabpanel"/)
+  // No project tabs open yet; the only tabs are the chat lists' toggle.
+  assert.doesNotMatch(markup, /aria-label="Project tabs"/)
   const sidebar = sidebarOf(markup)
   assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"/)
-  const order = ['>New chat<', '>Files<', '>Results<', '>Chats<'].map(label => sidebar.indexOf(label))
+  const order = ['>New chat<', '>Files<', '>Results<', 'My chats</button>'].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   // New chat is an action, never a place: like the Möbius sidebar's, it is never highlighted.
@@ -519,10 +520,11 @@ test('a remote project opens in the ordinary project workspace, without its owne
   assert.doesNotMatch(markup, />GitHub</)
   // Its Chats are the member's own and those shared with the project.
   assert.match(sidebar, /drawer__item-text">New chat<\/span>/)
-  // In two sections: the member's own, then those others shared, with whose.
-  assert.match(sidebar, /aria-label="My chats"><h3 class="drawer__label">My chats<\/h3>[^]*Beds<\/span><\/button>/)
-  assert.match(sidebar, /aria-label="Shared chats"><h3 class="drawer__label">Shared chats<\/h3>[^]*Paths<\/span><small class="project-chat-row__status">Ana</)
-  assert.ok(sidebar.indexOf('My chats') < sidebar.indexOf('Shared chats'))
+  // My chats / Shared chats, as the Möbius sidebar's Recents / Archived: My
+  // chats shows first, with the member's own; others' wait under Shared chats.
+  assert.match(sidebar, /role="tablist" aria-label="Chat lists"[^]*aria-selected="true"[^>]*>[^]*?My chats<\/button>[^]*aria-selected="false"[^>]*>[^]*?Shared chats<\/button>/)
+  assert.match(sidebar, /role="tabpanel"[^]*Beds<\/span><\/button>/)
+  assert.doesNotMatch(sidebar, /Paths/)
   assert.doesNotMatch(markup, /Plan beds/)
   // An editor adds files (New file, New folder, Upload).
   const files = renderMemberFinder('editor')
@@ -535,7 +537,7 @@ test('a viewer of a remote project reads it but neither writes nor starts chats'
   assert.doesNotMatch(markup, /New chat|Start a chat/)
   const files = renderMemberFinder('viewer')
   assert.doesNotMatch(files, /aria-label="Add to Files"/)
-  assert.match(markup, /Chats others share with the project appear here\./)
+  assert.match(markup, /You can read the chats others share with the project\./)
 })
 
 test('a remote project’s chat opens bare in its tab; Share and Delete live in its sidebar row’s menu', async () => {

@@ -7,7 +7,7 @@ owner's models; ``models.ProjectGuestChat`` says whose it is:
 
 - the member opens it in the ordinary embedded chat, through a chat embed
   grant that names them (``routes/project_guest_chats``); to everyone else,
-  the owner and her agents included, it does not exist
+  the owner and her agents included, it does not exist until shared
   (``resource_access.get_active_chat_or_404``, ``exclude``, and
   ``owner_event`` for the owner's live event stream);
 - its agent edits the project, credited to them (``member_of``), so only a
@@ -18,7 +18,8 @@ owner's models; ``models.ProjectGuestChat`` says whose it is:
 
 The owner may share one of her own project chats the same way
 (``models.ProjectSharedChat``): members then read it, and only she writes in
-it.
+it. She reads the chats members shared (``shared_by_members``), never their
+private ones, through a read-only embedded chat of her own.
 """
 
 from __future__ import annotations
@@ -184,6 +185,22 @@ def set_owner_shared(db: Session, chat_id: str, shared: bool) -> None:
     db.add(models.ProjectSharedChat(chat_id=chat_id))
   elif not shared and found is not None:
     db.delete(found)
+
+
+def shared_by_members(db: Session, project_id: str) -> list[tuple[models.Chat, models.ProjectMember]]:
+  """Members' live chats they shared in the project, with whose, most recent
+  first: what the owner may read."""
+  return db.query(models.Chat, models.ProjectMember).join(
+    models.ProjectGuestChat, models.ProjectGuestChat.chat_id == models.Chat.id,
+  ).join(
+    models.ProjectMember, models.ProjectMember.id == models.ProjectGuestChat.member_id,
+  ).filter(
+    models.Chat.project_id == project_id,
+    models.Chat.deleted_at.is_(None),
+    models.ProjectGuestChat.shared_at.isnot(None),
+  ).order_by(
+    models.Chat.activity_at.desc(), models.Chat.updated_at.desc(), models.Chat.id.desc(),
+  ).all()
 
 
 def chats_of(db: Session, member_id: str) -> list[models.ProjectGuestChat]:

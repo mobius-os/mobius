@@ -503,3 +503,51 @@ def test_the_owner_shares_her_chat_and_members_only_read_it(client, auth, db):
   client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": False})
   assert client.get(f"/api/chats/{own}", headers=headers).status_code == 403
   assert client.get(f"/api/projects/{project}/guest-chats", headers=sam).json() == []
+
+
+def _owner_open(client, project, chat_id, auth, instance="owner-reader-00001"):
+  minted = client.post(
+    f"/api/projects/{project}/member-chats/{chat_id}/embed-capability",
+    headers=auth, json={"instance_id": instance},
+  )
+  if minted.status_code != 200:
+    return minted, None
+  exchanged = client.post(
+    "/api/app-chat-embeds/session", json={"instance_id": instance},
+    headers={"Authorization": f"Bearer {minted.json()['capability']}"},
+  )
+  assert exchanged.status_code == 200, exchanged.text
+  session = exchanged.json()
+  return session, {"Authorization": f"Bearer {session['token']}", "X-Mobius-Embed-Instance": instance}
+
+
+def test_the_owner_reads_a_members_shared_chat_and_never_a_private_one(client, auth, db):
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  chat = _start(client, project, sam)
+  # Private: not listed, and no reader grant.
+  assert client.get(f"/api/projects/{project}/member-chats", headers=auth).json() == []
+  refused, _ = _owner_open(client, project, chat["id"], auth)
+  assert refused.status_code == 404
+  # A member may not use the owner's list.
+  assert client.get(f"/api/projects/{project}/member-chats", headers=sam).status_code in (401, 403)
+
+  _share(client, project, chat["id"], sam)
+  [listed] = client.get(f"/api/projects/{project}/member-chats", headers=auth).json()
+  assert (listed["id"], listed["author"], listed["mine"]) == (chat["id"], "Sam", False)
+  session, headers = _owner_open(client, project, chat["id"], auth)
+  assert (session["role"], session["app_id"]) == ("reader", None)
+  assert set(session["operations"]) == {"chat:read", "chat:stream", "chat:media"}
+  assert client.get(f"/api/chats/{chat['id']}", headers=headers).status_code == 200
+  assert client.post(f"/api/chats/{chat['id']}/messages", headers=headers, json={"content": "hi"}).status_code == 403
+  # Her ordinary token still finds no such chat: only the reader view reads it.
+  assert client.get(f"/api/chats/{chat['id']}", headers=auth).status_code == 404
+  # The session reaches only that chat, never the member's private ones.
+  _used(db, chat["id"])
+  other = _start(client, project, sam)
+  assert other["id"] != chat["id"]
+  assert client.get(f"/api/chats/{other['id']}", headers=headers).status_code == 403
+
+  # Unsharing ends her view at once.
+  _share(client, project, chat["id"], sam, shared=False)
+  assert client.get(f"/api/chats/{chat['id']}", headers=headers).status_code == 403
+  assert client.get(f"/api/projects/{project}/member-chats", headers=auth).json() == []

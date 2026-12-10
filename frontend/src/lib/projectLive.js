@@ -8,7 +8,7 @@
 // `touched` topics for what is not a file (backend project_feed.TOPICS).
 import { BASE, getToken, remoteProjectInvite } from '../api/client.js'
 import { projectQueries } from '../hooks/queries.js'
-import { guestChatsKey } from './projectGuestChats.js'
+import { guestChatsKey, memberChatsKey } from './projectGuestChats.js'
 
 const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 30_000
@@ -21,6 +21,7 @@ export function refreshProjectTopics(queryClient, projectId, topics) {
   for (const topic of Array.isArray(topics) ? topics : []) {
     if (topic === 'chats') {
       void queryClient.invalidateQueries({ queryKey: guestChatsKey(id) })
+      void queryClient.invalidateQueries({ queryKey: memberChatsKey(id) })
       void queryClient.invalidateQueries({ queryKey: projectQueries.keys.chats(id), exact: true })
     } else if (topic === 'members') {
       void queryClient.invalidateQueries({ queryKey: ['projects', 'collaboration', id] })

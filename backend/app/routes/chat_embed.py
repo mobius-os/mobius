@@ -21,7 +21,7 @@ from app.browser_access import BrowserLineage
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
-  Principal, chat_embed_embedder_live, chat_embed_grant_is_latest_consumed,
+  Principal, chat_embed_embedder_live, chat_embed_grant_is_latest_consumed, chat_embed_holder_filter,
   get_principal, reject_cross_site,
 )
 from app.resource_access import require_active_chat_access
@@ -252,9 +252,7 @@ def exchange_embed_capability(
   # instance. The old session remains valid until this atomic handoff succeeds,
   # then becomes unusable on its very next server request.
   db.query(models.ChatEmbedGrant).filter(
-    models.ChatEmbedGrant.app_id == grant.app_id
-    if grant.project_member_id is None
-    else models.ChatEmbedGrant.project_member_id == grant.project_member_id,
+    chat_embed_holder_filter(grant),
     models.ChatEmbedGrant.chat_id == grant.chat_id,
     models.ChatEmbedGrant.instance_id == grant.instance_id,
     models.ChatEmbedGrant.session_id.isnot(None),
