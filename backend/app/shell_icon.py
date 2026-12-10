@@ -31,12 +31,11 @@ THEMED_ICON_SIZES = {
 }
 
 
-def themed_icon_png(static_dir: Path, path: str, bg: str) -> bytes | None:
+def themed_icon_png(mark: Path | None, path: str, bg: str) -> bytes | None:
   """PNG bytes of `path` composited onto `bg`, or None to serve the file."""
   size = THEMED_ICON_SIZES.get(path)
-  if size is None:
+  if size is None or mark is None:
     return None
-  mark = static_dir / MARK_PATH
   try:
     stamp = mark.stat().st_mtime_ns
     rgb = ImageColor.getrgb(bg.strip())[:3]

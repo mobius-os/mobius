@@ -2185,10 +2185,11 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
         headers={"Cache-Control": "no-cache, must-revalidate"},
       )
 
-    from app.shell_icon import THEMED_ICON_SIZES, themed_icon_png
+    from app.shell_icon import MARK_PATH, THEMED_ICON_SIZES, themed_icon_png
     if path in THEMED_ICON_SIZES:
+      mark = _contained_file(static_dir, MARK_PATH)
       themed = await run_in_threadpool(
-        themed_icon_png, static_dir, path, get_bg_color(settings.data_dir),
+        themed_icon_png, mark, path, get_bg_color(settings.data_dir),
       )
       if themed is not None:
         # Revalidate like the manifest: the bytes follow the theme.
