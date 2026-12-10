@@ -155,6 +155,18 @@ def owner_shared(db: Session, chat_id: str) -> bool:
   return db.get(models.ProjectSharedChat, chat_id) is not None
 
 
+def report_listed(db: Session, chat: models.Chat) -> None:
+  """After a committed change to how ``chat`` is listed (its name, or whether
+  it is there at all), tell the project's members if any of them sees it: a
+  member's own chat, or one the owner shared."""
+  if chat.project_id is None:
+    return
+  if row(db, chat.id) is None and not owner_shared(db, chat.id):
+    return
+  from app import project_feed
+  project_feed.touch(str(chat.project_id), "chats")
+
+
 def owner_shared_ids(db: Session, chat_ids) -> set[str]:
   """Which of these chats the owner shared with the project, in one query."""
   ids = [str(i) for i in chat_ids]

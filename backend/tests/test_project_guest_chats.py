@@ -551,3 +551,38 @@ def test_the_owner_reads_a_members_shared_chat_and_never_a_private_one(client, a
   _share(client, project, chat["id"], sam, shared=False)
   assert client.get(f"/api/chats/{chat['id']}", headers=headers).status_code == 403
   assert client.get(f"/api/projects/{project}/member-chats", headers=auth).json() == []
+
+
+def test_members_hear_when_the_owner_renames_deletes_or_recovers_a_chat_she_shared(client, auth, db, monkeypatch):
+  from app import project_feed
+  project, _sam_id, _sam = _member(client, auth, name="Sam")
+  shared = _owner_chat(db, project)
+  private = _owner_chat(db, project)
+  client.put(f"/api/projects/{project}/chats/{shared}/sharing", headers=auth, json={"shared": True})
+  touched = []
+  monkeypatch.setattr(project_feed, "touch", lambda project_id, *topics: touched.append((project_id, topics)))
+
+  assert client.patch(f"/api/chats/{shared}", headers=auth, json={"title": "Renamed"}).status_code == 200
+  assert touched == [(project, ("chats",))]
+  touched.clear()
+  assert client.delete(f"/api/chats/{shared}", headers=auth).status_code == 204
+  assert touched == [(project, ("chats",))]
+  touched.clear()
+  assert client.post(f"/api/chats/{shared}/recover", headers=auth).status_code == 200
+  assert touched == [(project, ("chats",))]
+
+  # A chat she never shared is not the members' business.
+  touched.clear()
+  assert client.patch(f"/api/chats/{private}", headers=auth, json={"title": "Mine"}).status_code == 200
+  assert client.delete(f"/api/chats/{private}", headers=auth).status_code == 204
+  assert touched == []
+
+
+def test_a_member_deleting_their_own_chat_tells_the_project_once(client, auth, monkeypatch):
+  from app import project_feed
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  chat = _start(client, project, sam)
+  touched = []
+  monkeypatch.setattr(project_feed, "touch", lambda project_id, *topics: touched.append((project_id, topics)))
+  assert client.delete(f"/api/projects/{project}/guest-chats/{chat['id']}", headers=sam).status_code == 204
+  assert touched == [(project, ("chats",))]

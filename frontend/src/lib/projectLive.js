@@ -14,6 +14,9 @@ const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 30_000
 // Close codes that mean this access ended: following stops.
 const ACCESS_ENDED = new Set([4403])
+// What a resumed stream cannot replay: only files have a durable cursor, so a
+// reconnect reads these again in case a touch was sent while it was away.
+const UNVERSIONED_TOPICS = ['chats', 'members', 'results']
 
 // Read again what `topics` name ('chats', 'members', 'results').
 export function refreshProjectTopics(queryClient, projectId, topics) {
@@ -66,9 +69,9 @@ export function projectFeedUrl(projectId, location = globalThis.location, base =
   return `${scheme}//${location?.host}${base}${path}`
 }
 
-// Follow a project as a member until `stop()`: reconnects after a drop (from
-// the last cursor, so nothing is missed), and stops for good once access
-// ended. The owner's own screens use the system event stream instead.
+// Follow a project as a member until `stop()`: reconnects after a drop (files
+// from the last cursor, chats, members and Results read again, so nothing is
+// missed), and stops for good once access ended. The owner's own screens use the system event stream instead.
 export function followProject(projectId, queryClient, {
   WebSocketImpl = globalThis.WebSocket,
   token = getToken,
@@ -83,15 +86,19 @@ export function followProject(projectId, queryClient, {
   let cursor = null
   let retryMs = RETRY_MIN_MS
 
-  const onFrame = raw => {
+  const onFrame = (raw, connection) => {
     let frame
     try { frame = JSON.parse(raw) } catch { return }
     if (!frame || typeof frame !== 'object') return
     if (frame.type === 'changes') {
       const first = cursor === null
+      const resumed = !first && !connection.answered
+      connection.answered = true
       const next = Number(frame.cursor)
       if (Number.isFinite(next)) cursor = Math.max(cursor ?? 0, next)
       retryMs = RETRY_MIN_MS
+      // Touches sent while this screen was away are not replayed.
+      if (resumed) refreshProjectTopics(queryClient, projectId, UNVERSIONED_TOPICS)
       // The first answer only sets where this screen starts reading from.
       if (!first) applyProjectChanges(queryClient, projectId, frame.changes, { truncated: !!frame.truncated })
     } else if (frame.type === 'touched') {
@@ -104,6 +111,7 @@ export function followProject(projectId, queryClient, {
   const connect = () => {
     if (stopped) return
     const current = new WebSocketImpl(url)
+    const connection = { answered: false }
     socket = current
     current.onopen = async () => {
       let bearer = null
@@ -112,7 +120,7 @@ export function followProject(projectId, queryClient, {
       if (!bearer) { current.close(); return }
       current.send(JSON.stringify({ type: 'hello', token: bearer, after: cursor }))
     }
-    current.onmessage = event => { if (socket === current) onFrame(event.data) }
+    current.onmessage = event => { if (socket === current) onFrame(event.data, connection) }
     current.onclose = event => {
       if (socket !== current) return
       socket = null

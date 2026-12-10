@@ -64,3 +64,31 @@ test('changes and touches after the first answer refresh what they name, and a d
   assert.equal(timers.length, 1, 'access that ended is not retried')
   feed.stop()
 })
+
+test('a reconnect reads chats, members and Results again, since only files resume from the cursor', async () => {
+  const client = fakeClient()
+  const { sockets, FakeSocket } = fakeSockets()
+  const timers = []
+  const feed = followProject('p1', client, {
+    WebSocketImpl: FakeSocket, token: () => 'my-login', setTimer: fn => timers.push(fn), clearTimer: () => {},
+  })
+  await sockets[0].onopen()
+  sockets[0].frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
+  assert.deepEqual(client.invalidated, [], 'the first subscription reads nothing again')
+
+  // A chat was unshared and a Result deleted while the socket was down; no file changed.
+  sockets[0].onclose({ code: 1006 })
+  timers[0]()
+  await sockets[1].onopen()
+  sockets[1].frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
+  assert.ok(client.invalidated.includes('projects/member-chats/p1'))
+  assert.ok(client.invalidated.includes('projects/guest-chats/p1'))
+  assert.ok(client.invalidated.includes('projects/collaboration/p1'))
+  assert.ok(client.invalidated.includes('projects/artifacts/p1'))
+  assert.ok(!client.invalidated.includes('projects/files/p1'), 'unchanged files are not read again')
+
+  client.invalidated.length = 0
+  sockets[1].frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
+  assert.deepEqual(client.invalidated, [], 'only the answer to a reconnect reads them again')
+  feed.stop()
+})
