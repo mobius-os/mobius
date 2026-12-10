@@ -385,9 +385,10 @@ async def _tell_owner_a_key_was_signed_by(
 
 @router.get("/{name}/oauth2")
 async def sign_in_status(name: str, principal: Principal = Depends(get_principal)) -> dict:
-  """``{signed_in, token_host, client_id}``: whether the key is signed in,
-  where the vault renews it, and its client id (always plain: an app builds
-  the provider's consent address with it)."""
+  """``{signed_in, token_host, client_id, signed_in_by}``: whether the key is
+  signed in, where the vault renews it, its client id (always plain: an app
+  builds the provider's consent address with it), and the provider's id for
+  who signed it in (Slack's installing user, an OpenID ``sub``), or null."""
   return await _sign_in_call("GET", f"/keys/{quote(name, safe='')}/oauth2", principal)
 
 
@@ -399,7 +400,7 @@ async def sign_in(
 ) -> dict:
   """Finish a sign-in: the vault exchanges the ``code`` the provider sent to
   ``redirect_uri`` (and the PKCE ``code_verifier``) for a refresh token it
-  keeps. Answers ``{signed_in, scope, email}``, never a token."""
+  keeps. Answers ``{signed_in, scope, email, signed_in_by}``, never a token."""
   _refuse_helpers_signing_in(principal)
   payload = {k: body[k] for k in ("code", "code_verifier", "redirect_uri") if k in body}
   answer = await _sign_in_call("POST", f"/keys/{quote(name, safe='')}/oauth2/exchange", principal, payload)

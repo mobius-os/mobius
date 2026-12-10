@@ -202,14 +202,16 @@ MAX_REDIRECT_URI = 2048
 # What a sign-in's answer may relay from the provider: a standard OAuth error
 # code (RFC 6749 5.2, RFC 7009 and the common ones; any other is left out, so
 # a provider can't pass text through it), the scope it granted
-# (space-separated scope names or URLs) and the email of the account (from its
-# id_token), each only in a strict, bounded form.
+# (space-separated scope names or URLs), the email of the account (from its
+# id_token) and the provider's id for that account (``signed_in_account``),
+# each only in a strict, bounded form.
 OAUTH_ERRORS = frozenset({
   "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
   "invalid_scope", "access_denied", "unsupported_token_type", "server_error", "temporarily_unavailable",
 })
 OAUTH_SCOPE_RE = re.compile(r"[A-Za-z0-9._:/~+=-]{1,256}(?: [A-Za-z0-9._:/~+=-]{1,256}){0,31}")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}")
+ACCOUNT_RE = re.compile(r"[A-Za-z0-9._:@|-]{1,255}")
 PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 # A token endpoint that refuses in a 2xx answer (``{"ok": false, "error":
 # "invalid_code"}``, Slack's way) names a code of this shape; these ones
@@ -3365,18 +3367,24 @@ class Vault:
     return record
 
   def sign_in_status(self, name: str, caller: tuple[str, str]) -> dict:
-    """Whether sign-in key ``name`` is signed in, where it renews, and its
+    """Whether sign-in key ``name`` is signed in, where it renews, its
     client id (always plain), which an app needs to send the owner
-    to the provider's consent page."""
+    to the provider's consent page, and who signed it in: the provider's id
+    for that account (``signed_in_account``), None when it didn't say or the
+    key isn't signed in."""
     validate_name(name)
     with self._lock:
       record = self._sign_in_record(name, caller)
       inject = record["inject"]
       client = _part(record, inject["client_id"])
+      signed_in = _part(record, inject["refresh_token"]) is not None
       return {
-        "signed_in": _part(record, inject["refresh_token"]) is not None,
+        "signed_in": signed_in,
         "token_host": endpoint_target(inject["token_endpoint"])[0],
         "client_id": client["text"],
+        # Anything that drops the refresh token (signing out, new credentials)
+        # hides it, and the next sign-in replaces it.
+        "signed_in_by": record.get("signed_in_by") if signed_in else None,
       }
 
   def sign_in_parts(self, name: str, caller: tuple[str, str]) -> tuple[dict, dict]:
@@ -3392,14 +3400,15 @@ class Vault:
 
   def save_sign_in(
     self, name: str, inject: dict, refresh_token: str | None, *,
-    caller: tuple[str, str], replaces: str | None = None,
+    caller: tuple[str, str], replaces: str | None = None, account: str | None = None,
   ) -> bool:
     """Save ``refresh_token`` as sign-in key ``name``'s, or with None remove
     it (signing out), while the key is still sent with ``inject`` and
     ``caller`` may still sign it in. A renewal names the token it ``replaces``
     and is saved only while the key still holds that one, so it never undoes
-    a sign-out or a newer sign-in. Audited under ``caller``; returns whether
-    the key changed.
+    a sign-out or a newer sign-in. A new sign-in records ``account``, who
+    signed in (``signed_in_account``); a renewal keeps it. Audited under
+    ``caller``; returns whether the key changed.
 
     On a locked key the token is sealed to the vault password like every
     other part, and one saved while the key is unlocked stays usable for the
@@ -3410,7 +3419,8 @@ class Vault:
       if outer:
         self._fresh_seals = {}
       try:
-        changed = self._save_sign_in(name, inject, refresh_token, caller=caller, replaces=replaces)
+        changed = self._save_sign_in(name, inject, refresh_token, caller=caller, replaces=replaces,
+                                     account=account)
         if outer and changed:
           self._carry_unlock(name, created=False, open_unlock=False, actor=caller_text(caller))
         return changed
@@ -3420,7 +3430,7 @@ class Vault:
 
   def _save_sign_in(
     self, name: str, inject: dict, refresh_token: str | None, *,
-    caller: tuple[str, str], replaces: str | None,
+    caller: tuple[str, str], replaces: str | None, account: str | None = None,
   ) -> bool:
     with self._change():
       record = self._sign_in_record(name, caller)
@@ -3435,6 +3445,7 @@ class Vault:
         if current is None:
           return False
         record["parts"] = kept
+        record.pop("signed_in_by", None)
         outcome = "signed out"
       else:
         if len(kept) >= MAX_PARTS:
@@ -3442,6 +3453,11 @@ class Vault:
         meta = {"name": part_name, "label": (current or {}).get("label") or SIGN_IN_LABEL, "secret": True}
         record["parts"] = [*kept, self._seal_part(name, meta, validate_value(refresh_token),
                                                     locked=bool(record.get("locked")))]
+        if replaces is None:
+          if account:
+            record["signed_in_by"] = account
+          else:
+            record.pop("signed_in_by", None)
         outcome = "sign-in renewed" if replaces is not None else "signed in"
       self._touch(record)
       self._audit_change(name, caller_text(caller), outcome)
@@ -4033,8 +4049,8 @@ def oauth2_access(host: str, answer: dict, now: float) -> tuple[str, float]:
   return _usable_token(host, answer.get("access_token")), now + min(lifetime, OAUTH_MAX_LIFETIME)
 
 
-def id_token_email(answer: dict) -> str | None:
-  """The ``email`` an OpenID token endpoint's ``id_token`` names, or None.
+def _id_token_claims(answer: dict) -> dict:
+  """The claims of an OpenID token endpoint's ``id_token``, or {}.
 
   Read without checking its signature: the vault received it straight from
   the token endpoint the owner approved, over TLS, so it says what that
@@ -4043,19 +4059,37 @@ def id_token_email(answer: dict) -> str | None:
     payload = str(answer.get("id_token") or "").split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
   except (IndexError, ValueError, binascii.Error):
-    return None
-  email = claims.get("email") if isinstance(claims, dict) else None
+    return {}
+  return claims if isinstance(claims, dict) else {}
+
+
+def id_token_email(answer: dict) -> str | None:
+  """The ``email`` an OpenID token endpoint's ``id_token`` names, or None."""
+  email = _id_token_claims(answer).get("email")
   return email if isinstance(email, str) and len(email) <= 254 and EMAIL_RE.fullmatch(email) else None
 
 
+def signed_in_account(answer: dict) -> str | None:
+  """The provider's own id for the account that signed in, or None: Slack's
+  ``authed_user.id`` (the person who added the app to the workspace), else
+  the OpenID ``id_token``'s ``sub``. An app uses it to know who signed in,
+  for example to greet the person who installed it."""
+  slack = answer.get("authed_user")
+  account = slack.get("id") if isinstance(slack, dict) else None
+  if account is None:
+    account = _id_token_claims(answer).get("sub")
+  return account if isinstance(account, str) and ACCOUNT_RE.fullmatch(account) else None
+
+
 def signed_in_answer(answer: dict, *known: str) -> dict:
-  """What finishing a sign-in answers: that it worked, the ``scope`` granted
-  and the account's ``email``, each only in its strict form and dropped (None)
-  if it holds any ``known`` secret (the client secret, a refresh, access or
-  id token, the code), so a provider can't pass one to the caller there."""
+  """What finishing a sign-in answers: that it worked, the ``scope`` granted,
+  the account's ``email`` and the provider's id for it (``signed_in_by``),
+  each only in its strict form and dropped (None) if it holds any ``known``
+  secret (the client secret, a refresh, access or id token, the code), so a
+  provider can't pass one to the caller there."""
   scope = answer.get("scope")
   shown = {"scope": scope if isinstance(scope, str) and len(scope) <= 2048 and OAUTH_SCOPE_RE.fullmatch(scope) else None,
-           "email": id_token_email(answer)}
+           "email": id_token_email(answer), "signed_in_by": signed_in_account(answer)}
   for field, text in shown.items():
     if text is not None and any(secret and secret in text for secret in known):
       shown[field] = None
@@ -4432,8 +4466,8 @@ class VaultHandler(BaseHTTPRequestHandler):
     """Finish a sign-in: exchange the authorization ``code`` the provider
     sent back to ``redirect_uri`` (with the PKCE ``code_verifier``, if the
     sign-in began with one) for a refresh token, and keep it as the key's.
-    Answers only whether it worked, the scope granted and the account's
-    email: never a token."""
+    Answers only whether it worked, the scope granted, the account's
+    email and the provider's id for it: never a token."""
     caller = parse_caller(self.headers.get("X-Vault-Caller"))
     grant = _authorization_code_grant(body)
     with self.server.tokens.sign_in_lock(name):
@@ -4445,12 +4479,14 @@ class VaultHandler(BaseHTTPRequestHandler):
                          "for offline access, and for consent again if this account signed in before.")
       refresh = _usable_token(host, refresh)
       token, expires = oauth2_access(host, answer, time.time())
-      self.vault.save_sign_in(name, inject, refresh, caller=caller)
+      shown = signed_in_answer(answer, values[inject["client_secret"]], values.get(inject["refresh_token"]),
+                               refresh, token, str(answer.get("id_token") or ""), grant["code"],
+                               grant.get("code_verifier"))
+      self.vault.save_sign_in(name, inject, refresh, caller=caller, account=shown["signed_in_by"])
       self.server.tokens.drop_prefix(f"oauth2:{name}:")
       self.server.tokens.put(_sign_in_cache_key(name, inject, {**values, inject["refresh_token"]: refresh}),
                              token, expires)
-    return signed_in_answer(answer, values[inject["client_secret"]], values.get(inject["refresh_token"]), refresh,
-                            token, str(answer.get("id_token") or ""), grant["code"], grant.get("code_verifier"))
+    return shown
 
   def _sign_out(self, name: str) -> dict:
     """Sign key ``name`` out: revoke its refresh token where the recipe says

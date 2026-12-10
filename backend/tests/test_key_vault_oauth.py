@@ -97,6 +97,11 @@ class _Provider(BaseHTTPRequestHandler):
       if form.get("grant_type") == "authorization_code":
         if form.get("code") == "no-offline":
           return self._json(200, {"access_token": "ya29.fake-access-no-offline", "expires_in": 3599})
+        if form.get("code") == "slack":
+          # Slack's oauth.v2.access: who added the app is authed_user, with no id_token.
+          return self._json(200, {"ok": True, "access_token": "xoxe.xoxb-fake", "expires_in": 43200,
+                                  "refresh_token": REFRESH, "scope": "chat:write",
+                                  "authed_user": {"id": "U0INSTALL"}, "team": {"id": "T0TEAM"}})
         scope, email = "https://www.googleapis.com/auth/gmail.readonly openid email", "owner@example.com"
         if cls.echo:
           # A provider (or a site posing as one) handing the secrets back.
@@ -248,7 +253,7 @@ def test_a_sign_in_key_is_asked_for_and_approved_with_only_its_client(vault):
   [key] = vault.list_keys()
   assert [(p["name"], p["secret"]) for p in key["parts"]] == [("client_id", False), ("client_secret", True)]
   assert vault.sign_in_status("gmail", ("agent", "c1")) == {
-    "signed_in": False, "token_host": "oauth2.googleapis.com", "client_id": CLIENT_ID}
+    "signed_in": False, "token_host": "oauth2.googleapis.com", "client_id": CLIENT_ID, "signed_in_by": None}
 
 
 def test_a_request_never_asks_the_owner_to_paste_the_refresh_token(vault):
@@ -410,7 +415,7 @@ def test_signing_in_keeps_the_refresh_token_and_answers_no_token(vault, vc):
   verifier = "v" * 43
   answer = _exchange(vc, code_verifier=verifier)
   assert answer.status_code == 200, answer.text
-  assert answer.json() == {"signed_in": True, "email": "owner@example.com",
+  assert answer.json() == {"signed_in": True, "email": "owner@example.com", "signed_in_by": "1",
                            "scope": "https://www.googleapis.com/auth/gmail.readonly openid email"}
   [request] = _Provider.token_requests
   assert request["form"] == {"grant_type": "authorization_code", "code": "4/fake-code", "redirect_uri": REDIRECT,
@@ -431,7 +436,7 @@ def test_a_sign_in_answer_never_relays_a_secret_the_provider_echoes(vault, vc):
   _key(vault, signed_in=False)
   answer = _exchange(vc)
   assert answer.status_code == 200
-  assert answer.json() == {"signed_in": True, "scope": None, "email": None}
+  assert answer.json() == {"signed_in": True, "scope": None, "email": None, "signed_in_by": "1"}
   assert REFRESH not in answer.text and CLIENT_SECRET not in answer.text
 
 
@@ -440,9 +445,51 @@ def test_a_sign_in_answer_never_relays_a_secret_the_provider_echoes(vault, vc):
 ])
 def test_a_sign_in_answer_relays_only_a_wellformed_scope_and_email(scope, email):
   answer = {"scope": scope, "id_token": _id_token({"email": email})}
-  assert kv.signed_in_answer(answer) == {"signed_in": True, "scope": None, "email": None}
+  assert kv.signed_in_answer(answer) == {"signed_in": True, "scope": None, "email": None, "signed_in_by": None}
   good = {"scope": "openid https://www.googleapis.com/auth/calendar", "id_token": _id_token({"email": "a.b+c@example.co.uk"})}
   assert kv.signed_in_answer(good)["email"] == "a.b+c@example.co.uk"
+
+
+def test_a_sign_in_remembers_who_signed_in_until_it_ends(vault, vc):
+  _key(vault, signed_in=False)
+  answer = _exchange(vc, code="slack")
+  assert answer.status_code == 200, answer.text
+  assert answer.json()["signed_in_by"] == "U0INSTALL"
+  assert vault.sign_in_status("gmail", ("owner", ""))["signed_in_by"] == "U0INSTALL"
+  recipe = vault._records["gmail"]["inject"]
+  # A renewal keeps it; a new sign-in that names no one clears it.
+  vault.save_sign_in("gmail", recipe, "1//renewed", caller=("platform", "oauth-refresh"), replaces=REFRESH)
+  assert vault.sign_in_status("gmail", ("owner", ""))["signed_in_by"] == "U0INSTALL"
+  vault.save_sign_in("gmail", recipe, "1//again", caller=("owner", ""))
+  assert vault.sign_in_status("gmail", ("owner", ""))["signed_in_by"] is None
+  vault.save_sign_in("gmail", recipe, "1//third", caller=("owner", ""), account="U0OTHER")
+  vault.save_sign_in("gmail", recipe, None, caller=("owner", ""))
+  status = vault.sign_in_status("gmail", ("owner", ""))
+  assert status["signed_in"] is False and status["signed_in_by"] is None
+  assert "signed_in_by" not in vault._records["gmail"]
+
+
+def test_who_signed_in_is_hidden_once_new_credentials_sign_the_key_out(vault):
+  _key(vault)
+  recipe = vault._records["gmail"]["inject"]
+  vault.save_sign_in("gmail", recipe, "1//new", caller=("owner", ""), account="U0INSTALL")
+  vault.put_key("gmail", {"remove_parts": ["refresh_token"]})
+  assert vault.sign_in_status("gmail", ("owner", ""))["signed_in_by"] is None
+
+
+@pytest.mark.parametrize("answer, account", [
+  ({"authed_user": {"id": "U0INSTALL"}}, "U0INSTALL"),
+  ({"id_token": _id_token({"sub": "1234567890"})}, "1234567890"),
+  ({"authed_user": {"id": "U0 X"}}, None), ({"authed_user": {"id": "x" * 256}}, None),
+  ({"authed_user": "U0INSTALL"}, None), ({"id_token": _id_token({"sub": 7})}, None), ({}, None),
+])
+def test_who_signed_in_is_relayed_only_in_a_strict_form(answer, account):
+  assert kv.signed_in_account(answer) == account
+  assert kv.signed_in_answer(answer)["signed_in_by"] == account
+
+
+def test_who_signed_in_is_dropped_if_it_holds_a_secret():
+  assert kv.signed_in_answer({"authed_user": {"id": "abc-SECRET-def"}}, "SECRET")["signed_in_by"] is None
 
 
 def test_an_agent_cannot_sign_in_a_key_kept_from_agents(vault, vc):
@@ -668,7 +715,8 @@ def test_an_app_signs_in_through_the_server_and_borrows_without_seeing_a_token(c
   _granted(routed, mail)
   app_auth = _app_auth(db, mail)
   status = client.get("/api/keys/gmail/oauth2", headers=app_auth)
-  assert status.json() == {"signed_in": False, "token_host": "oauth2.googleapis.com", "client_id": CLIENT_ID}
+  assert status.json() == {"signed_in": False, "token_host": "oauth2.googleapis.com", "client_id": CLIENT_ID,
+                           "signed_in_by": None}
   # Before signing in, a borrow's refusal reaches the app with its code.
   early = client.get("/api/keys/use/gmail/gmail.googleapis.com/gmail/v1/users/me/labels", headers=app_auth)
   assert early.status_code == 409 and early.json()["code"] == "not_signed_in"
