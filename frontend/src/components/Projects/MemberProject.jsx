@@ -101,10 +101,9 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
 }
 
 // One of the member's chats: a tab of the project, or (from a layout saved
-// before chats opened there) a shell tab of its own, with `onOpenProject` and
-// `onClose`. The chat lives on the owner's Möbius and opens in the embedded
+// before chats opened there) a shell tab of its own, with `onOpenProject`. The chat lives on the owner's Möbius and opens in the embedded
 // chat frame (GuestChats).
-export function MemberProjectChat({ projectId, chatId, onOpenProject = null, onClose = null }) {
+export function MemberProjectChat({ projectId, chatId, onOpenProject = null }) {
   const [error, setError] = useState('')
   const chats = useQuery(guestChatsQuery(projectId))
   // The frame is opened once the role is known: whether it offers the model
@@ -125,7 +124,7 @@ export function MemberProjectChat({ projectId, chatId, onOpenProject = null, onC
             {onOpenProject && <button type="button" onClick={onOpenProject}>Back to the project</button>}
           </div>
         ) : (
-          <GuestChatPane projectId={projectId} chat={chat} canWrite={membership.canEdit} onBack={onOpenProject} onDeleted={onClose || undefined} onError={setError} />
+          <GuestChatPane projectId={projectId} chat={chat} canWrite={membership.canEdit} onBack={onOpenProject} onError={setError} />
         )}
       {error && <p className="projects-error" role="alert">{error}</p>}
     </div>

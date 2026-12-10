@@ -10,7 +10,8 @@ import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { buildProjectFileArtifact } from '../../lib/projectArtifacts.js'
 import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
-import { guestChatByline, guestChatsQuery } from '../../lib/projectGuestChats.js'
+import { guestChatsQuery } from '../../lib/projectGuestChats.js'
+import { GuestChatList } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
@@ -323,13 +324,9 @@ export default function ProjectWorkspace({
       {project.name}
     </button>
   )
-  // A member's project is the owner's to rename: its name, and whose it is.
-  const memberTitle = className => (
-    <div className={`${className} project-workspace__title--member`}>
-      <span>{project.name}</span>
-      <small>{`${membership.ownerName ? `${membership.ownerName}’s project` : 'Shared project'} · Member`}</small>
-    </div>
-  )
+  // A member's project is the owner's to rename: its name alone, as the
+  // owner's reads.
+  const memberTitle = className => <span className={className}>{project.name}</span>
 
   // A moved file or folder takes its open tabs along; a deleted one closes them.
   function moveFileTabs(from, to) {
@@ -392,14 +389,13 @@ export default function ProjectWorkspace({
             : 'Chats others share with the project appear here.'}</p>
       ) : member ? (
         // A member's chats live on the owner's Möbius and open in their own tab.
-        <div className="project-chats__list">
-          {chats.map(chat => (
-            <button type="button" key={chat.id} className="drawer__item project-chat-row" onClick={fromDrawer(() => onOpenChat?.(chat))}>
-              <span className="drawer__item-text">{chat.title}</span>
-              <small className="project-chat-row__status">{guestChatByline(chat)}</small>
-            </button>
-          ))}
-        </div>
+        <GuestChatList
+          projectId={project.id}
+          chats={chats}
+          activeChatId={activeTab.startsWith('chat:') ? activeTab.slice(5) : ''}
+          onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
+          onError={setError}
+        />
       ) : (
         <ProjectChatList
           chats={listedChats}

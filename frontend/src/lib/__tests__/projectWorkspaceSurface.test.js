@@ -509,7 +509,9 @@ test('a remote project opens in the ordinary project workspace, without its owne
   // The same workspace as any project: its sidebar, Files, and Settings for Activity.
   assert.match(sidebar, /drawer__item-text">Files<\/span>/)
   assert.match(sidebar, /aria-label="Project settings"/)
-  assert.match(sidebar, /@ana’s project · Member/)
+  // Its name alone, as the owner's sidebar reads: no owner or role under it.
+  assert.match(sidebar, /project-nav__title">Garden</)
+  assert.doesNotMatch(sidebar, /’s project|· Member/)
   // Renaming, sharing, Settings and the GitHub connection are the owner's.
   assert.doesNotMatch(markup, /aria-label="Rename Garden"/)
   assert.doesNotMatch(sidebar, /drawer__item-text">Share</)
@@ -527,14 +529,14 @@ test('a remote project opens in the ordinary project workspace, without its owne
 
 test('a viewer of a remote project reads it but neither writes nor starts chats', () => {
   const markup = renderMemberWorkspace('viewer', { props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } } })
-  assert.match(markup, /@ana’s project · Member/)
+  assert.doesNotMatch(markup, /· Member/)
   assert.doesNotMatch(markup, /New chat|Start a chat/)
   const files = renderMemberFinder('viewer')
   assert.doesNotMatch(files, /aria-label="Add to Files"/)
   assert.match(markup, /Chats others share with the project appear here\./)
 })
 
-test('a remote project’s chat opens in its own tab, with its author’s Share and Delete', async () => {
+test('a remote project’s chat opens bare in its tab; Share and Delete live in its sidebar row’s menu', async () => {
   const { RemoteProjectChat } = await vite.ssrLoadModule('/src/components/Projects/RemoteProject.jsx')
   const { projectCollaborationKey } = await vite.ssrLoadModule('/src/lib/projectMembership.js')
   const projectId = 'remote-invite-1'
@@ -549,14 +551,12 @@ test('a remote project’s chat opens in its own tab, with its author’s Share 
       React.createElement(RemoteProjectChat, { projectId, chatId, onOpenProject() {}, onClose() {} })))
   }
   const mine = render('c1')
+  // A shell tab of its own keeps Back and the title, never the actions.
   assert.match(mine, /<h2>Beds<\/h2>/)
-  assert.match(mine, />Share with the project</)
-  assert.match(mine, />Delete</)
+  assert.doesNotMatch(mine, /Share with the project|>Delete</)
   assert.match(mine, /class="project-share__chat-frame"/)
-  // Someone else's shared chat: read, never shared or deleted by this member.
   const theirs = render('c2')
   assert.match(theirs, /<h2>Paths<\/h2>/)
-  assert.doesNotMatch(theirs, />Delete</)
   assert.match(render('gone'), /This chat is no longer shared with you\./)
 })
 
