@@ -647,6 +647,7 @@ export default function useScrollMode({
       // Leaving this surface ends its gesture before freezing the coordinate.
       // A same-surface controller reinstall, by contrast, must keep the
       // gesture open until its actual scrollend/quiet edge.
+      touchContactCountRef.current = 0
       settlePendingReaderGestureRef.current?.()
       if (modeRef.current.kind !== 'INITIAL'
           && !(savedLocationUnresolvedRef.current
@@ -1138,6 +1139,7 @@ export default function useScrollMode({
   useLayoutEffect(() => () => {
     // Chat replacement/unmount is a real ownership boundary. Settle before
     // the persistence cleanup below snapshots the outgoing reading location.
+    touchContactCountRef.current = 0
     settlePendingReaderGestureRef.current?.()
     clearTimeout(pendingGestureTimerRef.current)
     cancelAnimationFrame(pendingGestureReleaseRafRef.current)

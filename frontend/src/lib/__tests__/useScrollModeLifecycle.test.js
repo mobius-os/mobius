@@ -1561,6 +1561,46 @@ test('chat exit saves the dirty wheel endpoint for re-entry', () => {
   }
 })
 
+test('hiding a chat settles its touched position even when lift goes to the next surface', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('touch-owner-exit')
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+    listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    hook.rerender({ ...args, ownsReadingPosition: false })
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1)
+    assert.equal(readingPositionFor('touch-owner-exit')?.kind, 'ANCHOR_AT')
+    hook.rerender(args)
+    assert.equal(scroll.scrollTop, 250)
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('chat replacement settles touched position before the old chat persists', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('touch-chat-exit')
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+    listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    hook.rerender({ ...args, chatId: 'other-chat' })
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1)
+    assert.equal(readingPositionFor('touch-chat-exit')?.kind, 'ANCHOR_AT')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
 test('a hidden chat performs no scroll work and returns to its saved hold', () => {
   const observers = []
   const restoreBrowser = installBrowserEnvironment({ observers })

@@ -687,6 +687,41 @@ test('a late starter-chat allocation cannot replace an explicitly selected chat'
   assert.equal(selected, 'starter-chat')
 })
 
+test('a deleted final tab does not open its replacement over a newly occupied pane', async () => {
+  const start = shellSource.indexOf('async function newChat(')
+  const end = shellSource.indexOf('\n  // Single screen owns one compose surface', start)
+  assert.ok(start >= 0 && end > start)
+  const deleteChat = shellSource.slice(
+    shellSource.indexOf('async function deleteChat('),
+    shellSource.indexOf('\n  async function renameChat(', shellSource.indexOf('async function deleteChat(')),
+  )
+  assert.match(deleteChat, /expectedEmptyPaneId: wsAfterClose\.focusedPaneId/)
+  assert.match(deleteChat, /expectedNavigationEpoch: navigationEpochRef\.current/)
+
+  let releaseAllocation
+  const allocation = new Promise(resolve => { releaseAllocation = resolve })
+  const workspaceStateRef = { current: { ws: {
+    focusedPaneId: 'builder', panes: { builder: { activeTabKey: null }, chat: { activeTabKey: 'chat:chosen' } },
+  } } }
+  let selected = 'builder'
+  const context = {
+    navigationEpochRef: { current: 0 },
+    activeViewRef: { current: 'chat' }, activeChatIdRef: { current: null },
+    drawerPushedRef: { current: false }, workspaceStateRef,
+    resolveNewChatId: () => allocation,
+    copyChatSettings: async () => ({ ok: true }),
+    closeDrawer: () => {},
+    applyModeDestination: route => { selected = route.chatId },
+    navTo: (_view, route) => { selected = route.chatId },
+  }
+  runInNewContext(`${shellSource.slice(start, end)}\nthis.openChat = newChat`, context)
+  const replacement = context.openChat({ expectedNavigationEpoch: 0, expectedEmptyPaneId: 'builder' })
+  workspaceStateRef.current.ws.panes.builder.activeTabKey = 'chat:chosen'
+  releaseAllocation({ chatId: 'replacement', reason: null })
+  assert.equal(await replacement, null)
+  assert.equal(selected, 'builder', 'a replacement cannot displace the newer tab')
+})
+
 test('ordinary drawer refresh preserves cached rows after a transient failure', () => {
   assert.match(
     shellSource,

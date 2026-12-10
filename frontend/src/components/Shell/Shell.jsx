@@ -4641,12 +4641,18 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // actions must use startUserChat(), which mounts the final-UUID composer
   // synchronously before allocation begins.
   // Resolves the chat id it opened, or null when no chat could be started.
-  async function newChat({ draft, forceNew, autoSend, recordHistory, settings, expectedNavigationEpoch } = {}) {
+  async function newChat({ draft, forceNew, autoSend, recordHistory, settings, expectedNavigationEpoch, expectedEmptyPaneId } = {}) {
     // Automatic opens (not owner-facing New Chat) may await a list/detail/create
     // request. A later selection owns the workspace even if this row still gets
     // created; never route an old bootstrap completion over that selection.
-    const superseded = () => expectedNavigationEpoch != null
-      && navigationEpochRef.current !== expectedNavigationEpoch
+    const superseded = () => {
+      if (expectedNavigationEpoch != null
+          && navigationEpochRef.current !== expectedNavigationEpoch) return true
+      if (expectedEmptyPaneId == null) return false
+      const ws = workspaceStateRef.current.ws
+      return ws.focusedPaneId !== expectedEmptyPaneId
+        || !!ws.panes[expectedEmptyPaneId]?.activeTabKey
+    }
     if (superseded()) return null
     let resolution
     try {
@@ -4870,7 +4876,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const single = wsAfterClose.viewMode === 'single'
     const focusedAfterClose = wsAfterClose.panes[wsAfterClose.focusedPaneId]
     if (!single && !focusedAfterClose?.activeTabKey) {
-      await newChat()
+      await newChat({
+        expectedNavigationEpoch: navigationEpochRef.current,
+        expectedEmptyPaneId: wsAfterClose.focusedPaneId,
+      })
     }
     await refreshChats()
   }
