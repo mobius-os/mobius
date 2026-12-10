@@ -51,6 +51,21 @@ def restart_condition_id(source_boot_id: str, run_id: str) -> str:
   return f"platform-restart:{digest}"
 
 
+def committed_platform_head() -> str | None:
+  """The platform commit a restart is requested from, for its requirement.
+
+  The resumed agent is told when the boot that answered served a tree lacking
+  this commit's changes (``served_tree_divergence``). Advisory evidence only:
+  any error yields None and skips that check.
+  """
+  try:
+    from app import platform_update
+
+    return platform_update._rev(platform_update.PLATFORM_REPO, "HEAD") or None
+  except Exception:
+    return None
+
+
 def pending_restart_paths() -> list[str]:
   """Best-effort list of committed paths a restart would load, for card text.
 
@@ -162,7 +177,17 @@ def activation_wait_verdict(
     models.PlatformBootSnapshot.captured_at.desc(),
   ).first()
   if ready_boot is not None:
-    return "met", "A later ready Möbius boot was observed."
+    # Computed once here because the verdict is persisted as the wait's
+    # ``last_output``; ``activation_notice`` must rebuild identical bytes from
+    # the row, so it never re-runs git itself.
+    divergence = served_tree_divergence(
+      requirement, ready_boot.source_kind, ready_boot.source_sha,
+    )
+    if divergence is not None:
+      return "met", json.dumps(
+        {"served_tree": divergence}, sort_keys=True, ensure_ascii=True,
+      )
+    return "met", READY_BOOT_OBSERVED
 
   # Bounded self-heal. Once the owner approved a restart, if no ready boot has
   # confirmed within the window, resume the agent to verify manually — a
@@ -178,6 +203,112 @@ def activation_wait_verdict(
       "verify the update state manually."
     )
   return "pending", ""
+
+
+READY_BOOT_OBSERVED = "A later ready Möbius boot was observed."
+_MISSING_COMMITS_SHOWN = 10
+
+
+def served_tree_divergence(
+  requirement: dict, source_kind: str | None, served_sha: str | None,
+) -> dict | None:
+  """Advise when the ready boot served a tree lacking the requester's changes.
+
+  A ready boot proves the server started, not that it serves what the restart
+  was requested for: the checkout may have moved to another tip before the
+  boot, or the boot may have fallen back to the baked source. Decide by
+  content, not commit identity, because an update records local work as new
+  commits on its new base: merge the requester's ``committed_head`` into the
+  served sha and report the required paths where the merge differs from what
+  is served. Commits touching those paths are listed as evidence only.
+  Advisory: it never changes the verdict, and anything it cannot prove is
+  reported as unverified rather than as missing.
+  """
+  head = requirement.get("committed_head")
+  paths = requirement.get("paths") or []
+  if not head or not paths or served_sha == head:
+    return None
+  if source_kind == "baked":
+    return {
+      "status": "not_served_from_checkout",
+      "committed_head": head,
+      "advisory": (
+        "The ready boot served the baked fallback, not the edited platform "
+        "checkout, so the committed changes to the required paths are not "
+        "active."
+      ),
+    }
+
+  def unverified(reason: str) -> dict:
+    return {
+      "status": "unverified",
+      "committed_head": head,
+      "served_sha": served_sha,
+      "advisory": (
+        "Could not compare the served tree with the commit the restart was "
+        f"requested from ({reason}); verify the required paths in the "
+        "running source before reporting them active."
+      ),
+    }
+
+  if source_kind != "platform" or not served_sha:
+    return unverified(f"served source: {source_kind or 'unknown'}")
+  try:
+    from app import platform_update
+
+    def git(*args):
+      return platform_update._git(
+        *args, repo=platform_update.PLATFORM_REPO, check=False, timeout=30,
+      )
+
+    for sha, name in ((served_sha, "served"), (head, "requested")):
+      if not platform_update._rev(platform_update.PLATFORM_REPO, sha):
+        return unverified(f"the {name} commit is not in the checkout")
+    # Exit 1 is a conflict; its tree is still written, with the conflicted
+    # paths listed after it. Only a conflict on a required path is unproven.
+    merged = git(
+      "-c", "core.quotePath=false", "merge-tree", "--write-tree", "--name-only",
+      "--no-messages", served_sha, head,
+    )
+    if merged.returncode not in (0, 1):
+      return unverified("git merge-tree failed")
+    merged_tree, *conflicted = [line.strip() for line in merged.stdout.splitlines() if line.strip()]
+    # Checked before comparing content: a conflicted file can still be written
+    # as the served side (a modify/delete or binary conflict), which would read
+    # as nothing lacking. A required path may be a directory.
+    prefixes = [path.rstrip("/") + "/" for path in paths]
+    if any(name in paths or name.startswith(tuple(prefixes)) for name in conflicted):
+      return unverified("the served tree conflicts with the requested changes")
+    lacking = git(
+      "--literal-pathspecs", "-c", "core.quotePath=false", "diff", "--name-only",
+      "--no-renames", served_sha, merged_tree, "--", *paths,
+    )
+    if lacking.returncode != 0:
+      return unverified("git diff failed")
+    lacking_paths = sorted({line.strip() for line in lacking.stdout.splitlines()} - {""})
+    if not lacking_paths:
+      return None
+    log = git(
+      "--literal-pathspecs", "log", "--no-merges", "--format=%H %s",
+      f"{served_sha}..{head}", "--", *lacking_paths,
+    )
+    commits = [line for line in log.stdout.splitlines() if line.strip()]
+  except Exception as exc:
+    return unverified(type(exc).__name__)
+  return {
+    "status": "served_tree_lacks_changes",
+    "committed_head": head,
+    "served_sha": served_sha,
+    "lacking_paths": lacking_paths,
+    "commits_touching_them": commits[:_MISSING_COMMITS_SHOWN],
+    "advisory": (
+      f"The served tree ({served_sha[:12]}) lacks changes from the requested "
+      f"head ({head[:12]}) to {len(lacking_paths)} required path(s), so those "
+      "changes are NOT active even though the boot is ready. Check how the "
+      "checkout moved (for example with `git reflog`) before reporting "
+      "success."
+    ),
+  }
 
 
 def capture_ready_boot_snapshot(
@@ -290,8 +421,21 @@ def restart_action_block(chat, question_id: str | None) -> dict | None:
   return None
 
 
+def _persisted_served_tree(row) -> dict | None:
+  """The divergence advisory ``activation_wait_verdict`` saved, if any."""
+  output = getattr(row, "last_output", None) or ""
+  if not output.startswith("{"):
+    return None
+  try:
+    saved = json.loads(output)
+  except ValueError:
+    return None
+  return saved.get("served_tree") if isinstance(saved, dict) else None
+
+
 def activation_notice(row: models.ChatWait, outcome: str) -> str:
   requirement = row.condition_json if isinstance(row.condition_json, dict) else {}
+  served_tree = _persisted_served_tree(row) if outcome == "met" else None
   body = json_block_data({
     "wait_id": row.id,
     "outcome": outcome,
@@ -299,6 +443,7 @@ def activation_notice(row: models.ChatWait, outcome: str) -> str:
     "declaring_run_id": row.created_by_run_id,
     "root_run_id": row.root_run_id,
     "goal_id": row.goal_id,
+    **({"served_tree": served_tree} if served_tree else {}),
   }, sort_keys=True, ensure_ascii=True)
   if outcome == "met":
     lead = (
@@ -306,6 +451,8 @@ def activation_notice(row: models.ChatWait, outcome: str) -> str:
       "work now, verify whether its changes are active, then handle later "
       "queued owner messages."
     )
+    if served_tree:
+      lead += f" Warning: {served_tree['advisory']}"
   else:
     lead = (
       "Möbius restarted but did not confirm a ready server. Inspect the "

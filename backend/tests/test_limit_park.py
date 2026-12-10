@@ -2944,7 +2944,8 @@ def test_post_promote_process_death_recovers_as_manual_resume_boundary():
   state = _chat_row(cid)
   assert state["running_status"] is None
   assert state["pending"] == []
-  assert _run_row(park_token)["status"] == "completed"
+  # No turn ended at this promotion: the parked run it replaced is superseded.
+  assert _run_row(park_token)["status"] == "interrupted"
   assert _run_row(promoted_token)["status"] == "interrupted"
   tail_blocks = state["messages"][-1].get("blocks") or []
   assert any(block.get("resumable") for block in tail_blocks)
