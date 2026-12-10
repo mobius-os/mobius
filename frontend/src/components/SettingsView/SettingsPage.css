@@ -592,8 +592,11 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   outline: 0;
 }
 .settings-input::placeholder { color: var(--muted); opacity: 0.8; }
-/* A focused field is a clearly brighter grey edge (>= 3:1 on the page). */
-.settings-input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+/* A focused field gets a brighter grey edge plus a 1px ring of the same
+   colour, so the change reads as a thicker edge, not only a slightly
+   lighter one (the edge alone is ~2.3:1 against the resting border in
+   light mode). */
+.settings-input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .settings-input[aria-invalid="true"] { border-color: var(--danger); }
 .settings-input--multiline { min-height: 120px; resize: vertical; font-family: var(--mono); font-size: 13px; line-height: 1.4; }
 .settings-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }

@@ -60,6 +60,7 @@
 
 .apps-directory__search:focus-within {
   border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
+  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
 }
 
 .apps-directory__search svg {

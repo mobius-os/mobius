@@ -115,9 +115,10 @@ DEFAULT_THEME = """\
      mode. --btn-fill is the usual primary button (with a --btn-edge hairline
      and a bold --text label), --sel-fill a selected row, tab or chip (always
      paired with weight or a check mark, never colour alone), --hover-wash a
-     hover tint, --focus-edge the border of a focused field (>= 3:1 on the
-     page in both shipped modes), and --strong-fill/--strong-fg an inverted
-     circle for a screen's one main action. --accent stays for small marks:
+     hover tint, --focus-edge the border and 1px ring of a focused field
+     (>= 3:1 on --bg in both shipped modes; only ~2.3:1 against the resting
+     --border in light mode, hence the ring), and --strong-fill/--strong-fg
+     an inverted circle for a screen's one main action. --accent stays for small marks:
      unread dots, count badges, progress, spinners, focus rings and the brand. */
   --btn-fill: var(--surface-2);
   --btn-fill-hover: color-mix(in srgb, var(--surface-2) 88%, var(--text));

@@ -86,7 +86,7 @@
   color: var(--muted);
   font-size: 14px;
 }
-.mobius-account__field:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+.mobius-account__field:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .mobius-account__field.is-invalid { border-color: color-mix(in srgb, var(--danger) 60%, var(--border)); }
 .mobius-account__field input,
 .mobius-account__input {
@@ -109,7 +109,7 @@
   background: var(--bg, var(--surface));
   font-size: 14px;
 }
-.mobius-account__input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+.mobius-account__input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 
 .mobius-account__hint {
   margin: 6px 0 0;

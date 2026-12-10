@@ -114,6 +114,7 @@
 
 .global-search__input-wrap:focus-within {
   border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
+  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))), 0 12px 34px rgba(0, 0, 0, 0.14);
 }
 
 .global-search__input-wrap > svg { flex: none; }
