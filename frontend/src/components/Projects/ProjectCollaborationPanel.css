@@ -81,7 +81,6 @@
   outline-offset: 2px;
 }
 
-
 .project-sharing__github { display: grid; gap: 14px; padding-block: 12px; }
 .project-sharing__github p { margin: 0; font-size: 14px; line-height: 1.55; }
 .project-sharing__github a { color: var(--text); text-underline-offset: 3px; overflow-wrap: anywhere; }

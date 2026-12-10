@@ -71,7 +71,7 @@ def provider_switch_allowed(chat: models.Chat) -> bool:
   only from the owner, it is a conversation its author drives, so its provider
   is theirs to choose, among the models of whoever pays for it (their own
   subscription for a member by @handle, ``project_guest_chats.pays_own_way``;
-  the owner's for a member by link, as the owner chose).
+  the owner's for a member by link).
   Keeping this predicate beside drawer visibility gives every route and the
   writer's final commit gate one answer.
   """

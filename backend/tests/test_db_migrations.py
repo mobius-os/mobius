@@ -1958,8 +1958,27 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0126_delegation_stop_boundary",
     "0127_delegation_stop_resume",
     "0128_text_sessions",
+    "0129_one_member_role",
   ]
   assert second == first
+
+
+def test_one_member_role_moves_viewers_editors_and_open_invites_to_maintainer(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'one-role.db'}")
+  migrations._one_member_role(eng)  # no project tables yet: nothing to do
+  with eng.begin() as conn:
+    for table in ("project_members", "project_invites"):
+      conn.execute(text(f"CREATE TABLE {table} (id VARCHAR(8) PRIMARY KEY, role VARCHAR(16))"))
+      conn.execute(text(
+        f"INSERT INTO {table} (id, role) VALUES "
+        "('v', 'viewer'), ('e', 'editor'), ('m', 'maintainer')"
+      ))
+  migrations._one_member_role(eng)
+  migrations._one_member_role(eng)
+  with eng.connect() as conn:
+    for table in ("project_members", "project_invites"):
+      roles = conn.execute(text(f"SELECT role FROM {table}")).scalars().all()
+      assert roles == ["maintainer"] * 3
 
 
 @pytest.mark.parametrize("start", ["fresh", "schema_0013"])

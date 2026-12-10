@@ -13,12 +13,14 @@ owner's screens as a file change.
 
 A tool step's start takes the first look, so the first edit of a turn is
 seen too. Cheap and bounded: nothing for chats outside a project, one pending
-look per project, and only the last fingerprint per project in memory.
+look per project, the projects of recently active chats, and only the last
+fingerprint per project in memory.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 
 from app import project_builders
@@ -27,7 +29,6 @@ log = logging.getLogger(__name__)
 
 QUIET_S = 1.0
 
-_project_of_chat: dict[str, str | None] = {}
 _fingerprints: dict[str, str] = {}
 _pending: dict[str, asyncio.TimerHandle] = {}
 _looking: set[str] = set()
@@ -50,17 +51,20 @@ def tool_finished(chat_id: str) -> None:
 
 
 def _project_for(chat_id: str) -> str | None:
-  if chat_id not in _project_of_chat:
-    from app import models
-    from app.database import SessionLocal
-    try:
-      with SessionLocal() as db:
-        chat = db.get(models.Chat, chat_id)
-        _project_of_chat[chat_id] = str(chat.project_id) if chat and chat.project_id else None
-    except Exception:
-      log.warning("could not read the project of chat %s", chat_id, exc_info=True)
-      return None
-  return _project_of_chat[chat_id]
+  try:
+    return _chat_project(chat_id)
+  except Exception:
+    log.warning("could not read the project of chat %s", chat_id, exc_info=True)
+    return None
+
+
+@functools.lru_cache(maxsize=1024)
+def _chat_project(chat_id: str) -> str | None:
+  from app import models
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    chat = db.get(models.Chat, chat_id)
+    return str(chat.project_id) if chat and chat.project_id else None
 
 
 def _schedule(project_id: str, chat_id: str, *, delay: float) -> None:
@@ -127,6 +131,6 @@ def reset_for_tests() -> None:
   for handle in _pending.values():
     handle.cancel()
   _pending.clear()
-  _project_of_chat.clear()
+  _chat_project.cache_clear()
   _fingerprints.clear()
   _looking.clear()

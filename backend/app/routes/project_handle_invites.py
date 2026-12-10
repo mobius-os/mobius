@@ -33,9 +33,9 @@ so a retry gets the same membership back instead of a spent invitation.
 from __future__ import annotations
 
 import base64
-import logging
 import hashlib
 import hmac
+import logging
 import re
 import secrets
 import time
@@ -53,14 +53,14 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import agent_relay, auth, models
+from app import agent_relay, auth, models, settled
 from app.config import get_settings
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control, reject_cross_site,
 )
 from app.federation_transport import FederationTransportError, federation_request
-from app.push import notify_owner_async
+from app.push import notify_owner, notify_owner_async
 from app.routes.project_member_access import FEATURE as REMOTE_PROJECT
 from app.routes.identity import _HANDLE_RE, owner_handle, resolve_handle_hosts
 from app.routes.projects import (
@@ -394,7 +394,7 @@ def check_invite(
 
 
 @router.post("/decline", dependencies=[Depends(reject_cross_site)])
-async def decline_handle_invite(body: InviteSecret, db: Session = Depends(get_db)):
+def decline_handle_invite(body: InviteSecret, db: Session = Depends(get_db)):
   """The invitee said no: withdraw their invitation and tell the owner.
   Holding the secret is the proof, as for ``/redeem``; asking twice, or about
   one already spent or withdrawn, changes nothing."""
@@ -412,7 +412,7 @@ async def decline_handle_invite(body: InviteSecret, db: Session = Depends(get_db
   project_feed.touch(str(invite.project_id), "members")
   owner = db.query(models.Owner).first()
   if owner is not None and project is not None:
-    await notify_owner_async(
+    notify_owner(
       db, owner.id,
       title=f"{invite.invitee_name} declined your invitation",
       body=f"“{project.name}”",
@@ -788,32 +788,49 @@ def _invites_changed() -> None:
 async def decline_received_invite(
   invite_id: str,
   _: models.Owner = Depends(get_current_owner),
-  db: Session = Depends(get_db),
 ):
-  row = _row(db, invite_id)
-  if row.status != "pending":
-    raise HTTPException(409, "Only a waiting invitation can be declined.")
-  secret = _unseal(row.invite_secret_sealed)
-  if secret is not None and row.redeem_key_sealed is None:
+  sender = await settled.run_settled(_decline_target, invite_id)
+  if sender is not None:
     # Tell the sender, so it stops waiting there. An older sender, or one
     # that can't be reached, keeps it until it expires or is revoked.
+    host, secret = sender
     try:
       await federation_request(
-        "POST", f"https://{row.from_host}/api/project-invites/decline",
+        "POST", f"https://{host}/api/project-invites/decline",
         json={"invite": secret}, timeout_seconds=PEER_TIMEOUT_S,
       )
     except PEER_ERRORS:
-      log.info("could not tell %s about a declined invitation", row.from_host)
-    db.expire_all()
-    row = _row(db, invite_id)
-    if row.status != "pending":
-      raise HTTPException(409, "Only a waiting invitation can be declined.")
-  row.status = "declined"
-  row.responded_at = now_naive_utc()
-  row.invite_secret_sealed = None
-  row.redeem_key_sealed = None
-  db.commit()
-  return _view(row, now_naive_utc())
+      log.info("could not tell %s about a declined invitation", host)
+  return await settled.run_settled(_mark_declined, invite_id)
+
+
+def _pending_row(db: Session, invite_id: str) -> models.ReceivedProjectInvite:
+  row = _row(db, invite_id)
+  if row.status != "pending":
+    raise HTTPException(409, "Only a waiting invitation can be declined.")
+  return row
+
+
+def _decline_target(invite_id: str) -> tuple[str, str] | None:
+  """The sender's host and the invitation secret, while the sender can still
+  withdraw it (nothing was redeemed yet)."""
+  with SessionLocal() as db:
+    row = _pending_row(db, invite_id)
+    secret = _unseal(row.invite_secret_sealed)
+    if secret is None or row.redeem_key_sealed is not None:
+      return None
+    return row.from_host, secret
+
+
+def _mark_declined(invite_id: str) -> dict[str, Any]:
+  with SessionLocal() as db:
+    row = _pending_row(db, invite_id)
+    row.status = "declined"
+    row.responded_at = now_naive_utc()
+    row.invite_secret_sealed = None
+    row.redeem_key_sealed = None
+    db.commit()
+    return _view(row, now_naive_utc())
 
 
 @router.delete("/{invite_id}", status_code=204, dependencies=[Depends(reject_cross_site)])

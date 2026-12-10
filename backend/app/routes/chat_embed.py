@@ -56,7 +56,7 @@ APP_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:usage")
 # that takes goes through their Möbius too. Never an app's or a reader's.
 OWN_SUBSCRIPTION_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:usage", "chat:lifecycle")
 # The own chat of a member invited by link. The owner's subscription carries
-# it, and the owner chose to let such a member use any model she has: they
+# it, and such a member may use any model the owner has: they
 # switch its provider and condense it like any chat, but never see its usage,
 # which is the owner's spend.
 LINK_MEMBER_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:lifecycle")

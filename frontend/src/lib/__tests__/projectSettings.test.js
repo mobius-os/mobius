@@ -88,7 +88,7 @@ test('a member of a remote project gets the settings icon too, and its window ho
   const remote = { ...PROJECT, id: 'remote-invite-1' }
   client.setQueryData(guestChatsKey(remote.id), [])
   const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
-    React.createElement(ProjectWorkspace, { project: remote, membership: { role: 'editor', ownerHandle: 'sam', members: [] } })))
+    React.createElement(ProjectWorkspace, { project: remote, membership: { role: 'editor', ownerName: '@sam', members: [] } })))
   assert.match(markup, /project-nav__settings/)
   assert.doesNotMatch(markup, /drawer__item-text">Share</)
   const membership = { role: 'editor', members: [{ id: 'm1', display_name: 'Ana', role: 'editor', online: true, you: true }] }

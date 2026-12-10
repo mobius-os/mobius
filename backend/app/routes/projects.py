@@ -1852,7 +1852,8 @@ def create_project_invite(
 # the work: they edit, save versions, chat and see every agent and note. Only
 # the owner deletes the project and decides who is in it. It is stored, and
 # sent to another Möbius, as ``maintainer``, the member role every Möbius
-# already knows (viewer and editor members were moved to it, migration 0131).
+# already knows (viewer and editor members were moved to it, migration
+# 0129_one_member_role).
 MEMBER_ROLE = "maintainer"
 
 
@@ -2039,7 +2040,7 @@ def project_agent_network(
   db: Session = Depends(get_db),
 ):
   """Every agent working on the project, whose it is, and the notes between
-  them: the owner and every member see the same (the owner's choice). It
+  them: the owner and every member see the same. It
   never carries a chat's conversation."""
   project = _project_for(db, project_id, principal, "viewer")
   from app.agent_coordination import owner_project_snapshot

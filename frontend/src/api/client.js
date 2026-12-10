@@ -1506,6 +1506,14 @@ export const api = {
     removeReceivedInvite: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}`, { method: 'DELETE' },
     ),
+    revokeMember: (projectId, memberId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}`,
+      { method: 'DELETE' },
+    ),
+    update: (projectId, payload) => apiFetch(`/projects/${encodeURIComponent(projectId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
     setPinned: (projectId, pinned, options) => pinnedResourceMutation(
       null, `/projects/${encodeURIComponent(projectId)}`, pinned, options,
     ),

@@ -295,7 +295,7 @@ def _scope_membership(
   delegation_by_chat: dict[str, models.Delegation] = {}
   if scope.kind == "project":
     # Everyone's agents in the project know of each other and may leave each
-    # other notes, the owner's and every member's alike (the owner's choice).
+    # other notes, the owner's and every member's alike.
     # A note is collaboration data, never an order, and its body is all that
     # crosses: no chat's conversation is shown to another.
     query = db.query(models.Chat.id).filter(

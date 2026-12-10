@@ -33,10 +33,11 @@ const COMPACT_WIDTH = 520
 const LINKED_APP_ROW = 'linked-app'
 
 // A project in front is its own workspace: its sidebar, drawn like the Möbius
-// sidebar (New chat, Files, its results, its starter prompts,
-// then its chats; Settings, with Share and Activity, sits beside its name), beside its own strip of tabs. Its chats, its
-// results, its files and the Results page all open as those tabs, so the
-// project covers the Möbius tab strips while it is in front (Shell.jsx).
+// sidebar (New chat, Files, its results, its starter prompts, then its chats;
+// Settings, with Share and Activity, sits beside its name), beside its own
+// strip of tabs. Its chats, its results, its files and the Results page all
+// open as those tabs, so the project covers the Möbius tab strips while it is
+// in front (Shell.jsx).
 // Files steps the sidebar into the project's file tree.
 //
 // Tab ids: 'results', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
@@ -91,7 +92,8 @@ export default function ProjectWorkspace({
   const [renameValue, setRenameValue] = useState(project.name)
   const [renameBusy, setRenameBusy] = useState(false)
   const [creatingChat, setCreatingChat] = useState(false)
-  // The settings window's open section (general, people, version-control), or null.
+  // The settings window's open section (general, people, version-control,
+  // activity), or null.
   const [settingsSection, setSettingsSection] = useState(null)
   const settingsHistory = useHistoryDismiss(() => setSettingsSection(null))
   const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
@@ -286,7 +288,6 @@ export default function ProjectWorkspace({
       setError(cause?.message || 'Could not build that file.')
     }
   }
-
 
   // A row that opens something leaves a phone's drawer.
   const fromDrawer = action => (...args) => { setDrawerOpen(false); return action(...args) }
