@@ -225,11 +225,15 @@ def mint_broker_capability(
   owner_id: int | None = None, owner_epoch: int | None = None,
   browser_grant_id: str | None = None,
   chat_id: str | None = None,
+  app_chat_id: str | None = None,
 ) -> str:
   """Mint one short-lived, connector-scoped credential for a provider turn.
 
   ``chat_id`` is informational, not authority: it names the chat an owner
-  confirmation came from.
+  confirmation came from. ``app_chat_id`` binds the credential to an app's
+  grant: the app chat whose connections the turn was given
+  (``agent_roles.connection_origin``); the broker checks on every use that the
+  app still gives that chat this connection.
   """
   if not isinstance(capability_id, str) or len(capability_id) < 32:
     raise ConnectorError("The MCP connection has no broker identity.")
@@ -248,6 +252,10 @@ def mint_broker_capability(
     payload_dict.update(browser_grant_id=browser_grant_id)
   if isinstance(chat_id, str) and chat_id:
     payload_dict.update(chat_id=chat_id[:128])
+  if app_chat_id is not None:
+    if not isinstance(app_chat_id, str) or not app_chat_id:
+      raise ConnectorError("Invalid broker app grant.")
+    payload_dict.update(app_chat_id=app_chat_id)
   payload = json.dumps(payload_dict, separators=(",", ":")).encode()
   return _broker_fernet().encrypt(payload).decode()
 
@@ -278,7 +286,9 @@ def verify_broker_capability(
 
 
 def validate_broker_lineage(db, payload: dict) -> None:
-  """Recheck a bound capability's owner epoch and browser grant at broker use."""
+  """Recheck a bound capability's owner epoch, browser grant and app grant at broker use."""
+  if "app_chat_id" in payload and not _app_grant_allows(db, payload):
+    raise ConnectorError("The app no longer gives this chat that connection.")
   has_owner = "owner_id" in payload or "owner_epoch" in payload
   has_guest = "browser_grant_id" in payload or "browser_grant_epoch" in payload
   if not has_owner and not has_guest:
@@ -301,6 +311,27 @@ def validate_broker_lineage(db, payload: dict) -> None:
       raise ConnectorError("The MCP broker browser grant is unavailable.") from exc
     if not is_live(db, browser, owner_id):
       raise ConnectorError("The MCP broker browser grant is unavailable.")
+
+
+def _app_grant_allows(db, payload: dict) -> bool:
+  """Whether the app chat the capability is bound to may still use its connection.
+
+  The same answer the turn's plan came from (``agent_roles.connections_for_chat``),
+  read now: an app's withdrawn connection, revoked access or deletion ends a
+  turn's use of it here, whether or not that turn was stopped."""
+  from app.agent_roles import connections_for_chat
+
+  chat_id = payload.get("app_chat_id")
+  if db is None or not isinstance(chat_id, str):
+    return False
+  chat = db.get(models.Chat, chat_id)
+  row = db.get(models.Connector, payload.get("connector_id"))
+  if chat is None or chat.created_by_app_id is None or row is None:
+    return False
+  app = db.get(models.App, chat.created_by_app_id)
+  return str(row.url) in {
+    service.url for service in connection_managers.services_named(connections_for_chat(app, chat))
+  }
 
 
 # ── Pure naming/auth helpers ─────────────────────────────────────
@@ -868,6 +899,7 @@ def build_turn_plan(
   browser_grant_id: str | None,
   chat_id: str | None = None,
   only_urls: frozenset[str] | None = None,
+  app_chat_id: str | None = None,
 ) -> ConnectorTurnPlan | None:
   """Snapshot allowed, enabled rows while ``db`` is still live.
 
@@ -875,7 +907,8 @@ def build_turn_plan(
   cannot accidentally mint an unbound broker token. A future delegated grant
   can opt in only at the call site that owns that policy. ``only_urls``, when
   given, keeps only the connections to those servers (an app's declared
-  connections, ``agent_roles.owner_connection_urls``).
+  connections, ``agent_roles.owner_connection_urls``); ``app_chat_id`` then
+  names the app chat they were given to, and binds every capability to it.
   """
   if db is None or not include_owner_connectors:
     return None
@@ -906,6 +939,7 @@ def build_turn_plan(
         row.id, row.capability_id,
         owner_id=owner_id, owner_epoch=owner_epoch,
         browser_grant_id=browser_grant_id, chat_id=chat_id,
+        app_chat_id=app_chat_id,
       )
       env_var = f"MOBIUS_CONNECTOR_CAPABILITY_{row.id}_{slugify(row.slug).upper()}"
 

@@ -108,6 +108,9 @@ class Guarded:
   describe: Callable[[Ask], Awaitable[dict]]  # the sheet: headline, facts, verb, tone
   scope: tuple[str, ...] = ()  # the route's path parameters besides the app id
   app_nonce: Callable[[Ask], str | None] = _github_app  # may this app ask; its install nonce
+  # The body the grant is bound to, when the route binds more than the request
+  # names (the state it was confirmed in); the route spends it with the same.
+  bound: Callable[[Ask], BaseModel] | None = None
 
 
 def _fact(label: str, value) -> dict:
@@ -442,6 +445,10 @@ def _connection_app(ask: Ask) -> str | None:
   return app_connections.confirm_sheet(ask.db, ask.app_id, ask.body)[0]
 
 
+def _connection_bound(ask: Ask) -> BaseModel:
+  return app_connections.bound_choice(app_connections.live_app(ask.db, ask.app_id), ask.body)
+
+
 # The one list of actions a grant can cover: the owner-tap routes of
 # contribution_reviews.py (Merge, the six status changes, a verdict decision,
 # a repair decision and a repair-scope amendment), Post, and Follow (a first follow-up grant for a sent
@@ -479,7 +486,7 @@ GUARDED = {
   "respond_post": Guarded(RespondPost, _describe_respond_post),
   "follow": Guarded(publication.AutopilotToggleBody, _describe_follow, ("record_id",)),
   "connection": Guarded(app_connections.ConnectionChoice, _describe_connection,
-                        app_nonce=_connection_app),
+                        app_nonce=_connection_app, bound=_connection_bound),
 }
 
 
@@ -521,7 +528,8 @@ async def _described(ask: GrantAsk, principal: Principal, db: Session) -> tuple[
   described = Ask(db, principal, ask.app_id, ask.scope, body)
   nonce = guarded.app_nonce(described)
   sheet = await guarded.describe(described)
-  binding = owner_grants.binding_sha256(ask.action, ask.app_id, ask.scope, body)
+  bound = guarded.bound(described) if guarded.bound is not None else body
+  binding = owner_grants.binding_sha256(ask.action, ask.app_id, ask.scope, bound)
   return nonce, binding, sheet, owner_grants.sha256_json({"binding": binding, "sheet": sheet})
 
 

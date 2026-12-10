@@ -123,6 +123,50 @@ def test_answering_the_first_open_request_again_keeps_what_was_allowed():
   assert app_consent.granted_connections(app) == ()
 
 
+def test_a_store_update_carries_each_answer_on_its_own():
+  # Gmail was accepted outright; the owner then allowed optional Calendar.
+  accepted = app_consent.platform_acceptance(
+    _contract(connections=["google/gmail"], optional_connections=["google/calendar"]))
+  app = models.App(manifest_url=STORE_URL + "carry", accepted_consent=accepted,
+                   capability_contract=_contract(connections=["google/gmail"],
+                                                 optional_connections=["google/calendar"]))
+  app_consent.set_connection(app, "google/calendar", True)
+  # An update moves Gmail to optional: Calendar's answer does not hide Gmail's.
+  app.capability_contract = _contract(optional_connections=["google/gmail", "google/calendar"])
+  assert not app_consent.dormant(app)
+  assert app_consent.granted_connections(app) == ("google/calendar", "google/gmail")
+
+
+def test_a_withdrawn_connection_asked_for_outright_again_asks_the_owner_again():
+  accepted = app_consent.platform_acceptance(_contract(connections=["google/gmail"]))
+  app = models.App(manifest_url=STORE_URL + "back", accepted_consent=accepted,
+                   capability_contract=_contract(optional_connections=["google/gmail"]))
+  app_consent.set_connection(app, "google/gmail", False)
+  # The old outright acceptance no longer covers it.
+  app.capability_contract = _contract(connections=["google/gmail"])
+  assert app_consent.dormant(app)
+  assert app_consent.accept(app, app_consent.request_digest(app_consent.current_rows(app)))
+  assert not app_consent.dormant(app)
+  # Accepting answered it, so moving it to optional later keeps it allowed.
+  app.capability_contract = _contract(optional_connections=["google/gmail"])
+  assert app_consent.granted_connections(app) == ("google/gmail",)
+
+
+def test_a_confirmation_is_good_only_for_the_state_it_was_given_in():
+  contract = _contract(optional_connections=["google/gmail", "google/calendar"])
+  app = models.App(manifest_url=STORE_URL + "gen", capability_contract=contract,
+                   accepted_consent=app_consent.platform_acceptance(contract))
+  first = app_consent.connection_generation(app, "google/gmail")
+  calendar = app_consent.connection_generation(app, "google/calendar")
+  app_consent.set_connection(app, "google/gmail", False)
+  assert app_consent.connection_generation(app, "google/gmail") != first
+  # An answer about another connection leaves this one's confirmation alone.
+  assert app_consent.connection_generation(app, "google/calendar") == calendar
+  app_consent.revoke(app)
+  app_consent.accept(app, app_consent.request_digest(app_consent.current_rows(app)))
+  assert app_consent.connection_generation(app, "google/calendar") != calendar
+
+
 # --- over HTTP, with real bearers ------------------------------------------------
 
 
@@ -221,6 +265,25 @@ def test_the_owner_allows_directly_and_the_app_withdraws_without_asking(bridge):
   assert _allowed(withdrawn) == {"google/gmail": False}
 
 
+def test_a_confirmation_given_before_a_withdrawal_cannot_turn_it_back_on(bridge):
+  bridge.confirm()
+  assert bridge.call("DELETE", "app").status_code == 200
+  stale = bridge.call("POST", "app")
+  assert stale.status_code == 403 and stale.json()["detail"]["code"] == "owner_grant_required"
+  bridge.confirm()
+  assert _allowed(bridge.call("POST", "app")) == {"google/gmail": True}
+
+
+def test_each_change_reads_the_record_as_it_is_now(bridge, db):
+  # This session read the app before another request changed it.
+  stale = db.get(models.App, bridge.app_id)
+  assert app_consent.granted_connections(stale) == ()
+  assert _allowed(bridge.call("POST", "owner")) == {"google/gmail": True}
+  current = app_consent.locked_app(db, bridge.app_id)
+  assert app_consent.granted_connections(current) == ("google/gmail",)
+  db.rollback()
+
+
 def test_a_store_app_waiting_for_first_open_consent_cannot_ask_yet(client, owner_token, db):
   contract = _contract(optional_connections=["google/gmail"])
   app = _app(db, "opt-dormant", contract, store=True)
@@ -304,3 +367,54 @@ def test_a_confined_app_cannot_name_connections_for_a_chat(client, owner_token, 
   _accept_first_turns(monkeypatch)
   refused = _start(client, token, "slack:T1:C1:9.3", agent_access={"connections": ["google/gmail"]})
   assert refused.status_code == 422
+
+
+# --- the broker checks the app's grant on every use -----------------------------
+
+
+def test_a_brokered_connection_ends_when_the_app_withdraws_it(db, owner_token):
+  from app import connectors
+
+  owner = db.query(models.Owner).first()
+  app = _app(db, "opt-broker", _contract(optional_connections=["google/gmail"]))
+  chat = _chat(db, "opt-broker-chat", app)
+  gmail = models.Connector(slug="gmail", name="Gmail", url=GMAIL_URL, enabled=True,
+                           status="ok", tools_json=[], est_tokens=0)
+  db.add(gmail)
+  app_consent.set_connection(app, "google/gmail", True)
+  db.commit()
+  plan = connectors.build_turn_plan(
+    db, include_owner_connectors=True, owner_id=owner.id, owner_epoch=owner.token_epoch,
+    browser_grant_id=None, chat_id=chat.id,
+    only_urls=agent_roles.owner_connection_urls(db, chat, None), app_chat_id=chat.id)
+  [server] = plan.claude_servers.values()
+  token = server["headers"]["Authorization"].removeprefix("Bearer ")
+
+  def admitted() -> bool:
+    try:
+      connectors.verify_broker_capability(token, gmail.id, gmail.capability_id, db=db)
+    except connectors.ConnectorError:
+      return False
+    return True
+
+  assert admitted()
+  # Withdrawn: the turn's capability stops working, stopped or not.
+  app_consent.set_connection(app, "google/gmail", False)
+  db.commit()
+  assert not admitted()
+  app_consent.set_connection(app, "google/gmail", True)
+  db.commit()
+  assert admitted()
+  # Another chat's capability is not this one's.
+  outsider = _chat(db, "opt-broker-outsider", _app(db, "opt-broker-other", _contract()))
+  forged = connectors.mint_broker_capability(
+    gmail.id, gmail.capability_id, owner_id=owner.id, owner_epoch=owner.token_epoch,
+    app_chat_id=outsider.id)
+  with pytest.raises(connectors.ConnectorError):
+    connectors.verify_broker_capability(forged, gmail.id, gmail.capability_id, db=db)
+
+
+def test_an_app_grant_change_wakes_open_exchanges():
+  from app import access_signal
+
+  assert models.App.__tablename__ in access_signal.ACCESS_TABLES

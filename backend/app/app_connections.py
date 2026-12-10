@@ -25,6 +25,18 @@ class ConnectionChoice(BaseModel):
   connection: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*$", max_length=128)
 
 
+class BoundChoice(ConnectionChoice):
+  """What the owner's confirmation is bound to: the connection, and the state
+  of the app's access and of that connection when the owner tapped
+  (``app_consent.connection_generation``). Any change since makes it unusable."""
+  generation: str
+
+
+def bound_choice(app: models.App, choice: ConnectionChoice) -> BoundChoice:
+  return BoundChoice(connection=choice.connection,
+                     generation=app_consent.connection_generation(app, choice.connection))
+
+
 def live_app(db: Session, app_id: int) -> models.App:
   app = db.query(models.App).filter(
     models.App.id == app_id, models.App.deleted_at.is_(None)).first()

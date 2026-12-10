@@ -500,19 +500,30 @@ def connections_for_chat(app: Any, chat: Any) -> tuple[str, ...]:
   return tuple(sorted(names if only is None else names & only))
 
 
+def connection_origin(db: Any, chat: Any, run_policy: Any) -> Any:
+  """The chat whose connections one turn of ``chat`` gets: the chat itself, or
+  for a helper the chat that started its helper tree, which it acts for and is
+  held to. None when that cannot be read."""
+  from app import models
+  from app.delegations import top_level_chat_id
+
+  if run_policy is None:
+    return chat
+  delegation = db.get(models.Delegation, run_policy.delegation_id)
+  return db.get(models.Chat, top_level_chat_id(db, delegation)) if delegation else None
+
+
 def owner_connection_urls(db: Any, chat: Any, run_policy: Any) -> frozenset[str] | None:
   """The owner MCP connections one turn of ``chat`` may use, by server URL:
   None for all of them (the owner's own chats), else only these.
 
   A helper acts for the chat that started its helper tree, so it is held to
-  what that chat gets and never more. Anything unreadable gets none."""
+  what that chat gets and never more (``connection_origin``). Anything
+  unreadable gets none. The broker checks the same answer again on every use
+  (``connectors.validate_broker_lineage``)."""
   from app import connection_managers, models
-  from app.delegations import top_level_chat_id
 
-  origin = chat
-  if run_policy is not None:
-    delegation = db.get(models.Delegation, run_policy.delegation_id)
-    origin = db.get(models.Chat, top_level_chat_id(db, delegation)) if delegation else None
+  origin = connection_origin(db, chat, run_policy)
   if origin is None:
     return frozenset()
   if origin.created_by_app_id is None:

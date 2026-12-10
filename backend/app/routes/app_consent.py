@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import activity, app_connections, app_consent, credits_confirmations, models, owner_grants
+from app import activity, app_connections, app_consent, credits_confirmations, models, owner_grants, settled
 from app.app_skills import deactivate_app_skills, restore_app_skills
 from app.app_jobs import launch_app_job, stop_jobs_with_revoked_credentials
 from app.broadcast import get_system_broadcast
@@ -32,6 +32,14 @@ def _live_app(db: Session, app_id: int) -> models.App:
     .filter(models.App.id == app_id, models.App.deleted_at.is_(None))
     .first()
   )
+  if app is None:
+    raise HTTPException(status_code=404, detail="App not found.")
+  return app
+
+
+def _locked_app(db: Session, app_id: int) -> models.App:
+  """The live app inside the one write transaction its acceptance changes in."""
+  app = app_consent.locked_app(db, app_id)
   if app is None:
     raise HTTPException(status_code=404, detail="App not found.")
   return app
@@ -77,16 +85,21 @@ async def accept_consent(
   the owner-input dependency, so an agent can declare access but never approve.
   """
   require_installation_owner_control(principal)
-  app = _live_app(db, app_id)
-  if not app_consent.gated(app):
-    raise HTTPException(status_code=409, detail="This app does not use first-open consent.")
-  first_time = app_consent.never_accepted(app)
-  if not app_consent.accept(app, body.digest):
-    raise HTTPException(status_code=409, detail={
-      "code": "consent_changed",
-      "message": "The app's request changed after it was shown. Review it again.",
-    })
-  db.commit()
+
+  def record() -> tuple[models.App, bool]:
+    app = _locked_app(db, app_id)
+    if not app_consent.gated(app):
+      raise HTTPException(status_code=409, detail="This app does not use first-open consent.")
+    first_time = app_consent.never_accepted(app)
+    if not app_consent.accept(app, body.digest):
+      raise HTTPException(status_code=409, detail={
+        "code": "consent_changed",
+        "message": "The app's request changed after it was shown. Review it again.",
+      })
+    db.commit()
+    return app, first_time
+
+  app, first_time = await settled.run_settled(record)
   # Credentials issued before this answer are now refused; a job still
   # holding one would block the run that gets a valid credential.
   await stop_jobs_with_revoked_credentials(app.id)
@@ -110,11 +123,16 @@ async def revoke_consent(
 ):
   """Take back an app's acceptance: it is dormant again until accepted anew."""
   require_installation_owner_control(principal)
-  app = _live_app(db, app_id)
-  if not app_consent.gated(app):
-    raise HTTPException(status_code=409, detail="This app does not use first-open consent.")
-  app_consent.revoke(app)
-  db.commit()
+
+  def record() -> models.App:
+    app = _locked_app(db, app_id)
+    if not app_consent.gated(app):
+      raise HTTPException(status_code=409, detail="This app does not use first-open consent.")
+    app_consent.revoke(app)
+    db.commit()
+    return app
+
+  app = await settled.run_settled(record)
   from app.agent_roles import stop_runs_outside_grant
   agents_stopped = await stop_runs_outside_grant(db, app.id)
   await stop_jobs_with_revoked_credentials(app.id)
@@ -162,10 +180,21 @@ def allow_connection(
   db: Session = Depends(get_db),
 ):
   """Allow one optional connection. The app spends the owner's tap on the
-  confirm sheet (owner grant ``connection``); the owner's own session needs none."""
-  app = app_connections.live_app(db, app_id)
+  confirm sheet (owner grant ``connection``), which is good only for the state
+  the owner confirmed in; the owner's own session needs none."""
+  app = _locked_app(db, app_id)
   app_connections.require_optional(app, body.connection)
-  owner_grants.consume_owner_grant(db, principal, app_id, "connection", body)
+  bound = app_connections.bound_choice(app, body)
+  # Spending commits, which ends the write transaction: the state is read
+  # again under a new one and must still be the one the tap was bound to.
+  owner_grants.consume_owner_grant(db, principal, app_id, "connection", bound)
+  app = _locked_app(db, app_id)
+  app_connections.require_optional(app, body.connection)
+  if app_connections.bound_choice(app, body) != bound:
+    raise HTTPException(status_code=409, detail={
+      "code": "connection_changed",
+      "message": "This connection changed while you were confirming. Turn it on again.",
+    })
   app_consent.set_connection(app, body.connection, True)
   db.commit()
   activity.log_event("app_connection", app_id=app.id, slug=app.slug,
@@ -180,26 +209,30 @@ async def withdraw_connection(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ):
-  """Withdraw one optional connection. It narrows, so it needs no confirmation;
-  the app's agent turns that started with it stop."""
+  """Withdraw one optional connection. It narrows, so it needs no confirmation.
+
+  It takes effect when it is saved: the connection broker checks the app's
+  current grant on every exchange. The app's agent turns that started with it
+  are then stopped as cleanup, so a Stop that fails is logged, not refused."""
   _own_app_or_owner(principal, app_id)
-  app = app_connections.live_app(db, app_id)
-  if not app_consent.set_connection(app, body.connection, False):
-    raise HTTPException(status_code=422, detail={
-      "code": "connection_not_declared",
-      "message": f"{app.name} does not list {body.connection} in agent.optional_connections.",
-    })
-  db.commit()
+
+  def record() -> models.App:
+    app = _locked_app(db, app_id)
+    if not app_consent.set_connection(app, body.connection, False):
+      raise HTTPException(status_code=422, detail={
+        "code": "connection_not_declared",
+        "message": f"{app.name} does not list {body.connection} in agent.optional_connections.",
+      })
+    db.commit()
+    return app
+
+  app = await settled.run_settled(record)
   from app.agent_roles import stop_runs_outside_grant
-  agents_stopped = await stop_runs_outside_grant(db, app.id)
+  if not await stop_runs_outside_grant(db, app.id):
+    log.warning("app %s: a turn that used %s did not stop", app.id, body.connection)
   activity.log_event("app_connection", app_id=app.id, slug=app.slug,
                      action="withdrawn", connection=body.connection)
-  if not agents_stopped:
-    raise HTTPException(
-      status_code=503,
-      detail="It is turned off, but some of the app's agents did not stop. Try again.",
-    )
-  return app_connections.status(db, app)
+  return await settled.run_settled(app_connections.status, db, app)
 
 
 # --- Every credits charge waits for the owner's Pay ---------------------------

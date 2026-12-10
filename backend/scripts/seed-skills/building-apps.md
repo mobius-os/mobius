@@ -1630,12 +1630,17 @@ the app's permission popup, and Möbius enforces it outside the agent:
      (see Owner confirmation below), then
      `POST /api/apps/<id>/connections` with that same body. Without the
      owner's tap it is refused `403 owner_grant_required`, whatever the
-     manifest says.
+     manifest says. The tap is good only for the state it was given in:
+     after the connection is turned off, or the app's access is taken back
+     and accepted again, ask again (an old tap is refused the same way).
   3. `DELETE /api/apps/<id>/connections` with the body turns it off without
-     asking; the app's running agent turns that had it stop.
-  A Store update that moves a connection from `connections` to
-  `optional_connections` keeps the owner's earlier yes. Revoking the app's
-  access or reinstalling it forgets every answer. A Möbius older than this
+     asking. It ends at once: running agent turns lose the connection and
+     those that had it stop.
+  A Store update carries each answer on its own: one that moves a connection
+  from `connections` to `optional_connections` keeps the owner's earlier yes,
+  and one that moves a connection the owner turned off back to `connections`
+  asks the owner again. Revoking the app's access or reinstalling it forgets
+  every answer. A Möbius older than this
   field refuses the manifest.
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
