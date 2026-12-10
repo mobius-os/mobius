@@ -85,3 +85,10 @@ test('agent context inspector is centered inside its owning chat', () => {
   assert.doesNotMatch(overlayCss, /position:\s*fixed/)
   assert.match(chatCss, /position:\s*relative/)
 })
+
+test('the Brain menu leads with Files or photos beside Slash commands', () => {
+  assert.match(composerSource, /composer-popover__row-title">Files or photos</)
+  assert.match(composerSource, /composer-popover__row-title">Slash commands</)
+  assert.doesNotMatch(composerSource, /Images, PDFs, code/)
+  assert.doesNotMatch(composerSource, /row-title">Attach files</)
+})

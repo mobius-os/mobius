@@ -1104,6 +1104,7 @@ export default function ChatView({
   // current() to fire the bar's hidden picker. ChatInputBar's layout
   // effect installs the function.
   const attachTriggerRef = useRef(null)
+  const slashTriggerRef = useRef(null)
   // ChatInputBar installs `{ open(cid), setAside(cid), back(fromKeyboard) }`
   // here so the queue tray's pencil, × and Stop editing reach the chat box; it
   // reports which queued message the box is editing and whether it is saving,
@@ -7304,6 +7305,7 @@ export default function ChatView({
           onAddFiles={uploadGate.addFiles}
           onRemoveFile={handleComposerRemoveFile}
           attachTriggerRef={attachTriggerRef}
+          slashTriggerRef={slashTriggerRef}
           messageHistory={messageHistory}
           queuedMessages={pendingQueue.visiblePendingMessages}
           onSaveQueued={handleUpdatePending}
@@ -7335,6 +7337,7 @@ export default function ChatView({
                 chatId={chatId}
                 chatReady={activationSettled && !provisionalNewChat}
                 onAttachClick={() => attachTriggerRef.current?.()}
+                onSlashCommandsClick={embedded ? undefined : () => slashTriggerRef.current?.()}
                 /* Derive live — `chatInfo.has_assistant_turns` is set
                    once on mount via the API and never refreshed when
                    the running turn finishes. Without this OR, sending
