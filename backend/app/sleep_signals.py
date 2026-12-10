@@ -7,7 +7,7 @@ row; every read is of state the platform already keeps:
   memory, read on the event loop that owns it (``capture_live_state``);
 * running app jobs and builds: the kernel lock table, via ``instance_idle``;
 * cron jobs an owner wrote by hand: children of the cron daemon in ``/proc``;
-* chat waits, provider parks, live copies: indexed reads of the database;
+* chat waits and provider parks: indexed reads of the database;
 * the automatic update and the crontab: their own saved state.
 
 ``collect_signals`` blocks (database, files, one rare ``crontab -l``), so the
@@ -25,7 +25,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import app_cron, cron_next, cron_tz, instance_idle, models, platform_auto_update
@@ -123,20 +122,19 @@ def collect_signals(
   with SessionLocal() as db:
     turn_rows = _durable_turn_reasons(db, live)
     waits = (_soonest_chat_wait(db, now), _soonest_chat_park(db))
-    live_copies = _live_copy_count(db)
   update_busy, update_due = _automatic_update(now)
   cron = _cron_reading((crontab or _crontab).text(), now, since)
   raw_jobs = running_raw_cron_jobs()
   return SleepSignals(
     work_busy=(
-      *lock_work, *turn_rows, *_connection_reasons(live, live_copies), *update_busy,
+      *lock_work, *turn_rows, *_connection_reasons(live), *update_busy,
     ),
     schedule_busy=(
       *lock_schedule, *cron.busy, *(f"cron job running: {job}" for job in raw_jobs),
     ),
     work_due=tuple(item for item in (*waits, update_due) if item is not None),
     schedule_due=cron.due,
-    facts=_facts(live, live_copies, raw_jobs, cron.lines),
+    facts=_facts(live, raw_jobs, cron.lines),
   )
 
 
@@ -187,16 +185,6 @@ def _soonest_chat_park(db: Session) -> DueItem | None:
   return DueItem("chat park", _as_utc(row.parked_until), row.park_reason or "park")
 
 
-def _live_copy_count(db: Session) -> int:
-  """Live copies of shared projects: each holds a change stream open to its host."""
-  return db.query(func.count()).select_from(models.ProjectLiveCopy).join(
-    models.Project, models.Project.id == models.ProjectLiveCopy.project_id,
-  ).filter(
-    models.Project.deleted_at.is_(None),
-    models.ProjectLiveCopy.state != "ended",
-  ).scalar() or 0
-
-
 def _automatic_update(now: datetime) -> tuple[tuple[str, ...], DueItem | None]:
   state = platform_auto_update.read_state()
   schedule = state["schedule"]
@@ -211,19 +199,18 @@ def _automatic_update(now: datetime) -> tuple[tuple[str, ...], DueItem | None]:
   return busy, DueItem("automatic update", slot, "scheduled platform update")
 
 
-def _connection_reasons(live: LiveState, live_copies: int) -> tuple[str, ...]:
+def _connection_reasons(live: LiveState) -> tuple[str, ...]:
   counts = (
     ("open shell connections", live.client_streams),
     ("Connect streams", live.connect_streams),
     ("Connect commands in flight", live.connect_commands),
     ("shared-project change streams", live.change_streams),
-    ("live copies of shared projects", live_copies),
   )
   return tuple(f"{label}: {count}" for label, count in counts if count)
 
 
 def _facts(
-  live: LiveState, live_copies: int, raw_jobs: tuple[str, ...], crontab_lines: int,
+  live: LiveState, raw_jobs: tuple[str, ...], crontab_lines: int,
 ) -> dict:
   return {
     "agent_turns": len(live.live_chat_ids),
@@ -241,7 +228,6 @@ def _facts(
     },
     "federation": {
       "change_streams": live.change_streams,
-      "live_copies": live_copies,
     },
     "cron_jobs_running": list(raw_jobs),
     "crontab_lines": crontab_lines,

@@ -294,32 +294,6 @@ def test_a_running_turn_row_the_registry_does_not_know_is_reported(chat, db):
   assert sleep_signals._durable_turn_reasons(db, known) == ()
 
 
-def test_live_copies_count_until_they_end_or_their_project_is_deleted(db):
-  def project(project_id: str, deleted: bool = False) -> None:
-    db.add(models.Project(
-      id=project_id, name=project_id, root_path=f"p/{project_id}", template_snapshot_json={},
-      deleted_at=now_naive_utc() if deleted else None,
-    ))
-
-  def copy(project_id: str, state: str) -> None:
-    db.add(models.ProjectLiveCopy(
-      project_id=project_id, from_handle="h", remote_host="host.example",
-      remote_project_id="r", state=state,
-    ))
-
-  for project_id, state, deleted in (
-    ("a", "connected", False), ("b", "offline", False),
-    ("c", "ended", False), ("d", "syncing", True),
-  ):
-    project(project_id, deleted)
-  db.flush()
-  for project_id, state in (("a", "connected"), ("b", "offline"), ("c", "ended"), ("d", "syncing")):
-    copy(project_id, state)
-  db.commit()
-
-  assert sleep_signals._live_copy_count(db) == 2
-
-
 # --- the automatic update ---
 
 def test_an_automatic_update_in_progress_is_busy_and_its_next_slot_is_due(tmp_path, monkeypatch):
