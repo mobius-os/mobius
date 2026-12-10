@@ -460,6 +460,19 @@ def test_a_sign_in_remembers_who_signed_in_until_it_ends(vault, vc):
   # A renewal keeps it; a new sign-in that names no one clears it.
   vault.save_sign_in("gmail", recipe, "1//renewed", caller=("platform", "oauth-refresh"), replaces=REFRESH)
   assert vault.sign_in_status("gmail", ("owner", ""))["signed_in_by"] == "U0INSTALL"
+  # Edits that keep the same sign-in keep it too: who may use the key, a
+  # label, the client secret, switching an app's grant off.
+  vault.put_key("gmail", {"grants": {**GRANTS, "agents": False}})
+  vault.put_key("gmail", {"grants": GRANTS, "parts": [{"name": "client_secret", "value": "GOCSPX-rotated-secret"}]})
+  vault.put_key("gmail", {"parts": [{"name": "refresh_token", "label": "Signed in"}]})
+  assert vault.sign_in_status("gmail", ("owner", ""))["signed_in_by"] == "U0INSTALL"
+  # A refresh token pasted by hand is another sign-in, and names no one.
+  vault.put_key("gmail", {"parts": [{"name": "refresh_token", "value": "1//pasted-by-hand"}]})
+  assert vault.sign_in_status("gmail", ("owner", ""))["signed_in_by"] is None
+  vault.save_sign_in("gmail", recipe, "1//signed", caller=("owner", ""), account="U0INSTALL")
+  # So is another client: its sign-in is no longer the one recorded.
+  vault.put_key("gmail", {"parts": [{"name": "client_id", "value": "other-client.apps.example", "secret": False}]})
+  assert vault.sign_in_status("gmail", ("owner", ""))["signed_in_by"] is None
   vault.save_sign_in("gmail", recipe, "1//again", caller=("owner", ""))
   assert vault.sign_in_status("gmail", ("owner", ""))["signed_in_by"] is None
   vault.save_sign_in("gmail", recipe, "1//third", caller=("owner", ""), account="U0OTHER")

@@ -2364,6 +2364,11 @@ class Vault:
       if kept_origin:
         self._records[name]["origin"] = kept_origin
         self._drop_orphaned_origin(self._records[name])
+      if existing is not None and existing.get("signed_in_by") and _keeps_sign_in(existing, self._records[name], body):
+        # Still the same sign-in (an edit of who may use it, or where): it
+        # still names who signed in. A new or removed token, or another
+        # client, is another sign-in or none, and names no one yet.
+        self._records[name]["signed_in_by"] = existing["signed_in_by"]
       # A request is settled once its asker may reach every site it asked for,
       # and an ask for a fresh value once any new value is saved, wherever.
       for rid in [rid for rid, item in self._requests.items()
@@ -3742,6 +3747,24 @@ def _with_sites(current: list[dict], added: list[dict]) -> list[dict]:
 def _sites_covered(grant: dict | None, wanted: list[dict]) -> bool:
   """Whether a grant (``asker_grant``) already allows everything in ``wanted``."""
   return grant is not None and not sites_outside(grant["sites"], wanted)
+
+
+def _keeps_sign_in(before: dict, after: dict, body: dict) -> bool:
+  """Whether an edit (``body``) that turned key record ``before`` into
+  ``after`` left its sign-in as it was: both sign in at the same token
+  endpoint with the same client id and refresh token parts, the refresh token
+  is still there, and the edit gave neither part a new value nor removed it."""
+  old, new = before["inject"], after["inject"]
+  if old["type"] != "oauth2_refresh" or new["type"] != "oauth2_refresh":
+    return False
+  if any(old[field] != new[field] for field in ("token_endpoint", "client_id", "refresh_token")):
+    return False
+  touched = set(body.get("remove_parts") or [])
+  touched |= {str(item.get("name") or "").strip() for item in body.get("parts") or []
+              if isinstance(item, dict) and item.get("value") is not None}
+  if body.get("value") is not None:
+    touched.add(VALUE_PART)
+  return _part(after, new["refresh_token"]) is not None and not touched & {new["client_id"], new["refresh_token"]}
 
 
 def _grant_settles(grant: dict | None, request: dict) -> bool:
