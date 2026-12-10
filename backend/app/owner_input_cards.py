@@ -32,11 +32,13 @@ def restart_requirement(run_id: str, source_boot_id: str) -> dict:
 
   It names the boot current now and the paths a restart would load, and the
   action id binds it to this run and boot (`restart_condition_id`).
-  ``unsaved_edits`` and ``paths`` are display-only, read once here because
-  they need git.
+  ``unsaved_edits`` and ``paths`` are display-only, and ``committed_head`` is
+  advisory (``platform_restart.served_tree_divergence``); all three are read
+  once here because they need git.
   """
   from app.platform_restart import (
     CONDITION_VERSION,
+    committed_platform_head,
     pending_restart_paths,
     restart_condition_id,
     uncommitted_restart_paths,
@@ -48,6 +50,7 @@ def restart_requirement(run_id: str, source_boot_id: str) -> dict:
     "action_id": restart_condition_id(source_boot_id, run_id),
     "paths": pending_restart_paths(),
     "unsaved_edits": bool(uncommitted_restart_paths()),
+    "committed_head": committed_platform_head(),
   }
 
 

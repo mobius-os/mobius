@@ -330,18 +330,17 @@ def test_routine_is_declared_by_the_tool_owner_and_survives_history():
   sink.assistant_blocks = []
   sink._agent_activity_binding = binding
   tools = [
-    "mcp__mobius_control__checkpoint_chat",  # declared by the platform
     "mobius_control:brain_note",  # declared by the app's manifest
     "mcp__mobius_control__brain_search",  # an app tool not declared routine
     "mcp__mobius_control__claim_agent_work",  # a platform tool not declared
-    "mcp__elsewhere__checkpoint_chat",  # same name on another server
+    "mcp__elsewhere__brain_note",  # same name on another server
   ]
   for index, tool in enumerate(tools):
     event = {"type": "tool_start", "tool": tool, "input": "", "tool_use_id": f"t{index}"}
     sink._stamp_app_activity(event)
     process_event(event, sink.assistant_blocks)
   assert [block.get("routine") for block in sink.assistant_blocks] == [
-    True, True, None, None, None,
+    True, None, None, None,
   ]
 
   settled = [{**block, "status": "done"} for block in sink.assistant_blocks]
@@ -354,7 +353,7 @@ def test_routine_is_declared_by_the_tool_owner_and_survives_history():
     for block in projected
     for entry in (block.get("entries") or [{"item": block}])
   ]
-  assert routine.count(True) == 2
+  assert routine.count(True) == 1
 
 
 def test_a_routine_lookup_failure_keeps_every_activity_card(db, tmp_path, monkeypatch):

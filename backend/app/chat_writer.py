@@ -1171,6 +1171,8 @@ class PromotePending(_Command):
   # Outcome of the turn handing off to this continuation.  Most callers are
   # not turn-end handoffs and keep the clean default; drain_and_release passes
   # "failed" when the provider returned an error before queued work continues.
+  # It closes `ending_run_token` only: every other run still open is recorded
+  # as interrupted with end reason "superseded".
   ending_status: str = "completed"
   # Only the actual terminal drain may recover an unhanded Goal. Queue
   # sweeps and ordinary promotions carry no finishing-attempt authority.
@@ -6181,9 +6183,14 @@ class ChatWriterActor:
     )
     if root_run_id != durable_run_token and grant_id is None:
       grant_id = _root_browser_lineage(db, root_run_id)
+    # `ending_status` is the outcome of the one turn that handed off here, so
+    # it closes that exact run only. Any other row still open (a parked run
+    # the owner's message replaces, a run whose close was dropped) did not
+    # end that way: this start supersedes it, as StartTurn records.
     self._close_nonterminal_runs(
-      db, cmd.chat_id, cmd.ending_status, except_token=durable_run_token,
+      db, cmd.chat_id, "interrupted", except_token=durable_run_token,
       end_reason="superseded",
+      ending=(cmd.ending_run_token, cmd.ending_status),
     )
     admit_goal(db, cmd.chat_id, goal_id, goal_objective, agent_pending)
     new_run = ChatRun(
@@ -6650,20 +6657,27 @@ class ChatWriterActor:
     )
 
   @staticmethod
-  def _close_nonterminal_runs(db, chat_id, status, except_token=None, end_reason=None):
+  def _close_nonterminal_runs(
+    db, chat_id, status, except_token=None, end_reason=None, ending=None,
+  ):
     """Mark every superseded nonterminal run for a chat terminal.
 
     At most one run is current per chat. When a new run takes over or the chat
     goes idle, any OTHER running/parked/resume-pending row is superseded.
-    `except_token` keeps the incoming run's own row untouched. Returns True
-    when it changed a row (the caller folds the commit in).
+    `except_token` keeps the incoming run's own row untouched. `ending` is
+    `(run_token, status)` for the one turn that just ended and hands off: that
+    exact run closes with its own outcome, in the same pass, while every other
+    row takes `status`. Returns True when it changed a row (the caller folds
+    the commit in).
     """
     from datetime import UTC, datetime
 
     from app.models import ChatRun
 
-    if status not in _TERMINAL_RUN_STATUSES:
-      raise _PersistFailed(f"invalid terminal ChatRun status: {status!r}")
+    ending_token, ending_status = ending or (None, status)
+    for terminal in (status, ending_status):
+      if terminal not in _TERMINAL_RUN_STATUSES:
+        raise _PersistFailed(f"invalid terminal ChatRun status: {terminal!r}")
 
     # "parked" rows (a provider-limit park, design §2.4) are superseded here
     # too: a fresh StartTurn / PromotePending on a parked chat means the owner
@@ -6680,13 +6694,16 @@ class ChatWriterActor:
     changed = False
     failed_run = None
     for run in q.order_by(ChatRun.started_at.asc(), ChatRun.id.asc()).all():
-      run.status = status
-      if status == "interrupted":
+      is_ending = bool(ending_token) and run.id == ending_token
+      run.status = ending_status if is_ending else status
+      # The ending run closes `completed` or `failed`: a Stop or park makes
+      # drain_and_release return before it promotes anything.
+      if run.status == "interrupted" and not is_ending:
         run.end_reason = end_reason
       run.ended_at = datetime.now(UTC)
       run.restart_nonce = None
       changed = True
-      if status == "failed":
+      if run.status == "failed":
         failed_run = run
     if failed_run is not None:
       from app.chat_failure_activity import mark_failed
