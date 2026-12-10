@@ -8,7 +8,7 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
-import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
+import { buildProjectFileArtifact } from '../../lib/projectArtifacts.js'
 import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
 import { guestChatByline, guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -285,25 +285,6 @@ export default function ProjectWorkspace({
     }
   }
 
-  // Registered artifacts are the durable live views of this source tree. A
-  // deliberate Save queues every idle artifact so edits to dependencies (CSS,
-  // data.js, images) refresh the owning output just like edits to its entry.
-  // Generated artifact files stay outside versioned source by backend contract.
-  async function rebuildRegisteredArtifacts() {
-    const artifacts = await jsonOrThrow(
-      await api.projects.artifacts(project.id),
-      'Artifact refresh failed:',
-    )
-    const outcomes = await queueArtifactBuildsAfterSourceChange(
-      artifacts,
-      async artifactId => jsonOrThrow(
-        await api.projects.buildArtifact(project.id, artifactId), 'Build failed:',
-      ),
-    )
-    await queryClient.invalidateQueries({ queryKey: projectQueries.keys.artifacts(project.id) })
-    const failed = outcomes.find(outcome => outcome.status === 'rejected')
-    if (failed) throw failed.reason
-  }
 
   // A row that opens something leaves a phone's drawer.
   const fromDrawer = action => (...args) => { setDrawerOpen(false); return action(...args) }
@@ -554,7 +535,6 @@ export default function ProjectWorkspace({
                     sourceDescription={!isAppProject ? undefined : member
                       ? 'These are the app’s linked files. Save your edits for the owner to build and update.'
                       : 'Open app to use the running version. Save edits here, then Build & update app when ready.'}
-                    onSourceChanged={isAppProject || !canEdit ? undefined : rebuildRegisteredArtifacts}
                     requestedFile={requestedFile}
                     onRequestedFileHandled={() => setRequestedFile(null)}
                     onOpenGit={member ? undefined : () => openSettings('version-control')}

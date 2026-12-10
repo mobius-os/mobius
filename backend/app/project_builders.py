@@ -849,6 +849,9 @@ def _publish_build_event(project_id: str, artifact_id: str, status: str) -> None
   except Exception:
     # A broadcast failure must never fail the build it is only reporting on.
     log.warning("Could not publish build event for %s/%s", project_id, artifact_id)
+  # Members following the project from their own Möbius see it too.
+  from app import project_feed
+  project_feed.touch(project_id, "results")
 
 
 def _open_build_target(root: Path, artifact_id: str) -> tuple[int, int]:

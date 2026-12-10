@@ -203,6 +203,46 @@ def test_decline_hides_and_remove_deletes(client, auth, db, peers):
   assert db.get(models.ReceivedProjectInvite, invite_id) is None
 
 
+def test_declining_tells_the_sender_who_stops_listing_it_as_pending(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  pending = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["invites"]
+  assert [item["invitee_name"] for item in pending] == ["@bob"]
+  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+
+  declined = client.post(f"/api/project-invites/{invite_id}/decline", headers=auth)
+  assert declined.status_code == 200, declined.text
+  assert (HOST, "/api/project-invites/decline") in peers["calls"]
+  # The sender withdrew it: no longer pending, and its owner is told.
+  assert client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["invites"] == []
+  sent = db.query(models.ProjectInvite).filter_by(project_id=project["id"]).one()
+  assert sent.revoked_at is not None and sent.consumed_at is None
+  note = db.query(models.Notification).filter_by(source_id=sent.id).one()
+  assert note.title == "@bob declined your invitation"
+  assert note.target == f"/shell/?project={project['id']}"
+
+
+def test_a_decline_the_sender_cannot_hear_still_declines_here(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+  peers["directory"]["ana"] = ["dead.example"]
+  db.get(models.ReceivedProjectInvite, invite_id).from_host = "dead.example"
+  db.commit()
+  declined = client.post(f"/api/project-invites/{invite_id}/decline", headers=auth)
+  assert declined.status_code == 200 and declined.json()["status"] == "declined"
+
+
+def test_only_the_secret_of_a_live_handle_invitation_withdraws_it(client, auth, db, peers):
+  project = make_project(client, auth)
+  link = link_invite(client, auth, project)
+  secret = link["join_url"].rsplit("#", 1)[1]
+  answer = client.post("/api/project-invites/decline", json={"invite": secret})
+  assert answer.status_code == 200
+  # A plain invite link is not an @handle invitation: it stays usable.
+  assert db.get(models.ProjectInvite, link["id"]).revoked_at is None
+
+
 def test_owner_only_endpoints_require_the_owner(client, peers):
   assert client.get("/api/project-invites").status_code == 401
   assert client.post("/api/project-invites/send", json={"project_id": "x", "handle": "bob"}).status_code == 401

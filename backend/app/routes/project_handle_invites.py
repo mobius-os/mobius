@@ -11,6 +11,10 @@ Receiver:  ``/inbox`` trusts nothing in the envelope. It resolves the claimed
            one of that handle's deployments, then asks that host (``/check``)
            to confirm the secret names a live invitation and to describe it.
            Only then does it store the invite and notify its owner.
+Declining: the receiver tells the sender (``/decline``, with the secret as
+           proof), which withdraws the invitation so it stops waiting among
+           the project's people. Best effort: a sender that can't be reached
+           keeps it until it expires or its owner revokes it.
 Accepting: the receiver redeems the secret with the sender's Möbius
            (``/redeem``) and keeps the returned project-only access token, so
            the Projects list can reopen the shared workspace later. Nothing
@@ -29,6 +33,7 @@ so a retry gets the same membership back instead of a spent invitation.
 from __future__ import annotations
 
 import base64
+import logging
 import hashlib
 import hmac
 import re
@@ -63,6 +68,8 @@ from app.routes.projects import (
   _project_response,
 )
 from app.timeutil import now_naive_utc
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/project-invites", tags=["project-invites"])
 
@@ -387,6 +394,35 @@ def check_invite(
   }
 
 
+@router.post("/decline", dependencies=[Depends(reject_cross_site)])
+async def decline_handle_invite(body: InviteSecret, db: Session = Depends(get_db)):
+  """The invitee said no: withdraw their invitation and tell the owner.
+  Holding the secret is the proof, as for ``/redeem``; asking twice, or about
+  one already spent or withdrawn, changes nothing."""
+  invite = db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.token_hash == _invite_hash(body.invite),
+    models.ProjectInvite.revoked_at.is_(None),
+    models.ProjectInvite.consumed_at.is_(None),
+  ).first()
+  if invite is None or not (invite.invitee_name or "").startswith("@"):
+    return {"status": "declined"}
+  invite.revoked_at = now_naive_utc()
+  db.commit()
+  project = db.get(models.Project, invite.project_id)
+  from app import project_feed
+  project_feed.touch(str(invite.project_id), "members")
+  owner = db.query(models.Owner).first()
+  if owner is not None and project is not None:
+    await notify_owner_async(
+      db, owner.id,
+      title=f"{invite.invitee_name} declined your invitation",
+      body=f"“{project.name}”",
+      source_type="system", source_id=invite.id,
+      target=f"/shell/?project={project.id}", tag=f"project-invite-declined:{invite.id}",
+    )
+  return {"status": "declined"}
+
+
 @router.post("/redeem", dependencies=[Depends(reject_cross_site)])
 def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   """Spend a handle invitation once; repeat the answer to whoever spent it.
@@ -473,8 +509,9 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
     db.rollback()
     raise
   # The project may have just become shared: the owner's agents lock down.
-  from app import project_agent_access
+  from app import project_agent_access, project_feed
   project_agent_access.sharing_changed(str(answer["project"]["id"]))
+  project_feed.touch(str(answer["project"]["id"]), "members")
   return answer
 
 
@@ -571,6 +608,7 @@ async def receive_handle_invite(
   except BaseException:
     db.rollback()
     raise
+  _invites_changed()
   await notify_owner_async(
     db, owner.id,
     title=f"@{handle} invited you to a project",
@@ -738,8 +776,17 @@ def open_received_project(
   return {"url": _open_url(row)}
 
 
+def _invites_changed() -> None:
+  """This owner's open screens read their invitations again."""
+  from app.broadcast import get_system_broadcast
+  try:
+    get_system_broadcast().publish({"type": "project_invites_changed"})
+  except Exception:
+    pass  # a screen that missed it reads them at its next look
+
+
 @router.post("/{invite_id}/decline", dependencies=[Depends(reject_cross_site)])
-def decline_received_invite(
+async def decline_received_invite(
   invite_id: str,
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
@@ -747,6 +794,21 @@ def decline_received_invite(
   row = _row(db, invite_id)
   if row.status != "pending":
     raise HTTPException(409, "Only a waiting invitation can be declined.")
+  secret = _unseal(row.invite_secret_sealed)
+  if secret is not None and row.redeem_key_sealed is None:
+    # Tell the sender, so it stops waiting there. An older sender, or one
+    # that can't be reached, keeps it until it expires or is revoked.
+    try:
+      await federation_request(
+        "POST", f"https://{row.from_host}/api/project-invites/decline",
+        json={"invite": secret}, timeout_seconds=PEER_TIMEOUT_S,
+      )
+    except PEER_ERRORS:
+      log.info("could not tell %s about a declined invitation", row.from_host)
+    db.expire_all()
+    row = _row(db, invite_id)
+    if row.status != "pending":
+      raise HTTPException(409, "Only a waiting invitation can be declined.")
   row.status = "declined"
   row.responded_at = now_naive_utc()
   row.invite_secret_sealed = None

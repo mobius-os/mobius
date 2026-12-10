@@ -15,7 +15,6 @@ import {
   isArtifactBuildEvent,
   isBuilding,
   normalizeArtifacts,
-  queueArtifactBuildsAfterSourceChange,
 } from '../projectArtifacts.js'
 import { dropBuildLogsOfBuilding, pinnedPreviewRevision, settleBuildLog } from '../projectArtifactViews.js'
 
@@ -41,24 +40,6 @@ test('build uses the registered result ID rather than the colliding filename hin
   const id = await buildProjectFileArtifact(client, response => response, 'project', 'Q1-summary.jsx', 'app')
   assert.equal(id, 'q1-summary-2')
   assert.deepEqual(built, [['project', 'q1-summary-2']])
-})
-
-test('a source change queues one idle envelope artifact and preserves build filters', async () => {
-  const queued = []
-  const outcomes = await queueArtifactBuildsAfterSourceChange({
-    artifacts: [
-      { id: 'site', status: 'idle' },
-      { id: 'busy', status: 'building' },
-      { id: 'missing', status: 'idle', source_missing: true },
-      { id: '' },
-    ],
-  }, async artifactId => {
-    queued.push(artifactId)
-  })
-
-  assert.deepEqual(queued, ['site'])
-  assert.equal(outcomes.length, 1)
-  assert.equal(outcomes[0].status, 'fulfilled')
 })
 
 test('artifactStatus and pill map the four states, unknown reads as idle', () => {

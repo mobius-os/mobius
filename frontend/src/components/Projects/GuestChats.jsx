@@ -78,10 +78,11 @@ export function GuestChatList({ projectId, canStart, onOpen, onError }) {
   )
 }
 
-// One chat in the embedded chat frame, under a bar with its title, Back, and
-// its author's Share and Delete. `onDeleted` (default `onBack`) runs once
-// the chat is gone.
-export function GuestChatPane({ projectId, chat, canWrite, onBack, onDeleted = onBack, onError }) {
+// One chat in the embedded chat frame, under a bar with its title, Back (when
+// `onBack` is given), and its author's Share and Delete. `onDeleted` (default
+// `onBack`) runs once the chat is gone; in a project tab the tab closes by
+// itself when the chat leaves the list.
+export function GuestChatPane({ projectId, chat, canWrite, onBack = null, onDeleted = onBack, onError }) {
   const queryClient = useQueryClient()
   const mountRef = useRef(null)
   const onErrorRef = useRef(onError)
@@ -131,7 +132,7 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack, onDeleted = o
       const response = await api.projects.deleteGuestChat(projectId, chat.id)
       if (!response.ok) throw new Error('Could not delete the chat.')
       await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-      onDeleted()
+      onDeleted?.()
     } catch (cause) {
       onError(cause?.message || 'Could not delete the chat.')
     }
@@ -140,7 +141,7 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack, onDeleted = o
   return (
     <section className="project-share__chat">
       <div className="project-share__chat-head">
-        <button type="button" className="project-share__chat-back" onClick={onBack} aria-label="Back to the project"><ArrowLeft size={17} /></button>
+        {onBack && <button type="button" className="project-share__chat-back" onClick={onBack} aria-label="Back to the project"><ArrowLeft size={17} /></button>}
         <h2>{current.title}</h2>
         {chat.mine && <>
           <button type="button" onClick={() => change({ shared: !current.shared })}>

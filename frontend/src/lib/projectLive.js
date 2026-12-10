@@ -1,0 +1,129 @@
+// Keeping a project's screens current as it changes, whoever changed it.
+//
+// The owner's screens hear about their own projects on the system event
+// stream (Shell.jsx). A project on another Möbius (RemoteProject) follows
+// that Möbius's change stream instead, relayed through this one
+// (routes/remote_projects `changes/stream`, routes/project_change_stream).
+// Both name the same things: file changes from the change log, and
+// `touched` topics for what is not a file (backend project_feed.TOPICS).
+import { BASE, getToken, remoteProjectInvite } from '../api/client.js'
+import { projectQueries } from '../hooks/queries.js'
+import { guestChatsKey } from './projectGuestChats.js'
+
+const RETRY_MIN_MS = 1_000
+const RETRY_MAX_MS = 30_000
+// The relay's close codes that mean this access ended: following stops.
+const ACCESS_ENDED = new Set([4403])
+
+// Read again what `topics` name ('chats', 'members', 'results').
+export function refreshProjectTopics(queryClient, projectId, topics) {
+  const id = String(projectId)
+  for (const topic of Array.isArray(topics) ? topics : []) {
+    if (topic === 'chats') {
+      void queryClient.invalidateQueries({ queryKey: guestChatsKey(id) })
+      void queryClient.invalidateQueries({ queryKey: projectQueries.keys.chats(id), exact: true })
+    } else if (topic === 'members') {
+      void queryClient.invalidateQueries({ queryKey: ['projects', 'collaboration', id] })
+    } else if (topic === 'results') {
+      void projectQueries.artifacts.invalidate(queryClient, id)
+    }
+  }
+}
+
+// Read the project's files again after `changes` (change-log entries), and
+// tell an open editor (ProjectFinder listens for `mobius:project-change`).
+// `truncated`: too much changed to list, so everything is read again.
+export function applyProjectChanges(queryClient, projectId, changes, { truncated = false } = {}) {
+  const id = String(projectId)
+  const list = Array.isArray(changes) ? changes : []
+  if (!truncated && list.length === 0) return
+  void projectQueries.files.invalidate(queryClient, id)
+  void queryClient.invalidateQueries({ queryKey: ['projects', 'git', id] })
+  void queryClient.invalidateQueries({ queryKey: ['projects', 'artwork', id] })
+  // A result's "out of date" follows its files.
+  void projectQueries.artifacts.invalidate(queryClient, id)
+  // A finished agent turn may have retitled its chat.
+  if (truncated || list.some(change => change?.kind === 'agent_run_completed')) {
+    refreshProjectTopics(queryClient, id, ['chats'])
+  }
+  const events = truncated ? [null] : list
+  for (const change of events) {
+    window.dispatchEvent(new CustomEvent('mobius:project-change', {
+      detail: { type: 'project_file_changed', projectId: id, change },
+    }))
+  }
+}
+
+export function remoteProjectFeedUrl(projectId, location = globalThis.location, base = BASE) {
+  const invite = remoteProjectInvite(projectId)
+  if (!invite) return null
+  const scheme = location?.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${scheme}//${location?.host}${base}/api/remote-projects/${encodeURIComponent(invite)}/changes/stream`
+}
+
+// Follow a remote project until `stop()`: reconnects after a drop (from the
+// last cursor, so nothing is missed), and stops for good once access ended.
+export function followRemoteProject(projectId, queryClient, {
+  WebSocketImpl = globalThis.WebSocket,
+  token = getToken,
+  setTimer = (fn, ms) => window.setTimeout(fn, ms),
+  clearTimer = handle => window.clearTimeout(handle),
+} = {}) {
+  const url = remoteProjectFeedUrl(projectId)
+  if (!url || typeof WebSocketImpl !== 'function') return { stop() {} }
+  let socket = null
+  let timer = null
+  let stopped = false
+  let cursor = null
+  let retryMs = RETRY_MIN_MS
+
+  const onFrame = raw => {
+    let frame
+    try { frame = JSON.parse(raw) } catch { return }
+    if (!frame || typeof frame !== 'object') return
+    if (frame.type === 'changes') {
+      const first = cursor === null
+      const next = Number(frame.cursor)
+      if (Number.isFinite(next)) cursor = Math.max(cursor ?? 0, next)
+      retryMs = RETRY_MIN_MS
+      // The first answer only sets where this screen starts reading from.
+      if (!first) applyProjectChanges(queryClient, projectId, frame.changes, { truncated: !!frame.truncated })
+    } else if (frame.type === 'touched') {
+      refreshProjectTopics(queryClient, projectId, frame.topics)
+    } else if (frame.type === 'ended') {
+      stopped = true
+    }
+  }
+
+  const connect = () => {
+    if (stopped) return
+    const current = new WebSocketImpl(url)
+    socket = current
+    current.onopen = async () => {
+      let bearer = null
+      try { bearer = await token() } catch { /* closed below */ }
+      if (socket !== current) return
+      if (!bearer) { current.close(); return }
+      current.send(JSON.stringify({ type: 'hello', token: bearer, after: cursor }))
+    }
+    current.onmessage = event => { if (socket === current) onFrame(event.data) }
+    current.onclose = event => {
+      if (socket !== current) return
+      socket = null
+      if (stopped || ACCESS_ENDED.has(event?.code)) { stopped = true; return }
+      timer = setTimer(connect, retryMs)
+      retryMs = Math.min(retryMs * 2, RETRY_MAX_MS)
+    }
+  }
+
+  connect()
+  return {
+    stop() {
+      stopped = true
+      clearTimer(timer)
+      const current = socket
+      socket = null
+      try { current?.close() } catch { /* already closed */ }
+    },
+  }
+}

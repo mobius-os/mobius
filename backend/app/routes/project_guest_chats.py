@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import agent_relay, models, project_guest_chats, providers
+from app import agent_relay, models, project_feed, project_guest_chats, providers
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
 from app.routes.chat_embed import EmbedInstanceBody, mint_grant
@@ -137,10 +137,12 @@ def share_guest_chat(
   db: Session = Depends(get_db),
 ):
   """Share the member's chat with the project, or stop sharing it."""
-  _project, member = _member(db, project_id, principal)
+  project, member = _member(db, project_id, principal)
   _own_chat(db, chat_id, member)
   project_guest_chats.set_shared(db, chat_id, body.shared)
   db.commit()
+  # Everyone else's list gains or loses it.
+  project_feed.touch(str(project.id), "chats")
   return _view(db.get(models.Chat, chat_id), project_guest_chats.row(db, chat_id), member, member)
 
 
@@ -154,9 +156,10 @@ async def delete_guest_chat(
   """Delete the member's chat as any chat is deleted (the owner, who never
   saw it, gets no recovery notice)."""
   from app.routes.chats import soft_delete_chat
-  _project, member = _member(db, project_id, principal)
+  project, member = _member(db, project_id, principal)
   _own_chat(db, chat_id, member)
   await soft_delete_chat(chat_id, principal.owner, db)
+  project_feed.touch(str(project.id), "chats")
   return Response(status_code=204)
 
 

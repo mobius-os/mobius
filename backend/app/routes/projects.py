@@ -1670,8 +1670,9 @@ def redeem_project_invite(
   if owner is None:
     raise HTTPException(503, "The project owner is unavailable.")
   # The project may have just become shared: the owner's agents lock down.
-  from app import project_agent_access
+  from app import project_agent_access, project_feed
   project_agent_access.sharing_changed(str(project.id))
+  project_feed.touch(str(project.id), "members")
   token = auth.create_project_collaborator_token(
     owner_username=owner.username,
     owner_epoch=owner.token_epoch,
@@ -1896,6 +1897,8 @@ def _issue_project_invite(
   )
   db.add(invite)
   db.commit()
+  from app import project_feed
+  project_feed.touch(str(project.id), "members")
   return {
     "id": invite.id,
     "invitee_name": invite.invitee_name,
@@ -1932,6 +1935,8 @@ def revoke_project_invite(
     raise HTTPException(404, "Invitation not found.")
   invite.revoked_at = now_naive_utc()
   db.commit()
+  from app import project_feed
+  project_feed.touch(project_id, "members")
   return Response(status_code=204)
 
 
@@ -1956,6 +1961,8 @@ def update_project_member(
     raise HTTPException(404, "Project member not found.")
   member.role = body.role
   db.commit()
+  from app import project_feed
+  project_feed.touch(project_id, "members")
   # A viewer no longer types into shared files: their editors are told at once.
   from app.routes.project_documents import recheck_access
   recheck_access(project_id)
@@ -2014,6 +2021,7 @@ def revoke_project_member(
   # do their co-editing connections, told directly.
   from app import project_feed
   project_feed.wake(project_id)
+  project_feed.touch(project_id, "members")
   from app.routes.project_documents import recheck_access
   recheck_access(project_id)
   # Their open chats end with their membership (deps.chat_embed_embedder_live).
@@ -3412,6 +3420,8 @@ async def create_project_artifact(
   flag_modified(project, "artifacts_json")
   project.updated_at = now_naive_utc()
   db.commit()
+  from app import project_feed
+  project_feed.touch(str(project.id), "results")
   return _artifact_view(project, root, entry)
 
 
@@ -3458,6 +3468,8 @@ async def delete_project_artifact(
   flag_modified(project, "artifacts_json")
   project.updated_at = now_naive_utc()
   db.commit()
+  from app import project_feed
+  project_feed.touch(str(project.id), "results")
   return Response(status_code=204)
 
 

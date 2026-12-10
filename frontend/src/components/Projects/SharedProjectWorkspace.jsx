@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
-import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
+import { buildProjectFileArtifact } from '../../lib/projectArtifacts.js'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -87,22 +87,6 @@ export default function SharedProjectWorkspace({ projectId, projectSeed, exit })
     }
   }
 
-  async function rebuildRegisteredArtifacts() {
-    if (!canEdit) return
-    const artifacts = await jsonOrThrow(
-      await api.projects.artifacts(projectId),
-      'Artifact refresh failed:',
-    )
-    const outcomes = await queueArtifactBuildsAfterSourceChange(
-      artifacts,
-      async artifactId => jsonOrThrow(
-        await api.projects.buildArtifact(projectId, artifactId), 'Build failed:',
-      ),
-    )
-    await queryClient.invalidateQueries({ queryKey: ['projects', 'artifacts', projectId] })
-    const failed = outcomes.find(outcome => outcome.status === 'rejected')
-    if (failed) throw failed.reason
-  }
 
   if (projectQuery.isLoading || collaborationQuery.isLoading) return <div className="project-share project-share--center"><p role="status">Opening project…</p></div>
   if (!project || projectQuery.isError || collaborationQuery.isError) return (
@@ -131,7 +115,6 @@ export default function SharedProjectWorkspace({ projectId, projectSeed, exit })
           onBuildFile={canEdit ? buildFileAsArtifact : undefined}
           excludedBuilders={linkedProjectAppId(project) ? ['app'] : []}
           sourceDescription={linkedProjectAppId(project) ? 'These are the app’s linked files. Save your edits for the owner to build and update.' : undefined}
-          onSourceChanged={canEdit && !linkedProjectAppId(project) ? rebuildRegisteredArtifacts : undefined}
           overview={<div className="project-share__overview">
             {linkedProjectAppId(project)
               ? <p className="project-source-notice">You’re editing the app’s shared source. The owner builds and updates the running app. Private app data is not shared here.</p>

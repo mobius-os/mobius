@@ -174,5 +174,34 @@ def test_a_wake_while_a_follower_is_busy_is_not_missed():
 
 def test_projects_nobody_follows_keep_no_wake_state():
   project_feed.wake("unfollowed-project")
-  assert "unfollowed-project" not in project_feed._wakes
+  assert "unfollowed-project" not in project_feed._followers
 
+
+
+def test_a_member_sees_people_and_results_change_without_polling(client, auth):
+  """What is not a file reaches an open stream as `touched` topics: here the
+  owner changing a member's role, and a result being added."""
+  project, member, mo_token = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/changes/stream") as ws:
+    ws.send_text(json.dumps({"type": "hello", "token": mo_token, "after": None}))
+    assert json.loads(ws.receive_text())["type"] == "changes"
+    changed = client.patch(f"/api/projects/{project}/members/{member}", headers=auth, json={"role": "viewer"})
+    assert changed.status_code == 200, changed.text
+    assert json.loads(ws.receive_text()) == {"type": "touched", "topics": ["members"]}
+
+
+def test_touches_wake_only_followers_that_asked_for_them():
+  import asyncio
+
+  async def scenario():
+    with project_feed.Follow("topics-project") as files_only, \
+        project_feed.Follow("topics-project", topics=True) as everything:
+      project_feed.touch("topics-project", "chats", "not-a-topic")
+      return (
+        await files_only.changed(0.05),
+        await everything.changed(1),
+        everything.take_topics(),
+        everything.take_topics(),
+      )
+
+  assert asyncio.run(scenario()) == (False, True, ["chats"], [])
