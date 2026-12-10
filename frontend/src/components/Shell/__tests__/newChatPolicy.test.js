@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 
 import {
   addCreatedChatToList,
@@ -33,7 +34,7 @@ const chatViewSource = readFileSync(
   new URL('../../ChatView/ChatView.jsx', import.meta.url),
   'utf8',
 )
-const chatListSource = readFileSync(new URL('../../../hooks/chatListQuery.js', import.meta.url), 'utf8')
+const chatListSource = readFileSync(new URL('../../../lib/chatListPages.js', import.meta.url), 'utf8')
 const clientSource = readFileSync(new URL('../../../api/client.js', import.meta.url), 'utf8')
 
 const empty = (id, extra = {}) => ({
@@ -650,6 +651,112 @@ test('ordinary chat selection closes navigation without waiting for chat paint',
   assert.doesNotMatch(selectChat, /refreshChats/)
 })
 
+test('a late starter-chat allocation cannot replace an explicitly selected chat', async () => {
+  // Execute Shell's actual asynchronous open path with the two awaited boundaries
+  // controlled. The optional source override permits a one-off base-revision
+  // comparison without modifying the shared worktree.
+  const source = process.env.MOBIUS_NAV_SHELL_SOURCE
+    ? readFileSync(process.env.MOBIUS_NAV_SHELL_SOURCE, 'utf8')
+    : shellSource
+  const start = source.indexOf('async function newChat(')
+  const end = source.indexOf('\n  // Single screen owns one compose surface', start)
+  assert.ok(start >= 0 && end > start)
+  const openSource = source.slice(start, end)
+  let releaseAllocation
+  const allocation = new Promise(resolve => { releaseAllocation = resolve })
+  let selected = null
+  const navigationEpochRef = { current: 0 }
+  const activeViewRef = { current: 'chat' }
+  const activeChatIdRef = { current: null }
+  const select = chatId => {
+    navigationEpochRef.current += 1
+    activeChatIdRef.current = chatId
+    selected = chatId
+  }
+  const context = {
+    navigationEpochRef,
+    activeViewRef,
+    activeChatIdRef,
+    drawerPushedRef: { current: false },
+    workspaceStateRef: { current: { ws: { focusedPaneId: 'pane-1' } } },
+    resolveNewChatId: () => allocation,
+    copyChatSettings: async () => ({ ok: true }),
+    closeDrawer: () => {},
+    applyModeDestination: route => select(route.chatId),
+    navTo: (_view, route) => select(route.chatId),
+  }
+  runInNewContext(`${openSource}\nthis.openChat = newChat`, context)
+  const starter = context.openChat({ expectedNavigationEpoch: 0 })
+  select('existing-chat')
+  releaseAllocation({ chatId: 'starter-chat', reason: null })
+  assert.equal(await starter, null)
+  assert.equal(selected, 'existing-chat', "the owner's later selection stays open")
+
+  // An explicit New Chat is not an automatic bootstrap and must still navigate.
+  assert.equal(await context.openChat(), 'starter-chat')
+  assert.equal(selected, 'starter-chat')
+})
+
+test('deleting a final pane tab keeps its delayed replacement only while that pane remains empty', async () => {
+  const start = shellSource.indexOf('async function newChat(')
+  const end = shellSource.indexOf('\n  // Single screen owns one compose surface', start)
+  assert.ok(start >= 0 && end > start)
+  const deleteSource = shellSource.slice(
+    shellSource.indexOf('async function deleteChat('),
+    shellSource.indexOf('\n  async function renameChat(', shellSource.indexOf('async function deleteChat(')),
+  )
+  assert.ok(deleteSource.includes('await newChat('), 'exercise the production delete path')
+
+  async function deleteAfter(changeWhilePending) {
+    let releaseAllocation
+    const allocation = new Promise(resolve => { releaseAllocation = resolve })
+    let allocationStarted
+    const started = new Promise(resolve => { allocationStarted = resolve })
+    const navigationEpochRef = { current: 0 }
+    const workspaceStateRef = { current: { ws: {
+      viewMode: 'panes', focusedPaneId: 'builder',
+      panes: { builder: { activeTabKey: 'chat:old' }, other: { activeTabKey: 'app:other' } },
+    } } }
+    let selected = null
+    const noop = () => {}
+    const context = {
+      api: { chats: { remove: async () => ({ ok: true }) } },
+      confirmChatDeleted: noop, clearComposerDraft: noop, retireOpenNewChatIntent: noop,
+      chatQueries: { messages: { remove: noop } }, queryClient: {},
+      navStackRef: { current: [] }, tombstoneRoute: noop,
+      tabModel: { makeTab: (_type, id) => id, tabKey: id => id },
+      dispatchWorkspace: () => { workspaceStateRef.current.ws.panes.builder.activeTabKey = null },
+      workspaceStateRef, navigationEpochRef,
+      activeViewRef: { current: 'chat' }, activeChatIdRef: { current: 'old' },
+      drawerPushedRef: { current: false },
+      resolveNewChatId: () => { allocationStarted(); return allocation },
+      copyChatSettings: async () => ({ ok: true }),
+      closeDrawer: noop, refreshChats: async () => {},
+      applyModeDestination: route => { selected = route.chatId },
+      navTo: (_view, route) => { selected = route.chatId },
+    }
+    runInNewContext(`${shellSource.slice(start, end)}\n${deleteSource}\nthis.deleteChat = deleteChat`, context)
+    const deletion = context.deleteChat('old')
+    await started
+    // The CLOSE_TAB projection advances navigation after deleteChat took its
+    // post-close snapshot; it is not a newer owner selection.
+    navigationEpochRef.current += 1
+    changeWhilePending?.(workspaceStateRef.current.ws)
+    releaseAllocation({ chatId: 'replacement', reason: null })
+    await deletion
+    return selected
+  }
+
+  assert.equal(await deleteAfter(), 'replacement',
+    'the close projection must not cancel its own delayed replacement')
+  assert.equal(await deleteAfter(ws => { ws.panes.builder.activeTabKey = 'chat:chosen' }), null,
+    'a newer tab takes the empty pane')
+  assert.equal(await deleteAfter(ws => { ws.focusedPaneId = 'other' }), null,
+    'a newly focused pane takes navigation ownership')
+  assert.equal(await deleteAfter(ws => { ws.viewMode = 'single' }), null,
+    'leaving pane mode cancels the pane replacement')
+})
+
 test('ordinary drawer refresh preserves cached rows after a transient failure', () => {
   assert.match(
     shellSource,
@@ -664,12 +771,11 @@ test('new-chat creation cancels stale list reads through a real AbortSignal', ()
     'the stale drawer read must be cancelled before the create request')
   assert.match(
     chatListSource,
-    /async function fetchChatList\(\{ client, signal, timeoutMs, cache \} = \{\}\)/,
+    /async function readFirstPagesOnce\(\{ client, signal, timeoutMs, cache \} = \{\}, landed\)/,
   )
   assert.match(chatListSource, /const options = \{ signal, timeoutMs, cache \}/)
-  assert.match(chatListSource, /api\.chats\.list\(\{ \.\.\.options, cursor, archived \}\)/)
-  assert.match(clientSource, /list: \(\{ cursor = null, archived = false, \.\.\.options \} = \{\}\) =>/)
-  assert.match(clientSource, /apiFetch\(query \? `\/chats\?\$\{query\}` : '\/chats', options\)/)
+  assert.match(chatListSource, /api\.chats\.list\(options, query\.toString\(\)\)/)
+  assert.match(clientSource, /list: \(options = \{\}, query = ''\) => apiFetch\(query \? `\/chats\?\$\{query\}` : '\/chats', options\)/)
 })
 
 test('the drawer transport aborts before creation can continue', async () => {
@@ -691,7 +797,9 @@ test('the drawer transport aborts before creation can continue', async () => {
   try {
     const controller = new AbortController()
     const list = chatQueries.list.fetch({ signal: controller.signal })
-    await Promise.resolve()
+    // The list's reads load with the first one, so the request starts a few
+    // turns later; abort it once it is on the wire.
+    while (!sequence.length) await new Promise(resolve => setTimeout(resolve, 0))
     controller.abort()
     await assert.rejects(list, /chats fetch failed: 499/)
     sequence.push('create-allowed')

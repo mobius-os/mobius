@@ -44,6 +44,7 @@ from app import (
 )
 from app.chat_visibility import (
   coerce_agent_settings,
+  listed_in_owner_drawer,
   provider_switch_allowed,
   visible_in_owner_drawer,
 )
@@ -60,8 +61,8 @@ from app.chat_waits import (
 from app.config import get_settings
 from app.chat import (
   _finish_run,
+  _global_stop_targets,
   bump_run_generation,
-  in_process_running_chat_ids,
   is_chat_running,
   is_chat_busy,
   mark_chat_deleted,
@@ -541,6 +542,25 @@ def _switch_request_fingerprint(provider_id: str, settings_patch: dict) -> str:
 
 _visible_in_owner_drawer = visible_in_owner_drawer
 _MAX_CHAT_SUMMARY_IDS = 200
+
+
+def _owner_waiting_kind(
+  chat,
+  shows_requests: set[str],
+  secure_input_chats: frozenset[str],
+  *,
+  running: bool,
+) -> OwnerInputKind | None:
+  """Which owner interaction a drawer row waits on, if any.
+
+  The same signal surfaces a normally hidden chat in the drawer
+  (``listed_in_owner_drawer``) and marks the row's "waiting for you" state.
+  """
+  if questions.owner_waiting(
+    chat.pending_question_id, chat.id in shows_requests, running=running,
+  ):
+    return "question"
+  return "secure_input" if chat.id in secure_input_chats else None
 
 
 @router.post(
@@ -1130,7 +1150,7 @@ class _DrawerAttention:
       secure_input_chats=secure_inputs.pending_chat_ids(),
       request_chat_ids=waiting_chat_ids(db, chat_ids),
       durable_running=running_chat_ids(db, chat_ids),
-      live_running=in_process_running_chat_ids(),
+      live_running=_global_stop_targets(),
       wait_chat_ids=outstanding_wait_chat_ids(db),
       # Helper wake eligibility is the costliest fact (per-helper checks), so
       # it is the one most worth scoping when the rows are already known.
@@ -1196,12 +1216,16 @@ def _drawer_page(
   archived: bool,
   cursor: tuple[str, str] | None,
   limit: int,
+  shows_requests: set[str],
+  secure_input_chats: frozenset[str],
 ) -> tuple[list[str], str | None]:
   """One page of listed drawer rows after ``cursor``, and the cursor after it.
 
   Reads only the ``ix_chats_drawer_v2`` covering index, in batches, keeping the
-  rows the drawer lists (``visible_in_owner_drawer``). Hidden app and helper
-  chats are most rows, so a page reads past them.
+  rows the drawer lists (``listed_in_owner_drawer``). Hidden app and helper
+  chats are most rows, so a page reads past them. A hidden chat that could be
+  waiting on its owner keeps its place in the page (``list_chats`` settles it
+  once running is known), so a later page never drops a surfaced row.
   """
   scope, sort_at = _drawer_segment_order(archived)
   base = db.query(
@@ -1209,6 +1233,7 @@ def _drawer_page(
     sort_at.label("sort_at"),
     models.Chat.created_by_app_id,
     models.Chat.agent_settings_json,
+    models.Chat.pending_question_id,
   ).filter(
     models.Chat.deleted_at.is_(None),
     ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
@@ -1226,7 +1251,11 @@ def _drawer_page(
         (sort_at < after[0]) | ((sort_at == after[0]) & (models.Chat.id < after[1])),
       )
     rows = query.limit(batch).all()
-    listed.extend(row for row in rows if _visible_in_owner_drawer(row))
+    listed.extend(row for row in rows if listed_in_owner_drawer(
+      row, waiting_on_owner=_owner_waiting_kind(
+        row, shows_requests, secure_input_chats, running=False,
+      ) is not None,
+    ))
     if len(rows) < batch:
       break
     after = (rows[-1].sort_at, rows[-1].id)
@@ -1289,6 +1318,8 @@ def list_chats(
     scope, next_cursor = _drawer_page(
       db, archived=archived,
       cursor=None if cursor is None else _parse_drawer_cursor(cursor), limit=limit,
+      shows_requests=waiting_chat_ids(db, None),
+      secure_input_chats=secure_inputs.pending_chat_ids(),
     )
   attention = _DrawerAttention.read(
     db, None if first_drawer_read or scope is None else scope,
@@ -1365,11 +1396,33 @@ def list_chats(
     )
     .all()
   )
+  shows_requests = attention.request_chat_ids
+  secure_input_chats = attention.secure_input_chats
   if not include_app_chats:
     # Drawer history is the owner's browse list. Most app-attributed chats are
     # embedded app panels and stay hidden; an app can opt a spawned, first-class
     # owner conversation into the drawer by setting owner_visible at creation.
-    chats = [c for c in chats if _visible_in_owner_drawer(c)]
+    # A hidden chat waiting on the owner is listed too (listed_in_owner_drawer);
+    # the first drawer read always reads it (_always_listed_chat_ids), so paging
+    # never pushes it out. Running is not known yet, so keep every chat that
+    # could be waiting (the not-running reading is the wider one) and settle it
+    # once it is.
+    chats = [c for c in chats if listed_in_owner_drawer(
+      c, waiting_on_owner=_owner_waiting_kind(
+        c, shows_requests, secure_input_chats, running=False,
+      ) is not None,
+    )]
+  owner_kinds = {
+    chat.id: _owner_waiting_kind(
+      chat, shows_requests, secure_input_chats,
+      running=attention.running(chat.id),
+    )
+    for chat in chats
+  }
+  if not include_app_chats:
+    chats = [c for c in chats if listed_in_owner_drawer(
+      c, waiting_on_owner=owner_kinds[c.id] is not None,
+    )]
   if first_drawer_read:
     record_memory_checkpoint_once(
       "shell_chat_list_first_response",
@@ -1383,12 +1436,7 @@ def list_chats(
   )
   result = []
   for chat in chats:
-    owner_kind = "question" if questions.owner_waiting(
-      chat.pending_question_id, chat.id in attention.request_chat_ids,
-      running=attention.running(chat.id),
-    ) else (
-      "secure_input" if chat.id in attention.secure_input_chats else None
-    )
+    owner_kind = owner_kinds[chat.id]
     waits = [serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)] \
       if chat.id in attention.wait_chat_ids else []
     park = continuation_handoff_for_chat(db, chat.id) if chat.id in attention.park_chat_ids \

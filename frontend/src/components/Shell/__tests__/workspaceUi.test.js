@@ -138,11 +138,11 @@ test('the canonical workspace snapshot survives a closed PWA relaunch', () => {
   )
 })
 
-test('the drop preview reads as an 18% accent fill with a 2px border and morph', () => {
+test('the drop preview reads as a 2px accent outline over a faint neutral fill, and morphs', () => {
   const rule = css.match(/\.workspace__drop-preview\s*\{[\s\S]*?\}/)?.[0] || ''
   assert.match(rule, /position:\s*fixed/)
   assert.match(rule, /border:\s*2px solid var\(--accent\)/)
-  assert.match(rule, /var\(--accent\)\s*18%/)
+  assert.match(rule, /background:\s*color-mix\(in srgb, var\(--text\) 6%, transparent\)/)
   assert.match(rule, /border-radius:\s*10px/)
   // First-appear fade (60ms) + zone-to-zone morph (90ms cubic-bezier) — the faster
   // morph makes the larger uncapped bands feel even more responsive.
@@ -1157,10 +1157,11 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   )
 })
 
-test('a selected Recent is a bold title on the composer pigment with a one-pixel rim, with no accent', () => {
+test('a selected Recent is a full-contrast title on the composer pigment with a one-pixel rim, with no accent or weight change', () => {
   const active = drawerCss.match(/\n\.drawer__item\.drawer__item--active \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(active, /color: var\(--text\);/)
-  assert.match(active, /font-weight: 600;/)
+  // Selection and unread state change ink, never weight, so a title keeps its width.
+  assert.doesNotMatch(drawerCss, /(drawer__item--active|drawer__row--active|drawer__item-text--unread)[^{]*\{[^}]*font-weight/)
   // The pigment is the row's own background (the contrast audit reads it
   // there), clipped to the padding box so the row gutters stay clear.
   const fill = active.match(/background: var\(--drawer-selected, (.+)\);\s*background-clip: padding-box;/)?.[1]
@@ -1181,6 +1182,15 @@ test('a selected Recent is a bold title on the composer pigment with a one-pixel
   // Transparent top and bottom edges inset every fill, so a selected and a
   // hovered neighbour keep a gap while the whole row stays the tap target.
   const row = drawerCss.match(/\n\.drawer__item \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(row, /color: var\(--drawer-row\);/, 'unselected titles sit one step below the selected title')
+  assert.match(drawerCss, /\n\.drawer,\n\.project-nav \{[^}]*--drawer-heading: [^}]*--drawer-row: var\(--shell-secondary-ink\);/,
+    'the project sidebar reuses drawer rows and labels outside .drawer, so it carries the same text levels')
+  assert.match(drawerCss, /\n\.drawer,\n\.project-nav \{\n  --drawer-heading: color-mix\(in srgb, var\(--text\) 74%, var\(--bg\)\);/,
+    'headings derive from the theme\'s own text and page, so they keep its contrast')
+  assert.equal(drawerCss.match(/--drawer-heading:/g)?.length, 1,
+    'one heading level at every width: no fixed-white desktop override')
+  assert.match(drawerCss, /\.drawer__row--project-owned:hover \.drawer__item \{[^}]*color: var\(--text\);/,
+    'a hovered project-owned row brightens its title like any hovered row')
   assert.match(row, /border: 0 solid transparent;\s*border-block-width: 2px;\s*background-clip: padding-box;/)
   // The gutters come out of the padding, not on top of it: a pinned row's
   // 28px icon plus the vertical inset still fits the fixed 40px row slot, and
@@ -1211,9 +1221,10 @@ test('a selected Recent is a bold title on the composer pigment with a one-pixel
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*outline: 1px solid CanvasText/)
 })
 
-test('the Pinned heading is styled by its own modifier, not by excluding the switch', () => {
-  assert.match(drawer, /className="drawer__label drawer__label--section"/)
-  assert.match(drawerCss, /\.drawer__label\.drawer__label--section \{[^}]*font-size: 13px;[^}]*color: var\(--muted\);/)
+test('the Pinned heading and the Recents switch share one section level without excluding the switch', () => {
+  assert.match(drawer, /id="drawer-pinned-label" className="drawer__label"/)
+  assert.match(drawer, /className="drawer__label drawer__tabs"/)
+  assert.match(drawerCss, /\n\.drawer__label \{[^}]*font-size: 13px;[^}]*color: var\(--drawer-heading\);/)
   assert.doesNotMatch(drawerCss, /\.drawer__label:not\(\.drawer__tabs\)/)
 })
 

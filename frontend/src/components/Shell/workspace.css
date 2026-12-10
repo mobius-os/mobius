@@ -126,7 +126,7 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
   z-index: 1;
 }
 .workspace__pane-focus:hover {
-  background: color-mix(in srgb, var(--accent) 9%, var(--bg));
+  background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
 }
 .workspace__pane-focus:focus-visible {
   outline: 2px solid var(--accent);
@@ -250,7 +250,7 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
   -webkit-tap-highlight-color: transparent;
 }
 .workspace__menu-item:hover {
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
 }
 .workspace__menu-item:focus-visible {
   outline: 2px solid var(--accent);
@@ -273,7 +273,7 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
   pointer-events: none;
   border: 2px solid var(--accent);
   border-radius: 10px;
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
   opacity: 0;
   /* First appearance fades in over 60ms; a zone-to-zone move MORPHS the same
      rectangle over 90ms. Both live on one element so the vocabulary reads as a
@@ -302,7 +302,7 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
   z-index: 1;
   pointer-events: none;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
   opacity: 0;
   transition: opacity 400ms ease;
 }

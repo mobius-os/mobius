@@ -1213,14 +1213,17 @@ def set_muted(db: Session, chat_id: str, shown: list[tuple[str, int]], muted: bo
 
 def waiting_chat_ids(db: Session, chat_ids: list[str] | None, *,
                      include_muted: bool = False) -> set[str]:
-  """The chats among these (``None``: all chats) whose open requests need their
-  owner: shown and not muted (``include_muted``: shown at all).
+  """The chats among these (``None``: every chat) whose open requests need
+  their owner: shown and not muted (``include_muted``: shown at all).
 
   Every waiting projection (drawer, chat detail, runtime, app summaries) reads
   this from the rows: a request is shown from the turn end that first showed
   it until it is settled, so one the agent resolved or withdrew stops counting
   at once. A muted one stops counting as needing the owner while it stays open;
   what the agent and its Goal see never reads the mute. Reads columns only.
+  The drawer reads every chat rather than a named set because an open request
+  is what surfaces a normally hidden chat there, and binding every hidden
+  chat's id costs more than reading the few open rows.
   """
   if chat_ids is not None and not chat_ids:
     return set()

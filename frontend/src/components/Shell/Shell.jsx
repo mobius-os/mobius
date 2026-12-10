@@ -1,5 +1,4 @@
 import {
-  chatIdsKeepingRows,
   chatIdsToReconcileAfterReconnect,
   fetchFreshShellList,
   letSystemStreamOwnListRefresh,
@@ -157,6 +156,7 @@ import {
   withoutConfirmedDeletions,
 } from './confirmedDeletion.js'
 import {
+  chatWaitsOnOwner,
   ownerInputChangeFromEvent,
   reconcileChatRenameGuards,
   withChatOwnerActivity,
@@ -1668,12 +1668,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     for (const c of chats) m.set(String(c.id), c)
     return m
   }, [chats])
-  // The drawer list is loaded a page at a time; see chatIdsKeepingRows.
-  const openChatIds = useMemo(
-    () => chatIdsKeepingRows({ openTabs, activeChatId, visibleChatIds }),
-    [activeChatId, openTabs, visibleChatIds],
-  )
-  chatQueries.list.useRowsPresent(openChatIds, chats)
+  // The drawer list is loaded a page at a time. A chat open in a tab or on
+  // screen (a project's front chat included) keeps its row (title, run and
+  // attention state) even when no loaded page has it, so reconnect catch-up,
+  // which walks cached rows, still reaches it.
+  chatQueries.list.useRowsPresent(openTabs, chats)
+  chatQueries.list.useRowsPresent(visibleChatIds, chats)
   const appById = useMemo(() => {
     const m = new Map()
     for (const a of apps) m.set(String(a.id), a)
@@ -2696,11 +2696,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const ownerInputChatIds = useMemo(() => {
     const next = new Set()
     for (const chat of chats) {
-      if (
-        chat.owner_input_kind != null
-        // Compatibility with the prior list shape during live activation.
-        || chat.pending_question_id != null
-      ) next.add(chat.id)
+      if (chatWaitsOnOwner(chat)) next.add(chat.id)
     }
     return next
   }, [chats])
@@ -2948,12 +2944,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         void invalidateShellListCache('chats')
       },
       refreshAll: refreshChats,
-      listReadInFlight: () => (
-        queryClient.isFetching({ queryKey: chatQueries.keys.all }) > 0
-        || chatQueries.list.readInFlight()
-      ),
-      listReadMark: chatQueries.list.readMark,
-      listReadCoveredSince: chatQueries.list.readCoveredSince,
+      // Every list read: the query's own, fetchFreshShellList's and paging.
+      ...chatQueries.list.reads,
       batchMs: CHAT_ROW_REFRESH_BATCH_MS,
     })
     chatRowRefreshRef.current = refresh
@@ -4681,7 +4673,21 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // actions must use startUserChat(), which mounts the final-UUID composer
   // synchronously before allocation begins.
   // Resolves the chat id it opened, or null when no chat could be started.
-  async function newChat({ draft, forceNew, autoSend, recordHistory, settings } = {}) {
+  async function newChat({ draft, forceNew, autoSend, recordHistory, settings, expectedNavigationEpoch, expectedEmptyPaneId, expectedViewMode } = {}) {
+    // Automatic opens (not owner-facing New Chat) may await a list/detail/create
+    // request. A later selection owns the workspace even if this row still gets
+    // created; never route an old bootstrap completion over that selection.
+    const superseded = () => {
+      if (expectedNavigationEpoch != null
+          && navigationEpochRef.current !== expectedNavigationEpoch) return true
+      if (expectedEmptyPaneId == null) return false
+      const ws = workspaceStateRef.current.ws
+      return ws.viewMode !== expectedViewMode
+        || ws.focusedPaneId !== expectedEmptyPaneId
+        || !ws.panes[expectedEmptyPaneId]
+        || !!ws.panes[expectedEmptyPaneId].activeTabKey
+    }
+    if (superseded()) return null
     let resolution
     try {
       resolution = await resolveNewChatId()
@@ -4690,6 +4696,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       resolution = { chatId: null, reason: 'error' }
     }
     const { chatId, reason } = resolution
+    if (superseded()) return null
     if (chatId == null) {
       // Don't leave a dead, drawer-still-open tap. Offline / failed create surface a
       // notice; an in-flight second tap just closes the drawer (the first create lands).
@@ -4699,6 +4706,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return null
     }
     const { ok: settingsCopied } = await copyChatSettings(chatId, settings)
+    if (superseded()) return null
 
     const changesRoute = activeViewRef.current !== 'chat'
       || String(activeChatIdRef.current) !== String(chatId)
@@ -4902,7 +4910,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const single = wsAfterClose.viewMode === 'single'
     const focusedAfterClose = wsAfterClose.panes[wsAfterClose.focusedPaneId]
     if (!single && !focusedAfterClose?.activeTabKey) {
-      await newChat()
+      await newChat({
+        expectedEmptyPaneId: wsAfterClose.focusedPaneId,
+        expectedViewMode: wsAfterClose.viewMode,
+      })
     }
     await refreshChats()
   }
@@ -5165,6 +5176,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // render, so adding it would re-fire the effect every render. The
   // call site doesn't depend on its identity, only on invoking it
   // once when the guards line up.
+  // Capture the route generation from this render, not when the effect later
+  // runs: a selection between commit and effect must also beat bootstrap.
+  const bootstrapNavigationEpoch = navigationEpochRef.current
   useEffect(() => {
     if (!chatsLoadedRef.current) return
     const liveFetched = chatsQuery.isSuccess
@@ -5186,7 +5200,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       const ws = workspaceStateRef.current.ws
       const single = ws.viewMode === 'single'
       if (single && ws.singleScreen == null) requestEmptySingleNewChat()
-      else newChat()
+      else void newChat({ expectedNavigationEpoch: bootstrapNavigationEpoch })
     }
   }, [chats, activeChatId, activeView, chatsQuery.isSuccess,
       chatsQuery.isFetchedAfterMount, requestEmptySingleNewChat, workspaceStateRef])

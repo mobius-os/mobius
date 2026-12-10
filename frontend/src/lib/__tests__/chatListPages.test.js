@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  EMPTY_CHAT_LIST_SEGMENT,
   canonicalChatStamp,
   chatListCursorPosition,
   chatListPagingAfter,
+  EMPTY_CHAT_LIST_SEGMENT,
   mergeChatListPage,
 } from '../chatListPages.js'
 

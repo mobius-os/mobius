@@ -82,6 +82,43 @@ test('scrolling loads older pages; revalidation re-reads only the first page', a
   }
 })
 
+test('a failed page load holds further loads until its pause passes, then loads once', async t => {
+  const originalFetch = globalThis.fetch
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const { chatQueries } = await import('../queries.js')
+    const client = new QueryClient()
+    const [c2, c1] = [chat('c2', 2), chat('c1', 1)]
+    const more = new URLSearchParams({ cursor: cursorAt(c2) }).toString()
+    const pages = { '': { rows: [c2], next: cursorAt(c2) } }
+    const requests = serve({ pages })
+    await client.fetchQuery({
+      queryKey: chatQueries.keys.all,
+      queryFn: context => chatQueries.list.fetch(context),
+    })
+    const recents = () => client.getQueryData(['chat-list-paging']).recents
+
+    requests.length = 0
+    await chatQueries.list.loadMore(client, 'recents')
+    assert.equal(recents().error, true)
+    await chatQueries.list.loadMore(client, 'recents')
+    assert.deepEqual(requests, [more], 'a failed segment is not asked again at once')
+
+    pages[more] = { rows: [c1], next: null }
+    t.mock.timers.tick(10_000)
+    assert.equal(recents().error, false)
+    await Promise.all([
+      chatQueries.list.loadMore(client, 'recents'),
+      chatQueries.list.loadMore(client, 'recents'),
+    ])
+    assert.deepEqual(requests, [more, more], 'overlapping asks load the page once')
+    assert.deepEqual(ids(client.getQueryData(chatQueries.keys.all)), ['c2', 'c1'])
+    assert.equal(recents().exhausted, true)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('a first read settles a formerly running chat outside its page by id', async () => {
   const originalFetch = globalThis.fetch
   try {
@@ -152,6 +189,31 @@ test('Archived loads on first view and then refreshes with each revalidation', a
     requests.length = 0
     await chatQueries.list.fetch({ client })
     assert.deepEqual(requests.sort(), ['', 'archived=true'])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('open chat tabs and on-screen chats keep their rows, a project chat included', async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    const { fillAbsentChatRows } = await import('../chatListQuery.js')
+    const { withProjectChatsOnScreen } = await import('../../components/Shell/workspaceView.js')
+    const client = new QueryClient()
+    client.setQueryData(['chats'], [chat('pane-chat', 5)])
+    const requests = serve({
+      pages: {},
+      byId: { 'tab-chat': chat('tab-chat', 1), 'old-project-chat': chat('old-project-chat', 0) },
+    })
+
+    // The project's front chat is older than the first drawer page and needs no attention.
+    await fillAbsentChatRows(client, [
+      { kind: 'chat', id: 'tab-chat' }, { kind: 'app', id: 7 }, { kind: 'chat', id: 'pane-chat' },
+    ])
+    await fillAbsentChatRows(client, withProjectChatsOnScreen(new Set(['pane-chat']), ['old-project-chat']))
+
+    assert.deepEqual(requests, ['ids=tab-chat', 'ids=old-project-chat'])
+    assert.deepEqual(ids(client.getQueryData(['chats'])), ['pane-chat', 'tab-chat', 'old-project-chat'])
   } finally {
     globalThis.fetch = originalFetch
   }

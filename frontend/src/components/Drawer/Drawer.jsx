@@ -123,7 +123,8 @@ export default function Drawer({
   chats,
   chatsStatus = 'success',
   // The chat list is paged (hooks/chatListQuery.js): each list tab's
-  // `{ depth, exhausted, loading, error }`, and the loader for its next page.
+  // `{ depth, exhausted, loading, error }` (undefined before the first list
+  // read: nothing is exhausted yet), and the loader for its next page.
   chatPaging,
   onLoadMoreChats,
   onRetryChats,
@@ -276,19 +277,15 @@ export default function Drawer({
   )
   const listSpacers = drawerRowSpacerHeights(listWindow, listItems.length)
   const listPaging = chatPaging?.[listTab]
-  const listHasMore = Boolean(listPaging && !listPaging.exhausted)
   const listNearsEnd = drawerRowWindowNearsEnd(listWindow, listItems.length)
-  // Load the shown list's next page as its end comes into view, and keep going
-  // while a page adds nothing visible (project and empty chats are not rows
-  // here). A failed load waits for Retry or the next list revalidation.
+  // Ask for the shown list's next page as its end comes into view, and again
+  // whenever its paging changes, so loading continues while a page adds
+  // nothing visible (project and empty chats are not rows here). The loader
+  // skips a segment that is loading, exhausted or recently failed; a failure
+  // clears after a pause or a list revalidation, and the next ask retries.
   useEffect(() => {
-    if (!open || !listNearsEnd || !listHasMore) return
-    if (listPaging.loading || listPaging.error) return
-    onLoadMoreChats?.(listTab)
-  }, [listHasMore, listNearsEnd, listPaging, listTab, onLoadMoreChats, open])
-  const listPageStatus = listPaging?.error
-    ? 'error'
-    : listHasMore && (listPaging.loading || listItems.length === 0) ? 'loading' : null
+    if (open && listNearsEnd) onLoadMoreChats?.(listTab)
+  }, [listNearsEnd, listPaging, listTab, onLoadMoreChats, open])
 
   // Keep one viewport-sized DOM window no matter how far the owner scrolls.
   // Top/bottom spacers preserve the exact numeric scroll position, so unlike
@@ -1204,7 +1201,7 @@ export default function Drawer({
 
               {pinnedItems.length > 0 && (
                 <section className="drawer__section" aria-labelledby="drawer-pinned-label">
-                  <h2 id="drawer-pinned-label" className="drawer__label drawer__label--section">
+                  <h2 id="drawer-pinned-label" className="drawer__label">
                     <Pin className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                     <span>Pinned</span>
                     <span className="drawer__section-count">{pinnedItems.length}</span>
@@ -1357,7 +1354,7 @@ export default function Drawer({
                       dragActiveRef={dragActiveRef}
                       drawerRowGesturesRef={drawerRowGesturesRef}
                     />
-                  )) : chatsStatus === 'loading' || appsStatus === 'loading' || listPageStatus === 'loading' ? (
+                  )) : chatsStatus === 'loading' || appsStatus === 'loading' || listPaging?.exhausted !== true ? (
                     <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
                   ) : chatsStatus === 'error' || appsStatus === 'error' ? (
                     <div className="drawer__list-status" role="alert">
@@ -1388,17 +1385,6 @@ export default function Drawer({
                       aria-hidden="true"
                     />
                   )}
-                  {listItems.length > 0 && listPageStatus === 'loading' && (
-                    <p className="drawer__list-status" role="status">Loading more…</p>
-                  )}
-                  {listPageStatus === 'error' && (
-                    <div className="drawer__list-status" role="alert">
-                      <span>Older {showingArchived ? 'archived chats' : 'chats'} unavailable.</span>
-                      <button type="button" onClick={() => onLoadMoreChats?.(listTab)}>
-                        Retry
-                      </button>
-                    </div>
-                  )}
                 </div>
               </section>
             </div>
@@ -1406,7 +1392,7 @@ export default function Drawer({
 
           <div className="drawer__group drawer__group--bottom">
             <button
-              className={`drawer__item ${activeView === 'settings' ? 'drawer__item--active' : ''}`}
+              className={`drawer__item drawer__item--settings${activeView === 'settings' ? ' drawer__item--active' : ''}`}
               aria-label="Settings"
               aria-current={activeView === 'settings' ? 'page' : undefined}
               onClick={() => {

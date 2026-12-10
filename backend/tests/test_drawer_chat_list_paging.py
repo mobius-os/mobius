@@ -93,6 +93,26 @@ def test_first_read_adds_every_chat_that_must_show_wherever_it_sits(client, auth
   assert cursor is None
 
 
+def test_unseen_failures_on_hidden_chats_stay_out_of_the_first_read(client, auth, db):
+  from app import chat_failure_activity
+
+  hidden = _chat(db, minutes=0, agent_settings_json={"drawer_hidden": True})
+  shown = _chat(db, minutes=1)
+  for chat_id in (hidden, shown):
+    db.add(models.ChatFailureActivity(
+      chat_id=chat_id, run_id=f"run-{chat_id}", failed_at=datetime.now(UTC),
+      activity_version=1, unseen=True,
+    ))
+  db.commit()
+
+  # Helper chats collect unseen failures the owner never opens, so the
+  # unscoped read keeps only chats the drawer can show.
+  assert chat_failure_activity.unseen_versions(db) == {shown: 1}
+  assert chat_failure_activity.unseen_versions(db, [hidden]) == {hidden: 1}
+  first, _ = _page(client, auth, limit=5)
+  assert first == [shown]
+
+
 def test_archived_chats_page_separately_by_archive_time(client, auth, db):
   live = _chat(db, minutes=30)
   filed = [
@@ -120,6 +140,24 @@ def test_a_page_reads_past_hidden_chats_to_fill_itself(client, auth, db):
 
   assert first == visible[::-1][:60]
   assert cursor is not None
+
+
+def test_a_hidden_chat_waiting_on_the_owner_survives_paging(client, auth, db):
+  # A normally hidden chat that asks the owner is listed (listed_in_owner_drawer):
+  # the first read includes it wherever it sits, and the page that covers its
+  # position returns it too, so the shell never drops it as no longer listed.
+  asking = _chat(
+    db, minutes=0, pending_question_id="q-hidden",
+    agent_settings_json={"drawer_hidden": True},
+  )
+  quiet = _chat(db, minutes=1, agent_settings_json={"drawer_hidden": True})
+  recent = [_chat(db, minutes=10 + minute) for minute in range(3)][::-1]
+
+  first, cursor = _page(client, auth, limit=2)
+  assert first[:2] == recent[:2] and set(first[2:]) == {asking}
+  rest, cursor = _page(client, auth, limit=2, cursor=cursor)
+  assert rest == [recent[2], asking] and cursor is None
+  assert quiet not in first + rest
 
 
 def test_a_malformed_cursor_is_refused(client, auth):

@@ -15,10 +15,33 @@
  * segment). Older loaded pages stay as they are. A cached row that claims to
  * be always-shown but that a first read omitted is stale in some way only a
  * scoped `ids=` read can settle, so the merge names those rows to verify.
+ *
+ * The reads that feed those merges live here too, so the shell's first
+ * download carries none of it: hooks/chatListQuery.js, which owns the list
+ * query, loads this module with the first list read and keeps the paging
+ * state and read bookkeeping this module writes.
  */
+import { api } from '../api/client.js'
+import {
+  chatListKey,
+  chatListPagingKey,
+  listReads,
+} from '../hooks/chatListQuery.js'
 
-export const CHAT_LIST_NEXT_CURSOR_HEADER = 'X-Chat-List-Next-Cursor'
-export const CHAT_LIST_SEGMENTS = Object.freeze(['recents', 'archived'])
+const CHAT_LIST_NEXT_CURSOR_HEADER = 'X-Chat-List-Next-Cursor'
+// How long a failed page load holds the next attempt.
+const PAGE_RETRY_MS = 10_000
+// The server's `ids=` bound (`_MAX_CHAT_SUMMARY_IDS`).
+const MAX_ROW_IDS_PER_READ = 200
+
+/** A segment's paging before any page of it loaded. */
+export const EMPTY_CHAT_LIST_SEGMENT = Object.freeze({
+  depth: 0, next: null, exhausted: false, loading: false, error: false,
+})
+export const EMPTY_CHAT_LIST_PAGING = Object.freeze({
+  recents: EMPTY_CHAT_LIST_SEGMENT,
+  archived: EMPTY_CHAT_LIST_SEGMENT,
+})
 
 // Server stamps are naive UTC; client stamps are ISO with `Z`. Compare both as
 // `YYYY-MM-DDTHH:MM:SS.ffffff` so a page boundary matches its rows exactly.
@@ -160,6 +183,198 @@ export function chatListPagingAfter(state, { first, nextCursor }) {
   }
 }
 
-export const EMPTY_CHAT_LIST_SEGMENT = Object.freeze({
-  depth: 0, next: null, exhausted: false, loading: false, error: false,
-})
+function readPaging(client) {
+  return client?.getQueryData(chatListPagingKey) || EMPTY_CHAT_LIST_PAGING
+}
+
+function writePaging(client, segment, update) {
+  client?.setQueryData(chatListPagingKey, current => {
+    const paging = current || EMPTY_CHAT_LIST_PAGING
+    return { ...paging, [segment]: update(paging[segment]) }
+  })
+}
+
+// Number a list read as it starts; `landed(ids)` records the rows it answered.
+async function asListRead(run) {
+  const read = ++listReads.started
+  listReads.inFlight += 1
+  try {
+    return await run(ids => {
+      for (const id of ids) {
+        if ((listReads.coveredBy.get(id) ?? 0) < read) listReads.coveredBy.set(id, read)
+      }
+    })
+  } finally {
+    listReads.inFlight -= 1
+  }
+}
+
+async function listRows(res, label) {
+  if (!res.ok) throw new Error(`${label} ${res.status}`)
+  const data = await res.json()
+  return Array.isArray(data) ? data : []
+}
+
+async function fetchChatListPage({ cursor = null, archived = false } = {}, options = {}) {
+  const query = new URLSearchParams()
+  if (cursor) query.set('cursor', cursor)
+  if (archived) query.set('archived', 'true')
+  const res = await api.chats.list(options, query.toString())
+  const rows = await listRows(res, 'chats fetch failed:')
+  return { rows, nextCursor: res.headers?.get?.(CHAT_LIST_NEXT_CURSOR_HEADER) || null }
+}
+
+async function fetchChatRowsById(ids, { signal, timeoutMs } = {}) {
+  const rows = []
+  for (let at = 0; at < ids.length; at += MAX_ROW_IDS_PER_READ) {
+    const res = await api.chats.rows(ids.slice(at, at + MAX_ROW_IDS_PER_READ), {
+      signal, timeoutMs, cache: 'no-store',
+    })
+    rows.push(...await listRows(res, 'chat rows fetch failed:'))
+  }
+  return rows
+}
+
+function firstPage(segment, { rows, nextCursor }) {
+  return {
+    segment,
+    after: null,
+    next: chatListCursorPosition(nextCursor),
+    rows,
+    alwaysShown: segment === 'recents',
+  }
+}
+
+/** `fetchChatList`: the first pages, merged into `client`'s cached rows. */
+export function readFirstPages(context) {
+  return asListRead(landed => readFirstPagesOnce(context, landed))
+}
+
+async function readFirstPagesOnce({ client, signal, timeoutMs, cache } = {}, landed) {
+  const options = { signal, timeoutMs, cache }
+  const [recents, archived] = await Promise.all([
+    fetchChatListPage({}, options),
+    readPaging(client).archived.depth > 0
+      ? fetchChatListPage({ archived: true }, options)
+      : null,
+  ])
+  signal?.throwIfAborted()
+  const recentsPage = firstPage('recents', recents)
+  const { unverified } = mergeChatListPage(client?.getQueryData(chatListKey), recentsPage)
+  const verified = unverified.length
+    ? await fetchChatRowsById(unverified, { signal, timeoutMs })
+    : []
+  // A replaced read may finish decoding after its abort; its rows never
+  // reach the cache, so it must not count as landed.
+  signal?.throwIfAborted()
+
+  // Merge against the cache as it is now, after the last await.
+  const merged = mergeChatListPage(client?.getQueryData(chatListKey), recentsPage)
+  const covered = new Set([...merged.covered, ...unverified])
+  let rows = merged.rows
+  if (archived) {
+    const filed = mergeChatListPage(rows, firstPage('archived', archived))
+    rows = filed.rows
+    for (const id of filed.covered) covered.add(id)
+  }
+  if (unverified.length) {
+    // Each verified row replaces its cached copy; one not returned leaves.
+    const fresh = new Map(verified.map(row => [String(row?.id), row]))
+    const checked = new Set(unverified)
+    rows = rows.flatMap(row => {
+      const id = String(row?.id)
+      if (!checked.has(id)) return [row]
+      return fresh.has(id) ? [fresh.get(id)] : []
+    })
+  }
+  if (readPaging(client).recents.depth === 0) {
+    const trimmed = withoutRowsPastFirstPage(rows, recentsPage)
+    rows = trimmed.rows
+    // A surface still showing a dropped chat may read its row again.
+    for (const id of trimmed.dropped) askedAbsentRows.get(client)?.delete(id)
+  }
+  landed(covered)
+  writePaging(client, 'recents', state => chatListPagingAfter(state, {
+    first: true, nextCursor: recents.nextCursor,
+  }))
+  if (archived) {
+    writePaging(client, 'archived', state => chatListPagingAfter(state, {
+      first: true, nextCursor: archived.nextCursor,
+    }))
+  }
+  return rows
+}
+
+/**
+ * `loadMoreChatList`: append the page of `segment` after the loaded ones. The
+ * check and the loading mark run together, so overlapping calls load once.
+ * A failed load marks the segment failed, which holds further loads until a
+ * list revalidation or a pause has passed; the drawer then asks again.
+ */
+export async function readNextPage(client, segment, { reconcile = rows => rows } = {}) {
+  const state = readPaging(client)[segment]
+  if (!state || state.loading || state.exhausted || state.error) return
+  if (!Array.isArray(client.getQueryData(chatListKey))) return
+  if (segment === 'recents' && state.depth === 0) return
+  writePaging(client, segment, current => ({ ...current, loading: true, error: false }))
+  try {
+    await asListRead(landed => readNextPageOnce(client, segment, state, reconcile, landed))
+  } catch {
+    writePaging(client, segment, current => ({ ...current, loading: false, error: true }))
+    setTimeout(() => writePaging(client, segment, current => (
+      current.error ? { ...current, error: false } : current
+    )), PAGE_RETRY_MS)
+  }
+}
+
+async function readNextPageOnce(client, segment, state, reconcile, landed) {
+  const cursor = state.depth > 0 ? state.next : null
+  const page = await fetchChatListPage({ cursor, archived: segment === 'archived' })
+  let covered = new Set()
+  client.setQueryData(chatListKey, current => {
+    const merged = mergeChatListPage(current, {
+      segment,
+      after: chatListCursorPosition(cursor),
+      next: chatListCursorPosition(page.nextCursor),
+      rows: page.rows,
+      alwaysShown: false,
+    })
+    covered = merged.covered
+    return reconcile(merged.rows)
+  })
+  landed(covered)
+  writePaging(client, segment, current => chatListPagingAfter(current, {
+    first: false, nextCursor: page.nextCursor,
+  }))
+}
+
+// Ids already asked for by fillAbsentRows, per QueryClient. A chat the list
+// never carries (a hidden app panel open in a tab) is asked for once.
+const askedAbsentRows = new WeakMap()
+
+/** `fillAbsentChatRows`: add absent rows, never replacing one. */
+export async function fillAbsentRows(client, refs) {
+  const ids = [...(refs || [])]
+    .map(ref => (typeof ref === 'object' ? ref?.kind === 'chat' && ref.id : ref))
+  const cached = client.getQueryData(chatListKey)
+  if (!Array.isArray(cached)) return
+  let asked = askedAbsentRows.get(client)
+  if (!asked) askedAbsentRows.set(client, asked = new Set())
+  const present = new Set(cached.map(row => String(row?.id)))
+  const wanted = [...new Set(ids.filter(id => id != null && id !== false).map(String))]
+    .filter(id => id && !present.has(id) && !asked.has(id))
+    .slice(0, MAX_ROW_IDS_PER_READ)
+  if (wanted.length === 0) return
+  for (const id of wanted) asked.add(id)
+  try {
+    const fresh = await fetchChatRowsById(wanted)
+    client.setQueryData(chatListKey, current => {
+      if (!Array.isArray(current)) return current
+      const have = new Set(current.map(row => String(row?.id)))
+      const added = fresh.filter(row => !have.has(String(row?.id)))
+      return added.length ? [...current, ...added] : current
+    })
+  } catch {
+    for (const id of wanted) asked.delete(id)
+  }
+}

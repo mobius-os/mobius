@@ -185,25 +185,6 @@ function GlobalSearchResult({
   )
 }
 
-export function GlobalSearchButton({ active = false, buttonRef, onClick }) {
-  const shortcut = shortcutLabel(SHELL_SHORTCUTS.openSearch)
-  const label = active ? 'Close search' : 'Search and commands'
-  return (
-    <button
-      ref={buttonRef}
-      type="button"
-      className={`global-search-button${active ? ' global-search-button--active' : ''}`}
-      aria-label={label}
-      aria-expanded={active}
-      aria-controls="global-search-dialog"
-      title={`${label} (${shortcut})`}
-      onClick={onClick}
-    >
-      <MagnifyingGlassSearch width={19} height={19} aria-hidden="true" />
-    </button>
-  )
-}
-
 export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onRunCommand }) {
   const dialogRef = useRef(null)
   const inputRef = useRef(null)
@@ -223,11 +204,7 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
   const chatsQuery = chatQueries.list.useQuery()
   // Recent destinations resolve against the loaded drawer rows, which are
   // paged; read any older recent chat's row by id.
-  const recentChatIds = useMemo(
-    () => recentSelectionRefs.filter(ref => ref.kind === 'chat').map(ref => ref.id),
-    [recentSelectionRefs],
-  )
-  chatQueries.list.useRowsPresent(recentChatIds, chatsQuery.data)
+  chatQueries.list.useRowsPresent(recentSelectionRefs, chatsQuery.data)
   const projectsQuery = projectQueries.list.useQuery()
 
   useDialogFocus({

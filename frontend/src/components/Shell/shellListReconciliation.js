@@ -49,17 +49,6 @@ export async function fetchFreshShellList(queryClient, queries, {
 // stream is down). A chat whose mounted stream still owns a local start is
 // skipped: re-reading it would let a temporarily idle row retire an
 // unacknowledged send through a second path.
-// The drawer list is loaded a page at a time. A chat open in a tab or on
-// screen (a project's front chat included) keeps its row (title, run and
-// attention state) even when no loaded page has it, so reconnect catch-up,
-// which walks cached rows, still reaches it.
-export function chatIdsKeepingRows({ openTabs, activeChatId, visibleChatIds }) {
-  const ids = new Set((openTabs || []).filter(tab => tab.kind === 'chat').map(tab => String(tab.id)))
-  if (activeChatId != null) ids.add(String(activeChatId))
-  for (const id of visibleChatIds || []) ids.add(String(id))
-  return [...ids]
-}
-
 export function chatIdsToReconcileAfterReconnect(rows, { onScreenChatIds, locallyOwnedChatIds }) {
   return (rows || [])
     .map(chat => ({ chat, chatId: String(chat.id) }))

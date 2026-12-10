@@ -15,17 +15,17 @@ test('a list read aborted after it decodes does not count as landed', async () =
   })
   try {
     const { chatQueries } = await import('../queries.js')
-    const mark = chatQueries.list.readMark()
+    const mark = chatQueries.list.reads.listReadMark()
     await assert.rejects(chatQueries.list.fetch({ signal: controller.signal }))
-    assert.equal(chatQueries.list.readCoveredSince(mark)('a'), false)
-    assert.equal(chatQueries.list.readInFlight(), false)
+    assert.equal(chatQueries.list.reads.listReadCoveredSince(mark)('a'), false)
+    assert.equal(chatQueries.list.reads.listReadInFlight(), false)
 
-    const landedMark = chatQueries.list.readMark()
+    const landedMark = chatQueries.list.reads.listReadMark()
     globalThis.fetch = async () => new Response('[{"id":"a"}]', {
       status: 200, headers: { 'content-type': 'application/json' },
     })
     await chatQueries.list.fetch({ signal: new AbortController().signal })
-    assert.equal(chatQueries.list.readCoveredSince(landedMark)('a'), true)
+    assert.equal(chatQueries.list.reads.listReadCoveredSince(landedMark)('a'), true)
   } finally {
     globalThis.fetch = originalFetch
   }
