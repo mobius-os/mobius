@@ -41,6 +41,9 @@ export default function SharedProjectWorkspace({ projectId, projectSeed, exit })
         projectName={projectSeed?.name}
         onBack={exit?.onClick}
         backLabel={exit?.label}
+        // Opening a Result in a new tab goes to the owner's /shell/, which
+        // this tab's project-only access cannot use.
+        allowOpenInNewTab={false}
         visible
         inFront
       />

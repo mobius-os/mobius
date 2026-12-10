@@ -397,16 +397,25 @@ def check_invite(
 def decline_handle_invite(body: InviteSecret, db: Session = Depends(get_db)):
   """The invitee said no: withdraw their invitation and tell the owner.
   Holding the secret is the proof, as for ``/redeem``; asking twice, or about
-  one already spent or withdrawn, changes nothing."""
-  invite = db.query(models.ProjectInvite).filter(
-    models.ProjectInvite.token_hash == _invite_hash(body.invite),
+  one already spent, withdrawn or expired, changes nothing."""
+  now = now_naive_utc()
+  token_hash = _invite_hash(body.invite)
+  # One conditional write claims the still-open invitation, so it is ordered
+  # against /redeem's write lock: whichever commits first wins, and the
+  # owner hears of a decline only when this one did.
+  won = db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.token_hash == token_hash,
+    models.ProjectInvite.invitee_name.like("@%"),
     models.ProjectInvite.revoked_at.is_(None),
     models.ProjectInvite.consumed_at.is_(None),
-  ).first()
-  if invite is None or not (invite.invitee_name or "").startswith("@"):
-    return {"status": "declined"}
-  invite.revoked_at = now_naive_utc()
+    models.ProjectInvite.expires_at > now,
+  ).update({models.ProjectInvite.revoked_at: now}, synchronize_session=False)
   db.commit()
+  if won != 1:
+    return {"status": "declined"}
+  invite = db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.token_hash == token_hash,
+  ).one()
   project = db.get(models.Project, invite.project_id)
   from app import project_feed
   project_feed.touch(str(invite.project_id), "members")

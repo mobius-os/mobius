@@ -244,6 +244,38 @@ def test_only_the_secret_of_a_live_handle_invitation_withdraws_it(client, auth, 
   assert db.get(models.ProjectInvite, link["id"]).revoked_at is None
 
 
+def _received_secret(client, auth, db):
+  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+  return invite_id, invites._unseal(db.get(models.ReceivedProjectInvite, invite_id).invite_secret_sealed)
+
+
+def test_a_decline_after_redemption_records_no_decline_and_sends_no_notice(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id, secret = _received_secret(client, auth, db)
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200
+
+  assert client.post("/api/project-invites/decline", json={"invite": secret}).status_code == 200
+  db.expire_all()
+  sent = db.query(models.ProjectInvite).filter_by(project_id=project["id"]).one()
+  assert sent.consumed_at is not None and sent.revoked_at is None
+  assert db.query(models.Notification).filter_by(source_id=sent.id).count() == 0
+
+
+def test_declining_an_expired_invitation_does_not_notify_the_owner(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  _, secret = _received_secret(client, auth, db)
+  sent = db.query(models.ProjectInvite).filter_by(project_id=project["id"]).one()
+  sent.expires_at = now_naive_utc() - timedelta(minutes=1)
+  db.commit()
+
+  assert client.post("/api/project-invites/decline", json={"invite": secret}).status_code == 200
+  db.expire_all()
+  assert db.get(models.ProjectInvite, sent.id).revoked_at is None
+  assert db.query(models.Notification).filter_by(source_id=sent.id).count() == 0
+
+
 def test_owner_only_endpoints_require_the_owner(client, peers):
   assert client.get("/api/project-invites").status_code == 401
   assert client.post("/api/project-invites/send", json={"project_id": "x", "handle": "bob"}).status_code == 401
