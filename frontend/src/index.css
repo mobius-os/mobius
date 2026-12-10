@@ -7,7 +7,19 @@
    processes its @theme blocks as part of the same input chain.
    Importing as a JS module kept the SDK CSS outside Tailwind's
    pipeline and SDK design tokens silently resolved to empty. */
-@import "@openai/apps-sdk-ui/css";
+/* The SDK's own index.css (`@openai/apps-sdk-ui/css`) also bundles a KaTeX
+   stylesheet whose fonts come from a third-party CDN. The shell renders no SDK
+   math and loads its own KaTeX stylesheet with the KaTeX chunk
+   (ChatView/markdown/math.js), so import the SDK's layers without that copy.
+   The package exports only that bundled entry, hence the file paths; keep this
+   list in step with the SDK's dist/es/styles/index.css on an SDK bump
+   (scripts/check-bundle-budget.mjs fails a build that bundles KaTeX). */
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/base.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-primitive.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-semantic.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-components.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/tailwind-utilities.css";
+@import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/globals.css";
 
 /* Tailwind v4 custom variant: lets us write `light:` utility
    prefixes that compile to `[data-theme="light"]` scoped rules.
@@ -423,84 +435,53 @@ textarea:focus-visible {
    was REMOVED. It drew an outer rectangle around the pill + +
    button when the textarea was focused — visible as a "bounding
    box" larger than the pill itself. The composer contract
-   (ChatView.css invariant #6) says ONE focus halo, on
-   `.chat__pill:focus-within` only. Do not reintroduce a form-
-   level focus ring without re-reading that contract. */
+   (ChatView.css invariants #5 and #6) gives the pill and Brain one
+   lift whose shadow alone takes the focus tint. Do not reintroduce
+   a form-level focus ring without re-reading that contract. */
 
 .shell__wordmark {
   color: var(--text);
 }
 
-/* Gradient user message bubbles, white text. The light start is the action
-   fill, not the brand --accent, so white body text keeps >= 4.5:1 across the
-   whole gradient. */
-.chat__text--user {
-  background: linear-gradient(135deg, var(--accent-fill), var(--accent-fill-hover));
-  color: var(--accent-fg);
-  box-shadow: 0 2px 14px -4px var(--accent-dim);
+/* Shared raised surfaces: your own message bubble, the composer field and
+   Brain, and the selected drawer row. Light from above gives a raised
+   surface a slightly brighter top edge; on white it reads as one even
+   hairline instead. --composer-fill is the frosted pigment the composer and
+   a selected drawer row share. */
+.drawer, .chat__input-row {
+  --composer-fill: color-mix(in srgb, var(--surface-2) 60%, transparent);
+}
+:root {
+  --surface-rim: color-mix(in srgb, var(--text) 5%, transparent);
+  --surface-rim-light: color-mix(in srgb, var(--text) 9%, transparent);
+  --lift-edge: inset 0 1px 0 var(--surface-rim-light), inset 0 0 0 1px var(--surface-rim);
+  --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.45);
+}
+[data-theme="light"] {
+  --surface-rim: var(--surface-rim-light);
+  --lift-edge: inset 0 0 0 1px var(--surface-rim);
+  --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.08);
 }
 
-/* Markdown in your own bubble uses the reply formatter, whose surfaces and
-   accent colours would disappear on the accent gradient. Here they become
-   translucent dark washes with white text, which read on any accent and in
-   both themes. Spacing for the same elements lives in ChatView.css. */
-.chat__text--user :is(.md-heading, .md-code, .md-blockquote, .md-project-download) {
-  color: inherit;
+/* Your own message bubble: a raised --surface-2 bubble with --text, clearly
+   "you" by its side and shape rather than by colour. Purple marks details,
+   never an area, and this is the largest surface in every chat. Markdown
+   inside keeps the reply formatter's look (a quote is the same grey box in
+   both); only the few parts whose fill is the bubble's own --surface-2 get a
+   faint ink wash so they stay visible. */
+.chat__text--user {
+  background: var(--surface-2);
+  color: var(--text);
+  box-shadow: var(--lift);
 }
 
 .chat__text--user .md-inline-code {
-  color: inherit;
-  background: rgb(0 0 0 / 0.25);
-  border-color: color-mix(in srgb, var(--accent-fg) 18%, transparent);
-}
-
-.chat__text--user .md-code-block {
-  background: rgb(0 0 0 / 0.32);
-  border-color: color-mix(in srgb, var(--accent-fg) 14%, transparent);
-}
-
-.chat__text--user .md-code-lang {
-  color: color-mix(in srgb, var(--accent-fg) 72%, transparent);
-}
-
-.chat__text--user .md-code-copy,
-.chat__text--user .md-code-copy--copied {
-  background: rgb(0 0 0 / 0.28);
-  border-color: color-mix(in srgb, var(--accent-fg) 22%, transparent);
-  color: color-mix(in srgb, var(--accent-fg) 88%, transparent);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .chat__text--user .md-code-copy:hover,
-  .chat__text--user .md-code-copy--copied:hover {
-    background: rgb(0 0 0 / 0.42);
-    color: var(--accent-fg);
-  }
-}
-
-.chat__text--user .md-blocks a,
-.chat__text--user .md-blocks a:hover {
-  color: inherit;
-  text-decoration: underline;
-}
-
-.chat__text--user .md-blockquote {
-  background: rgb(0 0 0 / 0.14);
-  border-color: color-mix(in srgb, var(--accent-fg) 30%, transparent);
-}
-
-.chat__text--user .md-table th,
-.chat__text--user .md-table td {
-  border-color: color-mix(in srgb, var(--accent-fg) 28%, transparent);
-}
-
-.chat__text--user .md-table th,
-.chat__text--user .md-table tr:nth-child(even) td {
-  background: rgb(0 0 0 / 0.14);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  border-color: color-mix(in srgb, var(--text) 14%, transparent);
 }
 
 .chat__text--user .md-hr {
-  border-top-color: color-mix(in srgb, var(--accent-fg) 35%, transparent);
+  border-top-color: color-mix(in srgb, var(--text) 22%, transparent);
 }
 
 .chat__empty-title {
@@ -520,18 +501,6 @@ textarea:focus-visible {
 ::selection {
   background: color-mix(in srgb, var(--accent) 35%, transparent);
   color: var(--text);
-}
-
-/* Your OWN messages sit on the accent-gradient bubble (see
-   .chat__text--user), so the accent ::selection above is accent-on-accent
-   — invisible. Invert it just here: the bubble's own label colour becomes
-   the highlight and the action fill becomes the text, so the selection
-   clearly pops against the purple bubble while staying on-brand. Scoped to
-   the bubble so the global rule still governs selection everywhere else. */
-.chat__text--user::selection,
-.chat__text--user ::selection {
-  background: var(--accent-fg);
-  color: var(--accent-fill);
 }
 
 /* ── Native-feel UI chrome pass ─────────────────────────

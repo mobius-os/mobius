@@ -21,8 +21,9 @@ def record_touch(
   chat_id: str,
   app_id: int,
   touched_at: datetime,
-) -> None:
-  """Advance the app artifact for one successful chat-owned apply."""
+) -> bool:
+  """Advance the app artifact for one successful chat-owned apply; whether
+  this is the chat's first update of the app."""
   key = (str(chat_id), int(app_id))
   touched_at = _naive_utc(touched_at)
   row = db.get(models.ChatAppArtifact, key)
@@ -32,9 +33,10 @@ def record_touch(
       app_id=key[1],
       touched_at=touched_at,
     ))
-    return
+    return True
   if _naive_utc(row.touched_at) < touched_at:
     row.touched_at = touched_at
+  return False
 
 
 def mark_chat_touches_seen(
@@ -77,7 +79,8 @@ def list_for_chat(db: Session, chat_id: str) -> list[tuple]:
       defer(models.App.jsx_source),
       defer(models.App.icon_png),
       defer(models.App.icon_override_png),
-      defer(models.App.project_templates_json),
+      # Not project_templates_json: AppOut reads it, so deferring it adds a
+      # lazy SELECT per row (see routes.apps._live_apps_for_drawer).
     )
     .filter(
       models.ChatAppArtifact.chat_id == str(chat_id),

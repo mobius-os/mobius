@@ -51,10 +51,10 @@
  * ║      paths.                                                       ║
  * ║                                                                  ║
  * ║   5. ATTACH CARD CLASSIFIER (`classifyFile`) drives the badge    ║
- * ║      colour (PDF red, DOC blue, others muted). `stripExt`        ║
- * ║      removes the trailing .ext for DISPLAY ONLY — the agent      ║
- * ║      receives the full original filename via the attachment      ║
- * ║      metadata. Card is uniform 96×96 (square, matching image).   ║
+ * ║      colour (PDF red, DOC blue, others muted). The card shows    ║
+ * ║      the full filename, extension included. Full-size cards      ║
+ * ║      are 96×96 (square, matching images); compact file cards     ║
+ * ║      widen and show the name on one line instead.                ║
  * ║                                                                  ║
  * ║   6. SEND BUTTON has both onClick AND onTouchEnd; touchend       ║
  * ║      preventDefault is what makes "tap-and-go" send instantly    ║
@@ -84,14 +84,15 @@
  * ╚══════════════════════════════════════════════════════════════════╝
  */
 
-import { useRef, useState, useEffect, useLayoutEffect } from 'react'
-import MarkdownComposer from './MarkdownComposer.jsx'
+import { useCallback, useRef, useState, useEffect, useLayoutEffect } from 'react'
+import ComposerEditor from './ComposerEditor.jsx'
 import { editorText, editorSelection, selectEditorRange, markdownEditorView } from './textEditor.js'
 import FileChips from './FileChips.jsx'
 import { ArrowUp, DoubleChevronRight, Stop } from '@openai/apps-sdk-ui/components/Icon'
 import {
   composerHistoryDirection,
 } from './composerHistory.js'
+import { blocksAttachmentSubmission } from './chatAttachmentPayload.js'
 import useComposerHistory from './hooks/useComposerHistory.js'
 import ComposerHistoryStrip, { composerHistoryKeyHint } from './ComposerHistoryStrip.jsx'
 import {
@@ -105,8 +106,11 @@ import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import ComposerMicIcon from './ComposerMicIcon.jsx'
 import SlashMenu from './SlashMenu.jsx'
 import {
+  SLASH_COMMANDS,
   applySlashCommand,
+  chatCommandRejection,
   matchSlashCommands,
+  mobiusChatCommand,
   resolveSlashMenuKey,
   slashCommandIsAvailable,
   slashCommandUnavailableReason,
@@ -127,6 +131,7 @@ import { hasSendablePayload } from './composerSubmission.js'
 import {
   assistantClipboardText,
   insertClipboardText,
+  literalMarkdownPasteText,
   queueClipboardTextUndoably,
 } from './markdownClipboard.js'
 import {
@@ -136,6 +141,16 @@ import {
 
 
 
+
+/** Whether the draft's first word is already a command, as in `/goal …`. */
+function draftLeadsWithCommand(text) {
+  // Exact case after leading space, as the composer and backend dispatch
+  // commands: `/Goal` is plain text, ` /compact` is still a command.
+  const word = text.trimStart().match(/^\/([a-z]+)(?:\s|$)/)?.[1]
+  return !!word && SLASH_COMMANDS.some(command => (
+    command.name === word || command.aliases?.includes(word)
+  ))
+}
 
 /** The primary action button — Steer / Send / Stop / Mic —
  *  auto-resolved from the bar's input/sending/listening/uploading state.
@@ -165,7 +180,7 @@ export function PrimaryActionGlyphs({ action }) {
 
 export function PrimaryAction({
   sending, listening, hasInput, hasUploading, showSteer, steerReady,
-  submissionBlocked, questionBlocked, savesQueued = false, resendsHistory = false,
+  submissionBlocked, questionBlocked, savesQueued = false, queuedEditBlocked = false, resendsHistory = false,
   onSubmit, onStop, onSteer, onToggleVoice,
 }) {
   // A queued message open in the chat box is saved in place. That edits the
@@ -233,7 +248,7 @@ export function PrimaryAction({
         // reconnect, so the button must reach doSend just like the Enter path
         // (canSubmit ignores offline). Gating it on `offline` was a leftover
         // from the old online-only composer and silently swallowed offline taps.
-        disabled={!holdsQueuedEdit && ((hasUploading && !resendsHistory) || submissionBlocked)}
+        disabled={holdsQueuedEdit ? queuedEditBlocked : ((hasUploading && !resendsHistory) || submissionBlocked)}
       >
         <PrimaryActionGlyphs action="send" />
       </button>
@@ -368,10 +383,13 @@ export default function ChatInputBar({
   leftButtons,
   rightButtons,
   attachTriggerRef,
+  slashTriggerRef,
   attachmentsDisabled = false,
   messageHistory = [],
   queuedMessages = [],
   onSaveQueued,
+  queuedEditFiles = [],
+  onRemoveQueuedEditFile,
   draftAside,
   queuedComposerRef,
   onQueuedInComposerChange,
@@ -394,7 +412,16 @@ export default function ChatInputBar({
   const [slashIndex, setSlashIndex] = useState(0)
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashInputFocused, setSlashInputFocused] = useState(false)
-  const slashCandidates = matchSlashCommands(input)
+  // The Brain menu's Slash commands entry with a draft in the box: the menu
+  // lists every command, and accepting one puts it in front of the draft.
+  // It belongs to that exact draft, so any edit closes it.
+  const [slashPrefixDraft, setSlashPrefixDraft] = useState(null)
+  const composerChangeRef = useRef(null)
+  // Forgotten as soon as the box holds anything else (a send, a recall, a
+  // restore), so the same text coming back later never reopens the menu.
+  if (slashPrefixDraft !== null && slashPrefixDraft !== input) setSlashPrefixDraft(null)
+  const slashPrefixing = slashPrefixDraft !== null && input !== ''
+  const slashCandidates = slashPrefixing ? matchSlashCommands('/') : matchSlashCommands(input)
   const slashMatches = visibleSlashCommands(slashCandidates, {
     focused: slashInputFocused,
     dismissed: slashDismissed,
@@ -484,6 +511,8 @@ export default function ChatInputBar({
   // draft or a browsed message — without leaving history (contract 8).
   function noteComposerEdit() {
     pendingComposerCaretRef.current = null
+    // A Slash commands menu opened over the draft belongs to that exact draft.
+    setSlashPrefixDraft(null)
     composerHistory.noteEdit()
   }
 
@@ -518,7 +547,37 @@ export default function ChatInputBar({
     saveQueued: onSaveQueued,
     draftAside,
   })
-  const { open: openInComposer, setAside: setAsideFromComposer, escape: backToDraft } = composerHistory
+  const { open: openInComposer, setAside: setAsideFromComposer, escape, openedQueuedKey } = composerHistory
+
+  // The Brain menu's Slash commands entry starts an empty message with "/",
+  // which opens the slash menu the same way typing it does. A draft is never
+  // replaced: with one in the box the menu opens over it, and the chosen
+  // command goes in front of the draft (a long message becomes `/goal …`).
+  // A draft that already leads with a command, or is one being typed, is left
+  // alone: a second command in front (`/btw /goal …`) would turn the first
+  // into plain text.
+  useLayoutEffect(() => {
+    if (!slashTriggerRef) return undefined
+    slashTriggerRef.current = () => {
+      setSlashDismissed(false)
+      if (!input) composerChangeRef.current('/')
+      else if (matchSlashCommands(input).length === 0 && !draftLeadsWithCommand(input)) {
+        setSlashPrefixDraft(input)
+      }
+      focusComposerElement(inputRef?.current)
+    }
+    return () => { slashTriggerRef.current = null }
+  }, [slashTriggerRef, input, inputRef])
+  const editingFiles = openedQueuedKey ? queuedEditFiles.filter(file => file.group === openedQueuedKey) : []
+  const activeFiles = openedQueuedKey ? editingFiles : pendingFiles
+  const startedWithFiles = composerHistory.position?.kind === 'started' && editingFiles.length > 0
+  const backToDraft = useCallback(() => {
+    if (composerHistory.saving) return
+    for (const file of queuedEditFiles) {
+      if (file.group === openedQueuedKey) onRemoveQueuedEditFile?.(file.id)
+    }
+    escape()
+  }, [composerHistory.saving, escape, openedQueuedKey, queuedEditFiles, onRemoveQueuedEditFile])
 
   // The queue tray is ChatView's sibling of this bar; its pencil, × and Stop
   // editing reach the box through this caller-owned ref, like
@@ -545,7 +604,7 @@ export default function ChatInputBar({
 
   // The tray marks the row open here; a chat box that goes away takes its
   // mark with it.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const cid = composerHistory.queuedKey
     onQueuedInComposerChange?.(cid ? { cid, saving: composerHistory.saving } : null)
     return () => onQueuedInComposerChange?.(null)
@@ -564,8 +623,8 @@ export default function ChatInputBar({
   // A completed attachment is a complete message in its own right. Feed that
   // through the same primary-action and keyboard-shortcut gate as typed text
   // so an image/file-only draft exposes Send instead of Mic.
-  const hasInput = hasSendablePayload(input, pendingFiles)
-  const hasUploading = pendingFiles?.some(c => c.status === 'uploading') ?? false
+  const hasInput = hasSendablePayload(input, activeFiles)
+  const hasBlockingFiles = blocksAttachmentSubmission(activeFiles)
 
   function restoreFocusAfterFilePicker() {
     const shouldRestore = wasInputFocusedAtPickerOpenRef.current
@@ -585,6 +644,8 @@ export default function ChatInputBar({
     restoreFocusAfterFilePicker()
   }
 
+  // The latest handler, for the Slash commands entry's click.
+  composerChangeRef.current = handleComposerChange
   function handleComposerChange(value) {
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
@@ -605,16 +666,15 @@ export default function ChatInputBar({
 
     const textarea = e.currentTarget
     const { start: selectionStart, end: selectionEnd } = editorSelection(textarea)
-    // A web address pasted over selected text links that text; the plain-text
-    // chord (Cmd/Ctrl+Shift+V) always pastes exactly what was copied.
-    const linkText = preferPlainText ? null : linkPasteText(
-      editorText(textarea).slice(selectionStart, selectionEnd),
-      e.clipboardData?.getData?.('text/plain'),
-    )
-    const pastedText = linkText ?? assistantClipboardText(
-      e.clipboardData,
-      preferPlainText,
-    )
+    // The plain-text chord pastes exactly the copied characters, never
+    // formatting. Otherwise a web address pasted over selected text links
+    // that text, and copied Möbius text keeps its Markdown.
+    const pastedText = preferPlainText
+      ? literalMarkdownPasteText(e.clipboardData)
+      : linkPasteText(
+        editorText(textarea).slice(selectionStart, selectionEnd),
+        e.clipboardData?.getData?.('text/plain'),
+      ) ?? assistantClipboardText(e.clipboardData)
     if (pastedText === null) return
 
     e.preventDefault()
@@ -667,9 +727,19 @@ export default function ChatInputBar({
     applyControlledFallback()
   }
 
+  const slashCommandValue = command => (slashPrefixing
+    ? `${applySlashCommand(command)}${input.replace(/^\s+/, '')}`
+    : applySlashCommand(command))
+  // Over a draft, a command that cannot take the draft as its text (/context)
+  // is shown but cannot be chosen: sending would only be refused.
+  const slashCommandFitsDraft = command => !slashPrefixing
+    || !chatCommandRejection(mobiusChatCommand(slashCommandValue(command)), provider)
+  const slashCommandUsable = command => slashCommandIsAvailable(command, provider)
+    && slashCommandFitsDraft(command)
+
   function acceptSlashCommand(command) {
-    if (!command || !slashCommandIsAvailable(command, provider)) return
-    const value = applySlashCommand(command)
+    if (!command || !slashCommandUsable(command)) return
+    const value = slashCommandValue(command)
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
@@ -722,7 +792,10 @@ export default function ChatInputBar({
     if (slashAction) {
       e.preventDefault()
       const total = slashMatches.length
-      if (slashAction === 'dismiss') setSlashDismissed(true)
+      if (slashAction === 'dismiss') {
+        setSlashDismissed(true)
+        setSlashPrefixDraft(null)
+      }
       else if (slashAction === 'next') setSlashIndex((i) => (i + 1) % total)
       else if (slashAction === 'previous') setSlashIndex((i) => (i - 1 + total) % total)
       else if (slashAction === 'accept') acceptSlashCommand(slashMatches[slashActiveIndex])
@@ -745,7 +818,7 @@ export default function ChatInputBar({
       && !e.isComposing && !e.nativeEvent?.isComposing
     ) {
       e.preventDefault()
-      composerHistory.escape()
+      backToDraft()
       return
     }
 
@@ -781,7 +854,7 @@ export default function ChatInputBar({
     // then Enter belongs to that message (an empty queued edit explains why
     // it can't be saved).
     if (composerHistory.browsing) {
-      if (composerHistory.position?.kind === 'queued') composerHistory.submit()
+      if (composerHistory.position?.kind === 'queued') composerHistory.submit(editingFiles)
       return
     }
     if (action === 'steer') onSteer()
@@ -794,13 +867,20 @@ export default function ChatInputBar({
   // attached files belong to the draft, so an earlier message sent again from
   // history goes without them (`fromHistory`).
   function submitComposer(e, { steer = false } = {}) {
+    setSlashPrefixDraft(null)
     const savesQueued = composerHistory.position?.kind === 'queued'
+    // If the server just took the row, don't silently turn files from this
+    // edit into a new message (or send only the edited text).
+    if (startedWithFiles || (savesQueued && hasBlockingFiles)) {
+      e?.preventDefault?.()
+      return
+    }
     if (!savesQueued && !canSubmit) {
       e?.preventDefault?.()
       return
     }
     const fromHistory = composerHistory.browsing
-    if (composerHistory.submit() === 'handled') {
+    if (composerHistory.submit(editingFiles) === 'handled') {
       e?.preventDefault?.()
       return
     }
@@ -812,7 +892,7 @@ export default function ChatInputBar({
     submitComposer(e)
   }
 
-  const hasFiles = !!pendingFiles?.length
+  const hasFiles = !!activeFiles?.length
   const touchPrimary = isTouchPrimary()
   const historyKeyHint = composerHistoryKeyHint({
     browsing: composerHistory.browsing,
@@ -859,8 +939,10 @@ export default function ChatInputBar({
         commands={slashMatches}
         activeIndex={slashActiveIndex}
         onSelect={acceptSlashCommand}
-        isAvailable={(command) => slashCommandIsAvailable(command, provider)}
-        unavailableReason={(command) => slashCommandUnavailableReason(command, provider)}
+        isAvailable={slashCommandUsable}
+        unavailableReason={(command) => (slashCommandIsAvailable(command, provider)
+          ? 'Takes no text after it, so it can’t lead this draft.'
+          : slashCommandUnavailableReason(command, provider))}
         listId={slashListId}
         optionId={slashOptionId}
       />
@@ -873,24 +955,25 @@ export default function ChatInputBar({
       />
       <ComposerHistoryStrip
         position={composerHistory.position}
-        note={composerHistory.note}
+        note={startedWithFiles ? 'The new attachments weren’t sent. Remove them to resend the text.' : composerHistory.note}
         saving={composerHistory.saving}
         draftFileCount={pendingFiles?.length || 0}
         touch={touchPrimary}
-        onBack={composerHistory.escape}
+        onBack={backToDraft}
       />
       <div className="chat__input-row">
         {leftButtons}
-        <div className={`chat__pill${hasFiles ? ' chat__pill--with-attach' : ''}${hasFiles && composerHistory.browsing ? ' chat__pill--draft-aside' : ''}`}>
+        <div className={`chat__pill${hasFiles ? ' chat__pill--with-attach' : ''}${hasFiles && composerHistory.browsing && !openedQueuedKey ? ' chat__pill--draft-aside' : ''}`}>
           {hasFiles && (
             <FileChips
-              files={pendingFiles}
-              onRemove={onRemoveFile}
+              files={activeFiles}
+              disabled={composerHistory.saving}
+              onRemove={openedQueuedKey ? onRemoveQueuedEditFile : onRemoveFile}
               chatId={chatId}
             />
           )}
           <div className="chat__input-line">
-            <MarkdownComposer
+            <ComposerEditor
               key={chatId}
               inputRef={inputRef}
               value={input}
@@ -902,7 +985,10 @@ export default function ChatInputBar({
               // Native editing owns selection; explicit app-driven focus
               // still places the caret through focusComposerElement.
               onFocus={() => setSlashInputFocused(true)}
-              onBlur={() => setSlashInputFocused(false)}
+              onBlur={() => {
+                setSlashInputFocused(false)
+                setSlashPrefixDraft(null)
+              }}
               placeholder="Message Möbius…"
               aria-label="Message Möbius…"
               aria-describedby={historyKeyHint ? historyKeyHintId : undefined}
@@ -930,10 +1016,11 @@ export default function ChatInputBar({
               sending={sending}
               listening={listening}
               hasInput={hasInput}
-              hasUploading={hasUploading}
+              hasUploading={hasBlockingFiles}
+              queuedEditBlocked={hasBlockingFiles || composerHistory.saving}
               showSteer={showSteer}
               steerReady={steerReady}
-              submissionBlocked={submissionBlocked}
+              submissionBlocked={submissionBlocked || startedWithFiles}
               questionBlocked={questionBlocked}
               savesQueued={composerHistory.position?.kind === 'queued'}
               resendsHistory={composerHistory.browsing}

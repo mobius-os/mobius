@@ -11,9 +11,6 @@ from app.chat_visibility import visible_in_owner_drawer
 from app.timeutil import now_naive_utc
 import pytest
 
-# Search reads message text of converted chats only, by contract.
-pytestmark = pytest.mark.converted_chats
-
 
 import pytest
 

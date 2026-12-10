@@ -2,8 +2,9 @@
  * ComposerPopover — the brain button in the chat composer and the popover
  * it opens. Four sections in one popover:
  *
- *   1. Attach files — calls `onAttachClick` (parent owns the hidden
- *      <input type="file"> so it can clear .value after each pick).
+ *   1. Files or photos — calls `onAttachClick` (parent owns the hidden
+ *      <input type="file"> so it can clear .value after each pick); beside
+ *      it, Slash commands (`onSlashCommandsClick`) opens the command menu.
  *   2. Apps built here and artifacts touched by this chat.
  *   3. Model / effort / summary / automation — renders
  *      <ChatSettingsPanel> when a chatInfo is available; omitted on a fresh
@@ -21,7 +22,7 @@
  *
  * A draft-first New Chat mounts this canonical control immediately. Actions
  * that need the row defer their reads through `chatReady`; local draft actions
- * such as Attach files remain available throughout allocation.
+ * such as Files or photos remain available throughout allocation.
  *
  * Soft-keyboard contract: opening or using this popover preserves whether the
  * owning textarea was focused. The brain trigger suppresses native button focus
@@ -34,10 +35,9 @@
  * the defensive next-frame blur for Android's occasional focus restoration.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ChevronDown,
   Code,
   FileDocument,
   InfoCircle,
@@ -55,7 +55,7 @@ import {
 } from './chatArtifacts.js'
 import { api, apiFetch } from '../../api/client.js'
 import { chatAppArtifactQueries, chatQueries } from '../../hooks/queries.js'
-import { measurePopoverMaxHeight } from './composerPopoverHeight.js'
+import { usePopoverMaxHeight } from './composerPopoverHeight.js'
 import { focusComposerElement } from './composerFocusPolicy.js'
 import useModelSelectionPopover from './hooks/useModelSelectionPopover.js'
 import useComposerPopoverClose from './hooks/useComposerPopoverClose.js'
@@ -79,6 +79,7 @@ export default function ComposerPopover({
   chatId,
   chatReady = true,
   onAttachClick,
+  onSlashCommandsClick,
   onChangeChatInfo,
   onOpenProviderSettings,
   // Live-derived in the parent: `chatInfo.has_assistant_turns` is
@@ -133,8 +134,10 @@ export default function ComposerPopover({
     modelSelectionRequest,
     composerInputRef,
   )
+  // Each context row is offered by the chat's owner (ChatView), which leaves
+  // out what an embedded chat's session may not read.
   const usageQuery = chatQueries.usage.useQuery(chatId, {
-    enabled: Boolean(open && !embedded && chatReady && chatId && onOpenUsage),
+    enabled: Boolean(open && chatReady && chatId && onOpenUsage),
   })
   const usageSummary = formatUsageMenuText(usageQuery.data?.totals, usageQuery.data?.coverage)
   const artifactsQuery = useQuery({
@@ -149,8 +152,10 @@ export default function ComposerPopover({
       chatId,
       { signal, request: apiFetch, relatedApps: appArtifacts },
     ),
-    enabled: Boolean(open && !embedded && chatReady && artifactsAppId && chatId),
-    staleTime: 0,
+    // Load with the chat, not with the menu: opening the picker should not
+    // insert artifacts after the rest of the menu has already painted.
+    enabled: Boolean(!embedded && chatReady && artifactsAppId && chatId),
+    staleTime: 30_000,
   })
   // Changes is informational, so its summary is read only while the menu
   // that shows it is open.
@@ -159,8 +164,6 @@ export default function ComposerPopover({
   })
   const chatArtifacts = artifactsQuery.data || []
   const artifactItems = chatArtifactPickerItems(appArtifacts, chatArtifacts)
-  const latestArtifact = artifactItems[0] || null
-  const otherArtifacts = artifactItems.slice(1)
   const [artifactsExpanded, setArtifactsExpanded] = useState(false)
   const [iconDropQueue, setIconDropQueue] = useState([])
   const artifactTouchesRef = useRef(null)
@@ -205,47 +208,13 @@ export default function ComposerPopover({
   // the chat pane (which clips with `overflow: hidden`) and the keyboard-shrunk
   // visible viewport. See composerPopoverHeight.js for why CSS viewport units
   // can't express either boundary.
-  const [maxHeight, setMaxHeight] = useState(null)
+  const maxHeight = usePopoverMaxHeight(triggerRef, open)
 
   function preservePickerInputFocus(event) {
     event.preventDefault()
     if (!wasInputFocusedRef.current) return
     requestAnimationFrame(() => focusComposerElement(composerInputRef?.current))
   }
-
-  useLayoutEffect(() => {
-    if (!open) return
-    const measure = () => {
-      const trigger = triggerRef.current
-      if (!trigger) return
-      setMaxHeight(measurePopoverMaxHeight(trigger))
-    }
-    measure()
-    // The keyboard animates in/out, and iOS scrolls the layout viewport during
-    // that animation, so re-measure on every viewport event for as long as the
-    // panel is open rather than trusting the open-time measurement.
-    window.addEventListener('resize', measure)
-    window.visualViewport?.addEventListener('resize', measure)
-    window.visualViewport?.addEventListener('scroll', measure)
-    // Observe BOTH owners of the available room. The form can grow, while the
-    // chat pane can shrink without changing the form's size. In particular,
-    // useShellVisualViewport fits the shell on the next animation frame, after
-    // this viewport listener has measured the old layout. Observing only the
-    // form leaves the old cap in place and clips the panel's first controls.
-    const resizeObserver = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(measure)
-      : null
-    const form = triggerRef.current?.closest('.chat__form')
-    if (form) resizeObserver?.observe(form)
-    const chat = triggerRef.current?.closest('.chat')
-    if (chat) resizeObserver?.observe(chat)
-    return () => {
-      window.removeEventListener('resize', measure)
-      window.visualViewport?.removeEventListener('resize', measure)
-      window.visualViewport?.removeEventListener('scroll', measure)
-      resizeObserver?.disconnect()
-    }
-  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -294,6 +263,12 @@ export default function ComposerPopover({
       focusComposerElement(composerInputRef?.current)
     }
     onAttachClick()
+  }
+
+  function handleSlashCommands() {
+    if (!onSlashCommandsClick) return
+    setOpen(false)
+    onSlashCommandsClick()
   }
 
   function handleOpenInspector() {
@@ -435,23 +410,32 @@ export default function ComposerPopover({
           style={maxHeight !== null ? { maxHeight: `${maxHeight}px` } : undefined}
         >
           <div className="composer-popover__section">
-            {onAttachClick && (
-              <button
-                type="button"
-                className="composer-popover__row"
-                onClick={handleAttach}
-              >
-                <span className="composer-popover__row-icon"><Paperclip width={20} height={20} /></span>
-                <span className="composer-popover__row-main">
-                  <span className="composer-popover__row-title">Attach files</span>
-                  <span className="composer-popover__row-sub">
-                    Images, PDFs, code
-                  </span>
-                </span>
-              </button>
+            {(onAttachClick || onSlashCommandsClick) && (
+              <div className="composer-popover__quick-row">
+                {onAttachClick && (
+                  <button
+                    type="button"
+                    className="composer-popover__row composer-popover__quick"
+                    onClick={handleAttach}
+                  >
+                    <span className="composer-popover__row-icon"><Paperclip width={20} height={20} /></span>
+                    <span className="composer-popover__row-title">Files or photos</span>
+                  </button>
+                )}
+                {onSlashCommandsClick && (
+                  <button
+                    type="button"
+                    className="composer-popover__row composer-popover__quick"
+                    onClick={handleSlashCommands}
+                  >
+                    <span className="composer-popover__row-icon composer-popover__slash-glyph" aria-hidden="true">/</span>
+                    <span className="composer-popover__row-title">Slash commands</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
-          {!embedded && artifactsAppId && artifactsQuery.isError && !latestArtifact && (
+          {!embedded && artifactsAppId && artifactsQuery.isError && !artifactItems.length && (
             <div className="composer-popover__section composer-popover__section--artifacts">
               <button
                 type="button"
@@ -468,15 +452,12 @@ export default function ComposerPopover({
               </button>
             </div>
           )}
-          {!embedded && latestArtifact && (
+          {!embedded && artifactItems.length > 0 && (
             <ArtifactPickerSection
-              latestArtifact={latestArtifact}
-              otherArtifacts={otherArtifacts}
+              artifacts={artifactItems}
               expanded={artifactsExpanded}
               onToggle={() => setArtifactsExpanded(value => !value)}
               onOpenArtifact={handleOpenArtifactItem}
-              documentIcon={<FileDocument width={18} height={18} />}
-              disclosureIcon={<ChevronDown width={15} height={15} aria-hidden="true" />}
             />
           )}
           {chatReady && chatInfo && chatId && (
@@ -528,7 +509,7 @@ export default function ComposerPopover({
             </div>
           )}
           {!embedded && chatReady && chatId && <ChatAgentNetwork chatId={chatId} onOpen={() => { setOpen(false); onOpenNetwork?.() }} />}
-          {!embedded && (onOpenUsage || onOpenSummary || onOpenInspector) && (
+          {(onOpenUsage || onOpenSummary || onOpenInspector) && (
           <div className="composer-popover__section composer-popover__section--context">
             {onOpenUsage && (
               <button

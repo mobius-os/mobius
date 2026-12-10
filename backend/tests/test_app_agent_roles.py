@@ -371,6 +371,18 @@ def test_inline_content_still_reaches_the_model():
   assert json.loads(body)["input"] == inline
 
 
+def test_a_tool_with_a_parameter_named_type_reaches_the_model():
+  tool = {
+    "name": "pick",
+    "input_schema": {
+      "type": "object",
+      "properties": {"type": {"type": "string", "enum": ["header", "query"]}},
+    },
+  }
+  body, _ = agent_gateway.prepare_body(_key("edit"), _body(tools=[tool]))
+  assert json.loads(body)["tools"] == [tool]
+
+
 @pytest.mark.parametrize(
   "key, path, status",
   [

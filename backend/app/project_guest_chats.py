@@ -25,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import chat_writer, models, providers
+from app.chat_visibility import coerce_agent_settings
 from app.config import get_settings
 from app.timeutil import now_naive_utc
 
@@ -86,6 +87,13 @@ def member_of(db: Session, chat_id: str) -> models.ProjectMember | None:
   return db.get(models.ProjectMember, found.member_id) if found is not None else None
 
 
+def pays_own_way(db: Session, chat_id: str) -> bool:
+  """Whether this chat is the own chat of a member who joined by @handle,
+  whose runs their own subscription carries (``agent_relay``)."""
+  member = member_of(db, chat_id)
+  return member is not None and bool(member.handle)
+
+
 def may_write(member: models.ProjectMember) -> bool:
   """Whether the member may write in their own chats: its agent edits the
   project, so only a member who may edit it."""
@@ -139,13 +147,20 @@ def chats_of(db: Session, member_id: str) -> list[models.ProjectGuestChat]:
   return db.query(models.ProjectGuestChat).filter(models.ProjectGuestChat.member_id == member_id).all()
 
 
-def create(db: Session, project: models.Project, member: models.ProjectMember) -> models.Chat:
-  """A new chat of the member in the project, on the owner's current model
-  choice. The caller commits."""
-  owner = db.query(models.Owner).first()
-  provider, agent_settings = providers.snapshot_owner_chat_choice(
-    get_settings().data_dir, owner.provider if owner else None,
-  )
+def create(
+  db: Session, project: models.Project, member: models.ProjectMember,
+  *, choice: tuple[str, dict] | None = None,
+) -> models.Chat:
+  """A new chat of the member in the project, on ``choice`` (provider and
+  agent settings) or else the owner's current model choice. The caller
+  commits."""
+  if choice is not None:
+    provider, agent_settings = choice
+  else:
+    owner = db.query(models.Owner).first()
+    provider, agent_settings = providers.snapshot_owner_chat_choice(
+      get_settings().data_dir, owner.provider if owner else None,
+    )
   chat = chat_writer.create_chat(
     id=str(uuid.uuid4()),
     title="New chat",
@@ -161,6 +176,25 @@ def create(db: Session, project: models.Project, member: models.ProjectMember) -
   db.flush()
   db.add(models.ProjectGuestChat(chat_id=chat.id, member_id=str(member.id)))
   return chat
+
+
+def on_choice(chat: models.Chat, choice: tuple[str, dict]) -> bool:
+  """Whether ``chat`` already runs on ``choice``'s provider and model."""
+  provider, agent_settings = choice
+  return (
+    (chat.provider or "claude") == provider
+    and coerce_agent_settings(chat.agent_settings_json).get("model") == agent_settings.get("model")
+  )
+
+
+def adopt_choice(chat: models.Chat, choice: tuple[str, dict]) -> None:
+  """Move a chat nobody has written in yet onto ``choice``, as if it had
+  started there: it has no session, so nothing carries over. The caller
+  commits."""
+  provider, agent_settings = choice
+  chat.provider = provider
+  chat.session_id = None
+  chat.agent_settings_json = {**agent_settings, "drawer_hidden": True}
 
 
 def set_shared(db: Session, chat_id: str, shared: bool) -> None:

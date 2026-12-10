@@ -1,33 +1,5 @@
 /* Search stays full-screen on phones and becomes a wide, bounded dialog on web. */
 
-.global-search-button {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-}
-
-.global-search-button--active {
-  background: var(--surface);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .global-search-button:hover { background: var(--surface); }
-}
-
-.global-search-button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .global-search__overlay {
   position: fixed;
   inset: 0;
@@ -44,9 +16,7 @@
     max(16px, env(safe-area-inset-left));
   overflow: hidden;
   overscroll-behavior: contain;
-  background:
-    radial-gradient(circle at 50% -12%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 46%),
-    var(--bg);
+  background: var(--bg);
   color: var(--text);
 }
 
@@ -115,8 +85,8 @@
 }
 
 .global-search__input-wrap:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-dim), 0 12px 34px rgba(0, 0, 0, 0.14);
+  border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
+  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))), 0 12px 34px rgba(0, 0, 0, 0.14);
 }
 
 .global-search__input-wrap > svg { flex: none; }
@@ -171,8 +141,8 @@
   place-items: center;
   margin-bottom: 6px;
   border-radius: 18px;
-  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
-  color: var(--accent);
+  background: var(--surface-2);
+  color: var(--muted);
 }
 
 .global-search__empty h3 {
@@ -282,8 +252,10 @@
   border-top: 1px solid var(--border-light);
 }
 
+/* The selected fill plus the thin purple bar: the bar is a detail that marks
+   the place, the fill keeps the row apart without relying on colour. */
 .global-search__result--selected {
-  background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+  background: var(--sel-fill, var(--surface-2));
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
@@ -402,13 +374,6 @@
 }
 
 .global-search__status--error { color: var(--danger); }
-
-.global-search__note {
-  margin: 0;
-  padding: 0 14px;
-  color: var(--muted);
-  font-size: 12px;
-}
 
 @media (min-width: 700px) {
   .global-search__overlay {

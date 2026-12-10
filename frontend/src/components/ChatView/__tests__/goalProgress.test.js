@@ -336,6 +336,11 @@ test('the goal rail confirms and clears directly, sourced domain-neutrally', () 
     /\.chat__progress-step--completed\s*\{\s*color: var\(--muted\)/,
     'completed Goal status should stay visually neutral',
   )
+  assert.match(chatCss, /\n\.chat__progress-step \{[^}]*font-weight: 600;/,
+    'every milestone shares one weight, so a label keeps its width when it becomes current')
+  assert.doesNotMatch(chatCss, /\.chat__progress-step--(current|completed)\s*\{[^}]*font-weight/)
+  assert.match(chatCss, /\n\.chat__progress-step--button \{[^}]*font: inherit;[^}]*font-weight: 600;/,
+    'a milestone rendered as one button keeps the shared weight after its font reset')
   assert.doesNotMatch(progressRail, /chat__progress-toggle-mark/,
     'the whole goal label should expand naturally without a disclosure arrow')
 })
@@ -548,4 +553,15 @@ test('foreign card is purple Waiting rather than local owner-input attention', (
   assert.equal(goalStatusLabel(waiting), 'Waiting')
   const history = [{ ...dependency, disposition: 'delivered', outcome: { kind: 'answered' } }]
   assert.deepEqual(goalPresentationFromRuntime({ goal: { ...goal, dependency_history: history } }).dependency_history, history)
+})
+
+test('a Goal waiting only on muted questions says so quietly', () => {
+  const goal = normalizeGoalPresentation({ id: 'g', objective: 'Ship it', status: 'active',
+    handoff: { kind: 'owner_input', reason: 'saved_card' } })
+  assert.equal(goalStatusLabel(goal), 'Waiting for you')
+  const muted = normalizeGoalPresentation({ id: 'g', objective: 'Ship it', status: 'active',
+    handoff: { kind: 'owner_input', reason: 'saved_card', muted: true } })
+  assert.equal(goalStatusLabel(muted), 'Waiting (muted)')
+  // Still the owner's move: nothing else treats it as anything but waiting on the owner.
+  assert.equal(canResumeGoal({ ...muted, status: 'paused', resumable: true }), false)
 })

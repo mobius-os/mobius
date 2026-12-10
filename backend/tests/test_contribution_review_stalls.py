@@ -370,7 +370,7 @@ def test_list_counts_a_shown_owner_request_as_the_next_move(setup, monkeypatch):
   db, row, principal = setup
   end_chat(db, "completed", ended_minutes_ago=10)
   monkeypatch.setattr(owner_input_requests, "waiting_chat_ids",
-                      lambda db, ids: {row.chat_id} & set(ids))
+                      lambda db, ids, **_: {row.chat_id} & set(ids))
   run = routes.list_reviews(1, db, principal, view="summary")["runs"][0]
   assert (run["state"], run["execution_state"]) == ("reviewing", "completed")
 

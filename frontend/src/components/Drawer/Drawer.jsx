@@ -11,6 +11,7 @@ import {
   Play,
   Stop,
 } from '@openai/apps-sdk-ui/components/Icon'
+import { itemDisplayName } from '../../lib/itemDisplayName.js'
 import { projectSourceAction } from '../../lib/projectSourceAction.js'
 import { api, reservePinnedIntent } from '../../api/client.js'
 import { appQueries, chatQueries, projectQueries } from '../../hooks/queries.js'
@@ -34,7 +35,6 @@ import {
 import {
   drawerCloseWatchdogMs,
   drawerWidthFromPointerDelta,
-  isGeneratedTouchClick,
   isHorizontalDrawerSwipe,
   restoreDrawerFocus,
   shouldSuppressDrawerSwipeClick,
@@ -50,6 +50,7 @@ import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import {
   buildDrawerSections,
+  shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
 } from './drawerInformationArchitecture.js'
@@ -62,6 +63,7 @@ import {
   drawerRowSpacerHeights,
   drawerRowWindow,
   drawerRowWindowForIndex,
+  drawerRowWindowNearsEnd,
   initialDrawerRowWindow,
   sameDrawerRowWindow,
 } from './drawerRowWindow.js'
@@ -120,6 +122,11 @@ export default function Drawer({
   onProjectsOpen,
   chats,
   chatsStatus = 'success',
+  // The chat list is paged (hooks/chatListQuery.js): each list tab's
+  // `{ depth, exhausted, loading, error }` (undefined before the first list
+  // read: nothing is exhausted yet), and the loader for its next page.
+  chatPaging,
+  onLoadMoreChats,
   onRetryChats,
   activeChatId,
   onChat,
@@ -269,6 +276,16 @@ export default function Drawer({
     [listItems, listWindow],
   )
   const listSpacers = drawerRowSpacerHeights(listWindow, listItems.length)
+  const listPaging = chatPaging?.[listTab]
+  const listNearsEnd = drawerRowWindowNearsEnd(listWindow, listItems.length)
+  // Ask for the shown list's next page as its end comes into view, and again
+  // whenever its paging changes, so loading continues while a page adds
+  // nothing visible (project and empty chats are not rows here). The loader
+  // skips a segment that is loading, exhausted or recently failed; a failure
+  // clears after a pause or a list revalidation, and the next ask retries.
+  useEffect(() => {
+    if (open && listNearsEnd) onLoadMoreChats?.(listTab)
+  }, [listNearsEnd, listPaging, listTab, onLoadMoreChats, open])
 
   // Keep one viewport-sized DOM window no matter how far the owner scrolls.
   // Top/bottom spacers preserve the exact numeric scroll position, so unlike
@@ -817,15 +834,14 @@ export default function Drawer({
   // together across renders. Horizontal movement may need to suppress one
   // compatibility click; native vertical scrolling never does.
   const drawerGestureRef = useRef(null)
-  const suppressGeneratedClickRef = useRef(false)
+  const suppressGeneratedClickRef = useRef(null)
 
   function clearClickSuppression() {
-    suppressGeneratedClickRef.current = false
+    suppressGeneratedClickRef.current = null
   }
-  // A child that pans on its own (the Apps row) asks for the same one-shot
-  // swallow of the touch click its release generates.
-  const suppressReleaseClick = useCallback(() => {
-    suppressGeneratedClickRef.current = true
+  // The Apps row shares this one-shot guard for both mouse and touch pans.
+  const suppressReleaseClick = useCallback((pointerType = 'touch') => {
+    suppressGeneratedClickRef.current = pointerType === 'mouse' ? 'mouse' : 'touch'
   }, [])
 
   function onDrawerClickCapture(e) {
@@ -835,9 +851,9 @@ export default function Drawer({
       return
     }
     if (!suppressGeneratedClickRef.current) return
-    const generatedByTouch = isGeneratedTouchClick(e)
+    const shouldSuppress = shouldSuppressReleaseClick(suppressGeneratedClickRef.current, e)
     clearClickSuppression()
-    if (!generatedByTouch) return
+    if (!shouldSuppress) return
     e.stopPropagation()
     e.preventDefault()
   }
@@ -970,7 +986,7 @@ export default function Drawer({
     // click on the row the finger lifted over. Eat it so the swipe
     // doesn't double as a row selection. A genuine tap never set
     // wasSwiping, so its click passes through untouched.
-    if (suppressGeneratedClick) suppressGeneratedClickRef.current = true
+    if (suppressGeneratedClick) suppressGeneratedClickRef.current = 'touch'
     const closeAccepted = shouldClose && onClose?.() === true
     settleDrawerSwipe(drawerRef.current, { closeAccepted })
     if (!closeAccepted) {
@@ -1185,7 +1201,7 @@ export default function Drawer({
 
               {pinnedItems.length > 0 && (
                 <section className="drawer__section" aria-labelledby="drawer-pinned-label">
-                  <h2 id="drawer-pinned-label" className="drawer__label drawer__label--section">
+                  <h2 id="drawer-pinned-label" className="drawer__label">
                     <Pin className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                     <span>Pinned</span>
                     <span className="drawer__section-count">{pinnedItems.length}</span>
@@ -1338,9 +1354,9 @@ export default function Drawer({
                       dragActiveRef={dragActiveRef}
                       drawerRowGesturesRef={drawerRowGesturesRef}
                     />
-                  )) : chatsStatus === 'loading' || appsStatus === 'loading' ? (
-                    <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
-                  ) : chatsStatus === 'error' || appsStatus === 'error' ? (
+                  )) : chatsStatus === 'error' || appsStatus === 'error' ? (
+                    // A failed read wins over paging: a cold start that never
+                    // loads page one offers Retry, not "Loading…" forever.
                     <div className="drawer__list-status" role="alert">
                       <span>{showingArchived ? 'Archived chats' : 'Recents'} unavailable.</span>
                       <button
@@ -1353,6 +1369,8 @@ export default function Drawer({
                         Retry
                       </button>
                     </div>
+                  ) : chatsStatus === 'loading' || appsStatus === 'loading' || listPaging?.exhausted !== true ? (
+                    <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
                   ) : (
                     <EmptyMessage className="drawer__empty" fill="static">
                       <EmptyMessage.Description>
@@ -1376,7 +1394,7 @@ export default function Drawer({
 
           <div className="drawer__group drawer__group--bottom">
             <button
-              className={`drawer__item ${activeView === 'settings' ? 'drawer__item--active' : ''}`}
+              className={`drawer__item drawer__item--settings${activeView === 'settings' ? ' drawer__item--active' : ''}`}
               aria-label="Settings"
               aria-current={activeView === 'settings' ? 'page' : undefined}
               onClick={() => {
@@ -1538,7 +1556,8 @@ const DrawerRow = memo(function DrawerRow({
   drawerRowGesturesRef,
 }) {
   const id = item.id
-  const label = kind === 'chat' ? item.title : item.name
+  const name = kind === 'chat' ? item.title : item.name
+  const label = itemDisplayName(kind, name)
   const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
   const { badgeLabel, attentionDot } = drawerRowUnread(kind, item, attention)
@@ -1612,10 +1631,10 @@ const DrawerRow = memo(function DrawerRow({
     const editor = (
       <InlineRenameInput
         className="drawer__rename-input"
-        initialValue={label}
+        initialValue={name}
         maxLength={drawerNameMaxLength(kind)}
         ariaLabel={variant === 'card' ? 'Rename app' : `Rename ${kind}`}
-        onSubmit={next => actions.submitRename(kind, id, label, next)}
+        onSubmit={next => actions.submitRename(kind, id, name, next)}
         onCancel={actions.cancelRename}
       />
     )
@@ -1904,11 +1923,6 @@ const DrawerRow = memo(function DrawerRow({
         {kind === 'app' && (
           <AppIcon item={item} label={label} className="drawer__app-icon" />
         )}
-        {/* Status dot. Sits before the text so the user's eye
-            picks it up alongside the label rather than at the row's
-            edge (where the pin lives). aria-label exposes the state. */}
-        <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
-          recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
         <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
         {badgeLabel && (
           // The app's own unread count (see appBadge.js).
@@ -1916,6 +1930,13 @@ const DrawerRow = memo(function DrawerRow({
             {badgeLabel}
           </span>
         )}
+        {/* Status marker trails the title in a fixed-width slot, so every
+            title starts at the same edge and markers line up in one column.
+            aria-label on the marker exposes the state. */}
+        <span className="drawer__status-slot">
+          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
+            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
+        </span>
       </button>
       {projectChip && (
         // A sibling of the row button (never nested — a button inside a button is
@@ -1956,7 +1977,8 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const surface = menu?.surface || 'drawer'
   const pinned = !!item?.pinned_at
   const archived = kind === 'chat' && !!item?.archived_at
-  const label = item ? (kind === 'chat' ? item.title : item.name) : ''
+  const name = item ? (kind === 'chat' ? item.title : item.name) : ''
+  const label = item ? itemDisplayName(kind, name) : ''
 
   return (
     <DrawerItemActionMenu
@@ -1977,7 +1999,7 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       onClose={actions.closeMenu}
       onPin={() => actions.pin(kind, id, !pinned)}
       onArchive={kind === 'chat' ? () => actions.archive(id, !archived) : undefined}
-      onCopy={() => actions.copyName(label)}
+      onCopy={() => actions.copyName(name)}
       onRename={() => actions.startRename(kind, id, surface)}
       onInstall={() => actions.install(item)}
       onShare={() => actions.share(item)}

@@ -1,6 +1,6 @@
 import { questionAnswerPatch } from './questionSubmission.js'
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { getAuthHeaders, getToken, BASE, chatPath } from '../../api/client.js'
+import { getAuthHeaders, getToken, apiUrl, chatPath } from '../../api/client.js'
 import {
   isChatStreamSystemEvent,
   shouldForwardChatStreamSystemEvent,
@@ -33,8 +33,10 @@ import {
 import {
   readStoredStreamSnapshot,
   writeStoredStreamSnapshot,
+  retireStoredStreamSnapshot,
   clearStoredStreamSnapshot,
 } from './streamSnapshotCache.js'
+import { mintSendCid } from './sendAttemptIdentity.js'
 import { BEFORE_SHELL_RELOAD_EVENT } from '../../lib/shellReloadEvents.js'
 import { agentViewport } from '../../lib/agentViewport.js'
 import { ChatTransportError, chatHttpError } from './sendErrors.js'
@@ -64,6 +66,10 @@ import {
   QUICK_WAKE_HIDDEN_MS,
   BROADCAST_REGISTRATION_WINDOW_MS,
 } from './streamTiming.js'
+
+// Local comparison token, not a server identity. Reuse the send attempt's
+// LAN-compatible mint so a missing secure-context randomUUID cannot crash mount.
+const newStreamTurnOwner = mintSendCid
 
 // Hard cap on the send POST. It normally returns 202 immediately. Keep this
 // above every bounded backend wait: aborting at 20s while a request was still
@@ -221,6 +227,9 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  * @param {(questionKey: string) => void} [callbacks.onQuestionResponseStart]
  *   Fired in the same React commit as the first renderable assistant activity
  *   after an answer. The answer patch itself is not response activity.
+ * @param {boolean} [callbacks.transportActive=true] Whether this ChatView is
+ *   the painted pane runtime. A hidden retained owner keeps state but cannot
+ *   attach a socket.
  *
  * @returns {{
  *   streamItems: Array<
@@ -248,6 +257,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   retry: () => void,
  *   disconnect: (opts?: {clearStreaming?: boolean}) => void,
  *   clearStreamItems: () => void,
+ *   retireStaleStreamFrame: () => void,
  * }}
  *
  * `isStreamingRef` is the synchronous mirror of `isStreaming`. It
@@ -272,7 +282,13 @@ export default function useStreamConnection(chatId, {
   onQuestionResponseStart,
   onContextUsage,
   onOwnerSendAccepted,
+  transportActive = true,
 }) {
+  // ChatView owns pane visibility. A retained, hidden owner keeps its stream
+  // snapshot and reconnect intent, but cannot claim a transport until visible.
+  // ChatView's activation handshake reconciles runtime truth on that return.
+  const transportActiveRef = useRef(transportActive)
+  transportActiveRef.current = transportActive
   // sessionStorage reads and JSON parsing are synchronous. Lazy initialization
   // keeps them off every frame-paced render while a reply is revealing.
   const initialStreamSnapshotRef = useRef(null)
@@ -287,6 +303,10 @@ export default function useStreamConnection(chatId, {
   )
   const latestItemsRef = useRef(streamItems)
   const latestAssistantMessageIdRef = useRef(streamAssistantMessageId)
+  // A local turn owns its frame before the backend has allocated an assistant
+  // id. Keep this identity through first attachment, catch-up, and hiding.
+  const streamTurnOwnerRef = useRef(null)
+  if (streamTurnOwnerRef.current === null) streamTurnOwnerRef.current = newStreamTurnOwner()
   // Snapshot of the last non-empty latestItemsRef value. Written every
   // time items become non-empty; never cleared by a reconnect reset.
   // On retry exhaustion we promote from this ref so the user sees the
@@ -332,6 +352,10 @@ export default function useStreamConnection(chatId, {
 
   const setStreamAssistantMessageId = useCallback((value) => {
     const next = typeof value === 'string' && value ? value : null
+    if (next && latestAssistantMessageIdRef.current
+        && next !== latestAssistantMessageIdRef.current) {
+      streamTurnOwnerRef.current = newStreamTurnOwner()
+    }
     latestAssistantMessageIdRef.current = next
     _setStreamAssistantMessageId(next)
   }, [])
@@ -419,15 +443,56 @@ export default function useStreamConnection(chatId, {
   // would otherwise persist the old stream snapshot under the new chat's key.
   const activeStreamChatIdRef = useRef(chatId)
   chatIdRef.current = chatId
-  const persistLatestStreamSnapshot = useCallback(() => {
-    writeStoredStreamSnapshot(
-      activeStreamChatIdRef.current,
-      {
-        items: latestItemsRef.current,
-        assistantMessageId: latestAssistantMessageIdRef.current,
-      },
-    )
+  const writeLatestStreamSnapshot = useCallback(() => {
+    writeStoredStreamSnapshot(activeStreamChatIdRef.current, {
+      items: latestItemsRef.current,
+      assistantMessageId: latestAssistantMessageIdRef.current,
+      turnOwner: streamTurnOwnerRef.current,
+    })
   }, [])
+  // Only the painted runtime owner writes the shared per-chat cache. Shell can
+  // retain a hidden twin of the same chat in the other workspace world; its
+  // frozen frame would overwrite the live owner's newer one, or bring back a
+  // turn the live owner's terminal boundary already cleared.
+  //
+  // Ownership alone is not enough: a twin that becomes painted still shows the
+  // frame it parked with, which may predate a boundary the previous owner
+  // already cleared. Its frame becomes authoritative again only once its own
+  // catch-up, terminal reconcile or stream retirement replaces it.
+  //
+  // Deletion follows the same authority: a hidden twin may retire its own
+  // stale frame locally, but deleting the shared cache would discard the
+  // painted owner's newer one. Every cache mutation goes through these two.
+  const frameAuthoritativeRef = useRef(transportActive)
+  const persistLatestStreamSnapshot = useCallback(() => {
+    if (transportActiveRef.current && frameAuthoritativeRef.current) {
+      writeLatestStreamSnapshot()
+    }
+  }, [writeLatestStreamSnapshot])
+  const clearSharedStreamSnapshot = useCallback(() => {
+    if (transportActiveRef.current) clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+  }, [])
+  // Stop can confirm after this pane has been hidden. Its local promotion still
+  // retires the frame, but the normal painted-owner clear cannot touch storage.
+  // Compare the click-time turn owner before evicting: first attachment can
+  // assign the assistant id later, and a twin can hand off a newer frame.
+  const retireStoppedStreamSnapshot = useCallback((stoppedTurnOwner) => {
+    // Neither a late server id nor equal content proves ownership. A painted
+    // twin or a replacement turn always has its own owner token.
+    retireStoredStreamSnapshot(activeStreamChatIdRef.current, stoppedTurnOwner)
+  }, [])
+  // Being hidden is this owner's last frame as the live owner, so hand it to
+  // the cache now. A passive effect runs after ChatView's activation cleanup
+  // has disconnected and flushed the final reveal into latestItemsRef.
+  const wasTransportActiveRef = useRef(transportActive)
+  useEffect(() => {
+    const wasActive = wasTransportActiveRef.current
+    wasTransportActiveRef.current = transportActive
+    if (wasActive && !transportActive) {
+      if (frameAuthoritativeRef.current) writeLatestStreamSnapshot()
+      frameAuthoritativeRef.current = false
+    }
+  }, [transportActive, writeLatestStreamSnapshot])
 
   // Tracks setTimeout handles for reconnect attempts so unmount can
   // cancel them. Without this, a timer scheduled by the SSE loop can
@@ -715,7 +780,10 @@ export default function useStreamConnection(chatId, {
 
   useEffect(() => {
     activeStreamChatIdRef.current = chatId
+    streamTurnOwnerRef.current = newStreamTurnOwner()
     const stored = readStoredStreamSnapshot(chatId)
+    // A frame read straight from the cache is only as current as the cache.
+    frameAuthoritativeRef.current = transportActiveRef.current
     latestItemsRef.current = stored.items
     lastGoodItemsRef.current = stored.items
     latestAssistantMessageIdRef.current = stored.assistantMessageId
@@ -793,6 +861,7 @@ export default function useStreamConnection(chatId, {
   const answerReceiptsByQuestionKeyRef = useRef(new Map())
 
   const connectToStream = useCallback(async (resetState = false) => {
+    if (!transportActiveRef.current) return
     if (abortRef.current && !connectionStaleRef.current
         && activeStreamChatIdRef.current === chatIdRef.current) return
     activeStreamChatIdRef.current = chatIdRef.current
@@ -843,7 +912,7 @@ export default function useStreamConnection(chatId, {
 
     try {
       const res = await fetch(
-        `${BASE}/api${chatPath(chatIdRef.current)}/stream`,
+        apiUrl(`/api${chatPath(chatIdRef.current)}/stream`),
         {
           headers: {
             ...getAuthHeaders(),
@@ -900,9 +969,10 @@ export default function useStreamConnection(chatId, {
             onReconciled: (runtime) => {
               if (!isCurrent()) return
               reconciled = true
+              frameAuthoritativeRef.current = true
               abortRef.current = null
               wantsReconnectRef.current = runtime.running && !runtime.pendingQuestionId
-              clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+              clearSharedStreamSnapshot()
               lastGoodItemsRef.current = []
               setStreamItems([])
               setStreamAssistantMessageId(null)
@@ -986,10 +1056,11 @@ export default function useStreamConnection(chatId, {
           // represented by a persisted partial above the inserted user row.
           latestItemsRef.current = []
           lastGoodItemsRef.current = []
-          clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+          clearSharedStreamSnapshot()
           _setStreamItems([])
         }
         setStreamAssistantMessageId(catchUpAssistantMessageId)
+        frameAuthoritativeRef.current = true
         catchUpItems = []
         isCatchUp = false
         catchUpStartedRef.current = false
@@ -1383,6 +1454,7 @@ export default function useStreamConnection(chatId, {
             // restored chronological order after a platform restart.
             applyStreamItems(prev => upsertTerminalErrorItem(prev, event))
           } else if (event.type === 'queued_turn_starting') {
+            streamTurnOwnerRef.current = newStreamTurnOwner()
             queuedContinuationRef.current = true
             queuedContinuationTsRef.current = event.ts ?? null
             queuedContinuationMessageRef.current = event.message || null
@@ -1450,6 +1522,7 @@ export default function useStreamConnection(chatId, {
               // event log replays the cut once per connection, not on a timer.
               onNeedsRefreshRef.current?.({ force: true })
             } else {
+              streamTurnOwnerRef.current = newStreamTurnOwner()
               onSteeredIntoTurnRef.current?.({
                 ts: event.ts ?? null,
                 content: event.content || '',
@@ -1613,6 +1686,7 @@ export default function useStreamConnection(chatId, {
   }, [
     armQuestionResponse,
     clearQuestionResponseTracking,
+    clearSharedStreamSnapshot,
     commitRenderableStreamItems,
     disconnect,
     finishTextReveal,
@@ -1632,6 +1706,7 @@ export default function useStreamConnection(chatId, {
   // than another browser online listener or a local polling loop.
   const recoveryReconnectRef = useRef(() => {})
   recoveryReconnectRef.current = () => {
+    if (!transportActiveRef.current) return
     retryCount.current = 0
     if (!wantsReconnectRef.current) return
     setConnectionError(null)
@@ -1669,9 +1744,10 @@ export default function useStreamConnection(chatId, {
 
   // An accepted answer started a new turn: its stream starts from nothing.
   const resetForStartedTurn = useCallback(() => {
+    streamTurnOwnerRef.current = newStreamTurnOwner()
     wantsReconnectRef.current = true
     justSentAtRef.current = Date.now()
-    clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+    clearSharedStreamSnapshot()
     lastGoodItemsRef.current = []
     setStreamItems([])
     setStreamAssistantMessageId(null)
@@ -1680,7 +1756,7 @@ export default function useStreamConnection(chatId, {
     forceNewTextBlockRef.current = false
     setIsStreaming(true)
     setConnectionError(null)
-  }, [setStreamAssistantMessageId, setStreamItems])
+  }, [clearSharedStreamSnapshot, setStreamAssistantMessageId, setStreamItems])
 
   // Owner answers sent through their own endpoint (OwnerRequestsPanel) that
   // started a turn attach to it as a recovered card answer's send does.
@@ -1697,6 +1773,7 @@ export default function useStreamConnection(chatId, {
       hidden = false,
       queueOnly = false,
       deferDelivery = false,
+      stagedFiles,
       forceSteer = false,
       directSteer = false,
       cid = undefined,
@@ -1797,7 +1874,7 @@ export default function useStreamConnection(chatId, {
       // the backend returns its idempotent duplicate result instead of starting
       // another turn. Steers target one live turn and are never replayable.
       outboxCid = (cid && !forceSteer && !directSteer) ? cid : null
-      const deferToOutbox = deferDelivery || !getDeliveryReadySnapshot()
+      const deferToOutbox = deferDelivery || stagedFiles?.length > 0 || !getDeliveryReadySnapshot()
       // This send will POST its own intent, so own the cid BEFORE it becomes
       // visible in the outbox. Otherwise the shell drain can list it between
       // enqueue and our claim and dispatch the same cid alongside us. A
@@ -1809,6 +1886,7 @@ export default function useStreamConnection(chatId, {
           cid: outboxCid,
           type: answers ? 'answer' : 'message',
           body,
+          files: stagedFiles,
           principalKey: outboxPrincipalKey(getToken()),
           locallyQueued: deferToOutbox,
         })
@@ -1827,10 +1905,11 @@ export default function useStreamConnection(chatId, {
         throw new Error('Möbius is unavailable and this device could not save the message. Your draft is unchanged.')
       }
       if (!queueOnly && !isAnswerSubmission && !startsOnAcceptance && !forceSteer && !directSteer) {
+        streamTurnOwnerRef.current = newStreamTurnOwner()
         wantsReconnectRef.current = true
         clearQuestionResponseTracking()
         justSentAtRef.current = Date.now()
-        clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+        clearSharedStreamSnapshot()
         lastGoodItemsRef.current = []
         setStreamItems([])
         setStreamAssistantMessageId(null)
@@ -1872,7 +1951,7 @@ export default function useStreamConnection(chatId, {
         const sendTimer = setTimeout(() => sendCtrl.abort(), SEND_POST_TIMEOUT_MS)
         try {
           return await fetch(
-            `${BASE}/api/chats/${encodeURIComponent(String(requestOwner.chatId))}/messages`,
+            apiUrl(`/api/chats/${encodeURIComponent(String(requestOwner.chatId))}/messages`),
             {
               method: 'POST',
               headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -1998,9 +2077,10 @@ export default function useStreamConnection(chatId, {
         || data.status === 'queued'
         || (directSteer && data.status === 'started')
       ) {
+        streamTurnOwnerRef.current = newStreamTurnOwner()
         wantsReconnectRef.current = true
         justSentAtRef.current = Date.now()
-        clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+        clearSharedStreamSnapshot()
         lastGoodItemsRef.current = []
         setStreamItems([])
         setStreamAssistantMessageId(null)
@@ -2067,6 +2147,7 @@ export default function useStreamConnection(chatId, {
     return responseData || { status: 'started' }
   }, [
     clearQuestionResponseTracking,
+    clearSharedStreamSnapshot,
     disconnect,
     onOwnerSendAccepted,
     resetForStartedTurn,
@@ -2168,7 +2249,27 @@ export default function useStreamConnection(chatId, {
   // setStreamItems([]) — the user sees a duplicate of the assistant
   // message that flashes and disappears.
   function clearStreamItems() {
-    clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+    clearSharedStreamSnapshot()
+    frameAuthoritativeRef.current = transportActiveRef.current
+    resetStreamFrame()
+  }
+
+  // Retire a frame ChatView proved stale from this owner's frame alone (a
+  // restored prefix lacking the durable question). That proof speaks for the
+  // shared cache only while this frame is the one the cache mirrors. A newly
+  // painted twin still shows the frame it parked with, older than the frame
+  // its predecessor just handed off, so it retires locally: no eviction, and
+  // no write authority until its own catch-up.
+  function retireStaleStreamFrame() {
+    if (frameAuthoritativeRef.current) {
+      clearStreamItems()
+      return
+    }
+    resetStreamFrame()
+  }
+
+  function resetStreamFrame() {
+    streamTurnOwnerRef.current = newStreamTurnOwner()
     // Semantic boundary: ChatView just copied the stream into `messages`
     // or retired the turn. Do not keep the last-good fallback alive, or a
     // later reconnect can restore already-promoted assistant text below a
@@ -2224,6 +2325,7 @@ export default function useStreamConnection(chatId, {
     latestItemsRef,
     streamAssistantMessageId,
     latestAssistantMessageIdRef,
+    streamTurnOwnerRef,
     isStreaming,
     isStreamingRef,
     connectionError,
@@ -2233,6 +2335,8 @@ export default function useStreamConnection(chatId, {
     retry,
     disconnect,
     clearStreamItems,
+    retireStoppedStreamSnapshot,
+    retireStaleStreamFrame,
     patchQuestionAnswers,
     attachStartedTurn,
     lastReadAtRef,

@@ -71,8 +71,26 @@ def test_one_snapshot_updates_runtime_picker_without_replacing_removed_id(discov
   assert runtime['context_window'] == 200000
   assert runtime['input_modalities'] == ['text', 'image']
   assert runtime['default_reasoning_level'] == 'low'
+  assert providers._fallback_models('mobius')[0]['default_effort'] == 'low'
   assert runtime['supports_search_tool'] is True
   assert providers._fallback_models('mobius')[0]['context_window'] == 180000
+
+
+@pytest.mark.parametrize('levels', [
+  ['low', 'high', 'max'], ['none', 'low', 'high', 'max'],
+])
+def test_declared_efforts_reach_picker_and_runtime_without_aliasing(discovery, tmp_path, levels):
+  from app.schemas import ModelEntry
+  provider, state = discovery
+  state['catalogue']['data'][0].update(effort_levels=levels, default_effort='low')
+  provider._refresh_catalogue(str(tmp_path))
+  entry = providers._fallback_models('mobius')[0]
+  assert ModelEntry.model_validate(entry).model_dump()['default_effort'] == 'low'
+  assert entry['effort_levels'] == levels
+  provider.build_env({}, str(tmp_path))
+  runtime = json.loads((tmp_path / 'cli-auth/mobius/catalog.json').read_text())['models'][0]
+  assert [row['effort'] for row in runtime['supported_reasoning_levels']] == levels
+  assert runtime['default_reasoning_level'] == 'low'
 
 
 def test_removed_model_does_not_inherit_service_default_or_rewrite_saved_choice(discovery, tmp_path):
@@ -363,6 +381,9 @@ async def test_helper_host_owns_catalogue_after_originating_turn_ends(tmp_path):
   owned = Path(json.loads(host._config.config_overrides[0].split('=', 1)[1]))
   source.unlink()
   assert owned.read_text() == '{"models": []}'
+  # On the data volume the storage guard watches, not the system disk's /tmp.
+  from app.config import get_settings
+  assert owned.parent.parent == Path(get_settings().data_dir) / 'run' / 'helper-hosts' / 'tmp'
   assert host._config.launch_args_override[-1] == host._config.config_overrides[0]
   assert config.config_overrides == [option]
   await host.close()

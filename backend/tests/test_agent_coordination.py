@@ -252,6 +252,77 @@ def test_global_roster_unifies_top_level_and_arbitrarily_nested_peers(
   ).status_code == 422
 
 
+def test_roster_lists_the_idle_parent_of_a_running_helper(client, auth, db):
+  """A lead between turns is still addressable, so its running helpers never
+  stand in for it in another chat's roster."""
+  chats, runs = _network_fixture(db)
+  runs["outsider"].status = "completed"
+  registry.discard_starting(chats["outsider"].id)
+  db.commit()
+
+  snapshot = client.get(
+    "/api/agent-coordination/room",
+    headers=_delegated_auth(db, chats["scout"].id, "scout-run"),
+  ).json()
+  by_id = {row["id"]: row for row in snapshot["peers"]}
+
+  outsider = by_id[chats["outsider"].id]
+  assert (outsider["status"], outsider["online"]) == ("idle", False)
+  assert by_id[chats["outside_helper"].id]["parent_chat_id"] == chats["outsider"].id
+  # Running chats still come first.
+  online = [row["online"] for row in snapshot["peers"]]
+  assert online == sorted(online, reverse=True)
+
+
+def test_roster_lists_a_finished_helpers_parent_and_a_note_to_it_names_that_parent(
+  client, auth, db,
+):
+  chats, runs = _network_fixture(db)
+  helper = chats["outside_helper"]
+  runs["outside_helper"].status = "completed"
+  registry.discard_starting(helper.id)
+  db.commit()
+  scout_auth = _delegated_auth(db, chats["scout"].id, "scout-run")
+
+  peers = client.get("/api/agent-coordination/room", headers=scout_auth).json()["peers"]
+  ids = {row["id"] for row in peers}
+  # Another chat's finished helper would only crowd the roster; its parent,
+  # the one chat that can resume it, is listed instead.
+  assert helper.id not in ids
+  assert chats["outsider"].id in ids
+
+  response = client.post(
+    "/api/agent-coordination/messages", headers=scout_auth,
+    json={"recipients": [helper.id], "body": "Did the build pass?"},
+  )
+  assert response.status_code == 200, response.text
+  body = response.json()
+  assert (body["queued"], body["unreachable"]) == ([], [helper.id])
+  reason = body["unreachable_reasons"][helper.id]
+  assert reason.startswith("finished helper")
+  assert chats["outsider"].id in reason
+  assert "message_agent(helper='outside-builder')" in reason
+
+
+def test_roster_omits_idle_chats_that_last_ran_beyond_the_recent_window(
+  client, auth, db,
+):
+  chats, runs = _network_fixture(db)
+  for key in ("outsider", "outside_helper"):
+    runs[key].status = "completed"
+    runs[key].started_at = runs[key].started_at - timedelta(days=3)
+    registry.discard_starting(chats[key].id)
+  db.commit()
+
+  peers = client.get(
+    "/api/agent-coordination/room",
+    headers=_delegated_auth(db, chats["scout"].id, "scout-run"),
+  ).json()["peers"]
+
+  ids = {row["id"] for row in peers}
+  assert ids.isdisjoint({chats["outsider"].id, chats["outside_helper"].id})
+
+
 def test_agent_network_exposes_no_model_facing_inbox_read(client):
   assert client.get("/api/agent-coordination/messages").status_code == 404
 
@@ -944,6 +1015,263 @@ def test_transfer_after_crash_recovers_every_former_owner_notice(
   first = next(row for row in notices if row.to_chat_id == chats["root"].id)
   assert first.from_chat_id == chats["outsider"].id
   assert "original executor" in _note_body(db, first)
+
+
+def _count_updates():
+  """Count UPDATE statements the app's engine sends while the context is open."""
+  from contextlib import contextmanager
+  from sqlalchemy import event
+  from app.database import engine
+
+  @contextmanager
+  def counting():
+    updates = []
+
+    def record(_conn, _cursor, statement, *_args):
+      if statement.lstrip().upper().startswith("UPDATE"):
+        updates.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+      yield updates
+    finally:
+      event.remove(engine, "before_cursor_execute", record)
+
+  return counting()
+
+
+def test_an_idle_revocation_sweep_writes_nothing(client, auth, db):
+  _network_fixture(db)
+  assert db.query(models.AgentWorkClaimRevocation).count() == 0
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert updates == []
+
+
+def test_the_revocation_sweep_still_retires_a_notice_whose_recipient_was_deleted(
+  client, auth, db, monkeypatch,
+):
+  """Skipping idle writes keeps the sweep level-triggered: a pending notice is
+  retired on the next pass, and nothing is delivered to a deleted chat."""
+  from app.agent_work_claims import claim_work
+
+  chats, _ = _network_fixture(db)
+  owner = db.query(models.Owner).one()
+  key = "platform:test:deleted-recipient"
+  claim_work(db, owner_id=owner.id, chat_id=chats["root"].id,
+             run_id="root-run", work_key=key, summary="Do the shared action")
+  claim_work(db, owner_id=owner.id, chat_id=chats["outsider"].id,
+             run_id="outside-run", work_key=key, summary="Continue the action",
+             takeover_reason="The original executor handed over the action.",
+             expected_owner_chat_id=chats["root"].id)
+  chats["root"].deleted_at = chats["root"].created_at
+  db.commit()
+  delivered = []
+
+  async def deliver(**kwargs):
+    delivered.append(kwargs["recipients"])
+    return PeerDeliveryResult(steered=kwargs["recipients"], woken=[], queued=[])
+
+  monkeypatch.setattr("app.agent_coordination.deliver_peer_recipients", deliver)
+  asyncio.run(agent_coordination.recover_work_claim_revocations())
+  db.expire_all()
+  (notice,) = db.query(models.AgentWorkClaimRevocation).all()
+  assert notice.outcome == "recipient_deleted" and notice.closed_at is not None
+  assert delivered == []
+  # Once nothing is owed, the next pass is a read.
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert updates == []
+
+
+def _transfer(db, chats, key, *, to, previous, run_id):
+  from app.agent_work_claims import claim_work
+
+  owner = db.query(models.Owner).one()
+  return claim_work(db, owner_id=owner.id, chat_id=chats[to].id, run_id=run_id,
+                    work_key=key, summary="Continue the action",
+                    takeover_reason="The previous executor handed over the action.",
+                    expected_owner_chat_id=chats[previous].id)
+
+
+def _claim_then_transfer(db, chats, key):
+  from app.agent_work_claims import claim_work
+
+  owner = db.query(models.Owner).one()
+  claim_work(db, owner_id=owner.id, chat_id=chats["root"].id,
+             run_id="root-run", work_key=key, summary="Do the shared action")
+  _transfer(db, chats, key, to="outsider", previous="root", run_id="outside-run")
+
+
+def test_a_still_owed_notice_is_retried_without_any_update_on_the_next_sweep(
+  client, auth, db, monkeypatch,
+):
+  """An owed notice whose delivery is refused stays owed; retrying it neither
+  rewrites it nor takes the write lock for a retirement that matches nothing."""
+  chats, _ = _network_fixture(db)
+  _claim_then_transfer(db, chats, "platform:test:refused-delivery")
+  attempts = []
+
+  async def refuse(**kwargs):
+    attempts.append(kwargs["recipients"])
+    return PeerDeliveryResult(steered=[], woken=[], queued=[])
+
+  monkeypatch.setattr("app.agent_coordination.deliver_peer_recipients", refuse)
+  asyncio.run(agent_coordination.recover_work_claim_revocations())
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert updates == []
+  assert attempts == [[chats["root"].id], [chats["root"].id]]
+  db.expire_all()
+  (notice,) = db.query(models.AgentWorkClaimRevocation).all()
+  assert notice.outcome is None and notice.closed_at is None
+  # The retry reuses the one persisted note rather than sending another.
+  assert db.query(models.AgentCoordinationMessage).filter(
+    models.AgentCoordinationMessage.to_chat_id == chats["root"].id,
+  ).count() == 1
+
+
+def test_delivering_one_claims_notice_still_retires_it_once_its_recipient_is_deleted(
+  client, auth, db, monkeypatch,
+):
+  """The claim-filtered retirement (the transfer route's path) still finds a
+  deleted recipient before it would deliver."""
+  chats, _ = _network_fixture(db)
+  _claim_then_transfer(db, chats, "platform:test:deleted-before-route")
+  chats["root"].deleted_at = chats["root"].created_at
+  db.commit()
+  delivered = []
+
+  async def deliver(**kwargs):
+    delivered.append(kwargs["recipients"])
+    return PeerDeliveryResult(steered=kwargs["recipients"], woken=[], queued=[])
+
+  monkeypatch.setattr("app.agent_coordination.deliver_peer_recipients", deliver)
+  (notice,) = db.query(models.AgentWorkClaimRevocation).all()
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.deliver_work_claim_revocation(db, notice))
+  assert any("agent_work_claim_revocations" in sql for sql in updates)
+  db.expire_all()
+  (notice,) = db.query(models.AgentWorkClaimRevocation).all()
+  assert notice.outcome == "recipient_deleted" and delivered == []
+
+
+def test_a_transfer_chain_supersedes_the_reclaimers_notice_and_delivers_the_other(
+  client, auth, db, monkeypatch,
+):
+  """root -> outsider -> root: root's own stop notice is superseded (it owns the
+  claim again), while outsider's newer notice is still delivered exactly."""
+  chats, _ = _network_fixture(db)
+  key = "platform:test:transfer-chain"
+  _claim_then_transfer(db, chats, key)
+  _transfer(db, chats, key, to="root", previous="outsider", run_id="root-run")
+  db.expire_all()
+  notices = {row.revision: row for row in db.query(models.AgentWorkClaimRevocation).all()}
+  assert set(notices) == {2, 3}
+  assert notices[2].recipient_chat_id == chats["root"].id
+  assert notices[2].outcome == "superseded"
+  assert notices[3].recipient_chat_id == chats["outsider"].id
+  assert notices[3].outcome is None
+  delivered = []
+
+  async def deliver(**kwargs):
+    delivered.append(kwargs["recipients"])
+    return PeerDeliveryResult(steered=kwargs["recipients"], woken=[], queued=[])
+
+  monkeypatch.setattr("app.agent_coordination.deliver_peer_recipients", deliver)
+  # An older path left root's superseded notice unresolved: the guarded
+  # retirement must still see it and write, not skip it as a no-op.
+  db.query(models.AgentWorkClaimRevocation).filter_by(revision=2).update(
+    {"outcome": None, "closed_at": None}, synchronize_session=False)
+  db.commit()
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert any("agent_work_claim_revocations" in sql for sql in updates)
+  db.expire_all()
+  notices = {row.revision: row for row in db.query(models.AgentWorkClaimRevocation).all()}
+  assert notices[2].outcome == "superseded"
+  assert notices[3].outcome == "delivered"
+  assert delivered == [[chats["outsider"].id]]
+  # Nothing is owed any more, so the next pass is a read.
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert updates == []
+
+
+def _stalled_settlement(monkeypatch, *, write):
+  """Replace the settlement's staged repair with one that blocks in its worker
+  until released, then (optionally) writes a row the commit must keep."""
+  import threading
+  from app import agent_work_claims
+
+  started, release = threading.Event(), threading.Event()
+  outcome = {}
+
+  def stalled(db, chat_id):
+    started.set()
+    outcome["released"] = release.wait(10)
+    if write:
+      db.add(create_chat(id="settled-in-worker", title="Committed by the worker"))
+      return ["settled"]
+    return []
+
+  monkeypatch.setattr(agent_work_claims, "stage_settle_claims_with_owner", stalled)
+  return started, release, outcome
+
+
+def test_the_event_loop_keeps_running_while_settlement_waits_on_the_database(
+  client, auth, db, monkeypatch,
+):
+  started, release, outcome = _stalled_settlement(monkeypatch, write=False)
+  nudges = []
+
+  async def nudge():
+    nudges.append(True)
+
+  monkeypatch.setattr("app.goal_dependencies.deliver_pending_dependencies", nudge)
+
+  async def scenario():
+    task = asyncio.create_task(agent_coordination.settle_claims_with_owner("any-chat"))
+    assert await asyncio.to_thread(started.wait, 10)
+    # The worker is blocked inside its unit of work; the loop still runs.
+    await asyncio.sleep(0)
+    assert not task.done() and nudges == []
+    release.set()
+    await task
+
+  asyncio.run(scenario())
+  assert outcome["released"] is True
+  assert nudges == [True]
+
+
+def test_cancelling_settlement_waits_for_its_commit_instead_of_abandoning_it(
+  client, auth, db, monkeypatch,
+):
+  started, release, outcome = _stalled_settlement(monkeypatch, write=True)
+  nudges = []
+
+  async def nudge():
+    nudges.append(True)
+
+  monkeypatch.setattr("app.goal_dependencies.deliver_pending_dependencies", nudge)
+
+  async def scenario():
+    task = asyncio.create_task(agent_coordination.settle_claims_with_owner("any-chat"))
+    assert await asyncio.to_thread(started.wait, 10)
+    task.cancel()
+    await asyncio.sleep(0)
+    # The cancel is held until the worker's unit of work ends.
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+      await task
+
+  asyncio.run(scenario())
+  assert outcome["released"] is True
+  db.expire_all()
+  assert db.get(models.Chat, "settled-in-worker") is not None
+  # A cancelled caller sends no nudge; the durable repair is already committed.
+  assert nudges == []
 
 
 def test_work_claim_transfer_acknowledges_only_after_delivery(
@@ -2696,3 +3024,61 @@ def test_a_retry_delivers_an_interrupt_only_while_it_is_undelivered(client, auth
   assert len(started) == 1
   assert db.query(models.AgentCoordinationMessage).filter(
     models.AgentCoordinationMessage.send_id == "lost").count() == 1
+
+
+def test_finish_route_persists_authored_work_report_without_rewriting_evidence(client, auth, db, monkeypatch):
+  from app import goal_dependencies
+  _claim_owner_and_follower(db)
+  async def no_delivery():
+    return None
+  monkeypatch.setattr(goal_dependencies, "deliver_pending_dependencies", no_delivery)
+  report = {"purpose": "Compare options", "result": "Three options compared.", "next_step": "Choose a route."}
+  response = client.post("/api/agent-coordination/work-claims/finish",
+    headers=_top_level_auth(db, "claim-owner", "claim-owner-run"),
+    json={"work_key": CLAIM_KEY, "outcome": "Detailed comparison evidence", "work_report": report})
+  assert response.status_code == 200, response.text
+  assert response.json()["work_report"] == report
+  claim, _ = _claim_and_notices(db)
+  assert claim.work_report == report
+  assert claim.outcome == "Detailed comparison evidence"
+  assert db.query(models.GoalDependency).one().outcome_json["work_report"] == report
+
+
+def test_send_refusing_a_helper_reference_names_its_peer_chat_id(
+  client, auth, db,
+):
+  # Agents pass their own helper's helper_id or name to send_agent_message;
+  # the refusal points at the chat id that addresses that helper.
+  chats, _ = _network_fixture(db)
+  root_auth = _top_level_auth(db, chats["root"].id, "root-run")
+
+  for reference in ("scout-delegation", "scout"):
+    refused = client.post(
+      "/api/agent-coordination/messages", headers=root_auth,
+      json={"recipients": [reference], "kind": "note", "body": "Steer."},
+    )
+    assert refused.status_code == 422, refused.text
+    detail = refused.json()["detail"]
+    assert detail.startswith("A recipient is not an addressable Möbius peer.")
+    assert f"{reference} -> {chats['scout'].id}" in detail
+
+  unknown = client.post(
+    "/api/agent-coordination/messages", headers=root_auth,
+    json={"recipients": ["no-such-peer"], "kind": "note", "body": "Steer."},
+  )
+  assert unknown.json()["detail"] == "A recipient is not an addressable Möbius peer."
+
+
+def test_another_parents_helper_reference_gets_no_peer_chat_id_hint(
+  client, auth, db,
+):
+  chats, _ = _network_fixture(db)
+  root_auth = _top_level_auth(db, chats["root"].id, "root-run")
+
+  refused = client.post(
+    "/api/agent-coordination/messages", headers=root_auth,
+    json={"recipients": ["outside-helper-delegation"], "kind": "note",
+          "body": "Steer."},
+  )
+  assert refused.status_code == 422
+  assert chats["outside_helper"].id not in refused.json()["detail"]

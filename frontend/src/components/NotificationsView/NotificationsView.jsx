@@ -226,7 +226,8 @@ export default function NotificationsView({
                 </span>
                 <span className="notifications__row-main">
                   <span className="notifications__row-title">
-                    New shell ready.
+                    New shell ready.{' '}
+                    <span className="notifications__update-badge">Update</span>
                   </span>
                   <span className="notifications__row-body">
                     Reload to use the latest interface changes.

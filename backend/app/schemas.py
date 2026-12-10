@@ -510,6 +510,21 @@ class AppInstall(BaseModel):
     max_length=64,
     pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
   )
+  # The owner's explicit choice to adopt a release whose publisher restarted
+  # the app's history (install's ``upstream_history_restarted`` refusal).
+  # Honoured only for this exact reviewed update; local edits are then
+  # replayed with the previously installed upstream as the merge base.
+  accept_history_restart: bool = False
+
+  @model_validator(mode="after")
+  def history_restart_needs_reviewed_commit(self):
+    if self.accept_history_restart and (
+      self.update_app_id is None or self.reviewed_upstream_commit is None
+    ):
+      raise ValueError(
+        "accept_history_restart needs update_app_id and reviewed_upstream_commit.",
+      )
+    return self
 
 
 class AppPreviewOut(BaseModel):
@@ -633,6 +648,13 @@ class AppScheduleOut(BaseModel):
   server_timezone: str = "UTC"
 
 
+class HistoryRestartOut(BaseModel):
+  """A publisher's restart of an app's history, as an update shows it."""
+
+  declared: bool
+  reason: str | None = None
+
+
 class UpdateCandidatePreviewOut(BaseModel):
   """One candidate owns both executable-source and capability review."""
 
@@ -652,6 +674,10 @@ class UpdateCandidatePreviewOut(BaseModel):
   pending_update_state: Literal[
     "none", "needs_resolution", "replay_pending", "unknown",
   ] = "none"
+  # Set when the candidate does not continue the recorded upstream history:
+  # Apply then refuses with ``upstream_history_restarted`` unless the owner
+  # accepts the restart (``AppInstall.accept_history_restart``).
+  history_restart: HistoryRestartOut | None = None
 
 
 class UpdateCandidateRejection(BaseModel):
@@ -704,9 +730,16 @@ class UpdateCheckOut(BaseModel):
   candidate_source_digest: str | None = Field(
     default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$",
   )
+  # Informational only; the candidate still requires review. Null means
+  # the previous contract or final candidate could not be compared.
+  access_change: Literal["widens", "changed", "unchanged"] | None = None
   # Set, with `update_available` null, when the fetched candidate is one that
   # install would refuse for this app; null for every other unknown.
   candidate_rejected: UpdateCandidateRejection | None = None
+  # "removed", with `update_available` null, when the app came from someone's
+  # private share (`private_shares`) and GitHub now refuses its source to the
+  # owner: the sharer removed them or stopped sharing. Null otherwise.
+  source_access: Literal["removed"] | None = None
   checked_at: datetime
 
 
@@ -906,11 +939,26 @@ class OwnerRequestAnswers(BaseModel):
   answers: list[OwnerRequestAnswer] = Field(min_length=1, max_length=20)
   attachments: list[dict] | None = None
   cid: str | None = Field(default=None, max_length=128)
+  answer_site_run_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class RestartRequestPress(BaseModel):
   model_config = ConfigDict(extra="forbid")
   revision: int
+
+
+class OwnerRequestShown(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  request_id: str = Field(min_length=1, max_length=64)
+  revision: int
+
+
+class OwnerRequestsMute(BaseModel):
+  """Mute (or unmute) the open requests the owner was shown, at those revisions."""
+
+  model_config = ConfigDict(extra="forbid")
+  muted: bool
+  requests: list[OwnerRequestShown] = Field(min_length=1, max_length=20)
 
 
 class SendMessage(BaseModel):
@@ -1012,10 +1060,10 @@ class SendMessage(BaseModel):
 
 
 class PendingMessageUpdate(BaseModel):
-  # New text for one already-queued message. Only the content is client-
-  # supplied; the row's stable `cid`, ordering `ts`, attachments, and queue
-  # position are preserved server-side and never taken from the request.
+  # Additions name uploads in this chat; metadata and existing attachments
+  # are taken from the server. Identity and ordering belong to the queue.
   content: str
+  add_attachments: list[str] = Field(default_factory=list)
 
 
 class PushKeys(BaseModel):
@@ -1238,6 +1286,8 @@ class ModelEntry(BaseModel):
   # without teaching every picker about that model id. An empty list means the
   # model takes no effort setting.
   effort_levels: list[str] | None = None
+  # Live model default, used when a picker changes to a different effort scale.
+  default_effort: str | None = None
   # Effective pre-compaction capacity for this exact model. The composer uses
   # it before a chat has a run, so a new chat can show `0 / N` immediately
   # rather than waiting for the first provider event to establish the limit.

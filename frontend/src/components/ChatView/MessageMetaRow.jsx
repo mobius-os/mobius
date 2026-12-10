@@ -4,17 +4,25 @@
    on tap; a reply footer reads how long ago the answer settled (or, until
    that is known, began), aligned with the reply's prose, and appears when the
    reply is tapped, keyboard-focused, or hovered with a fine pointer.
-   `copy(button)` returns the clipboard payload (see MessageCopyButton);
-   `branch()` opens a new chat continuing through this reply. */
+   `copy(button)` returns the clipboard payload (see MessageCopyButton), or
+   `copyText` copies that plain text, and `copyPending` shows Copy disabled
+   until the full text is loaded; `branch()` opens a new chat continuing
+   through this reply.
+   The row is memoised: the transcript re-renders on every streamed frame, and
+   an owner row's props (time, text, visibility) do not change with it, so a
+   caller passes `copyText` rather than a fresh reader each render. */
+import { memo, useMemo } from 'react'
 import MessageBranchButton from './MessageBranchButton.jsx'
 import MessageCopyButton from './MessageCopyButton.jsx'
 import { formatDateTime, formatRecentDateTime } from '../../lib/dateTimeFormat.js'
 import { useMinuteNow } from './countdownClock.js'
 
-export default function MessageMetaRow({
+function MessageMetaRow({
   timestamp,
   timeIsStart = false,
-  copy,
+  copy: readCopy,
+  copyText,
+  copyPending = false,
   branch,
   side = 'end',
   visible,
@@ -23,6 +31,8 @@ export default function MessageMetaRow({
   const footer = side === 'start'
   // One shared minute clock serves every footer showing a relative time.
   const now = useMinuteNow(footer && !!timestamp)
+  const readText = useMemo(() => (copyText ? () => ({ plainText: copyText }) : null), [copyText])
+  const copy = readCopy || readText
   // A reply's start row is a line of its own, so it renders even with nothing
   // to show yet (a streaming reply); the overlay row beside a bubble does not.
   if (!footer && !timestamp && !copy) return null
@@ -42,9 +52,11 @@ export default function MessageMetaRow({
       className={`chat__msg-meta chat__msg-meta--${side}${visible ? ' chat__msg-meta--visible' : ''}`}
     >
       {time}
-      {copy && <MessageCopyButton read={copy} />}
+      {(copy || copyPending) && <MessageCopyButton read={copy} pending={copyPending} />}
       {branch && <MessageBranchButton branch={branch} />}
       {children}
     </div>
   )
 }
+
+export default memo(MessageMetaRow)

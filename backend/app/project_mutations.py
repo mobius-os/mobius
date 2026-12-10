@@ -2,9 +2,9 @@
 
 Every writer describes what it wants as ``Change`` entries, each naming the
 version it started from (``base_revision``), and hands them over with who it
-is: the browser editor's save, delete and move, or a live copy forwarding
-its edits (``routes.live_copy_source``). Each file is decided on its own,
-under the project's source lock, by one rule:
+is: the browser editor's save, delete and move, or a multi-file changeset
+(``routes.projects``). Each file is decided on its own, under the project's
+source lock, by one rule:
 
 - the file still holds the base: the change applies;
 - it already holds the change: nothing to do (``unchanged``), which is what
@@ -274,12 +274,14 @@ def _now_at(project_id: str, root: Path, change: Change) -> str:
 
 async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
-  txn_id: str | None = None,
+  txn_id: str | None = None, check_author: bool = True,
 ) -> tuple[str, list[Outcome]]:
   """``apply_changes`` under the project's source lock, once its author is
-  confirmed to still be allowed to edit (``AuthorMayNotWrite``)."""
+  confirmed to still be allowed to edit (``AuthorMayNotWrite``). A co-editing
+  session checks each person's access as they type (``text_sessions``), so
+  its checkpoints pass ``check_author=False``."""
   async with fs_locks.source_dir_lock(str(root)):
-    if not await asyncio.to_thread(_may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
+    if check_author and not await asyncio.to_thread(_may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
       raise AuthorMayNotWrite(actor_key)
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,

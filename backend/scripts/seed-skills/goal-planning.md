@@ -27,6 +27,10 @@ now. This is judgment, not a keyword trigger. Recheck after owner choices,
 implementation approval, or expanded scope.
 
 Use the first-class `promote_goal(objective: "...", tasks: [...])` tool.
+Promote before spawning helpers for this Goal, and pass `plan_task` when spawning.
+Helpers spawned in the promoting turn attach automatically. To bring a live
+helper from an earlier turn under the Goal, set `helper` to its name or helper_id
+on the owning task in `promote_goal` or `update_goal` tasks.
 Use the script only when the tool is absent. A refusal is an answer; do not
 retry it through the script:
 
@@ -42,10 +46,10 @@ testing, activation and contribution steps. Put those steps and their
 completion conditions in the checklist; keep the full requested outcome.
 
 Successful completion is a signal, `complete: true`, not another summary to
-write. Verify first; keep useful evidence in task results or the chat
-checkpoint rather than repeating it at completion. Save that chat checkpoint
-**before** calling `update_goal(complete: true)`: completing can end the run's
-claim to be the live turn, and a checkpoint attempted afterwards may be
+write. Verify first; keep useful evidence in task results or the chat note
+rather than repeating it at completion. Write that chat-note block in your
+text **before** calling `update_goal(complete: true)`: completing can end the
+run's claim to be the live turn, and a block written afterwards may be
 refused as stale. Communicate the outcome
 once in your normal visible reply, including consequential limitations or
 next actions; do not leave them only inside record details. Non-success

@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 import logging
 
-from sqlalchemy import event, func
+from sqlalchemy import and_, event, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1173,23 +1173,81 @@ def _shown_open(db: Session):
   )
 
 
-def waiting_chat_ids(db: Session, chat_ids: list[str]) -> set[str]:
-  """The chats among these that show their owner an open request.
+# The owner's mute: the revision of a shown request they asked not to be
+# reminded of. It lives in the shown spec, which every newly shown revision
+# replaces (`stage_shown`), so a reworded request needs the owner again and a new
+# one never starts muted. Only whether it needs the owner changes: the request
+# stays open, answerable and unchanged, and the agent is never told.
+MUTED_REVISION = "_muted_revision"
 
-  Every waiting projection (drawer, chat detail, runtime, app summaries, Goal
-  handoffs) reads this from the rows: a request is shown from the turn end
-  that first showed it until it is settled, so one the agent resolved or
-  withdrew stops counting at once. Reads columns only.
+
+def is_muted(row: models.OwnerInputRequest) -> bool:
+  spec = row.shown_spec_json
+  return (row.shown_revision is not None and isinstance(spec, dict)
+          and spec.get(MUTED_REVISION) == row.shown_revision)
+
+
+def set_muted(db: Session, chat_id: str, shown: list[tuple[str, int]], muted: bool) -> bool:
+  """Mute or unmute these requests at the revision the owner was shown.
+
+  A request that closed or was reworded since is left alone: a mute never
+  carries over to wording the owner has not seen. Returns whether anything changed;
+  the caller commits and bumps the projection clock.
   """
-  if not chat_ids:
+  changed = False
+  for request_id, revision in shown:
+    row = db.get(models.OwnerInputRequest, request_id)
+    if (row is None or row.chat_id != chat_id or row.status != "open"
+        or row.shown_revision is None or row.shown_revision != revision
+        or not isinstance(row.shown_spec_json, dict) or is_muted(row) == muted):
+      continue
+    spec = dict(row.shown_spec_json)
+    if muted:
+      spec[MUTED_REVISION] = row.shown_revision
+    else:
+      spec.pop(MUTED_REVISION, None)
+    row.shown_spec_json = spec
+    changed = True
+  return changed
+
+
+def waiting_chat_ids(db: Session, chat_ids: list[str] | None, *,
+                     include_muted: bool = False) -> set[str]:
+  """The chats among these (``None``: every chat) whose open requests need
+  their owner: shown and not muted (``include_muted``: shown at all).
+
+  Every waiting projection (drawer, chat detail, runtime, app summaries) reads
+  this from the rows: a request is shown from the turn end that first showed
+  it until it is settled, so one the agent resolved or withdrew stops counting
+  at once. A muted one stops counting as needing the owner while it stays open;
+  what the agent and its Goal see never reads the mute. Reads columns only.
+  The drawer reads every chat rather than a named set because an open request
+  is what surfaces a normally hidden chat there, and binding every hidden
+  chat's id costs more than reading the few open rows.
+  """
+  if chat_ids is not None and not chat_ids:
     return set()
-  rows = _shown_open(db).filter(
-    models.OwnerInputRequest.chat_id.in_(chat_ids),
-  ).with_entities(models.OwnerInputRequest.chat_id).distinct().all()
-  return {chat_id for (chat_id,) in rows}
+  query = _shown_open(db)
+  if chat_ids is not None:
+    query = query.filter(models.OwnerInputRequest.chat_id.in_(chat_ids))
+  if include_muted:
+    rows = query.with_entities(models.OwnerInputRequest.chat_id).distinct().all()
+    return {chat_id for (chat_id,) in rows}
+  rows = query.with_entities(
+    models.OwnerInputRequest.chat_id, models.OwnerInputRequest.shown_revision,
+    models.OwnerInputRequest.shown_spec_json,
+  ).all()
+  return {row.chat_id for row in rows if not is_muted(row)}
 
 
 def shows_owner_requests(db: Session, chat_id: str) -> bool:
+  """Whether the owner has been shown an open request here, muted or not:
+  what the agent's own facts (a message written past the block) read."""
+  return bool(waiting_chat_ids(db, [chat_id], include_muted=True))
+
+
+def needs_owner(db: Session, chat_id: str) -> bool:
+  """Whether this chat's shown open requests need the owner (not muted)."""
   return bool(waiting_chat_ids(db, [chat_id]))
 
 
@@ -1223,14 +1281,30 @@ def goal_waits_on_owner_requests(db: Session, chat_id: str, goal_id: str) -> boo
   belongs to the Goal that recorded it; one recorded while no Goal was
   attached belongs to the Goal whose tasks it says it blocks (known debt).
   """
+  return bool(_goal_waiting_rows(db, chat_id, goal_id))
+
+
+def goal_waits_only_on_muted(db: Session, chat_id: str, goal_id: str) -> bool:
+  """Whether every shown request this Goal waits on is muted: the Goal still
+  waits on its owner (settlement reads that), but only its label says so
+  quietly."""
+  rows = _goal_waiting_rows(db, chat_id, goal_id)
+  return bool(rows) and all(is_muted(row) for row in rows)
+
+
+def _goal_waiting_rows(db: Session, chat_id: str, goal_id: str) -> list[models.OwnerInputRequest]:
   rows = _shown_open(db).filter(models.OwnerInputRequest.chat_id == chat_id).all()
-  if any(row.goal_id == goal_id for row in rows):
-    return True
-  task_ids = goal_task_ids(db, goal_id) or set()
-  return any(
-    row.goal_id is None and task_ids.intersection((row.blocks_json or {}).get("tasks") or [])
-    for row in rows
-  )
+  task_ids = None
+  waiting = []
+  for row in rows:
+    if row.goal_id == goal_id:
+      waiting.append(row)
+    elif row.goal_id is None:
+      if task_ids is None:
+        task_ids = goal_task_ids(db, goal_id) or set()
+      if task_ids.intersection((row.blocks_json or {}).get("tasks") or []):
+        waiting.append(row)
+  return waiting
 
 def require_tasks_not_waiting_on_owner(
   db: Session, goal: models.ChatGoal, edits: list[dict[str, Any]], *, completing: bool,
@@ -1315,6 +1389,9 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
   entry: dict[str, Any] = {
     "id": row.id, "key": row.key, "kind": kind,
     "revision": row.shown_revision if row.shown_revision is not None else row.revision,
+    **({"muted": True} if is_muted(row) else {}),
+    **({"asking_run_id": spec.get("_asking_run_id") or row.created_by_run_id}
+       if spec.get("_asking_run_id") or row.created_by_run_id else {}),
   }
   if kind == SECRET:
     secure = spec["secure_input"]
@@ -1337,7 +1414,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
 def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
   """An `owner_requests` entry as an answer's record keeps it: what was
   asked and the options offered, never a secret's fields or state."""
-  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "options", "multiple")
+  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "options", "multiple", "asking_run_id")
           if name in entry}
 
 
@@ -1345,9 +1422,10 @@ def secure_settlement_snapshot(db: Session, chat: models.Chat, *, owner_input: b
   """Freeze only safe shown-block metadata at the submitter's claim or Cancel.
 
   A consumer may complete after later turns move/revise the live block. The
-  receipt, never the future chat projection, owns its settlement's place.
+  receipt, never the future chat projection, owns its settlement's place:
+  the reply an answer without a claimed site is recorded at.
   """
-  return {"block_run_id": chat.owner_block_run_id,
+  return {"block_run_id": validated_answer_site(db, chat, None),
           "shown": [asked_entry(entry) for entry in owner_requests(db, chat)],
           "by": "owner" if owner_input else "participant"}
 
@@ -1412,6 +1490,78 @@ def _last_reply_root(db: Session, chat: models.Chat) -> str | None:
   return None
 
 
+def validated_answer_site(db: Session, chat: models.Chat, claimed: str | None) -> str | None:
+  """The reply that displayed the answered block, checked against saved history.
+
+  A claimed site must be a saved assistant reply of this chat; anything else
+  is refused. A valid site that is not finished (a parked or resume-pending
+  reply, unless it is the block's saved anchor and the client keeps the block
+  pinned there) never blocks the answer: like an older client that omits the
+  site, the answer is recorded at the latest finished reply, else at the
+  block's saved anchor.
+  """
+  from app import transcript_rows
+  from app.chat_message_identity import assistant_message_run_id
+
+  history = transcript_rows.history(chat)  # one bounded snapshot
+  terminal = frozenset({"completed", "failed", "stopped", "interrupted"})
+
+  def run_states(roots: list[str]) -> dict[str, tuple[str, str]]:
+    return {row.id: (row.chat_id, row.status) for row in db.execute(
+      select(models.ChatRun.id, models.ChatRun.chat_id, models.ChatRun.status)
+      .where(models.ChatRun.id.in_(roots))
+    )}
+
+  def eligible(root: str, states: dict[str, tuple[str, str]], *, pinned: bool = False) -> bool:
+    run = states.get(root)
+    if run is None: return True  # saved legacy assistant without a ChatRun
+    run_chat, status = run
+    return run_chat == chat.id and (status in terminal or (
+      pinned and root == chat.owner_block_run_id and status in models.CONTINUATION_RUN_STATUSES
+    ))
+
+  if claimed is not None:
+    # message_key has a (chat_id, message_key) index. Root segments share
+    # this JSON-string prefix; verify candidates because malformed suffixes
+    # are exact identities rather than children of the claimed root.
+    exact = json.dumps(claimed)
+    prefix = json.dumps(f"{claimed}:assistant:")[:-1]
+    ids = db.execute(select(models.ChatMessage.message_id).where(
+      models.ChatMessage.chat_id == chat.id, models.ChatMessage.role == "assistant",
+      or_(models.ChatMessage.message_key == exact,
+        and_(models.ChatMessage.message_key >= prefix,
+          models.ChatMessage.message_key < prefix + "\uffff")),
+    )).scalars()
+    saved = any(assistant_message_run_id(message_id) == claimed for message_id in ids)
+    states = run_states([claimed])
+    if not saved or states.get(claimed, (chat.id, None))[0] != chat.id:
+      raise AnswerInvalid("That answer place changed; try again.")
+    if eligible(claimed, states, pinned=True):
+      return claimed
+
+  # One reverse transcript stream; run status is fetched in small batches,
+  # never with a query for each saved assistant row or segment.
+  seen: set[str] = set()
+  batch: list[str] = []
+
+  def first_finished(roots: list[str]) -> str | None:
+    states = run_states(roots)
+    return next((root for root in roots if eligible(root, states)), None)
+
+  for _index, message in history.items_reversed():
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+      continue
+    root = assistant_message_run_id(message.get("id"))
+    if not root or root in seen:
+      continue
+    seen.add(root)
+    batch.append(root)
+    if len(batch) == 32:
+      if found := first_finished(batch): return found
+      batch.clear()
+  return (first_finished(batch) if batch else None) or chat.owner_block_run_id
+
+
 def restart_requirement_for_recovery(
   db: Session, chat_id: str, run: models.ChatRun | None,
 ) -> dict[str, Any] | None:
@@ -1464,7 +1614,11 @@ def stage_shown(
     if row.shown_revision is None and kind in (QUESTION, APPROVAL):
       _stage_decision_shown(db, chat, row)
     row.shown_revision = row.revision
-    row.shown_spec_json = row.spec_json
+    # The first shown reply, not the current aggregate block anchor, owns
+    # this question’s one historical mark. Keep it through later revisions.
+    prior = row.shown_spec_json if isinstance(row.shown_spec_json, dict) else {}
+    asking_run_id = prior.get("_asking_run_id") or row.created_by_run_id or (run.id if run else _last_reply_root(db, chat))
+    row.shown_spec_json = {**row.spec_json, **({"_asking_run_id": asking_run_id} if asking_run_id else {})}
     new.append(row)
   if new:
     chat.owner_block_run_id = run.id if run is not None else _last_reply_root(db, chat)

@@ -68,7 +68,7 @@ test('takes the viewport boundary when it is below the pane top', () => {
 test('never returns more than the space above the trigger', () => {
   // There is no minimum height. A floor here used to return 160 (and 84 with a
   // 100px visible viewport) for these geometries, rendering the panel's top —
-  // the Attach files row — above the boundary, where it is clipped away and
+  // the Files or photos row — above the boundary, where it is clipped away and
   // hit-tests to the shell chrome instead. Short is recoverable; unreachable
   // is not.
   assert.equal(popoverMaxHeight({ triggerTop: 40 }), 24)

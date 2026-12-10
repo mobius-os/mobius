@@ -58,6 +58,7 @@ import re
 import signal
 import shutil
 import tempfile
+import threading
 from collections import deque
 from collections.abc import Awaitable, Iterator
 from contextlib import ExitStack, contextmanager
@@ -102,6 +103,7 @@ from app.platform_tools import (
 )
 from app.process_groups import (
   isolated_process_group_id,
+  agent_oom_score_adj,
   lower_process_group_priority,
   RUN_MARKER_ENV,
   terminate_agent_processes,
@@ -276,6 +278,29 @@ _CLAUDE_TURN_END_TOOLS = (
 # The CLI reads a hook matcher of only letters, digits, `_` and `|` as a list
 # of exact tool names, so only this call pays the PreToolUse round trip.
 _ANSWER_CHECK_KEY_TOOL = f"mcp__{CONTROL_SERVER_NAME}__{KEY_TOOL_NAME}"
+# Tools `can_use_tool` always allows unchanged, named so the CLI applies that
+# decision itself instead of sending each call's whole input through Python
+# first. A call a rule here covers still meets every disallowed tool, deny
+# rule, PreToolUse hook (the visible-answer check before a card) and the
+# CLI's own safety prompts, which fall back to `can_use_tool`. Anything not
+# named (another MCP server, a tool a later CLI adds) keeps the callback.
+_CLAUDE_AUTO_ALLOWED_TOOLS = (
+  "Bash",
+  "Edit",
+  "Glob",
+  "Grep",
+  "MultiEdit",
+  "NotebookEdit",
+  "Read",
+  "TaskOutput",
+  "TaskStop",
+  "TodoWrite",
+  "ToolSearch",
+  "WebFetch",
+  "WebSearch",
+  "Write",
+  f"mcp__{CONTROL_SERVER_NAME}",
+)
 
 
 def _system_prompt_with_register(skill_text: str) -> str:
@@ -397,6 +422,150 @@ def _terminate_claude_processes(pgid: int | None, run_marker: str | None) -> boo
     logger=log,
     label="Claude descendant",
   )
+
+
+# --- Releasing a finished turn's Claude process ------------------------------
+# A turn's reply is complete when Claude's result arrives. Closing its process
+# afterwards (stdin EOF, the CLI's session-file flush, the SDK's wait for exit,
+# descendant reaping and page-cache advice) used to run before Möbius saved the
+# reply, published `done` and started the next queued message. A normally
+# ended turn now releases its process in the background. Only work that reads
+# the same session transcript waits for that release: the same chat's next
+# turn (`--resume` must see the fully flushed file) and a branch that forks
+# the session. Other chats never wait. A Stop or a failed queue withdrawal
+# keeps the release in the foreground, so Stop still returns only after the
+# process has gone. This registry is also where a later warm-process design
+# would park a reusable client instead of closing it.
+_RELEASE_WAIT_SECONDS = 30.0
+
+
+@dataclass(eq=False)
+class _ClaudeRelease:
+  chat_id: str
+  session_ids: frozenset[str]
+  task: asyncio.Task
+  # Set from the loop when the release ends; worker threads wait on it.
+  ended: threading.Event
+
+
+_releases: set[_ClaudeRelease] = set()
+
+
+async def _release_claude_process(
+  client: ClaudeSDKClient,
+  active_client: "ActiveClaudeClient",
+  startup_file_stack: ExitStack,
+  *,
+  on_exit=None,
+) -> None:
+  """Close one turn's CLI: EOF and session flush, descendants, then cache advice.
+
+  Every step runs even when an earlier one fails. ``on_exit`` runs once the
+  process and its descendants are gone, before the optional cache advice.
+  """
+  with tracing.span("claude.teardown", {"mobius.chat_id": active_client.chat_id}):
+    try:
+      await client.disconnect()
+    finally:
+      startup_file_stack.close()
+      try:
+        # The SDK closes its direct PID; also reap this run's descendants.
+        await active_client.terminate_owned_processes()
+      finally:
+        if on_exit is not None:
+          on_exit()
+        from app.file_cache import reclaim_provider_cache
+        await reclaim_provider_cache("claude")
+
+
+def _release_in_background(
+  chat_id: str, session_ids: set[str | None], release: Awaitable[None],
+) -> None:
+  """Run ``release`` off the turn's path, findable by chat and session id."""
+  async def run() -> None:
+    try:
+      await release
+    except asyncio.CancelledError:
+      raise
+    except Exception:
+      log.error("Claude process release failed chat_id=%s", chat_id, exc_info=True)
+
+  record = _ClaudeRelease(
+    chat_id=chat_id,
+    session_ids=frozenset(sid for sid in session_ids if sid),
+    task=asyncio.get_running_loop().create_task(run()),
+    ended=threading.Event(),
+  )
+  _releases.add(record)
+
+  def ended(_task: asyncio.Task) -> None:
+    _releases.discard(record)
+    record.ended.set()
+
+  record.task.add_done_callback(ended)
+
+
+def _matching_releases(
+  chat_id: str | None, session_ids: tuple[str | None, ...],
+) -> list[_ClaudeRelease]:
+  wanted = {sid for sid in session_ids if sid}
+  return [
+    record for record in list(_releases)
+    # A loop that closed (process shutdown) can no longer finish its release.
+    if not record.task.get_loop().is_closed()
+    and (record.chat_id == chat_id or record.session_ids & wanted)
+  ]
+
+
+async def await_claude_release(
+  *,
+  chat_id: str | None = None,
+  session_ids: tuple[str | None, ...] = (),
+  timeout: float = _RELEASE_WAIT_SECONDS,
+) -> None:
+  """Wait until earlier Claude processes of this chat or these sessions are gone.
+
+  Returns at once when none is still closing, which is the usual case. A
+  release that outlives ``timeout`` is logged and no longer waited for; the
+  SDK bounds its own close, so this only guards against a wedged one.
+  """
+  loop = asyncio.get_running_loop()
+  tasks = [
+    record.task for record in _matching_releases(chat_id, session_ids)
+    if record.task.get_loop() is loop
+  ]
+  if not tasks:
+    return
+  with tracing.span("claude.wait_previous_teardown", {"mobius.chat_id": chat_id or ""}):
+    _, pending = await asyncio.wait(tasks, timeout=timeout)
+  if pending:
+    log.warning(
+      "Claude process release still running after %.0fs chat_id=%s",
+      timeout, chat_id,
+    )
+
+
+def wait_for_session_release_blocking(
+  session_id: str | None, timeout: float = _RELEASE_WAIT_SECONDS,
+) -> bool:
+  """Thread-side wait for a session's last process to finish writing it.
+
+  For worker-thread readers of a transcript (a branch's fork point). Returns
+  whether no release of that session is still running.
+  """
+  for record in _matching_releases(None, (session_id,)):
+    if not record.ended.wait(timeout):
+      return False
+  return True
+
+
+async def join_claude_releases(timeout: float) -> None:
+  """Let every background release finish, bounded, before a planned restart."""
+  loop = asyncio.get_running_loop()
+  tasks = [record.task for record in list(_releases) if record.task.get_loop() is loop]
+  if tasks:
+    await asyncio.wait(tasks, timeout=timeout)
+
 
 # The SDK's 1 MiB default is smaller than a single base64-encoded screenshot
 # tool result, so the subprocess transport can reject an otherwise healthy
@@ -533,11 +702,14 @@ class ActiveClaudeClient:
   """Stop/steer handle registered for SDK-backed Claude turns.
 
   Ordering contract: `interrupt()` signals the SDK and then awaits
-  `_finished`, which the runner resolves ONLY after `client.disconnect()`
-  returns. Callers (stop_chat / stop_chat_for) therefore block until
-  the SDK subprocess is fully torn down, so a late `bc.publish(done)`
-  from the runner cannot land after `bc.mark_completed()` has already
-  closed the broadcast for live SSE subscribers.
+  `_finished`, which the runner resolves only once it will publish nothing
+  more and has unregistered this handle, before chat.py's terminal save. A
+  turn that Stop interrupted resolves it only after `client.disconnect()`
+  returns, so Stop blocks until the SDK subprocess is fully torn down and a
+  late `bc.publish(done)` from the runner cannot land after
+  `bc.mark_completed()` has closed the broadcast. A turn that ended on its own
+  resolves it first and closes its process in the background
+  (`_release_in_background`).
   """
 
   def __init__(
@@ -1139,6 +1311,40 @@ def _strip_websearch_sources_nag(tool_response: Any) -> tuple[Any, bool]:
   return tool_response, False
 
 
+def _merge_post_tool_use_outputs(outputs: list[dict[str, Any]]) -> dict[str, Any]:
+  """One PostToolUse answer carrying what each after-tool step decided.
+
+  A refusal to continue wins, with its reason. Added context from several
+  steps is kept in their order, separated by a blank line, and a replaced
+  tool output (only the WebSearch step makes one) passes through unchanged.
+  """
+  merged: dict[str, Any] = {"continue_": True}
+  contexts: list[str] = []
+  replaced_output = None
+  for output in outputs:
+    if not isinstance(output, dict):
+      continue
+    if output.get("continue_") is False and merged["continue_"]:
+      merged["continue_"] = False
+      if "stopReason" in output:
+        merged["stopReason"] = output["stopReason"]
+    specific = output.get("hookSpecificOutput")
+    if not isinstance(specific, dict):
+      continue
+    if specific.get("additionalContext"):
+      contexts.append(specific["additionalContext"])
+    if "updatedToolOutput" in specific:
+      replaced_output = specific
+  if contexts or replaced_output is not None:
+    specific = {"hookEventName": "PostToolUse"}
+    if replaced_output is not None:
+      specific["updatedToolOutput"] = replaced_output["updatedToolOutput"]
+    if contexts:
+      specific["additionalContext"] = "\n\n".join(contexts)
+    merged["hookSpecificOutput"] = specific
+  return merged
+
+
 def _precompact_log_trigger(hook_input: object) -> str | None:
   """The compaction trigger ('auto' | 'manual') from a PreCompact payload.
 
@@ -1171,6 +1377,7 @@ async def run_claude_sdk_turn(
   fork_from: dict | None = None,
   run_generation: int | None = None,
   app_room=None,
+  owner_turn: bool = False,
 ) -> RunnerResult:
   """Runs one Claude SDK turn and translates SDK messages to Möbius events.
 
@@ -1253,14 +1460,8 @@ async def run_claude_sdk_turn(
         )
       return PermissionResultAllow(updated_input=input_data)
     # Auto-approve the other tools, preserving the trust-the-agent posture.
-    # This is also the observation point for skill-file Reads (the
-    # agent loads /data/shared/skills/*.md via Read, not the Skill
-    # tool); the observe call is fire-and-forget and never blocks or
-    # fails the tool.
-    observe_skill_file_read(
-      tool_name, input_data, bc=bc, chat_id=chat_id, cwd=cwd,
-      tool_use_id=getattr(context, "tool_use_id", None),
-    )
+    # _CLAUDE_AUTO_ALLOWED_TOOLS names the common ones so they skip this
+    # callback; skill-file Reads are observed after the tool instead.
     return PermissionResultAllow(updated_input=input_data)
 
   # The Claude SDK fires PreCompact before it auto- or manually compacts the
@@ -1627,6 +1828,45 @@ async def run_claude_sdk_turn(
       "hookEventName": "PostToolUse", "additionalContext": note,
     }}
 
+  # The CLI sends each registered hook its own copy of the call's input and
+  # whole result, and every copy is parsed on the backend's shared loop. One
+  # callback per tool result runs every after-tool step in their former
+  # registration order and merges what they say.
+  after_tool_steps = (
+    websearch_sources_hook,
+    context_after_compaction_hook,
+    project_changes_hook,
+    turn_end_hook,
+    visible_answer_after_step_hook,
+  )
+
+  async def after_tool_hook(
+    hook_input: dict[str, Any],
+    tool_use_id: str | None,
+    context: dict[str, Any],
+  ) -> dict[str, Any]:
+    tool_name = hook_input.get("tool_name")
+    if run_policy is None:
+      # Skill files load by Read (see `observe_skill_file_read`).
+      observe_skill_file_read(
+        tool_name, hook_input.get("tool_input"), bc=bc, chat_id=chat_id,
+        cwd=cwd, tool_use_id=hook_input.get("tool_use_id") or tool_use_id,
+      )
+    outputs = []
+    for step in after_tool_steps:
+      if step is websearch_sources_hook and tool_name != "WebSearch":
+        continue
+      try:
+        outputs.append(await step(hook_input, tool_use_id, context))
+      except Exception:
+        # These steps stay permissive: a failed one must not turn a completed
+        # tool (even a saved card) into an error result.
+        log.warning(
+          "Claude after-tool step %s failed chat_id=%s",
+          step.__name__, chat_id, exc_info=True,
+        )
+    return _merge_post_tool_use_outputs(outputs)
+
   async def queued_prompt_hook(hook_input, tool_use_id, context):
     """A queued prompt cannot start new work after Stop or a turn-ending receipt."""
     del hook_input, tool_use_id, context
@@ -1695,6 +1935,7 @@ async def run_claude_sdk_turn(
       # Delegated turns override this with acceptEdits below.
       "permission_mode": "default",
       "can_use_tool": can_use_tool,
+      "allowed_tools": list(_CLAUDE_AUTO_ALLOWED_TOOLS),
       "disallowed_tools": [
         *_CLAUDE_BUILTIN_HELPER_TOOLS,
         *_CLAUDE_NATIVE_SCHEDULING_TOOLS,
@@ -1720,13 +1961,7 @@ async def run_claude_sdk_turn(
             hooks=[visible_answer_before_key_request_hook],
           ),
         ],
-        "PostToolUse": [
-          HookMatcher(matcher="WebSearch", hooks=[websearch_sources_hook]),
-          HookMatcher(matcher=None, hooks=[context_after_compaction_hook]),
-          HookMatcher(matcher=None, hooks=[project_changes_hook]),
-          HookMatcher(matcher=None, hooks=[turn_end_hook]),
-          HookMatcher(matcher=None, hooks=[visible_answer_after_step_hook]),
-        ],
+        "PostToolUse": [HookMatcher(matcher=None, hooks=[after_tool_hook])],
         "PreCompact": [
           HookMatcher(matcher=None, hooks=[precompact_hook]),
         ],
@@ -1855,6 +2090,7 @@ async def run_claude_sdk_turn(
     helper_result: dict[str, Any] | None = None
 
     oom_kills_before = cgroup_oom_kill_count()
+    unwinding = False
     try:
       try:
         try:
@@ -1909,6 +2145,7 @@ async def run_claude_sdk_turn(
         process_group_id,
         logger=log,
         label="Claude CLI",
+        oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
       )
       active_client.set_process_group_id(process_group_id)
       if not active_client.accepts_native_prompt:
@@ -2114,6 +2351,11 @@ async def run_claude_sdk_turn(
         "session_id": current_session_id,
         "error": str(exc),
       }
+    except BaseException:
+      # Cancellation: nothing downstream will save or publish this turn, so
+      # its process is closed in the foreground below.
+      unwinding = True
+      raise
     finally:
       # Each awaited step below runs to its end: a cancellation landing in one
       # is held until the unregister, disconnect and reap have all run.
@@ -2146,27 +2388,33 @@ async def run_claude_sdk_turn(
       current_handle = registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK)
       if current_handle is active_client:
         registry.unregister(chat_id, RunnerKind.CLAUDE_SDK)
-      try:
-        # Only a failed queue withdrawal forfeits graceful EOF: otherwise the
-        # SDK retires its hooks and can execute rejected input during its
-        # session-flush grace. Normal completion keeps that flush unchanged.
-        if queue_cancel_failed:
-          await active_client.terminate_owned_processes()
-      finally:
+      if not (
+        unwinding or queue_cancel_failed or active_client.interrupt_requested
+      ):
+        # The turn ended on its own: its reply is complete, so chat.py can
+        # save it and publish `done` while the process exits. The same chat's
+        # next turn waits for this release (await_claude_release).
+        _release_in_background(
+          chat_id, {current_session_id, session_id},
+          _release_claude_process(client, active_client, startup_file_stack),
+        )
+        active_client.mark_finished()
+        teardown.finish()
+      else:
         try:
-          await client.disconnect()
-        finally:
-          startup_file_stack.close()
-          try:
-            # The SDK closes its direct PID; also reap this run's descendants.
+          # Only a failed queue withdrawal forfeits graceful EOF: otherwise the
+          # SDK retires its hooks and can execute rejected input during its
+          # session-flush grace. Normal completion keeps that flush unchanged.
+          if queue_cancel_failed:
             await active_client.terminate_owned_processes()
+        finally:
+          try:
+            await _release_claude_process(
+              client, active_client, startup_file_stack,
+              on_exit=active_client.mark_finished,
+            )
           finally:
-            active_client.mark_finished()
-            from app.file_cache import reclaim_provider_cache
-            try:
-              await reclaim_provider_cache("claude")
-            finally:
-              teardown.finish()
+            teardown.finish()
 
   result = await _run_once()
   if provider_responded:

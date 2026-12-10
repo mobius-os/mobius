@@ -339,6 +339,22 @@ def test_needs_input_is_shown_only_after_a_clean_settle_of_the_asking_root(clien
   assert delegations.serialize_delegation(db, db.get(models.Delegation, row.id))["question"] is None
 
 
+def test_a_helper_asking_its_parent_stays_out_of_the_owner_drawer(
+  client, owner_token, db,
+):
+  """Waiting chats surface in the drawer; a helper waits on its parent instead."""
+  row, _question_id = _asked(client, owner_token, db, "drawer")
+  assert _status(db, row) == "needs_input"
+
+  listed = client.get("/api/chats", headers=_bearer(owner_token)).json()
+  refreshed = client.get(
+    f"/api/chats?ids={row.child_chat_id}", headers=_bearer(owner_token),
+  ).json()
+
+  assert row.child_chat_id not in {item["id"] for item in listed}
+  assert refreshed == []
+
+
 @pytest.mark.parametrize("terminal", ["failed", "stopped"])
 def test_a_failed_or_stopped_asking_run_reports_how_it_ended_not_a_question(
   client, owner_token, db, terminal, schedules,
@@ -743,11 +759,8 @@ def test_a_stopped_helper_never_revives_from_a_committed_answer(
 def test_owner_stop_keeps_the_question_but_stop_agent_withdraws_it(
   client, owner_token, db, schedules,
 ):
-  from app.routes.delegations import cancel_active_for_parent
-
   row, question_id = _asked(client, owner_token, db, "stop")
-  with SessionLocal() as session:
-    assert asyncio.run(cancel_active_for_parent(session, row.parent_chat_id)) == []
+  assert asyncio.run(delegations.stop_helpers_under(row.parent_chat_id)) == []
   assert _status(db, row) == "needs_input"
 
   stopped = client.post(
@@ -759,6 +772,239 @@ def test_owner_stop_keeps_the_question_but_stop_agent_withdraws_it(
   late = _answer(client, owner_token, row, "Use sqlite.", question_id)
   assert late.status_code == 409
   assert schedules == []
+
+
+def _open_question_id(db, row):
+  db.expire_all()
+  row = db.get(models.Delegation, row.id)
+  run = delegations.derived_status(db, row, load_result=False)[1]
+  question = delegations.open_questions(db, [(row, run)]).get(row.id)
+  return question.id if question is not None else None
+
+
+def _settled_helper(client, db, suffix, outcome, **seed):
+  """A helper whose own turn ended as ``outcome`` (its run is ``ask-<suffix>``)."""
+  row = _seed(db, suffix, **seed)
+  question_id = None
+  if outcome == "needs_input":
+    asked = _ask(client, db, row, f"ask-{suffix}")
+    assert asked.status_code == 200, asked.text
+    question_id = asked.json()["question_id"]
+  _settle(
+    db, row.child_chat_id, f"ask-{suffix}",
+    status="failed" if outcome == "failed" else "completed",
+    text="Waiting for my helper.",
+  )
+  assert _status(db, row) == outcome
+  return row, question_id
+
+
+def _boundary(db, row):
+  db.expire_all()
+  return db.get(models.Delegation, row.id).stop_boundary_run_id
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "needs_input"])
+def test_owner_stop_holds_but_does_not_cancel_work_under_a_settled_helper(
+  client, owner_token, db, schedules, outcome,
+):
+  # Top -> H1 -> H2. H1's own turn has ended; the helper it launched has not.
+  h1, question_id = _settled_helper(client, db, "mid", outcome)
+  h2 = _seed(db, "leaf", parent_id=h1.child_chat_id, parent_root="ask-mid")
+  assert _status(db, h2) == "running"
+
+  stop = asyncio.run(delegations.stop_helpers_under(h1.parent_chat_id))
+
+  # Stop cancels only working direct helpers, as it always has. The work below
+  # a settled helper keeps running but is held: its result wakes nobody.
+  assert stop == []
+  assert _status(db, h2) == "running"
+  assert db.get(models.ChatRun, "ask-leaf").status == "running"
+  assert (_boundary(db, h1), _boundary(db, h2)) == ("ask-mid", "ask-leaf")
+  # The settled helper itself keeps its result, and its question stays open.
+  assert _status(db, h1) == outcome
+  assert db.get(models.Delegation, h1.id).cancelled_at is None
+  assert db.get(models.ChatRun, "ask-mid").status == (
+    "failed" if outcome == "failed" else "completed"
+  )
+  assert _open_question_id(db, h1) == question_id
+  assert schedules == []
+
+
+def test_owner_stop_holds_running_work_below_two_settled_helpers(
+  client, owner_token, db, schedules,
+):
+  h1, _ = _settled_helper(client, db, "upper", "completed")
+  h2, question_id = _settled_helper(
+    client, db, "lower", "needs_input",
+    parent_id=h1.child_chat_id, parent_root="ask-upper",
+  )
+  h3 = _seed(db, "deep", parent_id=h2.child_chat_id, parent_root="ask-lower")
+
+  stop = asyncio.run(delegations.stop_helpers_under(h1.parent_chat_id))
+
+  assert stop == []
+  assert _status(db, h3) == "running"
+  assert [_boundary(db, row) for row in (h1, h2, h3)] == [
+    "ask-upper", "ask-lower", "ask-deep",
+  ]
+  assert (_status(db, h1), _status(db, h2)) == ("completed", "needs_input")
+  assert _open_question_id(db, h2) == question_id
+
+
+def test_owner_stop_keeps_a_question_whose_asking_runner_is_still_closing(
+  client, owner_token, db, schedules, monkeypatch,
+):
+  # H1's asking run has durably completed, but its runner has not finished
+  # tearing down: the chat still reads as running for a moment.
+  h1, question_id = _settled_helper(client, db, "closing", "needs_input")
+  h2 = _seed(db, "under", parent_id=h1.child_chat_id, parent_root="ask-closing")
+  monkeypatch.setattr(
+    chat_mod, "is_chat_running", lambda chat_id: chat_id == h1.child_chat_id,
+  )
+  monkeypatch.setattr(
+    chat_mod, "_stop_chat_for_locked",
+    lambda *args, **kwargs: pytest.fail("Stop interrupted a held branch"),
+  )
+
+  stop = asyncio.run(delegations.stop_helpers_under(h1.parent_chat_id))
+
+  assert stop == []
+  assert (_status(db, h1), _status(db, h2)) == ("needs_input", "running")
+  assert db.get(models.Delegation, h1.id).cancelled_at is None
+  assert db.get(models.ChatRun, "ask-closing").status == "completed"
+  assert _boundary(db, h2) == "ask-under"
+  assert _open_question_id(db, h1) == question_id
+  assert schedules == []
+
+
+def test_owner_stop_keeps_a_question_asked_below_a_settled_helper(
+  client, owner_token, db, schedules,
+):
+  # Nothing is running: H1 finished its turn and H2 waits on H1's answer.
+  h1, _ = _settled_helper(client, db, "asked", "completed")
+  h2, question_id = _settled_helper(
+    client, db, "asker", "needs_input",
+    parent_id=h1.child_chat_id, parent_root="ask-asked",
+  )
+
+  assert asyncio.run(delegations.stop_helpers_under(h1.parent_chat_id)) == []
+
+  assert (_status(db, h1), _status(db, h2)) == ("completed", "needs_input")
+  assert db.get(models.Delegation, h2.id).cancelled_at is None
+  assert _open_question_id(db, h2) == question_id
+  assert schedules == []
+
+
+def test_owner_stop_cancels_a_working_helper_with_everything_below_it(
+  client, owner_token, db, schedules,
+):
+  # H1 is still working, so Stop cancels it; the question below it has no one
+  # left to answer it and is withdrawn, as an explicit cancel would.
+  h1 = _seed(db, "busy")
+  h2, _question_id = _settled_helper(
+    client, db, "below", "needs_input",
+    parent_id=h1.child_chat_id, parent_root="ask-busy",
+  )
+
+  stop = asyncio.run(delegations.stop_helpers_under(h1.parent_chat_id))
+
+  # Only the direct helper is listed, though the cascade cancelled H2 too.
+  assert stop == [h1.id]
+  assert (_status(db, h1), _status(db, h2)) == ("cancelled", "cancelled")
+  assert db.get(models.ChatRun, "ask-busy").status == "stopped"
+  assert _open_question_id(db, h2) is None
+
+
+def test_stop_agent_still_withdraws_every_question_below_a_waiting_helper(
+  client, owner_token, db, schedules,
+):
+  h1, _ = _settled_helper(client, db, "waits", "needs_input")
+  h2, _ = _settled_helper(
+    client, db, "nested", "needs_input",
+    parent_id=h1.child_chat_id, parent_root="ask-waits",
+  )
+
+  stopped = client.post(
+    f"/api/delegations/{h1.id}/cancel", headers=_bearer(owner_token),
+  )
+
+  assert stopped.status_code == 200, stopped.text
+  assert (_status(db, h1), _status(db, h2)) == ("cancelled", "cancelled")
+  assert _open_question_id(db, h1) is None and _open_question_id(db, h2) is None
+
+
+def test_owner_stop_lists_only_the_direct_helpers_it_cancelled_when_one_times_out(
+  client, owner_token, db, schedules, monkeypatch,
+):
+  stuck = _seed(db, "stuck")
+  sibling = _seed(db, "sibling", parent_id=stuck.parent_chat_id, parent_root="parent-root-stuck")
+
+  async def still_draining(chat_id, *args, **kwargs):
+    assert chat_id == stuck.child_chat_id
+    return False, None
+
+  monkeypatch.setattr(chat_mod, "_stop_chat_for_locked", still_draining)
+  monkeypatch.setattr(
+    chat_mod, "is_chat_running", lambda chat_id: chat_id == stuck.child_chat_id,
+  )
+
+  stop = asyncio.run(delegations.stop_helpers_under(stuck.parent_chat_id))
+
+  # The helper that could not be stopped is not listed, and it does not keep
+  # the Stop from reaching the helper beside it. Its boundary still holds it.
+  assert stop == [sibling.id]
+  assert _status(db, sibling) == "cancelled"
+  assert db.get(models.Delegation, stuck.id).cancelled_at is None
+  assert db.get(models.ChatRun, "ask-stuck").status == "running"
+  assert _boundary(db, stuck) == "ask-stuck"
+
+
+def _waiting_at_gate(monkeypatch, chat_id):
+  """An event set once something is waiting for this chat's transition lock."""
+  from app import chat_queue
+  waiting = asyncio.Event()
+  gate = chat_queue.get_transition_lock(chat_id)
+  acquire = chat_queue._CrossLoopTransitionLock.acquire
+
+  async def observed(self):
+    if self is gate and self._lock.locked():
+      waiting.set()
+    return await acquire(self)
+
+  monkeypatch.setattr(chat_queue._CrossLoopTransitionLock, "acquire", observed)
+  return waiting
+
+
+def test_owner_stop_sees_a_helper_admitted_before_it_reached_the_settled_parent(
+  client, owner_token, db, schedules, monkeypatch,
+):
+  from app import chat_queue
+  h1, question_id = _settled_helper(client, db, "gate", "needs_input")
+  h2 = _seed(db, "early", parent_id=h1.child_chat_id, parent_root="ask-gate")
+  stop_waiting = _waiting_at_gate(monkeypatch, h1.child_chat_id)
+
+  async def exercise():
+    # Helper admission holds its parent chat's transition lock. Stop must
+    # read H1's branches under that same lock, never from an earlier snapshot.
+    async with chat_queue.get_transition_lock(h1.child_chat_id):
+      stopping = asyncio.create_task(
+        delegations.stop_helpers_under(h1.parent_chat_id),
+      )
+      await asyncio.wait_for(stop_waiting.wait(), 10)
+      assert not stopping.done()
+      late = _seed(db, "late", parent_id=h1.child_chat_id, parent_root="ask-gate")
+    return late, await asyncio.wait_for(stopping, 10)
+
+  late, stop = asyncio.run(exercise())
+
+  # Both are held, the one admitted while Stop waited included; neither is
+  # cancelled, because H1 had settled.
+  assert stop == []
+  assert (_status(db, h2), _status(db, late)) == ("running", "running")
+  assert (_boundary(db, h2), _boundary(db, late)) == ("ask-early", "ask-late")
+  assert _status(db, h1) == "needs_input"
+  assert _open_question_id(db, h1) == question_id
 
 
 def test_deleting_the_parent_chat_cancels_a_waiting_helper(client, owner_token, db):

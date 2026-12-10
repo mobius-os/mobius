@@ -487,7 +487,59 @@ function jsonContentType(body) {
   return body instanceof FormData ? {} : { 'Content-Type': 'application/json' }
 }
 
-export async function apiFetch(path, options = {}) {
+// A project that lives on another Möbius, opened from this one, is known
+// here as `remote-<invitation id>`: its own id on its host could equal a
+// project's here. Its project calls go to this Möbius's forwarding route
+// (backend routes/remote_projects), which reaches the host with the member's
+// own token.
+const REMOTE_PROJECT_PREFIX = 'remote-'
+
+export function remoteProjectId(inviteId) {
+  return `${REMOTE_PROJECT_PREFIX}${String(inviteId)}`
+}
+
+// The accepted invitation a remote project's id here names, or null for a
+// project of this Möbius.
+export function remoteProjectInvite(projectId) {
+  const value = String(projectId ?? '')
+  return value.startsWith(REMOTE_PROJECT_PREFIX) && value.length > REMOTE_PROJECT_PREFIX.length
+    ? value.slice(REMOTE_PROJECT_PREFIX.length)
+    : null
+}
+
+// Where this document's API calls go. Normally this Möbius's own `/api`. An
+// embedded chat from a remote project instead uses the root its opener got
+// from routes/remote_project_chats, which passes the calls to the host. A
+// document has one root: it holds one chat.
+const REMOTE_CHAT_ROOT = /^\/api\/remote-project-chats\/[^/?#]+\/[^/?#]+$/
+let apiRootPath = '/api'
+
+export function setRemoteChatApiRoot(root) {
+  if (typeof root !== 'string' || !REMOTE_CHAT_ROOT.test(root)) throw new Error('Not a remote chat root')
+  apiRootPath = root
+}
+
+// The URL for an absolute `/api/...` path in this document.
+export function apiUrl(path) {
+  const local = BASE && path.startsWith(`${BASE}/`) ? path.slice(BASE.length) : path
+  if (!/^\/api(?=[/?#]|$)/.test(local)) throw new Error(`Not an API path: ${path}`)
+  return `${BASE}${apiRootPath}${local.slice(4)}`
+}
+
+export function remoteProjectPath(path) {
+  const match = /^\/projects\/([^/?#]+)(.*)$/.exec(path)
+  const invite = match && remoteProjectInvite(decodeURIComponent(match[1]))
+  return invite ? `/remote-projects/${encodeURIComponent(invite)}${match[2]}` : path
+}
+
+// A shared browser's bearer is missing or about to expire, so the next use
+// renews it first (api/projectFiles.js; apiFetch checks the same inline).
+export function sharedBrowserRenewalDue() {
+  return sharedBrowserEnabled && (!sharedBrowserToken || Date.now() >= sharedBrowserExpiresAt - 30_000)
+}
+
+export async function apiFetch(requestPath, options = {}) {
+  const path = remoteProjectPath(requestPath)
   if (sharedBrowserEnabled) {
     // An API operation belongs to the authority that initiated it, even if
     // renewal rotates its bearer. Never send its body with a later grant.
@@ -574,7 +626,7 @@ export async function apiFetch(path, options = {}) {
 
   let res
   try {
-    res = await fetch(`${BASE}/api${path}`, { ...fetchOptions, headers, signal })
+    res = await fetch(apiUrl(`/api${path}`), { ...fetchOptions, headers, signal })
     // HTTP status is application evidence, not transport evidence. Even a 401
     // or 500 proves that this live server answered and must repair a stale
     // Offline/Checking verdict before the caller handles the status itself.
@@ -986,7 +1038,10 @@ export const api = {
     },
   },
   chats: {
-    list: (options = {}) => apiFetch('/chats', options),
+    // One bounded drawer page; `query` continues it (lib/chatListPages.js).
+    // The first read stays the bare `/chats` the service worker keeps for
+    // offline launches.
+    list: (options = {}, query = '') => apiFetch(query ? `/chats?${query}` : '/chats', options),
     // The drawer rows for just these chats: same projection as `list`.
     rows: (ids, options = {}) => apiFetch(
       `/chats?${ids.map(id => `ids=${encodeURIComponent(id)}`).join('&')}`,
@@ -1040,6 +1095,12 @@ export const api = {
     // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
     ownerAnswers: (chatId, body) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/input-requests/answers`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+    // Mute or unmute the open requests shown: `{ muted, requests: [{ request_id, revision }] }`.
+    // Only whether they need the owner changes; they stay open as they are.
+    ownerMute: (chatId, body) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/mute`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
     // Restart now on one restart request, at the revision shown.
@@ -1177,6 +1238,8 @@ export const api = {
       body: JSON.stringify(body),
     }),
     revoke: (name) => apiFetch(`/keys/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+    // Signs a sign-in key out: the vault revokes its refresh token and forgets it.
+    signOut: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/oauth2/disconnect`, { method: 'POST' }),
     reveal: (name, part) => apiFetch(`/keys/${encodeURIComponent(name)}/value${part && part !== 'value' ? `?part=${encodeURIComponent(part)}` : ''}`),
     // Sends one request with the key added by the vault (`host/path?query`).
     use: (name, destination, init = {}) => apiFetch(`/keys/use/${encodeURIComponent(name)}/${destination}`, init),
@@ -1390,8 +1453,9 @@ export const api = {
     ),
     // A member's own assistant chats (routes/project_guest_chats).
     guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
-    startGuestChat: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+    startGuestChat: (projectId, choice) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
       method: 'POST',
+      ...(choice ? { body: JSON.stringify(choice) } : {}),
     }),
     updateGuestChat: (projectId, chatId, patch) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
@@ -1426,11 +1490,6 @@ export const api = {
     ),
     openReceivedProject: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}/open`, { method: 'POST' },
-    ),
-    // A live copy of a project shared with this Möbius by @handle.
-    liveCopy: (projectId) => apiFetch(`/live-copies/${encodeURIComponent(projectId)}`),
-    syncLiveCopy: (projectId) => apiFetch(
-      `/live-copies/${encodeURIComponent(projectId)}/sync`, { method: 'POST' },
     ),
     // Notes about this person's edits that a newer clashing edit replaced.
     clashes: (projectId, { signal } = {}) => apiFetch(
@@ -1483,6 +1542,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // Takes the chat out of the project, back to the owner's ordinary chats; the chat is kept.
+    unlinkChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
+      { method: 'DELETE' },
+    ),
     files: (projectId, path = '', { signal, recursive = false } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/files?path=${encodeURIComponent(path)}${recursive ? '&recursive=true' : ''}`,
       { signal },
@@ -1501,6 +1565,12 @@ export const api = {
     commitGit: (projectId, payload) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/commit`, {
         method: 'POST', body: JSON.stringify(payload),
+      },
+    ),
+    // Take the listed changed files back to the last commit.
+    discardChanges: (projectId, paths) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/git/discard`, {
+        method: 'POST', body: JSON.stringify({ paths }),
       },
     ),
     remoteStatus: (projectId, { signal } = {}) => apiFetch(
@@ -1549,18 +1619,6 @@ export const api = {
     releaseWork: (projectId, chatId = null) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/work-claim${chatId ? `?chat_id=${encodeURIComponent(chatId)}` : ''}`,
       { method: 'DELETE' },
-    ),
-    writeFile: (projectId, path, content, expectedRevision) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({
-          content,
-          ...(expectedRevision !== undefined
-            ? { expected_revision: expectedRevision }
-            : {}),
-        }),
-      },
     ),
     writeBytes: (projectId, path, bytes, expectedRevision = undefined) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/file-bytes?path=${encodeURIComponent(path)}`,
@@ -1709,6 +1767,10 @@ export const api = {
       ...options, method: 'POST', body: JSON.stringify(choice),
     }),
     disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
+    emailStyle: (options = {}) => apiFetch('/google-connection/email-style', options),
+    learnEmailStyle: (sampleSize, options = {}) => apiFetch('/google-connection/email-style', {
+      ...options, method: 'POST', body: JSON.stringify({ sample_size: sampleSize }),
+    }),
   },
   settings: {
     get: () => apiFetch('/settings'),
@@ -1797,11 +1859,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mode }),
     }),
-  },
-  storage: {
-    shared: {
-      getThemeMode: () => apiFetch('/storage/shared/theme-mode'),
-    },
   },
   notify: {
     send: (payload) => apiFetch('/notify', {
@@ -1914,6 +1971,21 @@ export const api = {
         { method: 'DELETE' },
       ),
       'Could not dismiss notification:',
+    ),
+  },
+  // What uses memory, by chat (owner only); Stop ends one chat's work and
+  // keeps the chat.
+  memory: {
+    consumers: async () => jsonOrThrow(
+      await apiFetch('/memory/consumers'),
+      'Could not read memory use:',
+    ),
+    stop: async (chatId) => jsonOrThrow(
+      await apiFetch(
+        `/memory/consumers/${encodeURIComponent(chatId)}/stop`,
+        { method: 'POST' },
+      ),
+      'Could not stop that work:',
     ),
   },
   admin: {

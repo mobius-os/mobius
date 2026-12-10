@@ -108,7 +108,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 58%, var(--border));
   border-radius: 999px;
   background: color-mix(in srgb, var(--surface) 94%, transparent);
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font: inherit;
   font-size: 12px;
   font-weight: 680;
@@ -218,6 +218,17 @@
   border-radius: 4px;
 }
 
+/* The logo and wordmark as one object for the navigation tap pulse. */
+.shell__brand-mark {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  pointer-events: none;
+  /* Keep the pivot at the mark's centre even when the desktop rail adds or
+     removes the wordmark. The button and its focus ring never scale. */
+  transform-origin: 14px center;
+}
+
 .shell__logo {
   width: 28px;
   height: 28px;
@@ -249,8 +260,12 @@
   font-weight: 600;
   letter-spacing: 0;
   color: var(--text); /* CONTRACT: high-contrast text on the opaque --bg of .shell__bar */
-  /* Accent tint in builder mode, as the color cue paired with the logo twist. */
-  transition: color 300ms ease;
+  /* The wordmark squeezes with the mark (gentler, anchored at the logo side)
+     so the brand reads as one object under the thumb. */
+  display: inline-block;
+  transform-origin: left center;
+  scale: calc(1 - var(--hold-progress, 0) * 0.08);
+  transition: color 300ms ease, scale 160ms ease;
 }
 
 /* Shown only while this Möbius runs on the staging launcher, so a developer
@@ -307,7 +322,57 @@
 /* Full standalone look: hide the nav drawer/sidebar too while the bar is
    hidden (either mode), so the app owns the entire viewport with no Möbius
    chrome. The floating exit restores everything. */
-.shell--barhidden #navigation-drawer { display: none !important; }
+.shell--barhidden:not(.shell--compact-menu) #navigation-drawer { display: none !important; }
+
+/* In a compact app, the toolbar gives back its row but keeps the very same
+   drawer toggle (including its focus target and history-backed behavior).
+   The opting-in app owns the rest of the 52px row and leaves this slot clear. */
+.shell--compact-menu {
+  --drawer-top-offset: 52px;
+}
+
+.shell--compact-menu .shell__bar {
+  overflow: visible;
+}
+
+.shell--compact-menu .shell__bar > .shell__brand {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  top: calc(100% + 4px);
+  left: max(8px, env(safe-area-inset-left, 0px));
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.shell--compact-menu .shell__bar > .shell__sr-only {
+  display: block;
+}
+
+/* With navigation open, the slot becomes the ordinary Möbius header: a full
+   strip with the logo and wordmark above the drawer, as on every other page.
+   The logo keeps its place, so only the wordmark and strip appear. */
+.shell--compact-menu-open .shell__bar::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: var(--drawer-top-offset);
+  z-index: -1;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.shell--compact-menu-open .shell__bar > .shell__brand {
+  display: flex;
+  width: auto;
+  padding: 0 8px;
+  background: transparent;
+}
 
 /* Floating exit affordance, provided by the SHELL (never the app) so
    immersive mode can't trap the user — with the bar hidden this is the
@@ -735,6 +800,18 @@
   container: settings / inline-size;
 }
 
+:is(.shell__settings-view, .shell__app-view):has(> .integrated-chat-layer--dock) {
+  --integrated-chat-dock-width: min(50%, 760px);
+}
+.shell__settings-view:has(> .integrated-chat-layer--dock) > .settings {
+  margin-right: var(--integrated-chat-dock-width);
+}
+/* An app pane docks the preview beside its frame, so the app stays usable and
+   simply reflows narrower. */
+.shell__app-view:has(> .integrated-chat-layer--dock) > .canvas-wrap {
+  width: calc(100% - var(--integrated-chat-dock-width));
+}
+
 .shell__apps-view {
   background: var(--bg);
   container: apps-directory / inline-size;
@@ -771,15 +848,125 @@
   align-items: center;
   flex: none;
 }
-/* Builder mode: the persistent 180° twist + the wordmark accent tint. */
+/* Builder mode: the persistent 180° twist, a small accent flame behind the
+   mark (below), and a faint accent glow behind the wordmark. */
 .shell__brand--builder .shell__logo {
   --logo-twist: 180deg;
-  filter: drop-shadow(
-    0 0 5px color-mix(in srgb, var(--accent) 26%, transparent)
-  );
+}
+
+/* ── Builder flame ("Silk Wick") ──────────────────────────────────────────
+   Three soft tongues and one ember rise from a violet bed behind the mark.
+   Each tongue flickers on its own irregular keyframes and a coprime duration,
+   so the combined motion never visibly repeats. Performance contract: the
+   elements exist only in builder mode, are tiny (≤ 44px box), and animate
+   only transform and opacity with no filters or blurs, so browsers can run
+   them on the compositor without repainting the gradients each frame.
+   Reduced motion keeps a static flame. */
+.shell__logo-wrap { isolation: isolate; }
+.shell__logo { position: relative; z-index: 1; }
+.shell__flame {
+  --flame: var(--accent);
+  --flame-hot: color-mix(in srgb, var(--accent) 62%, white);
+  --flame-veil: color-mix(in srgb, var(--accent) 30%, transparent);
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  margin: -24px 0 0 -22px;
+  pointer-events: none;
+  z-index: 0;
+  animation: shell-flame-kindle 520ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+/* The bed: a static violet glow, gently breathing in opacity. */
+.shell__flame::before {
+  content: "";
+  position: absolute;
+  inset: 8px 6px 4px;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at 50% 60%, var(--flame) 0%, var(--flame-veil) 48%, transparent 72%);
+  animation: shell-flame-breathe 6.2s ease-in-out infinite alternate;
+}
+.shell__flame-tongue {
+  position: absolute;
+  bottom: 12px;
+  width: 9px;
+  height: 22px;
+  border-radius: 50% 50% 45% 45% / 70% 70% 30% 30%;
+  background: radial-gradient(ellipse 50% 60% at 50% 72%, var(--flame-hot) 0%, var(--flame) 45%, var(--flame-veil) 70%, transparent 100%);
+  transform-origin: 50% 100%;
+  will-change: transform, opacity;
+}
+.shell__flame-tongue:nth-child(1) {
+  left: 8px; height: 27px;
+  animation: shell-flame-lick-a 3.05s ease-in-out infinite;
+}
+.shell__flame-tongue:nth-child(2) {
+  left: 17px; height: 31px; width: 10px;
+  animation: shell-flame-lick-b 4.25s ease-in-out -1s infinite;
+}
+.shell__flame-tongue:nth-child(3) {
+  left: 27px; height: 25px;
+  animation: shell-flame-lick-c 5.15s ease-in-out -3s infinite;
+}
+.shell__flame-ember {
+  position: absolute;
+  left: 24px;
+  bottom: 34px;
+  width: 2px;
+  height: 2px;
+  border-radius: 50%;
+  background: var(--flame-hot);
+  opacity: 0;
+  will-change: transform, opacity;
+  animation: shell-flame-ember 8s ease-out 1.5s infinite;
+}
+@keyframes shell-flame-kindle {
+  from { opacity: 0; transform: scale(0.6) translateY(4px); }
+  60% { opacity: 1; transform: scale(1.12) translateY(-1px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes shell-flame-breathe {
+  from { opacity: 0.55; }
+  37% { opacity: 0.8; }
+  61% { opacity: 0.62; }
+  to { opacity: 0.9; }
+}
+@keyframes shell-flame-lick-a {
+  0% { transform: translateY(0) scale(1, 1) skewX(0deg); opacity: 0.8; }
+  14% { transform: translateY(-1px) scale(0.86, 1.18) skewX(-6deg); opacity: 1; }
+  29% { transform: translateY(0.5px) scale(1.08, 0.88) skewX(4deg); opacity: 0.62; }
+  47% { transform: translateY(-2px) scale(0.9, 1.26) skewX(-3deg); opacity: 0.95; }
+  63% { transform: translateY(0) scale(1.02, 0.94) skewX(7deg); opacity: 0.7; }
+  81% { transform: translateY(-1px) scale(0.94, 1.12) skewX(-5deg); opacity: 0.9; }
+  100% { transform: translateY(0) scale(1, 1) skewX(0deg); opacity: 0.8; }
+}
+@keyframes shell-flame-lick-b {
+  0% { transform: translateY(0) scale(1, 1) skewX(2deg); opacity: 0.9; }
+  19% { transform: translateY(-2px) scale(0.88, 1.22) skewX(-4deg); opacity: 1; }
+  33% { transform: translateY(-0.5px) scale(0.96, 1.04) skewX(5deg); opacity: 0.75; }
+  58% { transform: translateY(-3px) scale(0.82, 1.32) skewX(-7deg); opacity: 0.98; }
+  72% { transform: translateY(0.5px) scale(1.06, 0.9) skewX(3deg); opacity: 0.68; }
+  89% { transform: translateY(-1.5px) scale(0.92, 1.16) skewX(-2deg); opacity: 0.92; }
+  100% { transform: translateY(0) scale(1, 1) skewX(2deg); opacity: 0.9; }
+}
+@keyframes shell-flame-lick-c {
+  0% { transform: translateY(0) scale(1, 1) skewX(-2deg); opacity: 0.7; }
+  23% { transform: translateY(-1.5px) scale(0.9, 1.2) skewX(6deg); opacity: 0.95; }
+  41% { transform: translateY(0.5px) scale(1.1, 0.86) skewX(-3deg); opacity: 0.55; }
+  56% { transform: translateY(-1px) scale(0.95, 1.1) skewX(4deg); opacity: 0.85; }
+  78% { transform: translateY(-2.5px) scale(0.84, 1.28) skewX(-6deg); opacity: 1; }
+  100% { transform: translateY(0) scale(1, 1) skewX(-2deg); opacity: 0.7; }
+}
+@keyframes shell-flame-ember {
+  0% { transform: translate(0, 0); opacity: 0; }
+  12% { opacity: 1; }
+  55% { transform: translate(-2px, -9px); opacity: 0.8; }
+  100% { transform: translate(1px, -16px); opacity: 0; }
 }
 .shell__brand--builder .shell__wordmark {
-  color: var(--accent);
+  /* Text stays in the theme text colour: the flame is the accent cue. */
+  color: var(--text);
   text-shadow: 0 0 7px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 /* Same-beat timing (polish item 5 + round 4 item 1): the logo and wordmark
@@ -837,9 +1024,8 @@
 .shell__brand.is-snapping .shell__logo {
   animation: shell-logo-snap 140ms cubic-bezier(0.25, 0.8, 0.25, 1);
 }
-/* The wordmark tint keeps pace with the one-shot mode beat. Its faint halo and
-   the logo's matching drop-shadow are static settled-state cues, with no
-   perpetual header animation. */
+/* The wordmark keeps pace with the one-shot mode beat. Its faint glow is a
+   static settled-state cue; the flame behind the mark is the builder accent. */
 .shell__bar[data-mode-phase="entering"] .shell__wordmark { transition-duration: 220ms; }
 .shell__bar[data-mode-phase="exiting"] .shell__wordmark { transition-duration: 140ms; }
 @keyframes shell-logo-ignite {
@@ -849,6 +1035,33 @@
 @keyframes shell-logo-snap {
   from { scale: 0.84; }
   to { scale: 1; }
+}
+/* Navigation tap pulse: one squeeze-and-spring on the whole brand mark (logo
+   and wordmark together) on every drawer toggle, open and close alike. The
+   mark stays on its own compositor layer (will-change below): opening mounts
+   the whole drawer in the same frame, and a pulse that needed the main thread
+   froze through that work on a phone. A hold-owned beat or the ignite/snap
+   flourish suppresses the pulse so a builder toggle never double-animates. */
+.shell__brand-mark {
+  will-change: scale;
+}
+.shell__brand.is-tap-pulse-a:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__brand-mark {
+  animation: shell-brand-tap-a 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
+}
+.shell__brand.is-tap-pulse-b:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__brand-mark {
+  animation: shell-brand-tap-b 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
+}
+@keyframes shell-brand-tap-a {
+  0% { scale: 1; }
+  30% { scale: 0.93; }
+  68% { scale: 1.025; }
+  100% { scale: 1; }
+}
+@keyframes shell-brand-tap-b {
+  0% { scale: 1; }
+  30% { scale: 0.93; }
+  68% { scale: 1.025; }
+  100% { scale: 1; }
 }
 /* Screen-reader-only mode announcement (standard clip technique). */
 .shell__sr-only {
@@ -886,9 +1099,9 @@
 @media (prefers-reduced-motion: reduce) {
   .shell__connection-status-icon { animation: none !important; }
   .shell__connection-status-label { transition: none; }
-  /* The mark flip + tint switch INSTANTLY; the completion spring/snap is skipped
+  /* The mark flip switches INSTANTLY; the completion spring/snap is skipped
      (the JS still fires the haptics — motion is dropped, feedback is not). The
-     static shared halo needs no special reduced-motion branch. The hold
+     static wordmark glow needs no special reduced-motion branch. The hold
      compression remains immediate direct feedback, with no animated release. */
   .shell__logo { transition: none; }
   .shell__wordmark { transition: none; }
@@ -901,6 +1114,13 @@
   .shell__brand.is-snapping .shell__logo,
   .shell__brand.is-beat-held-a .shell__logo,
   .shell__brand.is-beat-held-b .shell__logo { animation: none; }
+  /* !important: the pulse selectors (several :not() guards) and the per-tongue
+     nth-child rules outrank these, and reduced motion must always win. */
+  .shell__brand .shell__brand-mark,
+  .shell__flame,
+  .shell__flame::before,
+  .shell__flame-tongue { animation: none !important; }
+  .shell__flame-ember { animation: none !important; opacity: 0; }
 }
 
 /* Desktop productivity shell: the workspace starts at the very top, while a
@@ -1033,15 +1253,23 @@
     margin: 0;
   }
 
+  /* Each rail glyph sits exactly where the expanded drawer draws the same
+     action's glyph, so opening and closing the drawer never nudges an icon.
+     Spell the offsets in the drawer's own terms (58px header, 8px body inset,
+     11px item padding, 12px bottom inset, a 20px glyph in a 40px button) minus
+     this bar's 12px padding: desktop density rounds every length separately,
+     and only matching terms round to matching positions. */
   .shell__rail-actions {
-    width: 100%;
+    align-self: stretch;
     flex: 1;
     min-height: 0;
     display: flex;
     flex-direction: column;
-    align-items: center;
+    align-items: flex-start;
     gap: 0;
-    margin-top: 54px;
+    margin-top: calc(58px + 8px - 12px);
+    margin-bottom: calc(max(12px, env(safe-area-inset-bottom)) - 12px);
+    margin-left: calc(8px + 11px - (40px - 20px) / 2 - 12px);
   }
 
   .shell__rail-action {
@@ -1114,4 +1342,53 @@
   .shell--barhidden::before {
     display: none;
   }
+}
+
+/* A project in front owns the whole workspace on desktop: its own sidebar
+   takes the place of the Möbius rail and docked sidebar (Shell.jsx
+   projectFocus). The saved sidebar preference is untouched and returns when
+   the project leaves the front. */
+@media (min-width: 1024px) {
+  .shell--project-focus::before,
+  .shell--project-focus .shell__bar,
+  .shell--project-focus .drawer--persistent { display: none; }
+  .shell--project-focus > .shell__tabstrip,
+  .shell--project-focus > .shell__content { margin-left: 0; }
+}
+
+/* A project in front shows only its own tabs: it covers the content area,
+   including where the Möbius tab strips sit, and those strips step aside. */
+.shell--project-open .shell__tabstrip:not(.project-tabs__strip),
+.shell--project-open .workspace__chrome { visibility: hidden; pointer-events: none; }
+.shell__view.shell__project-view--covering {
+  inset: 0;
+  width: auto;
+  height: auto;
+  z-index: 6;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+/* A project chat tab: the chat view fills the project's page. */
+.shell__project-chat { position: relative; height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.shell__project-chat > * { flex: 1 1 auto; min-height: 0; }
+
+/* Phone: inside a project the project's own bar replaces the Möbius bar. The
+   bar keeps only the top safe area; its search and notification panels stay
+   mounted (they are fixed overlays) and sit below the project's bar. */
+.shell--project-phone {
+  --shell-bar-height: 56px;
+}
+.shell--project-phone .shell__bar {
+  height: env(safe-area-inset-top, 0px);
+  min-height: 0;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.shell--project-phone .shell__bar > :not(.shell__bar-actions),
+.shell--project-phone .shell__bar-actions > :not(.notification-center),
+.shell--project-phone .notification-center .global-search-button,
+.shell--project-phone .notification-center .notification-bell {
+  display: none;
 }

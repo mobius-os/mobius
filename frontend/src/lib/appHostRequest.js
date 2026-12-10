@@ -39,12 +39,20 @@ export function appHostRequest(message) {
     const strict = message.type === 'moebius:open-existing-chat'
     if (strict && (typeof message.requestId !== 'string'
         || !/^open-chat:[a-z0-9]+:[a-z0-9]+$/i.test(message.requestId))) return null
+    const draft = typeof message.draft === 'string' ? message.draft : ''
+    const view = message.view === 'changes' ? 'changes' : null
+    // `preview: true` asks for the read-only preview beside the app instead of
+    // the full chat. It is an option rather than a request type so an older
+    // host that drops it still opens the full chat. A draft or the Changes view
+    // needs the full chat, so either one wins over a preview.
+    const preview = message.preview === true && !draft && !view
     return {
       type: 'moebius:open-chat',
       chatId: message.chatId,
       ...(strict ? { requireExisting: true, requestId: message.requestId } : {}),
-      ...(message.view === 'changes' ? { view: 'changes' } : {}),
-      draft: typeof message.draft === 'string' ? message.draft : '',
+      ...(view ? { view } : {}),
+      ...(preview ? { preview: true } : {}),
+      draft,
     }
   }
   if (message.type === 'moebius:open-app') {

@@ -27,9 +27,9 @@ export function MobiusMenu() {
     <div className="drawer__item drawer__item--new"><span className="drawer__item-icon"><NewChatNavIcon /></span><span className="drawer__item-text">New chat</span></div>
     <div className="drawer__item drawer__item--projects"><span className="drawer__item-icon"><ProjectsNavIcon /></span><span className="drawer__item-text">Projects</span></div>
     <div className="wt-menu__apps">
-      <span className="drawer__apps-card-title wt-menu__apps-title"><AppsNavIcon width={16} height={16} />Apps</span>
+      <span className="icon-strip__title wt-menu__apps-title"><AppsNavIcon width={16} height={16} />Apps</span>
       <span className="wt-menu__apps-row"><i /><i /><i /><i /></span>
     </div>
-    <div className="wt-menu__foot drawer__item"><span className="drawer__item-icon"><SettingsNavIcon /></span><span className="drawer__item-text">Settings</span></div>
+    <div className="wt-menu__foot drawer__item drawer__item--settings"><span className="drawer__item-icon"><SettingsNavIcon /></span><span className="drawer__item-text">Settings</span></div>
   </nav>
 }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 import time
@@ -38,6 +38,8 @@ MAX_PEERS = 200
 MAX_SCOPE_MESSAGES = 1000
 MAX_DIRECT_MESSAGES_PER_RECIPIENT = 1000
 MAX_CONTEXT_PEERS = 24
+# An idle chat whose turn started this recently is still listed as a peer.
+RECENT_PEER_WINDOW = timedelta(hours=24)
 # A turn's coordination block carries at most this many notes, each whole up
 # to context_budget.PEER_NOTE_CHARS. A longer note arrives as a marked excerpt
 # naming read_agent_message, so the block stays bounded and its cursor still
@@ -334,6 +336,33 @@ def _scope_membership(
   )
 
 
+# A helper whose turn is over only runs again when its parent follows up.
+_FINISHED_HELPER_STATUSES = frozenset({
+  "completed", "stopped", "failed", "interrupted", "cancelled",
+})
+# Runs that will still read a queued note without anyone following up.
+_LIVE_RUN_STATUSES = frozenset({
+  "running", "resume_pending", "parked", "parked_notified",
+})
+
+
+def finished_helper_reach(parent_chat_id: str, name: str) -> str:
+  """How to reach a finished helper: only its parent can start its turn."""
+  return (
+    f"finished helper: it reads notes only when its parent {parent_chat_id} "
+    f"follows up with message_agent(helper={name!r}); send your note to that "
+    "parent instead"
+  )
+
+
+def _helper_reach(
+  status: str, parent_chat_id: str | None, delegation: Any | None,
+) -> str | None:
+  if delegation is None or status not in _FINISHED_HELPER_STATUSES:
+    return None
+  return finished_helper_reach(str(parent_chat_id), str(delegation.task_key))
+
+
 def _delegation_status(
   row: models.Delegation, run: Any | None,
 ) -> str:
@@ -413,6 +442,7 @@ def scope_participants(
       "provider": provider,
       "parent_chat_id": parent_chat_id,
       "status": status,
+      "reach": _helper_reach(status, parent_chat_id, delegation),
       "online": is_alive(chat_id),
       "is_current": chat_id == current_chat_id,
       "scope_member": True,
@@ -542,6 +572,111 @@ def active_peers(
   return result
 
 
+def _idle_peers(
+  db: Session,
+  listed: dict[str, dict[str, Any]],
+  *,
+  current_chat_id: str | None,
+  include_global_goals: bool,
+) -> list[dict[str, Any]]:
+  """Addressable chats with no running turn that the roster would miss.
+
+  A direct note reaches any agent chat, not only a running one, so the roster
+  also lists chats whose turn started within RECENT_PEER_WINDOW (newest first,
+  at most MAX_PEERS) and the parent of every listed helper, so an idle lead
+  of a running helper is never hidden behind its helpers. Other chats'
+  finished helpers are left out: they would crowd the roster, and only their
+  (listed) parent can resume them.
+  """
+  from app.runner_registry import registry
+
+  cutoff = now_naive_utc() - RECENT_PEER_WINDOW
+  recent_ids = [
+    str(chat_id) for (chat_id, _) in db.query(
+      models.ChatRun.chat_id, func.max(models.ChatRun.started_at),
+    ).join(
+      models.Chat, models.Chat.id == models.ChatRun.chat_id,
+    ).filter(
+      models.ChatRun.started_at >= cutoff,
+      models.Chat.deleted_at.is_(None),
+    ).group_by(models.ChatRun.chat_id).order_by(
+      func.max(models.ChatRun.started_at).desc(),
+    ).limit(MAX_PEERS).all()
+  ]
+  wanted = [chat_id for chat_id in recent_ids if chat_id not in listed]
+  delegations: dict[str, Any] = {}
+  # Parents of helpers, then their parents, until no new chat appears.
+  pending = set(wanted) | set(listed)
+  while pending and len(wanted) < MAX_PEERS:
+    for row in db.query(
+      models.Delegation.child_chat_id, models.Delegation.task_key,
+      models.Delegation.provider, models.Delegation.parent_chat_id,
+      models.Delegation.interrupted_at, models.Delegation.cancelled_at,
+      models.Delegation.source_work_status,
+    ).filter(models.Delegation.child_chat_id.in_(pending)).all():
+      delegations[str(row.child_chat_id)] = row
+    parents = {
+      str(delegations[chat_id].parent_chat_id) for chat_id in pending
+      if chat_id in delegations
+    } - set(listed) - set(wanted)
+    wanted.extend(sorted(parents))
+    pending = parents
+  wanted = sorted(_agent_chat_ids(db, wanted[:MAX_PEERS]))
+  if not wanted:
+    return []
+  chats = {
+    str(row.id): row for row in db.query(
+      models.Chat.id, models.Chat.title, models.Chat.provider,
+    ).filter(models.Chat.id.in_(wanted)).all()
+  }
+  runs = _latest_runs(db, wanted)
+  result = []
+  for chat_id in wanted:
+    chat, run = chats[chat_id], runs.get(chat_id)
+    delegation = delegations.get(chat_id)
+    if delegation is not None:
+      status = _delegation_status(delegation, run)
+      if status in _FINISHED_HELPER_STATUSES:
+        # Only its parent can resume it, and the parent is listed; a note
+        # sent to it directly comes back unreachable naming that parent.
+        continue
+      parent_chat_id = str(delegation.parent_chat_id)
+    else:
+      status = (
+        str(run.status) if run is not None and run.status == "failed" else "idle"
+      )
+      parent_chat_id = None
+    result.append({
+      "id": chat_id,
+      "name": (
+        delegation.task_key if delegation is not None
+        else chat.title or "Agent"
+      ),
+      "title": (
+        helper_chat_title(chat.title, delegation.task_key)
+        if delegation is not None else None
+      ),
+      "role": "helper" if delegation is not None else "agent",
+      "provider": (
+        delegation.provider if delegation is not None
+        else (run.provider if run is not None else None) or chat.provider
+      ),
+      "parent_chat_id": parent_chat_id,
+      "status": status,
+      "reach": _helper_reach(status, parent_chat_id, delegation),
+      "online": registry.is_alive(chat_id),
+      "is_current": chat_id == current_chat_id,
+      "scope_member": False,
+      "goal": (
+        run.goal_objective if run is not None and include_global_goals
+        else None
+      ),
+      "started_at": run.started_at.isoformat() if run and run.started_at else None,
+      "ended_at": run.ended_at.isoformat() if run and run.ended_at else None,
+    })
+  return result
+
+
 def peer_roster(
   db: Session,
   scope: CoordinationScope,
@@ -551,7 +686,8 @@ def peer_roster(
   after_id: str | None = None,
   include_global_goals: bool = False,
 ) -> PeerPage:
-  """Merge live global peers with historical peers in the current scope."""
+  """Every addressable peer: the current scope's agents, every running chat,
+  recently active chats and the parents of listed helpers."""
   scope_rows = scope_participants(
     db, scope, current_chat_id=current_chat_id, limit=MAX_PEERS,
   )
@@ -571,6 +707,11 @@ def peer_roster(
     existing = merged.get(str(peer["id"]))
     if existing is not None and peer.get("goal") is None:
       peer["goal"] = existing.get("goal")
+    merged[str(peer["id"])] = peer
+  for peer in _idle_peers(
+    db, merged, current_chat_id=current_chat_id,
+    include_global_goals=include_global_goals,
+  ):
     merged[str(peer["id"])] = peer
   ordered = sorted(
     merged.values(),
@@ -801,8 +942,8 @@ def serialize_messages(
 
 
 _MODEL_PEER_KEYS = (
-  "id", "name", "title", "role", "provider", "parent_chat_id", "status", "online",
-  "is_current", "scope_member", "goal",
+  "id", "name", "title", "role", "provider", "parent_chat_id", "status", "reach",
+  "online", "is_current", "scope_member", "goal",
 )
 _MODEL_MESSAGE_KEYS = (
   "id", "kind", "sender_chat_id", "sender_name", "recipient_chat_id",
@@ -1818,6 +1959,42 @@ def note_owner_message_to_parent(
   )
 
 
+def _unaddressable_recipients_message(
+  db: Session, sender_chat_id: str, missing: list[str],
+) -> str:
+  """Refuse unknown recipients, naming the peer chat id of a helper reference.
+
+  Agents often pass their own helper's name or helper_id, which address the
+  helper tools; peer notes take the helper's chat id instead.
+  """
+  message = "A recipient is not an addressable Möbius peer."
+  helpers: dict[str, str] = {}
+  for batch in _batches(missing):
+    rows = db.query(
+      models.Delegation.id, models.Delegation.task_key,
+      models.Delegation.child_chat_id,
+    ).filter(
+      models.Delegation.parent_chat_id == sender_chat_id,
+      or_(
+        models.Delegation.id.in_(batch),
+        models.Delegation.task_key.in_(batch),
+      ),
+    ).order_by(models.Delegation.created_at.desc()).all()
+    for row in rows:  # newest first, as the helper tools resolve names
+      for reference in (row.id, row.task_key):
+        if reference in batch:
+          helpers.setdefault(reference, row.child_chat_id)
+  if not helpers:
+    return message
+  hints = ", ".join(
+    f"{reference} -> {chat_id}" for reference, chat_id in helpers.items()
+  )
+  return (
+    f"{message} Helper names and helper_id are not peer ids; use the "
+    f"helper's peer_chat_id instead ({hints})."
+  )
+
+
 def send_agent_message(
   *,
   owner_id: int,
@@ -1864,7 +2041,10 @@ def send_agent_message(
       raise ValueError("An agent cannot send a peer note to itself.")
     addressable = _agent_chat_ids(db, set(unique_recipients))
     if addressable != set(unique_recipients):
-      raise ValueError("A recipient is not an addressable Möbius peer.")
+      raise ValueError(_unaddressable_recipients_message(
+        db, sender_chat_id,
+        [value for value in unique_recipients if value not in addressable],
+      ))
     network = CoordinationScope(
       kind="workspace", id=str(owner_id), root_chat_id=sender_chat_id,
     )
@@ -1925,6 +2105,8 @@ async def deliver_work_claim_revocation(
     acknowledge_transfer_notice, stage_retire_obsolete_transfer_notices,
   )
 
+  # Issues an UPDATE only when this claim has an obsolete notice; with none,
+  # the commit just ends the read and the refresh below reads current state.
   stage_retire_obsolete_transfer_notices(db, claim_id=notice.claim_id)
   db.commit()
   db.refresh(notice)
@@ -1950,8 +2132,13 @@ async def deliver_work_claim_revocation(
   return delivered
 
 
-async def recover_work_claim_revocations() -> None:
-  """The existing runtime sweep repairs crashes before peer persistence/delivery."""
+def _retire_and_list_pending_transfer_notices() -> list[tuple[str, int]]:
+  """One worker-owned unit of work: retire obsolete notices, list the rest.
+
+  An idle sweep only reads: each retirement updates only when it matches an
+  unresolved notice. Each sweep re-derives this from durable rows, so skipping
+  the write never hides a notice from the next one.
+  """
   from app.agent_work_claims import (
     pending_transfer_notices, stage_retire_obsolete_transfer_notices,
   )
@@ -1960,8 +2147,16 @@ async def recover_work_claim_revocations() -> None:
   with SessionLocal() as db:
     stage_retire_obsolete_transfer_notices(db)
     db.commit()
-    identities = [(row.claim_id, row.revision)
-                  for row in pending_transfer_notices(db).all()]
+    return [(row.claim_id, row.revision)
+            for row in pending_transfer_notices(db).all()]
+
+
+async def recover_work_claim_revocations() -> None:
+  """The existing runtime sweep repairs crashes before peer persistence/delivery."""
+  from app.database import SessionLocal
+  from app.settled import run_settled
+
+  identities = await run_settled(_retire_and_list_pending_transfer_notices)
   for identity in identities:
     try:
       with SessionLocal() as db:
@@ -2295,8 +2490,10 @@ def unreachable_reasons(
   """Name recipients that recorded facts say will not read mail soon.
 
   Only durable state counts, never elapsed time: a deleted chat, a latest
-  physical run that failed, or one stopped before its provider turn began. A
-  running, parked, resuming, or idle chat is queued for its next turn.
+  physical run that failed, one stopped before its provider turn began, or a
+  helper whose turn is over (only its parent's message_agent starts another;
+  the reason names that parent). A running, parked, resuming, or idle
+  top-level chat is queued for its next turn.
   """
   if len(chat_ids) > _ID_BATCH:
     return {key: reason for batch in _batches(chat_ids)
@@ -2310,9 +2507,8 @@ def unreachable_reasons(
       models.Chat.id.in_(ids), models.Chat.deleted_at.is_not(None),
     ).all()
   }
-  for chat_id, run in _latest_runs(
-    db, [chat_id for chat_id in ids if chat_id not in reasons],
-  ).items():
+  runs = _latest_runs(db, [chat_id for chat_id in ids if chat_id not in reasons])
+  for chat_id, run in runs.items():
     never_started = run.provider_execution_admitted is False
     if run.status == "failed":
       reasons[chat_id] = (
@@ -2321,6 +2517,20 @@ def unreachable_reasons(
       )
     elif run.status == "stopped" and never_started:
       reasons[chat_id] = "its latest run was stopped before starting"
+  # A helper whose turn is over keeps a note unread until its parent follows
+  # up, so the sender is pointed at that parent.
+  for row in db.query(
+    models.Delegation.child_chat_id, models.Delegation.parent_chat_id,
+    models.Delegation.task_key,
+  ).filter(models.Delegation.child_chat_id.in_(ids)).all():
+    chat_id = str(row.child_chat_id)
+    run = runs.get(chat_id)
+    if reasons.get(chat_id) == "the chat is deleted" or run is None:
+      continue
+    if run.status in _LIVE_RUN_STATUSES:
+      continue
+    reach = finished_helper_reach(str(row.parent_chat_id), str(row.task_key))
+    reasons[chat_id] = f"{reasons[chat_id]}; {reach}" if chat_id in reasons else reach
   return reasons
 
 
@@ -2408,21 +2618,28 @@ async def settle_claims_with_owner(chat_id: str) -> None:
   reconciliation. No follower chat-wide interrupt is sent. Failure leaves
   durable outcomes for the next supervisor pass, never a false receipt.
   """
-  from app.agent_work_claims import (
-    stage_settle_claims_with_owner,
-  )
-  from app.database import SessionLocal
+  from app.goal_dependencies import deliver_pending_dependencies
+  from app.settled import run_settled
 
   try:
-    with SessionLocal() as db:
-      if stage_settle_claims_with_owner(db, chat_id):
-        db.commit()
-      else:
-        db.rollback()
-      from app.goal_dependencies import deliver_pending_dependencies
-      await deliver_pending_dependencies()
+    # The repair commits in its worker before the nudge reads it; a cancelled
+    # caller waits for that commit rather than abandoning it mid-thread.
+    await run_settled(_stage_and_commit_claims_with_owner, chat_id)
+    await deliver_pending_dependencies()
   except Exception:
     log.warning("claim settlement failed chat=%s", chat_id, exc_info=True)
+
+
+def _stage_and_commit_claims_with_owner(chat_id: str) -> None:
+  """``settle_claims_with_owner``'s write, in a session its worker owns."""
+  from app.agent_work_claims import stage_settle_claims_with_owner
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    if stage_settle_claims_with_owner(db, chat_id):
+      db.commit()
+    else:
+      db.rollback()
 
 
 _SETTLEMENT_TASKS: set[asyncio.Task] = set()

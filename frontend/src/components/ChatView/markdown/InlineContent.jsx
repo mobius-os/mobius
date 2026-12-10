@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import DOMPurify from 'dompurify'
-import { getToken, isEphemeralAuth, BASE, apiFetch } from '../../../api/client.js'
+import { getToken, isEphemeralAuth, BASE, apiFetch, apiUrl } from '../../../api/client.js'
 import { mediaTokenParam } from '../../../api/mediaToken.js'
 import { useMathHtml } from './math.js'
 import { imageDimensionsForHref, imageUnreadableForHref, imageVarsFromDims } from './imageDims.js'
@@ -242,7 +242,7 @@ function resolveStaticImageSrc(href) {
 }
 
 function chatMediaSrc(rawSrc, param) {
-  const src = `${BASE}${new URL(rawSrc, location.origin).pathname}${param}`
+  const src = `${apiUrl(new URL(rawSrc, location.origin).pathname)}${param}`
   // Generated files have no display derivative (preview only selects
   // inline delivery), so the viewer reuses the transcript's URL rather
   // than downloading the original a second time.

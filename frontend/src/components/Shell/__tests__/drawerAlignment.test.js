@@ -31,7 +31,10 @@ test('collapsed and expanded drawer actions share one vertical rhythm', () => {
   assert.equal(px(drawerItem, 'min-height'), DRAWER_ROW_HEIGHT)
   assert.equal(px(drawerRow, 'height'), DRAWER_ROW_HEIGHT)
   assert.doesNotMatch(newChat, /(?:min-height|padding|border|box-shadow)\s*:/)
-  assert.equal(58 + px(desktopDrawerBody, 'padding'), 12 + px(desktopRail, 'margin-top'))
+  assert.equal(px(desktopDrawerBody, 'padding'), 8)
+  assert.match(desktopRail, /margin-top:\s*calc\(58px \+ 8px - 12px\);/)
+  assert.match(desktopRail, /margin-bottom:\s*calc\(max\(12px, env\(safe-area-inset-bottom\)\) - 12px\);/)
+  assert.match(desktopDrawerBody, /padding: 8px 8px max\(12px, env\(safe-area-inset-bottom\)\);/)
   assert.equal(px(desktopDrawerItem, 'min-height'), px(desktopRailAction, 'height'))
   assert.match(
     desktopRail,
@@ -48,12 +51,14 @@ test('the expanded desktop drawer edge continues through its header', () => {
   )
 })
 
-test('phone drawer increases row type without changing the section-title scale', () => {
-  const drawerItem = ruleBody(drawerCss, '.drawer__item')
-  const drawerLabel = ruleBody(drawerCss, '.drawer__label')
-
-  assert.equal(px(drawerItem, 'font-size'), 15)
-  assert.equal(px(drawerLabel, 'font-size'), 14)
+test('drawer rows sit a step above the section-title scale at every width', () => {
+  const desktop = drawerCss.slice(drawerCss.indexOf("/* Desktop's collapsed rail"))
+  assert.equal(px(ruleBody(drawerCss, '.drawer__item'), 'font-size'), 15)
+  assert.equal(px(ruleBody(drawerCss, '.drawer__label'), 'font-size'), 13)
+  assert.equal(px(ruleBody(desktop, '.drawer__label'), 'font-size'), 13)
+  assert.match(ruleBody(drawerCss, '.drawer__label'), /color: var\(--drawer-heading\);/)
+  assert.match(ruleBody(drawerCss, '.drawer__section-count'), /color: var\(--drawer-heading\);/,
+    'the Pinned count follows its heading ink')
 })
 
 test('now-playing actions keep full touch targets', () => {

@@ -26,10 +26,9 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
 - **Chat persistence.** Transcript-row and `Chat.pending_messages` mutations
   go through `chat_writer.py` domain commands, using `transcript_rows.py` inside
   that transaction; create chats only through `chat_writer.create_chat`. The
-  legacy `chats.messages` column is a mirror the commit hook derives from the
-  rows: never read or write it directly; `transcript_rows` readers serve an
-  unconverted chat from it themselves. Read `TRANSCRIPT_STORAGE_DESIGN.md`
-  before changing chat persistence.
+  rows are a chat's only transcript copy (the legacy `chats.messages` column
+  is retired). Read `TRANSCRIPT_STORAGE_DESIGN.md` before changing chat
+  persistence.
 - **Local platform commits.** Updates carry local commits as labelled units
   and retire a unit's unchanged files once the release merges its pull
   request. Contribute records that itself; when you open a pull request for a
@@ -99,24 +98,32 @@ The app container has no Docker (see `platform-reference`), which is not a
 reason to hide or skip validation. Inside Möbius:
 
 - run `scripts/test.sh --fast` for the cheap hermetic contracts and
-  `scripts/wt-pytest.sh <focused tests>` for the changed behavior. Run
-  frontend suites, coverage included, through `scripts/wt-npm.sh` too; it
-  keeps their bulky scratch off the small data volume. To re-check one
+  `scripts/wt-pytest.sh <focused tests>` for the changed behavior. When
+  backend tests fail and you need to know whether your change broke them,
+  `scripts/wt-pytest-compare.py --base <rev> -- <wt-pytest arguments>`
+  reruns only the failures on a temporary checkout of `<rev>` (space-checked,
+  removed afterwards) and sorts them into newly broken, already broken,
+  skipped and never ran. Run frontend suites, coverage included, through
+  `scripts/wt-npm.sh` too; it keeps their bulky scratch off the small data
+  volume. To re-check one
   frontend file, use `scripts/wt-npm.sh run -s test:lib:file -- <path>` (or
   `test:hooks:file` for hook tests) rather than the whole suite. That
   scratch lives on the container's own disk, which Railway's Free and Trial
   plans cap at about 1 GB (exceeding it redeploys the service): on those
   plans run only focused tests, never a full suite or coverage;
-- keep resources bounded: the container shares one cgroup quota — about 4
-  CPUs, 1000 process ids, and one ~4 GB memory limit, whatever `nproc`
-  reports — with every running chat and helper, so aggregate concurrency
-  counts, not just one process's memory. Build the shell only through
-  `npm run build` (it caps the heap
-  and takes the build lock); never call `vite` directly. Frontend tests run one
-  worker by default (`MOBIUS_TEST_CONCURRENCY`; most workers need about 100 MB,
-  component-rendering workers reach about 900 MB, so three nearly fill a
-  4 GB container); raise it to at most 2, only when no other chat is running,
-  and never run test suites in parallel. A component test that
+- keep resources bounded: every running chat and helper shares one cgroup's
+  CPU, process-id and memory limits, which vary by install whatever `nproc`
+  reports, so aggregate concurrency counts, not just one process's memory.
+  Build the shell only through `npm run build` (it caps the heap and takes the
+  build lock); never call `vite` directly. Run focused tests first; a full or
+  multi-worker suite is fine whenever the runner admits it. `wt-pytest.sh` and
+  `wt-npm.sh` measure the free memory, keep a reserve for the owner, choose the
+  worker count themselves (`-n auto` or `-n N` is capped, not passed through)
+  and run one heavy suite at a time across all chats, so never set
+  `-n`, `MOBIUS_TEST_CONCURRENCY` or `MOBIUS_TEST_WORKERS` to push past them.
+  A refusal (exit 75), `Terminated`, `node down` or an OOM kill means stop and
+  report, not retry harder; never detach a run with `nohup` or `setsid` to
+  outlive a stop. A component test that
   renders through Vite creates its server with `createSsrRenderServer` from
   `frontend/src/lib/__tests__/ssrRenderServer.mjs`, never with `createServer`
   directly;

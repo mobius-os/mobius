@@ -1170,11 +1170,17 @@ def test_review_stop_from_its_own_chat_refuses_instead_of_ending_the_callers_tur
   import app.chat
   db, row, principal = setup  # the fixture's principal is the owning chat's agent run
   assert principal.chat_id == row.chat_id
-  monkeypatch.setattr(app.chat, "stop_chat_for", lambda *a, **k: pytest.fail("stopped the calling chat"))
+  monkeypatch.setattr(app.chat, "stop_chat_tree", lambda *a, **k: pytest.fail("stopped the calling chat"))
   with pytest.raises(HTTPException) as error:
     asyncio.run(routes.stop_review(1, row.id, db, principal))
   assert error.value.status_code == 409
   assert "your current turn" in error.value.detail
+
+
+def _confirmed_tree_stop():
+  """A Stop that ended the chat and found nothing still working below it."""
+  import app.chat
+  return app.chat.ChatTreeStopOutcome(app.chat.ChatStopOutcome(True), [])
 
 
 @pytest.mark.parametrize("caller, expected", [("owner", "owner"), ("other_chat_agent", "agent")])
@@ -1188,11 +1194,11 @@ def test_review_stop_records_a_goal_hold_naming_who_stopped_it(setup, monkeypatc
   }[caller]
   calls = []
 
-  async def stop_chat_for(chat_id, **kwargs):
+  async def stop_chat_tree(chat_id, **kwargs):
     calls.append((chat_id, kwargs))
-    return True, []
+    return _confirmed_tree_stop()
 
-  monkeypatch.setattr(app.chat, "stop_chat_for", stop_chat_for)
+  monkeypatch.setattr(app.chat, "stop_chat_tree", stop_chat_tree)
   assert asyncio.run(routes.stop_review(1, row.id, db, stopper))["stopped"] is True
   (chat_id, kwargs), = calls
   assert chat_id == row.chat_id
@@ -1202,11 +1208,13 @@ def test_review_stop_records_a_goal_hold_naming_who_stopped_it(setup, monkeypatc
   assert (goal_hold(goal) or {}).get("actor") == expected
 
 
-@pytest.mark.parametrize("goal_owned", [False, True])
-def test_review_stop_cascades_to_running_reviewer(setup, monkeypatch, goal_owned):
+@pytest.mark.parametrize("goal_owned, parent_stops", [
+  (False, True), (True, True), (False, False),
+])
+def test_review_stop_cascades_to_running_reviewer(setup, monkeypatch, goal_owned, parent_stops):
   import app.chat
+  from app import delegations as delegations_mod
   from app.database import SessionLocal
-  from app.routes import delegations as delegation_routes
   from datetime import UTC, datetime
   db, row, parent, child, _, _ = reviewer_context(setup, monkeypatch)
   previous = row.outcomes_json[domain.key(ITEM)]
@@ -1219,19 +1227,21 @@ def test_review_stop_cascades_to_running_reviewer(setup, monkeypatch, goal_owned
     db.commit()
   async def stopped(chat_id, **kwargs):
     assert chat_id == row.chat_id
-    return True, []
+    return app.chat.ChatStopOutcome(parent_stops)
   cancelled = []
-  async def cancel_child(delegation_id):
+  # A review's Stop reaches its reviewer even when the parent's own Stop did
+  # not settle, as it always has; it then reports the Stop as not done.
+  async def cancel_child(delegation_id, **_stop):
     cancelled.append(delegation_id)
     with SessionLocal() as other:
       other.get(models.Delegation, delegation_id).cancelled_at = datetime.now(UTC)
       other.commit()
-    return True
-  monkeypatch.setattr(app.chat, "stop_chat_for", stopped)
-  monkeypatch.setattr(delegation_routes, "cancel_delegation_execution", cancel_child)
+    return delegations_mod._BRANCH_CANCELLED
+  monkeypatch.setattr(app.chat, "_stop_chat_for_locked", stopped)
+  monkeypatch.setattr(delegations_mod, "_cancel_branch", cancel_child)
   result = asyncio.run(routes.stop_review(1, row.id, db,
     Principal(owner=parent.owner, app_id=None)))
-  assert result["stopped"] is True
+  assert result["stopped"] is parent_stops
   assert cancelled == [child.id]
   db.refresh(child)
   assert child.cancelled_at is not None
@@ -1239,21 +1249,28 @@ def test_review_stop_cascades_to_running_reviewer(setup, monkeypatch, goal_owned
 
 def test_review_stop_fences_completed_parent_before_child_cancel_wait(setup, monkeypatch):
   from app import chat_queue
+  from app import delegations as delegations_mod
   from app.database import SessionLocal
-  from app.routes import delegations as delegation_routes
   db, row, parent, child, reviewer, body = reviewer_context(setup, monkeypatch)
   previous = row.outcomes_json[domain.key(ITEM)]
   domain.save_outcome(db, row, domain.key(ITEM), {**previous, "state": "reviewing"})
   db.get(models.ChatRun, parent.run_id).status = "completed"
   db.commit()
-  real_cascade = delegation_routes.cancel_active_for_parent
+  real_cascade = delegations_mod.stop_helpers_under
   cascade_started = asyncio.Event()
+  parent_gate_free = []
 
-  async def cascade(*args):
+  async def cascade(*args, **kwargs):
+    # The parent's own Stop and this walk are one hold of the parent's gate.
+    gate = chat_queue.get_transition_lock(row.chat_id)
+    free = gate.try_acquire()
+    if free:
+      gate.release()
+    parent_gate_free.append(free)
     cascade_started.set()
-    return await real_cascade(*args)
+    return await real_cascade(*args, **kwargs)
 
-  monkeypatch.setattr(delegation_routes, "cancel_active_for_parent", cascade)
+  monkeypatch.setattr(delegations_mod, "stop_helpers_under", cascade)
 
   async def exercise():
     async with chat_queue.get_transition_lock(child.child_chat_id):
@@ -1268,6 +1285,7 @@ def test_review_stop_fences_completed_parent_before_child_cancel_wait(setup, mon
     assert (await asyncio.wait_for(stopping, 10))["stopped"] is True
 
   asyncio.run(exercise())
+  assert parent_gate_free == [False]
 
 
 def test_review_stop_reports_child_timeout_and_keeps_evidence_revoked(setup, monkeypatch):
@@ -1307,8 +1325,8 @@ def test_review_stop_revokes_later_parent_public_actions(setup, monkeypatch):
   import app.chat
   db, row, parent = takeover(setup, monkeypatch)
   async def stopped(*args, **kwargs):
-    return True, []
-  monkeypatch.setattr(app.chat, "stop_chat_for", stopped)
+    return _confirmed_tree_stop()
+  monkeypatch.setattr(app.chat, "stop_chat_tree", stopped)
   assert asyncio.run(routes.stop_review(1, row.id, db,
     Principal(owner=parent.owner, app_id=None)))["stopped"] is True
   db.add(models.ChatRun(id="later-owner-run", chat_id=row.chat_id,

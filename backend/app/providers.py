@@ -444,13 +444,53 @@ def update_agent_settings(data_dir: str, updater) -> bool:
   caller performing its own read followed by a write can still lose a racing
   update. Merge-style callers use this helper so their read and atomic replace
   happen under one process-wide lock.
+
+  Returns False, leaving the file untouched, when it exists but cannot be read
+  as a JSON object. Starting from an empty document would replace the owner's
+  other choices (a ``"forever"`` tool-output retention among them) with this
+  one patch.
   """
   with _AGENT_SETTINGS_LOCK:
-    current = _load_agent_settings(data_dir)
+    path = Path(data_dir) / "shared" / "agent-settings.json"
+    try:
+      current = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+      current = {}
+    except (OSError, ValueError):
+      current = None
+    if not isinstance(current, dict):
+      log.warning("cannot read %s; leaving it unchanged", path)
+      return False
     updated = updater(dict(current))
     if updated is None:
       updated = current
     return write_agent_settings(data_dir, updated)
+
+
+def forget_app_model_connection_settings(data_dir: str, app_id: int) -> bool:
+  """Drop the owner's background-agent row and on/off switch for an app's
+  model connection.
+
+  App ids are reused after a hard delete; a later app that declares a model
+  provider must not inherit this one's priority, model or switch.
+  """
+  provider_id = f"app-{app_id}"
+
+  def forget(current: dict) -> dict:
+    background = current.get("background_agents")
+    if isinstance(background, dict) and isinstance(background.get("providers"), list):
+      current["background_agents"] = {**background, "providers": [
+        row for row in background["providers"]
+        if not (isinstance(row, dict) and row.get("provider") == provider_id)
+      ]}
+    enabled = current.get("model_providers_enabled")
+    if isinstance(enabled, dict):
+      current["model_providers_enabled"] = {
+        key: value for key, value in enabled.items() if key != provider_id
+      }
+    return current
+
+  return update_agent_settings(data_dir, forget)
 
 
 def effective_agent_settings(
@@ -549,9 +589,9 @@ def snapshot_chat_agent_settings(
 
   A provider-specific creator (app chat, delegation, unattended follow-up)
   supplies its own fallback model so it can never manufacture a model-less
-  chat. Unknown future model ids remain valid for their declared provider, just
-  as they do in ``effective_agent_settings``; known cross-provider ids fail
-  instead of being silently rewritten.
+  chat. Native providers may accept unknown future IDs; service-owned and
+  app-declared catalogues require current membership. Known cross-provider
+  IDs fail instead of being silently rewritten.
   """
   sync_app_model_providers(data_dir)
   if provider not in PROVIDERS:
@@ -568,7 +608,7 @@ def snapshot_chat_agent_settings(
   effective = effective_agent_settings(
     data_dir, overrides or None, provider=provider, file_layer=file_layer,
   )
-  if provider == "mobius" and chosen_model and not effective.get("model"):
+  if isinstance(PROVIDERS[provider], (MobiusProvider, AppModelProvider)) and chosen_model and not effective.get("model"):
     return None
   chosen_model = effective.get("model") or fallback_model
   if not isinstance(chosen_model, str) or not chosen_model.strip():
@@ -1599,6 +1639,8 @@ class AppModelProvider(BaseProvider):
     return self.declaration["models"]
 
   def resolve_selection(self, model, effort):
+    if model is not None and model not in {row["id"] for row in self.declaration["models"]}:
+      return None, None
     # An effort inherited from another provider (Claude's ultracode or xhigh,
     # a level this model lacks) is not sent: the provider's own default
     # applies. A model with no declared levels takes the provider's scale.
@@ -2289,6 +2331,8 @@ def _live_model_entries(
       entry["effort_levels"] = efforts
     elif model_id in MODEL_EFFORT_LEVELS:
       entry["effort_levels"] = MODEL_EFFORT_LEVELS[model_id]
+    if isinstance(metadata.get("default_effort"), str):
+      entry["default_effort"] = metadata["default_effort"]
     if (
       isinstance(context_window, (int, float))
       and not isinstance(context_window, bool)

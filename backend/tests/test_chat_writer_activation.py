@@ -317,13 +317,6 @@ def test_finalize_failure_via_run_chat_leaves_marker_for_reconciliation(
   must leave the durable run marker SET after `run_chat` returns (so
   reconciliation would recover it) and perform NO continuation/promotion —
   no half-persisted, unexecuted turn."""
-  # This tests persistence failure, not host pressure. Admission binds its
-  # default reader at import time, so supply the normal-disk fixture explicitly.
-  from functools import partial
-  from app import resource_pressure
-  monkeypatch.setattr(chat_mod, "require_agent_turn_admission", partial(
-    chat_mod.require_agent_turn_admission, status_reader=resource_pressure.resource_status,
-  ))
   _seed_chat(
     "c-fin",
     messages=[{"role": "user", "content": "hi", "ts": 1}],
@@ -379,7 +372,7 @@ def test_finalize_failure_via_run_chat_leaves_marker_for_reconciliation(
   # land — exactly the persistence-unavailable case.
   from app import chat_writer as cw
 
-  def _boom(db_, chat_id, blocks, *, commit=True):
+  def _boom(db_, chat_id, blocks, **_options):
     from app.chat_writer import _PersistFailed
     raise _PersistFailed("forced finalize failure")
 
@@ -538,11 +531,11 @@ def test_failed_question_commit_scrubs_orphan_block(monkeypatch):
   fail = {"on": True}
   real_apply = cw._apply_last_assistant_message
 
-  def _maybe_boom(db_, chat_id, snapshot, *, commit=True):
+  def _maybe_boom(db_, chat_id, snapshot, **options):
     if fail["on"]:
       from app.chat_writer import _PersistFailed
       raise _PersistFailed("forced question-commit failure")
-    return real_apply(db_, chat_id, snapshot, commit=commit)
+    return real_apply(db_, chat_id, snapshot, **options)
 
   monkeypatch.setattr(cw, "_apply_last_assistant_message", _maybe_boom)
 

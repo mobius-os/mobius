@@ -13,6 +13,7 @@ import { forgetNativePush } from '../../lib/nativePush.js'
 import { stopLocationForSignOut } from '../../lib/nativeLocation.js'
 import { handOffExplicitSignOut } from '../../lib/nativeSession.js'
 import { stopShellInstallPassPreparation } from '../../lib/shellInstallPass.js'
+import { rememberSettingsPage } from '../../lib/navigationPersistence.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import {
   PROVIDER_AVAILABILITY_PHASE,
@@ -26,7 +27,7 @@ import ProviderConnection from '../ProviderAuth/ProviderConnection.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import PlatformUpdates from './PlatformUpdates.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
-import ProviderPage from './ProviderPage.jsx'
+import ProviderPage, { backgroundModelEffort } from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
@@ -66,9 +67,28 @@ const DEFAULT_BACKGROUND_MODELS = {
   codex: 'gpt-5.6-terra',
 }
 
-function defaultEffort(provider) {
+export function modelsForProvider(registry, provider) {
+  if (!provider) return []
+  const providerRows = catalogProviders(registry)?.[provider]
+  const rows = Array.isArray(providerRows) ? providerRows : null
+  if (!rows?.length) return []
+  return rows.map((m) => ({
+    id: m.id,
+    label: m.label || m.id,
+    available: m.available,
+    effort_levels: m.effort_levels,
+    default_effort: m.default_effort,
+  }))
+}
+
+// The effort a freshly selected background model should take: honour the
+// model's own declared default against its effort scale, not a synthetic
+// provider "medium". A model that takes no effort resolves to '' so nothing
+// is persisted, and an unavailable catalogue falls back to the provider scale.
+function defaultBackgroundEffort(provider, catalog, modelId) {
   const efforts = PROVIDER_INFO[provider]?.efforts || []
-  return efforts.find(e => e.value === 'medium')?.value || efforts[0]?.value || ''
+  const model = modelsForProvider(catalog, provider).find((m) => m.id === modelId)
+  return backgroundModelEffort(efforts, model, undefined) || ''
 }
 
 function defaultBackgroundModel(provider, catalog) {
@@ -86,7 +106,7 @@ function providerFromSettings(settings) {
 }
 
 
-function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude', catalog = null) {
+export function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude', catalog = null) {
   const rows = []
   const seen = new Set()
   const resolvedDefaultProvider = isKnownProvider(defaultProvider)
@@ -96,10 +116,11 @@ function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude',
   const addChoice = (choice, enabledDefault) => {
     const provider = isKnownProvider(choice?.provider) ? choice.provider : null
     if (!provider || seen.has(provider)) return
+    const model = choice?.model || defaultBackgroundModel(provider, catalog)
     rows.push({
       provider,
-      model: choice?.model || defaultBackgroundModel(provider, catalog),
-      effort: choice?.effort || defaultEffort(provider),
+      model,
+      effort: choice?.effort || defaultBackgroundEffort(provider, catalog, model),
       enabled: Object.prototype.hasOwnProperty.call(choice || {}, 'enabled')
         ? choice.enabled !== false
         : enabledDefault,
@@ -243,6 +264,7 @@ function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLab
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
+  previewHostRef,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -253,7 +275,10 @@ export default function SettingsView({
   const queryClient = useQueryClient()
   const settingsQuery = settingsQueries.owner.useQuery()
   const providerStatusQuery = authQueries.provider.statuses.useQuery()
-  const themeModeQuery = themeQueries.mode.useQuery()
+  // /api/theme's mode is the mode of the palette the server paints: dark
+  // whenever the default theme paints (reset, removed or unreadable
+  // theme.css), whatever an earlier switch saved in theme-mode.
+  const paintedMode = themeQueries.useQuery().data?.mode
   const mobiusAccount = useMobiusAccountSummary()
   // The owner's own accounts (Möbius with its model credit, and GitHub) are
   // never shown to a shared-browser guest, and their reads never run.
@@ -290,6 +315,9 @@ export default function SettingsView({
   // once per visit, and a checkout keeps being watched across the two pages.
   const wallet = useWallet({ active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
+  useEffect(() => {
+    if (active) rememberSettingsPage(detailPage)
+  }, [active, detailPage])
 
   useEffect(() => {
     // Mirror the full query value so a cache invalidation that
@@ -297,9 +325,9 @@ export default function SettingsView({
     // light-only branch left the control stuck whenever data went
     // light → dark via refetch (e.g. another tab changed it, or a
     // failed persist's rollback landed via invalidation).
-    if (themeModeQuery.data === undefined) return
-    setThemeMode(themeModeQuery.data === 'light' ? 'light' : 'dark')
-  }, [themeModeQuery.data])
+    if (paintedMode === undefined) return
+    setThemeMode(paintedMode === 'light' ? 'light' : 'dark')
+  }, [paintedMode])
 
   const providerAvailability = resolveProviderAvailability(providerStatusQuery)
   const configuredProviders = providerAvailability.configuredProviders
@@ -487,20 +515,10 @@ export default function SettingsView({
     setAttentionSection,
   })
 
-  const modelsForProvider = useCallback((provider) => {
-    if (!provider) return []
-    const providerRows = catalogProviders(modelRegistryQuery.data)?.[provider]
-    const rows = Array.isArray(providerRows) ? providerRows : null
-    if (rows && rows.length) {
-      return rows.map((m) => ({
-        id: m.id,
-        label: m.label || m.id,
-        available: m.available,
-        effort_levels: m.effort_levels,
-      }))
-    }
-    return []
-  }, [modelRegistryQuery.data])
+  const providerModels = useCallback(
+    (provider) => modelsForProvider(modelRegistryQuery.data, provider),
+    [modelRegistryQuery.data],
+  )
 
   const persistBackgroundAgents = useCallback((draft, companionSettings = {}) => {
     const rows = Array.isArray(draft) ? draft : []
@@ -783,10 +801,11 @@ export default function SettingsView({
         providerFromSettings(settingsQuery.data),
         connectedCatalog,
       )
+      const connectedModel = defaultBackgroundModel(provider, connectedCatalog)
       const next = rowsAfterConnect(current, {
         ...(current.find(row => row.provider === provider) || { provider }),
-        model: defaultBackgroundModel(provider, connectedCatalog),
-        effort: defaultEffort(provider),
+        model: connectedModel,
+        effort: defaultBackgroundEffort(provider, connectedCatalog, connectedModel),
       }, { first: providersBefore.size === 0 })
       backgroundDraftRef.current = next
       setBackgroundDraft(next)
@@ -825,7 +844,7 @@ export default function SettingsView({
 
     // Derive the direction from what the user ACTUALLY SEES, not from
     // the optimistic `themeMode` state. `themeMode` mirrors
-    // themeModeQuery.data, which resolves async through the SW and
+    // the /api/theme query's mode, which resolves async through the SW and
     // LAGS the painted theme; trusting it computed the toggle in the
     // wrong direction (e.g. after a dark→light toggle, a follow-up
     // light→dark would re-derive 'light' from the stale state and
@@ -841,7 +860,7 @@ export default function SettingsView({
       : themeMode
 
     // Do not flip the icon state ahead of the palette. toggleTheme seeds the
-    // theme-mode query immediately before it applies the new CSS; the mirror
+    // theme queries immediately before it applies the new CSS; the mirror
     // effect above then updates the icon in the same repaint sequence. The old
     // local optimistic flip made the control's outlines move first, followed
     // by the rest of Settings after query cancellation completed.
@@ -869,9 +888,9 @@ export default function SettingsView({
       )
       // Force the mode query to resync with the server. Covers the
       // write-succeeded-but-response-lost case: refetching reads
-      // authoritative state, the themeModeQuery.data mirror effect above
-      // picks it up, and themeMode stops disagreeing with the visible theme.
-      themeQueries.mode.invalidate(queryClient)
+      // authoritative state, the paintedMode mirror effect above picks it
+      // up, and themeMode stops disagreeing with the visible theme.
+      themeQueries.invalidate(queryClient)
       onThemeChange?.()  // reload original theme on error
     } finally {
       setThemeSwitching(false)
@@ -1081,7 +1100,7 @@ export default function SettingsView({
         <ProviderPage
           provider={selectedProvider}
           info={info}
-          models={modelsForProvider(selectedProvider)}
+          models={providerModels(selectedProvider)}
           configured={configured}
           enabled={configured && row.enabled !== false}
           model={selectedCatalogModel(modelRegistryQuery.data, selectedProvider, row.model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data))}
@@ -1089,7 +1108,10 @@ export default function SettingsView({
           onModelChange={(model, effort) => setBackgroundProviderChoice(selectedProvider, {
             enabled: !!model,
             model: model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data),
-            ...(effort ? { effort } : {}),
+            // Picking a model always writes its resolved effort, so a model
+            // that takes no effort clears the previous one instead of keeping
+            // it. "None" leaves effort alone; the disabled row nulls it anyway.
+            ...(model ? { effort: effort ?? null } : {}),
           })}
           onEffortChange={(effort) => setBackgroundProviderChoice(selectedProvider, { effort })}
           usage={usageQuery && (showOwnerAccounts || !ownerAccountProvider) ? (
@@ -1187,8 +1209,6 @@ export default function SettingsView({
           </div>
         </section>}
 
-        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
-
         <section
           className={`settings-group settings-ai${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
           id="settings-ai-providers"
@@ -1217,7 +1237,7 @@ export default function SettingsView({
                   defaultModel={defaultBackgroundModel(row.provider, modelRegistryQuery.data)}
                   providerInfo={modelProviderInfo[row.provider]}
                   index={index}
-                  models={modelsForProvider(row.provider)}
+                  models={providerModels(row.provider)}
                   usage={rowUsage(usageQueries[row.provider]?.data)}
                   dragging={backgroundDrag?.fromIndex === index}
                   dropTarget={
@@ -1251,9 +1271,12 @@ export default function SettingsView({
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
 
+        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
+
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
-        <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat} inertBoundaryRef={settingsBoundaryRef} />
+        <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
+          previewHostRef={previewHostRef} inertBoundaryRef={settingsBoundaryRef} />
 
         <section className="settings-group" aria-labelledby="settings-session-title">
           <div className="settings-group__head">

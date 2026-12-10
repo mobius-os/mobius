@@ -90,7 +90,12 @@ service `s3`, the only AWS service the vault signs for) uses an `aws_sigv4`
 recipe, and the access key's own policy is what limits a signed request; a
 Google service account (its JSON file as one part, with `claims.scope`), a
 GitHub App (its PEM, `claims.iss` and an installation id) or a direct signed
-token use `jwt_bearer`. Pass the recipe
+token use `jwt_bearer`. A user's own sign-in (OAuth 2, such as Gmail or
+Calendar for the owner's account) uses `oauth2_refresh`: the card asks only
+for the OAuth client (`client_id` as `--part client_id:plain:Client ID`, and
+`client_secret`), never a refresh token, which signing in fills inside the
+vault (`POST /api/keys/<key>/oauth2/exchange` with the code the consent page
+returned; the app that uses the key does this). Pass the recipe
 to `store-key.py` with `--recipe JSON`; when asking with `request_key`
 instead, mark a key-file part `multiline` in its `parts`. Secret parts sent by
 these recipes are at least eight characters. It never replaces a key
@@ -112,7 +117,39 @@ and ends your turn, the one owner card that does (everything else is asked
 with `owner_input` and shown after your turn ends): the chat waits for the owner,
 nothing else tells them (no notification is sent), and their answer resumes
 you as **Allow** or **Not now**, so do not poll. A new key is pasted on that
-card, never into chat.
+card, never into chat. When a request for that key is already waiting
+elsewhere, it also answers at once (status `pending`): `answer.sites` is what
+that request asks and its note says where the owner answers it (Settings ›
+Keys, and the card in the chat `waiting_chat_id` names, if that chat still
+shows one); tell the owner and ask again after they answer it. Only the
+owner's own answer widens where a key goes. Delegated helpers ask their
+parent instead.
+
+`request_key`'s `inject` says how a new key, or one nothing sends yet, is
+sent (Allow sets it; a key already in use keeps its own). The default is
+`Authorization: Bearer`. Shapes:
+
+- one value: `{type: header, name, prefix?}` or `{type: query, name}`;
+- several parts (listed in `parts`): `{type: basic, username, password}`
+  naming two parts, or `{type: slots, slots: [...]}` with up to 8 slots, each
+  `{type: header, name, template}` (template names parts, e.g.
+  `"Token {id}:{secret}"`), `{type: query, name, part}`, or
+  `{type: body, format: json|form, field, part}`;
+- signed by the vault: `{type: aws_sigv4, access_key_id, secret_access_key,
+  session_token?, region, service: s3}` (region `auto` for R2), or
+  `{type: jwt_bearer, private_key, alg?: RS256|ES256, key_id?, claims: {iss?,
+  sub?, aud?, scope?}, lifetime_secs?, exchange?: {kind: google} | {kind:
+  github, installation_id}}`: a Google service account pastes its whole JSON
+  file as `private_key` and names `claims.scope`; a GitHub App names
+  `claims.iss`;
+- a user's sign-in the vault renews: `{type: oauth2_refresh, client_id,
+  client_secret, refresh_token, token_endpoint, revoke_endpoint?,
+  client_auth?: post|basic}` naming parts, with only `client_id` (`secret:
+  false`) and `client_secret` in `parts`; signing in fills `refresh_token`.
+
+In `parts`, `secret` defaults to true; mark an id, username or region
+`secret: false` so it is shown and not redacted. At least one part is secret,
+and `inject` sends only listed parts.
 
 Use the key by borrowing it, not reading it: send the request through
 `mapi /api/keys/use/NAME/api.example.com/v1/...` with any method, headers and
@@ -125,7 +162,8 @@ starts locked. A locked key answers **423** until the owner unlocks it for an
 hour, and agents never read its value even then; borrowing works while it is
 unlocked. To ask for an unlock, call `request_key` with the key, a reason and
 the sites: for a locked key you may use, Möbius shows the owner its own
-**Unlock** card and the owner types the password there. Never ask for the vault
+**Unlock** card (answer status `locked`) and the owner types the password
+there. Never ask for the vault
 password yourself, in prose or on an owner-input request or question card: it goes
 only on that Unlock card or in Settings › Keys.
 

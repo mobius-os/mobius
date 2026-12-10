@@ -91,10 +91,10 @@ export function goalDependencyOutcomeLabel(dependency) {
   const label = {
     cancelled: 'Stopped', superseded: 'Replaced', source_deleted: 'The chat was deleted',
     completed: 'Work completed', released: 'Work handed back', owner_deleted: 'The chat was deleted',
+    failed: 'Work failed', stopped: 'Work stopped',
     owner_not_progressing: 'Work interrupted',
   }[kind] || 'Waiting ended with this Goal'
-  const detail = dependency?.outcome?.outcome
-  return detail ? `${label} · ${detail}` : label
+  return label
 }
 
 export function goalDependencyHref(dependency) {
@@ -123,7 +123,8 @@ export function goalStatusLabel(goal) {
     }[goal.pause_reason]
     if (paused) return paused
   }
-  if (goal.handoff?.kind === 'owner_input') return 'Waiting for you'
+  // Every question it waits on is muted: still waiting on the owner, quietly.
+  if (goal.handoff?.kind === 'owner_input') return goal.handoff.muted ? 'Waiting (muted)' : 'Waiting for you'
   if (goal.handoff?.kind === 'automatic') return 'Waiting'
   return goal.status === 'paused' ? 'Interrupted' : null
 }

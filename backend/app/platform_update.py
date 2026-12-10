@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import importlib.metadata
@@ -853,11 +854,36 @@ def _git(
   )
 
 
+# One status read resolves each ref once (``_status_ref_reads``). Its parts
+# already read refs at different moments, so one value per read is no less
+# consistent, and polling Settings no longer repeats the same Git processes.
+_status_refs: contextvars.ContextVar[dict[tuple[str, str], str] | None] = (
+  contextvars.ContextVar("platform_status_refs", default=None)
+)
+
+
+@contextlib.contextmanager
+def _status_ref_reads():
+  """Within this read-only scope ``_rev`` answers each ref at most once."""
+  token = _status_refs.set({})
+  try:
+    yield
+  finally:
+    _status_refs.reset(token)
+
+
 def _rev(repo: Path, ref: str) -> str:
   """The commit sha ``ref`` resolves to, or ``""`` if it does not resolve."""
+  reads = _status_refs.get()
+  key = (str(repo), ref)
+  if reads is not None and key in reads:
+    return reads[key]
   proc = _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}",
               repo=repo, check=False)
-  return proc.stdout.strip()
+  value = proc.stdout.strip()
+  if reads is not None:
+    reads[key] = value
+  return value
 
 
 def _local_branch(repo: Path = PLATFORM_REPO) -> str:
@@ -896,11 +922,57 @@ def _is_shallow(repo: Path = PLATFORM_REPO) -> bool:
   ).stdout.strip() == "true"
 
 
-def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+_OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Commit ids name their whole history, so the ancestry of two exact commits
+# never changes, except that a shallow clone's missing history can later be
+# fetched: that only adds ancestry, so "yes" is kept for good and "no" only
+# while the clone's shallow boundary file is unchanged. Git errors (a missing
+# object) are never kept. Keys are commit ids, so the set stays small: each
+# status read asks about the same handful of releases.
+_ANCESTRY_CACHE_LIMIT = 512
+_ancestry_cache: dict[tuple, bool] = {}
+
+
+def _shallow_boundary(repo: Path) -> tuple | None:
+  """The clone's shallow boundary identity, or None when it cannot be read."""
+  git_dir = repo / ".git"
+  if not git_dir.is_dir():
+    return None  # a linked worktree or gitfile: do not guess its common dir
+  try:
+    current = (git_dir / "shallow").stat()
+  except FileNotFoundError:
+    return ("complete",)
+  except OSError:
+    return None
+  return (current.st_ino, current.st_mtime_ns, current.st_size)
+
+
+def _is_ancestor(
+  repo: Path, ancestor: str, descendant: str, *, timeout: int = _GIT_TIMEOUT,
+) -> bool:
   """Whether ``ancestor`` is an ancestor of (or equal to) ``descendant``."""
-  return _git(
-    "merge-base", "--is-ancestor", ancestor, descendant, repo=repo, check=False,
-  ).returncode == 0
+  exact = bool(
+    _OBJECT_ID_RE.fullmatch(ancestor) and _OBJECT_ID_RE.fullmatch(descendant)
+  )
+  if exact:
+    if _ancestry_cache.get((str(repo), ancestor, descendant)):
+      return True
+    boundary = _shallow_boundary(repo)
+    negative_key = (str(repo), ancestor, descendant, boundary)
+    if boundary is not None and negative_key in _ancestry_cache:
+      return False
+  code = _git(
+    "merge-base", "--is-ancestor", ancestor, descendant,
+    repo=repo, check=False, timeout=timeout,
+  ).returncode
+  if exact and code in (0, 1):
+    if len(_ancestry_cache) >= _ANCESTRY_CACHE_LIMIT:
+      _ancestry_cache.clear()
+    if code == 0:
+      _ancestry_cache[(str(repo), ancestor, descendant)] = True
+    elif boundary is not None:
+      _ancestry_cache[negative_key] = False
+  return code == 0
 
 
 def release_contains(ancestor: str | None, descendant: str | None, repo: Path = PLATFORM_REPO) -> bool:
@@ -2046,10 +2118,7 @@ def source_contains_image_release(
   ):
     return False
   try:
-    return _git(
-      "merge-base", "--is-ancestor", image_sha, source_sha,
-      repo=repo, check=False, timeout=5,
-    ).returncode == 0
+    return _is_ancestor(repo, image_sha, source_sha, timeout=5)
   except (OSError, subprocess.SubprocessError):
     return False
 
@@ -3111,7 +3180,7 @@ def _reconcile_pass(
       overlay_summary = outcome.overlay
       candidate = outcome.tip
     result = _finalize_update(
-      repo, local, pre=pre, tip=candidate, target=target,
+      repo, local, pre=pre, tip=candidate, target=target, release=target,
       progress=progress, reconciliation=reconciliation,
       overlay=overlay_summary,
     )
@@ -3163,12 +3232,19 @@ def _finalize_update(
   pre: str,
   tip: str,
   target: str,
+  release: str | None,
   progress: Callable[[PlatformUpdatePhase], None] | None,
   reconciliation: app_git.ReconciliationReceipt,
   overlay: dict | None,
   keep_candidate: Callable[[], object] | None = None,
 ) -> ReconcileResult:
   """Move the served branch to a complete candidate and run every gate.
+
+  ``target`` is the incoming commit the candidate was merged onto. ``release``
+  is the official release the candidate installs, or None when late edits
+  merge back onto a swapped-in update: ``target`` is then that update's local
+  commit, the swap already recorded its release, and contribution provenance
+  waits for the swap's confirmation (``_retire_swap``).
 
   ``keep_candidate`` runs just before the resolver candidate is removed, so a
   finish can set aside edits made there while its tests ran.
@@ -3192,7 +3268,10 @@ def _finalize_update(
   local_report = _check_local_tests(
     repo, snapshot=pre, prepared=tip, target=target,
     requires_image=(platform_activation.ActivationLevel.IMAGE_REBUILD.value
-                    in _owed_activation(repo, pre, tip, release=target)["required_actions"]),
+                    in _owed_activation(
+                      repo, pre, tip,
+                      release=release or recorded_upstream_sha(repo),
+                    )["required_actions"]),
   )
 
   # Before anything moves, so a failure to keep them changes nothing live.
@@ -3252,13 +3331,15 @@ def _finalize_update(
   # provenance and the upstream marker must describe the previous generation.
   try:
     app_git.carry_equivalent_change_sources(repo, pre, tip)
-    app_git.retire_landed_equivalent_changes(repo, target)
+    if release:
+      app_git.retire_landed_equivalent_changes(repo, release)
   except Exception:
     # The target is already committed and validated.  A stale provenance ref is
     # harmless and can be retired by the next update; never turn housekeeping
     # into a false failed-update report after source has moved.
     log.warning("platform: could not update contribution provenance", exc_info=True)
-  _set_upstream(repo, target)
+  if release:
+    _set_upstream(repo, release)
   CONFLICT_FLAG.unlink(missing_ok=True)
   ROLLED_BACK_FLAG.unlink(missing_ok=True)
   _clear_reconcile_pre()
@@ -3675,37 +3756,51 @@ def _check_local_tests(
   # Static and image-independent, so it runs first: when it already rejects
   # the candidate, running the tests could not change that verdict.
   started = time.monotonic()
+  # One budget for both sides: the baseline reserves the candidate's share.
+  deadline = started + local_change_tests.TIMEOUT_SECONDS
   removed = removed_references.find(repo, target, prepared, snapshot)
-  tests = local_change_tests.select(repo, target, prepared, snapshot)
+  selection = local_change_tests.select(repo, target, prepared, snapshot)
+  tests = selection.tests
   unavailable = (
     "local changes use names this release removed" if removed
     else "target image test runtime is not available before activation" if requires_image
     else "no local tests selected for the changed files" if not tests else None
   )
+  timing = ""
   if unavailable:
     result = local_change_tests.LocalTestRun(unavailable=unavailable)
     runs = [result, result]
   else:
-    runs = []
+    sides: dict[str, dict[str, local_change_tests.LocalTestRun]] = {}
     with tempfile.TemporaryDirectory(prefix="mobius-update-tests-") as tmp:
       for label, revision in (("baseline", snapshot), ("candidate", prepared)):
         checkout = Path(tmp) / label
         try:
           _git("worktree", "add", "--detach", "-q", str(checkout), revision, repo=repo)
-          runs.append(local_change_tests.run(checkout, tests))
+          baseline = sides.get("baseline")
+          sides[label] = local_change_tests.run_suites(
+            checkout, tests, deadline=deadline, reserve=baseline is None,
+            # A file that passed nothing before cannot show a regression; key
+            # the rerun by passing file so the candidate reruns it wherever it
+            # now groups it, not by the baseline suite name it may have left.
+            only=None if baseline is None else local_change_tests.rerun_keys(baseline),
+          )
         finally:
           app_git.remove_overlay_worktree(repo, checkout)
+    runs = [local_change_tests.combine(list(sides[label].values())) for label in ("baseline", "candidate")]
+    timing = "; ".join(f"{label}: {local_change_tests.describe_timing(sides[label])}" for label in sides)
   report = {
-    **local_change_tests.compare(tests, *runs),
+    **local_change_tests.compare(tests, *runs, omitted=selection.omitted),
     "removed_references": removed,
     "baseline_sha": snapshot, "candidate_sha": prepared, "target_sha": target,
   }
   log.info(
     "platform update local tests for %s: %s, %d selected file(s), "
-    "%d regression(s), %.1fs%s",
+    "%d regression(s), %.1fs%s%s",
     target[:12], report["status"], len(tests), len(report["regressions"]),
     time.monotonic() - started,
     f"; incomplete: {'; '.join(report['incomplete'])}" if report["incomplete"] else "",
+    f"; timing: {timing}" if timing else "",
   )
   return report
 
@@ -5305,6 +5400,7 @@ def _continue_parked_resolution(
       return outcome.status, None
     result = _finalize_update(
       repo, local, pre=carried.pre, tip=outcome.tip, target=target,
+      release=None if parked.get("replay") else target,
       progress=progress, reconciliation=outcome.reconciliation,
       # A late-edit merge replaces no local chain; the swap recorded it.
       overlay=None if parked.get("replay") else outcome.overlay,
@@ -5314,20 +5410,21 @@ def _continue_parked_resolution(
     _restore_working_edits(repo, local)
   if result.status != "updated":
     return result.status, result.error
+  # A late-edit merge's ``target`` is local; the swap recorded the release.
+  release = recorded_upstream_sha(repo) if parked.get("replay") else target
   if flag.get("chat_id"):
     _atomic_write_text(_completed_resolver_path(repo), json.dumps({
-      "target": target, "chat_id": flag["chat_id"],
+      "target": release, "chat_id": flag["chat_id"],
     }))
   # Record what the checkout holds once transient edit commits are unwound.
   head = _rev(repo, local)
+  _record_update_activation(repo, head, release)
   if not parked.get("replay"):
-    _record_update_activation(repo, head, target)
     return result.status, None
   # The server booted before these edits returned, so it still owes the
   # restart that loads them. The swap stays until a later boot serves them
   # (``confirm_platform_swap_loaded``) or its bound replacement confirms it,
   # so that boot can still return a merged tree that cannot start.
-  _record_update_activation(repo, head, recorded_upstream_sha(repo))
   record = read_prepared_update()
   if record is not None:
     _write_prepared_update(PreparedUpdate(**{
@@ -5475,18 +5572,30 @@ def _short(sha: str | None) -> str:
   return sha[:8] if sha else "-"
 
 
+# A commit's committer time is part of its id, so an exact commit's readable
+# timestamp is kept; an unreadable one is asked again.
+_commit_timestamps: dict[tuple[str, str], str] = {}
+
+
 def _commit_timestamp(repo: Path, sha: str | None) -> str | None:
   """Return one commit's ISO timestamp without trusting display metadata."""
   if not sha:
     return None
+  key = (str(repo), sha)
+  if key in _commit_timestamps:
+    return _commit_timestamps[key]
   value = _git(
     "show", "-s", "--format=%cI", sha, repo=repo, check=False,
   ).stdout.strip()
   try:
     datetime.fromisoformat(value)
-    return value
   except ValueError:
     return None
+  if _OBJECT_ID_RE.fullmatch(sha):
+    if len(_commit_timestamps) >= _ANCESTRY_CACHE_LIMIT:
+      _commit_timestamps.clear()
+    _commit_timestamps[key] = value
+  return value
 
 
 def _last_fetch_timestamp(repo: Path) -> str | None:
@@ -5986,8 +6095,18 @@ def platform_status(
   self-hosted callers use ``origin/main``; managed deployments pass the exact
   GHCR release SHA so Settings never advertises a Git commit that has no
   deployable image. Conflict and rolled-back states take precedence over a bare
-  "available".
+  "available". Nothing here is remembered between reads except facts fixed by
+  exact commit ids (``_is_ancestor``, ``_commit_timestamp``); refs, flags and
+  the working tree are read afresh each time, so a restart or conflict is
+  never hidden.
   """
+  with _status_ref_reads():
+    return _read_platform_status(repo, target_sha=target_sha)
+
+
+def _read_platform_status(
+  repo: Path, *, target_sha: str | None,
+) -> PlatformStatus:
   local = _update_source_tip(repo)
   recovery_refs = (
     _git("for-each-ref", "--format=%(refname)", _SET_ASIDE_PREFIX, repo=repo).stdout.splitlines()

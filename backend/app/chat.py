@@ -29,6 +29,7 @@ from starlette.concurrency import run_in_threadpool
 from app import transcript_rows
 from app import (
   activity,
+  agent_relay,
   auth,
   browser_processes,
   browser_profiles,
@@ -42,6 +43,7 @@ from app import (
   skills as skills_platform,
 )
 from app.broadcast import (
+  ChatBroadcast,
   clear_active_broadcast_if,
   create_broadcast,
   get_broadcast,
@@ -49,6 +51,7 @@ from app.broadcast import (
   has_running_chat_broadcast,
   set_active_broadcast,
 )
+from app.chat_turn_tasks import spawn_chat_turn
 from app.agent_admission import (
   AgentTurnDeferred,
   TurnStartHold,
@@ -205,6 +208,10 @@ _clear_after_terminal_generation: dict[str, int] = {}
 # Terminal outcome paired with each handoff generation: explicit Stop uses
 # ``stopped``; restart draining uses ``interrupted``.
 _clear_after_terminal_status: dict[str, str] = {}
+# The broadcast of the turn an explicit Stop handed off. Every newer turn
+# creates its own, so a repeated Stop can tell the same stopped turn from one
+# that claimed the chat meanwhile.
+_clear_after_terminal_broadcast: dict[str, ChatBroadcast | None] = {}
 
 # Drain-gated restart (design §2.2). `draining` is the process-wide gate: while
 # set, new POST /messages sends append to the durable queue instead of starting
@@ -265,6 +272,8 @@ def _take_park_handoff(chat_id: str, run_gen: int) -> bool:
 # utility arms its SIGKILL backstop at DRAIN_TIMEOUT + grace; the existing short
 # hard-kill stays as the crash floor once SIGTERM is sent.
 DRAIN_TIMEOUT = 25.0
+# The SDK gives a closing CLI five seconds to flush its session after EOF.
+_RESTART_RELEASE_JOIN_SECONDS = 6.0
 # Provider interrupts run together, not serially. Five live turns exposed that
 # the old two-second-per-handle loop was both too short for ordinary Codex
 # teardown and spent the drain budget on early chats while later chats waited.
@@ -541,6 +550,7 @@ def _restart_manual_hold_for_chat(db: Session, chat_id: str) -> bool:
 
 def programmatic_start_blocker(
   db: Session, chat_id: str, *, activation_wait_id: str | None = None,
+  explicit_helper_answer: bool = False,
 ) -> str | None:
   """Why a product wake (delegation result, wait resume) must queue
   instead of starting a turn.
@@ -589,6 +599,14 @@ def programmatic_start_blocker(
     return "provider_park"
   if _restart_manual_hold_for_chat(db, chat_id):
     return "manual_resume"
+  # A parent's Stop holds a helper until someone resumes it. The parent's
+  # answer to the helper's question is that resume, and the only one that
+  # arrives through this gate (directly, or queued after the Stop and started
+  # by the idle sweep); it passes this hold and no other.
+  if not explicit_helper_answer:
+    from app.delegations import chat_stop_hold
+    if chat_stop_hold(db, chat_id) is not None:
+      return "helper_stopped"
   return None
 
 
@@ -791,6 +809,7 @@ async def _recover_wedged_run_strict(
   kind: str | None = None,
   resumable: bool = True,
   terminal_status: str = "interrupted",
+  saved_reply_message: str | None = None,
 ) -> bool:
   """Atomically leave a durable interruption marker and close a wedged run.
 
@@ -805,6 +824,10 @@ async def _recover_wedged_run_strict(
       chat_id=chat_id,
       run_token=run_token,
       interruption_block=_pause_note(message, kind=kind, resumable=resumable),
+      saved_reply_block=(
+        _pause_note(saved_reply_message, kind=kind, resumable=resumable)
+        if saved_reply_message is not None else None
+      ),
       terminal_status=terminal_status,
     )
   )
@@ -1357,6 +1380,12 @@ def notify_after_reconcile(db: Session, reconciled: list[str]) -> str | None:
 # broadcast + registry state below; the floor is only belt-and-suspenders
 # against a just-started turn whose registry/broadcast state hasn't settled.
 _WEDGED_RUN_MIN_AGE = timedelta(seconds=120)
+# A swept run whose reply is already saved lost only its ending (the step that
+# closes the turn or starts what follows), not its response.
+WEDGED_SAVED_REPLY_MESSAGE = (
+  "This reply was saved, but what should have followed it could not start. "
+  "You can resume the turn."
+)
 
 
 def _runner_alive(chat_id: str) -> bool:
@@ -1461,7 +1490,9 @@ async def sweep_wedged_runs(db: Session) -> list[str]:
           # Identity-keyed on the wedged run's token: a fresh turn that raced in
           # owns a different token, so the actor no-ops.
           # Strict variant so a failed ack RAISES and is retried later.
-          await _recover_wedged_run_strict(chat_id, run.id)
+          await _recover_wedged_run_strict(
+            chat_id, run.id, saved_reply_message=WEDGED_SAVED_REPLY_MESSAGE,
+          )
           # Publish inside the queue lock so a fresh run cannot start between
           # the run close and its terminal signal — a finish event must never
           # be observable after a newer running turn has already begun.
@@ -1480,6 +1511,25 @@ async def sweep_wedged_runs(db: Session) -> list[str]:
 
 
 _IDLE_PENDING_MIN_AGE_SECS = 120.0
+
+
+def _idle_queue_admission(
+  db: Session, chat_id: str, pending: list[dict], now_ms: int,
+) -> list[dict] | None:
+  """The queued rows the idle sweep may start now, or None.
+
+  The terminal drain's rule (``admitted_under_stop_hold``): while a parent's
+  Stop holds this helper, only the parent's answer accepted after that Stop,
+  which passes that hold and no other.
+  """
+  from app.delegations import admitted_under_stop_hold, chat_stop_hold
+  hold = chat_stop_hold(db, chat_id)
+  rows = admitted_under_stop_hold(pending, hold)
+  if not _pending_head_is_stale(rows, now_ms) or programmatic_start_blocker(
+    db, chat_id, explicit_helper_answer=hold is not None,
+  ):
+    return None
+  return rows
 
 
 def _pending_head_is_stale(
@@ -1564,7 +1614,7 @@ async def sweep_idle_pending_chats(db: Session) -> list[str]:
     # sweep_reset_parks (when the chat policy is enabled) or the user's own
     # next send. A terminal-looking queue alone cannot distinguish "crashed
     # drain" from "parked on purpose".
-    if programmatic_start_blocker(db, chat_id):
+    if _idle_queue_admission(db, chat_id, pending, now_ms) is None:
       continue
     claimed = False
     try:
@@ -1579,23 +1629,28 @@ async def sweep_idle_pending_chats(db: Session) -> list[str]:
             ).first()
             if chat is None:
               continue
-            pending = list(chat.pending_messages or [])
             from app.delegations import queued_answer_held
             from app.run_state import has_running_run
             if (
               has_running_run(db, chat_id)
-              or not _pending_head_is_stale(pending, now_ms)
-              or programmatic_start_blocker(db, chat_id)
-              or queued_answer_held(db, chat_id, pending)
+              or (admitted := _idle_queue_admission(
+                db, chat_id, list(chat.pending_messages or []), now_ms,
+              )) is None
+              or queued_answer_held(db, chat_id, admitted)
               or not mark_starting(chat_id)
             ):
               continue
             claimed = True
             run_token = alloc_run_token()
+            # `promote_pending_messages_locked`, marked as unattended.
+            from app.chat_writer import PromotePending, PromotePendingBlocked
+            result = await _await_ack(get_writer().submit(PromotePending(
+              chat_id=chat_id, run_token=run_token, unattended=True,
+            )))
+            if isinstance(result, PromotePendingBlocked):
+              raise chat_queue.PendingAdmissionBlocksPromotion(result)
             messages, next_user, session_id = (
-              await chat_queue.promote_pending_messages_locked(
-                db, chat_id, run_token,
-              )
+              result["history"], result["promoted"], result["session_id"],
             )
             if next_user is None:
               discard_starting(chat_id)
@@ -1704,6 +1759,7 @@ async def _interrupt_and_park_live_turns(
   timeout: float,
   restart_nonce: str = "",
   label: str,
+  transition_lock_held: bool = False,
 ) -> list[dict[str, str]]:
   """Interrupt each chat's live turn and move its exact run to a durable park.
 
@@ -1800,7 +1856,7 @@ async def _interrupt_and_park_live_turns(
       # restart nonce intact for authenticated startup recovery.
       if sink is not None:
         try:
-          await sink.finalize()
+          await sink.finalize(transition_lock_held=transition_lock_held)
         except Exception:
           log.warning(
             "%s terminal snapshot failed; authenticated boot "
@@ -1909,6 +1965,7 @@ async def pause_live_turns_for_storage(spare_chat_ids: frozenset[str]) -> int:
       parked_until=parked_until,
       timeout=RESTART_HANDLE_STOP_TIMEOUT_SECS,
       label="storage-pause",
+      transition_lock_held=True,
     )
     return len(parked)
   finally:
@@ -1966,6 +2023,7 @@ async def drain_all_for_restart(
   """
   begin_drain()
   log = _get_logger()
+  drain_deadline = asyncio.get_running_loop().time() + timeout
   restart_runs = list(prepared_runs or [])
   if prepared_runs is None:
     try:
@@ -1994,6 +2052,14 @@ async def drain_all_for_restart(
     restart_nonce=restart_nonce,
     label="drain-for-restart",
   )
+  # Turns that finished just before the restart may still be closing their
+  # Claude process, which flushes the session the resumed chat will need.
+  # Bounded by what is left of the drain's own budget.
+  from app.claude_sdk_runner import join_claude_releases
+  await join_claude_releases(timeout=max(0.0, min(
+    _RESTART_RELEASE_JOIN_SECONDS,
+    drain_deadline - asyncio.get_running_loop().time() - 1.0,
+  )))
   if parked_runs:
     log.info(
       "drain-for-restart parked %d exact turn(s): %s",
@@ -2060,7 +2126,6 @@ async def prepare_restart_intents(
 LIMIT_RETRY_NOTIFY_TITLE = "Your paused chat is ready to retry"
 LIMIT_RETRY_NOTIFY_BODY = "The retry check is due. The provider may still be limited."
 CONTINUATION_SWEEP_BATCH_SIZE = 100
-_RESOURCE_HOLD_UNCHECKED = object()
 # Start due provider-limit continuations gradually. Unrelated live work must
 # not delay an opted-in chat after its retry check, but a bad/early timestamp
 # also must not launch a whole parked batch in one burst.
@@ -2787,8 +2852,9 @@ async def sweep_reset_parks(
   def wants_auto_resume(chat, run) -> bool:
     return auto_resume_rejection(chat, run) is None
 
-  # Measured at most once per pass: every resource park asks the same question.
-  resource_hold: AgentTurnDeferred | None | object = _RESOURCE_HOLD_UNCHECKED
+  # Measured at most once per pass for each memory line: every resource park
+  # of the same kind (an owner turn, or background work) asks the same question.
+  resource_holds: dict[bool, AgentTurnDeferred | None] = {}
 
   for run in due:
     chat_id = run.chat_id
@@ -2800,16 +2866,19 @@ async def sweep_reset_parks(
       # re-parks and saves another identical waiting card (dozens per chat
       # during one low-disk episode). Keep the one parked run and its one card,
       # and check again later; the turn resumes once admission would succeed.
-      if resource_hold is _RESOURCE_HOLD_UNCHECKED:
+      owner_turn = owner_started_run(db, run)
+      if owner_turn not in resource_holds:
         try:
-          resource_hold = await agent_turn_deferral(get_settings().data_dir)
+          resource_holds[owner_turn] = await agent_turn_deferral(
+            get_settings().data_dir, owner_turn=owner_turn,
+          )
         except Exception:
           log.warning(
             "sweep_reset_parks: resource check failed; resuming normally",
             exc_info=True,
           )
-          resource_hold = None
-      if resource_hold is not None:
+          resource_holds[owner_turn] = None
+      if resource_holds[owner_turn] is not None:
         try:
           await _await_ack(get_writer().submit(PostponeResourcePark(
             chat_id=chat_id,
@@ -3206,7 +3275,10 @@ def publish_owner_requests_changed(chat_id: str) -> None:
     block_run_id = chat.owner_block_run_id
     requests_version = chat.owner_requests_version
   if pending is None:
-    publish_owner_input_changed(chat_id, "question" if requests else None)
+    # A muted request is still open but no longer needs the owner.
+    publish_owner_input_changed(
+      chat_id, "question" if any(not entry.get("muted") for entry in requests) else None,
+    )
   get_system_broadcast().publish({
     "type": "chat_wait_changed", "chatId": chat_id, "chat_id": chat_id,
     "source": "owner_requests",
@@ -3349,19 +3421,131 @@ async def stop_chat(
   Returns a `ChatStopOutcome`; the global sweep carries no receipt."""
   if chat_id is not None:
     return await stop_chat_for(chat_id, db=db, actor=actor, actor_id=actor_id)
-  from app.broadcast import _broadcasts
-  # Snapshot `_broadcasts` via `list()` first — iterating the live
-  # mapping can raise RuntimeError if a concurrent task creates a
-  # new broadcast (e.g. a chat starts during a global Stop sweep).
-  targets = registry.all_alive_chat_ids() | {
-    cid for cid, bc in list(_broadcasts.items()) if bc.running
-  }
   stopped_any = False
-  for cid in targets:
+  for cid in _global_stop_targets():
     stopped_cid, _ = await stop_chat_for(cid, db=db, actor=actor, actor_id=actor_id)
     if stopped_cid:
       stopped_any = True
   return ChatStopOutcome(stopped_any)
+
+
+def _global_stop_targets() -> set[str]:
+  """Every chat with live work in this process, for the global Stop sweep.
+
+  Also the drawer's in-process running read, which runs in a worker thread:
+  both sources are copied before iteration."""
+  from app.broadcast import _broadcasts
+  # Snapshot `_broadcasts` via `list()` first — iterating the live
+  # mapping can raise RuntimeError if a concurrent task creates a
+  # new broadcast (e.g. a chat starts during a global Stop sweep).
+  return registry.all_alive_chat_ids() | {
+    cid for cid, bc in list(_broadcasts.items()) if bc.running
+  }
+
+
+class ChatTreeStopOutcome(NamedTuple):
+  """An explicit Stop of a chat, or of every chat, and its helpers.
+
+  ``chat`` is the chat's own Stop (`ChatStopOutcome`, unchanged: its receipt
+  certifies only that chat's run, and the global sweep carries none).
+  ``cancelled`` lists the direct helpers this Stop cancelled.
+  """
+
+  chat: "ChatStopOutcome"
+  cancelled: list[str]
+
+
+async def stop_chat_tree(
+  chat_id: str | None = None, db: Session = None, *,
+  actor: str | None = None, actor_id: str | None = None,
+  helpers_if_unstopped: bool = False,
+) -> ChatTreeStopOutcome:
+  """The owner's explicit Stop: the chat and then its helpers.
+
+  One hold of the chat's transition lock covers the chat's own Stop and the
+  whole walk of its helpers (`delegations.stop_helpers_under`). Sends, helper
+  admission and helper-result wakes all take that lock, so none of them can
+  land between the chat stopping and its helpers being reached. The helpers
+  are reached only once the chat itself stopped, unless
+  ``helpers_if_unstopped`` (a review's Stop always reaches them). Planned
+  restart draining does not come through here and leaves durable child work
+  parked and resumable.
+
+  With no ``chat_id`` this stops every chat that has live work, helpers before
+  the chats that started them, and, once any chat stopped, reaches the
+  helpers of every other chat whose helpers still have live work, as the
+  global sweep always has (`_other_helper_parents`).
+  """
+  from app.delegations import stop_helpers_under
+
+  if chat_id is not None:
+    return await _stop_chat_tree_for(
+      chat_id, db=db, actor=actor, actor_id=actor_id,
+      helpers_if_unstopped=helpers_if_unstopped,
+    )
+  stopped_any = False
+  reached: set[str] = set()
+  cancelled: list[str] = []
+  for cid in _deepest_helpers_first(_global_stop_targets()):
+    tree = await _stop_chat_tree_for(cid, db=db, actor=actor, actor_id=actor_id)
+    if tree.chat.stopped:
+      stopped_any = True
+      reached.add(cid)
+    cancelled.extend(tree.cancelled)
+  if stopped_any:
+    # A chat with no live work, or one whose own Stop did not settle, has
+    # nothing of its own left to stop here, so its hold covers only the walk.
+    for parent_chat_id in _other_helper_parents(reached):
+      cancelled.extend(await stop_helpers_under(parent_chat_id))
+  return ChatTreeStopOutcome(ChatStopOutcome(stopped_any), cancelled)
+
+
+async def _stop_chat_tree_for(
+  chat_id: str, db: Session = None, *,
+  actor: str | None = None, actor_id: str | None = None,
+  helpers_if_unstopped: bool = False,
+) -> ChatTreeStopOutcome:
+  from app.delegations import stop_helpers_under
+
+  async with chat_queue.get_transition_lock(chat_id):
+    stopped = await _stop_chat_for_locked(
+      chat_id, db=db, actor=actor, actor_id=actor_id,
+    )
+    cancelled = await stop_helpers_under(
+      chat_id, held_chat_locks=frozenset({chat_id}),
+    ) if stopped.stopped or helpers_if_unstopped else []
+  return ChatTreeStopOutcome(stopped, cancelled)
+
+
+def _deepest_helpers_first(chat_ids: set[str]) -> list[str]:
+  """Order chats so a helper is stopped before the chat that started it.
+
+  Its parent's walk then finds it already stopped and keeps it, exactly as
+  when every live chat was stopped before any helper was reached.
+  """
+  from app.database import SessionLocal
+  from app.delegations import delegation_depth
+
+  with SessionLocal() as db:
+    rows = db.query(models.Delegation).filter(
+      models.Delegation.child_chat_id.in_(chat_ids),
+    ).all() if chat_ids else []
+    depth = {row.child_chat_id: delegation_depth(db, row) for row in rows}
+  return sorted(chat_ids, key=lambda cid: (-depth.get(cid, 0), cid))
+
+
+def _other_helper_parents(stopped: set[str]) -> list[str]:
+  """The chats whose helpers the global Stop still has to reach.
+
+  Only helper trees with live work, as the sweep has always cancelled, and
+  each walked once: a chat below a stopped chat or another listed one is
+  already reached by that walk.
+  """
+  from app.database import SessionLocal
+  from app.delegations import live_helper_parents, outermost_chats
+
+  with SessionLocal() as db:
+    return outermost_chats(db, live_helper_parents(db), stopped)
 
 
 def browser_grant_active_chat_ids(db, grant_id: str) -> list[str]:
@@ -3562,16 +3746,33 @@ async def _stop_chat_for_locked(
 ) -> ChatStopOutcome:
   """Stop one chat while its per-chat lifecycle transition is exclusive."""
   stopped_gen = current_run_generation(chat_id)
+  # An earlier Stop already fenced this turn and handed it its final save; the
+  # turn's terminal transition matches that record against its own generation
+  # and the immediate successor. Bumping or rewriting it again would leave a
+  # generation no turn runs as, and the stopped turn would skip its save. A
+  # newer turn that claimed the chat meanwhile is not covered: it holds the
+  # starting reservation or has replaced the broadcast, and gets an ordinary
+  # Stop.
+  stopped_bc = _clear_after_terminal_broadcast.get(chat_id)
+  repeated_stop = (
+    _clear_after_terminal_generation.get(chat_id) == stopped_gen - 1
+    and _clear_after_terminal_status.get(chat_id) == "stopped"
+    and chat_id not in registry.starting_chat_ids()
+    and stopped_bc is not None
+    and get_broadcast(chat_id) is stopped_bc
+  )
   # Stop owns the lifecycle fence for linked activation waits too. Unlike a
   # generic wait, a met-but-not-yet-delivered activation still owns the A→B
   # barrier and must be cancelled before any later sweep can wake it.
   # Fence the terminal drain before yielding to writer persistence: otherwise
   # cancellation could release A's hold just as the old turn promotes B.
-  bump_run_generation(chat_id)
+  if not repeated_stop:
+    bump_run_generation(chat_id)
   handles = registry.get_handles(chat_id)
-  if handles:
+  if handles and not repeated_stop:
     _clear_after_terminal_generation[chat_id] = stopped_gen
     _clear_after_terminal_status[chat_id] = "stopped"
+    _clear_after_terminal_broadcast[chat_id] = get_broadcast(chat_id)
   from app.chat_writer import PrepareChatStop
   prepared = await _await_ack(get_writer().submit(PrepareChatStop(
     chat_id=chat_id, actor=actor, actor_id=actor_id,
@@ -3717,7 +3918,6 @@ def _schedule_continuation(
   """
   log = _get_logger()
   bc = None
-  coro = None
   persisted_run_token = next_user.get("_run_token")
   if isinstance(persisted_run_token, str) and persisted_run_token:
     run_token = persisted_run_token
@@ -3729,10 +3929,8 @@ def _schedule_continuation(
     # here would leak _starting until process restart.
     next_gen = bump_run_generation(chat_id)
     bc = create_broadcast(chat_id)  # registered in global registry
-    # Build the coroutine BEFORE create_task so the except block can
-    # .close() it if scheduling raises — otherwise Python warns
-    # "coroutine was never awaited" and leaks the un-driven coroutine.
-    coro = run_chat(
+    # spawn_chat_turn owns the coroutine, closing it if scheduling raises.
+    spawn_chat_turn(run_chat(
       messages,
       chat_id=chat_id,
       session_id=session_id,
@@ -3742,10 +3940,7 @@ def _schedule_continuation(
       timezone=next_user.get("timezone"),
       viewport=next_user.get("viewport"),
       run_token=run_token,
-    )
-    asyncio.create_task(coro)
-    # Task owns the coroutine now — don't close it in the except.
-    coro = None
+    ), chat_id=chat_id)
     try:
       from app.chat_waits import claim_scheduled_wait_result
 
@@ -3765,9 +3960,6 @@ def _schedule_continuation(
     log.exception(
       "continuation scheduling failed chat_id=%s: %s", chat_id, exc,
     )
-    # Close the orphan coroutine to silence the unawaited-coro warning.
-    if coro is not None:
-      coro.close()
     discard_starting(chat_id)
     # LEAVE the durable run marker SET. Both call-sites (the turn-end
     # drain in _complete_turn, the stale-pending drain in chats_stream)
@@ -4366,6 +4558,56 @@ RESOURCE_PARK_REASONS = models.RESOURCE_PARK_REASONS
 # preference. Compaction is admitted only after one bounded synthesis succeeds;
 # the saved attempt flag prevents repeated synthesis/retry on the same root.
 AUTO_RETRY_PARK_REASONS = RESOURCE_PARK_REASONS | frozenset({"model_capacity", "compaction"})
+def owner_started_run(db, run: "models.ChatRun | None") -> bool:
+  """Whether the owner started this run directly in a top-level chat.
+
+  Such a turn keeps the owner's memory reserve at admission and is the last
+  agent work the kernel kills when memory runs out. Everything else (helpers,
+  delegated, app, scheduled and automatic turns, and the owner's own message
+  in a helper chat) is background work.
+
+  ``owner_input_at`` is stamped by the owner's send, but every superseding
+  retry copies it, including retries of generated continuations such as a
+  Goal settlement. So a run counts only when it is the owner's send itself, a
+  Continue the owner pressed, or an automatic retry (resource, provider
+  capacity, compaction) whose superseded run counts by the same rule.
+  """
+  if run is None:
+    return False
+  chat_id, seen = run.chat_id, set()
+  while True:
+    if run is None or run.chat_id != chat_id or run.id in seen:
+      return False
+    seen.add(run.id)
+    if run.owner_input_at is None:
+      return False
+    control = run.continuation_json if isinstance(run.continuation_json, dict) else {}
+    reason = control.get("reason")
+    if reason is None or reason == "manual":
+      break
+    if reason not in AUTO_RETRY_PARK_REASONS:
+      return False
+    predecessor = control.get("supersedes_run_token")
+    run = db.get(models.ChatRun, predecessor) if predecessor else None
+  return db.query(models.Delegation.id).filter(
+    models.Delegation.child_chat_id == chat_id,
+  ).first() is None
+
+
+def _run_is_owner_started(chat_id: str, run_token: str | None) -> bool:
+  """:func:`owner_started_run` for one run token; unreadable means background."""
+  if not (chat_id and run_token):
+    return False
+  from app.database import SessionLocal
+  try:
+    with SessionLocal() as db:
+      run = db.get(models.ChatRun, run_token)
+      return run is not None and run.chat_id == chat_id and owner_started_run(db, run)
+  except Exception:
+    _get_logger().warning(
+      "could not read turn origin chat_id=%s", chat_id, exc_info=True,
+    )
+    return False
 
 
 def _park_continues_automatically(chat, park) -> bool:
@@ -4820,7 +5062,7 @@ async def _recover_oversized_turn(*, sink, chat_id: str, run_gen: int | None):
               "Your conversation and previous session are unchanged. "
               "No automatic retry was started; review the saved handoff or compact manually."
             )})
-            await sink.finalize()
+            await sink.finalize(transition_lock_held=True)
             await _finish_run_strict(chat_id, sink.run_token or "", terminal_status="failed")
           discard_starting(chat_id)
           forget_chat_if_current(chat_id, run_gen)
@@ -4984,6 +5226,8 @@ async def _complete_turn(
     and not parked
     and not sink._last_error
     and not blocks_have_renderable_content(sink.assistant_blocks)
+    # A reply that was only a chat-note block is hidden, not lost.
+    and not sink.wrote_note_text
   )
   sink._lost_reply_marker = lost_reply
   ending_status = (
@@ -5219,6 +5463,13 @@ async def _complete_turn(
       "type": "error", "code": "goal_settlement_unfinished", "resumable": True,
       "message": GOAL_SETTLEMENT_UNFINISHED_MESSAGE,
     })
+  if next_user and next_user.pop("_post_commit_notification_failed", False):
+    # Promotion is durable and must still be scheduled. Report the unrelated
+    # Goal-runtime notification failure without claiming persistence failed.
+    bc.publish({
+      "type": "error", "code": "goal_runtime_notification_failed",
+      "message": "The queued turn started, but its Goal update could not be announced.",
+    })
   if next_user:
     get_system_broadcast().publish({
       "type": "chat_run_started",
@@ -5276,8 +5527,13 @@ def _run_allows_continue_anyway(chat_id: str, run_token: str) -> bool:
     return False
 
 
-async def _admit_run(chat_id: str, run_token: str | None) -> tuple[TurnStartHold, list[str]]:
+async def _admit_run(
+  chat_id: str, run_token: str | None, *, owner_turn: bool,
+) -> tuple[TurnStartHold, list[str]]:
   """Admit this physical run, lifting the floors its Continue anyway covers.
+
+  ``owner_turn`` admits a turn the owner started up to the critical memory
+  line; other turns wait earlier and leave the owner's reserve.
 
   Returns the start hold and the resources lifted, in the order admission
   reported them. Only a storage or process wait consults the committed
@@ -5289,6 +5545,7 @@ async def _admit_run(chat_id: str, run_token: str | None) -> tuple[TurnStartHold
     try:
       hold = await require_agent_turn_admission(
         get_settings().data_dir, owner_overrides=frozenset(lifted),
+        owner_turn=owner_turn,
       )
       return hold, lifted
     except AgentTurnDeferred as deferred:
@@ -5351,7 +5608,8 @@ async def run_chat(
   setup_failure_settled = False
   start_hold = None
   try:
-    start_hold, lifted = await _admit_run(chat_id, run_token)
+    owner_turn = await asyncio.to_thread(_run_is_owner_started, chat_id, run_token)
+    start_hold, lifted = await _admit_run(chat_id, run_token, owner_turn=owner_turn)
     if "storage" in lifted:
       # The storage guard pauses work that keeps filling a critical volume;
       # this turn is the owner's explicit choice to free space, so it stays.
@@ -5376,7 +5634,7 @@ async def run_chat(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
         attachments=attachments, timezone=timezone, viewport=viewport,
-        run_token=run_token,
+        run_token=run_token, owner_turn=owner_turn,
       )
     runtime_settled = True
   except asyncio.CancelledError:
@@ -5538,6 +5796,7 @@ async def run_chat(
     if clear_stopped_run:
       _clear_after_terminal_generation.pop(chat_id, None)
       _clear_after_terminal_status.pop(chat_id, None)
+      _clear_after_terminal_broadcast.pop(chat_id, None)
     # Only clear _starting if we still own this generation. A newer
     # stop_chat_for may have bumped the generation and taken ownership of
     # _starting. (The EMPTY_TERMINAL_CLEARED path already released _starting
@@ -6010,6 +6269,7 @@ async def _run_chat_impl(
   timezone: str | None = None,
   viewport: dict | None = None,
   run_token: str | None = None,
+  owner_turn: bool = False,
 ) -> chat_queue.TerminalDisposition:
   """Inner implementation of run_chat; see wrapper for lifecycle notes.
 
@@ -6073,6 +6333,7 @@ async def _run_chat_impl(
         db=db,
         turn_reads=turn_reads,
         provider=provider,
+        owner_turn=owner_turn,
       )
       tracing.annotate(turn_span, {"mobius.disposition": str(disposition)})
       return disposition
@@ -6135,26 +6396,18 @@ def _read_turn_context(
     )
 
 
-def _should_enable_coordination_tools(
-  *,
-  chat_id: str,
-  delegated: bool,
-  project_id: str | None,
-  coordination_context: str,
-  alive_chat_ids: set[str],
-) -> bool:
-  """Offer peer tools only when this turn has a peer it can use them with.
+def _coordination_tools_enabled(room_role) -> bool:
+  """Whether this turn's agent is offered the peer tools.
 
-  Delegations and Projects retain their coordination surface even while peers
-  are temporarily idle. Ordinary isolated chats regain it automatically when
-  another agent is live or a durable peer event is injected.
+  Every owner agent has them, whether or not another agent is live right now.
+  The tool list opens the provider's cached prompt, so offering them only
+  while a peer happened to be running changed that list between turns of one
+  session and made the provider reprocess the whole conversation uncached;
+  the three tools cost far less than one such miss. With no peer live,
+  discovery simply lists none. A confined agent's room offers only the tools
+  its role declares.
   """
-  return bool(
-    delegated
-    or project_id
-    or coordination_context
-    or (alive_chat_ids - {chat_id})
-  )
+  return room_role is None
 
 
 async def _refuse_delegated_write_replay(
@@ -6236,6 +6489,7 @@ async def _run_chat_impl_with_db(
   db: Session,
   turn_reads: _TurnContextReads,
   provider: BaseProvider,
+  owner_turn: bool = False,
 ) -> chat_queue.TerminalDisposition:
   """Run a turn with a session whose lifetime is owned by the wrapper."""
   log = _get_logger()
@@ -6448,13 +6702,7 @@ async def _run_chat_impl_with_db(
     coordination_message_through = coordination_delivery.delivered_through
     if coordination_context:
       user_message = f"{coordination_context}\n\n{user_message}"
-  coordination_tools_enabled = room_role is None and _should_enable_coordination_tools(
-    chat_id=chat_id,
-    delegated=run_policy is not None,
-    project_id=(chat_row.project_id if chat_row is not None else None),
-    coordination_context=coordination_context,
-    alive_chat_ids=registry.all_alive_chat_ids(),
-  )
+  coordination_tools_enabled = _coordination_tools_enabled(room_role)
 
   # Helper completion is durable activity, not human conversation. Ordinary
   # turns intentionally receive every available result in this chat;
@@ -6517,6 +6765,11 @@ async def _run_chat_impl_with_db(
   # descendants through their delegated assignment instead of inheriting this block.
   if turn_reads.helper_context:
     user_message = f"{turn_reads.helper_context}\n\n{user_message}"
+
+  # Every agent but a confined app or project agent keeps its chat's note by
+  # writing chat-note blocks in its reply text (app.silent_chat_note); its sink
+  # saves them and hides them from the owner.
+  silent_chat_note = bool(chat_id) and room_role is None
 
   # Waiting is not a lock: owner messages do not cancel an armed condition.
   # Only the top-level chat owns durable waits; delegated children return any
@@ -6756,16 +7009,26 @@ async def _run_chat_impl_with_db(
   if room_role is not None:
     from app.agent_roles import Room
     from app.generated_files import chat_folder, output_dir
-    from app.project_agent_access import ProjectRoom
-    app_room = (ProjectRoom if room_project is not None else Room).for_run(
-      room_role, chat_dir=chat_folder(settings.data_dir, chat_id),
-      scratch=scratch,
+    room_kwargs = dict(
+      chat_dir=chat_folder(settings.data_dir, chat_id), scratch=scratch,
       outbox=output_dir(settings.data_dir, chat_id, create=True),
-      # A project's room works on the project's folder.
-      storage_dir=Path(app_context_env["PROJECT_ROOT"]) if room_project is not None
-      else Path(app_context_env.get("APP_STORAGE_DIR")
-                or Path(settings.data_dir) / "apps" / str(room_app.id)),
     )
+    if room_project is not None:
+      # A project's room works on the project's folder, with the download
+      # door when its role installs packages (starting the download exit, so
+      # off the event loop), and a member's own chat with guest limits.
+      from app.project_agent_access import ProjectRoom
+      app_room = await asyncio.to_thread(
+        ProjectRoom.for_project, room_role, guest=room_member is not None,
+        storage_dir=Path(app_context_env["PROJECT_ROOT"]), **room_kwargs,
+      )
+    else:
+      app_room = Room.for_run(
+        room_role,
+        storage_dir=Path(app_context_env.get("APP_STORAGE_DIR")
+                         or Path(settings.data_dir) / "apps" / str(room_app.id)),
+        **room_kwargs,
+      )
   # Partner display geometry (sent by the React shell on each turn). CSS
   # width/height preserve framing; pixel ratio preserves physical text/detail
   # density. Always set: shell-less turns receive documented defaults.
@@ -6817,6 +7080,8 @@ async def _run_chat_impl_with_db(
   if provider_id == "mobius":
     if not agent_settings["model"] or not provider.declaration["models"]:
       raise ValueError("This Möbius model is unavailable. Refresh models and choose a current model.")
+  elif isinstance(provider, AppModelProvider) and not agent_settings["model"]:
+    raise ValueError("This app model is unavailable. Refresh models and choose a current model.")
 
   # Helpers inherit this admission's resolved selection, not mutable global
   # preferences or another turn using the same provider host.
@@ -6880,11 +7145,12 @@ async def _run_chat_impl_with_db(
     elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner
       # accepts later must not meet an earlier prompt. A helper adds its task
-      # framing after the role.
+      # framing after the role, without the chat-note instruction: a room
+      # agent keeps no chat note.
       from app.agent_roles import system_prompt as room_system_prompt
       system_prompt = room_system_prompt(
         room_role, app_id=room_app.id, app_name=room_app.name, room=app_room,
-        app_prompt=run_policy.system_prompt if run_policy is not None else custom_prompt,
+        app_prompt=run_policy.task_prompt if run_policy is not None else custom_prompt,
       )
     elif run_policy is not None:
       system_prompt = exact_prompt_for_chat(
@@ -6966,6 +7232,19 @@ async def _run_chat_impl_with_db(
     )
     connector_turn_plan = None
 
+  # The chat-note instruction when this chat's prompt does not carry it (it
+  # started before the instruction existed, or a custom prompt replaced the
+  # constitution), plus a one-time report of blocks the last turn could not
+  # save.
+  if silent_chat_note:
+    from app.silent_chat_note import turn_context as note_turn_context
+    note_context = await asyncio.to_thread(
+      note_turn_context, settings.data_dir, chat_id, run_token,
+      system_prompt=system_prompt,
+    )
+    if note_context:
+      user_message = f"{note_context}\n\n{user_message}"
+
   # This is deliberately request-scoped rather than part of the immutable
   # snapshot persisted above. On resumed turns `startup_context` is empty.
   if startup_context:
@@ -7034,7 +7313,13 @@ async def _run_chat_impl_with_db(
   # For the mobius provider this probes the local broker over a Unix socket,
   # so run it off the event loop — a slow or hung broker must not stall this
   # single-worker ASGI loop and the other turns and SSE streams sharing it.
-  auth_error = await run_in_threadpool(provider.check_auth, settings.data_dir)
+  # A guest who joined by @handle pays with their own subscription, so this
+  # Möbius need not be signed in to the provider they chose (agent_relay).
+  # The generation re-check below covers a Stop landing in either await.
+  if await run_in_threadpool(agent_relay.pays_own_way, chat_id):
+    auth_error = None
+  else:
+    auth_error = await run_in_threadpool(provider.check_auth, settings.data_dir)
   if _run_generation_superseded(chat_id, run_gen):
     _log_superseded_run(chat_id, "provider-check-auth")
     return chat_queue.TerminalDisposition.STALE_NO_ACTION
@@ -7135,6 +7420,7 @@ async def _run_chat_impl_with_db(
       run_token=run_token,
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
+      silent_chat_note=silent_chat_note,
     )
     register_active_sink(chat_id, sink)
     runner_result: dict = {}
@@ -7194,6 +7480,7 @@ async def _run_chat_impl_with_db(
         helper_host_key=helper_host_key,
         compaction_refresh=compaction_refresh,
         app_room=app_room,
+        owner_turn=owner_turn,
       )
       new_session_id = runner_result.get("session_id")
       err = runner_result.get("error")
@@ -7314,7 +7601,15 @@ async def _run_chat_impl_with_db(
     # stored chats and the 30-day-expired ones. The check is done here
     # (not in the runner) because the chat's transcript is already in
     # scope — _resumable lives in claude_sdk_runner and is imported.
-    from app.claude_sdk_runner import _resumable, fork_rejected, run_claude_sdk_turn
+    from app.claude_sdk_runner import (
+      _resumable, await_claude_release, fork_rejected, run_claude_sdk_turn,
+    )
+    # This chat's previous turn may still be closing its process, which
+    # flushes the session transcript this turn resumes or forks.
+    await await_claude_release(
+      chat_id=chat_id,
+      session_ids=(session_id, (branch_fork or {}).get("session_id")),
+    )
     claude_session_id = session_id
     # A helper on a shared host resumes through its host (or is reseeded
     # there); only a private Claude session needs a resumable transcript.
@@ -7345,6 +7640,7 @@ async def _run_chat_impl_with_db(
       run_token=run_token,
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
+      silent_chat_note=silent_chat_note,
     )
     register_active_sink(chat_id, sink)
     # As in the Codex path, do not pin a pooled connection while the provider
@@ -7407,6 +7703,7 @@ async def _run_chat_impl_with_db(
             fork_from=fork_from,
             run_generation=run_gen,
             app_room=app_room,
+            owner_turn=owner_turn,
           )
 
         runner_result = await claude_turn(user_message=user_message, fork_from=branch_fork)
@@ -7423,6 +7720,10 @@ async def _run_chat_impl_with_db(
           except Exception:
             # Only costs a later first turn the same refused attempt.
             log.warning("forgetting the refused fork failed chat_id=%s", chat_id, exc_info=True)
+          # The refused attempt's process may still be closing in the
+          # background. Its release reaps every process carrying this run's
+          # marker, which the retry shares, so let it finish first.
+          await await_claude_release(chat_id=chat_id)
           if _run_generation_superseded(chat_id, run_gen):
             # Stopped between the attempts: end as stopped, without a retry.
             _log_superseded_run(chat_id, "claude-branch-fork-retry")

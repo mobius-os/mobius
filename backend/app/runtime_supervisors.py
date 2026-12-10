@@ -551,14 +551,31 @@ class RuntimeSupervisors:
           raise
         except Exception as exc:
           self.log.error("agent scratch retention failed: %s", exc, exc_info=True)
+        # The same hourly idle-data pass releases complete tool outputs of
+        # long-idle chats in bounded batches (owner window; see the module).
+        try:
+          from app.tool_output_retention import sweep_tool_output_retention
+          released = await asyncio.to_thread(
+            sweep_tool_output_retention, self.settings.data_dir,
+          )
+          if released["released"]:
+            self.log.info(
+              "tool output retention released %d row(s) (%s)",
+              released["released"], released["status"],
+            )
+        except asyncio.CancelledError:
+          raise
+        except Exception as exc:
+          self.log.error("tool output retention failed: %s", exc, exc_info=True)
         await asyncio.sleep(60 * 60)
 
     async def capacity_monitor_loop():
-      # Outcome #7: see a full /data COMING, not just when admission refuses
-      # turns. Each tick samples headroom, records the bounded history ring,
-      # forecasts time-to-exhaustion, and pushes ONE owner alert per tier
-      # escalation (storm-suppressed). The blocking snapshot/tick runs off the
-      # event loop; only the async push runs here.
+      # Outcome #7: see a full /data (or a separate full system disk) COMING,
+      # not just when admission refuses turns. Each tick samples headroom,
+      # records the bounded history ring, forecasts time-to-exhaustion, and
+      # pushes ONE owner alert per tier escalation (storm-suppressed). The
+      # blocking snapshot/tick runs off the event loop; only the async push
+      # runs here.
       from app import models, push
       from app.capacity_monitor import (
         record_alert_delivery,
@@ -616,19 +633,14 @@ class RuntimeSupervisors:
               ).first() is not None
             if delivered:
               await asyncio.to_thread(
-                record_alert_delivery, data_dir, result["tier"],
+                record_alert_delivery, data_dir, result["tiers"],
               )
+              snapshot = result["snapshot"] or {}
               self.log.warning(
-                "capacity alert tier=%s free=%s", result["tier"],
-                (result["snapshot"] or {}).get("data_free_bytes"),
+                "capacity alert tiers=%s data_free=%s system_free=%s",
+                result["tiers"], snapshot.get("data_free_bytes"),
+                ((snapshot.get("mounts") or {}).get("host_root") or {}).get("free_bytes"),
               )
-          # This tick observes the disk; a transcript conversion that paused
-          # for disk resumes when this observation says pressure recovered.
-          from app.chat_writer import rearm_transcript_conversion
-          from app.resource_pressure import resource_status
-          disk_state = resource_status(data_dir)["pressure"]["disk"].get("state")
-          if rearm_transcript_conversion(str(disk_state)):
-            self.log.info("transcript conversion resumed after disk pressure recovered")
         except asyncio.CancelledError:
           raise
         except Exception as exc:
@@ -730,11 +742,15 @@ class RuntimeSupervisors:
     # period.
     from app.project_versions import supervise as supervise_project_versions
     self._spawn("project-versions", supervise_project_versions())
-    # Live copies of projects shared with this owner sync from boot on. The
-    # test runtime drives passes directly instead of reaching peers.
+    # The test runtime drives these directly instead of reaching peers.
     if os.environ.get("MOBIUS_TEST_RUNTIME") != "1":
-      from app.live_copy_sync import supervise as supervise_live_copies
-      self._spawn("live-copy-sync", supervise_live_copies())
+      # Projects opened from another Möbius keep their access fresh.
+      from app.remote_project_access import supervise as supervise_remote_access
+      self._spawn("remote-project-access", supervise_remote_access())
+      # The owner's direct writes to a shared project's folder (a terminal,
+      # an editor, a script) are recorded, kept and reach its members at once.
+      from app.project_direct_edits import supervise_shared_projects
+      self._spawn("shared-project-direct-edits", supervise_shared_projects())
     self._spawn("repair-checkout-gc", self._repair_checkout_gc_loop())
     self._spawn("platform-update-watch", platform_update_watch_loop())
     from app.platform_auto_runner import run_forever as run_automatic_updates

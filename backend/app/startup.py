@@ -13,6 +13,7 @@ import inspect
 import logging
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, Protocol
@@ -97,12 +98,18 @@ class StartupTask:
   database_failure_reason: str | None = None
 
 
+# Readiness waits for the whole plan, so a task this slow visibly delays every
+# restart; naming it in the log is what makes such a regression noticeable.
+SLOW_STARTUP_TASK_SECONDS = 0.5
+
+
 async def run_startup_tasks(
   context: StartupContext,
   tasks: tuple[StartupTask, ...],
 ) -> None:
   """Run the fixed boot plan in order with explicit failure semantics."""
   for task in tasks:
+    started = time.monotonic()
     try:
       result = task.action(context)
       if inspect.isawaitable(result):
@@ -123,6 +130,12 @@ async def run_startup_tasks(
     else:
       if task.checkpoint:
         record_memory_checkpoint(task.checkpoint)
+    finally:
+      elapsed = time.monotonic() - started
+      if elapsed >= SLOW_STARTUP_TASK_SECONDS:
+        context.logger.info(
+          "startup task %s took %.1fs", task.name, elapsed,
+        )
 
 
 async def run_startup_plan(context: StartupContext) -> DatabaseBootResult:
@@ -277,9 +290,10 @@ def _migrate_saved_theme(context: StartupContext) -> None:
 
   Two fix-forward steps, each idempotent and missing-file-safe, and each the
   only code that knows its old values: the legacy --surface2 token becomes
-  --surface-2 (no alias, so the owner's value would otherwise be lost), and a
-  retired default page palette saved by a light/dark switch moves to the
-  current one (owner-chosen colours are left alone). Runs before the database
+  --surface-2 (no alias, so the owner's value would otherwise be lost), and
+  retired default colours saved by a light/dark switch (the page palette, the
+  dark text colour) move to the current ones (owner-chosen colours are left
+  alone). Runs before the database
   phase because it only touches shared/theme.css.
   """
   from app.theme import migrate_retired_default_palette, migrate_theme_surface2_token
@@ -288,7 +302,7 @@ def _migrate_saved_theme(context: StartupContext) -> None:
   if migrate_theme_surface2_token(data_dir):
     context.logger.info("migrated saved theme.css --surface2 -> --surface-2")
   if migrate_retired_default_palette(data_dir):
-    context.logger.info("moved saved theme.css from a retired default page palette")
+    context.logger.info("moved saved theme.css from retired default colours")
 
 
 _SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
@@ -347,6 +361,16 @@ def _verify_app_identity_cutover(context: StartupContext) -> None:
     raise RuntimeError("app identity database/filesystem cutover is incomplete")
 
 
+async def _recover_text_sessions(context: StartupContext) -> None:
+  """Accepted co-editing changes that a crash kept from the file are written
+  now (``text_sessions``)."""
+  from app import text_sessions
+
+  recovered = await text_sessions.recover_unsaved()
+  if recovered:
+    context.logger.info("recovered %s co-editing sessions", recovered)
+
+
 def _settle_launcher_sessions(context: StartupContext) -> None:
   from app import launcher_side
   from app.database import SessionLocal
@@ -369,15 +393,6 @@ def _purge_expired_chats(context: StartupContext) -> None:
       db.commit()
   if purged:
     context.logger.info("purged %s expired chat tombstone(s)", len(purged))
-
-
-def _backfill_session_links(context: StartupContext) -> None:
-  from app.session_links import backfill_current_session_links
-
-  with SessionLocal() as db:
-    count = backfill_current_session_links(db)
-  if count:
-    context.logger.info("backfilled %s historical chat session link(s)", count)
 
 
 def _backfill_prompt_snapshots(context: StartupContext) -> None:
@@ -583,17 +598,6 @@ def _start_chat_writer(_context: StartupContext) -> None:
   from app.chat_writer import start_writer
 
   start_writer()
-
-
-def _start_transcript_conversion(_context: StartupContext) -> None:
-  """Convert chats the previous release wrote, in the background.
-
-  Readiness never waits for it: until a chat converts, its readers read its
-  legacy value, and its first write converts it inline (transcript_rows).
-  """
-  from app.chat_writer import start_transcript_conversion
-
-  start_transcript_conversion()
 
 
 def _backfill_active_assistant_identities(context: StartupContext) -> None:
@@ -829,13 +833,12 @@ DATABASE_STARTUP_TASKS = (
   # failures still fail open exactly as they did when the writer started near
   # the end of the plan.
   StartupTask("start chat writer", _start_chat_writer),
-  StartupTask("start transcript conversion", _start_transcript_conversion),
   StartupTask(
     "backfill active assistant identities",
     _backfill_active_assistant_identities,
   ),
+  StartupTask("recover co-editing sessions", _recover_text_sessions),
   StartupTask("purge expired chat tombstones", _purge_expired_chats),
-  StartupTask("backfill session links", _backfill_session_links),
   StartupTask("backfill prompt snapshots", _backfill_prompt_snapshots),
   # A checkout that cannot be placed relative to its update must not resume
   # work (images without the boot transaction reach this path).

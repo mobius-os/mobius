@@ -2,15 +2,20 @@ import { createContext, useContext } from 'react'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { api, isSharedBrowserAuth } from '../api/client.js'
 import { appTokenRefreshInterval } from '../lib/appToken.js'
+import {
+  chatListKey,
+  chatListReads,
+  fetchChatList,
+  loadMoreChatList,
+  useChatListPaging,
+  useChatListQuery,
+  useChatRowsPresent,
+} from './chatListQuery.js'
 import { waitingPaymentsRefresh, withoutPayment } from '../lib/creditsPayment.js'
 
 function jsonOrThrow(res, label) {
   if (!res.ok) throw new Error(`${label} ${res.status}`)
   return res.json()
-}
-
-async function jsonOrNull(res) {
-  return res.ok ? res.json() : null
 }
 
 const themeKey = ['theme']
@@ -31,7 +36,7 @@ const chatAppArtifactsKey = chatId => [
 ]
 const projectsKey = ['projects']
 const projectTemplatesKey = ['projects', 'templates']
-const chatsKey = ['chats']
+const chatsKey = chatListKey
 const chatUsageRootKey = ['chat-usage']
 const chatUsageKey = chatId => [...chatUsageRootKey, chatId]
 const chatContextSizesKey = chatId => ['chat-context-sizes', chatId]
@@ -59,19 +64,6 @@ function useThemeQuery() {
   return useQuery({
     queryKey: themeKey,
     queryFn: fetchTheme,
-    staleTime: 60_000,
-  })
-}
-
-async function fetchThemeMode() {
-  const res = await api.storage.shared.getThemeMode()
-  return jsonOrNull(res)
-}
-
-function useThemeModeQuery() {
-  return useQuery({
-    queryKey: themeModeKey,
-    queryFn: fetchThemeMode,
     staleTime: 60_000,
   })
 }
@@ -203,22 +195,6 @@ function useProjectTemplatesQuery() {
   return useQuery({ queryKey: projectTemplatesKey, queryFn: fetchProjectTemplates })
 }
 
-// Complete list reads are numbered as they start; `landed` is the newest one
-// that returned a list. A scoped row read marks the count before its request
-// and yields only to a complete read that started after that mark and landed.
-const chatListReads = { started: 0, landed: 0 }
-
-async function fetchChats({ signal, timeoutMs, cache } = {}) {
-  const read = ++chatListReads.started
-  const res = await api.chats.list({ signal, timeoutMs, cache })
-  const data = await jsonOrThrow(res, 'chats fetch failed:')
-  // A replaced read may finish decoding after its abort; its rows never reach
-  // the cache, so it must not count as landed.
-  signal?.throwIfAborted()
-  chatListReads.landed = Math.max(chatListReads.landed, read)
-  return Array.isArray(data) ? data : []
-}
-
 async function fetchChatCurrentUsage(
   chatId,
   provider,
@@ -291,25 +267,6 @@ function useChatCurrentUsageQuery(
     retry: 0,
   })
 }
-
-function useChatsQuery({ reconcile } = {}) {
-  return useQuery({
-    queryKey: chatsKey,
-    queryFn: async (context) => {
-      const rows = await fetchChats(context)
-      return reconcile ? reconcile(rows) : rows
-    },
-    // The system stream accelerates drawer updates, but its process-local
-    // events are intentionally not replayed after a restart and browsers may
-    // suspend it without a clean disconnect. The list is the durable owner of
-    // running and owner-input state, so every real return/reconnect revalidates
-    // it even when the persisted query snapshot is still inside staleTime.
-    refetchOnWindowFocus: 'always',
-    refetchOnReconnect: 'always',
-  })
-}
-
-
 
 async function fetchAppToken(appId) {
   const res = await api.auth.provider.appToken(appId)
@@ -694,8 +651,6 @@ function usePlatformStatusQuery({ enabled = true } = {}) {
 
 export const versionQueries = {
   current: {
-    key: versionKey,
-    fetch: fetchVersion,
     useQuery: useVersionQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: versionKey }),
   },
@@ -719,9 +674,7 @@ export const platformAutoUpdateQueries = {
 export const platformStatusQueries = {
   current: {
     key: platformStatusKey,
-    fetch: fetchPlatformStatus,
     useQuery: usePlatformStatusQuery,
-    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: platformStatusKey }),
   },
 }
 
@@ -734,33 +687,24 @@ export const themeQueries = {
   useQuery: useThemeQuery,
   invalidate: (queryClient, options = {}) => queryClient.invalidateQueries({ queryKey: themeKey, ...options }),
   mode: {
-    key: themeModeKey,
-    fetch: fetchThemeMode,
-    useQuery: useThemeModeQuery,
     invalidate: (queryClient, options = {}) => queryClient.invalidateQueries({ queryKey: themeModeKey, ...options }),
   },
 }
 
 export const setupQueries = {
   status: {
-    key: setupStatusKey,
-    fetch: fetchSetupStatus,
     useQuery: useSetupStatusQuery,
-    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: setupStatusKey }),
   },
 }
 
 export const settingsQueries = {
   owner: {
     key: settingsKey,
-    fetch: fetchSettings,
     useQuery: useSettingsQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: settingsKey }),
   },
   providerUsage: {
-    key: providerUsageRootKey,
     keyFor: providerUsageKey,
-    fetch: fetchProviderUsage,
     useQuery: useProviderUsageQuery,
     reset: (queryClient, provider) => queryClient.resetQueries({
       queryKey: provider ? providerUsageKey(provider) : providerUsageRootKey,
@@ -775,11 +719,9 @@ export const appQueries = {
   keys: {
     all: appsKey,
     token: (appId) => ['app-token', appId],
-    consent: (appId) => ['app-consent', appId],
   },
   consent: {
     key: (appId) => ['app-consent', appId],
-    fetch: fetchAppConsent,
     useQuery: useAppConsentQuery,
     invalidate: (queryClient, appId) => queryClient.invalidateQueries({ queryKey: ['app-consent', appId] }),
     // Accepting or revoking an app's access (or an update that asks again)
@@ -801,7 +743,6 @@ export const appQueries = {
   },
   uninstalled: {
     key: uninstalledAppsKey,
-    fetch: fetchUninstalledApps,
     useQuery: useUninstalledAppsQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: uninstalledAppsKey }),
   },
@@ -821,11 +762,9 @@ export const appQueries = {
 
 export const chatAppArtifactQueries = {
   keys: {
-    all: chatAppArtifactsRootKey,
     detail: chatAppArtifactsKey,
   },
   detail: {
-    fetch: fetchChatAppArtifacts,
     useQuery: useChatAppArtifactsQuery,
     invalidate: (queryClient, chatId) => queryClient.invalidateQueries({
       queryKey: chatAppArtifactsKey(chatId),
@@ -851,20 +790,14 @@ export const appSourceQueries = {
 export const projectQueries = {
   keys: {
     all: projectsKey,
-    templates: projectTemplatesKey,
     importSources: ['projects', 'import-sources'],
     detail: (projectId) => ['projects', 'detail', projectId],
     chats: (projectId) => ['projects', 'chats', projectId],
-    files: (projectId, path = '') => ['projects', 'files', projectId, path],
-    gitStatus: (projectId) => ['projects', 'git', projectId, 'status'],
-    gitDiff: (projectId, path) => ['projects', 'git', projectId, 'diff', path],
     fileIndex: (projectId) => ['projects', 'file-index', projectId],
     artifacts: (projectId) => ['projects', 'artifacts', projectId],
-    artwork: (projectId) => ['projects', 'artwork', String(projectId)],
     workClaims: (projectId) => ['projects', 'work-claims', String(projectId)],
   },
   list: {
-    key: projectsKey,
     fetch: fetchProjects,
     useQuery: useProjectsQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: projectsKey }),
@@ -880,18 +813,14 @@ export const projectQueries = {
   },
   templates: {
     key: projectTemplatesKey,
-    fetch: fetchProjectTemplates,
     useQuery: useProjectTemplatesQuery,
-    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: projectTemplatesKey }),
   },
   files: {
-    key: (projectId, path = '') => ['projects', 'files', projectId, path],
     invalidate: (queryClient, projectId) => queryClient.invalidateQueries({
       queryKey: ['projects', 'files', projectId],
     }),
   },
   artifacts: {
-    key: (projectId) => ['projects', 'artifacts', projectId],
     invalidate: (queryClient, projectId) => queryClient.invalidateQueries({
       queryKey: ['projects', 'artifacts', projectId],
     }),
@@ -902,39 +831,34 @@ export const chatQueries = {
   keys: {
     all: chatsKey,
     messages: (chatId) => ['chat-messages', chatId],
-    usage: chatUsageKey,
     currentUsage: chatCurrentUsageKey,
     contextSizes: chatContextSizesKey,
   },
   list: {
     key: chatsKey,
-    fetch: fetchChats,
-    readMark: () => chatListReads.started,
-    readLandedSince: mark => chatListReads.landed > mark,
-    useQuery: useChatsQuery,
+    // A bounded read: hooks/chatListQuery.js owns paging and its merge.
+    fetch: fetchChatList,
+    reads: chatListReads,
+    useQuery: useChatListQuery,
+    usePaging: useChatListPaging,
+    useRowsPresent: useChatRowsPresent,
+    loadMore: loadMoreChatList,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: chatsKey }),
   },
   messages: {
-    key: (chatId) => ['chat-messages', chatId],
     remove: (queryClient, chatId) => queryClient.removeQueries({ queryKey: ['chat-messages', chatId] }),
   },
   usage: {
-    key: chatUsageKey,
-    fetch: fetchChatUsage,
     useQuery: useChatUsageQuery,
     invalidate: (queryClient, chatId) => queryClient.invalidateQueries({
       queryKey: chatId ? chatUsageKey(chatId) : chatUsageRootKey,
     }),
   },
   contextSizes: {
-    key: chatContextSizesKey,
-    fetch: fetchChatContextSizes,
     options: chatContextSizesQueryOptions,
     useQuery: useChatContextSizesQuery,
   },
   currentUsage: {
-    key: chatCurrentUsageKey,
-    fetch: fetchChatCurrentUsage,
     useQuery: useChatCurrentUsageQuery,
     invalidate: (queryClient, chatId) => queryClient.invalidateQueries({
       queryKey: chatId
@@ -969,28 +893,35 @@ export const modelQueries = {
   },
   registry: {
     key: modelRegistryKey,
-    fetch: fetchModelRegistry,
     options: modelRegistryQueryOptions,
     useQuery: useModelRegistryQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: modelRegistryKey }),
   },
   prefs: {
     key: modelPrefsKey,
-    fetch: fetchModelPrefs,
     options: modelPrefsQueryOptions,
     useQuery: useModelPrefsQuery,
     view: modelPrefsView,
     saveChanges: saveModelPrefsChanges,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: modelPrefsKey }),
   },
+  // A model connection was signed in or out, or switched on or off. Owner
+  // settings reload too: they list background rows only for selectable
+  // providers, so a stale draft would save a placeholder over the owner's row.
+  // A reconnect may select a different account, so that provider's allowance
+  // is cleared rather than shown while the new reading is in flight.
+  providersChanged: (queryClient, provider) => Promise.all([
+    queryClient.invalidateQueries({ queryKey: modelRegistryKey }),
+    authQueries.provider.statuses.invalidate(queryClient),
+    queryClient.invalidateQueries({ queryKey: settingsKey, exact: true }),
+    settingsQueries.providerUsage.reset(queryClient, provider),
+  ]),
 }
 
 export const ownerQueries = {
   walkthrough: {
     key: walkthroughKey,
-    fetch: fetchWalkthrough,
     useQuery: useWalkthroughQuery,
-    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: walkthroughKey }),
   },
 }
 
@@ -1061,20 +992,17 @@ function useNewCountQuery({ enabled = true } = {}) {
 export const notificationQueries = {
   list: {
     key: notificationsListKey,
-    fetch: fetchNotificationsPage,
     options: notificationHistoryOptions,
     useQuery: useNotificationsListQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: notificationsListKey }),
   },
   unreadCount: {
     key: notificationsUnreadKey,
-    fetch: fetchUnreadCount,
     useQuery: useUnreadCountQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: notificationsUnreadKey }),
   },
   newCount: {
     key: notificationsNewKey,
-    fetch: fetchNewCount,
     useQuery: useNewCountQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: notificationsNewKey }),
   },

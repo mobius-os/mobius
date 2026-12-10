@@ -480,6 +480,22 @@ def presented_goal_rows(
   return _goal_rows_for_physical(db, physical) if physical is not None else None
 
 
+def goal_handoff_candidate_chat_ids(db: Session) -> set[str]:
+  """Every chat that could present a deferred or dependency Goal handoff.
+
+  A superset of the chats ``presented_deferred_goals`` and
+  ``presented_dependency_goals`` can answer for, read from the few stopped or
+  dependency-owning Goals, so a caller can find them without naming every chat.
+  """
+  from app.goal_dependencies import outstanding_dependencies
+  owned = outstanding_dependencies(db).with_entities(models.GoalDependency.waiting_goal_id)
+  rows = db.query(models.ChatGoal.chat_id).filter(
+    (models.ChatGoal.status == "stopped")
+    | (models.ChatGoal.id.in_(owned) & models.ChatGoal.status.in_(("open", "stopped"))),
+  ).distinct().all()
+  return {str(row[0]) for row in rows}
+
+
 def presented_deferred_goals(db: Session, chat_ids) -> dict[str, dict]:
   """Tiny batch hold projection: no plans, transcripts, or per-chat reads.
 
@@ -858,7 +874,12 @@ def _goal_handoff(db: Session, physical: models.ChatRun, goal: models.ChatGoal, 
     return none
   native = native if native is not None else goal_handoffs(db, goal)
   if native.owner_input:
-    return {"kind": "owner_input", "reason": "saved_card"}
+    # The owner muted every request this Goal waits on: it still waits on
+    # the owner, but its label says so quietly ("Waiting (muted)").
+    from app.owner_input_requests import goal_waits_only_on_muted
+    muted = (native.card.kind == "owner_requests"
+             and goal_waits_only_on_muted(db, goal.chat_id, goal.id))
+    return {"kind": "owner_input", "reason": "saved_card", **({"muted": True} if muted else {})}
   if native.running:
     return {"kind": "working", "reason": None}
   if native.queued:
