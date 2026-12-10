@@ -55,6 +55,15 @@ os.environ["MOBIUS_BAKED_BACKEND"] = f"{_tmp}/no-baked-backend"
 for _name in [name for name in os.environ if name.startswith("RAILWAY_")]:
   del os.environ[_name]
 
+# DATA_DIR above isolates derived paths only; a hardcoded /data write would
+# still hit a host's live volume and pass here while CI degrades. Deny those
+# writes before any app module (or its import-time startup code) loads.
+from tests import data_write_guard as _data_write_guard
+
+_data_write_guard.install(
+  str(Path(__file__).resolve().parents[2]), _tmp, tempfile.gettempdir(),
+)
+
 # Production entrypoint proves the image-owned filesystem half before FastAPI
 # starts. Reproduce that boundary in the host-only runtime so startup can
 # combine it with the configured test database migration.
@@ -123,6 +132,13 @@ from app.main import app
 from app.routes import auth as auth_module
 from app.routes.auth import _limiter as auth_limiter
 from app.routes.notifications import limiter as notifications_limiter
+
+# platform_boot is image-owned boot code that runs before Settings exists, so
+# its /data paths are literal by design. Point them at the test DATA_DIR.
+from app import platform_boot as _platform_boot
+
+_platform_boot.UNREADY_BOOTS = Path(_tmp) / ".platform-unready-boots.json"
+_platform_boot.BOOT_LOG = Path(_tmp) / "logs" / "platform-boot.jsonl"
 
 # Disable rate limiters during tests.
 app.state.limiter.enabled = False
@@ -615,6 +631,21 @@ def pytest_sessionfinish(session):
     return
   record = {path: round(seconds, 1) for path, seconds in sorted(_recorded_weights.items())}
   _SHARD_WEIGHTS.write_text(_json.dumps(record, indent=2) + "\n")
+
+
+@pytest.fixture(autouse=True)
+def _no_literal_data_writes():
+  """Fail a test whose code wrote a literal /data path, even if it swallowed
+  the PermissionError the guard raised (see tests/data_write_guard.py).
+  Denials from import time or a lingering thread surface on the next test."""
+  yield
+  violations = _data_write_guard.take_violations()
+  if violations:
+    pytest.fail(
+      "wrote the live /data volume instead of DATA_DIR: "
+      + "; ".join(sorted(set(violations))[:10]),
+      pytrace=False,
+    )
 
 
 @pytest.fixture(autouse=True)

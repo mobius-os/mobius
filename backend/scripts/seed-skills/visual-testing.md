@@ -264,11 +264,11 @@ that reaches their other sessions. Browser colour-scheme emulation
 frames follow the owner's saved mode, not the OS preference.
 
 Check the other theme from source instead: every UI colour comes from a theme
-token, coloured text and labelled fills use the colour roles the component
-catalog shows (`var(--accent-text, var(--accent))`,
-`var(--accent-fill, var(--accent))`), and no hardcoded chrome colour assumes
-one mode (derive a custom domain palette from the tokens, for example with
-`color-mix()` against `--bg` or `--text`). In the closeout, say which theme
+token, text and links use `--text`/`--muted` (never an accent colour; links
+are underlined), buttons and selection use the neutral roles the component
+catalog shows (`var(--btn-fill, var(--surface-2))`), and no hardcoded chrome
+colour assumes one mode (derive a custom domain palette from the tokens, for
+example with `color-mix()` against `--bg` or `--text`). In the closeout, say which theme
 was rendered and that the other was checked in source only.
 
 ## Efficient inspection with agent-browser 0.38+

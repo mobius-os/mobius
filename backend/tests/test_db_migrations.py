@@ -1955,9 +1955,42 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0123_retire_transcript_mirror",
     "0124_received_invite_remote_project",
     "0125_project_member_relay",
+    "0126_delegation_stop_boundary",
+    "0127_delegation_stop_resume",
     "0128_text_sessions",
   ]
   assert second == first
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_delegation_stop_boundary_exists_after_fresh_and_frozen_upgrade(tmp_path, start):
+  """A helper recorded before Stop boundaries existed has none: nothing fences it."""
+  db_path = tmp_path / "stop-boundary-boot.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+    before = create_engine(f"sqlite:///{db_path}")
+    assert "stop_boundary_run_id" not in {
+      column["name"] for column in inspect(before).get_columns("delegations")
+    }
+    before.dispose()
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  migrations._add_delegation_stop_boundary(eng)  # Idempotent on a crash retry.
+  migrations._add_delegation_stop_resume(eng)
+
+  assert {"0126_delegation_stop_boundary", "0127_delegation_stop_resume"} <= {
+    row["version"] for row in schema_migration_history(eng)
+  }
+  assert migrations.mapped_schema_gaps(eng) == []
+  columns = {
+    column["name"]: column for column in inspect(eng).get_columns("delegations")
+  }
+  for name in ("stop_boundary_run_id", "stop_resume_question_id"):
+    assert columns[name]["nullable"] is True
+    assert columns[name]["default"] is None
+  eng.dispose()
 
 
 def _insert_bare_apps(eng, ids):

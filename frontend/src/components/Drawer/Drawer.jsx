@@ -1185,7 +1185,7 @@ export default function Drawer({
 
               {pinnedItems.length > 0 && (
                 <section className="drawer__section" aria-labelledby="drawer-pinned-label">
-                  <h2 id="drawer-pinned-label" className="drawer__label drawer__label--section">
+                  <h2 id="drawer-pinned-label" className="drawer__label">
                     <Pin className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                     <span>Pinned</span>
                     <span className="drawer__section-count">{pinnedItems.length}</span>
@@ -1376,7 +1376,7 @@ export default function Drawer({
 
           <div className="drawer__group drawer__group--bottom">
             <button
-              className={`drawer__item ${activeView === 'settings' ? 'drawer__item--active' : ''}`}
+              className={`drawer__item drawer__item--settings${activeView === 'settings' ? ' drawer__item--active' : ''}`}
               aria-label="Settings"
               aria-current={activeView === 'settings' ? 'page' : undefined}
               onClick={() => {
