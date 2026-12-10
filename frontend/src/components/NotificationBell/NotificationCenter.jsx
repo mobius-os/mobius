@@ -14,6 +14,7 @@ import KeyboardShortcutsDialog from '../KeyboardShortcuts/KeyboardShortcutsDialo
 import NotificationsView from '../NotificationsView/NotificationsView.jsx'
 import NotificationBell from './NotificationBell.jsx'
 import useNotificationCenter from './useNotificationCenter.js'
+import { keepTypingFocus } from '../../lib/softKeyboard.js'
 
 const NotificationCenter = forwardRef(function NotificationCenter(
   {
@@ -96,14 +97,32 @@ const NotificationCenter = forwardRef(function NotificationCenter(
     onUpdateNow?.()
   }, [close, onUpdateNow])
 
-  const deferUpdate = useCallback(() => {
+  const deferUpdate = useCallback((event) => {
     setUpdateNoticeSeen(true)
     close()
-    bellRef.current?.focus()
-  }, [bellRef, close])
+    // A keyboard-activated tray action needs a focus return. A touch action
+    // may have left focus in the chat's draft on purpose.
+    if (event?.detail === 0 || rootRef.current?.contains(document.activeElement)) {
+      bellRef.current?.focus()
+    }
+  }, [bellRef, close, rootRef])
 
   return (
-    <div ref={rootRef} className="notification-center">
+    <div
+      ref={rootRef}
+      className="notification-center"
+      onPointerDownCapture={(event) => {
+        // Bell and tray actions must not steal an already-open phone keyboard
+        // from the chat draft. Leave scrolling, selection, and keyboard
+        // activation native; only a touch press on a control needs this.
+        const control = event.target.closest?.('button, [role="button"]')
+        if (
+          control
+          && (control === bellRef.current || control.closest('#notification-preview'))
+          && document.activeElement?.closest('.chat__input')
+        ) keepTypingFocus(event)
+      }}
+    >
       <span className="notification-center__announcement" role="status" aria-live="polite" aria-atomic="true">
         {announcement && <span key={announcement.id}>{announcement.title}</span>}
       </span>

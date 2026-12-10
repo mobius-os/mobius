@@ -4,6 +4,8 @@
 // state machine is unit-testable and the same rules drive the Artifacts list,
 // the ArtifactWorkspace preview, and the build-status live update.
 
+import { formatProjectDate, formatRelativeTime } from './relativeTime.js'
+
 // Lenient read: the backend may return a bare array OR an envelope, and an
 // agent may hand-edit `artifacts_json` into something malformed. Never throw —
 // keep only the well-formed rows so a single bad entry can't blank the list.
@@ -149,6 +151,20 @@ export function artifactVisualKind(artifact) {
 // status. `justBuilt` marks a build this view watched finish, which earns a
 // direct "PDF ready · Open" until the result is opened. A result whose source
 // changed after its build is out of date, whatever its last build did.
+// A sidebar row's quiet status: App, Building, Build failed, Not built, or
+// when it was last built ("Built 2h ago" within a week, then a plain date).
+export function artifactRowStatus(artifact, now = Date.now()) {
+  if (artifact?.app || artifact?.builder === 'app') return { tone: '', text: 'App' }
+  const status = artifactStatus(artifact)
+  if (status === 'building') return { tone: 'building', text: 'Building' }
+  if (status === 'error') return { tone: 'failed', text: 'Build failed' }
+  if (status === 'idle') return { tone: '', text: 'Not built' }
+  const relative = formatRelativeTime(artifact.updated_at, now)
+  const when = /ago$|^now$/.test(relative) ? relative : formatProjectDate(artifact.updated_at, now)
+  if (!when) return null
+  return { tone: '', text: when === 'now' ? 'Built just now' : `Built ${when}` }
+}
+
 export function artifactStatusPill(artifact, { building = false, justBuilt = false } = {}) {
   const status = building ? 'building' : artifactStatus(artifact)
   switch (status) {

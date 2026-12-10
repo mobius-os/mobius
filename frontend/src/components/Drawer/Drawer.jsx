@@ -17,7 +17,6 @@ import { api, reservePinnedIntent } from '../../api/client.js'
 import { appQueries, chatQueries, projectQueries } from '../../hooks/queries.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import {
-  ChatNavIcon,
   NewChatNavIcon,
   ProjectsNavIcon,
   SettingsNavIcon,
@@ -1905,11 +1904,6 @@ const DrawerRow = memo(function DrawerRow({
       >
         {kind === 'app' && (
           <AppIcon item={item} label={label} className="drawer__app-icon" />
-        )}
-        {kind === 'chat' && pinned && (
-          <span className="drawer__pin-chat-icon" aria-hidden="true">
-            <ChatNavIcon />
-          </span>
         )}
         <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
         {badgeLabel && (

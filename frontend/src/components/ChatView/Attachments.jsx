@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { FileDocument } from '@openai/apps-sdk-ui/components/Icon'
-import { BASE, chatPath } from '../../api/client.js'
+import { apiUrl, chatPath } from '../../api/client.js'
 import { followFreshMediaLink, mediaTokenParam } from '../../api/mediaToken.js'
 import ImagePreviewButton from './ImagePreviewButton.jsx'
 import DocumentAttachment from './DocumentAttachment.jsx'
@@ -88,7 +88,7 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
             <AttachImage
               key={i}
               src={tokenParam
-                ? `${BASE}/api${chatPath(chatId)}/${
+                ? `${apiUrl(`/api${chatPath(chatId)}`)}/${
                   img.kind === 'generated' ? 'generated-files' : 'uploads'
                 }/${encodeURIComponent(img.name)}${tokenParam}${
                   img.kind === 'generated' ? '&preview=true' : ''
@@ -107,7 +107,7 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
         const identity = documentAttachmentIdentity(f, chatId)
         const previewOpen = expandedNames.has(identity)
         const canPreview = generatedFileCanPreview(f)
-        const hrefFor = param => `${BASE}/api/chats/${encodeURIComponent(chatId)}/${
+        const hrefFor = param => `${apiUrl(`/api/chats/${encodeURIComponent(chatId)}`)}/${
           isGenerated ? 'generated-files' : 'uploads'
         }/${encodeURIComponent(f.name)}${param}${canPreview && !hasChatPreview ? '&preview=true' : ''}`
         const content = (

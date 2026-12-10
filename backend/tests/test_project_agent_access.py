@@ -1,10 +1,11 @@
 """Project agent access: a shared project's chats run locked down in the app
 agent room (agent_roles); a private project's keep full access.
 
-A locked-down chat runs every turn in an Edit room on the project's folder,
-with the web and questions to the owner, and a key that is the owner's
-run-bound bearer narrowed to the room's allow-list. Möbius's own Git there
-never starts a program the repository's settings name (project_git)."""
+A locked-down chat runs every turn in an Edit room on the agent's own copy of
+the project, with web, questions to the owner and package installs, and a key
+that is the owner's run-bound bearer narrowed to the room's allow-list.
+Möbius's own Git in the project never starts a program the repository's
+settings name (project_git)."""
 
 import os
 import subprocess
@@ -19,7 +20,8 @@ from app import (
   agent_roles, auth as tokens, chat_writer, models, project_agent_access, schemas,
 )
 from app.agent_roles import AgentKey, AgentRole, Room
-from app.project_agent_access import SHARED_ROLE
+from app.platform_tools import DELETION_TOOL_NAMES
+from app.project_agent_access import PACKAGES, SHARED_ROLE, ProjectRoom
 
 FENCE = Path(agent_roles.FENCE_SCRIPT)
 
@@ -89,7 +91,7 @@ def test_a_private_project_keeps_full_access_and_a_shared_one_locks_down(client,
   assert project_agent_access.grant(db, row) == "project:admin"
   member = _share(client, auth, project["id"])
   assert project_agent_access.role_for(db, row) == SHARED_ROLE
-  assert SHARED_ROLE.role == "edit" and set(SHARED_ROLE.tools) == {"web", "ask"}
+  assert SHARED_ROLE.role == "edit" and set(SHARED_ROLE.tools) == {"web", "ask", PACKAGES}
   # What a member's agent wrote stays, so the project stays confined until
   # its owner trusts it again.
   _unshare(client, auth, project["id"], member)
@@ -122,7 +124,7 @@ def test_a_project_is_trusted_again_only_by_its_owner_once_private(client, auth,
 def test_a_running_project_key_follows_the_projects_sharing(client, auth, db):
   project = _project(client, auth)
   member = _share(client, auth, project["id"])
-  key, _chat, _run = _room_key(db, project["id"], "edit", "ask", "web", provider="codex")
+  key, _chat, _run = _room_key(db, project["id"], "edit", "ask", PACKAGES, "web", provider="codex")
   bearer = {"Authorization": f"Bearer {key}"}
   assert client.get("/api/agent-gateway/v1/models", headers=bearer).status_code == 200
   assert client.get("/api/apps/", headers=bearer).status_code == 403
@@ -137,7 +139,7 @@ def test_a_running_project_key_follows_the_projects_sharing(client, auth, db):
 def test_a_project_key_stops_working_with_its_run(client, auth, db):
   project = _project(client, auth)
   _share(client, auth, project["id"])
-  key, _chat, run = _room_key(db, project["id"], "edit", "ask", "web", provider="codex")
+  key, _chat, run = _room_key(db, project["id"], "edit", "ask", PACKAGES, "web", provider="codex")
   run.status = "completed"
   db.commit()
   bearer = {"Authorization": f"Bearer {key}"}
@@ -270,17 +272,44 @@ async def test_a_shared_project_chat_runs_locked_down_in_its_own_copy(
   room = call["app_room"]
   root = (Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path).resolve()
   copy = agent_workspaces.folder_for(chat.id)
-  assert room is not None and room.role == SHARED_ROLE
+  assert isinstance(room, ProjectRoom) and room.role == SHARED_ROLE
+  assert room.door == ("127.0.0.1", 18129) and room.guest is False
   assert room.data == copy and call["cwd"] == str(copy)
   fence = room.fence_args()
-  assert any(a == "--rw" and b == str(copy) for a, b in zip(fence, fence[1:]))
+  # Writable as the agent's copy, holding the links package managers make.
+  assert any(a == "--rw-links" and b == str(copy) for a, b in zip(fence, fence[1:]))
+  # The owner's own agent keeps its ordinary priority.
+  assert "--guest-limits" not in fence
   assert str(root) not in fence
   assert "own copy" in call["skill_text"]
   claims = tokens.decode_access_token(call["base_env"]["AGENT_TOKEN"])
   assert claims.get("scope") is None and claims["agent_project"] == project["id"]
-  assert claims["agent_role"] == "edit" and claims["agent_tools"] == ["ask", "web"]
+  assert claims["agent_role"] == "edit" and claims["agent_tools"] == ["ask", PACKAGES, "web"]
   assert "Edit access" in call["skill_text"] and "Pixel game" in call["skill_text"]
-  assert "cannot install packages" in call["skill_text"]
+  assert "install packages" in call["skill_text"] and "cannot install" not in call["skill_text"]
+
+
+@pytest.mark.asyncio
+async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
+  client, auth, db, monkeypatch,
+):
+  project = _project(client, auth)
+  invite = client.post(
+    f"/api/projects/{project['id']}/invites", headers=auth,
+    json={"invitee_name": "Sam", "role": "editor"},
+  ).json()
+  joined = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+  }).json()
+  started = client.post(
+    f"/api/projects/{project['id']}/guest-chats",
+    headers={"Authorization": f"Bearer {joined['access_token']}"},
+  )
+  assert started.status_code == 201, started.text
+  call = await _run_turn(started.json()["id"], monkeypatch)
+  room = call["app_room"]
+  assert isinstance(room, ProjectRoom) and room.role == SHARED_ROLE and room.guest is True
+  assert "--guest-limits" in room.fence_args()
 
 
 @pytest.mark.parametrize(
@@ -296,6 +325,8 @@ async def test_a_shared_project_chat_runs_locked_down_in_its_own_copy(
     # A read-only room has no copy.
     (_pkey("read"), "GET", "/api/project-agent/c/notes", False),
     (_pkey("read"), "POST", "/api/chats/c/deletion-confirmation", False),
+    # Install packages opens no Möbius route.
+    (_pkey("edit", PACKAGES), "GET", "/api/apps/", False),
   ],
 )
 def test_a_project_rooms_own_routes_are_its_copys_and_its_chats_only(key, method, path, allowed):
@@ -420,6 +451,107 @@ def _rooms_available():
   return '"available": true' in subprocess.run(
     [sys.executable, str(FENCE), "--check"], capture_output=True, text=True
   ).stdout
+
+
+# --- Install packages and guest limits: Projects-only -------------
+
+
+def test_an_app_can_never_declare_install_packages():
+  with pytest.raises(ValueError):
+    agent_roles.normalize_declaration(
+      {"scope": "edit", "allow_tools": [PACKAGES], "reason": "Builds things."}
+    )
+
+
+def _project_room(tmp_path, role, *tools, guest=False):
+  return ProjectRoom.for_project(
+    AgentRole(role, tools, ""), guest=guest, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
+    storage_dir=tmp_path / "files", outbox=tmp_path / "outbox",
+  )
+
+
+def test_install_packages_adds_the_download_door_and_links_in_the_agents_copy(tmp_path):
+  room = _project_room(tmp_path, "edit", PACKAGES)
+  args = room.fence_args()
+  data = str(tmp_path / "files")
+  assert args[args.index("--rw-links") + 1] == data
+  assert not any(args[i] == "--rw" and args[i + 1] == data for i in range(len(args) - 1))
+  assert args[args.index("--door", args.index("--door") + 1) + 1] == "127.0.0.1:18129"
+  assert args[-1] == "--" and "HTTPS_PROXY" in args and "NO_PROXY" in args
+  env = room.env("key")
+  assert env["HTTPS_PROXY"] == "http://127.0.0.1:18129"
+  # The room's own http door to Möbius (and the model gateway) goes direct.
+  assert "HTTP_PROXY" not in env and agent_roles.ROOM_HOST in env["NO_PROXY"]
+
+
+def test_without_install_packages_a_project_room_is_an_app_room(tmp_path):
+  room = _project_room(tmp_path, "edit", "web")
+  plain = Room.for_run(
+    AgentRole("edit", ("web",), ""), chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
+    storage_dir=tmp_path / "files", outbox=tmp_path / "outbox",
+  )
+  # Its additions: its agent's copy is marked for Codex's tool hook...
+  assert room.door is None
+  assert room.fence_args() == [*plain.fence_args()[:-1], "--keep-env", "MOBIUS_PROJECT_COPY", "--"]
+  # ...and asking before the agent's copy removes many files.
+  assert room.control_tools == (*plain.control_tools, *DELETION_TOOL_NAMES)
+  env, plain_env = room.env("k"), plain.env("k")
+  assert env.pop("MOBIUS_AGENT_TOOLS") == ",".join(room.control_tools)
+  plain_env.pop("MOBIUS_AGENT_TOOLS")
+  assert env.pop("MOBIUS_PROJECT_COPY") == "1"
+  assert env == plain_env
+
+
+def test_a_read_room_with_install_packages_keeps_the_files_read_only(tmp_path):
+  args = _project_room(tmp_path, "read", PACKAGES).fence_args()
+  data = str(tmp_path / "files")
+  assert "--rw-links" not in args
+  assert not any(args[i] == "--rw" and args[i + 1] == data for i in range(len(args) - 1))
+  assert any(args[i] == "--ro" and args[i + 1] == data for i in range(len(args) - 1))
+
+
+def test_a_members_own_chat_runs_with_guest_limits(tmp_path):
+  owner = _project_room(tmp_path, "edit", "ask", PACKAGES)
+  member = _project_room(tmp_path, "edit", "ask", PACKAGES, guest=True)
+  assert member.fence_args() == [*owner.fence_args()[:-1], "--guest-limits", "--"]
+
+
+@pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
+def test_guest_limits_lower_the_rooms_priority_and_mark_it_first_to_go(tmp_path):
+  home = tmp_path / "home"
+  home.mkdir()
+  probe = (
+    "import os,resource; print(open('/proc/self/oom_score_adj').read().strip(), "
+    "os.getpriority(os.PRIO_PROCESS, 0), resource.getrlimit(resource.RLIMIT_CORE)[0], "
+    "len(os.sched_getaffinity(0)))"
+  )
+  out = subprocess.run(
+    [sys.executable, "-I", str(FENCE), "--home", str(home), "--guest-limits", "--",
+     sys.executable, "-I", "-c", probe],
+    capture_output=True, text=True, timeout=30,
+  )
+  assert out.returncode == 0, out.stderr
+  oom, nice, core, cpus = out.stdout.split()
+  assert oom == "1000" and nice == "19" and core == "0"
+  assert int(cpus) == max(1, len(os.sched_getaffinity(0)) - len(os.sched_getaffinity(0)) // 2)
+
+
+@pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
+def test_only_a_links_folder_takes_links(tmp_path):
+  home, plain, links = (tmp_path / n for n in ("home", "plain", "links"))
+  for folder in (home, plain, links):
+    folder.mkdir()
+  code = "import os,sys; os.symlink('/etc/passwd', sys.argv[1])"
+
+  def make_link(flag, folder):
+    return subprocess.run(
+      [sys.executable, "-I", str(FENCE), "--home", str(home), flag, str(folder), "--",
+       sys.executable, "-I", "-c", code, str(folder / "l")],
+      capture_output=True, text=True, timeout=30,
+    ).returncode
+
+  assert make_link("--rw", plain) != 0 and not (plain / "l").is_symlink()
+  assert make_link("--rw-links", links) == 0 and (links / "l").is_symlink()
 
 
 def _repo(path: Path) -> Path:

@@ -100,6 +100,9 @@ import { providerInfoFor, providerOrderFor } from './providerRegistry.jsx'
 import ModelPickerRow, { providerSetupLink } from './ModelPickerRow.jsx'
 import Spinner from '../ui/Spinner.jsx'
 import './ChatSettingsPanel.css'
+import {
+  afterSettingsSaved, discardFailedSettingsSave, failedSettingsSave, queueSettingsSave,
+} from './settingsSaveQueue.js'
 
 /** Resolves the displayed model list for `providerId` from the live
  *  registry + owner prefs.
@@ -153,7 +156,15 @@ export default function ChatSettingsPanel({
   providerUsage = null,
 }) {
   const [saving, setSaving] = useState(false)
+  // The chat, provider and error of a failed picker save still offered for Retry.
+  const [failedSave, setFailedSave] = useState(null)
   const [localError, setLocalError] = useState('')
+  // A failed choice of another provider can only be saved by a plain write
+  // until the chat has replies; after that the only way there is a handoff.
+  // Stop holding it then, so the picker shows the chat's real settings again.
+  const failedSaveStale = failedSave?.chatId === chatId && hasAssistantTurns
+    && !!failedSave.provider && failedSave.provider !== (provider || 'claude')
+  const holdingFailedSave = failedSave?.chatId === chatId && !failedSaveStale
   const pendingSwitchPreviousRef = useRef(null)
   // Synchronous guard for the atomic handoff. Routine picker writes use
   // the serialized tail and deliberately remain available while saving.
@@ -164,7 +175,9 @@ export default function ChatSettingsPanel({
     provider || 'claude',
   )
   const compacting = providerSwitchState?.status === 'switching'
+  // A held failed choice keeps its error visible beside it.
   const error = providerSwitchState?.error || localError
+    || (holdingFailedSave ? failedSave.error : '')
 
   // Wait for registry, preferences, and provider availability before exposing
   // rows. The registry deliberately contains fallback models for disconnected
@@ -209,11 +222,38 @@ export default function ChatSettingsPanel({
   )
 
   useEffect(() => {
+    let mounted = true
+    // ChatView owns the tail across popover mounts. Recover the exact failed
+    // picker choice beside its error, rather than showing old server settings
+    // while Retry would silently replay the hidden choice.
+    failedSettingsSave(settingsSaveTailRef, chatId).then(outcome => {
+      if (!mounted || !outcome?.draft) return
+      const settings = outcome.draft.agent_settings_json
+      if (settings?.model !== undefined) setDraftModel(settings.model)
+      if (settings?.effort !== undefined) setDraftEffort(settings.effort)
+      if (settings?.effort_by_provider) setDraftEffortByProvider(settings.effort_by_provider)
+      if (outcome.draft.provider) setDraftProvider(outcome.draft.provider)
+      setFailedSave({ chatId, provider: outcome.draft.provider, error: outcome.error })
+      setLocalError(outcome.error)
+    })
+    return () => { mounted = false }
+  }, [chatId, settingsSaveTailRef])
+
+  useEffect(() => {
+    if (!failedSaveStale) return
+    discardFailedSettingsSave(settingsSaveTailRef, chatId)
+    setFailedSave(null)
+    setLocalError('')
+  }, [chatId, failedSaveStale, settingsSaveTailRef])
+
+  useEffect(() => {
     // Successful writes are published to the parent in serialized server
     // order, but a newer optimistic choice may still be queued. Hold the
     // visible draft until the whole tail settles; the final success or failure
-    // then reconciles from the last value the server actually accepted.
-    if (saving) return
+    // then reconciles from the last value the server actually accepted. A
+    // failed choice stays visible for explicit Retry; reverting it would make
+    // the handoff payload disagree with the write being retried.
+    if (saving || holdingFailedSave) return
     setDraftModel(effective?.model || '')
     setDraftEffort(effective?.effort || '')
     setDraftEffortByProvider(effective?.effort_by_provider || {})
@@ -223,10 +263,12 @@ export default function ChatSettingsPanel({
     effective?.effort_by_provider,
     chatId,
     saving,
+    failedSave,
+    holdingFailedSave,
   ])
 
   useEffect(() => {
-    if (saving) return
+    if (saving || holdingFailedSave) return
     const sourceProvider = provider || 'claude'
     setDraftProvider(sourceProvider)
     const restored = restorableProviderSwitch(
@@ -246,34 +288,32 @@ export default function ChatSettingsPanel({
     providerSwitchState?.request,
     providerSwitchState?.status,
     saving,
+    failedSave,
+    holdingFailedSave,
   ])
 
   const patchChat = useCallback((body) => {
     if (!chatId) return Promise.resolve()
     setSaving(true)
     setLocalError('')
-    const operation = settingsSaveTailRef.current.then(async () => {
-      try {
-        const res = await apiFetch(chatPath(chatId), {
-          method: 'PATCH',
-          body: JSON.stringify(body),
-        })
-        if (!res.ok) return 'Could not save. Try again.'
-        const data = await res.json()
-        onChange?.({
-          agent_settings_json: data.agent_settings_json,
-          provider: data.provider,
-          effective: data.effective,
-        })
-        return ''
-      } catch {
-        return 'Network error.'
-      }
-    })
-    settingsSaveTailRef.current = operation
-    operation.then(error => {
+    const operation = queueSettingsSave(settingsSaveTailRef, async () => {
+      const res = await apiFetch(chatPath(chatId), {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      })
+      if (!res.ok) return 'Could not save. Try again.'
+      const data = await res.json()
+      onChange?.({
+        agent_settings_json: data.agent_settings_json,
+        provider: data.provider,
+        effective: data.effective,
+      })
+      return ''
+    }, chatId, body)
+    operation.then(outcome => {
       if (settingsSaveTailRef.current !== operation) return
-      setLocalError(error)
+      setLocalError(outcome.error)
+      setFailedSave(outcome.ok ? null : { chatId, provider: body.provider, error: outcome.error })
       setSaving(false)
     })
     return operation
@@ -301,44 +341,52 @@ export default function ChatSettingsPanel({
       // A same-provider choice made just before this confirmation is part of
       // the source chat state the handoff follows. Wait for that routine write
       // even if + was closed/reopened while it settled.
-      await settingsSaveTailRef.current
-      const res = await apiFetch(`${chatPath(chatId)}/provider-switch`, {
-        method: 'POST',
-        body: JSON.stringify(providerSwitchPayload({
+      return await afterSettingsSaved(settingsSaveTailRef, saveError => {
+        failProviderSwitch(
+          chatId,
+          request,
+          `${saveError} Retry to save the source chat settings before switching.`,
+        )
+      }, async () => {
+        setFailedSave(null)
+        const res = await apiFetch(`${chatPath(chatId)}/provider-switch`, {
+          method: 'POST',
+          body: JSON.stringify(providerSwitchPayload({
+            provider: nextProvider,
+            model,
+            effort,
+            effortByProvider,
+            switchId,
+          })),
+        })
+        if (!res.ok) {
+          // A validation failure (incompatible target model/effort) returns a
+          // Pydantic `detail` ARRAY; normalize it to a string so it can never
+          // reach `<p>{error}</p>` and crash the shell with React error #31.
+          let detail = ''
+          try { detail = detailToMessage((await res.json())?.detail) } catch {}
+          failProviderSwitch(
+            chatId,
+            request,
+            detail || 'Could not switch this chat to the new provider.',
+          )
+          return false
+        }
+        const data = await providerSwitchResponseData(res, {
           provider: nextProvider,
-          model,
-          effort,
-          effortByProvider,
           switchId,
-        })),
-      })
-      if (!res.ok) {
-        // A validation failure (incompatible target model/effort) returns a
-        // Pydantic `detail` ARRAY; normalize it to a string so it can never
-        // reach `<p>{error}</p>` and crash the shell with React error #31.
-        let detail = ''
-        try { detail = detailToMessage((await res.json())?.detail) } catch {}
-        failProviderSwitch(
-          chatId,
-          request,
-          detail || 'Could not switch this chat to the new provider.',
-        )
-        return false
-      }
-      const data = await providerSwitchResponseData(res, {
-        provider: nextProvider,
-        switchId,
-      })
-      if (!data) {
-        failProviderSwitch(
-          chatId,
-          request,
-          'The switch response was interrupted. Retry to confirm its state.',
-        )
-        return false
-      }
-      completeProviderSwitch(chatId, request, data)
-      return true
+        })
+        if (!data) {
+          failProviderSwitch(
+            chatId,
+            request,
+            'The switch response was interrupted. Retry to confirm its state.',
+          )
+          return false
+        }
+        completeProviderSwitch(chatId, request, data)
+        return true
+      }, { chatId, retryFailed: providerSwitchState?.status === 'error' })
     } catch {
       failProviderSwitch(
         chatId,
@@ -347,20 +395,27 @@ export default function ChatSettingsPanel({
       )
       return false
     }
-  }, [chatId, pendingSwitch, provider, providerStatusQuery.data, settingsSaveTailRef])
+  }, [chatId, pendingSwitch, provider, providerStatusQuery.data, providerSwitchState?.status, settingsSaveTailRef])
 
   const handleEffortChange = useCallback((value) => {
     // Remember this effort under the active provider so a later
     // provider-switch restores it; ship BOTH `effort` (active) and
     // the full `effort_by_provider` map so the server stores the
-    // memory verbatim.
+    // memory verbatim. Include the draft model so a later successful effort
+    // pick also commits any earlier model pick whose PATCH failed.
     const nextMap = { ...draftEffortByProvider, [draftProvider]: value }
     setDraftEffort(value)
     setDraftEffortByProvider(nextMap)
     patchChat({
-      agent_settings_json: { effort: value, effort_by_provider: nextMap },
+      // With the drafted model goes its provider, as a model pick sends it.
+      ...(draftModel ? { provider: draftProvider } : {}),
+      agent_settings_json: {
+        ...(draftModel ? { model: draftModel } : {}),
+        effort: value,
+        effort_by_provider: nextMap,
+      },
     })
-  }, [draftProvider, draftEffortByProvider, patchChat])
+  }, [draftProvider, draftModel, draftEffortByProvider, patchChat])
 
   const switchProviderModel = useCallback(async (
     value, providerValue, allowedEfforts, modelDefault, switchId = createProviderSwitchId(),
