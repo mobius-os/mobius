@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, SettingsWrench as Hammer, EditPencil as Pencil } from '@openai/apps-sdk-ui/components/Icon'
+import ScrollText from 'lucide-react/dist/esm/icons/scroll-text.mjs'
+import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
 import {
@@ -9,15 +11,17 @@ import {
   isBuilding,
   normalizeArtifacts,
 } from '../../lib/projectArtifacts.js'
+import { dropBuildLogsOfBuilding, settleBuildLog } from '../../lib/projectArtifactViews.js'
 import AppIcon from '../AppIcon.jsx'
 import ApplyAppSourceButton from './ApplyAppSourceButton.jsx'
-import ArtifactIdentityIcon from './ArtifactIdentityIcon.jsx'
+import ResultThumbnail from './ResultThumbnail.jsx'
 import './Projects.css'
 
 // The Artifacts zone: a project's buildable outputs. The project owns the
 // source and the build; the artifact itself opens in its own independent
-// viewer, so a row's main action is "open" and its small, always-visible
-// action set is build/rebuild and jump-to-source. Artifacts are created for
+// viewer, so a card's main action is "open": its live thumbnail or its name.
+// Its small, always-visible action set is jump-to-source, build/rebuild and
+// delete, plus the build log when a build failed. Artifacts are created for
 // you — a templated project comes with one predefined, and any file can be
 // built into one from its menu in the finder — so there is no manual "new
 // artifact" form here.
@@ -42,6 +46,8 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
   const queryClient = useQueryClient()
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState('')
+  // An open build log, by artifact id: { loading }, { text, truncated } or { error }.
+  const [logs, setLogs] = useState({})
   const artifactsQuery = useQuery(projectArtifactsQuery(projectId))
   const artifacts = artifactsQuery.data || []
 
@@ -60,6 +66,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
       .filter(artifact => watchingIds.has(artifact.id) && !building.has(artifact.id) && artifact.status === 'ok')
       .map(artifact => artifact.id)
     if (!sameIds(watchingIds, building)) setWatchingIds(building)
+    setLogs(current => dropBuildLogsOfBuilding(current, building))
     setReadyIds(current => {
       const next = new Set([...current].filter(id => !building.has(id)))
       for (const id of finished) next.add(id)
@@ -85,6 +92,31 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
       await queryClient.invalidateQueries({ queryKey: projectQueries.keys.artifacts(projectId) })
     } catch (cause) {
       setError(cause?.message || 'Could not start the build.')
+    } finally { setBusyId('') }
+  }
+
+  async function toggleLog(artifact) {
+    if (logs[artifact.id]) { setLogs(({ [artifact.id]: _, ...rest }) => rest); return }
+    setLogs(current => ({ ...current, [artifact.id]: { loading: true } }))
+    try {
+      const body = await jsonOrThrow(await api.projects.artifactLog(projectId, artifact.id), 'Build log failed:')
+      setLogs(current => settleBuildLog(current, artifact.id, { text: body.log || '', truncated: !!body.truncated }))
+    } catch (cause) {
+      setLogs(current => settleBuildLog(current, artifact.id, { error: cause?.message || 'The build log could not be read.' }))
+    }
+  }
+
+  // Removes the result and its built output; its source files stay.
+  async function remove(artifact, name) {
+    if (busyId || !window.confirm(`Delete the result “${name}”? Its built output is removed; the source files stay, so you can build it again.`)) return
+    setBusyId(artifact.id); setError('')
+    try {
+      const response = await api.projects.deleteArtifact(projectId, artifact.id)
+      if (!response.ok) await jsonOrThrow(response, 'Delete failed:')
+      setLogs(({ [artifact.id]: _, ...rest }) => rest)
+      await queryClient.invalidateQueries({ queryKey: projectQueries.keys.artifacts(projectId) })
+    } catch (cause) {
+      setError(cause?.message || 'Could not delete that result.')
     } finally { setBusyId('') }
   }
 
@@ -116,34 +148,62 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
             const typeName = artifactTypeName(artifact)
             const detail = [typeName === name ? '' : typeName, artifact.source].filter(Boolean).join(' · ')
             return (
-              <div key={artifact.id} className="project-artifacts__row">
-                <button type="button" className="project-artifacts__main" aria-label={`Open ${name}`} onClick={() => openResult(artifact.id)}>
-                  <ArtifactIdentityIcon artifact={artifact} size={30} />
-                  <span className="project-artifacts__copy">
-                    <strong>{name}</strong>
-                    {detail && <small>{detail}</small>}
-                  </span>
-                  <span className={`artifact-pill artifact-pill--${pill.variant}`}>{pill.label}</span>
-                  <ChevronRight width={16} height={16} aria-hidden="true" className="project-artifacts__chevron" />
+              <div key={artifact.id} className="project-artifacts__card">
+                <button type="button" className="project-artifacts__thumb" tabIndex={-1} aria-hidden="true" onClick={() => openResult(artifact.id)}>
+                  <ResultThumbnail projectId={projectId} artifact={artifact} />
                 </button>
-                {onEditSource && artifact.source && !artifact.source_missing && (
-                  <button type="button" className="project-artifacts__action" aria-label={`Edit source of ${name}`} title="Edit source" onClick={() => onEditSource(artifact.source)}><Pencil width={15} height={15} aria-hidden="true" /><span>Edit source</span></button>
-                )}
-                {canBuild && (
-                  <button
-                    type="button"
-                    className="project-artifacts__action"
-                    aria-label={`${artifact.has_output ? 'Rebuild' : 'Build'} ${name}`}
-                    title={building ? 'Building…' : artifact.has_output ? 'Rebuild' : 'Build'}
-                    disabled={building || artifact.source_missing}
-                    onClick={() => void build(artifact)}
-                  ><Hammer width={15} height={15} aria-hidden="true" className={building ? 'project-artifacts__action-icon--busy' : undefined} /><span>{building ? 'Building…' : artifact.has_output ? 'Rebuild' : 'Build'}</span></button>
-                )}
+                <div className="project-artifacts__meta">
+                  <button type="button" className="project-artifacts__main" aria-label={`Open ${name}`} onClick={() => openResult(artifact.id)}>
+                    <span className="project-artifacts__copy">
+                      <strong>{name}</strong>
+                      {detail && <small>{detail}</small>}
+                    </span>
+                    <span className={`artifact-pill artifact-pill--${pill.variant}`}>{pill.label}</span>
+                  </button>
+                  <div className="project-artifacts__tools">
+                    {onEditSource && artifact.source && !artifact.source_missing && (
+                      <button type="button" className="project-artifacts__action" aria-label={`Edit source of ${name}`} title="Edit source" onClick={() => onEditSource(artifact.source)}><Pencil width={15} height={15} aria-hidden="true" /></button>
+                    )}
+                    {canBuild && (
+                      <button
+                        type="button"
+                        className="project-artifacts__action"
+                        aria-label={`${artifact.has_output ? 'Rebuild' : 'Build'} ${name}`}
+                        title={building ? 'Building…' : artifact.has_output ? 'Rebuild' : 'Build'}
+                        disabled={building || artifact.source_missing}
+                        onClick={() => void build(artifact)}
+                      ><Hammer width={15} height={15} aria-hidden="true" className={building ? 'project-artifacts__action-icon--busy' : undefined} /></button>
+                    )}
+                    {(artifact.status === 'error' || logs[artifact.id]) && (
+                      <button type="button" className="project-artifacts__action project-artifacts__action--text" aria-expanded={!!logs[artifact.id]} onClick={() => void toggleLog(artifact)}>
+                        <ScrollText size={15} aria-hidden="true" /><span>{logs[artifact.id] ? 'Hide build log' : 'Build log'}</span>
+                      </button>
+                    )}
+                    {canBuild && (
+                      <button type="button" className="project-artifacts__action project-artifacts__action--danger" aria-label={`Delete ${name}`} title="Delete result" disabled={building} onClick={() => void remove(artifact, name)}>
+                        <Trash2 size={15} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {logs[artifact.id] && <BuildLog log={logs[artifact.id]} />}
               </div>
             )
           })}
         </div>
       )}
+    </div>
+  )
+}
+
+// The end of the last build's log, in the builder's own words.
+function BuildLog({ log }) {
+  return (
+    <div className="project-artifacts__log" role="region" aria-label="Build log">
+      {log.loading ? <p role="status">Reading the build log…</p>
+        : log.error ? <p role="alert">{log.error}</p>
+          : log.text ? <>{log.truncated && <p>Showing the end of a long log.</p>}<pre>{log.text}</pre></>
+            : <p>This build left no log.</p>}
     </div>
   )
 }

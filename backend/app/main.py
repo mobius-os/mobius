@@ -140,6 +140,7 @@ from app.routes import (
   remote_projects_router,
   remote_project_chats_router,
   project_change_stream_router,
+  project_documents_router,
   project_guest_chats_router,
   connect_offers_router,
   shared_apps_router,
@@ -1199,6 +1200,7 @@ app.include_router(project_member_access_router)
 app.include_router(remote_projects_router)
 app.include_router(remote_project_chats_router)
 app.include_router(project_change_stream_router)
+app.include_router(project_documents_router)
 app.include_router(project_guest_chats_router)
 app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)

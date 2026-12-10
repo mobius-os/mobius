@@ -532,6 +532,12 @@ export function remoteProjectPath(path) {
   return invite ? `/remote-projects/${encodeURIComponent(invite)}${match[2]}` : path
 }
 
+// A shared browser's bearer is missing or about to expire, so the next use
+// renews it first (api/projectFiles.js; apiFetch checks the same inline).
+export function sharedBrowserRenewalDue() {
+  return sharedBrowserEnabled && (!sharedBrowserToken || Date.now() >= sharedBrowserExpiresAt - 30_000)
+}
+
 export async function apiFetch(requestPath, options = {}) {
   const path = remoteProjectPath(requestPath)
   if (sharedBrowserEnabled) {
@@ -1610,18 +1616,6 @@ export const api = {
     releaseWork: (projectId, chatId = null) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/work-claim${chatId ? `?chat_id=${encodeURIComponent(chatId)}` : ''}`,
       { method: 'DELETE' },
-    ),
-    writeFile: (projectId, path, content, expectedRevision) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({
-          content,
-          ...(expectedRevision !== undefined
-            ? { expected_revision: expectedRevision }
-            : {}),
-        }),
-      },
     ),
     writeBytes: (projectId, path, bytes, expectedRevision = undefined) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/file-bytes?path=${encodeURIComponent(path)}`,

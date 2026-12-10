@@ -1957,6 +1957,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0125_project_member_relay",
     "0126_delegation_stop_boundary",
     "0127_delegation_stop_resume",
+    "0128_text_sessions",
   ]
   assert second == first
 

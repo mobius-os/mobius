@@ -9,7 +9,10 @@ import {
   readProjectPreviewStore,
 } from '../../lib/projectPreviewStorage.js'
 
-export default function ProjectPreviewFrame({ projectId, sourcePath, title, className, srcDoc }) {
+// `allowFullscreen` lets the page take the whole screen itself (a slideshow or
+// a video). `readOnlyStorage` (a thumbnail) answers the page's reads but never
+// stores its writes, so a picture of a result cannot change its test data.
+export default function ProjectPreviewFrame({ projectId, sourcePath, title, className, srcDoc, allowFullscreen = false, readOnlyStorage = false }) {
   const frameRef = useRef(null)
   const inheritsTheme = useMemo(() => {
     if (typeof document === 'undefined') return false
@@ -43,8 +46,8 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
         requestId: message.requestId,
       }
       try {
-        response.value = applyProjectPreviewStorageRequest(localStorage, storageKey, message)
-        if (message.method === 'set' || message.method === 'delete') {
+        response.value = applyProjectPreviewStorageRequest(localStorage, storageKey, message, { readOnly: readOnlyStorage })
+        if (!readOnlyStorage && (message.method === 'set' || message.method === 'delete')) {
           const value = message.method === 'delete' ? null : message.value
           window.dispatchEvent(new CustomEvent(PROJECT_PREVIEW_STORAGE_EVENT, {
             detail: { storageKey, path: message.path, value },
@@ -83,7 +86,7 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
       window.removeEventListener(PROJECT_PREVIEW_STORAGE_EVENT, onLocalChange)
       window.removeEventListener('storage', onStorage)
     }
-  }, [storageKey])
+  }, [storageKey, readOnlyStorage])
 
   return <>
     {inheritsTheme && theme.isError && <p role="alert">The inherited theme could not load. <button type="button" onClick={() => theme.refetch()}>Retry theme</button></p>}
@@ -92,6 +95,7 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
     title={title}
     className={className}
     sandbox={projectPreviewSandbox()}
+    allow={allowFullscreen ? 'fullscreen' : undefined}
     srcDoc={srcDoc}
     onLoad={() => {
       frameRef.current?.contentWindow?.postMessage({ type: 'mobius:project-preview-storage-connected' }, '*')

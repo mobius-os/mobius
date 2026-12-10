@@ -361,6 +361,16 @@ def _verify_app_identity_cutover(context: StartupContext) -> None:
     raise RuntimeError("app identity database/filesystem cutover is incomplete")
 
 
+async def _recover_text_sessions(context: StartupContext) -> None:
+  """Accepted co-editing changes that a crash kept from the file are written
+  now (``text_sessions``)."""
+  from app import text_sessions
+
+  recovered = await text_sessions.recover_unsaved()
+  if recovered:
+    context.logger.info("recovered %s co-editing sessions", recovered)
+
+
 def _settle_launcher_sessions(context: StartupContext) -> None:
   from app import launcher_side
   from app.database import SessionLocal
@@ -827,6 +837,7 @@ DATABASE_STARTUP_TASKS = (
     "backfill active assistant identities",
     _backfill_active_assistant_identities,
   ),
+  StartupTask("recover co-editing sessions", _recover_text_sessions),
   StartupTask("purge expired chat tombstones", _purge_expired_chats),
   StartupTask("backfill prompt snapshots", _backfill_prompt_snapshots),
   # A checkout that cannot be placed relative to its update must not resume

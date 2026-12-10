@@ -8018,6 +8018,35 @@ def _add_delegation_stop_resume(eng) -> None:
       ))
 
 
+def _add_text_sessions(eng) -> None:
+  """Co-editing sessions keep their accepted typing and where they last wrote
+  the file, so a restart loses nothing (``text_sessions``)."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "projects" not in sa_inspect(eng).get_table_names():
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS text_session_checkpoints ("
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, revision VARCHAR(64), version INTEGER NOT NULL, "
+      "updated_at DATETIME NOT NULL, PRIMARY KEY (project_id, path))"
+    ))
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS text_session_updates ("
+      "id INTEGER NOT NULL PRIMARY KEY, "
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, version INTEGER NOT NULL, client_id VARCHAR(64) NOT NULL, "
+      "changes TEXT NOT NULL, actor_key VARCHAR(72) NOT NULL, display_name VARCHAR(256) NOT NULL, "
+      "created_at DATETIME NOT NULL, "
+      "CONSTRAINT uq_text_session_update_version UNIQUE (project_id, path, version))"
+    ))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_text_session_updates_project_id "
+      "ON text_session_updates (project_id)"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8167,6 +8196,7 @@ _SCHEMA_MIGRATIONS = (
   ("0125_project_member_relay", _add_project_member_relay),
   ("0126_delegation_stop_boundary", _add_delegation_stop_boundary),
   ("0127_delegation_stop_resume", _add_delegation_stop_resume),
+  ("0128_text_sessions", _add_text_sessions),
 )
 
 
