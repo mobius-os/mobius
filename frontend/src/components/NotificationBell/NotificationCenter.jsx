@@ -3,14 +3,15 @@
 import {
   forwardRef,
   lazy,
-  Suspense,
   useCallback,
   useEffect,
   useImperativeHandle,
   useRef,
   useState,
 } from 'react'
+import { createPortal } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
+import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import GlobalSearchButton from '../GlobalSearch/GlobalSearchButton.jsx'
 import KeyboardShortcutsDialog from '../KeyboardShortcuts/KeyboardShortcutsDialog.jsx'
 import NotificationsView from '../NotificationsView/NotificationsView.jsx'
@@ -18,7 +19,10 @@ import NotificationBell from './NotificationBell.jsx'
 import useNotificationCenter from './useNotificationCenter.js'
 import { keepTypingFocus } from '../../lib/softKeyboard.js'
 
-// The search dialog is not needed to paint the shell, so it loads on first open.
+// The search dialog is not needed to paint the shell, so it loads on first
+// open. Its LazySurface renders in the body, as the dialog does, so the
+// loading line and a failed-download notice sit at the top of the view rather
+// than inside this small header box.
 const GlobalSearch = lazy(() => import('../GlobalSearch/GlobalSearch.jsx'))
 
 const NotificationCenter = forwardRef(function NotificationCenter(
@@ -160,12 +164,15 @@ const NotificationCenter = forwardRef(function NotificationCenter(
         />
       )}
       {searchOpen && (
-        <Suspense fallback={null}>
-          <GlobalSearch
-            onClose={() => setSearchOpen(false)}
-            onOpenTarget={openTarget}
-          />
-        </Suspense>
+        createPortal(
+          <LazySurface label="global-search" onDismiss={() => setSearchOpen(false)}>
+            <GlobalSearch
+              onClose={() => setSearchOpen(false)}
+              onOpenTarget={openTarget}
+            />
+          </LazySurface>,
+          document.body,
+        )
       )}
       {shortcutsOpen && (
         <KeyboardShortcutsDialog
