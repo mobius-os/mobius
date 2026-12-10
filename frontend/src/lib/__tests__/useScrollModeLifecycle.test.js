@@ -1509,6 +1509,85 @@ test('a transcript commit does not settle an in-flight wheel gesture or restore 
   }
 })
 
+test('message commits do not restart the quiet edge of one wheel gesture', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('wheel-quiet-deadline')
+    const target = { parentElement: scroll, closest: () => null }
+    const settledCount = () => window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+
+    for (let i = 1; i <= 5; i += 1) {
+      t.mock.timers.tick(100)
+      hook.rerender({ ...args, messages: [...args.messages, ...Array.from({ length: i }, (_, n) => ({
+        role: 'assistant', cid: `commit-${n}`,
+      }))] })
+      if (i === 2) assert.equal(settledCount(), 0)
+      if (i >= 3) assert.equal(settledCount(), 1,
+        'only real movement extends the 250ms quiet window')
+    }
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('a later scroll renews the quiet edge, but hiding disarms it', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('wheel-renew-deadline')
+    const target = { parentElement: scroll, closest: () => null }
+    const settledCount = () => window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    t.mock.timers.tick(100)
+    scroll.scrollTop = 270
+    listeners.get('scroll')()
+    t.mock.timers.tick(150)
+    assert.equal(settledCount(), 0)
+    t.mock.timers.tick(100)
+    assert.equal(settledCount(), 1)
+
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, target })
+    scroll.scrollTop = 280
+    listeners.get('scroll')()
+    hook.rerender({ ...args, ownsReadingPosition: false })
+    assert.equal(settledCount(), 2, 'exit settles the moved coordinate once')
+    t.mock.timers.tick(1000)
+    assert.equal(settledCount(), 2, 'the old quiet timer cannot run on hidden DOM')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('unmount settles once and disarms the pending quiet edge', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll } = mountTailController('wheel-unmount-deadline')
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80,
+      target: { parentElement: scroll, closest: () => null } })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    hook.unmount()
+    const settledCount = () => window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length
+    assert.equal(settledCount(), 1)
+    t.mock.timers.tick(1000)
+    assert.equal(settledCount(), 1)
+  } finally {
+    restoreBrowser()
+  }
+})
+
 test('ownership transfer settles a dirty wheel before freezing the outgoing coordinate', () => {
   const restoreBrowser = installBrowserEnvironment()
   try {

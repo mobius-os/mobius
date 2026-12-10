@@ -328,6 +328,8 @@ export default function useScrollMode({
   const gestureWindowUntilRef = useRef(0)
   const pendingGestureTimerRef = useRef(0)
   const pendingGestureReleaseRafRef = useRef(0)
+  // Message commits replace listeners, not the reader's quiet deadline.
+  const readerSettleTimerRef = useRef(0)
   const gestureSequenceRef = useRef(0)
   const resumeLayoutAfterGestureRef = useRef(null)
   const settlePendingReaderGestureRef = useRef(null)
@@ -2019,11 +2021,16 @@ export default function useScrollMode({
     // re-run (a transcript row committing) preserves the live gesture instead
     // of resetting its escape/tail latches.
     const gesture = readerGestureRef.current
-    let readerSettleTimer = 0
+    const scheduleReaderSettle = () => {
+      clearTimeout(readerSettleTimerRef.current)
+      readerSettleTimerRef.current = setTimeout(() => {
+        settlePendingReaderGestureRef.current?.()
+      }, GESTURE_SETTLE_MS)
+    }
 
     const discardPendingReaderSettle = () => {
-      clearTimeout(readerSettleTimer)
-      readerSettleTimer = 0
+      clearTimeout(readerSettleTimerRef.current)
+      readerSettleTimerRef.current = 0
       gesture.dirty = false
       gesture.reachedBottom = false
       gesture.escaped = false
@@ -2032,8 +2039,8 @@ export default function useScrollMode({
     }
     discardPendingReaderSettleRef.current = discardPendingReaderSettle
     const settleReaderScroll = ({ exiting = false } = {}) => {
-      clearTimeout(readerSettleTimer)
-      readerSettleTimer = 0
+      clearTimeout(readerSettleTimerRef.current)
+      readerSettleTimerRef.current = 0
       // A finger on the glass holds the gesture open (contract v1.23).
       // Settling here would immediately hand layout the viewport under live
       // touch; the lift handler restarts this quiet edge instead.
@@ -2365,8 +2372,7 @@ export default function useScrollMode({
       // gesture settles GESTURE_SETTLE_MS after this lift; inertial momentum
       // keeps pushing that timer back through its ordinary scroll events.
       if (gesture.dirty) {
-        clearTimeout(readerSettleTimer)
-        readerSettleTimer = setTimeout(settleReaderScroll, GESTURE_SETTLE_MS)
+        scheduleReaderSettle()
         return
       }
       if (gestureWindowUntilRef.current === Number.POSITIVE_INFINITY) {
@@ -2516,18 +2522,16 @@ export default function useScrollMode({
       // interrupted or disclosure-adjacent scroll. Keep one idempotent owner
       // and let the quiet edge guarantee its call; a native event merely
       // completes the same path sooner.
-      clearTimeout(readerSettleTimer)
-      readerSettleTimer = setTimeout(settleReaderScroll, GESTURE_SETTLE_MS)
+      scheduleReaderSettle()
     }
     scrollEl.addEventListener('scroll', onScroll, { passive: true })
     scrollEl.addEventListener('scrollend', settleReaderScroll, { passive: true })
 
     // A reinstall inherits the previous instance's live gesture record. When
-    // its quiet edge was pending without touch contact (a dep change landing
-    // mid-momentum), re-arm the settle timer the cleanup cleared; under
-    // contact, the lift handler owns the restart.
-    if (gesture.dirty && !touchContactActive()) {
-      readerSettleTimer = setTimeout(settleReaderScroll, GESTURE_SETTLE_MS)
+    // its quiet edge was pending without touch contact, keep the same timer.
+    // Only the first installation after a touch hold needs to arm one here.
+    if (gesture.dirty && !touchContactActive() && !readerSettleTimerRef.current) {
+      scheduleReaderSettle()
     }
 
     // Hide-then-reveal: kick off the quiet-debounce path immediately
@@ -2542,11 +2546,10 @@ export default function useScrollMode({
     return () => {
       // A transcript/phase dependency change is not the end of a reader
       // gesture. Preserve its ref-owned intent across this controller reinstall;
-      // the next instance re-arms the quiet edge. Settling here while wheel
+      // the next instance keeps the quiet edge. Settling here while wheel
       // momentum is still in flight lets the new layout pass restore an older
       // anchor and visibly send the reader upward. Actual chat/surface exit
       // settles through the lifecycle owners above.
-      clearTimeout(readerSettleTimer)
       if (discardPendingReaderSettleRef.current === discardPendingReaderSettle) {
         discardPendingReaderSettleRef.current = null
       }
