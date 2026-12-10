@@ -15,7 +15,7 @@ import useDialogFocus from '../../hooks/useDialogFocus.js'
 import AppIcon from '../AppIcon.jsx'
 import { defaultProjectName, globalProjectTemplates } from '../../lib/projectTypes.js'
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
-import { HANDLE_PATTERN } from '../../lib/mobiusAccount.js'
+import { inviteHandle } from '../../lib/mobiusAccount.js'
 import './ProjectCreateMenu.css'
 import './ProjectNewDialog.css'
 
@@ -96,13 +96,9 @@ export default function ProjectCreateMenu({
 
   // A typed @handle, normalised, or null with the reason shown when it isn't one.
   function checkedHandle(raw) {
-    const clean = String(raw || '').trim().toLowerCase().replace(/^@/, '')
-    if (!clean) return null
-    if (!HANDLE_PATTERN.test(clean)) { setError(`“${raw.trim()}” isn't a Möbius @handle (3–30 letters, numbers, hyphens or _).`); return null }
-    // The send route refuses the owner's own handle (400); catch it here, the
-    // one remaining case the client can see, so it never creates the project first.
-    if (account.handle && clean === account.handle.toLowerCase()) { setError('That’s your own @handle.'); return null }
-    return clean
+    const { handle, error: problem } = inviteHandle(raw, account.handle)
+    if (problem) setError(problem)
+    return handle || null
   }
 
   function addHandle(raw = handleDraft) {

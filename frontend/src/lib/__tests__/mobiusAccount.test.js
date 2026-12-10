@@ -9,6 +9,7 @@ import {
   accountState,
   cleanHandleInput,
   dashboardUrl,
+  inviteHandle,
   deploymentCanOpen,
   deploymentCanRecover,
   deploymentIsBuilding,
@@ -59,6 +60,25 @@ test('a hyphenated or older underscore handle is still the account\'s handle', (
   assert.equal(parseIdentity({ ...linked, profile: { ...profile, handle: 'ada-lovelace' } }).profile.handle, 'ada-lovelace')
   assert.equal(parseIdentity({ ...linked, profile: { ...profile, handle: 'ada_l' } }).profile.handle, 'ada_l')
   assert.ok(HANDLE_PATTERN.test('old_name') && HANDLE_PATTERN.test('co-worker'))
+})
+
+test('an existing handle follows one rule mobius.you issued, never a mix of the two', () => {
+  for (const ok of ['old_name', '_ab', 'ab_', 'co-worker', 'ada', 'a'.repeat(30)]) assert.ok(HANDLE_PATTERN.test(ok), ok)
+  for (const bad of ['-abc', 'abc-', '-_-', 'a_b-c', 'ab', 'a'.repeat(31)]) assert.ok(!HANDLE_PATTERN.test(bad), bad)
+})
+
+test('a malformed invite handle is refused before a project is created for it', () => {
+  // ProjectCreateMenu creates nothing unless this returns a handle.
+  for (const bad of ['-abc', 'abc-', '-_-']) {
+    const checked = inviteHandle(`@${bad}`, 'ada')
+    assert.equal(checked.handle, undefined, bad)
+    assert.match(checked.error, /isn't a Möbius @handle/, bad)
+  }
+  for (const [typed, handle] of [['@_ab', '_ab'], ['ab_', 'ab_'], ['old_name', 'old_name'], [' @Co-Worker ', 'co-worker']]) {
+    assert.deepEqual(inviteHandle(typed, 'ada'), { handle }, typed)
+  }
+  assert.deepEqual(inviteHandle('@Ada', 'ada'), { error: 'That’s your own @handle.' })
+  assert.deepEqual(inviteHandle('  '), {})
 })
 
 test('a new handle follows mobius.you: letters or numbers, hyphens only between them', () => {

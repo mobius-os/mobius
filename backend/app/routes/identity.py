@@ -64,9 +64,12 @@ _LINK_SCOPE = " ".join(sorted(_LINK_SCOPES))
 _LINK_TTL = timedelta(minutes=10)
 _AVATAR_MAX_BYTES = 5 * 1024 * 1024
 _AVATAR_TYPES = {"image/jpeg", "image/png", "image/webp"}
-# Any handle mobius.you may hold: its current rule, plus underscores from
-# handles claimed before it switched to address-safe names.
-_HANDLE_RE = re.compile(r"^[a-z0-9_-]{3,30}$")
+# Any handle mobius.you may hold: exactly one of the two rules it has issued
+# handles under, never a mix of their characters. Older handles are 3–30
+# letters, numbers or underscores; current ones follow _NEW_HANDLE_RE.
+_HANDLE_RE = re.compile(
+  r"^(?:[a-z0-9_]{3,30}|[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9]))$"
+)
 # What mobius.you accepts for a new handle: 3–30 letters or numbers, with
 # hyphens only between them.
 _NEW_HANDLE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])$")

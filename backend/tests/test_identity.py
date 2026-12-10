@@ -1885,13 +1885,8 @@ def test_profile_change_refuses_a_handle_mobius_you_would_refuse(
   assert calls == []
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-  ("typed", "sent"), [("@Co-Worker", "co-worker"), ("old_name", "old_name")],
-)
-async def test_existing_hyphen_and_legacy_underscore_handles_resolve(
-  db, monkeypatch, typed, sent,
-):
+def _linked_owner_with_directory(db, monkeypatch, reply_handle):
+  """A linked owner whose account directory answers every lookup with 200."""
   from app.routes import identity
 
   owner = models.Owner(username="owner", hashed_password="test")
@@ -1916,14 +1911,68 @@ async def test_existing_hyphen_and_legacy_underscore_handles_resolve(
       urls.append(url)
       return httpx.Response(
         200,
-        json={"handle": sent, "hosts": ["someone.example"]},
+        json={"handle": reply_handle, "hosts": ["someone.example"]},
         request=httpx.Request("GET", url),
       )
 
   monkeypatch.setattr(identity.httpx, "AsyncClient", lambda **_kwargs: Client())
+  return owner, urls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ("typed", "sent"),
+  [
+    ("@Co-Worker", "co-worker"),
+    ("old_name", "old_name"),
+    ("_ab", "_ab"),
+    ("ab_", "ab_"),
+  ],
+)
+async def test_hyphenated_and_legacy_underscore_handles_are_forwarded_to_the_directory(
+  db, monkeypatch, typed, sent,
+):
+  """Möbius forwards a handle of either rule and reads a successful reply.
+
+  This proves only local validation and forwarding, with the directory stubbed
+  to answer 200. mobius.you's directory currently refuses underscore handles
+  with 400 before looking them up, so inviting or offering Connect to a legacy
+  underscore handle still fails upstream; that is outside Möbius.
+  """
+  from app.routes import identity
+
+  owner, urls = _linked_owner_with_directory(db, monkeypatch, sent)
 
   assert await identity.resolve_handle_hosts(db, owner.id, typed) == ["someone.example"]
   assert urls[0].endswith("/api/account/v1/identity/handles/" + sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed", ["-abc", "abc-", "-_-", "a_b-c"])
+async def test_a_handle_neither_rule_could_issue_is_refused_before_lookup(
+  db, monkeypatch, typed,
+):
+  from app.routes import identity
+
+  owner, urls = _linked_owner_with_directory(db, monkeypatch, typed)
+
+  with pytest.raises(identity.HTTPException) as refused:
+    await identity.resolve_handle_hosts(db, owner.id, typed)
+  assert refused.value.status_code == 400
+  assert urls == []
+
+
+@pytest.mark.parametrize(
+  ("handle", "kept"),
+  [
+    ("co-worker", True), ("old_name", True), ("_ab", True), ("ab_", True),
+    ("-abc", False), ("abc-", False), ("-_-", False), ("a_b-c", False),
+  ],
+)
+def test_existing_handle_pattern_is_the_union_of_both_rules(handle, kept):
+  from app.routes import identity
+
+  assert bool(identity._HANDLE_RE.fullmatch(handle)) is kept
 
 
 def test_unlinking_drops_held_mobius_account_reads(client, auth, monkeypatch):

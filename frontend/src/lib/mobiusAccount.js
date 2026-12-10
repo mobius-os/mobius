@@ -22,9 +22,10 @@ export class MobiusAccessError extends Error {
 // never performs those itself; it only links there.
 export const ACCOUNT_CONFIRM_CODE = 'confirm_on_account'
 
-// Any handle mobius.you may hold: its current rule, plus underscores from
-// handles claimed before it switched to address-safe names.
-const HANDLE = /^[a-z0-9_-]{3,30}$/
+// Any handle mobius.you may hold: exactly one of the two rules it has issued
+// handles under, never a mix of their characters. Older handles are 3–30
+// letters, numbers or underscores; current ones are the new-handle rule below.
+const HANDLE = /^(?:[a-z0-9_]{3,30}|[a-z0-9][a-z0-9-]{1,28}[a-z0-9])$/
 // What mobius.you accepts for a new handle: 3–30 letters or numbers, with
 // hyphens only between them.
 const NEW_HANDLE = /^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])$/
@@ -46,6 +47,25 @@ export const NEW_HANDLE_PATTERN = NEW_HANDLE
 export const NEW_HANDLE_HINT = 'Use 3–30 letters or numbers, with hyphens only between them.'
 // Keeps only characters a new handle can contain, as the owner types.
 export const cleanHandleInput = text => text.toLowerCase().replace(/[^a-z0-9-]/g, '')
+
+/**
+ * A typed @handle to invite, normalised, as `{ handle }`, or `{ error }` with
+ * the reason it can't be one. `{}` means the box is empty. Callers check this
+ * before creating anything, so a malformed handle never leaves a project
+ * behind with a failed invitation.
+ */
+export function inviteHandle(raw, ownHandle = '') {
+  const typed = String(raw || '').trim()
+  const handle = typed.toLowerCase().replace(/^@/, '')
+  if (!handle) return {}
+  if (!HANDLE.test(handle)) {
+    return { error: `“${typed}” isn't a Möbius @handle: 3–30 letters or numbers, with hyphens only between them (older handles may use _).` }
+  }
+  // The send route refuses the owner's own handle (400); this is the one
+  // remaining case the client can see.
+  if (ownHandle && handle === String(ownHandle).toLowerCase()) return { error: 'That’s your own @handle.' }
+  return { handle }
+}
 export const AVATAR_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 export const AVATAR_MAX_BYTES = 5 * 1024 * 1024
 
