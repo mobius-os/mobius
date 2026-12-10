@@ -8,7 +8,7 @@ A saved owner-input card is also the single source of its owner notification:
 the platform sends it once when the card is committed, so agents never send
 their own "needs your answer" push. Open requests are pushed when a turn end
 shows them, and only for a request revision the owner has not been shown
-(`owner_input_requests.stage_shown`).
+(`owner_input_requests.stage_turn_end_show`).
 """
 
 from __future__ import annotations

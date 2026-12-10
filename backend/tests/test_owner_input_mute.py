@@ -349,8 +349,8 @@ async def test_a_mute_is_its_own_column_and_a_new_show_needs_the_owner_with_noth
 
   assert _mute(client, auth, chat_id, keys=("release-target",)).status_code == 200
   with SessionLocal() as session:
-    assert requests.needs_owner_chat_ids(session, None) == set()
-    assert requests.owner_waiting_chat_ids(session, None) == {chat_id}
+    assert requests.needs_owner_chat_ids(session, [chat_id]) == set()
+    assert requests.owner_waiting_chat_ids(session, [chat_id]) == {chat_id}
 
   assert inputs.start_turn(chat_id, "reword-turn")
   with SessionLocal() as session:

@@ -247,7 +247,10 @@ runtime handoff, an app chat summary's `needs_owner` and the shell's
 `revision` and served as `muted: true` on its entry; a reword no longer
 matches, so a reworded request needs the owner again at once with no
 clearing write, a new request never starts muted, and a later turn end that
-shows nothing new keeps it and pushes nothing. Lifecycle readers still count a muted request
+shows nothing new keeps it and pushes nothing. Migration 0126 copied the
+earlier mute (kept in the shown spec) into the column, so a request muted
+while a reword was pending but not yet shown needs the owner again, as any
+reword does. Lifecycle readers still count a muted request
 (`owner_waiting_chat_ids`, `owner_waiting`): an owner message written past
 the block, a review or Respond chat's next move in Contribute's review
 lifecycle, and an app chat summary's `awaiting_owner` (an app may keep a chat

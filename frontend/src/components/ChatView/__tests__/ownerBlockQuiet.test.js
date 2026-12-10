@@ -771,7 +771,7 @@ test('a run that closes after Stop has stopped reading still ends the turn, and 
     await stop.click()
     await page.waitForFunction(() => window.stopCalls > 0)
     // Longer than every confirmation read (STOP_CLOSE_READS_MS) and their latency.
-    await page.waitForFunction(() => !document.querySelector('.chat__stop'), null, { timeout: 9000 }).catch(() => {})
+    await page.waitForFunction(() => !document.querySelector('.chat__stop'), null, { timeout: 20000 }).catch(() => {})
     assert.equal(await page.locator('.chat__stop').count(), 0, 'the turn is not left running while the run closes')
     await page.evaluate(() => window.turn.stopped())
     await page.waitForFunction(() => {

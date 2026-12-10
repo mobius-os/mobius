@@ -519,11 +519,12 @@ for (const [device, viewport, mobile] of SIZES) {
         const marks = id => [...document.querySelectorAll(`.owner-requests-row [data-request-id="${id}"] .qcard__mark--num`)]
           .map(mark => getComputedStyle(mark).borderRadius)
         const submit = document.querySelector('.owner-requests-row .qcard__submit')
+        const reach = getComputedStyle(submit, '::after')
         return {
           edge: style.borderTopColor, page: getComputedStyle(document.body).backgroundColor, shadow: style.boxShadow,
           one: marks('r-tone'), approval: marks('r-publish'), several: marks('r-areas'),
           hint: document.querySelector('.owner-requests-row [data-request-id="r-areas"] .owner-requests__hint')?.textContent,
-          minHeight: getComputedStyle(submit).minHeight,
+          minHeight: getComputedStyle(submit).minHeight, afterTop: reach.content === 'none' ? null : reach.top,
           dense: document.documentElement.classList.contains('mobius-desktop-density') && matchMedia('(min-width: 1024px)').matches,
         }
       })
@@ -535,7 +536,7 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.equal(drawn.hint, 'Select all that apply')
       // 36px, in the shell's whole-pixel desktop density on a desktop.
       assert.equal(drawn.minHeight, `${drawn.dense ? densityRound(36, DESKTOP_DENSITY, { even: true }) : 36}px`, 'Submit is drawn 36px tall')
-      // Its 44px touch target is measured with the shell's tokens in cardActionSize.test.js.
+      assert.equal(drawn.afterTop, mobile ? '-4px' : null, mobile ? 'a 44px touch target on a phone' : 'no touch band for a mouse')
 
       await page.evaluate(() => [...document.querySelectorAll('.owner-requests-row [data-request-id="r-areas"] [role="checkbox"]')]
         .find(option => option.textContent.includes('Sync')).click())

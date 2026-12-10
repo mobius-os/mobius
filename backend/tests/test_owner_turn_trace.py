@@ -149,5 +149,14 @@ async def test_the_server_order_at_the_owner_question_moments(
   if os.environ.get("MOBIUS_RECORD_OWNER_TRACE") == "1":
     TRACE.write_text(recorded)
   assert TRACE.exists(), "record the trace: MOBIUS_RECORD_OWNER_TRACE=1 (see this module's docstring)"
-  assert json.loads(TRACE.read_text()) == trace, (
+  # The chat stream and the system stream are separate connections: only the
+  # order within each is the server's to keep (a stream event published off
+  # the event loop is handed to the loop that owns the chat's stream).
+  assert _by_channel(json.loads(TRACE.read_text())) == _by_channel(trace), (
     "the server's order changed: re-record the trace (this module's docstring) and run the owner mounted suites")
+
+
+def _by_channel(trace: dict) -> dict:
+  return {moment: {channel: [step for step in steps if step["channel"] == channel]
+                   for channel in sorted({step["channel"] for step in steps})}
+          for moment, steps in trace.items()}

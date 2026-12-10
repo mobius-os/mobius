@@ -331,7 +331,7 @@ class ShowOwnerRequests(_Command):
 
   Stamps each open request with the revision shown, links a restart
   request's activation wait and a secret's receipt
-  (`owner_input_requests.stage_shown`), and returns what the owner had not
+  (`owner_input_requests.stage_turn_end_show`), and returns what the owner had not
   yet seen, or None when nothing may be shown (a barring card is pending).
   ``run_generation`` is the generation the ending turn owns: a Stop that took
   it first leaves the restart's wait cancelled.
@@ -6718,6 +6718,8 @@ class ChatWriterActor:
     if not cmd.run_token or owner == cmd.run_token:
       self._run_token_owner.pop(cmd.chat_id, None)
     # The requests this close showed the owner for the first time, if any.
+    # Callers send no push for them: a Stop is the owner's own action, and a
+    # failed start's requests reach the open view through the publish hook.
     return shown or None
 
   def _recover_wedged_run(self, db, cmd: RecoverWedgedRun):

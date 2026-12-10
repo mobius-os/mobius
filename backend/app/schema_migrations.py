@@ -8193,9 +8193,10 @@ def _close_legacy_owner_cards(eng) -> dict[str, int]:
   Key-request, vault and folder-delete cards and native questions carry no
   ``platform_action`` and are never touched. Cards are found through their
   activation waits (every card was saved with one) and the chats' pending
-  questions, so no transcript is scanned whole. Runs after 0123 retired
-  ``chats.messages``, so only message rows are rewritten. Idempotent: a closed
-  card matches nothing. Plain SQL, never the ORM.
+  questions, and only their assistant rows that carry a ``platform_action``
+  are read. Runs after 0123 retired ``chats.messages``, so only message rows
+  are rewritten. Idempotent: a closed card matches nothing. Plain SQL, never
+  the ORM.
   """
   from sqlalchemy import inspect as sa_inspect, text
 
@@ -8285,7 +8286,8 @@ def _close_legacy_owner_cards(eng) -> dict[str, int]:
     for chat_id, ids in candidates.items():
       found: set[str] = set()
       for seq, raw in conn.execute(text(
-        "SELECT seq, body FROM chat_messages WHERE chat_id = :id ORDER BY seq"
+        "SELECT seq, body FROM chat_messages WHERE chat_id = :id AND role = 'assistant' "
+        "AND body LIKE '%\"platform_action\"%' ORDER BY seq"
       ), {"id": chat_id}).all():
         message = parsed(raw)
         closed = close_in(assistant_blocks(message), chat_id, ids, found)

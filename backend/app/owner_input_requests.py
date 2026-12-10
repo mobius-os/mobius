@@ -1299,12 +1299,10 @@ def set_muted(db: Session, chat_id: str, shown: list[tuple[str, int]], muted: bo
   return changed
 
 
-def _shown_chat_ids(db: Session, chat_ids: list[str] | None, *, attention: bool) -> set[str]:
-  if chat_ids is not None and not chat_ids:
+def _shown_chat_ids(db: Session, chat_ids: list[str], *, attention: bool) -> set[str]:
+  if not chat_ids:
     return set()
-  query = _shown_open(db)
-  if chat_ids is not None:
-    query = query.filter(models.OwnerInputRequest.chat_id.in_(chat_ids))
+  query = _shown_open(db).filter(models.OwnerInputRequest.chat_id.in_(chat_ids))
   if attention:
     query = query.filter(_not_muted())
   rows = query.with_entities(models.OwnerInputRequest.chat_id).distinct().all()
@@ -1314,12 +1312,9 @@ def _shown_chat_ids(db: Session, chat_ids: list[str] | None, *, attention: bool)
 # Two readers of "waiting on the owner", told apart by name: every caller
 # chooses which question it asks. A request is shown from the turn end that
 # first showed it until it is settled, so one the agent resolved or withdrew
-# stops counting at once. Both read only the open rows; ``None`` reads every
-# chat (the drawer, because an open request surfaces a normally hidden chat
-# there, and binding every hidden chat's id costs more than reading the few
-# open rows).
+# stops counting at once. Both read only the open rows.
 
-def needs_owner_chat_ids(db: Session, chat_ids: list[str] | None) -> set[str]:
+def needs_owner_chat_ids(db: Session, chat_ids: list[str]) -> set[str]:
   """Attention: the chats among these whose shown open requests need the
   owner now, muted ones left out (the drawer's marker, `owner_input_kind`, a
   chat's handoff, the shell's waiting signal, app summaries' `needs_owner`)."""
@@ -1331,12 +1326,11 @@ def needs_owner(db: Session, chat_id: str) -> bool:
   return bool(needs_owner_chat_ids(db, [chat_id]))
 
 
-def owner_waiting_chat_ids(db: Session, chat_ids: list[str] | None) -> set[str]:
+def owner_waiting_chat_ids(db: Session, chat_ids: list[str]) -> set[str]:
   """Lifecycle: the chats among these that the owner has been shown an open
   request in, muted or not. Muting changes the owner's attention, never the
   chat's situation: what the agent's own facts read (a message written past
-  the block, an update chat kept while asked), a review chat's next move, and an
-  app's `awaiting_owner`."""
+  the block), a review chat's next move and an app's `awaiting_owner`."""
   return _shown_chat_ids(db, chat_ids, attention=False)
 
 
@@ -1448,8 +1442,8 @@ def require_tasks_not_waiting_on_owner(
 # The owner sees the open rows themselves: chat detail and runtime carry this
 # projection (`owner_requests`) and every change is pushed as one
 # `owner_requests_changed` event, so no transcript block records what is open.
-# A turn end is what shows a request (`stage_shown`); from then on the owner
-# settles it per request, by id and the revision shown, until it closes.
+# A turn end is what shows a request (`stage_turn_end_show`); from then on the
+# owner settles it per request, by id and the revision shown, until it closes.
 
 def owner_requests(db: Session, chat: models.Chat) -> list[dict[str, Any]]:
   """The chat's open requests as its owner is shown them, oldest first.
