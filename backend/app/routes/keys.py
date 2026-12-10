@@ -289,9 +289,12 @@ _VAULT_ERRORS = (key_vault.VaultUnavailable, key_vault.VaultTimeout, key_vault.V
 _MAX_EMAIL_HINT = 320
 
 
-def _recovery_refusal(reason: str) -> HTTPException:
-  status, message = _RECOVERY_REASONS.get(reason, _RECOVERY_REASONS["unavailable"])
-  return HTTPException(status, {"code": reason, "message": message})
+def _recovery_refusal(reason: str, message: str | None = None) -> HTTPException:
+  """``message``, when given, is the account service's own sentence for the
+  refusal (it knows whether the address is shared or another account holds
+  the half); otherwise the reason's standard text."""
+  status, standard = _RECOVERY_REASONS.get(reason, _RECOVERY_REASONS["unavailable"])
+  return HTTPException(status, {"code": reason, "message": message or standard})
 
 
 def _account_json(response) -> dict:
@@ -334,23 +337,25 @@ async def _account_recovery(principal: Principal, db: Session) -> tuple[dict | N
   return _account_json(response), None
 
 
-async def _upload_share(principal: Principal, db: Session, share: str) -> tuple[str, dict | None, str]:
+async def _upload_share(principal: Principal, db: Session, share: str) -> tuple[str, dict | None, str, str]:
   """Hand B to the owner's account: ``taken`` with its answer, ``refused``
   (the account wrote nothing) or ``unknown`` (no answer: it may still take
-  it later), and the reason to give when it is not taken."""
+  it later), and the reason (with the account's own sentence, if any) to
+  give when it is not taken."""
   try:
     response = await account.vault_recovery_remote(
       db, principal.owner.id, "PUT", "/share", json={"share": share},
     )
   except account.VaultRecoveryUnavailable as exc:
     # ``unavailable`` covers a timeout and a 5xx, which may have written it.
-    return ("unknown" if exc.reason == "unavailable" else "refused"), None, exc.reason
+    return ("unknown" if exc.reason == "unavailable" else "refused"), None, exc.reason, ""
   if response.status_code == 200:
-    return "taken", _account_json(response), ""
+    return "taken", _account_json(response), "", ""
   log.warning("vault email reset: the account service refused the share (%s)", response.status_code)
   if response.status_code == 409 and _account_json(response).get("code") == "origin_not_unique":
-    return "refused", None, "local_address"
-  return "refused", None, "unavailable"
+    # Shared address or another account's half: the account says which.
+    return "refused", None, "local_address", _account_detail(response, "")
+  return "refused", None, "unavailable", ""
 
 
 async def _forget_account_share(principal: Principal, db: Session) -> bool:
@@ -448,10 +453,10 @@ async def turn_on_lock_recovery(
       return _status(split, payload, None)
     if not isinstance(share, str):
       raise _recovery_refusal("unavailable")
-    outcome, uploaded, refused = await _upload_share(principal, db, share)
+    outcome, uploaded, refused, detail = await _upload_share(principal, db, share)
     if outcome == "refused":
       await _drop_split(share, caller)
-      raise _recovery_refusal(refused)
+      raise _recovery_refusal(refused, detail or None)
     if outcome == "unknown":
       raise HTTPException(503, {"code": "unavailable", "message": _UPLOAD_UNCONFIRMED})
     lock = await _hand_over(split.get("generation"), caller)
@@ -562,7 +567,7 @@ async def reset_lock_password(
     lock = reset
     fresh = reset.get("share")
     if isinstance(fresh, str):
-      outcome, _, _ = await _upload_share(principal, db, fresh)
+      outcome, _, _, _ = await _upload_share(principal, db, fresh)
       if outcome == "taken":
         lock = await _hand_over(reset.get("generation"), caller) or lock
       elif outcome == "refused":

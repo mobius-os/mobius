@@ -3107,3 +3107,17 @@ def test_the_app_waits_out_the_brokers_whole_upstream_wait_on_share_writes():
   broker.__spec__.loader.exec_module(broker)
   # Connect, send and read each wait the broker's timeout.
   assert identity._VAULT_RECOVERY_TIMEOUT > 3 * broker.MANAGED_UPSTREAM_TIMEOUT
+
+
+def test_a_share_another_account_holds_is_refused_with_the_accounts_own_words(
+  client, auth, db, vault, monkeypatch, account,
+):
+  _locked_shared(vault, monkeypatch)
+  vault.put_key("shared", {"locked": True})
+  _link(db)
+  account.fail[("PUT", "/share")] = 409
+  refused = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert refused.status_code == 409
+  assert refused.json()["detail"] == {"code": "local_address", "message": "nope"}, "the account's sentence"
+  # The split the account refused is undone, so nothing half-on is left.
+  assert client.get("/api/keys/lock/recovery", headers=auth).json()["configured"] is False
