@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 
 import {
   addCreatedChatToList,
@@ -638,6 +639,52 @@ test('ordinary chat selection closes navigation without waiting for chat paint',
   assert.match(selectChat, /navTo\('chat', \{ chatId: id \}\)/)
   assert.doesNotMatch(selectChat, /preserveDrawerPresentation/)
   assert.doesNotMatch(selectChat, /refreshChats/)
+})
+
+test('a late starter-chat allocation cannot replace an explicitly selected chat', async () => {
+  // Execute Shell's actual asynchronous open path with the two awaited boundaries
+  // controlled. The optional source override permits a one-off base-revision
+  // comparison without modifying the shared worktree.
+  const source = process.env.MOBIUS_NAV_SHELL_SOURCE
+    ? readFileSync(process.env.MOBIUS_NAV_SHELL_SOURCE, 'utf8')
+    : shellSource
+  const start = source.indexOf('async function newChat(')
+  const end = source.indexOf('\n  // Single screen owns one compose surface', start)
+  assert.ok(start >= 0 && end > start)
+  const openSource = source.slice(start, end)
+  let releaseAllocation
+  const allocation = new Promise(resolve => { releaseAllocation = resolve })
+  let selected = null
+  const navigationEpochRef = { current: 0 }
+  const activeViewRef = { current: 'chat' }
+  const activeChatIdRef = { current: null }
+  const select = chatId => {
+    navigationEpochRef.current += 1
+    activeChatIdRef.current = chatId
+    selected = chatId
+  }
+  const context = {
+    navigationEpochRef,
+    activeViewRef,
+    activeChatIdRef,
+    drawerPushedRef: { current: false },
+    workspaceStateRef: { current: { ws: { focusedPaneId: 'pane-1' } } },
+    resolveNewChatId: () => allocation,
+    copyChatSettings: async () => ({ ok: true }),
+    closeDrawer: () => {},
+    applyModeDestination: route => select(route.chatId),
+    navTo: (_view, route) => select(route.chatId),
+  }
+  runInNewContext(`${openSource}\nthis.openChat = newChat`, context)
+  const starter = context.openChat({ expectedNavigationEpoch: 0 })
+  select('existing-chat')
+  releaseAllocation({ chatId: 'starter-chat', reason: null })
+  assert.equal(await starter, null)
+  assert.equal(selected, 'existing-chat', "the owner's later selection stays open")
+
+  // An explicit New Chat is not an automatic bootstrap and must still navigate.
+  assert.equal(await context.openChat(), 'starter-chat')
+  assert.equal(selected, 'starter-chat')
 })
 
 test('ordinary drawer refresh preserves cached rows after a transient failure', () => {

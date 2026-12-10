@@ -4641,7 +4641,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // actions must use startUserChat(), which mounts the final-UUID composer
   // synchronously before allocation begins.
   // Resolves the chat id it opened, or null when no chat could be started.
-  async function newChat({ draft, forceNew, autoSend, recordHistory, settings } = {}) {
+  async function newChat({ draft, forceNew, autoSend, recordHistory, settings, expectedNavigationEpoch } = {}) {
+    // Automatic opens (not owner-facing New Chat) may await a list/detail/create
+    // request. A later selection owns the workspace even if this row still gets
+    // created; never route an old bootstrap completion over that selection.
+    const superseded = () => expectedNavigationEpoch != null
+      && navigationEpochRef.current !== expectedNavigationEpoch
+    if (superseded()) return null
     let resolution
     try {
       resolution = await resolveNewChatId()
@@ -4650,6 +4656,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       resolution = { chatId: null, reason: 'error' }
     }
     const { chatId, reason } = resolution
+    if (superseded()) return null
     if (chatId == null) {
       // Don't leave a dead, drawer-still-open tap. Offline / failed create surface a
       // notice; an in-flight second tap just closes the drawer (the first create lands).
@@ -4659,6 +4666,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return null
     }
     const { ok: settingsCopied } = await copyChatSettings(chatId, settings)
+    if (superseded()) return null
 
     const changesRoute = activeViewRef.current !== 'chat'
       || String(activeChatIdRef.current) !== String(chatId)
@@ -5125,6 +5133,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // render, so adding it would re-fire the effect every render. The
   // call site doesn't depend on its identity, only on invoking it
   // once when the guards line up.
+  // Capture the route generation from this render, not when the effect later
+  // runs: a selection between commit and effect must also beat bootstrap.
+  const bootstrapNavigationEpoch = navigationEpochRef.current
   useEffect(() => {
     if (!chatsLoadedRef.current) return
     const liveFetched = chatsQuery.isSuccess
@@ -5146,7 +5157,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       const ws = workspaceStateRef.current.ws
       const single = ws.viewMode === 'single'
       if (single && ws.singleScreen == null) requestEmptySingleNewChat()
-      else newChat()
+      else void newChat({ expectedNavigationEpoch: bootstrapNavigationEpoch })
     }
   }, [chats, activeChatId, activeView, chatsQuery.isSuccess,
       chatsQuery.isFetchedAfterMount, requestEmptySingleNewChat, workspaceStateRef])

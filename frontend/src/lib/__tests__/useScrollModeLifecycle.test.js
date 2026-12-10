@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
 import { PIN_OFFSET } from '../../components/ChatView/chatContract.js'
 import useScrollMode from '../../components/ChatView/useScrollMode.js'
+import { readingPositionFor } from '../../components/ChatView/scroll/readingPositions.js'
 
 function fakeElement(fields = {}) {
   const listeners = new Map()
@@ -1471,6 +1472,89 @@ test('off-bottom direction correction stays held while the live reply grows', ()
     assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT')
     assert.equal(scroll.scrollTop, heldTop,
       'continued streaming must not pull the held reader to the live tail')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('a transcript commit does not settle an in-flight wheel gesture or restore its old anchor', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('wheel-commit-ownership')
+    const settledCount = () => window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length
+    const target = { parentElement: scroll, closest: () => null }
+
+    listeners.get('wheel')({ type: 'wheel', deltaY: 80, shiftKey: false, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    assert.equal(settledCount(), 0,
+      'the reader owns the viewport until scrollend, not merely until its first event')
+
+    hook.rerender({ ...args, messages: [...args.messages, { role: 'assistant', cid: 'new-row' }] })
+    assert.equal(settledCount(), 0,
+      'a message-count reinstall cannot prematurely restore or settle the old location')
+    assert.equal(scroll.scrollTop, 250)
+
+    scroll.scrollTop = 280
+    listeners.get('scroll')()
+    listeners.get('scrollend')()
+    assert.equal(settledCount(), 1)
+    assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT')
+    assert.equal(scroll.scrollTop, 280, 'the completed gesture holds its final position')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('ownership transfer settles a dirty wheel before freezing the outgoing coordinate', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('wheel-owner-transfer')
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, shiftKey: false, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+
+    hook.rerender({ ...args, ownsReadingPosition: false })
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1,
+    'the outgoing surface settles before it freezes the reading coordinate')
+    assert.equal(scroll.scrollTop, 250)
+
+    hook.rerender({ ...args, ownsReadingPosition: true })
+    assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT')
+    assert.equal(scroll.scrollTop, 250, 'the incoming surface restores that final coordinate')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('chat exit saves the dirty wheel endpoint for re-entry', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, assistant, args } = mountTailController('wheel-chat-exit')
+    assistant.getBoundingClientRect = () => ({
+      top: assistant.offsetTop - scroll.scrollTop,
+      bottom: assistant.offsetTop + assistant.offsetHeight - scroll.scrollTop,
+      height: assistant.offsetHeight,
+    })
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, shiftKey: false, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+
+    hook.rerender({ ...args, chatId: 'other-chat' })
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1,
+    'chat exit settles the outgoing wheel before persistence')
+    assert.equal(readingPositionFor('wheel-chat-exit')?.kind, 'ANCHOR_AT')
+    hook.rerender(args)
+    assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT')
+    assert.equal(scroll.scrollTop, 250, 're-entry restores the last reader-chosen position')
     hook.unmount()
   } finally {
     restoreBrowser()

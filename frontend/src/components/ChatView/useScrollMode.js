@@ -644,12 +644,17 @@ export default function useScrollMode({
     if (wasOwner === ownsReadingPosition) return
 
     if (wasOwner) {
+      // Leaving this surface ends its gesture before freezing the coordinate.
+      // A same-surface controller reinstall, by contrast, must keep the
+      // gesture open until its actual scrollend/quiet edge.
+      settlePendingReaderGestureRef.current?.()
       if (modeRef.current.kind !== 'INITIAL'
           && !(savedLocationUnresolvedRef.current
             && !readerLocationExplicitRef.current)) {
         readerLocationExplicitRef.current = true
-        // Main-effect cleanup has already settled pending input to ANCHOR_AT.
-        // Preserve that address: re-measuring after a world reflow can lose its
+        // The outgoing controller's settle bridge remains available through
+        // React's cleanup-before-setup handoff. Preserve its resulting address:
+        // re-measuring after a world reflow can lose its
         // nested part. Live FOLLOW/PIN modes still need one physical freeze,
         // as does an anchor the reader moved off without an owned gesture.
         persistMode({
@@ -1131,6 +1136,9 @@ export default function useScrollMode({
   }, [applyExplicitReaderMode, scrollRef])
 
   useLayoutEffect(() => () => {
+    // Chat replacement/unmount is a real ownership boundary. Settle before
+    // the persistence cleanup below snapshots the outgoing reading location.
+    settlePendingReaderGestureRef.current?.()
     clearTimeout(pendingGestureTimerRef.current)
     cancelAnimationFrame(pendingGestureReleaseRafRef.current)
     const paginationPrepend = paginationPrependRef.current
@@ -2517,29 +2525,20 @@ export default function useScrollMode({
     }
 
     return () => {
-      // A dependency change or chat exit can arrive inside the quiet window.
-      // Commit the reader's final DOM location while this effect still owns
-      // the mounted nodes rather than carrying a stale FOLLOW_BOTTOM/PIN mode
-      // into the next instance. Under live touch contact this is a no-op by
-      // design (contract v1.23): the gesture record survives in
-      // readerGestureRef and the next instance continues it.
-      // A pagination prepend captures the current momentum coordinate before
-      // flushSync changes messageCount. Preserve that one transaction across
-      // this effect reinstall; the newly installed owner resumes the same
-      // gesture and its quiet-edge timer. Other structural commits still
-      // settle normally before their listeners are replaced.
-      const paginationCommitPending = (
-        paginationPrependRef.current?.scrollEl === scrollEl
-        && paginationPrependRef.current?.targetScrollTop == null
-      )
-      if (!paginationCommitPending) settleReaderScroll()
+      // A transcript/phase dependency change is not the end of a reader
+      // gesture. Preserve its ref-owned intent across this controller reinstall;
+      // the next instance re-arms the quiet edge. Settling here while wheel
+      // momentum is still in flight lets the new layout pass restore an older
+      // anchor and visibly send the reader upward. Actual chat/surface exit
+      // settles through the lifecycle owners above.
       clearTimeout(readerSettleTimer)
       if (discardPendingReaderSettleRef.current === discardPendingReaderSettle) {
         discardPendingReaderSettleRef.current = null
       }
-      if (settlePendingReaderGestureRef.current === settleReaderScroll) {
-        settlePendingReaderGestureRef.current = null
-      }
+      // Do not clear the settle bridge here. React runs every changed layout
+      // effect's cleanup before any new setup, so the position-owner handoff
+      // must still be able to settle the outgoing gesture before it freezes
+      // the coordinate. The next controller setup replaces this bridge.
       clearTimeout(revealTimer)
       clearTimeout(deferredGestureLayoutTimer)
       if (resumeLayoutAfterGestureRef.current === resumeLayoutAfterGesture) {
