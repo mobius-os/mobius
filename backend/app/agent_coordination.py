@@ -1959,6 +1959,42 @@ def note_owner_message_to_parent(
   )
 
 
+def _unaddressable_recipients_message(
+  db: Session, sender_chat_id: str, missing: list[str],
+) -> str:
+  """Refuse unknown recipients, naming the peer chat id of a helper reference.
+
+  Agents often pass their own helper's name or helper_id, which address the
+  helper tools; peer notes take the helper's chat id instead.
+  """
+  message = "A recipient is not an addressable Möbius peer."
+  helpers: dict[str, str] = {}
+  for batch in _batches(missing):
+    rows = db.query(
+      models.Delegation.id, models.Delegation.task_key,
+      models.Delegation.child_chat_id,
+    ).filter(
+      models.Delegation.parent_chat_id == sender_chat_id,
+      or_(
+        models.Delegation.id.in_(batch),
+        models.Delegation.task_key.in_(batch),
+      ),
+    ).order_by(models.Delegation.created_at.desc()).all()
+    for row in rows:  # newest first, as the helper tools resolve names
+      for reference in (row.id, row.task_key):
+        if reference in batch:
+          helpers.setdefault(reference, row.child_chat_id)
+  if not helpers:
+    return message
+  hints = ", ".join(
+    f"{reference} -> {chat_id}" for reference, chat_id in helpers.items()
+  )
+  return (
+    f"{message} Helper names and helper_id are not peer ids; use the "
+    f"helper's peer_chat_id instead ({hints})."
+  )
+
+
 def send_agent_message(
   *,
   owner_id: int,
@@ -2005,7 +2041,10 @@ def send_agent_message(
       raise ValueError("An agent cannot send a peer note to itself.")
     addressable = _agent_chat_ids(db, set(unique_recipients))
     if addressable != set(unique_recipients):
-      raise ValueError("A recipient is not an addressable Möbius peer.")
+      raise ValueError(_unaddressable_recipients_message(
+        db, sender_chat_id,
+        [value for value in unique_recipients if value not in addressable],
+      ))
     network = CoordinationScope(
       kind="workspace", id=str(owner_id), root_chat_id=sender_chat_id,
     )

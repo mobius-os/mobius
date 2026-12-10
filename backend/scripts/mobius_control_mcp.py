@@ -150,10 +150,11 @@ LIST_AGENT_PEERS_DESCRIPTION = (
   "authority."
 )
 SEND_AGENT_MESSAGE_DESCRIPTION = (
-  "Send a decision-changing note to an agent chat. "
-  "Use recipients (list_agent_peers ids, not helper names) and body. A "
-  "finished helper is unreachable: send to its parent, or as its parent "
-  "follow up with message_agent. No progress notes. kind states what the message means; "
+  "Send a decision-changing note to a chat. "
+  "Use recipients (peer_chat_id or list_agent_peers ids, not helper names), "
+  "body. A finished helper is unreachable: send to its parent, or as its "
+  "parent follow up with message_agent. No progress notes. kind states what "
+  "the message means; "
   "delivery states when it arrives. next_turn is the default and never starts "
   "or interrupts model work. Use interrupt only when the recipient must stop, "
   "change, or unblock its current work before its turn ends, or must wake "
@@ -1172,6 +1173,9 @@ def _helper_view(row: dict[str, Any], *, result: bool = False) -> dict[str, Any]
   view = {
     "helper": row.get("task_key"),
     "helper_id": row.get("id"),
+    # The helper's own chat: the recipient for send_agent_message, which
+    # takes chat ids, never helper names or helper_id.
+    "peer_chat_id": row.get("child_chat_id"),
     "title": row.get("title"),
     "provider": row.get("provider"),
     "model": row.get("model"),
@@ -1620,7 +1624,8 @@ _TOOL_DEFINITIONS = {
       "\"Fixing the tray's closing conversation\". Its result arrives in this chat by itself, "
       "during a live Codex turn when safe or after the turn settles; Claude "
       "is not interrupted just for a helper result. Stop leaves it owed for "
-      "the next owner turn; never poll. "
+      "the next owner turn; never poll. Its receipt's peer_chat_id is the "
+      "send_agent_message recipient for steering it. "
       "The task instructions define its work; owner and public-action safeguards still apply."
     ),
     "inputSchema": {
@@ -1661,7 +1666,7 @@ _TOOL_DEFINITIONS = {
       "still working cannot receive a follow-up here; wait for its result. "
       "Repeating an answer never starts a second turn. "
       "For a decision-changing note to a live helper, use "
-      "send_agent_message with its peer chat id from list_agent_peers. "
+      "send_agent_message with its peer_chat_id from spawn_agent or list_agents. "
       "helper is the spawn_agent name/helper_id, not a chat id."
     ),
     "inputSchema": {
@@ -1721,7 +1726,9 @@ _TOOL_DEFINITIONS = {
     "name": LIST_AGENTS_TOOL,
     "description": (
       "List this chat's helpers and their status, or pass one helper to see "
-      "its latest result. Results are delivered automatically; use this to "
+      "its latest result. Each helper shows helper_id (for message_agent and "
+      "stop_agent) and peer_chat_id (the send_agent_message recipient for a "
+      "live helper). Results are delivered automatically; use this to "
       "re-read one, not to wait."
     ),
     "inputSchema": {
@@ -2386,7 +2393,7 @@ _TOOL_DEFINITIONS = {
         "recipients": {
           "type": "array",
           "items": {"type": "string"},
-          "description": "Agent/chat ids from list_agent_peers for a direct note, including a live helper's peer chat id; not spawn_agent helper names or delegation ids.",
+          "description": "Chat ids for a direct note: a helper's peer_chat_id from spawn_agent/list_agents, or ids from list_agent_peers; never helper names or helper_id.",
         },
         "broadcast": {
           "type": "boolean",
