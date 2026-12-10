@@ -118,7 +118,7 @@ export function AgentChatDemo() {
         <span className={`wt-pill${phase === PHASE.typing || phase === PHASE.attached ? ' is-focused' : ''}${tray ? ' wt-pill--attach' : ''}`}>
           {tray && <div className="chat__attach-tray"><div className="chat__attach-card chat__attach-card--file">
             <span className="chat__attach-card-icon chat__attach-card-icon--pdf">PDF</span>
-            <span className="chat__attach-card-name">receipts</span>
+            <span className="chat__attach-card-name">{CHAT_FILE}</span>
             <span className="wt-attach-size">86 kB</span>
             <span className="chat__attach-card-remove" aria-hidden="true">×</span>
           </div></div>}

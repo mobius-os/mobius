@@ -510,6 +510,21 @@ class AppInstall(BaseModel):
     max_length=64,
     pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
   )
+  # The owner's explicit choice to adopt a release whose publisher restarted
+  # the app's history (install's ``upstream_history_restarted`` refusal).
+  # Honoured only for this exact reviewed update; local edits are then
+  # replayed with the previously installed upstream as the merge base.
+  accept_history_restart: bool = False
+
+  @model_validator(mode="after")
+  def history_restart_needs_reviewed_commit(self):
+    if self.accept_history_restart and (
+      self.update_app_id is None or self.reviewed_upstream_commit is None
+    ):
+      raise ValueError(
+        "accept_history_restart needs update_app_id and reviewed_upstream_commit.",
+      )
+    return self
 
 
 class AppPreviewOut(BaseModel):
@@ -633,6 +648,13 @@ class AppScheduleOut(BaseModel):
   server_timezone: str = "UTC"
 
 
+class HistoryRestartOut(BaseModel):
+  """A publisher's restart of an app's history, as an update shows it."""
+
+  declared: bool
+  reason: str | None = None
+
+
 class UpdateCandidatePreviewOut(BaseModel):
   """One candidate owns both executable-source and capability review."""
 
@@ -652,6 +674,10 @@ class UpdateCandidatePreviewOut(BaseModel):
   pending_update_state: Literal[
     "none", "needs_resolution", "replay_pending", "unknown",
   ] = "none"
+  # Set when the candidate does not continue the recorded upstream history:
+  # Apply then refuses with ``upstream_history_restarted`` unless the owner
+  # accepts the restart (``AppInstall.accept_history_restart``).
+  history_restart: HistoryRestartOut | None = None
 
 
 class UpdateCandidateRejection(BaseModel):

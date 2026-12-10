@@ -3,10 +3,9 @@ import { useQuery } from '@tanstack/react-query'
 import ExternalLink from 'lucide-react/dist/esm/icons/external-link.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { isSharedWithYou, receivedInvitesQuery } from '../../lib/receivedProjectInvites.js'
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import './ProjectInvitations.css'
-
-const RECEIVED_INVITES_KEY = ['projects', 'received-invites']
 
 function roleLabel(role) {
   return role ? role[0].toUpperCase() + role.slice(1) : 'Editor'
@@ -33,21 +32,19 @@ async function openInNewTab(loadUrl) {
 
 // Invitations other people sent to this Möbius by @handle, and the projects
 // they have shared that were accepted here. The project stays on their Möbius:
-// nothing is copied, and it opens there. A live copy accepted before invitees
-// stopped getting them is an ordinary project in the Projects list.
-export default function ProjectInvitations() {
+// nothing is copied. When their Möbius offers remote projects, it opens here
+// in its own tab (`onOpenRemote`); otherwise it opens on theirs in a new tab.
+export default function ProjectInvitations({ onOpenRemote }) {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const query = useQuery({
-    queryKey: RECEIVED_INVITES_KEY,
-    queryFn: async () => jsonOrThrow(await api.projects.receivedInvites(), 'Invitations failed:'),
+    ...receivedInvitesQuery,
     refetchInterval: 60_000,
     refetchOnWindowFocus: true,
   })
   const rows = Array.isArray(query.data) ? query.data : []
   const pending = rows.filter(row => row.status === 'pending')
-  // An accepted project with an earlier live copy here is an ordinary project.
-  const shared = rows.filter(row => row.status === 'accepted' && !row.local_project_id)
+  const shared = rows.filter(isSharedWithYou)
   // Expired invitations stay listed until removed, but nothing is waiting on them.
   const waiting = pending.filter(row => !row.expired).length
   if (!pending.length && !shared.length) return null
@@ -65,12 +62,16 @@ export default function ProjectInvitations() {
     }
   }
 
-  const accept = row => act(row, 'accept', () => openInNewTab(async () => (
-    await jsonOrThrow(await api.projects.acceptReceivedInvite(row.id), 'Accept failed:')
-  ).open_url))
-  const open = row => act(row, 'open', () => openInNewTab(async () => (
-    await jsonOrThrow(await api.projects.openReceivedProject(row.id), 'Open failed:')
-  ).url))
+  const accept = row => act(row, 'accept', row.remote_project
+    ? async () => onOpenRemote?.(await jsonOrThrow(await api.projects.acceptReceivedInvite(row.id), 'Accept failed:'))
+    : () => openInNewTab(async () => (
+      await jsonOrThrow(await api.projects.acceptReceivedInvite(row.id), 'Accept failed:')
+    ).open_url))
+  const open = row => act(row, 'open', row.remote_project
+    ? async () => onOpenRemote?.(row)
+    : () => openInNewTab(async () => (
+      await jsonOrThrow(await api.projects.openReceivedProject(row.id), 'Open failed:')
+    ).url))
   const decline = row => act(row, 'decline', async () => {
     await jsonOrThrow(await api.projects.declineReceivedInvite(row.id), 'Decline failed:')
   })
@@ -115,7 +116,7 @@ export default function ProjectInvitations() {
                   <strong>{row.project_name}</strong>
                   <small>{row.access_expired ? `Access expired · ask @${row.from_handle} to invite you again` : `@${row.from_handle}’s project · ${roleLabel(row.role)}`}</small>
                 </span>
-                {!row.access_expired && <ExternalLink className="project-invitations__external" size={15} aria-label="Opens in a new tab" />}
+                {!row.access_expired && !row.remote_project && <ExternalLink className="project-invitations__external" size={15} aria-label="Opens in a new tab" />}
               </button>
               <button
                 type="button"

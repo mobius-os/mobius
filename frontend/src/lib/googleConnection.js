@@ -2,6 +2,7 @@
 import { api } from '../api/client.js'
 
 const REQUEST_TIMEOUT_MS = 60_000
+const LEARN_TIMEOUT_MS = 120_000
 
 export const GOOGLE_STATUS_KEY = ['google-connection', 'status']
 // Where the owner reviews or removes Möbius's access on Google's side.
@@ -55,6 +56,19 @@ export async function connectGoogle({ clientId, clientSecret }) {
 
 export async function disconnectGoogle() {
   return statusFrom(await call(options => api.googleConnection.disconnect(options), 'Could not disconnect Google.'))
+}
+
+export const GOOGLE_EMAIL_STYLE_KEY = ['google-connection', 'email-style']
+
+/** The generated email-writing-style skill: { status: none | ready | blocked, content?, message?, sample? }. */
+export async function fetchEmailStyle() {
+  return call(options => api.googleConnection.emailStyle(options), 'Could not check your email writing style.')
+}
+
+// Reading the sample takes a while: up to 200 sent messages, a few at a time.
+export async function learnEmailStyle(sampleSize) {
+  return call(options => api.googleConnection.learnEmailStyle(sampleSize, { ...options, timeoutMs: LEARN_TIMEOUT_MS }),
+    'Could not learn your email writing style.')
 }
 
 export const anyConnected = status => status.services.some(service => service.connected)

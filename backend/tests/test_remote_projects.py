@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from app import auth as auth_tokens
-from app import models, remote_project_access
+from app import agent_relay, models, remote_project_access
 from app.config import get_settings
 from app.routes import project_handle_invites as invites
 from app.timeutil import now_naive_utc
@@ -51,6 +51,7 @@ def peers(client, monkeypatch):
   monkeypatch.setattr(invites, "owner_handle", own_handle)
   monkeypatch.setattr(invites, "federation_request", federation)
   monkeypatch.setattr(remote_project_access, "federation_request", federation)
+  monkeypatch.setattr(agent_relay, "federation_request", federation)
   invites.inbox_limiter.reset()
   return state
 
@@ -89,9 +90,9 @@ def _expire_in(db, invite_id, delta):
 
 # -- joining ----------------------------------------------------------------------
 
-def test_the_sender_offers_remote_projects_instead_of_live_copies(client, auth, peers):
+def test_the_sender_offers_remote_projects(client, auth, peers):
   _project, invite = _invite(client, auth, peers)
-  assert invite["remote_project"] is True and invite["local_project_id"] is None
+  assert invite["remote_project"] is True
   checks = [path for method, path in peers["calls"] if path.endswith("/check")]
   assert checks
 
@@ -102,15 +103,14 @@ def test_accepting_copies_nothing_and_opens_the_project_where_it_lives(client, a
   accepted = client.post(f"/api/project-invites/{invite['id']}/accept", headers=auth)
   assert accepted.status_code == 200, accepted.text
   body = accepted.json()
-  assert body["local_project_id"] is None and body["remote_project"] is True
+  assert body["remote_project"] is True
+  assert body["remote_project_id"] == project["id"]
   assert body["open_url"].startswith(f"https://{HOST}/shared/project/{project['id']}#access=")
   assert db.query(models.Project).count() == before
-  assert db.query(models.ProjectLiveCopy).count() == 0
-  assert not any(path.endswith("/live-copy/snapshot") for _method, path in peers["calls"])
   opened = client.post(f"/api/project-invites/{invite['id']}/open", headers=auth).json()
-  assert opened["local_project_id"] is None and opened["url"].startswith(f"https://{HOST}/shared/project/")
+  assert opened["url"].startswith(f"https://{HOST}/shared/project/")
   listed = client.get("/api/project-invites", headers=auth).json()[0]
-  assert listed["status"] == "accepted" and listed["local_project_id"] is None
+  assert listed["status"] == "accepted" and listed["remote_project_id"] == project["id"]
 
 
 # -- renewing on the sender's side -----------------------------------------------------

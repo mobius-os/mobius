@@ -134,8 +134,10 @@ export default function ComposerPopover({
     modelSelectionRequest,
     composerInputRef,
   )
+  // Each context row is offered by the chat's owner (ChatView), which leaves
+  // out what an embedded chat's session may not read.
   const usageQuery = chatQueries.usage.useQuery(chatId, {
-    enabled: Boolean(open && !embedded && chatReady && chatId && onOpenUsage),
+    enabled: Boolean(open && chatReady && chatId && onOpenUsage),
   })
   const usageSummary = formatUsageMenuText(usageQuery.data?.totals, usageQuery.data?.coverage)
   const artifactsQuery = useQuery({
@@ -507,7 +509,7 @@ export default function ComposerPopover({
             </div>
           )}
           {!embedded && chatReady && chatId && <ChatAgentNetwork chatId={chatId} onOpen={() => { setOpen(false); onOpenNetwork?.() }} />}
-          {!embedded && (onOpenUsage || onOpenSummary || onOpenInspector) && (
+          {(onOpenUsage || onOpenSummary || onOpenInspector) && (
           <div className="composer-popover__section composer-popover__section--context">
             {onOpenUsage && (
               <button

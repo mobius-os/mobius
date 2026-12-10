@@ -26,6 +26,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+from typing import Callable
 
 from app.browser_profiles import browser_session_targets_for_chat
 from app.config import agent_scratch_root
@@ -63,7 +64,7 @@ def scratch_for_chat(chat_id: str) -> Path:
   return path
 
 
-def _detach_if_idle(chat_id: str) -> Path | None:
+def _detach_if_idle(chat_id: str, *, on_error: Callable[[], None] | None = None) -> Path | None:
   """Atomically release one canonical scratch name if no run owns it.
 
   The caller holds the per-chat queue lock. There must be no await between
@@ -88,6 +89,8 @@ def _detach_if_idle(chat_id: str) -> Path | None:
     path.rename(detached)
   except OSError as exc:
     log.warning("agent scratch release skipped %s: %s", path.name, exc)
+    if on_error is not None:
+      on_error()
     return None
   return detached
 
@@ -104,7 +107,9 @@ def _reclaim_detached(path: Path) -> int:
   return size
 
 
-async def release_if_idle(chat_id: str) -> int | None:
+async def release_if_idle(
+  chat_id: str, *, on_error: Callable[[], None] | None = None,
+) -> int | None:
   """Delete one chat's scratch when no physical run is in flight.
 
   Claiming is serialized with the per-chat run-start boundary. Before slow
@@ -118,7 +123,7 @@ async def release_if_idle(chat_id: str) -> int | None:
   from app.chat_queue import get_lock
 
   async with get_lock(chat_id):
-    detached = _detach_if_idle(chat_id)
+    detached = _detach_if_idle(chat_id, on_error=on_error)
   if detached is None:
     return None
   try:
@@ -129,6 +134,8 @@ async def release_if_idle(chat_id: str) -> int | None:
     # The canonical name is already free for the next run. The hourly sweep
     # owns physical recovery of a detached directory that could not be removed.
     log.warning("detached agent scratch cleanup skipped %s: %s", detached, exc)
+    if on_error is not None:
+      on_error()
     return None
 
 
@@ -143,7 +150,7 @@ def _last_change(path: Path) -> float:
   return newest
 
 
-def _viewed_copies(root: Path) -> list[Path]:
+def _viewed_copies(root: Path, on_error: Callable[[], None] | None = None) -> list[Path]:
   """Entries of each chat's copies directory, never through a symlink.
 
   An agent can replace its scratch or copies directory with a link, and the
@@ -158,14 +165,18 @@ def _viewed_copies(root: Path) -> list[Path]:
       copies.extend(folder.iterdir())
     except OSError as exc:
       log.warning("shared-folder copy expiry skipped %s: %s", folder, exc)
+      if on_error is not None:
+        on_error()
   return copies
 
 
-def _expire_shared_folder_copies(root: Path, now: float) -> int:
+def _expire_shared_folder_copies(
+  root: Path, now: float, on_error: Callable[[], None] | None = None,
+) -> int:
   """Delete viewed copies of shared-folder files older than their limit; return bytes."""
   cutoff = now - SHARED_FOLDER_COPY_SECONDS
   reclaimed = 0
-  for copy in _viewed_copies(root):
+  for copy in _viewed_copies(root, on_error):
     try:
       stat = copy.lstat()
       if not copy.is_file() or copy.is_symlink() or stat.st_mtime > cutoff:
@@ -173,6 +184,8 @@ def _expire_shared_folder_copies(root: Path, now: float) -> int:
       copy.unlink()
     except OSError as exc:
       log.warning("shared-folder copy expiry skipped %s: %s", copy, exc)
+      if on_error is not None:
+        on_error()
       continue
     reclaimed += stat.st_size
   return reclaimed
@@ -192,12 +205,15 @@ async def sweep_idle_scratch(
   """
   root = agent_scratch_root()
   if not root.is_dir():
-    return {"removed": 0, "bytes": 0, "kept_recent": 0}
+    return {"removed": 0, "bytes": 0, "kept_recent": 0, "errors": 0}
 
   now = time.time() if now is None else now
   cutoff = now - idle_seconds
-  removed = kept_recent = 0
-  reclaimed = await asyncio.to_thread(_expire_shared_folder_copies, root, now)
+  removed = kept_recent = errors = 0
+  def note_error() -> None:
+    nonlocal errors
+    errors += 1
+  reclaimed = await asyncio.to_thread(_expire_shared_folder_copies, root, now, note_error)
 
   for entry in list(root.iterdir()):
     if not entry.is_dir() or entry.is_symlink():
@@ -209,6 +225,7 @@ async def sweep_idle_scratch(
         entry.unlink()
       except OSError as exc:
         log.warning("agent scratch sweep skipped %s: %s", entry.name, exc)
+        note_error()
         continue
       removed += 1
       reclaimed += stat.st_size
@@ -218,6 +235,7 @@ async def sweep_idle_scratch(
         reclaimed += await asyncio.to_thread(_reclaim_detached, entry)
       except OSError as exc:
         log.warning("detached agent scratch sweep skipped %s: %s", entry, exc)
+        note_error()
         continue
       removed += 1
       continue
@@ -227,8 +245,9 @@ async def sweep_idle_scratch(
         continue
     except OSError as exc:
       log.warning("agent scratch sweep skipped %s: %s", entry.name, exc)
+      note_error()
       continue
-    size = await release_if_idle(entry.name)
+    size = await release_if_idle(entry.name, on_error=note_error)
     if size is None:
       continue
     removed += 1
@@ -243,4 +262,5 @@ async def sweep_idle_scratch(
     "removed": removed,
     "bytes": reclaimed,
     "kept_recent": kept_recent,
+    "errors": errors,
   }

@@ -60,6 +60,7 @@ app_consent_router = _load("app_consent")
 app_tools_router = _load("app_tools")
 agent_gateway_router = _load("agent_gateway")
 app_agent_router = _load("agent_gateway", "app_agent_router")
+agent_relay_router = _load("agent_relay")
 auth_router = _load("auth")
 chat_router = _load("chat")
 chat_continuity_router = _load("chat_continuity")
@@ -73,6 +74,7 @@ chat_logs_router = _load("chat_logs")
 connectors_router = _load("connectors")
 connectors_public_router = _load("connectors", "public_router")
 google_connection_router = _load("google_connection")
+google_email_style_router = _load("google_email_style")
 connector_confirmations_router = _load("connector_confirmations")
 proxy_router = _load("proxy")
 public_apps_router = _load("public_apps")
@@ -129,12 +131,12 @@ project_copies_router = _load("project_copies")
 project_handle_invites_router = _load("project_handle_invites")
 project_clashes_router = _load("project_clashes")
 project_agent_router = _load("project_agent")
-live_copy_source_router = _load("live_copy_source")
+project_agent_relay_router = _load("project_agent_relay")
 project_member_access_router = _load("project_member_access")
 remote_projects_router = _load("remote_projects")
+remote_project_chats_router = _load("remote_project_chats")
 project_change_stream_router = _load("project_change_stream")
 project_guest_chats_router = _load("project_guest_chats")
-live_copies_router = _load("live_copies")
 shared_apps_router = _load("shared_apps")
 
 __all__ = [
@@ -146,6 +148,7 @@ __all__ = [
   "app_consent_router",
   "app_tools_router",
   "agent_gateway_router",
+  "agent_relay_router",
   "app_agent_router",
   "storage_router",
   "fs_router",
@@ -160,6 +163,7 @@ __all__ = [
   "connectors_router",
   "connectors_public_router",
   "google_connection_router",
+  "google_email_style_router",
   "connector_confirmations_router",
   "proxy_router",
   "public_apps_router",
@@ -213,12 +217,12 @@ __all__ = [
   "project_handle_invites_router",
   "project_clashes_router",
   "project_agent_router",
-  "live_copy_source_router",
+  "project_agent_relay_router",
   "project_member_access_router",
   "remote_projects_router",
+  "remote_project_chats_router",
   "project_change_stream_router",
   "project_guest_chats_router",
-  "live_copies_router",
   "connect_offers_router",
   "shared_apps_router",
 ]

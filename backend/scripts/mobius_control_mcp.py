@@ -64,7 +64,6 @@ READ_AGENT_MESSAGE_TOOL = "read_agent_message"
 CLAIM_AGENT_WORK_TOOL = "claim_agent_work"
 FINISH_AGENT_WORK_TOOL = "finish_agent_work"
 READ_WORK_CLAIM_TOOL = "read_work_claim"
-CHECKPOINT_CHAT_TOOL = "checkpoint_chat"
 NOTIFY_OWNER_TOOL = "notify_owner"
 OPEN_ITEM_TOOL = "open_item"
 OWNER_INPUT_TOOL = "owner_input"
@@ -96,29 +95,18 @@ PROMOTE_GOAL_DESCRIPTION = (
   "advances and completes it."
 )
 UPDATE_GOAL_DESCRIPTION = (
-  "Advance this chat's Goal in one call. tasks edits the plan as one "
-  "revision: a known id changes only the fields given (for example status "
-  "completed with a result, and the next task running), a new id adds a task. "
-  "next_action records the exact next step. complete records only the verified "
-  "original outcome. If unreachable, first ask the owner an actionable question; "
-  "a temporary owner action or approval keeps the Goal open with its open owner_input request. "
-  "defer means a deliberate manual hold: no automatic continuation until a "
-  "later owner request. Waiting for an event is not a hold: keep the Goal open "
-  "and register its exact handoff (an owner_input request, including kind "
-  "restart for this chat's activation, a peer dependency, declare_wait, or a "
-  "helper result). Finish independent authorized work first. Use defer only on "
-  "the owner's choice to pause the remaining work; resolve existing helpers, "
-  "owner requests and Waits first. It preserves "
-  "the original Goal and releases its claims without claiming success or failure. "
-  "Only a genuinely unreachable outcome uses cannot_complete with reason, "
-  "efforts/partial results, and unmet_outcome; cancel means the owner called it "
-  "off. Settle every task honestly and wait for helpers before any outcome. "
-  "Tasks and outcome commit atomically; refusal saves neither. No proof-of-prose "
-  "approval validator substitutes for the agent's judgment. With no arguments it returns the current "
-  "plan; a plan too long for one result ends by naming its next page, read with "
-  "update_goal(offset=...) alone. goal_id explicitly resumes a named retained Goal instead of the presented "
-  "one, including a held Goal only when the owner asked to continue that work. "
-  "Do not create a replacement Goal or reattach an unrelated follow-up."
+  "Advance this chat's Goal in one call (read goal-planning). tasks edits the "
+  "plan as one revision: a known id changes only the fields given, a new id "
+  "adds a task. next_action records the next step. Task edits and an outcome "
+  "commit atomically; refusal saves neither. Outcomes: complete only after "
+  "verifying the original outcome; cannot_complete only when it is genuinely "
+  "unreachable, after asking the owner; cancel when the owner called it off; "
+  "defer only when the owner chose a manual hold. Waiting for an event is not "
+  "a hold: keep the Goal open with its registered handoff (an owner_input "
+  "request, including kind restart, a declare_wait, a peer dependency or a "
+  "helper result). No outcome while helpers are active. With no arguments it "
+  "returns the plan, paged by offset. goal_id resumes a named retained Goal; "
+  "never create a replacement."
 )
 READ_GOAL_DESCRIPTION = (
   "Expand one task of your own Goal in full. Briefs summarize other tasks as "
@@ -133,26 +121,16 @@ READ_GOAL_DESCRIPTION = (
   "offset). Read-only: it never resumes, attaches or changes a Goal."
 )
 DECLARE_WAIT_DESCRIPTION = (
-  "Persist this top-level chat's one cross-turn wait: the chat resumes by "
-  "itself when an external condition is met or a timer fires, including "
-  "across server restarts. Await ordinary commands and helpers in-turn; a "
-  "delegated child returns a future condition to its parent instead. Never "
-  "poll for an approval or owner action. Use wait_for_decision for another "
-  "chat's saved card, or record an owner_input request in your own. "
-  "Something must actually be advancing the condition: "
-  "internal work needs an acknowledged durable executor first. Give exactly "
-  "one of github_checks, command or delay_secs. Prefer github_checks for a "
-  "published pull request at an exact head: it follows the checks GitHub "
-  "shows on the pull request (manual workflow dispatches on the same commit "
-  "are not included) without shell scripting. Prefer a command when readiness is observable in "
-  "other ways; use a timer when elapsed time is the condition or no safe "
-  "read-only check is available. A command is a read-only check: exit 0 "
-  "means met, silent exit 1 means not yet, anything else wakes the chat as a "
-  "failed check. It does not inherit turn-only API credentials or "
-  "environment, so use a stable read-only interface, not the live database. "
-  "Intervals have a 60-second minimum (default 300). A command wait names its "
-  "condition_owner and a deadline, normally 2–3× the expected duration; the "
-  "deadline wakes this chat to inspect the stall. Polling uses no model tokens."
+  "Persist this top-level chat's one cross-turn wait (read waiting): the chat "
+  "resumes by itself when the condition is met or a timer fires, including "
+  "across server restarts. Await commands and helpers in-turn. Never poll for "
+  "an approval or owner action: record an owner_input request, or use "
+  "wait_for_decision for another chat's card. Give exactly one of "
+  "github_checks (best for a published pull-request head), command or "
+  "delay_secs. Prefer a command when readiness is observable in other ways; "
+  "use a timer when no safe read-only check is available. A command exits 0 "
+  "when met, silent exit 1 when not yet; it does not inherit turn-only API "
+  "credentials or environment."
 )
 CANCEL_WAIT_DESCRIPTION = (
   "Withdraw one exact armed wait or owed follow-up owned by this top-level chat when the owner's "
@@ -1340,17 +1318,6 @@ def _call_list_agents(arguments: dict[str, Any]) -> dict:
   return {"helpers": [_helper_view(row) for row in _helper_rows()]}
 
 
-def _call_checkpoint_chat(arguments: dict[str, Any]) -> str:
-  if not arguments or not set(arguments).issubset({"title", "chat_summary", "digest_entry"}):
-    raise ValueError(
-      "checkpoint_chat takes one or more of title, chat_summary, digest_entry"
-    )
-  if not all(isinstance(value, str) for value in arguments.values()):
-    raise ValueError("checkpoint_chat fields must be strings")
-  _agent_api_call("POST", "/api/chat/continuity/checkpoints", arguments)
-  return "Saved."
-
-
 def _chat_id() -> str:
   chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
@@ -1639,38 +1606,6 @@ _WORK_REPORT_SCHEMA = {
 
 
 _TOOL_DEFINITIONS = {
-  CHECKPOINT_CHAT_TOOL: {
-    "name": CHECKPOINT_CHAT_TOOL,
-    "description": (
-      "Save this chat's continuity note. Every field is optional: title "
-      "sets the Chat name (a name the owner chose always wins), chat_summary replaces "
-      "the Chat summary, and digest_entry appends one entry to the Full digest. "
-      "Write the chat_summary as two short, connected paragraphs: whole-chat purpose "
-      "and important earlier outcomes, then the recent phase and open work in "
-      "that context, not just the last turn. Abstract older detail without "
-      "losing unresolved threads. Digest entries are a brief handoff in plain, "
-      "complete sentences: decisions, verified outcomes, corrections and open "
-      "work a successor needs, not an execution diary. Leave out commands, test "
-      "counts, log locations, hashes, paths and run or helper ids unless a later "
-      "step needs that exact identifier. Default to one concise changes-only "
-      "digest entry per substantive turn; save earlier before handoffs, "
-      "owner-input cards, restarts, or risky/long work that needs a recovery "
-      "checkpoint. Omit unchanged title and chat_summary; do not repeat saved facts "
-      "or raw tool output. Omitted fields stay unchanged. If a save fails, read "
-      "the note before retrying so an entry is not added twice."
-    ),
-    "inputSchema": {
-      "type": "object", "additionalProperties": False,
-      "properties": {
-        "title": {"type": "string", "maxLength": 200,
-                  "description": "Chat name. Replace only when the main topic changes; owner naming wins."},
-        "chat_summary": {"type": "string",
-                         "description": "Chat summary. Replace both short paragraphs coherently: whole-chat context, then connected recent phase."},
-        "digest_entry": {"type": "string",
-                         "description": "Full digest entry. Append what changed as a brief plain-prose handoff; omit routine steps, counts, logs and identifiers a later step does not need."},
-      },
-    },
-  },
   SPAWN_AGENT_TOOL: {
     "name": SPAWN_AGENT_TOOL,
     "description": (
@@ -1959,26 +1894,16 @@ _TOOL_DEFINITIONS = {
   REQUEST_KEY_TOOL: {
     "name": REQUEST_KEY_TOOL,
     "description": (
-      "Ask the owner to let you use a saved key, by name, on exact sites (or "
-      "to provide a key you need that is not saved yet). If you may already "
-      "use the key there, or the owner already said no, it answers at once "
-      "with no card: state answered_without_card and the vault's answer "
-      "(granted, paused or denied), and your turn continues. The same happens, "
-      "with a note and status pending, when a request for that key is already "
-      "waiting elsewhere: answer.sites is what it asks and the note says where "
-      "the owner answers it (Settings › Keys, and the card in the chat "
-      "waiting_chat_id names, if that chat still shows one); tell the owner "
-      "and ask again after they answer it. A key you may use there that the "
-      "owner locked with the vault password saves an Unlock card instead "
-      "(answer.status locked): the owner types the password on it, never "
-      "in chat. Otherwise it "
-      "saves a key card in this chat and returns a receipt, NOT an answer. "
-      "Saving the card ends this turn, the one owner card that does (ask "
+      "Ask the owner to let you use a saved key, by name, on exact sites, or "
+      "to provide a key that is not saved yet (read secure-input first). When "
+      "the vault can answer at once (granted, paused, denied, or pending "
+      "elsewhere) it returns answered_without_card and your turn continues: "
+      "tell the owner what it said. A locked key you may use gets an Unlock "
+      "card, where the owner types the password, never in chat. Otherwise it "
+      "saves a key card and ends this turn, the one owner card that does (ask "
       "everything else with owner_input): put your closing message in "
-      "`message`. "
-      "The owner answers on the card (and pastes a new key there, never into "
-      "chat); the answer resumes you as Allow or Not now. Only the owner's own "
-      "answer widens where a key goes. Delegated helpers ask their parent."
+      "`message`. The answer resumes you as Allow or Not now; a new key is "
+      "pasted on the card, never into chat."
     ),
     "inputSchema": {
       "type": "object",
@@ -2005,24 +1930,10 @@ _TOOL_DEFINITIONS = {
         "inject": {
           "type": "object",
           "description": (
-            "How the key is sent, for a new key or one nothing sends yet "
-            "(Allow then sets it; a key already in use keeps its own); "
-            "default Authorization: Bearer. One value: {type: header, name, "
-            "prefix?} or {type: query, name}. Several parts (list them in "
-            "parts): {type: basic, username, password} naming two parts, or "
-            "{type: slots, slots: [...]} with up to 8 slots, each {type: header, "
-            "name, template} where template names parts like \"Token {id}:{secret}\", "
-            "{type: query, name, part}, or {type: body, format: json|form, field, part}. "
-            "Signed by the vault: {type: aws_sigv4, access_key_id, secret_access_key, "
-            "session_token?, region, service: s3} (S3-compatible storage only: S3, R2, B2, MinIO; "
-            "region auto for R2), or {type: jwt_bearer, private_key, alg?: RS256|ES256, key_id?, "
-            "claims: {iss?, sub?, aud?, scope?}, lifetime_secs?, exchange?: {kind: google} "
-            "| {kind: github, installation_id}}: a Google service account pastes its whole "
-            "JSON file as private_key and names claims.scope; a GitHub App names claims.iss. "
-            "A user's sign-in the vault renews: {type: oauth2_refresh, client_id, client_secret, "
-            "refresh_token, token_endpoint, revoke_endpoint?, client_auth?: post|basic} naming parts, "
-            "with only client_id (secret: false) and client_secret in parts: signing in fills "
-            "refresh_token, through POST /api/keys/<key>/oauth2/exchange."
+            "How a new key, or one nothing sends yet, is sent; default "
+            "Authorization: Bearer, or {type: header, name, prefix?} / "
+            "{type: query, name}. Multi-part, signed (aws_sigv4, jwt_bearer) "
+            "and sign-in (oauth2_refresh) shapes are in secure-input."
           ),
           "properties": {
             "type": {"type": "string", "enum": [
@@ -2078,9 +1989,7 @@ _TOOL_DEFINITIONS = {
           "type": "array", "minItems": 1, "maxItems": 8,
           "description": (
             "For a new key with several parts: each part the owner pastes on "
-            "the card, never its value. secret defaults to true; mark an id, "
-            "username or region secret: false so it is shown and not redacted. "
-            "At least one part is secret, and inject sends only listed parts."
+            "the card, never its value. Mark an id or username secret: false."
           ),
           "items": {
             "type": "object",
@@ -2300,7 +2209,7 @@ _TOOL_DEFINITIONS = {
         "next_action": {"type": "string", "description": "Next step for unfinished work. Do not combine with complete."},
         "complete": {
           "type": "boolean", "enum": [True],
-          "description": "Set true after verifying the whole outcome. No separate success summary. Keep useful verification evidence in task results or the chat checkpoint; communicate the outcome and any consequential caveats in your normal final reply. Do not combine with next_action; final task edits may share this call.",
+          "description": "Set true after verifying the whole outcome. No separate success summary. Keep useful verification evidence in task results or the chat note; communicate the outcome and any consequential caveats in your normal final reply. Do not combine with next_action; final task edits may share this call.",
         },
         "cannot_complete": {
           "type": "object", "additionalProperties": False,
@@ -2628,7 +2537,6 @@ _TOOL_HANDLERS = {
   CLAIM_AGENT_WORK_TOOL: _call_claim_agent_work,
   FINISH_AGENT_WORK_TOOL: _call_finish_agent_work,
   READ_WORK_CLAIM_TOOL: _call_read_work_claim,
-  CHECKPOINT_CHAT_TOOL: _call_checkpoint_chat,
   NOTIFY_OWNER_TOOL: _call_notify_owner,
   OPEN_PAGE_TOOL: _call_open_page,
   APP_SCREENSHOT_TOOL: _call_app_screenshot,
