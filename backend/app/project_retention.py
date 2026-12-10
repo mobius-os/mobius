@@ -220,10 +220,10 @@ def purge_expired_project_tombstones(db: Session) -> list[str]:
       db.query(models.ProjectSourceCopy).filter(
         models.ProjectSourceCopy.project_id.in_(project_ids),
       ).delete(synchronize_session=False)
-      # Same-line clashes belong to the project they describe.
-      db.query(models.ProjectEditClash).filter(
-        models.ProjectEditClash.project_id.in_(project_ids),
-      ).delete(synchronize_session=False)
+      # Same-line clashes and co-editing sessions belong to the project
+      # they describe.
+      for owned in (models.ProjectEditClash, models.TextSessionCheckpoint, models.TextSessionUpdate):
+        db.query(owned).filter(owned.project_id.in_(project_ids)).delete(synchronize_session=False)
       db.query(models.Project).filter(
         models.Project.id.in_(project_ids),
         models.Project.deleted_at.isnot(None),

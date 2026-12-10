@@ -569,3 +569,24 @@ test('a remote project’s chat opens in its own tab, with its author’s Share 
   assert.doesNotMatch(theirs, />Delete</)
   assert.match(render('gone'), /This chat is no longer shared with you\./)
 })
+
+// Build & update app commits what it publishes, so uncommitted source is saved
+// work the running app lacks. The offer must not depend on this view having
+// watched the typing: a reload, a closed pane or a background draft save
+// would otherwise strand it unpublished with no way to publish it.
+test('an app\'s View source offers Build & update app whenever saved source is not yet published', async () => {
+  const { default: AppSourceWorkspace } = await vite.ssrLoadModule('/src/components/Projects/AppSourceWorkspace.jsx')
+  const { appSourceQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
+  const app = { id: 124, name: 'Timer', source_dir: '/data/apps/timer' }
+  const view = status => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(appSourceQueries.keys.gitStatus(app.id), status)
+    return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+      React.createElement(AppSourceWorkspace, { app })))
+  }
+  const unpublished = view({ available: true, counts: { modified: 1 }, changes: [{ path: 'index.jsx', status: 'modified' }] })
+  assert.match(unpublished, />Build &amp; update app<\/button>/)
+  assert.match(unpublished, /Saved changes require Build &amp; update app/)
+  const published = view({ available: true, counts: {}, changes: [] })
+  assert.doesNotMatch(published, />Build &amp; update app<\/button>|class="project-source-notice"/)
+})

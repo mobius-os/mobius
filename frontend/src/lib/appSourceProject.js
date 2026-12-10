@@ -11,6 +11,17 @@ export function parseAppSourceProjectId(projectId) {
   return appId ? appId : null
 }
 
+// The editor's change hook (ProjectFinder `onSourceChanged`) for an app's
+// source that publishes on change. Typing saves itself on every pause, so it
+// never publishes by itself: half-written code would go live as its own
+// revision. It waits for Build & update app, which AppSourceWorkspace offers
+// while the source has saved changes the running app lacks; a finished
+// action (an upload, a move, a new file) still publishes, and with it any
+// typing saved before.
+export function publishAppSourceChanges(publish) {
+  return async (_path, { typing = false } = {}) => { if (!typing) await publish() }
+}
+
 // Only explicitly linked Projects can apply changes to an installed app.
 export function linkedProjectAppId(project) {
   const imported = project?.template?.imported_from

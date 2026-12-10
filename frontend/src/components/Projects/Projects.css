@@ -990,13 +990,15 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   padding: 4px clamp(9px, 2vw, 13px);
   border-bottom: 1px solid var(--border-light);
 }
-.project-finder__pane-title { flex: 1; min-width: 0; display: grid; gap: 1px; }
+/* The file name keeps at least 96px; the actions give way instead, though
+   only what can shrink does (co-editors' names), so Done stays in view. */
+.project-finder__pane-title { flex: 1 0 96px; min-width: 0; display: grid; gap: 1px; }
 .project-finder__pane-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .project-finder__pane-head small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 10px; }
 .project-finder__diff-total { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .project-finder__diff-total b { color: var(--green); font: inherit; }
 .project-finder__diff-total i { color: var(--danger); font: inherit; font-style: normal; }
-.project-finder__pane-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 7px; }
+.project-finder__pane-actions { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 7px; }
 .project-finder__pane-actions button {
   display: inline-flex;
   align-items: center;
