@@ -8,8 +8,8 @@ import './CodeEditor.css'
    stays the source of truth owned by the caller, as with a textarea, and is
    always in the file's own line-break style.
 
-   With `live` ({ url, token, path, opened, onUp, onPending, onDetach,
-   onEnd }) the editor joins the file's co-editing session
+   With `live` ({ url, token, path, opened, onUp, onPending, onPeers,
+   onDetach, onEnd }) the editor joins the file's co-editing session
    (lib/liveDocument.js): everyone's typing meets in one text, and the
    session, not `value`, owns the text until `onEnd`. */
 export default function CodeEditor({ value, onChange, onSave, ext, label, spellCheck = false, className = '', live = null }) {
@@ -42,7 +42,7 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
         spellCheck: start.spellCheck,
         onChange: next => callbacks.current.onChange?.(next),
         onSave: () => callbacks.current.onSave?.(),
-        onUpdate: () => liveRef.current?.changed(),
+        onUpdate: update => liveRef.current?.changed(update),
       })
       if (liveModule && start.live) {
         const options = start.live
@@ -58,6 +58,10 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
           host: editorRef.current.liveHost,
           onUp: text => { liveUpRef.current = true; callbacks.current.live?.onUp?.(fileText(text)) },
           onPending: pending => callbacks.current.live?.onPending?.(pending),
+          onPeers: peers => {
+            editorRef.current?.liveHost.showPeers(peers)
+            callbacks.current.live?.onPeers?.(peers)
+          },
           onEnd: handoff => {
             liveUpRef.current = false
             liveRef.current = null

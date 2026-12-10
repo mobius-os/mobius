@@ -38,11 +38,17 @@ changes stored after it, then checkpointed again. Stored changes are kept
 (``UPDATE_LOG_KEEP``) so an editor that was disconnected can catch up; one
 that fell further behind gets the whole text again and re-applies its own
 unconfirmed typing (``reset``).
+
+Presence: each open editor is listed to the others by name with its cursor
+and selection (``peers``). A cursor arrives at the version its editor had
+and is kept at the session's current version, carried through every change
+after it, so others see it where it belongs while everyone types.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import time
@@ -222,9 +228,18 @@ class SessionClosed(Exception):
   """The session was unloaded or failed: reconnect to its successor."""
 
 
+_listener_ids = itertools.count(1)
+
+
 @dataclass(eq=False)
 class Listener:
-  """One open editor: what it has yet to be sent, within a budget."""
+  """One open editor: who it is, its cursor (``anchor``, ``head`` at the
+  session's version, or None), and what it has yet to be sent, within a
+  budget."""
+  actor: str = ""
+  name: str = ""
+  id: int = field(default_factory=lambda: next(_listener_ids))
+  selection: tuple[int, int] | None = None
   queue: asyncio.Queue = field(default_factory=asyncio.Queue)
   queued_bytes: int = 0
   ended: asyncio.Event = field(default_factory=asyncio.Event)
@@ -328,7 +343,7 @@ def _drop_key_lock(key: tuple[str, str]) -> None:
     _opening.pop(key, None)
 
 
-async def join(project_id: str, root: Path, path: str) -> tuple[Session, Listener]:
+async def join(project_id: str, root: Path, path: str, actor: str = "", name: str = "") -> tuple[Session, Listener]:
   """The file's session (opened if needed) and a new listener on it. The two
   happen without yielding in between, so a session never unloads under an
   editor that just joined it."""
@@ -349,7 +364,7 @@ async def join(project_id: str, root: Path, path: str) -> tuple[Session, Listene
     if failure is not None:
       _drop_key_lock(key)
       raise failure
-  listener = Listener()
+  listener = Listener(actor=actor, name=name)
   session.listeners.add(listener)
   session.idle_since = None
   return session, listener
@@ -359,6 +374,65 @@ def leave(session: Session, listener: Listener) -> None:
   session.listeners.discard(listener)
   if not session.listeners:
     session.idle_since = time.monotonic()
+  else:
+    announce(session)
+
+
+# -- presence -------------------------------------------------------------------------
+
+def announce(session: Session) -> None:
+  """Tell every open editor who is here and where their cursors are, at the
+  session's current version (editors skip their own entry by ``id``)."""
+  _broadcast(session, {"type": "peers", "version": session.version, "peers": [
+    {"id": listener.id, "actor": listener.actor, "name": listener.name,
+     **({"anchor": listener.selection[0], "head": listener.selection[1]} if listener.selection else {})}
+    for listener in sorted(session.listeners, key=lambda listener: listener.id)
+  ]})
+
+
+def map_position(position: int, changes: list) -> int:
+  """Where a position (UTF-16 units) is after one change set (JSON), as
+  CodeMirror's ``mapPos`` puts it: text inserted at it goes after it; inside
+  replaced or deleted text it moves to the start of the replacement, and only
+  from the very end of that text to after the replacement."""
+  old = new = 0
+  for part in changes:
+    if isinstance(part, int):
+      if position <= old + part:
+        return new + position - old
+      old, new = old + part, new + part
+      continue
+    removed = part[0]
+    inserted = len(_units("\n".join(part[1:]))) // 2 if len(part) > 1 else 0
+    if position < old + removed or (position == old and not removed):
+      return new
+    if position == old + removed:
+      return new + inserted
+    old, new = old + removed, new + inserted
+  return new + position - old
+
+
+def _carry_cursors(session: Session, changes: list) -> None:
+  for listener in session.listeners:
+    if listener.selection is not None:
+      listener.selection = tuple(map_position(position, changes) for position in listener.selection)
+
+
+async def set_cursor(session: Session, listener: Listener, version: int, anchor: int, head: int) -> None:
+  """An editor's cursor at ``version``: carried to the current version and
+  shown to everyone. One from a version no longer at hand is dropped (the
+  editor sends its next one soon)."""
+  async with session.lock:
+    if session.closed or version > session.version:
+      return
+    after = [changes for entry_version, _client, changes in session.recent if entry_version > version]
+    if len(after) != session.version - version:
+      return
+    for changes in after:
+      anchor, head = map_position(anchor, changes), map_position(head, changes)
+    limit = len(_units(session.text)) // 2
+    listener.selection = (min(anchor, limit), min(head, limit))
+    announce(session)
 
 
 def _broadcast(session: Session, message: dict) -> None:
@@ -451,6 +525,7 @@ async def _accept(session: Session, text: str, updates: list, actor_key: str, di
   session.text = text
   for offset, update in enumerate(updates):
     session.recent.append((start + offset + 1, update["clientID"], update["changes"]))
+    _carry_cursors(session, update["changes"])
   session.recent = session.recent[-UPDATE_LOG_KEEP:]
   session.version = start + len(updates)
   session.authors.setdefault(actor_key, [display_name, 0])[1] += len(updates)
@@ -588,6 +663,7 @@ async def _adopt(session: Session, text: str) -> None:
   """Take an outside text in as the server's own change to every editor (the
   caller holds the session lock, in a settled section)."""
   changes = await asyncio.to_thread(_take_in, session, text)
+  _carry_cursors(session, changes)
   _broadcast(session, {"type": "updates", "version": session.version,
                        "updates": [{"clientID": "server", "changes": changes}]})
 

@@ -19,7 +19,13 @@
   "version", "updates": [...]}``;
 - client: ``{"type": "pull", "version"}``; server: ``updates`` after it, or
   ``{"type": "reset", "version", "text", "line_break"}`` when it is too far
-  behind.
+  behind;
+- client: ``{"type": "cursor", "version", "anchor", "head"}`` (its selection
+  at the version it has); server, to every open editor whenever someone
+  arrives, leaves or moves: ``{"type": "peers", "version", "peers": [{"id",
+  "actor", "name", "anchor"?, "head"?}]}``, positions at ``version``. The
+  ``doc`` frame carries the editor's own ``id`` (``you``) and person
+  (``actor``), so an editor leaves out the same person's other tabs.
 
 Access ends a connection at once (close ``CLOSE_ACCESS_ENDED``, after an
 ``ended`` frame): routes that change access call ``recheck_access``, every
@@ -207,7 +213,7 @@ async def document_stream(websocket: WebSocket, project_id: str) -> None:
       await websocket.close(code=CLOSE_TOO_MANY)
       return
     try:
-      session, listener = await text_sessions.join(project_id, opening.root, opening.path)
+      session, listener = await text_sessions.join(project_id, opening.root, opening.path, opening.actor, opening.by)
     except BaseException:
       _release(project_id, opening)
       raise
@@ -227,7 +233,9 @@ async def document_stream(websocket: WebSocket, project_id: str) -> None:
     async with session.lock:
       await websocket.send_text(json.dumps({
         "type": "doc", "version": session.version, "text": session.text, "line_break": session.line_break,
+        "you": listener.id, "actor": listener.actor,
       }))
+      text_sessions.announce(session)
     tasks = [
       asyncio.ensure_future(_receive(websocket, session, connection, listener, opening)),
       asyncio.ensure_future(_forward(websocket, listener)),
@@ -332,3 +340,7 @@ async def _receive(
       version = message.get("version")
       if type(version) is int:
         await websocket.send_text(json.dumps(await text_sessions.pull(session, version)))
+    elif kind == "cursor":
+      fields = [message.get(name) for name in ("version", "anchor", "head")]
+      if all(type(value) is int and value >= 0 for value in fields):
+        await text_sessions.set_cursor(session, listener, *fields)
