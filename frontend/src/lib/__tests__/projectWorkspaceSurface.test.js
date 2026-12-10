@@ -11,8 +11,29 @@ const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const { default: ProjectWorkspace } = await vite.ssrLoadModule(
   '/src/components/Projects/ProjectWorkspace.jsx',
 )
+const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
+const { default: ProjectThemeResource } = await vite.ssrLoadModule('/src/components/Projects/ProjectThemeResource.jsx')
 
 after(() => vite.close())
+
+// A file the shell asks to open (search, a link) opens as the project's tab.
+const OPEN_FILE = { projectId: 'project-1', path: 'notes.md', key: 1 }
+// The shell asking the project to show its Results page.
+const RESULTS = { requestedTab: { tab: 'results', key: 1 } }
+
+function sidebarOf(markup) {
+  return markup.slice(markup.indexOf('class="project-nav"'), markup.indexOf('</nav>'))
+}
+
+// The project's files on their own: the tree and its explorer, which a project
+// draws into its sidebar (a portal that server rendering does not reach).
+function renderFinder(props = {}, status, rootEntries) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  if (status) client.setQueryData(['projects', 'git', 'project-1', 'status'], status)
+  if (rootEntries) client.setQueryData(['projects', 'files', 'project-1', ''], { entries: rootEntries })
+  return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(ProjectFinder, { projectId: 'project-1', projectName: 'Research notes', ...props })))
+}
 
 function renderWorkspace(props = {}, status, projectFields = {}) {
   const client = new QueryClient({
@@ -43,34 +64,69 @@ function renderWorkspace(props = {}, status, projectFields = {}) {
   )
 }
 
-test('Results, Chats, and Files form one ordered project workspace without tabs', () => {
-  const markup = renderWorkspace()
+test('the project sidebar lists New chat, Files, Results, the project actions, then Chats, beside the Results page', () => {
+  const markup = renderWorkspace({ onBack() {} })
   assert.doesNotMatch(markup, /role="tablist"|role="tab"|role="tabpanel"/)
-  assert.match(markup, /aria-label="Project overview"/)
-  const artifacts = markup.indexOf('>Results</h2>')
-  const chats = markup.indexOf('>Chats</h2>')
-  const files = markup.indexOf('aria-label="Folder location"')
-  assert.ok(artifacts >= 0 && artifacts < chats)
-  assert.ok(chats < files)
+  const sidebar = sidebarOf(markup)
+  assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"/)
+  const order = ['>New chat<', '>Files<', '>Results<', '>Share<', '>Activity<', '>Chats<'].map(label => sidebar.indexOf(label))
+  assert.ok(order.every(index => index >= 0), String(order))
+  assert.deepEqual([...order].sort((a, b) => a - b), order)
+  // New chat is an action, never a place: like the Möbius sidebar's, it is never highlighted.
+  assert.match(sidebar, /class="drawer__item project-nav__row"><span class="drawer__item-icon" aria-hidden="true">.*?<\/span><span class="drawer__item-text">New chat</)
+  // Until its first chat opens, the page shows a new Möbius chat's empty state.
+  const page = markup.slice(markup.indexOf('</nav>'))
+  assert.match(page, /What’s on your mind\?/)
+  assert.doesNotMatch(page, /role="tablist"|project-finder/)
+  assert.doesNotMatch(renderWorkspace(), /aria-label="All projects"/)
 })
 
-test('the file explorer owns filtering and creation while the workspace has no redundant action header', () => {
-  const markup = renderWorkspace()
-  assert.match(markup, /class="project-finder__explorer"/)
-  assert.match(markup, /aria-label="Research notes workspace"/)
-  assert.match(markup, /role="toolbar" aria-label="File actions"/)
-  for (const label of ['New file', 'New folder', 'Upload']) {
-    assert.match(markup, new RegExp(`aria-label="${label}"`))
-  }
-  assert.match(markup, /placeholder="Filter files"/)
-  assert.match(markup, /aria-label="New chat"/)
-  assert.doesNotMatch(markup, /project-workspace__header/)
+test('the project shows its chats, results, Files and Results as its own tabs', () => {
+  const markup = renderWorkspace({
+    requestedTab: { tab: 'chat:plan', key: 1 },
+    pinnedChatIds: new Set(),
+    chatActions: { onPin() {}, onSetArchived() {}, onRename() {}, onDelete() {} },
+    renderChat: (chatId, { active }) => React.createElement('div', { className: 'chat-probe' }, `${chatId}:${active}`),
+  }, undefined, { chats: [{ id: 'plan', title: 'Plan', has_messages: true }] })
+  const strip = markup.slice(markup.indexOf('<div class="shell__tabstrip project-tabs__strip"'), markup.indexOf('project-tabs__body'))
+  assert.match(strip, /class="shell__tabstrip project-tabs__strip" role="tablist" aria-label="Project tabs"/)
+  assert.match(strip, /class="shell__tab shell__tab--active" data-kind="chat"[^]*?>Plan</)
+  assert.match(markup, /class="chat-probe">plan:true</)
+  // The chat in front is the sidebar's current chat.
+  assert.match(sidebarOf(markup), /drawer__item project-chat-row drawer__item--active" aria-current="page"/)
+  const results = renderWorkspace(RESULTS)
+  assert.match(results, /data-kind="page"[^]*?>Results</)
+  assert.match(results.slice(results.indexOf('project-tabs__body')), />Results<\/h2>/)
+  assert.match(sidebarOf(results), /aria-current="page"[^>]*><span class="drawer__item-icon"[^]*?>Results</)
+})
+
+test('Files steps the sidebar into the project\'s files, and an open file is one of its tabs', () => {
+  const markup = renderWorkspace({ entryFile: OPEN_FILE })
+  // One level in: Back to the project and the Files title, where the tree draws.
+  const inside = markup.slice(markup.indexOf('project-nav__level--in'))
+  assert.match(inside, /class="project-nav__back"[^]*?<span>Research notes<\/span>/)
+  assert.match(inside, /<h2>Files<\/h2>[^]*?class="project-nav__files"/)
+  const strip = markup.slice(markup.indexOf('<div class="shell__tabstrip project-tabs__strip"'), markup.indexOf('project-tabs__body'))
+  assert.match(strip, /class="shell__tab shell__tab--active" data-kind="file"[^]*?>notes.md</)
+  // The open file is the Finder's pane; its tree is not on the page.
+  assert.match(markup, /class="project-finder project-finder--in-project"/)
+  assert.doesNotMatch(markup, /class="project-finder__explorer"/)
+  assert.doesNotMatch(markup, /project-workspace__header|project-workspace__bar/)
   assert.doesNotMatch(markup, /Actions for Research notes/)
   assert.doesNotMatch(markup, /project-build-button/)
 })
 
+test('the file explorer owns filtering and creation in one row above the tree', () => {
+  const markup = renderFinder()
+  assert.match(markup, /class="project-finder__explorer"/)
+  assert.match(markup, /aria-label="Research notes workspace"/)
+  const bar = markup.slice(markup.indexOf('project-finder__bar'), markup.indexOf('project-finder__list'))
+  assert.match(bar, /placeholder="Filter files"/)
+  assert.match(bar, /aria-label="Add to Files"[^>]*aria-haspopup="menu"/)
+})
 
-test('project chat rows stay plain rows whose actions open only on request', () => {
+
+test('project chat rows are the Möbius sidebar rows whose actions open only on request', () => {
   const markup = renderWorkspace({
     project: {
       id: 'project-chats',
@@ -80,17 +136,41 @@ test('project chat rows stay plain rows whose actions open only on request', () 
         { id: 'blank', title: '', has_messages: false },
         { id: 'filed', title: 'Old', has_messages: true, archived_at: '2026-10-01T00:00:00Z' },
         { id: 'live', title: '', has_messages: false },
+        { id: 'asks', title: 'Needs a choice', has_messages: true },
       ],
     },
     liveChatById: new Map([['live', { id: 'live', title: 'Draft outline', has_messages: true, running: true }]]),
     pinnedChatIds: new Set(),
+    ownerInputChatIds: new Set(['asks']),
     chatActions: { onPin() {}, onSetArchived() {}, onRename() {}, onDelete() {} },
   })
-  assert.equal((markup.match(/class="project-chats__row"/g) || []).length, 4)
-  assert.match(markup, /<strong>New chat<\/strong><small>Empty<\/small>/)
-  assert.match(markup, /<strong>Old<\/strong><small>Archived<\/small>/)
-  assert.match(markup, /<strong>Draft outline<\/strong><small class="project-chats__status--working">Working…<\/small>/)
+  const chats = markup.slice(markup.indexOf('class="project-nav__chats"'))
+  // The untouched blank stays out, as in the Möbius sidebar.
+  assert.equal((chats.match(/class="drawer__item project-chat-row"/g) || []).length, 4)
+  assert.doesNotMatch(chats, /drawer__item-text">New chat</)
+  assert.match(chats, /drawer__item-text">Old<\/span><small class="project-chat-row__status">Archived<\/small>/)
+  assert.match(chats, /drawer__item-text">Draft outline<\/span><span class="drawer__status-slot"><span class="drawer__streaming-dot"/)
+  assert.match(chats, /drawer__item-text">Needs a choice<\/span><span class="drawer__status-slot"><span class="drawer__attention-diamond[^"]*" role="img" aria-label="Your input is needed"/)
   assert.doesNotMatch(markup, /role="menu"/)
+})
+
+test('the sidebar lists a project\'s results with their state and folds past three into See all', () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.artifacts('project-1'), [
+    { id: 'site', name: 'Website', builder: 'website', status: 'building' },
+    { id: 'paper', name: 'Paper', builder: 'latex', status: 'error' },
+    { id: 'draft', name: 'Draft', builder: 'latex', status: 'idle' },
+    { id: 'notes', name: 'Notes', builder: 'latex', status: 'idle' },
+  ])
+  const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(ProjectWorkspace, { project: { id: 'project-1', name: 'Research notes', chats: [] }, onCreateChat() {} })))
+  const results = sidebarOf(markup).slice(sidebarOf(markup).indexOf('aria-label="Results"'))
+  assert.match(results, />Results <span class="project-nav__artifacts-count">4<\/span>/)
+  assert.match(results, />See all</)
+  assert.match(results, /aria-label="Website, Building"/)
+  assert.match(results, /aria-label="Paper, Build failed"/)
+  assert.match(results, /aria-label="Draft, Not built"/)
+  assert.doesNotMatch(results, /Notes/)
 })
 
 test('the first build shows progress instead of requesting a nonexistent Creation', () => {
@@ -118,14 +198,15 @@ test('a failed rebuild keeps the previous Creation and explains what is shown', 
 
 
 test('linked app Projects open and explicitly build the real app without a duplicate Creation', () => {
-  const markup = renderWorkspace({ linkedApp: { id: 123, name: 'Clock', source_dir: '/data/apps/clock' } })
+  const markup = renderWorkspace({ linkedApp: { id: 123, name: 'Clock', source_dir: '/data/apps/clock' }, ...RESULTS })
+  // The app leads the sidebar's results and opens the running app.
+  assert.match(sidebarOf(markup), /aria-label="Clock, App"/)
   assert.match(markup, />Build &amp; update app<\/button>/)
   assert.match(markup, /Save your files first/)
   assert.match(markup, />Open app<\/span>/)
   assert.match(markup, />Results<\/h2>/)
   assert.match(markup, /Open running Clock/)
   assert.doesNotMatch(markup, /draft preview/)
-  assert.match(markup, /Möbius theme reference/)
   assert.doesNotMatch(markup, /Editing the app’s linked source|class="project-source-notice"/)
   assert.doesNotMatch(renderWorkspace(), />Build &amp; update app<\/button>/)
 })
@@ -144,11 +225,10 @@ test('managed View source advertises draft-only saves and an explicit Apply acti
 test('ordinary preserved copies use the normal Project workspace', () => {
   const markup = renderWorkspace({ project: {
     id: 'preserved-copy', name: 'Preserved copy', chats: [], template: {},
-  } })
+  }, ...RESULTS })
   assert.match(markup, /aria-label="Preserved copy project"/)
-  assert.match(markup, /aria-label="Project overview"/)
   assert.match(markup, />Results<\/h2>/)
-  assert.match(markup, />(Collaborate|Share)<\/span>/)
+  assert.match(sidebarOf(markup), /drawer__item-text">Share<\/span>/)
   assert.doesNotMatch(markup, /app-source-workspace|>Build &amp; update app<\/button>/)
 })
 
@@ -156,9 +236,9 @@ test('unavailable linked apps keep source accessible without falling back to dup
   const markup = renderWorkspace({ project: {
     id: 'missing-app', name: 'Clock', chats: [],
     template: { imported_from: { kind: 'app', id: '12', management: 'linked' } },
-  } })
+  }, entryFile: OPEN_FILE })
   assert.match(markup, /linked app is unavailable/)
-  assert.match(markup, /aria-label="File actions"/)
+  assert.match(markup, /data-kind="file"[^]*?>notes.md</)
   assert.doesNotMatch(markup, />Build &amp; update app<\/button>/)
 })
 
@@ -176,25 +256,55 @@ test('old duplicate preview links lead to the installed app rather than an inert
 })
 
 
+test('the file tree is a list of buttons whose folder button says whether it is open', () => {
+  const markup = renderFinder({}, null, [
+    { name: 'drafts', path: 'drafts', type: 'directory' },
+    { name: 'notes.md', path: 'notes.md', type: 'file', size: 12 },
+  ])
+  assert.match(markup, /class="project-tree" role="group" aria-label="Project files"/)
+  // No ARIA tree it would not behave like: no arrow keys, no nested groups.
+  assert.doesNotMatch(markup, /role="tree"|role="treeitem"|aria-selected/)
+  assert.match(markup, /<button type="button" class="project-tree__main"[^>]*title="drafts"[^>]*aria-expanded="false"/)
+  assert.doesNotMatch(markup, /title="notes.md"[^>]*aria-expanded/)
+})
+
+test('an Edit source request is handled once, and the theme view gives way to a tab', async () => {
+  const { readFileSync } = await import('node:fs')
+  const finder = readFileSync(new URL('../../components/Projects/ProjectFinder.jsx', import.meta.url), 'utf8')
+  const workspace = readFileSync(new URL('../../components/Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
+  // A remounted Finder must not replay a request: reopening a file tab the
+  // person closed is the failure this guards.
+  const request = finder.slice(finder.indexOf('const requestedPath ='), finder.indexOf('}, [requestedFile, source.id])'))
+  assert.match(request, /if \(!requestedPath\) return[^]*?onRequestedFileHandled\?\.\(\)[^]*?openFileAt\(requestedPath\)/)
+  assert.match(workspace, /onRequestedFileHandled=\{\(\) => setRequestedFile\(null\)\}/)
+  // A file stops counting as loaded once another tab is in front, so Edit
+  // source on it again loads it into the editor; a restored draft, already
+  // edited, leaves no pending edit for a later plain load.
+  const load = finder.slice(finder.indexOf('if (!selected) {\n      setFileKind'), finder.indexOf('const controller = new AbortController()'))
+  assert.match(load, /if \(!selected\) \{[^]*?loadedFileRef\.current = null[^]*?return undefined/)
+  assert.match(load, /if \(draft\) \{[^]*?pendingEditRef\.current = null[^]*?return undefined/)
+  // The theme reference covers the tab body, so showing any tab closes it, and
+  // on a phone it opens from the drawer with the drawer closed.
+  const openTab = workspace.slice(workspace.indexOf('function openTab('), workspace.indexOf('function closeTab('))
+  assert.match(openTab, /if \(themeOpen\) themeHistory\.close\(\)/)
+  assert.match(openTab, /useEffect\(\(\) => \{\n\s*if \(themeOpen\) themeHistory\.close\(\)[^]*?\}, \[activeTab\]\)/)
+  assert.match(workspace, /onActivate=\{\(\) => openTab\(id\)\}/)
+  assert.match(workspace, /ProjectThemeResource onOpen=\{\(\) => \{ setDrawerOpen\(false\);/)
+})
+
 test('theme belongs beside Files, and collaboration and activity remain distinct actions', () => {
-  const markup = renderWorkspace()
-  assert.ok(markup.indexOf('Möbius theme reference') > markup.indexOf('aria-label="Folder location"'))
-  assert.match(markup, /aria-label="(?:Collaborate|Share project)"/)
-  assert.match(markup, /aria-label="Project activity"/)
+  const files = renderFinder({ resources: React.createElement(ProjectThemeResource, { onOpen() {} }) })
+  assert.ok(files.indexOf('Möbius theme reference') > files.indexOf('class="project-finder__list"'))
+  const markup = renderWorkspace({ entryFile: OPEN_FILE })
+  const sidebar = sidebarOf(markup)
+  assert.match(sidebar, /drawer__item-text">Share<\/span>/)
+  assert.match(sidebar, /drawer__item-text">Activity<\/span>/)
   assert.doesNotMatch(markup, /No uncommitted changes|Checking local changes/)
 })
 
 
-test('a live copy shows its sync with the sharer instead of Share', () => {
-  const markup = renderWorkspace({}, undefined, { template: { live_copy: { from_handle: 'ana' } } })
-  assert.match(markup, /Syncing with @ana/)
-  assert.doesNotMatch(markup, /aria-label="Share project"/)
-  assert.match(markup, /aria-label="Project activity"/)
-})
-
-
 test('source control uses aggregate and per-file line counts, not prose status', () => {
-  const markup = renderWorkspace({}, {
+  const markup = renderFinder({}, {
     available: true, branch: 'main', repository_scope: 'project',
     line_stats: { available: true, additions: 12, deletions: 3 },
     changes: [{ path: 'index.jsx', status: 'modified', additions: 12, deletions: 3 }],
@@ -206,21 +316,21 @@ test('source control uses aggregate and per-file line counts, not prose status',
 })
 
 test('a clean working tree shows zero line changes', () => {
-  const markup = renderWorkspace({}, { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} })
+  const markup = renderFinder({}, { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} })
   assert.match(markup, /0 additions and 0 deletions/)
   assert.doesNotMatch(markup, /Commit changes/)
 })
 
 
 test('app actions live with their icon and output, GitHub and branch live with Changes', () => {
-  const markup = renderWorkspace({ linkedApp: { id: 123, name: 'Clock', source_dir: '/data/apps/clock' } }, {
-    available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {},
-  })
-  const header = markup.slice(markup.indexOf('project-workspace__bar'), markup.indexOf('project-workspace__view'))
-  assert.doesNotMatch(header, /Build &amp; update|Open app|Publish|GitHub|main/)
-  assert.match(header, /Collaborate|Share/)
-  assert.match(header, /Activity/)
-  assert.match(markup, /project-artifacts__app-icon/)
+  const linkedApp = { id: 123, name: 'Clock', source_dir: '/data/apps/clock' }
+  const status = { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} }
+  const sidebar = sidebarOf(renderWorkspace({ linkedApp }, status))
+  assert.doesNotMatch(sidebar, /Build &amp; update|Open app|Publish|GitHub|main/)
+  assert.match(sidebar, /Share/)
+  assert.match(sidebar, /Activity/)
+  assert.match(renderWorkspace({ linkedApp, ...RESULTS }, status), /project-artifacts__app-icon/)
+  const markup = renderFinder({ onOpenGit() {} }, status)
   const changes = markup.slice(markup.indexOf('project-finder__changes'), markup.indexOf('project-finder__search'))
   assert.match(changes, /main/)
   assert.match(changes, /GitHub/)
@@ -248,7 +358,7 @@ test('main-pane diff failures and binary changes have honest states', async () =
 })
 
 test('a shared repository of new files explains the summary while retaining expanded counts and versioning', () => {
-  const markup = renderWorkspace({}, {
+  const markup = renderFinder({}, {
     available: true, repository_scope: 'shared', branch: 'main', truncated: false,
     line_stats: { available: true, additions: 121, deletions: 0 },
     changes: [{ path: 'index.html', status: 'untracked', additions: 121, deletions: 0 }],
@@ -270,7 +380,7 @@ test('tracked changes and project-owned repositories retain their ordinary line 
     { repository_scope: 'project', counts: { untracked: 1 } },
     { repository_scope: 'shared', counts: { untracked: 1 }, truncated: true },
   ]) {
-    const markup = renderWorkspace({}, {
+    const markup = renderFinder({}, {
       available: true, changes: [], line_stats: { available: true, additions: 121, deletions: 2 }, ...status,
     })
     const summary = markup.slice(markup.indexOf('project-finder__changes'), markup.indexOf('</summary>', markup.indexOf('project-finder__changes')))
@@ -278,4 +388,184 @@ test('tracked changes and project-owned repositories retain their ordinary line 
     assert.match(summary, /121 additions and 2 deletions/)
     assert.doesNotMatch(summary, /New files/)
   }
+})
+
+
+test('Files names its changed files, which open Changes one level further in', () => {
+  const status = {
+    available: true, branch: 'main', repository_scope: 'project',
+    changes: [{ path: 'a.md', status: 'modified', additions: 1, deletions: 0 }, { path: 'b.md', status: 'untracked', additions: 2, deletions: 0 }],
+    counts: { modified: 1, untracked: 1 },
+  }
+  const markup = renderWorkspace({ entryFile: OPEN_FILE }, status)
+  assert.match(sidebarOf(markup), /drawer__item-text">Files<\/span><span class="drawer__item-count">2 changed</)
+  const inside = markup.slice(markup.indexOf('project-nav__level--in'))
+  assert.match(inside, /<h2>Files<\/h2><button type="button" class="project-changes-count" aria-label="2 changed, show changes">/)
+})
+
+test('the Changes list gives each file its letter and Discard, and Discard all past one', () => {
+  const status = {
+    available: true, branch: 'main', repository_scope: 'project', head: 'abc',
+    line_stats: { available: true, additions: 3, deletions: 1 },
+    changes: [
+      { path: 'a.md', status: 'modified', additions: 1, deletions: 1 },
+      { path: 'new.md', status: 'untracked', additions: 2, deletions: 0 },
+    ],
+    counts: { modified: 1, untracked: 1 },
+  }
+  const changes = renderFinder({}, status)
+  assert.match(changes, /git-badge--modified" title="Modified">M</)
+  assert.match(changes, /git-badge--untracked" title="Added">A</)
+  assert.match(changes, /aria-label="Discard changes to a.md"/)
+  assert.match(changes, />Discard all changes</)
+  assert.match(changes, /Commit changes/)
+  // Viewers who may not change the files see no Discard.
+  const readOnly = renderFinder({ fileSource: {
+    id: 'viewer', readOnly: true,
+    filesKey: path => ['projects', 'files', 'viewer', path], gitStatusKey: () => ['projects', 'git', 'project-1', 'status'], gitDiffKey: path => ['d', path],
+    files: async () => new Response('{"entries":[]}'), gitStatus: async () => new Response('{}'), gitDiff: async () => new Response('{}'), readFile: async () => new Response('{}'),
+  } }, status)
+  assert.doesNotMatch(readOnly, /Discard/)
+  // A project inside a shared repository has no Discard: it always refuses
+  // until the project starts its own versioning.
+  const shared = renderFinder({}, { ...status, repository_scope: 'shared' })
+  assert.match(shared, /git-badge--modified" title="Modified">M</)
+  assert.doesNotMatch(shared, /Discard/)
+})
+
+test('Discard sends the rows the owner was shown, never a request for every change', async () => {
+  const { readFileSync } = await import('node:fs')
+  const finder = readFileSync(new URL('../../components/Projects/ProjectFinder.jsx', import.meta.url), 'utf8')
+  const client = readFileSync(new URL('../../api/client.js', import.meta.url), 'utf8')
+  assert.match(finder, /onClick=\{\(\) => discardChanges\(gitChanges\.map\(change => change\.path\)\)\}>Discard all changes/)
+  assert.doesNotMatch(finder, /discardChanges\(null\)/)
+  assert.doesNotMatch(client, /discardChanges: \(projectId, paths = null\)/)
+  // A discard that landed but left Git's index staged says so, and a failed
+  // one still refreshes the list, since files may have changed.
+  const discard = finder.slice(finder.indexOf('const discardChanges ='), finder.indexOf('async function saveFile('))
+  assert.match(discard, /if \(result\?\.staging_error\) setDiscardError\(result\.staging_error\)/)
+  assert.match(discard, /catch \(cause\) \{[^]*?await refetchWorkspace\(\)\.catch/)
+})
+
+test('side-by-side diff lines wrap instead of being cut off', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync(new URL('../../components/Projects/Projects.css', import.meta.url), 'utf8')
+  const text = css.match(/\.project-split-diff__text \{([^}]*)\}/)[1]
+  assert.match(text, /white-space: pre-wrap/)
+  assert.match(text, /overflow-wrap: anywhere/)
+  assert.doesNotMatch(text, /text-overflow|overflow: hidden|white-space: pre;/)
+})
+
+test('saved changes read side by side, the last commit beside the file now', async () => {
+  const { ProjectFileDiff } = await vite.ssrLoadModule('/src/components/Projects/ProjectChangeDiff.jsx')
+  const markup = renderToStaticMarkup(React.createElement(ProjectFileDiff, {
+    changed: true, layout: 'split',
+    query: { data: { patch: 'diff --git a/note.md b/note.md\n--- a/note.md\n+++ b/note.md\n@@ -1 +1 @@\n-before line\n+after line\n', truncated: false } },
+  }))
+  assert.match(markup, /aria-label="Side-by-side diff for note.md"/)
+  assert.match(markup, /<span>Last commit<\/span><span>Now<\/span>/)
+  assert.match(markup, /project-split-diff--del"><mark>before<\/mark> line/)
+  assert.match(markup, /project-split-diff--add"><mark>after<\/mark> line/)
+})
+
+// ── A remote project: the ordinary screen, within the member's role ─────────
+const { guestChatsKey } = await vite.ssrLoadModule('/src/lib/projectGuestChats.js')
+const { memberFileSource } = await vite.ssrLoadModule('/src/lib/projectMembership.js')
+
+function renderMemberWorkspace(role, { chats = [], status, props = {} } = {}) {
+  const projectId = 'remote-invite-1'
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(guestChatsKey(projectId), chats)
+  if (status) client.setQueryData(['projects', 'git', projectId, 'status'], status)
+  return renderToStaticMarkup(
+    React.createElement(
+      QueryClientProvider,
+      { client },
+      React.createElement(ProjectWorkspace, {
+        project: {
+          id: projectId, name: 'Garden', project_type: 'blank',
+          template: { actions: [{ id: 'plan', name: 'Plan beds', prompt: 'Plan' }] },
+        },
+        membership: { role, ownerHandle: 'ana', members: [] },
+        ...props,
+        onCreateChat() {},
+        onOpenArtifact() {},
+        onOpenChat() {},
+      }),
+    ),
+  )
+}
+
+// The file tree lives in the sidebar while Files is stepped in, so a
+// member's file actions are read from the Finder itself.
+function renderMemberFinder(role) {
+  return renderFinder({
+    fileSource: memberFileSource('project-1', role),
+    resources: React.createElement(ProjectThemeResource, { onOpen() {} }),
+  })
+}
+
+test('a remote project opens in the ordinary project workspace, without its owner’s own controls', () => {
+  const markup = renderMemberWorkspace('editor', {
+    chats: [
+      { id: 'c1', title: 'Beds', mine: true, shared: false, author: 'Sam' },
+      { id: 'c2', title: 'Paths', mine: false, shared: true, author: 'Ana' },
+    ],
+    status: { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} },
+    props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } },
+  })
+  const sidebar = sidebarOf(markup)
+  // The same workspace as any project: its sidebar, Files, theme, Activity.
+  assert.match(sidebar, /drawer__item-text">Files<\/span>/)
+  assert.match(sidebar, /drawer__item-text">Activity<\/span>/)
+  assert.match(sidebar, /@ana’s project · Editor/)
+  // Renaming, sharing, Settings and the GitHub connection are the owner's.
+  assert.doesNotMatch(markup, /aria-label="Rename Garden"/)
+  assert.doesNotMatch(sidebar, /drawer__item-text">Share</)
+  assert.doesNotMatch(sidebar, /drawer__item-text">Settings</)
+  assert.doesNotMatch(markup, />GitHub</)
+  // Its Chats are the member's own and those shared with the project.
+  assert.match(sidebar, /drawer__item-text">New chat<\/span>/)
+  assert.match(sidebar, /Beds<\/span><small class="project-chat-row__status">You · only you see it/)
+  assert.match(sidebar, /Paths<\/span><small class="project-chat-row__status">Ana · shared with the project/)
+  assert.doesNotMatch(markup, /Plan beds/)
+  // An editor adds files (New file, New folder, Upload), beside the theme reference.
+  const files = renderMemberFinder('editor')
+  assert.match(files, /Möbius theme reference/)
+  assert.match(files, /aria-label="Add to Files"/)
+})
+
+test('a viewer of a remote project reads it but neither writes nor starts chats', () => {
+  const markup = renderMemberWorkspace('viewer', { props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } } })
+  assert.match(markup, /@ana’s project · Viewer/)
+  assert.doesNotMatch(markup, /New chat|Start a chat/)
+  const files = renderMemberFinder('viewer')
+  assert.doesNotMatch(files, /aria-label="Add to Files"/)
+  assert.match(markup, /Chats others share with the project appear here\./)
+})
+
+test('a remote project’s chat opens in its own tab, with its author’s Share and Delete', async () => {
+  const { RemoteProjectChat } = await vite.ssrLoadModule('/src/components/Projects/RemoteProject.jsx')
+  const { projectCollaborationKey } = await vite.ssrLoadModule('/src/lib/projectMembership.js')
+  const projectId = 'remote-invite-1'
+  const render = chatId => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(guestChatsKey(projectId), [
+      { id: 'c1', title: 'Beds', mine: true, shared: false, author: 'Sam' },
+      { id: 'c2', title: 'Paths', mine: false, shared: true, author: 'Ana' },
+    ])
+    client.setQueryData(projectCollaborationKey(projectId), { role: 'editor', members: [] })
+    return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+      React.createElement(RemoteProjectChat, { projectId, chatId, onOpenProject() {}, onClose() {} })))
+  }
+  const mine = render('c1')
+  assert.match(mine, /<h2>Beds<\/h2>/)
+  assert.match(mine, />Share with the project</)
+  assert.match(mine, />Delete</)
+  assert.match(mine, /class="project-share__chat-frame"/)
+  // Someone else's shared chat: read, never shared or deleted by this member.
+  const theirs = render('c2')
+  assert.match(theirs, /<h2>Paths<\/h2>/)
+  assert.doesNotMatch(theirs, />Delete</)
+  assert.match(render('gone'), /This chat is no longer shared with you\./)
 })

@@ -65,6 +65,28 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
   return groups
 }
 
+/** Whether the running run's reply already ends the transcript in activity:
+ *  the last visible row is an assistant row of `runningRoot` whose last block
+ *  is activity and that ends in no finished Goal or Wait outcome (which
+ *  presentAssistantActivity never joins across), followed only by hidden
+ *  carriers that join it (the same proof as assistantReplyGroups). The
+ *  segment that run opens next, still empty, belongs to that reply and its
+ *  first activity extends that stretch, so the stretch shows the turn working
+ *  (presentAssistantActivity's live mark) instead of the turn's own Thinking
+ *  row, which would paint a separate row that collapses into the stretch at
+ *  the segment's first event. */
+export function runningReplyAtTail(messages, lastVisibleIndex, runningRoot) {
+  const last = messages[lastVisibleIndex]
+  if (!runningRoot || assistantReplyRoot(last) !== runningRoot) return false
+  const blocks = last.blocks || []
+  const tail = blocks.findLast(block => !(block?.type === 'text' && !block.content?.trim()))
+  if (!isActivityBlock(tail) || hasTrailingOutcome(last)) return false
+  for (let index = lastVisibleIndex + 1; index < messages.length; index += 1) {
+    if (!isHiddenReplyCarrier(messages[index], runningRoot)) return false
+  }
+  return true
+}
+
 /** Whether a reply has shown only the turn's opening rows so far: activity
  *  (thinking, tools, helper results) and compaction notices, and none of its
  *  prose or any other block yet. While its turn runs, such a reply directly

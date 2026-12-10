@@ -1,17 +1,16 @@
 """Direct writes to a shared project's folder reach everyone working on it.
 
 People and agents change a shared project through its write path: the file
-routes, an agent publishing from its own copy (``agent_workspaces``), a live
-copy's sync. Whatever else writes the folder directly is the owner's own
-terminal, editor or script. ``supervise_shared_projects`` follows the folder
-of every project somebody else works on (it has members, or it is this
-Möbius's live copy of a shared project): once a burst of file events has been
+routes, an agent publishing from its own copy (``agent_workspaces``).
+Whatever else writes the folder directly is the owner's own terminal, editor
+or script. ``supervise_shared_projects`` follows the folder of every project
+somebody else works on (it has members): once a burst of file events has been
 quiet for ``QUIET_MS`` it rescans and records each file that changed as the
-owner's direct edit, keeping its version. Open views and live copies follow
-the change log, so the edits reach them well under a second after they are
-written instead of at the next full sweep. Where file events are unavailable
-it falls back to rescanning every ``SCAN_S``, recording a change once it
-looked the same on two scans in a row (a file being written settles first).
+owner's direct edit, keeping its version. Open views follow the change log,
+so the edits reach them well under a second after they are written instead
+of at the next full sweep. Where file events are unavailable it falls back
+to rescanning every ``SCAN_S``, recording a change once it looked the same
+on two scans in a row (a file being written settles first).
 
 A scan and its record happen under the project's source lock. Every other
 writer writes and records its change under that same lock, so a scan never
@@ -39,9 +38,9 @@ This is detection, not enforcement. A direct write that replaced the lines of
 someone else's accepted edit is recorded as a clash (the person is told and
 every version stays kept), but it is not prevented.
 
-Cheap and bounded: one watch per shared project, of the files a live copy
-carries (``project_scan.scan``), hashing only files whose size or
-modification time changed. Projects nobody else works on are never watched.
+Cheap and bounded: one watch per shared project, of the project's files
+(``project_scan.scan``), hashing only files whose size or modification time
+changed. Projects nobody else works on are never watched.
 """
 
 from __future__ import annotations
@@ -66,6 +65,9 @@ BURST_MAX_MS = 1000
 # How often the event watcher checks that it should stop.
 WATCH_STOP_CHECK_MS = 300
 MAX_CHANGES_PER_SCAN = 200
+# A direct write is checked for a clash only when every version involved is
+# at most this large; each one is kept as a file version.
+CLASH_MAX_BYTES = 256 * 1024
 SHARED_PROJECTS_CHECK_S = 60.0
 # After a failed scan, how long the event watcher waits before trying again.
 RETRY_S = SCAN_S
@@ -78,7 +80,6 @@ DIRECT_NAME = "Owner (direct edit)"
 class _Watch:
   project_id: str
   root: Path
-  live_copy: bool
   cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   # The project's files as last accounted for, and changes seen once.
   known: dict[str, str] = field(default_factory=dict)
@@ -202,11 +203,6 @@ def _accounted(db, watch: _Watch, path: str, revision: str | None) -> bool:
   return False
 
 
-def _agreed_versions(project_id: str) -> dict[str, str]:
-  from app import live_copy_sync
-  return live_copy_sync._bases(project_id)
-
-
 def _record(
   watch: _Watch, changes: dict[str, str | None],
 ) -> tuple[list[int], dict[str, str | None]]:
@@ -218,16 +214,9 @@ def _record(
   from app.project_activity import append_project_change
   clashes: list[dict] = []
   handled: dict[str, str | None] = {}
-  # On a live copy the sync writes what it pulls, then records the version
-  # both sides agreed on at once and the pulled change at the end of its
-  # pass: a file at its agreed version (or gone with none) is the sync's.
-  agreed = _agreed_versions(watch.project_id) if watch.live_copy else None
   with SessionLocal() as db:
     rows = []
     for path, revision in sorted(changes.items()):
-      if agreed is not None and agreed.get(path) == revision:
-        handled[path] = revision
-        continue
       if _accounted(db, watch, path, revision):
         handled[path] = revision
         continue  # a write path already recorded it
@@ -247,12 +236,7 @@ def _record(
       )
       rows.append(row)
       clash = _replaced_edit(db, watch, path, previous, revision) if revision is not None else None
-      if clash is not None and watch.live_copy:
-        # On a live copy the replaced edit is someone's on the shared
-        # project, which records clashes: the upload says what this write
-        # was based on (``live_copy_sync._local_edit_origin``).
-        row.opened_revision = previous.base_revision
-      elif clash is not None:
+      if clash is not None:
         clashes.append(clash)
     db.commit()
     ids = [row.id for row in rows]
@@ -286,7 +270,6 @@ def _replaced_edit(
   if any(version is None for version in versions):
     return None
   base, replaced, written = versions
-  from app.live_copy_sync import CLASH_MAX_BYTES
   if max(len(base), len(replaced), len(written)) > CLASH_MAX_BYTES:
     return None
   if _keeps_edit(base, replaced, written):
@@ -368,13 +351,10 @@ async def scan_once(watch: _Watch, *, quiet: bool = False) -> int:
     watch.progressed = bool(handled)
     watch.behind = len(ready) > len(handled)
   if ids:
-    # The owner's open views follow these broadcasts; live copies the feed.
+    # The owner's open views follow these broadcasts.
     from app.routes.projects import _publish_change_rows
     with SessionLocal() as db:
       _publish_change_rows(db, watch.project_id, ids)
-    if watch.live_copy:
-      from app import live_copy_sync
-      live_copy_sync.nudge(watch.project_id)
   return len(ids)
 
 
@@ -438,9 +418,9 @@ def take_baseline(watch: _Watch) -> None:
     watch.known, watch.baseline = dict(observed.files), True
 
 
-async def watch_project(project_id: str, root: Path, is_copy: bool) -> _Watch:
+async def watch_project(project_id: str, root: Path) -> _Watch:
   """Start following one shared project's folder."""
-  watch = _watches[project_id] = _Watch(project_id, root, is_copy)
+  watch = _watches[project_id] = _Watch(project_id, root)
   await asyncio.to_thread(take_baseline, watch)
   watch.task = asyncio.get_running_loop().create_task(
     _keep_scanning(watch), name=f"project-direct-edits-{project_id}",
@@ -455,20 +435,19 @@ async def unwatch_project(project_id: str) -> None:
     await asyncio.gather(watch.task, return_exceptions=True)
 
 
-def _shared_projects() -> dict[str, tuple[Path, bool]]:
-  """Every live project somebody else works on: id -> (root, is a live copy)."""
+def _shared_projects() -> dict[str, Path]:
+  """Every live project somebody else works on: id -> its folder."""
   from app.routes.projects import _project_root
   with SessionLocal() as db:
     member_ids = {pid for (pid,) in db.query(models.ProjectMember.project_id).filter(
       models.ProjectMember.revoked_at.is_(None),
     ).distinct()}
-    copy_ids = {pid for (pid,) in db.query(models.ProjectLiveCopy.project_id)}
     found = {}
     for project in db.query(models.Project).filter(
-      models.Project.id.in_(member_ids | copy_ids), models.Project.deleted_at.is_(None),
+      models.Project.id.in_(member_ids), models.Project.deleted_at.is_(None),
     ):
       try:
-        found[str(project.id)] = (_project_root(project), str(project.id) in copy_ids)
+        found[str(project.id)] = _project_root(project)
       except Exception:
         # A project whose folder is unusable has nothing to watch; checked
         # again every SHARED_PROJECTS_CHECK_S, so it is not logged each time.
@@ -481,9 +460,9 @@ async def supervise_shared_projects() -> None:
   while True:
     try:
       wanted = await asyncio.to_thread(_shared_projects)
-      for project_id, (root, is_copy) in wanted.items():
+      for project_id, root in wanted.items():
         if project_id not in _watches:
-          await watch_project(project_id, root, is_copy)
+          await watch_project(project_id, root)
       for project_id in [project_id for project_id in _watches if project_id not in wanted]:
         await unwatch_project(project_id)
     except asyncio.CancelledError:

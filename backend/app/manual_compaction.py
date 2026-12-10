@@ -261,6 +261,7 @@ async def compact_batch(chat_id: str, body, db):
             model=state["source"]["settings"].get("model"),
             effort=state["source"]["settings"].get("effort"),
             custom_instructions=state["instructions"], checkpoint=checkpoint,
+            chat_id=chat_id,
           )
         if not result["complete"]:
           return {"ok": False}

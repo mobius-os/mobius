@@ -839,7 +839,7 @@ def test_spawn_and_list_receipts_name_the_helpers_peer_chat_id(monkeypatch):
     "/api/delegations": _row(id="del-1", child_chat_id="child-chat-1"),
   })
 
-  spawned = control._call_spawn_agent({"name": "review", "task": "t"})
+  spawned = control._call_spawn_agent({"name": "review", "task": "t", "provider": "claude"})
   assert (spawned["helper_id"], spawned["peer_chat_id"]) == ("del-1", "child-chat-1")
   listed = control._call_list_agents({})["helpers"][0]
   assert (listed["helper_id"], listed["peer_chat_id"]) == ("del-1", "child-chat-1")

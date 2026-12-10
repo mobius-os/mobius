@@ -63,17 +63,18 @@ def test_receipt_keeps_the_revoked_run_when_the_owner_resumes_before_the_respons
     {"role": "user", "content": "queued", "cid": "queued-cid", "ts": 2},
   ]
   db.commit()
-  from app.routes import delegations
-  original_cancel = delegations.cancel_active_for_parent
+  from app.routes import chat as chat_route
+  original_stop = chat_route.stop_chat_tree
 
-  async def owner_resumes_after_the_stop_boundary(session, parent_chat_id):
+  async def owner_resumes_after_the_stop_boundary(chat_id, **kwargs):
+    outcome = await original_stop(chat_id, **kwargs)
     # Stop has released the transition lock; the owner's resume is admitted
     # before this response is built, exactly as a later status read would see.
     submit(owner_resume(chat, "resumed-run"))
-    return await original_cancel(session, parent_chat_id)
+    return outcome
 
   monkeypatch.setattr(
-    delegations, "cancel_active_for_parent", owner_resumes_after_the_stop_boundary,
+    chat_route, "stop_chat_tree", owner_resumes_after_the_stop_boundary,
   )
   response = client.post("/api/chat/stop", json={"chat_id": chat.id}, headers=auth)
 
@@ -88,6 +89,71 @@ def test_receipt_keeps_the_revoked_run_when_the_owner_resumes_before_the_respons
   db.expire_all()
   assert stopped_run.status == "stopped"
   assert db.get(models.ChatRun, "resumed-run").status == "running"
+
+
+def test_the_helper_walk_never_changes_the_chats_own_receipt(
+  client, auth, db, chat, monkeypatch,
+):
+  stopped_run = seed_run(db, chat, "stopped-run", status="running")
+  from app import delegations
+
+  async def walked(parent_chat_id, **_locks):
+    assert parent_chat_id == chat.id
+    return ["cancelled-helper"]
+
+  monkeypatch.setattr(delegations, "stop_helpers_under", walked)
+  response = client.post("/api/chat/stop", json={"chat_id": chat.id}, headers=auth)
+
+  assert response.status_code == 200, response.text
+  # The receipt certifies only the chat's own run, whatever the helpers did.
+  assert response.json() == {
+    "stopped": True, "cleared_pending_cids": [],
+    "cancelled_delegations": ["cancelled-helper"],
+    "stop_receipt": {"chat_id": chat.id, "run_id": "stopped-run"},
+  }
+  db.expire_all()
+  assert stopped_run.status == "stopped"
+
+
+def test_stop_holds_the_chats_gate_from_its_own_stop_through_its_helpers(
+  client, auth, db, chat, monkeypatch,
+):
+  stopped_run = seed_run(db, chat, "stopped-run", status="running")
+  from app import chat_queue, delegations
+  from app.database import SessionLocal
+  walk_helpers = delegations.stop_helpers_under
+  at_the_walk = {}
+
+  async def observed_walk(parent_chat_id, **locks):
+    # Sends, helper admission and helper-result wakes all need this gate.
+    gate = chat_queue.get_transition_lock(parent_chat_id)
+    free = gate.try_acquire()
+    if free:
+      gate.release()
+    with SessionLocal() as session:
+      at_the_walk.update(
+        gate_free=free,
+        held=locks.get("held_chat_locks"),
+        run_status=session.get(models.ChatRun, "stopped-run").status,
+      )
+    return await walk_helpers(parent_chat_id, **locks)
+
+  monkeypatch.setattr(delegations, "stop_helpers_under", observed_walk)
+  response = client.post("/api/chat/stop", json={"chat_id": chat.id}, headers=auth)
+
+  assert response.status_code == 200, response.text
+  # The chat's own run is already ended, and the gate was never let go.
+  assert at_the_walk == {
+    "gate_free": False, "held": frozenset({chat.id}), "run_status": "stopped",
+  }
+  body = response.json()
+  assert body["stopped"] is True
+  assert body["stop_receipt"] == {"chat_id": chat.id, "run_id": "stopped-run"}
+  db.expire_all()
+  assert stopped_run.status == "stopped"
+  gate = chat_queue.get_transition_lock(chat.id)
+  assert gate.try_acquire() is True
+  gate.release()
 
 
 def test_receipt_names_the_successor_when_its_resume_won_the_stop_boundary(

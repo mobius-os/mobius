@@ -21,11 +21,10 @@ import './Projects.css'
 // you — a templated project comes with one predefined, and any file can be
 // built into one from its menu in the finder — so there is no manual "new
 // artifact" form here.
-export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canBuild = true, linkedApp, onOpenApp }) {
-  const queryClient = useQueryClient()
-  const [error, setError] = useState('')
-  const [busyId, setBusyId] = useState('')
-  const artifactsQuery = useQuery({
+// One query for a project's results, shared by this list and the project
+// sidebar's result rows.
+export function projectArtifactsQuery(projectId) {
+  return {
     queryKey: projectQueries.keys.artifacts(projectId),
     queryFn: async ({ signal }) => normalizeArtifacts(await jsonOrThrow(
       await api.projects.artifacts(projectId, { signal }),
@@ -36,7 +35,14 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
     refetchInterval: query => (
       (query.state.data || []).some(row => row.status === 'building') ? 900 : false
     ),
-  })
+  }
+}
+
+export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canBuild = true, linkedApp, onOpenApp }) {
+  const queryClient = useQueryClient()
+  const [error, setError] = useState('')
+  const [busyId, setBusyId] = useState('')
+  const artifactsQuery = useQuery(projectArtifactsQuery(projectId))
   const artifacts = artifactsQuery.data || []
 
   // A build this view watched finish earns "PDF ready · Open" until the result

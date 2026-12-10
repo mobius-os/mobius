@@ -134,6 +134,9 @@
     "0122_embed_delegation_lineage": "8b8e266e9c95d5a7a6b594b5d7ad51071438708e8ab341a0ee15c31890ac083f",
     "0123_app_chat_list_covering_index": "6ab176a46ea7106fd63526c3fbc05ea509270909ee985d3759c6b000e6c933ef",
     "0123_retire_transcript_mirror": "f411937469094858756c51eb1ef078fee2628d6cd31f2fc502c4bdde5c23746e",
-    "0124_received_invite_remote_project": "a6208a29942a821ffbd6505364114d8816fcc981be8aac1f5c7de9f7ab28445f"
+    "0124_received_invite_remote_project": "a6208a29942a821ffbd6505364114d8816fcc981be8aac1f5c7de9f7ab28445f",
+    "0125_project_member_relay": "049fe46ea30a13b6a5b5040d9fa10db145c9d7b3396fb871bde8765754201d24",
+    "0126_delegation_stop_boundary": "70dc212283c630022c5a9f5005f3f19479c40881319b802223f75dc63d075878",
+    "0127_delegation_stop_resume": "69fc219b1402ffb1fe8c6137ea0f909ecc2635cc212a7949be5a227774046cbd"
   }
 }

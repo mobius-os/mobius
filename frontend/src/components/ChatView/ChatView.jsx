@@ -36,7 +36,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
-import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, BASE, chatPath } from '../../api/client.js'
+import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
 import { invalidateSharedRuntimeRead, sharedRuntimeRead } from './runtimeReads.js'
 import {
   chatMessagesQueryKey,
@@ -222,7 +222,7 @@ import {
   deriveActiveAssistantSelection,
 } from './activeAssistantSelection.js'
 import { beginFinishedReplyHandoff, reconcileFinishedReplyHandoff } from './finishedReplyHandoff.js'
-import { assistantReplyGroups } from './assistantReplies.js'
+import { assistantReplyGroups, runningReplyAtTail } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
 import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from './replyFooter.js'
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
@@ -453,6 +453,10 @@ export default function ChatView({
   // An embedded chat whose session may not send (someone else's shared
   // project chat): no composer.
   readOnly = false,
+  // An embedded chat's session operations (routes/chat_embed). Its controls
+  // follow them: a project member's own chat that they pay for carries
+  // `chat:lifecycle` (condense, switch provider) and `chat:usage`.
+  embedOperations = null,
   guidance = null,
   quickActions = null,
   getContext = null,
@@ -467,6 +471,8 @@ export default function ChatView({
   // the scroll controller's paneResized() below. Null for a single-pane chat (today's
   // behavior — the controller's own ResizeObserver owns resize there).
   paneContentHeight = null,
+  readingHandoff = null,
+  onReadingHandoffDone,
   // Shell presentation is narrower than runtime activity: overlays and modal
   // navigation can cover a mounted, active chat. App-preview observation uses
   // this explicit surface fact so covered shortcuts do not expire unseen.
@@ -574,12 +580,20 @@ export default function ChatView({
   // It may prepare beneath the outgoing cover only when it contains the reader's
   // saved coordinate; an incomplete restoration window stays hidden until the
   // anchor-addressed read repairs or retires that coordinate.
-  const initialSavedAnchorKey = savedReadingAnchorKey(chatId)
+  // Shell owns a mode-flip handoff until this view reports it done: applied,
+  // unavailable, or this visit ended first.
+  const incomingHandoff = readingHandoff
+  const handoffMode = incomingHandoff?.mode
+  const handoffAnchorKey = handoffMode?.kind === 'ANCHOR_AT' ? handoffMode.key : null
+  const savedCoordinateHasNestedPart = handoffMode
+    ? !!handoffMode.part?.length
+    : savedReadingAnchorHasNestedPart(chatId)
+  const initialSavedAnchorKey = handoffMode ? handoffAnchorKey : savedReadingAnchorKey(chatId)
   const initialActivationAnchorKey = decisionAnchorKey || searchReveal?.anchorKey || initialSavedAnchorKey
   const initialCacheEntryState = chatCacheEntryState(
     cached,
     initialActivationAnchorKey,
-    !decisionAnchorKey && !searchReveal && savedReadingAnchorHasNestedPart(chatId),
+    !decisionAnchorKey && !searchReveal && savedCoordinateHasNestedPart,
   )
   const [loading, setLoading] = useState(
     provisionalNewChat ? false : initialCacheEntryState === 'missing',
@@ -952,6 +966,13 @@ export default function ChatView({
   const [showChanges, setShowChanges] = useState(false)
   const [showUsage, setShowUsage] = useState(false)
   const [showNetwork, setShowNetwork] = useState(false)
+  // What this chat may do here. Outside an embed: everything its owner may.
+  // An embedded session reads its own usage only with `chat:usage`, and
+  // condenses (or changes provider) only with `chat:lifecycle`. Its summary,
+  // the agent's context, changes and network stay the owner's: they read her
+  // system prompt, her other chats and her agents.
+  const canReadUsage = !embedded || Boolean(embedOperations?.includes('chat:usage'))
+  const canCondense = !embedded || Boolean(embedOperations?.includes('chat:lifecycle'))
   const changesReturnFocusRef = useRef(null)
   const [visibleMessageMetaKey, setVisibleMessageMetaKey] = useState(null)
   const messageMetaTimerRef = useRef(null)
@@ -1083,6 +1104,7 @@ export default function ChatView({
   // current() to fire the bar's hidden picker. ChatInputBar's layout
   // effect installs the function.
   const attachTriggerRef = useRef(null)
+  const slashTriggerRef = useRef(null)
   // ChatInputBar installs `{ open(cid), setAside(cid), back(fromKeyboard) }`
   // here so the queue tray's pencil, × and Stop editing reach the chat box; it
   // reports which queued message the box is editing and whether it is saving,
@@ -1417,6 +1439,8 @@ export default function ChatView({
     initialEntryPhase,
     onCachedCoordinateReady: acceptCachedReadingCoordinate,
     ownsReadingPosition: !hidden,
+    readingHandoff: incomingHandoff,
+    onReadingHandoffDone,
   })
 
   // Answer acceptance and response rendering are separate boundaries. Keep
@@ -2758,7 +2782,7 @@ export default function ChatView({
     // this chat's cache (or ordinary absence) before any early surface can
     // paint, so a failed cold read cannot expose the previous chat's provider.
     setChatInfo(activationCache?.chatInfo ?? null)
-    const savedAnchorKey = savedReadingAnchorKey(chatId)
+    const savedAnchorKey = handoffMode ? handoffAnchorKey : savedReadingAnchorKey(chatId)
     const searchAnchorKey = decisionAnchorKey || searchReveal?.anchorKey || null
     // A search selection is a deliberate one-shot navigation, so it wins over
     // the stored reader coordinate for this activation. It never remaps or
@@ -2779,7 +2803,7 @@ export default function ChatView({
       }
     }
     const remapAnchorMatch = (match) => {
-      if (!searchActivation && match?.canonicalKey && match.canonicalKey !== savedAnchorKey) {
+      if (!searchActivation && !handoffMode && match?.canonicalKey && match.canonicalKey !== savedAnchorKey) {
         remapSavedReadingAnchor(chatId, savedAnchorKey, match.canonicalKey)
       }
     }
@@ -2788,7 +2812,7 @@ export default function ChatView({
     const activationCacheEntryState = chatCacheEntryState(
       activationCache,
       activationAnchorKey,
-      !searchActivation && savedReadingAnchorHasNestedPart(chatId),
+      !searchActivation && savedCoordinateHasNestedPart,
     )
     // Only a classifier-approved complete window may satisfy the lightweight
     // runtime reuse or offline fallback. `validating` still needs the scroll
@@ -2949,7 +2973,7 @@ export default function ChatView({
         const latestCacheEntryState = chatCacheEntryState(
           latestCache,
           activationAnchorKey,
-          !searchActivation && savedReadingAnchorHasNestedPart(chatId),
+          !searchActivation && savedCoordinateHasNestedPart,
         )
         remapAnchorMatch(latestAnchorMatch)
         if (
@@ -2970,6 +2994,12 @@ export default function ChatView({
           'CHAT_LOAD_FAILED',
         )
         const runtimeAnchorMatch = anchorMatchIn(runtime)
+        if (!cancelled && fetchGenRef.current === gen
+            && !searchActivation && handoffAnchorKey && !runtimeAnchorMatch) {
+          // A transient handoff can't be restored from this authoritative
+          // window. Release it without retiring the durable reading position.
+          onReadingHandoffDone?.(incomingHandoff)
+        }
         if (activationAnchorKey && runtime.requested_anchor_found === true) {
           if (!runtimeAnchorMatch) {
             throw new Error('CHAT_READING_ANCHOR_NOT_FOUND')
@@ -2983,7 +3013,7 @@ export default function ChatView({
             throw new Error('CHAT_READING_ANCHOR_NOT_FOUND')
           }
           if (!searchActivation) {
-            retireSavedReadingPosition(chatId)
+            if (!handoffMode) retireSavedReadingPosition(chatId)
             anchorRetired = true
           } else {
             retireMissingChatReveal(chatId, {
@@ -3202,6 +3232,7 @@ export default function ChatView({
         )
           && err?.message !== 'CHAT_READING_ANCHOR_NOT_FOUND'
           && err?.message !== 'CHAT_NOT_FOUND'
+        if (incomingHandoff && !cacheCoversSavedAnchor) onReadingHandoffDone?.(incomingHandoff)
         if (cacheIsSafeFallback) {
           if (!(activationCacheReusable && cacheCoversSavedAnchor)) {
             offlineLatestFallbackRef.current = String(activationIdentity)
@@ -3289,6 +3320,8 @@ export default function ChatView({
     setGoalPresentationLocalState,
     setChatInfo,
     setActivationPhase,
+    // The mode handoff is read at activation only. Releasing it must not
+    // start a second load, so its values stay out of this list.
   ])
 
 
@@ -4552,7 +4585,7 @@ export default function ChatView({
     preparing: preparingCompaction, compactionProgress,
     runCompactCommand, continueCompaction, stopCompactCommand, stopComposerWork,
   } = useCompactCommands({
-    chatId, provisionalNewChat, hidden, embedded, serverCompactingKind,
+    chatId, provisionalNewChat, hidden, compactionAvailable: canCondense, serverCompactingKind,
     activationSettledRef, inputValueRef, setComposerInput, setSendFailure, fetchMessages,
     stopTurn: handleStop,
     // /context measures the parts on demand with a short-lived cache; a
@@ -4811,9 +4844,10 @@ export default function ChatView({
     void runCompactCommandRef.current?.('', null)
   }, [])
   // The fresh session is the /compact handoff, which the server reserves for
-  // the owner's lifecycle control: a chat embed has no manual compaction and a
-  // shared-workspace guest is refused, so neither is offered the button.
-  const canStartFreshSession = canStartRefusalFreshSession({ embedded })
+  // the owner's lifecycle control (or an embed holding `chat:lifecycle`): any
+  // other chat embed has no manual compaction and a shared-workspace guest is
+  // refused, so neither is offered the button.
+  const canStartFreshSession = canStartRefusalFreshSession({ embedded: !canCondense })
   // Cancel one queued message via DELETE. Keep reconciliation scoped to that
   // CID: full queue snapshots can arrive out of order when two rows are
   // cancelled quickly and would otherwise resurrect a sibling cancellation.
@@ -5005,7 +5039,7 @@ export default function ChatView({
       // The latest runtime read after a Stop request that carried the queue.
       let serverQueue = null
       const requestStopOnce = async () => {
-        const stopRes = await fetch(`${BASE}/api/chat/stop`, {
+        const stopRes = await fetch(apiUrl('/api/chat/stop'), {
           method: 'POST',
           headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ chat_id: chatId }),
@@ -6465,8 +6499,15 @@ export default function ChatView({
   const [ownerFloorTurn, setOwnerFloorTurn] = useState(false)
   const ownerFloorHeld = ownerOwnSubmission && (turnStarting || ownerFloorTurn)
   if (ownerFloorHeld !== ownerFloorTurn) setOwnerFloorTurn(ownerFloorHeld)
-  // The turn's Thinking row is drawn (the pending reply below).
-  const thinkingShown = turnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface
+  // The turn's Thinking row is drawn (the pending reply below), unless the
+  // reply the run is writing already ends the transcript: after a hidden
+  // same-run delivery its next segment starts empty, and that reply's live
+  // stretch already shows the work, so the segment's first event extends it
+  // in place instead of collapsing a separate row into it.
+  const replyPending = turnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface
+  const runningReplyPending = replyPending
+    && runningReplyAtTail(displayedMessages, lastVisibleMessageIndex, runningRoot)
+  const thinkingShown = replyPending && !runningReplyPending
   const footers = useMemo(() => replyFooters({
     messages: peerTimeline.messages, replyGroups, liveIndex: footerLiveIndex,
     lastVisibleIndex: lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot,
@@ -6535,6 +6576,9 @@ export default function ChatView({
     const tail = group.rows.at(-1)
     const groupFooter = footers.byGroup.get(group)
     const last = active || group.lastVisibleIndex === lastVisibleMessageIndex
+    // The running reply carries the turn's live state until its next segment
+    // has content (runningReplyPending).
+    const liveTail = runningReplyPending && !active && last
     return <AssistantReply
       key={footerPart === 'only' ? `${group.rows[0].key}:footer` : group.rows[0].key}
       footerPart={footerPart}
@@ -6571,6 +6615,7 @@ export default function ChatView({
       resumeCardRef={resumeCardRef}
       isStreaming={groupFooter?.state !== 'settled' && (continuingRun || (active && activeAssistantIsStreaming))}
       isLastMsg={last}
+      liveTail={liveTail}
       previousMsg={last ? previousVisibleMessage(peerTimeline.messages, tail.index) : null}
       // Each complete answer keeps its own footer; only one the running turn
       // is still writing, or briefly the one it is leaving, has no controls.
@@ -6786,7 +6831,7 @@ export default function ChatView({
           <ChatNetworkInspector chatId={chatId} onClose={() => setShowNetwork(false)} />
         </LazySurface>
       )}
-      {!embedded && showUsage && (
+      {canReadUsage && showUsage && (
         <LazySurface key={chatId} label="chat-usage-inspector" onDismiss={() => setShowUsage(false)}>
           <ChatUsageInspector
             chatId={chatId}
@@ -7271,6 +7316,7 @@ export default function ChatView({
           onAddFiles={uploadGate.addFiles}
           onRemoveFile={handleComposerRemoveFile}
           attachTriggerRef={attachTriggerRef}
+          slashTriggerRef={slashTriggerRef}
           messageHistory={messageHistory}
           queuedMessages={pendingQueue.visiblePendingMessages}
           onSaveQueued={handleUpdatePending}
@@ -7302,6 +7348,7 @@ export default function ChatView({
                 chatId={chatId}
                 chatReady={activationSettled && !provisionalNewChat}
                 onAttachClick={() => attachTriggerRef.current?.()}
+                onSlashCommandsClick={embedded ? undefined : () => slashTriggerRef.current?.()}
                 /* Derive live — `chatInfo.has_assistant_turns` is set
                    once on mount via the API and never refreshed when
                    the running turn finishes. Without this OR, sending
@@ -7327,9 +7374,9 @@ export default function ChatView({
                 settingsSaveTailRef={settingsSaveTailRef}
                 composerInputRef={inputRef}
                 modelSelectionRequest={modelSelectionRequest}
-                onOpenInspector={() => setShowInspector(true)}
-                onOpenSummary={() => setShowSummary(true)}
-                onOpenUsage={() => setShowUsage(true)}
+                onOpenInspector={embedded ? undefined : () => setShowInspector(true)}
+                onOpenSummary={embedded ? undefined : () => setShowSummary(true)}
+                onOpenUsage={canReadUsage ? () => setShowUsage(true) : undefined}
                 onOpenNetwork={() => setShowNetwork(true)}
                 onOpenChanges={handleOpenChanges}
                 initialChangeEntries={chatDiffEntries}
