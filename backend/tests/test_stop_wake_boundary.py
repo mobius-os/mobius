@@ -913,6 +913,32 @@ def test_an_explicit_retry_still_resumes_a_held_parked_helper(client, db, schedu
   chat_mod.discard_starting(h2.child_chat_id)
 
 
+def test_a_refused_retry_keeps_the_helpers_stop_hold(
+  client, db, schedules, monkeypatch,
+):
+  h1, h2, _g2 = _held_and_free_grandchildren(client, db, "retry-refused")
+  assert _stop(h1.parent_chat_id) == []
+  _park(db, h2, "ask-held-retry-refused-leaf")
+  run = db.get(models.ChatRun, "ask-held-retry-refused-leaf")
+  run.park_reason = "usage_limit"
+  run.parked_until = now_naive_utc() + timedelta(hours=1)
+  db.commit()
+  held = _boundary(db, h2)
+  assert held is not None
+
+  async def refuse(*_args, **_kwargs):
+    return False
+
+  monkeypatch.setattr(chat_mod, "_auto_resume_chat", refuse)
+  assert asyncio.run(delegations.retry_limit_park(
+    db, db.get(models.Delegation, h2.id),
+    run_token="ask-held-retry-refused-leaf",
+  )) is False
+
+  assert schedules == []
+  assert _boundary(db, h2) == held
+
+
 # --- The held helper's own turn end ---------------------------------------------------
 
 
@@ -1281,3 +1307,37 @@ def test_a_resumed_parent_counts_a_helper_stopped_before_its_first_run_as_its_ha
     _settle(db, h1.child_chat_id, f"handoff-{resume}-followup", text="Waiting.")
   assert not delegations.held_at_stop_boundary(db, db.get(models.Delegation, h3.id))
   assert self_resuming() == [h3.id]
+
+
+# --- The global Stop ---------------------------------------------------------------------
+
+
+def test_a_global_stop_reaches_only_helper_trees_with_live_work(
+  client, db, schedules, monkeypatch,
+):
+  # An idle tree: its helper finished and its result was delivered.
+  idle, _ = _settled_helper(client, db, "global-idle", "completed")
+  db.get(models.Delegation, idle.id).delivered_run_id = "ask-global-idle"
+  db.commit()
+  # A live tree, nested: Top -> A -> B, both still working.
+  live = _seed(db, "global-live")
+  nested = _seed(
+    db, "global-live-leaf", parent_id=live.child_chat_id, parent_root="ask-global-live",
+  )
+
+  # Each live tree is walked once, from its outermost chat.
+  others = chat_mod._other_helper_parents(set())
+  assert live.parent_chat_id in others
+  assert live.child_chat_id not in others
+  assert idle.parent_chat_id not in others
+
+  async def one_chat_stopped(chat_id, **_kwargs):
+    return chat_mod.ChatTreeStopOutcome(chat_mod.ChatStopOutcome(True), [])
+
+  monkeypatch.setattr(chat_mod, "_global_stop_targets", lambda: {"elsewhere"})
+  monkeypatch.setattr(chat_mod, "_stop_chat_tree_for", one_chat_stopped)
+  outcome = asyncio.run(chat_mod.stop_chat_tree())
+
+  assert live.id in outcome.cancelled
+  assert (_status(db, live), _status(db, nested)) == ("cancelled", "cancelled")
+  assert _boundary(db, idle) is None

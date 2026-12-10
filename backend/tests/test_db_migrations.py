@@ -1955,8 +1955,8 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0123_retire_transcript_mirror",
     "0124_received_invite_remote_project",
     "0125_project_member_relay",
-    "0116_delegation_stop_boundary",
-    "0117_delegation_stop_resume",
+    "0126_delegation_stop_boundary",
+    "0127_delegation_stop_resume",
   ]
   assert second == first
 
@@ -1979,7 +1979,7 @@ def test_delegation_stop_boundary_exists_after_fresh_and_frozen_upgrade(tmp_path
   migrations._add_delegation_stop_boundary(eng)  # Idempotent on a crash retry.
   migrations._add_delegation_stop_resume(eng)
 
-  assert {"0116_delegation_stop_boundary", "0117_delegation_stop_resume"} <= {
+  assert {"0126_delegation_stop_boundary", "0127_delegation_stop_resume"} <= {
     row["version"] for row in schema_migration_history(eng)
   }
   assert migrations.mapped_schema_gaps(eng) == []

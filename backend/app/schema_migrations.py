@@ -8165,8 +8165,8 @@ _SCHEMA_MIGRATIONS = (
   ("0123_retire_transcript_mirror", _retire_transcript_mirror),
   ("0124_received_invite_remote_project", _add_received_invite_remote_project),
   ("0125_project_member_relay", _add_project_member_relay),
-  ("0116_delegation_stop_boundary", _add_delegation_stop_boundary),
-  ("0117_delegation_stop_resume", _add_delegation_stop_resume),
+  ("0126_delegation_stop_boundary", _add_delegation_stop_boundary),
+  ("0127_delegation_stop_resume", _add_delegation_stop_resume),
 )
 
 

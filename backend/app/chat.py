@@ -3465,8 +3465,8 @@ async def stop_chat_tree(
 
   With no ``chat_id`` this stops every chat that has live work, helpers before
   the chats that started them, and, once any chat stopped, reaches the
-  helpers of every other chat that started one, as the global sweep always
-  has.
+  helpers of every other chat whose helpers still have live work, as the
+  global sweep always has (`_other_helper_parents`).
   """
   from app.delegations import stop_helpers_under
 
@@ -3527,13 +3527,17 @@ def _deepest_helpers_first(chat_ids: set[str]) -> list[str]:
 
 
 def _other_helper_parents(stopped: set[str]) -> list[str]:
+  """The chats whose helpers the global Stop still has to reach.
+
+  Only helper trees with live work, as the sweep has always cancelled, and
+  each walked once: a chat below a stopped chat or another listed one is
+  already reached by that walk.
+  """
   from app.database import SessionLocal
+  from app.delegations import live_helper_parents, outermost_chats
 
   with SessionLocal() as db:
-    return sorted({
-      parent_chat_id
-      for (parent_chat_id,) in db.query(models.Delegation.parent_chat_id).distinct()
-    } - stopped)
+    return outermost_chats(db, live_helper_parents(db), stopped)
 
 
 def browser_grant_active_chat_ids(db, grant_id: str) -> list[str]:

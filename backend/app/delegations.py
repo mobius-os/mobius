@@ -743,26 +743,42 @@ async def retry_limit_park(
   ):
     return False
 
-  if row.stop_boundary_run_id is not None:
+  delegation_id, child_chat_id = row.id, row.child_chat_id
+  held = row.stop_boundary_run_id
+  if held is not None:
     # Retrying is an explicit resume: it continues the same attempt, so it
-    # ends a parent's Stop hold itself rather than through a newer run.
+    # ends a parent's Stop hold itself rather than through a newer run. The
+    # resume gate reads the hold, so it is lifted first and put back below
+    # if the resume is not accepted.
     row.stop_boundary_run_id = None
     db.commit()
 
-  from app.chat_writer import PrepareAutoResume, await_ack, get_writer
-  prepared = await await_ack(get_writer().submit(PrepareAutoResume(
-    chat_id=row.child_chat_id,
-    run_token=run.id,
-  )))
-  if not prepared.get("active"):
-    return False
-
   from app.chat import _auto_resume_chat
-  started = await _auto_resume_chat(row.child_chat_id, park_token=run.id)
-  # Both the writer and _auto_resume_chat use owning sessions. End this
-  # request's old snapshot before serialize_delegation reads the result.
-  db.rollback()
-  db.expire_all()
+  from app.chat_writer import PrepareAutoResume, await_ack, get_writer
+  started = False
+  try:
+    prepared = await await_ack(get_writer().submit(PrepareAutoResume(
+      chat_id=child_chat_id,
+      run_token=run.id,
+    )))
+    if prepared.get("active"):
+      started = await _auto_resume_chat(child_chat_id, park_token=run.id)
+  finally:
+    # Both the writer and _auto_resume_chat use owning sessions. End this
+    # request's old snapshot before serialize_delegation reads the result.
+    db.rollback()
+    db.expire_all()
+    if held is not None and not started:
+      # Unless a later Stop recorded its own boundary meanwhile.
+      db.query(models.Delegation).filter(
+        models.Delegation.id == delegation_id,
+        models.Delegation.stop_boundary_run_id.is_(None),
+      ).update(
+        {models.Delegation.stop_boundary_run_id: held},
+        synchronize_session=False,
+      )
+      db.commit()
+      db.expire_all()
   return bool(started)
 
 
@@ -3247,6 +3263,60 @@ def not_held_at_stop_boundary():
     models.Delegation.stop_boundary_run_id == STOP_BEFORE_FIRST_RUN,
     models.Delegation.stop_boundary_run_id != _latest_child_run_id(),
   )
+
+
+def live_helper_parents(db: Session) -> set[str]:
+  """Chats with a direct helper that still has live work.
+
+  Live means what an explicit Stop acts on: a helper not yet started, one
+  whose latest run is running, parked or pending resume, or one whose result
+  is still owed to a waiting parent (and no Stop already holds it). An idle,
+  finished helper tree is not live, so a global Stop leaves it alone.
+  """
+  latest = aliased(models.ChatRun)
+  rows = db.query(models.Delegation.parent_chat_id).outerjoin(
+    latest, latest.id == _latest_child_run_id(),
+  ).filter(
+    models.Delegation.cancelled_at.is_(None),
+    models.Delegation.interrupted_at.is_(None),
+    or_(
+      and_(
+        latest.id.is_(None),
+        or_(
+          models.Delegation.source_work_status.is_(None),
+          models.Delegation.source_work_status.in_(("accepted", "retrying")),
+        ),
+      ),
+      latest.status.in_((*models.NONTERMINAL_RUN_STATUSES, "parked_notified")),
+      and_(
+        models.Delegation.notify_parent_on_complete.is_(True),
+        current_result_undelivered(),
+        not_held_at_stop_boundary(),
+      ),
+    ),
+  ).distinct()
+  return {parent_chat_id for (parent_chat_id,) in rows}
+
+
+def outermost_chats(db: Session, chat_ids: set[str], covered: set[str]) -> list[str]:
+  """``chat_ids`` without any chat that is a helper below another of them or
+  below a ``covered`` chat, whose own walk already reaches it."""
+  stops = chat_ids | covered
+  outermost = []
+  for chat_id in sorted(chat_ids - covered):
+    current, seen = chat_id, {chat_id}
+    while True:
+      parent = db.query(models.Delegation.parent_chat_id).filter(
+        models.Delegation.child_chat_id == current,
+      ).first()
+      if parent is None or parent[0] in seen:
+        outermost.append(chat_id)
+        break
+      current = parent[0]
+      if current in stops:
+        break
+      seen.add(current)
+  return outermost
 
 
 def held_at_stop_boundary(db: Session, row: models.Delegation | None) -> bool:
