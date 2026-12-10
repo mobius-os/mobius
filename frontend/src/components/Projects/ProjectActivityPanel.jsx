@@ -1,15 +1,12 @@
-/* Project activity shows current file work and agent progress, separate from access.
+/* Project activity, a section of the project's Settings window: current file
+   work and agent progress, separate from access.
    A member of someone else's project (`membership`, ProjectWorkspace) sees who
    is here and the work in progress, which every member may read; the owner's
    agent roster and peer notes are hers alone. */
-import { useRef } from 'react'
-import { createPortal } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
-import { X, Sparkles } from '@openai/apps-sdk-ui/components/Icon'
+import { Sparkles } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
-import useDialogFocus from '../../hooks/useDialogFocus.js'
 import AgentCoordinationFeed from '../Agents/AgentCoordinationFeed.jsx'
-import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import './ProjectCollaborationPanel.css'
 function agentState(run) {
   if (!run) return { label: 'Ready', active: false }
@@ -22,11 +19,8 @@ function agentState(run) {
 }
 
 function initials(name) { return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() }
-export default function ProjectActivityPanel({ project, membership = null, onClose }) {
+export default function ProjectActivity({ project, membership = null }) {
   const member = membership != null
-  const cardRef = useRef(null)
-  const closeRef = useRef(null)
-  useDialogFocus({ containerRef: cardRef, initialFocusRef: closeRef, onClose })
   const agentsQuery = useQuery({
     queryKey: ['projects', 'agents', project.id],
     queryFn: async () => {
@@ -65,10 +59,8 @@ export default function ProjectActivityPanel({ project, membership = null, onClo
     agentState(agent.run).active || claimsByChat.has(String(agent.id))
   )).length
 
-  return createPortal(<div className="project-collab__overlay" onPointerDown={event => { if (event.target === event.currentTarget) onClose?.() }}>
-    <aside ref={cardRef} className="project-collab" role="dialog" aria-modal="true" aria-labelledby="project-activity-title" tabIndex={-1}>
-      <header className="project-collab__head"><ProjectIdentityIcon project={project} size={34} /><div><h2 id="project-activity-title">Activity</h2><span>{project.name}</span></div><button ref={closeRef} type="button" aria-label="Close activity panel" onClick={onClose}><X width={18} height={18} /></button></header>
-      <div className="project-collab__body">
+  return (
+      <div className="project-collab__body project-activity">
         {claimsQuery.isError && <button type="button" onClick={() => claimsQuery.refetch()}>Retry active work</button>}
         {!claimsQuery.isLoading && !claimsQuery.isError && humanClaims.length === 0 && <p className="project-collab__empty">No one is currently working in a file.</p>}
           {humanClaims.length > 0 && <section aria-labelledby="project-active-work-heading">
@@ -112,6 +104,5 @@ export default function ProjectActivityPanel({ project, membership = null, onClo
           </section>}
 
       </div>
-    </aside>
-  </div>, document.body)
+  )
 }

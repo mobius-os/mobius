@@ -1,9 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Members } from '@openai/apps-sdk-ui/components/Icon'
 // Lucide's per-file icons load with the project screen; an SDK icon would join
 // the shared Icon chunk every first paint downloads.
-import Activity from 'lucide-react/dist/esm/icons/activity.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import Menu from 'lucide-react/dist/esm/icons/menu.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -25,7 +23,6 @@ import ProjectArtifactRows from './ProjectArtifactRows.jsx'
 import ProjectChatList from './ProjectChatList.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import ProjectNav from './ProjectNav.jsx'
-import ProjectActivityPanel from './ProjectActivityPanel.jsx'
 import ProjectSettings from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
 import './Projects.css'
@@ -36,8 +33,8 @@ const COMPACT_WIDTH = 520
 const LINKED_APP_ROW = 'linked-app'
 
 // A project in front is its own workspace: its sidebar, drawn like the Möbius
-// sidebar (New chat, Files, its results, its starter prompts, Share and Activity,
-// then its chats; Settings sits beside its name), beside its own strip of tabs. Its chats, its
+// sidebar (New chat, Files, its results, its starter prompts,
+// then its chats; Settings, with Share and Activity, sits beside its name), beside its own strip of tabs. Its chats, its
 // results, its files and the Results page all open as those tabs, so the
 // project covers the Möbius tab strips while it is in front (Shell.jsx).
 // Files steps the sidebar into the project's file tree.
@@ -94,10 +91,8 @@ export default function ProjectWorkspace({
   const [creatingChat, setCreatingChat] = useState(false)
   // The settings window's open section (general, people, version-control), or null.
   const [settingsSection, setSettingsSection] = useState(null)
-  const [activityOpen, setActivityOpen] = useState(false)
   const settingsHistory = useHistoryDismiss(() => setSettingsSection(null))
   const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
-  const activityHistory = useHistoryDismiss(() => setActivityOpen(false))
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front.
   // A project the shell opens for a chat, result or file starts on that tab.
@@ -135,14 +130,6 @@ export default function ProjectWorkspace({
     () => (member ? memberFileSource(project.id, membership.role) : undefined),
     [member, project.id, membership?.role],
   )
-  const claimsQuery = useQuery({
-    queryKey: projectQueries.keys.workClaims(project.id),
-    queryFn: async () => jsonOrThrow(
-      await api.projects.workClaims(project.id), 'Active work failed:',
-    ),
-    refetchInterval: 10_000,
-  })
-  const activeWorkCount = claimsQuery.data?.claims?.length || 0
   // The same status the Finder reads (one shared query): its changed files.
   const gitStatusQuery = useQuery({
     queryKey: ['projects', 'git', project.id, 'status'],
@@ -448,9 +435,9 @@ export default function ProjectWorkspace({
       project={project}
       title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
       onAllProjects={onBack ? fromDrawer(onBack) : null}
-      // Settings (rename, delete, people, version control) are the owner's.
-      headerAction={member ? null : (
-        <button type="button" className="project-nav__icon project-nav__settings" aria-label="Project settings" title="Project settings" aria-haspopup="dialog" onClick={fromDrawer(() => openSettings('general'))}>
+      // Settings: everything for the owner; a member sees only Activity there.
+      headerAction={(
+        <button type="button" className="project-nav__icon project-nav__settings" aria-label="Project settings" title="Project settings" aria-haspopup="dialog" onClick={fromDrawer(() => openSettings(member ? 'activity' : 'general'))}>
           <SettingsNavIcon width={18} height={18} aria-hidden="true" />
         </button>
       )}
@@ -479,15 +466,6 @@ export default function ProjectWorkspace({
             disabled: creatingChat,
             onClick: fromDrawer(() => void createChat({ title: action.name, prompt: action.prompt })),
           })),
-        },
-        {
-          id: 'project',
-          title: 'Project',
-          items: [
-            // Sharing is the owner's: a member does not see it.
-            !member && { id: 'share', label: 'Share', Icon: Members, popup: 'dialog', onClick: fromDrawer(() => openSettings('people')) },
-            { id: 'activity', label: 'Activity', Icon: Activity, end: activeWorkCount || null, onClick: fromDrawer(() => { activityHistory.open(); setActivityOpen(true) }) },
-          ].filter(Boolean),
         },
       ]}
       chats={chatsSection}
@@ -617,13 +595,13 @@ export default function ProjectWorkspace({
         </div>
       </div>
       {compact && projectNav}
-      {activityOpen && <ProjectActivityPanel project={project} membership={membership} onClose={activityHistory.close} />}
       {settingsSection && <ProjectSettings
         project={project}
         section={settingsSection}
         onSection={setSettingsSection}
         onClose={settingsHistory.close}
         canShare={!member}
+        membership={membership}
         onRename={onRename}
         onDelete={onDelete}
         onOpenChat={onOpenChat}

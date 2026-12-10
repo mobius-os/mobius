@@ -63,12 +63,12 @@ function renderWorkspace(props = {}, status, projectFields = {}) {
   )
 }
 
-test('the project sidebar lists New chat, Files, Results, the project actions, then Chats, beside the Results page', () => {
+test('the project sidebar lists New chat, Files, Results, then Chats, beside the Results page', () => {
   const markup = renderWorkspace({ onBack() {} })
   assert.doesNotMatch(markup, /role="tablist"|role="tab"|role="tabpanel"/)
   const sidebar = sidebarOf(markup)
   assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"/)
-  const order = ['>New chat<', '>Files<', '>Results<', '>Share<', '>Activity<', '>Chats<'].map(label => sidebar.indexOf(label))
+  const order = ['>New chat<', '>Files<', '>Results<', '>Chats<'].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   // New chat is an action, never a place: like the Möbius sidebar's, it is never highlighted.
@@ -227,7 +227,7 @@ test('ordinary preserved copies use the normal Project workspace', () => {
   }, ...RESULTS })
   assert.match(markup, /aria-label="Preserved copy project"/)
   assert.match(markup, />Results<\/h2>/)
-  assert.match(sidebarOf(markup), /drawer__item-text">Share<\/span>/)
+  assert.match(sidebarOf(markup), /aria-label="Project settings"/)
   assert.doesNotMatch(markup, /app-source-workspace|>Build &amp; update app<\/button>/)
 })
 
@@ -267,7 +267,7 @@ test('the file tree is a list of buttons whose folder button says whether it is 
   assert.doesNotMatch(markup, /title="notes.md"[^>]*aria-expanded/)
 })
 
-test('an Edit source request is handled once, and the theme view gives way to a tab', async () => {
+test('an Edit source request is handled once', async () => {
   const { readFileSync } = await import('node:fs')
   const finder = readFileSync(new URL('../../components/Projects/ProjectFinder.jsx', import.meta.url), 'utf8')
   const workspace = readFileSync(new URL('../../components/Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
@@ -285,13 +285,13 @@ test('an Edit source request is handled once, and the theme view gives way to a 
   assert.match(workspace, /onActivate=\{\(\) => openTab\(id\)\}/)
 })
 
-test('Files shows only the project files, and collaboration and activity remain distinct actions', () => {
+test('Files shows only the project files, and the sidebar has no Project section (Share and Activity live in Settings)', () => {
   const files = renderFinder({})
   assert.doesNotMatch(files, /theme reference/i)
   const markup = renderWorkspace({ entryFile: OPEN_FILE })
   const sidebar = sidebarOf(markup)
-  assert.match(sidebar, /drawer__item-text">Share<\/span>/)
-  assert.match(sidebar, /drawer__item-text">Activity<\/span>/)
+  assert.doesNotMatch(sidebar, /aria-label="Project"|drawer__item-text">(Share|Activity|Settings)<\/span>/)
+  assert.match(sidebar, /aria-label="Project settings"/)
   assert.doesNotMatch(markup, /No uncommitted changes|Checking local changes/)
 })
 
@@ -320,8 +320,7 @@ test('app actions live with their icon and output, GitHub and branch live with C
   const status = { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} }
   const sidebar = sidebarOf(renderWorkspace({ linkedApp }, status))
   assert.doesNotMatch(sidebar, /Build &amp; update|Open app|Publish|GitHub|main/)
-  assert.match(sidebar, /Share/)
-  assert.match(sidebar, /Activity/)
+  assert.match(sidebar, /aria-label="Project settings"/)
   assert.match(renderWorkspace({ linkedApp, ...RESULTS }, status), /project-artifacts__app-icon/)
   const markup = renderFinder({ onOpenGit() {} }, status)
   const changes = markup.slice(markup.indexOf('project-finder__changes'), markup.indexOf('project-finder__search'))
@@ -507,9 +506,9 @@ test('a remote project opens in the ordinary project workspace, without its owne
     props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } },
   })
   const sidebar = sidebarOf(markup)
-  // The same workspace as any project: its sidebar, Files, theme, Activity.
+  // The same workspace as any project: its sidebar, Files, and Settings for Activity.
   assert.match(sidebar, /drawer__item-text">Files<\/span>/)
-  assert.match(sidebar, /drawer__item-text">Activity<\/span>/)
+  assert.match(sidebar, /aria-label="Project settings"/)
   assert.match(sidebar, /@ana’s project · Editor/)
   // Renaming, sharing, Settings and the GitHub connection are the owner's.
   assert.doesNotMatch(markup, /aria-label="Rename Garden"/)
