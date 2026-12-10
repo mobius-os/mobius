@@ -133,16 +133,16 @@
   pointer-events: none;
   border: 2px dashed color-mix(in srgb, var(--accent) 72%, transparent);
   border-radius: 18px;
-  background: color-mix(in srgb, var(--accent) 9%, var(--bg));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent);
+  /* The chat dims behind the dashed purple line; the line is the signal. */
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
 }
 
 .chat__file-drop-card {
   padding: 10px 16px;
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-light));
+  border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--text);
-  background: color-mix(in srgb, var(--surface) 92%, var(--accent));
+  background: var(--surface);
   box-shadow: 0 8px 28px color-mix(in srgb, #000 18%, transparent);
   font-size: 14px;
   font-weight: 600;
@@ -365,14 +365,14 @@
 }
 .chat__quick-action-chip:hover {
   background: var(--surface-2, var(--surface));
-  border-color: var(--accent-dim, var(--accent));
+  border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
 }
 .chat__quick-action-chip:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 .chat__quick-action-chip:active {
-  background: var(--accent-dim, color-mix(in srgb, var(--accent) 12%, transparent));
+  background: var(--sel-fill, var(--surface-2));
 }
 
 /* ── Messages ──────────────────────────────────────── */
@@ -740,9 +740,9 @@
   .chat:not(.chat-embed *) .chat__input { --reading-leading: calc(24 / 14); }
 }
 
-/* Bubble layout only — background/color/box-shadow live in index.css
-   so the visual treatment is owned in one place. Do NOT re-declare
-   those here. */
+/* Bubble layout only — background/color/box-shadow live in index.css (the
+   neutral, raised --surface-2 bubble) so the visual treatment is owned in
+   one place. Do NOT re-declare those here. */
 .chat__text--user {
   padding: 11px 16px;
   border-radius: 18px 18px 5px 18px;
@@ -783,9 +783,9 @@
   display: inline-block;
   margin-right: 9px;
   padding: 1px 7px;
-  border: 1px solid color-mix(in srgb, var(--accent-fg) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 18%, transparent);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent-fg) 14%, transparent);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
   font-size: 10px;
   font-weight: 750;
   line-height: 1.55;
@@ -850,13 +850,14 @@
   color: var(--danger);
 }
 /* Provider-limit park (design §2.4): a rate-limit note is a WAIT state, not a
-   failure, so soften the danger tint toward the neutral accent and let the
-   reset time + Resume-now button carry the card. Declared after
+   failure, so it is a plain card with a neutral edge; its small purple icon
+   (the lifecycle tone) is what sets a calm pause apart from a red error, and
+   the reset time + Resume-now button carry the card. Declared after
    .chat__text--error so the override wins (the element carries both classes). */
 .chat__text--parked {
   --lifecycle-tone: var(--accent);
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--border-light));
+  background: var(--surface);
+  border-color: var(--border);
 }
 .chat__recovery-title {
   color: var(--text);
@@ -865,7 +866,7 @@
   line-height: 1.4;
 }
 .chat__recovery-title--paused {
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
 }
 .chat__recovery-copy {
   margin-top: 4px;
@@ -911,10 +912,10 @@
 .chat__recovery-action {
   min-height: 44px;
   padding: 8px 14px;
-  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border-light));
+  border: 1px solid var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
   border-radius: 8px;
-  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
-  color: var(--accent-text, var(--accent));
+  background: var(--btn-fill, var(--surface-2));
+  color: var(--text);
   font: inherit;
   font-size: 13px;
   font-weight: 650;
@@ -922,8 +923,8 @@
   transition: background 0.15s, border-color 0.15s, transform 0.08s;
 }
 .chat__recovery-action:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 26%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 65%, var(--border-light));
+  background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
+  border-color: color-mix(in srgb, var(--text) 22%, transparent);
 }
 .chat__recovery-action:active:not(:disabled) { transform: scale(0.97); }
 .chat__recovery-action--quiet {
@@ -946,7 +947,9 @@
   font-size: 12px;
 }
 
-/* Keep Settings' black/purple semantics at a compact chat-menu scale.
+/* Keep Settings' switch semantics at a compact chat-menu scale: "on" is an
+   ink track (--text) with a --bg knob, so the knob position and the fill say
+   on/off without colour; disabled-on is a mid grey that reads as asleep.
    Tailwind's unlayered button reset otherwise wins over the SDK component
    layer and erases the track, leaving only a floating white thumb. */
 .chat-policy-switch {
@@ -956,9 +959,9 @@
   --switch-thumb-offset: 2px;
   --switch-track-color: var(--border);
   --switch-track-color-hover: var(--surface-2);
-  --switch-track-color-checked: var(--accent);
+  --switch-track-color-checked: var(--text);
   --switch-track-color-disabled: var(--surface);
-  --switch-track-color-checked-disabled: var(--accent-dim);
+  --switch-track-color-checked-disabled: color-mix(in srgb, var(--text) 30%, var(--surface));
   --color-ring: var(--accent);
 }
 
@@ -967,6 +970,7 @@
   border-radius: var(--radius-full, 9999px);
 }
 .chat-policy-switch button[role="switch"][data-state="checked"] {
+  --switch-thumb-color: var(--bg);
   background: var(--switch-track-color-checked);
 }
 .chat-policy-switch button[role="switch"][data-disabled] {
@@ -982,18 +986,10 @@
   max-width: 100%;
   margin-top: 8px;
 }
-/* The retry is the main action of a paused card: a solid fill, with the
-   outlined "Switch provider" beside it and the quiet auto-continue choice
-   under both. The container query lets the pair share a narrow card's width. */
-.chat__resume {
-  border-color: var(--accent-fill, var(--accent));
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
-}
-.chat__resume:hover:not(:disabled) {
-  border-color: var(--accent-fill-hover, var(--accent-hover, var(--accent)));
-  background: var(--accent-fill-hover, var(--accent-hover, var(--accent)));
-}
+/* The retry is the main action of a paused card: the recovery action's
+   neutral fill and bold label, with the outlined "Switch provider" beside it
+   and the quiet auto-continue choice under both. The container query lets
+   the pair share a narrow card's width. */
 .chat__recovery-actionbar {
   container-type: inline-size;
   display: grid;
@@ -1289,13 +1285,13 @@
 @media (hover: hover) and (pointer: fine) {
   .chat__memory-note:not(.chat__memory-note--static):hover,
   .chat__app-activity-resource:not(.chat__app-activity-resource--static):hover {
-    background: color-mix(in srgb, var(--accent-dim) 30%, transparent);
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
   }
 }
 
 .chat__memory-note:not(.chat__memory-note--static):active,
 .chat__app-activity-resource:not(.chat__app-activity-resource--static):active {
-  background: color-mix(in srgb, var(--accent-dim) 46%, transparent);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .chat__memory-state,
@@ -1420,15 +1416,12 @@
   background: color-mix(in srgb, var(--muted) 15%, transparent);
 }
 
+/* Kinds are grey tags with bright text; only a blocker keeps a colour. */
 .chat__peer-kind--request,
-.chat__peer-kind--finding {
-  color: color-mix(in srgb, var(--accent) 82%, var(--text));
-  background: color-mix(in srgb, var(--accent-dim) 42%, transparent);
-}
-
+.chat__peer-kind--finding,
 .chat__peer-kind--handoff {
-  color: color-mix(in srgb, var(--accent) 60%, var(--text));
-  background: color-mix(in srgb, var(--accent-dim) 30%, transparent);
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .chat__peer-kind--blocker {
@@ -1458,14 +1451,17 @@
   overflow-wrap: anywhere;
 }
 
+/* Running versus done is carried by the running spinner and the done mark,
+   not by colour: the running card is the opaque card with the neutral edge,
+   the finished one a hairline on the page. */
 .chat__tool--running {
   background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
-  border: 1px solid var(--accent, var(--border-light)); /* CONTRACT: vivid accent line; falls back to hairline if accent unset */
+  border: 1px solid var(--border); /* CONTRACT: neutral card edge; the purple spinner marks it running */
 }
 
 .chat__tool--done {
-  background: color-mix(in srgb, var(--accent) 5%, transparent); /* CONTRACT: 5% accent tint — must sit on the opaque message-list fill beneath, NOT used as a standalone surface */
-  border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border-light)); /* CONTRACT: 1px line mixing accent with hairline */
+  background: transparent; /* CONTRACT: no fill — the finished card sits on the opaque message-list fill beneath */
+  border: 1px solid var(--border-light); /* CONTRACT: 1px hairline */
 }
 
 /* A lone activity is already one disclosure row; putting a card boundary
@@ -1756,7 +1752,7 @@
   font: 500 11px/1.2 var(--font, system-ui, sans-serif);
 }
 
-.chat__tool-copy--copied { color: var(--accent); }
+.chat__tool-copy--copied { color: var(--text); }
 .chat__tool-copy--failed { color: var(--danger); }
 .chat__tool-copy:disabled { cursor: default; opacity: 0.45; }
 .chat__tool-copy:focus-visible {
@@ -1816,13 +1812,14 @@
 
 @media (hover: hover) {
   .chat__source-chip:hover {
-    background: color-mix(in srgb, var(--accent-dim) 42%, var(--surface-2));
-    border-color: color-mix(in srgb, var(--accent) 42%, var(--border-light));
+    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
+    border-color: var(--border);
   }
 }
 
 .chat__source-chip:active {
-  background: var(--accent-dim);
+  background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
+  border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
 }
 
 .chat__source-icon {
@@ -1834,9 +1831,9 @@
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  color: color-mix(in srgb, var(--accent) 88%, var(--text));
-  background: color-mix(in srgb, var(--accent-dim) 82%, var(--surface));
-  border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
@@ -1852,7 +1849,7 @@
   width: 16px;
   height: 16px;
   object-fit: contain;
-  background: color-mix(in srgb, var(--accent-dim) 82%, var(--surface));
+  background: var(--surface);
   opacity: 0;
 }
 
@@ -2459,10 +2456,10 @@
 
 /* A marker is a product/system moment ("the chat was summarized", "the turn
    was interrupted"), not a tool call — so it gets a labeled card instead of
-   the generic tool block or a chat bubble. The accent tint marks it as
-   Möbius-authored without shouting; it sits a touch lower-key than an active
-   tool block (4% vs 5%) and uses the regular text font rather than --mono so
-   it reads as prose, not output. Shared shell in MarkerCard.jsx; renamed 1:1
+   the generic tool block or a chat bubble. A plain card with a neutral edge
+   and the small purple lifecycle icon marks it as Möbius-authored without
+   shouting; it uses the regular text font rather than --mono so it reads as
+   prose, not output. Shared shell in MarkerCard.jsx; renamed 1:1
    from the old `.chat__compaction*` selectors (compaction is the first
    marker, so its look is the default). */
 .chat__marker {
@@ -2470,8 +2467,8 @@
   min-width: 0;
   align-self: stretch;
   border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border-light)); /* CONTRACT: accent-tinted hairline framing the marker card */
-  background: color-mix(in srgb, var(--accent) 4%, transparent); /* CONTRACT: faint accent tint — sits on the opaque message-list fill beneath, not a standalone surface */
+  border: 1px solid var(--border); /* CONTRACT: neutral edge framing the marker card */
+  background: var(--surface); /* CONTRACT: opaque card fill; the lifecycle icon carries the accent */
   overflow: hidden;
 }
 
@@ -2544,7 +2541,7 @@
   font-size: 13px;
   color: var(--text); /* CONTRACT: high-contrast briefing prose on opaque fill */
   line-height: 1.5;
-  border-top: 1px solid color-mix(in srgb, var(--accent) 14%, var(--border-light)); /* CONTRACT: hairline divider between header and expanded body */
+  border-top: 1px solid var(--border-light); /* CONTRACT: hairline divider between header and expanded body */
   margin-top: 2px;
   max-height: 360px;
   overflow-y: auto;
@@ -2809,8 +2806,8 @@
   max-width: 45%;
   padding: 1px 9px;
   border-radius: 999px;
-  color: var(--accent-text, var(--accent));
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text);
+  background: var(--sel-fill, var(--surface-2));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3205,7 +3202,7 @@
   border: 1px solid var(--accent); /* CONTRACT: vivid accent line */
   background: color-mix(in srgb, var(--accent) 16%, color-mix(in srgb, var(--surface) 78%, transparent));
   backdrop-filter: blur(16px) saturate(140%);
-  color: var(--accent-text, var(--accent)); /* CONTRACT: text-safe accent text */
+  color: var(--text); /* CONTRACT: theme text on the accent-tinted pill */
   font-size: 12px;
   font-weight: 600;
   line-height: 1.35;
@@ -4518,7 +4515,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 15%, transparent);
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font-size: 10px;
   font-weight: 750;
   letter-spacing: 0.055em;
@@ -4557,7 +4554,7 @@
 }
 
 .chat__wait-card--expanded {
-  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-light));
+  border-color: var(--border);
   background: var(--surface);
 }
 
@@ -4763,7 +4760,9 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
   font: inherit;
   cursor: pointer;
 }
@@ -4875,8 +4874,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 @media (hover: hover) and (pointer: fine) {
   .chat__archived-restore:hover {
-    border-color: color-mix(in srgb, var(--accent) 40%, var(--border-light));
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    border-color: var(--border);
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
   }
 }
 
@@ -4903,9 +4902,9 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 @media (hover: hover) and (pointer: fine) {
   .chat__wait-cancel:hover {
-    border-color: color-mix(in srgb, var(--accent) 35%, var(--border-light));
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
-    color: var(--accent-text, var(--accent));
+    border-color: var(--border);
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
+    color: var(--text);
   }
 }
 
@@ -5078,6 +5077,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   color: var(--muted);
 }
 
+/* Live tasks read in full-strength text; the running one is marked by its
+   purple ring, not a tinted row (purple marks a detail, never an area). */
 .chat__goal-task--running,
 .chat__goal-task--starting,
 .chat__goal-task--resuming,
@@ -5085,7 +5086,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__goal-task--ready,
 .chat__goal-task--verify {
   color: var(--text);
-  background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 
 .chat__goal-task-marker {
@@ -5351,8 +5351,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
    the owner can see where the edit will land, and its pencil becomes Stop
    editing, which hands the chat box back to the draft without saving. */
 .queued__row--in-composer {
-  background: color-mix(in srgb, var(--accent) 8%, var(--surface)); /* CONTRACT: accent wash on opaque fill */
-  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 70%, transparent);
+  background: var(--sel-fill, var(--surface-2)); /* CONTRACT: selected neutral fill on opaque surface */
+  box-shadow: inset 2px 0 0 var(--text);
 }
 
 .queued__in-composer {
@@ -5366,7 +5366,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   font: inherit;
   font-size: 11.5px;
   line-height: 1.2;
-  color: var(--accent-text, var(--accent)); /* CONTRACT: accent text on the tinted row */
+  color: var(--text); /* CONTRACT: theme text on the tinted row */
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.15s, border-color 0.15s;
@@ -5375,7 +5375,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   cursor: default;
 }
 .queued__in-composer:not(:disabled):active {
-  background: color-mix(in srgb, var(--accent) 20%, var(--surface)); /* CONTRACT: press fill, as the other queued actions give on touch */
+  background: color-mix(in srgb, var(--text) 14%, var(--surface-2)); /* CONTRACT: neutral press fill, as the other queued actions give on touch */
 }
 .queued__in-composer:focus-visible {
   outline: none;
@@ -5435,7 +5435,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   }
 
   .queued__row--in-composer:hover {
-    background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+    background: var(--sel-fill, var(--surface-2));
   }
 
   /* Every action lights a fill of its own: a colour change alone left Edit
@@ -5448,8 +5448,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   }
 
   .queued__in-composer:not(:disabled):hover {
-    background: color-mix(in srgb, var(--accent) 20%, var(--surface)); /* CONTRACT: accent wash on opaque fill, clear of the row's own */
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--border-light));
+    background: color-mix(in srgb, var(--text) 9%, var(--surface-2)); /* CONTRACT: neutral raised fill on opaque surface */
+    border-color: color-mix(in srgb, var(--text) 22%, var(--border-light));
   }
 
   .queued__steer:not(:disabled):hover {
@@ -5523,12 +5523,12 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__peer-time { flex: none; font: 400 11px/1.4 var(--font); color: var(--muted); font-variant-numeric: tabular-nums; }
 .chat__peer-delivery { margin: 0; color: var(--muted); font-size: 12px; }
 .chat__peer-links { display: flex; flex-wrap: wrap; gap: 8px; }
-.chat__peer-links a { color: var(--accent-text, var(--accent)); text-underline-offset: 3px; overflow-wrap: anywhere; }
+.chat__peer-links a { color: inherit; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
 .chat__peer-link-button {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--accent-text, var(--accent)); /* CONTRACT: link-coloured action beside the chat link */
+  color: inherit; /* CONTRACT: underlined text action beside the chat link, never accent-coloured */
   font: inherit;
   text-decoration: underline;
   text-underline-offset: 3px;
@@ -5589,7 +5589,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   text-underline-offset: 3px;
   overflow-wrap: anywhere;
 }
-.chat__dependency-link:hover { color: var(--accent-text, var(--accent)); }
+.chat__dependency-link:hover { text-decoration-thickness: 2px; }
 .chat__dependency-backlinks a:focus-visible,
 .chat__dependency-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
 .chat__dependency-history-detail { margin: 6px 0 0 38px; font-size: 12px; }

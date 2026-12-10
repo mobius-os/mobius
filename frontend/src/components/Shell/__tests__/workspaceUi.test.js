@@ -138,11 +138,11 @@ test('the canonical workspace snapshot survives a closed PWA relaunch', () => {
   )
 })
 
-test('the drop preview reads as an 18% accent fill with a 2px border and morph', () => {
+test('the drop preview reads as a 2px accent outline over a faint neutral fill, and morphs', () => {
   const rule = css.match(/\.workspace__drop-preview\s*\{[\s\S]*?\}/)?.[0] || ''
   assert.match(rule, /position:\s*fixed/)
   assert.match(rule, /border:\s*2px solid var\(--accent\)/)
-  assert.match(rule, /var\(--accent\)\s*18%/)
+  assert.match(rule, /background:\s*color-mix\(in srgb, var\(--text\) 6%, transparent\)/)
   assert.match(rule, /border-radius:\s*10px/)
   // First-appear fade (60ms) + zone-to-zone morph (90ms cubic-bezier) — the faster
   // morph makes the larger uncapped bands feel even more responsive.
