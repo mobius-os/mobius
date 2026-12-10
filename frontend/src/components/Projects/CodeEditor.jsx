@@ -52,6 +52,7 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
         liveRef.current = liveModule.openLiveDocument({
           url: options.url,
           token: options.token,
+          renewToken: options.renewToken,
           path: options.path,
           opened: toEditorText(options.opened ?? start.value, lineBreak),
           host: editorRef.current.liveHost,

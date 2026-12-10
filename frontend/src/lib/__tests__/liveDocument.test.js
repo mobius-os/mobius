@@ -644,3 +644,15 @@ test('an editor reset from far behind sends its cursor again, and everyone shows
   assert.equal(after.at(-1).version, server.version)
   assert.deepEqual(a.peers.at(-1), [{ id: 9, actor: 'member:1', name: 'Mo', anchor: 1, head: 1 }])
 })
+
+// The editor builds openLiveDocument's options itself, so a connection option
+// the page supplies (ProjectFinder's `live`) must be forwarded by name, or it
+// silently falls back to a default: renewToken once fell back to `token`.
+test('the code editor forwards every connection option the page gives it', async () => {
+  const { readFileSync } = await import('node:fs')
+  const editor = readFileSync(new URL('../../components/Projects/CodeEditor.jsx', import.meta.url), 'utf8')
+  const call = editor.slice(editor.indexOf('openLiveDocument({'), editor.indexOf('host: editorRef.current.liveHost'))
+  for (const option of ['url', 'token', 'renewToken', 'path']) {
+    assert.match(call, new RegExp(`\\b${option}: options\\.${option},`), option)
+  }
+})

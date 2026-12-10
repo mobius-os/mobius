@@ -248,6 +248,36 @@ def test_a_save_from_elsewhere_reaches_open_editors(live, auth):
   assert apply_changes("one\ntwo\n", seen["updates"][0]["changes"]) == "one\ntwo\nthree\n"
 
 
+def test_a_save_landing_while_the_session_loads_still_reaches_its_editors(live, auth, monkeypatch):
+  """A save committed after the session read the file but before it started
+  following the project's changes is neither in the loaded text nor woken
+  for: the session must still take it in, not keep the old text for a later
+  checkpoint to write over it."""
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  keep = text_sessions.project_versions.keep
+  landed = []
+
+  def keep_with_a_save_landing(project_id, raw):
+    if not landed:
+      landed.append(True)
+      response = client.put(f"/api/projects/{project}/file?path=n.txt", headers={"Authorization": f"Bearer {mo_token}"},
+                            json={"content": "one\ntwo\nthree\n", "expected_revision": _rev("one\ntwo\n"),
+                                  "opened_revision": _rev("one\ntwo\n")})
+      assert response.status_code == 200
+    return keep(project_id, raw)
+
+  monkeypatch.setattr(text_sessions.project_versions, "keep", keep_with_a_save_landing)
+  with client.websocket_connect(f"/api/projects/{project}/document") as owner:
+    doc = _open(owner, _token(auth))
+    assert landed and doc["text"] == "one\ntwo\n"
+    session = text_sessions._sessions[(project, "n.txt")]
+    _eventually(lambda: session.text == "one\ntwo\nthree\n", timeout=3)
+    seen = _until(owner, "updates")
+  assert apply_changes("one\ntwo\n", seen["updates"][0]["changes"]) == "one\ntwo\nthree\n"
+  assert _file(client, auth, project) == "one\ntwo\nthree\n"
+
+
 def test_a_save_from_elsewhere_combines_with_typing_not_yet_written(live, auth, monkeypatch):
   monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
   client = live

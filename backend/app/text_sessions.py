@@ -270,6 +270,10 @@ def _latest_change_id(project_id: str) -> int:
 def _load(project_id: str, root: Path, path: str) -> Session:
   """Build a session from the file, its last checkpoint and the changes
   stored after it (what a restart left)."""
+  # The change-log cursor comes before the read: a save landing after it is
+  # then either already in the text read (its revision is the one loaded,
+  # so _outside_changes skips it) or still ahead of the cursor for _tend.
+  feed_cursor = _latest_change_id(project_id)
   target = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
   if not target.is_file() or target.stat().st_size > MAX_SESSION_BYTES:
     raise SessionUnavailable("This file cannot be edited together.")
@@ -309,7 +313,7 @@ def _load(project_id: str, root: Path, path: str) -> Session:
     checkpoint.version if checkpoint is not None else 0,
     log_from=(oldest - 1) if oldest is not None else version, line_break=style,
   )
-  session.feed_cursor = _latest_change_id(project_id)
+  session.feed_cursor = feed_cursor
   if pending:
     session.authors = authors
     session.dirty_since = time.monotonic()  # replayed typing: checkpoint it
@@ -749,6 +753,9 @@ async def _tend(session: Session) -> None:
   """Checkpoint after quiet typing, take outside changes in, unload when idle."""
   with project_feed.Follow(session.project_id) as follow:
     try:
+      # A save between the load's cursor and this follower woke nobody.
+      if await asyncio.to_thread(_latest_change_id, session.project_id) > session.feed_cursor:
+        await _take_outside(session)
       while True:
         if await follow.changed(CHECKPOINT_QUIET_S / 2):
           await _take_outside(session)
