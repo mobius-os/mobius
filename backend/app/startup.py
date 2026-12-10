@@ -361,6 +361,16 @@ def _verify_app_identity_cutover(context: StartupContext) -> None:
     raise RuntimeError("app identity database/filesystem cutover is incomplete")
 
 
+async def _recover_text_sessions(context: StartupContext) -> None:
+  """Accepted co-editing changes that a crash kept from the file are written
+  now (``text_sessions``)."""
+  from app import text_sessions
+
+  recovered = await text_sessions.recover_unsaved()
+  if recovered:
+    context.logger.info("recovered %s co-editing sessions", recovered)
+
+
 def _settle_launcher_sessions(context: StartupContext) -> None:
   from app import launcher_side
   from app.database import SessionLocal
@@ -588,17 +598,6 @@ def _start_chat_writer(_context: StartupContext) -> None:
   from app.chat_writer import start_writer
 
   start_writer()
-
-
-def _start_transcript_conversion(_context: StartupContext) -> None:
-  """Convert chats the previous release wrote, in the background.
-
-  Readiness never waits for it: until a chat converts, its readers read its
-  legacy value, and its first write converts it inline (transcript_rows).
-  """
-  from app.chat_writer import start_transcript_conversion
-
-  start_transcript_conversion()
 
 
 def _backfill_active_assistant_identities(context: StartupContext) -> None:
@@ -834,11 +833,11 @@ DATABASE_STARTUP_TASKS = (
   # failures still fail open exactly as they did when the writer started near
   # the end of the plan.
   StartupTask("start chat writer", _start_chat_writer),
-  StartupTask("start transcript conversion", _start_transcript_conversion),
   StartupTask(
     "backfill active assistant identities",
     _backfill_active_assistant_identities,
   ),
+  StartupTask("recover co-editing sessions", _recover_text_sessions),
   StartupTask("purge expired chat tombstones", _purge_expired_chats),
   StartupTask("backfill prompt snapshots", _backfill_prompt_snapshots),
   # A checkout that cannot be placed relative to its update must not resume

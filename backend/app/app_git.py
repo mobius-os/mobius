@@ -60,6 +60,7 @@ app with no source_dir has no `.git`.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -76,6 +77,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Callable, Iterable, Iterator
+from urllib.parse import urlsplit
 
 from app import managed_paths
 
@@ -130,11 +132,18 @@ class GitTransferFailed(RuntimeError):
   ``transient`` says whether the same transfer may later succeed unchanged: a
   timeout or a dropped connection may, a missing ref or repository, refused
   credentials, a name that does not exist or a full disk will not.
+
+  ``access_denied`` says the host refused this repository to the caller
+  (not found, forbidden, or credentials refused), which for a private source
+  means its access was removed rather than that the network failed.
   """
 
-  def __init__(self, message: str, *, transient: bool = True) -> None:
+  def __init__(
+    self, message: str, *, transient: bool = True, access_denied: bool = False,
+  ) -> None:
     super().__init__(message)
     self.transient = transient
+    self.access_denied = access_denied
 
 
 class GitTransferTimeout(GitTransferFailed):
@@ -143,6 +152,79 @@ class GitTransferTimeout(GitTransferFailed):
 
 class HistoryIncomplete(RuntimeError):
   """A shallow app repository hides the merge base an update needs."""
+
+
+# A Store publisher may deliberately restart an app's history (for example to
+# purge leaked personal data). The publish step then writes this marker line,
+# followed by one ``Reason:`` line, into the release proof commit message
+# (routes/community.py, ``_prepare_existing_github_revision``); installs read it
+# back with ``declared_history_restart`` to explain the restart to the owner.
+HISTORY_RESTART_MARKER = "[mobius-store-history-restart]"
+_HISTORY_RESTART_REASON = "Reason: "
+HISTORY_RESTART_REASON_MAX = 500
+
+
+def _fold_reason(reason: str) -> str:
+  """The publisher's own text as one bounded line of printable characters.
+
+  Applied when writing and again when reading: any commit message can carry
+  the marker, so a newline or control character must neither forge further
+  message lines nor reach the owner.
+  """
+  return " ".join(
+    "".join(ch if ch.isprintable() else " " for ch in reason).split()
+  )[:HISTORY_RESTART_REASON_MAX]
+
+
+def history_restart_message(reason: str) -> str:
+  """The proof-message block that declares a history restart and its reason."""
+  return f"{HISTORY_RESTART_MARKER}\n{_HISTORY_RESTART_REASON}{_fold_reason(reason)}"
+
+
+@dataclass(frozen=True)
+class HistoryRestart:
+  """A release that does not continue the recorded upstream history.
+
+  ``declared`` is true when the publisher marked the release as a deliberate
+  restart; ``reason`` is the reason they gave, when they gave one.
+  """
+
+  declared: bool
+  reason: str | None = None
+
+
+def declared_history_restart(message: str) -> HistoryRestart:
+  """Parse the restart declaration (if any) from one commit message."""
+  lines = message.splitlines()
+  for index, line in enumerate(lines):
+    if line.strip() != HISTORY_RESTART_MARKER:
+      continue
+    following = lines[index + 1].strip() if index + 1 < len(lines) else ""
+    reason = (
+      _fold_reason(following[len(_HISTORY_RESTART_REASON):])
+      if following.startswith(_HISTORY_RESTART_REASON) else ""
+    )
+    return HistoryRestart(declared=True, reason=reason or None)
+  return HistoryRestart(declared=False)
+
+
+class UpstreamHistoryRestarted(RuntimeError):
+  """A reviewed release does not continue the recorded upstream.
+
+  Raised by ``promote_upstream`` without moving any ref. The installer turns
+  it into an owner choice: keep the installed version, or adopt the new
+  history with the old upstream as the explicit merge base.
+  """
+
+  def __init__(
+    self, previous_sha: str, fetched_sha: str, restart: HistoryRestart,
+  ) -> None:
+    super().__init__(
+      f"reviewed commit is unrelated to recorded upstream {previous_sha}"
+    )
+    self.previous_sha = previous_sha
+    self.fetched_sha = fetched_sha
+    self.restart = restart
 
 
 # Contribute records a reviewed change as a Git object in the repository that
@@ -498,6 +580,8 @@ def _run(
   read_only: bool = False,
   timeout: int = _GIT_TIMEOUT,
   env: dict[str, str] | None = None,
+  text: bool = True,
+  input: str | bytes | None = None,
 ) -> subprocess.CompletedProcess:
   """Runs `git -C <repo> <args>` with the fixed Mobius identity.
 
@@ -516,12 +600,13 @@ def _run(
     *args,
   ]
   with subprocess.Popen(
-    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text,
+    stdin=None if input is None else subprocess.PIPE,
     start_new_session=True,
     env={**_git_env(repo, read_only=read_only), **(env or {})},
   ) as process:
     try:
-      stdout, stderr = process.communicate(timeout=timeout)
+      stdout, stderr = process.communicate(input, timeout=timeout)
     except subprocess.TimeoutExpired:
       # Git removes its locks on SIGTERM; stop transport children with it.
       try:
@@ -1030,35 +1115,41 @@ def merge_refs(
   app updates, provenance proofs, and the platform updater's conflict fallback.
   It never moves a ref, index, or working tree.
   """
-  repo = Path(source_dir)
-  args = ["merge-tree", "--write-tree", "--name-only", "-z"]
-  if merge_base is not None:
-    args.extend(("--merge-base", merge_base))
-  if allow_unrelated_histories:
-    args.append("--allow-unrelated-histories")
-  args.extend((left, right))
-  proc = _run(
-    repo, *args, check=False, read_only=read_only,
+  tree, stages, conflicted = _merged_tree_and_stages(
+    Path(source_dir), left, right, merge_base, allow_unrelated_histories, read_only,
   )
-  if proc.returncode > 1:
-    detail = proc.stderr.strip() or proc.stdout.strip()
-    raise RuntimeError(
-      f"git merge-tree failed (rc={proc.returncode}): {detail}"
-    )
-  lines = proc.stdout.split("\0")
-  tree_oid = lines[0].strip() if lines else ""
-  if not tree_oid:
-    raise RuntimeError("git merge-tree returned no merged tree")
-  if proc.returncode == 1:
-    paths: list[str] = []
-    for line in lines[1:]:
-      if not line:
-        break
-      paths.append(line)
+  if conflicted:
     return MergeResult(
-      status="conflict", conflict_paths=paths, conflict_tree_oid=tree_oid,
+      status="conflict", conflict_paths=list(stages), conflict_tree_oid=tree,
     )
-  return MergeResult(status="clean", merged_tree_oid=tree_oid)
+  return MergeResult(status="clean", merged_tree_oid=tree)
+
+
+def _merged_tree_and_stages(
+  repo: Path, left: str, right: str, base: str | None,
+  unrelated: bool = False, read_only: bool = False,
+) -> tuple[str, dict[str, list[str]], bool]:
+  """The merged tree, its unresolved index entries, and Git's conflict verdict.
+
+  Git can report a conflict with no unmerged entries (for example a directory
+  rename split between two destinations), so the verdict is returned separately.
+  """
+  args = ["merge-tree", "--write-tree", "--no-messages", "-z"]
+  if base is not None:
+    args.extend(("--merge-base", base))
+  if unrelated:
+    args.append("--allow-unrelated-histories")
+  proc = _run(repo, *args, left, right, check=False, read_only=read_only, text=False)
+  if proc.returncode not in (0, 1):
+    raise RuntimeError(f"git merge-tree failed (rc={proc.returncode}): {os.fsdecode(proc.stderr).strip()}")
+  tree, *rows = os.fsdecode(proc.stdout).rstrip("\0").split("\0")
+  stages: dict[str, list[str]] = {}
+  for row in rows:
+    meta, path = row.split("\t", 1)
+    stages.setdefault(path, []).append(meta)
+  if not tree:
+    raise RuntimeError("git merge-tree returned no merged tree")
+  return tree, stages, proc.returncode == 1
 
 
 def _change_is_subsumed(
@@ -2903,8 +2994,78 @@ def _transient_fetch_error(stderr: str) -> bool:
   return answers[0] if answers else True
 
 
+# The host refused this repository to the caller: GitHub answers a private
+# repository the account cannot read as not found, never as forbidden.
+_ACCESS_DENIED_FETCH_ERROR = re.compile(
+  r"repository\b.*\bnot found|returned error: 40[134]\b"
+  r"|authentication failed|could not read (?:username|password)",
+  re.IGNORECASE,
+)
+# A signed-in transfer that needs the old anonymous one instead: GitHub refused
+# the token itself, or answered with a redirect, which a signed-in transfer
+# never follows (see ``_github_transfer_config``). With credential helpers and
+# prompts disabled, Git reports a refused token as unable to read a username.
+_SIGNED_IN_RETRY_ERROR = re.compile(
+  r"returned error: (?:30[1278]|401)\b|authentication failed"
+  r"|could not read (?:username|password)"
+  r"|invalid username or (?:password|token)|unable to update url base from redirection",
+  re.IGNORECASE,
+)
+_GITHUB_GIT_HOST = "github.com"
+
+
+def _github_transfer_config(url: str) -> dict[str, str]:
+  """Command-scope Git config signing one transfer from github.com in, or {}.
+
+  Only an https github.com URL without credentials gets the owner's GitHub
+  token, so an install or update can read a private repository the owner was
+  given access to. The token travels in the environment only: never in argv
+  (visible to every process), never through a credential helper, and never
+  in the repository's config, so a staged clone adopted as the app's checkout
+  keeps no credential. Configured helpers are emptied so the header is the
+  one credential, and redirects are not followed, because Git would keep
+  sending the header to wherever a redirect pointed its later requests.
+  """
+  parsed = urlsplit(url)
+  try:
+    port = parsed.port
+  except ValueError:
+    return {}
+  if (
+    parsed.scheme != "https"
+    or parsed.hostname != _GITHUB_GIT_HOST
+    or port not in (None, 443)
+    or parsed.username is not None
+    or parsed.password is not None
+  ):
+    return {}
+  # Imported here, not at module level: this module is part of the baked boot
+  # transaction's import closure (``platform_activation``), which never
+  # transfers app source.
+  from app import github_auth
+
+  token = github_auth.get_token()
+  if not token:
+    return {}
+  credential = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+  config = (
+    ("credential.helper", ""),
+    ("http.followRedirects", "false"),
+    (f"http.https://{_GITHUB_GIT_HOST}/.extraheader", f"Authorization: Basic {credential}"),
+  )
+  try:
+    first = max(0, int(os.environ.get("GIT_CONFIG_COUNT") or 0))
+  except ValueError:
+    first = 0
+  env = {"GIT_CONFIG_COUNT": str(first + len(config))}
+  for offset, (key, value) in enumerate(config):
+    env[f"GIT_CONFIG_KEY_{first + offset}"] = key
+    env[f"GIT_CONFIG_VALUE_{first + offset}"] = value
+  return env
+
+
 def _transfer(
-  stage: Path, url: str, ref: str, *, unshallow: bool,
+  stage: Path, url: str, ref: str, *, unshallow: bool, github_sign_in: bool = False,
 ) -> tuple[str, str | None]:
   """Fetch ``ref`` from ``url`` into ``stage``; Git's only network command.
 
@@ -2929,19 +3090,31 @@ def _transfer(
     [immutable] if immutable
     else [f"refs/heads/{requested}", f"refs/tags/{requested}"]
   )
+  signed_in = _github_transfer_config(url) if github_sign_in else {}
+
+  def fetch(source: str, sign_in: dict[str, str]) -> None:
+    _run(
+      stage, *_NO_AUTO_GC,
+      "-c", f"http.lowSpeedLimit={_GIT_LOW_SPEED_LIMIT}",
+      "-c", f"http.lowSpeedTime={_GIT_LOW_SPEED_TIME}",
+      "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+      *(["--unshallow"] if unshallow else []),
+      "--end-of-options", url, f"+{source}:{FETCHED_REF}",
+      # The tag fallback and the failure's classification read Git's
+      # untranslated error text.
+      timeout=_GIT_TRANSFER_TIMEOUT, env={"LC_ALL": "C", **sign_in},
+    )
+
   for source in sources:
     try:
-      _run(
-        stage, *_NO_AUTO_GC,
-        "-c", f"http.lowSpeedLimit={_GIT_LOW_SPEED_LIMIT}",
-        "-c", f"http.lowSpeedTime={_GIT_LOW_SPEED_TIME}",
-        "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-        *(["--unshallow"] if unshallow else []),
-        "--end-of-options", url, f"+{source}:{FETCHED_REF}",
-        # The tag fallback and the failure's classification read Git's
-        # untranslated error text.
-        timeout=_GIT_TRANSFER_TIMEOUT, env={"LC_ALL": "C"},
-      )
+      try:
+        fetch(source, signed_in)
+      except subprocess.CalledProcessError as exc:
+        # A refused token or a moved repository must not break reading a
+        # public app: retry the way the transfer ran before it signed in.
+        if not signed_in or not _SIGNED_IN_RETRY_ERROR.search(exc.stderr or ""):
+          raise
+        fetch(source, {})
       break
     except subprocess.TimeoutExpired as exc:
       raise GitTransferTimeout(
@@ -2953,6 +3126,7 @@ def _transfer(
         raise GitTransferFailed(
           lines[-1] if lines else f"git exited with status {exc.returncode}",
           transient=_transient_fetch_error(exc.stderr or ""),
+          access_denied=bool(_ACCESS_DENIED_FETCH_ERROR.search(exc.stderr or "")),
         ) from exc
   fetched = _resolve_commit(stage, FETCHED_REF)
   if fetched is None:
@@ -2976,8 +3150,14 @@ def _staging_dir(root: Path, prefix: str) -> Path:
   return Path(tempfile.mkdtemp(prefix=prefix, dir=root))
 
 
-def stage_fetch(source_dir: str | Path, url: str, ref: str, root: Path) -> Staged:
+def stage_fetch(
+  source_dir: str | Path, url: str, ref: str, root: Path, *, github_sign_in: bool = False,
+) -> Staged:
   """Transfer ``ref`` for an existing app repo without touching that repo.
+
+  ``github_sign_in`` fetches from GitHub as the owner, for a caller that may
+  read the owner's repositories; otherwise the fetch is anonymous, so a
+  private source answers it as missing.
 
   The bare staging repository borrows the live objects through alternates, so
   Git negotiates with everything the app already has and downloads only new
@@ -3001,7 +3181,9 @@ def stage_fetch(source_dir: str | Path, url: str, ref: str, root: Path) -> Stage
     unshallow = (git_dir / "shallow").is_file()
     if unshallow:
       shutil.copyfile(git_dir / "shallow", stage / "shallow")
-    sha, branch = _transfer(stage, url, ref, unshallow=unshallow)
+    sha, branch = _transfer(
+      stage, url, ref, unshallow=unshallow, github_sign_in=github_sign_in,
+    )
     return Staged(stage, sha, url, branch)
   except BaseException:
     shutil.rmtree(stage, ignore_errors=True)
@@ -3089,13 +3271,17 @@ def present_commit(source_dir: str | Path, ref: str) -> str | None:
   return commit if _resolve_commit(repo, commit, read_only=True) == commit else None
 
 
-def stage_clone(url: str, ref: str, root: Path) -> Staged:
+def stage_clone(
+  url: str, ref: str, root: Path, *, github_sign_in: bool = False,
+) -> Staged:
   """Build a complete real-origin app checkout privately, with no lock held.
 
   ``main`` and ``upstream`` start at the resolved catalog commit, so the
   installed baseline is a real commit an update can fetch from and a local
   fix can be pushed against. A 64-character commit id implies a SHA-256
   repository. ``adopt_clone`` moves the result into place under the locks.
+  ``github_sign_in`` clones from GitHub as the owner, for an install whose
+  caller may read the owner's repositories; otherwise the clone is anonymous.
   """
   stage = _staging_dir(root, "clone-")
   try:
@@ -3106,7 +3292,9 @@ def stage_clone(url: str, ref: str, root: Path) -> Staged:
     # plain file holding the link text, never a real filesystem symlink that
     # could point outside the app directory. Set before the first checkout.
     _run(stage, "config", "core.symlinks", "false")
-    sha, branch = _transfer(stage, url, ref, unshallow=False)
+    sha, branch = _transfer(
+      stage, url, ref, unshallow=False, github_sign_in=github_sign_in,
+    )
     staged = Staged(stage, sha, url, branch)
     _record_origin_branch(stage, staged)
     if branch:
@@ -3186,13 +3374,36 @@ def _release_continues(repo: Path, previous: str, fetched: str) -> bool:
   return ref_is_ancestor(repo, shape[1], fetched) is True
 
 
+def upstream_history_restart(
+  source_dir: str | Path, previous: str, fetched: str,
+) -> HistoryRestart | None:
+  """None when ``fetched`` continues ``previous``, else the restart it is.
+
+  Read-only. A restart's declaration comes from ``fetched``'s own message:
+  the Store's release proof carries it.
+  """
+  repo = Path(source_dir)
+  if not previous or previous == fetched or _release_continues(
+    repo, previous, fetched,
+  ):
+    return None
+  message = _run(
+    repo, "log", "-1", "--format=%B", fetched, check=False, read_only=True,
+  ).stdout
+  return declared_history_restart(message)
+
+
 def promote_upstream(
   source_dir: str | Path,
   commit: str,
   *,
   trusted_origin_adoption: bool = False,
 ) -> FetchUpstreamResult:
-  """Advance managed upstream to one already-fetched immutable commit."""
+  """Advance managed upstream to one already-fetched immutable commit.
+
+  A commit that does not continue the recorded upstream raises
+  ``UpstreamHistoryRestarted`` and moves nothing.
+  """
   repo = Path(source_dir)
   fetched_ref = _resolve_commit(repo, str(commit).lower())
   if fetched_ref is None or fetched_ref != str(commit).lower():
@@ -3206,14 +3417,10 @@ def promote_upstream(
     trusted_origin_adoption
     and ref_trees_equal(repo, LOCAL_BRANCH, fetched_ref)
   )
-  if previous_sha and previous_sha != fetched_ref:
-    if (
-      not _release_continues(repo, previous_sha, fetched_ref)
-      and not equal_local_adoption
-    ):
-      raise RuntimeError(
-        f"reviewed commit is unrelated to recorded upstream {previous_sha}"
-      )
+  if not equal_local_adoption:
+    restart = upstream_history_restart(repo, previous_sha, fetched_ref)
+    if restart is not None:
+      raise UpstreamHistoryRestarted(previous_sha, fetched_ref, restart)
   _run(repo, "branch", "-f", UPSTREAM_BRANCH, fetched_ref)
   return FetchUpstreamResult(
     sha=fetched_ref,
@@ -4787,8 +4994,8 @@ def start_conflict_merge(
 
   When ``merge_base`` is supplied, it is the proven semantic base returned by
   :func:`merge_with_equivalent_changes`. Git's ordinary merge command cannot
-  accept an explicit base, so this path performs the same three-tree merge in
-  the real index with ``read-tree -m -u``, writes conflict markers, and records
+  accept an explicit base, so this path installs the preview tree and its unresolved
+  stages directly in the worktree and index, writes conflict markers, and records
   the normal MERGE_HEAD/ORIG_HEAD state. Abort/finalize therefore remain the
   same as an ordinary merge while already-landed contribution conflicts stay
   eliminated for both platform and app resolvers.
@@ -4818,66 +5025,40 @@ def start_conflict_merge(
       repo, *merge_args, check=False,
     )
   else:
-    verdict = merge_refs(
-      repo, local_branch, upstream_branch, merge_base=merge_base,
+    tree, stages, _conflicted = _merged_tree_and_stages(
+      repo, local_sha, upstream_sha, merge_base,
     )
-    if verdict.status != "conflict" or not verdict.conflict_paths:
+    if not stages:
       return []
     try:
-      # read-tree resolves every clean path directly and leaves only residual
-      # conflicts as staged 1/2/3 entries. The follow-up checkout writes the
-      # familiar markers without collapsing the unmerged index, so binary
-      # conflicts stay unresolved until someone explicitly stages a side.
-      merge_trees_into_worktree(repo, merge_base, local_branch, upstream_branch)
-      # read-tree prepares the exact three-stage index but deliberately does
-      # only trivial whole-blob resolution. Run Git's standard content driver
-      # so disjoint hunks inside one file merge cleanly; a nonzero result is
-      # expected while any genuine conflict remains and is classified below.
+      # Install the exact preview, including its clean renames, modes and
+      # delete/modify survivors. Replace stage zero only on unresolved paths.
+      merge_trees_into_worktree(repo, local_sha, tree)
+      records = []
+      marker_paths = []
+      for path, entries in stages.items():
+        records.append(f"0 {'0' * len(tree)}\t{path}\0")
+        records.extend(f"{entry}\t{path}\0" for entry in entries)
+        sides = {entry.split()[2] for entry in entries if entry.startswith("100")}
+        if {"2", "3"} <= sides:
+          marker_paths.append(path)
       _run(
-        repo, "merge-index", "-o", "git-merge-one-file", "-a", check=False,
+        repo, "update-index", "-z", "--index-info",
+        input=os.fsencode("".join(records)), text=False,
       )
-      stages_by_path: dict[str, set[int]] = {}
-      for row in _run(repo, "ls-files", "-u", "-z").stdout.split("\0"):
-        if "\t" not in row:
-          continue
-        meta, path = row.split("\t", 1)
-        try:
-          stage = int(meta.rsplit(" ", 1)[1])
-        except (IndexError, ValueError):
-          continue
-        stages_by_path.setdefault(path, set()).add(stage)
-      # git-merge-one-file predates Git's modern merge engine and leaves a
-      # stage-1-only entry when both sides deleted the same path (it can even
-      # misdescribe this as a delete/mode conflict). The off-tree verdict
-      # correctly treats that as clean, so finish that unambiguous deletion
-      # before exposing the real residual set.
-      for path, stages in stages_by_path.items():
-        if stages == {1}:
-          _run(repo, "update-index", "--force-remove", "--", path)
-      unresolved = sorted(
-        path for path, stages in stages_by_path.items() if stages != {1}
-      )
-      if unresolved:
-        # Limit marker checkout to paths that remain unmerged. A blanket "."
-        # also consults Git's resolve-undo cache and can resurrect conflicts
-        # that merge-index just resolved cleanly inside the same file. Render
-        # each path independently because delete/modify and binary conflicts
-        # legitimately have no pair of text blobs from which Git can write
-        # markers. Their nonzero checkout is expected: the three-stage index
-        # remains the authoritative unresolved state while other text paths
-        # still receive familiar markers for the resolver.
-        for path in unresolved:
-          _run(
-            repo, "checkout", "--conflict=merge", "--", path, check=False,
-          )
+      if marker_paths:
+        # Keep the resolver's familiar ours/theirs labels on text conflicts.
+        _run(
+          repo, "--literal-pathspecs", "checkout", "--conflict=merge",
+          "--pathspec-from-file=-", "--pathspec-file-nul",
+          input=os.fsencode("\0".join(marker_paths) + "\0"), text=False,
+        )
       _run(repo, "update-ref", "ORIG_HEAD", local_sha)
       _git_control_path(repo, "MERGE_HEAD").write_text(upstream_sha + "\n")
       _git_control_path(repo, "MERGE_MSG").write_text(
         f"Merge {upstream_branch} with reviewed contribution base\n"
       )
-      merged = subprocess.CompletedProcess(
-        args=("git", "read-tree"), returncode=1, stdout="", stderr="",
-      )
+      return list(stages)
     except Exception:
       _run(repo, "reset", "--hard", local_sha, check=False)
       for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"):

@@ -388,3 +388,24 @@ def test_command_forwards_review_and_acceptance_to_the_live_server(
   )
   assert accept_request.method == "POST"
   assert json.loads(accept_request.data) == {"accept_digest": "a" * 64}
+
+
+def test_accepting_a_wider_runtime_declaration_stops_the_apps_running_job(
+  client, auth, db,
+):
+  # The wider declaration leaves the Store app awaiting review, so its job's
+  # token is refused from now on, as after a widened update.
+  from app import app_consent
+  from tests.test_app_consent import _leased_job, _stopped
+
+  app = _store_app(client, auth, db)
+  app.accepted_consent = app_consent.platform_acceptance(app.capability_contract)
+  db.commit()
+  assert not app_consent.dormant(app)
+  job = _leased_job(app.id)
+  report = _review(client, auth, app.id)
+
+  response = _accept(client, auth, app.id, report["accept_digest"])
+
+  assert response.status_code == 200, response.text
+  assert _stopped(job)

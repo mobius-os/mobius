@@ -25,8 +25,10 @@ function AssistantReply({
   chatId,
   isStreaming = false,
   isLastMsg = true,
+  liveTail = false,
   footer = null,
   copy,
+  copyPending = false,
   metaVisible = false,
   onRevealMeta,
   onFooterIntent,
@@ -69,9 +71,13 @@ function AssistantReply({
   const proseRows = useMemo(() => presentAssistantReply(sourceRows, {
     activeIndex: isStreaming ? activeRowIndex : -1, positions,
   }), [sourceRows, activeRowIndex, isStreaming, positions])
+  // With no streaming row yet (liveTail), the reply's last row holds the
+  // live stretch the next segment's first event extends.
+  const liveActivityIndex = !isStreaming ? -1
+    : activeRowIndex >= 0 ? activeRowIndex : liveTail ? proseRows.length - 1 : -1
   const activity = useMemo(() => presentAssistantActivity(proseRows, {
-    activeIndex: isStreaming ? activeRowIndex : -1, positions,
-  }), [proseRows, activeRowIndex, isStreaming, positions])
+    activeIndex: liveActivityIndex, positions,
+  }), [proseRows, liveActivityIndex, positions])
   const rows = activity.rows
   // Copy names this answer to ChatView's one handler, which builds the text
   // only when pressed.
@@ -109,6 +115,7 @@ function AssistantReply({
     // row's own time is when it began).
     timestamp={settled ? (endedAt ?? presentationRows[0].message.ts) : null}
     timeIsStart={endedAt == null}
+    copyPending={settled && copyPending}
     copy={settled && copy ? readCopy : undefined}
     // Branching continues from the whole settled reply: its last row, named
     // by the id the server stored it under.

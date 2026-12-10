@@ -1,7 +1,8 @@
 """The agent-authored chat note at ``shared/memory/chats/<id>/index.md``.
 
 The working agent saves its chat's name, short ``## Summary``, and entries for
-the append-only full ``## Digest`` through ``checkpoint_chat``. This module applies
+the append-only full ``## Digest`` as chat-note blocks in its reply text
+(``app.silent_chat_note``). This module applies
 one save to the note in the format every reader already parses (new-session
 context, provider handoff, Memory, Reflection), so there is no second store to
 keep in sync and no format version to branch on.

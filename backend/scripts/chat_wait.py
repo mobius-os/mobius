@@ -13,15 +13,16 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
-def _settings() -> tuple[str, str, str]:
-  base = (os.environ.get("API_BASE_URL") or "").rstrip("/")
-  token = os.environ.get("AGENT_TOKEN") or ""
-  chat_id = os.environ.get("CHAT_ID") or ""
+def _settings(env: Mapping[str, str]) -> tuple[str, str, str]:
+  base = (env.get("API_BASE_URL") or "").rstrip("/")
+  token = env.get("AGENT_TOKEN") or ""
+  chat_id = env.get("CHAT_ID") or ""
   missing = [
     name for name, value in (
       ("API_BASE_URL", base),
@@ -34,8 +35,10 @@ def _settings() -> tuple[str, str, str]:
   return base, token, chat_id
 
 
-def _call(method: str, path: str, payload: dict | None = None) -> dict:
-  base, token, _ = _settings()
+def _call(
+  method: str, path: str, payload: dict | None = None, *, env: Mapping[str, str],
+) -> dict:
+  base, token, _ = _settings(env)
   request = Request(
     f"{base}{path}",
     data=json.dumps(payload).encode("utf-8") if payload is not None else None,
@@ -77,6 +80,7 @@ def declare_wait(
   interval_secs: int | None = None,
   deadline_secs: int | None = None,
   github_checks: dict | None = None,
+  env: Mapping[str, str] = os.environ,
 ) -> dict:
   """Arm one bounded wait through the chat-bound platform API."""
   # Empty values are absent, as the route and core treat them.
@@ -96,16 +100,18 @@ def declare_wait(
     "delay_secs": delay_secs,
     "interval_secs": interval_secs,
     "deadline_secs": deadline_secs,
-  })
+  }, env=env)
 
 
-def cancel_wait(wait_id: str) -> dict:
+def cancel_wait(wait_id: str, *, env: Mapping[str, str] = os.environ) -> dict:
   """Cancel one exact wait through the same chat-bound platform API."""
-  return _call("POST", f"/api/chat-waits/{quote(wait_id)}/cancel")
+  return _call("POST", f"/api/chat-waits/{quote(wait_id)}/cancel", env=env)
 
 
-def wait_for_decision(chat_id: str, question_id: str) -> dict:
+def wait_for_decision(
+  chat_id: str, question_id: str, *, env: Mapping[str, str] = os.environ,
+) -> dict:
   """Subscribe to an exact foreign saved card, never poll owner input."""
   return _call("POST", "/api/chat-waits/decision", {
     "chat_id": chat_id, "question_id": question_id,
-  })
+  }, env=env)

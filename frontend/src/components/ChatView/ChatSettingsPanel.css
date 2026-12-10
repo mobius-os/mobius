@@ -44,6 +44,10 @@
   white-space: nowrap;
 }
 
+.csp__usage-key-item--provider {
+  white-space: normal;
+}
+
 .csp__usage-key-line {
   width: 18px;
   height: 3px;
@@ -275,7 +279,9 @@
   min-height: 44px;
   padding: 6px 4px;
   background: transparent;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
   font: inherit;
   cursor: pointer;
   display: inline-flex;
@@ -372,9 +378,9 @@
   flex-direction: column;
   gap: 8px;
   padding: 9px;
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border-light));
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  background: var(--surface);
 }
 
 .csp__confirm-copy {
@@ -405,29 +411,32 @@
   opacity: 0.6;
 }
 
+/* Primary is the neutral button fill with a bold label; the ghost beside it
+   is an outline at regular weight, so the pair differs without colour. */
 .csp__confirm-btn--primary {
-  color: var(--accent-fg);
-  border-color: var(--accent-fill, var(--accent));
-  background: var(--accent-fill, var(--accent));
+  color: var(--text);
+  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+  background: var(--btn-fill, var(--surface-2));
 }
 
 @media (hover: hover) and (pointer: fine) {
   .csp__confirm-btn--primary:not(:disabled):hover {
-    border-color: var(--accent-fill-hover, var(--accent-hover));
-    background: var(--accent-fill-hover, var(--accent-hover));
+    border-color: color-mix(in srgb, var(--text) 22%, transparent);
+    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
   }
 }
 
 .csp__confirm-btn--ghost {
   color: var(--text);
-  border-color: color-mix(in srgb, var(--text) 18%, var(--border));
-  background: var(--surface-2);
+  border-color: var(--border);
+  background: transparent;
+  font-weight: 500;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .csp__confirm-btn--ghost:not(:disabled):hover {
     border-color: color-mix(in srgb, var(--text) 26%, var(--border));
-    background: var(--surface);
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
   }
 }
 

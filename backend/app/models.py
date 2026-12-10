@@ -27,7 +27,7 @@ from sqlalchemy import (
 from sqlalchemy import inspect as sa_inspect
 
 from sqlalchemy.types import TypeDecorator
-from sqlalchemy.orm import column_property, deferred, relationship
+from sqlalchemy.orm import column_property, relationship
 
 from app.database import Base
 from app.shell_install_pass import ShellInstallPassGrant
@@ -233,17 +233,8 @@ class Chat(Base):
   # by_agent=true) then never overwrites it. A clear-title PATCH resets it to false so the name
   # drops back to the agent summary / first message and gets re-derived.
   title_locked = Column(Boolean, nullable=False, default=False)
-  # The previous release's whole-transcript JSON. Message rows are the
-  # authority; while this column exists, transcript_rows rewrites it from the
-  # rows in the same transaction as every row change, so the previous image
-  # can be rolled back to at any time. Never loaded or ORM-updated. It has no
-  # default of either kind: the legacy NOT NULL column is supplied by
-  # chat_writer.create_chat while it exists, and a database whose column the
-  # next release dropped must never see it in an INSERT (or its RETURNING).
-  # See TRANSCRIPT_STORAGE_DESIGN.md.
-  legacy_messages = deferred(Column(
-    "messages", JSON, nullable=False, info={"legacy_transcript": True},
-  ))
+  # The transcript itself is its ChatMessage rows (transcript_rows); the
+  # previous whole-transcript column was retired by migration 0123.
   # Drawer/list reads need only to know whether a transcript is empty. Keeping
   # that fact beside scalar metadata avoids transcript reads in chat lists.
   # Row mutations update this flag through chat_writer's domain commands.
@@ -661,6 +652,20 @@ class Delegation(Base):
   # (The retired parent_woken_at/result_incorporated_at timestamp columns stay
   # in the table unmapped because a baked fallback platform may still map them.)
   incorporated_run_id = Column(String(64), nullable=True, default=None)
+  # The child ChatRun that was this helper's latest when a parent's Stop
+  # reached it. While that run is still the latest, the Stop holds: nothing
+  # automatic may start the helper and its result does not wake its parent.
+  # An explicit act (the parent's answer, a follow-up, the owner's message)
+  # starts a newer run, so this stops matching; only an explicit retry of the
+  # same parked attempt clears it. NULL means no Stop reached the helper;
+  # delegations.STOP_BEFORE_FIRST_RUN means it had no run yet and is held with
+  # the helper above it. See delegations.held_at_stop_boundary.
+  stop_boundary_run_id = Column(String(64), nullable=True, default=None)
+  # The question whose answer, accepted while that Stop held the helper, is
+  # its explicit resume. A later Stop clears it in its own commit; the start
+  # that admits the answer claims it in the commit that creates the run, so
+  # the two are ordered on this row. See delegations.admitted_under_stop_hold.
+  stop_resume_question_id = Column(String(64), nullable=True, default=None)
   # Retired: source-attached contribution preparation jobs, started from the
   # chat Changes panel, belonged to the source chat without a ChatRun there.
   # Nothing creates them any more; the columns stay mapped so stored history
@@ -1050,6 +1055,15 @@ class ChatEmbedGrant(Base):
   # databases may also keep a retired, unused browser_grant_epoch.
   browser_grant_id = Column(String(64), nullable=True)
   browser_session_id = Column(String(64), nullable=True)
+  # The minting app token's agent lineage (deps.Principal), carried into the
+  # session so an embed opened by a helper or agent never becomes owner input.
+  # All NULL for an embed the owner opened.
+  delegation_id = Column(String(64), nullable=True)
+  delegation_chat = Column(String(64), nullable=True)
+  via_agent_chat = Column(String(64), nullable=True)
+  # The app acceptance (app_consent.session_id) the embed was opened under. As
+  # with an app token's claim, a later acceptance never revives this session.
+  consent_id = Column(String(64), nullable=True)
   role = Column(String(32), nullable=False, default="participant")
   operations_json = Column(JSON, nullable=False, default=list)
   created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(UTC))
@@ -1649,9 +1663,14 @@ class ProjectMember(Base):
   joined_at = Column(DateTime, nullable=False, default=now_naive_utc)
   revoked_at = Column(DateTime, nullable=True, default=None, index=True)
   # Set only when this person joined through an invitation delivered to their
-  # @handle (their own Möbius may then keep a live copy); a link invitee has
-  # none.
+  # @handle; a link invitee has none.
   handle = Column(String(32), nullable=True, default=None)
+  # The guest's own Möbius as this member's model relay: where a run of
+  # their chat sends its model requests, and the secret that Möbius gave
+  # this one to ask for a per-run ticket (``agent_relay``). Set when their
+  # Möbius registers, after they accept an invitation by @handle.
+  relay_url = Column(String(512), nullable=True, default=None)
+  relay_secret_sealed = Column(Text, nullable=True, default=None)
 
 
 class ProjectGuestChat(Base):
@@ -1676,6 +1695,44 @@ class ProjectGuestChat(Base):
     nullable=False, index=True,
   )
   shared_at = Column(DateTime, nullable=True, default=None)
+
+
+class AgentRelayGrant(Base):
+  """A host's right to ask this Möbius for model-relay tickets.
+
+  Made when the owner accepts a handle invitation to a project that stays on
+  the inviting Möbius: this Möbius generates a secret, gives it to the host,
+  and keeps only its digest. The host presents the secret to ask for a per-run ticket;
+  the guest's own login is added here and never leaves (``agent_relay``)."""
+
+  __tablename__ = "agent_relay_grants"
+
+  id = Column(String(64), primary_key=True)
+  host = Column(String(253), nullable=False)
+  remote_project_id = Column(String(64), nullable=False)
+  secret_hash = Column(String(64), nullable=False, unique=True, index=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class AgentRelayTicket(Base):
+  """One run's right to relay model requests through this Möbius.
+
+  The host asks for it with the grant's secret; a model request presents it.
+  It is bound to one run and provider, expires, and carries a request cap so
+  a leaked ticket cannot run forever."""
+
+  __tablename__ = "agent_relay_tickets"
+
+  id = Column(String(64), primary_key=True)
+  grant_id = Column(
+    String(64), ForeignKey("agent_relay_grants.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  run = Column(String(64), nullable=False)
+  provider = Column(String(16), nullable=False)
+  requests = Column(Integer, nullable=False, default=0, server_default="0")
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  expires_at = Column(DateTime, nullable=False)
 
 
 class ProjectInvite(Base):
@@ -1731,9 +1788,14 @@ class ReceivedProjectInvite(Base):
   remote_project_id = Column(String(64), nullable=True)
   access_token_sealed = Column(Text, nullable=True)
   access_expires_at = Column(DateTime, nullable=True)
-  # The inviting Möbius said (in its ``/check`` answer) that accepting
-  # works in a live copy here.
-  live_copy = Column(Boolean, nullable=False, default=False, server_default=false())
+  # The inviting Möbius said (in its ``/check`` answer) that the project is
+  # opened from there and its access renewed there (remote_project_access).
+  remote_project = Column(Boolean, nullable=False, default=False, server_default=false())
+  # Retired live copies leave ``live_copy`` (server default false) and the
+  # ``project_live_copies`` and ``project_live_copy_files`` tables unmapped
+  # but in place: the previous release still maps them, and its schema check
+  # refuses to serve a database that lacks them. Drop them only once no
+  # rollback target maps them.
 
 
 class ProjectInviteRedemption(Base):
@@ -2106,7 +2168,7 @@ class ProjectChange(Base):
   # from ``project_versions``; NULL for older rows and new files.
   base_revision = Column(String(64), nullable=True)
   # What the edit was typed on, when the writer took in someone's newer save
-  # before saving (a live copy): the base it was combined from.
+  # before saving: the base it was combined from.
   opened_revision = Column(String(64), nullable=True)
   # The write-path transaction this change was part of (``project_mutations``):
   # every file of one multi-file change shares it.
@@ -2154,52 +2216,43 @@ class ProjectEditClash(Base):
   resolved_at = Column(DateTime, nullable=True, default=None)
 
 
-class ProjectLiveCopy(Base):
-  """This Möbius's live copy of a project someone shared by @handle.
+class TextSessionCheckpoint(Base):
+  """Where a file's co-editing session last wrote the file (``text_sessions``):
+  the file revision and the session version it holds."""
 
-  The project row is an ordinary local project: the owner of this Möbius
-  works in it with their own agent and models. ``live_copy_sync`` keeps its
-  files and the shared project's in step through the shared project's
-  member API, authorised by the project-only token sealed on the accepted
-  invitation (``invite_id``). ``cursor`` is the shared project's change-log
-  position this copy has applied.
-  """
-
-  __tablename__ = "project_live_copies"
+  __tablename__ = "text_session_checkpoints"
 
   project_id = Column(
     String(64), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True,
   )
-  invite_id = Column(
-    String(64), ForeignKey("received_project_invites.id", ondelete="SET NULL"),
-    nullable=True, index=True,
-  )
-  from_handle = Column(String(32), nullable=False)
-  remote_host = Column(String(253), nullable=False)
-  remote_project_id = Column(String(64), nullable=False)
-  cursor = Column(Integer, nullable=True)
-  # syncing | connected | offline | paused | ended
-  state = Column(String(16), nullable=False, default="syncing")
-  detail = Column(String(300), nullable=True)
-  last_synced_at = Column(DateTime, nullable=True)
-  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
-
-
-class ProjectLiveCopyFile(Base):
-  """One file as both sides of a live copy last agreed on it.
-
-  ``revision`` (held by ``project_versions``) is that common version: when
-  both sides changed the file since, it is the base of their three-way
-  merge."""
-
-  __tablename__ = "project_live_copy_files"
-
-  project_id = Column(
-    String(64), ForeignKey("project_live_copies.project_id", ondelete="CASCADE"),
-    primary_key=True,
-  )
   path = Column(String(2048), primary_key=True)
-  revision = Column(String(64), nullable=False)
+  revision = Column(String(64), nullable=True)
+  version = Column(Integer, nullable=False, default=0)
+  updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class TextSessionUpdate(Base):
+  """One accepted change of a co-editing session, stored before anyone is
+  told it was accepted (``text_sessions``). ``changes`` is CodeMirror's
+  ``ChangeSet.toJSON()``; ``client_id`` is the editor that made it (or
+  ``server`` for an outside change taken in)."""
+
+  __tablename__ = "text_session_updates"
+  __table_args__ = (
+    UniqueConstraint("project_id", "path", "version", name="uq_text_session_update_version"),
+  )
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True,
+  )
+  path = Column(String(2048), nullable=False)
+  version = Column(Integer, nullable=False)
+  client_id = Column(String(64), nullable=False)
+  changes = Column(Text, nullable=False)
+  actor_key = Column(String(72), nullable=False)
+  display_name = Column(String(256), nullable=False)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
 class AppActivityState(Base):
@@ -2444,7 +2497,9 @@ class ToolOutput(Base):
   are correctly EXCLUDED from the nightly `/data` git safety-net (we do not want
   megabytes of tool output versioned every night), and the rows ride the chat
   lifecycle for free — soft-delete keeps them (a recovered chat re-shows its
-  outputs), the hard-purge sweep drops them with their chat. Written via the
+  outputs), the hard-purge sweep drops them with their chat, and
+  `tool_output_retention` releases those of long-idle chats under the owner's
+  window (the transcript excerpt stays). Written via the
   single-writer actor's `StashToolOutput` command as an insert/upsert on the
   composite PK (race-immune; see chat_writer.py). The TEXT payload is a
   self-describing compressed frame; the read boundary also accepts legacy
@@ -2878,25 +2933,14 @@ class ChatMessage(Base):
   body = Column(TranscriptJSONText, nullable=False)
 
 
-class ChatTranscriptState(Base):
-  """Release-1 conversion marker: a row means this chat's rows are authoritative.
-
-  While the previous release's ``chats.messages`` exists, the schema trigger
-  ``chats_messages_written`` deletes the row whenever any writer updates that
-  column, and transcript_rows re-inserts it after its own mirror update. A
-  chat without a row is converted from ``chats.messages`` before its rows are
-  used. Unused once the column is gone (the next release drops this table).
-  """
-  __tablename__ = "chat_transcript_state"
-  chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True)
-
-
 class ChatTranscriptDamage(Base):
-  """Exact bytes of a legacy transcript that was not a JSON message list.
+  """Exact bytes of a legacy transcript value its rows do not reproduce.
 
-  Written in the same transaction that replaces the chat's rows with a visible
-  recovery placeholder, so the original is never lost. Removed only with its
-  chat.
+  A value that was not a JSON message list is written in the same
+  transaction that replaced the chat's rows with a visible recovery
+  placeholder; migration 0123 also keeps any legacy value the rows did not
+  reproduce when it retired the column. So the original is never lost.
+  Removed only with its chat.
   """
   __tablename__ = "chat_transcript_damage"
   id = Column(Integer, primary_key=True, autoincrement=True)

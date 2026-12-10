@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -271,8 +270,10 @@ def test_stop_spares_the_chats_agent_browser_daemon(chat, tmp_path):
   """The daemon's truncated comm once read as an ordinary command, so Stop
   killed a running turn's browser; the browser has its own exact cleanup."""
   daemon = tmp_path / "agent-browser-linux-x64"
-  daemon.symlink_to(shutil.which("sleep"))
-  proc = _spawn(chat.id, [str(daemon), "60"])
+  # A Python symlink, not coreutils `sleep`: Ubuntu's Rust coreutils refuses
+  # to run under another name and exits at once (as in test_process_groups).
+  daemon.symlink_to(sys.executable)
+  proc = _spawn(chat.id, [str(daemon), "-c", "import time; time.sleep(60)"])
   try:
     with open(f"/proc/{proc.pid}/comm") as handle:
       assert handle.read().strip() == "agent-browser-l"

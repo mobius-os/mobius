@@ -29,7 +29,7 @@ export async function fetchFreshShellList(queryClient, queries, {
     queryFn: async ({ signal: querySignal }) => {
       const requestSignal = signal ? AbortSignal.any([signal, querySignal]) : querySignal
       const rows = await queries.list.fetch({
-        timeoutMs, signal: requestSignal, cache: 'no-store',
+        client: queryClient, timeoutMs, signal: requestSignal, cache: 'no-store',
       })
       // A replaced reconnect may finish decoding late. Its result must never
       // enter the shared query cache, even when the transport ignored abort.
@@ -41,4 +41,18 @@ export async function fetchFreshShellList(queryClient, queries, {
     retry: false,
   })
   return data || []
+}
+
+// After the system stream reconnects, the chats whose open views must catch
+// up on runs they may have missed: every durably running chat and every chat
+// on screen, whether or not it runs now (a run can start and finish while the
+// stream is down). A chat whose mounted stream still owns a local start is
+// skipped: re-reading it would let a temporarily idle row retire an
+// unacknowledged send through a second path.
+export function chatIdsToReconcileAfterReconnect(rows, { onScreenChatIds, locallyOwnedChatIds }) {
+  return (rows || [])
+    .map(chat => ({ chat, chatId: String(chat.id) }))
+    .filter(({ chat, chatId }) => !locallyOwnedChatIds.has(chatId)
+      && (chat.running || onScreenChatIds.has(chatId)))
+    .map(({ chatId }) => chatId)
 }

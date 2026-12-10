@@ -1150,3 +1150,26 @@ def test_restart_continues_a_then_normal_completion_delivers_queued_b(
   ))
   b_index = next(i for i, row in enumerate(rows) if row.get("cid") == "owner-b")
   assert a_index < b_index
+
+
+def test_drain_lets_a_finished_turns_claude_process_finish_closing():
+  """A turn that ended just before the restart flushes its session first."""
+  from app import claude_sdk_runner
+
+  closed: list[str] = []
+
+  async def drain_with_one_closing_process():
+    async def closing():
+      await asyncio.sleep(0.05)
+      closed.append("session flushed")
+
+    claude_sdk_runner._release_in_background(
+      "finished-before-restart", {"finished-session"}, closing(),
+    )
+    await chat_mod.drain_all_for_restart(restart_nonce="release-join")
+    return list(closed)
+
+  try:
+    assert asyncio.run(drain_with_one_closing_process()) == ["session flushed"]
+  finally:
+    chat_mod.draining = False

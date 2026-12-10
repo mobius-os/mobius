@@ -17,6 +17,7 @@ import {
   normalizeArtifacts,
   queueArtifactBuildsAfterSourceChange,
 } from '../projectArtifacts.js'
+import { dropBuildLogsOfBuilding, pinnedPreviewRevision, settleBuildLog } from '../projectArtifactViews.js'
 
 test('normalizeArtifacts reads a bare array or an envelope, and drops malformed rows', () => {
   assert.deepEqual(normalizeArtifacts([{ id: 'a' }, { id: 'b' }]).map(r => r.id), ['a', 'b'])
@@ -207,4 +208,31 @@ test('a collaborator source change refreshes a mounted, settled result to out of
     unsubscribe()
     client.clear()
   }
+})
+
+test('a preview keeps the last successful output while a rebuild runs or after it fails', () => {
+  const built = { status: 'ok', has_output: true, updated_at: '2026-01-01T00:00:00Z' }
+  let shown = pinnedPreviewRevision('', built)
+  assert.equal(shown, '2026-01-01T00:00:00Z')
+  shown = pinnedPreviewRevision(shown, { ...built, status: 'building' })
+  assert.equal(shown, '2026-01-01T00:00:00Z')
+  shown = pinnedPreviewRevision(shown, { ...built, status: 'error' })
+  assert.equal(shown, '2026-01-01T00:00:00Z')
+  assert.equal(pinnedPreviewRevision(shown, { ...built, updated_at: '2026-01-02T00:00:00Z' }), '2026-01-02T00:00:00Z')
+  assert.equal(pinnedPreviewRevision('', { status: 'building', has_output: true }), '')
+})
+
+test('an open build log is dropped when its result builds again, so a rebuild never shows the old failure', () => {
+  const logs = { paper: { text: 'first failure' }, site: { text: 'site log' } }
+  assert.deepEqual(dropBuildLogsOfBuilding(logs, new Set(['paper'])), { site: { text: 'site log' } })
+  assert.equal(dropBuildLogsOfBuilding(logs, new Set(['other'])), logs)
+})
+
+test('a build log read does not reopen a panel closed or dropped while it loaded', () => {
+  const entry = { text: 'log', truncated: false }
+  assert.deepEqual(settleBuildLog({ paper: { loading: true } }, 'paper', entry), { paper: entry })
+  const closed = {}
+  assert.equal(settleBuildLog(closed, 'paper', entry), closed)
+  const reopenedWithText = { paper: { text: 'newer' } }
+  assert.equal(settleBuildLog(reopenedWithText, 'paper', entry), reopenedWithText)
 })

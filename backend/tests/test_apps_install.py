@@ -2234,7 +2234,7 @@ async def test_package_download_encodes_literal_declared_names(monkeypatch):
   """Declared names are literal paths; HTTP installs must request them encoded."""
   requested = []
 
-  async def fake_get(_client, url, _max_bytes, _hops=0):
+  async def fake_get(_client, url, _max_bytes, **_kwargs):
     requested.append(url)
     return b"x"
 
@@ -4783,7 +4783,7 @@ def test_cancelled_resolver_batch_drains_worker_before_releasing_source(
   db.add(app)
   db.commit()
 
-  async def history_complete(source_dir):
+  async def history_complete(source_dir, **_):
     return None
 
   monkeypatch.setattr(routes, "_complete_history", history_complete)
@@ -5096,6 +5096,154 @@ def test_interrupted_or_legacy_finish_converges_by_rerunning(
   finished = _finish(client, auth, app_dir, replay)
   assert finished.status_code == 200, finished.text
   assert "LEGACY TITLE" in (app_dir / "index.jsx").read_text()
+
+
+def _park_review_from_an_earlier_release(
+  app_id, app_dir, *, accepted_overrides=None, reviewed_digest=None,
+  installed_before=(), saved_review=False,
+):
+  """Rewind the app's accepted access and its parked review to how an earlier
+  release serialized them: before ``location_history_read`` existed, so the
+  contract omits it instead of spelling out ``false``. The access is unchanged;
+  only its hash differs from the one the current release computes.
+
+  ``installed_before`` also drops keys from the accepted contract alone: the
+  app was installed by a release older still than the one that parked the
+  update. ``saved_review`` keeps the reviewed contract in the receipt, as
+  receipts parked from now on do; otherwise the receipt predates that."""
+  from app.app_capabilities import capability_digest
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    app = db.get(models.App, app_id)
+    earlier = json.loads(json.dumps(app.capability_contract))
+    del earlier["data"]["location_history_read"]
+    earlier.update(accepted_overrides or {})
+    accepted = json.loads(json.dumps(earlier))
+    for key in installed_before:
+      del accepted["data"][key]
+    app.capability_contract = accepted
+    db.commit()
+  receipt_path = pending_update.pending_update_receipt_file(app_dir)
+  receipt = json.loads(receipt_path.read_text())
+  receipt["capability_digest"] = reviewed_digest or capability_digest(earlier)
+  if saved_review:
+    receipt["capability_contract"] = earlier
+  else:
+    receipt.pop("capability_contract", None)
+  receipt_path.write_text(json.dumps(receipt))
+
+
+def test_review_from_an_earlier_release_still_finishes_the_same_access(
+  client, auth, bypass_url_validation,
+):
+  """A later release that spells out more no-grant capabilities changes the
+  review hash, not what the app may do, so the parked update still finishes."""
+  base = "https://earlier-review.test/repo/"
+  app_id, app_dir, replay = _conflicted_app(client, auth, base, "earlier-review")
+  _resolve_in(
+    pending_update.pending_update_worktree(app_dir),
+    {"index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE")},
+  )
+  _park_review_from_an_earlier_release(app_id, app_dir)
+
+  finished = _finish(client, auth, app_dir, replay)
+
+  assert finished.status_code == 200, finished.text
+  assert finished.json()["mode"] == "updated"
+  assert finished.json()["app"]["version"] == "2.0.0"
+  assert "RESOLVED TITLE" in (app_dir / "index.jsx").read_text()
+  assert not pending_update.pending_update_receipt_file(app_dir).exists()
+
+
+def test_conflicted_update_receipt_saves_the_contract_its_digest_hashes(
+  client, auth, bypass_url_validation,
+):
+  from app.app_capabilities import capability_digest
+
+  base = "https://saved-review.test/repo/"
+  _app_id, app_dir, _replay = _conflicted_app(client, auth, base, "saved-review")
+  receipt = json.loads(
+    pending_update.pending_update_receipt_file(app_dir).read_text(),
+  )
+
+  assert isinstance(receipt["capability_contract"], dict)
+  assert capability_digest(receipt["capability_contract"]) == receipt["capability_digest"]
+
+
+@pytest.mark.parametrize("saved_review", [True, False], ids=["saved", "legacy"])
+def test_review_from_an_earlier_release_finishes_after_an_older_install(
+  client, auth, bypass_url_validation, saved_review,
+):
+  """The app was installed before ``channels_manage`` existed and its update
+  was parked before ``location_history_read`` did, so its accepted contract and
+  the review are in different formats. The receipt's saved contract still
+  proves the review covers the same access; a receipt parked before contracts
+  were saved can only be checked against the accepted contract, which no
+  longer matches, so it stays parked for a fresh review."""
+  base = f"https://older-install-{saved_review}.test/repo/".lower()
+  app_id, app_dir, replay = _conflicted_app(
+    client, auth, base, f"older-install-{str(saved_review).lower()}",
+  )
+  _resolve_in(
+    pending_update.pending_update_worktree(app_dir),
+    {"index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE")},
+  )
+  _park_review_from_an_earlier_release(
+    app_id, app_dir,
+    installed_before=("channels_manage",), saved_review=saved_review,
+  )
+
+  finished = _finish(client, auth, app_dir, replay)
+
+  if saved_review:
+    assert finished.status_code == 200, finished.text
+    assert finished.json()["app"]["version"] == "2.0.0"
+    assert not pending_update.pending_update_receipt_file(app_dir).exists()
+  else:
+    assert finished.status_code == 409, finished.text
+    assert finished.json()["detail"]["code"] == "capability_changed"
+    assert pending_update.pending_update_receipt_file(app_dir).exists()
+
+
+@pytest.mark.parametrize(
+  "review", ["granted_less", "not_the_accepted_access", "saved_granted_less"],
+)
+def test_review_from_an_earlier_release_never_covers_access_it_did_not_name(
+  client, auth, bypass_url_validation, review,
+):
+  """The earlier hash is only recognised as a contract it exactly hashes (the
+  receipt's saved review or the app's accepted access), never inverted: an
+  update granting more than that access, or a review hash that is not that
+  access, still needs a fresh review and keeps the update parked."""
+  from app.app_capabilities import capability_digest
+  from app.database import SessionLocal
+
+  base = f"https://earlier-review-{review.replace('_', '-')}.test/repo/"
+  app_id, app_dir, replay = _conflicted_app(client, auth, base, f"earlier-{review}")
+  _resolve_in(
+    pending_update.pending_update_worktree(app_dir),
+    {"index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED TITLE")},
+  )
+  if review in ("granted_less", "saved_granted_less"):
+    # Accepted and reviewed before the app had its scheduled job.
+    _park_review_from_an_earlier_release(
+      app_id, app_dir, accepted_overrides={"background": None},
+      saved_review=review == "saved_granted_less",
+    )
+  else:
+    _park_review_from_an_earlier_release(
+      app_id, app_dir, reviewed_digest=capability_digest({"another": "review"}),
+    )
+
+  refused = _finish(client, auth, app_dir, replay)
+
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["code"] == "capability_changed"
+  with SessionLocal() as db:
+    assert db.get(models.App, app_id).version == "1.0.0"
+  assert pending_update.pending_update_receipt_file(app_dir).exists()
+  assert "LOCAL TITLE" in (app_dir / "index.jsx").read_text()
 
 
 def _conflicted_app_with_local_file(client, auth, base, slug):
@@ -8139,7 +8287,10 @@ def test_untrusted_synthetic_origin_fails_without_rewriting_history(
     })
 
   assert r2.status_code == 409, r2.text
-  assert r2.json()["detail"]["code"] == "git_update_unavailable"
+  # Unrelated history is an undeclared restart: the owner may only accept it
+  # explicitly, through a reviewed update of this exact commit.
+  assert r2.json()["detail"]["code"] == "upstream_history_restarted"
+  assert r2.json()["detail"]["history_restart"]["declared"] is False
   assert (src / "index.jsx").read_text() == index_v1
   assert (src / "cards.js").read_text() == cards_v1
   assert app_git.head_sha(src, app_git.UPSTREAM_BRANCH) == db_upstream
@@ -9328,7 +9479,8 @@ def test_known_origin_check_never_falls_back_to_http(tmp_path):
   ) as http_get:
     with pytest.raises(RuntimeError, match="offline"):
       asyncio.run(_fetch_update_commit(
-        tmp_path, "https://raw.githubusercontent.com/acme/source/main/mobius.json",
+        tmp_path, "https://raw.githubusercontent.com/acme/source/main/mobius.json", None,
+        github_sign_in=True,
       ))
   http_get.assert_not_called()
 
@@ -9571,7 +9723,7 @@ def test_update_check_final_fence_preserves_concurrent_pending_conflict(
   upstream_v2 = JSX_MULTI.replace("ORIGINAL TITLE", "UPSTREAM TITLE")
   manifest_v2 = {**manifest_v1, "version": "2.0.0"}
 
-  def advance_during_fetch(_repo, _manifest_url):
+  def advance_during_fetch(_repo, _manifest_url, _source_identity, **_):
     recorded_tree = {"index.jsx": upstream_v2.encode()}
     if recorded_manifest is not None:
       recorded_tree["mobius.json"] = recorded_manifest
@@ -9914,7 +10066,7 @@ def test_update_check_releases_db_connection_before_remote_fetch(
 
   entered = []
 
-  def _slow_remote_fetch(_repo, _url):
+  def _slow_remote_fetch(_repo, _url, _source_identity, **_):
     entered.append(True)
     assert checked_out_connections() <= baseline, (
       "update-check kept its request DB connection checked out while "
@@ -11657,7 +11809,7 @@ def test_install_preview_sizes_files_while_reading_the_installed_contract(
   manifest = {**_MANIFEST_WITHOUT_FILES, "id": "preview-size-overlap"}
   sizing_started = threading.Event()
 
-  async def sizing(_manifest, _raw_base):
+  async def sizing(_manifest, _raw_base, *, github_sign_in=False):
     sizing_started.set()
     return 1234
 
@@ -11715,8 +11867,8 @@ def test_file_size_cache_forgets_the_oldest_size_past_its_bound(
 ):
   monkeypatch.setattr(install, "_FILE_SIZE_CACHE_MAX", 2)
   for name, size in (("a", 1), ("b", 2), ("a", 3), ("c", 4)):
-    install._remember_file_size(f"https://x.test/{name}", size)
-  assert {url.rsplit("/", 1)[1]: size for url, (_t, size) in install._FILE_SIZE_CACHE.items()} == {
+    install._remember_file_size((f"https://x.test/{name}", False), size)
+  assert {url.rsplit("/", 1)[1]: size for (url, _), (_t, size) in install._FILE_SIZE_CACHE.items()} == {
     "a": 3, "c": 4,
   }
 
@@ -11735,7 +11887,7 @@ def test_staged_clone_binds_identity_before_its_one_package_read(
   work, bare, _ = _make_clone_fixture(tmp_path, CLONE_INDEX_V1, CLONE_CARDS_V1)
   _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
 
-  async def resolve(_client, resolved_manifest, source_url):
+  async def resolve(_client, resolved_manifest, source_url, *, github_sign_in=False):
     assert resolved_manifest["package_id"] == manifest["package_id"]
     return "github:42", None, source_url
 
@@ -11794,7 +11946,7 @@ def test_staged_clone_binds_identity_when_only_the_bounded_read_fails(
   _publish_clone_files(work, bare, {"mobius.json": json.dumps(manifest)})
   resolved = []
 
-  async def resolve(_client, resolved_manifest, source_url):
+  async def resolve(_client, resolved_manifest, source_url, *, github_sign_in=False):
     resolved.append(resolved_manifest["package_id"])
     return "github:42", None, source_url
 
@@ -11810,3 +11962,151 @@ def test_staged_clone_binds_identity_when_only_the_bounded_read_fails(
     git_transfers.discard_staged(staged)
   assert resolved == [manifest["package_id"]]
   assert candidate.source_identity == "github:42"
+
+
+def _restart_published_history(work: Path, bare: Path, files: dict, message: str) -> str:
+  """The publisher rewrites history: a parentless root, force-pushed as main."""
+  env = app_git._git_env(work)
+  subprocess.run(
+    ["git", "-C", str(work), "checkout", "-q", "--orphan", "rewritten"],
+    check=True, env=env,
+  )
+  for rel, text in files.items():
+    (work / rel).write_text(text, encoding="utf-8")
+  head = _fixture_commit(work, message)
+  subprocess.run(
+    ["git", "-C", str(work), "push", "-q", "--force", str(bare), "rewritten:main"],
+    check=True, env=env,
+  )
+  return head
+
+
+def test_store_update_across_a_history_restart_needs_the_owners_acceptance(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  """A release on rewritten history is explained, refused until the owner
+  accepts that exact release, and then keeps their local edits by merging
+  with the previously installed upstream as the base."""
+  base = "https://raw.githubusercontent.com/example/app-restarted/main/"
+  manifest = {
+    "id": "restarted-history",
+    "name": "Restarted history",
+    "version": "1.0.0",
+    "description": "Its publisher rewrote its history",
+    "entry": "index.jsx",
+  }
+  work, bare, _ = _make_clone_fixture(tmp_path, JSX_MULTI, "", manifest)
+  subprocess.run(
+    ["git", "-C", str(work), "push", "-q", str(bare), "main"],
+    check=True, env=app_git._git_env(work),
+  )
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, JSX_MULTI, "", bare,
+  )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  source_dir = Path(get_settings().data_dir) / "apps" / manifest["id"]
+  (source_dir / "index.jsx").write_text(
+    JSX_MULTI.replace("ORIGINAL TITLE", "LOCAL TITLE"),
+  )
+  previous = app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH)
+  restarted = _restart_published_history(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "index.jsx": JSX_MULTI.replace("ORIGINAL FOOTER", "SCRUBBED FOOTER"),
+  }, "Scrubbed\n\n" + app_git.history_restart_message("Removed private data"))
+
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
+    preview = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
+    )
+  assert preview.status_code == 200, preview.text
+  reviewed = preview.json()
+  assert reviewed["upstream_commit"] == restarted
+  assert reviewed["history_restart"] == {
+    "declared": True, "reason": "Removed private data",
+  }
+  # Still the tree diff from the installed upstream, histories aside.
+  assert "SCRUBBED FOOTER" in reviewed["upstream_diff"]
+  assert "ORIGINAL FOOTER" in reviewed["upstream_diff"]
+
+  def press_update(**extra):
+    with patch("app.install.httpx.AsyncClient"):
+      return client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": base + "mobius.json",
+        "reviewed_source_digest": reviewed["source_digest"],
+        "update_app_id": app_id,
+        "reviewed_upstream_commit": reviewed["upstream_commit"],
+        **extra,
+      })
+
+  refused = press_update()
+  assert refused.status_code == 409, refused.text
+  detail = refused.json()["detail"]
+  assert detail["code"] == "upstream_history_restarted"
+  assert detail["retryable"] is False
+  assert "restarted this app's history" in detail["message"]
+  # Untrusted publisher text stays in its own field, out of the message.
+  assert "Removed private data" not in detail["message"]
+  assert detail["history_restart"] == {
+    "declared": True,
+    "reason": "Removed private data",
+    "previous_upstream_commit": previous,
+    "upstream_commit": restarted,
+  }
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == previous
+  assert "LOCAL TITLE" in (source_dir / "index.jsx").read_text()
+
+  # Acceptance binds to the exact reviewed release and never stands alone.
+  unbound = client.post("/api/apps/install", headers=auth, json={
+    "manifest_url": base + "mobius.json",
+    "accept_history_restart": True,
+  })
+  assert unbound.status_code == 422
+  mismatched = press_update(
+    accept_history_restart=True, reviewed_upstream_commit="f" * 40,
+  )
+  assert mismatched.status_code == 409, mismatched.text
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == previous
+
+  accepted = press_update(accept_history_restart=True)
+  assert accepted.status_code == 201, accepted.text
+  assert accepted.json()["mode"] == "update"
+  assert accepted.json()["version"] == "2.0.0"
+  merged = (source_dir / "index.jsx").read_text()
+  assert "LOCAL TITLE" in merged
+  assert "SCRUBBED FOOTER" in merged
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == restarted
+  # The adopted history is the base of the next update.
+  assert app_git.ref_is_ancestor(source_dir, restarted, app_git.LOCAL_BRANCH)
+
+
+def test_store_update_across_an_undeclared_history_restart_says_so(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  base = "https://raw.githubusercontent.com/example/app-undeclared/main/"
+  manifest = {
+    "id": "undeclared-restart",
+    "name": "Undeclared restart",
+    "version": "1.0.0",
+    "description": "Its publisher rewrote its history silently",
+    "entry": "index.jsx",
+  }
+  work, bare, _ = _make_clone_fixture(tmp_path, JSX_MULTI, "", manifest)
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, JSX_MULTI, "", bare,
+  )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  _restart_published_history(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+  }, "Rewritten")
+
+  refused = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+
+  assert refused.status_code == 409, refused.text
+  detail = refused.json()["detail"]
+  assert detail["code"] == "upstream_history_restarted"
+  assert detail["history_restart"]["declared"] is False
+  assert detail["history_restart"]["reason"] is None
+  assert "doesn't continue your installed version's history" in detail["message"]
+  assert "publisher restarted" not in detail["message"]

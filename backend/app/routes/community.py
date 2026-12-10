@@ -8,17 +8,19 @@ from datetime import UTC, datetime
 import hashlib
 from pathlib import Path
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from weakref import WeakValueDictionary
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.orm import Session
 
-from app import fs_locks, github_auth, models, settled, store_listing_source
+from app import (
+  app_git, fs_locks, github_app_source, github_auth, models, settled, store_listing_source,
+)
 from app.community_broker import (
   COMMUNITY_PREFIX,
   CommunityBrokerError,
@@ -27,11 +29,11 @@ from app.community_broker import (
 from app.community_publish import (
   CommunityPublicationJournal,
   CommunityPublicationError,
-  accepted_history_contains,
   build_public_snapshot,
   delete_publication_journal,
   keeps_a_listed_license,
   list_publication_journals,
+  local_app_id as _local_app_id,
   new_publication_journal,
   public_store_listing,
   store_listing_review,
@@ -70,7 +72,7 @@ def _publication_lock(local_app_id: str) -> asyncio.Lock:
   return lock
 
 
-def _store_github_owner(
+def store_github_owner(
   owner: models.Owner = Depends(get_owner_or_app_with_manage_apps),
   _github: models.Owner = Depends(get_owner_or_app_with_github_access),
 ) -> models.Owner:
@@ -78,8 +80,8 @@ def _store_github_owner(
   return owner
 
 
-def _store_github_owner_control(
-  owner: models.Owner = Depends(_store_github_owner),
+def store_github_owner_control(
+  owner: models.Owner = Depends(store_github_owner),
   principal: Principal = Depends(get_principal),
 ) -> models.Owner:
   """Publish under the owner's GitHub and Möbius identity: the owner (or a
@@ -118,6 +120,17 @@ class ExistingGitHubRevisionIn(BaseModel):
   manifest_path: Literal["mobius.json"] = "mobius.json"
   public_identity: _PUBLIC_IDENTITY = "anonymous"
   contribution_id: str = Field(default="", max_length=200)
+  # Declares that this release deliberately restarts the app's published
+  # history (for example after removing private data). Only consulted when
+  # the commit really does not continue the previous release; see
+  # `_require_release_continuity`.
+  history_restart_reason: Annotated[
+    str,
+    StringConstraints(
+      strip_whitespace=True, min_length=1,
+      max_length=app_git.HISTORY_RESTART_REASON_MAX,
+    ),
+  ] | None = None
 
 
 class ReviewIn(BaseModel):
@@ -320,10 +333,6 @@ def _remote_publication_is_current(
   )
 
 
-def _local_app_id(app: models.App) -> str:
-  return f"app:{app.id}:{app.slug}"
-
-
 async def _listed_in_store(app: models.App, files: list[dict[str, str]]) -> bool:
   """Whether the Store lists this app, when its license makes that matter.
 
@@ -421,25 +430,6 @@ def _release_proof_marker(
   ).hexdigest()[:32] + "]"
 
 
-def _local_repository_marker(
-  *, issuer: str, subject: str, repository: str, local_app_id: str,
-) -> str:
-  material = "\n".join((
-    issuer, subject, "local-app", repository.casefold(), local_app_id,
-  ))
-  return "[mobius-store-repository:" + hashlib.sha256(
-    material.encode("utf-8"),
-  ).hexdigest()[:32] + "]"
-
-
-def _local_release_marker(
-  *, repository_marker: str, accepted_commit: str,
-) -> str:
-  return "[mobius-store-source:" + hashlib.sha256(
-    f"{repository_marker}\n{accepted_commit}".encode("utf-8"),
-  ).hexdigest()[:32] + "]"
-
-
 def _local_admission_key(
   *,
   issuer: str,
@@ -467,28 +457,6 @@ def _local_admission_key(
   ).hexdigest()
 
 
-async def _github_json(
-  client: httpx.AsyncClient, method: str, path: str,
-  *, body: dict[str, Any] | None = None, allow_not_found: bool = False,
-) -> tuple[dict[str, Any] | None, int]:
-  response = await client.request(method, path, json=body)
-  if allow_not_found and response.status_code == 404:
-    return None, 404
-  if response.is_error:
-    try:
-      detail = str(response.json().get("message") or "GitHub request failed.")
-    except (ValueError, AttributeError):
-      detail = "GitHub request failed."
-    raise HTTPException(response.status_code, detail[:400])
-  try:
-    payload = response.json()
-  except ValueError as exc:
-    raise HTTPException(502, "GitHub returned an invalid response.") from exc
-  if not isinstance(payload, dict):
-    raise HTTPException(502, "GitHub returned an invalid response.")
-  return payload, response.status_code
-
-
 @router.get("/identity", dependencies=[Depends(require_account_owner)])
 async def community_identity(
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
@@ -498,7 +466,7 @@ async def community_identity(
 
 @router.get("/github-status", dependencies=[Depends(require_account_owner)])
 async def community_github_status(
-  _: models.Owner = Depends(_store_github_owner),
+  _: models.Owner = Depends(store_github_owner),
 ) -> dict[str, str | bool]:
   """Expose only the local GitHub identity needed by Store journeys.
 
@@ -630,7 +598,7 @@ async def get_community_revision(
 async def publish_local_app_to_github(
   body: PublishLocalGitHubAppIn,
   db: Session = Depends(get_db),
-  _: models.Owner = Depends(_store_github_owner_control),
+  _: models.Owner = Depends(store_github_owner_control),
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
   """Publish one accepted local app revision through the inherited GitHub account.
@@ -786,160 +754,24 @@ async def _publish_local_source(
   files: list[dict[str, str]],
 ) -> tuple[str, str]:
   """Publish one accepted source tree, or reuse its managed GitHub commit."""
-  headers = {
-    "Authorization": f"Bearer {token}",
-    "Accept": "application/vnd.github+json",
-    "User-Agent": "mobius-app-store",
-  }
-  async with httpx.AsyncClient(
-    base_url="https://api.github.com", headers=headers,
-    follow_redirects=False, timeout=30,
-  ) as github:
-    user, _ = await _github_json(github, "GET", "/user")
-    login = str(user.get("login") or "")
-    if not login or not isinstance(user.get("id"), int):
-      raise HTTPException(502, "GitHub did not return the connected account.")
-    repository = f"{login}/{repository_name}"
-    encoded_repo = quote(repository, safe="/")
-    repo, repo_status = await _github_json(
-      github, "GET", f"/repos/{encoded_repo}", allow_not_found=True,
-    )
-    created_repository = repo_status == 404
-    if created_repository:
-      repo, _ = await _github_json(
-        github, "POST", "/user/repos",
-        body={
-          "name": repository_name,
-          "description": str(app.description or f"{app.name} for Möbius")[:350],
-          "private": False,
-          "auto_init": False,
-        },
-      )
-    if (
-      str(repo.get("full_name") or "").casefold() != repository.casefold()
-      or repo.get("private") is True
-      or (repo.get("owner") or {}).get("id") != user.get("id")
-    ):
-      raise HTTPException(409, "That GitHub repository is not reusable for this app.")
-
-    repository_marker = _local_repository_marker(
-      issuer=issuer, subject=subject, repository=repository,
+  async with github_app_source.github_api_client(token) as github:
+    user, _ = await github_app_source.github_json(github, "GET", "/user")
+    pushed = await github_app_source.push_accepted_source(
+      github,
+      user=user,
+      app=app,
+      destination=github_app_source.SourceDestination(
+        repository_name=repository_name,
+        private=False,
+        description=str(app.description or f"{app.name} for Möbius")[:350],
+        issuer=issuer,
+        subject=subject,
+      ),
       local_app_id=local_app_id,
+      accepted_commit=accepted_commit,
+      files=files,
     )
-    release_marker = _local_release_marker(
-      repository_marker=repository_marker, accepted_commit=accepted_commit,
-    )
-    ref_path = f"/repos/{encoded_repo}/git/ref/heads/main"
-    # GitHub answers 409 (not 404) when this newly-created repository has no
-    # commits yet. More importantly, we already know no branch can exist: skip
-    # the inconsistent read and create the first commit directly.
-    if created_repository:
-      ref, ref_status = None, 404
-    else:
-      try:
-        ref, ref_status = await _github_json(
-          github, "GET", ref_path, allow_not_found=True,
-        )
-      except HTTPException as exc:
-        # A publication may resume after repository creation but before its
-        # first commit. GitHub reports that unborn branch as 409, rather than
-        # the 404 it uses for an absent branch in an initialized repository.
-        if exc.status_code != 409:
-          raise
-        ref, ref_status = None, 404
-    parent_sha = ""
-    parent_message = ""
-    if ref_status != 404:
-      parent_sha = str((ref.get("object") or {}).get("sha") or "").lower()
-      if not re.fullmatch(r"[0-9a-f]{40}", parent_sha):
-        raise HTTPException(409, "GitHub could not resolve the repository main branch.")
-      parent, _ = await _github_json(
-        github, "GET", f"/repos/{encoded_repo}/commits/{parent_sha}",
-      )
-      parent_message = str((parent.get("commit") or {}).get("message") or "")
-      # A repository is continued only when it is provably this app's: either
-      # an earlier Store publication marked it, or its main branch is already
-      # part of the app's accepted history, so the fast-forward below keeps
-      # everything on GitHub. Anything else is someone else's code.
-      if repository_marker not in parent_message and not await asyncio.to_thread(
-        accepted_history_contains, app, accepted_commit, parent_sha,
-      ):
-        raise HTTPException(
-          409,
-          "That repository already exists, and its latest version is not part of this app's history. Choose another name.",
-        )
-    else:
-      # GitHub rejects every Git Database write while a repository has no
-      # commits. Seed it with one real source file through the Contents API;
-      # the managed marker makes an interrupted publication safely resumable,
-      # and the full accepted tree below replaces this partial seed atomically.
-      seed = next(
-        (item for item in files if item["path"] == "mobius.json"), files[0],
-      )
-      seed_path = quote(seed["path"], safe="/")
-      initialized, _ = await _github_json(
-        github,
-        "PUT",
-        f"/repos/{encoded_repo}/contents/{seed_path}",
-        body={
-          "message": f"Initialize {app.name} publication\n\n{repository_marker}",
-          "content": seed["content_base64"],
-          "branch": "main",
-        },
-      )
-      parent_sha = str((initialized.get("commit") or {}).get("sha") or "").lower()
-      if not re.fullmatch(r"[0-9a-f]{40}", parent_sha):
-        raise HTTPException(502, "GitHub did not initialize the source repository.")
-      parent_message = repository_marker
-      ref_status = 200
-
-    if release_marker in parent_message:
-      return repository, parent_sha
-
-    tree_items = []
-    for item in files:
-      blob, _ = await _github_json(
-        github, "POST", f"/repos/{encoded_repo}/git/blobs",
-        body={
-          "content": item["content_base64"],
-          "encoding": "base64",
-        },
-      )
-      blob_sha = str(blob.get("sha") or "").lower()
-      if not re.fullmatch(r"[0-9a-f]{40}", blob_sha):
-        raise HTTPException(502, "GitHub did not return a source blob.")
-      tree_items.append({
-        "path": item["path"],
-        "mode": item["mode"],
-        "type": "blob",
-        "sha": blob_sha,
-      })
-    tree, _ = await _github_json(
-      github, "POST", f"/repos/{encoded_repo}/git/trees",
-      body={"tree": tree_items},
-    )
-    tree_sha = str(tree.get("sha") or "").lower()
-    if not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
-      raise HTTPException(502, "GitHub did not return the source tree.")
-    commit, _ = await _github_json(
-      github, "POST", f"/repos/{encoded_repo}/git/commits",
-      body={
-        "message": (
-          f"Publish {app.name} from Möbius\n\n"
-          f"{repository_marker}\n{release_marker}"
-        ),
-        "tree": tree_sha,
-        "parents": [parent_sha] if parent_sha else [],
-      },
-    )
-    source_commit_sha = str(commit.get("sha") or "").lower()
-    if not re.fullmatch(r"[0-9a-f]{40}", source_commit_sha):
-      raise HTTPException(502, "GitHub did not return the source commit.")
-    await _github_json(
-      github, "PATCH", f"/repos/{encoded_repo}/git/refs/heads/main",
-      body={"sha": source_commit_sha, "force": False},
-    )
-    return repository, source_commit_sha
+  return pushed.repository, pushed.commit_sha
 
 
 @router.get(
@@ -1091,18 +923,10 @@ async def _prepare_existing_github_revision(
 
   requested_repo = body.repository
   parent_sha = body.commit_sha.lower()
-  headers = {
-    "Authorization": f"Bearer {token}",
-    "Accept": "application/vnd.github+json",
-    "User-Agent": "mobius-app-store",
-  }
-  async with httpx.AsyncClient(
-    base_url="https://api.github.com", headers=headers,
-    follow_redirects=False, timeout=20,
-  ) as client:
-    user, _ = await _github_json(client, "GET", "/user")
+  async with github_app_source.github_api_client(token, timeout=20) as client:
+    user, _ = await github_app_source.github_json(client, "GET", "/user")
     encoded_repo = quote(requested_repo, safe="/")
-    repo, _ = await _github_json(client, "GET", f"/repos/{encoded_repo}")
+    repo, _ = await github_app_source.github_json(client, "GET", f"/repos/{encoded_repo}")
     canonical_repo = str(repo.get("full_name") or "")
     if repo.get("private") is True:
       raise HTTPException(400, "The App Store can list only public repositories.")
@@ -1113,7 +937,7 @@ async def _prepare_existing_github_revision(
       raise HTTPException(
         403, "The connected GitHub account must own this repository.",
       )
-    parent, _ = await _github_json(
+    parent, _ = await github_app_source.github_json(
       client, "GET", f"/repos/{encoded_repo}/git/commits/{parent_sha}",
     )
     tree_sha = str((parent.get("tree") or {}).get("sha") or "").lower()
@@ -1123,16 +947,42 @@ async def _prepare_existing_github_revision(
       issuer=issuer, subject=subject, repository=canonical_repo,
       parent_sha=parent_sha, manifest_path=body.manifest_path,
     )
-    branch = "mobius-release-" + marker[-17:-1]
+    # A declared restart gets its own proof branch: proofs are immutable and a
+    # plain proof of the same commit may already back an earlier revision, so
+    # neither form ever replaces the other. Retrying either form reuses its
+    # own branch; a retried restart keeps the reason it was first declared
+    # with. The Host-checked proof marker is the same for both.
+    plain_branch = "mobius-release-" + marker[-17:-1]
+    restarts_history = await _require_release_continuity(
+      client, canonical_repo, parent_sha,
+      restart_reason=body.history_restart_reason,
+    )
+    if not restarts_history and body.history_restart_reason:
+      # A declared restart whose first attempt went live before its answer
+      # was lost now continues its own proof: retry it in the same form, so
+      # the idempotent publish names the same proof commit again.
+      _, restart_status = await github_app_source.github_json(
+        client, "GET",
+        f"/repos/{encoded_repo}/git/ref/heads/"
+        + quote(plain_branch + "-restart", safe=""),
+        allow_not_found=True,
+      )
+      restarts_history = restart_status != 404
+    branch = plain_branch + ("-restart" if restarts_history else "")
+    proof_message = f"Möbius App Store release proof\n\n{marker}"
+    if restarts_history:
+      proof_message += "\n\n" + app_git.history_restart_message(
+        body.history_restart_reason or "",
+      )
     ref_path = f"/repos/{encoded_repo}/git/ref/heads/{quote(branch, safe='')}"
-    ref, ref_status = await _github_json(
+    ref, ref_status = await github_app_source.github_json(
       client, "GET", ref_path, allow_not_found=True,
     )
     if ref_status == 404:
-      proof_commit, _ = await _github_json(
+      proof_commit, _ = await github_app_source.github_json(
         client, "POST", f"/repos/{encoded_repo}/git/commits",
         body={
-          "message": f"Möbius App Store release proof\n\n{marker}",
+          "message": proof_message,
           "tree": tree_sha,
           "parents": [parent_sha],
         },
@@ -1140,21 +990,28 @@ async def _prepare_existing_github_revision(
       proof_sha = str(proof_commit.get("sha") or "").lower()
       if not re.fullmatch(r"[0-9a-f]{40}", proof_sha):
         raise HTTPException(502, "GitHub did not return the release proof commit.")
-      await _github_json(
+      await github_app_source.github_json(
         client, "POST", f"/repos/{encoded_repo}/git/refs",
         body={"ref": f"refs/heads/{branch}", "sha": proof_sha},
       )
     else:
       proof_sha = str((ref.get("object") or {}).get("sha") or "").lower()
-      proof_commit, _ = await _github_json(
+      proof_commit, _ = await github_app_source.github_json(
         client, "GET", f"/repos/{encoded_repo}/commits/{proof_sha}",
       )
-      proof_message = str((proof_commit.get("commit") or {}).get("message") or "")
+      existing_message = str(
+        (proof_commit.get("commit") or {}).get("message") or "",
+      )
       proof_parents = {
         str(item.get("sha") or "").lower()
         for item in (proof_commit.get("parents") or []) if isinstance(item, dict)
       }
-      if marker not in proof_message or parent_sha not in proof_parents:
+      if (
+        marker not in existing_message
+        or parent_sha not in proof_parents
+        or app_git.declared_history_restart(existing_message).declared
+        != restarts_history
+      ):
         raise HTTPException(
           409, "The existing Möbius release proof branch does not match this revision.",
         )
@@ -1174,6 +1031,149 @@ async def _prepare_existing_github_revision(
   if local_app_id:
     payload["local_app_id"] = local_app_id
   return payload, key
+
+
+_HISTORY_UNVERIFIED = {
+  "code": "release_history_unavailable",
+  "message": (
+    "Möbius couldn't confirm that this release continues the app's published "
+    "history, so it wasn't published. Try again in a moment."
+  ),
+  "retryable": True,
+}
+
+
+async def _previous_release_commits(repository: str) -> set[str]:
+  """The commits this publisher's live listings of ``repository`` pin now.
+
+  Read from the identity broker's publication records, every page of them.
+  Anything unreadable fails closed: a release is never published unchecked
+  because the previous one could not be looked up.
+  """
+  commits: set[str] = set()
+  offset: int | None = 0
+  while offset is not None:
+    # A page that does not move forward, or one past the cap, would leave the
+    # answer incomplete.
+    if offset > 10_000:
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED))
+    try:
+      payload, _, _ = await community_broker.request(
+        "GET", f"{COMMUNITY_PREFIX}/publications",
+        params={"limit": 100, "offset": offset},
+      )
+    except CommunityBrokerError as exc:
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED)) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED))
+    for item in payload["items"]:
+      if not isinstance(item, dict):
+        continue
+      commit = str(item.get("commit_sha") or "").lower()
+      if (
+        str(item.get("status") or "").casefold() == "live"
+        and str(item.get("repository") or "").casefold() == repository.casefold()
+        and re.fullmatch(r"[0-9a-f]{40}", commit)
+      ):
+        commits.add(commit)
+    next_offset = payload.get("next_offset")
+    if next_offset is not None and (
+      not isinstance(next_offset, int) or next_offset <= offset
+    ):
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED))
+    offset = next_offset
+  return commits
+
+
+async def _github_commit(
+  client: httpx.AsyncClient, encoded_repo: str, sha: str,
+) -> dict[str, Any] | None:
+  commit, _ = await github_app_source.github_json(
+    client, "GET", f"/repos/{encoded_repo}/git/commits/{sha}",
+    allow_not_found=True,
+  )
+  return commit
+
+
+async def _release_continues_on_github(
+  client: httpx.AsyncClient, encoded_repo: str, previous: str, commit: str,
+) -> bool:
+  """GitHub's answer to ``app_git._release_continues``, the installs' test.
+
+  A Store release is a content-free proof commit whose single parent holds
+  its tree; the next release descends from that parent, so the parent stands
+  in for the proof. A previous release GitHub no longer has (its history was
+  rewritten and its proof branch deleted) cannot be continued.
+  """
+  if previous == commit:
+    return True
+  released = await _github_commit(client, encoded_repo, previous)
+  if released is None:
+    return False
+  base = previous
+  parents = [
+    str(item.get("sha") or "").lower()
+    for item in (released.get("parents") or []) if isinstance(item, dict)
+  ]
+  if len(parents) == 1:
+    parent = await _github_commit(client, encoded_repo, parents[0])
+    released_tree = str((released.get("tree") or {}).get("sha") or "")
+    if parent is not None and released_tree and released_tree == str(
+      (parent.get("tree") or {}).get("sha") or "",
+    ):
+      base = parents[0]
+  if base == commit:
+    return True
+  # GitHub answers 404 for histories with no common ancestor.
+  compared, status = await github_app_source.github_json(
+    client, "GET", f"/repos/{encoded_repo}/compare/{base}...{commit}?per_page=1",
+    allow_not_found=True,
+  )
+  return status != 404 and str((compared or {}).get("status") or "") in {
+    "ahead", "identical",
+  }
+
+
+async def _require_release_continuity(
+  client: httpx.AsyncClient, repository: str, commit: str,
+  *, restart_reason: str | None,
+) -> bool:
+  """Refuse a release existing installs cannot follow, unless declared.
+
+  Installs advance only along the app's published history
+  (``app_git.promote_upstream``). A release that does not descend from the
+  previous one, such as one force-pushed after rewriting history, would make
+  every existing install's update fail, so it is published only when the
+  publisher declares the restart and why; installs then show that reason and
+  let each owner choose. Returns whether this release restarts the history:
+  a first listing, or a release that continues it, never does, whatever the
+  request declares.
+  """
+  encoded_repo = quote(repository, safe="/")
+  for previous in sorted(await _previous_release_commits(repository)):
+    try:
+      continues = await _release_continues_on_github(
+        client, encoded_repo, previous, commit,
+      )
+    except (HTTPException, httpx.HTTPError) as exc:
+      # GitHub failing to answer is not an answer: never publish unchecked.
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED)) from exc
+    if continues:
+      continue
+    if restart_reason:
+      return True
+    raise HTTPException(409, {
+      "code": "release_history_restarted",
+      "message": (
+        "This release does not continue the app's published history, so "
+        "existing installs can't update to it automatically. If the history "
+        "was rewritten on purpose (for example to remove private data), "
+        "publish again and declare a history restart with a short reason; "
+        "each owner then sees that reason and chooses whether to update."
+      ),
+      "retryable": False,
+    })
+  return False
 
 
 async def _publish_existing_github_revision(
@@ -1198,7 +1198,7 @@ async def _publish_existing_github_revision(
 )
 async def publish_existing_github_revision(
   body: ExistingGitHubRevisionIn,
-  _: models.Owner = Depends(_store_github_owner_control),
+  _: models.Owner = Depends(store_github_owner_control),
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
   return await _publish_existing_github_revision(body, _idempotency(idempotency_key))
@@ -1269,7 +1269,7 @@ async def withdraw_community_app(
 )
 async def upload_editorial_asset(
   body: EditorialAssetIn,
-  _: models.Owner = Depends(_store_github_owner_control),
+  _: models.Owner = Depends(store_github_owner_control),
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
   return await _request(
@@ -1284,7 +1284,7 @@ async def upload_editorial_asset(
 )
 async def publish_editorial_spotlight(
   body: EditorialSpotlightIn,
-  _: models.Owner = Depends(_store_github_owner_control),
+  _: models.Owner = Depends(store_github_owner_control),
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
   return await _request(

@@ -300,6 +300,16 @@ _PUBLIC_HOST = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
 _ICE_SERVER = re.compile(
   rf"(stuns?|turns?):({_PUBLIC_HOST})(?::([0-9]{{1,5}}))?(?:\?transport=(udp|tcp))?",
 )
+# Top-level names that never name a public site: the IANA special-use registry
+# (RFC 6761 localhost/test/invalid/example, RFC 6762 local, RFC 7686 onion,
+# RFC 9476 alt), ICANN's permanently reserved private-use `internal`, and the
+# `arpa` infrastructure zone (home.arpa, reverse-lookup names). example.com and
+# its siblings resolve publicly and stay accepted. Not a network boundary: a
+# public name may still resolve to a private address (CAPABILITIES.md).
+_NON_PUBLIC_TLDS = frozenset({
+  "alt", "arpa", "example", "internal", "invalid", "local", "localhost",
+  "onion", "test",
+})
 
 RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
   # Runs accepted app code in a hidden frame while one of its chat blocks is
@@ -632,6 +642,11 @@ def _normalize_direct_origins(capability_id: str, raw: Any) -> list[str]:
         f"Capability `{capability_id}` origin `{value}` must be an exact "
         "HTTPS origin such as https://media.example.com."
       )
+    if host.rsplit(".", 1)[-1] in _NON_PUBLIC_TLDS or port == 0:
+      raise ValueError(
+        f"Capability `{capability_id}` origin `{value}` must name a public site: "
+        "local, private-use and special-use names, and port 0, are refused."
+      )
     origins.append(f"https://{host}" if port in (None, 443) else f"https://{host}:{port}")
   if len(set(origins)) != len(origins):
     raise ValueError(f"Capability `{capability_id}` origins contain duplicates.")
@@ -639,7 +654,7 @@ def _normalize_direct_origins(capability_id: str, raw: Any) -> list[str]:
 
 
 def _normalize_ice_servers(capability_id: str, raw: Any) -> list[str]:
-  """Exact, distinct STUN/TURN server URLs on public host names.
+  """Exact, distinct STUN/TURN server URLs, checked for their shape only.
 
   Each is ``scheme:host[:port]``, with ``?transport=udp|tcp`` allowed on a TURN
   server, in the lower-case form the shell compares an app's runtime
@@ -856,7 +871,19 @@ def runtime_declaration_from_contract(
       "limits": dict(value.get("limits") or {}),
     }
     if isinstance(value.get("origins"), list):
-      declaration[capability_id]["origins"] = list(value["origins"])
+      origins = list(value["origins"])
+      if capability_id == NETWORK_DIRECT_CAPABILITY:
+        # A stored grant whose origin list no longer validates (a refused site,
+        # duplicates, an empty or oversized list) already reaches no header:
+        # direct_network_origins checks the same whole list. Rebuilding drops
+        # it the same way rather than failing every later edit; re-applying
+        # restores it.
+        try:
+          _normalize_direct_origins(capability_id, origins)
+        except ValueError:
+          del declaration[capability_id]
+          continue
+      declaration[capability_id]["origins"] = origins
   return declaration
 
 
@@ -1196,6 +1223,40 @@ def diff_contracts(
     "removed": removed,
     "changed": changed,
   }
+
+
+def earlier_review_covers(
+  reviewed_digest: str,
+  *,
+  reviewed: dict[str, Any] | None,
+  reviewed_project_builders: bool,
+  candidate: dict[str, Any],
+  candidate_project_builders: bool,
+) -> bool:
+  """Whether a review whose digest no longer matches still covers ``candidate``.
+
+  A review digest hashes the contract as the release that showed it serialized
+  it. A later release that spells out capabilities added since (as explicit
+  no-grants) changes that hash without changing what the app may do, which
+  would otherwise strand every review taken before it, such as a parked
+  update's. A digest can be recognised but never inverted: ``reviewed`` is a
+  claimed reviewed contract (the one a pending-update receipt saved, or the
+  app's accepted contract), and it counts only when it is exactly what the
+  digest hashes and the candidate grants exactly that access.
+  """
+  if (
+    not isinstance(reviewed, dict)
+    or reviewed_project_builders != candidate_project_builders
+    or access_review_digest(
+      reviewed, project_builders=reviewed_project_builders,
+    ) != reviewed_digest
+  ):
+    return False
+  difference = diff_contracts(reviewed, candidate)
+  return not (
+    difference["widens"]
+    or any(difference[key] for key in ("added", "removed", "changed"))
+  )
 
 
 def _agent_role_widens(installed: dict[str, Any], candidate: dict[str, Any]) -> bool:

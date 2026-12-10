@@ -89,6 +89,7 @@ from app.routes import (
   admin_router, agent_coordination_router, apps_router, app_services_router,
   app_consent_router,
   agent_gateway_router,
+  agent_relay_router,
   app_agent_router,
   app_tools_router,
   auth_router, browser_access_router,
@@ -99,8 +100,11 @@ from app.routes import (
   model_relay_router,
   connectors_router, connectors_public_router,
   google_connection_router,
+  google_email_style_router,
   connector_confirmations_router,
   community_router,
+  private_shares_router,
+  private_invites_router,
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
   chat_waits_router,
@@ -131,10 +135,13 @@ from app.routes import (
   project_handle_invites_router,
   project_clashes_router,
   project_agent_router,
-  live_copy_source_router,
+  project_agent_relay_router,
+  project_member_access_router,
+  remote_projects_router,
+  remote_project_chats_router,
   project_change_stream_router,
+  project_documents_router,
   project_guest_chats_router,
-  live_copies_router,
   connect_offers_router,
   shared_apps_router,
   router_import_failures,
@@ -264,7 +271,7 @@ def _init_db():
     try:
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
-      # The previous release's change detection depends on these triggers.
+      # Search entries and deleted-chat cleanup depend on these triggers.
       ensure_transcript_triggers(engine)
       gaps = mapped_schema_gaps(engine)
       if gaps:
@@ -1038,14 +1045,15 @@ app.add_middleware(
   # A key borrow (/api/keys/use) relays the site's download and rate-limit
   # headers (routes/keys.py _RELAYED_RESPONSE_HEADERS; CORS has no prefixes,
   # so each family member is named), X-Vault-Denied (the vault, not the site,
-  # refused the request) and X-Vault-Location (where a site's redirect points,
-  # never followed for the app).
+  # refused the request), X-Vault-Location (where a site's redirect points,
+  # never followed for the app), and X-Vault-Kept / X-Vault-Keep-Refused (the
+  # key an answer's fields were kept in, or why they couldn't be).
   expose_headers=[
     "ETag", "X-Recovery-Notification-Id",
     "Content-Disposition", "Retry-After",
     "RateLimit", "RateLimit-Policy", "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
     "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
-    "X-Vault-Denied", "X-Vault-Location",
+    "X-Vault-Denied", "X-Vault-Location", "X-Vault-Kept", "X-Vault-Keep-Refused",
   ],
 )
 
@@ -1188,10 +1196,13 @@ app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
 app.include_router(project_agent_router)
-app.include_router(live_copy_source_router)
+app.include_router(project_agent_relay_router)
+app.include_router(project_member_access_router)
+app.include_router(remote_projects_router)
+app.include_router(remote_project_chats_router)
 app.include_router(project_change_stream_router)
+app.include_router(project_documents_router)
 app.include_router(project_guest_chats_router)
-app.include_router(live_copies_router)
 app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
@@ -1204,6 +1215,7 @@ app.include_router(model_relay_router)
 app.include_router(agent_coordination_router)
 app.include_router(app_tools_router)
 app.include_router(agent_gateway_router)
+app.include_router(agent_relay_router)
 app.include_router(app_agent_router)
 app.include_router(delegations_router)
 app.include_router(chat_waits_router)
@@ -1215,6 +1227,7 @@ app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)
 app.include_router(google_connection_router)
+app.include_router(google_email_style_router)
 app.include_router(connector_confirmations_router)
 app.include_router(app_chat_router)
 app.include_router(notify_router)
@@ -1233,6 +1246,8 @@ app.include_router(browser_access_router)
 app.include_router(client_error_router)
 app.include_router(client_signal_router)
 app.include_router(community_router)
+app.include_router(private_shares_router)
+app.include_router(private_invites_router)
 app.include_router(contribution_relay_router)
 app.include_router(settings_router)
 app.include_router(platform_router)
@@ -2146,6 +2161,14 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
       bg = get_bg_color(settings.data_dir)
       manifest["background_color"] = bg
       manifest["theme_color"] = bg
+      # The icons are painted onto this same background (app/shell_icon.py);
+      # a background-specific URL lets an installed app notice a new icon.
+      from app.shell_icon import icon_version
+      version = icon_version(bg)
+      for icon in manifest.get("icons") or []:
+        src = icon.get("src")
+        if isinstance(src, str) and "?" not in src:
+          icon["src"] = f"{src}?bg={version}"
       return JSONResponse(
         manifest,
         media_type="application/manifest+json",
@@ -2164,6 +2187,20 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
         # addressed; the meta theme-color sync it tried is already covered.
         headers={"Cache-Control": "no-cache, must-revalidate"},
       )
+
+    from app.shell_icon import MARK_PATH, THEMED_ICON_SIZES, themed_icon_png
+    if path in THEMED_ICON_SIZES:
+      mark = _contained_file(static_dir, MARK_PATH)
+      themed = await run_in_threadpool(
+        themed_icon_png, mark, path, get_bg_color(settings.data_dir),
+      )
+      if themed is not None:
+        # Revalidate like the manifest: the bytes follow the theme.
+        return Response(
+          themed,
+          media_type="image/png",
+          headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
 
     file = _contained_file(static_dir, path)
     if file is None and static_dir != _baked_dir and path != "index.html":

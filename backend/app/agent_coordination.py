@@ -1959,6 +1959,42 @@ def note_owner_message_to_parent(
   )
 
 
+def _unaddressable_recipients_message(
+  db: Session, sender_chat_id: str, missing: list[str],
+) -> str:
+  """Refuse unknown recipients, naming the peer chat id of a helper reference.
+
+  Agents often pass their own helper's name or helper_id, which address the
+  helper tools; peer notes take the helper's chat id instead.
+  """
+  message = "A recipient is not an addressable Möbius peer."
+  helpers: dict[str, str] = {}
+  for batch in _batches(missing):
+    rows = db.query(
+      models.Delegation.id, models.Delegation.task_key,
+      models.Delegation.child_chat_id,
+    ).filter(
+      models.Delegation.parent_chat_id == sender_chat_id,
+      or_(
+        models.Delegation.id.in_(batch),
+        models.Delegation.task_key.in_(batch),
+      ),
+    ).order_by(models.Delegation.created_at.desc()).all()
+    for row in rows:  # newest first, as the helper tools resolve names
+      for reference in (row.id, row.task_key):
+        if reference in batch:
+          helpers.setdefault(reference, row.child_chat_id)
+  if not helpers:
+    return message
+  hints = ", ".join(
+    f"{reference} -> {chat_id}" for reference, chat_id in helpers.items()
+  )
+  return (
+    f"{message} Helper names and helper_id are not peer ids; use the "
+    f"helper's peer_chat_id instead ({hints})."
+  )
+
+
 def send_agent_message(
   *,
   owner_id: int,
@@ -2005,7 +2041,10 @@ def send_agent_message(
       raise ValueError("An agent cannot send a peer note to itself.")
     addressable = _agent_chat_ids(db, set(unique_recipients))
     if addressable != set(unique_recipients):
-      raise ValueError("A recipient is not an addressable Möbius peer.")
+      raise ValueError(_unaddressable_recipients_message(
+        db, sender_chat_id,
+        [value for value in unique_recipients if value not in addressable],
+      ))
     network = CoordinationScope(
       kind="workspace", id=str(owner_id), root_chat_id=sender_chat_id,
     )
@@ -2066,6 +2105,8 @@ async def deliver_work_claim_revocation(
     acknowledge_transfer_notice, stage_retire_obsolete_transfer_notices,
   )
 
+  # Issues an UPDATE only when this claim has an obsolete notice; with none,
+  # the commit just ends the read and the refresh below reads current state.
   stage_retire_obsolete_transfer_notices(db, claim_id=notice.claim_id)
   db.commit()
   db.refresh(notice)
@@ -2091,8 +2132,13 @@ async def deliver_work_claim_revocation(
   return delivered
 
 
-async def recover_work_claim_revocations() -> None:
-  """The existing runtime sweep repairs crashes before peer persistence/delivery."""
+def _retire_and_list_pending_transfer_notices() -> list[tuple[str, int]]:
+  """One worker-owned unit of work: retire obsolete notices, list the rest.
+
+  An idle sweep only reads: each retirement updates only when it matches an
+  unresolved notice. Each sweep re-derives this from durable rows, so skipping
+  the write never hides a notice from the next one.
+  """
   from app.agent_work_claims import (
     pending_transfer_notices, stage_retire_obsolete_transfer_notices,
   )
@@ -2101,8 +2147,16 @@ async def recover_work_claim_revocations() -> None:
   with SessionLocal() as db:
     stage_retire_obsolete_transfer_notices(db)
     db.commit()
-    identities = [(row.claim_id, row.revision)
-                  for row in pending_transfer_notices(db).all()]
+    return [(row.claim_id, row.revision)
+            for row in pending_transfer_notices(db).all()]
+
+
+async def recover_work_claim_revocations() -> None:
+  """The existing runtime sweep repairs crashes before peer persistence/delivery."""
+  from app.database import SessionLocal
+  from app.settled import run_settled
+
+  identities = await run_settled(_retire_and_list_pending_transfer_notices)
   for identity in identities:
     try:
       with SessionLocal() as db:
@@ -2564,21 +2618,28 @@ async def settle_claims_with_owner(chat_id: str) -> None:
   reconciliation. No follower chat-wide interrupt is sent. Failure leaves
   durable outcomes for the next supervisor pass, never a false receipt.
   """
-  from app.agent_work_claims import (
-    stage_settle_claims_with_owner,
-  )
-  from app.database import SessionLocal
+  from app.goal_dependencies import deliver_pending_dependencies
+  from app.settled import run_settled
 
   try:
-    with SessionLocal() as db:
-      if stage_settle_claims_with_owner(db, chat_id):
-        db.commit()
-      else:
-        db.rollback()
-      from app.goal_dependencies import deliver_pending_dependencies
-      await deliver_pending_dependencies()
+    # The repair commits in its worker before the nudge reads it; a cancelled
+    # caller waits for that commit rather than abandoning it mid-thread.
+    await run_settled(_stage_and_commit_claims_with_owner, chat_id)
+    await deliver_pending_dependencies()
   except Exception:
     log.warning("claim settlement failed chat=%s", chat_id, exc_info=True)
+
+
+def _stage_and_commit_claims_with_owner(chat_id: str) -> None:
+  """``settle_claims_with_owner``'s write, in a session its worker owns."""
+  from app.agent_work_claims import stage_settle_claims_with_owner
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    if stage_settle_claims_with_owner(db, chat_id):
+      db.commit()
+    else:
+      db.rollback()
 
 
 _SETTLEMENT_TASKS: set[asyncio.Task] = set()

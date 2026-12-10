@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
 import { PIN_OFFSET } from '../../components/ChatView/chatContract.js'
 import useScrollMode from '../../components/ChatView/useScrollMode.js'
+import { readingPositionFor } from '../../components/ChatView/scroll/readingPositions.js'
 
 function fakeElement(fields = {}) {
   const listeners = new Map()
@@ -26,6 +27,22 @@ function fakeElement(fields = {}) {
     },
     ...fields,
   }
+}
+
+/** Clamp scrollTop writes to the scroll range, as a browser does. Follow asks
+ *  for the browser's own end rather than a computed integer target, so tests
+ *  that assert where it lands need this part of the browser. */
+function clampScrollWrites(scroll) {
+  let top = scroll.scrollTop
+  Object.defineProperty(scroll, 'scrollTop', {
+    configurable: true,
+    enumerable: true,
+    get: () => top,
+    set: value => {
+      top = Math.max(0, Math.min(value, scroll.scrollHeight - scroll.clientHeight))
+    },
+  })
+  return scroll
 }
 
 function installBrowserEnvironment({ observers = [], frames = null } = {}) {
@@ -346,6 +363,7 @@ test('a newer follow action keeps ownership when an older page response arrives'
   const restoreBrowser = installBrowserEnvironment()
   try {
     const { hook, scroll } = mountTailController('pagination-newer-follow')
+    clampScrollWrites(scroll)
     const request = hook.result.current.capturePaginationRequest()
 
     hook.result.current.followLatest()
@@ -447,6 +465,7 @@ test('a live-tail disclosure keeps following as its current response grows', asy
     const { hook, listeners, scroll, list, assistant } = mountTailController(
       'live-tail-disclosure-follow',
     )
+    clampScrollWrites(scroll)
     assistant.dataset.activeAssistant = 'true'
     const disclosure = fakeElement({
       parentElement: assistant,
@@ -1388,6 +1407,7 @@ test('visible FOLLOW_BOTTOM survives repeated Markdown-sized content growth', ()
     const { hook, scroll, list, assistant } = mountTailController(
       'markdown-growth-follow',
     )
+    clampScrollWrites(scroll)
     hook.result.current.followLatest()
     assert.equal(scroll.dataset.scrollMode, 'FOLLOW_BOTTOM')
 
@@ -1458,6 +1478,293 @@ test('off-bottom direction correction stays held while the live reply grows', ()
   }
 })
 
+test('a transcript commit does not settle an in-flight wheel gesture or restore its old anchor', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('wheel-commit-ownership')
+    const settledCount = () => window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length
+    const target = { parentElement: scroll, closest: () => null }
+
+    listeners.get('wheel')({ type: 'wheel', deltaY: 80, shiftKey: false, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    assert.equal(settledCount(), 0,
+      'the reader owns the viewport until scrollend, not merely until its first event')
+
+    hook.rerender({ ...args, messages: [...args.messages, { role: 'assistant', cid: 'new-row' }] })
+    assert.equal(settledCount(), 0,
+      'a message-count reinstall cannot prematurely restore or settle the old location')
+    assert.equal(scroll.scrollTop, 250)
+
+    scroll.scrollTop = 280
+    listeners.get('scroll')()
+    listeners.get('scrollend')()
+    assert.equal(settledCount(), 1)
+    assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT')
+    assert.equal(scroll.scrollTop, 280, 'the completed gesture holds its final position')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('message commits do not restart the quiet edge of one wheel gesture', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('wheel-quiet-deadline')
+    const target = { parentElement: scroll, closest: () => null }
+    const settledCount = () => window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+
+    for (let i = 1; i <= 5; i += 1) {
+      t.mock.timers.tick(100)
+      hook.rerender({ ...args, messages: [...args.messages, ...Array.from({ length: i }, (_, n) => ({
+        role: 'assistant', cid: `commit-${n}`,
+      }))] })
+      if (i === 2) assert.equal(settledCount(), 0)
+      if (i >= 3) assert.equal(settledCount(), 1,
+        'only real movement extends the 250ms quiet window')
+    }
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('a later scroll renews the quiet edge, but hiding disarms it', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('wheel-renew-deadline')
+    const target = { parentElement: scroll, closest: () => null }
+    const settledCount = () => window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    t.mock.timers.tick(100)
+    scroll.scrollTop = 270
+    listeners.get('scroll')()
+    t.mock.timers.tick(150)
+    assert.equal(settledCount(), 0)
+    t.mock.timers.tick(100)
+    assert.equal(settledCount(), 1)
+
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, target })
+    scroll.scrollTop = 280
+    listeners.get('scroll')()
+    hook.rerender({ ...args, ownsReadingPosition: false })
+    assert.equal(settledCount(), 2, 'exit settles the moved coordinate once')
+    t.mock.timers.tick(1000)
+    assert.equal(settledCount(), 2, 'the old quiet timer cannot run on hidden DOM')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('unmount settles once and disarms the pending quiet edge', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll } = mountTailController('wheel-unmount-deadline')
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80,
+      target: { parentElement: scroll, closest: () => null } })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    hook.unmount()
+    const settledCount = () => window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length
+    assert.equal(settledCount(), 1)
+    t.mock.timers.tick(1000)
+    assert.equal(settledCount(), 1)
+  } finally {
+    restoreBrowser()
+  }
+})
+
+for (const replacement of ['removed', 'replaced']) test(`detaching a ${replacement} scroll element retires its wheel timer without persisting old geometry`, t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const chatId = `detached-wheel-${replacement}`
+    const { hook, listeners, scroll, args } = mountTailController(chatId)
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80,
+      target: { parentElement: scroll, closest: () => null } })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    args.scrollRef.current = replacement === 'removed' ? null : { ...scroll, scrollTop: 0 }
+    hook.rerender({ ...args, messages: [...args.messages, { role: 'assistant', cid: 'new-row' }] })
+    t.mock.timers.tick(1000)
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 0)
+    assert.notEqual(readingPositionFor(chatId)?.kind, 'ANCHOR_AT',
+      'the detached viewport is not a reading coordinate')
+    hook.unmount()
+    assert.notEqual(readingPositionFor(chatId)?.kind, 'ANCHOR_AT',
+      'cleanup cannot persist the replacement element as the old gesture')
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('replacing a touched scroll element releases the missing-lift gate', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('detached-touch')
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+    listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    assert.equal(hook.result.current.gestureWindowUntilRef.current, Number.POSITIVE_INFINITY)
+    args.scrollRef.current = { ...scroll, scrollTop: 0 }
+    hook.rerender({ ...args, messages: [...args.messages, { role: 'assistant', cid: 'new-row' }] })
+    assert.equal(hook.result.current.gestureWindowUntilRef.current, 0)
+    const newScroll = args.scrollRef.current
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80,
+      target: { parentElement: newScroll, closest: () => null } })
+    newScroll.scrollTop = 230
+    listeners.get('scroll')()
+    listeners.get('scrollend')()
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1,
+    'the replacement element takes fresh gesture ownership')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('ownership transfer settles a dirty wheel before freezing the outgoing coordinate', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('wheel-owner-transfer')
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, shiftKey: false, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+
+    hook.rerender({ ...args, ownsReadingPosition: false })
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1,
+    'the outgoing surface settles before it freezes the reading coordinate')
+    assert.equal(scroll.scrollTop, 250)
+
+    hook.rerender({ ...args, ownsReadingPosition: true })
+    assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT')
+    assert.equal(scroll.scrollTop, 250, 'the incoming surface restores that final coordinate')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('chat exit saves the dirty wheel endpoint for re-entry', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, assistant, args } = mountTailController('wheel-chat-exit')
+    assistant.getBoundingClientRect = () => ({
+      top: assistant.offsetTop - scroll.scrollTop,
+      bottom: assistant.offsetTop + assistant.offsetHeight - scroll.scrollTop,
+      height: assistant.offsetHeight,
+    })
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80, shiftKey: false, target })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+
+    hook.rerender({ ...args, chatId: 'other-chat' })
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1,
+    'chat exit settles the outgoing wheel before persistence')
+    assert.equal(readingPositionFor('wheel-chat-exit')?.kind, 'ANCHOR_AT')
+    hook.rerender(args)
+    assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT')
+    assert.equal(scroll.scrollTop, 250, 're-entry restores the last reader-chosen position')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('hiding a chat settles its touched position even when lift goes to the next surface', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('touch-owner-exit')
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+    listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    hook.rerender({ ...args, ownsReadingPosition: false })
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1)
+    assert.equal(readingPositionFor('touch-owner-exit')?.kind, 'ANCHOR_AT')
+    hook.rerender(args)
+    assert.equal(scroll.scrollTop, 250)
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('chat replacement settles touched position before the old chat persists', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('touch-chat-exit')
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+    listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    hook.rerender({ ...args, chatId: 'other-chat' })
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1)
+    assert.equal(readingPositionFor('touch-chat-exit')?.kind, 'ANCHOR_AT')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+for (const boundary of ['hide', 'chat change', 'unmount']) test(`an untouched finger releases its pending input on ${boundary}`, t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const chatId = `no-scroll-touch-${boundary}`
+    const { hook, listeners, scroll, args } = mountTailController(chatId)
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+    listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    assert.equal(hook.result.current.gestureWindowUntilRef.current, Number.POSITIVE_INFINITY)
+    const originalMode = scroll.dataset.scrollMode
+    const gestureWindow = hook.result.current.gestureWindowUntilRef
+
+    if (boundary === 'hide') hook.rerender({ ...args, ownsReadingPosition: false })
+    else if (boundary === 'chat change') hook.rerender({ ...args, chatId: 'other-chat' })
+    else hook.unmount()
+
+    assert.equal(gestureWindow.current, 0, 'leaving the surface ends pending input immediately')
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 0,
+    'contact without movement does not fabricate a reading anchor')
+    assert.equal(scroll.dataset.scrollMode, originalMode)
+    t.mock.timers.tick(2000)
+    assert.equal(gestureWindow.current, 0, 'an old safety-cap timer cannot revive the gesture')
+    if (boundary !== 'unmount') {
+      hook.rerender(args)
+      assert.equal(hook.result.current.gestureWindowUntilRef.current, 0)
+      hook.unmount()
+    }
+  } finally {
+    restoreBrowser()
+  }
+})
+
 test('a hidden chat performs no scroll work and returns to its saved hold', () => {
   const observers = []
   const restoreBrowser = installBrowserEnvironment({ observers })
@@ -1486,6 +1793,37 @@ test('a hidden chat performs no scroll work and returns to its saved hold', () =
     assert.equal(scroll.scrollTop, visibleTop,
       'return preserves the pre-background visible coordinate')
 
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+for (const input of ['wheel', 'touch']) test(`exiting during an unrevealed ${input} gesture cannot reveal the hidden transcript`, t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const chatId = `hidden-before-reveal-${input}`
+    const { hook, listeners, scroll, args } = mountTailController(chatId)
+    const target = { parentElement: scroll, closest: () => null }
+    if (input === 'touch') {
+      listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+      listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    } else {
+      listeners.get('wheel')({ type: 'wheel', deltaY: -80, target })
+    }
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    assert.equal(hook.result.current.revealed, false)
+    hook.rerender({ ...args, ownsReadingPosition: false })
+    t.mock.timers.tick(100)
+    assert.equal(hook.result.current.revealed, false,
+      'outgoing settlement must persist only, not schedule a reveal on hidden DOM')
+    assert.equal(readingPositionFor(chatId)?.kind, 'ANCHOR_AT')
+    hook.rerender(args)
+    t.mock.timers.tick(50)
+    assert.equal(hook.result.current.revealed, true, 'the returning owner can reveal normally')
+    assert.equal(scroll.scrollTop, 250)
     hook.unmount()
   } finally {
     restoreBrowser()
@@ -1692,6 +2030,7 @@ test('a same-turn Q&A response start restores prior follow and keeps following g
     const { hook, scroll, list, assistant } = mountTailController(
       'question-follow-handoff',
     )
+    clampScrollWrites(scroll)
     hook.result.current.followLatest()
     const submission = hook.result.current.freezeQuestionSubmission()
     assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT',

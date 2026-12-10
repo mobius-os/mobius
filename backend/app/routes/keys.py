@@ -46,6 +46,7 @@ from app.deps import (
   refuse_app_agent, reject_cross_site, require_installation_owner_control,
 )
 from app.resource_access import authorized_app_nonce
+from app.response_policy import serves_platform_code
 
 
 def _installation_owner(principal: Principal = Depends(get_principal)) -> None:
@@ -353,17 +354,27 @@ async def _tell_owner_a_key_was_signed(db: Session, principal: Principal, name: 
   the owner's agents, so the owner hears when an agent or an app does it, as
   of any value an agent replaces. Renewals happen inside the vault and never
   come through here."""
-  if _is_agent(principal):
-    activity.log_event("key_changed", key=name, chat_id=principal.chat_id, changes=[what])
+  await _tell_owner_a_key_was_signed_by(
+    db, principal.owner.id, name, what,
+    agent=_is_agent(principal), chat_id=principal.chat_id, app_id=principal.app_id,
+  )
+
+
+async def _tell_owner_a_key_was_signed_by(
+  db: Session, owner_id: int, name: str, what: str, *,
+  agent: bool, chat_id: str | None, app_id: int | None,
+) -> None:
+  if agent:
+    activity.log_event("key_changed", key=name, chat_id=chat_id, changes=[what])
     title, who = "An agent changed a saved key", "An agent"
-  elif principal.app_id is not None:
-    app_name = db.query(models.App.name).filter(models.App.id == principal.app_id).scalar()
-    activity.log_event("key_changed", key=name, app_id=principal.app_id, changes=[what])
+  elif app_id is not None:
+    app_name = db.query(models.App.name).filter(models.App.id == app_id).scalar()
+    activity.log_event("key_changed", key=name, app_id=app_id, changes=[what])
     title, who = "An app changed a saved key", f"The app “{app_name}”" if app_name else "An app"
   else:
     return
   await push.notify_owner_async(
-    db, principal.owner.id,
+    db, owner_id,
     title=title,
     body=f"{who} {what} for “{name}”. Review it in Settings › Keys.",
     source_type="system",
@@ -406,6 +417,149 @@ async def sign_out(
   answer = await _sign_in_call("POST", f"/keys/{quote(name, safe='')}/oauth2/disconnect", principal)
   await _tell_owner_a_key_was_signed(db, principal, name, "signed it out")
   return answer
+
+
+# -- signing in where Möbius receives the provider's redirect ----------------
+#
+# An app's frame has no address of its own for a provider to send the browser
+# back to, so Möbius lends it one: the caller starts a sign-in here, sends the
+# owner to the provider's consent page with the ``state`` and ``redirect_uri``
+# it gets, and the provider's redirect lands on ``/api/keys/oauth2/return``,
+# which finishes the sign-in in the vault as the caller that started it. The
+# code never reaches the caller. ``state`` is sealed with this instance's
+# secret (restart-safe, no stored record), bound to the key and the caller,
+# fresh for 15 minutes and used once.
+
+_SIGN_IN_FLOW_TTL = 15 * 60
+_spent_sign_in_states: dict[str, float] = {}
+
+
+def _sign_in_fernet():
+  import base64
+  import hashlib
+
+  from cryptography.fernet import Fernet
+
+  from app.config import get_settings
+
+  material = f"mobius-key-sign-in-flow-v1:{get_settings().secret_key}".encode()
+  return Fernet(base64.urlsafe_b64encode(hashlib.sha256(material).digest()))
+
+
+def sign_in_redirect_uri() -> str | None:
+  """Where a provider sends the browser back after consent: this Möbius's
+  own HTTPS address, or None without one (providers require HTTPS)."""
+  from app.config import get_settings
+
+  origin = get_settings().frontend_origin.rstrip("/")
+  return f"{origin}/api/keys/oauth2/return" if origin.startswith("https://") else None
+
+
+def _spend_sign_in_state(state: str) -> dict | None:
+  """The flow ``state`` seals, once: a second use, a forged or a stale state is None."""
+  import json
+  import time
+
+  from cryptography.fernet import InvalidToken
+
+  now = time.monotonic()
+  for seen, at in list(_spent_sign_in_states.items()):
+    if now - at > _SIGN_IN_FLOW_TTL:
+      _spent_sign_in_states.pop(seen, None)
+  if state in _spent_sign_in_states:
+    return None
+  try:
+    flow = json.loads(_sign_in_fernet().decrypt(state.encode(), ttl=_SIGN_IN_FLOW_TTL))
+  except (InvalidToken, ValueError):
+    return None
+  if not isinstance(flow, dict):
+    return None
+  _spent_sign_in_states[state] = now
+  return flow
+
+
+@router.get("/oauth2/redirect")
+async def sign_in_redirect(principal: Principal = Depends(get_principal)) -> dict:
+  """``{redirect_uri}``: the address to register with a provider for
+  sign-ins Möbius finishes (``/oauth2/start``), or null without HTTPS."""
+  _caller(principal)
+  return {"redirect_uri": sign_in_redirect_uri()}
+
+
+@router.post("/{name}/oauth2/start", dependencies=[Depends(reject_cross_site)])
+async def start_sign_in(name: str, principal: Principal = Depends(get_principal)) -> dict:
+  """Start a sign-in that Möbius finishes: answers ``{state, redirect_uri}``
+  for the provider's consent address. Only a caller that may sign the key in
+  starts one (the vault is asked now, and again when it finishes)."""
+  import json
+
+  _refuse_helpers_signing_in(principal)
+  redirect = sign_in_redirect_uri()
+  if redirect is None:
+    raise HTTPException(409, "Signing in here needs this Möbius to have an HTTPS address.")
+  await _sign_in_call("GET", f"/keys/{quote(name, safe='')}/oauth2", principal)
+  flow = {
+    "key": name, "caller": _caller(principal), "owner": principal.owner.id,
+    "agent": _is_agent(principal), "chat": principal.chat_id,
+    "app": principal.app_id, "nonce": principal.app_instance_id if principal.app_id is not None else None,
+  }
+  state = _sign_in_fernet().encrypt(json.dumps(flow, separators=(",", ":")).encode()).decode()
+  return {"state": state, "redirect_uri": redirect}
+
+
+def _sign_in_page(ok: bool, detail: str = ""):
+  import html as html_mod
+
+  from fastapi.responses import HTMLResponse
+
+  message = "Signed in. You can close this tab." if ok else "Signing in didn't finish."
+  extra = f"<p style='opacity:.75;max-width:32em;text-align:center'>{html_mod.escape(detail)}</p>" if detail else ""
+  page = (
+    "<!doctype html><html><head><meta charset='utf-8'><title>Möbius sign-in</title>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+    "<body style='font-family:system-ui;background:#12121a;color:#e8e8f0;display:flex;flex-direction:column;"
+    "min-height:100vh;align-items:center;justify-content:center;margin:0;padding:0 16px'>"
+    f"<p style='font-size:18px'>{message}</p>{extra}"
+    "<script>try{if(window.opener)window.opener.postMessage("
+    f"{{'type':'mobius-key-sign-in','ok':{str(ok).lower()}}},'*');}}catch(e){{}}"
+    + ("setTimeout(function(){window.close();},1200);" if ok else "")
+    + "</script></body></html>"
+  )
+  return HTMLResponse(content=page, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+@router.get("/oauth2/return", dependencies=[Depends(serves_platform_code)])
+async def finish_sign_in(
+  code: str = "", state: str = "", error: str = "", db: Session = Depends(get_db),
+):
+  """The provider's redirect after consent, a top-level navigation with no
+  Möbius credential: the sealed ``state`` alone says which key and caller
+  it is for. The vault exchanges the code as that caller."""
+  flow = _spend_sign_in_state(state) if state else None
+  if flow is None:
+    return _sign_in_page(False, "This sign-in link has expired or was already used. Start again from the app.")
+  if error or not code:
+    return _sign_in_page(False, "The sign-in was cancelled." if error == "access_denied" else "")
+  name = str(flow.get("key") or "")
+  try:
+    if flow.get("app") is not None:
+      await key_vault.confirm_live_app(int(flow["app"]), flow.get("nonce"))
+    await key_vault.vault_call(
+      "POST", f"/keys/{quote(name, safe='')}/oauth2/exchange",
+      {"code": code, "redirect_uri": sign_in_redirect_uri()},
+      caller=str(flow.get("caller") or ""), timeout=key_vault.sign_in_wait_secs(),
+    )
+  except key_vault.AppGone:
+    return _sign_in_page(False, "The app that started this sign-in is no longer installed.")
+  except key_vault.VaultRefused as exc:
+    return _sign_in_page(False, exc.reason)
+  except (key_vault.VaultUnavailable, key_vault.VaultTimeout) as exc:
+    return _sign_in_page(False, str(exc))
+  await _tell_owner_a_key_was_signed_by(
+    db, int(flow["owner"]), name, "signed it in",
+    agent=bool(flow.get("agent")), chat_id=flow.get("chat"), app_id=flow.get("app"),
+  )
+  return _sign_in_page(True)
 
 
 @router.post("/requests/{request_id}/approve", dependencies=[*owner_only, Depends(reject_cross_site)])
@@ -558,6 +712,16 @@ async def use_key(
     raise HTTPException(400, "Percent-encode spaces and non-ASCII characters in the path and query.")
   target = "/use/" + rest.decode("ascii") + ("?" + query.decode("ascii") if query else "")
   headers = _relayed_request_headers(request)
+  keep = request.headers.get("x-vault-keep")
+  if keep is not None:
+    # An app asks the vault to keep fields of the answer in a key of its own
+    # (the vault checks what it names and that the caller is an app); it never
+    # travels to the site, as no X-Vault-* header does.
+    if principal.app_id is None:
+      raise HTTPException(400, "Only an app keeps an answer's fields in a key of its own.")
+    if len(keep) > 2048 or any(not 0x20 <= ord(ch) <= 0x7E for ch in keep):
+      raise HTTPException(400, "Send X-Vault-Keep as one line of plain ASCII JSON.")
+    headers.append(("X-Vault-Keep", keep))
   body = await _bounded_body(request)
   # An app's borrow is checked once its body has arrived: the app its token
   # names must still be installed, and the vault matches its installation.

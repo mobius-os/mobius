@@ -74,7 +74,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 9%, var(--surface));
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font-size: 12px;
   font-weight: 700;
 }
@@ -511,7 +511,7 @@
   margin-top: 0;
 }
 .qcard__q--missing .qcard__hint {
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font-weight: 600;
 }
 

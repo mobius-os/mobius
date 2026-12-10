@@ -974,8 +974,12 @@ policy adds the origins to `img-src` and `connect-src` only; scripts, styles,
 fonts and frames never widen, so the grant cannot add code. The origins are the
 consent row's scope, so a new site asks again and dropping one does not. An app
 still waiting for consent gets none, and the frame's validator changes with the
-grant so a cached frame never keeps an old policy. Wildcards, paths, plain HTTP
-and bare hosts without a public name are refused. The owner reads that those
+grant so a cached frame never keeps an old policy. Wildcards, paths, plain HTTP,
+port 0, IP literals and bare hosts without a public name are refused, and so
+are local, private-use and special-use names (`.local`, `.internal`, `.arpa`
+including `home.arpa`, `.localhost`, `.test`, `.invalid`, `.example`,
+`.onion`, `.alt`). This is a name check at manifest validation, not a network
+boundary: the platform does not resolve the names. The owner reads that those
 sites see the device's internet address and what the app asks them for.
 A published public app runs in the same frame, so its visitors' devices reach
 those sites too.
@@ -1057,7 +1061,9 @@ operations reject with `unavailable`. Requests are `active_frame`: only a visibl
 tracking. Once started, recording continues in the background under the
 operating system's location indicator; the phone uploads fixes to the owner's
 server, and an app reads them from `/api/location/positions` only with the
-reviewed `location_history_read` permission.
+reviewed `location_history_read` permission. The trail is the installation
+owner's own: a shared-browser guest, and any app, service or agent working for
+one, gets 403 on every `/api/location` route.
 
 ### Passive transcript sessions
 
@@ -1156,10 +1162,12 @@ The STUN and TURN servers a call may use are reviewed too, as `origins`, the
 way `network.direct` names its sites: the owner's device contacts them and
 they see its network address, so the review lists them and adding one asks
 again. Each is an exact `stun:`, `stuns:`, `turn:` or `turns:` server on a
-public host name, with an optional port and, for TURN, `?transport=udp` or
-`tcp`; at most 4. With none, a call finds only direct routes. At runtime
-`iceServers` may name only these (compared in lower case); TURN usernames and
-credentials stay runtime values of at most 256 characters.
+host name, with an optional port and, for TURN, `?transport=udp` or `tcp`; at
+most 4. Unlike `network.direct` sites, server names are checked only for their
+shape: local and special-use names are not refused here. With none, a call
+finds only direct routes. At runtime `iceServers` may name only these (compared
+in lower case); TURN usernames and credentials stay runtime values of at most
+256 characters.
 
 ```json
 { "capabilities": { "media.call": {

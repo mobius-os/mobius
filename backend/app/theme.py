@@ -67,7 +67,10 @@ DEFAULT_THEME = """\
   /* Accent palette. --accent is the brand mark (KEEP the purple) and
      the all-purpose accent for dots, borders, focus rings and washes;
      --accent-dim is allowed to be translucent because it's used as a
-     glow, not as a fill. Text and button fills use the roles below. */
+     glow, not as a fill. Button fills use the roles below. The shell's
+     chrome uses the neutral roles by default: its text, labels and links
+     take --text / --muted (a link is marked by an underline), and accent
+     is reserved for small marks. */
   --accent: #8b6cf7;
   --accent-hover: #7c5ce6;
   --accent-dim: rgba(139, 108, 247, 0.14);
@@ -87,7 +90,9 @@ DEFAULT_THEME = """\
   --warning: #d8922f;
 
   /* Text-safe roles: >= 4.5:1 on --bg, --surface and --surface-2 of
-     this mode. Use for links, status labels and any small coloured text. */
+     this mode. The status roles serve status labels. --accent-text is
+     kept for existing themes, apps and icons; the shell's own text and
+     links default to --text (links underlined). */
   --accent-text: #957cf8;
   --danger-text: #f87171;
   --green-text: #10b981;
@@ -104,6 +109,26 @@ DEFAULT_THEME = """\
      warning base colour: the same orange in both modes, so the light theme's
      darker, text-safe warning never turns the bar brown. */
   --warning-fill: #d8922f;
+
+  /* Neutral roles: purple marks a detail, never an area. Buttons, selected
+     rows and the main action of a screen are painted from the theme's own
+     neutrals, so they follow any palette and both modes without a value per
+     mode. --btn-fill is the usual primary button (with a --btn-edge hairline
+     and a bold --text label), --sel-fill a selected row, tab or chip (always
+     paired with weight or a check mark, never colour alone), --hover-wash a
+     hover tint, --focus-edge the border and 1px ring of a focused field
+     (>= 3:1 on --bg in both shipped modes; only ~2.3:1 against the resting
+     --border in light mode, hence the ring), and --strong-fill/--strong-fg
+     an inverted circle for a screen's one main action. --accent stays for small marks:
+     unread dots, count badges, progress, spinners, focus rings and the brand. */
+  --btn-fill: var(--surface-2);
+  --btn-fill-hover: color-mix(in srgb, var(--surface-2) 88%, var(--text));
+  --btn-edge: color-mix(in srgb, var(--text) 12%, transparent);
+  --sel-fill: var(--surface-2);
+  --hover-wash: color-mix(in srgb, var(--text) 6%, transparent);
+  --focus-edge: color-mix(in srgb, var(--text) 40%, var(--border));
+  --strong-fill: var(--text);
+  --strong-fg: var(--bg);
 
   /* Typography: each platform's own UI font (San Francisco on Apple, Segoe UI
      on Windows, Roboto on Android), so one face covers every script; code keeps
@@ -136,24 +161,43 @@ def get_theme_css(data_dir: str) -> str:
   un-augmented override is still available verbatim at
   /api/storage/shared/theme.css for editors that want the source.
   """
-  source = _theme_source(data_dir)
+  return _effective_css(_theme_source(data_dir))
+
+
+def _effective_css(source: str | None) -> str:
+  """The served CSS for a `_theme_source` result."""
   return _ensure_core_vars(source) if source is not None else DEFAULT_THEME
 
 
-def _theme_source(data_dir: str) -> str | None:
+def _read_theme_source(data_dir: str) -> str | None:
   """Saved stylesheet, or None for an absent/empty override.
 
   Only a byte-zero BOM is a file signature. CSS whitespace is deliberately
   narrower than Unicode whitespace: NBSP and an interior FEFF are content.
+  Raw-bytes writes and shell edits can store a file that is not UTF-8, which
+  raises `UnicodeDecodeError`; `_theme_source` is the serving form.
   """
   theme_path = Path(data_dir) / "shared" / "theme.css"
-  if theme_path.exists():
+  try:
     # A mode switch must not silently normalize CRLF/lone CR in owner CSS.
     with open(theme_path, encoding="utf-8", newline="") as f:
       source = f.read()
-    if source.removeprefix("\ufeff").strip(_CSS_WS):
-      return source
+  except FileNotFoundError:
+    return None
+  if source.removeprefix("\ufeff").strip(_CSS_WS):
+    return source
   return None
+
+
+def _theme_source(data_dir: str) -> str | None:
+  """The owner's theme.css as served, or None when DEFAULT_THEME paints
+  instead: no file, an empty one, or one that is not UTF-8.  Serving the
+  default for the last keeps the shell (and `?reset-theme=1`) reachable."""
+  try:
+    return _read_theme_source(data_dir)
+  except UnicodeDecodeError:
+    _log.warning("theme.css is not valid UTF-8; serving the default theme")
+    return None
 
 
 def _served_theme(owner_css: str) -> dict:
@@ -170,18 +214,25 @@ def get_bg_color(data_dir: str) -> str:
 def get_theme_mode(data_dir: str) -> str:
   """Returns the active theme mode ("dark" or "light").
 
-  Sourced from `/data/shared/theme-mode` (a JSON-encoded string),
-  written by `set_theme_mode` on every light/dark switch. Falls
-  back to "dark" — the historical default — when the file is
-  missing, unreadable, or contains an unrecognized value. The dark
-  fallback is intentional and CORRECT: DEFAULT_THEME (served when
-  theme.css is also absent) is the dark palette, so an absent
-  theme-mode yields a dark theme AND a dark injected color-scheme —
-  they agree. Returning "light" here would mismatch the dark default
-  palette. Used by any server-rendered
-  surface that needs to mirror the SPA's theme without re-parsing the
-  CSS.
+  Used by any server-rendered surface that needs to mirror the SPA's theme
+  without re-parsing the CSS.  See `_theme_mode_for`.
   """
+  return _theme_mode_for(data_dir, _theme_source(data_dir))
+
+
+def _theme_mode_for(data_dir: str, source: str | None) -> str:
+  """The mode of the theme served for `source` (`_theme_source`).
+
+  While DEFAULT_THEME paints (no usable theme.css) it is "dark", the mode
+  of that palette, whatever an earlier switch saved: a reset, a removed or
+  emptied file, or one that is not UTF-8 must not label the dark default
+  light.  Otherwise it is `/data/shared/theme-mode` (a JSON-encoded string),
+  written by `set_theme_mode` on every light/dark switch, falling back to
+  "dark" -- the historical default -- when that file is missing, unreadable,
+  or holds an unrecognized value.
+  """
+  if source is None:
+    return "dark"
   path = Path(data_dir) / "shared" / "theme-mode"
   if not path.exists():
     return "dark"
@@ -198,7 +249,7 @@ def get_theme_mode(data_dir: str) -> str:
       mode = raw
     if mode in ("dark", "light"):
       return mode
-  except OSError:
+  except (OSError, UnicodeDecodeError):
     pass
   return "dark"
 
@@ -330,7 +381,7 @@ def migrate_theme_surface2_token(data_dir: str) -> bool:
       # migrate_retired_default_palette keeps).
       with open(path, encoding="utf-8", newline="") as f:
         content = f.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
       # Missing file (fresh install using DEFAULT_THEME) or unreadable — nothing
       # to migrate. Never a hard failure: the served theme is already canonical.
       return False
@@ -521,7 +572,7 @@ def migrate_retired_default_palette(data_dir: str) -> bool:
       # write would then change bytes the owner never touched.
       with open(path, encoding="utf-8", newline="") as f:
         content = f.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
       return False
     migrated = content
     for retired, current in _RETIRED_PAGE_PALETTES:
@@ -1433,6 +1484,12 @@ _STRUCTURAL_KEYS = frozenset(
   ("--bg", "--surface", "--surface-2", "--border", "--border-light", "--text", "--muted"),
 )
 _TYPOGRAPHY_KEYS = ("--font", "--mono")
+# The neutral roles are expressions over the base colours, the same in both
+# modes, so the generated block paints them and a toggle never writes them.
+_NEUTRAL_ROLE_KEYS = frozenset((
+  "--btn-fill", "--btn-fill-hover", "--btn-edge", "--sel-fill", "--hover-wash",
+  "--focus-edge", "--strong-fill", "--strong-fg",
+))
 # The roles plus --accent-fg: painted by the generated block, never written
 # back unless the owner chose a value of their own.
 _DERIVED_KEYS = _ROLE_KEYS | {"--accent-fg"}
@@ -1442,7 +1499,7 @@ def _base_colors(mode: str) -> dict[str, str]:
   """The base colours a toggle writes for `mode`, in DEFAULT_THEME order."""
   return {
     key: value for key, value in _shipped_palette(mode).items()
-    if key not in _DERIVED_KEYS and key not in _TYPOGRAPHY_KEYS
+    if key not in _DERIVED_KEYS and key not in _TYPOGRAPHY_KEYS and key not in _NEUTRAL_ROLE_KEYS
   }
 
 
@@ -1589,13 +1646,21 @@ def set_theme_mode(data_dir: str, mode: str) -> bool:
   from app.storage_io import atomic_write
 
   with THEME_CSS_LOCK:
-    old_mode = get_theme_mode(data_dir)
+    try:
+      source = _read_theme_source(data_dir)
+    except UnicodeDecodeError:
+      # The shell serves the default for it, but rewriting from that default
+      # would replace the owner's file.
+      raise UnreadableThemeCss(
+        "theme.css is not UTF-8 text, so the light/dark switch cannot "
+        "rewrite it. Fix the file, then switch again.") from None
+    old_mode = _theme_mode_for(data_dir, source)
     if mode == old_mode:
       return False
     # Toggle from the saved source, not the served Unicode string: the latter
     # deliberately omits a leading UTF-8 signature and must not erase it on
     # the next disk write. The toggle itself ignores any generated block.
-    _write_theme_css(data_dir, toggled_theme_css(_theme_source(data_dir) or DEFAULT_THEME,
+    _write_theme_css(data_dir, toggled_theme_css(source if source is not None else DEFAULT_THEME,
                                                old_mode, mode))
     atomic_write(Path(data_dir) / "shared" / "theme-mode", json.dumps(mode))
     return True
@@ -1684,9 +1749,9 @@ def load_effective_theme(data_dir: str) -> EffectiveTheme:
 
   saved_source = _theme_source(data_dir)
   source = saved_source if saved_source is not None else DEFAULT_THEME
-  css = _ensure_core_vars(saved_source) if saved_source is not None else DEFAULT_THEME
+  css = _effective_css(saved_source)
   bg = _theme_bg(css)
-  mode = get_theme_mode(data_dir)
+  mode = _theme_mode_for(data_dir, saved_source)
   rev = (
     hashlib.sha256(frame_path.read_bytes()).hexdigest()[:16]
     if frame_path else ""

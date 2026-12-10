@@ -13,6 +13,7 @@ import { forgetNativePush } from '../../lib/nativePush.js'
 import { stopLocationForSignOut } from '../../lib/nativeLocation.js'
 import { handOffExplicitSignOut } from '../../lib/nativeSession.js'
 import { stopShellInstallPassPreparation } from '../../lib/shellInstallPass.js'
+import { rememberSettingsPage } from '../../lib/navigationPersistence.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import {
   PROVIDER_AVAILABILITY_PHASE,
@@ -263,6 +264,7 @@ function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLab
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
+  previewHostRef,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -273,7 +275,10 @@ export default function SettingsView({
   const queryClient = useQueryClient()
   const settingsQuery = settingsQueries.owner.useQuery()
   const providerStatusQuery = authQueries.provider.statuses.useQuery()
-  const themeModeQuery = themeQueries.mode.useQuery()
+  // /api/theme's mode is the mode of the palette the server paints: dark
+  // whenever the default theme paints (reset, removed or unreadable
+  // theme.css), whatever an earlier switch saved in theme-mode.
+  const paintedMode = themeQueries.useQuery().data?.mode
   const mobiusAccount = useMobiusAccountSummary()
   // The owner's own accounts (Möbius with its model credit, and GitHub) are
   // never shown to a shared-browser guest, and their reads never run.
@@ -310,6 +315,9 @@ export default function SettingsView({
   // once per visit, and a checkout keeps being watched across the two pages.
   const wallet = useWallet({ active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
+  useEffect(() => {
+    if (active) rememberSettingsPage(detailPage)
+  }, [active, detailPage])
 
   useEffect(() => {
     // Mirror the full query value so a cache invalidation that
@@ -317,9 +325,9 @@ export default function SettingsView({
     // light-only branch left the control stuck whenever data went
     // light → dark via refetch (e.g. another tab changed it, or a
     // failed persist's rollback landed via invalidation).
-    if (themeModeQuery.data === undefined) return
-    setThemeMode(themeModeQuery.data === 'light' ? 'light' : 'dark')
-  }, [themeModeQuery.data])
+    if (paintedMode === undefined) return
+    setThemeMode(paintedMode === 'light' ? 'light' : 'dark')
+  }, [paintedMode])
 
   const providerAvailability = resolveProviderAvailability(providerStatusQuery)
   const configuredProviders = providerAvailability.configuredProviders
@@ -836,7 +844,7 @@ export default function SettingsView({
 
     // Derive the direction from what the user ACTUALLY SEES, not from
     // the optimistic `themeMode` state. `themeMode` mirrors
-    // themeModeQuery.data, which resolves async through the SW and
+    // the /api/theme query's mode, which resolves async through the SW and
     // LAGS the painted theme; trusting it computed the toggle in the
     // wrong direction (e.g. after a dark→light toggle, a follow-up
     // light→dark would re-derive 'light' from the stale state and
@@ -852,7 +860,7 @@ export default function SettingsView({
       : themeMode
 
     // Do not flip the icon state ahead of the palette. toggleTheme seeds the
-    // theme-mode query immediately before it applies the new CSS; the mirror
+    // theme queries immediately before it applies the new CSS; the mirror
     // effect above then updates the icon in the same repaint sequence. The old
     // local optimistic flip made the control's outlines move first, followed
     // by the rest of Settings after query cancellation completed.
@@ -880,9 +888,9 @@ export default function SettingsView({
       )
       // Force the mode query to resync with the server. Covers the
       // write-succeeded-but-response-lost case: refetching reads
-      // authoritative state, the themeModeQuery.data mirror effect above
-      // picks it up, and themeMode stops disagreeing with the visible theme.
-      themeQueries.mode.invalidate(queryClient)
+      // authoritative state, the paintedMode mirror effect above picks it
+      // up, and themeMode stops disagreeing with the visible theme.
+      themeQueries.invalidate(queryClient)
       onThemeChange?.()  // reload original theme on error
     } finally {
       setThemeSwitching(false)
@@ -1201,8 +1209,6 @@ export default function SettingsView({
           </div>
         </section>}
 
-        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
-
         <section
           className={`settings-group settings-ai${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
           id="settings-ai-providers"
@@ -1265,9 +1271,12 @@ export default function SettingsView({
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
 
+        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
+
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
-        <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat} inertBoundaryRef={settingsBoundaryRef} />
+        <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
+          previewHostRef={previewHostRef} inertBoundaryRef={settingsBoundaryRef} />
 
         <section className="settings-group" aria-labelledby="settings-session-title">
           <div className="settings-group__head">
