@@ -1058,6 +1058,12 @@ async def _follow_background_writes(ws: Workspace) -> None:
 _in_use: dict[str, int] = {}
 
 
+def session_open(chat_id: str) -> bool:
+  """Whether a run's workspace session for ``chat_id`` is open: from before
+  it is prepared until after its final publish."""
+  return _in_use.get(chat_id, 0) > 0
+
+
 @contextlib.asynccontextmanager
 async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
   """Around one agent run: prepare the workspace (or nothing for a project
@@ -1083,7 +1089,8 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
       await asyncio.gather(watcher, return_exceptions=True)
       try:
         # The turn's last publish rebuilds results; were it to publish
-        # nothing, the turn's ``agent_run_completed`` row still does.
+        # nothing, the turn's ``agent_run_completed`` row still does. Only
+        # after it lands does the turn release the builds it held.
         await step(ws, take_in=False, builds=True)
         if not await asyncio.to_thread(_holds_unpublished, ws):
           await asyncio.to_thread(_clean_marker(ws).touch)

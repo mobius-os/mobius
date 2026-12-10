@@ -25,12 +25,14 @@ publish its edits mid-turn into the same tree without asking for a build
 (``agent_workspaces.step``), so a build someone else's save queued could
 otherwise read the first of two edits that belong together. Such a turn
 holds the project's builds (``hold``) from just before its first such
-publish until it settles (``settle``): its own build-requesting change (its
-``agent_run_completed``, through ``project_feed``) or its workspace session's
-end. A build that comes due while a turn holds waits and starts again when
-the last hold goes. Every ``MAX_HOLD_S`` a hold is checked: one whose run is
-still live keeps holding, however long its turn, and one whose run ended
-without settling is released, so a lost hold cannot stop builds for good. A build already running when a turn
+publish, and only its workspace session releases it (``settle``), after the
+session's final publish lands: not the turn's ``agent_run_completed`` row,
+which requests a build but lands before that publish, and not the provider's
+teardown. A build that comes due while a turn holds waits and starts again
+when the last hold goes. Every ``MAX_HOLD_S`` a hold is checked: one whose
+workspace session is still open keeps holding, and one whose session is gone
+without settling is released, so a lost hold cannot stop builds for good.
+A build already running when a turn
 begins is not stopped; the turn's settling looks at the results again.
 (An agent editing the project folder
 directly, ``project_watch``, works on a project nobody else writes to.)
@@ -117,10 +119,10 @@ def _held(project_id: str) -> bool:
     if now - since < MAX_HOLD_S:
       continue
     if _turn_running(turn):
-      # Still at work: its sources are not settled, however long it takes.
+      # Still publishing: its sources are not settled, however long it takes.
       holds[turn] = now
       continue
-    log.warning("agent turn %s ended without settling project %s; releasing its hold", turn, project_id)
+    log.warning("agent turn %s's session ended without settling project %s; releasing its hold", turn, project_id)
     del holds[turn]
   if not holds:
     _holds.pop(project_id, None)
@@ -133,12 +135,11 @@ def _held(project_id: str) -> bool:
 
 
 def _turn_running(turn: str) -> bool:
-  """Whether the agent run behind ``turn`` ("agent:<chat id>") is still live.
-  A hold outlives ``MAX_HOLD_S`` only for a live run; a lost one (its run gone
-  without settling) is released."""
-  from app.runner_registry import registry
+  """Whether the workspace session behind ``turn`` ("agent:<chat id>") is
+  still open: it holds until its final publish, whatever its provider does."""
+  from app import agent_workspaces
   chat_id = turn.removeprefix("agent:")
-  return chat_id != turn and registry.is_alive(chat_id)
+  return chat_id != turn and agent_workspaces.session_open(chat_id)
 
 
 def _start(project_id: str) -> None:

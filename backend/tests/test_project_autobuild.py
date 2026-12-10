@@ -142,9 +142,10 @@ def test_a_queued_build_waits_for_every_unsettled_agent_turn(monkeypatch):
   assert rounds == ["p1"]
 
 
-def test_an_agent_turn_settles_with_its_run_completed_row(client, auth, db, monkeypatch):
-  """The run's terminal change (``agent_run_completed``) settles its turn,
-  however the run ended, and a member's save never settles an agent's."""
+def test_only_the_workspace_session_releases_its_hold_not_the_turns_terminal_row(client, auth, db, monkeypatch):
+  """The run's ``agent_run_completed`` lands before the session's final
+  publish: it asks for a build but cannot release the hold, and neither can
+  a member's save. Only the session's settle, after that publish, does."""
   from app import project_feed
   from app.project_activity import append_project_change
   rounds = _scheduled(monkeypatch)
@@ -157,11 +158,12 @@ def test_an_agent_turn_settles_with_its_run_completed_row(client, auth, db, monk
     append_project_change(db, project_id=project_id, kind="file_saved", path="index.jsx",
                           actor_key="member:mo", display_name="Mo")
     db.commit()
-    await asyncio.sleep(0.2)
-    assert rounds == []
     append_project_change(db, project_id=project_id, kind="agent_run_completed", path=None,
                           actor_key="agent:c1", display_name="Agent")
     db.commit()
+    await asyncio.sleep(0.2)
+    assert rounds == [], "the session has not published its last edits yet"
+    project_autobuild.settle(project_id, "agent:c1")  # the session's final publish landed
     await asyncio.sleep(0.2)
 
   try:
@@ -171,9 +173,31 @@ def test_an_agent_turn_settles_with_its_run_completed_row(client, auth, db, monk
   assert rounds == [project_id]
 
 
+def test_past_the_limit_an_open_workspace_session_keeps_holding(monkeypatch):
+  """Expiry follows the session, not the provider: a session still open
+  (its provider may already be gone) keeps the hold."""
+  from app import agent_workspaces
+  rounds = _scheduled(monkeypatch, MAX_HOLD_S=0.2)
+  monkeypatch.setitem(agent_workspaces._in_use, "c2", 1)
+
+  async def scenario():
+    project_autobuild.hold("p1", "agent:c2")
+    project_autobuild.source_changed("p1")
+    await asyncio.sleep(0.6)
+    assert rounds == []
+    agent_workspaces._in_use.pop("c2")  # the session ended without settling
+    await asyncio.sleep(0.5)
+
+  try:
+    asyncio.run(scenario())
+  finally:
+    project_autobuild.reset_for_tests()
+  assert rounds == ["p1"]
+
+
 def test_a_lost_turns_hold_is_released_but_a_still_running_turn_keeps_holding(monkeypatch):
-  """Past the hold limit, only a turn whose run is gone stops holding: a long
-  turn still at work never exposes its unfinished sources to a build."""
+  """Past the hold limit, only a turn whose session is gone stops holding: a
+  long turn still publishing never exposes its unfinished sources to a build."""
   rounds = _scheduled(monkeypatch, MAX_HOLD_S=0.3)
   alive = {"long"}
   monkeypatch.setattr(project_autobuild, "_turn_running",

@@ -15,38 +15,43 @@ const RETRY_MAX_MS = 30_000
 // Close codes that mean this access ended: following stops.
 const ACCESS_ENDED = new Set([4403])
 
+// Read again, so that the read that lands starts after what was observed.
+// TanStack would reuse a read already in flight that has no data yet, and
+// that read may have taken its snapshot before the change: it is cancelled
+// and started over instead.
+function readAfter(queryClient, filter) {
+  void queryClient.cancelQueries(filter).then(() => queryClient.invalidateQueries(filter))
+}
+
+function topicFilters(id, topic) {
+  if (topic === 'chats') {
+    return [
+      { queryKey: guestChatsKey(id) },
+      { queryKey: memberChatsKey(id) },
+      { queryKey: projectQueries.keys.chats(id), exact: true },
+    ]
+  }
+  if (topic === 'members') return [{ queryKey: ['projects', 'collaboration', id] }]
+  if (topic === 'results') return [{ queryKey: projectQueries.keys.artifacts(id) }]
+  return []
+}
+
+// What a stream cannot replay: only files have a durable cursor.
+const UNVERSIONED_TOPICS = ['chats', 'members', 'results']
+
 // Read again what `topics` name ('chats', 'members', 'results').
 export function refreshProjectTopics(queryClient, projectId, topics) {
   const id = String(projectId)
   for (const topic of Array.isArray(topics) ? topics : []) {
-    if (topic === 'chats') {
-      void queryClient.invalidateQueries({ queryKey: guestChatsKey(id) })
-      void queryClient.invalidateQueries({ queryKey: memberChatsKey(id) })
-      void queryClient.invalidateQueries({ queryKey: projectQueries.keys.chats(id), exact: true })
-    } else if (topic === 'members') {
-      void queryClient.invalidateQueries({ queryKey: ['projects', 'collaboration', id] })
-    } else if (topic === 'results') {
-      void projectQueries.artifacts.invalidate(queryClient, id)
-    }
+    for (const filter of topicFilters(id, topic)) readAfter(queryClient, filter)
   }
 }
 
-// Read again, from now, what a stream that just registered cannot replay:
-// a read already in flight may have started before a change it would miss,
-// so it is cancelled and started over rather than reused.
+// Read again, from now, what a stream that just registered cannot replay
+// (and, on its very first answer, the files read before it registered).
 function rereadSince(queryClient, projectId, { files = false } = {}) {
-  const id = String(projectId)
-  const filters = [
-    { queryKey: guestChatsKey(id) },
-    { queryKey: memberChatsKey(id) },
-    { queryKey: projectQueries.keys.chats(id), exact: true },
-    { queryKey: ['projects', 'collaboration', id] },
-    { queryKey: projectQueries.keys.artifacts(id) },
-    ...(files ? [{ queryKey: ['projects', 'files', id] }] : []),
-  ]
-  for (const filter of filters) {
-    void queryClient.cancelQueries(filter).then(() => queryClient.invalidateQueries(filter))
-  }
+  refreshProjectTopics(queryClient, projectId, UNVERSIONED_TOPICS)
+  if (files) readAfter(queryClient, { queryKey: ['projects', 'files', String(projectId)] })
 }
 
 // Read the project's files again after `changes` (change-log entries), and
@@ -56,11 +61,11 @@ export function applyProjectChanges(queryClient, projectId, changes, { truncated
   const id = String(projectId)
   const list = Array.isArray(changes) ? changes : []
   if (!truncated && list.length === 0) return
-  void projectQueries.files.invalidate(queryClient, id)
-  void queryClient.invalidateQueries({ queryKey: ['projects', 'git', id] })
-  void queryClient.invalidateQueries({ queryKey: ['projects', 'artwork', id] })
+  readAfter(queryClient, { queryKey: ['projects', 'files', id] })
+  readAfter(queryClient, { queryKey: ['projects', 'git', id] })
+  readAfter(queryClient, { queryKey: ['projects', 'artwork', id] })
   // A result's "out of date" follows its files.
-  void projectQueries.artifacts.invalidate(queryClient, id)
+  readAfter(queryClient, { queryKey: projectQueries.keys.artifacts(id) })
   // A finished agent turn may have retitled its chat.
   if (truncated || list.some(change => change?.kind === 'agent_run_completed')) {
     refreshProjectTopics(queryClient, id, ['chats'])

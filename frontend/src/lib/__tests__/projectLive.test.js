@@ -56,11 +56,13 @@ test('changes and touches after the first answer refresh what they name, and a d
   client.invalidated.length = 0
 
   socket.frame({ type: 'changes', cursor: 5, changes: [{ id: 5, kind: 'file_saved', path: 'a.tex' }], truncated: false })
+  await settle()
   assert.ok(client.invalidated.includes('projects/files/remote-inv1'))
   assert.ok(client.invalidated.includes('projects/artifacts/remote-inv1'))
 
   client.invalidated.length = 0
   socket.frame({ type: 'touched', topics: ['chats', 'members'] })
+  await settle()
   assert.ok(client.invalidated.includes('projects/guest-chats/remote-inv1'))
   assert.ok(client.invalidated.includes('projects/collaboration/remote-inv1'))
 
@@ -150,6 +152,35 @@ test('a Results read still in flight when the stream registers is started over, 
   sockets[0].frame({ type: 'changes', cursor: 3, changes: [], truncated: false })
   await new Promise(resolve => setTimeout(resolve, 120))
   assert.equal(reads, 2, 'a second read starts after registration')
+  assert.deepEqual(client.getQueryData(['projects', 'artifacts', 'p1']), ['kept'])
+  feed.stop()
+  unsubscribe()
+  client.clear()
+})
+
+test('a touch during a read that began before it starts another read, which is the one that lands', async () => {
+  // The subscription's read takes its snapshot; then a Result is deleted and
+  // its touch arrives while that read is still in flight.
+  const { QueryClient, QueryObserver } = await import('@tanstack/query-core')
+  const client = new QueryClient()
+  const later = (value, ms) => new Promise(resolve => setTimeout(() => resolve(value), ms))
+  const answers = [later(['kept', 'deleted'], 30), later(['kept', 'deleted'], 80), later(['kept'], 10)]
+  let reads = 0
+  const observer = new QueryObserver(client, {
+    queryKey: ['projects', 'artifacts', 'p1'],
+    queryFn: () => answers[reads++],
+  })
+  const unsubscribe = observer.subscribe(() => {})
+  const { sockets, FakeSocket } = fakeSockets()
+  const feed = followProject('p1', client, {
+    WebSocketImpl: FakeSocket, token: () => 'my-login', setTimer: () => {}, clearTimer: () => {},
+  })
+  await sockets[0].onopen()
+  sockets[0].frame({ type: 'changes', cursor: 3, changes: [], truncated: false })
+  await new Promise(resolve => setTimeout(resolve, 40))  // the subscription's read is in flight
+  sockets[0].frame({ type: 'touched', topics: ['results'] })
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(reads, 3)
   assert.deepEqual(client.getQueryData(['projects', 'artifacts', 'p1']), ['kept'])
   feed.stop()
   unsubscribe()
