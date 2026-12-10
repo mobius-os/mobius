@@ -601,7 +601,7 @@ async def approve_request(
   Letting an app use a key is the owner's own decision, so agents are refused.
   """
   _refuse_unless_owners_own_input(principal)
-  allowed = {k: body[k] for k in ("value", "parts", "inject", "sites", "ticket", "password") if k in body}
+  allowed = {k: body[k] for k in ("value", "parts", "inject", "sites", "ticket", "password", "access") if k in body}
   return await _relay("POST", f"/requests/{quote(request_id, safe='')}/approve", allowed,
                       caller=_caller(principal))
 

@@ -272,8 +272,10 @@ def test_an_app_asks_the_owner_for_a_fresh_value_it_never_sees(client, auth, db,
   assert client.post(f"/api/keys/requests/{request['id']}/approve", headers=app_auth,
                      json={"value": "x" * 30, "ticket": request["ticket"]}).status_code == 403
   fresh = "fresh-forecast-key-0123456789"
+  # The card answers with the users it showed; the vault checks them again.
   assert client.post(f"/api/keys/requests/{request['id']}/approve", headers=auth,
-                     json={"value": fresh, "ticket": request["ticket"]}).status_code == 200
+                     json={"value": fresh, "ticket": request["ticket"],
+                           "access": request["key_access"]}).status_code == 200
   assert client.post("/api/keys/requests", headers=app_auth, json=ASK).json() == {
     "status": "granted", "key": "weather_api"}
   assert vault.reveal("weather_api", ("owner", "")) == fresh

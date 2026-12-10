@@ -2082,7 +2082,8 @@ class Vault:
     write fails (a full disk) is put back as it is on disk, and the error
     goes to the caller, so retrying the change really saves it. A refusal
     raised by the body discards the whole change. A change made inside
-    another joins it.
+    another joins it. Every change ends by retiring the asks for a fresh
+    value it left without a grant to justify them (``_retire_lost_renewals``).
 
     The body audits itself with ``_audit_change``; those lines are appended
     only once the outermost change is saved, so a failed write never leaves a
@@ -2101,6 +2102,7 @@ class Vault:
       try:
         try:
           yield
+          self._retire_lost_renewals()
         except BaseException:
           for attr, state in before.items():
             setattr(self, attr, state)
@@ -2125,6 +2127,17 @@ class Vault:
         except OSError as exc:
           print(f"key vault: saved, but could not audit {fields['outcome']!r} on {fields['key']!r} "
                 f"by {fields['caller']!r} ({type(exc).__name__})", file=sys.stderr, flush=True)
+
+  def _retire_lost_renewals(self) -> None:
+    """Drop every ask for a fresh value whose asker may no longer have one
+    (``_renewable``): the key was deleted or stopped being the owner's one
+    value, or the asker's grant was removed, given up or paused. A renewal
+    lives only as long as the grant that justified it, so a card still open
+    can't save it, and allowing the app again never revives the old ask or
+    its refusal. The running change holds the lock."""
+    for rid, item in list(self._requests.items()):
+      if item.get("renew") and not _renewable(self._records.get(item["key"]), item):
+        del self._requests[rid]
 
   def _audit_change(self, key: str, caller: str, outcome: str, *, reason: str | None = None) -> None:
     """Audit what the running ``_change`` does, once it is saved."""
@@ -3069,6 +3082,12 @@ class Vault:
         # The parts a new key is pasted as on the card: the request's, or the
         # one ``value``. An existing key's own parts are listed with the key.
         item["parts"] = item.get("parts") if record is None else None
+        if item.get("renew") and record is not None:
+          # A fresh value reaches everyone who uses the key, wherever it is
+          # sent: the card names them from this copy and answers with its
+          # digest, so Save is refused once they changed.
+          item["key_grants"] = copy.deepcopy(record["grants"])
+          item["key_access"] = key_access(record)
     return sorted(requests, key=lambda item: item["created_at"], reverse=True)
 
   def approve_request(self, request_id: str, body: dict, *, actor: str = "owner") -> dict:
@@ -3162,15 +3181,24 @@ class Vault:
   def _approve_renew(self, request_id: str, request: dict, body: dict, *, actor: str) -> dict:
     """Save the fresh value the owner pasted for ``request`` (``_ask_renew``).
     Only the value changes: who may use the key, where and how it is sent
-    stay as they are. The caller holds a change open."""
+    stay as they are.
+
+    Checked in the same locked change as the write: the ask still waits (Not
+    now, in any window, answered it), its asker may still be given one
+    (``_renewable``), and the answer's ``access`` is the key's ``key_access``
+    the card showed, so the value never reaches anyone the card didn't name.
+    The caller holds a change open."""
     name = request["key"]
     record = self._records.get(name)
+    if request["status"] != "pending":
+      raise VaultError(409, "You already said Not now to this ask; the app asks again if it still needs a fresh value.")
     if record is None:
       raise VaultError(409, f"{name} was deleted since it was asked for.")
-    if asker_grant(record["grants"], request) is None:
-      raise VaultError(409, f"{_asker_label(request)} may no longer use {name}.")
-    if record.get("origin") or [part["name"] for part in record.get("parts") or []] != [VALUE_PART]:
-      raise VaultError(409, f"{name} changed since it was asked for; replace it on its page in Settings › Keys.")
+    if not _renewable(record, request):
+      who = "Your agents" if request["requester"] == "agent" else "That app"
+      raise VaultError(409, f"{who} may no longer be given a fresh {name}.")
+    if body.get("access") != key_access(record):
+      raise VaultError(409, f"Who uses {name}, or where it is sent, changed since this was shown; review it again.")
     if any(body.get(field) is not None for field in ("parts", "inject", "sites")):
       raise VaultError(400, "A fresh value changes only the value.")
     if body.get("value") is None:
@@ -3765,6 +3793,24 @@ def _keeps_sign_in(before: dict, after: dict, body: dict) -> bool:
   if body.get("value") is not None:
     touched.add(VALUE_PART)
   return _part(after, new["refresh_token"]) is not None and not touched & {new["client_id"], new["refresh_token"]}
+
+
+def _renewable(record: dict | None, request: dict) -> bool:
+  """Whether ``request``'s asker may still be given a fresh value of key
+  ``record``: the key exists as the owner's own, with one value, and the
+  asker holds a grant on it that isn't paused."""
+  if record is None or record.get("origin") or [part["name"] for part in record.get("parts") or []] != [VALUE_PART]:
+    return False
+  grant = asker_grant(record["grants"], request)
+  return grant is not None and not grant.get("paused")
+
+
+def key_access(record: dict) -> str:
+  """A short digest of who may use key ``record`` and where and how it is
+  sent (its grants and recipe). The card asking for a fresh value shows those
+  and answers with this, so a value saved after they changed is refused."""
+  shown = json.dumps({"grants": record["grants"], "inject": record["inject"]}, sort_keys=True, separators=(",", ":"))
+  return hashlib.sha256(shown.encode()).hexdigest()[:16]
 
 
 def _grant_settles(grant: dict | None, request: dict) -> bool:

@@ -71,7 +71,9 @@ export function slotShown(request) {
  */
 export function approvalBody(request, value) {
   // A fresh value changes only the value: who may use the key stays as it is.
-  if (request.renew) return { ticket: request.ticket, value }
+  // ``access`` names the users and sites the card showed (``key_grants``), so
+  // the vault refuses the value once they changed.
+  if (request.renew) return { ticket: request.ticket, value, access: request.key_access }
   const body = { ticket: request.ticket, sites: request.sites || [] }
   if (!request.key_exists) {
     const pasted = newKeyParts(request) ? { parts: value } : { value }
@@ -376,15 +378,22 @@ export function requestAppPaused(keys, request) {
 }
 
 /**
- * Who else uses the key a request names, besides the app that asked: the
- * other apps (by id) and whether your agents do. A fresh value reaches them all.
+ * Who else uses the key an ask for a fresh value names, besides the app that
+ * asked: the other apps (by id) and whether your agents do. A fresh value
+ * reaches them all. Read from the vault's copy of the key's grants that came
+ * with the request (``key_grants``), the one its answer is checked against.
  */
-export function requestKeySharers(keys, request) {
-  const grants = (keys || []).find(key => key.name === request.key)?.grants || {}
+export function requestKeySharers(request) {
+  const grants = request.key_grants || {}
   return {
     apps: (grants.apps || []).map(grant => grant.id).filter(id => id !== request.app),
     agents: Boolean(grants.agents),
   }
+}
+
+/** Where the key of an ask for a fresh value is sent now, from the same copy (``key_grants``), or ''. */
+function renewHosts(request) {
+  return hostList(keyHosts({ grants: request.key_grants }))
 }
 
 /** "Team Bot and your agents use it too", or '' when nobody else does. */
@@ -459,8 +468,11 @@ export function requestWording(request, names, { lockSet = false } = {}) {
     return {
       ...base,
       lead: [strong(who), ' says ', strong(key), ' stopped working. Paste a fresh one?'],
-      note: [`It replaces the value saved as “${key}”. ${who} never sees it.`, sharersLine(request.key_sharers, names)]
-        .filter(Boolean).join(' '),
+      note: [
+        `It replaces the value saved as “${key}”. ${who} never sees it.`,
+        sharersLine(requestKeySharers(request), names),
+        renewHosts(request) && `It's sent only to ${renewHosts(request)}.`,
+      ].filter(Boolean).join(' '),
       denyNote: `Not now keeps the current value. ${who} can ask again.`,
       pasteTitle: `Fresh ${key}`,
       pasteNote: '',

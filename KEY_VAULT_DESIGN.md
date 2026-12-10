@@ -100,7 +100,15 @@ Status: draft for review.
    it: a key an app saved for itself is replaced by that app, and a key of
    several parts or a sign-in on its page. An app not yet allowed, or a key
    that is gone, gets an ordinary ask instead, and a paused app hears
-   `paused`.
+   `paused`. The card names everyone the value reaches, from the vault's copy
+   of the key's grants that comes with the request (`key_grants`), and
+   answers with its digest (`access`). Save is checked in the same locked
+   step as the write: it is refused (409) once who uses the key or where it
+   is sent changed (the card reads them again), and once the ask was answered
+   Not now in any window. An ask lives only as long as the grant that
+   justified it: pausing, removing or giving up the grant, deleting the key
+   or giving it more parts retires it at once, refusal included, so allowing
+   the app again never revives it.
 2. **Approve.** The owner sees the app's name, reason, requested sites,
    methods and paths and, for a new key, how it would be sent, and approves
    or denies; only the owner's own input can approve. The card asks where

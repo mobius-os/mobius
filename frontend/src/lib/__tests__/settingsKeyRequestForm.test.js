@@ -369,23 +369,27 @@ test('a new key is saved with its value and the slot its request named, or a bea
 test('an app whose key stopped working asks for a fresh value in one step, naming who else gets it', () => {
   const renew = {
     id: '5-slack-config-token:renew', app: 5, key: 'slack-config-token', renew: true, key_exists: true,
-    granted: true, sites: [], ticket: 't', reason: 'Slack refused it',
-    key_sharers: { apps: [7], agents: false },
+    granted: true, sites: [], ticket: 't', reason: 'Slack refused it', key_access: 'a1b2',
+    // The vault's copy of who uses the key, sent with the request; its digest is key_access.
+    key_grants: {
+      apps: [{ id: 5, sites: [{ host: 'slack.com' }] }, { id: 7, sites: [{ host: 'slack.com' }] }],
+      agents: false, sites: [],
+    },
   }
   const words = requestWording(renew, { 5: 'Slack Bridge', 7: 'Team Bot' })
   assert.equal(words.kind, 'renew')
   assert.equal(words.needsValue, true)
   assert.deepEqual(words.lead, [{ text: 'Slack Bridge', strong: true }, ' says ',
     { text: 'slack-config-token', strong: true }, ' stopped working. Paste a fresh one?'])
-  assert.match(words.note, /Slack Bridge never sees it\. Team Bot uses it too and gets the new value\.$/)
+  assert.match(words.note,
+    /Slack Bridge never sees it\. Team Bot uses it too and gets the new value\. It's sent only to slack\.com\.$/)
   assert.match(words.denyNote, /keeps the current value/)
-  // Only the value: no sites, slot or vault password ride along.
-  assert.deepEqual(approvalBody(renew, 'xoxe-fresh'), { ticket: 't', value: 'xoxe-fresh' })
+  // Only the value, and the users the card showed: no sites, slot or vault password ride along.
+  assert.deepEqual(approvalBody(renew, 'xoxe-fresh'), { ticket: 't', value: 'xoxe-fresh', access: 'a1b2' })
 })
 
 test('the other users of a key are every other app and your agents', () => {
-  const keys = [{ name: 'k', grants: { apps: [{ id: 5 }, { id: 7 }, { id: 9 }], agents: true } }]
-  const sharers = requestKeySharers(keys, { key: 'k', app: 5 })
+  const sharers = requestKeySharers({ key: 'k', app: 5, key_grants: { apps: [{ id: 5 }, { id: 7 }, { id: 9 }], agents: true } })
   assert.deepEqual(sharers, { apps: [7, 9], agents: true })
   assert.equal(sharersLine(sharers, { 7: 'A', 9: 'B' }), 'A, B and your agents use it too and get the new value.')
   assert.equal(sharersLine({ apps: [], agents: false }, {}), '')

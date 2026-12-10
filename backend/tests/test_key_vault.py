@@ -2451,6 +2451,13 @@ RENEW = {"key": "echo", "reason": "Slack refused the token", "renew": True}
 FRESH = "fresh-key-9876543210/xyz+uvw"
 
 
+def _shown(vault, request_id):
+  """What the card asking for a fresh value answers with: the request's
+  ticket and the digest of the key's users it showed."""
+  request = next(r for r in vault.list_requests() if r["id"] == request_id)
+  return {"ticket": request["ticket"], "access": request["key_access"]}
+
+
 def test_an_app_asks_for_a_fresh_value_and_only_the_owners_paste_replaces_it(vault):
   answer = vault.request_access(WEATHER, install(WEATHER), RENEW)
   assert answer["status"] == "granted" and answer["renew"] == "pending" and answer["created"] is True
@@ -2464,11 +2471,14 @@ def test_an_app_asks_for_a_fresh_value_and_only_the_owners_paste_replaces_it(vau
   [request] = vault.list_requests()
   assert request["renew"] is True and request["key_exists"] is True and request["granted"] is True
   assert vault.authorize("echo", app(WEATHER), "GET", "echo.example.com", "/anything/x").values["value"] == DUMMY
+  # The card names everyone who gets the value, from the copy it answers with.
+  assert request["key_grants"] == _grants() and request["key_access"] == kv.key_access(vault._records["echo"])
+  shown = {"ticket": request["ticket"], "access": request["key_access"]}
   with pytest.raises(kv.VaultError, match="Paste the fresh value"):
-    vault.approve_request(request["id"], {"ticket": request["ticket"]})
+    vault.approve_request(request["id"], shown)
   with pytest.raises(kv.VaultError, match="only the value"):
-    vault.approve_request(request["id"], {"ticket": request["ticket"], "value": FRESH, "sites": [ECHO_SITE]})
-  done = vault.approve_request(request["id"], {"ticket": request["ticket"], "value": FRESH})
+    vault.approve_request(request["id"], {**shown, "value": FRESH, "sites": [ECHO_SITE]})
+  done = vault.approve_request(request["id"], {**shown, "value": FRESH})
   assert done["renewed"] == WEATHER and vault.list_requests() == []
   assert vault.authorize("echo", app(WEATHER), "GET", "echo.example.com", "/anything/x").values["value"] == FRESH
   # Who may use it, where and how it's sent stay as they were.
@@ -2518,7 +2528,7 @@ def test_a_fresh_value_needs_no_vault_password_and_keeps_a_locked_key_locked(vau
   vault.set_lock_password({"password": "correct horse battery"}, actor="owner")
   vault.put_key("echo", {"locked": True})
   request = vault.request_access(WEATHER, install(WEATHER), RENEW)
-  vault.approve_request(request["id"], {"ticket": _ticket(vault, request["id"]), "value": FRESH})
+  vault.approve_request(request["id"], {**_shown(vault, request["id"]), "value": FRESH})
   [record] = [k for k in vault.list_keys() if k["name"] == "echo"]
   assert record["locked"] is True
 
@@ -2529,7 +2539,7 @@ def test_a_new_value_saved_anywhere_settles_every_apps_ask_for_a_fresh_one(vault
   vault.request_access(11, install(11), RENEW)
   assert len(vault.list_requests()) == 2
   # The owner's paste on one app's card is the fresh value for both.
-  vault.approve_request(first["id"], {"ticket": _ticket(vault, first["id"]), "value": FRESH})
+  vault.approve_request(first["id"], {**_shown(vault, first["id"]), "value": FRESH})
   assert vault.list_requests() == []
   assert "renew" not in vault.request_access(11, install(11), {"key": "echo"})
   # A change that saves no value leaves an ask waiting; replacing the value in Settings settles it.
@@ -2538,3 +2548,67 @@ def test_a_new_value_saved_anywhere_settles_every_apps_ask_for_a_fresh_one(vault
   assert [r["renew"] for r in vault.list_requests()] == [True]
   vault.put_key("echo", {"value": FRESH + "-2"})
   assert vault.list_requests() == []
+
+
+def test_a_fresh_value_is_saved_only_for_the_users_the_card_showed(vault):
+  asked = vault.request_access(WEATHER, install(WEATHER), RENEW)
+  shown = _shown(vault, asked["id"])
+  # Another window lets one more app use the key while the card is open.
+  vault.put_key("echo", {"grants": _grants(apps=[WEATHER, 11])})
+  with pytest.raises(kv.VaultError, match="changed since this was shown") as refused:
+    vault.approve_request(asked["id"], {**shown, "value": FRESH})
+  assert refused.value.status == 409
+  assert vault.authorize("echo", app(WEATHER), "GET", "echo.example.com", "/anything/x").values["value"] == DUMMY
+  # Read again, the card names the new app too, and its answer saves.
+  [request] = vault.list_requests()
+  assert [grant["id"] for grant in request["key_grants"]["apps"]] == [WEATHER, 11]
+  vault.approve_request(asked["id"], {**_shown(vault, asked["id"]), "value": FRESH})
+  assert vault.list_requests() == []
+  # An answer that names no users at all is never taken for the current ones.
+  asked = vault.request_access(WEATHER, install(WEATHER), RENEW)
+  with pytest.raises(kv.VaultError, match="changed since this was shown"):
+    vault.approve_request(asked["id"], {"ticket": _ticket(vault, asked["id"]), "value": FRESH + "-2"})
+
+
+def test_a_fresh_value_refused_in_another_window_cant_be_saved_from_an_older_card(vault):
+  asked = vault.request_access(WEATHER, install(WEATHER), RENEW)
+  shown = _shown(vault, asked["id"])
+  vault.deny_request(asked["id"], {"ticket": shown["ticket"]})
+  with pytest.raises(kv.VaultError, match="already said Not now") as refused:
+    vault.approve_request(asked["id"], {**shown, "value": FRESH})
+  assert refused.value.status == 409
+  assert vault.authorize("echo", app(WEATHER), "GET", "echo.example.com", "/anything/x").values["value"] == DUMMY
+
+
+@pytest.mark.parametrize("lose", ["pause", "remove", "give up", "delete", "several parts"])
+def test_an_ask_for_a_fresh_value_ends_with_the_grant_that_justified_it(vault, lose):
+  asked = vault.request_access(WEATHER, install(WEATHER), RENEW)
+  shown = _shown(vault, asked["id"])
+  if lose == "pause":
+    vault.put_key("echo", {"grants": {**_grants(), "apps": [{**_apps(WEATHER)[0], "paused": True}]}})
+  elif lose == "remove":
+    vault.put_key("echo", {"grants": _grants(apps=[])})
+  elif lose == "give up":
+    vault.give_up("echo", WEATHER, install(WEATHER))
+  elif lose == "delete":
+    vault.revoke_key("echo")
+  else:
+    vault.put_key("echo", {"parts": [{"name": "id", "value": "abc", "secret": False}]})
+  # The ask is gone at once, so no card still shows it, and an old one can't save.
+  assert vault.list_requests() == []
+  with pytest.raises(kv.VaultError, match="That request is gone"):
+    vault.approve_request(asked["id"], {**shown, "value": FRESH})
+  if lose in ("pause", "remove"):
+    # Allowed again, the app holds no stale ask: it asks anew if it must.
+    vault.put_key("echo", {"grants": _grants()})
+    assert vault.list_requests() == []
+    assert "renew" not in vault.request_access(WEATHER, install(WEATHER), {"key": "echo"})
+
+
+def test_a_refused_fresh_value_ends_with_the_grant_too(vault):
+  asked = vault.request_access(WEATHER, install(WEATHER), RENEW)
+  vault.deny_request(asked["id"], {"ticket": _ticket(vault, asked["id"])})
+  vault.put_key("echo", {"grants": _grants(apps=[])})
+  vault.put_key("echo", {"grants": _grants()})
+  assert vault.list_requests() == []
+  assert "renew" not in vault.request_access(WEATHER, install(WEATHER), {"key": "echo"})
