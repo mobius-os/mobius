@@ -1,4 +1,11 @@
 import MemberProject from './MemberProject.jsx'
+// This tab has no Möbius shell around it, so it loads the shell styles the
+// project screen is drawn with (its sidebar rows, tab strip and chat), to
+// look exactly as it does for the owner.
+import '../Shell/Shell.css'
+import '../Shell/workspace.css'
+import '../Drawer/Drawer.css'
+import '../ChatView/ChatView.css'
 import './Projects.css'
 import './ProjectShare.css'
 
