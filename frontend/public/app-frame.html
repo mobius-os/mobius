@@ -762,6 +762,10 @@
       --accent-text: #6548d4; --danger-text: #b91c1c;
       --green-text: #046c4e; --warning-text: #8f5a00;
     }
+    /* Links read in the theme text colour, marked by an underline, instead
+       of the browser's blue / visited-purple. Text is never accent-coloured.
+       In the defaults layer, so any app rule for links still wins. */
+    :where(a:any-link) { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
     }
     /* Immersive safe-area insets, forwarded from the shell via
        moebius:frame-insets (env(safe-area-inset-*) reads 0 inside this

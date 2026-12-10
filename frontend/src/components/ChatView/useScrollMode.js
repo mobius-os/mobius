@@ -328,6 +328,9 @@ export default function useScrollMode({
   const gestureWindowUntilRef = useRef(0)
   const pendingGestureTimerRef = useRef(0)
   const pendingGestureReleaseRafRef = useRef(0)
+  // Message commits replace listeners, not the reader's quiet deadline.
+  const readerSettleTimerRef = useRef(0)
+  const readerScrollElRef = useRef(null)
   const gestureSequenceRef = useRef(0)
   const resumeLayoutAfterGestureRef = useRef(null)
   const settlePendingReaderGestureRef = useRef(null)
@@ -381,6 +384,25 @@ export default function useScrollMode({
     touchStartTarget: null,
     touchEndChecked: false,
   })
+  // A replaced/removed scroll node cannot supply a final reader coordinate.
+  // Unlike an ordinary effect reinstall, none of its contact or timers may
+  // cross to the new physical surface.
+  const retireDetachedReaderGesture = () => {
+    touchContactCountRef.current = 0
+    _resetReaderGesture(readerGestureRef.current)
+    readerLocationExplicitRef.current = false
+    gestureWindowUntilRef.current = 0
+    clearTimeout(readerSettleTimerRef.current)
+    readerSettleTimerRef.current = 0
+    clearTimeout(pendingGestureTimerRef.current)
+    pendingGestureTimerRef.current = 0
+    cancelAnimationFrame(pendingGestureReleaseRafRef.current)
+    pendingGestureReleaseRafRef.current = 0
+    settlePendingReaderGestureRef.current = null
+    discardPendingReaderSettleRef.current = null
+    resumeLayoutAfterGestureRef.current = null
+    readerScrollElRef.current = null
+  }
   // The chat reacts to the size of its actual scroll viewport, after Shell has
   // reconciled any visual-viewport overlay. Keeping the last observed geometry
   // across effect re-runs makes ResizeObserver the one keyboard/layout signal
@@ -598,6 +620,9 @@ export default function useScrollMode({
   const persistMode = useCallback(({ freezeToCurrentPosition = false } = {}) => {
     try {
       if (!readingPositionOwnerRef.current) return
+      if (freezeToCurrentPosition
+          && (!readerScrollElRef.current
+            || scrollRef.current !== readerScrollElRef.current)) return
       if (transientSearchRevealRef.current) return
       if (!readerLocationExplicitRef.current) {
         // Keep a stored location this visit merely failed to resolve. Only an
@@ -644,12 +669,18 @@ export default function useScrollMode({
     if (wasOwner === ownsReadingPosition) return
 
     if (wasOwner) {
+      // Leaving this surface ends its gesture before freezing the coordinate.
+      // A same-surface controller reinstall, by contrast, must keep the
+      // gesture open until its actual scrollend/quiet edge.
+      touchContactCountRef.current = 0
+      settlePendingReaderGestureRef.current?.({ exiting: true })
       if (modeRef.current.kind !== 'INITIAL'
           && !(savedLocationUnresolvedRef.current
             && !readerLocationExplicitRef.current)) {
         readerLocationExplicitRef.current = true
-        // Main-effect cleanup has already settled pending input to ANCHOR_AT.
-        // Preserve that address: re-measuring after a world reflow can lose its
+        // The outgoing controller's settle bridge remains available through
+        // React's cleanup-before-setup handoff. Preserve its resulting address:
+        // re-measuring after a world reflow can lose its
         // nested part. Live FOLLOW/PIN modes still need one physical freeze,
         // as does an anchor the reader moved off without an owned gesture.
         persistMode({
@@ -1131,6 +1162,10 @@ export default function useScrollMode({
   }, [applyExplicitReaderMode, scrollRef])
 
   useLayoutEffect(() => () => {
+    // Chat replacement/unmount is a real ownership boundary. Settle before
+    // the persistence cleanup below snapshots the outgoing reading location.
+    touchContactCountRef.current = 0
+    settlePendingReaderGestureRef.current?.({ exiting: true })
     clearTimeout(pendingGestureTimerRef.current)
     cancelAnimationFrame(pendingGestureReleaseRafRef.current)
     const paginationPrepend = paginationPrependRef.current
@@ -1178,6 +1213,10 @@ export default function useScrollMode({
   // Content-only streaming is already owned by ResizeObserver; reinstalling
   // here would settle and recreate the active gesture on every streamed chunk.
   useLayoutEffect(() => {
+    if (readerScrollElRef.current
+        && readerScrollElRef.current !== scrollRef.current) {
+      retireDetachedReaderGesture()
+    }
     // Empty chats intentionally render no scroll node. Initialize the chat
     // identity before that early return so the first send can arm its pin
     // without the newly mounted transcript being mistaken for a chat change.
@@ -1201,6 +1240,7 @@ export default function useScrollMode({
     const scrollEl = scrollRef.current
     const spacerEl = spacerRef.current
     if (!scrollEl || !spacerEl) return
+    readerScrollElRef.current = scrollEl
     // transitionMode publishes on the scroller that exists at that moment. An
     // empty chat has none when its first send lands the pin, so the scroller
     // this controller installs on must receive the mode the chat already owns.
@@ -2009,11 +2049,16 @@ export default function useScrollMode({
     // re-run (a transcript row committing) preserves the live gesture instead
     // of resetting its escape/tail latches.
     const gesture = readerGestureRef.current
-    let readerSettleTimer = 0
+    const scheduleReaderSettle = () => {
+      clearTimeout(readerSettleTimerRef.current)
+      readerSettleTimerRef.current = setTimeout(() => {
+        settlePendingReaderGestureRef.current?.()
+      }, GESTURE_SETTLE_MS)
+    }
 
     const discardPendingReaderSettle = () => {
-      clearTimeout(readerSettleTimer)
-      readerSettleTimer = 0
+      clearTimeout(readerSettleTimerRef.current)
+      readerSettleTimerRef.current = 0
       gesture.dirty = false
       gesture.reachedBottom = false
       gesture.escaped = false
@@ -2021,14 +2066,30 @@ export default function useScrollMode({
       gesture.disclosureOwns = false
     }
     discardPendingReaderSettleRef.current = discardPendingReaderSettle
-    const settleReaderScroll = () => {
-      clearTimeout(readerSettleTimer)
-      readerSettleTimer = 0
+    const settleReaderScroll = ({ exiting = false } = {}) => {
+      if (scrollRef.current !== scrollEl) {
+        retireDetachedReaderGesture()
+        return
+      }
+      clearTimeout(readerSettleTimerRef.current)
+      readerSettleTimerRef.current = 0
       // A finger on the glass holds the gesture open (contract v1.23).
       // Settling here would immediately hand layout the viewport under live
       // touch; the lift handler restarts this quiet edge instead.
       if (touchContactActive()) return
-      if (!gesture.dirty) return
+      // Real exit ends even input that never moved. Without this release a
+      // missing touchend leaves the infinite gate alive through re-entry.
+      if (exiting || gesture.dirty) {
+        gestureWindowUntilRef.current = 0
+        clearTimeout(pendingGestureTimerRef.current)
+        pendingGestureTimerRef.current = 0
+        cancelAnimationFrame(pendingGestureReleaseRafRef.current)
+        pendingGestureReleaseRafRef.current = 0
+      }
+      if (!gesture.dirty) {
+        if (exiting) _resetReaderGesture(gesture)
+        return
+      }
       gesture.dirty = false
       const settledReachedNearBottom = gesture.reachedBottom
       const settledEscaped = gesture.escaped
@@ -2040,12 +2101,6 @@ export default function useScrollMode({
       // final semantic location before replaying any deferred layout observer;
       // otherwise a stale FOLLOW_BOTTOM could write once just before the
       // reader's settled ANCHOR_AT lands.
-      gestureWindowUntilRef.current = 0
-      clearTimeout(pendingGestureTimerRef.current)
-      pendingGestureTimerRef.current = 0
-      cancelAnimationFrame(pendingGestureReleaseRafRef.current)
-      pendingGestureReleaseRafRef.current = 0
-
       // Snapshot the exact physical position for an ordinary hold. Reaching
       // the physical tail instead enters FOLLOW_BOTTOM, including while
       // latest-turn reservation remains. A history request does not suppress
@@ -2064,6 +2119,13 @@ export default function useScrollMode({
           : 'reader:hold-exact',
       )
       persistMode()
+      if (exiting) {
+        // The outgoing surface has no layout or reveal authority. A reveal
+        // queued here would outlive the controller cleanup on retained DOM.
+        _resetReaderGesture(gesture)
+        recordTrace('events', 'reader:scroll-settled', { scrollEl })
+        return
+      }
       // Tail geometry, not mode or viewport visibility, owns reservation.
       // Recompute once after momentum, never underneath the gesture itself.
       // When a footer resize was deferred, replay geometry + the newly
@@ -2342,8 +2404,7 @@ export default function useScrollMode({
       // gesture settles GESTURE_SETTLE_MS after this lift; inertial momentum
       // keeps pushing that timer back through its ordinary scroll events.
       if (gesture.dirty) {
-        clearTimeout(readerSettleTimer)
-        readerSettleTimer = setTimeout(settleReaderScroll, GESTURE_SETTLE_MS)
+        scheduleReaderSettle()
         return
       }
       if (gestureWindowUntilRef.current === Number.POSITIVE_INFINITY) {
@@ -2493,18 +2554,16 @@ export default function useScrollMode({
       // interrupted or disclosure-adjacent scroll. Keep one idempotent owner
       // and let the quiet edge guarantee its call; a native event merely
       // completes the same path sooner.
-      clearTimeout(readerSettleTimer)
-      readerSettleTimer = setTimeout(settleReaderScroll, GESTURE_SETTLE_MS)
+      scheduleReaderSettle()
     }
     scrollEl.addEventListener('scroll', onScroll, { passive: true })
     scrollEl.addEventListener('scrollend', settleReaderScroll, { passive: true })
 
     // A reinstall inherits the previous instance's live gesture record. When
-    // its quiet edge was pending without touch contact (a dep change landing
-    // mid-momentum), re-arm the settle timer the cleanup cleared; under
-    // contact, the lift handler owns the restart.
-    if (gesture.dirty && !touchContactActive()) {
-      readerSettleTimer = setTimeout(settleReaderScroll, GESTURE_SETTLE_MS)
+    // its quiet edge was pending without touch contact, keep the same timer.
+    // Only the first installation after a touch hold needs to arm one here.
+    if (gesture.dirty && !touchContactActive() && !readerSettleTimerRef.current) {
+      scheduleReaderSettle()
     }
 
     // Hide-then-reveal: kick off the quiet-debounce path immediately
@@ -2517,29 +2576,20 @@ export default function useScrollMode({
     }
 
     return () => {
-      // A dependency change or chat exit can arrive inside the quiet window.
-      // Commit the reader's final DOM location while this effect still owns
-      // the mounted nodes rather than carrying a stale FOLLOW_BOTTOM/PIN mode
-      // into the next instance. Under live touch contact this is a no-op by
-      // design (contract v1.23): the gesture record survives in
-      // readerGestureRef and the next instance continues it.
-      // A pagination prepend captures the current momentum coordinate before
-      // flushSync changes messageCount. Preserve that one transaction across
-      // this effect reinstall; the newly installed owner resumes the same
-      // gesture and its quiet-edge timer. Other structural commits still
-      // settle normally before their listeners are replaced.
-      const paginationCommitPending = (
-        paginationPrependRef.current?.scrollEl === scrollEl
-        && paginationPrependRef.current?.targetScrollTop == null
-      )
-      if (!paginationCommitPending) settleReaderScroll()
-      clearTimeout(readerSettleTimer)
+      // A transcript/phase dependency change is not the end of a reader
+      // gesture. Preserve its ref-owned intent across this controller reinstall;
+      // the next instance keeps the quiet edge. Settling here while wheel
+      // momentum is still in flight lets the new layout pass restore an older
+      // anchor and visibly send the reader upward. Actual chat/surface exit
+      // settles through the lifecycle owners above.
       if (discardPendingReaderSettleRef.current === discardPendingReaderSettle) {
         discardPendingReaderSettleRef.current = null
       }
-      if (settlePendingReaderGestureRef.current === settleReaderScroll) {
-        settlePendingReaderGestureRef.current = null
-      }
+      // Do not clear the settle bridge here. React runs every changed layout
+      // effect's cleanup before any new setup, so the position-owner handoff
+      // must still be able to settle the outgoing gesture before it freezes
+      // the coordinate. The next controller setup replaces this bridge.
+      if (scrollRef.current !== scrollEl) retireDetachedReaderGesture()
       clearTimeout(revealTimer)
       clearTimeout(deferredGestureLayoutTimer)
       if (resumeLayoutAfterGestureRef.current === resumeLayoutAfterGesture) {
