@@ -1636,7 +1636,7 @@ test('round4-3: the null-slot landing is passive and interactive New Chat uses C
     /pendingFiles=\{pendingFiles\}[\s\S]*onAddFiles=\{uploadGate\.addFiles\}[\s\S]*onAttachClick=\{\(\) => attachTriggerRef\.current\?\.\(\)\}/,
     'the canonical draft/file owner is available before allocation')
   assert.match(composerPopover, /\{onAttachClick && \(/,
-    'the canonical New Chat Brain exposes Attach files')
+    'the canonical New Chat Brain exposes Files or photos')
   assert.match(composerPopover, /\{!embedded && onOpenChanges && \(/,
     'the canonical New Chat Brain exposes Changes')
   assert.match(composerPopover,

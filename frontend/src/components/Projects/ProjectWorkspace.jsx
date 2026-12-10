@@ -16,6 +16,9 @@ import { guestChatByline, guestChatsQuery } from '../../lib/projectGuestChats.js
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import ProjectThemeResource, { ProjectThemeSourceView } from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
+import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
+import { gitChangeCount } from '../../lib/projectGit.js'
+import { ChangesCount } from './ProjectChangeDiff.jsx'
 import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
@@ -36,10 +39,11 @@ const LINKED_APP_ROW = 'linked-app'
 // A project in front is its own workspace: its sidebar, drawn like the Möbius
 // sidebar (New chat, Files, its results, its starter prompts, Share, Activity
 // and Settings, then its chats), beside its own strip of tabs. Its chats, its
-// results, Files and the Results page all open as those tabs, so the project
-// covers the Möbius tab strips while it is in front (Shell.jsx).
+// results, its files and the Results page all open as those tabs, so the
+// project covers the Möbius tab strips while it is in front (Shell.jsx).
+// Files steps the sidebar into the project's file tree.
 //
-// Tab ids: 'results', 'files', 'chat:<id>', 'artifact:<id>'.
+// Tab ids: 'results', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
 //
 // `membership` is set for a project someone else owns that this Möbius's
 // owner joined (a remote project, RemoteProject): `{ role, ownerHandle,
@@ -100,12 +104,18 @@ export default function ProjectWorkspace({
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front.
   // A project the shell opens for a chat, result or file starts on that tab.
-  const firstTab = requestedTab?.tab || (entryFile ? 'files' : '')
+  const firstTab = requestedTab?.tab || (entryFile?.path ? `file:${entryFile.path}` : '')
   const [tabs, setTabs] = useState(() => (firstTab ? [firstTab] : []))
   const [activeTab, setActiveTab] = useState(firstTab)
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
   const [drawerOpen, setDrawerOpen] = useState(false)
+  // Files, one level into the sidebar: its tree draws into `filesNode`.
+  const [filesIn, setFilesIn] = useState(false)
+  // Which level of Files: the tree, or (from its count) the project's changes.
+  const [filesView, setFilesView] = useState('files')
+  const [filesNode, setFilesNode] = useState(null)
+  const [unsavedFiles, setUnsavedFiles] = useState(() => new Set())
   const [workspaceEl, setWorkspaceEl] = useState(null)
   const compact = useNarrowerThan(workspaceEl, COMPACT_WIDTH)
   const renameInputRef = useRef(null)
@@ -136,6 +146,13 @@ export default function ProjectWorkspace({
     refetchInterval: 10_000,
   })
   const activeWorkCount = claimsQuery.data?.claims?.length || 0
+  // The same status the Finder reads (one shared query): its changed files.
+  const gitStatusQuery = useQuery({
+    queryKey: ['projects', 'git', project.id, 'status'],
+    queryFn: async ({ signal }) => jsonOrThrow(await api.projects.gitStatus(project.id, { signal }), 'Changes failed:'),
+    staleTime: 5_000,
+  })
+  const changedFiles = gitChangeCount(gitStatusQuery.data)
   const collaborationQuery = useQuery({
     queryKey: ['projects', 'collaboration', project.id],
     queryFn: async () => jsonOrThrow(
@@ -150,10 +167,16 @@ export default function ProjectWorkspace({
     setRenaming(false)
     setRequestedFile(null)
     setDrawerOpen(false)
+    setFilesIn(false)
   }, [project.id])
-  // A file the shell asks to open shows on Files; a chat or result it asks
-  // for opens as its tab.
-  useEffect(() => { if (entryFile) openTab('files') }, [entryFile])
+  // A file the shell asks to open (a project opened on its main file) opens as
+  // its tab, and so does a chat or result it asks for.
+  useEffect(() => {
+    if (!entryFile?.path) return
+    openTab(`file:${entryFile.path}`)
+    onEntryFileHandled?.()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entryFile?.key, entryFile?.path])
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { if (requestedTab?.tab) openTab(requestedTab.tab) }, [requestedTab?.key])
   // A chat that leaves the project (deleted, removed) closes its tab.
@@ -162,7 +185,7 @@ export default function ProjectWorkspace({
     if (chatIdsKey == null) return
     const known = new Set(chatIdsKey.split('\n'))
     const gone = tabs.filter(id => id.startsWith('chat:') && !known.has(id.slice(5)))
-    gone.forEach(closeTab)
+    gone.forEach(removeTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatIdsKey])
   // A project in front opens on a chat, as a new Möbius chat does: its
@@ -203,12 +226,27 @@ export default function ProjectWorkspace({
     return () => cancelAnimationFrame(frame)
   }, [project.id, project.name, startRenaming])
 
+  // Showing a tab, even the one already in front, closes the theme reference
+  // view that covers the tab body.
   function openTab(id) {
+    if (themeOpen) themeHistory.close()
     setTabs(current => (current.includes(id) ? current : [...current, id]))
     setActiveTab(id)
   }
+  // A tab in front changing any other way (its tab closed, a file moved)
+  // closes it too.
+  useEffect(() => {
+    if (themeOpen) themeHistory.close()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab])
 
   function closeTab(id) {
+    const unsaved = id.startsWith('file:') && unsavedFiles.has(id.slice(5))
+    if (unsaved && !window.confirm(`Discard your unsaved changes to “${id.slice(5).split('/').pop()}”?`)) return
+    removeTab(id)
+  }
+
+  function removeTab(id) {
     setTabs(current => {
       const index = current.indexOf(id)
       if (index < 0) return current
@@ -335,9 +373,28 @@ export default function ProjectWorkspace({
     </div>
   )
 
+  // A moved file or folder takes its open tabs along; a deleted one closes them.
+  function moveFileTabs(from, to) {
+    const moved = id => (id.startsWith('file:') ? `file:${movedPath(id.slice(5), from, to)}` : id)
+    setTabs(current => current.map(moved))
+    setActiveTab(moved)
+  }
+  function closeFileTabs(path) {
+    tabs.filter(id => id.startsWith('file:') && isAtOrUnder(id.slice(5), path)).forEach(removeTab)
+  }
+  const filePaths = tabs.filter(id => id.startsWith('file:')).map(id => id.slice(5))
+  const activeFile = activeTab.startsWith('file:') ? activeTab.slice(5) : null
+
   function tabTitle(id) {
     if (id === 'results') return 'Results'
-    if (id === 'files') return 'Files'
+    if (id.startsWith('file:')) {
+      // Two open files with one name read with their folder.
+      const path = id.slice(5)
+      const name = path.split('/').pop()
+      const twin = filePaths.some(other => other !== path && other.split('/').pop() === name)
+      const folder = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+      return twin && folder ? `${name} · ${folder}` : name
+    }
     if (id.startsWith('chat:')) {
       const chatId = id.slice(5)
       const row = chats.find(chat => String(chat.id) === chatId)
@@ -407,7 +464,8 @@ export default function ProjectWorkspace({
       items={[
         // An action, never a place: like the Möbius sidebar's, never highlighted.
         canEdit && { id: 'new', label: creatingChat ? 'Creating chat…' : 'New chat', Icon: NewChatNavIcon, disabled: creatingChat, onClick: fromDrawer(() => void createChat()) },
-        { id: 'files', label: 'Files', Icon: FileText, current: activeTab === 'files', onClick: () => openFromDrawer('files') },
+        // Files steps the sidebar into the project's file tree.
+        { id: 'files', label: 'Files', Icon: FileText, end: changedFiles ? `${changedFiles} changed` : null, onClick: () => { setFilesView('files'); setFilesIn(true) } },
       ].filter(Boolean)}
       artifacts={(
         <ProjectArtifactRows
@@ -442,6 +500,19 @@ export default function ProjectWorkspace({
         },
       ]}
       chats={chatsSection}
+      sub={filesView === 'changes' ? {
+        title: 'Changes',
+        backLabel: 'Files',
+        onBack: () => setFilesView('files'),
+        content: <div ref={setFilesNode} className="project-nav__files" />,
+      } : {
+        title: 'Files',
+        // Files names its changes beside the title; they open Changes.
+        aside: <ChangesCount count={changedFiles} onClick={() => setFilesView('changes')} />,
+        onBack: () => setFilesIn(false),
+        content: <div ref={setFilesNode} className="project-nav__files" />,
+      }}
+      inside={filesIn}
       overlay={compact ? { open: drawerOpen, onClose: () => setDrawerOpen(false) } : null}
     />
   )
@@ -455,7 +526,7 @@ export default function ProjectWorkspace({
           </button>
           <div className="project-workspace__identity">
             {renaming && !member ? renameForm
-              : activeTab.startsWith('chat:') || activeTab.startsWith('artifact:') ? <span className="project-workspace__title">{tabTitle(activeTab)}</span>
+              : activeTab.startsWith('chat:') || activeTab.startsWith('artifact:') || activeTab.startsWith('file:') ? <span className="project-workspace__title">{tabTitle(activeTab)}</span>
                 : member ? memberTitle('project-workspace__title') : renameButton('project-workspace__title')}
           </div>
         </div>
@@ -469,12 +540,12 @@ export default function ProjectWorkspace({
               {tabs.map(id => (
                 <PaneTab
                   key={id}
-                  tab={{ kind: id.startsWith('chat:') ? 'chat' : id.startsWith('artifact:') ? 'artifact' : 'page', id }}
-                  label={tabTitle(id)}
+                  tab={{ kind: id.startsWith('chat:') ? 'chat' : id.startsWith('artifact:') ? 'artifact' : id.startsWith('file:') ? 'file' : 'page', id }}
+                  label={id.startsWith('file:') && unsavedFiles.has(id.slice(5)) ? `${tabTitle(id)} •` : tabTitle(id)}
                   active={id === activeTab}
                   role="tab"
                   tabIndex={id === activeTab ? 0 : -1}
-                  onActivate={() => setActiveTab(id)}
+                  onActivate={() => openTab(id)}
                   onClose={() => closeTab(id)}
                 />
               ))}
@@ -495,34 +566,43 @@ export default function ProjectWorkspace({
                   onOpenApp={onOpenApp}
                   canBuild={canEdit}
                   onOpen={artifactId => openTab(`artifact:${artifactId}`)}
-                  onEditSource={path => { openTab('files'); setRequestedFile({ path, key: Date.now() }) }}
+                  onEditSource={path => { openTab(`file:${path}`); setRequestedFile({ path, key: Date.now() }) }}
                 />
               </div>
             )}
-            {tabs.includes('files') && (
-              <div className="project-workspace__view" hidden={activeTab !== 'files'}>
-                <div className="project-workspace__files" inert={themeOpen || undefined} aria-hidden={themeOpen || undefined}>
-                <ProjectFinder
-                  projectId={project.id}
-                  projectName={project.name}
-                  artifactTypes={project.template?.artifact_types}
-                  fileSource={fileSource}
-                  onBuildFile={canEdit ? buildFileAsArtifact : undefined}
-                  excludedBuilders={isAppProject ? ['app'] : []}
-                  sourceDescription={!isAppProject ? undefined : member
-                    ? 'These are the app’s linked files. Save your edits for the owner to build and update.'
-                    : 'Open app to use the running version. Save edits here, then Build & update app when ready.'}
-                  onSourceChanged={isAppProject || !canEdit ? undefined : rebuildRegisteredArtifacts}
-                  requestedFile={requestedFile}
-                  entryFile={entryFile}
-                  onEntryFileHandled={onEntryFileHandled}
-                  onOpenGit={member ? undefined : () => openSettings('version-control')}
-                  resources={<ProjectThemeResource onOpen={() => { themeHistory.open(); setThemeOpen(true) }} />}
-                />
+            {/* The open file tabs share one Finder; its tree is in the
+                sidebar while Files is stepped in. */}
+            {(filesIn || activeFile || filePaths.length > 0) && (
+              <div className="project-workspace__view" hidden={!activeFile}>
+                <div className="project-workspace__files">
+                  <ProjectFinder
+                    projectId={project.id}
+                    projectName={project.name}
+                    artifactTypes={project.template?.artifact_types}
+                    fileSource={fileSource}
+                    onBuildFile={canEdit ? buildFileAsArtifact : undefined}
+                    excludedBuilders={isAppProject ? ['app'] : []}
+                    sourceDescription={!isAppProject ? undefined : member
+                      ? 'These are the app’s linked files. Save your edits for the owner to build and update.'
+                      : 'Open app to use the running version. Save edits here, then Build & update app when ready.'}
+                    onSourceChanged={isAppProject || !canEdit ? undefined : rebuildRegisteredArtifacts}
+                    requestedFile={requestedFile}
+                    onRequestedFileHandled={() => setRequestedFile(null)}
+                    onOpenGit={member ? undefined : () => openSettings('version-control')}
+                    resources={<ProjectThemeResource onOpen={() => { setDrawerOpen(false); themeHistory.open(); setThemeOpen(true) }} />}
+                    file={activeFile}
+                    openFiles={filePaths}
+                    onOpenFile={path => { setDrawerOpen(false); openTab(`file:${path}`) }}
+                    explorerNode={filesNode}
+                    onFilesMoved={moveFileTabs}
+                    onFilesRemoved={closeFileTabs}
+                    onUnsavedChange={setUnsavedFiles}
+                    explorerView={filesView}
+                  />
                 </div>
-                {themeOpen && <div className="project-workspace__resource-view"><ProjectThemeSourceView projectId={project.id} linkedApp={isAppProject} onClose={themeHistory.close} /></div>}
               </div>
             )}
+            {themeOpen && <div className="project-workspace__resource-view"><ProjectThemeSourceView projectId={project.id} linkedApp={isAppProject} onClose={themeHistory.close} /></div>}
             {/* Chats and results keep their state across tab switches; an
                 off-screen project releases a running result. */}
             {tabs.filter(id => id.startsWith('chat:')).map(id => (
