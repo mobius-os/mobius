@@ -503,6 +503,14 @@ export default function SettingsView({
       modelRegistryQuery.data,
     ), configuredProviders)
 
+  // Every request that sends the owner to one connected account (an app's
+  // "Connect Google", an agent's open) lands on it open, ready to set up, even
+  // when an earlier request's highlight is still showing.
+  const openArrivedAccount = useCallback((section) => {
+    if (section === 'github') setGithubAccountOpen(true)
+    else if (section === 'google') setGoogleAccountOpen(true)
+  }, [])
+
   useSettingsFocus({
     focusTarget,
     providerReady,
@@ -513,6 +521,7 @@ export default function SettingsView({
     setDetailPage: navigateDetail,
     setupFocusRefs,
     setAttentionSection,
+    onArrive: openArrivedAccount,
   })
 
   const providerModels = useCallback(
@@ -779,12 +788,6 @@ export default function SettingsView({
   const expandGithub = useCallback(() => setGithubAccountOpen(true), [])
   const toggleGoogle = useCallback(() => setGoogleAccountOpen(value => !value), [])
   const expandGoogle = useCallback(() => setGoogleAccountOpen(true), [])
-  // A request that sends the owner to one connected account (an app's
-  // "Connect Google", an agent's open) lands on it open, ready to set up.
-  useEffect(() => {
-    if (attentionSection === 'github') expandGithub()
-    else if (attentionSection === 'google') expandGoogle()
-  }, [attentionSection, expandGithub, expandGoogle])
   const onProviderConnected = useCallback(async (provider) => {
     const providersBefore = authProvidersAtStartRef.current || configuredProviders
     const newlyConnected = !providersBefore.has(provider)
