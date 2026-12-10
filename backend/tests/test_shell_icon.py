@@ -1,0 +1,49 @@
+"""The installed-app icons take their ground from the theme background."""
+
+import io
+from pathlib import Path
+
+from PIL import Image
+
+from app.shell_icon import icon_version, themed_icon_png
+
+PUBLIC = Path(__file__).resolve().parents[2] / "frontend" / "public"
+
+
+def _png(data: bytes) -> Image.Image:
+  return Image.open(io.BytesIO(data)).convert("RGB")
+
+
+def test_icon_ground_is_the_theme_background_at_every_served_size():
+  for path, size in (
+    ("icons/icon-192.png", 192),
+    ("icons/icon-512.png", 512),
+    ("apple-touch-icon.png", 180),
+  ):
+    for bg, rgb in (("#000000", (0, 0, 0)), ("#ffffff", (255, 255, 255))):
+      icon = _png(themed_icon_png(PUBLIC, path, bg))
+      assert icon.size == (size, size)
+      # Corners and the hole in the middle of the ring are ground.
+      assert icon.getpixel((0, 0)) == rgb
+      assert icon.getpixel((size - 1, size - 1)) == rgb
+      assert icon.getpixel((size // 2, size // 2)) == rgb
+
+
+def test_the_artwork_survives_on_a_light_background():
+  icon = _png(themed_icon_png(PUBLIC, "icons/icon-512.png", "#ffffff"))
+  # The hand's skin tone is still painted, and its dark outline still frames it.
+  colours = {c for _, c in icon.getcolors(512 * 512)}
+  assert any(r > 240 and 170 < g < 200 and 130 < b < 155 for r, g, b in colours)
+  assert any(max(c) < 40 for c in colours)
+
+
+def test_unknown_paths_and_unparseable_backgrounds_fall_back_to_files(tmp_path):
+  assert themed_icon_png(PUBLIC, "icons/notification-badge.png", "#000000") is None
+  assert themed_icon_png(PUBLIC, "icons/icon-192.png", "var(--bg)") is None
+  # An older build without the transparent mark serves its static PNGs.
+  assert themed_icon_png(tmp_path, "icons/icon-192.png", "#000000") is None
+
+
+def test_icon_urls_are_versioned_by_background():
+  assert icon_version("#0C0F14") == "0c0f14"
+  assert icon_version("#000000") != icon_version("#ffffff")

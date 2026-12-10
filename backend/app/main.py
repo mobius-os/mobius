@@ -2158,6 +2158,14 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
       bg = get_bg_color(settings.data_dir)
       manifest["background_color"] = bg
       manifest["theme_color"] = bg
+      # The icons are painted onto this same background (app/shell_icon.py);
+      # a background-specific URL lets an installed app notice a new icon.
+      from app.shell_icon import icon_version
+      version = icon_version(bg)
+      for icon in manifest.get("icons") or []:
+        src = icon.get("src")
+        if isinstance(src, str) and "?" not in src:
+          icon["src"] = f"{src}?bg={version}"
       return JSONResponse(
         manifest,
         media_type="application/manifest+json",
@@ -2176,6 +2184,19 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
         # addressed; the meta theme-color sync it tried is already covered.
         headers={"Cache-Control": "no-cache, must-revalidate"},
       )
+
+    from app.shell_icon import THEMED_ICON_SIZES, themed_icon_png
+    if path in THEMED_ICON_SIZES:
+      themed = await run_in_threadpool(
+        themed_icon_png, static_dir, path, get_bg_color(settings.data_dir),
+      )
+      if themed is not None:
+        # Revalidate like the manifest: the bytes follow the theme.
+        return Response(
+          themed,
+          media_type="image/png",
+          headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
 
     file = _contained_file(static_dir, path)
     if file is None and static_dir != _baked_dir and path != "index.html":

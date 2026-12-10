@@ -32,6 +32,8 @@ export const PRECACHE_EXCLUDED = Object.freeze([
   'tests/**',
   'gesture-repros/**',
   'icons/icon-512.png',
+  // The transparent source the server paints the theme-coloured icons from.
+  'icons/mark-512.png',
   'apple-touch-icon.png',
 ])
 
