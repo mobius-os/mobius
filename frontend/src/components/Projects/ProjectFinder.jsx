@@ -365,12 +365,14 @@ export default function ProjectFinder({
   }, [source])
 
   // A file left with typing not yet saved keeps it as a draft (shown again on
-  // return) and saves it in the background like any other typing.
+  // return) and saves it in the background like any other typing. The saved
+  // change then shows in the changes list (and, for an app, as unpublished).
   const saveDraftInBackground = useCallback((path, draft) => {
     void persistText(path, draft.content, draft.baseline, draft.revision).then(() => {
       if (draftsRef.current[path] === draft) dropDrafts(candidate => candidate === path)
+      void queryClient.invalidateQueries({ queryKey: source.gitStatusKey() })
     }).catch(() => { /* kept as a draft; showing the file again saves it again */ })
-  }, [dropDrafts, persistText])
+  }, [dropDrafts, persistText, queryClient, source])
 
   const pendingEditRef = useRef(null)
   const loadedFileRef = useRef(null)

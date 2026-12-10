@@ -36,12 +36,9 @@ test('only explicitly linked app Projects are associated with an installed app f
 
 test('typing that saved itself never publishes the running app; a finished action does', async () => {
   const calls = []
-  const onSourceChanged = publishAppSourceChanges({
-    publish: async () => calls.push('publish'),
-    holdTyping: () => calls.push('hold'),
-  })
+  const onSourceChanged = publishAppSourceChanges(async () => calls.push('publish'))
   await onSourceChanged('index.jsx', { typing: true })
-  assert.deepEqual(calls, ['hold'])
+  assert.deepEqual(calls, [])
   await onSourceChanged('upload.png')
-  assert.deepEqual(calls, ['hold', 'publish'])
+  assert.deepEqual(calls, ['publish'])
 })
