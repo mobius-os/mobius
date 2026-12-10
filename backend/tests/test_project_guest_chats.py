@@ -453,3 +453,53 @@ def test_the_owners_search_never_finds_a_members_chat(client, auth, db):
   found = {row["chat_id"] if "chat_id" in row else row["id"] for row in client.get("/api/chats/search?q=zucchini", headers=auth).json()}
   assert owner_chat in found
   assert member_chat["id"] not in found
+
+
+def test_a_member_renames_their_own_chat_and_only_theirs(client, auth, db):
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  _project, _kim_id, kim = _member(client, auth, name="Kim", project=project)
+  chat = _start(client, project, sam)
+  _share(client, project, chat["id"], sam)
+  renamed = client.patch(f"/api/projects/{project}/guest-chats/{chat['id']}", headers=sam, json={"title": " Beds "})
+  assert renamed.status_code == 200, renamed.text
+  assert (renamed.json()["title"], renamed.json()["shared"]) == ("Beds", True)
+  db.expire_all()
+  # A name the author chose is kept: the agent no longer retitles it.
+  assert db.get(models.Chat, chat["id"]).title_locked is True
+  assert client.patch(f"/api/projects/{project}/guest-chats/{chat['id']}", headers=kim, json={"title": "Mine"}).status_code == 404
+
+
+def test_the_owner_shares_her_chat_and_members_only_read_it(client, auth, db):
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  own = _owner_chat(db, project)
+  assert client.get(f"/api/projects/{project}/guest-chats", headers=sam).json() == []
+  [row] = client.get(f"/api/projects/{project}/chats", headers=auth).json()
+  assert row["shared"] is False
+  # A member cannot share it, and cannot open it before she does.
+  assert client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=sam, json={"shared": True}).status_code in (401, 403)
+  refused = client.post(
+    f"/api/projects/{project}/guest-chats/{own}/embed-capability",
+    headers=sam, json={"instance_id": "sam-instance-00001"},
+  )
+  assert refused.status_code == 404
+
+  shared = client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": True})
+  assert shared.status_code == 200, shared.text
+  assert shared.json()["shared"] is True
+  assert client.get(f"/api/projects/{project}/chats", headers=auth).json()[0]["shared"] is True
+  [listed] = client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()
+  assert (listed["id"], listed["mine"], listed["shared"]) == (own, False, True)
+
+  session, headers = _open(client, project, own, sam, instance="sam-instance-00001")
+  assert session["role"] == "reader"
+  assert set(session["operations"]) == {"chat:read", "chat:stream", "chat:media"}
+  assert client.get(f"/api/chats/{own}", headers=headers).status_code == 200
+  assert client.post(f"/api/chats/{own}/messages", headers=headers, json={"content": "hi"}).status_code == 403
+  # A member can neither rename, share nor delete the owner's chat.
+  assert client.patch(f"/api/projects/{project}/guest-chats/{own}", headers=sam, json={"title": "x"}).status_code == 404
+  assert client.delete(f"/api/projects/{project}/guest-chats/{own}", headers=sam).status_code == 404
+
+  # Unsharing ends the reader's open session and the row leaves their list.
+  client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": False})
+  assert client.get(f"/api/chats/{own}", headers=headers).status_code == 403
+  assert client.get(f"/api/projects/{project}/guest-chats", headers=sam).json() == []

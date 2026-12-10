@@ -42,10 +42,10 @@ export default function DrawerItemActionMenu({
   onShare,
   onDelete,
   onDeleteData,
-  // A list whose items have no pin or rename (a project member's chats) leaves
-  // those actions out; `shareLabel` names Share for them, and `deleteNote`
-  // replaces the recovery note when a deletion is final.
-  shareLabel = 'Share app',
+  // Project chats: `{ label, onClick }` in Archive's place (Share with
+  // project, Stop sharing). An action without its handler is left out.
+  shareAction,
+  // Replaces the recovery note where a deletion is final (a member's chat).
   deleteNote,
 }) {
   const menuRef = useRef(null)
@@ -341,7 +341,7 @@ export default function DrawerItemActionMenu({
                   className="drawer__item-action-item"
                   onClick={() => run(onShare, { restoreFocus: false })}
                 >
-                  {shareLabel}
+                  Share app
                 </button>
               )}
               {projectActionLabel && (
@@ -354,7 +354,17 @@ export default function DrawerItemActionMenu({
                   {projectActionLabel}
                 </button>
               )}
-              <div className="drawer__item-action-separator" role="separator" />
+              {(shareAction || onArchive || onDelete) && <div className="drawer__item-action-separator" role="separator" />}
+              {shareAction && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="drawer__item-action-item"
+                  onClick={() => run(shareAction.onClick, { restoreFocus: false })}
+                >
+                  {shareAction.label}
+                </button>
+              )}
               {onArchive && (
                 <button
                   type="button"

@@ -258,6 +258,17 @@ export default function ProjectWorkspace({
     }
   }
 
+  // Share one of the owner's chats with the project's members (they read it;
+  // only she writes in it), or stop.
+  async function shareChat(chat, shared) {
+    try {
+      await jsonOrThrow(await api.projects.shareChat(project.id, chat.id, shared), 'Sharing failed:')
+      await queryClient.invalidateQueries({ queryKey: projectQueries.keys.chats(project.id), exact: true })
+    } catch (cause) {
+      setError(cause?.message || 'Could not change sharing for that chat.')
+    }
+  }
+
   function createChat(options) {
     return withChatCreation(() => onCreateChat?.(options))
   }
@@ -376,32 +387,33 @@ export default function ProjectWorkspace({
     .filter(chat => chat.has_messages || chat.running || pinnedChatIds?.has(String(chat.id)))
   const chatsSection = (
     <section className="project-nav__chats" aria-labelledby={`project-chats-heading-${project.id}`}>
-      <h3 id={`project-chats-heading-${project.id}`} className="drawer__label">Chats</h3>
+      <div className="project-nav__chats-head" hidden={member}>
+        <h3 id={`project-chats-heading-${project.id}`} className="drawer__label">Chats</h3>
+      </div>
       {chatsQuery.isLoading ? (
         <p className="project-nav__empty" role="status">Loading chats…</p>
       ) : chatsQuery.isError ? (
         <div className="project-nav__empty" role="alert"><p>{member && chatsQuery.error?.message ? chatsQuery.error.message : 'Chats are unavailable.'}</p><button type="button" onClick={() => chatsQuery.refetch()}>Try again</button></div>
-      ) : (member ? chats : listedChats).length === 0 ? (
-        <p className="project-nav__empty">{!member
-          ? 'Describe what you want to make in a new chat. It can work with all the files in this project.'
-          : canEdit
-            ? 'Ask your assistant about this project. Your chats are yours unless you share them.'
-            : 'Chats others share with the project appear here.'}</p>
       ) : member ? (
-        // A member's chats live on the owner's Möbius and open in their own tab.
+        // A member's chats live on the owner's Möbius and open in their own
+        // tab: My chats, then those others shared.
         <GuestChatList
           projectId={project.id}
           chats={chats}
+          canWrite={canEdit}
           activeChatId={activeTab.startsWith('chat:') ? activeTab.slice(5) : ''}
           onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
           onError={setError}
         />
+      ) : listedChats.length === 0 ? (
+        <p className="project-nav__empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
       ) : (
         <ProjectChatList
           chats={listedChats}
           pinnedChatIds={pinnedChatIds}
           ownerInputChatIds={ownerInputChatIds}
           chatActions={projectChatActions}
+          onShare={shareChat}
           activeChatId={activeTab.startsWith('chat:') ? activeTab.slice(5) : ''}
           onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
           onError={setError}

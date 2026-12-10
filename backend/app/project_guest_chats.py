@@ -15,6 +15,10 @@ owner's models; ``models.ProjectGuestChat`` says whose it is:
   while they still may and the project stays confined (``chat.py``);
 - it is private to the member until they share it; then everyone in the
   project may read it, and only its author writes in it (``readable_by``).
+
+The owner may share one of her own project chats the same way
+(``models.ProjectSharedChat``): members then read it, and only she writes in
+it.
 """
 
 from __future__ import annotations
@@ -118,11 +122,13 @@ def exclude(query):
 
 def readable_by(db: Session, chat_id: str, member: models.ProjectMember) -> str | None:
   """``"author"`` for the member's own live chat, ``"reader"`` for one shared
-  in their project, None otherwise."""
+  in their project (another member's, or the owner's), None otherwise."""
   found = row(db, chat_id)
   chat = db.get(models.Chat, chat_id)
-  if found is None or chat is None or chat.deleted_at is not None or chat.project_id != member.project_id:
+  if chat is None or chat.deleted_at is not None or chat.project_id != member.project_id:
     return None
+  if found is None:
+    return "reader" if owner_shared(db, chat_id) else None
   if found.member_id == member.id:
     return "author"
   return "reader" if found.shared_at is not None else None
@@ -141,6 +147,43 @@ def visible_to(db: Session, member: models.ProjectMember) -> list[tuple[models.C
   ).order_by(
     models.Chat.activity_at.desc(), models.Chat.updated_at.desc(), models.Chat.id.desc(),
   ).all()
+
+
+def owner_shared(db: Session, chat_id: str) -> bool:
+  """Whether this is one of the owner's chats she shared with the project."""
+  return db.get(models.ProjectSharedChat, chat_id) is not None
+
+
+def owner_shared_ids(db: Session, chat_ids) -> set[str]:
+  """Which of these chats the owner shared with the project, in one query."""
+  ids = [str(i) for i in chat_ids]
+  if not ids:
+    return set()
+  return set(db.scalars(select(models.ProjectSharedChat.chat_id).where(
+    models.ProjectSharedChat.chat_id.in_(ids),
+  )))
+
+
+def owner_shared_in(db: Session, project_id: str) -> list[models.Chat]:
+  """The owner's live chats of the project that she shared, most recent first."""
+  return db.query(models.Chat).join(
+    models.ProjectSharedChat, models.ProjectSharedChat.chat_id == models.Chat.id,
+  ).filter(
+    models.Chat.project_id == project_id,
+    models.Chat.deleted_at.is_(None),
+  ).order_by(
+    models.Chat.activity_at.desc(), models.Chat.updated_at.desc(), models.Chat.id.desc(),
+  ).all()
+
+
+def set_owner_shared(db: Session, chat_id: str, shared: bool) -> None:
+  """Share one of the owner's project chats with its members, or stop. The
+  caller commits."""
+  found = db.get(models.ProjectSharedChat, chat_id)
+  if shared and found is None:
+    db.add(models.ProjectSharedChat(chat_id=chat_id))
+  elif not shared and found is not None:
+    db.delete(found)
 
 
 def chats_of(db: Session, member_id: str) -> list[models.ProjectGuestChat]:

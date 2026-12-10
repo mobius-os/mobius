@@ -1697,6 +1697,23 @@ class ProjectGuestChat(Base):
   shared_at = Column(DateTime, nullable=True, default=None)
 
 
+class ProjectSharedChat(Base):
+  """One of the owner's own project chats, shared with the project's members.
+
+  Members may then read it, exactly as they read a chat another member shared
+  (``project_guest_chats.readable_by``); only the owner writes in it. Deleting
+  the row (or the chat) stops sharing it. A new table, so ``create_all`` adds
+  it.
+  """
+
+  __tablename__ = "project_shared_chats"
+
+  chat_id = Column(
+    String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True,
+  )
+  shared_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
 class AgentRelayGrant(Base):
   """A host's right to ask this Möbius for model-relay tickets.
 

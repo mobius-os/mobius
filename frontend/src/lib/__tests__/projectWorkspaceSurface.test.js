@@ -519,8 +519,10 @@ test('a remote project opens in the ordinary project workspace, without its owne
   assert.doesNotMatch(markup, />GitHub</)
   // Its Chats are the member's own and those shared with the project.
   assert.match(sidebar, /drawer__item-text">New chat<\/span>/)
-  assert.match(sidebar, /Beds<\/span><small class="project-chat-row__status">You · only you see it/)
-  assert.match(sidebar, /Paths<\/span><small class="project-chat-row__status">Ana · shared with the project/)
+  // In two sections: the member's own, then those others shared, with whose.
+  assert.match(sidebar, /aria-label="My chats"><h3 class="drawer__label">My chats<\/h3>[^]*Beds<\/span><\/button>/)
+  assert.match(sidebar, /aria-label="Shared chats"><h3 class="drawer__label">Shared chats<\/h3>[^]*Paths<\/span><small class="project-chat-row__status">Ana</)
+  assert.ok(sidebar.indexOf('My chats') < sidebar.indexOf('Shared chats'))
   assert.doesNotMatch(markup, /Plan beds/)
   // An editor adds files (New file, New folder, Upload).
   const files = renderMemberFinder('editor')

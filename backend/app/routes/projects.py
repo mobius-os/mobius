@@ -423,7 +423,7 @@ def _project_response(
   }
 
 
-def _project_chat_response(chat: models.Chat) -> dict[str, Any]:
+def _project_chat_response(chat: models.Chat, shared: bool = False) -> dict[str, Any]:
   return {
     "id": chat.id,
     "title": chat.title,
@@ -436,6 +436,8 @@ def _project_chat_response(chat: models.Chat) -> dict[str, Any]:
     "updated_at": chat.updated_at,
     "activity_at": chat.activity_at,
     "archived_at": chat.archived_at,
+    # Shared with the project's members, who read it (project_guest_chats).
+    "shared": shared,
   }
 
 
@@ -2016,7 +2018,38 @@ def list_project_chats(
 ):
   _live_project(db, project_id)
   rows = _live_project_chat_rows(db, project_id)
-  return [_project_chat_response(row) for row in rows]
+  from app import project_guest_chats
+  shared = project_guest_chats.owner_shared_ids(db, (row.id for row in rows))
+  return [_project_chat_response(row, row.id in shared) for row in rows]
+
+
+class ProjectChatShareBody(BaseModel):
+  shared: bool
+
+
+@router.put("/{project_id}/chats/{chat_id}/sharing", dependencies=[Depends(reject_cross_site)])
+def share_project_chat(
+  project_id: str,
+  chat_id: str,
+  body: ProjectChatShareBody,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Share one of the owner's project chats with its members, who may then
+  read it (only she writes in it), or stop sharing it."""
+  project = _live_project(db, project_id)
+  chat = _owner_project_chats(db).filter(
+    models.Chat.id == chat_id,
+    models.Chat.project_id == project.id,
+  ).first()
+  if chat is None:
+    raise HTTPException(404, "Project chat not found.")
+  from app import project_feed, project_guest_chats
+  project_guest_chats.set_owner_shared(db, chat.id, body.shared)
+  db.commit()
+  # Every member's list gains or loses it.
+  project_feed.touch(str(project.id), "chats")
+  return _project_chat_response(chat, body.shared)
 
 
 @router.get("/{project_id}/agents")

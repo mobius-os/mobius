@@ -1525,6 +1525,11 @@ export const api = {
       body: payload ? JSON.stringify(payload) : undefined,
     }),
     chats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/chats`),
+    // Share one of the owner's project chats with its members (read-only), or stop.
+    shareChat: (projectId, chatId, shared) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/sharing`,
+      { method: 'PUT', body: JSON.stringify({ shared }) },
+    ),
     agents: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agents`),
     // Every agent on the project and the notes between them: the owner and
     // every member see the same.
