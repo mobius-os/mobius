@@ -493,8 +493,10 @@ def test_without_install_packages_a_project_room_is_an_app_room(tmp_path):
   # Its additions: its agent's copy is marked for Codex's tool hook...
   assert room.door is None
   assert room.fence_args() == [*plain.fence_args()[:-1], "--keep-env", "MOBIUS_PROJECT_COPY", "--"]
-  # ...and asking before the agent's copy removes many files.
-  assert room.control_tools == (*plain.control_tools, *DELETION_TOOL_NAMES)
+  # ...the peer tools, so it knows every agent on the project and leaves
+  # them notes, and asking before the agent's copy removes many files.
+  from app.platform_tools import PEER_TOOL_NAMES
+  assert room.control_tools == (*plain.control_tools, *PEER_TOOL_NAMES, *DELETION_TOOL_NAMES)
   env, plain_env = room.env("k"), plain.env("k")
   assert env.pop("MOBIUS_AGENT_TOOLS") == ",".join(room.control_tools)
   plain_env.pop("MOBIUS_AGENT_TOOLS")

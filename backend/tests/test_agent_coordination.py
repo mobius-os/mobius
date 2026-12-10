@@ -3082,3 +3082,34 @@ def test_another_parents_helper_reference_gets_no_peer_chat_id_hint(
   )
   assert refused.status_code == 422
   assert chats["outside_helper"].id not in refused.json()["detail"]
+
+
+def test_in_a_project_every_persons_agents_know_each_other_and_whose_they_are(client, auth, db):
+  """The owner's and a member's agents share one project network, each
+  labelled with whose it is (the owner's choice: awareness and notes)."""
+  from urllib.parse import urlsplit
+  from app.agent_coordination import scope_for_project, scope_participants
+  project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
+  invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam", "role": "editor"}).json()
+  sam = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+  }).json()
+  guest_chat = client.post(f"/api/projects/{project}/guest-chats",
+                           headers={"Authorization": f"Bearer {sam['access_token']}"}).json()["id"]
+  owner_chat = client.post("/api/chats", headers=auth, json={}).json()["id"]
+  from app import models
+  db.get(models.Chat, owner_chat).project_id = project
+  db.commit()
+  peers = {peer["id"]: peer for peer in scope_participants(db, scope_for_project(db, project), owner_chat)}
+  assert peers[guest_chat]["person"] == "member Sam"
+  assert peers[owner_chat]["person"] == "owner"
+
+
+def test_an_interrupt_never_reaches_another_persons_agent():
+  from app.routes import agent_coordination as route
+  original = route._person_of
+  route._person_of = lambda _db, chat_id: {"mine": "owner", "my-helper": "owner"}.get(chat_id, "member:sam")
+  try:
+    assert route._others_people("mine", ["my-helper", "sams-chat"]) == ["sams-chat"]
+  finally:
+    route._person_of = original

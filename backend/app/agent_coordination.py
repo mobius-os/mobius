@@ -294,12 +294,14 @@ def _scope_membership(
   """Return scope members; ``limit=None`` is the authorization path."""
   delegation_by_chat: dict[str, models.Delegation] = {}
   if scope.kind == "project":
-    # Members' own chats are private to them: never the owner's agents' peers.
-    from app import project_guest_chats
-    query = project_guest_chats.exclude(db.query(models.Chat.id).filter(
+    # Everyone's agents in the project know of each other and may leave each
+    # other notes, the owner's and every member's alike (the owner's choice).
+    # A note is collaboration data, never an order, and its body is all that
+    # crosses: no chat's conversation is shown to another.
+    query = db.query(models.Chat.id).filter(
       models.Chat.project_id == scope.id,
       models.Chat.deleted_at.is_(None),
-    )).order_by(models.Chat.id.asc())
+    ).order_by(models.Chat.id.asc())
     if limit is not None:
       query = query.limit(limit)
     base_ids = [str(value) for (value,) in query.all()]
@@ -409,6 +411,7 @@ def scope_participants(
     ).all()
   }
   runs = _latest_runs(db, chat_ids)
+  people = _people_of(db, chat_ids) if scope.kind == "project" else {}
   result = []
   for chat_id in chat_ids:
     chat = chats.get(chat_id)
@@ -437,6 +440,8 @@ def scope_participants(
       # A helper's name is the address agents use with message_agent; its
       # title is what the owner reads.
       "name": name,
+      # Whose agent it is, in a project: the owner's, or a member's by name.
+      **({"person": people.get(chat_id, "owner")} if scope.kind == "project" else {}),
       "title": title,
       "role": role,
       "provider": provider,
@@ -459,6 +464,23 @@ def scope_participants(
       str(peer["name"]).lower(),
     ),
   )[:max(1, min(int(limit), MAX_PEERS))]
+
+
+def _people_of(db: Session, chat_ids: list[str]) -> dict[str, str]:
+  """Each project member's chat (or helper of one) mapped to the member's
+  name; the owner's chats are left out."""
+  rows = db.query(models.ProjectGuestChat.chat_id, models.ProjectMember.display_name).join(
+    models.ProjectMember, models.ProjectMember.id == models.ProjectGuestChat.member_id,
+  ).filter(models.ProjectGuestChat.chat_id.in_(chat_ids)).all()
+  people = {str(chat_id): f"member {name}" for chat_id, name in rows}
+  # A member's helpers are theirs too.
+  for row in db.query(models.Delegation.child_chat_id, models.Delegation.parent_chat_id).filter(
+    models.Delegation.child_chat_id.in_(chat_ids),
+  ).all():
+    parent = people.get(str(row.parent_chat_id))
+    if parent:
+      people[str(row.child_chat_id)] = parent
+  return people
 
 
 def _agent_chat_ids(
@@ -942,8 +964,8 @@ def serialize_messages(
 
 
 _MODEL_PEER_KEYS = (
-  "id", "name", "title", "role", "provider", "parent_chat_id", "status", "reach",
-  "online", "is_current", "scope_member", "goal",
+  "id", "name", "title", "person", "role", "provider", "parent_chat_id", "status",
+  "reach", "online", "is_current", "scope_member", "goal",
 )
 _MODEL_MESSAGE_KEYS = (
   "id", "kind", "sender_chat_id", "sender_name", "recipient_chat_id",
