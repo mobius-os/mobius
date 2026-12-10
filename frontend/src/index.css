@@ -435,23 +435,44 @@ textarea:focus-visible {
    was REMOVED. It drew an outer rectangle around the pill + +
    button when the textarea was focused — visible as a "bounding
    box" larger than the pill itself. The composer contract
-   (ChatView.css invariant #6) says ONE focus halo, on
-   `.chat__pill:focus-within` only. Do not reintroduce a form-
-   level focus ring without re-reading that contract. */
+   (ChatView.css invariants #5 and #6) gives the pill and Brain one
+   lift whose shadow alone takes the focus tint. Do not reintroduce
+   a form-level focus ring without re-reading that contract. */
 
 .shell__wordmark {
   color: var(--text);
 }
 
-/* Your own message bubble: a --surface-2 bubble with --text, clearly "you"
-   by its side and shape rather than by colour. Purple marks details, never
-   an area, and this is the largest surface in every chat. Markdown inside
-   keeps the reply formatter's look (a quote is the same grey box in both);
-   only the few parts whose fill is the bubble's own --surface-2 get a faint
-   ink wash so they stay visible. */
+/* Shared raised surfaces: your own message bubble, the composer field and
+   Brain, and the selected drawer row. Light from above gives a raised
+   surface a slightly brighter top edge; on white it reads as one even
+   hairline instead. --composer-fill is the frosted pigment the composer and
+   a selected drawer row share. */
+.drawer, .chat__input-row {
+  --composer-fill: color-mix(in srgb, var(--surface-2) 60%, transparent);
+}
+:root {
+  --surface-rim: color-mix(in srgb, var(--text) 5%, transparent);
+  --surface-rim-light: color-mix(in srgb, var(--text) 9%, transparent);
+  --lift-edge: inset 0 1px 0 var(--surface-rim-light), inset 0 0 0 1px var(--surface-rim);
+  --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.45);
+}
+[data-theme="light"] {
+  --surface-rim: var(--surface-rim-light);
+  --lift-edge: inset 0 0 0 1px var(--surface-rim);
+  --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+/* Your own message bubble: a raised --surface-2 bubble with --text, clearly
+   "you" by its side and shape rather than by colour. Purple marks details,
+   never an area, and this is the largest surface in every chat. Markdown
+   inside keeps the reply formatter's look (a quote is the same grey box in
+   both); only the few parts whose fill is the bubble's own --surface-2 get a
+   faint ink wash so they stay visible. */
 .chat__text--user {
   background: var(--surface-2);
   color: var(--text);
+  box-shadow: var(--lift);
 }
 
 .chat__text--user .md-inline-code {

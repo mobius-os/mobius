@@ -59,13 +59,13 @@ function mountTray(props) {
 beforeEach(() => { dialogEvents.length = 0 })
 afterEach(unmountAll)
 
-test('an open helper conversation stays open when a fourth helper folds the list into its summary', () => {
-  const view = mountTray({ helpers: [0, 1, 2].map(i => helper(i)) })
+test('an open helper conversation stays open when a second helper folds the list into its summary', () => {
+  const view = mountTray({ helpers: [helper(0)] })
   click(helperButton(view.container, 0))
   assert.equal(dialogs(view.container).length, 1)
 
-  view.rerender({ helpers: [0, 1, 2, 3].map(i => helper(i)) })
-  assert.ok(view.container.querySelector('.chat__handoff-summary'), 'four rows fold into one summary line')
+  view.rerender({ helpers: [0, 1].map(i => helper(i)) })
+  assert.ok(view.container.querySelector('.chat__handoff-summary'), 'a second helper folds the rows into one summary line')
   assert.equal(dialogs(view.container)[0]?.getAttribute('data-task'), 'del-0')
   assert.deepEqual(dialogEvents, ['open del-0'], 'the same dialog stayed mounted')
   view.unmount()
@@ -86,11 +86,11 @@ test('an open helper conversation stays open while its helper moves from Working
 })
 
 test('an open helper conversation stays open when another helper leaves and the summary unfolds', () => {
-  const view = mountTray({ helpers: [0, 1, 2, 3].map(i => helper(i)) })
+  const view = mountTray({ helpers: [0, 1].map(i => helper(i)) })
   click(summaryButton(view.container))
   click(helperButton(view.container, 1))
 
-  view.rerender({ helpers: [0, 1, 2].map(i => helper(i)) })
+  view.rerender({ helpers: [helper(1)] })
   assert.equal(view.container.querySelector('.chat__handoff-summary'), null)
   assert.equal(dialogs(view.container)[0]?.getAttribute('data-task'), 'del-1')
   assert.deepEqual(dialogEvents, ['open del-1'])
@@ -99,6 +99,7 @@ test('an open helper conversation stays open when another helper leaves and the 
 
 test('a departing helper keeps its preview until the reader closes it, and returning does not reopen it', () => {
   const view = mountTray({ helpers: [helper(0), helper(1)] })
+  click(summaryButton(view.container))
   click(helperButton(view.container, 1))
   view.rerender({ helpers: [helper(1, 'completed')] })
   view.rerender({ helpers: [] })
@@ -156,7 +157,7 @@ test('a wait being stopped stays stopping, and a refused stop keeps its reason, 
 
   const { act } = await import('react')
   await act(async () => settle({ disposition: 'not_withdrawable', detail: 'Its result is already on the way.' }))
-  view.rerender({ helpers: [0, 1].map(i => helper(i)), onCancel })
+  view.rerender({ helpers: [helper(0)], onCancel })
   assert.equal(view.container.querySelector('.chat__handoff-summary'), null)
   assert.match(view.container.querySelector('.chat__wait-error').textContent, /already on the way/)
   view.unmount()

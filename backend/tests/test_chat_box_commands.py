@@ -403,6 +403,32 @@ def test_an_overlong_answer_is_cut_so_add_to_chat_always_fits_it(db, chat, fake_
   assert answer.answer.endswith("*(Answer shortened to fit in the chat.)*")
 
 
+def test_a_side_question_forks_only_after_the_sessions_last_process_closed(
+  db, chat, fake_fork, tmp_path,
+):
+  # A Claude turn that just ended releases its process in the background,
+  # flushing the session's last entries: the fork must read it afterwards.
+  from app.claude_sdk_runner import _release_in_background
+
+  flushed = tmp_path / "flushed"
+  fake_fork(
+    'import os\n'
+    f'      print(json.dumps({{"answer": "flushed" if os.path.exists({str(flushed)!r}) else "partial"}}))'
+  )
+  _with_session(db, chat)
+  plan = side_questions.plan_side_question(db, chat, "what runs?", tmp_path)
+
+  async def release():
+    await asyncio.sleep(0.3)
+    flushed.write_text("done")
+
+  async def ask():
+    _release_in_background("another-chat-id", {"source-session"}, release())
+    return await side_questions.answer_side_question(plan, "/tmp")
+
+  assert asyncio.run(ask()).answer == "flushed"
+
+
 # ── Add to chat ──────────────────────────────────────────────────────────
 
 

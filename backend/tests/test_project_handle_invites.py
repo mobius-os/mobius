@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from app import models
+from app import agent_relay, models
 from app.config import get_settings
 from app.main import app as api
 from app.routes import project_handle_invites as invites
@@ -70,6 +70,7 @@ def peers(client, monkeypatch):
   monkeypatch.setattr(invites, "resolve_handle_hosts", resolve)
   monkeypatch.setattr(invites, "owner_handle", own_handle)
   monkeypatch.setattr(invites, "federation_request", federation)
+  monkeypatch.setattr(agent_relay, "federation_request", federation)
   invites.inbox_limiter.reset()
   return state
 

@@ -1,4 +1,4 @@
-"""Run-bound continuity saves from the working agent (``checkpoint_chat``)."""
+"""Run-bound saves of the working agent's chat note (``save_checkpoint``)."""
 
 from __future__ import annotations
 
@@ -59,6 +59,35 @@ def _save_note(data_dir: str, chat_id: str, body: CheckpointBody, run_token: str
     return renamed_event(chat)
 
 
+class CheckpointRefused(Exception):
+  """The chat's live-run check refused a save; ``str()`` is the agent-facing reason."""
+
+
+async def save_checkpoint(chat_id: str, run_token: str, body: CheckpointBody) -> None:
+  """Apply one save from the chat's live run to its note and name.
+
+  The one application path for a chat-note block (``app.silent_chat_note``)
+  and this module's run-bound route, so both validate and store identically.
+  The per-chat transition lock serializes saves with each other and with
+  deletion; the writer admits only the chat's current run.
+  """
+  title = " ".join((body.title or "").split()) or None
+  if title is None and not (body.chat_summary or "").strip() and not (body.digest_entry or "").strip():
+    return
+  async with chat_queue.get_transition_lock(chat_id):
+    result = await await_ack(get_writer().submit(AuthorizeCheckpoint(
+      chat_id=chat_id, run_token=run_token, title=title,
+    )))
+    if result.get("status") != "ok":
+      reason = _STALE_RUN_REASONS.get(result.get("reason"), "it is not the chat's live run")
+      raise CheckpointRefused(f"This run can no longer save this chat: {reason}.")
+    renamed = await settled.run_settled(
+      _save_note, get_settings().data_dir, chat_id, body, run_token,
+    )
+  if renamed is not None and result.get("title_applied"):
+    get_system_broadcast().publish(renamed)
+
+
 @router.post(
   "/api/chat/continuity/checkpoints",
   status_code=204,
@@ -68,27 +97,9 @@ async def checkpoint_chat(
   body: CheckpointBody,
   principal: Principal = Depends(get_agent_principal),
 ):
-  """Apply one save from the chat's live run to its note and name.
-
-  The per-chat transition lock serializes saves with each other and with
-  deletion; the writer admits only the chat's current run.
-  """
-  chat_id = principal.chat_id or ""
-  title = " ".join((body.title or "").split()) or None
-  if title is None and not (body.chat_summary or "").strip() and not (body.digest_entry or "").strip():
-    return None
-  async with chat_queue.get_transition_lock(chat_id):
-    result = await await_ack(get_writer().submit(AuthorizeCheckpoint(
-      chat_id=chat_id, run_token=principal.run_id or "", title=title,
-    )))
-    if result.get("status") != "ok":
-      reason = _STALE_RUN_REASONS.get(result.get("reason"), "it is not the chat's live run")
-      raise HTTPException(
-        status_code=409, detail=f"This run can no longer save this chat: {reason}.",
-      )
-    renamed = await settled.run_settled(
-      _save_note, get_settings().data_dir, chat_id, body, principal.run_id or "",
-    )
-  if renamed is not None and result.get("title_applied"):
-    get_system_broadcast().publish(renamed)
+  """Apply one save from the chat's live run (see ``save_checkpoint``)."""
+  try:
+    await save_checkpoint(principal.chat_id or "", principal.run_id or "", body)
+  except CheckpointRefused as exc:
+    raise HTTPException(status_code=409, detail=str(exc)) from None
   return None

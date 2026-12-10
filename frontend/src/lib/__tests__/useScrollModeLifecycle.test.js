@@ -28,6 +28,22 @@ function fakeElement(fields = {}) {
   }
 }
 
+/** Clamp scrollTop writes to the scroll range, as a browser does. Follow asks
+ *  for the browser's own end rather than a computed integer target, so tests
+ *  that assert where it lands need this part of the browser. */
+function clampScrollWrites(scroll) {
+  let top = scroll.scrollTop
+  Object.defineProperty(scroll, 'scrollTop', {
+    configurable: true,
+    enumerable: true,
+    get: () => top,
+    set: value => {
+      top = Math.max(0, Math.min(value, scroll.scrollHeight - scroll.clientHeight))
+    },
+  })
+  return scroll
+}
+
 function installBrowserEnvironment({ observers = [], frames = null } = {}) {
   const previous = {
     window: globalThis.window,
@@ -346,6 +362,7 @@ test('a newer follow action keeps ownership when an older page response arrives'
   const restoreBrowser = installBrowserEnvironment()
   try {
     const { hook, scroll } = mountTailController('pagination-newer-follow')
+    clampScrollWrites(scroll)
     const request = hook.result.current.capturePaginationRequest()
 
     hook.result.current.followLatest()
@@ -447,6 +464,7 @@ test('a live-tail disclosure keeps following as its current response grows', asy
     const { hook, listeners, scroll, list, assistant } = mountTailController(
       'live-tail-disclosure-follow',
     )
+    clampScrollWrites(scroll)
     assistant.dataset.activeAssistant = 'true'
     const disclosure = fakeElement({
       parentElement: assistant,
@@ -1388,6 +1406,7 @@ test('visible FOLLOW_BOTTOM survives repeated Markdown-sized content growth', ()
     const { hook, scroll, list, assistant } = mountTailController(
       'markdown-growth-follow',
     )
+    clampScrollWrites(scroll)
     hook.result.current.followLatest()
     assert.equal(scroll.dataset.scrollMode, 'FOLLOW_BOTTOM')
 
@@ -1692,6 +1711,7 @@ test('a same-turn Q&A response start restores prior follow and keeps following g
     const { hook, scroll, list, assistant } = mountTailController(
       'question-follow-handoff',
     )
+    clampScrollWrites(scroll)
     hook.result.current.followLatest()
     const submission = hook.result.current.freezeQuestionSubmission()
     assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT',

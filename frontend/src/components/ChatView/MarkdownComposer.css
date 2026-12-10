@@ -77,3 +77,19 @@
 .chat__markdown-input .cm-md-link { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
 .chat__markdown-input .cm-md-syntax { color: var(--muted); }
 .chat__markdown-input .cm-md-task { font-family: var(--mono); color: var(--text); }
+/* Hanging indent: the marker box sits in the line's first-line outdent, so
+   wrapped lines align with the item's text; depth indents nested items. */
+.chat__markdown-input .cm-line.cm-md-list-line {
+  padding-left: calc(12px + var(--cm-md-list-depth, 0) * 1.25em + var(--cm-md-list-marker));
+  text-indent: calc(-1 * var(--cm-md-list-marker));
+}
+.chat__markdown-input .cm-md-list-marker {
+  display: inline-block;
+  width: var(--cm-md-list-marker, 1.25em);
+  padding-right: 0.4em;
+  box-sizing: border-box;
+  text-align: right;
+  text-indent: 0;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}

@@ -309,6 +309,33 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 .settings-google__uri code { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 .settings-google__uri .settings__btn { gap: 6px; flex: none; }
 .settings-google__link-btn { justify-self: start; gap: 6px; text-decoration: none; }
+.settings-google__email-style {
+  display: grid;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.settings-google__style-form { display: grid; gap: 12px; }
+.settings-google__style-form .settings-input { max-width: 12ch; }
+.settings-google__style {
+  max-height: 320px;
+  margin: 0;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-ligatures: none;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.settings-google__fallback summary { width: fit-content; color: var(--muted); font-size: 13px; cursor: pointer; }
+.settings-google__fallback[open] summary,
+.settings-google__fallback .settings-google__step-text { margin-bottom: 8px; }
 .settings-google__key-link {
   padding: 0;
   border: 0;

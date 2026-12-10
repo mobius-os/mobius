@@ -28,6 +28,7 @@ from app import chat_writer
 from app import transcript_rows
 from app import auth, models, prompt_blocks
 from app.settled import run_settled
+from app.silent_chat_note import INSTRUCTION as NOTE_INSTRUCTION
 from app.browser_access import BrowserLineage, require_live
 from app.continuations import (
   HELPER_ANSWER_CID_PREFIX, HELPER_ANSWER_REASON, has_runnable_pending,
@@ -142,7 +143,8 @@ class RunPolicy:
     return True
 
   @property
-  def system_prompt(self) -> str:
+  def task_prompt(self) -> str:
+    """The helper's task framing; a confined app room adds it after its role."""
     return (
       "You are a delegated subagent running as a durable child task inside "
       "Möbius. Complete only the bounded user task in this child conversation "
@@ -178,6 +180,17 @@ class RunPolicy:
       f"Working directory: {self.cwd}. You may edit only within the requested "
       "working tree. Make the smallest durable change that completes the "
       "bounded task."
+    )
+
+  @property
+  def system_prompt(self) -> str:
+    """The task framing plus how to keep this child chat's note."""
+    return (
+      f"{self.task_prompt} Keep this child chat's note current, with one "
+      "concise save of what changed per substantive turn, so the work can be "
+      "picked up after an interruption: decisions, verified results and open "
+      "work in a few plain sentences, without commands, logs, counts or ids a "
+      f"successor does not need. {NOTE_INSTRUCTION}"
     )
 
 
