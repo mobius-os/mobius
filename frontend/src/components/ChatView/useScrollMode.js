@@ -330,6 +330,7 @@ export default function useScrollMode({
   const pendingGestureReleaseRafRef = useRef(0)
   // Message commits replace listeners, not the reader's quiet deadline.
   const readerSettleTimerRef = useRef(0)
+  const readerScrollElRef = useRef(null)
   const gestureSequenceRef = useRef(0)
   const resumeLayoutAfterGestureRef = useRef(null)
   const settlePendingReaderGestureRef = useRef(null)
@@ -383,6 +384,25 @@ export default function useScrollMode({
     touchStartTarget: null,
     touchEndChecked: false,
   })
+  // A replaced/removed scroll node cannot supply a final reader coordinate.
+  // Unlike an ordinary effect reinstall, none of its contact or timers may
+  // cross to the new physical surface.
+  const retireDetachedReaderGesture = () => {
+    touchContactCountRef.current = 0
+    _resetReaderGesture(readerGestureRef.current)
+    readerLocationExplicitRef.current = false
+    gestureWindowUntilRef.current = 0
+    clearTimeout(readerSettleTimerRef.current)
+    readerSettleTimerRef.current = 0
+    clearTimeout(pendingGestureTimerRef.current)
+    pendingGestureTimerRef.current = 0
+    cancelAnimationFrame(pendingGestureReleaseRafRef.current)
+    pendingGestureReleaseRafRef.current = 0
+    settlePendingReaderGestureRef.current = null
+    discardPendingReaderSettleRef.current = null
+    resumeLayoutAfterGestureRef.current = null
+    readerScrollElRef.current = null
+  }
   // The chat reacts to the size of its actual scroll viewport, after Shell has
   // reconciled any visual-viewport overlay. Keeping the last observed geometry
   // across effect re-runs makes ResizeObserver the one keyboard/layout signal
@@ -600,6 +620,9 @@ export default function useScrollMode({
   const persistMode = useCallback(({ freezeToCurrentPosition = false } = {}) => {
     try {
       if (!readingPositionOwnerRef.current) return
+      if (freezeToCurrentPosition
+          && (!readerScrollElRef.current
+            || scrollRef.current !== readerScrollElRef.current)) return
       if (transientSearchRevealRef.current) return
       if (!readerLocationExplicitRef.current) {
         // Keep a stored location this visit merely failed to resolve. Only an
@@ -1190,6 +1213,10 @@ export default function useScrollMode({
   // Content-only streaming is already owned by ResizeObserver; reinstalling
   // here would settle and recreate the active gesture on every streamed chunk.
   useLayoutEffect(() => {
+    if (readerScrollElRef.current
+        && readerScrollElRef.current !== scrollRef.current) {
+      retireDetachedReaderGesture()
+    }
     // Empty chats intentionally render no scroll node. Initialize the chat
     // identity before that early return so the first send can arm its pin
     // without the newly mounted transcript being mistaken for a chat change.
@@ -1213,6 +1240,7 @@ export default function useScrollMode({
     const scrollEl = scrollRef.current
     const spacerEl = spacerRef.current
     if (!scrollEl || !spacerEl) return
+    readerScrollElRef.current = scrollEl
     // transitionMode publishes on the scroller that exists at that moment. An
     // empty chat has none when its first send lands the pin, so the scroller
     // this controller installs on must receive the mode the chat already owns.
@@ -2039,6 +2067,10 @@ export default function useScrollMode({
     }
     discardPendingReaderSettleRef.current = discardPendingReaderSettle
     const settleReaderScroll = ({ exiting = false } = {}) => {
+      if (scrollRef.current !== scrollEl) {
+        retireDetachedReaderGesture()
+        return
+      }
       clearTimeout(readerSettleTimerRef.current)
       readerSettleTimerRef.current = 0
       // A finger on the glass holds the gesture open (contract v1.23).
@@ -2557,6 +2589,7 @@ export default function useScrollMode({
       // effect's cleanup before any new setup, so the position-owner handoff
       // must still be able to settle the outgoing gesture before it freezes
       // the coordinate. The next controller setup replaces this bridge.
+      if (scrollRef.current !== scrollEl) retireDetachedReaderGesture()
       clearTimeout(revealTimer)
       clearTimeout(deferredGestureLayoutTimer)
       if (resumeLayoutAfterGestureRef.current === resumeLayoutAfterGesture) {

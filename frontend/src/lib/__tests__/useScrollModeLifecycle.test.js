@@ -1588,6 +1588,57 @@ test('unmount settles once and disarms the pending quiet edge', t => {
   }
 })
 
+for (const replacement of ['removed', 'replaced']) test(`detaching a ${replacement} scroll element retires its wheel timer without persisting old geometry`, t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const chatId = `detached-wheel-${replacement}`
+    const { hook, listeners, scroll, args } = mountTailController(chatId)
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80,
+      target: { parentElement: scroll, closest: () => null } })
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    args.scrollRef.current = replacement === 'removed' ? null : { ...scroll, scrollTop: 0 }
+    hook.rerender({ ...args, messages: [...args.messages, { role: 'assistant', cid: 'new-row' }] })
+    t.mock.timers.tick(1000)
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 0)
+    assert.notEqual(readingPositionFor(chatId)?.kind, 'ANCHOR_AT',
+      'the detached viewport is not a reading coordinate')
+    hook.unmount()
+    assert.notEqual(readingPositionFor(chatId)?.kind, 'ANCHOR_AT',
+      'cleanup cannot persist the replacement element as the old gesture')
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('replacing a touched scroll element releases the missing-lift gate', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, listeners, scroll, args } = mountTailController('detached-touch')
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+    listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    assert.equal(hook.result.current.gestureWindowUntilRef.current, Number.POSITIVE_INFINITY)
+    args.scrollRef.current = { ...scroll, scrollTop: 0 }
+    hook.rerender({ ...args, messages: [...args.messages, { role: 'assistant', cid: 'new-row' }] })
+    assert.equal(hook.result.current.gestureWindowUntilRef.current, 0)
+    const newScroll = args.scrollRef.current
+    listeners.get('wheel')({ type: 'wheel', deltaY: -80,
+      target: { parentElement: newScroll, closest: () => null } })
+    newScroll.scrollTop = 230
+    listeners.get('scroll')()
+    listeners.get('scrollend')()
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 1,
+    'the replacement element takes fresh gesture ownership')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
 test('ownership transfer settles a dirty wheel before freezing the outgoing coordinate', () => {
   const restoreBrowser = installBrowserEnvironment()
   try {
