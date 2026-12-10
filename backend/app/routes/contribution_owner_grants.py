@@ -434,6 +434,14 @@ async def _describe_follow(ask: Ask) -> dict:
   ], "Follow" if starts else "Change", "caution")
 
 
+async def _describe_connection(ask: Ask) -> dict:
+  return app_connections.confirm_sheet(ask.db, ask.app_id, ask.body)[1]
+
+
+def _connection_app(ask: Ask) -> str | None:
+  return app_connections.confirm_sheet(ask.db, ask.app_id, ask.body)[0]
+
+
 # The one list of actions a grant can cover: the owner-tap routes of
 # contribution_reviews.py (Merge, the six status changes, a verdict decision,
 # a repair decision and a repair-scope amendment), Post, and Follow (a first follow-up grant for a sent
@@ -452,14 +460,10 @@ async def _describe_follow(ask: Ask) -> dict:
 # narrow case is settled: update-existing for a pull request followed in
 # ask-before-push mode refuses every caller but the owner's own press (no grant
 # is spent), so an agent cannot publish what it only prepared.
-async def _describe_connection(ask: Ask) -> dict:
-  return app_connections.confirm_sheet(ask.db, ask.app_id, ask.body)[1]
-
-
-def _connection_app(ask: Ask) -> str | None:
-  return app_connections.confirm_sheet(ask.db, ask.app_id, ask.body)[0]
-
-
+#
+# Connection is not a GitHub action: it allows an app one of its declared
+# optional owner connections (app_connections.py), so the asking app is
+# checked by that declaration rather than by github_access.
 GUARDED = {
   "merge": Guarded(routes.DirectMerge, _describe_merge),
   "open_for_review": Guarded(routes.PullStatusChange, partial(_describe_status, name="ready")),

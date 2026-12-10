@@ -174,8 +174,9 @@ def consume_owner_grant(db: Session, principal: Principal, app_id: int | None, a
   The owner's own session needs no grant for a route action: it is the session
   that mints them. An app token needs one when its app declares
   ``owner_confirm``, and always for an ``ALWAYS_CONFIRMED`` action; any other
-  app token is left to the route's own guards, as before. Every other caller is refused. An agent spends only the actions in
-  AGENT_SPENDS, and only for its own chat, which ``body`` names.
+  app token is left to the route's own guards, as before. Every other caller
+  is refused. An agent spends only the actions in AGENT_SPENDS, and only for
+  its own chat, which ``body`` names.
   """
   if action not in AGENT_SPENDS and _needs_no_grant(db, principal, action):
     return

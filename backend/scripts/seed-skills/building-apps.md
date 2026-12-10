@@ -1612,8 +1612,8 @@ the app's permission popup, and Möbius enforces it outside the agent:
   unless an `admin` declaration names them:
   `"connections": ["google/calendar"]` (each `<manager>/<service>`; Google's
   are `google/gmail`, `google/calendar` and `google/drive`). Its chats, and
-  their helpers, then get only those, while a chat started with narrower
-  `agent_access` gets none. A Store app asks the owner for them, and again
+  their helpers, then get only those, while a chat started with a confined
+  `agent_access` scope gets none. A Store app asks the owner for them, and again
   when an update adds one. A Möbius older than this field refuses the
   manifest.
 - **Ask for a connection when a feature needs it.** A connection only one
@@ -1650,13 +1650,22 @@ the app's permission popup, and Möbius enforces it outside the agent:
   the chat is created, and a reused scope asked for different access answers
   409 `access_mismatch`. Use a new scope for new access: a narrower agent
   never inherits a wider chat's transcript.
+- **One chat with fewer connections.** An `admin` app may instead pass
+  `agent_access: {"connections": ["google/calendar"]}`: the chat keeps the
+  app's own access but gets only the named connections, each only while it is
+  declared and (when optional) allowed, and never any other. For example, a
+  chat bridge gives Gmail only to the people the owner chose. Name only
+  connections from `connections` or `optional_connections` (otherwise 422);
+  `[]` gives the chat none. A confined app cannot name any. Start it in the two
+  steps below and check that the response echoes `connections`.
 - **Start a confined chat in two steps.** A Möbius older than this feature
   ignores `agent_access` and runs the chat with the app's own access, and an
   app can be installed on any Möbius version. So `/start` with
   `agent_access` alone would send the first turn at full access there. This
   sequence is required whenever the app may run on an older Möbius:
   1. `POST /api/app-chats` with the `scope` and `agent_access`, and no message.
-  2. Check that the response's `agent_access` has the `scope` you asked for.
+  2. Check that the response's `agent_access` has the `scope` (or
+     `connections`) you asked for.
      **If it is missing or `null`, do not send the turn**: this Möbius cannot
      confine the chat. Tell the requester it needs a Möbius update; never fall
      back to an unconfined chat.
