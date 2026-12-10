@@ -4,7 +4,6 @@ import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
-import ProjectThemeResource from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import ProjectArtifacts from './ProjectArtifacts.jsx'
@@ -139,7 +138,6 @@ export default function SharedProjectWorkspace({ projectId, projectSeed, exit })
               : <section><div className="project-share__section-head"><h2>Results</h2></div><ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} /></section>}
             {linkedProjectAppId(project) && project.artifacts?.length > 0 && <ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} />}
             <GuestChatList projectId={projectId} canStart={canEdit} onOpen={setOpenChat} onError={setError} />
-            <ProjectThemeResource projectId={projectId} linkedApp={!!linkedProjectAppId(project)} />
             <section><div className="project-share__section-head"><h2>People</h2><span>{online} online</span></div><div className="project-share__people">{members.map(member => { const claim = claimsByActor.get(member.id === 'owner' ? 'owner' : `member:${member.id}`); return <div key={member.id}><span>{initials(member.display_name)}</span><strong>{member.you ? `${member.display_name} · You` : member.display_name}</strong><small>{claim?.summary || `${member.role}${member.online ? ' · online' : ''}`}</small></div> })}{claims.filter(claim => claim.actor_kind === 'agent').map(claim => <div key={claim.id}><span>AI</span><strong>{claim.display_name}</strong><small>{claim.summary}</small></div>)}</div></section>
           </div>}
         />}

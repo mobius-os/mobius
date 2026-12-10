@@ -71,7 +71,7 @@ test('a sent invite confirms delivery, but an unconfirmed one warns and points a
 
 const navRow = (label, attrs = '') => new RegExp(`<button type="button" class="drawer__item project-nav__row"${attrs}>[^]*?<span class="drawer__item-text">${label}</span>`)
 
-test('the project sidebar opens settings from its own row, with Share and Activity kept', () => {
+test('the project sidebar opens settings from an icon beside its name, with Share and Activity kept as rows', () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
   const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
@@ -79,7 +79,9 @@ test('the project sidebar opens settings from its own row, with Share and Activi
   const project = markup.match(/<section class="project-nav__group" aria-label="Project">[^]*?<\/section>/)?.[0] || ''
   assert.match(project, navRow('Share', ' aria-haspopup="dialog"'))
   assert.match(project, navRow('Activity'))
-  assert.match(project, navRow('Settings', ' aria-haspopup="dialog"'))
+  assert.doesNotMatch(project, /drawer__item-text">Settings</)
+  const header = markup.match(/<div class="project-nav__header">[^]*?<div class="project-nav__scroll">/)?.[0] || ''
+  assert.match(header, /<div class="project-nav__name">[^]*?<button type="button" class="project-nav__icon project-nav__settings" aria-label="Project settings"[^>]*aria-haspopup="dialog"/)
 })
 
 test('a member of a remote project gets neither Share nor Settings in its sidebar', () => {
@@ -91,5 +93,5 @@ test('a member of a remote project gets neither Share nor Settings in its sideba
   const project = markup.match(/<section class="project-nav__group" aria-label="Project">[^]*?<\/section>/)?.[0] || ''
   assert.match(project, navRow('Activity'))
   assert.doesNotMatch(project, /drawer__item-text">Share</)
-  assert.doesNotMatch(project, /drawer__item-text">Settings</)
+  assert.doesNotMatch(markup, /project-nav__settings/)
 })

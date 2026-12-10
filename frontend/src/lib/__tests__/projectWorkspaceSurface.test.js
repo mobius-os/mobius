@@ -12,7 +12,6 @@ const { default: ProjectWorkspace } = await vite.ssrLoadModule(
   '/src/components/Projects/ProjectWorkspace.jsx',
 )
 const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
-const { default: ProjectThemeResource } = await vite.ssrLoadModule('/src/components/Projects/ProjectThemeResource.jsx')
 
 after(() => vite.close())
 
@@ -283,18 +282,12 @@ test('an Edit source request is handled once, and the theme view gives way to a 
   const load = finder.slice(finder.indexOf('if (!selected) {\n      setFileKind'), finder.indexOf('const controller = new AbortController()'))
   assert.match(load, /if \(!selected\) \{[^]*?loadedFileRef\.current = null[^]*?return undefined/)
   assert.match(load, /if \(draft\) \{[^]*?pendingEditRef\.current = null[^]*?return undefined/)
-  // The theme reference covers the tab body, so showing any tab closes it, and
-  // on a phone it opens from the drawer with the drawer closed.
-  const openTab = workspace.slice(workspace.indexOf('function openTab('), workspace.indexOf('function closeTab('))
-  assert.match(openTab, /if \(themeOpen\) themeHistory\.close\(\)/)
-  assert.match(openTab, /useEffect\(\(\) => \{\n\s*if \(themeOpen\) themeHistory\.close\(\)[^]*?\}, \[activeTab\]\)/)
   assert.match(workspace, /onActivate=\{\(\) => openTab\(id\)\}/)
-  assert.match(workspace, /ProjectThemeResource onOpen=\{\(\) => \{ setDrawerOpen\(false\);/)
 })
 
-test('theme belongs beside Files, and collaboration and activity remain distinct actions', () => {
-  const files = renderFinder({ resources: React.createElement(ProjectThemeResource, { onOpen() {} }) })
-  assert.ok(files.indexOf('Möbius theme reference') > files.indexOf('class="project-finder__list"'))
+test('Files shows only the project files, and collaboration and activity remain distinct actions', () => {
+  const files = renderFinder({})
+  assert.doesNotMatch(files, /theme reference/i)
   const markup = renderWorkspace({ entryFile: OPEN_FILE })
   const sidebar = sidebarOf(markup)
   assert.match(sidebar, /drawer__item-text">Share<\/span>/)
@@ -501,7 +494,6 @@ function renderMemberWorkspace(role, { chats = [], status, props = {} } = {}) {
 function renderMemberFinder(role) {
   return renderFinder({
     fileSource: memberFileSource('project-1', role),
-    resources: React.createElement(ProjectThemeResource, { onOpen() {} }),
   })
 }
 
@@ -529,9 +521,8 @@ test('a remote project opens in the ordinary project workspace, without its owne
   assert.match(sidebar, /Beds<\/span><small class="project-chat-row__status">You · only you see it/)
   assert.match(sidebar, /Paths<\/span><small class="project-chat-row__status">Ana · shared with the project/)
   assert.doesNotMatch(markup, /Plan beds/)
-  // An editor adds files (New file, New folder, Upload), beside the theme reference.
+  // An editor adds files (New file, New folder, Upload).
   const files = renderMemberFinder('editor')
-  assert.match(files, /Möbius theme reference/)
   assert.match(files, /aria-label="Add to Files"/)
 })
 

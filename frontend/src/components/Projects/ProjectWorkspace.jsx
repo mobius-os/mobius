@@ -14,7 +14,6 @@ import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '
 import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
 import { guestChatByline, guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
-import ProjectThemeResource, { ProjectThemeSourceView } from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
 import { gitChangeCount } from '../../lib/projectGit.js'
@@ -37,8 +36,8 @@ const COMPACT_WIDTH = 520
 const LINKED_APP_ROW = 'linked-app'
 
 // A project in front is its own workspace: its sidebar, drawn like the Möbius
-// sidebar (New chat, Files, its results, its starter prompts, Share, Activity
-// and Settings, then its chats), beside its own strip of tabs. Its chats, its
+// sidebar (New chat, Files, its results, its starter prompts, Share and Activity,
+// then its chats; Settings sits beside its name), beside its own strip of tabs. Its chats, its
 // results, its files and the Results page all open as those tabs, so the
 // project covers the Möbius tab strips while it is in front (Shell.jsx).
 // Files steps the sidebar into the project's file tree.
@@ -96,8 +95,6 @@ export default function ProjectWorkspace({
   // The settings window's open section (general, people, version-control), or null.
   const [settingsSection, setSettingsSection] = useState(null)
   const [activityOpen, setActivityOpen] = useState(false)
-  const [themeOpen, setThemeOpen] = useState(false)
-  const themeHistory = useHistoryDismiss(() => setThemeOpen(false))
   const settingsHistory = useHistoryDismiss(() => setSettingsSection(null))
   const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
   const activityHistory = useHistoryDismiss(() => setActivityOpen(false))
@@ -226,20 +223,10 @@ export default function ProjectWorkspace({
     return () => cancelAnimationFrame(frame)
   }, [project.id, project.name, startRenaming])
 
-  // Showing a tab, even the one already in front, closes the theme reference
-  // view that covers the tab body.
   function openTab(id) {
-    if (themeOpen) themeHistory.close()
     setTabs(current => (current.includes(id) ? current : [...current, id]))
     setActiveTab(id)
   }
-  // A tab in front changing any other way (its tab closed, a file moved)
-  // closes it too.
-  useEffect(() => {
-    if (themeOpen) themeHistory.close()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab])
-
   function closeTab(id) {
     const unsaved = id.startsWith('file:') && unsavedFiles.has(id.slice(5))
     if (unsaved && !window.confirm(`Discard your unsaved changes to “${id.slice(5).split('/').pop()}”?`)) return
@@ -461,6 +448,12 @@ export default function ProjectWorkspace({
       project={project}
       title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
       onAllProjects={onBack ? fromDrawer(onBack) : null}
+      // Settings (rename, delete, people, version control) are the owner's.
+      headerAction={member ? null : (
+        <button type="button" className="project-nav__icon project-nav__settings" aria-label="Project settings" title="Project settings" aria-haspopup="dialog" onClick={fromDrawer(() => openSettings('general'))}>
+          <SettingsNavIcon width={18} height={18} aria-hidden="true" />
+        </button>
+      )}
       items={[
         // An action, never a place: like the Möbius sidebar's, never highlighted.
         canEdit && { id: 'new', label: creatingChat ? 'Creating chat…' : 'New chat', Icon: NewChatNavIcon, disabled: creatingChat, onClick: fromDrawer(() => void createChat()) },
@@ -491,11 +484,9 @@ export default function ProjectWorkspace({
           id: 'project',
           title: 'Project',
           items: [
-            // Sharing and Settings are the owner's: a member sees neither.
+            // Sharing is the owner's: a member does not see it.
             !member && { id: 'share', label: 'Share', Icon: Members, popup: 'dialog', onClick: fromDrawer(() => openSettings('people')) },
             { id: 'activity', label: 'Activity', Icon: Activity, end: activeWorkCount || null, onClick: fromDrawer(() => { activityHistory.open(); setActivityOpen(true) }) },
-            // General (rename, delete), People and Version control.
-            !member && { id: 'settings', label: 'Settings', Icon: SettingsNavIcon, popup: 'dialog', onClick: fromDrawer(() => openSettings('general')) },
           ].filter(Boolean),
         },
       ]}
@@ -589,7 +580,6 @@ export default function ProjectWorkspace({
                     requestedFile={requestedFile}
                     onRequestedFileHandled={() => setRequestedFile(null)}
                     onOpenGit={member ? undefined : () => openSettings('version-control')}
-                    resources={<ProjectThemeResource onOpen={() => { setDrawerOpen(false); themeHistory.open(); setThemeOpen(true) }} />}
                     file={activeFile}
                     openFiles={filePaths}
                     onOpenFile={path => { setDrawerOpen(false); openTab(`file:${path}`) }}
@@ -602,7 +592,6 @@ export default function ProjectWorkspace({
                 </div>
               </div>
             )}
-            {themeOpen && <div className="project-workspace__resource-view"><ProjectThemeSourceView projectId={project.id} linkedApp={isAppProject} onClose={themeHistory.close} /></div>}
             {/* Chats and results keep their state across tab switches; an
                 off-screen project releases a running result. */}
             {tabs.filter(id => id.startsWith('chat:')).map(id => (

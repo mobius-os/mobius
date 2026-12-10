@@ -4,7 +4,7 @@
    with the Möbius sidebar's own rows and labels (Drawer.css), and steps in one
    level at a time (`sub`: Files, then Changes), with Back to the level above. Its header is one
    row the height of the Möbius bar (back to All projects, the project's icon
-   and name), so New chat sits where it does in the Möbius sidebar. */
+   and name, and the owner's Settings at its end), so New chat sits where it does in the Möbius sidebar. */
 import { useEffect, useRef } from 'react'
 import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
@@ -35,6 +35,8 @@ export default function ProjectNav({
   // The name, or the rename field while renaming.
   title,
   onAllProjects = null,
+  // An icon button at the header's end, beside the name (the owner's Settings).
+  headerAction = null,
   // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled, popup }].
   items,
   // The project's results, right under its rows (ProjectArtifactRows).
@@ -83,6 +85,7 @@ export default function ProjectNav({
             )}
             <ProjectIdentityIcon project={project} size={30} />
             <div className="project-nav__name">{title}</div>
+            {headerAction}
           </div>
           <div className="project-nav__scroll">
             {items.map(item => <NavRow key={item.id} item={item} />)}
