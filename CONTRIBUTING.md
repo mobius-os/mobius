@@ -121,6 +121,24 @@ After protected merges, `.github/workflows/main-image.yml` publishes the
 prebuilt `ghcr.io/mobius-os/mobius:main` Railway image without repeating the
 test suite.
 
+## Stable releases
+
+`stable` is a protected branch that receives reviewed releases of `main`. A
+release is a version tag on it. Instances do not read Stable releases yet.
+
+1. Open a pull request into `stable`: from `main` to release everything, or
+   from a release branch made from `stable` that picks the changes to release.
+   The required checks run on it.
+2. Merge it with a merge commit, never a squash, so `stable` keeps the history
+   of `main`. `main-image.yml` publishes the image of the merged commit.
+3. Tag that commit and push the tag: `git tag v1.2.3 <commit>` and
+   `git push origin v1.2.3`. `.github/workflows/stable-release.yml` waits for
+   the image, moves the `stable` and `v1.2.3` image tags to it, and publishes
+   the GitHub release.
+
+The merge alone offers nothing; the tag does. Releases run one at a time, and a
+tag at or behind an existing release is refused.
+
 ## Submitting a session branch
 
 Install the repository's shared privacy and quality gates once after cloning,

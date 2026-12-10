@@ -897,7 +897,7 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   assert "cache-to:" not in e2e
 
   assert "push:\n" in image_triggers
-  assert "    branches: [main]\n" in image_triggers
+  assert "    branches: [main, stable]\n" in image_triggers
   assert "workflow_dispatch:\n" in image_triggers
   assert "packages: write" in image_workflow
   assert "push: true" in image_workflow
@@ -929,6 +929,37 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   ):
     _assert_pinned_action(image_workflow, action)
   assert "DOCKER_BUILD_RECORD_UPLOAD: 'false'" in image_workflow
+
+
+def test_stable_release_offers_only_a_published_commit_of_stable():
+  workflows = ROOT / ".github" / "workflows"
+  release = (workflows / "stable-release.yml").read_text(encoding="utf-8")
+  image_workflow = (workflows / "main-image.yml").read_text(encoding="utf-8")
+  triggers = release.split("\npermissions:\n", 1)[0]
+
+  assert "    tags: ['v*']\n" in triggers
+  assert "workflow_dispatch" not in triggers
+  assert "branches:" not in triggers
+  # The release moves tags of an image the protected branch already
+  # published. A second publisher would be a second root-code authority.
+  assert "docker/build-push-action" not in release
+  assert "git rev-list --first-parent FETCH_HEAD" in release
+  assert "git tag --list 'v*' --contains \"$GITHUB_SHA\"" in release
+  assert "actions/workflows/main-image.yml/runs?head_sha=$GITHUB_SHA" in release
+  assert "group: mobius-stable-release" in release
+  assert "cancel-in-progress: false" in release
+  assert '--tag "$VERSION_IMAGE" --tag "$STABLE_IMAGE" "$SHA_IMAGE"' in release
+  assert "--verify-tag" in release
+  for action in (
+    "actions/checkout", "docker/setup-buildx-action", "docker/login-action",
+  ):
+    _assert_pinned_action(release, action)
+
+  # Creating stable from a commit of main must not rebuild that commit's
+  # image, and a merge into stable must not move the main tag.
+  assert "github.event.created != true" in image_workflow
+  promote = image_workflow.split("\n  promote-main:\n", 1)[1]
+  assert "github.ref == 'refs/heads/main'" in promote.split("\n    needs:", 1)[0]
 
 
 def test_hosted_concurrency_is_scoped_to_the_pull_request():

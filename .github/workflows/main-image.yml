@@ -2,7 +2,7 @@ name: Publish main Möbius image
 
 on:
   push:
-    branches: [main]
+    branches: [main, stable]
   workflow_dispatch:
 
 permissions:
@@ -17,9 +17,15 @@ jobs:
   publish:
     # Forks inherit workflow files. Never allocate a runner or attempt a
     # package write outside the one repository that owns this image channel.
-    # Only main publishes: self-hosted launchers run the worker carried by
-    # these images as root, so a manual run on another ref must not publish.
-    if: github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main'
+    # Only the two protected branches publish: self-hosted launchers run the
+    # worker carried by these images as root, so a manual run on another ref
+    # must not publish. Both change only through a checked pull request.
+    # Creating stable from a commit of main brings no new commit, and main has
+    # already published that one: rebuilding it would replace its image.
+    if: >-
+      github.repository == 'mobius-os/mobius'
+      && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable')
+      && github.event.created != true
     runs-on: ubuntu-latest
     outputs:
       digest: ${{ steps.publish.outputs.digest }}
@@ -96,7 +102,7 @@ jobs:
     # itself. Install the helper from the previous published release, replace
     # it with this image, and require this image's worker to become active
     # through the real launcher, as owners' hosts will.
-    if: github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main'
+    if: github.repository == 'mobius-os/mobius' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable')
     needs: publish
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -120,7 +126,9 @@ jobs:
           sudo scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"
 
   promote-main:
-    if: github.repository == 'mobius-os/mobius'
+    # The moving main tag follows main only. A Stable image is offered by its
+    # version tag (stable-release.yml), never by the merge alone.
+    if: github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main'
     # A release is promoted only once its worker has proven it reaches an
     # installed launcher by itself. (Until the previous release has a
     # launcher, that check passes with nothing to prove.)
