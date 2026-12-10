@@ -273,6 +273,10 @@ def helper_chat_ref(db: Session, chat_id: str) -> dict | None:
 _OWNER_HELPER_REFUSALS = {
   "helper_stopped": "This helper was stopped. Ask its parent chat to start a new one.",
   "helper_cannot_resume": "This helper can't continue. Ask its parent chat to start a new one.",
+  "parent_helper_stopped": (
+    "The helper that started this one was stopped. Resume that helper's chat "
+    "first, then message this one."
+  ),
   "helper_awaiting_parent": (
     "This helper is waiting for its parent chat to answer a question. "
     "Message it once that is answered, or stop it."
