@@ -40,9 +40,9 @@ def themed_icon_png(static_dir: Path, path: str, bg: str) -> bytes | None:
   try:
     stamp = mark.stat().st_mtime_ns
     rgb = ImageColor.getrgb(bg.strip())[:3]
+    return _render(str(mark), stamp, rgb, size)
   except (OSError, ValueError, AttributeError):
     return None
-  return _render(str(mark), stamp, rgb, size)
 
 
 @lru_cache(maxsize=16)

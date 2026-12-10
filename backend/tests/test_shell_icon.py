@@ -5,6 +5,7 @@ from pathlib import Path
 
 from PIL import Image
 
+import app.shell_icon as shell_icon
 from app.shell_icon import icon_version, themed_icon_png
 
 PUBLIC = Path(__file__).resolve().parents[2] / "frontend" / "public"
@@ -42,6 +43,21 @@ def test_unknown_paths_and_unparseable_backgrounds_fall_back_to_files(tmp_path):
   assert themed_icon_png(PUBLIC, "icons/icon-192.png", "var(--bg)") is None
   # An older build without the transparent mark serves its static PNGs.
   assert themed_icon_png(tmp_path, "icons/icon-192.png", "#000000") is None
+
+
+def test_corrupt_mark_falls_back_to_static_icon(tmp_path):
+  icons = tmp_path / "icons"
+  icons.mkdir()
+  (icons / "mark-512.png").write_bytes(b"not a PNG")
+  assert themed_icon_png(tmp_path, "icons/icon-192.png", "#000000") is None
+
+
+def test_mark_removed_after_stat_falls_back_to_static_icon(monkeypatch):
+  def missing_mark(*_args):
+    raise FileNotFoundError("mark removed during live build swap")
+
+  monkeypatch.setattr(shell_icon, "_render", missing_mark)
+  assert themed_icon_png(PUBLIC, "icons/icon-192.png", "#000000") is None
 
 
 def test_icon_urls_are_versioned_by_background():
