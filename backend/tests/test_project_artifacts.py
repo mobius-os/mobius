@@ -655,6 +655,78 @@ def test_provider_build_fails_closed_without_isolation(
   assert build_confinement.UNAVAILABLE_MESSAGE in _log(client, auth, project["id"])
 
 
+def _share(client, auth, project_id):
+  from urllib.parse import urlsplit
+  invite = client.post(
+    f"/api/projects/{project_id}/invites", headers=auth,
+    json={"invitee_name": "Sam", "role": "editor"},
+  )
+  assert invite.status_code == 200, invite.text
+  joined = client.post(
+    "/api/projects/invites/redeem",
+    json={"invite": urlsplit(invite.json()["join_url"]).fragment, "display_name": "Sam"},
+  )
+  assert joined.status_code == 200, joined.text
+
+
+@pytest.mark.skipif(
+  not project_builders._rooms_available(), reason="this host cannot build agent rooms",
+)
+def test_a_shared_projects_build_runs_in_a_room(client, auth, db):
+  """A member may have written what a shared project's build runs: it runs
+  in a room, which cannot signal the server and reaches only the download
+  exit, still reading its project and writing its output."""
+  secret = Path(os.environ["DATA_DIR"]) / ".confinement-secret"
+  secret.write_text("SERVER-ONLY-VALUE")
+  project = _provider_project(client, auth, db, (
+    "out=\"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+    "cat \"$PROJECT_ROOT/$PROJECT_SOURCE\" > \"$out\"\n"
+    f"cat {secret} >> \"$out\" 2>/dev/null || true\n"
+    f"kill -0 {os.getpid()} 2>/dev/null && echo signalled >> \"$out\"\n"
+    "echo \"proxy=$HTTPS_PROXY\" >> \"$out\"\n"
+    "test -d \"$XDG_CACHE_HOME\" && echo cache=kept >> \"$out\"\n"
+    "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", 9), 1)' "
+    "2>/dev/null && echo connected >> \"$out\"\n"
+    "exit 0\n"
+  ))
+  _share(client, auth, project["id"])
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "ok", _log(
+    client, auth, project["id"],
+  )
+  output = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html", headers=auth,
+  ).text
+  assert output == "<h1>In project</h1>proxy=http://127.0.0.1:18129\ncache=kept\n"
+
+
+def test_a_rooms_build_keeps_its_project_cache(tmp_path):
+  """The fence keeps only its own basics, which lack XDG_CACHE_HOME: without
+  it a confined build refetches everything through the exit every time."""
+  env = {"PATH": "/usr/bin", "XDG_CACHE_HOME": str(tmp_path / "cache"), "PROJECT_ROOT": "/p"}
+  cmd = project_builders._room_command(
+    ["true"], env=env, root=tmp_path, read_only=[], read_write=[], home=tmp_path,
+  )
+  kept = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--keep-env"}
+  assert kept == {"XDG_CACHE_HOME", "PROJECT_ROOT", "HTTPS_PROXY", "https_proxy"}
+
+
+def test_a_shared_projects_build_fails_closed_without_rooms(
+  client, auth, db, monkeypatch, tmp_path,
+):
+  marker = tmp_path / "ran"
+  project = _provider_project(client, auth, db, f"touch {marker}\n")
+  _share(client, auth, project["id"])
+  monkeypatch.setattr(project_builders, "_rooms_available", lambda: False)
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert not marker.exists()
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "error"
+
+
 def test_malformed_artifacts_json_never_500s(client, auth, db):
   project = _make_project(client, auth)
   row = db.get(models.Project, project["id"])
