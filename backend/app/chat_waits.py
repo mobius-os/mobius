@@ -1142,12 +1142,9 @@ def has_automatically_resumable_wait(db: Session) -> bool:
     models.Chat, models.Chat.id == models.ChatWait.chat_id,
   ).filter(_FIRED_UNDELIVERED, models.Chat.deleted_at.is_(None))
   for row in owed.yield_per(32):
-    if row.kind == "platform_activation":
-      return True
-    if wait_delivery_blocker(db, row):
+    if row.kind != "platform_activation" and wait_delivery_blocker(db, row):
       continue
-    _, carrier = _selected_wait_carrier(db, row)
-    if carrier is None or _wait_carrier_can_schedule(carrier):
+    if not wait_resume_blocker(db, row):
       return True
   return False
 

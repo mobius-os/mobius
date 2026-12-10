@@ -16,6 +16,7 @@ caller runs it in a worker thread.
 
 from __future__ import annotations
 
+import re
 import shlex
 import time
 from collections.abc import Callable
@@ -41,7 +42,10 @@ CRONTAB_REFRESH_SECS = 10 * 60
 _CRON_DAEMON_COMM = "cron"
 # Supervised app jobs hold a lock instance_idle already reports.
 _SUPERVISED_JOB_RUNNER = "app-job-runner.py"
-_INTERPRETERS = frozenset({"sh", "bash", "dash", "env", "nohup", "python", "python3", "node"})
+_SHELLS = frozenset({"sh", "bash", "dash"})
+_SCRIPT_INTERPRETERS = _SHELLS | {"python", "python3", "node"}
+_JOB_COMMAND = re.compile(r"[./a-zA-Z0-9_][./a-zA-Z0-9_-]*")
+_JOB_ENV_ASSIGNMENT = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*=")
 _ARMED_WAKED_BY_BOOT = "platform_activation"
 
 
@@ -343,20 +347,33 @@ def _command_line(proc_root: Path, pid: int) -> list[str]:
   return [word for word in raw.decode(errors="replace").split("\0") if word]
 
 
+def _cron_job_words(argv: list[str]) -> list[str]:
+  if len(argv) < 3 or Path(argv[0]).name not in _SHELLS or argv[1] != "-c":
+    return argv
+  try:
+    return shlex.split(argv[2], comments=True)
+  except ValueError:
+    return []
+
+
 def _job_label(argv: list[str]) -> str:
-  """The job's own path (last two parts), never its arguments or environment."""
-  words = argv
-  if len(argv) > 2 and argv[1] == "-c":
-    try:
-      words = shlex.split(argv[2])
-    except ValueError:
-      words = []
-  for word in words:
-    if "=" in word.split("/")[0] or word.startswith("-"):
-      continue
-    if Path(word).name not in _INTERPRETERS:
-      return "/".join(Path(word).parts[-2:])
-  return "unknown job"
+  """Label only the executable or a literal script operand, never arguments."""
+  words = _cron_job_words(argv)
+  command = next((i for i, word in enumerate(words) if not _JOB_ENV_ASSIGNMENT.match(word)), None)
+  if command is None:
+    return "unknown job"
+  executable = words[command]
+  name = Path(executable).name
+  if name in {"env", "nohup"}:
+    return "unknown job"
+  if name in _SCRIPT_INTERPRETERS:
+    # Flags can consume inline source or values; only a direct script path
+    # is unambiguous. Never scan past the first operand.
+    script = words[command + 1:command + 2]
+    executable = script[0] if script and script[0].startswith("/") else ""
+  if not _JOB_COMMAND.fullmatch(executable) or not Path(executable).name:
+    return "unknown job"
+  return "/".join(Path(executable).parts[-2:])
 
 
 def _as_utc(naive_utc: datetime) -> datetime:

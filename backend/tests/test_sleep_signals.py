@@ -94,6 +94,10 @@ def test_an_idle_cron_daemon_or_a_missing_proc_has_no_raw_jobs(tmp_path):
   (["python3", "/data/apps/z/job.py"], "z/job.py"),
   (["/bin/sh", "-c", "unterminated 'quote"], "unknown job"),
   (["sh"], "unknown job"),
+  (["node", "-e", "/fixture/inline-argument"], "unknown job"),
+  (["/bin/sh", "-c", "python3 -c /fixture/inline-argument"], "unknown job"),
+  (["/bin/bash", "-lc", "/fixture/inline-argument"], "unknown job"),
+  (["nohup", "/fixture/inline-argument"], "unknown job"),
 ])
 def test_a_job_label_is_its_own_path_and_never_its_arguments(argv, label):
   assert sleep_signals._job_label(argv) == label
@@ -214,6 +218,27 @@ def test_a_wait_that_needs_the_owner_does_not_hide_the_next_wait(chat, db, block
   assert sleep_signals._soonest_chat_wait(db, NOW).detail == "timer wait"
 
   db.get(models.ChatWait, "next").status = "met"
+  db.commit()
+  assert sleep_signals._soonest_chat_wait(db, NOW).detail == "resume owed"
+
+
+def test_a_wait_blocked_by_an_owner_question_is_not_due_until_answered(chat, db):
+  now = now_naive_utc()
+  chat.pending_question_id = "question"
+  db.add(models.ChatWait(
+    id="owed", chat_id=chat.id, description="d", kind="timer", interval_secs=300,
+    deadline_at=now, next_check_at=now, status="met",
+  ))
+  db.add(models.ChatWait(
+    id="next", chat_id=chat.id, description="d", kind="command", interval_secs=300,
+    deadline_at=now + timedelta(days=1), next_check_at=now + timedelta(minutes=5),
+    status="armed",
+  ))
+  db.commit()
+
+  assert sleep_signals._soonest_chat_wait(db, NOW).detail == "command wait"
+
+  chat.pending_question_id = None
   db.commit()
   assert sleep_signals._soonest_chat_wait(db, NOW).detail == "resume owed"
 
