@@ -228,7 +228,6 @@
 }
 
 .drawer__item--new:hover {
-  color: var(--text);
   background-color: var(--surface);
 }
 
@@ -264,13 +263,6 @@
   margin: 12px 0 4px;
 }
 .drawer__label span { line-height: inherit; }
-
-.drawer__label .drawer__label-count {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
 
 /* One scroll owner keeps long histories continuous and avoids nested-scroll
    gesture arbitration on phones. */
@@ -945,10 +937,6 @@
    the same readable 15px scale at every width; section labels retain their own
    desktop treatment below. */
 @media (min-width: 1024px) {
-  .drawer,
-  .project-nav {
-    --drawer-heading: light-dark(color-mix(in srgb, var(--text) 74%, var(--bg)), color-mix(in srgb, white 50%, var(--bg)));
-  }
   .drawer__item--new,
   .drawer__item--projects,
   .drawer__item--settings {

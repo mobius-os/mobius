@@ -1194,8 +1194,10 @@ test('a selected Recent is a full-contrast title on the composer pigment with a 
   assert.match(row, /color: var\(--drawer-row\);/, 'unselected titles sit one step below the selected title')
   assert.match(drawerCss, /\n\.drawer,\n\.project-nav \{[^}]*--drawer-heading: [^}]*--drawer-row: var\(--shell-secondary-ink\);/,
     'the project sidebar reuses drawer rows and labels outside .drawer, so it carries the same text levels')
-  assert.match(drawerCss, /\n  \.drawer,\n  \.project-nav \{\n    --drawer-heading: /,
-    'the desktop heading level reaches the project sidebar too')
+  assert.match(drawerCss, /\n\.drawer,\n\.project-nav \{\n  --drawer-heading: color-mix\(in srgb, var\(--text\) 74%, var\(--bg\)\);/,
+    'headings derive from the theme\'s own text and page, so they keep its contrast')
+  assert.equal(drawerCss.match(/--drawer-heading:/g)?.length, 1,
+    'one heading level at every width: no fixed-white desktop override')
   assert.match(drawerCss, /\.drawer__row--project-owned:hover \.drawer__item \{[^}]*color: var\(--text\);/,
     'a hovered project-owned row brightens its title like any hovered row')
   assert.match(row, /border: 0 solid transparent;\s*border-block-width: 2px;\s*background-clip: padding-box;/)
