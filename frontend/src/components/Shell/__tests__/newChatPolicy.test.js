@@ -687,39 +687,64 @@ test('a late starter-chat allocation cannot replace an explicitly selected chat'
   assert.equal(selected, 'starter-chat')
 })
 
-test('a deleted final tab does not open its replacement over a newly occupied pane', async () => {
+test('deleting a final pane tab keeps its delayed replacement only while that pane remains empty', async () => {
   const start = shellSource.indexOf('async function newChat(')
   const end = shellSource.indexOf('\n  // Single screen owns one compose surface', start)
   assert.ok(start >= 0 && end > start)
-  const deleteChat = shellSource.slice(
+  const deleteSource = shellSource.slice(
     shellSource.indexOf('async function deleteChat('),
     shellSource.indexOf('\n  async function renameChat(', shellSource.indexOf('async function deleteChat(')),
   )
-  assert.match(deleteChat, /expectedEmptyPaneId: wsAfterClose\.focusedPaneId/)
-  assert.match(deleteChat, /expectedNavigationEpoch: navigationEpochRef\.current/)
+  assert.ok(deleteSource.includes('await newChat('), 'exercise the production delete path')
 
-  let releaseAllocation
-  const allocation = new Promise(resolve => { releaseAllocation = resolve })
-  const workspaceStateRef = { current: { ws: {
-    focusedPaneId: 'builder', panes: { builder: { activeTabKey: null }, chat: { activeTabKey: 'chat:chosen' } },
-  } } }
-  let selected = 'builder'
-  const context = {
-    navigationEpochRef: { current: 0 },
-    activeViewRef: { current: 'chat' }, activeChatIdRef: { current: null },
-    drawerPushedRef: { current: false }, workspaceStateRef,
-    resolveNewChatId: () => allocation,
-    copyChatSettings: async () => ({ ok: true }),
-    closeDrawer: () => {},
-    applyModeDestination: route => { selected = route.chatId },
-    navTo: (_view, route) => { selected = route.chatId },
+  async function deleteAfter(changeWhilePending) {
+    let releaseAllocation
+    const allocation = new Promise(resolve => { releaseAllocation = resolve })
+    let allocationStarted
+    const started = new Promise(resolve => { allocationStarted = resolve })
+    const navigationEpochRef = { current: 0 }
+    const workspaceStateRef = { current: { ws: {
+      viewMode: 'panes', focusedPaneId: 'builder',
+      panes: { builder: { activeTabKey: 'chat:old' }, other: { activeTabKey: 'app:other' } },
+    } } }
+    let selected = null
+    const noop = () => {}
+    const context = {
+      api: { chats: { remove: async () => ({ ok: true }) } },
+      confirmChatDeleted: noop, clearComposerDraft: noop, retireOpenNewChatIntent: noop,
+      chatQueries: { messages: { remove: noop } }, queryClient: {},
+      navStackRef: { current: [] }, tombstoneRoute: noop,
+      tabModel: { makeTab: (_type, id) => id, tabKey: id => id },
+      dispatchWorkspace: () => { workspaceStateRef.current.ws.panes.builder.activeTabKey = null },
+      workspaceStateRef, navigationEpochRef,
+      activeViewRef: { current: 'chat' }, activeChatIdRef: { current: 'old' },
+      drawerPushedRef: { current: false },
+      resolveNewChatId: () => { allocationStarted(); return allocation },
+      copyChatSettings: async () => ({ ok: true }),
+      closeDrawer: noop, refreshChats: async () => {},
+      applyModeDestination: route => { selected = route.chatId },
+      navTo: (_view, route) => { selected = route.chatId },
+    }
+    runInNewContext(`${shellSource.slice(start, end)}\n${deleteSource}\nthis.deleteChat = deleteChat`, context)
+    const deletion = context.deleteChat('old')
+    await started
+    // The CLOSE_TAB projection advances navigation after deleteChat took its
+    // post-close snapshot; it is not a newer owner selection.
+    navigationEpochRef.current += 1
+    changeWhilePending?.(workspaceStateRef.current.ws)
+    releaseAllocation({ chatId: 'replacement', reason: null })
+    await deletion
+    return selected
   }
-  runInNewContext(`${shellSource.slice(start, end)}\nthis.openChat = newChat`, context)
-  const replacement = context.openChat({ expectedNavigationEpoch: 0, expectedEmptyPaneId: 'builder' })
-  workspaceStateRef.current.ws.panes.builder.activeTabKey = 'chat:chosen'
-  releaseAllocation({ chatId: 'replacement', reason: null })
-  assert.equal(await replacement, null)
-  assert.equal(selected, 'builder', 'a replacement cannot displace the newer tab')
+
+  assert.equal(await deleteAfter(), 'replacement',
+    'the close projection must not cancel its own delayed replacement')
+  assert.equal(await deleteAfter(ws => { ws.panes.builder.activeTabKey = 'chat:chosen' }), null,
+    'a newer tab takes the empty pane')
+  assert.equal(await deleteAfter(ws => { ws.focusedPaneId = 'other' }), null,
+    'a newly focused pane takes navigation ownership')
+  assert.equal(await deleteAfter(ws => { ws.viewMode = 'single' }), null,
+    'leaving pane mode cancels the pane replacement')
 })
 
 test('ordinary drawer refresh preserves cached rows after a transient failure', () => {
