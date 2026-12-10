@@ -222,7 +222,7 @@ import {
   deriveActiveAssistantSelection,
 } from './activeAssistantSelection.js'
 import { beginFinishedReplyHandoff, reconcileFinishedReplyHandoff } from './finishedReplyHandoff.js'
-import { assistantReplyGroups } from './assistantReplies.js'
+import { assistantReplyGroups, runningReplyAtTail } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
 import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from './replyFooter.js'
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
@@ -1104,6 +1104,7 @@ export default function ChatView({
   // current() to fire the bar's hidden picker. ChatInputBar's layout
   // effect installs the function.
   const attachTriggerRef = useRef(null)
+  const slashTriggerRef = useRef(null)
   // ChatInputBar installs `{ open(cid), setAside(cid), back(fromKeyboard) }`
   // here so the queue tray's pencil, × and Stop editing reach the chat box; it
   // reports which queued message the box is editing and whether it is saving,
@@ -6498,8 +6499,15 @@ export default function ChatView({
   const [ownerFloorTurn, setOwnerFloorTurn] = useState(false)
   const ownerFloorHeld = ownerOwnSubmission && (turnStarting || ownerFloorTurn)
   if (ownerFloorHeld !== ownerFloorTurn) setOwnerFloorTurn(ownerFloorHeld)
-  // The turn's Thinking row is drawn (the pending reply below).
-  const thinkingShown = turnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface
+  // The turn's Thinking row is drawn (the pending reply below), unless the
+  // reply the run is writing already ends the transcript: after a hidden
+  // same-run delivery its next segment starts empty, and that reply's live
+  // stretch already shows the work, so the segment's first event extends it
+  // in place instead of collapsing a separate row into it.
+  const replyPending = turnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface
+  const runningReplyPending = replyPending
+    && runningReplyAtTail(displayedMessages, lastVisibleMessageIndex, runningRoot)
+  const thinkingShown = replyPending && !runningReplyPending
   const footers = useMemo(() => replyFooters({
     messages: peerTimeline.messages, replyGroups, liveIndex: footerLiveIndex,
     lastVisibleIndex: lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot,
@@ -6568,6 +6576,9 @@ export default function ChatView({
     const tail = group.rows.at(-1)
     const groupFooter = footers.byGroup.get(group)
     const last = active || group.lastVisibleIndex === lastVisibleMessageIndex
+    // The running reply carries the turn's live state until its next segment
+    // has content (runningReplyPending).
+    const liveTail = runningReplyPending && !active && last
     return <AssistantReply
       key={footerPart === 'only' ? `${group.rows[0].key}:footer` : group.rows[0].key}
       footerPart={footerPart}
@@ -6604,6 +6615,7 @@ export default function ChatView({
       resumeCardRef={resumeCardRef}
       isStreaming={groupFooter?.state !== 'settled' && (continuingRun || (active && activeAssistantIsStreaming))}
       isLastMsg={last}
+      liveTail={liveTail}
       previousMsg={last ? previousVisibleMessage(peerTimeline.messages, tail.index) : null}
       // Each complete answer keeps its own footer; only one the running turn
       // is still writing, or briefly the one it is leaving, has no controls.
@@ -7304,6 +7316,7 @@ export default function ChatView({
           onAddFiles={uploadGate.addFiles}
           onRemoveFile={handleComposerRemoveFile}
           attachTriggerRef={attachTriggerRef}
+          slashTriggerRef={slashTriggerRef}
           messageHistory={messageHistory}
           queuedMessages={pendingQueue.visiblePendingMessages}
           onSaveQueued={handleUpdatePending}
@@ -7335,6 +7348,7 @@ export default function ChatView({
                 chatId={chatId}
                 chatReady={activationSettled && !provisionalNewChat}
                 onAttachClick={() => attachTriggerRef.current?.()}
+                onSlashCommandsClick={embedded ? undefined : () => slashTriggerRef.current?.()}
                 /* Derive live — `chatInfo.has_assistant_turns` is set
                    once on mount via the API and never refreshed when
                    the running turn finishes. Without this OR, sending

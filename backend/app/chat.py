@@ -43,6 +43,7 @@ from app import (
   skills as skills_platform,
 )
 from app.broadcast import (
+  ChatBroadcast,
   clear_active_broadcast_if,
   create_broadcast,
   get_broadcast,
@@ -207,6 +208,10 @@ _clear_after_terminal_generation: dict[str, int] = {}
 # Terminal outcome paired with each handoff generation: explicit Stop uses
 # ``stopped``; restart draining uses ``interrupted``.
 _clear_after_terminal_status: dict[str, str] = {}
+# The broadcast of the turn an explicit Stop handed off. Every newer turn
+# creates its own, so a repeated Stop can tell the same stopped turn from one
+# that claimed the chat meanwhile.
+_clear_after_terminal_broadcast: dict[str, ChatBroadcast | None] = {}
 
 # Drain-gated restart (design §2.2). `draining` is the process-wide gate: while
 # set, new POST /messages sends append to the durable queue instead of starting
@@ -3596,16 +3601,33 @@ async def _stop_chat_for_locked(
 ) -> ChatStopOutcome:
   """Stop one chat while its per-chat lifecycle transition is exclusive."""
   stopped_gen = current_run_generation(chat_id)
+  # An earlier Stop already fenced this turn and handed it its final save; the
+  # turn's terminal transition matches that record against its own generation
+  # and the immediate successor. Bumping or rewriting it again would leave a
+  # generation no turn runs as, and the stopped turn would skip its save. A
+  # newer turn that claimed the chat meanwhile is not covered: it holds the
+  # starting reservation or has replaced the broadcast, and gets an ordinary
+  # Stop.
+  stopped_bc = _clear_after_terminal_broadcast.get(chat_id)
+  repeated_stop = (
+    _clear_after_terminal_generation.get(chat_id) == stopped_gen - 1
+    and _clear_after_terminal_status.get(chat_id) == "stopped"
+    and chat_id not in registry.starting_chat_ids()
+    and stopped_bc is not None
+    and get_broadcast(chat_id) is stopped_bc
+  )
   # Stop owns the lifecycle fence for linked activation waits too. Unlike a
   # generic wait, a met-but-not-yet-delivered activation still owns the A→B
   # barrier and must be cancelled before any later sweep can wake it.
   # Fence the terminal drain before yielding to writer persistence: otherwise
   # cancellation could release A's hold just as the old turn promotes B.
-  bump_run_generation(chat_id)
+  if not repeated_stop:
+    bump_run_generation(chat_id)
   handles = registry.get_handles(chat_id)
-  if handles:
+  if handles and not repeated_stop:
     _clear_after_terminal_generation[chat_id] = stopped_gen
     _clear_after_terminal_status[chat_id] = "stopped"
+    _clear_after_terminal_broadcast[chat_id] = get_broadcast(chat_id)
   from app.chat_writer import PrepareChatStop
   prepared = await _await_ack(get_writer().submit(PrepareChatStop(
     chat_id=chat_id, actor=actor, actor_id=actor_id,
@@ -5629,6 +5651,7 @@ async def run_chat(
     if clear_stopped_run:
       _clear_after_terminal_generation.pop(chat_id, None)
       _clear_after_terminal_status.pop(chat_id, None)
+      _clear_after_terminal_broadcast.pop(chat_id, None)
     # Only clear _starting if we still own this generation. A newer
     # stop_chat_for may have bumped the generation and taken ownership of
     # _starting. (The EMPTY_TERMINAL_CLEARED path already released _starting
@@ -6841,16 +6864,26 @@ async def _run_chat_impl_with_db(
   if room_role is not None:
     from app.agent_roles import Room
     from app.generated_files import chat_folder, output_dir
-    from app.project_agent_access import ProjectRoom
-    app_room = (ProjectRoom if room_project is not None else Room).for_run(
-      room_role, chat_dir=chat_folder(settings.data_dir, chat_id),
-      scratch=scratch,
+    room_kwargs = dict(
+      chat_dir=chat_folder(settings.data_dir, chat_id), scratch=scratch,
       outbox=output_dir(settings.data_dir, chat_id, create=True),
-      # A project's room works on the project's folder.
-      storage_dir=Path(app_context_env["PROJECT_ROOT"]) if room_project is not None
-      else Path(app_context_env.get("APP_STORAGE_DIR")
-                or Path(settings.data_dir) / "apps" / str(room_app.id)),
     )
+    if room_project is not None:
+      # A project's room works on the project's folder, with the download
+      # door when its role installs packages (starting the download exit, so
+      # off the event loop), and a member's own chat with guest limits.
+      from app.project_agent_access import ProjectRoom
+      app_room = await asyncio.to_thread(
+        ProjectRoom.for_project, room_role, guest=room_member is not None,
+        storage_dir=Path(app_context_env["PROJECT_ROOT"]), **room_kwargs,
+      )
+    else:
+      app_room = Room.for_run(
+        room_role,
+        storage_dir=Path(app_context_env.get("APP_STORAGE_DIR")
+                         or Path(settings.data_dir) / "apps" / str(room_app.id)),
+        **room_kwargs,
+      )
   # Partner display geometry (sent by the React shell on each turn). CSS
   # width/height preserve framing; pixel ratio preserves physical text/detail
   # density. Always set: shell-less turns receive documented defaults.
