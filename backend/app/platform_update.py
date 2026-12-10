@@ -7518,10 +7518,11 @@ def _beyond_git_merge_check(merged: str | None) -> str:
     return ""
   return (
     "Then list what your answer changes beyond "
-    f"Git's merge: `git diff --cached --name-status {merged} --`. Expect only "
-    "the marked files. Any other file listed, above all a deleted one, is "
-    "something Git had merged cleanly from one side: keep your change only "
-    "if both sides' intent still holds, otherwise restore it with "
+    f"Git's merge: `git diff --cached --name-status {merged} --`. A path outside "
+    "the marked files may be a dropped test or a rename Git followed. "
+    "Use the same per-file staged diffs above to compare it with both inputs. "
+    "Keep your answer if it preserves both sides' intent. If it does not, "
+    "restore the recorded version only if it has no conflict markers, with "
     f"`git restore --source {merged} --staged --worktree -- <file>`. "
   )
 

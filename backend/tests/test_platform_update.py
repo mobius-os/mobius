@@ -3207,6 +3207,9 @@ def test_resolver_reviews_both_exact_inputs_including_saved_working_edits(
   assert f"git diff --cached {source} -- <file>" in content
   assert f"git diff --cached {parked['right']} -- <file>" in content
   assert f"git diff --cached --name-status {parked['merged']} --" in content
+  assert "a rename Git followed" in content
+  assert "compare it with both inputs" in content
+  assert "only if it has no conflict markers" in content
   assert "PR status is not evidence" in content
   assert "tests from both input snapshots" in content
   assert "ask the owner about genuinely incompatible behavior" in content
