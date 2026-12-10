@@ -11,7 +11,16 @@ const { followProject, projectFeedUrl } = await import('../projectLive.js')
 
 function fakeClient() {
   const invalidated = []
-  return { invalidated, invalidateQueries: ({ queryKey }) => { invalidated.push(queryKey.join('/')); return Promise.resolve() } }
+  return {
+    invalidated,
+    cancelQueries: () => Promise.resolve(),
+    invalidateQueries: ({ queryKey }) => { invalidated.push(queryKey.join('/')); return Promise.resolve() },
+  }
+}
+
+// A subscription's reads restart after cancelling any in flight.
+function settle() {
+  return new Promise(resolve => setImmediate(resolve))
 }
 
 function fakeSockets() {
@@ -43,6 +52,7 @@ test('changes and touches after the first answer refresh what they name, and a d
   assert.deepEqual(socket.sent, [{ type: 'hello', token: 'my-login', after: null }])
 
   socket.frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
+  await settle()
   client.invalidated.length = 0
 
   socket.frame({ type: 'changes', cursor: 5, changes: [{ id: 5, kind: 'file_saved', path: 'a.tex' }], truncated: false })
@@ -74,6 +84,7 @@ test('a reconnect reads chats, members and Results again, since only files resum
   })
   await sockets[0].onopen()
   sockets[0].frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
+  await settle()
   client.invalidated.length = 0
 
   // A chat was unshared and a Result deleted while the socket was down; no file changed.
@@ -81,6 +92,7 @@ test('a reconnect reads chats, members and Results again, since only files resum
   timers[0]()
   await sockets[1].onopen()
   sockets[1].frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
+  await settle()
   assert.ok(client.invalidated.includes('projects/member-chats/p1'))
   assert.ok(client.invalidated.includes('projects/guest-chats/p1'))
   assert.ok(client.invalidated.includes('projects/collaboration/p1'))
@@ -89,6 +101,7 @@ test('a reconnect reads chats, members and Results again, since only files resum
 
   client.invalidated.length = 0
   sockets[1].frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
+  await settle()
   assert.deepEqual(client.invalidated, [], 'only the answer to a reconnect reads them again')
   feed.stop()
 })
@@ -103,11 +116,42 @@ test('the first subscription reads again what changed between the screen loading
   })
   await sockets[0].onopen()
   sockets[0].frame({ type: 'changes', cursor: 7, changes: [], truncated: false })
+  await settle()
   for (const key of ['projects/artifacts/p1', 'projects/member-chats/p1', 'projects/collaboration/p1', 'projects/files/p1']) {
     assert.ok(client.invalidated.includes(key), key)
   }
   client.invalidated.length = 0
   sockets[0].frame({ type: 'changes', cursor: 7, changes: [], truncated: false })
+  await settle()
   assert.deepEqual(client.invalidated, [], 'later answers read only what they name')
   feed.stop()
+})
+
+test('a Results read still in flight when the stream registers is started over, not reused', async () => {
+  // The screen's first read began before a Result was deleted, and the
+  // deletion came before the host registered this follower.
+  const { QueryClient, QueryObserver } = await import('@tanstack/query-core')
+  const client = new QueryClient()
+  const answers = [
+    new Promise(resolve => setTimeout(() => resolve(['kept', 'deleted']), 50)),
+    Promise.resolve(['kept']),
+  ]
+  let reads = 0
+  const observer = new QueryObserver(client, {
+    queryKey: ['projects', 'artifacts', 'p1'],
+    queryFn: () => answers[reads++],
+  })
+  const unsubscribe = observer.subscribe(() => {})
+  const { sockets, FakeSocket } = fakeSockets()
+  const feed = followProject('p1', client, {
+    WebSocketImpl: FakeSocket, token: () => 'my-login', setTimer: () => {}, clearTimer: () => {},
+  })
+  await sockets[0].onopen()
+  sockets[0].frame({ type: 'changes', cursor: 3, changes: [], truncated: false })
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(reads, 2, 'a second read starts after registration')
+  assert.deepEqual(client.getQueryData(['projects', 'artifacts', 'p1']), ['kept'])
+  feed.stop()
+  unsubscribe()
+  client.clear()
 })

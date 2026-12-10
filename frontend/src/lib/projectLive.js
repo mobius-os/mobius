@@ -14,9 +14,6 @@ const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 30_000
 // Close codes that mean this access ended: following stops.
 const ACCESS_ENDED = new Set([4403])
-// What a stream cannot replay: only files have a durable cursor, so each
-// connection reads these again in case a touch was sent before it registered.
-const UNVERSIONED_TOPICS = ['chats', 'members', 'results']
 
 // Read again what `topics` name ('chats', 'members', 'results').
 export function refreshProjectTopics(queryClient, projectId, topics) {
@@ -31,6 +28,24 @@ export function refreshProjectTopics(queryClient, projectId, topics) {
     } else if (topic === 'results') {
       void projectQueries.artifacts.invalidate(queryClient, id)
     }
+  }
+}
+
+// Read again, from now, what a stream that just registered cannot replay:
+// a read already in flight may have started before a change it would miss,
+// so it is cancelled and started over rather than reused.
+function rereadSince(queryClient, projectId, { files = false } = {}) {
+  const id = String(projectId)
+  const filters = [
+    { queryKey: guestChatsKey(id) },
+    { queryKey: memberChatsKey(id) },
+    { queryKey: projectQueries.keys.chats(id), exact: true },
+    { queryKey: ['projects', 'collaboration', id] },
+    { queryKey: projectQueries.keys.artifacts(id) },
+    ...(files ? [{ queryKey: ['projects', 'files', id] }] : []),
+  ]
+  for (const filter of filters) {
+    void queryClient.cancelQueries(filter).then(() => queryClient.invalidateQueries(filter))
   }
 }
 
@@ -100,11 +115,10 @@ export function followProject(projectId, queryClient, {
       // Touches are not replayed: one sent before this connection was
       // registered (since the screen first loaded, or while it was away)
       // would be lost, so each connection's first answer reads them again.
-      if (subscribed) refreshProjectTopics(queryClient, projectId, UNVERSIONED_TOPICS)
-      // The first answer sets where this screen starts reading from; files
-      // changed between the screen's first load and it are read again.
-      if (first) void projectQueries.files.invalidate(queryClient, String(projectId))
-      else applyProjectChanges(queryClient, projectId, frame.changes, { truncated: !!frame.truncated })
+      // The first answer sets where this screen starts reading from: files
+      // changed between the screen's first load and it are read again too.
+      if (subscribed) rereadSince(queryClient, projectId, { files: first })
+      if (!first) applyProjectChanges(queryClient, projectId, frame.changes, { truncated: !!frame.truncated })
     } else if (frame.type === 'touched') {
       refreshProjectTopics(queryClient, projectId, frame.topics)
     } else if (frame.type === 'ended') {

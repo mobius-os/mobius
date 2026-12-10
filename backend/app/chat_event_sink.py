@@ -1394,8 +1394,6 @@ class ChatEventSink:
         if exit_code is not None:
           event["output_exit_code"] = exit_code
       self._stamp_app_activity(event, result_content=full_tool_output)
-    if event_type == "tool_start":
-      project_watch.tool_started(self.chat_id)
     if event_type in ("tool_start", "tool_input"):
       self._stamp_app_activity(event)
     if event_type == "task_done":

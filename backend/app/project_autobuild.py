@@ -28,8 +28,9 @@ holds the project's builds (``hold``) from just before its first such
 publish until it settles (``settle``): its own build-requesting change (its
 ``agent_run_completed``, through ``project_feed``) or its workspace session's
 end. A build that comes due while a turn holds waits and starts again when
-the last hold goes; a hold lapses after ``MAX_HOLD_S`` so a turn that never
-settles cannot stop builds for good. A build already running when a turn
+the last hold goes. Every ``MAX_HOLD_S`` a hold is checked: one whose run is
+still live keeps holding, however long its turn, and one whose run ended
+without settling is released, so a lost hold cannot stop builds for good. A build already running when a turn
 begins is not stopped; the turn's settling looks at the results again.
 (An agent editing the project folder
 directly, ``project_watch``, works on a project nobody else writes to.)
@@ -113,9 +114,14 @@ def _held(project_id: str) -> bool:
     return False
   now = asyncio.get_running_loop().time()
   for turn, since in list(holds.items()):
-    if now - since >= MAX_HOLD_S:
-      log.warning("agent turn %s held the builds of project %s too long; building anyway", turn, project_id)
-      del holds[turn]
+    if now - since < MAX_HOLD_S:
+      continue
+    if _turn_running(turn):
+      # Still at work: its sources are not settled, however long it takes.
+      holds[turn] = now
+      continue
+    log.warning("agent turn %s ended without settling project %s; releasing its hold", turn, project_id)
+    del holds[turn]
   if not holds:
     _holds.pop(project_id, None)
     _deferred.discard(project_id)
@@ -124,6 +130,15 @@ def _held(project_id: str) -> bool:
   if project_id not in _pending:
     _schedule(project_id, max(MAX_HOLD_S - (now - min(holds.values())), 0.0))
   return True
+
+
+def _turn_running(turn: str) -> bool:
+  """Whether the agent run behind ``turn`` ("agent:<chat id>") is still live.
+  A hold outlives ``MAX_HOLD_S`` only for a live run; a lost one (its run gone
+  without settling) is released."""
+  from app.runner_registry import registry
+  chat_id = turn.removeprefix("agent:")
+  return chat_id != turn and registry.is_alive(chat_id)
 
 
 def _start(project_id: str) -> None:

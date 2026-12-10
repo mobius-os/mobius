@@ -171,15 +171,22 @@ def test_an_agent_turn_settles_with_its_run_completed_row(client, auth, db, monk
   assert rounds == [project_id]
 
 
-def test_a_turn_that_never_settles_holds_builds_only_until_the_hold_lapses(monkeypatch):
+def test_a_lost_turns_hold_is_released_but_a_still_running_turn_keeps_holding(monkeypatch):
+  """Past the hold limit, only a turn whose run is gone stops holding: a long
+  turn still at work never exposes its unfinished sources to a build."""
   rounds = _scheduled(monkeypatch, MAX_HOLD_S=0.3)
+  alive = {"long"}
+  monkeypatch.setattr(project_autobuild, "_turn_running",
+                      lambda turn: turn.removeprefix("agent:") in alive)
 
   async def scenario():
+    project_autobuild.hold("p1", "agent:long")
     project_autobuild.hold("p1", "agent:crashed")
     project_autobuild.source_changed("p1")
-    await asyncio.sleep(0.15)
-    assert rounds == []
-    await asyncio.sleep(0.4)
+    await asyncio.sleep(0.8)
+    assert rounds == [], "the running turn still holds past the limit"
+    alive.clear()  # its run ended without settling
+    await asyncio.sleep(0.5)
 
   try:
     asyncio.run(scenario())

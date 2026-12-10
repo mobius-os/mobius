@@ -12,14 +12,17 @@ def test_a_direct_edit_between_two_looks_is_recorded_once(client, auth, db):
   chat_id = client.post("/api/chats", headers=auth, json={}).json()["id"]
   root = _project_root(db.get(models.Project, project_id))
 
-  assert project_watch.look(project_id, chat_id) is False  # the first look only notes the files
-  (root / "notes.md").write_text("an agent wrote this\n")
+  # Every look follows a tool step: with nothing to compare, the first one
+  # cannot know the files are unedited, so it announces them.
   assert project_watch.look(project_id, chat_id) is True
   assert project_watch.look(project_id, chat_id) is False  # nothing new since
+  (root / "notes.md").write_text("an agent wrote this\n")
+  assert project_watch.look(project_id, chat_id) is True
+  assert project_watch.look(project_id, chat_id) is False
 
   db.expire_all()
   rows = db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").all()
-  assert len(rows) == 1 and rows[0].path is None and rows[0].actor_key == f"agent:{chat_id}"
+  assert len(rows) == 2 and rows[0].path is None and rows[0].actor_key == f"agent:{chat_id}"
   project_watch.reset_for_tests()
 
 
@@ -35,6 +38,7 @@ def test_mid_turn_edits_refresh_screens_but_rebuild_only_at_the_turn_end(client,
   chat_id = client.post("/api/chats", headers=auth, json={}).json()["id"]
   root = _project_root(db.get(models.Project, project_id))
   project_watch.look(project_id, chat_id)
+  woken.clear()
   (root / "notes.md").write_text("half done\n")
   assert project_watch.look(project_id, chat_id) is True
   assert woken == [project_id] and rebuilt == []
@@ -46,10 +50,9 @@ def test_mid_turn_edits_refresh_screens_but_rebuild_only_at_the_turn_end(client,
   project_watch.reset_for_tests()
 
 
-def test_a_first_edit_finishing_before_the_start_look_ran_is_still_announced(client, auth, db, monkeypatch):
-  """Tool start and completion arrive back to back: the start's look never
-  sampled the files, so the completion's look cannot take the edited files
-  as its baseline and stay silent."""
+def test_a_turns_first_edit_is_announced_however_its_timing_falls(client, auth, db, monkeypatch):
+  """No look is taken while a tool runs, so none can take the tool's own edit
+  as its baseline: the first look after the step announces it."""
   import asyncio
   project_watch.reset_for_tests()
   monkeypatch.setattr(project_watch, "QUIET_S", 0.05)
@@ -61,8 +64,8 @@ def test_a_first_edit_finishing_before_the_start_look_ran_is_still_announced(cli
   root = _project_root(db.get(models.Project, project_id))
 
   async def turn():
-    project_watch.tool_started(chat_id)
-    (root / "notes.md").write_text("written before any look\n")
+    (root / "notes.md").write_text("the tool's first edit\n")
+    await asyncio.sleep(0.1)  # however long the tool runs after writing
     project_watch.tool_finished(chat_id)
     await asyncio.sleep(0.5)
 
