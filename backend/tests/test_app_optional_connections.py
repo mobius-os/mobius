@@ -228,3 +228,79 @@ def test_a_store_app_waiting_for_first_open_consent_cannot_ask_yet(client, owner
   response = client.post(f"/api/apps/{app.id}/connections", json=GMAIL,
                          headers={"Authorization": f"Bearer {owner_token}"})
   assert response.status_code == 409 and response.json()["detail"]["code"] == "consent_required"
+
+
+# --- a chat that names only some of the app's connections -----------------------
+
+
+def _urls(*names):
+  from app.connection_managers import services_named
+  return frozenset(service.url for service in services_named(names))
+
+
+def test_a_chat_naming_some_connections_never_gets_the_others(db):
+  app = _app(db, "opt-some", _contract(optional_connections=["google/gmail", "google/calendar"]))
+  chat = create_chat(id="opt-some-chat", title="chat", messages=[], created_by_app_id=app.id,
+                     agent_access={"connections": ["google/calendar"]})
+  db.add(chat)
+  db.commit()
+  # It keeps the app's own (unconfined) access ...
+  assert agent_roles.confined_role_for_chat(app, chat) is None
+  # ... and gets a named connection only while the owner allows it.
+  assert agent_roles.owner_connection_urls(db, chat, None) == frozenset()
+  app_consent.set_connection(app, "google/gmail", True)
+  assert agent_roles.owner_connection_urls(db, chat, None) == frozenset()
+  app_consent.set_connection(app, "google/calendar", True)
+  assert agent_roles.owner_connection_urls(db, chat, None) == _urls("google/calendar")
+  assert agent_roles.effective_grant(app, chat).startswith("admin+google/calendar@")
+
+
+@pytest.mark.parametrize("stored", [
+  {"connections": "google/gmail"},
+  {"connections": ["google/gmail"], "allow_tools": ["web"]},
+  {"connections": ["google/gmail"], "scope": "tools"},
+])
+def test_an_unreadable_connection_list_gets_no_connections(db, stored):
+  app = _app(db, f"opt-bad-{len(str(stored))}", _contract(optional_connections=["google/gmail"]))
+  app_consent.set_connection(app, "google/gmail", True)
+  chat = type("Chat", (), {"agent_access": stored})()
+  assert agent_roles.connections_for_chat(app, chat) == ()
+
+
+def test_an_app_starts_a_chat_with_only_connections_it_declares(client, owner_token, db, monkeypatch):
+  from app.app_capabilities import contract_from_manifest as contract_of
+  from tests.test_app_chat_scope_identity import _accept_first_turns, _make_app, _start
+
+  app_id, token = _make_app(client, owner_token, "opt-start")
+  app = db.get(models.App, app_id)
+  app.capability_contract = {
+    **(app.capability_contract or {}),
+    **contract_of(_manifest(optional_connections=["google/gmail", "google/calendar"])),
+  }
+  db.commit()
+  _accept_first_turns(monkeypatch)
+  only = {"connections": ["google/calendar"]}
+  started = _start(client, token, "slack:T1:C1:9.0", agent_access=only)
+  assert started.status_code == 200, started.text
+  assert started.json()["agent_access"] == only
+  # A chat keeps the connections it started with: different ones need a new scope.
+  assert _start(client, token, "slack:T1:C1:9.0").status_code == 409
+  assert _start(client, token, "slack:T1:C1:9.0", agent_access=only).json()["outcome"] == "reused"
+  undeclared = _start(client, token, "slack:T1:C1:9.1", agent_access={"connections": ["google/drive"]})
+  assert undeclared.status_code == 422
+  mixed = _start(client, token, "slack:T1:C1:9.2",
+                 agent_access={"connections": [], "scope": "tools", "allow_tools": []})
+  assert mixed.status_code == 422
+
+
+def test_a_confined_app_cannot_name_connections_for_a_chat(client, owner_token, db, monkeypatch):
+  from tests.test_app_chat_agent_access import _contract as confined_contract
+  from tests.test_app_chat_scope_identity import _accept_first_turns, _make_app, _start
+
+  app_id, token = _make_app(client, owner_token, "opt-confined")
+  app = db.get(models.App, app_id)
+  app.capability_contract = {**(app.capability_contract or {}), **confined_contract("read", "web")}
+  db.commit()
+  _accept_first_turns(monkeypatch)
+  refused = _start(client, token, "slack:T1:C1:9.3", agent_access={"connections": ["google/gmail"]})
+  assert refused.status_code == 422

@@ -34,8 +34,9 @@ The owner's own MCP connections (Gmail, Calendar, ...) stay out of app chats
 except the ones an Admin app names in ``connections``
 (``"connections": ["google/calendar"]``, names from ``connection_managers``):
 its own chats, and their helpers, get exactly those
-(``owner_connection_urls``). A confined scope cannot name any: its room and
-gateway have no path to them.
+(``owner_connection_urls``), or fewer when the app started a chat naming only
+some (``normalize_chat_access``). A confined scope cannot name any: its room
+and gateway have no path to them.
 """
 
 from __future__ import annotations
@@ -401,12 +402,33 @@ def confined_role_for_app(app: Any) -> AgentRole | None:
 # chat's access and the app's current role reach. It never widens: a chat that
 # needs more reach is a new chat, so a narrower agent never inherits a wider
 # one's transcript.
+#
+# An Admin app may instead keep its own access for a chat but name only some of
+# its owner connections (``{"connections": ["google/calendar"]}``): a bridge
+# whose owner lets only some people use Gmail. The chat then gets those of the
+# app's connections, while the owner allows them, and never any other.
 
 
 def normalize_chat_access(value: Any) -> dict[str, Any]:
   """Validate one chat's requested ``agent_access`` and return its stored form."""
+  if isinstance(value, dict) and "scope" not in value and "connections" in value:
+    if set(value) != {"connections"}:
+      raise ValueError(
+        "agent_access with connections keeps the app's own access: "
+        "name only connections, or a confined scope and allow_tools."
+      )
+    connections = value["connections"]
+    if (
+      not isinstance(connections, list)
+      or not all(isinstance(n, str) and _CONNECTION_NAME_RE.match(n) for n in connections)
+      or len(set(connections)) != len(connections)
+    ):
+      raise ValueError("agent_access.connections must list connection names once each.")
+    return {"connections": sorted(connections)}
   if not isinstance(value, dict) or set(value) - {"scope", "allow_tools"}:
-    raise ValueError("agent_access must be an object with scope and allow_tools.")
+    raise ValueError(
+      "agent_access must be an object with scope and allow_tools, or with connections."
+    )
   scope = value.get("scope")
   if not isinstance(scope, str) or scope not in ROLES or not ROLES[scope].confined:
     raise ValueError(
@@ -430,6 +452,8 @@ def chat_access_role(app: Any, access: Any) -> AgentRole | None:
     norm = normalize_chat_access(access)
   except ValueError:
     return _NARROWEST
+  if "scope" not in norm:  # the app's own access, fewer connections
+    return app_role
   declared = role_from_contract(getattr(app, "capability_contract", None))
   chat_role = AgentRole(
     norm["scope"], tuple(norm["allow_tools"]), declared.reason if declared else ""
@@ -451,17 +475,29 @@ def connections_for_chat(app: Any, chat: Any) -> tuple[str, ...]:
 
   Only an unconfined (Admin) app's own chats, while the app is installed and
   its current declaration is accepted, and never a chat the app started with
-  narrower access (a colleague's thread): that chat runs confined."""
+  narrower access (a colleague's thread): that chat runs confined. A chat the
+  app started naming only some connections gets no others."""
   from app import app_consent
 
   if app is None or getattr(app, "deleted_at", None) is not None:
     return ()
-  if getattr(chat, "agent_access", None) is not None or app_consent.dormant(app):
+  if app_consent.dormant(app):
     return ()
+  only = None
+  access = getattr(chat, "agent_access", None)
+  if access is not None:
+    try:
+      norm = normalize_chat_access(access)
+    except ValueError:
+      return ()
+    if "scope" in norm:
+      return ()
+    only = set(norm["connections"])
   role = role_from_contract(getattr(app, "capability_contract", None))
   if role is None or role.confined:
     return ()
-  return tuple(sorted({*role.connections, *app_consent.granted_connections(app)}))
+  names = {*role.connections, *app_consent.granted_connections(app)}
+  return tuple(sorted(names if only is None else names & only))
 
 
 def owner_connection_urls(db: Any, chat: Any, run_policy: Any) -> frozenset[str] | None:
