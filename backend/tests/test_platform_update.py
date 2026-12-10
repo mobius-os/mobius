@@ -3265,8 +3265,12 @@ def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
   assert len(commands) == 5
   local_side, incoming_side, answer_vs_local, answer_vs_incoming, beyond_merge = commands
   merged = result.overlay["merged"]
-  # Kept reachable while it waits, like the parked incoming side.
+  # Kept reachable while it waits, like the parked incoming side: no commit
+  # holds this tree, so without the ref Git's own collection would delete it
+  # and every check below would fail with "bad object".
   assert _git(platform, "rev-parse", pu._CONFLICT_MERGED_REF).stdout.strip() == merged
+  _git(platform, "reflog", "expire", "--expire=now", "--all")
+  _git(platform, "gc", "--prune=now")
 
   # The next release is now published; it must not replace either review input.
   newer = _advance_origin(origin, edits={
