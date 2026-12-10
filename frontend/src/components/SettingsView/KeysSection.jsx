@@ -1481,7 +1481,9 @@ export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initia
           <Mail {...BUTTON_ICON} />
           <span>
             {sent
-              ? `We sent an 8-digit code to ${hint}. It works for ${Math.round((sent.expires_in || 900) / 60)} minutes.`
+              ? sent.delayed
+                ? `Your code is on its way to ${hint}, but the email is taking longer than usual. It works for ${Math.round((sent.expires_in || 900) / 60)} minutes from when you asked; if it doesn't arrive, ask for a new one.`
+                : `We sent an 8-digit code to ${hint}. It works for ${Math.round((sent.expires_in || 900) / 60)} minutes.`
               : `We'll email a code to ${hint}. With it you set a new vault password; your locked keys stay locked and open with the new one.`}
           </span>
         </p>

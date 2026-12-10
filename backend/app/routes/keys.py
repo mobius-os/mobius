@@ -272,6 +272,10 @@ _RECOVERY_REASONS = {
   "not_linked": (409, "Sign in to your Möbius account (Settings › Account) to reset by email."),
   "relink_needed": (409, "Connect your Möbius account again to allow email reset."),
   "unavailable": (503, "The Möbius account service can't be reached right now. Try again shortly."),
+  # The account service withholds email reset from a Möbius linked from an
+  # address other installations can share (localhost, a private network).
+  "local_address": (409, "Email reset needs this Möbius to have its own web address. An address like "
+                         "localhost or a private network address can belong to other installations too."),
 }
 _RECOVERY_CHANGED = "Email reset changed while it was being turned on. Try again."
 _SHARE = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -316,6 +320,8 @@ async def _account_recovery(principal: Principal, db: Session) -> tuple[dict | N
     response = await account.vault_recovery_remote(db, principal.owner.id, "GET")
   except account.VaultRecoveryUnavailable as exc:
     return None, exc.reason
+  if response.status_code == 409 and _account_json(response).get("code") == "origin_not_unique":
+    return None, "local_address"
   if response.status_code != 200:
     # An account service without email reset yet answers 404.
     return None, "unavailable"
@@ -467,12 +473,17 @@ async def send_lock_recovery_code(principal: Principal = Depends(get_principal),
     raise HTTPException(response.status_code, _account_detail(
       response, "Email reset is not turned on for this Möbius." if response.status_code == 404
       else "Too many codes asked for. Try again later."))
-  if response.status_code != 200:
+  if response.status_code == 409 and _account_json(response).get("code") == "origin_not_unique":
+    raise _recovery_refusal("local_address")
+  # 202: the account queued the email but its provider hasn't taken it yet;
+  # it keeps trying while the code is valid.
+  if response.status_code not in (200, 202):
     raise _recovery_refusal("unavailable")
   payload = _account_json(response)
   expires_in = payload.get("expires_in")
   return {"email_hint": _email_hint(payload),
-          "expires_in": expires_in if isinstance(expires_in, int) and expires_in > 0 else None}
+          "expires_in": expires_in if isinstance(expires_in, int) and expires_in > 0 else None,
+          "delayed": response.status_code == 202}
 
 
 @router.post("/lock/recovery/reset", dependencies=[*owner_only, Depends(reject_cross_site)])

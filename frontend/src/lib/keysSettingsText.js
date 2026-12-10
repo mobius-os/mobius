@@ -371,6 +371,9 @@ export function recoveryHint(recovery) {
   if (recovery.reason === 'relink_needed') {
     return 'To reset a forgotten password by email, connect your Möbius account again in Settings › Account, then turn email reset on from the Keys page with your vault password.'
   }
+  if (recovery.reason === 'local_address') {
+    return 'Email reset needs this Möbius to have its own web address. An address like localhost or a private network address can belong to other installations too, so it isn’t offered here.'
+  }
   if (recovery.reason === 'not_linked') {
     return 'To reset a forgotten password by email, sign in to your Möbius account in Settings › Account, then turn email reset on from the Keys page with your vault password.'
   }

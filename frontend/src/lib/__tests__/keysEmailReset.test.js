@@ -112,6 +112,7 @@ test('the row and hint say why email reset is unavailable', () => {
   assert.equal(recoveryHint(null), '')
   assert.equal(recoveryHint(ON), '')
   assert.match(recoveryHint({ available: false, reason: 'unavailable' }), /can’t be reached/)
+  assert.match(recoveryHint({ available: false, reason: 'local_address' }), /its own web address/)
   assert.equal(recoveryRow(ON).title, 'Email reset is on')
   assert.equal(recoveryRow(OFF).title, 'Email reset is off')
 })

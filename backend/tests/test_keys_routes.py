@@ -2465,6 +2465,7 @@ class _Account:
     self.calls = []
     self.fail = {}  # (method, suffix) -> status to answer instead
     self.delay = {}  # (method, suffix) -> seconds the next such call takes
+    self.mail_delayed = False  # the provider hasn't taken the code email yet
 
   def __call__(self, method, url, json=None):
     import httpx
@@ -2475,7 +2476,8 @@ class _Account:
     if failure == "down":
       raise httpx.ConnectError("down")
     if failure is not None:
-      return failure, {"detail": "nope", **({"code": "scope_missing"} if failure == 403 else {})}
+      code = {403: "scope_missing", 409: "origin_not_unique"}.get(failure)
+      return failure, {"detail": "nope", **({"code": code} if code else {})}
     hint = "o•••@example.com"
     if (method, suffix) == ("GET", ""):
       return 200, {"enabled": self.share is not None, "email_hint": hint}
@@ -2490,6 +2492,8 @@ class _Account:
       if self.share is None:
         return 404, {"detail": "Email reset is not turned on for this Möbius."}
       self.code, self.attempts = "48291307", 0
+      if self.mail_delayed:
+        return 202, {"sent": False, "queued": True, "email_hint": hint, "expires_in": 900, "detail": "later"}
       return 200, {"sent": True, "email_hint": hint, "expires_in": 900}
     if (method, suffix) == ("POST", "/redeem"):
       if self.code is None:
@@ -2647,7 +2651,7 @@ def test_a_forgotten_password_is_reset_with_the_emailed_code(client, auth, db, v
   _recovery_ready(client, auth, db, vault, monkeypatch, account)
   first_share = account.share
   sent = client.post("/api/keys/lock/recovery/code", headers=auth)
-  assert sent.json() == {"email_hint": "o•••@example.com", "expires_in": 900}
+  assert sent.json() == {"email_hint": "o•••@example.com", "expires_in": 900, "delayed": False}
   for typed in ("1234567", "482913", "482913070", "4829 13O7"):
     bad = client.post("/api/keys/lock/recovery/reset", json={"code": typed, "password": RESET_PASSWORD}, headers=auth)
     assert bad.status_code == 400 and "8-digit" in bad.text
@@ -2910,3 +2914,26 @@ def test_an_app_unlinks_as_before_when_there_is_no_email_reset_to_lose(
   _link(db, scopes=("identity:read", "identity:write", "deployments:read"))
   vault.hand_over_recovery(vault.enable_recovery(LOCK_PASSWORD, actor="owner")["generation"], actor="owner")
   assert client.delete("/api/identity/link", headers=_identity_app_auth(db, "identity-2")).status_code == 204
+
+
+def test_a_delayed_code_email_is_reported_as_delayed_not_failed(client, auth, db, vault, monkeypatch, account):
+  _recovery_ready(client, auth, db, vault, monkeypatch, account)
+  account.mail_delayed = True
+  sent = client.post("/api/keys/lock/recovery/code", headers=auth)
+  assert sent.status_code == 200, sent.text
+  assert sent.json() == {"email_hint": "o•••@example.com", "expires_in": 900, "delayed": True}
+  # The queued code is live: it still resets the password once it arrives.
+  done = client.post("/api/keys/lock/recovery/reset", json={"code": "48291307", "password": RESET_PASSWORD},
+                     headers=auth)
+  assert done.status_code == 200 and done.json()["ok"] is True
+
+
+def test_email_reset_is_withheld_for_a_link_from_a_shared_local_address(client, auth, db, vault, monkeypatch, account):
+  _locked_shared(vault, monkeypatch)
+  _link(db)
+  account.fail[("GET", "")] = 409
+  status = client.get("/api/keys/lock/recovery", headers=auth).json()
+  assert status["available"] is False and status["reason"] == "local_address"
+  refused = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "local_address"
+  assert ("PUT", "/share") not in account.calls
