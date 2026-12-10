@@ -5194,6 +5194,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           keepTranscriptPainted={false}
           focusedPresentation={false}
           paneContentHeight={null}
+          // A Standard/Builder reading handoff targets the shell's own chat
+          // surface; a project's chat tab is never that surface.
+          readingHandoff={null}
+          onReadingHandoffDone={finishChatModeHandoff}
           externalRunSignal={chatRunSignalFor(chatId)}
           composerRequest={interactive ? composerRequest : null}
           onComposerRequestHandled={interactive ? handleComposerRequestHandled : null}
