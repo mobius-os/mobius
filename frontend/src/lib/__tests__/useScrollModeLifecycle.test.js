@@ -1601,6 +1601,40 @@ test('chat replacement settles touched position before the old chat persists', (
   }
 })
 
+for (const boundary of ['hide', 'chat change', 'unmount']) test(`an untouched finger releases its pending input on ${boundary}`, t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const chatId = `no-scroll-touch-${boundary}`
+    const { hook, listeners, scroll, args } = mountTailController(chatId)
+    const target = { parentElement: scroll, closest: () => null }
+    listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+    listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    assert.equal(hook.result.current.gestureWindowUntilRef.current, Number.POSITIVE_INFINITY)
+    const originalMode = scroll.dataset.scrollMode
+    const gestureWindow = hook.result.current.gestureWindowUntilRef
+
+    if (boundary === 'hide') hook.rerender({ ...args, ownsReadingPosition: false })
+    else if (boundary === 'chat change') hook.rerender({ ...args, chatId: 'other-chat' })
+    else hook.unmount()
+
+    assert.equal(gestureWindow.current, 0, 'leaving the surface ends pending input immediately')
+    assert.equal(window.__mobiusChatScrollTrace.events
+      .filter(event => event.event === 'reader:scroll-settled').length, 0,
+    'contact without movement does not fabricate a reading anchor')
+    assert.equal(scroll.dataset.scrollMode, originalMode)
+    t.mock.timers.tick(2000)
+    assert.equal(gestureWindow.current, 0, 'an old safety-cap timer cannot revive the gesture')
+    if (boundary !== 'unmount') {
+      hook.rerender(args)
+      assert.equal(hook.result.current.gestureWindowUntilRef.current, 0)
+      hook.unmount()
+    }
+  } finally {
+    restoreBrowser()
+  }
+})
+
 test('a hidden chat performs no scroll work and returns to its saved hold', () => {
   const observers = []
   const restoreBrowser = installBrowserEnvironment({ observers })

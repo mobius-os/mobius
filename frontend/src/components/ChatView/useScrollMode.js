@@ -2038,7 +2038,19 @@ export default function useScrollMode({
       // Settling here would immediately hand layout the viewport under live
       // touch; the lift handler restarts this quiet edge instead.
       if (touchContactActive()) return
-      if (!gesture.dirty) return
+      // Real exit ends even input that never moved. Without this release a
+      // missing touchend leaves the infinite gate alive through re-entry.
+      if (exiting || gesture.dirty) {
+        gestureWindowUntilRef.current = 0
+        clearTimeout(pendingGestureTimerRef.current)
+        pendingGestureTimerRef.current = 0
+        cancelAnimationFrame(pendingGestureReleaseRafRef.current)
+        pendingGestureReleaseRafRef.current = 0
+      }
+      if (!gesture.dirty) {
+        if (exiting) _resetReaderGesture(gesture)
+        return
+      }
       gesture.dirty = false
       const settledReachedNearBottom = gesture.reachedBottom
       const settledEscaped = gesture.escaped
@@ -2050,12 +2062,6 @@ export default function useScrollMode({
       // final semantic location before replaying any deferred layout observer;
       // otherwise a stale FOLLOW_BOTTOM could write once just before the
       // reader's settled ANCHOR_AT lands.
-      gestureWindowUntilRef.current = 0
-      clearTimeout(pendingGestureTimerRef.current)
-      pendingGestureTimerRef.current = 0
-      cancelAnimationFrame(pendingGestureReleaseRafRef.current)
-      pendingGestureReleaseRafRef.current = 0
-
       // Snapshot the exact physical position for an ordinary hold. Reaching
       // the physical tail instead enters FOLLOW_BOTTOM, including while
       // latest-turn reservation remains. A history request does not suppress
@@ -2077,6 +2083,7 @@ export default function useScrollMode({
       if (exiting) {
         // The outgoing surface has no layout or reveal authority. A reveal
         // queued here would outlive the controller cleanup on retained DOM.
+        _resetReaderGesture(gesture)
         recordTrace('events', 'reader:scroll-settled', { scrollEl })
         return
       }
