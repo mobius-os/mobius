@@ -827,15 +827,20 @@ is protected from that too, as long as it is locked.
   report.
 - **Forgotten password.** The password itself is never recoverable, but
   with **email reset** on, a new one can be set with a code the owner's
-  mobius.you account emails, and every locked key survives. Turning it on
+  mobius.you account emails, and every locked key survives. Email reset is
+  offered only on deployments mobius.you manages, which reach the account
+  with their own instance credential, so each share is bound to exactly one
+  Möbius; a self-hosted Möbius, linked to an account or not, reports it
+  unavailable (`managed_only`) and offers only Turn off, for a vault that
+  somehow keeps a split. Turning it on
   (Settings › Keys, with the password; offered when the first password is
   set) wraps the lock's private halves a second time, under a key HKDF
   derives from a random 32-byte recovery key R, AES-GCM with a fresh nonce.
   R is split as A XOR B and never stored: `lock.json` keeps the wrap and A
   (an optional `recovery` field; a lock without it simply has no email
   reset), and B leaves the vault once, for the server to hand to the
-  account (`PUT .../vault-recovery/share`, by the managed instance
-  credential or a link grant with the `vault:recovery` scope). Forgot your
+  account (`PUT /api/instance/v1/identity/vault-recovery/share`, through
+  the identity broker with the managed instance credential). Forgot your
   password? on the Keys gate asks the account to email an 8-digit code (8
   digits because anything with root on this server holds the account
   credential and could guess codes directly: 5 tries a code and 3 codes an
@@ -876,11 +881,8 @@ is protected from that too, as long as it is locked.
   wrap first, so it works while the account is out of reach; the account's
   share, which opens nothing then, is removed once it answers. Only the
   owner's own session turns it on or off, asks for a code, or resets: agents
-  and apps are refused, and no code, password or share is logged. Unlinking
-  the account deletes its share, so while email reset is on only the
-  owner's own session may unlink (Settings › Account warns that turning it on
-  again takes the vault password); an app's account-management grant may
-  not. Neither half opens anything alone:
+  and apps are refused, and no code, password or share is logged. Neither
+  half opens anything alone:
   A with the vault's files, B with the account's database (where it is
   encrypted at rest). Someone holding both this server (its files and its
   account credential) and the owner's email inbox could reset the

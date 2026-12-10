@@ -355,11 +355,13 @@ export function shownRequests(pending, showAll) {
   return showAll ? pending : pending.slice(0, REQUESTS_SHOWN)
 }
 
+/** Why a self-hosted Möbius has no email reset, for now. */
+export const MANAGED_ONLY = 'Email reset is available on Möbius deployments managed by mobius.you.'
+
 /**
  * Why the vault password can't be reset by email here, in a short line; ''
- * when it can (or while the answer loads, so nothing flickers). Signing in
- * to the account is not enough by itself: email reset is then turned on
- * with the vault password.
+ * when it can (or while the answer loads, so nothing flickers). On a managed
+ * Möbius it is turned on with the vault password.
  */
 export function recoveryHint(recovery) {
   if (!recovery || recovery.enabled) return ''
@@ -368,15 +370,7 @@ export function recoveryHint(recovery) {
       ? 'Email reset isn’t confirmed, so a forgotten password can’t be reset by email yet. Turn it on again from the Keys page.'
       : 'Email reset is off, so a forgotten password can’t be reset. Turn it on from the Keys page.'
   }
-  if (recovery.reason === 'relink_needed') {
-    return 'To reset a forgotten password by email, connect your Möbius account again in Settings › Account, then turn email reset on from the Keys page with your vault password.'
-  }
-  if (recovery.reason === 'local_address') {
-    return 'Email reset needs this Möbius to have its own web address. An address like localhost or a private network address can belong to other installations too, so it isn’t offered here.'
-  }
-  if (recovery.reason === 'not_linked') {
-    return 'To reset a forgotten password by email, sign in to your Möbius account in Settings › Account, then turn email reset on from the Keys page with your vault password.'
-  }
+  if (recovery.reason === 'managed_only') return MANAGED_ONLY
   return recovery.configured
     ? 'Email reset is set up, but your Möbius account can’t be reached to check it right now.'
     : 'Email reset can’t be reached right now.'
@@ -423,23 +417,6 @@ export function recoveryRow(recovery) {
     return { title: 'Email reset is set up here', sub: `${recoveryHint(recovery)} Turning it off works here regardless.` }
   }
   return { title: 'Email reset', sub: recoveryHint(recovery) }
-}
-
-const AFTER_DISCONNECT = 'Signing in again, even to the same account, doesn’t turn it back on; that takes your vault password in Settings › Keys.'
-
-/**
- * What disconnecting the Möbius account costs while email reset is set up:
- * the account deletes its half, and signing in again, even to the same
- * account, does not bring it back. '' only when a fresh answer says there
- * is nothing to lose; without one (``null``: loading, refreshing or failed)
- * the consequence is said conditionally, since unlinking doesn't wait for it.
- */
-export function disconnectRecoveryWarning(recovery) {
-  if (!recovery) {
-    return `If email reset of your vault password is on, this turns it off: your account deletes its half. ${AFTER_DISCONNECT}`
-  }
-  if (!recovery.enabled && !recovery.configured) return ''
-  return `This also turns off email reset of your vault password: your account deletes its half. ${AFTER_DISCONNECT}`
 }
 
 /** What a refused reset code says: attempts left, or ask for a new code. */

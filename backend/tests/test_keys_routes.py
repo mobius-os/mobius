@@ -2452,11 +2452,11 @@ def test_a_new_key_confirmed_with_the_password_on_a_card_starts_its_hour_unlocke
 # -- email reset of the vault password ------------------------------------------
 
 RESET_PASSWORD = "a new password after the email"
-_VAULT_RECOVERY = "https://www.mobius.you/api/account/v1/identity/vault-recovery"
+_VAULT_RECOVERY = "/managed/api/instance/v1/identity/vault-recovery"
 
 
 class _Account:
-  """mobius.you's vault-recovery API for one linked origin, in memory."""
+  """mobius.you's vault-recovery API for one managed deployment, in memory."""
 
   def __init__(self):
     self.share = None
@@ -2481,8 +2481,7 @@ class _Account:
       self.landing.append((method, suffix, json))
       raise httpx.ReadTimeout("slow")
     if failure is not None:
-      code = {403: "scope_missing", 409: "origin_not_unique"}.get(failure)
-      return failure, {"detail": "nope", **({"code": code} if code else {})}
+      return failure, {"detail": "nope"}
     hint = "o•••@example.com"
     if (method, suffix) == ("GET", ""):
       return 200, {"enabled": self.share is not None, "email_hint": hint}
@@ -2524,60 +2523,54 @@ class _Account:
         self.fail[(method, suffix)] = failure
 
 
+def _managed(monkeypatch, auth):
+  """Make this Möbius a deployment mobius.you manages; the owner signs in again
+  (a session belongs to the launcher it was issued under)."""
+  from app.auth import create_access_token
+  from app.config import get_settings
+
+  settings = get_settings()
+  monkeypatch.setattr(settings, "mobius_sso_issuer", "https://www.mobius.you")
+  monkeypatch.setattr(settings, "mobius_sso_instance_id", "mob_managed")
+  auth["Authorization"] = "Bearer " + create_access_token({"sub": "test"}, token_epoch=0)
+
+
 @pytest.fixture
-def account(monkeypatch):
-  """A linked mobius.you account whose grant allows email reset."""
+def account(monkeypatch, auth):
+  """A managed Möbius and its owner's mobius.you account, reached through the
+  identity broker with the instance credential."""
   service = _Account()
-
-  class Response:
-    def __init__(self, status_code, payload):
-      self.status_code = status_code
-      self._payload = payload
-
-    def json(self):
-      if self._payload is None:
-        raise ValueError("no body")
-      return self._payload
+  _managed(monkeypatch, auth)
 
   class Client:
-    def __init__(self, *args, **kwargs):
-      pass
-
     async def __aenter__(self):
       return self
 
     async def __aexit__(self, *args):
       return None
 
-    async def request(self, method, url, *, headers, json=None):
-      assert headers["Authorization"].startswith("Bearer linked-token-")
-      if service.delay.get((method, url.removeprefix(_VAULT_RECOVERY))):
-        await asyncio.sleep(service.delay.pop((method, url.removeprefix(_VAULT_RECOVERY))))
-      return Response(*service(method, url, json))
+    async def request(self, method, path, json=None, **kwargs):
+      import httpx
+      assert "headers" not in kwargs, "the broker adds the instance credential, never the app"
+      if service.delay.get((method, path.removeprefix(_VAULT_RECOVERY))):
+        await asyncio.sleep(service.delay.pop((method, path.removeprefix(_VAULT_RECOVERY))))
+      status, payload = service(method, path, json)
+      return httpx.Response(status, **({"json": payload} if payload is not None else {}))
 
-    async def post(self, url, *, headers):
-      # Unlink revokes the grant, and the account deletes that origin's share.
-      assert url == "https://www.mobius.you/api/account-links/revoke"
-      service.calls.append(("REVOKE", ""))
-      service.share = service.code = None
-      return Response(204, None)
+  def broker_client(*, timeout):
+    assert timeout == 100.0, "longer than the broker's whole upstream wait"
+    return Client()
 
-  import httpx
-  real = httpx.AsyncClient
-
-  def client_for(*args, **kwargs):
-    # Patching httpx reaches the vault's own socket client too: that one stays real.
-    return real(*args, **kwargs) if "transport" in kwargs else Client()
-
-  monkeypatch.setattr("app.routes.identity.httpx.AsyncClient", client_for)
+  monkeypatch.setattr("app.routes.identity.broker_async_client", broker_client)
   return service
 
 
-def _link(db, scopes=("identity:read", "identity:write", "deployments:read", "vault:recovery")):
-  from app.routes.identity import _seal
+def _link(db):
+  """A self-hosted Möbius linked to a mobius.you account, with today's grant."""
+  from app.routes.identity import _LINK_SCOPES, _seal
   owner = db.query(models.Owner).first()
   db.add(models.IdentityAccountLink(
-    owner_id=owner.id, access_token_encrypted=_seal("linked-token-" + "x" * 40), scopes_json=list(scopes),
+    owner_id=owner.id, access_token_encrypted=_seal("linked-token-" + "x" * 40), scopes_json=sorted(_LINK_SCOPES),
   ))
   db.commit()
 
@@ -2585,7 +2578,6 @@ def _link(db, scopes=("identity:read", "identity:write", "deployments:read", "va
 def _recovery_ready(client, auth, db, vault, monkeypatch, account):
   _locked_shared(vault, monkeypatch)
   vault.put_key("shared", {"locked": True})
-  _link(db)
   on = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
   assert on.status_code == 200, on.text
   return on.json()
@@ -2593,7 +2585,6 @@ def _recovery_ready(client, auth, db, vault, monkeypatch, account):
 
 def test_email_reset_is_the_owners_own_session_only(client, auth, db, vault, monkeypatch, account):
   _locked_shared(vault, monkeypatch)
-  _link(db)
   routes = (
     ("GET", "/api/keys/lock/recovery", None),
     ("POST", "/api/keys/lock/recovery", {"password": LOCK_PASSWORD}),
@@ -2611,33 +2602,56 @@ def test_email_reset_is_the_owners_own_session_only(client, auth, db, vault, mon
   assert "Only you can set up or use" in client.get("/api/keys/lock/recovery", headers=_agent_auth(db)).text
 
 
-def test_email_reset_says_why_it_is_unavailable(client, auth, db, vault, monkeypatch, account):
+def test_a_managed_moebius_says_when_its_account_cant_hold_the_share(client, auth, db, vault, monkeypatch, account):
   _locked_shared(vault, monkeypatch)
   status = lambda: client.get("/api/keys/lock/recovery", headers=auth).json()
-  assert status() == {"available": False, "enabled": False, "configured": False, "email_hint": None,
-                      "reason": "not_linked"}
-  _link(db, scopes=("identity:read", "identity:write", "deployments:read"))
-  assert status()["reason"] == "relink_needed"
-  assert account.calls == [], "a grant without the scope is never tried"
-  db.query(models.IdentityAccountLink).delete()
-  db.commit()
-  _link(db)
-  account.fail[("GET", "")] = 403
-  assert status()["reason"] == "relink_needed", "the account service says scope_missing"
   account.fail[("GET", "")] = "down"
   assert status()["reason"] == "unavailable"
   account.fail[("GET", "")] = 404
   assert status()["reason"] == "unavailable", "an account service without email reset yet"
+  turned_on = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert turned_on.status_code == 503 and turned_on.json()["detail"]["code"] == "unavailable"
+  assert vault.lock_status()["recovery"] is False
   account.fail.clear()
   assert status() == {"available": True, "enabled": False, "configured": False, "email_hint": "o•••@example.com",
                       "reason": None}
   refused = client.post("/api/keys/lock/recovery/code", headers=auth)
   assert refused.status_code == 409
-  db.query(models.IdentityAccountLink).delete()
-  db.commit()
-  _link(db, scopes=("identity:read",))
+  assert ("POST", "/code") not in account.calls
+
+
+_MANAGED_ONLY = {"available": False, "enabled": False, "configured": False, "email_hint": None,
+                 "reason": "managed_only"}
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["unlinked", "linked"])
+def test_a_self_hosted_moebius_offers_no_email_reset(client, auth, db, vault, monkeypatch, linked):
+  _locked_shared(vault, monkeypatch)
+  if linked:
+    _link(db)
+
+  def no_account_call(*args, **kwargs):
+    raise AssertionError("a self-hosted Möbius never asks mobius.you about email reset")
+
+  monkeypatch.setattr("app.routes.identity.broker_async_client", no_account_call)
+  assert client.get("/api/keys/lock/recovery", headers=auth).json() == _MANAGED_ONLY
   turned_on = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
-  assert turned_on.status_code == 409 and turned_on.json()["detail"]["code"] == "relink_needed"
+  assert turned_on.status_code == 409
+  assert turned_on.json()["detail"] == {
+    "code": "managed_only", "message": "Email reset is available on Möbius deployments managed by mobius.you.",
+  }
+  assert vault.lock_status()["recovery"] is False, "nothing is split"
+  # A vault that somehow keeps a split (made while testing, say) is set up but
+  # never on here: no code is asked for, and Turn off still clears it.
+  vault.hand_over_recovery(vault.enable_recovery(LOCK_PASSWORD, actor="owner")["generation"], actor="owner")
+  assert client.get("/api/keys/lock/recovery", headers=auth).json() == {**_MANAGED_ONLY, "configured": True}
+  for path, body in (("/api/keys/lock/recovery/code", None),
+                     ("/api/keys/lock/recovery/reset", {"code": "48291307", "password": RESET_PASSWORD})):
+    refused = client.post(path, json=body, headers=auth)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "managed_only", path
+  off = client.request("DELETE", "/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert off.status_code == 200, off.text
+  assert off.json() == {**_MANAGED_ONLY, "account_cleanup_pending": False}
   assert vault.lock_status()["recovery"] is False
 
 
@@ -2645,7 +2659,6 @@ def test_turning_email_reset_on_hands_b_to_the_account_or_undoes_the_split(
   client, auth, db, vault, monkeypatch, account,
 ):
   _locked_shared(vault, monkeypatch)
-  _link(db)
   wrong = client.post("/api/keys/lock/recovery", json={"password": "not the password"}, headers=auth)
   assert wrong.status_code == 403 and account.share is None
   account.fail[("PUT", "/share")] = 422
@@ -2774,10 +2787,10 @@ def _concurrently(monkeypatch, *requests):
   import httpx
 
   from app.main import app
-  from app.routes import identity
+  from app.routes import keys as keys_routes
 
   # An asyncio lock that once had a waiter stays bound to that loop.
-  monkeypatch.setattr(identity, "vault_recovery_changes", asyncio.Lock())
+  monkeypatch.setattr(keys_routes, "vault_recovery_changes", asyncio.Lock())
 
   async def run():
     transport = httpx.ASGITransport(app=app)
@@ -2793,7 +2806,6 @@ def test_overlapping_turn_ons_leave_the_account_holding_the_vaults_current_share
 ):
   _locked_shared(vault, monkeypatch)
   vault.put_key("shared", {"locked": True})
-  _link(db)
   # The first upload is slow: unserialized, the second turn-on's split and
   # upload would land in between, leaving the account with the first B and
   # the vault with the second wrap.
@@ -2826,7 +2838,6 @@ def test_a_turn_off_overlapping_a_turn_on_never_removes_the_share_it_left_on(
 
 def test_a_split_the_vault_never_confirmed_is_not_reported_on(client, auth, db, vault, monkeypatch, account):
   _locked_shared(vault, monkeypatch)
-  _link(db)
   real = key_vault.vault_call
 
   async def hand_over_lost(method, path, *args, **kwargs):
@@ -2894,7 +2905,6 @@ def test_changing_the_password_keeps_email_reset_and_replacing_the_lock_is_chose
   client, auth, db, vault, monkeypatch, account,
 ):
   _locked_shared(vault, monkeypatch)
-  _link(db)
   assert client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth).status_code == 200
   changed = client.put("/api/keys/lock/password", json={"password": RESET_PASSWORD, "current_password": LOCK_PASSWORD},
                        headers=auth)
@@ -2911,41 +2921,6 @@ def test_changing_the_password_keeps_email_reset_and_replacing_the_lock_is_chose
   assert client.get("/api/keys/lock/recovery", headers=auth).json()["enabled"] is False
 
 
-def _identity_app_auth(db, slug="identity"):
-  app = _app(db, slug)
-  app.capability_contract = {"schema": 1, "data": {"identity_manage": True}}
-  db.commit()
-  return _app_auth(db, app)
-
-
-def test_an_app_or_agent_cannot_unlink_the_account_while_email_reset_is_on(
-  client, auth, db, vault, monkeypatch, account,
-):
-  _recovery_ready(client, auth, db, vault, monkeypatch, account)
-  for headers in (_identity_app_auth(db), _agent_auth(db)):
-    refused = client.delete("/api/identity/link", headers=headers)
-    assert refused.status_code == 403, refused.text
-    assert "only you can do it, from Settings › Account" in refused.json()["detail"]
-  assert ("REVOKE", "") not in account.calls and account.share is not None
-  assert db.query(models.IdentityAccountLink).count() == 1
-  # The owner's own session may: the account forgets its share.
-  assert client.delete("/api/identity/link", headers=auth).status_code == 204
-  assert account.share is None and db.query(models.IdentityAccountLink).count() == 0
-
-
-def test_an_app_unlinks_as_before_when_there_is_no_email_reset_to_lose(
-  client, auth, db, vault, monkeypatch, account,
-):
-  _locked_shared(vault, monkeypatch)
-  _link(db)
-  assert client.delete("/api/identity/link", headers=_identity_app_auth(db)).status_code == 204
-  assert ("REVOKE", "") in account.calls
-  # A link whose grant could never hold a share unlinks as before too.
-  _link(db, scopes=("identity:read", "identity:write", "deployments:read"))
-  vault.hand_over_recovery(vault.enable_recovery(LOCK_PASSWORD, actor="owner")["generation"], actor="owner")
-  assert client.delete("/api/identity/link", headers=_identity_app_auth(db, "identity-2")).status_code == 204
-
-
 def test_a_delayed_code_email_is_reported_as_delayed_not_failed(client, auth, db, vault, monkeypatch, account):
   _recovery_ready(client, auth, db, vault, monkeypatch, account)
   account.mail_delayed = True
@@ -2958,17 +2933,6 @@ def test_a_delayed_code_email_is_reported_as_delayed_not_failed(client, auth, db
   assert done.status_code == 200 and done.json()["ok"] is True
 
 
-def test_email_reset_is_withheld_for_a_link_from_a_shared_local_address(client, auth, db, vault, monkeypatch, account):
-  _locked_shared(vault, monkeypatch)
-  _link(db)
-  account.fail[("GET", "")] = 409
-  status = client.get("/api/keys/lock/recovery", headers=auth).json()
-  assert status["available"] is False and status["reason"] == "local_address"
-  refused = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
-  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "local_address"
-  assert ("PUT", "/share") not in account.calls
-
-
 def _recovery_status(client, auth):
   return client.get("/api/keys/lock/recovery", headers=auth).json()
 
@@ -2976,7 +2940,6 @@ def _recovery_status(client, auth):
 def test_a_share_upload_that_lands_after_its_retry_still_resets(client, auth, db, vault, monkeypatch, account):
   _locked_shared(vault, monkeypatch)
   vault.put_key("shared", {"locked": True})
-  _link(db)
   # The first upload times out here, but the account still makes it later.
   account.fail[("PUT", "/share")] = "late"
   slow = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
@@ -3016,7 +2979,6 @@ def test_a_share_delete_that_lands_late_is_reported_off_and_turned_on_again(
 
 def test_turning_on_soon_after_turning_off_an_unconfirmed_upload_waits(client, auth, db, vault, monkeypatch, account):
   _locked_shared(vault, monkeypatch)
-  _link(db)
   account.fail[("PUT", "/share")] = "late"
   client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
   account.fail.clear()
@@ -3107,17 +3069,3 @@ def test_the_app_waits_out_the_brokers_whole_upstream_wait_on_share_writes():
   broker.__spec__.loader.exec_module(broker)
   # Connect, send and read each wait the broker's timeout.
   assert identity._VAULT_RECOVERY_TIMEOUT > 3 * broker.MANAGED_UPSTREAM_TIMEOUT
-
-
-def test_a_share_another_account_holds_is_refused_with_the_accounts_own_words(
-  client, auth, db, vault, monkeypatch, account,
-):
-  _locked_shared(vault, monkeypatch)
-  vault.put_key("shared", {"locked": True})
-  _link(db)
-  account.fail[("PUT", "/share")] = 409
-  refused = client.post("/api/keys/lock/recovery", json={"password": LOCK_PASSWORD}, headers=auth)
-  assert refused.status_code == 409
-  assert refused.json()["detail"] == {"code": "local_address", "message": "nope"}, "the account's sentence"
-  # The split the account refused is undone, so nothing half-on is left.
-  assert client.get("/api/keys/lock/recovery", headers=auth).json()["configured"] is False

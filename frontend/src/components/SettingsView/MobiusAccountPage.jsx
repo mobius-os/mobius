@@ -19,8 +19,6 @@ import useMobiusSignIn from '../../hooks/useMobiusSignIn.js'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import useAuthedImageUrl from '../../hooks/useAuthedImageUrl.js'
 import { AVATAR_PATH, avatarKey, mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
-import { disconnectRecoveryWarning } from '../../lib/keysSettingsText.js'
-import { RECOVERY_QUERY, useVaultRecovery } from './keysQueries.js'
 import {
   AVATAR_TYPES,
   HANDLE_PATTERN,
@@ -1095,19 +1093,11 @@ function DeploymentsSection({ identity, signedIn, active, railwayQuery, onReconn
 
 // ── Account ───────────────────────────────────────────────────────────────
 
-export function AccountSection({ identity, intent, onIntent, onDisconnected, dashboard }) {
-  const queryClient = useQueryClient()
+function AccountSection({ identity, intent, onIntent, onDisconnected, dashboard }) {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const panelRef = useRef(null)
   const confirming = intent === 'disconnect' || intent === 'reconnect'
-  // Unlinking makes the account delete the vault's email reset share: say so
-  // first. Asked afresh when the confirmation opens; until a fresh answer
-  // says there is nothing to lose, the warning is given conditionally.
-  const linked = identity.account_mode !== 'managed'
-  const recoveryQuery = useVaultRecovery({ enabled: confirming && linked, fresh: true })
-  const recoveryKnown = recoveryQuery.isSuccess && !recoveryQuery.isFetching
-  const recoveryWarning = linked ? disconnectRecoveryWarning(recoveryKnown ? recoveryQuery.data : null) : ''
   useEffect(() => {
     if (confirming) panelRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
   }, [confirming])
@@ -1135,7 +1125,6 @@ export function AccountSection({ identity, intent, onIntent, onDisconnected, das
     setError('')
     try {
       await mobiusAccessRequest('/identity/link', { method: 'DELETE' })
-      queryClient.invalidateQueries({ queryKey: RECOVERY_QUERY })
       onDisconnected(intent === 'reconnect')
     } catch (disconnectError) {
       setError(disconnectError.status === 502
@@ -1169,9 +1158,6 @@ export function AccountSection({ identity, intent, onIntent, onDisconnected, das
                 ? 'Your account and deployments stay intact. This link is replaced so you can sign in again and approve deployment management.'
                 : 'Your mobius.you account and its deployments stay intact. This Möbius will stop showing or editing that account until you sign in again.'}
             </p>
-            {recoveryWarning && (
-              <p className="settings-item-panel__text settings-field__hint--error" role="note">{recoveryWarning}</p>
-            )}
             <div className="settings-actions">
               <button type="button" className="settings__btn settings__btn--danger settings__btn--sm" disabled={pending} onClick={disconnect}>
                 {pending ? (reconnecting ? 'Preparing…' : 'Disconnecting…') : (reconnecting ? 'Disconnect and sign in again' : 'Disconnect')}

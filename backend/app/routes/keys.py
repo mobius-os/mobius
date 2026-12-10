@@ -18,8 +18,9 @@
   owner's own session unlocks it (for an hour, or for good, in Settings or on
   an agent's Unlock card) or sets the password, and agents never read a
   locked key.
-- A forgotten vault password can be reset with a code the owner's mobius.you
-  account emails (``/lock/recovery``): the vault keeps one share of a
+- On a deployment mobius.you manages, a forgotten vault password can be
+  reset with a code the owner's account emails (``/lock/recovery``; a
+  self-hosted Möbius reports ``managed_only``): the vault keeps one share of a
   recovery key, the account the other, and only the owner's own session
   turns it on or off, asks for a code, or resets with one.
 - A top-level agent that needs a key on a new site asks with the
@@ -35,6 +36,7 @@ and relays.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -224,9 +226,7 @@ async def key_usage(
 
 
 @router.put("/lock/password", dependencies=[*owner_only, Depends(reject_cross_site)])
-async def set_lock_password(
-  body: dict = Body(...), principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
-) -> dict:
+async def set_lock_password(body: dict = Body(...), principal: Principal = Depends(get_principal)) -> dict:
   """Set or change the vault password: the owner's own input only, so the
   password is typed nowhere an agent wrote. A change (with
   ``current_password``) keeps the lock and its email reset; replacing the
@@ -234,12 +234,12 @@ async def set_lock_password(
   account's share, which opens nothing then, is removed too."""
   _refuse_unless_owners_own_input(principal, _ONLY_YOU_UNLOCK)
   allowed = {k: body[k] for k in ("password", "current_password", "replace") if k in body}
-  async with account.vault_recovery_changes:
+  async with vault_recovery_changes:
     had_recovery = (await _relay("GET", "/lock")).get("recovery") is True
     lock = await _relay("PUT", "/lock/password", allowed, caller=_caller(principal))
     if had_recovery and lock.get("recovery") is not True:
       # Best effort: status removes it later if the account is out of reach.
-      await _forget_account_share(principal, db)
+      await _forget_account_share()
   return lock
 
 
@@ -256,28 +256,27 @@ async def check_lock_password(body: dict = Body(...), principal: Principal = Dep
 #
 # The vault splits a random recovery key R = A XOR B: it keeps A and a wrap of
 # the lock under R, and hands out B once, which this server gives the owner's
-# mobius.you account. A code the account emails gets B back; the vault then
-# sets the new password and makes a fresh split, whose B this server hands
-# over again. Codes, passwords and shares are never logged.
+# mobius.you account (by this managed deployment's instance credential). A
+# code the account emails gets B back; the vault then sets the new password
+# and makes a fresh split, whose B this server hands over again. Codes,
+# passwords and shares are never logged.
 #
 # Each split has a generation. Once the account has taken a split's B, this
 # server confirms that generation to the vault (``/lock/recovery/handed-over``),
 # so email reset is on only while the vault keeps a split whose B the account
-# took. Every change to either half runs under ``account.vault_recovery_changes``,
+# took. Every change to either half runs under ``vault_recovery_changes``,
 # one at a time. An upload this server stopped waiting for may still land at
 # the account later, after a newer one: it is never confirmed, and the vault
 # keeps its split (as it keeps a working split until its replacement is
 # confirmed), so whichever share the account ends up holding opens the vault.
 
 _ONLY_YOU_RESET = "Only you can set up or use the vault password's email reset, from Settings › Keys."
+# For now email reset is offered only on deployments mobius.you manages: each
+# holds its own instance credential, so its share is bound to exactly one
+# Möbius. A self-hosted Möbius, linked to an account or not, has none.
 _RECOVERY_REASONS = {
-  "not_linked": (409, "Sign in to your Möbius account (Settings › Account) to reset by email."),
-  "relink_needed": (409, "Connect your Möbius account again to allow email reset."),
+  "managed_only": (409, "Email reset is available on Möbius deployments managed by mobius.you."),
   "unavailable": (503, "The Möbius account service can't be reached right now. Try again shortly."),
-  # The account service withholds email reset from a Möbius linked from an
-  # address other installations can share (localhost, a private network).
-  "local_address": (409, "Email reset needs this Möbius to have its own web address. An address like "
-                         "localhost or a private network address can belong to other installations too."),
 }
 _RECOVERY_CHANGED = "Email reset changed while it was being turned on. Try again."
 _UPLOAD_UNCONFIRMED = ("Your Möbius account didn't confirm it took its half in time, so email reset isn't "
@@ -288,13 +287,16 @@ _SHARE = re.compile(r"[A-Za-z0-9_-]{43}")
 _VAULT_ERRORS = (key_vault.VaultUnavailable, key_vault.VaultTimeout, key_vault.VaultRefused)
 _MAX_EMAIL_HINT = 320
 
+# One change to the vault's email reset at a time (turning it on or off, a
+# reset, a new lock): each changes the vault's half and then the account's,
+# and two interleaved could leave the account holding a share that does not
+# open the vault's wrap, or remove a newer share than they made.
+vault_recovery_changes = asyncio.Lock()
 
-def _recovery_refusal(reason: str, message: str | None = None) -> HTTPException:
-  """``message``, when given, is the account service's own sentence for the
-  refusal (it knows whether the address is shared or another account holds
-  the half); otherwise the reason's standard text."""
-  status, standard = _RECOVERY_REASONS.get(reason, _RECOVERY_REASONS["unavailable"])
-  return HTTPException(status, {"code": reason, "message": message or standard})
+
+def _recovery_refusal(reason: str) -> HTTPException:
+  status, message = _RECOVERY_REASONS.get(reason, _RECOVERY_REASONS["unavailable"])
+  return HTTPException(status, {"code": reason, "message": message})
 
 
 def _account_json(response) -> dict:
@@ -315,55 +317,46 @@ def _email_hint(payload: dict) -> str | None:
   return hint if isinstance(hint, str) and 0 < len(hint) <= _MAX_EMAIL_HINT else None
 
 
-async def _recovery_remote(principal: Principal, db: Session, method: str, suffix: str = "", body=None):
+async def _recovery_remote(method: str, suffix: str = "", body=None):
   try:
-    return await account.vault_recovery_remote(db, principal.owner.id, method, suffix, json=body)
+    return await account.vault_recovery_remote(method, suffix, json=body)
   except account.VaultRecoveryUnavailable as exc:
     raise _recovery_refusal(exc.reason) from None
 
 
-async def _account_recovery(principal: Principal, db: Session) -> tuple[dict | None, str | None]:
+async def _account_recovery() -> tuple[dict | None, str | None]:
   """The account's answer about its share (``enabled``, ``email_hint``), or
   None and why it can't hold one now."""
   try:
-    response = await account.vault_recovery_remote(db, principal.owner.id, "GET")
+    response = await account.vault_recovery_remote("GET")
   except account.VaultRecoveryUnavailable as exc:
     return None, exc.reason
-  if response.status_code == 409 and _account_json(response).get("code") == "origin_not_unique":
-    return None, "local_address"
   if response.status_code != 200:
     # An account service without email reset yet answers 404.
     return None, "unavailable"
   return _account_json(response), None
 
 
-async def _upload_share(principal: Principal, db: Session, share: str) -> tuple[str, dict | None, str, str]:
+async def _upload_share(share: str) -> tuple[str, dict | None, str]:
   """Hand B to the owner's account: ``taken`` with its answer, ``refused``
   (the account wrote nothing) or ``unknown`` (no answer: it may still take
-  it later), and the reason (with the account's own sentence, if any) to
-  give when it is not taken."""
+  it later), and the reason to give when it is not taken."""
   try:
-    response = await account.vault_recovery_remote(
-      db, principal.owner.id, "PUT", "/share", json={"share": share},
-    )
+    response = await account.vault_recovery_remote("PUT", "/share", json={"share": share})
   except account.VaultRecoveryUnavailable as exc:
     # ``unavailable`` covers a timeout and a 5xx, which may have written it.
-    return ("unknown" if exc.reason == "unavailable" else "refused"), None, exc.reason, ""
+    return ("unknown" if exc.reason == "unavailable" else "refused"), None, exc.reason
   if response.status_code == 200:
-    return "taken", _account_json(response), "", ""
+    return "taken", _account_json(response), ""
   log.warning("vault email reset: the account service refused the share (%s)", response.status_code)
-  if response.status_code == 409 and _account_json(response).get("code") == "origin_not_unique":
-    # Shared address or another account's half: the account says which.
-    return "refused", None, "local_address", _account_detail(response, "")
-  return "refused", None, "unavailable", ""
+  return "refused", None, "unavailable"
 
 
-async def _forget_account_share(principal: Principal, db: Session) -> bool:
+async def _forget_account_share() -> bool:
   """Ask the account to drop its share (it opens nothing any more): whether
-  none is left there. Without a link (unlinking removed it) or a grant that
-  could ever have stored one, there is none."""
+  none is left there. A self-hosted Möbius never stored one there."""
   try:
-    response = await account.vault_recovery_remote(db, principal.owner.id, "DELETE", "/share")
+    response = await account.vault_recovery_remote("DELETE", "/share")
   except account.VaultRecoveryUnavailable as exc:
     return exc.reason != "unavailable"
   return response.status_code in (200, 204, 404)
@@ -405,32 +398,32 @@ def _status(lock: dict, payload: dict | None, reason: str | None) -> dict:
   }
 
 
-async def _recovery_status(principal: Principal, db: Session) -> dict:
+async def _recovery_status() -> dict:
   lock = await _relay("GET", "/lock")
-  payload, reason = await _account_recovery(principal, db)
+  payload, reason = await _account_recovery()
   if payload is not None and payload.get("enabled") is True and lock.get("recovery") is not True:
     # The account holds a share for a wrap the vault no longer has (turned
     # off while the account was out of reach, or a new lock): it opens
     # nothing, so it goes now.
-    async with account.vault_recovery_changes:
+    async with vault_recovery_changes:
       lock = await _relay("GET", "/lock")
-      if lock.get("recovery") is not True and await _forget_account_share(principal, db):
+      if lock.get("recovery") is not True and await _forget_account_share():
         payload = {**payload, "enabled": False}
   return _status(lock, payload, reason)
 
 
 @router.get("/lock/recovery", dependencies=[*owner_only, Depends(reject_cross_site)])
-async def read_lock_recovery(principal: Principal = Depends(get_principal), db: Session = Depends(get_db)) -> dict:
+async def read_lock_recovery(principal: Principal = Depends(get_principal)) -> dict:
   """Whether the vault password can be reset by an emailed code here, and
   whether it is on (``reason`` says why it is unavailable; ``configured``
   whether the vault keeps its half, which Turn off removes regardless)."""
   _refuse_unless_owners_own_input(principal, _ONLY_YOU_RESET)
-  return await _recovery_status(principal, db)
+  return await _recovery_status()
 
 
 @router.post("/lock/recovery", dependencies=[*owner_only, Depends(reject_cross_site)])
 async def turn_on_lock_recovery(
-  body: dict = Body(...), principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+  body: dict = Body(...), principal: Principal = Depends(get_principal),
 ) -> dict:
   """Turn email reset on with the vault password: the vault splits, the
   account keeps B, and the vault records that it does. While email reset
@@ -440,8 +433,8 @@ async def turn_on_lock_recovery(
   worked before keeps working either way."""
   _refuse_unless_owners_own_input(principal, _ONLY_YOU_RESET)
   caller = _caller(principal)
-  async with account.vault_recovery_changes:
-    payload, reason = await _account_recovery(principal, db)
+  async with vault_recovery_changes:
+    payload, reason = await _account_recovery()
     if payload is None:
       raise _recovery_refusal(reason)
     # A fresh split only when the account holds no share the vault confirmed.
@@ -453,10 +446,10 @@ async def turn_on_lock_recovery(
       return _status(split, payload, None)
     if not isinstance(share, str):
       raise _recovery_refusal("unavailable")
-    outcome, uploaded, refused, detail = await _upload_share(principal, db, share)
+    outcome, uploaded, refused = await _upload_share(share)
     if outcome == "refused":
       await _drop_split(share, caller)
-      raise _recovery_refusal(refused, detail or None)
+      raise _recovery_refusal(refused)
     if outcome == "unknown":
       raise HTTPException(503, {"code": "unavailable", "message": _UPLOAD_UNCONFIRMED})
     lock = await _hand_over(split.get("generation"), caller)
@@ -468,37 +461,35 @@ async def turn_on_lock_recovery(
 
 @router.delete("/lock/recovery", dependencies=[*owner_only, Depends(reject_cross_site)])
 async def turn_off_lock_recovery(
-  body: dict = Body(...), principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+  body: dict = Body(...), principal: Principal = Depends(get_principal),
 ) -> dict:
   """Turn email reset off with the vault password: the vault drops its wrap
   (so the account's share opens nothing), then the account forgets B. That
   works while the account is out of reach too: its share, which opens
   nothing by then, is removed once it answers (``account_cleanup_pending``)."""
   _refuse_unless_owners_own_input(principal, _ONLY_YOU_RESET)
-  async with account.vault_recovery_changes:
+  async with vault_recovery_changes:
     lock = await _relay("DELETE", "/lock/recovery", {"password": body.get("password")}, caller=_caller(principal))
-    forgotten = await _forget_account_share(principal, db)
+    forgotten = await _forget_account_share()
   if forgotten:
-    payload, reason = await _account_recovery(principal, db)
+    payload, reason = await _account_recovery()
   else:
     payload, reason = None, "unavailable"
   return {**_status(lock, payload, reason), "account_cleanup_pending": not forgotten}
 
 
 @router.post("/lock/recovery/code", dependencies=[*owner_only, Depends(reject_cross_site)])
-async def send_lock_recovery_code(principal: Principal = Depends(get_principal), db: Session = Depends(get_db)) -> dict:
+async def send_lock_recovery_code(principal: Principal = Depends(get_principal)) -> dict:
   """Ask the owner's account to email a reset code."""
   _refuse_unless_owners_own_input(principal, _ONLY_YOU_RESET)
   lock = await _relay("GET", "/lock")
   if not lock.get("recovery_handed_over"):
     raise HTTPException(409, "Email reset is not turned on for this Möbius.")
-  response = await _recovery_remote(principal, db, "POST", "/code")
+  response = await _recovery_remote("POST", "/code")
   if response.status_code in (404, 429):
     raise HTTPException(response.status_code, _account_detail(
       response, "Email reset is not turned on for this Möbius." if response.status_code == 404
       else "Too many codes asked for. Try again later."))
-  if response.status_code == 409 and _account_json(response).get("code") == "origin_not_unique":
-    raise _recovery_refusal("local_address")
   # 202: the account queued the email but its provider hasn't taken it yet;
   # it keeps trying while the code is valid.
   if response.status_code not in (200, 202):
@@ -512,7 +503,7 @@ async def send_lock_recovery_code(principal: Principal = Depends(get_principal),
 
 @router.post("/lock/recovery/reset", dependencies=[*owner_only, Depends(reject_cross_site)])
 async def reset_lock_password(
-  body: dict = Body(...), principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+  body: dict = Body(...), principal: Principal = Depends(get_principal),
 ) -> dict:
   """Reset the vault password with the emailed 8-digit code: the account
   hands back B (burning the code), the vault sets the new password and splits
@@ -526,7 +517,7 @@ async def reset_lock_password(
   if not re.fullmatch(r"[0-9]{8}", code):
     raise HTTPException(400, "Enter the 8-digit code from the email.")
   password = body.get("password")
-  async with account.vault_recovery_changes:
+  async with vault_recovery_changes:
     lock = await _relay("GET", "/lock")
     # Checked before the code is spent, so a typo never costs one.
     minimum = lock.get("min_password") or 10
@@ -535,7 +526,7 @@ async def reset_lock_password(
     if not lock.get("recovery_handed_over"):
       raise HTTPException(409, "Email reset is not turned on for this Möbius.")
 
-    response = await _recovery_remote(principal, db, "POST", "/redeem", {"code": code})
+    response = await _recovery_remote("POST", "/redeem", {"code": code})
     if response.status_code == 403:
       attempts = _account_json(response).get("attempts_left")
       raise HTTPException(403, {
@@ -567,7 +558,7 @@ async def reset_lock_password(
     lock = reset
     fresh = reset.get("share")
     if isinstance(fresh, str):
-      outcome, _, _, _ = await _upload_share(principal, db, fresh)
+      outcome, _, _ = await _upload_share(fresh)
       if outcome == "taken":
         lock = await _hand_over(reset.get("generation"), caller) or lock
       elif outcome == "refused":

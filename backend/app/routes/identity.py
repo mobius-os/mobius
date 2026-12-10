@@ -8,7 +8,6 @@ unique handles, avatar storage, and the cross-deployment inventory.
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
 import hmac
@@ -27,17 +26,14 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import key_vault, models
+from app import models
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
-  Principal,
   get_handle_directory_reader,
   get_identity_reader,
   get_owner_or_app_with_identity_manage,
   get_owner_or_app_with_railway_manage,
-  get_principal,
-  is_owner_input_principal,
   require_nondelegated_owner_or_app_control,
   reject_cross_site,
 )
@@ -56,10 +52,7 @@ router = APIRouter(
 
 _REMOTE_PATH = "/api/instance/v1/identity"
 _ACCOUNT_PATH = "/api/account/v1/identity"
-# What a link needs for everything but the vault's email reset. A grant made
-# before ``vault:recovery`` existed still does all of it, and an account
-# service is never asked to elevate one: the owner links again for it.
-_CORE_LINK_SCOPES = {
+_LINK_SCOPES = {
   "deployments:delete",
   "deployments:read",
   "identity:read",
@@ -67,13 +60,7 @@ _CORE_LINK_SCOPES = {
   "railway:read",
   "railway:write",
 }
-_VAULT_RECOVERY_SCOPE = "vault:recovery"
-_LINK_SCOPES = _CORE_LINK_SCOPES | {_VAULT_RECOVERY_SCOPE}
 _LINK_SCOPE = " ".join(sorted(_LINK_SCOPES))
-# Grants a completed link may carry: today's, or one from an account service
-# that does not offer email reset yet.
-_ACCEPTED_LINK_SCOPES = (frozenset(_LINK_SCOPES), frozenset(_CORE_LINK_SCOPES))
-_VAULT_RECOVERY_PATH = "/vault-recovery"
 _LINK_TTL = timedelta(minutes=10)
 _AVATAR_MAX_BYTES = 5 * 1024 * 1024
 _AVATAR_TYPES = {"image/jpeg", "image/png", "image/webp"}
@@ -112,16 +99,6 @@ class RailwayUpdates(BaseModel):
 
 class RailwayConnectStart(BaseModel):
   replace: bool = False
-
-
-def _accepted_link_scope(scope: object) -> bool:
-  """Whether a completed link's grant is one this Möbius takes, spelled
-  canonically (sorted, space-separated, no repeats)."""
-  return (
-    isinstance(scope, str)
-    and " ".join(sorted(set(scope.split()))) == scope
-    and frozenset(scope.split()) in _ACCEPTED_LINK_SCOPES
-  )
 
 
 def _link_fernet() -> Fernet:
@@ -417,11 +394,12 @@ def _linked_row(db: Session, owner_id: int) -> models.IdentityAccountLink | None
   ).one_or_none()
 
 
-async def _linked_response(
-  db: Session, link: models.IdentityAccountLink, method: str, suffix: str = "", **kwargs,
-) -> httpx.Response | None:
-  """Call one linked account API with the link's grant; None once the grant
-  is gone (it could not be opened, or the account service refused it)."""
+async def _linked_remote(
+  db: Session, owner_id: int, method: str, suffix: str = "", **kwargs,
+) -> dict | None:
+  link = _linked_row(db, owner_id)
+  if link is None:
+    return None
   try:
     token = _open(link.access_token_encrypted)
   except HTTPException:
@@ -444,18 +422,6 @@ async def _linked_response(
     db.delete(link)
     db.commit()
     return None
-  return response
-
-
-async def _linked_remote(
-  db: Session, owner_id: int, method: str, suffix: str = "", **kwargs,
-) -> dict | None:
-  link = _linked_row(db, owner_id)
-  if link is None:
-    return None
-  response = await _linked_response(db, link, method, suffix, **kwargs)
-  if response is None:
-    return None
   _raise_remote_request_error(response)
   try:
     payload = response.json()
@@ -464,24 +430,19 @@ async def _linked_remote(
   return _identity_contract(payload)
 
 
+_VAULT_RECOVERY_PATH = "/vault-recovery"
 # How long this server waits for the broker on a vault-recovery call: longer
 # than the broker's whole upstream wait (30 s each to connect, send and read),
 # so this server never stops waiting while the broker still might hear back.
 _VAULT_RECOVERY_TIMEOUT = 100.0
 
-# One change to the vault's email reset at a time (turning it on or off, a
-# reset, a new lock, an unlink): each changes the vault's half and then the
-# account's, and two interleaved could leave the account holding a share that
-# does not open the vault's wrap, or remove a newer share than they made.
-vault_recovery_changes = asyncio.Lock()
-
 
 class VaultRecoveryUnavailable(Exception):
   """The owner's account cannot hold the vault's email reset share now.
 
-  ``reason`` is one of ``not_linked`` (no mobius.you account on this
-  Möbius), ``relink_needed`` (a link made before email reset existed: its
-  grant lacks ``vault:recovery`` and is never elevated) or ``unavailable``.
+  ``reason`` is ``managed_only`` (a self-hosted Möbius, linked to an
+  account or not: email reset is offered only to deployments mobius.you
+  manages, which hold their own instance credential) or ``unavailable``.
   """
 
   def __init__(self, reason: str) -> None:
@@ -489,48 +450,25 @@ class VaultRecoveryUnavailable(Exception):
     self.reason = reason
 
 
-async def vault_recovery_remote(
-  db: Session, owner_id: int, method: str, suffix: str = "", *, json: dict | None = None,
-) -> httpx.Response:
-  """One call to the owner's mobius.you vault-recovery API: the managed
-  instance credential (through the identity broker) on a managed Möbius, the
-  account link's grant on a linked one. Returns the account service's answer
-  as is, apart from what makes it unusable (``VaultRecoveryUnavailable``).
-  Shares and codes travel in the body and are never logged here."""
+async def vault_recovery_remote(method: str, suffix: str = "", *, json: dict | None = None) -> httpx.Response:
+  """One call to mobius.you's vault-recovery API with the managed instance
+  credential (through the identity broker). Returns the account service's
+  answer as is, apart from what makes it unusable
+  (``VaultRecoveryUnavailable``). Shares and codes travel in the body and
+  are never logged here."""
+  if not get_settings().mobius_sso_enabled:
+    raise VaultRecoveryUnavailable("managed_only")
   kwargs = {"json": json} if json is not None else {}
-  if get_settings().mobius_sso_enabled:
-    try:
-      response = await _managed_response(
-        method, _REMOTE_PATH + _VAULT_RECOVERY_PATH + suffix, timeout=_VAULT_RECOVERY_TIMEOUT, **kwargs,
-      )
-    except HTTPException:
-      raise VaultRecoveryUnavailable("unavailable") from None
-  else:
-    link = _linked_row(db, owner_id)
-    if link is None:
-      raise VaultRecoveryUnavailable("not_linked")
-    if _VAULT_RECOVERY_SCOPE not in (link.scopes_json or []):
-      raise VaultRecoveryUnavailable("relink_needed")
-    try:
-      response = await _linked_response(db, link, method, _VAULT_RECOVERY_PATH + suffix, **kwargs)
-    except HTTPException:
-      raise VaultRecoveryUnavailable("unavailable") from None
-    if response is None:
-      raise VaultRecoveryUnavailable("not_linked")
-  if response.status_code == 403 and _remote_code(response) == "scope_missing":
-    raise VaultRecoveryUnavailable("relink_needed")
+  try:
+    response = await _managed_response(
+      method, _REMOTE_PATH + _VAULT_RECOVERY_PATH + suffix, timeout=_VAULT_RECOVERY_TIMEOUT, **kwargs,
+    )
+  except HTTPException:
+    raise VaultRecoveryUnavailable("unavailable") from None
+  # A wrong code is a 403: the caller reads that one.
   if response.status_code >= 500 or response.status_code in (401, 405):
     raise VaultRecoveryUnavailable("unavailable")
   return response
-
-
-def _remote_code(response: httpx.Response) -> str | None:
-  try:
-    payload = response.json()
-  except ValueError:
-    return None
-  code = payload.get("code") if isinstance(payload, dict) else None
-  return code if isinstance(code, str) else None
 
 
 async def _agent_remote(
@@ -930,7 +868,7 @@ async def _linked_railway_remote(
   link = _linked_row(db, owner_id)
   if link is None:
     return "signed_out", None
-  if not _CORE_LINK_SCOPES.issubset(set(link.scopes_json or [])):
+  if not _LINK_SCOPES.issubset(set(link.scopes_json or [])):
     return "reconnect", None
   try:
     token = _open(link.access_token_encrypted)
@@ -1032,7 +970,7 @@ async def _railway_proxy(
     link = _linked_row(db, owner_id)
     if link is None:
       raise HTTPException(409, "Sign in to manage Railway deployments.")
-    if not _CORE_LINK_SCOPES.issubset(set(link.scopes_json or [])):
+    if not _LINK_SCOPES.issubset(set(link.scopes_json or [])):
       raise HTTPException(
         409, "Reconnect this Möbius to approve Railway deployment access."
       )
@@ -1258,7 +1196,7 @@ async def _railway_connect_start(
     )
   else:
     link = _linked_row(db, owner_id)
-    if link is None or not _CORE_LINK_SCOPES.issubset(set(link.scopes_json or [])):
+    if link is None or not _LINK_SCOPES.issubset(set(link.scopes_json or [])):
       raise HTTPException(
         409, "Reconnect this Möbius to approve Railway deployment access."
       )
@@ -1562,7 +1500,6 @@ async def start_link(
     "code_challenge_method": "S256",
     "provider": provider,
     "client_origin": client_origin,
-    "scope": _LINK_SCOPE,
   })
   authorization_url = f"{get_settings().mobius_account_origin}/connect/mobius?{query}"
   verifier_encrypted = _seal(verifier)
@@ -1668,7 +1605,7 @@ async def complete_link(
   if (
     not isinstance(token, str)
     or len(token) < 32
-    or not _accepted_link_scope(scope)
+    or scope != _LINK_SCOPE
   ):
     raise HTTPException(502, "The Möbius account service returned an invalid account grant.")
   identity = _identity_contract(identity)
@@ -1730,51 +1667,22 @@ async def complete_link(
 )
 async def delete_link(
   owner: models.Owner = Depends(get_owner_or_app_with_identity_manage),
-  principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ):
   try:
-    async with vault_recovery_changes:
-      return await _delete_link(owner, db, owners_own=is_owner_input_principal(principal))
+    return await _delete_link(owner, db)
   finally:
     # Like enroll, the link may change at the broker even when a later step
     # fails, so held account reads are dropped unconditionally.
     mobius_account_changed()
 
 
-_UNLINK_ENDS_EMAIL_RESET = (
-  "Disconnecting your Möbius account turns off email reset of the vault password, "
-  "so only you can do it, from Settings › Account."
-)
-
-
-async def _vault_recovery_handed_over() -> bool:
-  """Whether the account holds the B that opens the vault's email reset
-  wrap; True when the vault can't say, so the share is never lost unseen."""
-  try:
-    lock = await key_vault.vault_call("GET", "/lock")
-  except (key_vault.VaultUnavailable, key_vault.VaultTimeout, key_vault.VaultRefused):
-    return True
-  return lock.get("recovery_handed_over") is True
-
-
-async def _delete_link(owner: models.Owner, db: Session, *, owners_own: bool):
+async def _delete_link(owner: models.Owner, db: Session):
   if get_settings().mobius_sso_enabled:
     raise HTTPException(409, "Managed Möbius accounts cannot be unlinked here.")
   link = _linked_row(db, owner.id)
   if link is None:
     return Response(status_code=204)
-  # Revoking the grant makes the account delete this origin's email reset
-  # share. With email reset on that discards a working way back into the
-  # vault, which the Keys page lets only the owner's own session (and the
-  # vault password) do: an app's account-management grant or an agent may
-  # not do it by unlinking. With nothing to discard, unlink is as before.
-  if (
-    not owners_own
-    and _VAULT_RECOVERY_SCOPE in (link.scopes_json or [])
-    and await _vault_recovery_handed_over()
-  ):
-    raise HTTPException(403, _UNLINK_ENDS_EMAIL_RESET)
   # Unlink is a local sharing-policy event. One local transaction ends every
   # account grant before the remote token is destroyed and before any slower
   # cleanup can fail; legacy link invitations remain untouched.
