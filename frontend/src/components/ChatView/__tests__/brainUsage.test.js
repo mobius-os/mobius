@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import BrainUsageIcon from '../BrainUsageIcon.jsx'
 
 import {
   contextTokenCounts,
@@ -172,16 +175,40 @@ test('a settled turn publishes its new provider session to the open pane', () =>
   )
 })
 
-test('the accepted brain treatment keeps both fills inside a 38px circular trigger', () => {
-  assert.match(brainIconSource, /const DEFAULT_SIZE = 38/)
-  assert.match(brainIconSource, /const FILL_INSET = NOMINAL_BOUNDARY_WIDTH\n/)
-  // An SVG filter on the glyph inside the frosted button painted a blurred square in Chrome.
+function renderBrain(leftPercent, rightPercent) {
+  return renderToStaticMarkup(createElement(BrainUsageIcon, { leftPercent, rightPercent }))
+}
+
+function gaugeRects(html) {
+  return [...html.matchAll(/<rect x="([^"]+)" y="([^"]+)" width="12" height="([^"]+)" fill="var\(--brain-(provider|context)\)"/g)]
+    .map(([, x, y, height, side]) => ({ x: Number(x), y: Number(y), height: Number(height), side }))
+}
+
+test('provider and context have the same baseline but independent fill levels', () => {
+  const [provider, context] = gaugeRects(renderBrain(50, 5))
+  assert.equal(provider.side, 'provider')
+  assert.equal(context.side, 'context')
+  assert.equal(provider.x, 0)
+  assert.equal(context.x, 12)
+  assert.ok(Math.abs((provider.y + provider.height) - (context.y + context.height)) < 1e-10)
+  assert.ok(Math.abs(provider.height - 10 * context.height) < 1e-10)
+  const [full] = gaugeRects(renderBrain(150, null))
+  assert.equal(full.height, 2 * provider.height)
+  assert.deepEqual(gaugeRects(renderBrain(0, null)), [])
+})
+
+test('each brain clips both gauges to its own outline without a blur filter', () => {
+  const html = renderToStaticMarkup(createElement('div', null,
+    createElement(BrainUsageIcon, { leftPercent: 50 }),
+    createElement(BrainUsageIcon, { rightPercent: 50 }),
+  ))
+  const clips = [...html.matchAll(/<clipPath id="([^"]+)"><use href="#([^"]+)"/g)]
+  assert.equal(clips.length, 2)
+  assert.notEqual(clips[0][1], clips[1][1])
+  for (const [, clip, outline] of clips) {
+    assert.ok(html.includes(`<path id="${outline}"`))
+    assert.ok(html.includes(`<g clip-path="url(#${clip})">`))
+  }
+  // Filters inside the frosted composer painted a blurred square on Android.
   assert.doesNotMatch(brainIconSource, /<filter|feMorphology|filter=\{/)
-  assert.match(brainIconSource, /const VISIBLE_TOP = TOP \+ FILL_INSET/)
-  assert.match(brainIconSource, /const VISIBLE_BOTTOM = BOTTOM - FILL_INSET/)
-  assert.match(brainIconSource, /const fillHeight = \(\(VISIBLE_BOTTOM - VISIBLE_TOP\) \* clamped\) \/ 100/)
-  assert.match(brainIconSource, /<mask[\s\S]*?id=\{fillMaskId\}[\s\S]*?maskUnits="userSpaceOnUse"/)
-  assert.match(brainIconSource, /strokeWidth=\{FILL_INSET \* 2\}/)
-  assert.match(brainIconSource, /<g mask=\{`url\(#\$\{fillMaskId\}\)`\}>/)
-  assert.doesNotMatch(brainIconSource, /clipPath=\{`url\(#\$\{silhouetteId\}\)`\}/)
 })
