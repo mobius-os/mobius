@@ -532,6 +532,32 @@ export function remoteProjectPath(path) {
   return invite ? `/remote-projects/${encodeURIComponent(invite)}${match[2]}` : path
 }
 
+// The co-editing session of one project file (lib/liveDocument.js), or null
+// for a project on another Möbius: the forwarding route relays only its change
+// stream, so such a project's files are saved rather than co-edited.
+export function projectDocumentUrl(projectId, location = globalThis.location, base = BASE) {
+  if (remoteProjectInvite(projectId)) return null
+  const scheme = location?.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${scheme}//${location?.host}${base}/api/projects/${encodeURIComponent(projectId)}/document`
+}
+
+// The bearer a co-editing connection opens with (lib/liveDocument.js). A
+// shared browser's short-lived one is renewed first when it is about to
+// expire, as for any request; the server re-checks it while connected.
+export async function projectDocumentToken() {
+  if (sharedBrowserEnabled && (!sharedBrowserToken || Date.now() >= sharedBrowserExpiresAt - 30_000)) {
+    await renewSharedBrowserSession()
+  }
+  return getToken()
+}
+
+// After a co-editing connection's bearer was refused: a shared browser
+// renews it now (it rejects once the shared access really ended).
+export async function renewProjectDocumentToken() {
+  if (sharedBrowserEnabled) await renewSharedBrowserSession()
+  return getToken()
+}
+
 export async function apiFetch(requestPath, options = {}) {
   const path = remoteProjectPath(requestPath)
   if (sharedBrowserEnabled) {

@@ -19,7 +19,7 @@ import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from app import models, text_sessions
-from app.text_sessions import apply_changes, changes_between
+from app.text_sessions import apply_changes, changes_between, map_position
 
 
 def _rev(text: str) -> str:
@@ -449,7 +449,7 @@ def test_removing_a_member_ends_their_editing(live, auth):
     _open(mo, mo_token)
     assert client.delete(f"/api/projects/{project}/members/{member_id}", headers=auth).status_code == 204
     _push(mo, 0, [[0, "x"], 8], "mo-1")
-    assert json.loads(mo.receive_text()) == {"type": "ended"}
+    assert _until(mo, "ended") == {"type": "ended"}
     with pytest.raises(WebSocketDisconnect) as closed:
       mo.receive_text()
   assert closed.value.code == 4403
@@ -603,7 +603,73 @@ def test_a_member_made_a_viewer_stops_typing_at_once(live, auth):
     _open(mo, mo_token)
     changed = client.patch(f"/api/projects/{project}/members/{member_id}", headers=auth, json={"role": "viewer"})
     assert changed.status_code == 200, changed.text
-    assert json.loads(mo.receive_text()) == {"type": "ended"}
+    assert _until(mo, "ended") == {"type": "ended"}
     with pytest.raises(WebSocketDisconnect) as closed:
       mo.receive_text()
   assert closed.value.code == 4403
+
+
+# -- presence ----------------------------------------------------------------------------
+
+# Every position's mapping as ``ChangeSet.fromJSON(changes).mapPos`` gives it
+# (@codemirror/state 6.7.6): text typed at a position goes after it; a
+# position inside replaced or deleted text goes to its start, and only one at
+# its end goes after the replacement.
+@pytest.mark.parametrize("changes,mapped", [
+  ([2, [4, "Z"], 4], [0, 1, 2, 2, 2, 2, 3, 4, 5, 6, 7]),
+  ([2, [0, "ab"], 4], [0, 1, 2, 5, 6, 7, 8]),
+  ([[3, "xy"], 3], [0, 0, 0, 2, 3, 4, 5]),
+  ([2, [2], 2], [0, 1, 2, 2, 2, 3, 4]),
+  ([1, [2, "Q"], 1, [1, "R", "S"], 1], [0, 1, 1, 2, 3, 6, 7]),
+  ([[0, "a😀"], 3], [0, 4, 5, 6]),
+])
+def test_positions_follow_a_change_as_codemirror_maps_them(changes, mapped):
+  assert [map_position(position, changes) for position in range(len(mapped))] == mapped
+
+
+def test_everyone_sees_who_is_in_the_file_and_where_their_cursor_is(live, auth):
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/document") as owner, \
+      client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    doc = _open(owner, _token(auth))
+    me = doc["you"]
+    assert _open(mo, mo_token)["actor"] != doc["actor"]  # each editor learns its own person
+    peers = _until(owner, "peers")
+    while len(peers["peers"]) < 2:
+      peers = _until(owner, "peers")
+    assert [peer["name"] for peer in peers["peers"]] == ["test", "Mo"]
+    assert (peers["peers"][0]["id"], peers["peers"][0]["actor"]) == (me, doc["actor"])
+
+    owner.send_text(json.dumps({"type": "cursor", "version": 0, "anchor": 4, "head": 7}))
+    seen = _until(mo, "peers")
+    while not any("head" in peer for peer in seen["peers"]):
+      seen = _until(mo, "peers")
+    assert [(p["name"], p.get("anchor"), p.get("head")) for p in seen["peers"]] == [("test", 4, 7), ("Mo", None, None)]
+
+    # Mo types before the owner's selection: it moves with the text.
+    _push(mo, 0, [[0, "AB"], 8], "mo-1")
+    assert _accepted(mo)["ok"] is True
+    mo.send_text(json.dumps({"type": "cursor", "version": 1, "anchor": 2, "head": 2}))
+    seen = _until(owner, "peers")
+    while seen["peers"][1].get("head") != 2:
+      seen = _until(owner, "peers")
+    assert (seen["version"], seen["peers"][0]["anchor"], seen["peers"][0]["head"]) == (1, 6, 9)
+
+    # A cursor from an older version is carried forward to the current one.
+    owner.send_text(json.dumps({"type": "cursor", "version": 0, "anchor": 0, "head": 0}))
+    seen = _until(mo, "peers")
+    while seen["peers"][0].get("head") != 0:
+      seen = _until(mo, "peers")
+    assert seen["version"] == 1
+
+  # Leaving is announced to whoever stays.
+  with client.websocket_connect(f"/api/projects/{project}/document") as owner, \
+      client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(owner, _token(auth))
+    _open(mo, mo_token)
+    mo.close()
+    peers = _until(owner, "peers")
+    while len(peers["peers"]) != 1:
+      peers = _until(owner, "peers")
+    assert peers["peers"][0]["name"] == "test"
