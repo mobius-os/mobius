@@ -51,7 +51,9 @@ def append_project_change(
     ).delete(synchronize_session=False)
   # Every recorded change wakes the project's followers once this session
   # commits.
-  project_feed.note_appended(db, project_id)
+  # An agent's edits seen mid-turn (project_watch) only refresh screens; the
+  # turn's end rebuilds its results once.
+  project_feed.note_appended(db, project_id, rebuild=kind != "agent_edited")
   return row
 
 

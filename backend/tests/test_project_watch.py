@@ -21,3 +21,18 @@ def test_a_direct_edit_between_two_looks_is_recorded_once(client, auth, db):
   rows = db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").all()
   assert len(rows) == 1 and rows[0].path is None and rows[0].actor_key == f"agent:{chat_id}"
   project_watch.reset_for_tests()
+
+
+def test_mid_turn_edits_refresh_screens_but_rebuild_only_at_the_turn_end(client, auth, db, monkeypatch):
+  from app import project_feed
+  from app.project_activity import append_project_change
+  rebuilt, woken = [], []
+  monkeypatch.setattr(project_feed, "_source_changed", rebuilt.append)
+  monkeypatch.setattr(project_feed, "wake", woken.append)
+  monkeypatch.setattr(project_feed, "_deliver", lambda callback, *args: callback(*args))
+  project_id = client.post("/api/projects", headers=auth, json={"name": "Turn", "template_id": "blank"}).json()["id"]
+  for kind in ("agent_edited", "agent_run_completed"):
+    append_project_change(db, project_id=project_id, kind=kind, path=None, actor_key="agent:x", display_name="A")
+    db.commit()
+  assert woken == [project_id, project_id]
+  assert rebuilt == [project_id]

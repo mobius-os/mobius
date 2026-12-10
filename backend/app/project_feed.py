@@ -19,7 +19,8 @@ reaches only followers that asked for topics, and the owner's own screens
 through the system broadcast.
 
 A committed change also tells ``project_autobuild`` so the project's results
-rebuild by themselves.
+rebuild by themselves; an agent's edits seen mid-turn (``project_watch``) only
+wake screens, and its results rebuild once at the turn's end.
 
 Cheap and bounded: one ``asyncio.Event`` per follower, and nothing at all for
 projects nobody follows.
@@ -37,6 +38,7 @@ from sqlalchemy.orm import Session
 log = logging.getLogger(__name__)
 
 _SESSION_KEY = "mobius_project_changes"
+_REBUILD_KEY = "mobius_project_rebuilds"
 # What a touch may name, besides the change log itself.
 TOPICS = frozenset({"chats", "members", "results"})
 _followers: dict[str, set["Follow"]] = {}
@@ -50,21 +52,28 @@ def bind_loop(loop: asyncio.AbstractEventLoop) -> None:
   _loop = loop
 
 
-def note_appended(session: Session, project_id: str) -> None:
+def note_appended(session: Session, project_id: str, *, rebuild: bool = True) -> None:
   """A change-log row for ``project_id`` was added in this session; wake
-  its followers once the session commits."""
+  its followers once the session commits, and rebuild its results unless
+  ``rebuild`` is False (an agent still mid-turn: its results rebuild when the
+  turn ends, not on each half-done step)."""
   session.info.setdefault(_SESSION_KEY, set()).add(str(project_id))
+  if rebuild:
+    session.info.setdefault(_REBUILD_KEY, set()).add(str(project_id))
 
 
 @event.listens_for(Session, "after_commit")
 def _after_commit(session: Session) -> None:
   # The rows are committed by now: a failed wake must never surface as a
   # failed save, only as a follower that looks at its next safety check.
+  rebuilds = session.info.pop(_REBUILD_KEY, set())
   for project_id in session.info.pop(_SESSION_KEY, ()):
     try:
       wake(project_id)
     except Exception:
       log.exception("could not wake followers of project %s", project_id)
+    if project_id not in rebuilds:
+      continue
     try:
       _deliver(_source_changed, str(project_id))
     except Exception:
@@ -74,6 +83,7 @@ def _after_commit(session: Session) -> None:
 @event.listens_for(Session, "after_rollback")
 def _after_rollback(session: Session) -> None:
   session.info.pop(_SESSION_KEY, None)
+  session.info.pop(_REBUILD_KEY, None)
 
 
 def wake(project_id: str) -> None:
