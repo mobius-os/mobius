@@ -339,6 +339,22 @@ def test_needs_input_is_shown_only_after_a_clean_settle_of_the_asking_root(clien
   assert delegations.serialize_delegation(db, db.get(models.Delegation, row.id))["question"] is None
 
 
+def test_a_helper_asking_its_parent_stays_out_of_the_owner_drawer(
+  client, owner_token, db,
+):
+  """Waiting chats surface in the drawer; a helper waits on its parent instead."""
+  row, _question_id = _asked(client, owner_token, db, "drawer")
+  assert _status(db, row) == "needs_input"
+
+  listed = client.get("/api/chats", headers=_bearer(owner_token)).json()
+  refreshed = client.get(
+    f"/api/chats?ids={row.child_chat_id}", headers=_bearer(owner_token),
+  ).json()
+
+  assert row.child_chat_id not in {item["id"] for item in listed}
+  assert refreshed == []
+
+
 @pytest.mark.parametrize("terminal", ["failed", "stopped"])
 def test_a_failed_or_stopped_asking_run_reports_how_it_ended_not_a_question(
   client, owner_token, db, terminal, schedules,

@@ -156,6 +156,7 @@ import {
   withoutConfirmedDeletions,
 } from './confirmedDeletion.js'
 import {
+  chatWaitsOnOwner,
   ownerInputChangeFromEvent,
   reconcileChatRenameGuards,
   withChatOwnerActivity,
@@ -2682,11 +2683,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const ownerInputChatIds = useMemo(() => {
     const next = new Set()
     for (const chat of chats) {
-      if (
-        chat.owner_input_kind != null
-        // Compatibility with the prior list shape during live activation.
-        || chat.pending_question_id != null
-      ) next.add(chat.id)
+      if (chatWaitsOnOwner(chat)) next.add(chat.id)
     }
     return next
   }, [chats])

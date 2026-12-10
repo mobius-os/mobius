@@ -43,6 +43,7 @@ from app import (
 )
 from app.chat_visibility import (
   coerce_agent_settings,
+  listed_in_owner_drawer,
   provider_switch_allowed,
   visible_in_owner_drawer,
 )
@@ -534,6 +535,25 @@ def _switch_request_fingerprint(provider_id: str, settings_patch: dict) -> str:
 
 _visible_in_owner_drawer = visible_in_owner_drawer
 _MAX_CHAT_SUMMARY_IDS = 200
+
+
+def _owner_waiting_kind(
+  chat,
+  shows_requests: set[str],
+  secure_input_chats: frozenset[str],
+  *,
+  running: bool,
+) -> OwnerInputKind | None:
+  """Which owner interaction a drawer row waits on, if any.
+
+  The same signal surfaces a normally hidden chat in the drawer
+  (``listed_in_owner_drawer``) and marks the row's "waiting for you" state.
+  """
+  if questions.owner_waiting(
+    chat.pending_question_id, chat.id in shows_requests, running=running,
+  ):
+    return "question"
+  return "secure_input" if chat.id in secure_input_chats else None
 
 
 @router.post(
@@ -1176,12 +1196,34 @@ def list_chats(
     )
     .all()
   )
+  # Read from the request rows, as every projection does; this also keeps
+  # every drawer column on one covering index (see
+  # test_chat_list_projects_summaries_without_hydrating_transcripts).
+  shows_requests = waiting_chat_ids(db, ids)
+  secure_input_chats = secure_inputs.pending_chat_ids()
   if not include_app_chats:
     # Drawer history is the owner's browse list. Most app-attributed chats are
     # embedded app panels and stay hidden; an app can opt a spawned, first-class
     # owner conversation into the drawer by setting owner_visible at creation.
-    chats = [c for c in chats if _visible_in_owner_drawer(c)]
+    # A hidden chat waiting on the owner is listed too (listed_in_owner_drawer).
+    # Running is not known yet, so keep every chat that could be waiting (the
+    # not-running reading is the wider one) and settle it once it is.
+    chats = [c for c in chats if listed_in_owner_drawer(c, waiting_on_owner=(
+      _owner_waiting_kind(c, shows_requests, secure_input_chats, running=False)
+      is not None
+    ))]
   durable_running = running_chat_ids(db, (chat.id for chat in chats))
+  owner_kinds = {
+    chat.id: _owner_waiting_kind(
+      chat, shows_requests, secure_input_chats,
+      running=chat.id in durable_running or is_chat_running(chat.id),
+    )
+    for chat in chats
+  }
+  if not include_app_chats:
+    chats = [c for c in chats if listed_in_owner_drawer(
+      c, waiting_on_owner=owner_kinds[c.id] is not None,
+    )]
   wait_chat_ids = outstanding_wait_chat_ids(db)
   helper_chat_ids = background_helper_chat_ids(db, (chat.id for chat in chats))
   park_candidates = {
@@ -1193,26 +1235,16 @@ def list_chats(
   unseen_failures = chat_failure_activity.unseen_versions(
     db, (chat.id for chat in chats),
   )
-  secure_input_chats = secure_inputs.pending_chat_ids()
   if ids is None:
     record_memory_checkpoint_once(
       "shell_chat_list_first_response",
       chat_count=len(chats),
     )
-  # Read from the request rows, as every projection does; this also keeps
-  # every drawer column on one covering index (see
-  # test_chat_list_projects_summaries_without_hydrating_transcripts).
-  shows_requests = waiting_chat_ids(db, [chat.id for chat in chats])
   dependency_goals = presented_dependency_goals(db, (chat.id for chat in chats))
   deferred_goals = presented_deferred_goals(db, (chat.id for chat in chats))
   result = []
   for chat in chats:
-    row_running = chat.id in durable_running or is_chat_running(chat.id)
-    owner_kind = "question" if questions.owner_waiting(
-      chat.pending_question_id, chat.id in shows_requests, running=row_running,
-    ) else (
-      "secure_input" if chat.id in secure_input_chats else None
-    )
+    owner_kind = owner_kinds[chat.id]
     waits = [serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)] \
       if chat.id in wait_chat_ids else []
     park = continuation_handoff_for_chat(db, chat.id) if chat.id in park_candidates \
