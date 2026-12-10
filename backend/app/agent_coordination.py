@@ -707,9 +707,15 @@ def peer_roster(
   limit: int = MAX_PEERS,
   after_id: str | None = None,
   include_global_goals: bool = False,
+  scope_only: bool = False,
 ) -> PeerPage:
   """Every addressable peer: the current scope's agents, every running chat,
-  recently active chats and the parents of listed helpers."""
+  recently active chats and the parents of listed helpers.
+
+  ``scope_only`` keeps the roster to the scope's own agents. A Project's
+  shared screen and its confined agents use it: outside chats' titles,
+  status and Goals belong to the owner's instance-wide view alone.
+  """
   scope_rows = scope_participants(
     db, scope, current_chat_id=current_chat_id, limit=MAX_PEERS,
   )
@@ -727,14 +733,22 @@ def peer_roster(
   merged = {str(peer["id"]): peer for peer in scope_rows}
   for peer in live_rows:
     existing = merged.get(str(peer["id"]))
-    if existing is not None and peer.get("goal") is None:
-      peer["goal"] = existing.get("goal")
-    merged[str(peer["id"])] = peer
-  for peer in _idle_peers(
-    db, merged, current_chat_id=current_chat_id,
-    include_global_goals=include_global_goals,
-  ):
-    merged[str(peer["id"])] = peer
+    if existing is not None:
+      # A scope member that is running: its live state overlays the scope
+      # row, which keeps who it belongs to and its role in the scope.
+      existing.update(
+        status=peer["status"], online=peer["online"],
+        started_at=peer["started_at"], ended_at=None,
+        goal=peer.get("goal") or existing.get("goal"),
+      )
+    elif not scope_only:
+      merged[str(peer["id"])] = peer
+  if not scope_only:
+    for peer in _idle_peers(
+      db, merged, current_chat_id=current_chat_id,
+      include_global_goals=include_global_goals,
+    ):
+      merged[str(peer["id"])] = peer
   ordered = sorted(
     merged.values(),
     key=lambda peer: (
@@ -1401,9 +1415,11 @@ def agent_network_snapshot(
   *,
   peer_limit: int = MAX_PEERS,
   peer_after: str | None = None,
+  scope_only: bool = False,
 ) -> dict[str, Any] | None:
   """Run-bound global peer discovery in the model-facing shape; mailbox
-  delivery is a separate path."""
+  delivery is a separate path. A confined agent passes ``scope_only``: it
+  discovers only its own scope's agents."""
   scope = scope_for_chat(db, chat_id, physical_run_id)
   if scope is None:
     return None
@@ -1414,6 +1430,7 @@ def agent_network_snapshot(
     limit=peer_limit,
     after_id=peer_after,
     include_global_goals=False,
+    scope_only=scope_only,
   )
   return {
     "scope": {"kind": scope.kind, "id": scope.id},
@@ -1556,6 +1573,65 @@ def owner_project_snapshot(
       db, scope, member_ids=member_ids, limit=message_limit,
     ),
   )
+
+
+def project_activity_snapshot(
+  db: Session,
+  project_id: str,
+  *,
+  message_limit: int = 50,
+) -> dict[str, Any]:
+  """What a Project's shared screen shows the owner and every member alike:
+  the project's own agents and the notes among them, nothing from outside.
+
+  Unlike ``owner_project_snapshot`` it lists no running or recent chat outside
+  the project, and of the direct notes only those between two of its agents,
+  so a note to or from an unrelated chat never appears here.
+  """
+  scope = scope_for_project(db, project_id)
+  page = peer_roster(
+    db, scope, current_chat_id=None, limit=MAX_PEERS, scope_only=True,
+  )
+  member_ids = set(_scope_membership(db, scope, limit=None)[0])
+  message = models.AgentCoordinationMessage
+  within_project = and_(
+    message.to_chat_id.in_(member_ids), message.from_chat_id.in_(member_ids),
+  ) if member_ids else False
+  query = db.query(message).filter(or_(
+    and_(
+      message.room_kind == scope.kind,
+      message.room_id == scope.id,
+      or_(
+        message.to_chat_id.is_(None),
+        message.to_chat_id.in_(member_ids) if member_ids else False,
+      ),
+    ),
+    within_project,
+  ))
+  return _snapshot_payload(
+    scope,
+    self_chat_id=None,
+    peers=page.peers,
+    scope_peer_ids=page.scope_peer_ids,
+    peer_total=page.total,
+    online_peer_total=page.online_total,
+    next_peer_cursor=page.next_cursor,
+    messages=serialize_messages(
+      db, _recent_message_rows(query, limit=message_limit),
+    ),
+  )
+
+
+def scope_recipients_outside(
+  db: Session, sender_chat_id: str, sender_run_id: str | None,
+  recipients: list[str],
+) -> list[str]:
+  """Recipients outside the sender's own coordination scope."""
+  scope = scope_for_chat(db, sender_chat_id, sender_run_id)
+  if scope is None:
+    return list(recipients)
+  members = set(_scope_membership(db, scope, limit=None)[0])
+  return [chat_id for chat_id in recipients if chat_id not in members]
 
 
 def embedded_chat_snapshot(

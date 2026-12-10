@@ -884,3 +884,43 @@ def test_a_shared_project_on_an_apps_source_reads_it_only(client, auth, db):
   assert project_agent_access.role_for(db, row) == SHARED_APP_SOURCE_ROLE
   assert SHARED_APP_SOURCE_ROLE.spec.data == "read"
 
+
+
+def test_a_confined_project_agent_sees_and_mails_only_its_projects_agents(client, auth, db):
+  """A shared project's agent knows the project's other agents, never the
+  owner's unrelated chats, and its direct notes stay inside the project."""
+  from app.runner_registry import registry
+  project = _project(client, auth)["id"]
+  _share(client, auth, project)
+  key, chat, _ = _room_key(db, project, "edit", "ask", PACKAGES, "web")
+  teammate, _ = _chat_with_run(db, project)
+  outsider = chat_writer.create_chat(
+    id=str(uuid.uuid4()), title="Private errand", messages=[],
+  )
+  db.add(outsider)
+  outside_run = models.ChatRun(
+    id=str(uuid.uuid4()), root_run_id="r", chat_id=outsider.id, status="running",
+    provider="claude", goal_objective="Private plan",
+  )
+  outside_run.root_run_id = outside_run.id
+  db.add(outside_run)
+  db.commit()
+  for chat_id in (chat.id, teammate.id, outsider.id):
+    registry.mark_starting(chat_id)
+  headers = {"Authorization": f"Bearer {key}"}
+
+  room = client.get("/api/agent-coordination/room", headers=headers)
+  assert room.status_code == 200, room.text
+  listed = {peer["id"] for peer in room.json()["peers"]}
+  assert teammate.id in listed
+  assert outsider.id not in listed
+  assert "Private" not in room.text
+
+  refused = client.post("/api/agent-coordination/messages", headers=headers, json={
+    "recipients": [outsider.id], "kind": "note", "body": "hello",
+  })
+  assert refused.status_code == 422, refused.text
+  sent = client.post("/api/agent-coordination/messages", headers=headers, json={
+    "recipients": [teammate.id], "kind": "note", "body": "hello",
+  })
+  assert sent.status_code == 200, sent.text

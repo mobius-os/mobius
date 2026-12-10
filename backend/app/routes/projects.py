@@ -2076,8 +2076,10 @@ def project_agent_network(
   them: the owner and every member see the same. It
   never carries a chat's conversation."""
   project = _project_for(db, project_id, principal, "viewer")
-  from app.agent_coordination import owner_project_snapshot
-  return owner_project_snapshot(db, str(project.id), message_limit=limit)
+  # The project's own agents and notes only; the owner's instance-wide view
+  # stays on her own Activity route.
+  from app.agent_coordination import project_activity_snapshot
+  return project_activity_snapshot(db, str(project.id), message_limit=limit)
 
 
 @router.get("/{project_id}/agent-messages")

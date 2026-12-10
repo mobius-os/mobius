@@ -214,6 +214,8 @@ def current_network(
       principal.run_id,
       peer_limit=peer_limit,
       peer_after=peer_after,
+      # A confined agent discovers only its own project's agents.
+      scope_only=principal.app_agent is not None,
     )
   except ValueError as exc:
     raise HTTPException(422, str(exc)) from exc
@@ -230,6 +232,18 @@ async def send_current_message(
 ):
   if principal.chat_id is None or principal.run_id is None:
     raise HTTPException(403, "Current chat-bound agent run required.")
+  if principal.app_agent is not None and body.recipients and not body.broadcast:
+    outside = await asyncio.to_thread(
+      _recipients_outside_scope, principal.chat_id, principal.run_id,
+      list(body.recipients),
+    )
+    if outside:
+      # A confined agent's notes stay inside its project; reaching any other
+      # chat is the owner's own agents' path.
+      raise HTTPException(422, (
+        "These recipients are not agents on this project: "
+        + ", ".join(outside) + ". Send only to agents your room lists."
+      ))
   if body.delivery == DELIVERY_INTERRUPT and body.recipients:
     others = await asyncio.to_thread(
       _others_people, principal.chat_id, list(body.recipients),
@@ -348,6 +362,18 @@ def _others_people(sender_chat_id: str, recipients: list[str]) -> list[str]:
   with SessionLocal() as db:
     sender = _person_of(db, sender_chat_id)
     return [chat_id for chat_id in recipients if _person_of(db, chat_id) != sender]
+
+
+def _recipients_outside_scope(
+  sender_chat_id: str, sender_run_id: str, recipients: list[str],
+) -> list[str]:
+  from app.agent_coordination import scope_recipients_outside
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    return scope_recipients_outside(
+      db, sender_chat_id, sender_run_id,
+      list(dict.fromkeys(str(value) for value in recipients)),
+    )
 
 
 # One page of a note, with room in a control-tool result for its footer.

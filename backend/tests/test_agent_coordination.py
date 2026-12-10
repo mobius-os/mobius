@@ -3112,3 +3112,57 @@ def test_an_interrupt_never_reaches_another_persons_agent(monkeypatch):
     lambda _db, chat_id: {"mine": "owner", "my-helper": "owner"}.get(chat_id, "member:sam"),
   )
   assert route._others_people("mine", ["my-helper", "sams-chat"]) == ["sams-chat"]
+
+
+def test_a_projects_shared_activity_shows_only_its_own_agents_and_notes(client, auth, db):
+  """Everyone in a project sees its agents, a running member's still marked
+  as theirs, and the notes among them; never an unrelated chat or a note to
+  or from one, even while that chat's agent is running."""
+  from urllib.parse import urlsplit
+  from app.agent_coordination import project_activity_snapshot
+  project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
+  invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam"}).json()
+  sam = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+  }).json()
+  guest_chat = client.post(f"/api/projects/{project}/guest-chats",
+                           headers={"Authorization": f"Bearer {sam['access_token']}"}).json()["id"]
+  owner_chat = create_chat(id="team-owner", title="Owner's project chat", messages=[], project_id=project)
+  outsider = create_chat(id="private-errand", title="Private errand", messages=[])
+  db.add_all([owner_chat, outsider])
+  db.flush()
+  db.add_all([
+    make_goal_run(db, id="sam-run", root_run_id="sam-run", chat_id=guest_chat,
+                  status="running", provider="claude"),
+    make_goal_run(db, id="owner-run", root_run_id="owner-run", chat_id=owner_chat.id,
+                  status="running", provider="claude"),
+    make_goal_run(db, id="errand-run", root_run_id="errand-run", chat_id=outsider.id,
+                  status="running", provider="claude", goal_objective="Private plan"),
+  ])
+  db.commit()
+  for chat_id in (guest_chat, owner_chat.id, outsider.id):
+    registry.mark_starting(chat_id)
+  for sender, recipient, body in (
+    (owner_chat.id, guest_chat, "inside note"),
+    (owner_chat.id, outsider.id, "outside note"),
+  ):
+    agent_coordination.send_agent_message(
+      owner_id=db.query(models.Owner).first().id, sender_chat_id=sender,
+      sender_run_id="owner-run", recipients=[recipient], broadcast=False,
+      kind="note", body=body,
+    )
+
+  snapshot = project_activity_snapshot(db, project)
+  peers = {peer["id"]: peer for peer in snapshot["peers"]}
+  assert set(peers) == {guest_chat, owner_chat.id}
+  assert peers[guest_chat]["status"] == "running"
+  assert peers[guest_chat]["person"] == "member Sam"
+  bodies = json.dumps(snapshot["messages"])
+  assert "inside note" in bodies
+  assert "outside note" not in bodies
+  assert "Private" not in json.dumps(snapshot)
+
+  shared = client.get(f"/api/projects/{project}/agent-network",
+                      headers={"Authorization": f"Bearer {sam['access_token']}"})
+  assert shared.status_code == 200, shared.text
+  assert "Private" not in shared.text and "outside note" not in shared.text
