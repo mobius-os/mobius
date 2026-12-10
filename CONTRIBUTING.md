@@ -128,16 +128,24 @@ release is a version tag on it. Instances do not read Stable releases yet.
 
 1. Open a pull request into `stable`: from `main` to release everything, or
    from a release branch made from `stable` that picks the changes to release.
-   The required checks run on it.
-2. Merge it with a merge commit, never a squash, so `stable` keeps the history
-   of `main`. `main-image.yml` publishes the image of the merged commit.
+2. Add it to the merge queue. The queue tests the merged tree and adds it as a
+   merge commit, so `stable` keeps the history of `main`. `main-image.yml`
+   publishes the image of that commit and records the digest that passed its
+   launcher proof.
 3. Tag that commit and push the tag: `git tag v1.2.3 <commit>` and
-   `git push origin v1.2.3`. `.github/workflows/stable-release.yml` waits for
-   the image, moves the `stable` and `v1.2.3` image tags to it, and publishes
-   the GitHub release.
+   `git push origin v1.2.3`. `.github/workflows/stable-release.yml` checks the
+   tag, waits for the image proof, records a draft release with `release.json`
+   (version, commit and image digest), moves the `stable` and `v1.2.3` image
+   tags to that digest, and publishes the release last.
 
-The merge alone offers nothing; the tag does. Releases run one at a time, and a
-tag at or behind an existing release is refused.
+The merge alone offers nothing; the tag does. Tags are released in order, one
+at a time. A tag that is not newer than every recorded release is refused, and
+a rerun continues the release it recorded. The decisions are in
+`scripts/stable-release.py`.
+
+Two repository rules must exist before the first release: `stable` merges only
+through a merge queue that uses merge commits, and `v*` tags cannot be moved or
+deleted.
 
 ## Submitting a session branch
 

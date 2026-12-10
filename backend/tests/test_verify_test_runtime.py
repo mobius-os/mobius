@@ -911,7 +911,7 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
     in image_workflow
   )
   assert '--tag "$MAIN_IMAGE" "$SHA_IMAGE"' in image_workflow
-  assert image_workflow.count("--format '{{json .Manifest}}'") == 2
+  assert image_workflow.count("--format '{{json .Manifest}}'") == 3
   assert "--format '{{json .Image.Config.Labels}}'" in image_workflow
   assert '."org.opencontainers.image.revision"' in image_workflow
   assert '."org.opencontainers.image.source"' in image_workflow
@@ -931,7 +931,7 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   assert "DOCKER_BUILD_RECORD_UPLOAD: 'false'" in image_workflow
 
 
-def test_stable_release_offers_only_a_published_commit_of_stable():
+def test_stable_release_offers_only_a_proven_commit_of_stable():
   workflows = ROOT / ".github" / "workflows"
   release = (workflows / "stable-release.yml").read_text(encoding="utf-8")
   image_workflow = (workflows / "main-image.yml").read_text(encoding="utf-8")
@@ -943,13 +943,20 @@ def test_stable_release_offers_only_a_published_commit_of_stable():
   # The release moves tags of an image the protected branch already
   # published. A second publisher would be a second root-code authority.
   assert "docker/build-push-action" not in release
-  assert "git rev-list --first-parent FETCH_HEAD" in release
-  assert "git tag --list 'v*' --contains \"$GITHUB_SHA\"" in release
-  assert "actions/workflows/main-image.yml/runs?head_sha=$GITHUB_SHA" in release
+  # Every waiting tag keeps its place: the default queue drops all but one.
   assert "group: mobius-stable-release" in release
   assert "cancel-in-progress: false" in release
-  assert '--tag "$VERSION_IMAGE" --tag "$STABLE_IMAGE" "$SHA_IMAGE"' in release
-  assert "--verify-tag" in release
+  assert "queue: max" in release
+  # The draft is recorded before any image tag moves, and published last.
+  steps = [
+    release.index(f"stable-release.py {step}")
+    for step in ("gate", "proof", "record", "publish")
+  ]
+  move = release.index(
+    '--tag "$VERSION_IMAGE" --tag "$STABLE_IMAGE" "ghcr.io/mobius-os/mobius@$DIGEST"'
+  )
+  assert steps == sorted(steps)
+  assert steps[2] < move < steps[3]
   for action in (
     "actions/checkout", "docker/setup-buildx-action", "docker/login-action",
   ):
@@ -960,6 +967,16 @@ def test_stable_release_offers_only_a_published_commit_of_stable():
   assert "github.event.created != true" in image_workflow
   promote = image_workflow.split("\n  promote-main:\n", 1)[1]
   assert "github.ref == 'refs/heads/main'" in promote.split("\n    needs:", 1)[0]
+  # A stable commit is published only when the merge queue tested it as merged.
+  publish = image_workflow.split("\n  publish:\n", 1)[1].split("\n  host-helper-adoption:\n", 1)[0]
+  assert "if: github.ref == 'refs/heads/stable'" in publish
+  assert "runs?head_sha=$GITHUB_SHA&event=merge_group&status=success" in publish
+  assert publish.index("event=merge_group") < publish.index("docker/build-push-action")
+  # The proof names the digest that passed, after the launcher proof.
+  prove = image_workflow.split("\n  prove:\n", 1)[1].split("\n  promote-main:\n", 1)[0]
+  assert "needs: [publish, host-helper-adoption]" in prove
+  assert "name: image-proof" in prove
+  _assert_pinned_action(prove, "actions/upload-artifact")
 
 
 def test_hosted_concurrency_is_scoped_to_the_pull_request():

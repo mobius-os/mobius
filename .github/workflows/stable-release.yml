@@ -15,16 +15,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:
-      contents: write  # publish the GitHub release
+      contents: write  # write the draft and publish the release
       packages: write  # move the stable and version image tags
-      actions: read    # read the merged commit's image publication
-    # One Stable release at a time; a second tag waits for the first.
+      actions: read    # read the merged commit's image proof
+    # One Stable release at a time. Later tags wait in order, and each checks
+    # when it starts that it is still newer than every release.
     concurrency:
       group: mobius-stable-release
       cancel-in-progress: false
+      queue: max
     env:
       GH_TOKEN: ${{ github.token }}
-      SHA_IMAGE: ghcr.io/mobius-os/mobius:sha-${{ github.sha }}
       STABLE_IMAGE: ghcr.io/mobius-os/mobius:stable
       VERSION_IMAGE: ghcr.io/mobius-os/mobius:${{ github.ref_name }}
     steps:
@@ -32,78 +33,44 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Require a newer commit of stable
-        run: |
-          set -euo pipefail
-          # A version tag is a release only on a commit that a pull request
-          # merged into stable. It builds nothing: main-image.yml published
-          # this commit's image when the protected branch received it.
-          git fetch -q origin stable
-          # Count, never `grep -q`: an early match would end the pipe and
-          # pipefail would report a commit that is on stable as missing.
-          on_stable="$(git rev-list --first-parent FETCH_HEAD | grep -cx "$GITHUB_SHA" || true)"
-          if [ "$on_stable" != 1 ]; then
-            echo "$GITHUB_REF_NAME is not on stable." >&2
-            exit 1
-          fi
-          # Stable only moves forward: owners are never offered an older build.
-          newer="$(git tag --list 'v*' --contains "$GITHUB_SHA" | grep -vx "$GITHUB_REF_NAME" || true)"
-          if [ -n "$newer" ]; then
-            echo "A release at or after this commit already exists: $newer" >&2
-            exit 1
-          fi
-      - name: Wait for the image publication of this commit
-        run: |
-          set -euo pipefail
-          # The same proof main waits for before its tag moves: the image is
-          # published and its worker reached an installed launcher by itself.
-          for _ in $(seq 1 120); do
-            conclusions="$(
-              gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main-image.yml/runs?head_sha=$GITHUB_SHA" \
-                --jq '[.workflow_runs[] | .conclusion // "running"] | join(" ")'
-            )"
-            case " $conclusions " in
-              *" success "*) exit 0 ;;
-              *" running "*) sleep 30 ;;
-              *) echo "The image publication for $GITHUB_SHA did not succeed: ${conclusions:-no run}." >&2; exit 1 ;;
-            esac
-          done
-          echo "The image publication for $GITHUB_SHA did not finish within 60 minutes." >&2
-          exit 1
+      # The decisions live in scripts/stable-release.py, where tests run them.
+      - id: gate
+        name: Require a commit of stable that is newer than every release
+        run: python3 scripts/stable-release.py gate
+      - id: proof
+        name: Wait for the image that passed its launcher proof
+        if: steps.gate.outputs.state != 'done'
+        run: python3 scripts/stable-release.py proof
+      - name: Record the release as a draft before any image tag moves
+        if: steps.gate.outputs.state != 'done'
+        env:
+          DIGEST: ${{ steps.proof.outputs.digest }}
+          STATE: ${{ steps.gate.outputs.state }}
+        run: python3 scripts/stable-release.py record --digest "$DIGEST" --state "$STATE"
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        if: steps.gate.outputs.state != 'done'
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.gate.outputs.state != 'done'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: offer
-        name: Move the stable and version image tags to this image
+      - name: Move the stable and version image tags to the proven image
+        if: steps.gate.outputs.state != 'done'
+        env:
+          DIGEST: ${{ steps.proof.outputs.digest }}
         run: |
           set -euo pipefail
-          digest_of() {
-            docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -er '.digest'
-          }
-          expected="$(digest_of "$SHA_IMAGE")"
+          # Promote the digest itself: the sha tag can be rebuilt after its proof.
           docker buildx imagetools create --prefer-index=false \
-            --tag "$VERSION_IMAGE" --tag "$STABLE_IMAGE" "$SHA_IMAGE"
+            --tag "$VERSION_IMAGE" --tag "$STABLE_IMAGE" "ghcr.io/mobius-os/mobius@$DIGEST"
           for image in "$VERSION_IMAGE" "$STABLE_IMAGE"; do
-            moved="$(digest_of "$image")"
-            if [ "$moved" != "$expected" ]; then
-              echo "$image resolved to $moved, expected $expected." >&2
+            moved="$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -er '.digest')"
+            if [ "$moved" != "$DIGEST" ]; then
+              echo "$image resolved to $moved, expected $DIGEST." >&2
               exit 1
             fi
           done
-          echo "digest=$expected" >> "$GITHUB_OUTPUT"
-      - name: Publish the GitHub release
-        env:
-          DIGEST: ${{ steps.offer.outputs.digest }}
-        run: |
-          set -euo pipefail
-          # The release is the last step, so its presence means the image tags
-          # already moved. A rerun after a lost response finds it published.
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            exit 0
-          fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "Möbius $GITHUB_REF_NAME" \
-            --notes "Image: \`$SHA_IMAGE@$DIGEST\`"
+      - name: Publish the release
+        if: steps.gate.outputs.state != 'done'
+        run: python3 scripts/stable-release.py publish
