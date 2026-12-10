@@ -372,12 +372,12 @@ test('an app whose key stopped working asks for a fresh value in one step, namin
     granted: true, sites: [], ticket: 't', reason: 'Slack refused it',
     key_sharers: { apps: [7], agents: false },
   }
-  const words = requestWording(renew, { 5: 'Slack Bridge', 7: 'Slack Bot Maker' })
+  const words = requestWording(renew, { 5: 'Slack Bridge', 7: 'Team Bot' })
   assert.equal(words.kind, 'renew')
   assert.equal(words.needsValue, true)
   assert.deepEqual(words.lead, [{ text: 'Slack Bridge', strong: true }, ' says ',
     { text: 'slack-config-token', strong: true }, ' stopped working. Paste a fresh one?'])
-  assert.match(words.note, /Slack Bridge never sees it\. Slack Bot Maker uses it too and gets the new value\.$/)
+  assert.match(words.note, /Slack Bridge never sees it\. Team Bot uses it too and gets the new value\.$/)
   assert.match(words.denyNote, /keeps the current value/)
   // Only the value: no sites, slot or vault password ride along.
   assert.deepEqual(approvalBody(renew, 'xoxe-fresh'), { ticket: 't', value: 'xoxe-fresh' })

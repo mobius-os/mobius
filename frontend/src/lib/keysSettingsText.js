@@ -387,7 +387,7 @@ export function requestKeySharers(keys, request) {
   }
 }
 
-/** "Slack Bot Maker and your agents use it too", or '' when nobody else does. */
+/** "Team Bot and your agents use it too", or '' when nobody else does. */
 export function sharersLine(sharers, names) {
   const who = [...(sharers?.apps || []).map(id => appLabel(names, id)), ...(sharers?.agents ? ['your agents'] : [])]
   if (who.length === 0) return ''

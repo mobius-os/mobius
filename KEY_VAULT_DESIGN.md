@@ -94,7 +94,8 @@ Status: draft for review.
    with no vault password, as Settings saves one. Who may use the key, where
    and how it is sent stay as they are, and the app never sees the value.
    Every later ordinary ask reports it (`renew`: `pending` or `denied`)
-   until the owner pastes one; Not now answers that ask only, so the app's
+   until a new value is saved, on the card or in Settings, which settles
+   every app's ask for that key; Not now answers that ask only, so the app's
    next `renew` asks anew. Only a key the owner saved with one value takes
    it: a key an app saved for itself is replaced by that app, and a key of
    several parts or a sign-in on its page. An app not yet allowed, or a key

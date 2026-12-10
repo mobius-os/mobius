@@ -2521,3 +2521,20 @@ def test_a_fresh_value_needs_no_vault_password_and_keeps_a_locked_key_locked(vau
   vault.approve_request(request["id"], {"ticket": _ticket(vault, request["id"]), "value": FRESH})
   [record] = [k for k in vault.list_keys() if k["name"] == "echo"]
   assert record["locked"] is True
+
+
+def test_a_new_value_saved_anywhere_settles_every_apps_ask_for_a_fresh_one(vault):
+  vault.put_key("echo", {"grants": _grants(apps=[WEATHER, 11])})
+  first = vault.request_access(WEATHER, install(WEATHER), RENEW)
+  vault.request_access(11, install(11), RENEW)
+  assert len(vault.list_requests()) == 2
+  # The owner's paste on one app's card is the fresh value for both.
+  vault.approve_request(first["id"], {"ticket": _ticket(vault, first["id"]), "value": FRESH})
+  assert vault.list_requests() == []
+  assert "renew" not in vault.request_access(11, install(11), {"key": "echo"})
+  # A change that saves no value leaves an ask waiting; replacing the value in Settings settles it.
+  vault.request_access(WEATHER, install(WEATHER), RENEW)
+  vault.put_key("echo", {"grants": _grants(apps=[WEATHER, 11], agents=False)})
+  assert [r["renew"] for r in vault.list_requests()] == [True]
+  vault.put_key("echo", {"value": FRESH + "-2"})
+  assert vault.list_requests() == []

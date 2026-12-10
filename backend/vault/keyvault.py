@@ -2364,9 +2364,11 @@ class Vault:
       if kept_origin:
         self._records[name]["origin"] = kept_origin
         self._drop_orphaned_origin(self._records[name])
-      # A request is settled once its asker may reach every site it asked for.
+      # A request is settled once its asker may reach every site it asked for,
+      # and an ask for a fresh value once any new value is saved, wherever.
       for rid in [rid for rid, item in self._requests.items()
-                  if item["key"] == name and _grant_settles(asker_grant(grants, item), item)]:
+                  if item["key"] == name and (_grant_settles(asker_grant(grants, item), item)
+                                              or (new_values and item.get("renew")))]:
         del self._requests[rid]
       self._audit_change(name, actor, "added" if existing is None else "updated")
       if locking:
@@ -2994,7 +2996,8 @@ class Vault:
     it was saved, and a key of several parts or a sign-in on its page.
     The answer carries ``renew``: ``pending`` while the owner hasn't
     answered, and each later ordinary ask reports it (``pending`` or
-    ``denied``) until the owner pastes a value, which settles it. A refusal
+    ``denied``) until a new value is saved, on the card or in Settings, which
+    settles it. A refusal
     answers that one ask: asking again (the owner tapped the app's button
     again) asks anew. The caller holds a change open.
     """
@@ -3167,8 +3170,8 @@ class Vault:
       raise VaultError(400, "A fresh value changes only the value.")
     if body.get("value") is None:
       raise VaultError(400, f"Paste the fresh value for {name}.")
+    # Saving the value settles this ask and any other app's for the same key.
     result = self.put_key(name, {"value": body["value"]}, actor=actor)
-    self._requests.pop(request_id, None)
     self._audit_change(name, actor, f"saved a fresh value for {_asker_label(request)}")
     return {**result, "renewed": request["app"] if request["requester"] != "agent" else "agents"}
 
