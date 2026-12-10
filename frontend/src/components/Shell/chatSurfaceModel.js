@@ -2,7 +2,7 @@
 // physically independent layout worlds while preserving one stable mount per
 // chat inside each world.
 
-import { SINGLE_SLOT_PANE } from './paneModel.js'
+import { flatten, SINGLE_SLOT_PANE } from './paneModel.js'
 
 export const STANDARD_CHAT_WORLD = 'standard'
 export const BUILDER_CHAT_WORLD = 'builder'
@@ -10,6 +10,34 @@ export const FOCUSED_BUILDER_CHAT_SURFACE = '__builder-focused-chat__'
 
 export function chatSurfaceKey(world, chatId) {
   return `${world}:chat:${chatId}`
+}
+
+// The one chat a workspace shows when that chat is all it holds: Standard's
+// chat screen, or Builder's only tab. Builder navigation never rewrites
+// Standard's screen, so Builder answers from its tab alone.
+function oneChatId(workspace) {
+  if (workspace?.viewMode !== 'panes') {
+    return workspace?.singleScreen?.kind === 'chat' ? String(workspace.singleScreen.id) : null
+  }
+  const tabs = flatten(workspace)
+  return tabs.length === 1 && tabs[0].kind === 'chat' ? String(tabs[0].id) : null
+}
+
+/** That one chat's surface in the workspace's current world, else null. */
+export function oneChatSurfaceKey(workspace) {
+  const chatId = oneChatId(workspace)
+  if (chatId == null) return null
+  return chatSurfaceKey(workspace.viewMode === 'panes' ? BUILDER_CHAT_WORLD : STANDARD_CHAT_WORLD, chatId)
+}
+
+/** For a direct same-chat mode flip only. Different chats keep their own
+ * views. `destination` is the workspace the flip itself produces. */
+export function oneChatModeHandoff(workspace, destination) {
+  if (workspace.viewMode === destination.viewMode) return null
+  const chatId = oneChatId(workspace)
+  return chatId != null && chatId === oneChatId(destination)
+    ? { from: oneChatSurfaceKey(workspace), to: oneChatSurfaceKey(destination) }
+    : null
 }
 
 /**

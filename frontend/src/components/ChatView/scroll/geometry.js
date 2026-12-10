@@ -639,8 +639,11 @@ export function topRevealAnchorMode(scrollEl, targetEl, topGap = 0) {
  * A reader can begin moving through latest-user reservation. There may be no
  * exact visible row in that region, but the gesture must still retire live
  * follow. Settle at the latest real-content tail; spacer is then recomputed
- * from whether the held viewport still shows the latest user row. */
-export function contentHoldModeFromScroll(scrollEl) {
+ * from whether the held viewport still shows the latest user row.
+ *
+ * `scrollTop` names the viewport top to describe; a same-chat mode switch
+ * passes where the incoming view's top will fall. */
+export function contentHoldModeFromScroll(scrollEl, scrollTop = scrollEl?.scrollTop) {
   if (!scrollEl) return null
   // Lifecycle anchors must describe visible conversation content. Live scroll
   // handling may temporarily anchor reserved room, but foreground/chat restore
@@ -652,8 +655,8 @@ export function contentHoldModeFromScroll(scrollEl) {
   // fallback below reuses this anchor rather than rebuilding it, since
   // `anchorModeFromScroll` would perform the identical walk over identical,
   // unwritten geometry and produce the identical mode.
-  const row = _topmostVisibleMsg(scrollEl)
-  const visibleAnchor = _anchorModeForRow(scrollEl, row, scrollEl.scrollTop)
+  const row = _topmostVisibleMsg(scrollEl, scrollTop)
+  const visibleAnchor = _anchorModeForRow(scrollEl, row, scrollTop)
   // The row is already in hand — validate against it directly rather than
   // re-resolving through the scroll container.
   if (visibleAnchor && _anchorModeIntersectsContent(
@@ -669,7 +672,7 @@ export function contentHoldModeFromScroll(scrollEl) {
   // canonical row intersects it. While the reader is still inside real
   // content, preserve the exact scrollTop with the nearest keyed row's offset.
   // Only reserved blank space settles to the real-content tail.
-  if ((scrollEl.scrollTop || 0) <= realContentBottom + 1) {
+  if ((scrollTop || 0) <= realContentBottom + 1) {
     if (visibleAnchor) return visibleAnchor
   }
   return bottomAnchorModeFromScroll(scrollEl)
