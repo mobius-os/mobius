@@ -4,8 +4,10 @@
 }
 
 /* Who else has the file open, in the colour of their cursor (white text:
-   lib/peerColor.js keeps every colour at AA contrast with it). */
-.project-source-editor__peers { display: inline-flex; gap: 4px; min-width: 0; overflow: hidden; }
+   lib/peerColor.js keeps every colour at AA contrast with it). On a narrow
+   header the names are what give way, down to nothing; the label still
+   names everyone. */
+.project-source-editor__peers { flex: 0 1 auto; display: inline-flex; gap: 4px; min-width: 0; overflow: hidden; }
 .project-source-editor__peers > span {
   max-width: 120px;
   overflow: hidden;
@@ -22,7 +24,10 @@
 
 @container project-finder (max-width: 679px) {
   .project-finder__pane-actions { flex-wrap: wrap; justify-content: flex-end; }
-  .project-source-editor__state { flex-basis: 100%; text-align: right; }
+  /* Names share Done's row, in whatever room it leaves; the save state goes
+     below, so the header grows by one row at most. */
+  .project-source-editor__peers { flex: 1 1 0; justify-content: flex-end; }
+  .project-source-editor__state { order: 1; flex-basis: 100%; text-align: right; }
   .project-source-editor__scroll-hint {
     display: block;
     position: sticky;

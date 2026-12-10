@@ -53,3 +53,21 @@ test('white names on every person’s colour reach WCAG AA contrast for small te
     assert.ok(ratio >= 4.5, `${color}: ${ratio.toFixed(2)}:1`)
   }
 })
+
+// On a phone the names once took the whole header: the actions row never
+// shrank, so the file name was squeezed to nothing and Done pushed off the edge.
+test('co-editors’ names give way in a narrow header, keeping the file name and Done', async () => {
+  const { readFileSync } = await import('node:fs')
+  const read = name => readFileSync(new URL(`../../components/Projects/${name}`, import.meta.url), 'utf8')
+  const rule = (css, selector) => css.match(new RegExp(`^\\s*${selector.replace(/[.]/g, '\\.')} \\{([^}]*)\\}`, 'm'))[1]
+  const projects = read('Projects.css')
+  const editor = read('ProjectSourceEditor.css')
+  assert.match(rule(projects, '.project-finder__pane-title'), /flex: 1 0 \d+px/)
+  const actions = rule(projects, '.project-finder__pane-actions')
+  assert.match(actions, /flex: 0 1 auto/)
+  assert.match(actions, /min-width: 0/)
+  const peers = rule(editor, '.project-source-editor__peers')
+  assert.match(peers, /flex: 0 1 auto/)
+  assert.match(peers, /min-width: 0/)
+  assert.match(peers, /overflow: hidden/)
+})
