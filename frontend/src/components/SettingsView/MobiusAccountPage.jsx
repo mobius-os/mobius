@@ -19,6 +19,8 @@ import useMobiusSignIn from '../../hooks/useMobiusSignIn.js'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import useAuthedImageUrl from '../../hooks/useAuthedImageUrl.js'
 import { AVATAR_PATH, avatarKey, mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
+import { disconnectRecoveryWarning } from '../../lib/keysSettingsText.js'
+import { RECOVERY_QUERY, useVaultRecovery } from './keysQueries.js'
 import {
   AVATAR_TYPES,
   HANDLE_PATTERN,
@@ -1093,11 +1095,15 @@ function DeploymentsSection({ identity, signedIn, active, railwayQuery, onReconn
 
 // ── Account ───────────────────────────────────────────────────────────────
 
-function AccountSection({ identity, intent, onIntent, onDisconnected, dashboard }) {
+export function AccountSection({ identity, intent, onIntent, onDisconnected, dashboard }) {
+  const queryClient = useQueryClient()
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const panelRef = useRef(null)
   const confirming = intent === 'disconnect' || intent === 'reconnect'
+  // Unlinking makes the account delete the vault's email reset share: say so first.
+  const recoveryQuery = useVaultRecovery({ enabled: confirming && identity.account_mode !== 'managed' })
+  const recoveryWarning = disconnectRecoveryWarning(recoveryQuery.data)
   useEffect(() => {
     if (confirming) panelRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
   }, [confirming])
@@ -1125,6 +1131,7 @@ function AccountSection({ identity, intent, onIntent, onDisconnected, dashboard 
     setError('')
     try {
       await mobiusAccessRequest('/identity/link', { method: 'DELETE' })
+      queryClient.invalidateQueries({ queryKey: RECOVERY_QUERY })
       onDisconnected(intent === 'reconnect')
     } catch (disconnectError) {
       setError(disconnectError.status === 502
@@ -1158,8 +1165,11 @@ function AccountSection({ identity, intent, onIntent, onDisconnected, dashboard 
                 ? 'Your account and deployments stay intact. This link is replaced so you can sign in again and approve deployment management.'
                 : 'Your mobius.you account and its deployments stay intact. This Möbius will stop showing or editing that account until you sign in again.'}
             </p>
+            {recoveryWarning && (
+              <p className="settings-item-panel__text settings-field__hint--error" role="note">{recoveryWarning}</p>
+            )}
             <div className="settings-actions">
-              <button type="button" className="settings__btn settings__btn--danger settings__btn--sm" disabled={pending} onClick={disconnect}>
+              <button type="button" className="settings__btn settings__btn--danger settings__btn--sm" disabled={pending || recoveryQuery.isLoading} onClick={disconnect}>
                 {pending ? (reconnecting ? 'Preparing…' : 'Disconnecting…') : (reconnecting ? 'Disconnect and sign in again' : 'Disconnect')}
               </button>
               <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={pending} onClick={() => { setError(''); onIntent(null) }}>Keep connected</button>

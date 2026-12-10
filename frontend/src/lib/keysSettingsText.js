@@ -357,14 +357,38 @@ export function shownRequests(pending, showAll) {
 
 /**
  * Why the vault password can't be reset by email here, in a short line; ''
- * when it can (or while the answer loads, so nothing flickers).
+ * when it can (or while the answer loads, so nothing flickers). Signing in
+ * to the account is not enough by itself: email reset is then turned on
+ * with the vault password.
  */
 export function recoveryHint(recovery) {
   if (!recovery || recovery.enabled) return ''
-  if (recovery.available) return 'Email reset is off, so a forgotten password can’t be reset. Turn it on from the Keys page.'
-  if (recovery.reason === 'relink_needed') return 'To reset a forgotten password by email, connect your Möbius account again in Settings.'
-  if (recovery.reason === 'not_linked') return 'Sign in to a Möbius account in Settings to reset a forgotten password by email.'
-  return 'Email reset can’t be reached right now.'
+  if (recovery.available) {
+    return recovery.configured
+      ? 'Email reset isn’t finished: your Möbius account doesn’t hold its half. Turn it on again from the Keys page.'
+      : 'Email reset is off, so a forgotten password can’t be reset. Turn it on from the Keys page.'
+  }
+  if (recovery.reason === 'relink_needed') {
+    return 'To reset a forgotten password by email, connect your Möbius account again in Settings › Account, then turn email reset on from the Keys page with your vault password.'
+  }
+  if (recovery.reason === 'not_linked') {
+    return 'To reset a forgotten password by email, sign in to your Möbius account in Settings › Account, then turn email reset on from the Keys page with your vault password.'
+  }
+  return recovery.configured
+    ? 'Email reset is set up, but your Möbius account can’t be reached to check it right now.'
+    : 'Email reset can’t be reached right now.'
+}
+
+/**
+ * What the Email reset row offers: 'on' while the account can take a share
+ * and email reset isn't on, 'off' while the vault keeps its half (even with
+ * the account out of reach: turning off starts in the vault), else null.
+ */
+export function recoveryAction(recovery) {
+  if (!recovery) return null
+  if (recovery.available && !recovery.enabled) return 'on'
+  if (recovery.enabled || recovery.configured) return 'off'
+  return null
 }
 
 /** The Keys page's Email reset row: its title and one quiet line. */
@@ -376,10 +400,31 @@ export function recoveryRow(recovery) {
       sub: `Forgot the password? A code sent to ${recovery.email_hint || 'your account’s email'} sets a new one. Locked keys stay locked.`,
     }
   }
+  if (recovery.account_cleanup_pending) {
+    return {
+      title: 'Email reset is off',
+      sub: 'Your Möbius account couldn’t be reached, so it still keeps its old half, which opens nothing now. Möbius removes it once the account answers.',
+    }
+  }
   if (recovery.available) {
-    return { title: 'Email reset is off', sub: 'Turn it on so a code emailed to you can reset a forgotten password.' }
+    return recovery.configured
+      ? { title: 'Email reset isn’t finished', sub: 'Your Möbius account doesn’t hold its half. Turn it on again with your vault password.' }
+      : { title: 'Email reset is off', sub: 'Turn it on so a code emailed to you can reset a forgotten password.' }
+  }
+  if (recovery.configured) {
+    return { title: 'Email reset is set up here', sub: `${recoveryHint(recovery)} Turning it off works here regardless.` }
   }
   return { title: 'Email reset', sub: recoveryHint(recovery) }
+}
+
+/**
+ * What disconnecting the Möbius account costs while email reset is set up:
+ * the account deletes its half, and signing in again, even to the same
+ * account, does not bring it back. '' when there is nothing to lose.
+ */
+export function disconnectRecoveryWarning(recovery) {
+  if (!recovery?.enabled && !recovery?.configured) return ''
+  return 'This also turns off email reset of your vault password: your account deletes its half. Signing in again, even to the same account, doesn’t turn it back on; that takes your vault password in Settings › Keys.'
 }
 
 /** What a refused reset code says: attempts left, or ask for a new code. */
@@ -394,7 +439,7 @@ export function resetCodeError(error) {
   return error?.message || 'The password couldn’t be reset.'
 }
 
-/** A typed reset code as the six digits it holds (spaces and dashes ignored). */
+/** A typed reset code as the eight digits it holds (spaces and dashes ignored). */
 export function resetCodeDigits(text) {
   return String(text || '').replace(/[\s-]/g, '')
 }
