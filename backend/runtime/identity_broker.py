@@ -247,6 +247,10 @@ MANAGED_RAILWAY_INSTANCE_WRITES = (
   )),
 )
 MANAGED_USER_AGENT = "mobius-managed-deployment/1"
+# Each phase of a managed upstream call (connect, send, read) waits this long.
+# The app's vault-recovery calls wait longer than all three together, so the
+# app never gives up on a share write the broker may still hear back about.
+MANAGED_UPSTREAM_TIMEOUT = 30.0
 
 # Monotonic marker read (without importing this module) by the frozen launcher
 # and runtime provenance. Bump it whenever the served app starts depending on
@@ -1510,7 +1514,7 @@ class Broker:
         issuer + managed_path,
         content=body if body else None,
         headers=forwarded,
-        timeout=30.0,
+        timeout=MANAGED_UPSTREAM_TIMEOUT,
       )
       return self.client.send(request, stream=True)
     declared = INFERENCE_ROUTES.get((method, route_path)) if not split.query else None

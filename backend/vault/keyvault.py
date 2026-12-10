@@ -257,6 +257,14 @@ LOCK_HYBRID_INFO = b"mobius-vault-lock-v2-x25519-mlkem768"
 # mobius.you account keeps B, and R is never stored.
 LOCK_RECOVERY_INFO = b"mobius-vault-lock-recovery-v1"
 RECOVERY_SHARE_BYTES = 32
+# How long a share upload the server stopped waiting for may still land at
+# the account: far longer than any account call waits (the server waits out
+# the broker's whole upstream wait). A split whose upload is that recent is
+# kept, and email reset dropped meanwhile can't be turned on again until then.
+RECOVERY_SETTLE_SECS = 10 * 60
+# Splits one lock keeps at most: the confirmed one and a few whose upload
+# outcome is unknown (each a wrap of a few KB).
+MAX_RECOVERY_SPLITS = 8
 MAX_REASON = 300
 # The sites one ask may list, as stored: ten asks from one app stay small.
 MAX_ASK_SITES_BYTES = 8 * 1024
@@ -1800,6 +1808,11 @@ class LockKeys:
     return cls(X25519PrivateKey.from_private_bytes(raw[:32]), MLKEM768PrivateKey.from_seed_bytes(raw[32:]))
 
 
+def _recovery_clock() -> int:
+  """Whole seconds since the epoch, as email reset splits record them."""
+  return int(time.time())
+
+
 class KeyLock:
   """The owner's vault password, and the lock it opens.
 
@@ -1822,19 +1835,26 @@ class KeyLock:
   resealed. ``lock.json`` is absent until the owner sets a password.
 
   Email reset (optional, ``recovery`` in ``lock.json``): the same private
-  halves wrapped a second time, under a key derived from a random recovery
-  key R split as R = A XOR B. The lock keeps A and the wrap; B leaves the
-  vault once, for the owner's mobius.you account, which hands it back only
-  for a code it emailed. Resetting with B rewraps the private halves under a
-  new password and makes a fresh split, so a used B never opens the lock
-  again. A lock without ``recovery`` (any lock made before it) works as
-  before.
+  halves wrapped again, under a key derived from a random recovery key R
+  split as R = A XOR B. The lock keeps A and the wrap; B leaves the vault
+  once, for the owner's mobius.you account, which hands it back only for a
+  code it emailed. Resetting with B rewraps the private halves under a new
+  password and makes a fresh split. A lock without ``recovery`` (any lock
+  made before it) works as before.
 
-  Each split has a random ``generation``. The server hands B to the account
-  and then confirms that generation (``hand_over``), so the lock knows
-  whether the account holds the B for its current wrap: a split the account
-  never confirmed (a failed upload, a crash between the two steps) is set up
-  here but not on.
+  Each such split has a random ``generation``. The server hands B to the
+  account and then confirms that generation (``hand_over``), so the lock
+  knows the account took it; a split never confirmed is set up here but not
+  on. The account keeps one share and a new upload replaces it, but an
+  upload the server stopped waiting for can still land after a newer one.
+  So the lock keeps every split whose B the account may hold (``recovery``
+  is a list, oldest first): the confirmed one until a newer one is
+  confirmed, a used one until its successor is (so a reset whose answer was
+  lost can be made again with the same B), and one whose upload outcome is
+  unknown until a confirmed upload started after it could land. Turning
+  email reset off drops them all; if one may still land, email reset can't
+  be turned on again for a while (``recovery_settling_until``), so a share
+  arriving late never stands for a split made after it.
   """
 
   def __init__(self, path: Path) -> None:
@@ -1853,13 +1873,19 @@ class KeyLock:
     return self._stored is not None and "mlkem_public" in self._stored
 
   @property
+  def _splits(self) -> list[dict]:
+    """The email reset splits kept, oldest first."""
+    recovery = (self._stored or {}).get("recovery")
+    return list(recovery) if isinstance(recovery, list) else []
+
+  @property
   def has_recovery(self) -> bool:
-    return self._stored is not None and isinstance(self._stored.get("recovery"), dict)
+    return bool(self._splits)
 
   @property
   def recovery_handed_over(self) -> bool:
-    """Whether the account confirmed it holds the B of the current split."""
-    return self.has_recovery and self._stored["recovery"].get("handed_over") is True
+    """Whether the account confirmed it took the B of a split kept here."""
+    return any(split.get("handed_over") is True for split in self._splits)
 
   def seal(self, value: bytes, bound_to: bytes) -> dict:
     """``value`` sealed so only the password opens it."""
@@ -1939,7 +1965,7 @@ class KeyLock:
       keys = LockKeys(X25519PrivateKey.from_private_bytes(raw), MLKEM768PrivateKey.generate())
       # Same password, so the same derived key wraps both halves; a fresh nonce.
       # Email reset needs the hybrid lock, so an X25519-only one has none.
-      self._save(kek, stored["kdf"], keys, recovery=None)
+      self._save(kek, stored["kdf"], keys, recovery=None, settling=None)
       return keys
 
   @staticmethod
@@ -1955,19 +1981,22 @@ class KeyLock:
     self.check_new_password(password)
     kdf = {**LOCK_KDF, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
     with self._deriving:
-      recovery = None
       if private is not None and self._stored is not None and self._same_lock(private):
-        recovery = self._stored.get("recovery")
-      self._save(self._kek(password, kdf), kdf, private or LockKeys.generate(), recovery=recovery)
+        recovery, settling = self._splits, self._settling_until([])
+      else:
+        recovery, settling = None, self._settling_until(self._splits)
+      self._save(self._kek(password, kdf), kdf, private or LockKeys.generate(), recovery=recovery,
+                 settling=settling)
 
   def _same_lock(self, private: LockKeys) -> bool:
     """Whether ``private`` is this lock's (a change can race a replacement)."""
     public = base64.b64encode(private.x25519.public_key().public_bytes_raw()).decode()
     return self._stored is not None and hmac.compare_digest(self._stored["public"], public)
 
-  def _save(self, kek: AESGCM, kdf: dict, private: LockKeys, *, recovery: dict | None) -> None:
+  def _save(self, kek: AESGCM, kdf: dict, private: LockKeys, *, recovery: list | None,
+            settling: int | None) -> None:
     """Write the lock: its public halves plainly, its private halves wrapped
-    under ``kek``, and the email reset's wrap of the same halves when given
+    under ``kek``, and the email reset splits of the same halves when given
     (with ``_deriving`` held)."""
     nonce = secrets.token_bytes(12)
     stored = {"version": 2, "kdf": kdf,
@@ -1975,9 +2004,17 @@ class KeyLock:
               "mlkem_public": base64.b64encode(private.mlkem.public_key().public_bytes_raw()).decode(),
               "nonce": base64.b64encode(nonce).decode(),
               "wrapped": base64.b64encode(kek.encrypt(nonce, private.raw(), LOCK_INFO)).decode()}
-    if recovery is not None:
+    self._write(self._with_recovery(stored, recovery, settling))
+
+  @staticmethod
+  def _with_recovery(stored: dict, recovery: list | None, settling: int | None) -> dict:
+    stored = {key: value for key, value in stored.items()
+              if key not in ("recovery", "recovery_settling_until")}
+    if recovery:
       stored["recovery"] = recovery
-    self._write(stored)
+    if settling is not None:
+      stored["recovery_settling_until"] = settling
+    return stored
 
   def _write(self, stored: dict) -> None:
     _atomic_write(self.path, json.dumps(stored, indent=1, sort_keys=True).encode())
@@ -1992,8 +2029,8 @@ class KeyLock:
   @classmethod
   def _split(cls, private: LockKeys) -> tuple[dict, bytes]:
     """A fresh recovery wrap of ``private`` (a new generation, not handed
-    over yet) and the share B that opens it with the A it keeps. R itself is
-    wiped (as far as Python allows)."""
+    over yet, and when it was made) and the share B that opens it with the
+    A it keeps. R itself is wiped (as far as Python allows)."""
     recovery_key = bytearray(secrets.token_bytes(RECOVERY_SHARE_BYTES))
     kept = secrets.token_bytes(RECOVERY_SHARE_BYTES)
     try:
@@ -2004,81 +2041,132 @@ class KeyLock:
       recovery_key[:] = bytes(len(recovery_key))
     return {"share": base64.b64encode(kept).decode(), "nonce": base64.b64encode(nonce).decode(),
             "wrapped": base64.b64encode(wrapped).decode(), "generation": _b64url(secrets.token_bytes(16)),
-            "handed_over": False}, share
+            "handed_over": False, "made": _recovery_clock()}, share
 
   @property
   def recovery_generation(self) -> str | None:
-    return self._stored["recovery"].get("generation") if self.has_recovery else None
+    """The newest split's generation: the one the server hands over next."""
+    splits = self._splits
+    return splits[-1].get("generation") if splits else None
 
-  def _private_for_share(self, share: bytes) -> LockKeys:
-    """The private halves the email reset's wrap holds, given B (with
-    ``_deriving`` held)."""
-    recovery = (self._stored or {}).get("recovery")
-    if not isinstance(recovery, dict):
+  def _settling_until(self, dropped: list[dict]) -> int | None:
+    """Until when email reset stays off once ``dropped`` go: an upload of
+    one never confirmed may land at the account until then."""
+    ends = [split.get("made", 0) + RECOVERY_SETTLE_SECS for split in dropped if split.get("handed_over") is not True]
+    current = (self._stored or {}).get("recovery_settling_until")
+    if isinstance(current, int):
+      ends.append(current)
+    end = max(ends, default=0)
+    return end if end > _recovery_clock() else None
+
+  def _private_for_share(self, share: bytes) -> tuple[LockKeys, int]:
+    """The private halves a split kept here holds, given its B, and that
+    split's place (with ``_deriving`` held)."""
+    splits = self._splits
+    if not splits:
       raise VaultError(409, "Email reset is not turned on for this vault.")
-    recovery_key = bytearray(RECOVERY_SHARE_BYTES)
-    try:
-      kept = base64.b64decode(recovery["share"])
-      if len(kept) != RECOVERY_SHARE_BYTES or len(share) != RECOVERY_SHARE_BYTES:
-        raise ValueError("share length")
-      for index in range(RECOVERY_SHARE_BYTES):
-        recovery_key[index] = kept[index] ^ share[index]
-      raw = self._recovery_box(recovery_key).decrypt(
-        base64.b64decode(recovery["nonce"]), base64.b64decode(recovery["wrapped"]), LOCK_RECOVERY_INFO)
-      private = LockKeys.from_raw(raw)
-    except (InvalidTag, binascii.Error, KeyError, TypeError, ValueError):
+    if len(share) != RECOVERY_SHARE_BYTES:
       raise VaultError(403, "That reset share doesn't open this vault.")
-    finally:
-      recovery_key[:] = bytes(RECOVERY_SHARE_BYTES)
-    if not self._same_lock(private):
-      raise VaultError(403, "That reset share doesn't open this vault.")
-    return private
+    for index in range(len(splits) - 1, -1, -1):
+      recovery_key = bytearray(RECOVERY_SHARE_BYTES)
+      try:
+        kept = base64.b64decode(splits[index]["share"])
+        if len(kept) != RECOVERY_SHARE_BYTES:
+          continue
+        for at in range(RECOVERY_SHARE_BYTES):
+          recovery_key[at] = kept[at] ^ share[at]
+        raw = self._recovery_box(recovery_key).decrypt(
+          base64.b64decode(splits[index]["nonce"]), base64.b64decode(splits[index]["wrapped"]),
+          LOCK_RECOVERY_INFO)
+        private = LockKeys.from_raw(raw)
+      except (InvalidTag, binascii.Error, KeyError, TypeError, ValueError):
+        continue
+      finally:
+        recovery_key[:] = bytes(RECOVERY_SHARE_BYTES)
+      if self._same_lock(private):
+        return private, index
+    raise VaultError(403, "That reset share doesn't open this vault.")
+
+  @staticmethod
+  def _bounded(splits: list[dict]) -> list[dict]:
+    """``splits`` within ``MAX_RECOVERY_SPLITS``: the oldest never confirmed
+    go first (the newest, just made, always stays)."""
+    splits = list(splits)
+    while len(splits) > MAX_RECOVERY_SPLITS:
+      oldest = next((index for index, split in enumerate(splits[:-1]) if split.get("handed_over") is not True), 0)
+      del splits[oldest]
+    return splits
 
   def add_recovery(self, private: LockKeys) -> tuple[bytes, str]:
-    """Turn email reset on (or make a fresh split): returns B, the share
-    that leaves the vault, and the split's generation. Any earlier B stops
-    working."""
+    """Make a fresh split: returns B, the share that leaves the vault, and
+    the split's generation. The splits kept already stay until this one is
+    handed over, so a working email reset keeps working if this B never
+    reaches the account."""
     with self._deriving:
       if not self._same_lock(private):
         raise VaultError(409, "The vault password changed meanwhile. Try again.")
       if "mlkem_public" not in self._stored:
         raise VaultError(409, "Give the vault password once more first.")
-      recovery, share = self._split(private)
-      self._write({**self._stored, "recovery": recovery})
-      return share, recovery["generation"]
+      settling = self._settling_until([])
+      if settling is not None:
+        raise VaultError(409, "Email reset was turned off moments after a change your Möbius account may still "
+                              "be receiving. Try again in a few minutes.")
+      split, share = self._split(private)
+      self._write(self._with_recovery(self._stored, self._bounded([*self._splits, split]), None))
+      return share, split["generation"]
 
   def hand_over(self, generation) -> None:
-    """Record that the account now holds the B of split ``generation``;
-    refused unless that is still the lock's current split."""
+    """Record that the account took the B of split ``generation``, refused
+    unless that is still the newest split. Its upload replaced every B the
+    account took before, so those splits go; one whose upload outcome is
+    unknown stays while that upload could still land after this one."""
     with self._deriving:
+      splits = self._splits
       current = self.recovery_generation
-      if not isinstance(generation, str) or current is None or not hmac.compare_digest(current, generation):
+      if not isinstance(generation, str) or not isinstance(current, str) or not hmac.compare_digest(current, generation):
         raise VaultError(409, "Email reset changed meanwhile. Try again.")
-      if not self.recovery_handed_over:
-        self._write({**self._stored, "recovery": {**self._stored["recovery"], "handed_over": True}})
+      newest = splits[-1]
+      if newest.get("handed_over") is True:
+        return
+      since = newest.get("made", 0) - RECOVERY_SETTLE_SECS
+      kept = [split for split in splits[:-1]
+              if split.get("handed_over") is not True and split.get("made", 0) > since]
+      self._write(self._with_recovery(
+        self._stored, [*kept, {**newest, "handed_over": True}], self._settling_until([])))
 
   def drop_recovery(self, share: bytes | None = None) -> None:
-    """Turn email reset off; given ``share``, only while that B still opens
-    the lock (undoing a turn-on whose share never reached the account)."""
+    """Turn email reset off (every split); given ``share``, drop only the
+    split it opens (undoing a turn-on whose share the account refused)."""
     with self._deriving:
-      if not self.has_recovery:
+      splits = self._splits
+      if not splits:
         return
       if share is not None:
-        self._private_for_share(share)
-      self._write({key: value for key, value in self._stored.items() if key != "recovery"})
+        _, index = self._private_for_share(share)
+        del splits[index]
+        self._write(self._with_recovery(self._stored, splits, self._settling_until([])))
+      else:
+        self._write(self._with_recovery(self._stored, None, self._settling_until(splits)))
 
   def reset_with_share(self, share: bytes, password) -> tuple[LockKeys, bytes, str]:
     """Set a new password given B instead of the old password: the same
     private halves, rewrapped under ``password`` with the same Argon2id
-    parameters, and a fresh split. Returns the halves, the new B and its
-    generation."""
+    parameters, and a fresh split. The split B opened stays until the fresh
+    one is handed over: until then the account still holds B, and a reset
+    whose answer was lost can be made again with it. Returns the halves, the
+    new B and its generation."""
     self.check_new_password(password)
     with self._deriving:
-      private = self._private_for_share(share)
+      private, index = self._private_for_share(share)
       kdf = {**LOCK_KDF, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
-      recovery, fresh = self._split(private)
-      self._save(self._kek(password, kdf), kdf, private, recovery=recovery)
-      return private, fresh, recovery["generation"]
+      split, fresh = self._split(private)
+      splits = self._splits
+      # The account handed B back, so it held B: confirmed, and dropped like
+      # any confirmed split once the fresh one is.
+      splits[index] = {**splits[index], "handed_over": True}
+      self._save(self._kek(password, kdf), kdf, private, recovery=self._bounded([*splits, split]),
+                 settling=self._settling_until([]))
+      return private, fresh, split["generation"]
 
 
 class Vault:
@@ -2857,11 +2945,15 @@ class Vault:
 
   # -- email reset -----------------------------------------------------------
 
-  def enable_recovery(self, password, *, actor: str) -> dict:
-    """Turn email reset on given the vault password (a fresh split when it
-    is on already): answers B, the one share that leaves the vault, for the
-    server to hand to the owner's mobius.you account."""
+  def enable_recovery(self, password, *, actor: str, replace: bool = False) -> dict:
+    """Turn email reset on given the vault password: answers B, the one
+    share that leaves the vault, for the server to hand to the owner's
+    mobius.you account. While the account already took a split's B, nothing
+    changes (a repeated or stale Turn on) unless ``replace`` asks for a
+    fresh split, as when the account says it holds no share any more."""
     private = self._checked_lock(password, actor=actor, purpose="turning email reset on")
+    if not replace and self.lock.recovery_handed_over:
+      return self.lock_status()
     share, generation = self.lock.add_recovery(private)
     self._audit_saved(actor, "email reset turned on")
     return {"share": _b64url(share), "generation": generation, **self.lock_status()}
@@ -2873,12 +2965,12 @@ class Vault:
     return self.lock_status()
 
   def disable_recovery(self, body: dict, *, actor: str) -> dict:
-    """Turn email reset off given the vault password, or given the share
-    the last turn-on answered (the server undoing a turn-on whose share it
-    could not hand over)."""
+    """Turn email reset off given the vault password, or, given the share a
+    split answered, drop only that split (the server undoing a split whose
+    share the account refused: anything it held before still works)."""
     was_on = self.lock.has_recovery
     if body.get("share") is not None:
-      reason = "its share was never handed over"
+      outcome, reason = "email reset split dropped", "the account didn't take its share"
       try:
         self.lock.drop_recovery(_recovery_share(body.get("share")))
       except VaultError as exc:
@@ -2886,18 +2978,20 @@ class Vault:
           self.log_event("(vault)", actor, "denied", status=403, reason="email reset share doesn't match")
         raise
     else:
-      reason = None
+      outcome, reason = "email reset turned off", None
       self._checked_lock(body.get("password"), actor=actor, purpose="turning email reset off")
       self.lock.drop_recovery()
     if was_on:
-      self._audit_saved(actor, "email reset turned off", reason=reason)
+      self._audit_saved(actor, outcome, reason=reason)
     return self.lock_status()
 
   def reset_password_with_share(self, body: dict, *, actor: str) -> dict:
     """Set a new vault password with the share the owner's mobius.you
     account handed back for an emailed code. Every locked key stays locked
-    and opens with the new password; a fresh split replaces the used share,
-    whose successor is answered for the server to hand back."""
+    and opens with the new password; a fresh split, answered for the server
+    to hand back, replaces the used share once the account takes it. Until
+    then the used share resets again, so a reset whose answer was lost is
+    simply made again."""
     share = _recovery_share(body.get("share"))
     try:
       private, fresh, generation = self.lock.reset_with_share(share, body.get("password"))
@@ -4368,7 +4462,8 @@ class VaultHandler(BaseHTTPRequestHandler):
       self._send_json(200, vault.set_lock_password(self._json_body(), actor=self._manager()))
     elif method == "POST" and parts == ["lock", "recovery"]:
       body = self._json_body()
-      self._send_json(200, vault.enable_recovery(body.get("password"), actor=self._manager()))
+      self._send_json(200, vault.enable_recovery(body.get("password"), actor=self._manager(),
+                                                 replace=body.get("replace") is True))
     elif method == "DELETE" and parts == ["lock", "recovery"]:
       self._send_json(200, vault.disable_recovery(self._json_body(), actor=self._manager()))
     elif method == "POST" and parts == ["lock", "recovery", "handed-over"]:

@@ -464,6 +464,11 @@ async def _linked_remote(
   return _identity_contract(payload)
 
 
+# How long this server waits for the broker on a vault-recovery call: longer
+# than the broker's whole upstream wait (30 s each to connect, send and read),
+# so this server never stops waiting while the broker still might hear back.
+_VAULT_RECOVERY_TIMEOUT = 100.0
+
 # One change to the vault's email reset at a time (turning it on or off, a
 # reset, a new lock, an unlink): each changes the vault's half and then the
 # account's, and two interleaved could leave the account holding a share that
@@ -495,7 +500,9 @@ async def vault_recovery_remote(
   kwargs = {"json": json} if json is not None else {}
   if get_settings().mobius_sso_enabled:
     try:
-      response = await _managed_response(method, _REMOTE_PATH + _VAULT_RECOVERY_PATH + suffix, **kwargs)
+      response = await _managed_response(
+        method, _REMOTE_PATH + _VAULT_RECOVERY_PATH + suffix, timeout=_VAULT_RECOVERY_TIMEOUT, **kwargs,
+      )
     except HTTPException:
       raise VaultRecoveryUnavailable("unavailable") from None
   else:

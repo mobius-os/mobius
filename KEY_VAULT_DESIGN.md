@@ -835,8 +835,7 @@ is protected from that too, as long as it is locked.
   (an optional `recovery` field; a lock without it simply has no email
   reset), and B leaves the vault once, for the server to hand to the
   account (`PUT .../vault-recovery/share`, by the managed instance
-  credential or a link grant with the `vault:recovery` scope). If the
-  account does not take B, the vault drops the wrap again. Forgot your
+  credential or a link grant with the `vault:recovery` scope). Forgot your
   password? on the Keys gate asks the account to email an 8-digit code (8
   digits because anything with root on this server holds the account
   credential and could guess codes directly: 5 tries a code and 3 codes an
@@ -846,15 +845,31 @@ is protected from that too, as long as it is locked.
   The vault opens the wrap with A XOR B, wraps the same private halves under
   the new password (same Argon2id parameters, a new salt), makes a fresh
   split and writes `lock.json` atomically; the new B replaces the used one
-  at the account. A used B never opens the lock again. If that last hand-over
-  fails, the password is still reset and email reset is off (the vault
-  drops its wrap) until turned on again. Each split has a random
-  generation: once the account has taken B, the server confirms that
-  generation to the vault, so email reset is on only while the account holds
-  the B of the vault's current wrap (a split never confirmed, say after a
-  crash between the two steps, is set up but off), and the server makes one
-  such change at a time, so overlapping ones can't cross the halves or
-  remove a newer share. A password reset already written answers its new B
+  at the account. Each split has a random generation: once the account has
+  taken B, the server confirms that generation to the vault, so email reset
+  is on only while the account confirmed it took the B of a split the vault
+  keeps (a split never confirmed, say after a crash between the two steps,
+  is set up but off), and the server makes one such change at a time.
+
+  The account keeps one share, and each upload replaces it, but an upload
+  the server stopped waiting for (a timeout; the server waits out the
+  broker's whole upstream wait) may still land after a newer one, and the
+  account's answer says only that it holds a share, not which. So the lock
+  keeps every split whose B the account may hold, and any of them resets:
+  the confirmed split until a newer one is confirmed (a repeated or failed
+  Turn on never disturbs a working email reset; a Turn on while one works
+  changes nothing), the used split until its successor is confirmed (so a
+  reset whose answer was lost, or whose new B never reached the account, is
+  made again with the same B and another code), and a split whose upload
+  outcome is unknown until a confirmed upload began ten minutes after it
+  (at most eight splits). An upload the account refused outright drops only
+  its own split. Turning email reset off, or a new lock, drops every split;
+  if an unknown upload may still land, email reset can't be turned on again
+  for those ten minutes, so a late share never stands for a newer split
+  (status removes it from the account, which then holds a share for no
+  wrap). A delete that lands late leaves the account without a share, which
+  status reports as not on.
+  A password reset already written answers its new B
   even if its audit line fails (reported like any change saved but not
   audited). A changed password keeps email reset; a new lock (below) has
   none, and the account's share goes too. Turning it off drops the vault's
