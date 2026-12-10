@@ -4,27 +4,22 @@ import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-quer
 import DOMPurify from 'dompurify'
 import { Marked } from 'marked'
 import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
-import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
-import Download from 'lucide-react/dist/esm/icons/download.mjs'
-import Ellipsis from 'lucide-react/dist/esm/icons/ellipsis.mjs'
 import File from 'lucide-react/dist/esm/icons/file.mjs'
-import FileCode from 'lucide-react/dist/esm/icons/file-code.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
-import Folder from 'lucide-react/dist/esm/icons/folder.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import GitCommitHorizontal from 'lucide-react/dist/esm/icons/git-commit-horizontal.mjs'
-import Hammer from 'lucide-react/dist/esm/icons/hammer.mjs'
-import Image from 'lucide-react/dist/esm/icons/image.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
+import Columns2 from 'lucide-react/dist/esm/icons/columns-2.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
+import Rows2 from 'lucide-react/dist/esm/icons/rows-2.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
-import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
+import ProjectFileTree, { CODE_EXTS, entryIcon, extensionOf } from './ProjectFileTree.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
-import { artifactTypeForFile, refreshSourceViews } from '../../lib/projectArtifacts.js'
+import { refreshSourceViews } from '../../lib/projectArtifacts.js'
 import { projectQueries } from '../../hooks/queries.js'
 import { lineNumbersFor, windowedCode } from '../../lib/codeWindow.js'
 import {
@@ -35,22 +30,19 @@ import {
   updateProjectCsvCell,
 } from '../../lib/projectFormats.js'
 import {
-  gitAnnotationForEntry,
   canInitializeProjectGit,
   gitChangeCount,
   gitIdentityLabel,
   gitStatusPresentation,
   onlyUntrackedSharedFiles,
 } from '../../lib/projectGit.js'
-import { useHistoryDismissControls } from '../../hooks/useHistoryDismiss.jsx'
+import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import {
-  back as finderBack,
+  ancestorFolders,
   filterEntries,
-  finderCrumbs,
-  initFinder,
+  isAtOrUnder,
   joinPath,
-  openFile as finderOpenFile,
-  openFolder as finderOpenFolder,
+  movedPath,
   parentPath,
 } from '../../lib/projectFinderNav.js'
 import {
@@ -62,6 +54,7 @@ import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
 import { highlightCode } from '../ChatView/markdown/highlight.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
+import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 import './ProjectSourceEditor.css'
 import { dpx } from '../../lib/desktopDensity.js'
@@ -73,12 +66,12 @@ const SLOW_SCAN_DELAY_MS = 300
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
 const WINDOW_CHARS = 200_000
 const PROJECT_MARKDOWN = new Marked({ gfm: true, breaks: false })
+const DIFF_LAYOUT_KEY = 'mobius:project-diff-layout'
 
-const CODE_EXTS = new Set([
-  'html', 'htm', 'css', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'json', 'py',
-  'sh', 'bash', 'yml', 'yaml', 'toml', 'sql', 'rs', 'go', 'java', 'c', 'cpp',
-  'h', 'xml', 'svg',
-])
+function readDiffLayout() {
+  try { return localStorage.getItem(DIFF_LAYOUT_KEY) === 'unified' ? 'unified' : 'split' } catch { return 'split' }
+}
+
 const HLJS_LANG = {
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
   ts: 'typescript', tsx: 'typescript', py: 'python', sh: 'bash', bash: 'bash',
@@ -86,34 +79,15 @@ const HLJS_LANG = {
   sql: 'sql',
 }
 
-function extensionOf(path) {
-  return String(path ?? '').split('.').pop()?.toLowerCase() || ''
-}
-
-function entryIcon(entry, size) {
-  if (entry.type === 'directory') return <Folder size={size} />
-  const ext = extensionOf(entry.name)
-  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif'].includes(ext)) return <Image size={size} />
-  if (CODE_EXTS.has(ext)) return <FileCode size={size} />
-  if (['md', 'txt', 'tex', 'csv', 'pdf'].includes(ext)) return <FileText size={size} />
-  return <File size={size} />
-}
-
 // Matches the `project-finder (min-width: 680px)` container query that shows
 // the side pane beside the file list.
 const FINDER_WIDE_MIN_PX = 680
 
-function formatSize(bytes) {
-  if (!Number.isFinite(bytes)) return ''
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${Math.ceil(bytes / 1024)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
-
-// The Finder: a breadcrumb bar over a list (mobile) or list + preview pane
-// (desktop, container-query driven), with in-place inspection that never leaves
-// the tab. Folder + file navigation is wired into the shell's history stack so
-// the browser Back button walks back through it in-tab.
+// The Finder: a project's file tree and the file it shows. Inside a project
+// the tree is in the project's sidebar and each open file is one of the
+// project's tabs. On a page of its own it is the tree (mobile) or the tree
+// beside the file (desktop, container-query driven); showing a file opens one
+// history entry, so the browser Back button returns to the tree in-tab.
 export default function ProjectFinder({
   projectId,
   projectName,
@@ -125,12 +99,32 @@ export default function ProjectFinder({
   overview,
   resources,
   fileSource,
+  // A one-shot request to open a file in the editor; the Finder reports it
+  // handled so a later remount does not replay it.
   requestedFile,
+  onRequestedFileHandled,
   entryFile,
   onEntryFileHandled,
   onOpenGit,
+  // Inside a project (ProjectWorkspace) the open file is the project's tab in
+  // front: `file` is its path (null while another tab is in front),
+  // `onOpenFile(path)` opens or shows a file's tab, `openFiles` lists the file
+  // tabs, and the explorer draws into the project's sidebar (`explorerNode`).
+  // Moves, deletes and unsaved edits are reported so the tabs follow them.
+  // Without `onOpenFile` the Finder is a page of its own: the tree beside the
+  // one file it shows (a shared project, an app's source).
+  file = null,
+  onOpenFile = null,
+  openFiles = null,
+  explorerNode = null,
+  onFilesMoved,
+  onFilesRemoved,
+  onUnsavedChange,
+  // Inside a project, which level the sidebar shows: the tree ('files') or
+  // the project's changes ('changes').
+  explorerView = 'files',
 }) {
-  const history = useHistoryDismissControls()
+  const inProject = !!onOpenFile
   const queryClient = useQueryClient()
   const source = useMemo(() => fileSource || ({
     id: String(projectId),
@@ -144,6 +138,7 @@ export default function ProjectFinder({
     gitDiff: (nextPath, options) => api.projects.gitDiff(projectId, nextPath, options),
     initGit: () => api.projects.initGit(projectId),
     commitGit: payload => api.projects.commitGit(projectId, payload),
+    discardGit: paths => api.projects.discardChanges(projectId, paths),
     readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),
     changes: (after, options) => api.projects.changes(projectId, after, options),
     claimWork: payload => api.projects.claimWork(projectId, payload),
@@ -163,89 +158,124 @@ export default function ProjectFinder({
     ]),
   }), [fileSource, projectId])
   const readOnly = !!source.readOnly
-  const [nav, setNav] = useState(() => initFinder())
-  const path = nav.current.path
-  const selected = nav.current.selected
 
-  // Parallel stack of history entry ids, one per forward step, popped LIFO by
-  // Back or by the in-UI back controls so history and nav stay in sync.
-  const entryStackRef = useRef([])
-  const retainedEntryIdsRef = useRef(new Set())
-  const navRef = useRef(nav)
-  navRef.current = nav
+  // ── The file shown, open folders, and the folder new files go into ───────
+  const [ownSelected, setOwnSelected] = useState(null)
+  const selected = inProject ? file : ownSelected
+  const [expanded, setExpanded] = useState(() => new Set())
+  const [folder, setFolder] = useState('')
+  // Unsaved edits of files not shown right now: { [path]: { content, baseline, revision } }.
+  const draftsRef = useRef({})
+  const [draftPaths, setDraftPaths] = useState(() => new Set())
+  const liveFileRef = useRef(null)
+  // The file that was shown, for keeping its edit when another takes its place.
+  const shownRef = useRef(null)
+  // A shown file whose edit is already kept elsewhere (a saved copy).
+  const settledRef = useRef(null)
 
-  // Browser Back / swipe consumes the top sentinel and lands here: pop one nav
-  // step. Stable identity — every sentinel shares it (Back always pops the top).
-  const onHistoryPop = useCallback(() => {
-    entryStackRef.current.pop()
-    const next = finderBack(navRef.current).state
-    navRef.current = next
-    setNav(next)
+  const setDrafts = useCallback(update => {
+    draftsRef.current = update(draftsRef.current)
+    setDraftPaths(new Set(Object.keys(draftsRef.current)))
   }, [])
 
-  // A forward step (open folder / open file / crumb jump). Compute the transition
-  // from the current nav, then — only for a real change — push one history
-  // sentinel so the browser Back button retraces it in-tab. The history push is
-  // kept OUT of the setState updater (updaters must stay pure / StrictMode-safe).
-  const goForward = useCallback((compute) => {
-    const { state, pushed } = compute(navRef.current)
-    if (!pushed) return
-    navRef.current = state
-    setNav(state)
-    if (history?.open) {
-      // Retain this destination for Forward; ordinary dismissible dialogs do
-      // not have reconstruction semantics. Release every retained entry on unmount.
-      const id = history.open(onHistoryPop, () => {
-        navRef.current = state
-        setNav(state)
-        entryStackRef.current.push(id)
-      })
-      if (id) {
-        entryStackRef.current.push(id)
-        retainedEntryIdsRef.current.add(id)
-      }
+  const dropDrafts = useCallback(matches => {
+    if (!Object.keys(draftsRef.current).some(matches)) return
+    setDrafts(current => Object.fromEntries(Object.entries(current).filter(([path]) => !matches(path))))
+  }, [setDrafts])
+
+  // On a page of its own, showing a file opens one history entry, so Back
+  // returns to the tree (a narrow layout shows one or the other).
+  const { open: openFileView, close: closeFileView } = useHistoryDismiss(useCallback(() => {
+    setOwnSelected(null)
+  }, []))
+
+  const expandTo = useCallback(filePath => {
+    const folders = ancestorFolders(filePath)
+    if (folders.length) setExpanded(current => new Set([...current, ...folders]))
+  }, [])
+
+  const openFileAt = useCallback(filePath => {
+    if (!filePath) return
+    setFolder(parentPath(filePath))
+    expandTo(filePath)
+    if (inProject) {
+      onOpenFile(filePath)
+      return
     }
-  }, [history, onHistoryPop])
+    setOwnSelected(filePath)
+    openFileView()
+  }, [expandTo, inProject, onOpenFile, openFileView])
 
-  // The in-UI back controls (parent folder, close file, breadcrumb-up) go
-  // through the SAME pop path as the browser Back button by consuming the top
-  // sentinel, whose dismissal calls onHistoryPop.
-  const goBack = useCallback(() => {
-    const id = entryStackRef.current[entryStackRef.current.length - 1]
-    if (id && history?.close) history.close(id)
-    else setNav(current => finderBack(current).state)
-  }, [history])
-
-  const openFolder = useCallback((next) => goForward(s => finderOpenFolder(s, next)), [goForward])
-  const openFileAt = useCallback((filePath) => goForward(s => finderOpenFile(s, filePath)), [goForward])
-
-  // Reset the finder for a new project, and on unmount / project switch release
-  // its history sentinels without a traversal (just drop the registrations).
+  // Inside a project a closed tab's kept edit goes with it.
+  const openFilesRef = useRef(openFiles)
+  openFilesRef.current = openFiles
+  const openFilesKey = openFiles ? openFiles.join('\n') : null
   useEffect(() => {
-    navRef.current = initFinder()
-    setNav(initFinder())
-    const retained = retainedEntryIdsRef.current
-    return () => {
-      for (const id of retained) history?.unregister?.(id)
-      retained.clear()
-      entryStackRef.current = []
-    }
-  }, [source.id, history])
+    if (openFilesKey == null) return
+    const open = new Set(openFilesKey ? openFilesKey.split('\n') : [])
+    dropDrafts(path => !open.has(path))
+  }, [dropDrafts, openFilesKey])
 
-  // ── Folder listing: keep the stale view while the next folder loads, and only
-  // reveal a spinner if the scan stays silent past SLOW_SCAN_DELAY_MS.
+  // A moved file or folder takes its open file and kept edits along.
+  const followMove = useCallback((from, to) => {
+    const live = liveFileRef.current
+    setDrafts(current => ({
+      ...Object.fromEntries(Object.entries(current).map(([path, draft]) => [movedPath(path, from, to), draft])),
+      // The shown file's edit moves with it and comes back at its new path.
+      ...(live?.dirty && isAtOrUnder(live.selected, from)
+        ? { [movedPath(live.selected, from, to)]: { content: live.content, baseline: live.baseline, revision: live.revision } }
+        : {}),
+    }))
+    if (inProject) onFilesMoved?.(from, to)
+    else setOwnSelected(current => (current ? movedPath(current, from, to) : current))
+  }, [inProject, onFilesMoved, setDrafts])
+
+  const followMoveRef = useRef(followMove)
+  followMoveRef.current = followMove
+
+  // A deleted file or folder closes what was open inside it.
+  const forgetRemoved = useCallback(path => {
+    dropDrafts(draft => isAtOrUnder(draft, path))
+    if (inProject) onFilesRemoved?.(path)
+    else setOwnSelected(current => (current && isAtOrUnder(current, path) ? null : current))
+  }, [dropDrafts, inProject, onFilesRemoved])
+
+  // Leaving the file on a page of its own also leaves its history entry.
+  useEffect(() => {
+    if (!inProject && !selected) closeFileView()
+  }, [closeFileView, inProject, selected])
+
+  const toggleFolder = useCallback(path => {
+    setFolder(path)
+    setExpanded(current => {
+      const next = new Set(current)
+      if (next.has(path)) next.delete(path)
+      else next.add(path)
+      return next
+    })
+  }, [])
+
+  // A new project starts with closed folders and no kept edits.
+  const firstSourceRef = useRef(source.id)
+  useEffect(() => {
+    if (firstSourceRef.current === source.id) return
+    firstSourceRef.current = source.id
+    setOwnSelected(null)
+    setExpanded(new Set())
+    setFolder('')
+    setDrafts(() => ({}))
+  }, [setDrafts, source.id])
+
+  // ── Root listing (open folders load their own): only reveal a spinner if
+  // the scan stays silent past SLOW_SCAN_DELAY_MS.
   const filesQuery = useQuery({
-    queryKey: source.filesKey(path),
+    queryKey: source.filesKey(''),
     queryFn: async ({ signal }) => jsonOrThrow(
-      await source.files(path, { signal }),
+      await source.files('', { signal }),
       'Files failed:',
     ),
     placeholderData: keepPreviousData,
   })
-  const entries = useMemo(
-    () => filesQuery.data?.entries || [],
-    [filesQuery.data?.entries],
-  )
   const gitQuery = useQuery({
     queryKey: source.gitStatusKey(),
     queryFn: async ({ signal }) => jsonOrThrow(
@@ -258,30 +288,26 @@ export default function ProjectFinder({
   const gitChanges = useMemo(() => gitStatus?.changes || [], [gitStatus?.changes])
   const gitTotal = gitChangeCount(gitStatus)
   const onlyNewSharedFiles = onlyUntrackedSharedFiles(gitStatus)
-  const [commitOpen, setCommitOpen] = useState(false)
   const [commitMessage, setCommitMessage] = useState('')
+  const [discardBusy, setDiscardBusy] = useState(false)
+  const [discardError, setDiscardError] = useState('')
+  // Saved changes read side by side or inline; the choice is remembered.
+  const [diffLayout, setDiffLayoutState] = useState(readDiffLayout)
+  const setDiffLayout = layout => {
+    setDiffLayoutState(layout)
+    try { localStorage.setItem(DIFF_LAYOUT_KEY, layout) } catch { /* the choice lasts this visit */ }
+  }
   const [versionBusy, setVersionBusy] = useState(false)
   const [versionError, setVersionError] = useState('')
-  // Type-to-filter narrows the visible entries; Enter opens the first match.
-  // Filter state is per-folder — navigating anywhere clears it.
+  // Type-to-filter narrows the tree's files (every folder opens while it is
+  // set); Enter opens the first matching file at the top level.
   const [filter, setFilter] = useState('')
-  useEffect(() => { setFilter('') }, [path])
-  const visibleEntries = useMemo(() => filterEntries(entries, filter), [entries, filter])
   const [slowScan, setSlowScan] = useState(false)
   useEffect(() => {
     if (!filesQuery.isFetching) { setSlowScan(false); return undefined }
     const timer = setTimeout(() => setSlowScan(true), SLOW_SCAN_DELAY_MS)
     return () => clearTimeout(timer)
   }, [filesQuery.isFetching])
-
-  // Tail-pin the breadcrumb: deep paths overflow, keep the current directory in
-  // view whenever the chain grows.
-  const crumbTrailRef = useRef(null)
-  const crumbs = useMemo(() => finderCrumbs('Files', path), [path])
-  useEffect(() => {
-    const el = crumbTrailRef.current
-    if (el) el.scrollLeft = el.scrollWidth
-  }, [crumbs])
 
   // ── Inspection surface state (driven by `selected`) ─────────────────────────
   const [fileKind, setFileKind] = useState('none') // none|text|image|pdf|binary|error
@@ -302,38 +328,28 @@ export default function ProjectFinder({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const dirty = fileKind === 'text' && editing && content !== baseline
-  const liveFileRef = useRef(null)
-  liveFileRef.current = { selected, dirty, editing, revision }
+  liveFileRef.current = { selected, dirty, editing, revision, content, baseline }
 
   const pendingEditRef = useRef(null)
   const loadedFileRef = useRef(null)
 
-  // An artifact request enters the existing editor, without replacing a draft.
+  // An artifact request enters the editor in a kept tab; a draft in the shown
+  // tab stays with its own tab.
   useEffect(() => {
     const requestedPath = typeof requestedFile === 'string' ? requestedFile : requestedFile?.path
     if (!requestedPath) return
-    if (liveFileRef.current?.dirty && selected !== requestedPath
-      && !window.confirm('Discard your unsaved changes and open another file?')) return
     pendingEditRef.current = requestedPath
     setViewSelection({ sourceId: source.id, path: requestedPath, mode: 'code' })
+    onRequestedFileHandled?.()
     if (selected === requestedPath && loadedFileRef.current === requestedPath) {
       if (!readOnly && fileKind === 'text' && !windowed) setEditing(true)
       pendingEditRef.current = null
       return
     }
-    revealFile(requestedPath)
+    openFileAt(requestedPath)
   // This is a one-shot request, not a reaction to subsequent file changes.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestedFile, source.id])
-
-  function revealFile(filePath) {
-    const parent = parentPath(filePath)
-    let next = initFinder()
-    if (parent) next = finderOpenFolder(next, parent).state
-    next = finderOpenFile(next, filePath).state
-    navRef.current = next
-    setNav(next)
-  }
 
   // A fresh project entry fills the empty side pane with the main file, read
   // only. It never replaces a selection or a draft, and the narrow layout keeps
@@ -345,7 +361,9 @@ export default function ProjectFinder({
       onEntryFileHandled?.()
       const wide = (finderRef.current?.clientWidth || 0) >= dpx(FINDER_WIDE_MIN_PX)
       if (!wide || liveFileRef.current?.selected || liveFileRef.current?.dirty) return
-      revealFile(entryFile.path)
+      setOwnSelected(entryFile.path)
+      setFolder(parentPath(entryFile.path))
+      expandTo(entryFile.path)
     })
     return () => cancelAnimationFrame(frame)
   // One request per entry key; later file changes must not re-trigger it.
@@ -411,10 +429,38 @@ export default function ProjectFinder({
   // Load whatever `selected` names. Supersede an in-flight read (AbortController)
   // and keep the previously-shown file until the new one arrives.
   useEffect(() => {
+    // The file that was shown keeps its unsaved edit while another takes its
+    // place (another tab, the tree, Back); showing it again restores it. A
+    // closed tab's edit goes with the tab.
+    const previous = shownRef.current
+    const settled = settledRef.current
+    settledRef.current = null
+    if (previous?.selected && previous.selected !== selected && previous.dirty && previous.selected !== settled
+      && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
+      setDrafts(current => ({
+        ...current,
+        [previous.selected]: { content: previous.content, baseline: previous.baseline, revision: previous.revision },
+      }))
+    }
     if (!selected) {
       setFileKind('none'); setContent(''); setBaseline(''); setHighlighted(null)
       setRevision(null); setRemoteChange(null)
       setPdfData(null); replaceObjectUrl(null); setFileError(''); setEditing(false)
+      // Nothing is shown now, so a later Edit source on the same file loads it
+      // again, into the editor.
+      loadedFileRef.current = null
+      return undefined
+    }
+    const draft = draftsRef.current[selected]
+    if (draft) {
+      dropDrafts(path => path === selected)
+      setContent(draft.content); setBaseline(draft.baseline); setRevision(draft.revision)
+      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(null)
+      setPdfData(null); replaceObjectUrl(null)
+      loadedFileRef.current = selected
+      // A restored draft is already being edited: no later plain load may
+      // inherit its pending edit.
+      pendingEditRef.current = null
       return undefined
     }
     const controller = new AbortController()
@@ -474,7 +520,10 @@ export default function ProjectFinder({
       }
     })()
     return () => { active = false; controller.abort(); clearTimeout(spinner) }
-  }, [source, selected, replaceObjectUrl, readOnly])
+  }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts])
+  // Recorded after the effect above runs, so a switch still sees the file
+  // being left.
+  useEffect(() => { shownRef.current = { selected, dirty, content, baseline, revision } })
 
   const refreshSelectedFromRemote = useCallback(async ({ force = false, change = null } = {}) => {
     const snapshot = liveFileRef.current
@@ -486,7 +535,7 @@ export default function ProjectFinder({
       const movedTo = change?.prior_path === selectedAtStart ? change?.path || null : null
       if (movedTo && !liveFileRef.current?.dirty) {
         setRemoteChange(null)
-        setNav(current => ({ ...current, current: { ...current.current, selected: movedTo } }))
+        followMoveRef.current(selectedAtStart, movedTo)
         return
       }
       setRemoteChange({ deleted: true, movedTo })
@@ -632,10 +681,10 @@ export default function ProjectFinder({
     if (!source.claimWork) return undefined
     let active = true
     const claim = async () => {
-      const target = selected || path || null
+      const target = selected || folder || null
       const summary = selected
         ? `${editing ? 'Editing' : 'Viewing'} ${selected}`
-        : path ? `Browsing ${path}` : 'Browsing project files'
+        : folder ? `Browsing ${folder}` : 'Browsing project files'
       try {
         await source.claimWork({ path: target, summary })
       } catch { /* coordination must never block the editor */ }
@@ -643,7 +692,7 @@ export default function ProjectFinder({
     void claim()
     const timer = window.setInterval(() => { if (active) void claim() }, 30_000)
     return () => { active = false; window.clearInterval(timer) }
-  }, [editing, path, selected, source])
+  }, [editing, folder, selected, source])
   useEffect(() => () => {
     const release = source.releaseWork?.()
     release?.catch?.(() => {})
@@ -726,12 +775,33 @@ export default function ProjectFinder({
         message,
         expected_head: gitStatus?.head || null,
       }), 'Commit failed:')
-      setCommitMessage(''); setCommitOpen(false)
+      setCommitMessage('')
       await refetchWorkspace()
     } catch (cause) {
       setVersionError(cause?.message || 'Could not commit these changes.')
     } finally { setVersionBusy(false) }
   }
+
+  // Discard takes the listed changed files back to the last commit: one row,
+  // or every row shown. Only the files the owner saw are sent, so a change
+  // made since the list was read is never discarded unseen. Only a project's
+  // own repository can discard; a shared one always refuses.
+  const canDiscard = !readOnly && gitStatus?.repository_scope === 'project' && !!source.discardGit
+  const discardChanges = canDiscard ? async paths => {
+    const one = paths.length === 1
+    if (!window.confirm(`Discard ${one ? `changes to ${paths[0]}` : `all ${paths.length} changes`}? ${one ? 'It goes' : 'Every changed file goes'} back to the last commit.`)) return
+    setDiscardBusy(true); setDiscardError('')
+    try {
+      const result = await jsonOrThrow(await source.discardGit(paths), 'Discard failed:')
+      // The files are back, but Git still lists them as staged.
+      if (result?.staging_error) setDiscardError(result.staging_error)
+      await refetchWorkspace()
+    } catch (cause) {
+      setDiscardError(cause?.message || 'Could not discard these changes.')
+      // A failure can still have changed files; show the list as it is now.
+      await refetchWorkspace().catch(() => {})
+    } finally { setDiscardBusy(false) }
+  } : null
 
   async function saveFile() {
     if (fileKind !== 'text' || busy || !dirty) return
@@ -764,23 +834,29 @@ export default function ProjectFinder({
   async function saveConflictCopy() {
     if (!selected || busy) return
     const slash = selected.lastIndexOf('/')
-    const folder = slash >= 0 ? selected.slice(0, slash + 1) : ''
+    const dir = slash >= 0 ? selected.slice(0, slash + 1) : ''
     const name = slash >= 0 ? selected.slice(slash + 1) : selected
     const dot = name.lastIndexOf('.')
     const stem = dot > 0 ? name.slice(0, dot) : name
     const suffix = dot > 0 ? name.slice(dot) : ''
     const stamp = new Date().toISOString().slice(11, 19).replaceAll(':', '')
-    const target = `${folder}${stem}-draft-${stamp}${suffix}`
+    const target = `${dir}${stem}-draft-${stamp}${suffix}`
     setBusy(true); setError('')
     try {
       await jsonOrThrow(
         await source.writeFile(target, content, null),
         'Draft copy failed:',
       )
+      const original = selected
+      const removed = !!remoteChange?.deleted
       setRemoteChange(null)
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
+      // The copy holds the draft now: the original's tab reloads the shared
+      // version, or closes when that file is gone.
+      settledRef.current = original
       openFileAt(target)
+      if (removed) forgetRemoved(original)
     } catch (cause) {
       setError(cause?.message || 'Could not preserve the draft as a copy.')
     } finally { setBusy(false) }
@@ -818,7 +894,7 @@ export default function ProjectFinder({
     setBusy(true); setError('')
     try {
       await jsonOrThrow(await source.deleteFile(entryPath), 'File deletion failed:')
-      if (selected === entryPath) goBack()
+      forgetRemoved(entryPath)
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(entryPath)
     } catch (cause) {
@@ -834,10 +910,7 @@ export default function ProjectFinder({
     setBusy(true); setError('')
     try {
       await jsonOrThrow(await source.move({ from_path: from, to_path: target }), 'Move failed:')
-      if (selected === from) {
-        // The inspected file moved — follow it so the preview stays coherent.
-        setNav(current => ({ ...current, current: { ...current.current, selected: target } }))
-      }
+      followMove(from, target)
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
       return true
@@ -855,7 +928,7 @@ export default function ProjectFinder({
     event.preventDefault()
     const name = creationName.trim()
     if (!name || !creation || busy) return
-    const target = joinPath(path, name)
+    const target = joinPath(folder, name)
     setBusy(true); setError('')
     try {
       if (creation === 'file') {
@@ -881,195 +954,196 @@ export default function ProjectFinder({
     try {
       for (const file of files) {
         await jsonOrThrow(
-          await source.writeBytes(joinPath(path, file.name), await file.arrayBuffer(), null),
+          await source.writeBytes(joinPath(folder, file.name), await file.arrayBuffer(), null),
           `Upload of ${file.name} failed:`,
         )
       }
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(
-        files.length ? joinPath(path, files[files.length - 1].name) : path,
+        files.length ? joinPath(folder, files[files.length - 1].name) : folder,
       )
     } catch (cause) {
       setError(cause?.message || 'Could not upload that file.')
     } finally { setBusy(false) }
   }
 
+  // Files with unsaved edits, the shown one included: the tree marks them and
+  // a project's tabs show them.
+  const unsavedKey = [...draftPaths, ...(dirty && selected && !draftPaths.has(selected) ? [selected] : [])].sort().join('\n')
+  const unsaved = useMemo(() => new Set(unsavedKey ? unsavedKey.split('\n') : []), [unsavedKey])
+  const onUnsavedChangeRef = useRef(onUnsavedChange)
+  onUnsavedChangeRef.current = onUnsavedChange
+  useEffect(() => { onUnsavedChangeRef.current?.(unsaved) }, [unsaved])
+
   const inspecting = !!selected
   const selectedName = selected ? selected.split('/').pop() : ''
 
-  return (
-    <section ref={finderRef} className="project-finder" aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
-      <div className="project-finder__body">
-        <div className="project-finder__explorer">
-          <div className="project-finder__explorer-scroll">
-            {overview}
-
-            <div className="project-finder__explorer-head">
-              <nav className="project-finder__crumbs" aria-label="Folder location" ref={crumbTrailRef}>
-                {crumbs.map((crumb, index) => (
-                  <span key={crumb.path || 'root'} className="project-finder__crumb">
-                    {index > 0 && <ChevronRight size={13} aria-hidden="true" />}
-                    <button
-                      type="button"
-                      aria-current={index === crumbs.length - 1 && !selected ? 'page' : undefined}
-                      onClick={() => openFolder(crumb.path)}
-                    >
-                      {crumb.label}
-                    </button>
-                  </span>
-                ))}
-                {slowScan && <span className="project-finder__scan" role="status">Loading…</span>}
-              </nav>
-
-              {(path || !readOnly) && <div className="project-finder__toolbar" role="toolbar" aria-label="File actions">
-                {path && (
-                  <button type="button" className="project-finder__tool" aria-label="Up one folder" title="Up one folder" onClick={goBack}>
-                    <ArrowLeft size={16} aria-hidden="true" />
-                  </button>
-                )}
-                {!readOnly && <>
-                  <button type="button" className="project-finder__tool" aria-label="New file" title="New file" disabled={busy} onClick={() => { setCreation('file'); setCreationName('') }}>
-                    <FileText size={16} aria-hidden="true" />
-                  </button>
-                  <button type="button" className="project-finder__tool" aria-label="New folder" title="New folder" disabled={busy} onClick={() => { setCreation('folder'); setCreationName('') }}>
-                    <FolderPlus size={16} aria-hidden="true" />
-                  </button>
-                  <button type="button" className="project-finder__tool" aria-label="Upload" title="Upload" disabled={busy} onClick={() => uploadRef.current?.click()}>
-                    <Upload size={16} aria-hidden="true" />
-                  </button>
-                  <input ref={uploadRef} type="file" multiple hidden onChange={uploadFiles} />
-                </>}
-              </div>}
-            </div>
-
-            {resources}
-            {gitQuery.isError && <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button>}
-            {(gitStatus?.available || (!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus))) && (
-              <details className="project-finder__changes">
-                <summary>
-                  <span><GitBranch size={14} aria-hidden="true" /> {onlyNewSharedFiles ? 'New files' : 'Changes'}</span>
-                  {onlyNewSharedFiles
-                    ? <span>{gitTotal} {gitTotal === 1 ? 'file' : 'files'}</span>
-                    : <ChangeLineCounts {...(gitStatus.line_stats?.available ? gitStatus.line_stats : gitTotal === 0 ? { additions: 0, deletions: 0 } : {})} />}
-                </summary>
-                <div className="project-finder__git-controls">
-                  {gitStatus?.available && !canInitializeProjectGit(gitStatus) && (
-                    <div
-                      className="project-finder__git-summary"
-                      title={`${gitStatus.repository_scope === 'project' ? 'Project repository' : 'Shared Möbius repository, scoped to this project'}${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
-                      aria-label={`${gitIdentityLabel(gitStatus)} ${gitStatus.branch ? 'branch' : 'revision'}, ${gitTotal ? `${gitTotal} changed ${gitTotal === 1 ? 'file' : 'files'}` : 'clean'}`}
-                    >
-                      <GitBranch size={13} aria-hidden="true" />
-                      <span>{gitIdentityLabel(gitStatus)}</span>
-
-                    </div>
-                  )}
-
-                  {!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus) && source.initGit && (
-                    <button
-                      type="button"
-                      className="project-finder__version-action"
-                      disabled={versionBusy}
-                      title={gitStatus?.repository_scope === 'shared' ? 'Create an independent repository for this project' : undefined}
-                      onClick={initializeVersioning}
-                    >
-                      <GitBranch size={13} aria-hidden="true" /> {versionBusy ? 'Starting…' : 'Start versioning'}
-                    </button>
-                  )}
-
-                  {onOpenGit && <button type="button" className="project-finder__version-action" onClick={onOpenGit}>GitHub</button>}
-                </div>
-                {gitTotal > 0 && !readOnly && gitStatus?.repository_scope === 'project' && source.commitGit && <div className="project-finder__commit-action"><button type="button" onClick={() => { setCommitOpen(current => !current); setVersionError('') }} aria-expanded={commitOpen}><GitCommitHorizontal size={13} /> Commit changes</button></div>}
-                {commitOpen && <form className="project-finder__commit" onSubmit={commitChanges}>
-                  <label htmlFor={`project-commit-${projectId}`}>Describe this snapshot</label>
-                  <div><input id={`project-commit-${projectId}`} autoFocus value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit locally'}</button></div>
-                  <small>The owner controls publishing separately.</small>
-                </form>}
-                {onlyNewSharedFiles && <ChangeLineCounts {...gitStatus.line_stats} />}
-                <div className="project-finder__change-list">
-                  {gitChanges.map(change => <ProjectChangeDiff key={change.path} change={change} onOpenFile={openChange} />)}
-                  {gitStatus.truncated && <small>Showing a partial change list.</small>}
-                </div>
-              </details>
-            )}
-
-            {versionError && <p className="projects-error" role="alert">{versionError}</p>}
-
-            <label className="project-finder__search">
-              <Search size={15} aria-hidden="true" />
-              <input
-                type="search"
-                value={filter}
-                placeholder="Filter files"
-                aria-label={`Filter files in ${path || projectName}`}
-                onChange={e => setFilter(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Escape' && filter) { e.stopPropagation(); setFilter('') }
-                  if (e.key === 'Enter') {
-                    const first = visibleEntries[0]
-                    if (!first) return
-                    e.preventDefault()
-                    setFilter('')
-                    if (first.type === 'directory') openFolder(first.path)
-                    else openFileAt(first.path)
-                  }
-                }}
-              />
-            </label>
-
-            {!readOnly && creation && (
-              <form className="project-inline-create" onSubmit={submitCreate} onKeyDown={e => { if (e.key === 'Escape' && !busy) setCreation(null) }}>
-                <label htmlFor="project-finder-create">{creation === 'file' ? 'New file' : 'New folder'}</label>
-                <input
-                  id="project-finder-create"
-                  autoFocus
-                  value={creationName}
-                  maxLength={2048}
-                  placeholder={path ? `${path}/name` : 'name'}
-                  onChange={e => setCreationName(e.target.value)}
-                />
-                <button type="submit" disabled={busy || !creationName.trim()}>{busy ? 'Creating…' : 'Create'}</button>
-                <button type="button" disabled={busy} onClick={() => setCreation(null)}>Cancel</button>
-              </form>
-            )}
-
-            {error && <p className="projects-error" role="alert">{error}</p>}
-
-            <div className="project-finder__list" role="list" aria-label={`Files in ${path || projectName}`}>
-              {filesQuery.isLoading ? (
-                <p className="projects-empty" role="status">Loading files…</p>
-              ) : filesQuery.isError ? (
-                <div className="projects-empty" role="alert"><p>Files are unavailable.</p><button type="button" onClick={() => filesQuery.refetch()}>Try again</button></div>
-              ) : entries.length === 0 ? (
-                <p className="projects-empty">This folder is empty.</p>
-              ) : visibleEntries.length === 0 ? (
-                <p className="projects-empty" role="status">Nothing matches “{filter}”.</p>
-              ) : (
-                visibleEntries.map(entry => (
-                  <FinderRow
-                    key={entry.path}
-                    entry={entry}
-                    active={entry.path === selected}
-                    disabled={busy}
-                    readOnly={readOnly}
-                    onOpen={() => (entry.type === 'directory' ? openFolder(entry.path) : openFileAt(entry.path))}
-                    onRename={(next) => moveEntry(entry.path, joinPath(parentPath(entry.path), next))}
-                    onMove={(toDir) => moveEntry(entry.path, joinPath(toDir, entry.name))}
-                    onDownload={() => downloadFile(entry.path)}
-                    onDelete={() => deleteEntry(entry.path)}
-                    gitAnnotation={gitStatus?.repository_scope === 'project'
-                      ? gitAnnotationForEntry(gitChanges, entry)
-                      : null}
-                    artifactType={artifactTypeForFile(entry.name, artifactTypes, excludedBuilders)}
-                    onBuildAs={onBuildFile
-                      ? (type) => onBuildFile(entry.path, type.id)
-                      : null}
-                  />
-                ))
-              )}
-            </div>
+  const hasVersioning = gitStatus?.available || (!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus))
+  const canCommit = gitTotal > 0 && !readOnly && gitStatus?.repository_scope === 'project' && !!source.commitGit
+  // The project's changes: where its history stands, Commit, and every changed
+  // file with Discard. Inside a project it is the sidebar's Changes level.
+  const changesBody = (
+    <>
+      {inProject && gitQuery.isLoading && <p className="project-finder__hint" role="status">Reading changes…</p>}
+      {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button></p>}
+      {inProject && gitQuery.isSuccess && !hasVersioning && <p className="project-finder__hint">Versioning isn’t available for this project.</p>}
+      <div className="project-finder__git-controls">
+        {gitStatus?.available && !canInitializeProjectGit(gitStatus) && (
+          <div
+            className="project-finder__git-summary"
+            title={`${gitStatus.repository_scope === 'project' ? 'Project repository' : 'Shared Möbius repository, scoped to this project'}${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
+            aria-label={`${gitIdentityLabel(gitStatus)} ${gitStatus.branch ? 'branch' : 'revision'}, ${gitTotal ? `${gitTotal} changed ${gitTotal === 1 ? 'file' : 'files'}` : 'clean'}`}
+          >
+            <GitBranch size={13} aria-hidden="true" />
+            <span>{gitIdentityLabel(gitStatus)}</span>
           </div>
+        )}
+        {inProject && gitStatus?.available && !onlyNewSharedFiles && <ChangeLineCounts {...(gitStatus.line_stats?.available ? gitStatus.line_stats : gitTotal === 0 ? { additions: 0, deletions: 0 } : {})} />}
+        {!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus) && source.initGit && (
+          <button
+            type="button"
+            className="project-finder__version-action"
+            disabled={versionBusy}
+            title={gitStatus?.repository_scope === 'shared' ? 'Create an independent repository for this project' : undefined}
+            onClick={initializeVersioning}
+          >
+            <GitBranch size={13} aria-hidden="true" /> {versionBusy ? 'Starting…' : 'Start versioning'}
+          </button>
+        )}
+        {onOpenGit && <button type="button" className="project-finder__version-action" onClick={onOpenGit}>GitHub</button>}
+      </div>
+      {canCommit && (
+        <form className="project-finder__commit" onSubmit={commitChanges}>
+          <label htmlFor={`project-commit-${source.id}`}><GitCommitHorizontal size={13} aria-hidden="true" /> Commit changes</label>
+          <div><input id={`project-commit-${source.id}`} value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit locally'}</button></div>
+          <small>The owner controls publishing separately.</small>
+        </form>
+      )}
+      {versionError && <p className="projects-error" role="alert">{versionError}</p>}
+      {onlyNewSharedFiles && <ChangeLineCounts {...gitStatus.line_stats} />}
+      {gitStatus?.available && (
+        <>
+          <div className="project-finder__section-label">Changed files <span>{gitTotal}</span></div>
+          <div className="project-finder__change-list">
+            {gitChanges.length === 0
+              ? <p className="project-finder__hint">No changes since the last commit.</p>
+              : gitChanges.map(change => (
+                <ProjectChangeDiff key={change.path} change={change} active={selected === change.path && fileView === 'changes'} onOpenFile={openChange} onDiscard={discardChanges} busy={discardBusy || versionBusy} />
+              ))}
+            {gitStatus.truncated && <small>Showing a partial change list.</small>}
+            {discardChanges && gitChanges.length > 1 && <button type="button" className="project-finder__discard-all" disabled={discardBusy || versionBusy} onClick={() => discardChanges(gitChanges.map(change => change.path))}>Discard all changes</button>}
+            {discardError && <p className="projects-error" role="alert">{discardError}</p>}
+          </div>
+        </>
+      )}
+    </>
+  )
+
+  const explorer = inProject && explorerView === 'changes' ? (
+    <div className="project-finder__explorer-scroll project-finder__changes-view">{changesBody}</div>
+  ) : (
+    <div className="project-finder__explorer-scroll">
+      {overview}
+
+      {!inProject && (
+        <div className="project-finder__explorer-head">
+          <h2 className="project-finder__title">Files</h2>
+          {slowScan && <span className="project-finder__scan" role="status">Loading…</span>}
         </div>
+      )}
+
+      {!inProject && hasVersioning && (
+        <details className="project-finder__changes">
+          <summary>
+            <span><GitBranch size={14} aria-hidden="true" /> {onlyNewSharedFiles ? 'New files' : 'Changes'}</span>
+            {onlyNewSharedFiles
+              ? <span>{gitTotal} {gitTotal === 1 ? 'file' : 'files'}</span>
+              : <ChangeLineCounts {...(gitStatus.line_stats?.available ? gitStatus.line_stats : gitTotal === 0 ? { additions: 0, deletions: 0 } : {})} />}
+          </summary>
+          {changesBody}
+        </details>
+      )}
+      {!inProject && gitQuery.isError && <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button>}
+
+      <div className="project-finder__bar">
+        <label className="project-finder__search">
+          <Search size={15} aria-hidden="true" />
+          <input
+            type="search"
+            value={filter}
+            placeholder="Filter files"
+            aria-label={`Filter files in ${projectName}`}
+            onChange={e => setFilter(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Escape' && filter) { e.stopPropagation(); setFilter('') }
+              if (e.key === 'Enter') {
+                const files = (filesQuery.data?.entries || []).filter(entry => entry.type !== 'directory')
+                const first = filterEntries(files, filter)[0]
+                if (!first) return
+                e.preventDefault()
+                setFilter('')
+                openFileAt(first.path)
+              }
+            }}
+          />
+        </label>
+
+        {!readOnly && <FilesAddMenu busy={busy} folder={folder} onCreate={kind => { setCreation(kind); setCreationName('') }} onUpload={() => uploadRef.current?.click()} />}
+        <input ref={uploadRef} type="file" multiple hidden onChange={uploadFiles} />
+      </div>
+
+      {!readOnly && creation && (
+        <form className="project-inline-create" onSubmit={submitCreate} onKeyDown={e => { if (e.key === 'Escape' && !busy) setCreation(null) }}>
+          <label htmlFor="project-finder-create">{creation === 'file' ? 'New file' : 'New folder'}</label>
+          <input
+            id="project-finder-create"
+            autoFocus
+            value={creationName}
+            maxLength={2048}
+            placeholder={folder ? `${folder}/name` : 'name'}
+            onChange={e => setCreationName(e.target.value)}
+          />
+          <button type="submit" disabled={busy || !creationName.trim()}>{busy ? 'Creating…' : 'Create'}</button>
+          <button type="button" disabled={busy} onClick={() => setCreation(null)}>Cancel</button>
+        </form>
+      )}
+
+      {error && <p className="projects-error" role="alert">{error}</p>}
+
+      <div className="project-finder__list">
+        <ProjectFileTree
+          rootQuery={filesQuery}
+          tree={{
+            source,
+            filter,
+            expanded,
+            toggle: toggleFolder,
+            selected,
+            unsaved,
+            readOnly,
+            busy,
+            gitChanges: gitStatus?.repository_scope === 'project' ? gitChanges : [],
+            artifactTypes,
+            excludedBuilders,
+            onOpen: path => openFileAt(path),
+            onRename: (entry, next) => moveEntry(entry.path, joinPath(parentPath(entry.path), next)),
+            onMove: (entry, toDir) => moveEntry(entry.path, joinPath(toDir, entry.name)),
+            onDownload: path => downloadFile(path),
+            onDelete: path => deleteEntry(path),
+            onBuildAs: onBuildFile ? (path, type) => onBuildFile(path, type.id) : null,
+          }}
+        />
+      </div>
+
+      {resources && <div className="project-finder__resources">{resources}</div>}
+    </div>
+  )
+
+  return (
+    <section ref={finderRef} className={`project-finder${inProject ? ' project-finder--in-project' : ''}`} aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
+      {inProject && explorerNode && createPortal(<div className="project-finder-side">{explorer}</div>, explorerNode)}
+      <div className="project-finder__body">
+        {!inProject && <div className="project-finder__explorer">{explorer}</div>}
 
         <div className="project-finder__pane" aria-live="polite">
           {!inspecting ? (
@@ -1080,7 +1154,7 @@ export default function ProjectFinder({
           ) : (
             <>
               <header className="project-finder__pane-head">
-                <button type="button" className="project-icon-button project-finder__pane-back" aria-label="Back to files" onClick={goBack}><ArrowLeft size={18} /></button>
+                <button type="button" className="project-icon-button project-finder__pane-back" aria-label="Back to files" onClick={closeFileView}><ArrowLeft size={18} /></button>
                 <div className="project-finder__pane-title">
                   <strong>{selectedName}</strong>
                   <small>{selected}</small>
@@ -1110,6 +1184,12 @@ export default function ProjectFinder({
                 {previewable && <button type="button" aria-pressed={fileView === 'preview'} onClick={() => selectView('preview')}>Preview</button>}
                 {fileKind === 'text' && <button type="button" aria-pressed={fileView === 'code'} onClick={() => selectView('code')}>Code{dirty ? ' •' : ''}</button>}
                 {gitStatus?.available && <button type="button" aria-pressed={fileView === 'changes'} onClick={() => selectView('changes')}>Changes</button>}
+                {fileView === 'changes' && (
+                  <div className="project-finder__diff-layout" role="group" aria-label="Diff layout">
+                    <button type="button" aria-pressed={diffLayout === 'split'} onClick={() => setDiffLayout('split')}><Columns2 size={13} aria-hidden="true" /> Side by side</button>
+                    <button type="button" aria-pressed={diffLayout === 'unified'} onClick={() => setDiffLayout('unified')}><Rows2 size={13} aria-hidden="true" /> Inline</button>
+                  </div>
+                )}
               </div>
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}
               {remoteChange && (
@@ -1131,13 +1211,13 @@ export default function ProjectFinder({
                         if (remoteChange.movedTo) {
                           setRemoteChange(null)
                           setEditing(false)
-                          setNav(current => ({ ...current, current: { ...current.current, selected: remoteChange.movedTo } }))
+                          followMove(selected, remoteChange.movedTo)
                           return
                         }
                         if (remoteChange.deleted) {
                           setRemoteChange(null)
                           setEditing(false)
-                          goBack()
+                          forgetRemoved(selected)
                           return
                         }
                         setContent(remoteChange.content)
@@ -1153,7 +1233,7 @@ export default function ProjectFinder({
                 </div>
               )}
               <div className="project-finder__surface">
-                {fileView === 'changes' ? <ProjectFileDiff query={gitDiffQuery} changed={checkSelectedGitChange && gitDiff?.status !== 'clean'} dirty={dirty} /> : fileLoading && fileKind === 'none' ? (
+                {fileView === 'changes' ? <ProjectFileDiff query={gitDiffQuery} changed={checkSelectedGitChange && gitDiff?.status !== 'clean'} dirty={dirty} layout={diffLayout} /> : fileLoading && fileKind === 'none' ? (
                   <div className="project-document__empty" role="status"><p>Opening file…</p></div>
                 ) : fileKind === 'text' ? (
                   csvLike && fileView === 'preview' && !windowed ? (
@@ -1270,91 +1350,31 @@ export default function ProjectFinder({
   )
 }
 
-// One entry row with a context action menu (open / rename / move / download /
-// delete). Rename + move both call POST /{id}/move via the parent.
-function FinderRow({
-  entry,
-  active,
-  disabled,
-  readOnly,
-  gitAnnotation,
-  artifactType,
-  onOpen,
-  onRename,
-  onMove,
-  onDownload,
-  onDelete,
-  onBuildAs,
-}) {
-  const [menu, setMenu] = useState(false)
-  const [mode, setMode] = useState(null) // 'rename' | 'move' | null
-  const [value, setValue] = useState('')
+// The "+" beside the filter: a new file or folder in the current folder, or uploads.
+function FilesAddMenu({ busy, folder, onCreate, onUpload }) {
+  const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
-  const isDir = entry.type === 'directory'
-
-  useEffect(() => {
-    if (!menu) return undefined
-    function onPointer(e) { if (!rootRef.current?.contains(e.target)) setMenu(false) }
-    function onEsc(e) { if (e.key === 'Escape') setMenu(false) }
-    document.addEventListener('pointerdown', onPointer)
-    document.addEventListener('keydown', onEsc)
-    return () => { document.removeEventListener('pointerdown', onPointer); document.removeEventListener('keydown', onEsc) }
-  }, [menu])
-
-  function begin(next) {
-    setMenu(false)
-    setMode(next)
-    setValue(next === 'rename' ? entry.name : '')
-  }
-  async function submit(e) {
-    e.preventDefault()
-    const trimmed = value.trim()
-    if (!trimmed) { setMode(null); return }
-    const ok = mode === 'rename' ? await onRename(trimmed) : await onMove(trimmed)
-    if (ok !== false) setMode(null)
-  }
-
-  if (!readOnly && mode) {
-    return (
-      <form className="project-finder__rename" onSubmit={submit} onKeyDown={e => { if (e.key === 'Escape') setMode(null) }}>
-        <label>{mode === 'rename' ? 'Rename to' : 'Move to folder'}</label>
-        <input autoFocus value={value} maxLength={2048} placeholder={mode === 'move' ? 'destination/folder' : entry.name} onChange={e => setValue(e.target.value)} />
-        <button type="submit" disabled={disabled}>Save</button>
-        <button type="button" onClick={() => setMode(null)}>Cancel</button>
-      </form>
-    )
-  }
-
+  usePopoverDismiss(open, rootRef, useCallback(() => setOpen(false), []))
+  const where = folder ? ` in ${folder}` : ''
+  const items = [
+    { id: 'file', label: `New file${where}`, Icon: FileText, onClick: () => onCreate('file') },
+    { id: 'folder', label: `New folder${where}`, Icon: FolderPlus, onClick: () => onCreate('folder') },
+    { id: 'upload', label: `Upload files${folder ? ` to ${folder}` : ''}`, Icon: Upload, onClick: onUpload },
+  ]
   return (
-    <div ref={rootRef} className={`project-finder__row${active ? ' project-finder__row--active' : ''}`} role="listitem">
-      <button type="button" className="project-finder__row-main" disabled={disabled} onClick={onOpen} aria-current={active ? 'true' : undefined}>
-        <span className="project-finder__row-icon" aria-hidden="true">{entryIcon(entry, 19)}</span>
-        <span className="project-finder__row-text"><strong>{entry.name}</strong><small>{isDir ? 'Folder' : formatSize(entry.size)}</small></span>
-        {gitAnnotation && (
-          <span
-            className={`project-finder__git-badge project-finder__git-badge--${gitAnnotation.kind}`}
-            title={gitAnnotation.label}
-            aria-label={gitAnnotation.label}
-          >
-            {gitAnnotation.code}
-          </span>
-        )}
-        {isDir && <ChevronRight size={15} className="project-finder__row-chevron" aria-hidden="true" />}
+    <div ref={rootRef} className="project-finder__add">
+      <button type="button" className="project-finder__tool" aria-label={`Add to Files${where}`} title="Add" aria-haspopup="menu" aria-expanded={open} disabled={busy} onClick={() => setOpen(value => !value)}>
+        <Plus size={16} aria-hidden="true" />
       </button>
-      {(!readOnly || !isDir) && <div className="project-menu">
-        <button type="button" className="project-icon-button project-finder__row-menu" aria-label={`Actions for ${entry.name}`} aria-haspopup="menu" aria-expanded={menu} disabled={disabled} onClick={() => setMenu(v => !v)}><Ellipsis size={17} /></button>
-        {menu && (
-          <div className="project-menu__popover project-menu__popover--end" role="menu">
-            {!readOnly && <button type="button" role="menuitem" onClick={() => begin('rename')}><Pencil size={15} /> Rename</button>}
-            {!readOnly && <button type="button" role="menuitem" onClick={() => begin('move')}><FolderPlus size={15} /> Move…</button>}
-            {!isDir && <button type="button" role="menuitem" onClick={() => { setMenu(false); onDownload() }}><Download size={15} /> Download</button>}
-            {!isDir && onBuildAs && artifactType && (
-              <button type="button" role="menuitem" onClick={() => { setMenu(false); onBuildAs(artifactType) }}><Hammer size={15} /> Build as {artifactType.name}</button>
-            )}
-            {!readOnly && <button type="button" role="menuitem" className="project-menu__danger" onClick={() => { setMenu(false); onDelete() }}><Trash2 size={15} /> Delete</button>}
-          </div>
-        )}
-      </div>}
+      {open && (
+        <div className="project-finder__add-menu" role="menu" aria-label="Add to Files">
+          {items.map(({ id, label, Icon, onClick }) => (
+            <button key={id} type="button" role="menuitem" onClick={() => { setOpen(false); onClick() }}>
+              <Icon size={16} aria-hidden="true" /><span>{label}</span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

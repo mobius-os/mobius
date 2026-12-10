@@ -23,6 +23,8 @@ test('file annotations preserve concise Git status and readable meaning', () => 
     { kind: 'file', count: 1, status: 'modified', staged: false, code: 'M', label: 'Modified' },
   )
   assert.equal(gitStatusPresentation('conflict').code, '!')
+  // No staging step: a file Git has never seen reads as Added.
+  assert.deepEqual(gitStatusPresentation('untracked'), gitStatusPresentation('added'))
   assert.equal(gitAnnotationForEntry(changes, { path: 'clean.md', type: 'file' }), null)
 })
 

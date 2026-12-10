@@ -3428,19 +3428,19 @@
    screen so a downward popover would clip. `bottom: calc(100% + 8px)`
    anchors the panel's bottom edge 8px above the trigger. Aligned to
    the LEFT edge of the trigger so the panel doesn't drift off-screen
-   on narrow viewports; the panel is 296px wide which fits even at
+   on narrow viewports; the panel is 320px wide which fits even at
    the 360px mobile baseline. */
 .composer-popover {
   position: absolute;
   bottom: calc(100% + 8px);
   left: 0;
-  width: 296px;
+  width: 320px;
   /* FALLBACK ONLY — the real cap is an inline `max-height` measured in
      ComposerPopover.jsx from the space above the trigger inside
      `visualViewport`, and it wins over this rule. `dvh` cannot do the job:
      iOS Safari does NOT shrink the layout viewport (so not `dvh`/`vh`) for
      the soft keyboard, so a dvh-derived cap let the panel's top — the
-     Attach files row — render above the top of the screen, unreachable,
+     Files or photos row — render above the top of the screen, unreachable,
      whenever the keyboard was up. See composerPopoverHeight.js. This value
      covers the frame before the measurement lands and non-visualViewport
      environments (jsdom, very old browsers). */
@@ -3483,7 +3483,7 @@
   border-top: 1px solid var(--border-light);
 }
 
-/* Generic popover row — used by the Attach files entry. Same
+/* Generic popover row — used by the Files or photos entry. Same
    geometry as `.csp-row` in ChatSettingsPanel so the two sections
    align visually. */
 .composer-popover__row {
@@ -3547,7 +3547,7 @@
 
 @media (max-width: 480px) {
   .composer-popover {
-    width: min(296px, calc(100vw - 18px));
+    width: min(320px, calc(100vw - 18px));
     padding: 4px;
   }
 

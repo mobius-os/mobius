@@ -675,6 +675,9 @@
   list-style: none; margin: 0 0 0 30px; padding: 0;
   color: var(--muted); font-family: var(--font); font-size: 14px; line-height: 1.5;
 }
+/* The row is a start-aligned flex column, which sizes the trace to its
+   unwrapped text; cap it at the column so a long prompt ellipsizes. */
+.owner-requests-row--aside > .chat__tool { max-width: 100%; }
 .owner-requests__trace-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .owner-requests__trace-kind { font-weight: 600; }
 .owner-requests-row--detail { list-style: none; }

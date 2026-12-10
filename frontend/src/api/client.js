@@ -1558,6 +1558,12 @@ export const api = {
         method: 'POST', body: JSON.stringify(payload),
       },
     ),
+    // Take the listed changed files back to the last commit.
+    discardChanges: (projectId, paths) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/git/discard`, {
+        method: 'POST', body: JSON.stringify({ paths }),
+      },
+    ),
     remoteStatus: (projectId, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/remote`, { signal },
     ),

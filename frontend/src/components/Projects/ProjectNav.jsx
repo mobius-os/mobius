@@ -1,7 +1,8 @@
 /* A project's own navigation, one component for both layouts. On desktop it
    is the project's sidebar; on a phone it is a drawer over the project
    (`overlay`: a scrim, swipe left or Escape to close). Either way it is drawn
-   with the Möbius sidebar's own rows and labels (Drawer.css). Its header is one
+   with the Möbius sidebar's own rows and labels (Drawer.css), and steps in one
+   level at a time (`sub`: Files, then Changes), with Back to the level above. Its header is one
    row the height of the Möbius bar (back to All projects, the project's icon
    and name), so New chat sits where it does in the Möbius sidebar. */
 import { useEffect, useRef } from 'react'
@@ -42,6 +43,9 @@ export default function ProjectNav({
   groups = [],
   // The project's chats, below its groups.
   chats = null,
+  // One level in: { title, backLabel, onBack, aside, content }; `inside` shows it.
+  sub = null,
+  inside = false,
   // A phone's drawer: { open, onClose }.
   overlay = null,
 }) {
@@ -58,7 +62,7 @@ export default function ProjectNav({
 
   const nav = (
     <nav
-      className={`project-nav${overlay ? ' project-nav--overlay' : ''}`}
+      className={`project-nav${overlay ? ' project-nav--overlay' : ''}${inside ? ' is-in' : ''}`}
       aria-label={`${project.name} project`}
       {...(overlay ? {
         onTouchStart: event => { touchRef.current = event.touches[0]?.clientX ?? null },
@@ -69,25 +73,38 @@ export default function ProjectNav({
         },
       } : {})}
     >
-      <div className="project-nav__header">
-        {onAllProjects && (
-          <button type="button" className="project-nav__icon project-nav__home" aria-label="All projects" title="All projects" onClick={onAllProjects}>
-            <ChevronLeft width={18} height={18} aria-hidden="true" />
-          </button>
-        )}
-        <ProjectIdentityIcon project={project} size={30} />
-        <div className="project-nav__name">{title}</div>
-      </div>
-      <div className="project-nav__scroll">
-        {items.map(item => <NavRow key={item.id} item={item} />)}
-        {artifacts}
-        {groups.filter(group => group.items.length).map(group => (
-          <section key={group.id} className="project-nav__group" aria-label={group.title}>
-            <h3 className="drawer__label">{group.title}</h3>
-            {group.items.map(item => <NavRow key={item.id} item={item} />)}
-          </section>
-        ))}
-        {chats}
+      <div className="project-nav__track">
+        <div className="project-nav__level project-nav__level--home" inert={inside || undefined} aria-hidden={inside ? 'true' : undefined}>
+          <div className="project-nav__header">
+            {onAllProjects && (
+              <button type="button" className="project-nav__icon project-nav__home" aria-label="All projects" title="All projects" onClick={onAllProjects}>
+                <ChevronLeft width={18} height={18} aria-hidden="true" />
+              </button>
+            )}
+            <ProjectIdentityIcon project={project} size={30} />
+            <div className="project-nav__name">{title}</div>
+          </div>
+          <div className="project-nav__scroll">
+            {items.map(item => <NavRow key={item.id} item={item} />)}
+            {artifacts}
+            {groups.filter(group => group.items.length).map(group => (
+              <section key={group.id} className="project-nav__group" aria-label={group.title}>
+                <h3 className="drawer__label">{group.title}</h3>
+                {group.items.map(item => <NavRow key={item.id} item={item} />)}
+              </section>
+            ))}
+            {chats}
+          </div>
+        </div>
+        <div className="project-nav__level project-nav__level--in" inert={inside ? undefined : true} aria-hidden={inside ? undefined : 'true'}>
+          <div className="project-nav__top">
+            <button type="button" className="project-nav__back" onClick={sub?.onBack}>
+              <ChevronLeft width={18} height={18} aria-hidden="true" /><span>{sub?.backLabel || project.name}</span>
+            </button>
+          </div>
+          <div className="project-nav__subtitle"><h2>{sub?.title || ''}</h2>{sub?.aside}</div>
+          <div className="project-nav__sub">{sub?.content}</div>
+        </div>
       </div>
     </nav>
   )

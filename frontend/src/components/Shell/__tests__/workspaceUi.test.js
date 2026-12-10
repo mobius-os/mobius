@@ -1143,15 +1143,6 @@ test('artifact previews keep recovery actions visible without a build-log drawer
   assert.doesNotMatch(projectsCss, /artifact-log/)
 })
 
-test('project finder breadcrumbs keep one weight as the current folder changes', () => {
-  const projectsCss = readFileSync(
-    new URL('../../Projects/Projects.css', import.meta.url),
-    'utf8',
-  )
-  assert.match(projectsCss, /\n\.project-finder__crumb button \{[^}]*font-weight: 600;/)
-  assert.doesNotMatch(projectsCss, /\.project-finder__crumb[^{]*(:first-child|aria-current)[^{]*\{[^}]*font-weight/)
-})
-
 test('a selected project-owned chat Recent includes its project chip in one row surface, while an artifact row stands alone', () => {
   assert.doesNotMatch(drawer, /drawer__row--artifact drawer__row--project-owned/,
     'a built artifact is its own destination and carries no project belonging')
@@ -1656,7 +1647,7 @@ test('round4-3: the null-slot landing is passive and interactive New Chat uses C
     /pendingFiles=\{pendingFiles\}[\s\S]*onAddFiles=\{uploadGate\.addFiles\}[\s\S]*onAttachClick=\{\(\) => attachTriggerRef\.current\?\.\(\)\}/,
     'the canonical draft/file owner is available before allocation')
   assert.match(composerPopover, /\{onAttachClick && \(/,
-    'the canonical New Chat Brain exposes Attach files')
+    'the canonical New Chat Brain exposes Files or photos')
   assert.match(composerPopover, /\{!embedded && onOpenChanges && \(/,
     'the canonical New Chat Brain exposes Changes')
   assert.match(composerPopover,
