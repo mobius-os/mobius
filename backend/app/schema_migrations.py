@@ -8062,6 +8062,23 @@ def _one_member_role(eng) -> None:
         ))
 
 
+def _add_peer_note_project_audience(eng) -> None:
+  """A direct peer note records the Project it was sent within; notes sent
+  before keep none and stay out of shared Project views. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "agent_coordination_messages" not in set(inspector.get_table_names()):
+    return
+  columns = {c["name"] for c in inspector.get_columns("agent_coordination_messages")}
+  if "audience_project_id" in columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "ALTER TABLE agent_coordination_messages ADD COLUMN audience_project_id VARCHAR(64)"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8213,6 +8230,7 @@ _SCHEMA_MIGRATIONS = (
   ("0127_delegation_stop_resume", _add_delegation_stop_resume),
   ("0128_text_sessions", _add_text_sessions),
   ("0129_one_member_role", _one_member_role),
+  ("0130_peer_note_project_audience", _add_peer_note_project_audience),
 )
 
 

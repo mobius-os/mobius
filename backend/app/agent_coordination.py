@@ -385,10 +385,11 @@ def scope_participants(
   scope: CoordinationScope,
   current_chat_id: str | None = None,
   *,
-  limit: int = MAX_PEERS,
+  limit: int | None = MAX_PEERS,
   alive_chat_ids: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
   """Project a bounded affinity roster without exposing peer transcripts.
+  ``limit=None`` lists every member, for a caller that pages the result.
 
   A caller in a worker thread passes ``alive_chat_ids`` captured on the event
   loop, so the thread never reads the loop-owned runner registry.
@@ -463,7 +464,7 @@ def scope_participants(
       0 if peer["role"] == "lead" else 1,
       str(peer["name"]).lower(),
     ),
-  )[:max(1, min(int(limit), MAX_PEERS))]
+  )[:None if limit is None else max(1, min(int(limit), MAX_PEERS))]
 
 
 def _people_of(db: Session, chat_ids: list[str]) -> dict[str, str]:
@@ -716,8 +717,11 @@ def peer_roster(
   shared screen and its confined agents use it: outside chats' titles,
   status and Goals belong to the owner's instance-wide view alone.
   """
+  # Scope-only pages every eligible member below; cutting the scope's chats
+  # first would drop real agents behind chats that never ran.
   scope_rows = scope_participants(
-    db, scope, current_chat_id=current_chat_id, limit=MAX_PEERS,
+    db, scope, current_chat_id=current_chat_id,
+    limit=None if scope_only else MAX_PEERS,
   )
   scope_chat_ids = {str(peer["id"]) for peer in scope_rows}
   scope_agent_ids = _agent_chat_ids(db, scope_chat_ids)
@@ -1594,9 +1598,12 @@ def project_activity_snapshot(
   )
   member_ids = set(_scope_membership(db, scope, limit=None)[0])
   message = models.AgentCoordinationMessage
+  # Only a note sent within this Project: its chats' earlier workspace mail
+  # (from before they were filed here) keeps its original audience.
   within_project = and_(
-    message.to_chat_id.in_(member_ids), message.from_chat_id.in_(member_ids),
-  ) if member_ids else False
+    message.to_chat_id.is_not(None),
+    message.audience_project_id == scope.id,
+  )
   query = db.query(message).filter(or_(
     and_(
       message.room_kind == scope.kind,
@@ -1843,6 +1850,7 @@ def _persist_send(
   delivery: str,
   body: str,
   send_id: str | None,
+  audience_project_id: str | None = None,
 ) -> list[dict[str, Any]]:
   clean_body = _clean_message(kind, body)
   clean_delivery = _clean_delivery(delivery, broadcast=broadcast)
@@ -1880,6 +1888,7 @@ def _persist_send(
       delivery=clean_delivery,
       body="",
       body_id=shared.id,
+      audience_project_id=audience_project_id,
     )
     for target in targets
   ]
@@ -2157,7 +2166,19 @@ def send_agent_message(
       delivery=delivery,
       body=body,
       send_id=send_id,
+      audience_project_id=_project_audience(db, scope, unique_recipients),
     )
+
+
+def _project_audience(
+  db: Session, scope: CoordinationScope, recipients: list[str],
+) -> str | None:
+  """The Project a direct note is sent within: the sender's, when every
+  recipient is one of its agents too."""
+  if scope.kind != "project" or not recipients:
+    return None
+  members = set(_scope_membership(db, scope, limit=None)[0])
+  return scope.id if set(recipients) <= members else None
 
 
 def send_work_claim_transfer_notice(

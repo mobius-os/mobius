@@ -14,8 +14,8 @@ const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 30_000
 // Close codes that mean this access ended: following stops.
 const ACCESS_ENDED = new Set([4403])
-// What a resumed stream cannot replay: only files have a durable cursor, so a
-// reconnect reads these again in case a touch was sent while it was away.
+// What a stream cannot replay: only files have a durable cursor, so each
+// connection reads these again in case a touch was sent before it registered.
 const UNVERSIONED_TOPICS = ['chats', 'members', 'results']
 
 // Read again what `topics` name ('chats', 'members', 'results').
@@ -92,15 +92,19 @@ export function followProject(projectId, queryClient, {
     if (!frame || typeof frame !== 'object') return
     if (frame.type === 'changes') {
       const first = cursor === null
-      const resumed = !first && !connection.answered
+      const subscribed = !connection.answered
       connection.answered = true
       const next = Number(frame.cursor)
       if (Number.isFinite(next)) cursor = Math.max(cursor ?? 0, next)
       retryMs = RETRY_MIN_MS
-      // Touches sent while this screen was away are not replayed.
-      if (resumed) refreshProjectTopics(queryClient, projectId, UNVERSIONED_TOPICS)
-      // The first answer only sets where this screen starts reading from.
-      if (!first) applyProjectChanges(queryClient, projectId, frame.changes, { truncated: !!frame.truncated })
+      // Touches are not replayed: one sent before this connection was
+      // registered (since the screen first loaded, or while it was away)
+      // would be lost, so each connection's first answer reads them again.
+      if (subscribed) refreshProjectTopics(queryClient, projectId, UNVERSIONED_TOPICS)
+      // The first answer sets where this screen starts reading from; files
+      // changed between the screen's first load and it are read again.
+      if (first) void projectQueries.files.invalidate(queryClient, String(projectId))
+      else applyProjectChanges(queryClient, projectId, frame.changes, { truncated: !!frame.truncated })
     } else if (frame.type === 'touched') {
       refreshProjectTopics(queryClient, projectId, frame.topics)
     } else if (frame.type === 'ended') {

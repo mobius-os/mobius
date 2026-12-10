@@ -43,7 +43,7 @@ test('changes and touches after the first answer refresh what they name, and a d
   assert.deepEqual(socket.sent, [{ type: 'hello', token: 'my-login', after: null }])
 
   socket.frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
-  assert.deepEqual(client.invalidated, [], 'the first answer only sets the cursor')
+  client.invalidated.length = 0
 
   socket.frame({ type: 'changes', cursor: 5, changes: [{ id: 5, kind: 'file_saved', path: 'a.tex' }], truncated: false })
   assert.ok(client.invalidated.includes('projects/files/remote-inv1'))
@@ -74,7 +74,7 @@ test('a reconnect reads chats, members and Results again, since only files resum
   })
   await sockets[0].onopen()
   sockets[0].frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
-  assert.deepEqual(client.invalidated, [], 'the first subscription reads nothing again')
+  client.invalidated.length = 0
 
   // A chat was unshared and a Result deleted while the socket was down; no file changed.
   sockets[0].onclose({ code: 1006 })
@@ -90,5 +90,24 @@ test('a reconnect reads chats, members and Results again, since only files resum
   client.invalidated.length = 0
   sockets[1].frame({ type: 'changes', cursor: 4, changes: [], truncated: false })
   assert.deepEqual(client.invalidated, [], 'only the answer to a reconnect reads them again')
+  feed.stop()
+})
+
+test('the first subscription reads again what changed between the screen loading and the stream registering it', async () => {
+  // The screen fetched its Results, then one was deleted (its touch sent)
+  // before the host registered this follower: nothing will replay it.
+  const client = fakeClient()
+  const { sockets, FakeSocket } = fakeSockets()
+  const feed = followProject('p1', client, {
+    WebSocketImpl: FakeSocket, token: () => 'my-login', setTimer: () => {}, clearTimer: () => {},
+  })
+  await sockets[0].onopen()
+  sockets[0].frame({ type: 'changes', cursor: 7, changes: [], truncated: false })
+  for (const key of ['projects/artifacts/p1', 'projects/member-chats/p1', 'projects/collaboration/p1', 'projects/files/p1']) {
+    assert.ok(client.invalidated.includes(key), key)
+  }
+  client.invalidated.length = 0
+  sockets[0].frame({ type: 'changes', cursor: 7, changes: [], truncated: false })
+  assert.deepEqual(client.invalidated, [], 'later answers read only what they name')
   feed.stop()
 })

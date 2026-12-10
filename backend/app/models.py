@@ -1631,6 +1631,10 @@ class AgentCoordinationMessage(Base):
   # set, it is the note's text and ``body`` is empty; rows written before
   # shared bodies keep their text in ``body``.
   body_id = Column(String(64), nullable=True, index=True)
+  # The Project a direct note was sent within: both ends were that Project's
+  # agents when it was sent. A Project's shared Activity shows a direct note
+  # only with this provenance, never from where its chats happen to be now.
+  audience_project_id = Column(String(64), nullable=True)
   created_at = Column(DateTime, nullable=False, default=lambda: now_naive_utc())
 
 

@@ -3166,3 +3166,68 @@ def test_a_projects_shared_activity_shows_only_its_own_agents_and_notes(client, 
                       headers={"Authorization": f"Bearer {sam['access_token']}"})
   assert shared.status_code == 200, shared.text
   assert "Private" not in shared.text and "outside note" not in shared.text
+
+
+def test_shared_activity_never_shows_direct_notes_from_before_chats_joined_the_project(client, auth, db):
+  """Mail between two chats before they were filed into a project kept its
+  original audience; only notes sent within the project appear."""
+  from app.agent_coordination import project_activity_snapshot
+  project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
+  first = create_chat(id="later-filed-a", title="A", messages=[])
+  second = create_chat(id="later-filed-b", title="B", messages=[])
+  db.add_all([first, second])
+  db.flush()
+  db.add_all([
+    make_goal_run(db, id="a-run", root_run_id="a-run", chat_id=first.id, status="running", provider="claude"),
+    make_goal_run(db, id="b-run", root_run_id="b-run", chat_id=second.id, status="running", provider="claude"),
+  ])
+  db.commit()
+  owner_id = db.query(models.Owner).first().id
+  agent_coordination.send_agent_message(
+    owner_id=owner_id, sender_chat_id=first.id, sender_run_id="a-run",
+    recipients=[second.id], broadcast=False, kind="note", body="private before filing",
+  )
+  for chat in (first, second):
+    db.get(models.Chat, chat.id).project_id = project
+  db.commit()
+  agent_coordination.send_agent_message(
+    owner_id=owner_id, sender_chat_id=first.id, sender_run_id="a-run",
+    recipients=[second.id], broadcast=False, kind="note", body="sent within the project",
+  )
+  bodies = json.dumps(project_activity_snapshot(db, project)["messages"])
+  assert "sent within the project" in bodies
+  assert "private before filing" not in bodies
+
+
+def test_the_project_only_roster_pages_its_agents_past_chats_that_never_ran(client, auth, db):
+  """Chats that never ran take no roster slot, and an agent beyond the first
+  page is reached through the cursor, not dropped."""
+  from app.agent_coordination import MAX_PEERS, peer_roster, scope_for_project
+  project = client.post("/api/projects", headers=auth, json={"name": "Big", "template_id": "blank"}).json()["id"]
+  idle = [create_chat(id=f"a-idle-{i:03d}", title="Idle", messages=[], project_id=project) for i in range(MAX_PEERS)]
+  worker = create_chat(id="z-worker", title="Worker", messages=[], project_id=project)
+  db.add_all([*idle, worker])
+  db.flush()
+  db.add(make_goal_run(db, id="worker-run", root_run_id="worker-run", chat_id=worker.id,
+                       status="running", provider="claude"))
+  db.commit()
+  registry.mark_starting(worker.id)
+  page = peer_roster(db, scope_for_project(db, project), current_chat_id=None, scope_only=True)
+  assert [peer["id"] for peer in page.peers] == [worker.id]
+
+  many = [create_chat(id=f"b-agent-{i:03d}", title=f"Agent {i:03d}", messages=[], project_id=project)
+          for i in range(MAX_PEERS)]
+  db.add_all(many)
+  db.flush()
+  db.add_all([make_goal_run(db, id=f"run-{i:03d}", root_run_id=f"run-{i:03d}", chat_id=chat.id,
+                            status="completed", provider="claude") for i, chat in enumerate(many)])
+  db.commit()
+  scope = scope_for_project(db, project)
+  seen, after = [], None
+  while True:
+    page = peer_roster(db, scope, current_chat_id=None, scope_only=True, after_id=after)
+    seen += [peer["id"] for peer in page.peers]
+    if page.next_cursor is None:
+      break
+    after = page.next_cursor
+  assert len(seen) == MAX_PEERS + 1 and worker.id in seen
