@@ -396,6 +396,25 @@ function renewHosts(request) {
   return hostList(keyHosts({ grants: request.key_grants }))
 }
 
+/**
+ * The "You said no" group in Settings › Keys: what a refusal means depends
+ * on what was refused. Refused access stands until you let the asker ask
+ * again; a refused fresh value answers that one ask, and the app may ask anew.
+ */
+export function deniedGroupNote(denied) {
+  const renewals = denied.filter(request => request.renew).length
+  if (renewals === 0) return "These can't ask for the key again until you let them."
+  if (renewals === denied.length) return 'You kept the current value. Each app can ask again when it needs a fresh one.'
+  return "Refused access stands until you let the app ask again. An app whose fresh value you refused can ask again on its own."
+}
+
+/** One refusal's row: what was asked, and the action that fits it. */
+export function deniedRow(request) {
+  return request.renew
+    ? { line: `Asked for a fresh ${request.key} · can ask again`, action: 'Remove' }
+    : { line: `Asked to use ${request.key}`, action: 'Let it ask again' }
+}
+
 /** "Team Bot and your agents use it too", or '' when nobody else does. */
 export function sharersLine(sharers, names) {
   const who = [...(sharers?.apps || []).map(id => appLabel(names, id)), ...(sharers?.agents ? ['your agents'] : [])]

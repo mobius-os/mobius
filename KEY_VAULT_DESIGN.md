@@ -73,7 +73,11 @@ Status: draft for review.
    switched off on that key) `paused`; asking again is how the app
    checks. No request notifies the owner: a new one only nudges an open
    shell (a content-free `key_requests_changed` system event) to re-read
-   the requests, and the owner is asked in the moment. One app, and the
+   the requests, and the owner is asked in the moment. Every answer, and
+   every change to a key or its grants, nudges the same way, so a card
+   answered or settled in one window closes in the others; a card whose
+   answer the vault refuses as gone or changed (404 or 409) re-reads the
+   requests too, so it never stays over the app. One app, and the
    owner's agents together, may each have at most ten requests waiting for
    an answer; a refusal doesn't count. A granted app that asks for sites its grant lacks
    keeps using what it has, is told which are missing (`sites_not_allowed`),

@@ -273,13 +273,21 @@ def test_an_app_asks_the_owner_for_a_fresh_value_it_never_sees(client, auth, db,
                      json={"value": "x" * 30, "ticket": request["ticket"]}).status_code == 403
   fresh = "fresh-forecast-key-0123456789"
   # The card answers with the users it showed; the vault checks them again.
+  nudged = len(nudges)
   assert client.post(f"/api/keys/requests/{request['id']}/approve", headers=auth,
                      json={"value": fresh, "ticket": request["ticket"],
                            "access": request["key_access"]}).status_code == 200
+  # Every open card re-reads the requests, so this ask closes in other windows too.
+  assert nudges[nudged:] == [{"type": "key_requests_changed"}]
   assert client.post("/api/keys/requests", headers=app_auth, json=ASK).json() == {
     "status": "granted", "key": "weather_api"}
   assert vault.reveal("weather_api", ("owner", "")) == fresh
   assert pushes == []
+  # An answer to a request that is gone nudges too: a stale card re-reads and closes.
+  nudged = len(nudges)
+  assert client.post(f"/api/keys/requests/{request['id']}/deny", headers=auth,
+                     json={"ticket": request["ticket"]}).status_code == 404
+  assert nudges[nudged:] == [{"type": "key_requests_changed"}]
 
 
 def test_handshake_from_request_to_use_without_seeing_the_value(client, auth, db, vault, pushes, nudges):

@@ -22,6 +22,7 @@ const {
   requestFormKey, savedByApp, replaceWarning, requestSubject, siteLine, shownRequests, distinctAppNames,
   requestWording, requestAppName, serviceForValue, freeKeyName, newKeyName, hostList, keyHosts, sentToLine,
   usedByLine, usedByRows, lastUseByCaller, usageWhat, approvalBody, BEARER, requestKeySharers, sharersLine,
+  deniedGroupNote, deniedRow,
 } = await vite.ssrLoadModule('/src/lib/keysSettingsText.js')
 after(() => vite.close())
 
@@ -395,4 +396,15 @@ test('the other users of a key are every other app and your agents', () => {
   assert.equal(sharersLine({ apps: [], agents: false }, {}), '')
   assert.equal(usageWhat({ caller: 'owner', outcome: 'saved a fresh value for app:5' }, { 5: 'Slack Bridge' }),
     'You gave Slack Bridge a fresh value')
+})
+
+test('a refused fresh value reads apart from refused access: the app may ask again on its own', () => {
+  const access = { id: '5-k', key: 'k', status: 'denied' }
+  const renewal = { id: '5-k:renew', key: 'k', status: 'denied', renew: true }
+  assert.deepEqual(deniedRow(access), { line: 'Asked to use k', action: 'Let it ask again' })
+  assert.deepEqual(deniedRow(renewal), { line: 'Asked for a fresh k · can ask again', action: 'Remove' })
+  assert.equal(deniedGroupNote([access]), "These can't ask for the key again until you let them.")
+  assert.doesNotMatch(deniedGroupNote([renewal]), /until you let/)
+  assert.match(deniedGroupNote([renewal]), /can ask again/)
+  assert.match(deniedGroupNote([access, renewal]), /until you let the app ask again.*can ask again on its own/)
 })

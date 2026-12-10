@@ -224,11 +224,15 @@ function Lead({ segments }) {
  * (Back returns). An app's ask for a fresh value of a key it uses
  * (``request.renew``) is one step: the question with its paste field, then
  * Not now or Save. ``onAnswered`` hears ``'allow'`` or ``'deny'`` once the
- * vault accepted it. As the ``dialog`` over an app it is modal: it takes the
- * keyboard from the app's frame, starting on Not now, and Escape is Not now.
- * ``children`` follow the answers.
+ * vault accepted it. ``onStale`` hears an answer the vault refused because
+ * the request is gone or changed (answered in another window, a fresh value
+ * saved elsewhere, who uses the key changed): the place re-reads its
+ * requests, so the card closes or shows them anew instead of staying open.
+ * As the ``dialog`` over an app it is modal: it takes the keyboard from the
+ * app's frame, starting on Not now, and Escape is Not now. ``children``
+ * follow the answers.
  */
-export default function KeyRequest({ request, names, onAnswered, lockSet = false, dialog = false, children }) {
+export default function KeyRequest({ request, names, onAnswered, onStale, lockSet = false, dialog = false, children }) {
   const answer = useKeyAnswer(request, names, { lockSet })
   const { words, guard } = answer
   const [pasting, setPasting] = useState(false)
@@ -246,6 +250,7 @@ export default function KeyRequest({ request, names, onAnswered, lockSet = false
     } catch (err) {
       setError(err.message)
       setBusy('')
+      if (err.status === 404 || err.status === 409) onStale?.()
     }
   }
   useDialogFocus({

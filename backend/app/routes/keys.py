@@ -286,6 +286,9 @@ async def put_key(
     elif allowed.get("revision") is None:
       allowed["revision"] = existing["revision"]
   result = await _relay("PUT", f"/keys/{quote(name, safe='')}", allowed, caller=caller)
+  # A new value, or a grant changed, may settle or retire requests (a fresh
+  # value asked for in another window, say): every open card re-reads them.
+  _key_requests_changed()
   changes = _agent_changes(existing, allowed) if existing and _is_agent(principal) else []
   if changes:
     # Agents may set keys up, but a silent change could point every grantee
@@ -304,7 +307,10 @@ async def put_key(
 
 @router.delete("/{name}", dependencies=[*owner_only, Depends(reject_cross_site)])
 async def revoke_key(name: str, principal: Principal = Depends(get_principal)) -> dict:
-  return await _relay("DELETE", f"/keys/{quote(name, safe='')}", caller=_caller(principal))
+  answer = await _relay("DELETE", f"/keys/{quote(name, safe='')}", caller=_caller(principal))
+  # Its requests may be settled or retired with it.
+  _key_requests_changed()
+  return answer
 
 
 @router.get("/{name}/value")
@@ -445,6 +451,8 @@ async def give_up_key(
   except key_vault.AppGone:
     raise HTTPException(404, "App not found.") from None
   activity.log_event("key_given_up", app_id=app.id, key=answer["name"], deleted=answer["deleted"])
+  # Its ask for a fresh value goes with its grant: an open card closes.
+  _key_requests_changed()
   return answer
 
 
@@ -602,8 +610,13 @@ async def approve_request(
   """
   _refuse_unless_owners_own_input(principal)
   allowed = {k: body[k] for k in ("value", "parts", "inject", "sites", "ticket", "password", "access") if k in body}
-  return await _relay("POST", f"/requests/{quote(request_id, safe='')}/approve", allowed,
-                      caller=_caller(principal))
+  try:
+    return await _relay("POST", f"/requests/{quote(request_id, safe='')}/approve", allowed,
+                        caller=_caller(principal))
+  finally:
+    # Settled or refused, every open card re-reads the requests: one answered
+    # here, or a stale one, never lingers in another window.
+    _key_requests_changed()
 
 
 @router.post("/requests/{request_id}/deny", dependencies=[*owner_only, Depends(reject_cross_site)])
@@ -617,8 +630,11 @@ async def deny_request(
   """
   _refuse_unless_owners_own_input(principal)
   allowed = {k: body[k] for k in ("ticket",) if k in body}
-  return await _relay("POST", f"/requests/{quote(request_id, safe='')}/deny", allowed,
-                      caller=_caller(principal))
+  try:
+    return await _relay("POST", f"/requests/{quote(request_id, safe='')}/deny", allowed,
+                        caller=_caller(principal))
+  finally:
+    _key_requests_changed()
 
 
 @router.delete("/requests/{request_id}", dependencies=[*owner_only, Depends(reject_cross_site)])
@@ -626,7 +642,9 @@ async def forget_request(request_id: str, principal: Principal = Depends(get_pri
   """Remove a request, or let an asker the owner refused ask again: the
   owner's own choice, never an agent's."""
   _refuse_unless_owners_own_input(principal)
-  return await _relay("DELETE", f"/requests/{quote(request_id, safe='')}", caller=_caller(principal))
+  answer = await _relay("DELETE", f"/requests/{quote(request_id, safe='')}", caller=_caller(principal))
+  _key_requests_changed()
+  return answer
 
 
 _ONLY_YOU_ANSWER = "Only you can answer or remove a key request, from Settings › Keys."
