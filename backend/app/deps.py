@@ -191,6 +191,23 @@ class PublicAppAccess:
     )
 
 
+def chat_embed_owner_reader(grant: models.ChatEmbedGrant) -> bool:
+  """Whether a grant is the owner's own read-only view of a chat a project
+  member shared (``routes/project_guest_chats``): it names neither an app nor
+  a member."""
+  return grant.app_id is None and grant.project_member_id is None
+
+
+def chat_embed_holder_filter(grant: models.ChatEmbedGrant):
+  """The grants held by the same embedder as ``grant``: its app, its member,
+  or the owner's reader view."""
+  if chat_embed_owner_reader(grant):
+    return models.ChatEmbedGrant.app_id.is_(None) & models.ChatEmbedGrant.project_member_id.is_(None)
+  if grant.project_member_id is None:
+    return models.ChatEmbedGrant.app_id == grant.app_id
+  return models.ChatEmbedGrant.project_member_id == grant.project_member_id
+
+
 def chat_embed_grant_is_latest_consumed(
   db: Session,
   grant: models.ChatEmbedGrant | None,
@@ -206,9 +223,7 @@ def chat_embed_grant_is_latest_consumed(
   if grant is None:
     return False
   newer_consumed = db.query(models.ChatEmbedGrant.token_hash).filter(
-    models.ChatEmbedGrant.app_id == grant.app_id
-    if grant.project_member_id is None
-    else models.ChatEmbedGrant.project_member_id == grant.project_member_id,
+    chat_embed_holder_filter(grant),
     models.ChatEmbedGrant.chat_id == grant.chat_id,
     models.ChatEmbedGrant.instance_id == grant.instance_id,
     models.ChatEmbedGrant.id > grant.id,
@@ -227,6 +242,15 @@ def chat_embed_embedder_live(db: Session, grant: models.ChatEmbedGrant) -> bool:
   ).first()
   if chat is None:
     return False
+  from app import project_guest_chats
+  if chat_embed_owner_reader(grant):
+    # The owner reads a member's chat only while it stays shared, read-only.
+    found = project_guest_chats.row(db, chat.id)
+    project = db.get(models.Project, chat.project_id) if chat.project_id else None
+    return (
+      grant.role == "reader" and found is not None and found.shared_at is not None
+      and project is not None and project.deleted_at is None
+    )
   if grant.project_member_id is None:
     app = db.query(models.App).filter(
       models.App.id == grant.app_id, models.App.deleted_at.is_(None),
@@ -238,7 +262,6 @@ def chat_embed_embedder_live(db: Session, grant: models.ChatEmbedGrant) -> bool:
       and app_consent.session_valid(app, grant.consent_id)
       and chat.created_by_app_id == grant.app_id
     )
-  from app import project_guest_chats
   member = db.get(models.ProjectMember, grant.project_member_id)
   project = db.get(models.Project, member.project_id) if member is not None else None
   if (
@@ -257,7 +280,7 @@ def _embedder_claims_match(payload: dict, grant: models.ChatEmbedGrant) -> bool:
   the session row it points at."""
   app_id = payload.get("app_id")
   app_nonce = payload.get("app_nonce")
-  if grant.project_member_id is not None:
+  if grant.project_member_id is not None or chat_embed_owner_reader(grant):
     return app_id is None and app_nonce is None
   return (
     isinstance(app_id, int) and isinstance(app_nonce, str)
@@ -669,7 +692,7 @@ def _enforce_chat_embed_scope(
     or not chat_embed_grant_is_latest_consumed(db, grant)
   ):
     raise HTTPException(status_code=401, detail="Chat embed session is invalid.")
-  if grant.project_member_id is None:
+  if grant.project_member_id is None and not chat_embed_owner_reader(grant):
     app = db.query(models.App).filter(
       models.App.id == app_id, models.App.deleted_at.is_(None),
     ).first()

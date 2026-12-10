@@ -28,7 +28,7 @@ def _project(client, auth, *, shared=True, files=None):
   member_headers = None
   if shared:
     invite = client.post(f"/api/projects/{project}/invites", headers=auth,
-                         json={"invitee_name": "Mo", "role": "editor"}).json()
+                         json={"invitee_name": "Mo"}).json()
     body = client.post("/api/projects/invites/redeem", json={
       "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Mo"}).json()
     member_headers = {"Authorization": f"Bearer {body['access_token']}"}
@@ -1139,3 +1139,72 @@ def test_the_gateway_honors_a_requested_mode_on_identical_content(client, auth, 
     changes=[pm.Change("run.sh", b"echo bye\n", _rev("echo bye\n"))],
   )
   assert outcomes[0].result == pm.UNCHANGED and _mode(root / "run.sh")
+
+
+def test_a_confined_agents_step_publish_refreshes_screens_but_builds_only_when_the_turn_settles(
+  client, auth, db, monkeypatch,
+):
+  """A pause between two related edits must not build half-done output: a
+  step mid-turn publishes (everyone's screens refresh) without asking for a
+  rebuild; the turn's last publish asks for it."""
+  from app import project_feed
+  rebuilt, woken = [], []
+  monkeypatch.setattr(project_feed, "_source_changed", rebuilt.append)
+  monkeypatch.setattr(project_feed, "wake", woken.append)
+  monkeypatch.setattr(project_feed, "_deliver", lambda callback, *args: callback(*args))
+  project, _mo = _project(client, auth)
+  ws = _ws(db, project, "builder")
+  woken.clear()
+  rebuilt.clear()
+
+  (ws.folder / "app.py").write_text("one\ntwo\nthree\nfour\nfive\nsix\n")
+  _step(ws, take_in=False)
+  assert _rows(db, project)[-1].kind == "file_saved"
+  assert woken == [project] and rebuilt == []
+
+  (ws.folder / "README.md").write_text("# Team, done\n")
+  _step(ws, take_in=False, builds=True)
+  assert rebuilt == [project]
+
+
+def test_a_build_a_members_save_queued_waits_until_the_agents_turn_settles(client, auth, db, monkeypatch):
+  """Two independent writers: a member's save queues a build, then an agent
+  lands the first of two related edits mid-turn before that build is due.
+  The build must not read the half-done tree; it runs once, after the turn's
+  last publish."""
+  from app import project_autobuild, project_feed
+  rounds = []
+
+  async def rebuild(project_id):
+    rounds.append(project_id)
+    return []
+
+  monkeypatch.setattr(project_autobuild, "ENABLED", True)
+  monkeypatch.setattr(project_autobuild, "QUIET_S", 0.05)
+  monkeypatch.setattr(project_autobuild, "rebuild_stale", rebuild)
+  monkeypatch.setattr(project_feed, "_loop", None)
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  chat_id = f"agent-hold-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+
+  async def run():
+    project_feed.bind_loop(asyncio.get_running_loop())
+    async with agent_workspaces.session(chat_id) as ws:
+      pm.apply_changes(
+        project_id=project, root=root, actor_key="member:mo", display_name="Mo",
+        changes=[pm.Change("README.md", b"# Team, by Mo\n", _rev("# Team\n"))],
+      )
+      (ws.folder / "app.py").write_text("one\ntwo\nthree\nfour\nfive\nhalf done\n")
+      await agent_workspaces.step(ws, take_in=False)
+      assert (root / "app.py").read_text().endswith("half done\n")
+      await asyncio.sleep(0.3)
+      assert rounds == []  # the member's build came due while the turn held it
+      (ws.folder / "app.py").write_text("one\ntwo\nthree\nfour\nfive\ndone\n")
+    await asyncio.sleep(0.3)
+
+  try:
+    asyncio.run(run())
+  finally:
+    project_autobuild.reset_for_tests()
+  assert rounds == [project]

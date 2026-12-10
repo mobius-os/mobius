@@ -42,6 +42,11 @@ export default function DrawerItemActionMenu({
   onShare,
   onDelete,
   onDeleteData,
+  // Project chats: `{ label, onClick }` in Archive's place (Share with
+  // project, Stop sharing). An action without its handler is left out.
+  shareAction,
+  // Replaces the recovery note where a deletion is final (a member's chat).
+  deleteNote,
 }) {
   const menuRef = useRef(null)
   const wasOpenRef = useRef(false)
@@ -286,7 +291,7 @@ export default function DrawerItemActionMenu({
         ) : (
           <>
             <div className="drawer__item-action-items">
-              {!archived && (
+              {!archived && onPin && (
                 <button
                   type="button"
                   role="menuitem"
@@ -307,16 +312,18 @@ export default function DrawerItemActionMenu({
               >
                 Copy name
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="drawer__item-action-item"
-                // Rename opens an inline editor that focuses itself, so the menu
-                // must not restore focus to the (now-unmounted) row trigger.
-                onClick={() => run(onRename, { restoreFocus: false })}
-              >
-                Rename
-              </button>
+              {onRename && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="drawer__item-action-item"
+                  // Rename opens an inline editor that focuses itself, so the menu
+                  // must not restore focus to the (now-unmounted) row trigger.
+                  onClick={() => run(onRename, { restoreFocus: false })}
+                >
+                  Rename
+                </button>
+              )}
               {canInstall && (
                 <button
                   type="button"
@@ -347,7 +354,17 @@ export default function DrawerItemActionMenu({
                   {projectActionLabel}
                 </button>
               )}
-              <div className="drawer__item-action-separator" role="separator" />
+              {(shareAction || onArchive || onDelete) && <div className="drawer__item-action-separator" role="separator" />}
+              {shareAction && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="drawer__item-action-item"
+                  onClick={() => run(shareAction.onClick, { restoreFocus: false })}
+                >
+                  {shareAction.label}
+                </button>
+              )}
               {onArchive && (
                 <button
                   type="button"
@@ -359,14 +376,16 @@ export default function DrawerItemActionMenu({
                   {archived ? 'Restore' : 'Archive'}
                 </button>
               )}
-              <button
-                type="button"
-                role="menuitem"
-                className="drawer__item-action-item drawer__item-action-item--danger"
-                onClick={handleDeleteAction}
-              >
-                Delete
-              </button>
+              {onDelete && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="drawer__item-action-item drawer__item-action-item--danger"
+                  onClick={handleDeleteAction}
+                >
+                  Delete
+                </button>
+              )}
               {itemKind === 'app' && (
                 <button
                   type="button"
@@ -378,9 +397,11 @@ export default function DrawerItemActionMenu({
                 </button>
               )}
             </div>
-            <p className="drawer__item-action-note">
-              The agent can recover deleted {recoveryLabel} for 7 days.
-            </p>
+            {onDelete && (
+              <p className="drawer__item-action-note">
+                {deleteNote || `The agent can recover deleted ${recoveryLabel} for 7 days.`}
+              </p>
+            )}
           </>
         )}
       </div>

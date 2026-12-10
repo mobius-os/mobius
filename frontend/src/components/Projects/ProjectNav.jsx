@@ -4,7 +4,7 @@
    with the Möbius sidebar's own rows and labels (Drawer.css), and steps in one
    level at a time (`sub`: Files, then Changes), with Back to the level above. Its header is one
    row the height of the Möbius bar (back to All projects, the project's icon
-   and name), so New chat sits where it does in the Möbius sidebar. */
+   and name, and Settings at its end), so New chat sits where it does in the Möbius sidebar. */
 import { useEffect, useRef } from 'react'
 import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
@@ -35,6 +35,10 @@ export default function ProjectNav({
   // The name, or the rename field while renaming.
   title,
   onAllProjects = null,
+  // What that button says: a link member's tab leaves the project instead.
+  allProjectsLabel = 'All projects',
+  // An icon button at the header's end, beside the name (Settings).
+  headerAction = null,
   // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled, popup }].
   items,
   // The project's results, right under its rows (ProjectArtifactRows).
@@ -77,12 +81,13 @@ export default function ProjectNav({
         <div className="project-nav__level project-nav__level--home" inert={inside || undefined} aria-hidden={inside ? 'true' : undefined}>
           <div className="project-nav__header">
             {onAllProjects && (
-              <button type="button" className="project-nav__icon project-nav__home" aria-label="All projects" title="All projects" onClick={onAllProjects}>
+              <button type="button" className="project-nav__icon project-nav__home" aria-label={allProjectsLabel} title={allProjectsLabel} onClick={onAllProjects}>
                 <ChevronLeft width={18} height={18} aria-hidden="true" />
               </button>
             )}
             <ProjectIdentityIcon project={project} size={30} />
             <div className="project-nav__name">{title}</div>
+            {headerAction}
           </div>
           <div className="project-nav__scroll">
             {items.map(item => <NavRow key={item.id} item={item} />)}

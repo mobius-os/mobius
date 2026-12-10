@@ -8047,6 +8047,38 @@ def _add_text_sessions(eng) -> None:
     ))
 
 
+def _one_member_role(eng) -> None:
+  """Every member of a shared project is one kind of member, stored as
+  ``maintainer`` (routes/projects ``MEMBER_ROLE``): viewer and editor members,
+  and invitations not yet used, move to it. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  tables = set(sa_inspect(eng).get_table_names())
+  with eng.begin() as conn:
+    for table in ("project_members", "project_invites"):
+      if table in tables:
+        conn.execute(text(
+          f"UPDATE {table} SET role = 'maintainer' WHERE role IN ('viewer', 'editor')"
+        ))
+
+
+def _add_peer_note_project_audience(eng) -> None:
+  """A direct peer note records the Project it was sent within; notes sent
+  before keep none and stay out of shared Project views. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "agent_coordination_messages" not in set(inspector.get_table_names()):
+    return
+  columns = {c["name"] for c in inspector.get_columns("agent_coordination_messages")}
+  if "audience_project_id" in columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "ALTER TABLE agent_coordination_messages ADD COLUMN audience_project_id VARCHAR(64)"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8197,6 +8229,8 @@ _SCHEMA_MIGRATIONS = (
   ("0126_delegation_stop_boundary", _add_delegation_stop_boundary),
   ("0127_delegation_stop_resume", _add_delegation_stop_resume),
   ("0128_text_sessions", _add_text_sessions),
+  ("0129_one_member_role", _one_member_role),
+  ("0130_peer_note_project_audience", _add_peer_note_project_audience),
 )
 
 

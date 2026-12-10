@@ -1631,6 +1631,10 @@ class AgentCoordinationMessage(Base):
   # set, it is the note's text and ``body`` is empty; rows written before
   # shared bodies keep their text in ``body``.
   body_id = Column(String(64), nullable=True, index=True)
+  # The Project a direct note was sent within: both ends were that Project's
+  # agents when it was sent. A Project's shared Activity shows a direct note
+  # only with this provenance, never from where its chats happen to be now.
+  audience_project_id = Column(String(64), nullable=True)
   created_at = Column(DateTime, nullable=False, default=lambda: now_naive_utc())
 
 
@@ -1695,6 +1699,23 @@ class ProjectGuestChat(Base):
     nullable=False, index=True,
   )
   shared_at = Column(DateTime, nullable=True, default=None)
+
+
+class ProjectSharedChat(Base):
+  """One of the owner's own project chats, shared with the project's members.
+
+  Members may then read it, exactly as they read a chat another member shared
+  (``project_guest_chats.readable_by``); only the owner writes in it. Deleting
+  the row (or the chat) stops sharing it. A new table, so ``create_all`` adds
+  it.
+  """
+
+  __tablename__ = "project_shared_chats"
+
+  chat_id = Column(
+    String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True,
+  )
+  shared_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
 class AgentRelayGrant(Base):

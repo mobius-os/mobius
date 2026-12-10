@@ -12,7 +12,6 @@ const { default: ProjectWorkspace } = await vite.ssrLoadModule(
   '/src/components/Projects/ProjectWorkspace.jsx',
 )
 const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
-const { default: ProjectThemeResource } = await vite.ssrLoadModule('/src/components/Projects/ProjectThemeResource.jsx')
 
 after(() => vite.close())
 
@@ -64,12 +63,13 @@ function renderWorkspace(props = {}, status, projectFields = {}) {
   )
 }
 
-test('the project sidebar lists New chat, Files, Results, the project actions, then Chats, beside the Results page', () => {
+test('the project sidebar lists New chat, Files, Results, then Chats, beside the Results page', () => {
   const markup = renderWorkspace({ onBack() {} })
-  assert.doesNotMatch(markup, /role="tablist"|role="tab"|role="tabpanel"/)
+  // No project tabs open yet; the only tabs are the chat lists' toggle.
+  assert.doesNotMatch(markup, /aria-label="Project tabs"/)
   const sidebar = sidebarOf(markup)
   assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"/)
-  const order = ['>New chat<', '>Files<', '>Results<', '>Share<', '>Activity<', '>Chats<'].map(label => sidebar.indexOf(label))
+  const order = ['>New chat<', '>Files<', '>Results<', 'My chats</button>'].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   // New chat is an action, never a place: like the Möbius sidebar's, it is never highlighted.
@@ -228,7 +228,7 @@ test('ordinary preserved copies use the normal Project workspace', () => {
   }, ...RESULTS })
   assert.match(markup, /aria-label="Preserved copy project"/)
   assert.match(markup, />Results<\/h2>/)
-  assert.match(sidebarOf(markup), /drawer__item-text">Share<\/span>/)
+  assert.match(sidebarOf(markup), /aria-label="Project settings"/)
   assert.doesNotMatch(markup, /app-source-workspace|>Build &amp; update app<\/button>/)
 })
 
@@ -268,7 +268,7 @@ test('the file tree is a list of buttons whose folder button says whether it is 
   assert.doesNotMatch(markup, /title="notes.md"[^>]*aria-expanded/)
 })
 
-test('an Edit source request is handled once, and the theme view gives way to a tab', async () => {
+test('an Edit source request is handled once', async () => {
   const { readFileSync } = await import('node:fs')
   const finder = readFileSync(new URL('../../components/Projects/ProjectFinder.jsx', import.meta.url), 'utf8')
   const workspace = readFileSync(new URL('../../components/Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
@@ -283,22 +283,16 @@ test('an Edit source request is handled once, and the theme view gives way to a 
   const load = finder.slice(finder.indexOf('if (!selected) {\n      setFileKind'), finder.indexOf('const controller = new AbortController()'))
   assert.match(load, /if \(!selected\) \{[^]*?loadedFileRef\.current = null[^]*?return undefined/)
   assert.match(load, /if \(draft\) \{[^]*?pendingEditRef\.current = null[^]*?return undefined/)
-  // The theme reference covers the tab body, so showing any tab closes it, and
-  // on a phone it opens from the drawer with the drawer closed.
-  const openTab = workspace.slice(workspace.indexOf('function openTab('), workspace.indexOf('function closeTab('))
-  assert.match(openTab, /if \(themeOpen\) themeHistory\.close\(\)/)
-  assert.match(openTab, /useEffect\(\(\) => \{\n\s*if \(themeOpen\) themeHistory\.close\(\)[^]*?\}, \[activeTab\]\)/)
   assert.match(workspace, /onActivate=\{\(\) => openTab\(id\)\}/)
-  assert.match(workspace, /ProjectThemeResource onOpen=\{\(\) => \{ setDrawerOpen\(false\);/)
 })
 
-test('theme belongs beside Files, and collaboration and activity remain distinct actions', () => {
-  const files = renderFinder({ resources: React.createElement(ProjectThemeResource, { onOpen() {} }) })
-  assert.ok(files.indexOf('Möbius theme reference') > files.indexOf('class="project-finder__list"'))
+test('Files shows only the project files, and the sidebar has no Project section (Share and Activity live in Settings)', () => {
+  const files = renderFinder({})
+  assert.doesNotMatch(files, /theme reference/i)
   const markup = renderWorkspace({ entryFile: OPEN_FILE })
   const sidebar = sidebarOf(markup)
-  assert.match(sidebar, /drawer__item-text">Share<\/span>/)
-  assert.match(sidebar, /drawer__item-text">Activity<\/span>/)
+  assert.doesNotMatch(sidebar, /aria-label="Project"|drawer__item-text">(Share|Activity|Settings)<\/span>/)
+  assert.match(sidebar, /aria-label="Project settings"/)
   assert.doesNotMatch(markup, /No uncommitted changes|Checking local changes/)
 })
 
@@ -327,8 +321,7 @@ test('app actions live with their icon and output, GitHub and branch live with C
   const status = { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} }
   const sidebar = sidebarOf(renderWorkspace({ linkedApp }, status))
   assert.doesNotMatch(sidebar, /Build &amp; update|Open app|Publish|GitHub|main/)
-  assert.match(sidebar, /Share/)
-  assert.match(sidebar, /Activity/)
+  assert.match(sidebar, /aria-label="Project settings"/)
   assert.match(renderWorkspace({ linkedApp, ...RESULTS }, status), /project-artifacts__app-icon/)
   const markup = renderFinder({ onOpenGit() {} }, status)
   const changes = markup.slice(markup.indexOf('project-finder__changes'), markup.indexOf('project-finder__search'))
@@ -486,7 +479,7 @@ function renderMemberWorkspace(role, { chats = [], status, props = {} } = {}) {
           id: projectId, name: 'Garden', project_type: 'blank',
           template: { actions: [{ id: 'plan', name: 'Plan beds', prompt: 'Plan' }] },
         },
-        membership: { role, ownerHandle: 'ana', members: [] },
+        membership: { role, ownerName: '@ana', members: [] },
         ...props,
         onCreateChat() {},
         onOpenArtifact() {},
@@ -501,7 +494,6 @@ function renderMemberWorkspace(role, { chats = [], status, props = {} } = {}) {
 function renderMemberFinder(role) {
   return renderFinder({
     fileSource: memberFileSource('project-1', role),
-    resources: React.createElement(ProjectThemeResource, { onOpen() {} }),
   })
 }
 
@@ -515,10 +507,12 @@ test('a remote project opens in the ordinary project workspace, without its owne
     props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } },
   })
   const sidebar = sidebarOf(markup)
-  // The same workspace as any project: its sidebar, Files, theme, Activity.
+  // The same workspace as any project: its sidebar, Files, and Settings for Activity.
   assert.match(sidebar, /drawer__item-text">Files<\/span>/)
-  assert.match(sidebar, /drawer__item-text">Activity<\/span>/)
-  assert.match(sidebar, /@ana’s project · Editor/)
+  assert.match(sidebar, /aria-label="Project settings"/)
+  // Its name alone, as the owner's sidebar reads: no owner or role under it.
+  assert.match(sidebar, /project-nav__title">Garden</)
+  assert.doesNotMatch(sidebar, /’s project|· Member/)
   // Renaming, sharing, Settings and the GitHub connection are the owner's.
   assert.doesNotMatch(markup, /aria-label="Rename Garden"/)
   assert.doesNotMatch(sidebar, /drawer__item-text">Share</)
@@ -526,25 +520,27 @@ test('a remote project opens in the ordinary project workspace, without its owne
   assert.doesNotMatch(markup, />GitHub</)
   // Its Chats are the member's own and those shared with the project.
   assert.match(sidebar, /drawer__item-text">New chat<\/span>/)
-  assert.match(sidebar, /Beds<\/span><small class="project-chat-row__status">You · only you see it/)
-  assert.match(sidebar, /Paths<\/span><small class="project-chat-row__status">Ana · shared with the project/)
+  // My chats / Shared chats, as the Möbius sidebar's Recents / Archived: My
+  // chats shows first, with the member's own; others' wait under Shared chats.
+  assert.match(sidebar, /role="tablist" aria-label="Chat lists"[^]*aria-selected="true"[^>]*>[^]*?My chats<\/button>[^]*aria-selected="false"[^>]*>[^]*?Shared chats<\/button>/)
+  assert.match(sidebar, /role="tabpanel"[^]*Beds<\/span><\/button>/)
+  assert.doesNotMatch(sidebar, /Paths/)
   assert.doesNotMatch(markup, /Plan beds/)
-  // An editor adds files (New file, New folder, Upload), beside the theme reference.
+  // An editor adds files (New file, New folder, Upload).
   const files = renderMemberFinder('editor')
-  assert.match(files, /Möbius theme reference/)
   assert.match(files, /aria-label="Add to Files"/)
 })
 
 test('a viewer of a remote project reads it but neither writes nor starts chats', () => {
   const markup = renderMemberWorkspace('viewer', { props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } } })
-  assert.match(markup, /@ana’s project · Viewer/)
+  assert.doesNotMatch(markup, /· Member/)
   assert.doesNotMatch(markup, /New chat|Start a chat/)
   const files = renderMemberFinder('viewer')
   assert.doesNotMatch(files, /aria-label="Add to Files"/)
-  assert.match(markup, /Chats others share with the project appear here\./)
+  assert.match(markup, /You can read the chats others share with the project\./)
 })
 
-test('a remote project’s chat opens in its own tab, with its author’s Share and Delete', async () => {
+test('a remote project’s chat opens bare in its tab; Share and Delete live in its sidebar row’s menu', async () => {
   const { RemoteProjectChat } = await vite.ssrLoadModule('/src/components/Projects/RemoteProject.jsx')
   const { projectCollaborationKey } = await vite.ssrLoadModule('/src/lib/projectMembership.js')
   const projectId = 'remote-invite-1'
@@ -559,14 +555,12 @@ test('a remote project’s chat opens in its own tab, with its author’s Share 
       React.createElement(RemoteProjectChat, { projectId, chatId, onOpenProject() {}, onClose() {} })))
   }
   const mine = render('c1')
+  // A shell tab of its own keeps Back and the title, never the actions.
   assert.match(mine, /<h2>Beds<\/h2>/)
-  assert.match(mine, />Share with the project</)
-  assert.match(mine, />Delete</)
+  assert.doesNotMatch(mine, /Share with the project|>Delete</)
   assert.match(mine, /class="project-share__chat-frame"/)
-  // Someone else's shared chat: read, never shared or deleted by this member.
   const theirs = render('c2')
   assert.match(theirs, /<h2>Paths<\/h2>/)
-  assert.doesNotMatch(theirs, />Delete</)
   assert.match(render('gone'), /This chat is no longer shared with you\./)
 })
 

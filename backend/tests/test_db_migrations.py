@@ -1958,8 +1958,42 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0126_delegation_stop_boundary",
     "0127_delegation_stop_resume",
     "0128_text_sessions",
+    "0129_one_member_role",
+    "0130_peer_note_project_audience",
   ]
   assert second == first
+
+
+def test_one_member_role_moves_viewers_editors_and_open_invites_to_maintainer(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'one-role.db'}")
+  migrations._one_member_role(eng)  # no project tables yet: nothing to do
+  with eng.begin() as conn:
+    for table in ("project_members", "project_invites"):
+      conn.execute(text(f"CREATE TABLE {table} (id VARCHAR(8) PRIMARY KEY, role VARCHAR(16))"))
+      conn.execute(text(
+        f"INSERT INTO {table} (id, role) VALUES "
+        "('v', 'viewer'), ('e', 'editor'), ('m', 'maintainer')"
+      ))
+  migrations._one_member_role(eng)
+  migrations._one_member_role(eng)
+  with eng.connect() as conn:
+    for table in ("project_members", "project_invites"):
+      roles = conn.execute(text(f"SELECT role FROM {table}")).scalars().all()
+      assert roles == ["maintainer"] * 3
+
+
+def test_peer_note_project_audience_is_added_once_and_older_notes_keep_none(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'audience.db'}")
+  migrations._add_peer_note_project_audience(eng)  # no table yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE agent_coordination_messages (id VARCHAR(64) PRIMARY KEY)"))
+    conn.execute(text("INSERT INTO agent_coordination_messages (id) VALUES ('old')"))
+  migrations._add_peer_note_project_audience(eng)
+  migrations._add_peer_note_project_audience(eng)
+  with eng.connect() as conn:
+    assert conn.execute(text(
+      "SELECT audience_project_id FROM agent_coordination_messages"
+    )).scalars().all() == [None]
 
 
 @pytest.mark.parametrize("start", ["fresh", "schema_0013"])

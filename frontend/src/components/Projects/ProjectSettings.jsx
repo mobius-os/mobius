@@ -1,13 +1,17 @@
 /* A project's settings: a window over the project with its sections listed
    down the side, one shown at a time. General holds the name and the danger
-   zone, People the sharing and Version control GitHub (both owner only). */
+   zone, People the sharing and Version control GitHub (both owner only), and
+   Activity who is working where. A member of someone else's project sees
+   Activity alone. */
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import ActivityIcon from 'lucide-react/dist/esm/icons/activity.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import SlidersHorizontal from 'lucide-react/dist/esm/icons/sliders-horizontal.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
+import ProjectActivity from './ProjectActivityPanel.jsx'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import './ProjectSettings.css'
@@ -90,7 +94,7 @@ function GeneralSection({ project, onRename, onDelete }) {
 // The window's card; the default export shows it over the page.
 export function ProjectSettingsCard({
   project,
-  // The section to show: general, people or version-control.
+  // The section to show: general, people, version-control or activity.
   section = 'general',
   onSection,
   onClose,
@@ -100,14 +104,18 @@ export function ProjectSettingsCard({
   canShare = true,
   // Version control: a contribution chat opens beside it.
   onOpenChat = null,
+  // A member's view of someone else's project (ProjectWorkspace): Activity only.
+  membership = null,
   cardRef = null,
 }) {
-  const sections = [
+  const activity = { id: 'activity', label: 'Activity', Icon: ActivityIcon, copy: `Who and what is working in ${project.name} right now.` }
+  const sections = membership != null ? [activity] : [
     { id: 'general', label: 'General', Icon: SlidersHorizontal, copy: `The basics of ${project.name}.` },
     ...(canShare ? [
       { id: 'people', label: 'People', Icon: Users, copy: COLLABORATOR_INTRO },
       { id: 'version-control', label: 'Version control', Icon: GitBranch, copy: `GitHub for ${project.name}. Nothing is committed or pushed on its own.` },
     ] : []),
+    activity,
   ]
   const current = sections.find(item => item.id === section) || sections[0]
 
@@ -129,6 +137,7 @@ export function ProjectSettingsCard({
         <div className="project-settings__body">
           {current.id === 'general' && <GeneralSection key={project.id} project={project} onRename={onRename} onDelete={onDelete} />}
           {current.id === 'people' && <ProjectCollaborationPanel project={project} onOpenVersionControl={() => onSection('version-control')} />}
+          {current.id === 'activity' && <ProjectActivity project={project} membership={membership} />}
           {current.id === 'version-control' && <ProjectGitPanel key={project.id} project={project} onOpenChat={onOpenChat} onClose={onClose} />}
         </div>
       </div>

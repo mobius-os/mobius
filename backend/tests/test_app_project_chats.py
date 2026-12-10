@@ -106,7 +106,7 @@ def test_a_confined_project_files_nothing(client, auth, db):
   _chat(db, "first")
   project = _import(client, auth, _apply(client, auth, source, "first", "one"))
   invite = client.post(f"/api/projects/{project['id']}/invites", headers=auth,
-                       json={"invitee_name": "Sam", "role": "editor"}).json()
+                       json={"invitee_name": "Sam"}).json()
   assert client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
   }).status_code == 200
@@ -168,7 +168,7 @@ def test_a_shared_projects_chats_stay_in_its_room(client, auth, db):
   _chat(db, "owner-chat")
   project = _import(client, auth, _apply(client, auth, source, "owner-chat", "one"))
   invite = client.post(f"/api/projects/{project['id']}/invites", headers=auth,
-                       json={"invitee_name": "Sam", "role": "editor"}).json()
+                       json={"invitee_name": "Sam"}).json()
   assert client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
   }).status_code == 200
