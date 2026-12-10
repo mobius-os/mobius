@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
-import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import { api, apiFetch, BASE, getToken, jsonOrThrow, remoteProjectInvite, remoteProjectPath } from '../../api/client.js'
-import { guestChatByline, guestChatsKey, guestChatsQuery, startGuestChat } from '../../lib/projectGuestChats.js'
+import { guestChatsKey, guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { makeChat } from '../../runtime/chat.js'
 
 // A project member's own assistant chats, and those others shared. A chat
@@ -11,10 +10,6 @@ import { makeChat } from '../../runtime/chat.js'
 // (routes/project_guest_chats) instead of an app. In a remote project the
 // grant comes through this Möbius like every other project call, and the
 // frame sends its chat calls to the host through routes/remote_project_chats.
-
-function initials(name) {
-  return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
-}
 
 function embedUrlsFor(projectId) {
   const project = `/projects/${encodeURIComponent(projectId)}/guest-chats`
@@ -38,44 +33,6 @@ function embedUrlsFor(projectId) {
 
 function useGuestChats(projectId) {
   return useQuery(guestChatsQuery(projectId))
-}
-
-export function GuestChatList({ projectId, canStart, onOpen, onError }) {
-  const queryClient = useQueryClient()
-  const [starting, setStarting] = useState(false)
-  const chats = useGuestChats(projectId)
-
-  async function start() {
-    setStarting(true)
-    try {
-      const chat = await startGuestChat(projectId)
-      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-      onOpen(chat)
-    } catch (cause) {
-      onError(cause?.message || 'Could not start a chat.')
-    } finally {
-      setStarting(false)
-    }
-  }
-
-  const rows = chats.data || []
-  return (
-    <section>
-      <div className="project-share__section-head">
-        <h2>Chats</h2>
-        {canStart && <button type="button" onClick={start} disabled={starting}><Plus size={14} /><span>New chat</span></button>}
-      </div>
-      {rows.length === 0
-        ? <p className="project-source-notice">{canStart ? 'Ask your assistant about this project. Your chats are yours unless you share them.' : 'Chats others share with the project appear here.'}</p>
-        : <div className="project-share__people">{rows.map(chat => (
-          <button type="button" key={chat.id} onClick={() => onOpen(chat)}>
-            <span>{initials(chat.author)}</span>
-            <strong>{chat.title}</strong>
-            <small>{guestChatByline(chat)}</small>
-          </button>
-        ))}</div>}
-    </section>
-  )
 }
 
 // One chat in the embedded chat frame, under a bar with its title, Back (when

@@ -1,9 +1,9 @@
 // Keeping a project's screens current as it changes, whoever changed it.
 //
 // The owner's screens hear about their own projects on the system event
-// stream (Shell.jsx). A project on another Möbius (RemoteProject) follows
-// that Möbius's change stream instead, relayed through this one
-// (routes/remote_projects `changes/stream`, routes/project_change_stream).
+// stream (Shell.jsx). A member (MemberProject) follows the project's change
+// stream instead (routes/project_change_stream), relayed through their own
+// Möbius for a remote project (routes/remote_projects `changes/stream`).
 // Both name the same things: file changes from the change log, and
 // `touched` topics for what is not a file (backend project_feed.TOPICS).
 import { BASE, getToken, remoteProjectInvite } from '../api/client.js'
@@ -12,7 +12,7 @@ import { guestChatsKey } from './projectGuestChats.js'
 
 const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 30_000
-// The relay's close codes that mean this access ended: following stops.
+// Close codes that mean this access ended: following stops.
 const ACCESS_ENDED = new Set([4403])
 
 // Read again what `topics` name ('chats', 'members', 'results').
@@ -54,23 +54,28 @@ export function applyProjectChanges(queryClient, projectId, changes, { truncated
   }
 }
 
-export function remoteProjectFeedUrl(projectId, location = globalThis.location, base = BASE) {
+// The change stream a member follows: a remote project's through this
+// Möbius's relay, a project of this Möbius (a link member's tab) directly.
+export function projectFeedUrl(projectId, location = globalThis.location, base = BASE) {
   const invite = remoteProjectInvite(projectId)
-  if (!invite) return null
   const scheme = location?.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${scheme}//${location?.host}${base}/api/remote-projects/${encodeURIComponent(invite)}/changes/stream`
+  const path = invite
+    ? `/api/remote-projects/${encodeURIComponent(invite)}/changes/stream`
+    : `/api/projects/${encodeURIComponent(String(projectId))}/changes/stream`
+  return `${scheme}//${location?.host}${base}${path}`
 }
 
-// Follow a remote project until `stop()`: reconnects after a drop (from the
-// last cursor, so nothing is missed), and stops for good once access ended.
-export function followRemoteProject(projectId, queryClient, {
+// Follow a project as a member until `stop()`: reconnects after a drop (from
+// the last cursor, so nothing is missed), and stops for good once access
+// ended. The owner's own screens use the system event stream instead.
+export function followProject(projectId, queryClient, {
   WebSocketImpl = globalThis.WebSocket,
   token = getToken,
   setTimer = (fn, ms) => window.setTimeout(fn, ms),
   clearTimer = handle => window.clearTimeout(handle),
 } = {}) {
-  const url = remoteProjectFeedUrl(projectId)
-  if (!url || typeof WebSocketImpl !== 'function') return { stop() {} }
+  const url = projectFeedUrl(projectId)
+  if (typeof WebSocketImpl !== 'function') return { stop() {} }
   let socket = null
   let timer = null
   let stopped = false

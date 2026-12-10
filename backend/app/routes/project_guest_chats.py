@@ -7,7 +7,9 @@ chats (``routes/chat_embed``), naming the member instead of an app. The
 author's session may do what an app's embedded chat may; a reader's only
 reads. An author who joined by @handle pays for their chat, so their session
 may also read its usage, condense it and switch its provider
-(``chat_embed.OWN_SUBSCRIPTION_OPERATIONS``). Everything else a chat does goes
+(``chat_embed.OWN_SUBSCRIPTION_OPERATIONS``); one invited by link condenses
+and switches too, among the owner's models, but never sees the owner's spend
+(``chat_embed.LINK_MEMBER_OPERATIONS``). Everything else a chat does goes
 through the ordinary chat routes under that session.
 
 A link guest's chats run on this Möbius's subscription. A member who joined

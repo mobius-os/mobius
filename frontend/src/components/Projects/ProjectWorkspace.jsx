@@ -42,7 +42,7 @@ const LINKED_APP_ROW = 'linked-app'
 // Tab ids: 'results', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
 //
 // `membership` is set for a project someone else owns that this Möbius's
-// owner joined (a remote project, RemoteProject): `{ role, ownerHandle,
+// owner joined (a remote project, RemoteProject): `{ role, ownerName,
 // members }`. The workspace then offers what that role may do on the owner's
 // Möbius and leaves out the owner's own controls (renaming, sharing, settings,
 // the owner's chats and agents, the GitHub connection); its Chats are the
@@ -73,6 +73,8 @@ export default function ProjectWorkspace({
   // The project is the focused view, covering the content area (Shell.jsx).
   inFront = false,
   onBack,
+  // What Back says (ProjectNav `allProjectsLabel`).
+  backLabel,
   entryFile,
   onEntryFileHandled,
   startRenaming = false,
@@ -324,7 +326,7 @@ export default function ProjectWorkspace({
   const memberTitle = className => (
     <div className={`${className} project-workspace__title--member`}>
       <span>{project.name}</span>
-      <small>{`@${membership.ownerHandle}’s project · ${membership.role[0].toUpperCase()}${membership.role.slice(1)}`}</small>
+      <small>{`${membership.ownerName ? `${membership.ownerName}’s project` : 'Shared project'} · ${membership.role[0].toUpperCase()}${membership.role.slice(1)}`}</small>
     </div>
   )
 
@@ -416,6 +418,7 @@ export default function ProjectWorkspace({
       project={project}
       title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
       onAllProjects={onBack ? fromDrawer(onBack) : null}
+      allProjectsLabel={backLabel}
       // Settings: everything for the owner; a member sees only Activity there.
       headerAction={(
         <button type="button" className="project-nav__icon project-nav__settings" aria-label="Project settings" title="Project settings" aria-haspopup="dialog" onClick={fromDrawer(() => openSettings(member ? 'activity' : 'general'))}>

@@ -478,7 +478,7 @@ function renderMemberWorkspace(role, { chats = [], status, props = {} } = {}) {
           id: projectId, name: 'Garden', project_type: 'blank',
           template: { actions: [{ id: 'plan', name: 'Plan beds', prompt: 'Plan' }] },
         },
-        membership: { role, ownerHandle: 'ana', members: [] },
+        membership: { role, ownerName: '@ana', members: [] },
         ...props,
         onCreateChat() {},
         onOpenArtifact() {},

@@ -53,9 +53,13 @@ APP_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:usage")
 # subscription carries it (``agent_relay``), so its usage is their spend, and
 # they condense it or move it to another provider as an owner does her chats
 # (``chat:lifecycle``, ``deps.get_chat_lifecycle_principal``). Any model call
-# that takes goes through their Möbius too. Only this grant carries it: never
-# an app's, a reader's, or the chat of a guest the host's subscription pays for.
+# that takes goes through their Möbius too. Never an app's or a reader's.
 OWN_SUBSCRIPTION_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:usage", "chat:lifecycle")
+# The own chat of a member invited by link. The owner's subscription carries
+# it, and the owner chose to let such a member use any model she has: they
+# switch its provider and condense it like any chat, but never see its usage,
+# which is the owner's spend.
+LINK_MEMBER_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:lifecycle")
 
 
 class EmbedInstanceBody(BaseModel):
@@ -137,8 +141,8 @@ def mint_grant(
   operations = (
     APP_OPERATIONS if app_id is not None
     else READER_OPERATIONS if role != "participant"
-    else OWN_SUBSCRIPTION_OPERATIONS
-    if author is not None and author.id == project_member_id and author.handle
+    else (OWN_SUBSCRIPTION_OPERATIONS if author.handle else LINK_MEMBER_OPERATIONS)
+    if author is not None and author.id == project_member_id
     else PARTICIPANT_OPERATIONS
   )
   now = now_naive_utc()

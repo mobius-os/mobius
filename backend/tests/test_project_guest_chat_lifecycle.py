@@ -146,16 +146,19 @@ def test_the_lifecycle_session_reaches_only_its_own_chat(client, auth, db):
     assert client.get(f"/api/chats/{target}/compact-progress", headers=headers).status_code == 403
 
 
-def test_a_link_guest_or_a_reader_never_condenses_or_switches(client, auth, db):
+def test_a_link_guest_picks_any_owner_model_but_never_sees_her_spend(client, auth, db):
   project, link = _member(client, auth, db, handle=None)
   link_chat = _start(client, project, link)
   session, headers = _open(client, project, link_chat, link)
-  # The host's subscription carries a link guest's chat: it stays on the
-  # owner's choice, and its spend stays the owner's.
-  assert "chat:lifecycle" not in session["operations"]
-  assert client.get(f"/api/chats/{link_chat}", headers=headers).json()["provider_switch_locked"] is True
-  assert client.post(f"/api/chats/{link_chat}/compact", headers=headers, json={}).status_code == 403
-  assert client.post(f"/api/chats/{link_chat}/provider-switch", headers=headers, json=_switch()).status_code == 403
+  # The host's subscription carries a link guest's chat. The owner lets them
+  # use any of her models, so it switches like any chat; its usage stays hers.
+  assert "chat:lifecycle" in session["operations"]
+  assert "chat:usage" not in session["operations"]
+  assert client.get(f"/api/chats/{link_chat}", headers=headers).json()["provider_switch_locked"] is False
+
+
+def test_a_reader_never_condenses_or_switches(client, auth, db):
+  project, link = _member(client, auth, db, handle=None)
 
   # Someone else's shared chat, even one its author pays for, only reads.
   _project, sam = _member(client, auth, db, project=project)

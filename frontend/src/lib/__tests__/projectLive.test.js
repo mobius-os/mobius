@@ -7,7 +7,7 @@ globalThis.CustomEvent ??= class CustomEvent extends Event {
 }
 globalThis.location ??= { protocol: 'https:', host: 'me.example' }
 
-const { followRemoteProject, remoteProjectFeedUrl } = await import('../projectLive.js')
+const { followProject, projectFeedUrl } = await import('../projectLive.js')
 
 function fakeClient() {
   const invalidated = []
@@ -25,19 +25,17 @@ function fakeSockets() {
   return { sockets, FakeSocket }
 }
 
-test('a remote project follows its own change stream through this Möbius', () => {
-  assert.equal(
-    remoteProjectFeedUrl('remote-inv1', { protocol: 'https:', host: 'me.example' }, ''),
-    'wss://me.example/api/remote-projects/inv1/changes/stream',
-  )
-  assert.equal(remoteProjectFeedUrl('local-project'), null)
+test('a remote project follows its change stream through this Möbius, a link member directly', () => {
+  const here = { protocol: 'https:', host: 'me.example' }
+  assert.equal(projectFeedUrl('remote-inv1', here, ''), 'wss://me.example/api/remote-projects/inv1/changes/stream')
+  assert.equal(projectFeedUrl('p1', here, ''), 'wss://me.example/api/projects/p1/changes/stream')
 })
 
 test('changes and touches after the first answer refresh what they name, and a drop resumes from the cursor', async () => {
   const client = fakeClient()
   const { sockets, FakeSocket } = fakeSockets()
   const timers = []
-  const feed = followRemoteProject('remote-inv1', client, {
+  const feed = followProject('remote-inv1', client, {
     WebSocketImpl: FakeSocket, token: () => 'my-login', setTimer: fn => timers.push(fn), clearTimer: () => {},
   })
   const [socket] = sockets

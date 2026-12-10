@@ -1,0 +1,132 @@
+"""Tell everyone on a project the moment an agent changes its files.
+
+A project chat's agent edits the project's files directly (its edit tools,
+shell commands, any provider), so those edits bypass the file routes that
+record each save. Without this they would show up only when its turn ends
+(``agent_run_completed``). Instead, each tool step a project chat finishes
+(``ChatEventSink``) asks for a look at the project once it has been quiet for
+``QUIET_S``: if the files' fingerprint (``project_builders.source_fingerprint``,
+paths, sizes and times only) moved since the last look, one change-log row
+``agent_edited`` is recorded for the project. That row wakes every follower
+and rebuilds its results like any change (``project_feed``), and reaches the
+owner's screens as a file change.
+
+A tool step's start takes the first look, so the first edit of a turn is
+seen too. Cheap and bounded: nothing for chats outside a project, one pending
+look per project, and only the last fingerprint per project in memory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from app import project_builders
+
+log = logging.getLogger(__name__)
+
+QUIET_S = 1.0
+
+_project_of_chat: dict[str, str | None] = {}
+_fingerprints: dict[str, str] = {}
+_pending: dict[str, asyncio.TimerHandle] = {}
+_looking: set[str] = set()
+
+
+def tool_started(chat_id: str) -> None:
+  """A tool step began in ``chat_id``: note the project's files as they are,
+  if this turn has not yet."""
+  project_id = _project_for(chat_id)
+  if project_id is None or project_id in _fingerprints:
+    return
+  _schedule(project_id, chat_id, delay=0)
+
+
+def tool_finished(chat_id: str) -> None:
+  """A tool step finished in ``chat_id``: look at its project once quiet."""
+  project_id = _project_for(chat_id)
+  if project_id is not None:
+    _schedule(project_id, chat_id, delay=QUIET_S)
+
+
+def _project_for(chat_id: str) -> str | None:
+  if chat_id not in _project_of_chat:
+    from app import models
+    from app.database import SessionLocal
+    try:
+      with SessionLocal() as db:
+        chat = db.get(models.Chat, chat_id)
+        _project_of_chat[chat_id] = str(chat.project_id) if chat and chat.project_id else None
+    except Exception:
+      log.warning("could not read the project of chat %s", chat_id, exc_info=True)
+      return None
+  return _project_of_chat[chat_id]
+
+
+def _schedule(project_id: str, chat_id: str, *, delay: float) -> None:
+  try:
+    loop = asyncio.get_running_loop()
+  except RuntimeError:
+    return
+  handle = _pending.pop(project_id, None)
+  if handle is not None:
+    handle.cancel()
+  _pending[project_id] = loop.call_later(delay, _start_look, project_id, chat_id)
+
+
+def _start_look(project_id: str, chat_id: str) -> None:
+  _pending.pop(project_id, None)
+  if project_id in _looking:
+    # The look under way may have missed this step: look again after it.
+    _schedule(project_id, chat_id, delay=QUIET_S)
+    return
+  _looking.add(project_id)
+  task = asyncio.ensure_future(_look(project_id, chat_id))
+  task.add_done_callback(lambda _done: _looking.discard(project_id))
+
+
+async def _look(project_id: str, chat_id: str) -> None:
+  try:
+    await asyncio.to_thread(look, project_id, chat_id)
+  except Exception:
+    log.warning("could not look at project %s", project_id, exc_info=True)
+
+
+def look(project_id: str, chat_id: str) -> bool:
+  """Compare the project's files with the last look; record one change when
+  they moved. True when a change was recorded."""
+  from app import models
+  from app.database import SessionLocal
+  from app.project_activity import append_project_change
+  from app.routes.projects import _project_root, _publish_project_change
+
+  with SessionLocal() as db:
+    project = db.get(models.Project, project_id)
+    if project is None or project.deleted_at is not None:
+      _fingerprints.pop(project_id, None)
+      return False
+    current = project_builders.source_fingerprint(_project_root(project))
+    if current is None:
+      return False
+    before = _fingerprints.get(project_id)
+    _fingerprints[project_id] = current
+    if before is None or before == current:
+      return False
+    chat = db.get(models.Chat, chat_id)
+    row = append_project_change(
+      db, project_id=project_id, kind="agent_edited", path=None,
+      actor_key=f"agent:{chat_id}",
+      display_name=(chat.title if chat and chat.title else "Project agent"),
+    )
+    db.commit()
+    _publish_project_change(project_id, row)
+    return True
+
+
+def reset_for_tests() -> None:
+  for handle in _pending.values():
+    handle.cancel()
+  _pending.clear()
+  _project_of_chat.clear()
+  _fingerprints.clear()
+  _looking.clear()
