@@ -138,7 +138,11 @@ def main(argv: list[str] | None = None) -> int:
       print("nothing worth reclaiming")
       return 0
     if not args.vacuum:
-      print("run again with --vacuum, with the service stopped, to reclaim it")
+      if free < sizes["needed"]:
+        print(f"not enough free space: the current estimate needs about "
+              f"{sizes['needed'] - free} more bytes free before reclaiming")
+      else:
+        print("run again with --vacuum, with the service stopped, to reclaim it")
       return 0
     if lib.server_responding(args.health_url):
       print(f"the service is responding at {args.health_url}; a VACUUM blocks every writer, "

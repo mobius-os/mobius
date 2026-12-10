@@ -53,6 +53,17 @@ def test_the_report_changes_nothing_and_names_what_a_run_would_reclaim(database,
   assert "reclaimable" in output and "--vacuum" in output
 
 
+def test_the_report_warns_when_the_volume_cannot_hold_the_rewrite(database, monkeypatch, capsys):
+  small_thresholds(monkeypatch)
+  monkeypatch.setattr(compact, "free_bytes", lambda _path: 1024)
+  before = database.read_bytes()
+  assert run(database) == 0
+  assert database.read_bytes() == before
+  output = capsys.readouterr().out
+  assert "not enough free space" in output and "more bytes free" in output
+  assert "--vacuum" not in output
+
+
 def test_vacuum_shrinks_the_file_and_keeps_every_row(database, monkeypatch):
   small_thresholds(monkeypatch)
   before = os.path.getsize(database)
