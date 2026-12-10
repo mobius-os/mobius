@@ -1635,6 +1635,37 @@ test('a hidden chat performs no scroll work and returns to its saved hold', () =
   }
 })
 
+for (const input of ['wheel', 'touch']) test(`exiting during an unrevealed ${input} gesture cannot reveal the hidden transcript`, t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const chatId = `hidden-before-reveal-${input}`
+    const { hook, listeners, scroll, args } = mountTailController(chatId)
+    const target = { parentElement: scroll, closest: () => null }
+    if (input === 'touch') {
+      listeners.get('pointerdown')({ pointerType: 'touch', clientY: 100, target })
+      listeners.get('touchstart')({ touches: [{ identifier: 1 }] })
+    } else {
+      listeners.get('wheel')({ type: 'wheel', deltaY: -80, target })
+    }
+    scroll.scrollTop = 250
+    listeners.get('scroll')()
+    assert.equal(hook.result.current.revealed, false)
+    hook.rerender({ ...args, ownsReadingPosition: false })
+    t.mock.timers.tick(100)
+    assert.equal(hook.result.current.revealed, false,
+      'outgoing settlement must persist only, not schedule a reveal on hidden DOM')
+    assert.equal(readingPositionFor(chatId)?.kind, 'ANCHOR_AT')
+    hook.rerender(args)
+    t.mock.timers.tick(50)
+    assert.equal(hook.result.current.revealed, true, 'the returning owner can reveal normally')
+    assert.equal(scroll.scrollTop, 250)
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
 // Model the real scroll box and row rects: a hidden prefix can clamp the
 // physical viewport while the controller retains its semantic reading hold.
 function mountHeldRefreshController(chatId) {

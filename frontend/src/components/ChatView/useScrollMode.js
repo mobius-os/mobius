@@ -648,7 +648,7 @@ export default function useScrollMode({
       // A same-surface controller reinstall, by contrast, must keep the
       // gesture open until its actual scrollend/quiet edge.
       touchContactCountRef.current = 0
-      settlePendingReaderGestureRef.current?.()
+      settlePendingReaderGestureRef.current?.({ exiting: true })
       if (modeRef.current.kind !== 'INITIAL'
           && !(savedLocationUnresolvedRef.current
             && !readerLocationExplicitRef.current)) {
@@ -1140,7 +1140,7 @@ export default function useScrollMode({
     // Chat replacement/unmount is a real ownership boundary. Settle before
     // the persistence cleanup below snapshots the outgoing reading location.
     touchContactCountRef.current = 0
-    settlePendingReaderGestureRef.current?.()
+    settlePendingReaderGestureRef.current?.({ exiting: true })
     clearTimeout(pendingGestureTimerRef.current)
     cancelAnimationFrame(pendingGestureReleaseRafRef.current)
     const paginationPrepend = paginationPrependRef.current
@@ -2031,7 +2031,7 @@ export default function useScrollMode({
       gesture.disclosureOwns = false
     }
     discardPendingReaderSettleRef.current = discardPendingReaderSettle
-    const settleReaderScroll = () => {
+    const settleReaderScroll = ({ exiting = false } = {}) => {
       clearTimeout(readerSettleTimer)
       readerSettleTimer = 0
       // A finger on the glass holds the gesture open (contract v1.23).
@@ -2074,6 +2074,12 @@ export default function useScrollMode({
           : 'reader:hold-exact',
       )
       persistMode()
+      if (exiting) {
+        // The outgoing surface has no layout or reveal authority. A reveal
+        // queued here would outlive the controller cleanup on retained DOM.
+        recordTrace('events', 'reader:scroll-settled', { scrollEl })
+        return
+      }
       // Tail geometry, not mode or viewport visibility, owns reservation.
       // Recompute once after momentum, never underneath the gesture itself.
       // When a footer resize was deferred, replay geometry + the newly
