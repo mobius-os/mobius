@@ -509,7 +509,7 @@ test('a remote project opens in the ordinary project workspace, without its owne
   // The same workspace as any project: its sidebar, Files, and Settings for Activity.
   assert.match(sidebar, /drawer__item-text">Files<\/span>/)
   assert.match(sidebar, /aria-label="Project settings"/)
-  assert.match(sidebar, /@ana’s project · Editor/)
+  assert.match(sidebar, /@ana’s project · Member/)
   // Renaming, sharing, Settings and the GitHub connection are the owner's.
   assert.doesNotMatch(markup, /aria-label="Rename Garden"/)
   assert.doesNotMatch(sidebar, /drawer__item-text">Share</)
@@ -527,7 +527,7 @@ test('a remote project opens in the ordinary project workspace, without its owne
 
 test('a viewer of a remote project reads it but neither writes nor starts chats', () => {
   const markup = renderMemberWorkspace('viewer', { props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } } })
-  assert.match(markup, /@ana’s project · Viewer/)
+  assert.match(markup, /@ana’s project · Member/)
   assert.doesNotMatch(markup, /New chat|Start a chat/)
   const files = renderMemberFinder('viewer')
   assert.doesNotMatch(files, /aria-label="Add to Files"/)

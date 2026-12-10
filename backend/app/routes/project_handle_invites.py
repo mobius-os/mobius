@@ -64,7 +64,7 @@ from app.push import notify_owner_async
 from app.routes.project_member_access import FEATURE as REMOTE_PROJECT
 from app.routes.identity import _HANDLE_RE, owner_handle, resolve_handle_hosts
 from app.routes.projects import (
-  _INVITE_TTL, _invite_hash, _issue_project_invite, _live_project,
+  MEMBER_ROLE, _INVITE_TTL, _invite_hash, _issue_project_invite, _live_project,
   _project_response,
 )
 from app.timeutil import now_naive_utc
@@ -117,7 +117,6 @@ def clean_handle(value: str) -> str:
 class HandleInviteSend(StrictBody):
   project_id: str = Field(min_length=1, max_length=64)
   handle: str = Field(min_length=1, max_length=40)
-  role: Role = "editor"
 
 
 class InviteSecret(StrictBody):
@@ -289,7 +288,7 @@ async def send_handle_invite(
   if not hosts:
     raise HTTPException(404, f"@{handle} doesn’t have a Möbius online right now.")
 
-  invite = _issue_project_invite(db, project, f"@{handle}", body.role)
+  invite = _issue_project_invite(db, project, f"@{handle}")
   envelope = {"format": FORMAT, "from_handle": sender, "invite_url": invite["join_url"]}
   delivered_to = None
   # A host that may hold the invitation although it never said so: one whose
@@ -462,7 +461,7 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
         raise HTTPException(410, GONE)
       member = models.ProjectMember(
         id=str(uuid.uuid4()), project_id=project.id,
-        display_name=invite.invitee_name, role=invite.role,
+        display_name=invite.invitee_name, role=MEMBER_ROLE,
         token_epoch=0, joined_at=now, handle=(invite.invitee_name or "")[1:33] or None,
       )
       db.add(member)
@@ -612,7 +611,7 @@ async def receive_handle_invite(
   await notify_owner_async(
     db, owner.id,
     title=f"@{handle} invited you to a project",
-    body=f"“{row.project_name}” · {row.role.capitalize()}. Open Projects to accept or decline.",
+    body=f"“{row.project_name}”. Open Projects to accept or decline.",
     source_type="system", source_id=row.id,
     target="/shell/?projects=1", tag=f"project-invite:{row.id}",
   )

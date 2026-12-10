@@ -3090,7 +3090,7 @@ def test_in_a_project_every_persons_agents_know_each_other_and_whose_they_are(cl
   from urllib.parse import urlsplit
   from app.agent_coordination import scope_for_project, scope_participants
   project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
-  invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam", "role": "editor"}).json()
+  invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam"}).json()
   sam = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
   }).json()

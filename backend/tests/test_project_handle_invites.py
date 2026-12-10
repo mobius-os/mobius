@@ -81,9 +81,9 @@ def make_project(client, auth, name="Shared garden"):
   return response.json()
 
 
-def send(client, auth, project, handle="@Bob", role="editor"):
+def send(client, auth, project, handle="@Bob"):
   return client.post("/api/project-invites/send", headers=auth, json={
-    "project_id": project["id"], "handle": handle, "role": role,
+    "project_id": project["id"], "handle": handle,
   })
 
 
@@ -100,7 +100,8 @@ def test_handle_invite_arrives_verified_notifies_and_accepting_joins_as_handle(c
   invite = received[0]
   assert invite["from_handle"] == "ana"
   assert invite["project_name"] == "Shared garden"
-  assert invite["role"] == "editor" and invite["status"] == "pending"
+  # Everyone joins as the one kind of member (routes/projects MEMBER_ROLE).
+  assert invite["role"] == "maintainer" and invite["status"] == "pending"
   row = db.get(models.ReceivedProjectInvite, invite["id"])
   assert row.invite_secret_sealed and len(row.invite_secret_sealed) > 43
 
@@ -119,7 +120,7 @@ def test_handle_invite_arrives_verified_notifies_and_accepting_joins_as_handle(c
   assert body["status"] == "accepted"
   assert body["open_url"].startswith(f"https://{HOST}/shared/project/{project['id']}#access=")
   member = db.query(models.ProjectMember).filter_by(project_id=project["id"]).one()
-  assert member.display_name == "@bob" and member.role == "editor"
+  assert member.display_name == "@bob" and member.role == "maintainer"
   # The shared project says how long this access lasts.
   row = db.get(models.ReceivedProjectInvite, invite["id"])
   db.refresh(row)
@@ -266,7 +267,7 @@ def test_one_sender_cannot_crowd_the_inbox(client, auth, db, peers):
 
 def link_invite(client, auth, project, invitee_name=None):
   response = client.post(f"/api/projects/{project['id']}/invites", headers=auth, json={
-    "invitee_name": invitee_name, "role": "editor",
+    "invitee_name": invitee_name,
   })
   assert response.status_code == 200, response.text
   return response.json()

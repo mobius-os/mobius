@@ -28,7 +28,7 @@ def _project(client, auth, *, shared=True, files=None):
   member_headers = None
   if shared:
     invite = client.post(f"/api/projects/{project}/invites", headers=auth,
-                         json={"invitee_name": "Mo", "role": "editor"}).json()
+                         json={"invitee_name": "Mo"}).json()
     body = client.post("/api/projects/invites/redeem", json={
       "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Mo"}).json()
     member_headers = {"Authorization": f"Bearer {body['access_token']}"}

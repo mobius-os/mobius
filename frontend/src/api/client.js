@@ -1506,18 +1506,6 @@ export const api = {
     removeReceivedInvite: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}`, { method: 'DELETE' },
     ),
-    updateMember: (projectId, memberId, payload) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}`,
-      { method: 'PATCH', body: JSON.stringify(payload) },
-    ),
-    revokeMember: (projectId, memberId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}`,
-      { method: 'DELETE' },
-    ),
-    update: (projectId, payload) => apiFetch(`/projects/${encodeURIComponent(projectId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
     setPinned: (projectId, pinned, options) => pinnedResourceMutation(
       null, `/projects/${encodeURIComponent(projectId)}`, pinned, options,
     ),
@@ -1530,6 +1518,9 @@ export const api = {
     }),
     chats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/chats`),
     agents: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agents`),
+    // Every agent on the project and the notes between them: the owner and
+    // every member see the same.
+    agentNetwork: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agent-network`),
     agentMessages: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/agent-messages?chat_id=${encodeURIComponent(chatId)}`,
     ),

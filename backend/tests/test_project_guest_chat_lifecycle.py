@@ -23,7 +23,7 @@ def _member(client, auth, db, *, handle: str | None = "sam", project=None):
       "/api/projects", headers=auth, json={"name": "Shared", "template_id": "blank"},
     ).json()["id"]
   invite = client.post(
-    f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam", "role": "editor"},
+    f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam"},
   ).json()
   body = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",

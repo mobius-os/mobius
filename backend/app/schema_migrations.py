@@ -8047,6 +8047,21 @@ def _add_text_sessions(eng) -> None:
     ))
 
 
+def _one_member_role(eng) -> None:
+  """Every member of a shared project is one kind of member, stored as
+  ``maintainer`` (routes/projects ``MEMBER_ROLE``): viewer and editor members,
+  and invitations not yet used, move to it. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  tables = set(sa_inspect(eng).get_table_names())
+  with eng.begin() as conn:
+    for table in ("project_members", "project_invites"):
+      if table in tables:
+        conn.execute(text(
+          f"UPDATE {table} SET role = 'maintainer' WHERE role IN ('viewer', 'editor')"
+        ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8197,6 +8212,7 @@ _SCHEMA_MIGRATIONS = (
   ("0126_delegation_stop_boundary", _add_delegation_stop_boundary),
   ("0127_delegation_stop_resume", _add_delegation_stop_resume),
   ("0128_text_sessions", _add_text_sessions),
+  ("0129_one_member_role", _one_member_role),
 )
 
 

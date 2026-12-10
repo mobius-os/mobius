@@ -38,7 +38,7 @@ def _share(client, auth_headers, project_id):
   """Invite someone and have them join; returns their member id."""
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth_headers,
-    json={"invitee_name": "Sam", "role": "editor"},
+    json={"invitee_name": "Sam"},
   )
   assert invite.status_code == 200, invite.text
   secret = urlsplit(invite.json()["join_url"]).fragment
@@ -296,7 +296,7 @@ async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
   project = _project(client, auth)
   invite = client.post(
     f"/api/projects/{project['id']}/invites", headers=auth,
-    json={"invitee_name": "Sam", "role": "editor"},
+    json={"invitee_name": "Sam"},
   ).json()
   joined = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",

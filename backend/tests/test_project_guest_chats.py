@@ -7,6 +7,7 @@ import asyncio
 from urllib.parse import urlsplit
 
 from app import models
+from tests._member_roles import set_member_role
 
 
 def _member(client, auth, role="editor", name="Sam", project=None):
@@ -15,11 +16,12 @@ def _member(client, auth, role="editor", name="Sam", project=None):
       "/api/projects", headers=auth, json={"name": "Shared", "template_id": "blank"},
     ).json()["id"]
   invite = client.post(
-    f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": name, "role": role},
+    f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": name},
   ).json()
   body = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": name,
   }).json()
+  set_member_role(body["member_id"], role)
   return project, body["member_id"], {"Authorization": f"Bearer {body['access_token']}"}
 
 
@@ -168,18 +170,16 @@ def test_a_members_questions_never_notify_the_owner(client, auth, db):
   assert db.query(models.Notification).count() == before
 
 
-def test_a_viewer_reads_shared_chats_but_cannot_start_or_write(client, auth):
-  project, sam_id, sam = _member(client, auth)
+def test_a_legacy_viewer_reads_shared_chats_but_cannot_start_one(client, auth):
+  project, _sam_id, _sam = _member(client, auth)
   _project, _viewer_id, viewer = _member(client, auth, role="viewer", name="Vi", project=project)
   assert client.post(f"/api/projects/{project}/guest-chats", headers=viewer).status_code == 403
 
-  chat = _start(client, project, sam)
-  _session, headers = _open(client, project, chat["id"], sam)
-  # Demoted to viewer: their open session stops writing; reopening reads only.
-  assert client.patch(f"/api/projects/{project}/members/{sam_id}", headers=auth, json={"role": "viewer"}).status_code == 200
-  assert client.get(f"/api/chats/{chat['id']}", headers=headers).status_code == 403
-  reopened, _headers = _open(client, project, chat["id"], sam, instance="guest-instance-0002")
-  assert reopened["role"] == "reader"
+
+def test_members_have_no_roles_to_change(client, auth):
+  project, sam_id, _sam = _member(client, auth)
+  changed = client.patch(f"/api/projects/{project}/members/{sam_id}", headers=auth, json={"role": "viewer"})
+  assert changed.status_code in (404, 405)
 
 
 def test_removing_a_member_ends_their_sessions_and_private_chats(client, auth, db):
@@ -392,7 +392,7 @@ def test_deleting_and_recovering_a_project_tells_the_owner_only_of_her_own_chats
   assert again.status_code == 200 and again.json()["id"] == own
 
 
-def test_a_demoted_or_removed_members_unpublished_edits_never_land(client, auth, db):
+def test_a_removed_members_unpublished_edits_never_land(client, auth, db):
   from app import agent_workspaces
   from app.routes.projects import _project_root
   project, sam_id, sam = _member(client, auth, name="Sam")
@@ -413,15 +413,12 @@ def test_a_demoted_or_removed_members_unpublished_edits_never_land(client, auth,
   asyncio.run(agent_workspaces.step(sam_ws, take_in=False))
   assert (root / "notes.md").read_text() == "plan\nsam was here\n"
 
-  # Denied: edits made before a demotion or removal stay in the copy.
-  (sam_ws.folder / "notes.md").write_text("plan\nsam was here\nafter demotion\n")
+  # Denied: edits made before a removal stay in the copy.
   (kim_ws.folder / "notes.md").write_text("plan\nkim after removal\n")
-  assert client.patch(f"/api/projects/{project}/members/{sam_id}", headers=auth, json={"role": "viewer"}).status_code == 200
   assert client.delete(f"/api/projects/{project}/members/{kim_id}", headers=auth).status_code == 204
-  asyncio.run(agent_workspaces.step(sam_ws, take_in=False))
   asyncio.run(agent_workspaces.step(kim_ws, take_in=False))
   assert (root / "notes.md").read_text() == "plan\nsam was here\n"
-  assert (sam_ws.folder / "notes.md").read_text().endswith("after demotion\n")
+  assert (kim_ws.folder / "notes.md").read_text() == "plan\nkim after removal\n"
   db.expire_all()
   actors = {row.actor_key for row in db.query(models.ProjectChange).filter_by(project_id=project)}
   assert f"member:{kim_id}" not in actors

@@ -326,7 +326,7 @@ export default function ProjectWorkspace({
   const memberTitle = className => (
     <div className={`${className} project-workspace__title--member`}>
       <span>{project.name}</span>
-      <small>{`${membership.ownerName ? `${membership.ownerName}’s project` : 'Shared project'} · ${membership.role[0].toUpperCase()}${membership.role.slice(1)}`}</small>
+      <small>{`${membership.ownerName ? `${membership.ownerName}’s project` : 'Shared project'} · Member`}</small>
     </div>
   )
 

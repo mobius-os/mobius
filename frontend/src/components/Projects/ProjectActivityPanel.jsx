@@ -1,44 +1,39 @@
 /* Project activity, a section of the project's Settings window: current file
    work and agent progress, separate from access.
-   A member of someone else's project (`membership`, ProjectWorkspace) sees who
-   is here and the work in progress, which every member may read; the owner's
-   agent roster and peer notes are hers alone. */
+   The owner and every member see the same: who is here (a member's view
+   lists the people), the files in use, and every agent on the project, whose
+   it is, with the notes between them (routes/projects `agent-network`). */
 import { useQuery } from '@tanstack/react-query'
 import { Sparkles } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import AgentCoordinationFeed from '../Agents/AgentCoordinationFeed.jsx'
 import './ProjectCollaborationPanel.css'
-function agentState(run) {
-  if (!run) return { label: 'Ready', active: false }
-  if (run.status === 'running' || run.status === 'resume_pending') return { label: 'Working', active: true }
-  if (run.status === 'parked' || run.status === 'parked_notified') return { label: 'Waiting', active: false }
-  if (run.status === 'failed' || run.status === 'interrupted') return { label: 'Needs attention', active: false }
-  if (run.status === 'stopped') return { label: 'Stopped', active: false }
-  if (run.status === 'completed') return { label: 'Finished', active: false }
+function agentState(status) {
+  if (status === 'running' || status === 'resume_pending') return { label: 'Working', active: true }
+  if (status === 'parked' || status === 'parked_notified') return { label: 'Waiting', active: false }
+  if (status === 'failed' || status === 'interrupted') return { label: 'Needs attention', active: false }
+  if (status === 'stopped') return { label: 'Stopped', active: false }
+  if (status === 'completed') return { label: 'Finished', active: false }
   return { label: 'Ready', active: false }
+}
+
+// Whose agent it is, from the network's `person` ('owner' or 'member <name>').
+function agentOwner(person, ownerName, viewerIsOwner) {
+  if (!person || person === 'owner') return viewerIsOwner ? 'Your agent' : ownerName ? `${ownerName}’s agent` : 'Owner’s agent'
+  return `${person.replace(/^member /, '')}’s agent`
 }
 
 function initials(name) { return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() }
 export default function ProjectActivity({ project, membership = null }) {
   const member = membership != null
-  const agentsQuery = useQuery({
-    queryKey: ['projects', 'agents', project.id],
-    queryFn: async () => {
-      const rows = await jsonOrThrow(await api.projects.agents(project.id), 'Agent activity failed:')
-      return Array.isArray(rows) ? rows : []
-    },
-    refetchInterval: 10_000,
-    enabled: !member,
-  })
   const coordinationQuery = useQuery({
     queryKey: ['agent-coordination', 'project', project.id],
     queryFn: async () => jsonOrThrow(
-      await api.agentCoordination.project(project.id), 'Agent network failed:',
+      await api.projects.agentNetwork(project.id), 'Agent network failed:',
     ),
     refetchInterval: 5_000,
     staleTime: 1_500,
     retry: 0,
-    enabled: !member,
   })
   const claimsQuery = useQuery({
     queryKey: ['projects', 'work-claims', project.id],
@@ -47,16 +42,15 @@ export default function ProjectActivity({ project, membership = null }) {
     ),
     refetchInterval: 5_000,
   })
-  const agents = agentsQuery.data || []
+  const agents = (coordinationQuery.data?.peers || []).filter(peer => peer.role !== 'helper' || peer.online)
   const claims = claimsQuery.data?.claims || []
   const humanClaims = claims.filter(claim => claim.actor_kind !== 'agent')
-  const agentClaims = claims.filter(claim => claim.actor_kind === 'agent')
   const people = membership?.members || []
   const claimsByChat = new Map(
     claims.filter(claim => claim.chat_id).map(claim => [String(claim.chat_id), claim]),
   )
   const working = agents.filter(agent => (
-    agentState(agent.run).active || claimsByChat.has(String(agent.id))
+    agentState(agent.status).active || claimsByChat.has(String(agent.id))
   )).length
 
   return (
@@ -79,20 +73,15 @@ export default function ProjectActivity({ project, membership = null }) {
             <div className="project-collab__claims">
               {people.map(person => <div key={person.id} className="project-collab__claim">
                 <span className="project-collab__avatar">{initials(person.display_name)}</span>
-                <span><strong>{person.you ? `${person.display_name} · You` : person.display_name}</strong><small>{`${person.role}${person.online ? ' · online' : ''}`}</small></span>
+                <span><strong>{person.you ? `${person.display_name} · You` : person.display_name}</strong><small>{`${person.role === 'owner' ? 'Owner' : 'Member'}${person.online ? ' · online' : ''}`}</small></span>
               </div>)}
             </div>
           </section>}
 
-          {member ? agentClaims.length > 0 && <section aria-labelledby="project-agents-heading">
-            <div className="project-collab__section-head"><h3 id="project-agents-heading">Agents</h3><span>{`${agentClaims.length} working`}</span></div>
-            <div className="project-collab__agents">
-              {agentClaims.map(claim => <div key={claim.id} className="project-collab__agent"><span className="project-collab__agent-icon is-active"><Sparkles width={14} height={14} /></span><span><strong>{claim.display_name}</strong><small>{claim.summary}</small></span><i>Working</i></div>)}
-            </div>
-          </section> : <section aria-labelledby="project-agents-heading">
-            <div className="project-collab__section-head"><h3 id="project-agents-heading">Agents</h3><span>{working ? `${working} working` : 'Project chats'}</span></div>
-            {agentsQuery.isLoading ? <p className="project-collab__empty">Loading agent activity…</p> : agentsQuery.isError ? <button type="button" className="project-collab__retry" onClick={() => agentsQuery.refetch()}>Retry agent activity</button> : agents.length === 0 ? <p className="project-collab__empty">Start a project chat to give an agent this workspace.</p> : <div className="project-collab__agents">
-              {agents.map(agent => { const state = agentState(agent.run); const claim = claimsByChat.get(String(agent.id)); return <div key={agent.id} className="project-collab__agent"><span className={`project-collab__agent-icon${state.active || claim ? ' is-active' : ''}`}><Sparkles width={14} height={14} /></span><span><strong>{agent.title || 'Project agent'}</strong><small>{claim?.summary || agent.run?.summary || agent.run?.provider || 'Ready for project work'}</small></span><i>{state.label}</i></div> })}
+          <section aria-labelledby="project-agents-heading">
+            <div className="project-collab__section-head"><h3 id="project-agents-heading">Agents</h3><span>{working ? `${working} working` : 'Everyone’s agents'}</span></div>
+            {coordinationQuery.isLoading ? <p className="project-collab__empty">Loading agent activity…</p> : coordinationQuery.isError ? <button type="button" className="project-collab__retry" onClick={() => coordinationQuery.refetch()}>Retry agent activity</button> : agents.length === 0 ? <p className="project-collab__empty">Start a chat to give an agent this project.</p> : <div className="project-collab__agents">
+              {agents.map(agent => { const state = agentState(agent.status); const claim = claimsByChat.get(String(agent.id)); return <div key={agent.id} className="project-collab__agent"><span className={`project-collab__agent-icon${state.active || claim ? ' is-active' : ''}`}><Sparkles width={14} height={14} /></span><span><strong>{agent.title || agent.name || 'Project agent'}</strong><small>{[agentOwner(agent.person, membership ? membership.ownerName : null, !member), claim?.summary || agent.goal].filter(Boolean).join(' · ')}</small></span><i>{state.label}</i></div> })}
             </div>}
             <AgentCoordinationFeed
               snapshot={coordinationQuery.data}
@@ -100,8 +89,8 @@ export default function ProjectActivity({ project, membership = null }) {
               error={coordinationQuery.isError}
               onRetry={() => coordinationQuery.refetch()}
             />
-            <p className="project-collab__agent-note">Peer notes stay separate from your chats and remain visible here for review.</p>
-          </section>}
+            <p className="project-collab__agent-note">Agents leave each other these notes to avoid overlapping. They stay separate from everyone’s chats.</p>
+          </section>
 
       </div>
   )

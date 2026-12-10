@@ -19,7 +19,7 @@ def _rev(text: str) -> str:
 def _shared(client, auth):
   project = client.post("/api/projects", headers=auth, json={"name": "Live", "template_id": "blank"}).json()["id"]
   invite = client.post(f"/api/projects/{project}/invites", headers=auth,
-                       json={"invitee_name": "Mo", "role": "editor"}).json()
+                       json={"invitee_name": "Mo"}).json()
   body = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Mo",
   }).json()
@@ -178,15 +178,15 @@ def test_projects_nobody_follows_keep_no_wake_state():
 
 
 
-def test_a_member_sees_people_and_results_change_without_polling(client, auth):
+def test_a_member_sees_people_change_without_polling(client, auth):
   """What is not a file reaches an open stream as `touched` topics: here the
-  owner changing a member's role, and a result being added."""
-  project, member, mo_token = _shared(client, auth)
+  owner inviting someone else."""
+  project, _member, mo_token = _shared(client, auth)
   with client.websocket_connect(f"/api/projects/{project}/changes/stream") as ws:
     ws.send_text(json.dumps({"type": "hello", "token": mo_token, "after": None}))
     assert json.loads(ws.receive_text())["type"] == "changes"
-    changed = client.patch(f"/api/projects/{project}/members/{member}", headers=auth, json={"role": "viewer"})
-    assert changed.status_code == 200, changed.text
+    invited = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Kim"})
+    assert invited.status_code == 200, invited.text
     assert json.loads(ws.receive_text()) == {"type": "touched", "topics": ["members"]}
 
 
