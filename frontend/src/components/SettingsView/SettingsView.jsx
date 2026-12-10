@@ -779,6 +779,12 @@ export default function SettingsView({
   const expandGithub = useCallback(() => setGithubAccountOpen(true), [])
   const toggleGoogle = useCallback(() => setGoogleAccountOpen(value => !value), [])
   const expandGoogle = useCallback(() => setGoogleAccountOpen(true), [])
+  // A request that sends the owner to one connected account (an app's
+  // "Connect Google", an agent's open) lands on it open, ready to set up.
+  useEffect(() => {
+    if (attentionSection === 'github') expandGithub()
+    else if (attentionSection === 'google') expandGoogle()
+  }, [attentionSection, expandGithub, expandGoogle])
   const onProviderConnected = useCallback(async (provider) => {
     const providersBefore = authProvidersAtStartRef.current || configuredProviders
     const newlyConnected = !providersBefore.has(provider)
