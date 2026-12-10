@@ -20,6 +20,20 @@ alone. Builds still run one at a time per project under the build
 lock, and a build already running is waited for, then the result is checked
 again, so an edit made during a build is never left behind.
 
+A queued build never starts on an agent's half-done turn. An agent's workspace steps
+publish its edits mid-turn into the same tree without asking for a build
+(``agent_workspaces.step``), so a build someone else's save queued could
+otherwise read the first of two edits that belong together. Such a turn
+holds the project's builds (``hold``) from just before its first such
+publish until it settles (``settle``): its own build-requesting change (its
+``agent_run_completed``, through ``project_feed``) or its workspace session's
+end. A build that comes due while a turn holds waits and starts again when
+the last hold goes; a hold lapses after ``MAX_HOLD_S`` so a turn that never
+settles cannot stop builds for good. A build already running when a turn
+begins is not stopped; the turn's settling looks at the results again.
+(An agent editing the project folder
+directly, ``project_watch``, works on a project nobody else writes to.)
+
 Runs on the server's event loop only; ``ENABLED`` is off in the test runtime,
 where tests drive it directly.
 """
@@ -35,11 +49,15 @@ from app import project_builders
 log = logging.getLogger(__name__)
 
 QUIET_S = 3.0
+MAX_HOLD_S = 300.0
 ENABLED = os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
 
 _pending: dict[str, asyncio.TimerHandle] = {}
 _running: dict[str, asyncio.Task] = {}
 _again: set[str] = set()
+# project id -> {agent turn ("agent:<chat id>") -> loop time its hold began}
+_holds: dict[str, dict[str, float]] = {}
+_deferred: set[str] = set()
 
 
 def source_changed(project_id: str) -> None:
@@ -47,15 +65,71 @@ def source_changed(project_id: str) -> None:
   quiet. Called on the event loop (``project_feed``)."""
   if not ENABLED:
     return
+  _schedule(str(project_id), QUIET_S)
+
+
+def hold(project_id: str, turn: str) -> bool:
+  """Agent turn ``turn`` is about to land edits that request no build: no
+  build of the project starts until it settles. True when this began the
+  hold (it was not holding already). On the event loop."""
+  if not ENABLED:
+    return False
+  holds = _holds.setdefault(str(project_id), {})
+  if turn in holds:
+    return False
+  holds[turn] = asyncio.get_running_loop().time()
+  return True
+
+
+def settle(project_id: str, turn: str) -> None:
+  """Agent turn ``turn`` is done editing: a build it held back starts once
+  no other turn holds. On the event loop."""
+  if not ENABLED:
+    return
   project_id = str(project_id)
+  holds = _holds.get(project_id)
+  if holds is None or holds.pop(turn, None) is None:
+    return
+  if not holds:
+    _holds.pop(project_id, None)
+    if project_id in _deferred:
+      _schedule(project_id, QUIET_S)
+
+
+def _schedule(project_id: str, delay: float) -> None:
   handle = _pending.pop(project_id, None)
   if handle is not None:
     handle.cancel()
-  _pending[project_id] = asyncio.get_running_loop().call_later(QUIET_S, _start, project_id)
+  _pending[project_id] = asyncio.get_running_loop().call_later(delay, _start, project_id)
+
+
+def _held(project_id: str) -> bool:
+  """Whether an unsettled agent turn holds the project's builds; if so the
+  build is deferred, and looked at again when the last hold settles or the
+  oldest one lapses."""
+  holds = _holds.get(project_id)
+  if not holds:
+    _deferred.discard(project_id)
+    return False
+  now = asyncio.get_running_loop().time()
+  for turn, since in list(holds.items()):
+    if now - since >= MAX_HOLD_S:
+      log.warning("agent turn %s held the builds of project %s too long; building anyway", turn, project_id)
+      del holds[turn]
+  if not holds:
+    _holds.pop(project_id, None)
+    _deferred.discard(project_id)
+    return False
+  _deferred.add(project_id)
+  if project_id not in _pending:
+    _schedule(project_id, max(MAX_HOLD_S - (now - min(holds.values())), 0.0))
+  return True
 
 
 def _start(project_id: str) -> None:
   _pending.pop(project_id, None)
+  if _held(project_id):
+    return
   running = _running.get(project_id)
   if running is not None and not running.done():
     # Looked at again as soon as the current round finishes.
@@ -85,6 +159,9 @@ async def rebuild_stale(project_id: str) -> list[str]:
         continue
       stale = [artifact_id for artifact_id, out_of_date in ids if out_of_date]
       for artifact_id in stale:
+        if _held(project_id):
+          # An agent turn began editing meanwhile: the rest wait for it.
+          return built
         task = project_builders.start_build(project_id, artifact_id)
         # Waiting never cancels the build itself.
         await asyncio.wait({task})
@@ -163,3 +240,5 @@ def reset_for_tests() -> None:
   _pending.clear()
   _running.clear()
   _again.clear()
+  _holds.clear()
+  _deferred.clear()

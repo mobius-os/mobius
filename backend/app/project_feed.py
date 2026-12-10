@@ -53,21 +53,26 @@ def bind_loop(loop: asyncio.AbstractEventLoop) -> None:
   _loop = loop
 
 
-def note_appended(session: Session, project_id: str, *, rebuild: bool = True) -> None:
-  """A change-log row for ``project_id`` was added in this session; wake
-  its followers once the session commits, and rebuild its results unless
-  ``rebuild`` is False (an agent still mid-turn: its results rebuild when the
-  turn ends, not on each half-done step)."""
+def note_appended(
+  session: Session, project_id: str, *, rebuild: bool = True, actor_key: str | None = None,
+) -> None:
+  """A change-log row for ``project_id`` by ``actor_key`` was added in this
+  session; wake its followers once the session commits, and rebuild its
+  results unless ``rebuild`` is False (an agent still mid-turn: its results
+  rebuild when the turn ends, not on each half-done step). A rebuilding row
+  settles its actor's turn (``project_autobuild.source_changed``)."""
   session.info.setdefault(_SESSION_KEY, set()).add(str(project_id))
   if rebuild:
-    session.info.setdefault(_REBUILD_KEY, set()).add(str(project_id))
+    actors = session.info.setdefault(_REBUILD_KEY, {}).setdefault(str(project_id), set())
+    if actor_key:
+      actors.add(actor_key)
 
 
 @event.listens_for(Session, "after_commit")
 def _after_commit(session: Session) -> None:
   # The rows are committed by now: a failed wake must never surface as a
   # failed save, only as a follower that looks at its next safety check.
-  rebuilds = session.info.pop(_REBUILD_KEY, set())
+  rebuilds = session.info.pop(_REBUILD_KEY, {})
   for project_id in session.info.pop(_SESSION_KEY, ()):
     try:
       wake(project_id)
@@ -76,6 +81,8 @@ def _after_commit(session: Session) -> None:
     if project_id not in rebuilds:
       continue
     try:
+      if rebuilds[project_id]:
+        _deliver(_turns_settled, str(project_id), frozenset(rebuilds[project_id]))
       _deliver(_source_changed, str(project_id))
     except Exception:
       log.exception("could not schedule the rebuild of project %s", project_id)
@@ -125,6 +132,12 @@ def _deliver(callback, *args) -> None:
 def _source_changed(project_id: str) -> None:
   from app import project_autobuild
   project_autobuild.source_changed(project_id)
+
+
+def _turns_settled(project_id: str, actor_keys: frozenset[str]) -> None:
+  from app import project_autobuild
+  for actor_key in actor_keys:
+    project_autobuild.settle(project_id, actor_key)
 
 
 def _on_loop(loop: asyncio.AbstractEventLoop) -> bool:

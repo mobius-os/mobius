@@ -103,3 +103,86 @@ def test_a_change_is_rebuilt_once_the_project_is_quiet(monkeypatch):
   finally:
     project_autobuild.reset_for_tests()
   assert rounds == ["p1"]
+
+
+def _scheduled(monkeypatch, **settings):
+  rounds = []
+
+  async def rebuild(project_id):
+    rounds.append(project_id)
+    return []
+
+  monkeypatch.setattr(project_autobuild, "ENABLED", True)
+  monkeypatch.setattr(project_autobuild, "QUIET_S", 0.05)
+  monkeypatch.setattr(project_autobuild, "rebuild_stale", rebuild)
+  for name, value in settings.items():
+    monkeypatch.setattr(project_autobuild, name, value)
+  return rounds
+
+
+def test_a_queued_build_waits_for_every_unsettled_agent_turn(monkeypatch):
+  rounds = _scheduled(monkeypatch)
+
+  async def scenario():
+    project_autobuild.source_changed("p1")  # someone's save
+    project_autobuild.hold("p1", "agent:a")
+    project_autobuild.hold("p1", "agent:b")
+    await asyncio.sleep(0.2)
+    assert rounds == []
+    project_autobuild.settle("p1", "agent:a")
+    await asyncio.sleep(0.2)
+    assert rounds == []  # agent:b is still mid-turn
+    project_autobuild.settle("p1", "agent:b")
+    await asyncio.sleep(0.2)
+
+  try:
+    asyncio.run(scenario())
+  finally:
+    project_autobuild.reset_for_tests()
+  assert rounds == ["p1"]
+
+
+def test_an_agent_turn_settles_with_its_run_completed_row(client, auth, db, monkeypatch):
+  """The run's terminal change (``agent_run_completed``) settles its turn,
+  however the run ended, and a member's save never settles an agent's."""
+  from app import project_feed
+  from app.project_activity import append_project_change
+  rounds = _scheduled(monkeypatch)
+  monkeypatch.setattr(project_feed, "_loop", None)
+  project_id, _current = _project(client, auth, db, [])
+
+  async def scenario():
+    project_feed.bind_loop(asyncio.get_running_loop())
+    project_autobuild.hold(project_id, "agent:c1")
+    append_project_change(db, project_id=project_id, kind="file_saved", path="index.jsx",
+                          actor_key="member:mo", display_name="Mo")
+    db.commit()
+    await asyncio.sleep(0.2)
+    assert rounds == []
+    append_project_change(db, project_id=project_id, kind="agent_run_completed", path=None,
+                          actor_key="agent:c1", display_name="Agent")
+    db.commit()
+    await asyncio.sleep(0.2)
+
+  try:
+    asyncio.run(scenario())
+  finally:
+    project_autobuild.reset_for_tests()
+  assert rounds == [project_id]
+
+
+def test_a_turn_that_never_settles_holds_builds_only_until_the_hold_lapses(monkeypatch):
+  rounds = _scheduled(monkeypatch, MAX_HOLD_S=0.3)
+
+  async def scenario():
+    project_autobuild.hold("p1", "agent:crashed")
+    project_autobuild.source_changed("p1")
+    await asyncio.sleep(0.15)
+    assert rounds == []
+    await asyncio.sleep(0.4)
+
+  try:
+    asyncio.run(scenario())
+  finally:
+    project_autobuild.reset_for_tests()
+  assert rounds == ["p1"]

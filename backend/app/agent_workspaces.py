@@ -63,7 +63,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator
 
-from app import line_merge, project_scan, project_versions, project_writes, settled, storage_io
+from app import line_merge, project_autobuild, project_scan, project_versions, project_writes, settled, storage_io
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -1005,10 +1005,16 @@ def _agree(bases: dict[str, str], agreed: set[str], path: str, state: tuple[str,
 async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> StepReport:
   """Publish, then (between tool calls) take in. Serialized per workspace.
   ``builds``: the turn has settled, so what this publishes rebuilds the
-  project's results (``publish``)."""
+  project's results (``publish``). Until then the turn holds the project's
+  builds from before its first publish lands (``project_autobuild.hold``),
+  so a build someone else queued never reads it half done."""
+  turn = f"agent:{ws.chat_id}"
   async with ws.lock:
     ws.kept_newer = []
+    began_hold = not builds and project_autobuild.hold(ws.project_id, turn)
     published = await publish(ws, builds=builds)
+    if began_hold and not published:
+      project_autobuild.settle(ws.project_id, turn)
     kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
     partial = ws.partial and not ws.told_partial
     ws.told_partial = ws.told_partial or ws.partial
@@ -1083,6 +1089,7 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
           await asyncio.to_thread(_clean_marker(ws).touch)
       except Exception:
         log.exception("final publish failed for chat %s", chat_id)
+      project_autobuild.settle(ws.project_id, f"agent:{chat_id}")
       _active.pop(chat_id, None)
       with contextlib.suppress(OSError):
         os.utime(_identity_path(ws))  # last used: reclaim_idle measures idleness from here

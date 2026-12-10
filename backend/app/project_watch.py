@@ -12,7 +12,10 @@ paths, sizes and times only) moved since the last look, one change-log row
 rebuilds results, which wait for the turn's end (``agent_run_completed``).
 
 A tool step's start takes the first look, so the first edit of a turn is
-seen too. Cheap and bounded: nothing for chats outside a project, one pending
+seen too. That look cannot hold the tool back: if a step finishes before any
+look of the project sampled its files, they may already hold its edit, so the
+next look records a change even with nothing to compare (``look``
+``unbaselined``) rather than taking the edited files as its baseline. Cheap and bounded: nothing for chats outside a project, one pending
 look per project, the projects of recently active chats, and only the last
 fingerprint per project in memory.
 """
@@ -32,13 +35,15 @@ QUIET_S = 1.0
 _fingerprints: dict[str, str] = {}
 _pending: dict[str, asyncio.TimerHandle] = {}
 _looking: set[str] = set()
+# Projects a tool step finished on before any look sampled their files.
+_unbaselined: set[str] = set()
 
 
 def tool_started(chat_id: str) -> None:
   """A tool step began in ``chat_id``: note the project's files as they are,
   if this turn has not yet."""
   project_id = _project_for(chat_id)
-  if project_id is None or project_id in _fingerprints:
+  if project_id is None or project_id in _fingerprints or project_id in _unbaselined:
     return
   _schedule(project_id, chat_id, delay=0)
 
@@ -46,8 +51,11 @@ def tool_started(chat_id: str) -> None:
 def tool_finished(chat_id: str) -> None:
   """A tool step finished in ``chat_id``: look at its project once quiet."""
   project_id = _project_for(chat_id)
-  if project_id is not None:
-    _schedule(project_id, chat_id, delay=QUIET_S)
+  if project_id is None:
+    return
+  if project_id not in _fingerprints:
+    _unbaselined.add(project_id)
+  _schedule(project_id, chat_id, delay=QUIET_S)
 
 
 def _project_for(chat_id: str) -> str | None:
@@ -90,15 +98,21 @@ def _start_look(project_id: str, chat_id: str) -> None:
 
 
 async def _look(project_id: str, chat_id: str) -> None:
+  unbaselined = project_id in _unbaselined
+  _unbaselined.discard(project_id)
   try:
-    await asyncio.to_thread(look, project_id, chat_id)
+    await asyncio.to_thread(look, project_id, chat_id, unbaselined=unbaselined)
   except Exception:
+    if unbaselined:
+      _unbaselined.add(project_id)
     log.warning("could not look at project %s", project_id, exc_info=True)
 
 
-def look(project_id: str, chat_id: str) -> bool:
+def look(project_id: str, chat_id: str, *, unbaselined: bool = False) -> bool:
   """Compare the project's files with the last look; record one change when
-  they moved. True when a change was recorded."""
+  they moved. True when a change was recorded. ``unbaselined``: a tool step
+  finished before any look sampled the files, so whatever this look finds
+  may already hold its edit; it records a change regardless."""
   from app import models
   from app.database import SessionLocal
   from app.project_activity import append_project_change
@@ -114,7 +128,7 @@ def look(project_id: str, chat_id: str) -> bool:
       return False
     before = _fingerprints.get(project_id)
     _fingerprints[project_id] = current
-    if before is None or before == current:
+    if not unbaselined and (before is None or before == current):
       return False
     chat = db.get(models.Chat, chat_id)
     row = append_project_change(
@@ -135,3 +149,4 @@ def reset_for_tests() -> None:
   _chat_project.cache_clear()
   _fingerprints.clear()
   _looking.clear()
+  _unbaselined.clear()
