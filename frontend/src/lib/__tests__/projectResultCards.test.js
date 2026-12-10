@@ -67,3 +67,17 @@ test('a result frame may go full screen; other previews may not', () => {
   assert.match(frame({ allowFullscreen: true }), /sandbox="allow-scripts" allow="fullscreen"/)
   assert.doesNotMatch(frame({}), /allow="fullscreen"/)
 })
+
+// A 220px card cannot hold the name, its pill and four actions on one line:
+// the actions once squeezed Open to a sliver and pushed Delete out of the card.
+test('a result card gives its name and pill a line of their own, with the actions wrapping below', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync(new URL('../../components/Projects/Projects.css', import.meta.url), 'utf8')
+  const rule = selector => css.match(new RegExp(`^${selector.replace(/[.]/g, '\\.')} \\{([^}]*)\\}`, 'm'))[1]
+  assert.match(rule('.project-artifacts__meta'), /flex-wrap: wrap/)
+  assert.match(rule('.project-artifacts__card .project-artifacts__main'), /flex: 1 1 100%/)
+  const tools = rule('.project-artifacts__tools')
+  assert.match(tools, /flex: 1 1 100%/)
+  assert.match(tools, /flex-wrap: wrap/)
+  assert.match(tools, /min-width: 0/)
+})

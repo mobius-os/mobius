@@ -1252,9 +1252,14 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   background: transparent;
   cursor: pointer;
 }
-.project-artifacts__meta { min-width: 0; display: flex; align-items: center; gap: 2px; padding: 4px; }
-.project-artifacts__card .project-artifacts__main { min-height: 44px; }
-.project-artifacts__tools { flex: 0 0 auto; display: flex; align-items: center; }
+/* A card can be as narrow as the list's 220px column, too narrow for the name,
+   its status pill and up to four actions on one line. The name and pill take
+   the whole first line; the actions follow on their own, wrapping if the open
+   build log's wider label needs it. */
+.project-artifacts__meta { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 4px; }
+.project-artifacts__card .project-artifacts__main { flex: 1 1 100%; min-height: 44px; }
+.project-artifacts__tools { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+.project-artifacts__tools:empty { display: none; }
 .project-artifacts__card .project-artifacts__action { min-width: 40px; }
 .project-artifacts__action--text { padding: 0 8px; }
 .project-artifacts__action--danger:hover { color: var(--danger-text); }
