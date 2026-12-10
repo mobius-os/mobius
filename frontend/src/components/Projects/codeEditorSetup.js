@@ -63,37 +63,13 @@ const theme = EditorView.theme({
   '.cm-button': { color: 'var(--text)', backgroundImage: 'none', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '5px' },
 })
 
-// Language support per file extension; anything else edits as plain text.
-async function languageFor(ext) {
-  switch (ext) {
-    case 'js': case 'mjs': case 'cjs':
-      return (await import('@codemirror/lang-javascript')).javascript()
-    case 'jsx':
-      return (await import('@codemirror/lang-javascript')).javascript({ jsx: true })
-    case 'ts':
-      return (await import('@codemirror/lang-javascript')).javascript({ typescript: true })
-    case 'tsx':
-      return (await import('@codemirror/lang-javascript')).javascript({ jsx: true, typescript: true })
-    case 'json':
-      return (await import('@codemirror/lang-json')).json()
-    case 'html': case 'htm': case 'svg': case 'xml':
-      return (await import('@codemirror/lang-html')).html()
-    case 'css':
-      return (await import('@codemirror/lang-css')).css()
-    case 'py':
-      return (await import('@codemirror/lang-python')).python()
-    case 'md': case 'markdown':
-      return (await import('@codemirror/lang-markdown')).markdown()
-    default:
-      return []
-  }
-}
-
 /**
  * Mount an editor into `parent`. Returns a small handle the React wrapper uses
  * to keep the document in step with outside changes and to switch language.
+ * `languageFor(ext)` resolves a file extension's language support
+ * (codeEditorLanguages.js).
  */
-export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange, onSave, onUpdate, lineBreak = 'lf' }) {
+export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange, onSave, onUpdate, languageFor, lineBreak = 'lf' }) {
   const language = new Compartment()
   // Co-editing adds CodeMirror's collaboration extension here (liveDocument.js).
   const live = new Compartment()

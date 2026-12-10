@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { lineBreakOf, toEditorText, toFileText } from '../../lib/lineBreaks.js'
+import { languageFor } from './codeEditorLanguages.js'
 import './CodeEditor.css'
 
 /* The Projects source editor: CodeMirror with syntax colors, line numbers,
@@ -43,6 +44,7 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
         onChange: next => callbacks.current.onChange?.(next),
         onSave: () => callbacks.current.onSave?.(),
         onUpdate: update => liveRef.current?.changed(update),
+        languageFor,
       })
       if (liveModule && start.live) {
         const options = start.live
