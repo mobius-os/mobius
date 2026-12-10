@@ -29,6 +29,7 @@ from starlette.concurrency import run_in_threadpool
 from app import transcript_rows
 from app import (
   activity,
+  agent_relay,
   auth,
   browser_processes,
   browser_profiles,
@@ -49,6 +50,7 @@ from app.broadcast import (
   has_running_chat_broadcast,
   set_active_broadcast,
 )
+from app.chat_turn_tasks import spawn_chat_turn
 from app.agent_admission import (
   AgentTurnDeferred,
   TurnStartHold,
@@ -265,6 +267,8 @@ def _take_park_handoff(chat_id: str, run_gen: int) -> bool:
 # utility arms its SIGKILL backstop at DRAIN_TIMEOUT + grace; the existing short
 # hard-kill stays as the crash floor once SIGTERM is sent.
 DRAIN_TIMEOUT = 25.0
+# The SDK gives a closing CLI five seconds to flush its session after EOF.
+_RESTART_RELEASE_JOIN_SECONDS = 6.0
 # Provider interrupts run together, not serially. Five live turns exposed that
 # the old two-second-per-handle loop was both too short for ordinary Codex
 # teardown and spent the drain budget on early chats while later chats waited.
@@ -1717,6 +1721,7 @@ async def _interrupt_and_park_live_turns(
   timeout: float,
   restart_nonce: str = "",
   label: str,
+  transition_lock_held: bool = False,
 ) -> list[dict[str, str]]:
   """Interrupt each chat's live turn and move its exact run to a durable park.
 
@@ -1813,7 +1818,7 @@ async def _interrupt_and_park_live_turns(
       # restart nonce intact for authenticated startup recovery.
       if sink is not None:
         try:
-          await sink.finalize()
+          await sink.finalize(transition_lock_held=transition_lock_held)
         except Exception:
           log.warning(
             "%s terminal snapshot failed; authenticated boot "
@@ -1922,6 +1927,7 @@ async def pause_live_turns_for_storage(spare_chat_ids: frozenset[str]) -> int:
       parked_until=parked_until,
       timeout=RESTART_HANDLE_STOP_TIMEOUT_SECS,
       label="storage-pause",
+      transition_lock_held=True,
     )
     return len(parked)
   finally:
@@ -1979,6 +1985,7 @@ async def drain_all_for_restart(
   """
   begin_drain()
   log = _get_logger()
+  drain_deadline = asyncio.get_running_loop().time() + timeout
   restart_runs = list(prepared_runs or [])
   if prepared_runs is None:
     try:
@@ -2007,6 +2014,14 @@ async def drain_all_for_restart(
     restart_nonce=restart_nonce,
     label="drain-for-restart",
   )
+  # Turns that finished just before the restart may still be closing their
+  # Claude process, which flushes the session the resumed chat will need.
+  # Bounded by what is left of the drain's own budget.
+  from app.claude_sdk_runner import join_claude_releases
+  await join_claude_releases(timeout=max(0.0, min(
+    _RESTART_RELEASE_JOIN_SECONDS,
+    drain_deadline - asyncio.get_running_loop().time() - 1.0,
+  )))
   if parked_runs:
     log.info(
       "drain-for-restart parked %d exact turn(s): %s",
@@ -3736,7 +3751,6 @@ def _schedule_continuation(
   """
   log = _get_logger()
   bc = None
-  coro = None
   persisted_run_token = next_user.get("_run_token")
   if isinstance(persisted_run_token, str) and persisted_run_token:
     run_token = persisted_run_token
@@ -3748,10 +3762,8 @@ def _schedule_continuation(
     # here would leak _starting until process restart.
     next_gen = bump_run_generation(chat_id)
     bc = create_broadcast(chat_id)  # registered in global registry
-    # Build the coroutine BEFORE create_task so the except block can
-    # .close() it if scheduling raises — otherwise Python warns
-    # "coroutine was never awaited" and leaks the un-driven coroutine.
-    coro = run_chat(
+    # spawn_chat_turn owns the coroutine, closing it if scheduling raises.
+    spawn_chat_turn(run_chat(
       messages,
       chat_id=chat_id,
       session_id=session_id,
@@ -3761,10 +3773,7 @@ def _schedule_continuation(
       timezone=next_user.get("timezone"),
       viewport=next_user.get("viewport"),
       run_token=run_token,
-    )
-    asyncio.create_task(coro)
-    # Task owns the coroutine now — don't close it in the except.
-    coro = None
+    ), chat_id=chat_id)
     try:
       from app.chat_waits import claim_scheduled_wait_result
 
@@ -3784,9 +3793,6 @@ def _schedule_continuation(
     log.exception(
       "continuation scheduling failed chat_id=%s: %s", chat_id, exc,
     )
-    # Close the orphan coroutine to silence the unawaited-coro warning.
-    if coro is not None:
-      coro.close()
     discard_starting(chat_id)
     # LEAVE the durable run marker SET. Both call-sites (the turn-end
     # drain in _complete_turn, the stale-pending drain in chats_stream)
@@ -4889,7 +4895,7 @@ async def _recover_oversized_turn(*, sink, chat_id: str, run_gen: int | None):
               "Your conversation and previous session are unchanged. "
               "No automatic retry was started; review the saved handoff or compact manually."
             )})
-            await sink.finalize()
+            await sink.finalize(transition_lock_held=True)
             await _finish_run_strict(chat_id, sink.run_token or "", terminal_status="failed")
           discard_starting(chat_id)
           forget_chat_if_current(chat_id, run_gen)
@@ -5053,6 +5059,8 @@ async def _complete_turn(
     and not parked
     and not sink._last_error
     and not blocks_have_renderable_content(sink.assistant_blocks)
+    # A reply that was only a chat-note block is hidden, not lost.
+    and not sink.wrote_note_text
   )
   sink._lost_reply_marker = lost_reply
   ending_status = (
@@ -6220,26 +6228,18 @@ def _read_turn_context(
     )
 
 
-def _should_enable_coordination_tools(
-  *,
-  chat_id: str,
-  delegated: bool,
-  project_id: str | None,
-  coordination_context: str,
-  alive_chat_ids: set[str],
-) -> bool:
-  """Offer peer tools only when this turn has a peer it can use them with.
+def _coordination_tools_enabled(room_role) -> bool:
+  """Whether this turn's agent is offered the peer tools.
 
-  Delegations and Projects retain their coordination surface even while peers
-  are temporarily idle. Ordinary isolated chats regain it automatically when
-  another agent is live or a durable peer event is injected.
+  Every owner agent has them, whether or not another agent is live right now.
+  The tool list opens the provider's cached prompt, so offering them only
+  while a peer happened to be running changed that list between turns of one
+  session and made the provider reprocess the whole conversation uncached;
+  the three tools cost far less than one such miss. With no peer live,
+  discovery simply lists none. A confined agent's room offers only the tools
+  its role declares.
   """
-  return bool(
-    delegated
-    or project_id
-    or coordination_context
-    or (alive_chat_ids - {chat_id})
-  )
+  return room_role is None
 
 
 async def _refuse_delegated_write_replay(
@@ -6534,13 +6534,7 @@ async def _run_chat_impl_with_db(
     coordination_message_through = coordination_delivery.delivered_through
     if coordination_context:
       user_message = f"{coordination_context}\n\n{user_message}"
-  coordination_tools_enabled = room_role is None and _should_enable_coordination_tools(
-    chat_id=chat_id,
-    delegated=run_policy is not None,
-    project_id=(chat_row.project_id if chat_row is not None else None),
-    coordination_context=coordination_context,
-    alive_chat_ids=registry.all_alive_chat_ids(),
-  )
+  coordination_tools_enabled = _coordination_tools_enabled(room_role)
 
   # Helper completion is durable activity, not human conversation. Ordinary
   # turns intentionally receive every available result in this chat;
@@ -6603,6 +6597,11 @@ async def _run_chat_impl_with_db(
   # descendants through their delegated assignment instead of inheriting this block.
   if turn_reads.helper_context:
     user_message = f"{turn_reads.helper_context}\n\n{user_message}"
+
+  # Every agent but a confined app or project agent keeps its chat's note by
+  # writing chat-note blocks in its reply text (app.silent_chat_note); its sink
+  # saves them and hides them from the owner.
+  silent_chat_note = bool(chat_id) and room_role is None
 
   # Waiting is not a lock: owner messages do not cancel an armed condition.
   # Only the top-level chat owns durable waits; delegated children return any
@@ -6968,11 +6967,12 @@ async def _run_chat_impl_with_db(
     elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner
       # accepts later must not meet an earlier prompt. A helper adds its task
-      # framing after the role.
+      # framing after the role, without the chat-note instruction: a room
+      # agent keeps no chat note.
       from app.agent_roles import system_prompt as room_system_prompt
       system_prompt = room_system_prompt(
         room_role, app_id=room_app.id, app_name=room_app.name, room=app_room,
-        app_prompt=run_policy.system_prompt if run_policy is not None else custom_prompt,
+        app_prompt=run_policy.task_prompt if run_policy is not None else custom_prompt,
       )
     elif run_policy is not None:
       system_prompt = exact_prompt_for_chat(
@@ -7054,6 +7054,19 @@ async def _run_chat_impl_with_db(
     )
     connector_turn_plan = None
 
+  # The chat-note instruction when this chat's prompt does not carry it (it
+  # started before the instruction existed, or a custom prompt replaced the
+  # constitution), plus a one-time report of blocks the last turn could not
+  # save.
+  if silent_chat_note:
+    from app.silent_chat_note import turn_context as note_turn_context
+    note_context = await asyncio.to_thread(
+      note_turn_context, settings.data_dir, chat_id, run_token,
+      system_prompt=system_prompt,
+    )
+    if note_context:
+      user_message = f"{note_context}\n\n{user_message}"
+
   # This is deliberately request-scoped rather than part of the immutable
   # snapshot persisted above. On resumed turns `startup_context` is empty.
   if startup_context:
@@ -7122,7 +7135,13 @@ async def _run_chat_impl_with_db(
   # For the mobius provider this probes the local broker over a Unix socket,
   # so run it off the event loop — a slow or hung broker must not stall this
   # single-worker ASGI loop and the other turns and SSE streams sharing it.
-  auth_error = await run_in_threadpool(provider.check_auth, settings.data_dir)
+  # A guest who joined by @handle pays with their own subscription, so this
+  # Möbius need not be signed in to the provider they chose (agent_relay).
+  # The generation re-check below covers a Stop landing in either await.
+  if await run_in_threadpool(agent_relay.pays_own_way, chat_id):
+    auth_error = None
+  else:
+    auth_error = await run_in_threadpool(provider.check_auth, settings.data_dir)
   if _run_generation_superseded(chat_id, run_gen):
     _log_superseded_run(chat_id, "provider-check-auth")
     return chat_queue.TerminalDisposition.STALE_NO_ACTION
@@ -7223,6 +7242,7 @@ async def _run_chat_impl_with_db(
       run_token=run_token,
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
+      silent_chat_note=silent_chat_note,
     )
     register_active_sink(chat_id, sink)
     runner_result: dict = {}
@@ -7403,7 +7423,15 @@ async def _run_chat_impl_with_db(
     # stored chats and the 30-day-expired ones. The check is done here
     # (not in the runner) because the chat's transcript is already in
     # scope — _resumable lives in claude_sdk_runner and is imported.
-    from app.claude_sdk_runner import _resumable, fork_rejected, run_claude_sdk_turn
+    from app.claude_sdk_runner import (
+      _resumable, await_claude_release, fork_rejected, run_claude_sdk_turn,
+    )
+    # This chat's previous turn may still be closing its process, which
+    # flushes the session transcript this turn resumes or forks.
+    await await_claude_release(
+      chat_id=chat_id,
+      session_ids=(session_id, (branch_fork or {}).get("session_id")),
+    )
     claude_session_id = session_id
     # A helper on a shared host resumes through its host (or is reseeded
     # there); only a private Claude session needs a resumable transcript.
@@ -7434,6 +7462,7 @@ async def _run_chat_impl_with_db(
       run_token=run_token,
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
+      silent_chat_note=silent_chat_note,
     )
     register_active_sink(chat_id, sink)
     # As in the Codex path, do not pin a pooled connection while the provider
@@ -7513,6 +7542,10 @@ async def _run_chat_impl_with_db(
           except Exception:
             # Only costs a later first turn the same refused attempt.
             log.warning("forgetting the refused fork failed chat_id=%s", chat_id, exc_info=True)
+          # The refused attempt's process may still be closing in the
+          # background. Its release reaps every process carrying this run's
+          # marker, which the retry shares, so let it finish first.
+          await await_claude_release(chat_id=chat_id)
           if _run_generation_superseded(chat_id, run_gen):
             # Stopped between the attempts: end as stopped, without a retry.
             _log_superseded_run(chat_id, "claude-branch-fork-retry")

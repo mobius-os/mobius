@@ -172,3 +172,26 @@ def test_agent_rebuild_supersedes_its_own_proposal_once_the_base_moved(proposed,
     domain.require_repair_round_available(row, attempts(row))
   assert spent.value.status_code == 409
   domain.require_repair_round_available(row, [a for a in attempts(row) if a["state"] != "pushed"])
+
+
+def test_a_proposal_under_another_repair_scope_is_stale_and_superseded(monkeypatch):
+  """A push rechecks the scope extension too, so a proposal proved under another scope can never be pushed."""
+  monkeypatch.setattr(domain, "base_head", lambda *args: BASE)
+  waiting = [{"id": "same", "state": domain.REPAIR_PROPOSED, "from_sha": SHA, "base_sha": BASE},
+             {"id": "widened", "state": domain.REPAIR_PROPOSED, "from_sha": SHA, "base_sha": BASE,
+              "scope_extension": ["docs/extra.md"]}]
+  target = {**ITEM, "base_ref": "main", "scope_extension": []}
+  stale = asyncio.run(routes._stale_proposals(waiting, SHA, target, None))
+  assert stale == {"widened"}
+  # Rebuilt under the extension: the scope-less one is stale, the matching one still waits.
+  assert asyncio.run(routes._stale_proposals(
+    waiting, SHA, {**target, "scope_extension": ["docs/extra.md"]}, None)) == {"same"}
+  kept = routes._supersede_stale(waiting[1:], SHA, {"base_sha": BASE, "scope_extension": []}, "fresh")
+  assert kept[0]["state"] == domain.REPAIR_SUPERSEDED and kept[0]["superseded_by"] == "fresh"
+
+
+def test_a_rebuild_never_supersedes_a_proposal_still_waiting_on_its_own_base_and_scope():
+  waiting = [{"id": "old", "state": domain.REPAIR_PROPOSED, "from_sha": SHA, "base_sha": "a" * 40},
+             {"id": "current", "state": domain.REPAIR_PROPOSED, "from_sha": SHA, "base_sha": BASE}]
+  assert routes._supersede_stale(waiting, SHA, {"base_sha": BASE}, "fresh") is None
+  assert [a["state"] for a in waiting] == [domain.REPAIR_PROPOSED] * 2

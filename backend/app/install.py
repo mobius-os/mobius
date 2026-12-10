@@ -404,7 +404,9 @@ def trusted_catalog_checkout(
   ) and _trusted_catalog_origin_matches(source_dir, source_url)
 
 
-def replaces_migration_bridge(upstream_tree: dict, *, trusted_origin: bool) -> bool:
+def replaces_migration_bridge(
+  upstream_tree: Mapping[str, object] | set[str], *, trusted_origin: bool,
+) -> bool:
   """Whether install replaces the recorded upstream instead of continuing it.
 
   The one-time migration bridge records code but no manifest and shares no
@@ -2324,6 +2326,69 @@ def git_source_error(
   })
 
 
+def history_restart_out(
+  restart: app_git.HistoryRestart | None,
+) -> dict[str, bool | str | None] | None:
+  """The owner-facing projection of one upstream history restart."""
+  if restart is None:
+    return None
+  return {"declared": restart.declared, "reason": restart.reason}
+
+
+def candidate_history_restart(
+  source_dir: str | Path, candidate_commit: str, *, trusted_origin: bool,
+) -> app_git.HistoryRestart | None:
+  """Whether Apply would meet a history restart for this fetched candidate.
+
+  Read-only, under the caller's source lock. Mirrors the update path: a
+  migration bridge is replaced outright and a trusted origin whose tree equals
+  local ``main`` is adopted, so neither is a restart for the owner to accept.
+  """
+  repo = Path(source_dir)
+  if replaces_migration_bridge(
+    app_git.ref_root_files(repo, app_git.UPSTREAM_BRANCH),
+    trusted_origin=trusted_origin,
+  ) or (
+    trusted_origin
+    and app_git.ref_trees_equal(repo, app_git.LOCAL_BRANCH, candidate_commit)
+  ):
+    return None
+  return app_git.upstream_history_restart(
+    repo, app_git.head_sha(repo, app_git.UPSTREAM_BRANCH), candidate_commit,
+  )
+
+
+def upstream_history_restarted_error(
+  exc: app_git.UpstreamHistoryRestarted,
+) -> HTTPException:
+  """The 409 for a reviewed release that restarts the app's history.
+
+  Not retryable as is: the owner may accept it explicitly
+  (``accept_history_restart`` with this exact reviewed commit).
+  """
+  # The publisher's reason is untrusted text: it stays in its own field and
+  # never joins this message, which agents read too.
+  message = (
+    "The publisher restarted this app's history"
+    if exc.restart.declared
+    else "This release doesn't continue your installed version's history"
+  ) + (
+    ", so this update can't be checked against your installed version "
+    "automatically. Your installed version was left unchanged."
+  )
+  return HTTPException(409, detail={
+    "code": "upstream_history_restarted",
+    "message": message,
+    "retryable": False,
+    "history_restart": {
+      "declared": exc.restart.declared,
+      "reason": exc.restart.reason,
+      "previous_upstream_commit": exc.previous_sha,
+      "upstream_commit": exc.fetched_sha,
+    },
+  })
+
+
 def _url_update_commit(
   repo: Path, ref: str, staged_clone: app_git.Staged | None,
 ) -> str:
@@ -4093,6 +4158,7 @@ async def install_requested_app(
   update_app_id: int | None = None,
   reviewed_upstream_commit: str | None = None,
   github_sign_in: bool = False,
+  accept_history_restart: bool = False,
 ) -> InstallResult:
   """One owner-reviewed Store install or update, the same for every caller.
 
@@ -4151,6 +4217,7 @@ async def install_requested_app(
         reviewed_source_digest=reviewed_source_digest,
         reviewed_app_id=update_app_id,
         reviewed_upstream_commit=reviewed_upstream_commit,
+        accept_history_restart=accept_history_restart,
         prepared=prepared,
       )
   finally:
@@ -4169,6 +4236,7 @@ async def install_from_manifest(
   reviewed_source_digest: str | None = None,
   reviewed_app_id: int | None = None,
   reviewed_upstream_commit: str | None = None,
+  accept_history_restart: bool = False,
   expected_app_id: int | None = None,
   expected_upstream_commit: str | None = None,
   expected_candidate_digest: str | None = None,
@@ -4236,6 +4304,9 @@ async def install_from_manifest(
     value is not None for value in reviewed_update_fields
   ):
     raise ValueError("reviewed update identity is incomplete")
+  if accept_history_restart and reviewed_upstream_commit is None:
+    # The owner accepts one exact reviewed release, never whatever is fetched.
+    raise ValueError("accepting a history restart needs the reviewed commit")
   replay_fields = (
     expected_app_id, expected_upstream_commit, expected_candidate_digest,
   )
@@ -4353,6 +4424,7 @@ async def install_from_manifest(
     manifest_url=manifest_url,
     source=source,
     reviewed_upstream_commit=reviewed_upstream_commit,
+    accept_history_restart=accept_history_restart,
     expected_upstream_commit=expected_upstream_commit,
     publication_handoff_app_id=publication_handoff_app_id,
     staged_clone=prepared.staged_clone if prepared is not None else None,
@@ -4372,9 +4444,8 @@ async def install_from_manifest(
     result = await settled.settle(
       install_candidate(python_check=python_check), abandoned=_abandon_install_step,
     )
-  # An update that changes what the app's agents may reach ends their turns.
-  from app.agent_roles import stop_runs_outside_grant
-  if not await stop_runs_outside_grant(db, result.app.id):
+  # An update that changes what the app may reach ends what runs under the old grant.
+  if not await app_consent.enforce_current_grant(db, result.app):
     result.warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
     )
@@ -4400,6 +4471,7 @@ async def _install_candidate(
   manifest_url: str | None,
   source: str,
   reviewed_upstream_commit: str | None,
+  accept_history_restart: bool,
   expected_upstream_commit: str | None,
   publication_handoff_app_id: int | None,
   staged_clone: app_git.Staged | None,
@@ -4692,7 +4764,27 @@ async def _install_candidate(
             ) and replaces_migration_bridge(
               previous_tree, trusted_origin=target.trusted_origin,
             )
-            if synthetic_baseline:
+            restarted: app_git.UpstreamHistoryRestarted | None = None
+            if not synthetic_baseline:
+              try:
+                promoted = await asyncio.to_thread(
+                  app_git.promote_upstream,
+                  git_source_dir,
+                  upstream_sha,
+                  trusted_origin_adoption=target.trusted_origin,
+                )
+              except app_git.UpstreamHistoryRestarted as exc:
+                restarted = exc
+              # Acceptance always names this exact reviewed commit:
+              # install_from_manifest refuses it otherwise.
+              if restarted is not None and not accept_history_restart:
+                raise upstream_history_restarted_error(
+                  restarted,
+                ) from restarted
+            if synthetic_baseline or restarted is not None:
+              # Adopt the new history with the old upstream as the explicit
+              # merge base: local edits replay as a three-way merge against
+              # what was installed, and real overlaps reach the resolver.
               await asyncio.to_thread(
                 app_git.replace_upstream_ref,
                 git_source_dir,
@@ -4704,13 +4796,6 @@ async def _install_candidate(
                 allow_unrelated_histories=True,
               )
               git_merge_base_override = prev_upstream_commit
-            else:
-              promoted = await asyncio.to_thread(
-                app_git.promote_upstream,
-                git_source_dir,
-                upstream_sha,
-                trusted_origin_adoption=target.trusted_origin,
-              )
           except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
             raise git_source_error(
               "The installed version was left unchanged.",

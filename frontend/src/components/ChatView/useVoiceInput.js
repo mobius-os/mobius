@@ -215,7 +215,7 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
       }, 100)
     }
 
-    try { rec.start() } catch { /* InvalidStateError race guard */ }
+    try { rec.start() } catch { endListening() }
   }
 
   function startVoice() {

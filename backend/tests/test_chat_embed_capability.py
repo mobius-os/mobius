@@ -421,6 +421,18 @@ def test_embed_session_is_denied_by_generic_owner_app_surfaces(
     ),
     client.get("/api/app-chats", headers=headers),
     client.get(f"/api/chats/{chat_id}/agent-context", headers=headers),
+    # Condensing and provider switching are the owner's, or the paying
+    # project member's own (``chat:lifecycle``); never an app's embed.
+    client.post(f"/api/chats/{chat_id}/compact", json={}, headers=headers),
+    client.get(f"/api/chats/{chat_id}/compact-progress", headers=headers),
+    client.post(f"/api/chats/{chat_id}/compact-stop", headers=headers),
+    client.post(
+      f"/api/chats/{chat_id}/provider-switch", headers=headers,
+      json={
+        "switch_id": "s-1", "provider": "codex",
+        "agent_settings_json": {"model": "gpt-5.4", "effort": "high", "effort_by_provider": {"codex": "high"}},
+      },
+    ),
   ]
   assert [response.status_code for response in checks] == [403] * len(checks)
 
@@ -582,3 +594,30 @@ def test_consent_revocation_ends_embed_sessions_and_pending_grants(
   assert client.get(
     f"/api/chats/{chat_id}", headers=_embed_headers(reopened.json()),
   ).status_code == 200
+
+
+def test_an_app_reads_its_own_chats_usage_through_the_embed_session(
+  client, owner_token, db,
+):
+  _, app_token, chat_id, _, session = _session(client, owner_token)
+  assert "chat:usage" in session["operations"]
+  db.add(models.ChatRun(
+    id="usage-embed-run", root_run_id="usage-embed-run", chat_id=chat_id,
+    status="completed", provider="claude", input_tokens=120, output_tokens=30,
+    total_tokens=150, cost_usd=0.25,
+  ))
+  db.commit()
+
+  response = client.get(f"/api/chats/{chat_id}/usage", headers=_embed_headers(session))
+  assert response.status_code == 200, response.text
+  payload = response.json()
+  assert payload["totals"]["cost_usd"] == 0.25
+  assert [run["id"] for run in payload["runs"]] == ["usage-embed-run"]
+
+  # The app's own token stays refused; the session reaches only its chat.
+  app_headers = {"Authorization": f"Bearer {app_token}"}
+  assert client.get(f"/api/chats/{chat_id}/usage", headers=app_headers).status_code == 403
+  other = _make_chat(client, app_token, title="Another chat")
+  assert client.get(
+    f"/api/chats/{other}/usage", headers=_embed_headers(session),
+  ).status_code == 403

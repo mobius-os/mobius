@@ -404,6 +404,19 @@ test('attachments preserve the text column and height budget in a short viewport
     expect(layout.textRight).toBeLessThan(layout.actionLeft)
     expect(layout.trayBottom).toBeLessThanOrEqual(layout.textTop)
     expect(await text(page)).toBe(source)
+    // Even at the 24px floor the card keeps its one-line name, and an upload
+    // spinner leads that line instead of covering it.
+    for (const status of ['ready', 'uploading']) {
+      await page.evaluate(status => window.composerFixture.attachments([{ id: 'sample', name: 'sample.txt', status, mime_type: 'text/plain' }]), status)
+      await expect.poll(() => page.locator('.chat__attach-card--file').evaluate(card => {
+        const box = element => element?.getBoundingClientRect()
+        const name = box(card.querySelector('.chat__attach-card-name'))
+        const spin = box(card.querySelector('.chat__attach-card-spin'))
+        return card.getBoundingClientRect().height === 24 && name.width > 0 && name.height > 0
+          && name.right <= box(card.querySelector('.chat__attach-card-remove')).left
+          && (!spin || spin.right <= name.left)
+      })).toBe(true)
+    }
     await page.getByRole('button', { name: 'Remove sample.txt' }).click()
     await expect(page.locator('.chat__attach-tray')).toHaveCount(0)
     expect(await text(page)).toBe(source)
@@ -497,25 +510,50 @@ test('a caret placed far from the lines in view is scrolled into view', async ({
 
 // A phone with the keyboard up leaves the chat ~470px. Half of that, minus a
 // full 96px card, used to leave the owner ~4 lines of their own message.
-test('attachments compact before the text drops below six lines when the keyboard halves the room', async ({ page }) => {
-  await page.setViewportSize({ width: 412, height: 520 })
-  const editor = await open(page)
-  await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '474px'))
-  await page.evaluate(() => window.composerFixture.replace('A long draft that the owner is still writing. '.repeat(30)))
-  await page.evaluate(() => window.composerFixture.attachments([
-    { id: 'one', name: 'one.txt', status: 'ready', mime_type: 'text/plain' },
-    { id: 'two', name: 'two.txt', status: 'ready', mime_type: 'text/plain' },
-  ]))
-  await expect(page.getByRole('button', { name: 'Remove two.txt' })).toBeVisible()
-  const layout = await page.locator('.chat__pill').evaluate(pill => ({
-    pill: pill.getBoundingClientRect().height,
-    text: pill.querySelector('.chat__markdown-input').getBoundingClientRect().height,
-    card: pill.querySelector('.chat__attach-card').getBoundingClientRect().height,
-  }))
-  expect(layout.text).toBeGreaterThanOrEqual(6 * 23.2 + 8 - 1)
-  expect(layout.card).toBeLessThan(96)
-  expect(layout.card).toBeGreaterThanOrEqual(24)
-  // The conversation still keeps the larger half of what the reader can see.
-  expect(layout.pill).toBeLessThanOrEqual(474 / 2 + 1)
-  await expect(editor).toBeVisible()
-})
+for (const width of [412, 1280]) {
+  test(`attached drafts show six complete lines and readable filenames at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 520 })
+    await open(page)
+    await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '474px'))
+    await page.evaluate(() => window.composerFixture.replace(
+      Array.from({ length: 10 }, (_, index) => `Draft line ${index + 1}`).join('\n')
+    ))
+    await page.evaluate(() => window.composerFixture.attachments([
+      { id: 'one', name: 'first-notes.txt', status: 'ready', mime_type: 'text/plain' },
+      { id: 'two', name: 'second-notes.txt', status: 'ready', mime_type: 'text/plain' },
+    ]))
+    await expect(page.getByRole('button', { name: 'Remove second-notes.txt' })).toBeVisible()
+    const layout = await page.locator('.chat__pill').evaluate(pill => {
+      const scroller = pill.querySelector('.cm-scroller')
+      scroller.scrollTop = 0
+      const lines = [...pill.querySelectorAll('.cm-line')]
+      const lineBox = index => {
+        const range = document.createRange()
+        range.selectNodeContents(lines[index])
+        return range.getBoundingClientRect()
+      }
+      return {
+        pillHeight: pill.getBoundingClientRect().height,
+        cardHeight: pill.querySelector('.chat__attach-card').getBoundingClientRect().height,
+        filenameReadable: [...pill.querySelectorAll('.chat__attach-card--file')].every(card => {
+          const name = card.querySelector('.chat__attach-card-name')
+          const remove = card.querySelector('.chat__attach-card-remove')
+          const box = name.getBoundingClientRect()
+          return getComputedStyle(name).display !== 'none'
+            && box.height > 0
+            && box.right <= remove.getBoundingClientRect().left - 2
+            && name.scrollWidth <= name.clientWidth + 1
+        }),
+        scrollerTop: scroller.getBoundingClientRect().top,
+        scrollerBottom: scroller.getBoundingClientRect().bottom,
+        firstTop: lineBox(0).top,
+        sixthBottom: lineBox(5).bottom,
+      }
+    })
+    expect(layout.firstTop).toBeGreaterThanOrEqual(layout.scrollerTop - 1)
+    expect(layout.sixthBottom).toBeLessThanOrEqual(layout.scrollerBottom + 1)
+    expect(layout.cardHeight).toBeGreaterThan(24)
+    expect(layout.filenameReadable).toBe(true)
+    expect(layout.pillHeight).toBeLessThanOrEqual(474 / 2 + 1)
+  })
+}

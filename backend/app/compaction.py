@@ -228,6 +228,7 @@ async def summarize_chat(
   model: str | None = None,
   effort: str | None = None,
   custom_instructions: str | None = None,
+  chat_id: str | None = None,
 ) -> str:
   """Let the chat's provider synthesize a portable starting context.
 
@@ -248,18 +249,7 @@ async def summarize_chat(
   )
   source_material = build_synthesis_source(messages, source_digest)
 
-  from app.providers import get_provider
-
-  provider = get_provider(provider_id)
-  auth_error = provider.check_auth(data_dir)
-  if auth_error is not None:
-    raise CompactionError(auth_error)
-  # Refresh the OAuth token before spawning the summarize CLI, exactly as the
-  # live chat path does (chat.py). The summarize turn is a full CLI subprocess
-  # too, so without this it can hand an at-spawn-expired token to the CLI and
-  # 401 — the same intermittent failure ensure_auth fixes for chat turns.
-  # Best effort: a refresh blip must not block compaction.
-  await provider.ensure_auth(data_dir)
+  relay = await _summary_access(provider_id, data_dir, chat_id)
 
   source_bytes = len(source_material.encode("utf-8"))
   if source_bytes > _MAX_SYNTHESIS_SOURCE_BYTES:
@@ -283,6 +273,7 @@ async def summarize_chat(
           provider_id=provider_id,
           model=model,
           effort=effort,
+          relay=relay,
         ))
   except TimeoutError as exc:
     raise CompactionError(
@@ -304,6 +295,7 @@ async def summarize_batch(
   effort: str | None = None,
   custom_instructions: str | None = None,
   checkpoint: Callable[[int, str], Awaitable[None]],
+  chat_id: str | None = None,
 ) -> dict:
   """Synthesize at most eight segments, durably checking each result first.
 
@@ -327,15 +319,9 @@ async def summarize_batch(
     _CUSTOM_GUIDANCE_PROMPT.format(instructions=instructions)
     if instructions else ""
   )
-  from app.providers import get_provider
-
   try:
     async with asyncio.timeout(_SYNTHESIS_TOTAL_TIMEOUT_SECS):
-      provider = get_provider(provider_id)
-      auth_error = provider.check_auth(data_dir)
-      if auth_error is not None:
-        raise CompactionError(auth_error)
-      await provider.ensure_auth(data_dir)
+      relay = await _summary_access(provider_id, data_dir, chat_id)
       next_chunk = start_chunk
       for index, chunk in enumerate(_utf8_chunks(source_material, _SYNTHESIS_CHUNK_BYTES)):
         if index < start_chunk:
@@ -343,7 +329,7 @@ async def summarize_batch(
         prompt = _synthesis_prompt(chunk, index, total_chunks, briefing, guidance)
         revised = _validated_briefing(await _run_provider_summarize_turn(
           prompt, data_dir=data_dir, provider_id=provider_id,
-          model=model, effort=effort,
+          model=model, effort=effort, relay=relay,
         ))
         await checkpoint(index + 1, revised)
         briefing = revised
@@ -363,6 +349,35 @@ async def summarize_batch(
   }
 
 
+async def _summary_access(provider_id: str, data_dir: str, chat_id: str | None) -> str | None:
+  """Make the provider ready for this chat's summary turns. For a chat whose
+  author pays with their own subscription, that is their Möbius's relay
+  address (``agent_gateway.summary_relay``) and this Möbius's login plays no
+  part; otherwise it is this Möbius's own sign-in, checked and refreshed, and
+  the answer is None."""
+  from app import agent_gateway
+  from app.providers import get_provider
+
+  if chat_id is not None:
+    try:
+      relay = await agent_gateway.summary_relay(chat_id, provider_id)
+    except agent_gateway.GatewayError as exc:
+      raise CompactionError(exc.message) from exc
+    if relay is not None:
+      return relay
+  provider = get_provider(provider_id)
+  auth_error = provider.check_auth(data_dir)
+  if auth_error is not None:
+    raise CompactionError(auth_error)
+  # Refresh the OAuth token before spawning the summarize CLI, exactly as the
+  # live chat path does (chat.py). The summarize turn is a full CLI subprocess
+  # too, so without this it can hand an at-spawn-expired token to the CLI and
+  # 401 — the same intermittent failure ensure_auth fixes for chat turns.
+  # Best effort: a refresh blip must not block compaction.
+  await provider.ensure_auth(data_dir)
+  return None
+
+
 async def _run_provider_summarize_turn(
   prompt: str,
   *,
@@ -370,13 +385,16 @@ async def _run_provider_summarize_turn(
   provider_id: str,
   model: str | None,
   effort: str | None,
+  relay: str | None = None,
 ) -> str:
-  """Dispatch a disposable synthesis turn to the selected provider."""
+  """Dispatch a disposable synthesis turn to the selected provider, through
+  ``relay`` when it is set (``_summary_access``)."""
   from app.providers import provider_runtime_kind
 
   if provider_runtime_kind(provider_id) == "claude_sdk":
     return await _run_claude_summarize_turn(
       prompt, data_dir=data_dir, provider_id=provider_id, model=model, effort=effort,
+      relay=relay,
     )
   # Every Codex-runtime provider (the Möbius subscription and any future
   # adapter on that CLI) synthesizes through the same Codex turn,
@@ -390,6 +408,7 @@ async def _run_provider_summarize_turn(
       provider_id=provider_id,
       model=model,
       effort=effort,
+      relay=relay,
     )
   raise CompactionError(f"Unknown incoming provider: {provider_id}")
 
@@ -401,6 +420,7 @@ async def _run_claude_summarize_turn(
   provider_id: str,
   model: str | None,
   effort: str | None,
+  relay: str | None = None,
 ) -> str:
   """Run a fresh, tool-free Claude SDK query and return its final text.
 
@@ -416,7 +436,13 @@ async def _run_claude_summarize_turn(
 
   # The chat's own provider owns credentials: an app connection on the Claude
   # engine must summarize through its relay, never the owner's Claude login.
-  env = get_provider(provider_id).build_env(base_env={}, data_dir=data_dir)
+  # A guest who pays with their own subscription summarizes through their
+  # Möbius, from an empty home that holds no login of this Möbius.
+  home = tempfile.mkdtemp(prefix="mobius-guest-summary-") if relay else None
+  env = (
+    _relay_claude_env(relay, home) if relay
+    else get_provider(provider_id).build_env(base_env={}, data_dir=data_dir)
+  )
   claude_effort = "xhigh" if effort == "ultracode" else effort
   options = ClaudeAgentOptions(
     env=env,
@@ -489,11 +515,29 @@ async def _run_claude_summarize_turn(
       )
     except Exception as exc:
       log.warning("Claude compaction disconnect failed: %s", exc)
+    if home is not None:
+      shutil.rmtree(home, ignore_errors=True)
   if not terminal_seen:
     raise CompactionError(
       "The incoming Claude agent ended without a terminal result."
     )
   return "".join(parts)
+
+
+# The relay checks the ticket in its address; the key the CLI sends is
+# replaced there with the guest's own login.
+_RELAY_KEY = "guest-relay"
+
+
+def _relay_claude_env(relay: str, home: str) -> dict[str, str]:
+  return {
+    "ANTHROPIC_BASE_URL": relay,
+    "ANTHROPIC_AUTH_TOKEN": _RELAY_KEY,
+    "CLAUDE_CONFIG_DIR": home,
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    "DISABLE_TELEMETRY": "1",
+  }
 
 
 def _codex_agent_text(stdout: bytes) -> str:
@@ -586,6 +630,7 @@ async def _run_codex_summarize_turn(
   provider_id: str = "codex",
   model: str | None,
   effort: str | None,
+  relay: str | None = None,
 ) -> str:
   """Run an ephemeral, read-only Codex turn and return its final message."""
   if provider_id == "mobius":
@@ -598,11 +643,11 @@ async def _run_codex_summarize_turn(
       return await _run_codex_summarize_prepared(
         prompt, data_dir=data_dir, provider_id=provider_id,
         model=snapshot.model, effort=snapshot.effort,
-        provider_config_overrides=snapshot.config_overrides,
+        provider_config_overrides=snapshot.config_overrides, relay=relay,
       )
   return await _run_codex_summarize_prepared(
     prompt, data_dir=data_dir, provider_id=provider_id,
-    model=model, effort=effort,
+    model=model, effort=effort, relay=relay,
   )
 
 
@@ -610,10 +655,20 @@ async def _run_codex_summarize_prepared(
   prompt: str, *, data_dir: str, provider_id: str,
   model: str | None, effort: str | None,
   provider_config_overrides: list[str] | None = None,
+  relay: str | None = None,
 ) -> str:
+  from app.agent_roles import codex_model_at
   from app.providers import CODEX_NATIVE_HELPERS_OFF, CODEX_TOOLS_OFF, get_provider
 
   provider = get_provider(provider_id)
+  overrides = (
+    provider_config_overrides if provider_config_overrides is not None
+    else provider.codex_config_overrides()
+  )
+  if relay:
+    # A guest who pays with their own subscription: the model is reached
+    # through their Möbius, which adds their login.
+    overrides = codex_model_at(overrides, f"{relay}/v1", "MOBIUS_RELAY_KEY")
 
   codex_bin = shutil.which("codex")
   if not codex_bin:
@@ -636,7 +691,7 @@ async def _run_codex_summarize_prepared(
   # that ignores a feature gate.
   for override in (
     *CODEX_NATIVE_HELPERS_OFF,
-    *(provider_config_overrides if provider_config_overrides is not None else provider.codex_config_overrides()),
+    *overrides,
     *CODEX_TOOLS_OFF,
   ):
     cmd.extend(("--config", override))
@@ -650,12 +705,19 @@ async def _run_codex_summarize_prepared(
   ):
     cmd.extend(("--config", f"model_reasoning_effort={json.dumps(effort)}"))
   cmd.append("-")
-  env = provider.build_env(
-    base_env=dict(os.environ), data_dir=data_dir,
-  )
   # Never make /data (or a repository with AGENTS instructions) the workspace
   # for untrusted summary text. The prompt is the synthesis turn's only input.
   with tempfile.TemporaryDirectory(prefix="mobius-handoff-") as cwd:
+    if relay:
+      # An empty home that holds no login of this Möbius.
+      home = Path(cwd) / ".home"
+      home.mkdir()
+      env = {
+        "PATH": os.environ.get("PATH", ""), "HOME": str(home),
+        "CODEX_HOME": str(home), "MOBIUS_RELAY_KEY": _RELAY_KEY,
+      }
+    else:
+      env = provider.build_env(base_env=dict(os.environ), data_dir=data_dir)
     proc = await asyncio.create_subprocess_exec(
       *cmd,
       stdin=asyncio.subprocess.PIPE,
@@ -715,6 +777,7 @@ class NoteRecoverySource:
   session_id: str
   agent_settings: dict
   generation: int = 0
+  chat_id: str | None = None
 
   async def summarize(self, *, data_dir: str) -> str:
     from app.chat_continuity import recovery_source
@@ -724,7 +787,7 @@ class NoteRecoverySource:
     return await summarize_chat(
       tail, source_digest=digest, data_dir=data_dir,
       provider_id=self.provider, model=self.agent_settings.get("model"),
-      effort=self.agent_settings.get("effort"),
+      effort=self.agent_settings.get("effort"), chat_id=self.chat_id,
     )
 
 
