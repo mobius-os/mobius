@@ -2790,6 +2790,37 @@ async def sweep_reset_parks(
       return
     notification_requests.append((chat_id, run.park_reason == "restart"))
 
+  # A short automatic retry park shows nothing at its park (it resumes within
+  # minutes). Once this sweep gives up on it (retries exhausted, an automatic
+  # resume refused) only the owner's Resume continues it, so what the turn
+  # asked is shown now and pushed with the other notices, exactly as a
+  # provider-limit park shows it. A memory park merely postponed again never
+  # reaches here. A restart park is the same: boot left it to its resumed
+  # turn's end (`startup._report_unshown_owner_requests`), but this sweep
+  # refuses more than boot's projection does (a retired legacy helper, app
+  # work queued since, a Goal hold), so it is shown here too, its restart
+  # request still unshown; its restart notice already reaches the owner, so
+  # it pushes nothing more. A limit park was shown at its park, so nothing
+  # is shown or pushed twice.
+  owner_request_pushes: list[tuple[str, list[dict]]] = []
+
+  async def show_owner_requests_of_a_resolved_short_park(
+    chat_id: str, run: models.ChatRun,
+  ) -> None:
+    restart = run.park_reason == "restart"
+    if not restart and run.park_reason not in AUTO_RETRY_PARK_REASONS:
+      return
+    try:
+      shown = await _stage_open_owner_requests(chat_id, "")
+    except Exception:
+      log.warning(
+        "sweep_reset_parks: open owner requests were not shown chat_id=%s",
+        chat_id, exc_info=True,
+      )
+      return
+    if shown and not restart:
+      owner_request_pushes.append((chat_id, shown))
+
   def auto_resume_rejection(chat, run) -> str | None:
     from app.delegations import retired_delegation_for_chat
     if retired_delegation_for_chat(db, run.chat_id):
@@ -2951,6 +2982,8 @@ async def sweep_reset_parks(
         if not was_pending:
           continue
         resolved.append(chat_id)
+        if not chat_gone:
+          await show_owner_requests_of_a_resolved_short_park(chat_id, run)
         if prepared.get("notify") and not chat_gone:
           queue_due_notification(chat_id, run)
         continue
@@ -3016,6 +3049,8 @@ async def sweep_reset_parks(
     if not was_parked:
       continue
     resolved.append(chat_id)
+    if not chat_gone:
+      await show_owner_requests_of_a_resolved_short_park(chat_id, run)
     if should_notify and not chat_gone:
       queue_due_notification(chat_id, run)
   if notification_requests:
@@ -3060,6 +3095,21 @@ async def sweep_reset_parks(
         deliver_due_notification(chat_id, restarted)
         for chat_id, restarted in notification_requests
       ))
+  if owner_request_pushes:
+    from app.owner_input import notify_owner_requests
+
+    async def push_owner_requests(chat_id: str, shown: list[dict]) -> None:
+      try:
+        await notify_owner_requests(chat_id, shown)
+      except Exception:
+        log.warning(
+          "owner-input notification failed chat_id=%s", chat_id, exc_info=True,
+        )
+
+    await asyncio.gather(*(
+      push_owner_requests(chat_id, shown)
+      for chat_id, shown in owner_request_pushes
+    ))
   if resolved:
     log.info(
       "continuation sweep resolved %d park(s): %s",
@@ -3195,17 +3245,50 @@ async def _admit_provider_execution(
   return not _run_generation_superseded(chat_id, run_gen)
 
 
-async def _show_open_owner_requests(chat_id: str, sink, run_gen: int | None = None) -> None:
+# The park reasons of a provider limit (`_limit_park_fields`): the only parks
+# long enough to show the owner what the parked turn asked.
+_LIMIT_PARK_REASONS = frozenset({"usage_limit", "rate_limit"})
+
+
+async def _show_open_owner_requests(chat_id: str, sink, run_gen: int | None = None,
+                                    *, parked: bool = False) -> None:
   """Show the owner what this chat still needs, now that the turn has ended.
 
   Asking never ends a turn; a turn that ends by itself is what shows the
-  owner its open requests (`owner_input_requests.stage_shown`, through the
-  writer so a Stop is ordered against it). Nothing is added to the
-  transcript: the owner's block reads the rows. A restart request that can no
-  longer be shown (no restart-loadable boot) is withdrawn with its reason
-  first; one that can is bound to this run and the boot current now. Only a
-  revision the owner has not been shown pushes a notification. Nothing is
-  shown over a barring card of an earlier release or a key card.
+  owner its open requests (`_stage_open_owner_requests`), and only a
+  revision the owner has not been shown pushes a notification.
+
+  A turn that ``parked`` on a provider limit ended too (nothing runs until
+  its resume, a new run, possibly hours later), so it shows what it asked;
+  a short automatic retry park does not call this, unless the retry sweep
+  later gives up on it (`sweep_reset_parks`). Only a restart request waits,
+  since its wait is bound to the run and boot that will verify it, which the
+  resumed turn's end provides.
+  """
+  from app.owner_input import notify_owner_requests
+
+  shown = await _stage_open_owner_requests(
+    chat_id, "" if parked else sink.run_token or "", run_gen,
+  )
+  if shown:
+    sink._start_side_task(
+      notify_owner_requests(chat_id, shown),
+      failure_message="owner-input notification failed chat_id=%s", warn=True,
+    )
+
+
+async def _stage_open_owner_requests(
+  chat_id: str, run_token: str, run_gen: int | None = None,
+) -> list[dict] | None:
+  """The one show step for a turn that no longer runs; returns what to push.
+
+  One writer command (`ShowOwnerRequests`, ordered against a Stop) stages
+  `owner_input_requests.stage_turn_end_show`, and its commit publishes the
+  change. Nothing is added to the transcript: the owner's block reads the
+  rows. Nothing is shown over a barring card of an earlier release or a key
+  card. Without ``run_token`` (a parked run) a restart request stays
+  unshown. Returns the requests the owner had not yet seen at their
+  revision, which the caller pushes with `owner_input.notify_owner_requests`.
   """
   from app import owner_input_cards, owner_input_requests, restart_ledger
   from app.chat_writer import ShowOwnerRequests
@@ -3215,81 +3298,75 @@ async def _show_open_owner_requests(chat_id: str, sink, run_gen: int | None = No
   # the agent has revised them through other requests since.
   with SessionLocal() as read_db:
     rows = owner_input_requests.open_requests(read_db, chat_id)
-    for row in rows:
-      reason = owner_input_cards.unshowable_reason(row)
-      if reason is not None:
-        # Withdrawn with its reason, never silently dropped; the agent's
-        # next turn start reports it as settled by the platform.
-        owner_input_requests.withdraw(
-          read_db, chat_id=chat_id, ref=row.key, reason=reason, by="platform",
-        )
-    if not rows:
-      return
-  boot_id = restart_ledger.current_boot_id()
+    asks_restart = bool(run_token) and any(
+      owner_input_requests.request_kind(row) == owner_input_requests.RESTART for row in rows)
+  if not rows:
+    return None
+  boot_id = restart_ledger.current_boot_id() if asks_restart else None
+  # Bound to this run and the boot current now; it reads git, so never on
+  # the writer or the event loop.
   requirement = (
-    owner_input_cards.restart_requirement(sink.run_token or "", boot_id)
-    if boot_id and any(owner_input_requests.request_kind(row) == owner_input_requests.RESTART
-                       for row in rows) else None
+    await asyncio.to_thread(owner_input_cards.restart_requirement, run_token, boot_id)
+    if boot_id else None
   )
-  shown = await _await_ack(get_writer().submit(ShowOwnerRequests(
-    chat_id=chat_id, run_token=sink.run_token or "", run_generation=run_gen,
-    restart_requirement=requirement,
+  return await _await_ack(get_writer().submit(ShowOwnerRequests(
+    chat_id=chat_id, run_token=run_token,
+    run_generation=run_gen, restart_requirement=requirement,
   )))
-  if shown is None:
-    return
-  publish_owner_requests_changed(chat_id)
-  if shown:
-    from app.owner_input import notify_owner_requests
-    sink._start_side_task(
-      notify_owner_requests(chat_id, shown),
-      failure_message="owner-input notification failed chat_id=%s", warn=True,
-    )
 
 
 def publish_owner_requests_changed(chat_id: str) -> None:
   """Tell every view that the chat's requests changed, after the commit.
 
-  Called after every committed change to what the owner is shown: a turn end,
-  an agent's edit, an owner's settlement. From any thread, the shell's
-  system channel gets the waiting state and a runtime reconcile (whose read
-  carries `owner_requests`); on the event loop the chat's stream also gets
-  the whole projection (`owner_requests_changed`), so an open view never
-  patches a list.
+  Called once per commit that changed what the owner is shown, by the
+  commit itself (`owner_input_requests._publish_changed`): a turn end, an
+  agent's edit, an owner's settlement, a claim settled elsewhere, boot. From
+  any thread, the shell's system channel gets the waiting state and a
+  runtime reconcile (whose read carries `owner_requests`), and the chat's
+  stream gets the whole projection (`owner_requests_changed`), so an open
+  view never patches a list; off the event loop the stream event is handed
+  to the loop that owns the chat's stream.
   """
-  import asyncio
-
   from app.broadcast import get_system_broadcast
-  from app.chat_event_sink import get_active_sink
   from app.database import SessionLocal
   from app.owner_input import publish_owner_input_changed
-  from app.owner_input_requests import owner_requests
+  from app.owner_input_requests import owner_projection, requests_need_owner
 
   with SessionLocal() as read_db:
     chat = read_db.get(models.Chat, chat_id)
     if chat is None:
       return
-    requests = owner_requests(read_db, chat)
-    pending = chat.pending_question_id
-    block_run_id = chat.owner_block_run_id
-    requests_version = chat.owner_requests_version
-  if pending is None:
+    projection = owner_projection(read_db, chat)
+  if not projection["hidden"]:
     # A muted request is still open but no longer needs the owner.
     publish_owner_input_changed(
-      chat_id, "question" if any(not entry.get("muted") for entry in requests) else None,
+      chat_id, "question" if requests_need_owner(projection["requests"]) else None,
     )
   get_system_broadcast().publish({
     "type": "chat_wait_changed", "chatId": chat_id, "chat_id": chat_id,
     "source": "owner_requests",
   })
+  # `hidden`: the list is empty only because a barring card is pending, so a
+  # view keeps what it holds for those requests until they return.
+  event = {"type": "owner_requests_changed", **projection}
   try:
     asyncio.get_running_loop()
   except RuntimeError:
+    from app.broadcast import broadcast_loop
+    loop = broadcast_loop(chat_id)
+    if loop is not None:
+      try:
+        loop.call_soon_threadsafe(_publish_chat_stream_event, chat_id, event)
+      except RuntimeError:
+        pass  # That loop has closed: nobody is left on the stream.
     return
-  # `hidden`: the list is empty only because a barring card is pending, so a
-  # view keeps what it holds for those requests until they return.
-  event = {"type": "owner_requests_changed", "requests": requests,
-           "block_run_id": block_run_id, "requests_version": requests_version,
-           "hidden": pending is not None}
+  _publish_chat_stream_event(chat_id, event)
+
+
+def _publish_chat_stream_event(chat_id: str, event: dict) -> None:
+  """On the event loop: the running turn's sink, else the chat's broadcast."""
+  from app.chat_event_sink import get_active_sink
+
   sink = get_active_sink(chat_id)
   if sink is not None:
     sink.publish(event)
@@ -5238,9 +5315,13 @@ async def _complete_turn(
   incorporate_activity_delivery = (
     ending_status == "completed" and bool(activity_results)
   )
-  if we_own_gen and not parked:
+  # A provider-limit park can last hours with nothing running, so it shows
+  # what the turn asked; a short automatic retry (model capacity, memory,
+  # processes) resumes within a minute or so and leaves it to that turn's end.
+  limit_park = parked and park_reason in _LIMIT_PARK_REASONS
+  if we_own_gen and (limit_park or not parked):
     try:
-      await _show_open_owner_requests(chat_id, sink, run_gen)
+      await _show_open_owner_requests(chat_id, sink, run_gen, parked=parked)
     except Exception:
       # Showing the requests is never worth the turn itself: they stay open
       # and unshown for the next turn end, and the turn is still saved.

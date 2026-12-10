@@ -58,9 +58,8 @@ import { waitWokeItsAnswer } from './waitHistory.js'
 import HelperResultCard from './HelperResultCard.jsx'
 
 
-// Answerability is a function of the block + its position + live hint, except
-// for a durable Restart offer: once shown, that exact button stays actionable
-// until it is pressed even if the chat later moves on.
+// Answerability is a function of the block + its position + live hint; a
+// legacy Restart card is history and never answerable (questionCardOpen).
 // Computing it here (rather than passing an arrow from ChatView's render loop)
 // lets React.memo skip re-renders for non-last messages on every streaming
 // tick — the only message that changes during streaming is the streaming <li>

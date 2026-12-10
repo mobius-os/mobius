@@ -1759,7 +1759,10 @@ in `OWNER_INPUT_REQUESTS_DESIGN.md`). An agent records what it needs as
 durable rows through the top-level `owner_input` tool without ending its turn.
 When a root run completes with no barring card, the `ShowOwnerRequests` writer
 command stamps each open row's `shown_revision` (pushing only for a revision
-not shown before). The owner's view is a projection of the open, shown rows
+not shown before); a turn parked on a provider limit (`usage_limit`, `rate_limit`, not a short
+automatic retry) shows the same way, as does a short retry park once the
+continuation sweep gives up on it and leaves it to the owner's Resume, and
+a reword of a row already shown is shown at once. The owner's view is a projection of the open, shown rows
 (`owner_requests` on chat detail and `/runtime`, pushed whole as
 `owner_requests_changed`), drawn as one block inside the assistant message
 that ended the turn, above its footer, never saved; it steps aside into a
@@ -1779,8 +1782,10 @@ restart happen.
 Only `pending_question_id` bars: a key card, a card saved by an earlier
 release, a native provider question; every admission and recovery guard reads
 it alone. Open requests never bar; waiting projections
-(`questions.owner_waiting`, `owner_input_requests.waiting_chat_ids`) read the
-rows, and while a barring card is pending no block is shown.
+(`questions.owner_waiting` over one of two named readers:
+`owner_input_requests.needs_owner_chat_ids` for the owner's attention, which a
+mute clears, and `owner_waiting_chat_ids` for the chat's lifecycle, which it
+does not) read the rows, and while a barring card is pending no block is shown.
 
 The settled requests reach the root agent (never helpers) at the next turn
 start; the full open list goes again only where the agent's context lost it
