@@ -1,5 +1,5 @@
 /* The key request of the app in this window, asked in the moment: a dialog in the middle of the app while the owner has it open. */
-import { useSyncExternalStore } from 'react'
+import { useCallback, useRef, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { isSharedBrowserAuth } from '../../api/client.js'
 import KeyRequest from '../SettingsView/KeyRequest.jsx'
@@ -29,6 +29,10 @@ const pageVisible = () => typeof document === 'undefined' || document.visibility
  * a new card whose answers wait again, so a tap meant for what was there
  * never answers it. The list is also read when the owner returns to this
  * browser window, so no polling is needed.
+ *
+ * It blocks only this app's pane (the canvas it is drawn in): a chat or
+ * another app open beside it stays usable, since the request can appear
+ * while the owner is working there.
  */
 export default function AppKeyRequestCard({ appId, covered = false }) {
   const owner = !isSharedBrowserAuth()
@@ -36,6 +40,8 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
   const { names } = useAppNames()
   const queryClient = useQueryClient()
   const seen = useSyncExternalStore(subscribeToPageVisibility, pageVisible, pageVisible)
+  const pane = useRef(null)
+  const overlay = useCallback(node => { pane.current = node?.parentElement || null }, [])
   if (!owner || covered || !seen) return null
   const requests = appKeyRequestsToShow(keysQuery.data, appId)
   if (requests.length === 0) return null
@@ -43,7 +49,7 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
   const more = requests.length - 1
 
   return (
-    <div className="app-key-request">
+    <div className="app-key-request" ref={overlay}>
       <section className="app-key-request__card">
         <KeyRequest
           key={requestFormKey(request)}
@@ -52,7 +58,7 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
           lockSet={Boolean(keysQuery.data?.lock?.password_set)}
           names={names}
           onAnswered={() => queryClient.invalidateQueries({ queryKey: KEYS_QUERY })}
-          dialog
+          dialogPane={pane}
         >
           {more > 0 && (
             <p className="app-key-request__note">

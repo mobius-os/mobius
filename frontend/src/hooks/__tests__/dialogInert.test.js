@@ -50,3 +50,31 @@ test('a_view_unlocked_by_its_owner_stays_blocked_while_another_dialog_holds_it',
   releaseInert(view)
   assert.equal(view.inert, false)
 })
+
+// A local modal (blocking only its own pane) can appear while the owner types
+// in the pane beside it; it must not pull the cursor out of that pane.
+test('a_local_dialog_leaves_focus_in_a_neighbouring_pane', async () => {
+  const { dialogTakesFocus } = await import('../useDialogFocus.js')
+  const body = { name: 'body' }
+  const insidePane = { name: 'app button' }
+  const otherPane = { name: 'chat composer' }
+  const boundary = { contains: node => node === insidePane }
+  assert.equal(dialogTakesFocus({ modal: false, boundary, active: otherPane, body }), false)
+  assert.equal(dialogTakesFocus({ modal: false, boundary, active: insidePane, body }), true)
+  assert.equal(dialogTakesFocus({ modal: false, boundary, active: body, body }), true)
+  assert.equal(dialogTakesFocus({ modal: true, boundary, active: otherPane, body }), true)
+  assert.equal(dialogTakesFocus({ modal: false, boundary: null, active: otherPane, body }), true)
+})
+
+// When it closes, it gives focus back only if the owner went into it (or focus
+// was lost with it), never by pulling them out of where they are now.
+test('a_local_dialog_that_never_took_focus_only_returns_focus_it_dropped', async () => {
+  const { dialogDroppedFocus } = await import('../useDialogFocus.js')
+  const body = { name: 'body' }
+  const inside = { name: 'Not now' }
+  const container = { contains: node => node === inside }
+  assert.equal(dialogDroppedFocus(container, inside, body), true)
+  assert.equal(dialogDroppedFocus(container, body, body), true)
+  assert.equal(dialogDroppedFocus(container, null, body), true)
+  assert.equal(dialogDroppedFocus(container, { name: 'chat composer' }, body), false)
+})
