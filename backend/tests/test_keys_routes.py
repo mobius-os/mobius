@@ -2487,7 +2487,7 @@ class _Account:
     if (method, suffix) == ("POST", "/code"):
       if self.share is None:
         return 404, {"detail": "Email reset is not turned on for this Möbius."}
-      self.code, self.attempts = "123456", 0
+      self.code, self.attempts = "48291307", 0
       return 200, {"sent": True, "email_hint": hint, "expires_in": 900}
     if (method, suffix) == ("POST", "/redeem"):
       if self.code is None:
@@ -2498,8 +2498,8 @@ class _Account:
           self.code = None
           return 429, {"detail": "Too many attempts. Ask for a new code."}
         return 403, {"detail": "That code is wrong or has expired.", "attempts_left": 5 - self.attempts}
-      share, self.share, self.code = self.share, None, None
-      return 200, {"share": share}
+      self.code = None  # burned; the share stays until a new one replaces it
+      return 200, {"share": self.share}
     raise AssertionError(f"unexpected {method} {suffix}")
 
 
@@ -2569,7 +2569,7 @@ def test_email_reset_is_the_owners_own_session_only(client, auth, db, vault, mon
     ("POST", "/api/keys/lock/recovery", {"password": LOCK_PASSWORD}),
     ("DELETE", "/api/keys/lock/recovery", {"password": LOCK_PASSWORD}),
     ("POST", "/api/keys/lock/recovery/code", None),
-    ("POST", "/api/keys/lock/recovery/reset", {"code": "123456", "password": RESET_PASSWORD}),
+    ("POST", "/api/keys/lock/recovery/reset", {"code": "48291307", "password": RESET_PASSWORD}),
   )
   weather = _app(db, "weather")
   for headers in (_agent_auth(db), _helper_auth(db), _app_auth(db, weather)):
@@ -2634,34 +2634,35 @@ def test_a_forgotten_password_is_reset_with_the_emailed_code(client, auth, db, v
   first_share = account.share
   sent = client.post("/api/keys/lock/recovery/code", headers=auth)
   assert sent.json() == {"email_hint": "o•••@example.com", "expires_in": 900}
-  bad = client.post("/api/keys/lock/recovery/reset", json={"code": "12345", "password": RESET_PASSWORD}, headers=auth)
-  assert bad.status_code == 400
-  short = client.post("/api/keys/lock/recovery/reset", json={"code": "123456", "password": "short"}, headers=auth)
+  for typed in ("1234567", "482913", "482913070", "4829 13O7"):
+    bad = client.post("/api/keys/lock/recovery/reset", json={"code": typed, "password": RESET_PASSWORD}, headers=auth)
+    assert bad.status_code == 400 and "8-digit" in bad.text
+  short = client.post("/api/keys/lock/recovery/reset", json={"code": "48291307", "password": "short"}, headers=auth)
   assert short.status_code == 400 and ("POST", "/redeem") not in account.calls, "checked before the code is spent"
-  wrong = client.post("/api/keys/lock/recovery/reset", json={"code": "654321", "password": RESET_PASSWORD}, headers=auth)
+  wrong = client.post("/api/keys/lock/recovery/reset", json={"code": "13074829", "password": RESET_PASSWORD}, headers=auth)
   assert wrong.status_code == 403
   assert wrong.json()["detail"] == {"code": "wrong_code", "message": "That code is wrong or has expired.",
                                     "attempts_left": 4}
-  done = client.post("/api/keys/lock/recovery/reset", json={"code": "123 - 456", "password": RESET_PASSWORD},
+  done = client.post("/api/keys/lock/recovery/reset", json={"code": "4829 - 1307", "password": RESET_PASSWORD},
                      headers=auth)
   assert done.status_code == 200 and done.json() == {"ok": True, "recovery_enabled": True}
   assert account.share and account.share != first_share, "a fresh B replaces the used one"
   assert client.post("/api/keys/shared/unlock", json={"password": LOCK_PASSWORD}, headers=auth).status_code == 403
   assert client.post("/api/keys/shared/unlock", json={"password": RESET_PASSWORD}, headers=auth).status_code == 200
   assert client.get("/api/keys/shared/value", headers=auth).json()["value"] == DUMMY
-  again = client.post("/api/keys/lock/recovery/reset", json={"code": "123456", "password": RESET_PASSWORD},
+  again = client.post("/api/keys/lock/recovery/reset", json={"code": "48291307", "password": RESET_PASSWORD},
                       headers=auth)
   assert again.status_code == 403 and again.json()["detail"]["attempts_left"] == 0, "the code was burned"
   audit = vault.audit_path.read_text()
-  assert RESET_PASSWORD not in audit and first_share not in audit and "123456" not in audit
+  assert RESET_PASSWORD not in audit and first_share not in audit and "48291307" not in audit
 
 
 def test_too_many_wrong_codes_burn_the_code(client, auth, db, vault, monkeypatch, account):
   _recovery_ready(client, auth, db, vault, monkeypatch, account)
   client.post("/api/keys/lock/recovery/code", headers=auth)
   for _ in range(4):
-    client.post("/api/keys/lock/recovery/reset", json={"code": "000000", "password": RESET_PASSWORD}, headers=auth)
-  burned = client.post("/api/keys/lock/recovery/reset", json={"code": "000000", "password": RESET_PASSWORD},
+    client.post("/api/keys/lock/recovery/reset", json={"code": "00000000", "password": RESET_PASSWORD}, headers=auth)
+  burned = client.post("/api/keys/lock/recovery/reset", json={"code": "00000000", "password": RESET_PASSWORD},
                        headers=auth)
   assert burned.status_code == 429
   assert burned.json()["detail"] == {"code": "too_many_attempts", "message": "Too many attempts. Ask for a new code."}
@@ -2674,10 +2675,11 @@ def test_a_reset_whose_new_share_is_not_kept_still_resets_the_password(
   _recovery_ready(client, auth, db, vault, monkeypatch, account)
   client.post("/api/keys/lock/recovery/code", headers=auth)
   account.fail[("PUT", "/share")] = 503
-  done = client.post("/api/keys/lock/recovery/reset", json={"code": "123456", "password": RESET_PASSWORD},
+  done = client.post("/api/keys/lock/recovery/reset", json={"code": "48291307", "password": RESET_PASSWORD},
                      headers=auth)
   assert done.json() == {"ok": True, "recovery_enabled": False}
   assert vault.lock_status()["recovery"] is False, "no half-on wrap the account can't open"
+  assert account.share is None, "the used share is removed too"
   account.fail.clear()
   assert client.get("/api/keys/lock/recovery", headers=auth).json()["enabled"] is False
   assert client.post("/api/keys/shared/unlock", json={"password": RESET_PASSWORD}, headers=auth).status_code == 200
@@ -2697,7 +2699,7 @@ def test_a_reset_the_vault_could_not_make_gives_the_account_its_share_back(
     return await real(method, path, *args, **kwargs)
 
   monkeypatch.setattr(key_vault, "vault_call", vault_down_for_resets)
-  failed = client.post("/api/keys/lock/recovery/reset", json={"code": "123456", "password": RESET_PASSWORD},
+  failed = client.post("/api/keys/lock/recovery/reset", json={"code": "48291307", "password": RESET_PASSWORD},
                        headers=auth)
   assert failed.status_code == 503
   assert account.share == share, "the owner can ask for another code"

@@ -53,7 +53,7 @@ test('Forgot your password? first says where the code goes, then asks for it and
     recovery: ON, minPassword: 10, onCancel() {}, onDone() {},
     initialSent: { email_hint: 'o•••@example.com', expires_in: 900 },
   })
-  assert.match(sent, /We sent a 6-digit code to o•••@example\.com\. It works for 15 minutes\./)
+  assert.match(sent, /We sent an 8-digit code to o•••@example\.com\. It works for 15 minutes\./)
   assert.match(sent, /Code from the email/)
   assert.match(sent, /autoComplete="one-time-code"|autocomplete="one-time-code"/)
   assert.match(sent, /aria-label="New password"/)
@@ -99,7 +99,8 @@ test('a refused code says how many tries are left, or to ask for a new one', () 
   assert.equal(resetCodeError(wrong(0)), 'That code is wrong or has expired. Ask for a new code.')
   const burned = Object.assign(new Error('Too many attempts. Ask for a new code.'), { code: 'too_many_attempts' })
   assert.equal(resetCodeError(burned), 'Too many attempts. Ask for a new code.')
-  assert.equal(resetCodeDigits(' 123-456 '), '123456')
+  assert.equal(resetCodeDigits(' 4829 1307 '), '48291307')
+  assert.equal(resetCodeDigits('4829-1307'), '48291307')
 })
 
 test('the row and hint say why email reset is unavailable', () => {

@@ -1387,7 +1387,7 @@ export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initia
   const codeId = useId()
   const hint = sent?.email_hint || recovery?.email_hint || 'your Möbius account’s email'
   const digits = resetCodeDigits(code)
-  const codeReady = /^[0-9]{6}$/.test(digits)
+  const codeReady = /^[0-9]{8}$/.test(digits)
   const short = next.length > 0 && next.length < minPassword
   const mismatch = again.length > 0 && again !== next
 
@@ -1448,7 +1448,7 @@ export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initia
           <Mail {...BUTTON_ICON} />
           <span>
             {sent
-              ? `We sent a 6-digit code to ${hint}. It works for ${Math.round((sent.expires_in || 900) / 60)} minutes.`
+              ? `We sent an 8-digit code to ${hint}. It works for ${Math.round((sent.expires_in || 900) / 60)} minutes.`
               : `We'll email a code to ${hint}. With it you set a new vault password; your locked keys stay locked and open with the new one.`}
           </span>
         </p>
@@ -1463,8 +1463,8 @@ export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initia
                 onChange={e => setCode(e.target.value)}
                 inputMode="numeric"
                 autoComplete="one-time-code"
-                maxLength={11}
-                placeholder="123456"
+                maxLength={12}
+                placeholder="1234 5678"
                 spellCheck={false}
                 autoFocus
               />

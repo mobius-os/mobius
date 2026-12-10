@@ -390,18 +390,19 @@ async def send_lock_recovery_code(principal: Principal = Depends(get_principal),
 async def reset_lock_password(
   body: dict = Body(...), principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
 ) -> dict:
-  """Reset the vault password with the emailed code: the account hands back
-  B (once, burning the code), the vault sets the new password and splits
-  afresh, and the account keeps the new B. If that last step fails the
-  password is still reset, and email reset is off until turned on again."""
+  """Reset the vault password with the emailed 8-digit code: the account
+  hands back B (burning the code), the vault sets the new password and splits
+  afresh, and the new B replaces the old one at the account. If that last
+  step fails the password is still reset, and email reset is off until
+  turned on again. A failure before the vault resets costs only the code."""
   _refuse_unless_owners_own_input(principal, _ONLY_YOU_RESET)
   caller = _caller(principal)
   code = re.sub(r"[\s-]", "", body.get("code")) if isinstance(body.get("code"), str) else ""
-  if not re.fullmatch(r"[0-9]{6}", code):
-    raise HTTPException(400, "Enter the 6-digit code from the email.")
+  if not re.fullmatch(r"[0-9]{8}", code):
+    raise HTTPException(400, "Enter the 8-digit code from the email.")
   password = body.get("password")
   lock = await _relay("GET", "/lock")
-  # Checked before the code is spent: the account hands B back only once.
+  # Checked before the code is spent, so a typo never costs one.
   minimum = lock.get("min_password") or 10
   if not isinstance(password, str) or not minimum <= len(password) <= 1024:
     raise HTTPException(400, f"Use a vault password of {minimum} to 1024 characters.")
@@ -431,19 +432,20 @@ async def reset_lock_password(
     )
   except _VAULT_ERRORS as exc:
     if isinstance(exc, key_vault.VaultRefused) and exc.status in (403, 409):
-      # The vault's half no longer matches the account's: nothing to give back.
+      # The vault's half no longer matches the account's.
       raise HTTPException(409, "Email reset no longer matches this vault, so it can't reset the password.") from exc
-    # The password was not reset, so the account keeps the same share and the
-    # owner can ask for another code.
-    await _upload_share(principal, db, share)
+    # Nothing changed: the account still holds B, so a new code tries again.
     with vault_outcomes_as_http():
       raise exc
   fresh = reset.get("share")
   enabled = isinstance(fresh, str) and await _upload_share(principal, db, fresh) is not None
   if not enabled and isinstance(fresh, str):
-    # The account has no share now, so the vault's wrap would open nothing.
+    # The account still holds the used B, which opens nothing now: the
+    # vault's new wrap goes too, so email reset is plainly off.
     with contextlib.suppress(*_VAULT_ERRORS):
       await key_vault.vault_call("DELETE", "/lock/recovery", {"share": fresh}, caller=caller)
+    with contextlib.suppress(account.VaultRecoveryUnavailable):
+      await account.vault_recovery_remote(db, principal.owner.id, "DELETE", "/share")
   return {"ok": True, "recovery_enabled": enabled}
 
 

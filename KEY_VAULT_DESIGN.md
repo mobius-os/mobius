@@ -837,13 +837,16 @@ is protected from that too, as long as it is locked.
   account (`PUT .../vault-recovery/share`, by the managed instance
   credential or a link grant with the `vault:recovery` scope). If the
   account does not take B, the vault drops the wrap again. Forgot your
-  password? on the Keys gate asks the account to email a 6-digit code; the
-  code and the new password (typed twice, checked before the code is spent)
-  make the account hand B back once, burning the code and deleting its copy.
+  password? on the Keys gate asks the account to email an 8-digit code (8
+  digits because anything with root on this server holds the account
+  credential and could guess codes directly: 5 tries a code and 3 codes an
+  hour face 10^8 codes); the code and the new password (typed twice,
+  checked before the code is spent) make the account hand B back, burning
+  the code. A failure before the vault resets costs only that code.
   The vault opens the wrap with A XOR B, wraps the same private halves under
   the new password (same Argon2id parameters, a new salt), makes a fresh
-  split and writes `lock.json` atomically; the server hands the new B to the
-  account. A used B never opens the lock again. If that last hand-over
+  split and writes `lock.json` atomically; the new B replaces the used one
+  at the account. A used B never opens the lock again. If that last hand-over
   fails, the password is still reset and email reset is off (the vault
   drops its wrap) until turned on again. A changed password keeps email
   reset; a new lock (below) has none. Only the owner's own session turns it
