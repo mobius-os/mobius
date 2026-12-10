@@ -48,6 +48,8 @@
      (readerScrollMotion), so an older page prepended above a scrolling
      reader, which the controller compensates in scrollTop, is not counted as
      a jump back down.
+   - A size change (a composer line, a helper row) is applied in the same
+     pre-paint pass that reports it, so hidden rows never peek for a frame.
    - Once mostly hidden they are inert: no taps, no focus.
    - With reduced motion they snap fully hidden or shown by direction. */
 import { useLayoutEffect } from 'react'
@@ -283,9 +285,17 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
     window.addEventListener('pointercancel', noteRelease, passive)
     motion?.addEventListener?.('change', schedule)
     // Content growth or a resized foot changes the distance without a scroll
-    // event; composer growth also changes how far the rows travel.
+    // event; composer growth also changes how far the rows travel. The
+    // observer runs after layout and before paint, so the offset is applied
+    // here rather than next frame, which painted a new composer line's worth
+    // of hidden rows above the view bottom first. The offset is a transform:
+    // it resizes nothing, so it cannot re-trigger the observer.
     const resize = typeof ResizeObserver === 'function'
-      ? new ResizeObserver(() => { height = layerTravel(layer, foot); schedule() })
+      ? new ResizeObserver(() => {
+        height = layerTravel(layer, foot)
+        if (frame) window.cancelAnimationFrame(frame)
+        update()
+      })
       : null
     if (resize) {
       resize.observe(scroller)

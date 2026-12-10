@@ -178,6 +178,14 @@ def real_end_orphaned_hosts(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_download_exit(monkeypatch):
+  """Shared projects' rooms and builds get the download exit's address
+  without starting the real one (``egress_proxy``)."""
+  from app import egress_proxy
+  monkeypatch.setattr(egress_proxy, "address", lambda: ("127.0.0.1", 18129))
+
+
+@pytest.fixture(autouse=True)
 def idle_storage_guard(monkeypatch):
   """Keep the app lifespan's storage guard from acting on the real machine.
 

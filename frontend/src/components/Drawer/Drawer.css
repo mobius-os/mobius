@@ -80,6 +80,8 @@
 /* ── Panel ─────────────────────────────────────────── */
 
 .drawer {
+  /* A selected row is painted with the composer's frosted pigment. */
+  --drawer-selected: var(--composer-fill);
   z-index: 95;
   background: var(--bg);
   border-right: 1px solid var(--border-light);
@@ -219,7 +221,7 @@
 
 .drawer__item--new:hover {
   color: var(--text);
-  background: var(--surface);
+  background-color: var(--surface);
 }
 
 /* ── Navigation sections ──────────────────────────── */
@@ -438,9 +440,16 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
+  /* 4px padding inside the 2px edges below keeps a 6px inset, so a row with
+     a 28px app icon still fits its 40px slot. */
+  padding: 4px 12px;
   background: none;
-  border: none;
+  /* A transparent top and bottom edge insets the fill, so two highlighted
+     rows (selected and hovered) keep a gap between them while the whole
+     40px row stays the tap target. */
+  border: 0 solid transparent;
+  border-block-width: 2px;
+  background-clip: padding-box;
   border-radius: 10px;
   color: var(--text);
   font-size: 15px;
@@ -465,26 +474,53 @@
    navigated AWAY from. Matches the @openai/apps-sdk-ui convention
    used across their components. */
 @media (hover: hover) and (pointer: fine) {
+  /* background-color, not the shorthand: the shorthand would reset
+     background-clip and paint the fill over the row gutters. */
   .drawer__item:hover {
     color: var(--text);
-    background: var(--surface);
+    background-color: var(--surface);
   }
 }
 
-/* The selected row is the open chat's bold title on the same --surface-2 fill
-   as a selected tab: no accent wash or accent text, but visible at a glance.
-   It stays the same under the pointer, so hover (the lighter --surface) never
-   competes with it. */
+/* The selected row is the open chat's bold title on the composer's frosted
+   pigment with a one-pixel raised rim: no accent wash or accent text, but
+   visible at a glance. It stays the same under the pointer, so the --surface
+   hover never competes with it. A project-owned chat paints the same surface
+   around both its controls. The fill is the row's own background, clipped to
+   the padding box so the transparent row gutters stay clear. The fallback
+   restates the composer's recipe from index.css so the theme contrast audit,
+   which knows only the palette, measures the title on the real pigment. */
 .drawer__item.drawer__item--active {
   color: var(--text);
   font-weight: 600;
-  background: var(--surface-2);
+  background: var(--drawer-selected, color-mix(in srgb, var(--surface-2) 60%, transparent));
+  background-clip: padding-box;
+}
+.drawer__item.drawer__item--active,
+.drawer__row--project-owned.drawer__row--active {
+  position: relative;
+  isolation: isolate;
+}
+
+/* The one-pixel rim traces the fill's padding-box edge: the 10px corner
+   less the 2px top and bottom gutters is 10px across and 8px down, so the
+   rim and the pigment are one rounded shape without a second contour. */
+.drawer__item.drawer__item--active:not(.drawer__row--project-owned > .drawer__item)::before,
+.drawer__row--project-owned.drawer__row--active::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: 10px / 8px;
+  border: 1px solid var(--surface-rim);
+  border-top-color: var(--surface-rim-light);
 }
 
 /* Press feedback stays on the row surface rather than scaling the button.
    Scaling a drawer row rasterizes its text at a transient smaller size, which
    makes chat names visibly shrink and grow during otherwise unrelated chat
-   handoffs. The selected row keeps its own steady fill. */
+   handoffs. The selected row keeps its own steady pigment. */
 .drawer__item:not(.drawer__item--active):active {
   background-color: var(--surface);
 }
@@ -494,6 +530,8 @@
    The vertical follow/settle transform lives on the parent .drawer__row. */
 .drawer__item[data-reordering="true"] {
   background: var(--surface);
+  /* Fill the transparent row gutters so the fill meets the drag shadow. */
+  background-clip: border-box;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.30);
   cursor: grabbing;
 }
@@ -501,7 +539,7 @@
 /* Keyboard focus ring — applies to all interactive drawer rows.
    Without this, tab navigation lands on rows with no visual cue
    for screen-reader / keyboard users. The accent ring matches
-   the composer pill's focus halo so the platform reads as a
+   the Brain button's keyboard ring so the platform reads as a
    single design system. */
 .drawer__item:focus-visible,
 .drawer__rename-input:focus-visible {
@@ -588,12 +626,16 @@
    both controls sit above it and therefore read as one full-width selection. */
 .drawer__row--project-owned {
   width: 100%;
+  border: 0 solid transparent;
+  border-block-width: 2px;
+  background-clip: padding-box;
   border-radius: 10px;
 }
 
 .drawer__row--project-owned.drawer__row--active {
   color: var(--text);
-  background: var(--surface-2);
+  background: var(--drawer-selected);
+  background-clip: padding-box;
 }
 
 .drawer__row--project-owned.drawer__row--active .drawer__item {
@@ -603,17 +645,21 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .drawer__row--project-owned:hover {
-    background: var(--surface);
+  .drawer__row--project-owned:not(.drawer__row--active):hover {
+    background-color: var(--surface);
   }
 
   .drawer__row--project-owned:hover .drawer__item {
     background: transparent;
   }
+}
 
-  .drawer__row--project-owned.drawer__row--active:hover {
-    background: var(--surface-2);
-  }
+/* Forced colours paint even transparent borders, so hide the row gutters on
+   the canvas. The selected row's ::before rim stays forced visible and marks
+   the selection on its own. */
+@media (forced-colors: active) {
+  .drawer__item,
+  .drawer__row--project-owned { border-block-color: Canvas; }
 }
 
 /* Quiet project context: artwork carries identity while the name stays

@@ -594,7 +594,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 
 ## In-product agent context — three layers
 
-The in-product agent is a first-class reader of this code, and its behavior has three layers. (1) **Base constitution** — the live platform checkout's `skill/core.md`; `chat._read_skill_text()` caches only this tracked platform text for the process lifetime, so edits and platform updates take effect after a server restart. `/app/skill/core.md` is only the image-baked degraded-boot fallback when the live checkout is unavailable. (2) **Installed-app contributions** — any app's manifest may declare one root-level `system_prompt` markdown file; install review is the consent. When a chat starts its first turn, live (`deleted_at IS NULL`) app fragments are composed in stable id order with its effective base constitution and stored as one content-addressed prompt snapshot. Each fragment is read from the app's applied revision (`source_commit`), not from the live fragment file in its worktree, so an unapplied or half-written edit changes no prompt. Every later turn, provider switch, and compaction uses those exact bytes. Install, update, explicit Apply, and uninstall affect chats started afterwards, while an existing chat keeps the prompt it began with. (3) **On-demand skills** — `/data/shared/skills/*.md`; platform skills reconcile against `.seed-skills.json` at server start, preserving local changes, while app-owned skills arrive through manifests and are deactivated/restored with their owner app. Independently of optional apps, every chat maintains its name, a short `## Summary`, and a cumulative `## Digest` under `/data/shared/memory/chats/<id>/index.md`. New sessions receive only recent descriptions + Summaries. The working agent writes that note through its run-bound `checkpoint_chat` tool; there is no turn-end summarizer. Compaction prefers the chat's cumulative Digest. The optional Memory app owns graph instructions, its skill, reader, seeds, builder, Git publisher, and retrieval telemetry; no router/fact note is injected. Uninstall changes future chat prompts and removes the skill/jobs while leaving existing prompt snapshots and core chat summaries intact.
+The in-product agent is a first-class reader of this code, and its behavior has three layers. (1) **Base constitution** — the live platform checkout's `skill/core.md`; `chat._read_skill_text()` caches only this tracked platform text for the process lifetime, so edits and platform updates take effect after a server restart. `/app/skill/core.md` is only the image-baked degraded-boot fallback when the live checkout is unavailable. (2) **Installed-app contributions** — any app's manifest may declare one root-level `system_prompt` markdown file; install review is the consent. When a chat starts its first turn, live (`deleted_at IS NULL`) app fragments are composed in stable id order with its effective base constitution and stored as one content-addressed prompt snapshot. Each fragment is read from the app's applied revision (`source_commit`), not from the live fragment file in its worktree, so an unapplied or half-written edit changes no prompt. Every later turn, provider switch, and compaction uses those exact bytes. Install, update, explicit Apply, and uninstall affect chats started afterwards, while an existing chat keeps the prompt it began with. (3) **On-demand skills** — `/data/shared/skills/*.md`; platform skills reconcile against `.seed-skills.json` at server start, preserving local changes, while app-owned skills arrive through manifests and are deactivated/restored with their owner app. Independently of optional apps, every chat maintains its name, a short `## Summary`, and a cumulative `## Digest` under `/data/shared/memory/chats/<id>/index.md`. New sessions receive only recent descriptions + Summaries. The working agent writes that note as chat-note blocks in its own reply text; there is no turn-end summarizer. Compaction prefers the chat's cumulative Digest. The optional Memory app owns graph instructions, its skill, reader, seeds, builder, Git publisher, and retrieval telemetry; no router/fact note is injected. Uninstall changes future chat prompts and removes the skill/jobs while leaving existing prompt snapshots and core chat summaries intact.
 
 Platform skill reconciliation is a server startup step, not part of the source
 updater or the image. The served checkout applies its own
@@ -1585,13 +1585,22 @@ serializer), and the FULL output is fetched only when the block is expanded (`GE
 Each chat maintains a **growing per-chat note** at
 `/data/shared/memory/chats/<chat-id>/index.md` — a one-line name (frontmatter
 `description`, mirroring the chat title), a short replaceable `## Summary`, and
-an append-only full `## Digest`. The **working agent authors it** as it works
-through the run-bound `checkpoint_chat` MCP tool: `title` renames the chat
-unless the owner locked a name, `chat_summary` replaces the Summary, and
-`digest_entry` appends one timestamped Digest entry. Neither layer has a length cap. `POST /api/chat/continuity/checkpoints` admits only
-the chat's live run (`AuthorizeCheckpoint` in the writer actor), then rewrites
-the file atomically under the chat's transition lock
-(`backend/app/chat_continuity.py`). There is no summarizer model, second store,
+an append-only full `## Digest`. The **working agent authors it** as it works,
+by writing a marked chat-note block (`[[mobius:chat-note]]` JSON
+`[[/mobius:chat-note]]`) in its reply text; there is no chat-note tool, so a
+save costs no extra model request. `ChatEventSink` withholds every block from
+the live stream and the transcript and saves each valid one as soon as its
+text item is complete (`backend/app/silent_chat_note.py`): `title` renames the
+chat unless the owner locked a name, `chat_summary` replaces the Summary, and
+`digest_entry` appends one timestamped Digest entry. Neither layer has a
+length cap. `save_checkpoint` admits only the chat's live run
+(`AuthorizeCheckpoint` in the writer actor), then rewrites the file atomically
+under the chat's transition lock (`backend/app/chat_continuity.py`); a
+malformed or refused block, or a marker left in the shown text (inside a
+fence or not alone on its line), is reported once at the chat's next turn. The
+instruction lives in `skill/core.md` and the helper prompt; a chat whose
+prompt snapshot predates it, or a custom prompt, receives it with each turn.
+Confined app and project agents keep no chat note. There is no summarizer model, second store,
 or format version; a missed save simply leaves the note older, and the
 transcript remains the source of truth. This note is **core continuity** — it
 exists and is useful even when the Memory app is not installed. Its consumers:
