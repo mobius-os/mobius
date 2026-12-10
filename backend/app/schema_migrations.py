@@ -7954,6 +7954,99 @@ def _retire_transcript_mirror(eng) -> None:
     raw_connection.close()
 
 
+def _add_received_invite_remote_project(eng) -> None:
+  """A received invitation says whether its project is opened from the
+  inviting Möbius with nothing copied. Older rows: false."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "received_project_invites" not in set(inspector.get_table_names()):
+    return
+  have = {c["name"] for c in inspector.get_columns("received_project_invites")}
+  if "remote_project" not in have:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE received_project_invites "
+        "ADD COLUMN remote_project BOOLEAN NOT NULL DEFAULT 0"
+      ))
+
+
+def _add_project_member_relay(eng) -> None:
+  """A project member may name their own Möbius as the model relay for
+  their runs: where it relays and the secret it gave this one
+  (``agent_relay``). Older rows: none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_members" not in set(inspector.get_table_names()):
+    return
+  have = {c["name"] for c in inspector.get_columns("project_members")}
+  with eng.begin() as conn:
+    if "relay_url" not in have:
+      conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_url VARCHAR(512)"))
+    if "relay_secret_sealed" not in have:
+      conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_secret_sealed TEXT"))
+
+
+def _add_delegation_stop_boundary(eng) -> None:
+  """Helpers recorded before Stop boundaries existed have none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "delegations" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("delegations")}
+  if "stop_boundary_run_id" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE delegations ADD COLUMN stop_boundary_run_id VARCHAR(64)"
+      ))
+
+
+def _add_delegation_stop_resume(eng) -> None:
+  """No answer recorded before this column existed resumes a stopped helper."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "delegations" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("delegations")}
+  if "stop_resume_question_id" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE delegations ADD COLUMN stop_resume_question_id VARCHAR(64)"
+      ))
+
+
+def _add_text_sessions(eng) -> None:
+  """Co-editing sessions keep their accepted typing and where they last wrote
+  the file, so a restart loses nothing (``text_sessions``)."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "projects" not in sa_inspect(eng).get_table_names():
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS text_session_checkpoints ("
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, revision VARCHAR(64), version INTEGER NOT NULL, "
+      "updated_at DATETIME NOT NULL, PRIMARY KEY (project_id, path))"
+    ))
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS text_session_updates ("
+      "id INTEGER NOT NULL PRIMARY KEY, "
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, version INTEGER NOT NULL, client_id VARCHAR(64) NOT NULL, "
+      "changes TEXT NOT NULL, actor_key VARCHAR(72) NOT NULL, display_name VARCHAR(256) NOT NULL, "
+      "created_at DATETIME NOT NULL, "
+      "CONSTRAINT uq_text_session_update_version UNIQUE (project_id, path, version))"
+    ))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_text_session_updates_project_id "
+      "ON text_session_updates (project_id)"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8099,6 +8192,11 @@ _SCHEMA_MIGRATIONS = (
   ("0122_embed_delegation_lineage", _add_embed_delegation_lineage),
   ("0123_app_chat_list_covering_index", _add_app_chat_list_covering_index),
   ("0123_retire_transcript_mirror", _retire_transcript_mirror),
+  ("0124_received_invite_remote_project", _add_received_invite_remote_project),
+  ("0125_project_member_relay", _add_project_member_relay),
+  ("0126_delegation_stop_boundary", _add_delegation_stop_boundary),
+  ("0127_delegation_stop_resume", _add_delegation_stop_resume),
+  ("0128_text_sessions", _add_text_sessions),
 )
 
 

@@ -1,3 +1,4 @@
+import { useLayoutEffect, useState } from 'react'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import { dpx } from '../../lib/desktopDensity.js'
 
@@ -20,7 +21,7 @@ import { dpx } from '../../lib/desktopDensity.js'
  * not `dvh`/`vh` — when the soft keyboard opens; `interactive-widget` is a
  * Chromium feature. So `max-height: min(50dvh, 420px)` measured ~420px of
  * FULL-screen height while the keyboard had pushed the trigger up to ~1/3 of
- * the screen. The panel's top rows — Attach files first — landed outside the
+ * the screen. The panel's top rows — Files or photos first — landed outside the
  * pane and were unreachable: scrolling the panel moves content further up, and
  * the page behind it can't scroll to them either.
  *
@@ -163,4 +164,46 @@ export function measurePopoverMaxHeight(trigger) {
     viewportTop: normalize(window.visualViewport?.offsetTop || 0),
     viewportHeight: normalize(window.visualViewport?.height || 0),
   })
+}
+
+/**
+ * The measured height cap for a panel that rises from `anchorRef` above the
+ * composer, kept current while `open`: null until the first measurement.
+ */
+export function usePopoverMaxHeight(anchorRef, open) {
+  const [maxHeight, setMaxHeight] = useState(null)
+  useLayoutEffect(() => {
+    if (!open) return
+    const measure = () => {
+      const anchor = anchorRef.current
+      if (!anchor) return
+      setMaxHeight(measurePopoverMaxHeight(anchor))
+    }
+    measure()
+    // The keyboard animates in/out, and iOS scrolls the layout viewport during
+    // that animation, so re-measure on every viewport event for as long as the
+    // panel is open rather than trusting the open-time measurement.
+    window.addEventListener('resize', measure)
+    window.visualViewport?.addEventListener('resize', measure)
+    window.visualViewport?.addEventListener('scroll', measure)
+    // Observe BOTH owners of the available room. The form can grow, while the
+    // chat pane can shrink without changing the form's size. In particular,
+    // useShellVisualViewport fits the shell on the next animation frame, after
+    // this viewport listener has measured the old layout. Observing only the
+    // form leaves the old cap in place and clips the panel's first controls.
+    const resizeObserver = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(measure)
+      : null
+    const form = anchorRef.current?.closest('.chat__form')
+    if (form) resizeObserver?.observe(form)
+    const chat = anchorRef.current?.closest('.chat')
+    if (chat) resizeObserver?.observe(chat)
+    return () => {
+      window.removeEventListener('resize', measure)
+      window.visualViewport?.removeEventListener('resize', measure)
+      window.visualViewport?.removeEventListener('scroll', measure)
+      resizeObserver?.disconnect()
+    }
+  }, [anchorRef, open])
+  return maxHeight
 }

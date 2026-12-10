@@ -26,7 +26,8 @@ export function readProjectPreviewStore(storage, key) {
   } catch { return {} }
 }
 
-export function applyProjectPreviewStorageRequest(storage, key, request) {
+// `readOnly` answers a write as if it were stored but leaves storage alone.
+export function applyProjectPreviewStorageRequest(storage, key, request, { readOnly = false } = {}) {
   const method = String(request?.method || '')
   const path = request?.path == null ? '' : String(request.path)
   if (method === 'list') {
@@ -37,6 +38,7 @@ export function applyProjectPreviewStorageRequest(storage, key, request) {
   const current = readProjectPreviewStore(storage, key)
   if (method === 'get') return Object.hasOwn(current, path) ? current[path] : null
   if (method === 'delete') {
+    if (readOnly) return null
     delete current[path]
     storage.setItem(key, JSON.stringify(current))
     return null
@@ -47,6 +49,7 @@ export function applyProjectPreviewStorageRequest(storage, key, request) {
     if (encoded.length > PROJECT_PREVIEW_STORAGE_LIMIT) {
       throw new Error('Personal preview data is full. Remove test data and try again.')
     }
+    if (readOnly) return request.value
     storage.setItem(key, encoded)
     return request.value
   }

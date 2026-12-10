@@ -57,6 +57,13 @@ async function open(page, { touch = false, holdEditor = null } = {}) {
   return editor
 }
 const text = page => page.evaluate(() => window.composerFixture.text())
+// The fixture sets React state from outside React's event handling, so the
+// new text lands a moment later. Wait for it before anything that reads the
+// box, or that read sees the previous draft.
+async function replaceDraft(page, value) {
+  await page.evaluate(next => window.composerFixture.replace(next), value)
+  await expect.poll(() => text(page)).toBe(value)
+}
 const select = (page, from, to = from) => page.evaluate(([a,b])=>window.composerFixture.select(a,b), [from,to])
 const paste = (page, values) => page.evaluate(values => {
   const data = new DataTransfer()
@@ -404,6 +411,19 @@ test('attachments preserve the text column and height budget in a short viewport
     expect(layout.textRight).toBeLessThan(layout.actionLeft)
     expect(layout.trayBottom).toBeLessThanOrEqual(layout.textTop)
     expect(await text(page)).toBe(source)
+    // Even at the 24px floor the card keeps its one-line name, and an upload
+    // spinner leads that line instead of covering it.
+    for (const status of ['ready', 'uploading']) {
+      await page.evaluate(status => window.composerFixture.attachments([{ id: 'sample', name: 'sample.txt', status, mime_type: 'text/plain' }]), status)
+      await expect.poll(() => page.locator('.chat__attach-card--file').evaluate(card => {
+        const box = element => element?.getBoundingClientRect()
+        const name = box(card.querySelector('.chat__attach-card-name'))
+        const spin = box(card.querySelector('.chat__attach-card-spin'))
+        return card.getBoundingClientRect().height === 24 && name.width > 0 && name.height > 0
+          && name.right <= box(card.querySelector('.chat__attach-card-remove')).left
+          && (!spin || spin.right <= name.left)
+      })).toBe(true)
+    }
     await page.getByRole('button', { name: 'Remove sample.txt' }).click()
     await expect(page.locator('.chat__attach-tray')).toHaveCount(0)
     expect(await text(page)).toBe(source)
@@ -497,25 +517,126 @@ test('a caret placed far from the lines in view is scrolled into view', async ({
 
 // A phone with the keyboard up leaves the chat ~470px. Half of that, minus a
 // full 96px card, used to leave the owner ~4 lines of their own message.
-test('attachments compact before the text drops below six lines when the keyboard halves the room', async ({ page }) => {
-  await page.setViewportSize({ width: 412, height: 520 })
-  const editor = await open(page)
-  await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '474px'))
-  await page.evaluate(() => window.composerFixture.replace('A long draft that the owner is still writing. '.repeat(30)))
-  await page.evaluate(() => window.composerFixture.attachments([
-    { id: 'one', name: 'one.txt', status: 'ready', mime_type: 'text/plain' },
-    { id: 'two', name: 'two.txt', status: 'ready', mime_type: 'text/plain' },
-  ]))
-  await expect(page.getByRole('button', { name: 'Remove two.txt' })).toBeVisible()
-  const layout = await page.locator('.chat__pill').evaluate(pill => ({
-    pill: pill.getBoundingClientRect().height,
-    text: pill.querySelector('.chat__markdown-input').getBoundingClientRect().height,
-    card: pill.querySelector('.chat__attach-card').getBoundingClientRect().height,
-  }))
-  expect(layout.text).toBeGreaterThanOrEqual(6 * 23.2 + 8 - 1)
-  expect(layout.card).toBeLessThan(96)
-  expect(layout.card).toBeGreaterThanOrEqual(24)
-  // The conversation still keeps the larger half of what the reader can see.
-  expect(layout.pill).toBeLessThanOrEqual(474 / 2 + 1)
-  await expect(editor).toBeVisible()
+for (const width of [412, 1280]) {
+  test(`attached drafts show six complete lines and readable filenames at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 520 })
+    await open(page)
+    await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '474px'))
+    await page.evaluate(() => window.composerFixture.replace(
+      Array.from({ length: 10 }, (_, index) => `Draft line ${index + 1}`).join('\n')
+    ))
+    await page.evaluate(() => window.composerFixture.attachments([
+      { id: 'one', name: 'first-notes.txt', status: 'ready', mime_type: 'text/plain' },
+      { id: 'two', name: 'second-notes.txt', status: 'ready', mime_type: 'text/plain' },
+    ]))
+    await expect(page.getByRole('button', { name: 'Remove second-notes.txt' })).toBeVisible()
+    const layout = await page.locator('.chat__pill').evaluate(pill => {
+      const scroller = pill.querySelector('.cm-scroller')
+      scroller.scrollTop = 0
+      const lines = [...pill.querySelectorAll('.cm-line')]
+      const lineBox = index => {
+        const range = document.createRange()
+        range.selectNodeContents(lines[index])
+        return range.getBoundingClientRect()
+      }
+      return {
+        pillHeight: pill.getBoundingClientRect().height,
+        cardHeight: pill.querySelector('.chat__attach-card').getBoundingClientRect().height,
+        filenameReadable: [...pill.querySelectorAll('.chat__attach-card--file')].every(card => {
+          const name = card.querySelector('.chat__attach-card-name')
+          const remove = card.querySelector('.chat__attach-card-remove')
+          const box = name.getBoundingClientRect()
+          return getComputedStyle(name).display !== 'none'
+            && box.height > 0
+            && box.right <= remove.getBoundingClientRect().left - 2
+            && name.scrollWidth <= name.clientWidth + 1
+        }),
+        scrollerTop: scroller.getBoundingClientRect().top,
+        scrollerBottom: scroller.getBoundingClientRect().bottom,
+        firstTop: lineBox(0).top,
+        sixthBottom: lineBox(5).bottom,
+      }
+    })
+    expect(layout.firstTop).toBeGreaterThanOrEqual(layout.scrollerTop - 1)
+    expect(layout.sixthBottom).toBeLessThanOrEqual(layout.scrollerBottom + 1)
+    expect(layout.cardHeight).toBeGreaterThan(24)
+    expect(layout.filenameReadable).toBe(true)
+    expect(layout.pillHeight).toBeLessThanOrEqual(474 / 2 + 1)
+  })
+}
+
+test('the Slash commands entry opens the menu over a draft and puts the command in front of it', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  // In the app the composer sits at the bottom of the chat pane, and the menu
+  // rises above it inside that pane.
+  await page.evaluate(() => {
+    Object.assign(document.querySelector('.chat').style, {
+      height: '860px', display: 'flex', flexDirection: 'column', justifyContent: 'flex-end',
+    })
+  })
+  // Empty box: the entry starts a command, as typing "/" does.
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(page.getByRole('listbox', { name: 'Commands' })).toBeVisible()
+  await expect.poll(() => text(page)).toBe('/')
+  await replaceDraft(page, '')
+
+  // With a draft the draft is never replaced; the chosen command leads it.
+  await page.keyboard.insertText('keep working on this')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  const menu = page.getByRole('listbox', { name: 'Commands' })
+  await expect(menu).toBeVisible()
+  await expect(menu.getByRole('option')).toHaveCount(5)
+  // /context takes no text, so it cannot lead the draft.
+  const context = menu.getByRole('option', { name: /\/context/ })
+  await expect(context).toContainText('can’t lead this draft')
+  await expect(context).toHaveAttribute('aria-disabled', 'true')
+  await menu.getByRole('option', { name: /\/goal/ }).click()
+  await expect.poll(() => text(page)).toBe('/goal keep working on this')
+  await expect(menu).toHaveCount(0)
+
+  // A draft that already leads with a command keeps it alone, with no second
+  // command put in front.
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => text(page)).toBe('/goal keep working on this')
+
+  // Any edit closes the menu without touching the draft.
+  await replaceDraft(page, 'another draft')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toBeVisible()
+  await page.keyboard.insertText('!')
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => text(page)).toBe('another draft!')
+  // Undoing that edit back to the same text does not bring the menu back.
+  await page.keyboard.press('Backspace')
+  await expect.poll(() => text(page)).toBe('another draft')
+  await expect(menu).toHaveCount(0)
+
+  // Sending forgets the menu: the same text put back later (a recall or a
+  // failed send restored) sends as written, with no command put in front.
+  await replaceDraft(page, 'fix the bug')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toBeVisible()
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => text(page)).toBe('')
+  await replaceDraft(page, 'fix the bug')
+  await expect(menu).toHaveCount(0)
+  await page.keyboard.press('Enter')
+  await expect.poll(() => page.evaluate(() => window.composerFixture.submissions.slice(-2)))
+    .toEqual(['fix the bug', 'fix the bug'])
+
+  // Leading space doesn't hide a command the draft already starts with.
+  await replaceDraft(page, ' /compact keep the plan')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => text(page)).toBe(' /compact keep the plan')
+
+  // Commands are matched in exact case: `/Goal` is text, so a command can
+  // still lead it.
+  await replaceDraft(page, '/Goal is a word here')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toBeVisible()
+  await menu.getByRole('option', { name: /\/btw/ }).click()
+  await expect.poll(() => text(page)).toBe('/btw /Goal is a word here')
 })

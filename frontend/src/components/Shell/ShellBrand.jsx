@@ -28,8 +28,8 @@ const ShellBrand = memo(function ShellBrand({
 }) {
   const keyboardModeClickRef = useRef(false)
   // Every navigation tap (open AND close) plays one squeeze-and-spring pulse on
-  // the mark. Two identical keyframes alternate so a quick second tap restarts
-  // the pulse by swapping the animation name, with no remount.
+  // the logo and wordmark together. Two identical keyframes alternate so a quick
+  // second tap restarts the pulse by swapping the animation name, with no remount.
   const [tapPulse, setTapPulse] = useState('')
   // The launcher side is fixed for a whole boot and switching it reloads the
   // page, so one read per mount is enough. Production shows nothing.
@@ -65,6 +65,7 @@ const ShellBrand = memo(function ShellBrand({
     && (transition.phase === 'entering' || transition.phase === 'exiting')
   const beatHeld = logoGesture.holdOwnsBeat && animatedBeat
   const beatParity = beatHeld ? (transition.id % 2 === 0 ? 'b' : 'a') : ''
+  const showWordmark = !compactMenu || navigationOpen
 
   return (
     <>
@@ -139,45 +140,45 @@ const ShellBrand = memo(function ShellBrand({
           activateNavigation()
         }}
         onAnimationEnd={(e) => {
-          // The wordmark's pulse ends with the mark's; neither is a flourish.
-          if (/^shell-(logo|wordmark)-tap-/.test(e.animationName || '')) {
-            if (e.animationName.startsWith('shell-logo-tap-')) setTapPulse('')
+          // The brand's tap pulse is not a flourish.
+          if (/^shell-brand-tap-/.test(e.animationName || '')) {
+            setTapPulse('')
             return
           }
           logoGesture.onAnimationEnd(e)
         }}
       >
-        <span className="shell__logo-wrap">
-          {builderModeActive && (
-            <span className="shell__flame" aria-hidden="true">
-              <span className="shell__flame-tongue" />
-              <span className="shell__flame-tongue" />
-              <span className="shell__flame-tongue" />
-              <span className="shell__flame-ember" />
-            </span>
-          )}
-          {/* Decorative and pointer-inert: the button owns long presses, so mobile
-              browsers cannot raise a native image preview over the gesture. */}
-          <img
-            className="shell__logo"
-            src="/moebius.png"
-            alt=""
-            width="28"
-            height="28"
-            draggable={false}
-          />
-        </span>
-        {/* A compact app keeps only the mark in its floating slot until
-            navigation opens; then it reads as the ordinary Möbius header. */}
-        {(!compactMenu || navigationOpen) && (
-          <>
-            <span className="shell__wordmark">Möbius</span>
-            {onStaging && (
-              <span className="shell__launcher-badge" title="Signed in through the staging launcher">
-                Staging
+        {/* The logo and wordmark pulse as one object; the button and its
+            focus ring never scale. */}
+        <span className="shell__brand-mark">
+          <span className="shell__logo-wrap">
+            {builderModeActive && (
+              <span className="shell__flame" aria-hidden="true">
+                <span className="shell__flame-tongue" />
+                <span className="shell__flame-tongue" />
+                <span className="shell__flame-tongue" />
+                <span className="shell__flame-ember" />
               </span>
             )}
-          </>
+            {/* Decorative and pointer-inert: the button owns long presses, so mobile
+                browsers cannot raise a native image preview over the gesture. */}
+            <img
+              className="shell__logo"
+              src="/moebius.png"
+              alt=""
+              width="28"
+              height="28"
+              draggable={false}
+            />
+          </span>
+          {/* A compact app keeps only the mark in its floating slot until
+              navigation opens; then it reads as the ordinary Möbius header. */}
+          {showWordmark && <span className="shell__wordmark">Möbius</span>}
+        </span>
+        {showWordmark && onStaging && (
+          <span className="shell__launcher-badge" title="Signed in through the staging launcher">
+            Staging
+          </span>
         )}
       </button>
       <span className="shell__sr-only" role="status" aria-live="polite">
