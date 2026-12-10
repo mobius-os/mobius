@@ -254,6 +254,32 @@ ASK = {"key": "weather_api", "reason": "Show the forecast", "sites": [SITE],
        "inject": {"type": "header", "name": "Authorization", "prefix": "Bearer "}}
 
 
+def test_an_app_asks_the_owner_for_a_fresh_value_it_never_sees(client, auth, db, vault, pushes, nudges):
+  weather = _app(db, "weather")
+  app_auth = _app_auth(db, weather)
+  client.post("/api/keys/requests", headers=app_auth, json=ASK)
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  client.post(f"/api/keys/requests/{request['id']}/approve", headers=auth,
+              json={"value": DUMMY, "ticket": request["ticket"], "sites": request["sites"]})
+
+  renew = {"key": "weather_api", "reason": "The forecast service refused the key", "renew": True}
+  asked = client.post("/api/keys/requests", headers=app_auth, json=renew).json()
+  assert asked["status"] == "granted" and asked["renew"] == "pending" and "created" not in asked
+  assert nudges[-1] == {"type": "key_requests_changed"}
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  assert request["renew"] is True and request["app"] == weather.id
+  # Only the owner answers; the app can't paste its own value in.
+  assert client.post(f"/api/keys/requests/{request['id']}/approve", headers=app_auth,
+                     json={"value": "x" * 30, "ticket": request["ticket"]}).status_code == 403
+  fresh = "fresh-forecast-key-0123456789"
+  assert client.post(f"/api/keys/requests/{request['id']}/approve", headers=auth,
+                     json={"value": fresh, "ticket": request["ticket"]}).status_code == 200
+  assert client.post("/api/keys/requests", headers=app_auth, json=ASK).json() == {
+    "status": "granted", "key": "weather_api"}
+  assert vault.reveal("weather_api", ("owner", "")) == fresh
+  assert pushes == []
+
+
 def test_handshake_from_request_to_use_without_seeing_the_value(client, auth, db, vault, pushes, nudges):
   weather = _app(db, "weather")
   app_auth = _app_auth(db, weather)

@@ -173,13 +173,13 @@ export function KeyPasteField({ answer, disabled, autoFocus = false }) {
         value={answer.value}
         onChange={event => answer.setValue(event.target.value)}
         placeholder="Paste the key"
-        aria-describedby={`${id}-note`}
+        aria-describedby={answer.words.pasteNote ? `${id}-note` : undefined}
         autoComplete="new-password"
         spellCheck={false}
         disabled={disabled}
         autoFocus={autoFocus}
       />
-      <p className="settings-keys__muted" id={`${id}-note`}>{answer.words.pasteNote}</p>
+      {answer.words.pasteNote && <p className="settings-keys__muted" id={`${id}-note`}>{answer.words.pasteNote}</p>}
       <VaultPasswordConfirm answer={answer} disabled={disabled} />
     </div>
   )
@@ -221,7 +221,9 @@ function Lead({ segments }) {
  * The card Settings › Keys and the dialog over an app show. One question at
  * a time: it asks whether to allow the request; a key the owner has no value
  * for yet takes a second step, after Continue, that asks only for the value
- * (Back returns). ``onAnswered`` hears ``'allow'`` or ``'deny'`` once the
+ * (Back returns). An app's ask for a fresh value of a key it uses
+ * (``request.renew``) is one step: the question with its paste field, then
+ * Not now or Save. ``onAnswered`` hears ``'allow'`` or ``'deny'`` once the
  * vault accepted it. As the ``dialog`` over an app it is modal: it takes the
  * keyboard from the app's frame, starting on Not now, and Escape is Not now.
  * ``children`` follow the answers.
@@ -265,7 +267,7 @@ export default function KeyRequest({ request, names, onAnswered, lockSet = false
       Not now
     </button>
   )
-  const allowButton = (label, primary) => (
+  const allowButton = (label, primary, busyLabel = 'Allowing…') => (
     <button
       type="button"
       className={`settings__btn settings__btn--sm${primary ? '' : ' settings__btn--outline'}`}
@@ -273,7 +275,7 @@ export default function KeyRequest({ request, names, onAnswered, lockSet = false
       onClick={event => { if (guard.counts(event)) respond('allow') }}
       disabled={Boolean(busy) || (words.needsValue && !answer.filled)}
     >
-      {busy === 'allow' ? 'Allowing…' : label}
+      {busy === 'allow' ? busyLabel : label}
     </button>
   )
   const notices = (
@@ -286,6 +288,27 @@ export default function KeyRequest({ request, names, onAnswered, lockSet = false
   // Continue answers nothing, so it needs no guard; the second step's new
   // size wakes the guard again, so a double tap never lands on Save and allow.
   const second = words.needsValue && pasting
+  if (words.kind === 'renew') {
+    return (
+      <div
+        className="settings-keys__request"
+        {...(dialog ? { role: 'dialog', 'aria-modal': 'true' } : { role: 'group' })}
+        aria-label={`${words.who} asks for a fresh ${request.key}`}
+        {...guard.cardProps}
+      >
+        <p className="settings-keys__request-lead"><Lead segments={words.lead} /></p>
+        <KeyRequestBody request={request} words={words} />
+        <KeyPasteField answer={answer} disabled={Boolean(busy)} />
+        {notices}
+        <p className="settings-keys__muted">{words.denyNote}</p>
+        <div className="settings-keys__actions">
+          {denyButton}
+          {allowButton('Save', true, 'Saving…')}
+        </div>
+        {children}
+      </div>
+    )
+  }
   return (
     <div
       className="settings-keys__request"

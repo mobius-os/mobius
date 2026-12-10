@@ -638,7 +638,7 @@ async def request_key(
     # the owner can't answer it.
     raise HTTPException(403, "Only apps ask here. An agent asks with the request_key tool, which shows "
                         "the owner a card in its chat; you manage keys in Settings › Keys.")
-  payload = {k: body[k] for k in ("key", "reason", "sites", "inject", "parts") if k in body}
+  payload = {k: body[k] for k in ("key", "reason", "sites", "inject", "parts", "renew") if k in body}
   app = db.query(models.App).filter(
     models.App.id == principal.app_id, models.App.deleted_at.is_(None),
   ).first()

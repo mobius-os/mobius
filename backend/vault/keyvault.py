@@ -236,6 +236,9 @@ MAX_REQUESTS = 200
 # One app may not crowd out the others' requests or flood the owner with asks;
 # the owner's agents together are held to the same number.
 MAX_REQUESTS_PER_APP = 10
+# An app's ask for a fresh value of a key it already uses is its own request,
+# beside any ask for sites: ``<app>-<key>:renew`` (a key name never holds a colon).
+RENEW_SUFFIX = ":renew"
 # Where an agent refused a key, or a site for it, asks the owner instead.
 AGENT_ASK = "the request_key tool"
 # What a locked key tells an agent. The owner types the vault password only
@@ -2361,7 +2364,7 @@ class Vault:
         self._drop_orphaned_origin(self._records[name])
       # A request is settled once its asker may reach every site it asked for.
       for rid in [rid for rid, item in self._requests.items()
-                  if item["key"] == name and _sites_covered(asker_grant(grants, item), item["sites"])]:
+                  if item["key"] == name and _grant_settles(asker_grant(grants, item), item)]:
         del self._requests[rid]
       self._audit_change(name, actor, "added" if existing is None else "updated")
       if locking:
@@ -2844,6 +2847,11 @@ class Vault:
       raise VaultError(400, "Ask for fewer sites or paths at once.")
     inject = validate_inject(body["inject"]) if body.get("inject") is not None else None
     specs = validate_part_specs(body["parts"]) if body.get("parts") is not None else None
+    renew = body.get("renew", False)
+    if not isinstance(renew, bool):
+      raise VaultError(400, "renew is true or false.")
+    if renew and (inject is not None or specs is not None or sites):
+      raise VaultError(400, "A fresh value is asked for alone: the key keeps its sites and how it is sent.")
     request_id = f"{id_prefix}-{name}"
     with self._change():
       record = self._records.get(name)
@@ -2865,6 +2873,13 @@ class Vault:
         if record is None and specs is not None and not _sends_a_secret(inject, specs):
           raise VaultError(400, "The recipe sends no secret part; mark the secret one secret.")
       grant = asker_grant(record["grants"], asker) if record is not None else None
+      if renew and grant is not None:
+        # Asked for a key the asker can't use yet (or one that's gone), a
+        # fresh value is an ordinary ask: allowing it, or pasting a new key.
+        return self._ask_renew(name, record, grant, reason, asker, request_id + RENEW_SUFFIX, caller)
+      renewing = self._requests.get(request_id + RENEW_SUFFIX) if grant is not None else None
+      renew_state = ({"renew": renewing["status"]}
+                     if renewing is not None and renewing.get("install") == asker.get("install") else {})
       existing = self._requests.get(request_id)
       if existing is not None and existing.get("install") != asker.get("install"):
         # Another installation's ask under the same id (one gone, or one from
@@ -2887,8 +2902,8 @@ class Vault:
           # The asker may already do this. A stored request of its own is
           # left alone: ``put_key`` settled it if the grant covers it, and
           # otherwise it still waits for the owner or stands refused.
-          return {"status": status, "key": name}
-        answer = {"status": status, "key": name, "id": request_id, "sites_not_allowed": missing}
+          return {"status": status, "key": name, **renew_state}
+        answer = {"status": status, "key": name, "id": request_id, "sites_not_allowed": missing, **renew_state}
         # A request already stored answers for any later ask until the owner
         # answers it, and the answer names what it stores: whatever shows the
         # request (a card, the dialog over an app) shows what approving grants.
@@ -2900,18 +2915,7 @@ class Vault:
       elif existing is not None:
         self._asked_again(existing, asker)
         return {"status": existing["status"], "key": name, "id": request_id, **_asked(existing)}
-      # Only waiting requests count: a refusal is the owner's answer, kept
-      # until they let the asker ask again, and blocks nothing else.
-      waiting = [item for item in self._requests.values() if item["status"] == "pending"]
-      if sum(1 for item in waiting if _asked_by(item, asker)) >= MAX_REQUESTS_PER_APP:
-        who = "This app has" if asker["requester"] == "app" else "Your agents have"
-        raise VaultError(
-          429, f"{who} {MAX_REQUESTS_PER_APP} key requests waiting for an answer; "
-          "ask the owner to answer or remove them in Settings › Keys.",
-        )
-      if len(waiting) >= MAX_REQUESTS:
-        raise VaultError(429, "Too many key requests are waiting; ask the owner to answer or remove "
-                         "them in Settings › Keys.")
+      self._refuse_too_many(asker)
       now = _now_precise()
       self._requests[request_id] = {
         "id": request_id, **asker,
@@ -2927,6 +2931,58 @@ class Vault:
     if grant is not None:
       return {**answer, "sites_request": "pending", **asked}
     return {"status": "pending", "key": name, "id": request_id, **asked}
+
+  def _refuse_too_many(self, asker: dict) -> None:
+    """Refuse a new request while too many wait. Only waiting requests
+    count: a refusal is the owner's answer, kept until they let the asker ask
+    again, and blocks nothing else. The caller holds a change open."""
+    waiting = [item for item in self._requests.values() if item["status"] == "pending"]
+    if sum(1 for item in waiting if _asked_by(item, asker)) >= MAX_REQUESTS_PER_APP:
+      who = "This app has" if asker["requester"] == "app" else "Your agents have"
+      raise VaultError(
+        429, f"{who} {MAX_REQUESTS_PER_APP} key requests waiting for an answer; "
+        "ask the owner to answer or remove them in Settings › Keys.",
+      )
+    if len(waiting) >= MAX_REQUESTS:
+      raise VaultError(429, "Too many key requests are waiting; ask the owner to answer or remove "
+                       "them in Settings › Keys.")
+
+  def _ask_renew(self, name: str, record: dict, grant: dict, reason: str, asker: dict,
+                 request_id: str, caller: str) -> dict:
+    """An asker that may use ``name`` says its value stopped working (an
+    expired or revoked token) and asks the owner for a fresh one.
+
+    Only the owner's own answer replaces the value: pasted on the card, as a
+    new key's is, and never seen by the asker. Only a key the owner saved
+    with one value takes it; a key an app saved for itself is replaced where
+    it was saved, and a key of several parts or a sign-in on its page.
+    The answer carries ``renew``: ``pending`` while the owner hasn't
+    answered, and each later ordinary ask reports it (``pending`` or
+    ``denied``) until the owner pastes a value, which settles it. A refusal
+    answers that one ask: asking again (the owner tapped the app's button
+    again) asks anew. The caller holds a change open.
+    """
+    if grant.get("paused"):
+      return {"status": "paused", "key": name}
+    if record.get("origin"):
+      raise VaultError(400, f"{name} was saved by an app for itself; that app saves a fresh value itself.")
+    if [part["name"] for part in record.get("parts") or []] != [VALUE_PART]:
+      raise VaultError(400, f"{name} has several parts or signs in; the owner replaces it on its page in Settings › Keys.")
+    existing = self._requests.get(request_id)
+    if existing is not None and (existing.get("install") != asker.get("install") or existing["status"] != "pending"):
+      del self._requests[request_id]
+      existing = None
+    if existing is not None:
+      return {"status": "granted", "key": name, "id": request_id, "renew": "pending", "reason": existing["reason"]}
+    self._refuse_too_many(asker)
+    now = _now_precise()
+    self._requests[request_id] = {
+      "id": request_id, **asker,
+      "key": name, "reason": reason, "sites": [], "inject": None, "renew": True,
+      "status": "pending", "created_at": now, "asked_at": now, "ticket": secrets.token_hex(8),
+    }
+    self._audit_change(name, caller, "asked for a fresh value")
+    return {"status": "granted", "key": name, "id": request_id, "renew": "pending", "reason": reason, "created": True}
 
   def _asked_again(self, request: dict, asker: dict) -> None:
     """The chat that made waiting agent request ``request`` asked for it again:
@@ -2997,7 +3053,11 @@ class Vault:
     """
     if actor != "owner":
       raise VaultError(403, "Only the owner can answer a key request, from Settings › Keys.")
-    if self.lock.is_set and (body.get("value") is not None or body.get("parts") is not None):
+    with self._lock:
+      renewing = bool((self._requests.get(request_id) or {}).get("renew"))
+    # A fresh value for a key that exists is saved as Settings saves one: no
+    # vault password, and a locked key stays locked.
+    if not renewing and self.lock.is_set and (body.get("value") is not None or body.get("parts") is not None):
       # A new key, pasted on the card: confirmed with the vault password like
       # one added in Settings. Checked before the store is held (it is slow).
       if not body.get("password"):
@@ -3016,6 +3076,8 @@ class Vault:
       for_agents = request["requester"] == "agent"
       if not for_agents and request.get("install") is None:
         raise VaultError(409, "That app's request is still being checked; try again in a moment.")
+      if request.get("renew"):
+        return self._approve_renew(request_id, request, body, actor=actor)
       sites = validate_sites(body.get("sites"), "You and your agents" if for_agents else "An app")
       existing = self._records.get(name)
       if existing is not None:
@@ -3052,6 +3114,27 @@ class Vault:
       self._requests.pop(request_id, None)
       self._audit_change(name, actor, f"granted {_asker_label(request)}")
     return {**result, "granted": request["app"] if not for_agents else "agents"}
+
+  def _approve_renew(self, request_id: str, request: dict, body: dict, *, actor: str) -> dict:
+    """Save the fresh value the owner pasted for ``request`` (``_ask_renew``).
+    Only the value changes: who may use the key, where and how it is sent
+    stay as they are. The caller holds a change open."""
+    name = request["key"]
+    record = self._records.get(name)
+    if record is None:
+      raise VaultError(409, f"{name} was deleted since it was asked for.")
+    if asker_grant(record["grants"], request) is None:
+      raise VaultError(409, f"{_asker_label(request)} may no longer use {name}.")
+    if record.get("origin") or [part["name"] for part in record.get("parts") or []] != [VALUE_PART]:
+      raise VaultError(409, f"{name} changed since it was asked for; replace it on its page in Settings › Keys.")
+    if any(body.get(field) is not None for field in ("parts", "inject", "sites")):
+      raise VaultError(400, "A fresh value changes only the value.")
+    if body.get("value") is None:
+      raise VaultError(400, f"Paste the fresh value for {name}.")
+    result = self.put_key(name, {"value": body["value"]}, actor=actor)
+    self._requests.pop(request_id, None)
+    self._audit_change(name, actor, f"saved a fresh value for {_asker_label(request)}")
+    return {**result, "renewed": request["app"] if request["requester"] != "agent" else "agents"}
 
   def deny_request(self, request_id: str, body: dict | None = None, *, actor: str = "owner") -> dict:
     """Refuse an ask. A ``ticket`` in ``body`` must be the request's, as when
@@ -3169,7 +3252,7 @@ class Vault:
           stamped += 1
       for rid, item in list(self._requests.items()):
         record = self._records.get(item["key"])
-        if record is not None and _sites_covered(asker_grant(record["grants"], item), item["sites"]):
+        if record is not None and _grant_settles(asker_grant(record["grants"], item), item):
           del self._requests[rid]
     return {"stamped": stamped, **withdrawn}
 
@@ -3606,6 +3689,12 @@ def _with_sites(current: list[dict], added: list[dict]) -> list[dict]:
 def _sites_covered(grant: dict | None, wanted: list[dict]) -> bool:
   """Whether a grant (``asker_grant``) already allows everything in ``wanted``."""
   return grant is not None and not sites_outside(grant["sites"], wanted)
+
+
+def _grant_settles(grant: dict | None, request: dict) -> bool:
+  """Whether ``grant`` already gives ``request`` what it asks. An ask for a
+  fresh value is settled only by the owner's answer, never by a grant."""
+  return not request.get("renew") and _sites_covered(grant, request["sites"])
 
 
 def _refuse_an_agent_widening(existing: dict | None, grants: dict) -> None:

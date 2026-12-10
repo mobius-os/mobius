@@ -86,6 +86,20 @@ Status: draft for review.
    the `sites` and `reason` it stores, so whatever shows a request (an
    agent's card, the dialog over an app) shows exactly what approving it
    grants. A refused request stands until the owner lets the asker ask again.
+   An app that may use a key and finds its value stopped working (a token
+   that expired or was revoked) asks with `renew: true` and nothing else.
+   That stores its own request (`<app>-<key>:renew`, beside any ask for
+   sites), which no grant settles: the dialog over the app asks the owner to
+   paste a fresh value, as for a new key, and Allow saves only that value,
+   with no vault password, as Settings saves one. Who may use the key, where
+   and how it is sent stay as they are, and the app never sees the value.
+   Every later ordinary ask reports it (`renew`: `pending` or `denied`)
+   until the owner pastes one; Not now answers that ask only, so the app's
+   next `renew` asks anew. Only a key the owner saved with one value takes
+   it: a key an app saved for itself is replaced by that app, and a key of
+   several parts or a sign-in on its page. An app not yet allowed, or a key
+   that is gone, gets an ordinary ask instead, and a paused app hears
+   `paused`.
 2. **Approve.** The owner sees the app's name, reason, requested sites,
    methods and paths and, for a new key, how it would be sent, and approves
    or denies; only the owner's own input can approve. The card asks where

@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { isSharedBrowserAuth } from '../../api/client.js'
 import KeyRequest from '../SettingsView/KeyRequest.jsx'
 import { KEYS_QUERY, useAppNames, useKeys } from '../SettingsView/keysQueries.js'
-import { requestAppPaused, requestFormKey } from '../../lib/keysSettingsText.js'
+import { requestAppPaused, requestFormKey, requestKeySharers } from '../../lib/keysSettingsText.js'
 import { appKeyRequestsToShow } from '../../lib/keyRequestPlaces.js'
 import './AppKeyRequestCard.css'
 
@@ -48,7 +48,12 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
         <KeyRequest
           key={requestFormKey(request)}
           // Only an app's request can be for a switched-off app; this is the one place it is asked.
-          request={{ ...request, app_paused: requestAppPaused(keysQuery.data?.keys, request) }}
+          // A fresh value reaches everyone who uses the key: its card names them.
+          request={{
+            ...request,
+            app_paused: requestAppPaused(keysQuery.data?.keys, request),
+            key_sharers: requestKeySharers(keysQuery.data?.keys, request),
+          }}
           lockSet={Boolean(keysQuery.data?.lock?.password_set)}
           names={names}
           onAnswered={() => queryClient.invalidateQueries({ queryKey: KEYS_QUERY })}

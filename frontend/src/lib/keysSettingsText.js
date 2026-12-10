@@ -70,6 +70,8 @@ export function slotShown(request) {
  * name to pasted text, one per field on the card.
  */
 export function approvalBody(request, value) {
+  // A fresh value changes only the value: who may use the key stays as it is.
+  if (request.renew) return { ticket: request.ticket, value }
   const body = { ticket: request.ticket, sites: request.sites || [] }
   if (!request.key_exists) {
     const pasted = newKeyParts(request) ? { parts: value } : { value }
@@ -374,12 +376,33 @@ export function requestAppPaused(keys, request) {
 }
 
 /**
+ * Who else uses the key a request names, besides the app that asked: the
+ * other apps (by id) and whether your agents do. A fresh value reaches them all.
+ */
+export function requestKeySharers(keys, request) {
+  const grants = (keys || []).find(key => key.name === request.key)?.grants || {}
+  return {
+    apps: (grants.apps || []).map(grant => grant.id).filter(id => id !== request.app),
+    agents: Boolean(grants.agents),
+  }
+}
+
+/** "Slack Bot Maker and your agents use it too", or '' when nobody else does. */
+export function sharersLine(sharers, names) {
+  const who = [...(sharers?.apps || []).map(id => appLabel(names, id)), ...(sharers?.agents ? ['your agents'] : [])]
+  if (who.length === 0) return ''
+  const list = who.length === 1 ? who[0] : `${who.slice(0, -1).join(', ')} and ${who.at(-1)}`
+  return `${list.charAt(0).toUpperCase()}${list.slice(1)} ${who.length === 1 && !sharers.agents ? 'uses' : 'use'} it too and get${who.length === 1 && !sharers.agents ? 's' : ''} the new value.`
+}
+
+/**
  * What the request asks for. A key another app saved for itself is not the
  * owner's (``savedBy`` names that app), also when this app already uses it
  * and asks for more sites: allowing sends this app's requests with that
  * app's value, which that app can still change.
  */
 export function requestSubject(request, names) {
+  if (request.renew) return { kind: 'renew' }
   const origin = request.key_exists ? request.key_origin : null
   // An agent is never the app that saved a key, so any origin is another app's.
   const savedBy = origin && (request.requester === 'agent' || origin.app !== request.app)
@@ -411,7 +434,7 @@ export function requestWording(request, names, { lockSet = false } = {}) {
   const hostNames = (request.sites || []).map(site => site.host)
   const hosts = hostList(hostNames)
   const key = request.key
-  const needsValue = !request.key_exists
+  const needsValue = !request.key_exists || Boolean(request.renew)
   // "Let your agent …", but "Your agent says:".
   const asked = subject.kind === 'agent' ? 'your agent' : who
   const on = hosts ? [' on ', strong(hosts)] : []
@@ -431,6 +454,17 @@ export function requestWording(request, names, { lockSet = false } = {}) {
       ? (hosts ? `Paste the parts of your ${hosts} key` : 'Paste the parts of the key')
       : (hosts ? `Paste your ${hosts} key` : 'Paste the key'),
     pasteNote: `Saved as “${key}”. You'll find it in Settings › Keys.`,
+  }
+  if (subject.kind === 'renew') {
+    return {
+      ...base,
+      lead: [strong(who), ' says ', strong(key), ' stopped working. Paste a fresh one?'],
+      note: [`It replaces the value saved as “${key}”. ${who} never sees it.`, sharersLine(request.key_sharers, names)]
+        .filter(Boolean).join(' '),
+      denyNote: `Not now keeps the current value. ${who} can ask again.`,
+      pasteTitle: `Fresh ${key}`,
+      pasteNote: '',
+    }
   }
   const otherApp = subject.savedBy && {
     allowHidden: true,
@@ -501,6 +535,8 @@ export function usageWhat(entry, names) {
   if (outcome === 'used') text = `${who} used it`
   else if (outcome === 'revealed') text = `${who} read it`
   else if (outcome === 'requested') text = `${who} asked to use it`
+  else if (outcome === 'asked for a fresh value') text = `${who} asked for a fresh value`
+  else if (outcome.startsWith('saved a fresh value for app:')) text = `${who} gave ${subjectApp()} a fresh value`
   else if (outcome === 'failed') text = `${who} couldn't reach the website`
   else if (outcome === 'denied' && /paused/.test(entry.reason || '')) text = `${who} was refused (switched off)`
   else if (outcome === 'denied') text = entry.host === '-' ? `${who} tried to read it` : `${who} was refused`
