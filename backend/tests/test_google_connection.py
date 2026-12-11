@@ -328,8 +328,9 @@ def test_a_missing_permission_is_granted_by_the_owner_and_the_call_continues(cli
   thread, results = _in_background(db, GMAIL, "send_message")
   chat_id, card = _card(owner)
   assert chat_id == "chat-1"
-  assert card["header"] == "Gmail needs a permission"
-  assert card["question"].startswith("**Allow “Drafts and sending”?**")
+  assert "header" not in card
+  assert card["question"].startswith("**Allow the “Drafts and sending” permission for Gmail?**\n\n")
+  assert "send_message" not in card["question"]
   assert [o["label"] for o in card["options"]] == ["Allow", "Don't allow"]
 
   # The owner's Allow, from the shell: the card's sign-in, then the answer.
@@ -426,7 +427,7 @@ def test_a_declined_permission_tells_the_agent_and_never_reaches_google(client, 
   _granting(client, auth, google, "gmail.readonly")
   thread, results = _in_background(db, GMAIL, "trash_thread")
   _, card = _card(owner)
-  assert card["question"].startswith("**Allow “Full access”?**")
+  assert card["question"].startswith("**Allow the “Full access” permission for Gmail?**")
   owner.choose("Don't allow")
   thread.join(10)
   result = results[0]["result"]

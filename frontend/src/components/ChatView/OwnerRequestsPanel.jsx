@@ -14,7 +14,7 @@ import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
-  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT,
+  APPROVAL_LABEL, CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT,
   UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, heldAnswerCids, initialOwnerRequestsLocal, isEditable,
   isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles, withLingering,
 } from './ownerRequests.js'
@@ -550,7 +550,7 @@ const foldsAside = entry => isEditable(entry.state) || entry.state === SECRET_OP
 
 function entryHead(entry) {
   // Only an approval is labelled: its choice is an authority, not an answer.
-  const label = entry.request.kind === 'approval' ? 'Approval' : ''
+  const label = entry.request.kind === 'approval' ? APPROVAL_LABEL : ''
   const tag = entry.state === UPDATED || entry.state === CHANGED ? 'Updated' : ''
   if (!label && !tag) return null
   return (

@@ -13,6 +13,7 @@ The request is asked as an ordinary saved question card in the running turn of
 the chat whose agent made the call (``question_bridge.park_question``): the
 card sits in the conversation, stays with its answer, and puts the chat in its
 "waiting for you" state. The card is marked owner-only (``OWNER_ONLY``), so
+the shell draws it as an approval (its label and look are the shell's) and
 the chat route refuses an agent's answer: an agent can never approve its own
 held action or grant itself a permission. An unanswered card is closed as
 expired after a bounded wait, which the service then sees as a cancellation.
@@ -255,6 +256,11 @@ def _quoted(markdown: str) -> str:
   return "\n".join(f"> {line}" if line.strip() else ">" for line in markdown.splitlines())
 
 
+def _card_text(prompt: str, why: str, preview: str = "") -> str:
+  """A card's question: the prompt in bold, a plain line of why, then any preview."""
+  return "\n\n".join(part for part in (f"**{prompt}**", why, preview) if part)
+
+
 def _is_refusal(option: dict) -> bool:
   return option["value"].upper().startswith(("DENY", "REJECT")) or option["label"].lower().startswith(("don", "deny"))
 
@@ -280,11 +286,17 @@ async def ask_owner(
   service, not Möbius, decides what a cancelled action returns.
   """
   options = sorted(request.options, key=_is_refusal)  # refusals last
-  # The service's preview (say a recipient, subject and the email itself) sits
-  # in the chat's quote box, apart from the question it belongs to.
-  body = f"**{request.question}**" + (f"\n\n{_quoted(request.message)}" if request.message else "")
+  # One Markdown text, as the chat's other approvals read: the service's
+  # question in bold, one plain line of why, then its preview (say a
+  # recipient, subject and the email itself) in the chat's quote box. Kept in
+  # the question itself so a shell loaded before an update still shows the
+  # preview the owner is approving.
+  body = _card_text(
+    request.question,
+    f"{service} won’t do this until you OK it. The agent is waiting for your answer.",
+    _quoted(request.message) if request.message else "",
+  )
   label = await _ask_in_chat(chat_id, {
-    "header": f"{service} needs your OK",
     "question": body,
     "options": [{"label": o["label"], "description": _option_note(o, provider)} for o in options],
   })
@@ -317,8 +329,10 @@ async def ask_owner_to_grant(
   label = None
   try:
     label = await _ask_in_chat(chat_id, {
-      "header": f"{service} needs a permission",
-      "question": f"**Allow “{permission}”?**\n\nThe agent wants to use {tool}, which needs this {service} permission.",
+      "question": _card_text(
+        f"Allow the “{permission}” permission for {service}?",
+        f"The agent needs it for what it’s doing now. Your other {service} permissions stay as they are.",
+      ),
       "options": [
         {"label": ALLOW, "description": f"Opens {provider} to confirm it. The agent continues once it’s granted."},
         {"label": DONT_ALLOW, "description": "The agent continues without it."},

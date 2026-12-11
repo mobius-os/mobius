@@ -150,10 +150,12 @@ def test_a_held_send_is_asked_in_the_agents_chat_and_replayed_with_the_owners_al
   assert reply["id"] == 7  # answered under the agent's own request id
   ((chat_id, card),) = owner.asked
   assert chat_id == "chat-123"
-  assert card["header"] == "Gmail needs your OK"
-  # The question, then Google's preview in the chat's quote box.
+  assert "header" not in card  # the shell labels an owner-only card itself
+  # Google's question, a plain line of why, then its preview in the chat's
+  # quote box: one text, so a shell from before an update still shows the preview.
   assert card["question"] == (
     "**Allow Möbius to use send_message?**\n\n"
+    "Gmail won’t do this until you OK it. The agent is waiting for your answer.\n\n"
     "> **To:** friend@example.com  \n> **Subject:** Hello"
   )
   assert [(o["label"], o["description"]) for o in card["options"]] == [
@@ -228,7 +230,7 @@ def test_the_card_is_a_saved_owner_only_question_in_the_running_turn(monkeypatch
   sink = FakeSink()
   monkeypatch.setattr(chat_event_sink, "get_active_sink", lambda chat_id: sink if chat_id == "chat-9" else None)
   monkeypatch.setattr("app.owner_input.publish_owner_input_changed", lambda *a, **k: None)
-  question = {"header": "Gmail needs your OK", "question": "**Send it?**", "options": [{"label": "Allow once"}]}
+  question = {"question": "**Send it?**", "options": [{"label": "Allow once"}]}
 
   async def scenario():
     asking = asyncio.ensure_future(confirmations._ask_in_chat("chat-9", question))
@@ -260,7 +262,7 @@ def test_an_unanswered_card_closes_as_expired(monkeypatch):
     return None
 
   monkeypatch.setattr(chat_writer, "await_ack", no_wait)
-  question = {"header": "Gmail needs your OK", "question": "**Send it?**", "options": [{"label": "Allow once"}]}
+  question = {"question": "**Send it?**", "options": [{"label": "Allow once"}]}
   assert asyncio.run(confirmations._ask_in_chat("chat-10", question)) is None
   (command,) = written
   assert command.answers == {"**Send it?**": confirmations.EXPIRED}
