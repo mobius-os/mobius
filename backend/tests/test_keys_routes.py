@@ -2582,6 +2582,16 @@ class _Account:
       if self.mail_delayed:
         return 202, {"sent": False, "queued": True, "email_hint": hint, "expires_in": 900, "detail": "later"}
       return 200, {"sent": True, "email_hint": hint, "expires_in": 900}
+    if (method, suffix) == ("POST", "/check"):
+      if self.code is None:
+        return 403, {"detail": "That code is wrong or has expired.", "attempts_left": 0}
+      if json["code"] != self.code:
+        self.attempts += 1
+        if self.attempts >= 5:
+          self.code = None
+          return 429, {"detail": "Too many attempts. Ask for a new code."}
+        return 403, {"detail": "That code is wrong or has expired.", "attempts_left": 5 - self.attempts}
+      return 200, {"ok": True, "expires_in": 840}  # still live: the reset redeems it
     if (method, suffix) == ("POST", "/redeem"):
       if self.code is None:
         return 403, {"detail": "That code is wrong or has expired.", "attempts_left": 0}
@@ -3245,3 +3255,64 @@ def test_the_app_waits_out_the_brokers_whole_upstream_wait_on_share_writes():
   broker.__spec__.loader.exec_module(broker)
   # Connect, send and read each wait the broker's timeout.
   assert identity._VAULT_RECOVERY_TIMEOUT > 3 * broker.MANAGED_UPSTREAM_TIMEOUT
+
+
+# -- the code is checked before the new password is asked for --------------------
+
+
+def test_the_emailed_code_is_checked_before_the_new_password(client, auth, db, vault, monkeypatch, account):
+  _recovery_ready(client, auth, db, vault, monkeypatch, account)
+  check = lambda code: client.post("/api/keys/lock/recovery/check", json={"code": code}, headers=auth)
+  assert check("48291307").status_code == 403, "no code was asked for yet"
+  assert client.post("/api/keys/lock/recovery/code", headers=auth).status_code == 200
+  asked = account.calls.count(("POST", "/check"))
+  for typed in ("1234567", "4829 13O7", None):
+    bad = check(typed)
+    assert bad.status_code == 400 and "8-digit" in bad.text
+  assert account.calls.count(("POST", "/check")) == asked, "a malformed code asks the account nothing"
+  wrong = check("13074829")
+  assert wrong.status_code == 403
+  assert wrong.json()["detail"] == {"code": "wrong_code", "message": "That code is wrong or has expired.",
+                                    "attempts_left": 4}
+  right = check("4829-1307")
+  assert right.status_code == 200 and right.json() == {"ok": True, "checked": True, "expires_in": 840}
+  assert "share" not in right.text and account.share not in right.text, "checking releases nothing"
+  # The checked code still resets, and its wrong try counted toward the same 5.
+  assert account.attempts == 1
+  done = client.post("/api/keys/lock/recovery/reset", json={"code": "48291307", "password": RESET_PASSWORD},
+                     headers=auth)
+  assert done.status_code == 200 and done.json()["recovery_enabled"] is True
+  assert client.post("/api/keys/shared/unlock", json={"password": RESET_PASSWORD}, headers=auth).status_code == 200
+
+
+def test_wrong_checks_spend_the_codes_five_tries(client, auth, db, vault, monkeypatch, account):
+  _recovery_ready(client, auth, db, vault, monkeypatch, account)
+  client.post("/api/keys/lock/recovery/code", headers=auth)
+  for left in (4, 3, 2, 1):
+    wrong = client.post("/api/keys/lock/recovery/check", json={"code": "00000000"}, headers=auth)
+    assert wrong.json()["detail"]["attempts_left"] == left
+  burned = client.post("/api/keys/lock/recovery/check", json={"code": "00000000"}, headers=auth)
+  assert burned.status_code == 429 and burned.json()["detail"]["code"] == "too_many_attempts"
+  after = client.post("/api/keys/lock/recovery/check", json={"code": "48291307"}, headers=auth)
+  assert after.status_code == 403, "a burned code never checks again"
+
+
+def test_an_account_that_cant_check_codes_yet_leaves_it_to_the_reset(client, auth, db, vault, monkeypatch, account):
+  _recovery_ready(client, auth, db, vault, monkeypatch, account)
+  client.post("/api/keys/lock/recovery/code", headers=auth)
+  account.fail[("POST", "/check")] = 404
+  older = client.post("/api/keys/lock/recovery/check", json={"code": "13074829"}, headers=auth)
+  assert older.status_code == 200 and older.json() == {"ok": True, "checked": False, "expires_in": None}
+  account.fail[("POST", "/check")] = "down"
+  down = client.post("/api/keys/lock/recovery/check", json={"code": "48291307"}, headers=auth)
+  assert down.status_code == 503
+
+
+def test_only_the_owners_own_session_checks_a_code(client, auth, db, vault, monkeypatch, account):
+  _recovery_ready(client, auth, db, vault, monkeypatch, account)
+  client.post("/api/keys/lock/recovery/code", headers=auth)
+  weather = _app(db, "weather")
+  for headers in (_agent_auth(db), _helper_auth(db), _app_auth(db, weather)):
+    refused = client.post("/api/keys/lock/recovery/check", json={"code": "48291307"}, headers=headers)
+    assert refused.status_code in (401, 403)
+  assert ("POST", "/check") not in account.calls

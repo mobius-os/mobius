@@ -883,8 +883,13 @@ is protected from that too, as long as it is locked.
   password? on the Keys gate asks the account to email an 8-digit code (8
   digits because anything with root on this server holds the account
   credential and could guess codes directly: 5 tries a code and 3 codes an
-  hour face 10^8 codes); the code and the new password (typed twice,
-  checked before the code is spent) make the account hand B back, burning
+  hour face 10^8 codes). The code is checked first, on its own
+  (`/lock/recovery/check`): the account checks it without spending it or
+  releasing anything, a wrong one spending one of the same 5 tries a
+  redeem would, and only then is the new password asked for (an older
+  account service without the check answers 404, and the reset checks the
+  code instead). The code and the new password (typed twice, checked
+  before the code is spent) then make the account hand B back, burning
   the code. A failure before the vault resets costs only that code.
   The vault opens the wrap with A XOR B, wraps the same private halves under
   the new password (same Argon2id parameters, a new salt), makes a fresh

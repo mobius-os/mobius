@@ -50,11 +50,11 @@ test('the Keys gate offers Forgot your password? only while email reset is on', 
   assert.doesNotMatch(gate(null), /Forgot your password|Email reset/, 'nothing flickers while it loads')
 })
 
-test('Forgot your password? first says where the code goes, then asks for it and a new password twice', () => {
+test('Forgot your password? says where the code goes, then asks for the code alone', () => {
   const first = render(ForgotPassword, { recovery: ON, minPassword: 10, onCancel() {}, onDone() {} })
   assert.match(first, /We&#x27;ll email a code to o•••@example\.com/)
   assert.match(first, />Send code</)
-  assert.doesNotMatch(first, /New password/)
+  assert.doesNotMatch(first, /New password|Code from the email/)
   const sent = render(ForgotPassword, {
     recovery: ON, minPassword: 10, onCancel() {}, onDone() {},
     initialSent: { email_hint: 'o•••@example.com', expires_in: 900 },
@@ -62,16 +62,36 @@ test('Forgot your password? first says where the code goes, then asks for it and
   assert.match(sent, /We sent an 8-digit code to o•••@example\.com\. It works for 15 minutes\./)
   assert.match(sent, /Code from the email/)
   assert.match(sent, /autoComplete="one-time-code"|autocomplete="one-time-code"/)
-  assert.match(sent, /aria-label="New password"/)
-  assert.match(sent, /aria-label="New password again"/)
-  assert.match(sent, /At least 10 characters/)
-  assert.match(sent, />Reset password</)
+  assert.match(sent, />Continue</)
   assert.match(sent, /Send a new code/)
+  assert.doesNotMatch(sent, /New password|Reset password/, 'the password waits until the code is accepted')
   const done = render(ForgotPassword, {
     recovery: ON, minPassword: 10, onCancel() {}, onDone() {}, initialDone: { ok: true, recovery_enabled: false },
   })
   assert.match(done, /Your vault password is reset/)
   assert.match(done, /Email reset is off for now/)
+})
+
+test('once the code is accepted, the new password is asked for twice, and the code field goes', () => {
+  const accepted = render(ForgotPassword, {
+    recovery: ON, minPassword: 10, onCancel() {}, onDone() {},
+    initialSent: { email_hint: 'o•••@example.com', expires_in: 900 },
+    initialChecked: { ok: true, checked: true, expires_in: 840 },
+  })
+  assert.match(accepted, /Code accepted\. Choose a new vault password/)
+  assert.match(accepted, /aria-label="New password"/)
+  assert.match(accepted, /aria-label="New password again"/)
+  assert.match(accepted, /At least 10 characters/)
+  assert.match(accepted, />Reset password</)
+  assert.doesNotMatch(accepted, /Code from the email|Send a new code|>Continue</)
+  // An account that can't check codes yet: the reset checks it, so say nothing was accepted.
+  const unchecked = render(ForgotPassword, {
+    recovery: ON, minPassword: 10, onCancel() {}, onDone() {},
+    initialSent: { email_hint: 'o•••@example.com', expires_in: 900 },
+    initialChecked: { ok: true, checked: false, expires_in: null },
+  })
+  assert.match(unchecked, /Now choose a new vault password/)
+  assert.doesNotMatch(unchecked, /Code accepted/)
 })
 
 test('the Keys page shows the Email reset row with Turn on or Turn off', () => {
