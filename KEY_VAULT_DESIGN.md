@@ -182,13 +182,13 @@ Status: draft for review.
    the platform's fixed list.
 4. **Give up.** An app that no longer needs a key it may use (the account the
    key belongs to was deleted, say) sends `POST /api/keys/<key>/give-up` with
-   its app token. Its grant goes, in one locked step (`Vault.give_up`), and
-   the key is deleted when nobody else may use it: no other app, not the
-   owner's agents and no site the owner allowed it on. A key the app saved
-   for itself is released as its own (deleted unless the owner shared it with
-   other apps, whatever the agents switch says, since such keys start shared
-   with the agents). Otherwise the key stays, with the owner's settings, for
-   those who still use it. Only giving up is possible: an app still cannot
+   its app token. Its grant goes, in one locked step (`Vault.give_up`). A key
+   the app saved for itself is released as its own (deleted unless the owner
+   shared it with other apps, whatever the agents switch says, since such
+   keys start shared with the agents). A key the owner saved is only lent:
+   it keeps its value and the owner's settings even when nothing uses it any
+   more, and only the owner deletes it, in Settings › Keys. Lending a key
+   never gives an app the power to delete it. Only giving up is possible: an app still cannot
    change or delete a key anyone else uses, and nothing notifies the owner,
    since giving up only narrows. The answer is `{name, deleted}`; an app
    without a grant on the key, in its own installation, gets 404.

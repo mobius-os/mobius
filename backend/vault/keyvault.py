@@ -2573,11 +2573,12 @@ class Vault:
     because the account the key belongs to is gone.
 
     A key the app created for itself is released as ``release_owned`` does:
-    deleted unless the owner shared it with other apps. Any other key loses
-    this app's grant and is deleted only when nobody else may use it: no
-    other app, not the owner's agents and no site the owner allowed it on.
-    Otherwise it stays, with the owner's settings, for those. Answers
-    ``{name, deleted}``; 404 when the app holds no grant on the key.
+    deleted unless the owner shared it with other apps. Any other key is the
+    owner's, lent to the app: it only loses this app's grant and stays, with
+    its value and the owner's settings, even when nothing else uses it any
+    more. Lending a key never lets the app delete it; the owner deletes it in
+    Settings › Keys. Answers ``{name, deleted}``; 404 when the app holds no
+    grant on the key.
     """
     validate_name(name)
     caller = f"app:{app_id}:{install}"
@@ -2589,16 +2590,10 @@ class Vault:
       if origin.get("app") == app_id and origin.get("install") == install:
         deleted = self._release_locked(name, app_id)
       else:
-        others = without_app(record["grants"], app_id)
-        deleted = not others and not record["grants"].get("agents") and not record["grants"].get("sites")
-        if deleted:
-          del self._records[name]
-          self._stats.pop(name, None)
-          self._unlocked.pop(name, None)
-        else:
-          record["grants"]["apps"] = others
-          self._drop_orphaned_origin(record)
-          self._touch(record)
+        deleted = False
+        record["grants"]["apps"] = without_app(record["grants"], app_id)
+        self._drop_orphaned_origin(record)
+        self._touch(record)
       self._audit_change(name, caller, "revoked" if deleted else "released")
     return {"name": name, "deleted": deleted}
 

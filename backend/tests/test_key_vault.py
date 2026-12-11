@@ -901,12 +901,20 @@ def test_releasing_an_unshared_owned_key_deletes_it_and_never_touches_borrowed_k
   assert "echo" in {k["name"] for k in vault.list_keys()}
 
 
-def test_an_app_gives_up_a_key_and_it_is_deleted_only_when_nobody_else_may_use_it(vault):
-  # Only WEATHER may use "token": no other app, not the agents, no site of the owner's.
+def test_an_app_gives_up_a_key_the_owner_saved_and_only_its_grant_goes(vault):
+  # Only WEATHER may use "token" (no other app, not the agents, no site of
+  # the owner's), yet it is the owner's: it stays, unused, for them to delete.
   vault.put_key("token", {"value": DUMMY, "inject": HEADER_SLOT,
                           "grants": {"apps": _apps(WEATHER), "agents": False, "sites": []}})
-  assert vault.give_up("token", WEATHER, install(WEATHER)) == {"name": "token", "deleted": True}
-  assert "token" not in {k["name"] for k in vault.list_keys()}
+  assert vault.give_up("token", WEATHER, install(WEATHER)) == {"name": "token", "deleted": False}
+  [token] = [k for k in vault.list_keys() if k["name"] == "token"]
+  assert token["grants"] == {"apps": [], "agents": False, "sites": []}
+  assert vault.reveal("token", ("owner", "")) == DUMMY
+  # A paused grant is given up the same way: the key stays.
+  vault.put_key("paused", {"value": DUMMY, "inject": HEADER_SLOT,
+                           "grants": {"apps": [{**_apps(WEATHER)[0], "paused": True}], "agents": False, "sites": []}})
+  assert vault.give_up("paused", WEATHER, install(WEATHER))["deleted"] is False
+  assert "paused" in {k["name"] for k in vault.list_keys()}
 
   # "echo" is also the agents' and on the owner's own site: only WEATHER's grant goes.
   assert vault.give_up("echo", WEATHER, install(WEATHER)) == {"name": "echo", "deleted": False}

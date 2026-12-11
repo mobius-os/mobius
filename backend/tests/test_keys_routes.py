@@ -361,7 +361,7 @@ def test_an_app_cannot_borrow_another_apps_grant(client, auth, db, vault):
   assert client.get(path, headers=_app_auth(db, weather)).status_code == 200
 
 
-def test_an_app_gives_up_a_key_only_it_uses_and_the_key_is_deleted(client, auth, db, vault, pushes):
+def test_an_app_gives_up_a_key_only_it_uses_and_the_owners_key_stays(client, auth, db, vault, pushes):
   weather = _app(db, "weather")
   app_auth = _app_auth(db, weather)
   client.post("/api/keys/requests", headers=app_auth, json=ASK)
@@ -376,8 +376,11 @@ def test_an_app_gives_up_a_key_only_it_uses_and_the_key_is_deleted(client, auth,
   assert client.post("/api/keys/weather_api/give-up", headers=other).status_code == 404
 
   answer = client.post("/api/keys/weather_api/give-up", headers=app_auth)
-  assert answer.status_code == 200 and answer.json() == {"name": "weather_api", "deleted": True}
-  assert "weather_api" not in {k["name"] for k in client.get("/api/keys", headers=auth).json()["keys"]}
+  # The key was pasted by the owner on the app's card: it is theirs, so it stays, used by nobody.
+  assert answer.status_code == 200 and answer.json() == {"name": "weather_api", "deleted": False}
+  [kept] = [k for k in client.get("/api/keys", headers=auth).json()["keys"] if k["name"] == "weather_api"]
+  assert kept["grants"]["apps"] == []
+  assert vault.reveal("weather_api", ("owner", "")) == DUMMY
   assert client.post("/api/keys/weather_api/give-up", headers=app_auth).status_code == 404
   assert pushes == []
 

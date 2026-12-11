@@ -431,10 +431,9 @@ async def give_up_key(
   name: str, principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
 ) -> dict:
   """An app stops using a key, for instance because the account it belongs
-  to was deleted. Its grant goes; the key goes too when nobody else may use
-  it (no other app, not your agents, no site of yours), or, for a key the
-  app saved for itself, unless another app shares it. Answers
-  ``{name, deleted}``."""
+  to was deleted. Its grant goes. A key the app saved for itself goes too,
+  unless another app shares it; a key you saved stays yours, in Settings ›
+  Keys, even when nothing uses it any more. Answers ``{name, deleted}``."""
   if principal.browser is not None:
     raise HTTPException(403, _SHARED_BROWSER_REFUSAL)
   refuse_app_agent(principal, "give up keys; its app does")
