@@ -70,6 +70,10 @@ export function slotShown(request) {
  * name to pasted text, one per field on the card.
  */
 export function approvalBody(request, value) {
+  // A fresh value changes only the value: who may use the key stays as it is.
+  // ``access`` names the users and sites the card showed (``key_grants``), so
+  // the vault refuses the value once they changed.
+  if (request.renew) return { ticket: request.ticket, value, access: request.key_access }
   const body = { ticket: request.ticket, sites: request.sites || [] }
   if (!request.key_exists) {
     const pasted = newKeyParts(request) ? { parts: value } : { value }
@@ -343,8 +347,12 @@ export function newKeyName(typed, value, existingNames) {
  * Each pending request gets its own form, and so its own typed value. A request
  * replacing another (an app that reused a removed app's id) keeps the id, the
  * app and key, but not the ticket, so nothing typed for the old one is sent.
+ * An ask for a fresh value is also a new form once who uses the key, or where
+ * it is sent, changed (``key_access``): the card the owner then sees starts
+ * asleep, so a press begun on the old list never saves for the new one.
  */
 export function requestFormKey(request) {
+  if (request.renew) return `${request.id}:${request.ticket}:${request.key_access ?? ''}`
   return `${request.id}:${request.ticket}`
 }
 
@@ -353,6 +361,87 @@ export const REQUESTS_SHOWN = 3
 
 export function shownRequests(pending, showAll) {
   return showAll ? pending : pending.slice(0, REQUESTS_SHOWN)
+}
+
+/** Why a self-hosted Möbius has no email reset, for now. */
+export const MANAGED_ONLY = 'Email reset is available on Möbius deployments managed by mobius.you.'
+
+/**
+ * Why the vault password can't be reset by email here, in a short line; ''
+ * when it can (or while the answer loads, so nothing flickers). On a managed
+ * Möbius it is turned on with the vault password.
+ */
+export function recoveryHint(recovery) {
+  if (!recovery || recovery.enabled) return ''
+  if (recovery.available) {
+    return recovery.configured
+      ? 'Email reset isn’t confirmed, so a forgotten password can’t be reset by email yet. Turn it on again from the Keys page.'
+      : 'Email reset is off, so a forgotten password can’t be reset. Turn it on from the Keys page.'
+  }
+  if (recovery.reason === 'managed_only') return MANAGED_ONLY
+  return recovery.configured
+    ? 'Email reset is set up, but your Möbius account can’t be reached to check it right now.'
+    : 'Email reset can’t be reached right now.'
+}
+
+/**
+ * What the Email reset row offers: 'on' while the account can take a share
+ * and email reset isn't on, 'off' while the vault keeps its half (even with
+ * the account out of reach: turning off starts in the vault). A setup the
+ * account hasn't confirmed offers both: finish it, or revoke it here.
+ */
+export function recoveryActions(recovery) {
+  if (!recovery) return []
+  const actions = []
+  if (recovery.available && !recovery.enabled) actions.push('on')
+  if (recovery.enabled || recovery.configured) actions.push('off')
+  return actions
+}
+
+/** The Keys page's Email reset row: its title and one quiet line. */
+export function recoveryRow(recovery) {
+  if (!recovery) return { title: 'Email reset', sub: 'Checking…' }
+  if (recovery.enabled) {
+    return {
+      title: 'Email reset is on',
+      sub: `Forgot the password? A code sent to ${recovery.email_hint || 'your account’s email'} sets a new one. Locked keys stay locked.`,
+    }
+  }
+  if (recovery.account_cleanup_pending) {
+    return {
+      title: 'Email reset is off',
+      sub: 'Your Möbius account couldn’t be reached, so it still keeps its old half, which opens nothing now. Möbius removes it once the account answers.',
+    }
+  }
+  if (recovery.available) {
+    return recovery.configured
+      ? {
+        title: 'Email reset isn’t confirmed',
+        sub: 'It’s set up here, but your Möbius account hasn’t confirmed it holds the matching half. Turn it on again to finish, or turn it off.',
+      }
+      : { title: 'Email reset is off', sub: 'Turn it on so a code emailed to you can reset a forgotten password.' }
+  }
+  if (recovery.configured) {
+    return { title: 'Email reset is set up here', sub: `${recoveryHint(recovery)} Turning it off works here regardless.` }
+  }
+  return { title: 'Email reset', sub: recoveryHint(recovery) }
+}
+
+/** What a refused reset code says: attempts left, or ask for a new code. */
+export function resetCodeError(error) {
+  const detail = error?.detail
+  if (error?.code === 'wrong_code' && typeof detail?.attempts_left === 'number') {
+    const left = detail.attempts_left
+    return left > 0
+      ? `That code is wrong or has expired. ${left} ${left === 1 ? 'try' : 'tries'} left.`
+      : 'That code is wrong or has expired. Ask for a new code.'
+  }
+  return error?.message || 'The password couldn’t be reset.'
+}
+
+/** A typed reset code as the eight digits it holds (spaces and dashes ignored). */
+export function resetCodeDigits(text) {
+  return String(text || '').replace(/[\s-]/g, '')
 }
 
 /** What every place a key request shows says while the vault is down. */
@@ -374,12 +463,78 @@ export function requestAppPaused(keys, request) {
 }
 
 /**
+ * Who else uses the key an ask for a fresh value names, besides the app that
+ * asked: the other apps (by id) and whether your agents do. A fresh value
+ * reaches them all. Read from the vault's copy of the key's grants that came
+ * with the request (``key_grants``), the one its answer is checked against.
+ */
+export function requestKeySharers(request) {
+  const grants = request.key_grants || {}
+  return {
+    apps: (grants.apps || []).map(grant => grant.id).filter(id => id !== request.app),
+    agents: Boolean(grants.agents),
+  }
+}
+
+/** Where the key of an ask for a fresh value is sent now, from the same copy (``key_grants``), or ''. */
+function renewHosts(request) {
+  return hostList(keyHosts({ grants: request.key_grants }))
+}
+
+/**
+ * Every site the key of an ask for a fresh value is sent to now, from the
+ * same copy (``key_grants``): the owner's and agents' sites and each app's
+ * own unless that app is switched off, each once. The card's Details lists
+ * them all, however many its short line names.
+ */
+export function renewSites(request) {
+  const grants = request.key_grants || {}
+  const sites = [
+    ...(grants.sites || []),
+    ...(grants.apps || []).filter(grant => !grant.paused).flatMap(grant => grant.sites || []),
+  ]
+  const seen = new Set()
+  return sites.filter(site => {
+    const id = JSON.stringify([site.host, site.methods, site.paths])
+    return !seen.has(id) && seen.add(id)
+  })
+}
+
+/**
+ * The "You said no" group in Settings › Keys: what a refusal means depends
+ * on what was refused. Refused access stands until you let the asker ask
+ * again; a refused fresh value answers that one ask, and the app may ask anew.
+ */
+export function deniedGroupNote(denied) {
+  const renewals = denied.filter(request => request.renew).length
+  if (renewals === 0) return "These can't ask for the key again until you let them."
+  if (renewals === denied.length) return 'You kept the current value. Each app can ask again when it needs a fresh one.'
+  return "Refused access stands until you let the app ask again. An app whose fresh value you refused can ask again on its own."
+}
+
+/** One refusal's row: what was asked, and the action that fits it. */
+export function deniedRow(request) {
+  return request.renew
+    ? { line: `Asked for a fresh ${request.key} · can ask again`, action: 'Remove' }
+    : { line: `Asked to use ${request.key}`, action: 'Let it ask again' }
+}
+
+/** "Team Bot and your agents use it too", or '' when nobody else does. */
+export function sharersLine(sharers, names) {
+  const who = [...(sharers?.apps || []).map(id => appLabel(names, id)), ...(sharers?.agents ? ['your agents'] : [])]
+  if (who.length === 0) return ''
+  const list = who.length === 1 ? who[0] : `${who.slice(0, -1).join(', ')} and ${who.at(-1)}`
+  return `${list.charAt(0).toUpperCase()}${list.slice(1)} ${who.length === 1 && !sharers.agents ? 'uses' : 'use'} it too and get${who.length === 1 && !sharers.agents ? 's' : ''} the new value.`
+}
+
+/**
  * What the request asks for. A key another app saved for itself is not the
  * owner's (``savedBy`` names that app), also when this app already uses it
  * and asks for more sites: allowing sends this app's requests with that
  * app's value, which that app can still change.
  */
 export function requestSubject(request, names) {
+  if (request.renew) return { kind: 'renew' }
   const origin = request.key_exists ? request.key_origin : null
   // An agent is never the app that saved a key, so any origin is another app's.
   const savedBy = origin && (request.requester === 'agent' || origin.app !== request.app)
@@ -411,7 +566,7 @@ export function requestWording(request, names, { lockSet = false } = {}) {
   const hostNames = (request.sites || []).map(site => site.host)
   const hosts = hostList(hostNames)
   const key = request.key
-  const needsValue = !request.key_exists
+  const needsValue = !request.key_exists || Boolean(request.renew)
   // "Let your agent …", but "Your agent says:".
   const asked = subject.kind === 'agent' ? 'your agent' : who
   const on = hosts ? [' on ', strong(hosts)] : []
@@ -431,6 +586,20 @@ export function requestWording(request, names, { lockSet = false } = {}) {
       ? (hosts ? `Paste the parts of your ${hosts} key` : 'Paste the parts of the key')
       : (hosts ? `Paste your ${hosts} key` : 'Paste the key'),
     pasteNote: `Saved as “${key}”. You'll find it in Settings › Keys.`,
+  }
+  if (subject.kind === 'renew') {
+    return {
+      ...base,
+      lead: [strong(who), ' says ', strong(key), ' stopped working. Paste a fresh one?'],
+      note: [
+        `It replaces the value saved as “${key}”. ${who} never sees it.`,
+        sharersLine(requestKeySharers(request), names),
+        renewHosts(request) && `It's sent only to ${renewHosts(request)}.`,
+      ].filter(Boolean).join(' '),
+      denyNote: `Not now keeps the current value. ${who} can ask again.`,
+      pasteTitle: `Fresh ${key}`,
+      pasteNote: '',
+    }
   }
   const otherApp = subject.savedBy && {
     allowHidden: true,
@@ -501,6 +670,8 @@ export function usageWhat(entry, names) {
   if (outcome === 'used') text = `${who} used it`
   else if (outcome === 'revealed') text = `${who} read it`
   else if (outcome === 'requested') text = `${who} asked to use it`
+  else if (outcome === 'asked for a fresh value') text = `${who} asked for a fresh value`
+  else if (outcome.startsWith('saved a fresh value for app:')) text = `${who} gave ${subjectApp()} a fresh value`
   else if (outcome === 'failed') text = `${who} couldn't reach the website`
   else if (outcome === 'denied' && /paused/.test(entry.reason || '')) text = `${who} was refused (switched off)`
   else if (outcome === 'denied') text = entry.host === '-' ? `${who} tried to read it` : `${who} was refused`

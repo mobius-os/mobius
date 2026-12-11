@@ -151,6 +151,7 @@ class RuntimeSupervisors:
       "stall-recorder",
       stall_recorder.run(Path(self.settings.data_dir) / "logs"),
     )
+    await self._release_redundant_frontend_dependencies()
     await self._start_frontend_watcher()
     from app.connect_outbound import supervise_outbound_connects
     self._spawn("connect-outbound", supervise_outbound_connects())
@@ -295,6 +296,41 @@ class RuntimeSupervisors:
     if stopped:
       return False, "runtime_supervisor_stopped"
     return True, ""
+
+  async def _release_redundant_frontend_dependencies(self) -> None:
+    """Give back the disk a detached, now-redundant node_modules copy holds.
+
+    Runs before the watcher starts and before the first request is served, so
+    no build or update can overlap the swap; the build lease also guards a
+    stray external build. Deleting the moved-aside copy takes seconds, so it
+    continues in the background.
+    """
+    if os.environ.get("MOBIUS_TEST_RUNTIME") == "1":
+      return  # Tests must never rearrange a checkout's installed packages.
+    from app import frontend_dependencies
+    from app.build_admission import BuildLeaseUnavailable, build_lease
+    from app.frontend_watcher import _FRONTEND_DIR
+    from app.platform_update import BAKED_FRONTEND_NODE_MODULES
+
+    try:
+      with build_lease(blocking=False):
+        moved = frontend_dependencies.reattach_baked_node_modules(
+          _FRONTEND_DIR, BAKED_FRONTEND_NODE_MODULES.parent,
+        )
+    except BuildLeaseUnavailable:
+      return  # A build is running; the next boot checks again.
+    except Exception:
+      self.log.warning("frontend node_modules relink failed", exc_info=True)
+      return
+    if moved is not None:
+      self.log.info("frontend node_modules relinked to the image's copy")
+    if moved is not None or frontend_dependencies.retired_node_modules(_FRONTEND_DIR):
+      self._spawn(
+        "frontend-dependencies-cleanup",
+        asyncio.to_thread(
+          frontend_dependencies.delete_retired_node_modules, _FRONTEND_DIR,
+        ),
+      )
 
   async def _start_frontend_watcher(self) -> None:
     try:

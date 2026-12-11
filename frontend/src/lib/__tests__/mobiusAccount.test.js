@@ -3,9 +3,13 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   ACCOUNT_CONFIRM_CODE,
+  HANDLE_PATTERN,
+  NEW_HANDLE_PATTERN,
   MobiusAccessError,
   accountState,
+  cleanHandleInput,
   dashboardUrl,
+  inviteHandle,
   deploymentCanOpen,
   deploymentCanRecover,
   deploymentIsBuilding,
@@ -49,6 +53,38 @@ test('a linked outage never shows stale profile data, and provider names are dro
   assert.equal('display_name' in parsed.profile, false)
   assert.throws(() => parseIdentity({ ...linked, account_unavailable: true }), /linked-account/)
   assert.equal(accountState(parseIdentity({ ...linked, account_unavailable: true, profile: null })), 'unavailable')
+})
+
+test('a hyphenated or older underscore handle is still the account\'s handle', () => {
+  const linked = { account_mode: 'linked', account_unavailable: false, instance_id: null, profile, deployments: [here], member_since: null }
+  assert.equal(parseIdentity({ ...linked, profile: { ...profile, handle: 'ada-lovelace' } }).profile.handle, 'ada-lovelace')
+  assert.equal(parseIdentity({ ...linked, profile: { ...profile, handle: 'ada_l' } }).profile.handle, 'ada_l')
+  assert.ok(HANDLE_PATTERN.test('old_name') && HANDLE_PATTERN.test('co-worker'))
+})
+
+test('an existing handle follows one rule mobius.you issued, never a mix of the two', () => {
+  for (const ok of ['old_name', '_ab', 'ab_', 'co-worker', 'ada', 'a'.repeat(30)]) assert.ok(HANDLE_PATTERN.test(ok), ok)
+  for (const bad of ['-abc', 'abc-', '-_-', 'a_b-c', 'ab', 'a'.repeat(31)]) assert.ok(!HANDLE_PATTERN.test(bad), bad)
+})
+
+test('a malformed invite handle is refused before a project is created for it', () => {
+  // ProjectCreateMenu creates nothing unless this returns a handle.
+  for (const bad of ['-abc', 'abc-', '-_-']) {
+    const checked = inviteHandle(`@${bad}`, 'ada')
+    assert.equal(checked.handle, undefined, bad)
+    assert.match(checked.error, /isn't a Möbius @handle/, bad)
+  }
+  for (const [typed, handle] of [['@_ab', '_ab'], ['ab_', 'ab_'], ['old_name', 'old_name'], [' @Co-Worker ', 'co-worker']]) {
+    assert.deepEqual(inviteHandle(typed, 'ada'), { handle }, typed)
+  }
+  assert.deepEqual(inviteHandle('@Ada', 'ada'), { error: 'That’s your own @handle.' })
+  assert.deepEqual(inviteHandle('  '), {})
+})
+
+test('a new handle follows mobius.you: letters or numbers, hyphens only between them', () => {
+  for (const ok of ['ada', 'ada-lovelace', 'a1-b2-c3']) assert.ok(NEW_HANDLE_PATTERN.test(ok), ok)
+  for (const bad of ['ab', 'ada_l', '-ada', 'ada-', 'a'.repeat(31)]) assert.ok(!NEW_HANDLE_PATTERN.test(bad), bad)
+  assert.equal(cleanHandleInput('Ada_Love-Lace!'), 'adalove-lace')
 })
 
 test('a managed outage keeps only the locally bound user and email', () => {

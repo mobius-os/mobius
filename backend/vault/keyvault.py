@@ -202,14 +202,16 @@ MAX_REDIRECT_URI = 2048
 # What a sign-in's answer may relay from the provider: a standard OAuth error
 # code (RFC 6749 5.2, RFC 7009 and the common ones; any other is left out, so
 # a provider can't pass text through it), the scope it granted
-# (space-separated scope names or URLs) and the email of the account (from its
-# id_token), each only in a strict, bounded form.
+# (space-separated scope names or URLs), the email of the account (from its
+# id_token) and the provider's id for that account (``signed_in_account``),
+# each only in a strict, bounded form.
 OAUTH_ERRORS = frozenset({
   "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
   "invalid_scope", "access_denied", "unsupported_token_type", "server_error", "temporarily_unavailable",
 })
 OAUTH_SCOPE_RE = re.compile(r"[A-Za-z0-9._:/~+=-]{1,256}(?: [A-Za-z0-9._:/~+=-]{1,256}){0,31}")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}")
+ACCOUNT_RE = re.compile(r"[A-Za-z0-9._:@|-]{1,255}")
 PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 # A token endpoint that refuses in a 2xx answer (``{"ok": false, "error":
 # "invalid_code"}``, Slack's way) names a code of this shape; these ones
@@ -236,6 +238,9 @@ MAX_REQUESTS = 200
 # One app may not crowd out the others' requests or flood the owner with asks;
 # the owner's agents together are held to the same number.
 MAX_REQUESTS_PER_APP = 10
+# An app's ask for a fresh value of a key it already uses is its own request,
+# beside any ask for sites: ``<app>-<key>:renew`` (a key name never holds a colon).
+RENEW_SUFFIX = ":renew"
 # Where an agent refused a key, or a site for it, asks the owner instead.
 AGENT_ASK = "the request_key tool"
 # What a locked key tells an agent. The owner types the vault password only
@@ -252,6 +257,18 @@ LOCK_KDF = {"name": "argon2id", "iterations": 8, "lanes": 4, "memory_kib": 128 *
 LOCK_INFO = b"mobius-vault-lock-v1"
 # Seals that need both halves of the hybrid lock (X25519 and ML-KEM-768).
 LOCK_HYBRID_INFO = b"mobius-vault-lock-v2-x25519-mlkem768"
+# Email reset: a second wrap of the lock's private halves under a key derived
+# from a random recovery key R = A XOR B. The lock keeps A, the owner's
+# mobius.you account keeps B, and R is never stored.
+LOCK_RECOVERY_INFO = b"mobius-vault-lock-recovery-v1"
+RECOVERY_SHARE_BYTES = 32
+# The account's revision of its share: opaque text, as long as this at most
+# (a split's generation is one).
+MAX_RECOVERY_REVISION = 64
+# Splits one lock keeps at most: the confirmed one and a few whose upload
+# outcome is unknown (each a wrap of a few KB); and as many generations of
+# dropped splits, whose share the account may still hold.
+MAX_RECOVERY_SPLITS = 8
 MAX_REASON = 300
 # The sites one ask may list, as stored: ten asks from one app stay small.
 MAX_ASK_SITES_BYTES = 8 * 1024
@@ -1556,6 +1573,19 @@ def _b64url(data: bytes) -> str:
   return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+def _recovery_share(text) -> bytes:
+  """An email reset share as given: base64url without padding, 32 bytes."""
+  if not isinstance(text, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", text):
+    raise VaultError(400, "Give the reset share.")
+  try:
+    share = base64.urlsafe_b64decode(text + "=")
+  except (binascii.Error, ValueError):
+    raise VaultError(400, "Give the reset share.")
+  if len(share) != RECOVERY_SHARE_BYTES or _b64url(share) != text:
+    raise VaultError(400, "Give the reset share.")
+  return share
+
+
 def jwt_signing_key(text: str):
   """The private key in a PEM part, or in a service-account JSON file pasted
   whole, and the file's ``client_email`` (None for a PEM)."""
@@ -1782,6 +1812,15 @@ class LockKeys:
     return cls(X25519PrivateKey.from_private_bytes(raw[:32]), MLKEM768PrivateKey.from_seed_bytes(raw[32:]))
 
 
+def _recovery_revision(value, *, optional: bool = False) -> str | None:
+  """The account's revision of its share, as given (None only if ``optional``)."""
+  if value is None and optional:
+    return None
+  if not isinstance(value, str) or not 0 < len(value) <= MAX_RECOVERY_REVISION:
+    raise VaultError(400, "Give the reset share's revision.")
+  return value
+
+
 class KeyLock:
   """The owner's vault password, and the lock it opens.
 
@@ -1802,6 +1841,33 @@ class KeyLock:
 
   Changing the password rewraps the same private halves, so no locked key is
   resealed. ``lock.json`` is absent until the owner sets a password.
+
+  Email reset (optional, ``recovery`` in ``lock.json``): the same private
+  halves wrapped again, under a key derived from a random recovery key R
+  split as R = A XOR B. The lock keeps A and the wrap; B leaves the vault
+  once, for the owner's mobius.you account, which hands it back only for a
+  code it emailed. Resetting with B rewraps the private halves under a new
+  password and makes a fresh split. A lock without ``recovery`` (any lock
+  made before it) works as before.
+
+  Each such split has a random ``generation``, which the account stores as
+  its share's revision. The account keeps one share per Möbius, and every
+  write to it is conditional on the revision it replaces, so a write that
+  arrives late, after a newer one, changes nothing; a revision never comes
+  back once replaced or deleted. Each split records the revision its upload
+  replaces (``replaces``). Whenever the server learns which revision the
+  account holds (``account_holds``: its answer to an upload, a read, or a
+  code redeemed), that split is confirmed: email reset is on while the
+  account holds the confirmed split's B. Every other split goes then, but
+  for one whose upload replaces that very revision and may still land.
+  So the lock keeps (``recovery``, a list, oldest first) the confirmed split
+  until a newer one is confirmed, a used one until its successor is (a reset
+  whose answer was lost is made again with the same B), and one whose upload
+  outcome is unknown until the account's revision shows it can no longer
+  land. Turning email reset off, or a new lock, drops them all and remembers
+  their generations (``recovery_dropped``), so a share of one of them that
+  the account still holds, or that lands there late, is removed by exactly
+  that revision, and nothing newer ever is.
   """
 
   def __init__(self, path: Path) -> None:
@@ -1818,6 +1884,33 @@ class KeyLock:
   @property
   def is_hybrid(self) -> bool:
     return self._stored is not None and "mlkem_public" in self._stored
+
+  @property
+  def _splits(self) -> list[dict]:
+    """The email reset splits kept, oldest first."""
+    recovery = (self._stored or {}).get("recovery")
+    return list(recovery) if isinstance(recovery, list) else []
+
+  @property
+  def has_recovery(self) -> bool:
+    return bool(self._splits)
+
+  @property
+  def recovery_handed_over(self) -> bool:
+    """Whether the account confirmed it took the B of a split kept here."""
+    return self.recovery_generation is not None
+
+  @property
+  def recovery_generation(self) -> str | None:
+    """The confirmed split's generation: the revision the account holds
+    while email reset is on."""
+    return next((split.get("generation") for split in self._splits if split.get("handed_over") is True), None)
+
+  @property
+  def _dropped(self) -> list[str]:
+    """Generations of splits dropped here whose B the account may hold."""
+    dropped = (self._stored or {}).get("recovery_dropped")
+    return [item for item in dropped if isinstance(item, str)] if isinstance(dropped, list) else []
 
   def seal(self, value: bytes, bound_to: bytes) -> dict:
     """``value`` sealed so only the password opens it."""
@@ -1896,31 +1989,201 @@ class KeyLock:
         return LockKeys.from_raw(raw)
       keys = LockKeys(X25519PrivateKey.from_private_bytes(raw), MLKEM768PrivateKey.generate())
       # Same password, so the same derived key wraps both halves; a fresh nonce.
-      self._save(kek, stored["kdf"], keys)
+      # Email reset needs the hybrid lock, so an X25519-only one has none.
+      self._save(kek, stored["kdf"], keys, recovery=None, dropped=self._dropped)
       return keys
 
-  def set_password(self, password, private: LockKeys | None) -> None:
-    """Wrap ``private`` (a new lock when None) under ``password`` and save it."""
+  @staticmethod
+  def check_new_password(password) -> None:
     if not isinstance(password, str) or len(password) < MIN_LOCK_PASSWORD:
       raise VaultError(400, f"Use a vault password of at least {MIN_LOCK_PASSWORD} characters.")
     if len(password) > MAX_LOCK_PASSWORD:
       raise VaultError(400, f"Use a vault password of at most {MAX_LOCK_PASSWORD} characters.")
-    private = private or LockKeys.generate()
+
+  def set_password(self, password, private: LockKeys | None) -> None:
+    """Wrap ``private`` (a new lock when None) under ``password`` and save it.
+    The same lock keeps its email reset; a new lock has none."""
+    self.check_new_password(password)
     kdf = {**LOCK_KDF, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
     with self._deriving:
-      self._save(self._kek(password, kdf), kdf, private)
+      if private is not None and self._stored is not None and self._same_lock(private):
+        recovery, dropped = self._splits, self._dropped
+      else:
+        recovery, dropped = None, self._dropping(self._splits)
+      self._save(self._kek(password, kdf), kdf, private or LockKeys.generate(), recovery=recovery,
+                 dropped=dropped)
 
-  def _save(self, kek: AESGCM, kdf: dict, private: LockKeys) -> None:
+  def _same_lock(self, private: LockKeys) -> bool:
+    """Whether ``private`` is this lock's (a change can race a replacement)."""
+    public = base64.b64encode(private.x25519.public_key().public_bytes_raw()).decode()
+    return self._stored is not None and hmac.compare_digest(self._stored["public"], public)
+
+  def _save(self, kek: AESGCM, kdf: dict, private: LockKeys, *, recovery: list | None,
+            dropped: list[str]) -> None:
     """Write the lock: its public halves plainly, its private halves wrapped
-    under ``kek`` (with ``_deriving`` held)."""
+    under ``kek``, and the email reset splits of the same halves when given
+    (with ``_deriving`` held)."""
     nonce = secrets.token_bytes(12)
     stored = {"version": 2, "kdf": kdf,
               "public": base64.b64encode(private.x25519.public_key().public_bytes_raw()).decode(),
               "mlkem_public": base64.b64encode(private.mlkem.public_key().public_bytes_raw()).decode(),
               "nonce": base64.b64encode(nonce).decode(),
               "wrapped": base64.b64encode(kek.encrypt(nonce, private.raw(), LOCK_INFO)).decode()}
+    self._write(self._with_recovery(stored, recovery, dropped))
+
+  @staticmethod
+  def _with_recovery(stored: dict, recovery: list | None, dropped: list[str]) -> dict:
+    # ``recovery_settling_until`` is what a lock from before revisions kept.
+    stored = {key: value for key, value in stored.items()
+              if key not in ("recovery", "recovery_dropped", "recovery_settling_until")}
+    if recovery:
+      stored["recovery"] = recovery
+    if dropped:
+      stored["recovery_dropped"] = dropped
+    return stored
+
+  def _write(self, stored: dict) -> None:
     _atomic_write(self.path, json.dumps(stored, indent=1, sort_keys=True).encode())
     self._stored = stored
+
+  # -- email reset ---------------------------------------------------------
+
+  @staticmethod
+  def _recovery_box(recovery_key) -> AESGCM:
+    return AESGCM(HKDF(hashes.SHA256(), 32, salt=None, info=LOCK_RECOVERY_INFO).derive(bytes(recovery_key)))
+
+  @classmethod
+  def _split(cls, private: LockKeys, replaces: str | None) -> tuple[dict, bytes]:
+    """A fresh recovery wrap of ``private`` (a new generation, not handed
+    over yet, and the account's revision its upload replaces) and the share
+    B that opens it with the A it keeps. R itself is wiped (as far as Python
+    allows)."""
+    recovery_key = bytearray(secrets.token_bytes(RECOVERY_SHARE_BYTES))
+    kept = secrets.token_bytes(RECOVERY_SHARE_BYTES)
+    try:
+      share = bytes(r ^ a for r, a in zip(recovery_key, kept))
+      nonce = secrets.token_bytes(12)
+      wrapped = cls._recovery_box(recovery_key).encrypt(nonce, private.raw(), LOCK_RECOVERY_INFO)
+    finally:
+      recovery_key[:] = bytes(len(recovery_key))
+    return {"share": base64.b64encode(kept).decode(), "nonce": base64.b64encode(nonce).decode(),
+            "wrapped": base64.b64encode(wrapped).decode(), "generation": _b64url(secrets.token_bytes(16)),
+            "handed_over": False, "replaces": replaces}, share
+
+  def _dropping(self, splits: list[dict]) -> list[str]:
+    """The dropped generations once ``splits`` go too (the newest kept)."""
+    dropped = [*self._dropped, *(split["generation"] for split in splits if isinstance(split.get("generation"), str))]
+    return dropped[-MAX_RECOVERY_SPLITS:]
+
+  def _open_split(self, split: dict, share: bytes) -> LockKeys | None:
+    """The private halves ``split`` wraps, given its B (None if B doesn't open it)."""
+    recovery_key = bytearray(RECOVERY_SHARE_BYTES)
+    try:
+      kept = base64.b64decode(split["share"])
+      if len(kept) != RECOVERY_SHARE_BYTES or len(share) != RECOVERY_SHARE_BYTES:
+        return None
+      for at in range(RECOVERY_SHARE_BYTES):
+        recovery_key[at] = kept[at] ^ share[at]
+      raw = self._recovery_box(recovery_key).decrypt(
+        base64.b64decode(split["nonce"]), base64.b64decode(split["wrapped"]), LOCK_RECOVERY_INFO)
+      private = LockKeys.from_raw(raw)
+    except (InvalidTag, binascii.Error, KeyError, TypeError, ValueError):
+      return None
+    finally:
+      recovery_key[:] = bytes(RECOVERY_SHARE_BYTES)
+    return private if self._same_lock(private) else None
+
+  @staticmethod
+  def _held(splits: list[dict], revision: str) -> list[dict] | None:
+    """``splits`` once the account holds split ``revision``'s B: that one
+    confirmed, and the others gone but for one whose upload replaces that
+    revision (it may still land); None when no split kept is ``revision``."""
+    if not any(split.get("generation") == revision for split in splits):
+      return None
+    return [{**split, "handed_over": True} if split.get("generation") == revision else split
+            for split in splits
+            if split.get("generation") == revision
+            or (split.get("handed_over") is not True and split.get("replaces") == revision)]
+
+  @staticmethod
+  def _bounded(splits: list[dict]) -> list[dict]:
+    """``splits`` within ``MAX_RECOVERY_SPLITS``: the oldest never confirmed
+    go first (the newest, just made, always stays)."""
+    splits = list(splits)
+    while len(splits) > MAX_RECOVERY_SPLITS:
+      oldest = next((index for index, split in enumerate(splits[:-1]) if split.get("handed_over") is not True), 0)
+      del splits[oldest]
+    return splits
+
+  def add_recovery(self, private: LockKeys, replaces: str | None) -> tuple[bytes, str]:
+    """Make a fresh split, whose upload replaces the account's revision
+    ``replaces``: returns B, the share that leaves the vault, and the
+    split's generation. The splits kept already stay until the account is
+    seen holding another, so a working email reset keeps working if this B
+    never reaches the account."""
+    with self._deriving:
+      if not self._same_lock(private):
+        raise VaultError(409, "The vault password changed meanwhile. Try again.")
+      if "mlkem_public" not in self._stored:
+        raise VaultError(409, "Give the vault password once more first.")
+      split, share = self._split(private, replaces)
+      self._write(self._with_recovery(self._stored, self._bounded([*self._splits, split]), self._dropped))
+      return share, split["generation"]
+
+  def account_holds(self, revision, held: bool) -> str | None:
+    """The account holds revision ``revision`` (a share when ``held``, else
+    a deleted one or none). Holding a split kept here confirms it (see
+    ``_held``). Answers ``revision`` when it is a split dropped here: that
+    share opens nothing, and the server removes it from the account."""
+    if not isinstance(revision, str) or not held:
+      return None
+    with self._deriving:
+      splits = self._held(self._splits, revision)
+      if splits is None:
+        return revision if revision in self._dropped else None
+      if splits != self._splits:
+        self._write(self._with_recovery(self._stored, splits, self._dropped))
+      return None
+
+  def drop_recovery(self, share: bytes | None = None) -> None:
+    """Turn email reset off (every split, remembered as dropped); given
+    ``share``, drop only the split it opens (undoing a turn-on whose share
+    the account wrote nowhere)."""
+    with self._deriving:
+      splits = self._splits
+      if not splits:
+        return
+      if share is None:
+        self._write(self._with_recovery(self._stored, None, self._dropping(splits)))
+        return
+      index = next((index for index, split in enumerate(splits) if self._open_split(split, share) is not None), None)
+      if index is None:
+        raise VaultError(403, "That reset share doesn't open this vault.")
+      del splits[index]
+      self._write(self._with_recovery(self._stored, splits, self._dropped))
+
+  def reset_with_share(self, share: bytes, revision: str, password) -> tuple[LockKeys, bytes, str]:
+    """Set a new password given B, which the account held as ``revision``,
+    instead of the old password: the same private halves, rewrapped under
+    ``password`` with the same Argon2id parameters, and a fresh split that
+    replaces that revision. The split B opened is confirmed (the account
+    held it) and stays until the fresh one is: until then the account still
+    holds B, and a reset whose answer was lost can be made again with it.
+    Returns the halves, the new B and its generation."""
+    self.check_new_password(password)
+    with self._deriving:
+      splits = self._splits
+      if not splits:
+        raise VaultError(409, "Email reset is not turned on for this vault.")
+      used = next((split for split in splits if split.get("generation") == revision), None)
+      private = self._open_split(used, share) if used is not None else None
+      if private is None:
+        raise VaultError(403, "That reset share doesn't open this vault.")
+      kdf = {**LOCK_KDF, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
+      split, fresh = self._split(private, revision)
+      recovery = self._bounded([*self._held(splits, revision), split])
+      self._save(self._kek(password, kdf), kdf, private, recovery=recovery, dropped=self._dropped)
+      return private, fresh, split["generation"]
 
 
 class Vault:
@@ -2077,7 +2340,8 @@ class Vault:
     write fails (a full disk) is put back as it is on disk, and the error
     goes to the caller, so retrying the change really saves it. A refusal
     raised by the body discards the whole change. A change made inside
-    another joins it.
+    another joins it. Every change ends by retiring the asks for a fresh
+    value it left without a grant to justify them (``_retire_lost_renewals``).
 
     The body audits itself with ``_audit_change``; those lines are appended
     only once the outermost change is saved, so a failed write never leaves a
@@ -2096,6 +2360,7 @@ class Vault:
       try:
         try:
           yield
+          self._retire_lost_renewals()
         except BaseException:
           for attr, state in before.items():
             setattr(self, attr, state)
@@ -2120,6 +2385,17 @@ class Vault:
         except OSError as exc:
           print(f"key vault: saved, but could not audit {fields['outcome']!r} on {fields['key']!r} "
                 f"by {fields['caller']!r} ({type(exc).__name__})", file=sys.stderr, flush=True)
+
+  def _retire_lost_renewals(self) -> None:
+    """Drop every ask for a fresh value whose asker may no longer have one
+    (``_renewable``): the key was deleted or stopped being the owner's one
+    value, or the asker's grant was removed, given up or paused. A renewal
+    lives only as long as the grant that justified it, so a card still open
+    can't save it, and allowing the app again never revives the old ask or
+    its refusal. The running change holds the lock."""
+    for rid, item in list(self._requests.items()):
+      if item.get("renew") and not _renewable(self._records.get(item["key"]), item):
+        del self._requests[rid]
 
   def _audit_change(self, key: str, caller: str, outcome: str, *, reason: str | None = None) -> None:
     """Audit what the running ``_change`` does, once it is saved."""
@@ -2359,9 +2635,16 @@ class Vault:
       if kept_origin:
         self._records[name]["origin"] = kept_origin
         self._drop_orphaned_origin(self._records[name])
-      # A request is settled once its asker may reach every site it asked for.
+      if existing is not None and existing.get("signed_in_by") and _keeps_sign_in(existing, self._records[name], body):
+        # Still the same sign-in (an edit of who may use it, or where): it
+        # still names who signed in. A new or removed token, or another
+        # client, is another sign-in or none, and names no one yet.
+        self._records[name]["signed_in_by"] = existing["signed_in_by"]
+      # A request is settled once its asker may reach every site it asked for,
+      # and an ask for a fresh value once any new value is saved, wherever.
       for rid in [rid for rid, item in self._requests.items()
-                  if item["key"] == name and _sites_covered(asker_grant(grants, item), item["sites"])]:
+                  if item["key"] == name and (_grant_settles(asker_grant(grants, item), item)
+                                              or (new_values and item.get("renew")))]:
         del self._requests[rid]
       self._audit_change(name, actor, "added" if existing is None else "updated")
       if locking:
@@ -2543,6 +2826,35 @@ class Vault:
       self._audit_change(name, f"app:{app_id}:{install}", "revoked" if deleted else "released")
     return {"name": name, "deleted": deleted}
 
+  def give_up(self, name: str, app_id: int, install: str) -> dict:
+    """Let an app stop using key ``name``, in one locked step, for instance
+    because the account the key belongs to is gone.
+
+    A key the app created for itself is released as ``release_owned`` does:
+    deleted unless the owner shared it with other apps. Any other key is the
+    owner's, lent to the app: it only loses this app's grant and stays, with
+    its value and the owner's settings, even when nothing else uses it any
+    more. Lending a key never lets the app delete it; the owner deletes it in
+    Settings › Keys. Answers ``{name, deleted}``; 404 when the app holds no
+    grant on the key.
+    """
+    validate_name(name)
+    caller = f"app:{app_id}:{install}"
+    with self._change():
+      record = self._records.get(name)
+      if record is None or app_grant(record["grants"], app_id, install) is None:
+        raise VaultError(404, "This app doesn't use that key.")
+      origin = record.get("origin") or {}
+      if origin.get("app") == app_id and origin.get("install") == install:
+        deleted = self._release_locked(name, app_id)
+      else:
+        deleted = False
+        record["grants"]["apps"] = without_app(record["grants"], app_id)
+        self._drop_orphaned_origin(record)
+        self._touch(record)
+      self._audit_change(name, caller, "revoked" if deleted else "released")
+    return {"name": name, "deleted": deleted}
+
   @staticmethod
   def _touch(record: dict) -> None:
     record["updated_at"] = _now()
@@ -2642,22 +2954,41 @@ class Vault:
   # -- the vault password and locked keys ------------------------------------
 
   def lock_status(self) -> dict:
+    """``recovery``: the lock holds an email reset wrap (set up here);
+    ``recovery_handed_over``: the account confirmed it holds that wrap's B,
+    as revision ``recovery_generation``."""
     return {"password_set": self.lock.is_set, "unlock_minutes": UNLOCK_SECS // 60,
-            "min_password": MIN_LOCK_PASSWORD}
+            "min_password": MIN_LOCK_PASSWORD, "recovery": self.lock.has_recovery,
+            "recovery_handed_over": self.lock.recovery_handed_over,
+            "recovery_generation": self.lock.recovery_generation}
+
+  def _audit_saved(self, actor: str, outcome: str, *, reason: str | None = None) -> None:
+    """Audit a lock change that is already written. As for ``_change``, a
+    line that fails to append is reported on stderr: the change did take
+    effect, and the caller hears so (with what it needs to carry on)."""
+    try:
+      self.log_event("(vault)", actor, outcome, reason=reason)
+    except OSError as exc:
+      print(f"key vault: saved, but could not audit {outcome!r} by {actor!r} ({type(exc).__name__})",
+            file=sys.stderr, flush=True)
 
   def set_lock_password(self, body: dict, *, actor: str) -> dict:
     """Set the vault password, or change it given the current one.
 
     Changing it keeps the same lock, so every locked key stays locked and
-    opens with the new password. Without the current password a password can
-    be replaced only while no key is locked (a forgotten password: delete the
-    locked keys, then set a new one), since a new lock opens no old seal.
+    opens with the new password, and email reset stays on. Without the
+    current password a password can be replaced only when asked for
+    explicitly (``replace``) and while no key is locked (a forgotten
+    password: delete the locked keys, then set a new one), since a new lock
+    opens no old seal; a new lock has no email reset.
     """
     password, current = body.get("password"), body.get("current_password")
     if self.lock.is_set and current is not None:
       self.lock.set_password(password, self._verified_lock(current, actor=actor))
       outcome = "vault password changed"
     else:
+      if self.lock.is_set and body.get("replace") is not True:
+        raise VaultError(400, "Give the current vault password, or choose to replace the lock.")
       # Held so no key is locked under the old lock while it is replaced.
       with self._lock:
         if self.lock.is_set and any(record.get("locked") for record in self._records.values()):
@@ -2665,7 +2996,7 @@ class Vault:
         replacing = self.lock.is_set
         self.lock.set_password(password, None)
       outcome = "vault password replaced" if replacing else "vault password set"
-    self.log_event("(vault)", actor, outcome)
+    self._audit_saved(actor, outcome)
     return self.lock_status()
 
   def check_password(self, password, *, actor: str, purpose: str) -> dict:
@@ -2679,6 +3010,90 @@ class Vault:
       raise
     self.log_event("(vault)", actor, purpose)
     return {"ok": True}
+
+  # -- email reset -----------------------------------------------------------
+
+  def enable_recovery(self, password, *, actor: str, replace: bool = False, replaces=None) -> dict:
+    """Turn email reset on given the vault password: answers B, the one
+    share that leaves the vault, for the server to hand to the owner's
+    mobius.you account in place of its revision ``replaces`` (None: it holds
+    none). While the account already took a split's B, nothing changes (a
+    repeated or stale Turn on) unless ``replace`` asks for a fresh split, as
+    when the account holds another share or none any more."""
+    replaces = _recovery_revision(replaces, optional=True)
+    private = self._checked_lock(password, actor=actor, purpose="turning email reset on")
+    if not replace and self.lock.recovery_handed_over:
+      return self.lock_status()
+    share, generation = self.lock.add_recovery(private, replaces)
+    self._audit_saved(actor, "email reset turned on")
+    return {"share": _b64url(share), "generation": generation, **self.lock_status()}
+
+  def account_holds_recovery(self, body: dict, *, actor: str) -> dict:
+    """What the owner's account holds, as the server just learned it: its
+    share's ``revision`` and whether it ``held`` a share then. A split kept
+    here with that generation is confirmed, so email reset is on while the
+    account holds it. ``forget`` names a revision to remove from the account:
+    a share of a split dropped here, which opens nothing."""
+    revision = _recovery_revision(body.get("revision"), optional=True)
+    forget = self.lock.account_holds(revision, body.get("held") is True)
+    return {**self.lock_status(), "forget": forget}
+
+  def disable_recovery(self, body: dict, *, actor: str) -> dict:
+    """Turn email reset off given the vault password, or, given the share a
+    split answered, drop only that split (the server undoing a split whose
+    share the account refused: anything it held before still works)."""
+    was_on = self.lock.has_recovery
+    if body.get("share") is not None:
+      outcome, reason = "email reset split dropped", "the account didn't take its share"
+      try:
+        self.lock.drop_recovery(_recovery_share(body.get("share")))
+      except VaultError as exc:
+        if exc.status == 403:
+          self.log_event("(vault)", actor, "denied", status=403, reason="email reset share doesn't match")
+        raise
+    else:
+      outcome, reason = "email reset turned off", None
+      self._checked_lock(body.get("password"), actor=actor, purpose="turning email reset off")
+      self.lock.drop_recovery()
+    if was_on:
+      self._audit_saved(actor, outcome, reason=reason)
+    return self.lock_status()
+
+  def reset_password_with_share(self, body: dict, *, actor: str) -> dict:
+    """Set a new vault password with the share the owner's mobius.you
+    account handed back for an emailed code. Every locked key stays locked
+    and opens with the new password; a fresh split, answered for the server
+    to hand back, replaces the used share once the account takes it. Until
+    then the used share resets again, so a reset whose answer was lost is
+    simply made again. ``revision`` is the account's for that share: the
+    generation of the split it opens."""
+    share = _recovery_share(body.get("share"))
+    revision = _recovery_revision(body.get("revision"))
+    try:
+      private, fresh, generation = self.lock.reset_with_share(share, revision, body.get("password"))
+    except VaultError as exc:
+      if exc.status == 403:
+        self.log_event("(vault)", actor, "denied", status=403, reason="email reset share doesn't match")
+      raise
+    # The new password is written: from here on, the answer (with the share
+    # that replaces the used one) is what the caller must get.
+    self._audit_saved(actor, "vault password reset with an emailed code")
+    try:
+      self._reseal_to_hybrid(private, actor=actor)
+    except OSError as exc:
+      # Left for the next unlock, which reseals as well.
+      print(f"key vault: password reset, but could not reseal to the hybrid lock ({type(exc).__name__})",
+            file=sys.stderr, flush=True)
+    return {"share": _b64url(fresh), "generation": generation, **self.lock_status()}
+
+  def _checked_lock(self, password, *, actor: str, purpose: str) -> LockKeys:
+    """``_verified_lock``, auditing a wrong password for ``purpose``."""
+    try:
+      return self._verified_lock(password, actor=actor)
+    except VaultError as exc:
+      if exc.status == 403:
+        self.log_event("(vault)", actor, "denied", status=403, reason=f"wrong vault password ({purpose})")
+      raise
 
   def _verified_lock(self, password, *, actor: str) -> LockKeys:
     """The lock's private halves for the vault password (slow: call it outside
@@ -2844,6 +3259,11 @@ class Vault:
       raise VaultError(400, "Ask for fewer sites or paths at once.")
     inject = validate_inject(body["inject"]) if body.get("inject") is not None else None
     specs = validate_part_specs(body["parts"]) if body.get("parts") is not None else None
+    renew = body.get("renew", False)
+    if not isinstance(renew, bool):
+      raise VaultError(400, "renew is true or false.")
+    if renew and (inject is not None or specs is not None or sites):
+      raise VaultError(400, "A fresh value is asked for alone: the key keeps its sites and how it is sent.")
     request_id = f"{id_prefix}-{name}"
     with self._change():
       record = self._records.get(name)
@@ -2865,6 +3285,13 @@ class Vault:
         if record is None and specs is not None and not _sends_a_secret(inject, specs):
           raise VaultError(400, "The recipe sends no secret part; mark the secret one secret.")
       grant = asker_grant(record["grants"], asker) if record is not None else None
+      if renew and grant is not None:
+        # Asked for a key the asker can't use yet (or one that's gone), a
+        # fresh value is an ordinary ask: allowing it, or pasting a new key.
+        return self._ask_renew(name, record, grant, reason, asker, request_id + RENEW_SUFFIX, caller)
+      renewing = self._requests.get(request_id + RENEW_SUFFIX) if grant is not None else None
+      renew_state = ({"renew": renewing["status"]}
+                     if renewing is not None and renewing.get("install") == asker.get("install") else {})
       existing = self._requests.get(request_id)
       if existing is not None and existing.get("install") != asker.get("install"):
         # Another installation's ask under the same id (one gone, or one from
@@ -2887,8 +3314,8 @@ class Vault:
           # The asker may already do this. A stored request of its own is
           # left alone: ``put_key`` settled it if the grant covers it, and
           # otherwise it still waits for the owner or stands refused.
-          return {"status": status, "key": name}
-        answer = {"status": status, "key": name, "id": request_id, "sites_not_allowed": missing}
+          return {"status": status, "key": name, **renew_state}
+        answer = {"status": status, "key": name, "id": request_id, "sites_not_allowed": missing, **renew_state}
         # A request already stored answers for any later ask until the owner
         # answers it, and the answer names what it stores: whatever shows the
         # request (a card, the dialog over an app) shows what approving grants.
@@ -2900,18 +3327,7 @@ class Vault:
       elif existing is not None:
         self._asked_again(existing, asker)
         return {"status": existing["status"], "key": name, "id": request_id, **_asked(existing)}
-      # Only waiting requests count: a refusal is the owner's answer, kept
-      # until they let the asker ask again, and blocks nothing else.
-      waiting = [item for item in self._requests.values() if item["status"] == "pending"]
-      if sum(1 for item in waiting if _asked_by(item, asker)) >= MAX_REQUESTS_PER_APP:
-        who = "This app has" if asker["requester"] == "app" else "Your agents have"
-        raise VaultError(
-          429, f"{who} {MAX_REQUESTS_PER_APP} key requests waiting for an answer; "
-          "ask the owner to answer or remove them in Settings › Keys.",
-        )
-      if len(waiting) >= MAX_REQUESTS:
-        raise VaultError(429, "Too many key requests are waiting; ask the owner to answer or remove "
-                         "them in Settings › Keys.")
+      self._refuse_too_many(asker)
       now = _now_precise()
       self._requests[request_id] = {
         "id": request_id, **asker,
@@ -2927,6 +3343,59 @@ class Vault:
     if grant is not None:
       return {**answer, "sites_request": "pending", **asked}
     return {"status": "pending", "key": name, "id": request_id, **asked}
+
+  def _refuse_too_many(self, asker: dict) -> None:
+    """Refuse a new request while too many wait. Only waiting requests
+    count: a refusal is the owner's answer, kept until they let the asker ask
+    again, and blocks nothing else. The caller holds a change open."""
+    waiting = [item for item in self._requests.values() if item["status"] == "pending"]
+    if sum(1 for item in waiting if _asked_by(item, asker)) >= MAX_REQUESTS_PER_APP:
+      who = "This app has" if asker["requester"] == "app" else "Your agents have"
+      raise VaultError(
+        429, f"{who} {MAX_REQUESTS_PER_APP} key requests waiting for an answer; "
+        "ask the owner to answer or remove them in Settings › Keys.",
+      )
+    if len(waiting) >= MAX_REQUESTS:
+      raise VaultError(429, "Too many key requests are waiting; ask the owner to answer or remove "
+                       "them in Settings › Keys.")
+
+  def _ask_renew(self, name: str, record: dict, grant: dict, reason: str, asker: dict,
+                 request_id: str, caller: str) -> dict:
+    """An asker that may use ``name`` says its value stopped working (an
+    expired or revoked token) and asks the owner for a fresh one.
+
+    Only the owner's own answer replaces the value: pasted on the card, as a
+    new key's is, and never seen by the asker. Only a key the owner saved
+    with one value takes it; a key an app saved for itself is replaced where
+    it was saved, and a key of several parts or a sign-in on its page.
+    The answer carries ``renew``: ``pending`` while the owner hasn't
+    answered, and each later ordinary ask reports it (``pending`` or
+    ``denied``) until a new value is saved, on the card or in Settings, which
+    settles it. A refusal
+    answers that one ask: asking again (the owner tapped the app's button
+    again) asks anew. The caller holds a change open.
+    """
+    if grant.get("paused"):
+      return {"status": "paused", "key": name}
+    if record.get("origin"):
+      raise VaultError(400, f"{name} was saved by an app for itself; that app saves a fresh value itself.")
+    if [part["name"] for part in record.get("parts") or []] != [VALUE_PART]:
+      raise VaultError(400, f"{name} has several parts or signs in; the owner replaces it on its page in Settings › Keys.")
+    existing = self._requests.get(request_id)
+    if existing is not None and (existing.get("install") != asker.get("install") or existing["status"] != "pending"):
+      del self._requests[request_id]
+      existing = None
+    if existing is not None:
+      return {"status": "granted", "key": name, "id": request_id, "renew": "pending", "reason": existing["reason"]}
+    self._refuse_too_many(asker)
+    now = _now_precise()
+    self._requests[request_id] = {
+      "id": request_id, **asker,
+      "key": name, "reason": reason, "sites": [], "inject": None, "renew": True,
+      "status": "pending", "created_at": now, "asked_at": now, "ticket": secrets.token_hex(8),
+    }
+    self._audit_change(name, caller, "asked for a fresh value")
+    return {"status": "granted", "key": name, "id": request_id, "renew": "pending", "reason": reason, "created": True}
 
   def _asked_again(self, request: dict, asker: dict) -> None:
     """The chat that made waiting agent request ``request`` asked for it again:
@@ -2969,6 +3438,12 @@ class Vault:
         # The parts a new key is pasted as on the card: the request's, or the
         # one ``value``. An existing key's own parts are listed with the key.
         item["parts"] = item.get("parts") if record is None else None
+        if item.get("renew") and record is not None:
+          # A fresh value reaches everyone who uses the key, wherever it is
+          # sent: the card names them from this copy and answers with its
+          # digest, so Save is refused once they changed.
+          item["key_grants"] = copy.deepcopy(record["grants"])
+          item["key_access"] = key_access(record)
     return sorted(requests, key=lambda item: item["created_at"], reverse=True)
 
   def approve_request(self, request_id: str, body: dict, *, actor: str = "owner") -> dict:
@@ -2997,7 +3472,11 @@ class Vault:
     """
     if actor != "owner":
       raise VaultError(403, "Only the owner can answer a key request, from Settings › Keys.")
-    if self.lock.is_set and (body.get("value") is not None or body.get("parts") is not None):
+    with self._lock:
+      renewing = bool((self._requests.get(request_id) or {}).get("renew"))
+    # A fresh value for a key that exists is saved as Settings saves one: no
+    # vault password, and a locked key stays locked.
+    if not renewing and self.lock.is_set and (body.get("value") is not None or body.get("parts") is not None):
       # A new key, pasted on the card: confirmed with the vault password like
       # one added in Settings. Checked before the store is held (it is slow).
       if not body.get("password"):
@@ -3016,6 +3495,8 @@ class Vault:
       for_agents = request["requester"] == "agent"
       if not for_agents and request.get("install") is None:
         raise VaultError(409, "That app's request is still being checked; try again in a moment.")
+      if request.get("renew"):
+        return self._approve_renew(request_id, request, body, actor=actor)
       sites = validate_sites(body.get("sites"), "You and your agents" if for_agents else "An app")
       existing = self._records.get(name)
       if existing is not None:
@@ -3052,6 +3533,36 @@ class Vault:
       self._requests.pop(request_id, None)
       self._audit_change(name, actor, f"granted {_asker_label(request)}")
     return {**result, "granted": request["app"] if not for_agents else "agents"}
+
+  def _approve_renew(self, request_id: str, request: dict, body: dict, *, actor: str) -> dict:
+    """Save the fresh value the owner pasted for ``request`` (``_ask_renew``).
+    Only the value changes: who may use the key, where and how it is sent
+    stay as they are.
+
+    Checked in the same locked change as the write: the ask still waits (Not
+    now, in any window, answered it), its asker may still be given one
+    (``_renewable``), and the answer's ``access`` is the key's ``key_access``
+    the card showed, so the value never reaches anyone the card didn't name.
+    The caller holds a change open."""
+    name = request["key"]
+    record = self._records.get(name)
+    if request["status"] != "pending":
+      raise VaultError(409, "You already said Not now to this ask; the app asks again if it still needs a fresh value.")
+    if record is None:
+      raise VaultError(409, f"{name} was deleted since it was asked for.")
+    if not _renewable(record, request):
+      who = "Your agents" if request["requester"] == "agent" else "That app"
+      raise VaultError(409, f"{who} may no longer be given a fresh {name}.")
+    if body.get("access") != key_access(record):
+      raise VaultError(409, f"Who uses {name}, or where it is sent, changed since this was shown; review it again.")
+    if any(body.get(field) is not None for field in ("parts", "inject", "sites")):
+      raise VaultError(400, "A fresh value changes only the value.")
+    if body.get("value") is None:
+      raise VaultError(400, f"Paste the fresh value for {name}.")
+    # Saving the value settles this ask and any other app's for the same key.
+    result = self.put_key(name, {"value": body["value"]}, actor=actor)
+    self._audit_change(name, actor, f"saved a fresh value for {_asker_label(request)}")
+    return {**result, "renewed": request["app"] if request["requester"] != "agent" else "agents"}
 
   def deny_request(self, request_id: str, body: dict | None = None, *, actor: str = "owner") -> dict:
     """Refuse an ask. A ``ticket`` in ``body`` must be the request's, as when
@@ -3169,7 +3680,7 @@ class Vault:
           stamped += 1
       for rid, item in list(self._requests.items()):
         record = self._records.get(item["key"])
-        if record is not None and _sites_covered(asker_grant(record["grants"], item), item["sites"]):
+        if record is not None and _grant_settles(asker_grant(record["grants"], item), item):
           del self._requests[rid]
     return {"stamped": stamped, **withdrawn}
 
@@ -3282,18 +3793,24 @@ class Vault:
     return record
 
   def sign_in_status(self, name: str, caller: tuple[str, str]) -> dict:
-    """Whether sign-in key ``name`` is signed in, where it renews, and its
+    """Whether sign-in key ``name`` is signed in, where it renews, its
     client id (always plain), which an app needs to send the owner
-    to the provider's consent page."""
+    to the provider's consent page, and who signed it in: the provider's id
+    for that account (``signed_in_account``), None when it didn't say or the
+    key isn't signed in."""
     validate_name(name)
     with self._lock:
       record = self._sign_in_record(name, caller)
       inject = record["inject"]
       client = _part(record, inject["client_id"])
+      signed_in = _part(record, inject["refresh_token"]) is not None
       return {
-        "signed_in": _part(record, inject["refresh_token"]) is not None,
+        "signed_in": signed_in,
         "token_host": endpoint_target(inject["token_endpoint"])[0],
         "client_id": client["text"],
+        # Anything that drops the refresh token (signing out, new credentials)
+        # hides it, and the next sign-in replaces it.
+        "signed_in_by": record.get("signed_in_by") if signed_in else None,
       }
 
   def sign_in_parts(self, name: str, caller: tuple[str, str]) -> tuple[dict, dict]:
@@ -3309,14 +3826,15 @@ class Vault:
 
   def save_sign_in(
     self, name: str, inject: dict, refresh_token: str | None, *,
-    caller: tuple[str, str], replaces: str | None = None,
+    caller: tuple[str, str], replaces: str | None = None, account: str | None = None,
   ) -> bool:
     """Save ``refresh_token`` as sign-in key ``name``'s, or with None remove
     it (signing out), while the key is still sent with ``inject`` and
     ``caller`` may still sign it in. A renewal names the token it ``replaces``
     and is saved only while the key still holds that one, so it never undoes
-    a sign-out or a newer sign-in. Audited under ``caller``; returns whether
-    the key changed.
+    a sign-out or a newer sign-in. A new sign-in records ``account``, who
+    signed in (``signed_in_account``); a renewal keeps it. Audited under
+    ``caller``; returns whether the key changed.
 
     On a locked key the token is sealed to the vault password like every
     other part, and one saved while the key is unlocked stays usable for the
@@ -3327,7 +3845,8 @@ class Vault:
       if outer:
         self._fresh_seals = {}
       try:
-        changed = self._save_sign_in(name, inject, refresh_token, caller=caller, replaces=replaces)
+        changed = self._save_sign_in(name, inject, refresh_token, caller=caller, replaces=replaces,
+                                     account=account)
         if outer and changed:
           self._carry_unlock(name, created=False, open_unlock=False, actor=caller_text(caller))
         return changed
@@ -3337,7 +3856,7 @@ class Vault:
 
   def _save_sign_in(
     self, name: str, inject: dict, refresh_token: str | None, *,
-    caller: tuple[str, str], replaces: str | None,
+    caller: tuple[str, str], replaces: str | None, account: str | None = None,
   ) -> bool:
     with self._change():
       record = self._sign_in_record(name, caller)
@@ -3352,6 +3871,7 @@ class Vault:
         if current is None:
           return False
         record["parts"] = kept
+        record.pop("signed_in_by", None)
         outcome = "signed out"
       else:
         if len(kept) >= MAX_PARTS:
@@ -3359,6 +3879,11 @@ class Vault:
         meta = {"name": part_name, "label": (current or {}).get("label") or SIGN_IN_LABEL, "secret": True}
         record["parts"] = [*kept, self._seal_part(name, meta, validate_value(refresh_token),
                                                     locked=bool(record.get("locked")))]
+        if replaces is None:
+          if account:
+            record["signed_in_by"] = account
+          else:
+            record.pop("signed_in_by", None)
         outcome = "sign-in renewed" if replaces is not None else "signed in"
       self._touch(record)
       self._audit_change(name, caller_text(caller), outcome)
@@ -3606,6 +4131,48 @@ def _with_sites(current: list[dict], added: list[dict]) -> list[dict]:
 def _sites_covered(grant: dict | None, wanted: list[dict]) -> bool:
   """Whether a grant (``asker_grant``) already allows everything in ``wanted``."""
   return grant is not None and not sites_outside(grant["sites"], wanted)
+
+
+def _keeps_sign_in(before: dict, after: dict, body: dict) -> bool:
+  """Whether an edit (``body``) that turned key record ``before`` into
+  ``after`` left its sign-in as it was: both sign in at the same token
+  endpoint with the same client id and refresh token parts, the refresh token
+  is still there, and the edit gave neither part a new value nor removed it."""
+  old, new = before["inject"], after["inject"]
+  if old["type"] != "oauth2_refresh" or new["type"] != "oauth2_refresh":
+    return False
+  if any(old[field] != new[field] for field in ("token_endpoint", "client_id", "refresh_token")):
+    return False
+  touched = set(body.get("remove_parts") or [])
+  touched |= {str(item.get("name") or "").strip() for item in body.get("parts") or []
+              if isinstance(item, dict) and item.get("value") is not None}
+  if body.get("value") is not None:
+    touched.add(VALUE_PART)
+  return _part(after, new["refresh_token"]) is not None and not touched & {new["client_id"], new["refresh_token"]}
+
+
+def _renewable(record: dict | None, request: dict) -> bool:
+  """Whether ``request``'s asker may still be given a fresh value of key
+  ``record``: the key exists as the owner's own, with one value, and the
+  asker holds a grant on it that isn't paused."""
+  if record is None or record.get("origin") or [part["name"] for part in record.get("parts") or []] != [VALUE_PART]:
+    return False
+  grant = asker_grant(record["grants"], request)
+  return grant is not None and not grant.get("paused")
+
+
+def key_access(record: dict) -> str:
+  """A short digest of who may use key ``record`` and where and how it is
+  sent (its grants and recipe). The card asking for a fresh value shows those
+  and answers with this, so a value saved after they changed is refused."""
+  shown = json.dumps({"grants": record["grants"], "inject": record["inject"]}, sort_keys=True, separators=(",", ":"))
+  return hashlib.sha256(shown.encode()).hexdigest()[:16]
+
+
+def _grant_settles(grant: dict | None, request: dict) -> bool:
+  """Whether ``grant`` already gives ``request`` what it asks. An ask for a
+  fresh value is settled only by the owner's answer, never by a grant."""
+  return not request.get("renew") and _sites_covered(grant, request["sites"])
 
 
 def _refuse_an_agent_widening(existing: dict | None, grants: dict) -> None:
@@ -3944,8 +4511,8 @@ def oauth2_access(host: str, answer: dict, now: float) -> tuple[str, float]:
   return _usable_token(host, answer.get("access_token")), now + min(lifetime, OAUTH_MAX_LIFETIME)
 
 
-def id_token_email(answer: dict) -> str | None:
-  """The ``email`` an OpenID token endpoint's ``id_token`` names, or None.
+def _id_token_claims(answer: dict) -> dict:
+  """The claims of an OpenID token endpoint's ``id_token``, or {}.
 
   Read without checking its signature: the vault received it straight from
   the token endpoint the owner approved, over TLS, so it says what that
@@ -3954,19 +4521,37 @@ def id_token_email(answer: dict) -> str | None:
     payload = str(answer.get("id_token") or "").split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
   except (IndexError, ValueError, binascii.Error):
-    return None
-  email = claims.get("email") if isinstance(claims, dict) else None
+    return {}
+  return claims if isinstance(claims, dict) else {}
+
+
+def id_token_email(answer: dict) -> str | None:
+  """The ``email`` an OpenID token endpoint's ``id_token`` names, or None."""
+  email = _id_token_claims(answer).get("email")
   return email if isinstance(email, str) and len(email) <= 254 and EMAIL_RE.fullmatch(email) else None
 
 
+def signed_in_account(answer: dict) -> str | None:
+  """The provider's own id for the account that signed in, or None: Slack's
+  ``authed_user.id`` (the person who added the app to the workspace), else
+  the OpenID ``id_token``'s ``sub``. An app uses it to know who signed in,
+  for example to greet the person who installed it."""
+  slack = answer.get("authed_user")
+  account = slack.get("id") if isinstance(slack, dict) else None
+  if account is None:
+    account = _id_token_claims(answer).get("sub")
+  return account if isinstance(account, str) and ACCOUNT_RE.fullmatch(account) else None
+
+
 def signed_in_answer(answer: dict, *known: str) -> dict:
-  """What finishing a sign-in answers: that it worked, the ``scope`` granted
-  and the account's ``email``, each only in its strict form and dropped (None)
-  if it holds any ``known`` secret (the client secret, a refresh, access or
-  id token, the code), so a provider can't pass one to the caller there."""
+  """What finishing a sign-in answers: that it worked, the ``scope`` granted,
+  the account's ``email`` and the provider's id for it (``signed_in_by``),
+  each only in its strict form and dropped (None) if it holds any ``known``
+  secret (the client secret, a refresh, access or id token, the code), so a
+  provider can't pass one to the caller there."""
   scope = answer.get("scope")
   shown = {"scope": scope if isinstance(scope, str) and len(scope) <= 2048 and OAUTH_SCOPE_RE.fullmatch(scope) else None,
-           "email": id_token_email(answer)}
+           "email": id_token_email(answer), "signed_in_by": signed_in_account(answer)}
   for field, text in shown.items():
     if text is not None and any(secret and secret in text for secret in known):
       shown[field] = None
@@ -4113,6 +4698,11 @@ class VaultHandler(BaseHTTPRequestHandler):
       self._send_json(200, self._sign_in(parts[1], self._json_body()))
     elif method == "POST" and len(parts) == 4 and parts[:1] + parts[2:] == ["keys", "oauth2", "disconnect"]:
       self._send_json(200, self._sign_out(parts[1]))
+    elif method == "POST" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "give-up":
+      caller = parse_caller(self.headers.get("X-Vault-Caller"))
+      if caller[0] != "app":
+        raise VaultError(403, "Only an app gives up a key it uses; you delete keys in Settings › Keys.")
+      self._send_json(200, vault.give_up(parts[1], *app_caller(caller[1])))
     elif method == "GET" and parts == ["lock"]:
       self._send_json(200, vault.lock_status())
     elif method == "POST" and parts == ["lock", "check"]:
@@ -4121,6 +4711,17 @@ class VaultHandler(BaseHTTPRequestHandler):
                                                 purpose="opened Settings › Keys"))
     elif method == "PUT" and parts == ["lock", "password"]:
       self._send_json(200, vault.set_lock_password(self._json_body(), actor=self._manager()))
+    elif method == "POST" and parts == ["lock", "recovery"]:
+      body = self._json_body()
+      self._send_json(200, vault.enable_recovery(body.get("password"), actor=self._manager(),
+                                                 replace=body.get("replace") is True,
+                                                 replaces=body.get("replaces")))
+    elif method == "DELETE" and parts == ["lock", "recovery"]:
+      self._send_json(200, vault.disable_recovery(self._json_body(), actor=self._manager()))
+    elif method == "POST" and parts == ["lock", "recovery", "account"]:
+      self._send_json(200, vault.account_holds_recovery(self._json_body(), actor=self._manager()))
+    elif method == "POST" and parts == ["lock", "recovery", "reset"]:
+      self._send_json(200, vault.reset_password_with_share(self._json_body(), actor=self._manager()))
     elif method == "POST" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "unlock":
       body = self._json_body()
       self._send_json(200, vault.unlock_key(parts[1], body.get("password"), actor=self._manager(),
@@ -4343,8 +4944,8 @@ class VaultHandler(BaseHTTPRequestHandler):
     """Finish a sign-in: exchange the authorization ``code`` the provider
     sent back to ``redirect_uri`` (with the PKCE ``code_verifier``, if the
     sign-in began with one) for a refresh token, and keep it as the key's.
-    Answers only whether it worked, the scope granted and the account's
-    email: never a token."""
+    Answers only whether it worked, the scope granted, the account's
+    email and the provider's id for it: never a token."""
     caller = parse_caller(self.headers.get("X-Vault-Caller"))
     grant = _authorization_code_grant(body)
     with self.server.tokens.sign_in_lock(name):
@@ -4356,12 +4957,14 @@ class VaultHandler(BaseHTTPRequestHandler):
                          "for offline access, and for consent again if this account signed in before.")
       refresh = _usable_token(host, refresh)
       token, expires = oauth2_access(host, answer, time.time())
-      self.vault.save_sign_in(name, inject, refresh, caller=caller)
+      shown = signed_in_answer(answer, values[inject["client_secret"]], values.get(inject["refresh_token"]),
+                               refresh, token, str(answer.get("id_token") or ""), grant["code"],
+                               grant.get("code_verifier"))
+      self.vault.save_sign_in(name, inject, refresh, caller=caller, account=shown["signed_in_by"])
       self.server.tokens.drop_prefix(f"oauth2:{name}:")
       self.server.tokens.put(_sign_in_cache_key(name, inject, {**values, inject["refresh_token"]: refresh}),
                              token, expires)
-    return signed_in_answer(answer, values[inject["client_secret"]], values.get(inject["refresh_token"]), refresh,
-                            token, str(answer.get("id_token") or ""), grant["code"], grant.get("code_verifier"))
+    return shown
 
   def _sign_out(self, name: str) -> dict:
     """Sign key ``name`` out: revoke its refresh token where the recipe says

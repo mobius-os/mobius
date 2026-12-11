@@ -19,7 +19,7 @@ def _rev(text: str) -> str:
 def _shared(client, auth):
   project = client.post("/api/projects", headers=auth, json={"name": "Live", "template_id": "blank"}).json()["id"]
   invite = client.post(f"/api/projects/{project}/invites", headers=auth,
-                       json={"invitee_name": "Mo", "role": "editor"}).json()
+                       json={"invitee_name": "Mo"}).json()
   body = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Mo",
   }).json()
@@ -174,5 +174,34 @@ def test_a_wake_while_a_follower_is_busy_is_not_missed():
 
 def test_projects_nobody_follows_keep_no_wake_state():
   project_feed.wake("unfollowed-project")
-  assert "unfollowed-project" not in project_feed._wakes
+  assert "unfollowed-project" not in project_feed._followers
 
+
+
+def test_a_member_sees_people_change_without_polling(client, auth):
+  """What is not a file reaches an open stream as `touched` topics: here the
+  owner inviting someone else."""
+  project, _member, mo_token = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/changes/stream") as ws:
+    ws.send_text(json.dumps({"type": "hello", "token": mo_token, "after": None}))
+    assert json.loads(ws.receive_text())["type"] == "changes"
+    invited = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Kim"})
+    assert invited.status_code == 200, invited.text
+    assert json.loads(ws.receive_text()) == {"type": "touched", "topics": ["members"]}
+
+
+def test_touches_wake_only_followers_that_asked_for_them():
+  import asyncio
+
+  async def scenario():
+    with project_feed.Follow("topics-project") as files_only, \
+        project_feed.Follow("topics-project", topics=True) as everything:
+      project_feed.touch("topics-project", "chats", "not-a-topic")
+      return (
+        await files_only.changed(0.05),
+        await everything.changed(1),
+        everything.take_topics(),
+        everything.take_topics(),
+      )
+
+  assert asyncio.run(scenario()) == (False, True, ["chats"], [])

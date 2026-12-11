@@ -21,7 +21,8 @@ const vite = await createSsrRenderServer()
 const {
   requestFormKey, savedByApp, replaceWarning, requestSubject, siteLine, shownRequests, distinctAppNames,
   requestWording, requestAppName, serviceForValue, freeKeyName, newKeyName, hostList, keyHosts, sentToLine,
-  usedByLine, usedByRows, lastUseByCaller, usageWhat, approvalBody, BEARER,
+  usedByLine, usedByRows, lastUseByCaller, usageWhat, approvalBody, BEARER, requestKeySharers, sharersLine,
+  deniedGroupNote, deniedRow, renewSites,
 } = await vite.ssrLoadModule('/src/lib/keysSettingsText.js')
 after(() => vite.close())
 
@@ -364,4 +365,71 @@ test('a new key is saved with its value and the slot its request named, or a bea
   assert.deepEqual(approvalBody({ ...slotAsk, key_exists: false, inject: null }, 'v').inject, BEARER)
   assert.equal(requestWording({ ...slotAsk, key_exists: false }, appNames).note,
     'Weather wants a key sent to api.openweathermap.org. Allow only if you trust that website with it.')
+})
+
+test('an app whose key stopped working asks for a fresh value in one step, naming who else gets it', () => {
+  const renew = {
+    id: '5-slack-config-token:renew', app: 5, key: 'slack-config-token', renew: true, key_exists: true,
+    granted: true, sites: [], ticket: 't', reason: 'Slack refused it', key_access: 'a1b2',
+    // The vault's copy of who uses the key, sent with the request; its digest is key_access.
+    key_grants: {
+      apps: [{ id: 5, sites: [{ host: 'slack.com' }] }, { id: 7, sites: [{ host: 'slack.com' }] }],
+      agents: false, sites: [],
+    },
+  }
+  const words = requestWording(renew, { 5: 'Slack Bridge', 7: 'Team Bot' })
+  assert.equal(words.kind, 'renew')
+  assert.equal(words.needsValue, true)
+  assert.deepEqual(words.lead, [{ text: 'Slack Bridge', strong: true }, ' says ',
+    { text: 'slack-config-token', strong: true }, ' stopped working. Paste a fresh one?'])
+  assert.match(words.note,
+    /Slack Bridge never sees it\. Team Bot uses it too and gets the new value\. It's sent only to slack\.com\.$/)
+  assert.match(words.denyNote, /keeps the current value/)
+  // Only the value, and the users the card showed: no sites, slot or vault password ride along.
+  assert.deepEqual(approvalBody(renew, 'xoxe-fresh'), { ticket: 't', value: 'xoxe-fresh', access: 'a1b2' })
+})
+
+test('the other users of a key are every other app and your agents', () => {
+  const sharers = requestKeySharers({ key: 'k', app: 5, key_grants: { apps: [{ id: 5 }, { id: 7 }, { id: 9 }], agents: true } })
+  assert.deepEqual(sharers, { apps: [7, 9], agents: true })
+  assert.equal(sharersLine(sharers, { 7: 'A', 9: 'B' }), 'A, B and your agents use it too and get the new value.')
+  assert.equal(sharersLine({ apps: [], agents: false }, {}), '')
+  assert.equal(usageWhat({ caller: 'owner', outcome: 'saved a fresh value for app:5' }, { 5: 'Slack Bridge' }),
+    'You gave Slack Bridge a fresh value')
+})
+
+test('a refused fresh value reads apart from refused access: the app may ask again on its own', () => {
+  const access = { id: '5-k', key: 'k', status: 'denied' }
+  const renewal = { id: '5-k:renew', key: 'k', status: 'denied', renew: true }
+  assert.deepEqual(deniedRow(access), { line: 'Asked to use k', action: 'Let it ask again' })
+  assert.deepEqual(deniedRow(renewal), { line: 'Asked for a fresh k · can ask again', action: 'Remove' })
+  assert.equal(deniedGroupNote([access]), "These can't ask for the key again until you let them.")
+  assert.doesNotMatch(deniedGroupNote([renewal]), /until you let/)
+  assert.match(deniedGroupNote([renewal]), /can ask again/)
+  assert.match(deniedGroupNote([access, renewal]), /until you let the app ask again.*can ask again on its own/)
+})
+
+test('an ask for a fresh value is a new form once who uses the key or where it is sent changed', () => {
+  const renew = { id: '5-k:renew', ticket: 't', renew: true, key_access: 'aaaa' }
+  assert.notEqual(requestFormKey(renew), requestFormKey({ ...renew, key_access: 'bbbb' }))
+  assert.equal(requestFormKey(renew), requestFormKey({ ...renew }))
+  // Other asks keep their form across such a refresh: they carry no snapshot.
+  assert.equal(requestFormKey({ id: '5-k', ticket: 't' }), '5-k:t')
+})
+
+test('every site a fresh value reaches is listed once, from the same copy, without switched-off apps', () => {
+  const site = host => ({ host, methods: ['GET'], paths: ['/v1/*'] })
+  const request = {
+    renew: true,
+    key_grants: {
+      sites: [site('a.example')],
+      apps: [
+        { id: 5, sites: [site('a.example'), site('b.example')], paused: false },
+        { id: 7, sites: [site('c.example'), site('d.example')], paused: false },
+        { id: 9, sites: [site('off.example')], paused: true },
+      ],
+    },
+  }
+  assert.deepEqual(renewSites(request).map(item => item.host), ['a.example', 'b.example', 'c.example', 'd.example'])
+  assert.deepEqual(renewSites({ renew: true }), [])
 })

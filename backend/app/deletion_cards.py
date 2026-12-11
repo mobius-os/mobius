@@ -143,5 +143,6 @@ async def settle_deletions(question_id: str, workspace: Workspace, action: dict,
   async with workspace.lock:
     record = await settled.run_settled(settle)
   if record["state"] == "confirmed":
-    await agent_workspaces.step(workspace, take_in=False)
+    # The owner's settled decision, not an agent's half-done step: it builds.
+    await agent_workspaces.step(workspace, take_in=False, builds=True)
   return record

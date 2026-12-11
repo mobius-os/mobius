@@ -234,3 +234,9 @@ def test_phone_turn_and_missing_browser_keep_the_configured_executable(tmp_path)
     "VIEWPORT_WIDTH": "1600",
     "AGENT_BROWSER_CONFIG": _browser_config(tmp_path, tmp_path / "missing"),
   }) == {}
+
+
+def test_idle_agent_browsers_close_within_a_few_minutes():
+  """An idle browser costs memory the container is billed for; a short idle
+  lifetime frees it, and the next command relaunches in about two seconds."""
+  assert 60_000 <= int(DEFAULT_AGENT_BROWSER_IDLE_TIMEOUT_MS) <= 300_000

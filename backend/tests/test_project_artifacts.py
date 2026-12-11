@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy.orm.attributes import flag_modified
 
 from app import models, project_builders
+from tests._member_roles import set_member_role
 
 
 class _FakeTask:
@@ -659,7 +660,7 @@ def _share(client, auth, project_id):
   from urllib.parse import urlsplit
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth,
-    json={"invitee_name": "Sam", "role": "editor"},
+    json={"invitee_name": "Sam"},
   )
   assert invite.status_code == 200, invite.text
   joined = client.post(
@@ -969,13 +970,14 @@ def _guest_headers(client, auth, project_id, role):
 
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth,
-    json={"invitee_name": role, "role": role},
+    json={"invitee_name": role},
   )
   assert invite.status_code == 200, invite.text
   redeemed = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite.json()["join_url"]).fragment, "display_name": role,
   })
   assert redeemed.status_code == 200, redeemed.text
+  set_member_role(redeemed.json()["member_id"], role)
   return {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
 
 

@@ -109,7 +109,6 @@ export default function ProjectFinder({
   onBuildFile,
   onSourceChanged,
   overview,
-  resources,
   fileSource,
   // A one-shot request to open a file in the editor; the Finder reports it
   // handled so a later remount does not replay it.
@@ -1289,7 +1288,6 @@ export default function ProjectFinder({
         />
       </div>
 
-      {resources && <div className="project-finder__resources">{resources}</div>}
     </div>
   )
 
