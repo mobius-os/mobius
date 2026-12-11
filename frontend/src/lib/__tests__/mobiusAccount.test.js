@@ -77,16 +77,23 @@ test('this deployment comes first and Railway instances join their bridge card b
   assert.equal(cards[0].railway.id, mine.id)
 })
 
-test('only a developer Möbius with a staging setup tags where each deployment was created', () => {
-  const other = { ...here, current: false, id: 'x' }
-  assert.equal(deploymentEnvironment(other, null), null)
-  assert.equal(deploymentEnvironment(here, { available: false, side: 'production' }), null)
+test('only a developer Möbius tags a deployment its launcher created, and never a linked one', () => {
+  const mineInstance = { id: 'r1', name: 'Mine', status: 'ready', url: 'https://mine.example.com' }
+  const [mine, hosted, linked] = mergeDeployments([
+    { ...here, id: 'r1', url: 'https://mine.example.com' },
+    { id: 'x', name: 'Hosted', status: 'active', url: 'https://hosted.example.com', current: false },
+    { id: 'l', name: 'Laptop', status: 'linked', url: 'https://laptop.example.com', current: false },
+  ], [mineInstance, { id: 'x', name: 'Hosted', status: 'ready', url: 'https://hosted.example.com' }])
+  assert.equal(linked.railway, null)
   const onStaging = { available: true, side: 'staging' }
-  assert.deepEqual(deploymentEnvironment(other, onStaging), { side: 'staging', using: '' })
-  assert.deepEqual(deploymentEnvironment(here, onStaging), { side: 'production', using: 'staging' })
   const onProduction = { available: true, side: 'production' }
-  assert.deepEqual(deploymentEnvironment(other, onProduction), { side: 'production', using: '' })
-  assert.deepEqual(deploymentEnvironment(here, onProduction), { side: 'production', using: '' })
+  assert.equal(deploymentEnvironment(hosted, onStaging), 'staging')
+  assert.equal(deploymentEnvironment(hosted, onProduction), 'production')
+  assert.equal(deploymentEnvironment(mine, onProduction), 'production')
+  assert.equal(deploymentEnvironment(linked, onStaging), null)
+  assert.equal(deploymentEnvironment(linked, onProduction), null)
+  assert.equal(deploymentEnvironment(hosted, null), null)
+  assert.equal(deploymentEnvironment(hosted, { available: false, side: 'production' }), null)
 })
 
 test('unknown cost is hidden rather than shown as zero', () => {

@@ -797,7 +797,7 @@ function RenameForm({ name, onSave, onClose }) {
 
 const ENVIRONMENT_LABEL = { production: 'Production', staging: 'Staging' }
 
-/* Which mobius.you a deployment was created on; only a developer's Möbius with a staging setup gets one. */
+/* Which mobius.you the launcher created a deployment on; only a developer's Möbius with a staging setup gets one. */
 function EnvironmentTag({ side }) {
   return (
     <span className={`settings-badge settings-badge--plain mobius-account__env mobius-account__env--${side}`} title={`Created on ${side === 'staging' ? 'staging.mobius.you' : 'mobius.you'}`}>
@@ -816,7 +816,6 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, enviro
   const failed = ['error', 'delete_failed'].includes(String(instance?.status || '').toLowerCase())
   const ready = String(instance?.status || '').toLowerCase() === 'ready'
   const meta = [
-    environment?.using ? `using ${environment.using}` : '',
     card.region,
     card.current && selfHosted && !instance ? 'Self-hosted' : '',
   ].filter(Boolean).join(' · ')
@@ -826,7 +825,7 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, enviro
 
   return (
     <div className="mobius-account__deployment">
-      <div className="settings-item">
+      <div className={`settings-item${environment ? ' mobius-account__row--tagged' : ''}`}>
         <span className="settings-item__icon mobius-account__deploy-mark"><img src="/moebius.png" alt="" /></span>
         <span className="settings-item__body">
           <span className="settings-item__title">{name}</span>
@@ -838,7 +837,7 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, enviro
           </span>
         </span>
         <span className="settings-item__trail">
-          {environment && <EnvironmentTag side={environment.side} />}
+          {environment && <EnvironmentTag side={environment} />}
           <span className={`settings-badge ${TONE_BADGE[state.tone] || ''}`}>
             {state.tone === 'progress' && <Spinner size={11} />}
             {state.label}
@@ -1214,7 +1213,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
   // 'disconnect' | 'reconnect' while the Account confirm is open; 'signin-again' after a reconnect unlink.
   const [intent, setIntent] = useState(null)
   const wasActiveRef = useRef(active)
-  const launcherSide = useLauncherSide()
+  const launcherSide = useLauncherSide(Boolean(identity))
 
   useEffect(() => {
     if (active && !wasActiveRef.current) mobiusAccountQueries.invalidate(queryClient)

@@ -441,15 +441,15 @@ function deploymentOrigin(value) {
 }
 
 /**
- * The mobius.you a deployment card was created on, for a developer's Möbius
- * with a staging setup; null everywhere else, so ordinary owners see no tag.
- * Production is this Möbius's own default launcher, so it is where this one was
- * created; every other card comes from the launcher in use now.
+ * The mobius.you a deployment card was created on: 'production' or 'staging'
+ * for a developer's Möbius with a staging setup, null everywhere else, so
+ * ordinary owners see no tag. Only a card with a Railway instance was created by
+ * the launcher in use now (it provisioned it and lists it); the launcher also
+ * lists self-hosted installations linked to the account, whose origin is
+ * unknown, so those get no tag.
  */
 export function deploymentEnvironment(card, launcherSide) {
-  if (!launcherSide?.available) return null
-  if (!card.current) return { side: launcherSide.side, using: '' }
-  return { side: 'production', using: launcherSide.side === 'staging' ? 'staging' : '' }
+  return launcherSide?.available && card.railway ? launcherSide.side : null
 }
 
 /**
