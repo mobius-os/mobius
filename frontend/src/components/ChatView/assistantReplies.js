@@ -5,6 +5,19 @@ import { assistantAnchorKey, messageKey } from '../../lib/chatDetailCache.js'
 import { assistantReplyRoot, isHiddenReplyCarrier, projectSteerContinuationMessage, projectSteerPrefixMessage } from './steerContinuity.js'
 import { splitSteerMarkdown } from './markdown/steerMarkdownRange.js'
 
+/** A row key no other row in this render uses. Two rows with one React key
+ * are not reconciled: React keeps the stale node and adds another copy of the
+ * row on every render until the list remounts. */
+function uniqueRowKey(row, { offset, activeIndex, activeKey, displayKeys, usedKeys }) {
+  if (row.index === activeIndex && activeKey) return String(activeKey)
+  const ownKey = messageKey(row.message, offset + row.index)
+  const preferred = String(displayKeys.get(row.message.id) || ownKey)
+  let key = usedKeys.has(preferred) ? ownKey : preferred
+  if (usedKeys.has(key)) key = `${ownKey}:${offset + row.index}`
+  usedKeys.add(key)
+  return key
+}
+
 /** Groups retain every source row/index, including the invisible delivery carriers.
  * Only a committed hidden steer can connect two explicit same-run identities. */
 const EMPTY_NOTES = Object.freeze([])
@@ -65,19 +78,6 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
     start = end
   }
   return groups
-}
-
-/** A row key no other row in this render uses. Two rows with one React key
- * are not reconciled: React keeps the stale node and adds another copy of the
- * row on every render until the list remounts. */
-function uniqueRowKey(row, { offset, activeIndex, activeKey, displayKeys, usedKeys }) {
-  if (row.index === activeIndex && activeKey) return String(activeKey)
-  const ownKey = messageKey(row.message, offset + row.index)
-  const preferred = String(displayKeys.get(row.message.id) || ownKey)
-  let key = usedKeys.has(preferred) ? ownKey : preferred
-  if (usedKeys.has(key)) key = `${ownKey}:${offset + row.index}`
-  usedKeys.add(key)
-  return key
 }
 
 /** Whether a reply has shown only the turn's opening rows so far: activity
