@@ -134,13 +134,19 @@ def _cpu_quota_cores(groups: dict[str, list[Path]]) -> float | None:
 def _cpu_limit(groups: dict[str, list[Path]]) -> tuple[float, bool]:
   """vCPU the container may use, and whether that is the whole host.
 
-  With no quota the container can use every core of the machine, so the meter
-  compares against the host and says so rather than calling it a limit.
+  The cores it may run on (a cpuset, such as ``--cpuset-cpus``) and its quota
+  both cap it; the tighter one wins. With neither, the container can use every
+  core of the machine, so the meter compares against the host and says so
+  rather than calling it a limit.
   """
+  host = float(os.cpu_count() or 1)
+  try:
+    usable = float(len(os.sched_getaffinity(0)) or host)
+  except (AttributeError, OSError):  # no affinity call on this platform
+    usable = host
   quota = _cpu_quota_cores(groups)
-  if quota is not None:
-    return quota, False
-  return float(os.cpu_count() or 1), True
+  limit = min(usable, quota) if quota is not None else usable
+  return limit, limit >= host
 
 
 def _host_mem_total() -> int | None:

@@ -22,6 +22,7 @@ def system(tmp_path, monkeypatch):
   monkeypatch.setattr(local_metrics, "_CGROUP", cgroup)
   monkeypatch.setattr(local_metrics, "_last", None)
   monkeypatch.setattr(local_metrics.os, "cpu_count", lambda: 16)
+  monkeypatch.setattr(local_metrics.os, "sched_getaffinity", lambda pid: set(range(16)))
   return proc, cgroup
 
 
@@ -200,3 +201,21 @@ def test_the_local_card_adds_no_runtime_line_that_repeats_it():
   # labels make the meters leave the line out.
   runtime = local_metrics.collect_local_metrics()["runtime"]
   assert not any(runtime.values())
+
+
+def test_a_container_pinned_to_some_cores_reads_them_as_its_limit(system, monkeypatch):
+  proc, cgroup = system
+  _write(cgroup, "cgroup.controllers", "cpu memory\n")
+  _write(proc, "self/cgroup", "0::/\n")
+  _write(cgroup, "cpu.max", "max 100000\n")
+  # Pinned to 2 of the host's 16 cores with no quota: 2 vCPU is the limit,
+  # not the host's 16, so a busy container can reach a full bar.
+  monkeypatch.setattr(local_metrics.os, "sched_getaffinity", lambda pid: {0, 1})
+  groups = local_metrics._container_cgroups()
+  cpu = local_metrics._cpu_section(
+    groups, local_metrics._Sample(1.0, 0, None), local_metrics._Sample(2.0, 2_000_000, None),
+  )
+  assert cpu == {"label": "2.00 vCPU", "limit_label": "2 vCPU", "percent": "100%"}
+  # A quota tighter than the pinned cores still wins.
+  _write(cgroup, "cpu.max", "50000 100000\n")
+  assert local_metrics._cpu_limit(groups) == (0.5, False)
