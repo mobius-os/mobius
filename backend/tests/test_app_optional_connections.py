@@ -137,6 +137,21 @@ def test_a_store_update_carries_each_answer_on_its_own():
   assert app_consent.granted_connections(app) == ("google/calendar", "google/gmail")
 
 
+def test_accepting_a_new_request_keeps_an_inherited_optional_connection():
+  # Gmail was accepted outright; an update makes it optional and newly requires Calendar.
+  accepted = app_consent.platform_acceptance(_contract(connections=["google/gmail"]))
+  app = models.App(manifest_url=STORE_URL + "inherit", accepted_consent=accepted,
+                   capability_contract=_contract(connections=["google/calendar"],
+                                                 optional_connections=["google/gmail", "google/drive"]))
+  app_consent.set_connection(app, "google/drive", False)
+  assert app_consent.granted_connections(app) == ("google/gmail",)
+  assert app_consent.dormant(app)
+  # The owner was asked only about Calendar: Gmail stays on, Drive stays off.
+  assert app_consent.accept(app, app_consent.request_digest(app_consent.current_rows(app)))
+  assert not app_consent.dormant(app)
+  assert app_consent.granted_connections(app) == ("google/gmail",)
+
+
 def test_a_withdrawn_connection_asked_for_outright_again_asks_the_owner_again():
   accepted = app_consent.platform_acceptance(_contract(connections=["google/gmail"]))
   app = models.App(manifest_url=STORE_URL + "back", accepted_consent=accepted,
@@ -383,12 +398,16 @@ def test_a_brokered_connection_ends_when_the_app_withdraws_it(db, owner_token):
   db.add(gmail)
   app_consent.set_connection(app, "google/gmail", True)
   db.commit()
-  plan = connectors.build_turn_plan(
-    db, include_owner_connectors=True, owner_id=owner.id, owner_epoch=owner.token_epoch,
-    browser_grant_id=None, chat_id=chat.id,
-    only_urls=agent_roles.owner_connection_urls(db, chat, None), app_chat_id=chat.id)
-  [server] = plan.claude_servers.values()
-  token = server["headers"]["Authorization"].removeprefix("Bearer ")
+
+  def mint() -> str:
+    plan = connectors.build_turn_plan(
+      db, include_owner_connectors=True, owner_id=owner.id, owner_epoch=owner.token_epoch,
+      browser_grant_id=None, chat_id=chat.id,
+      only_urls=agent_roles.owner_connection_urls(db, chat, None), app_chat_id=chat.id)
+    [server] = plan.claude_servers.values()
+    return server["headers"]["Authorization"].removeprefix("Bearer ")
+
+  token = mint()
 
   def admitted() -> bool:
     try:
@@ -402,16 +421,59 @@ def test_a_brokered_connection_ends_when_the_app_withdraws_it(db, owner_token):
   app_consent.set_connection(app, "google/gmail", False)
   db.commit()
   assert not admitted()
+  # Allowed again: a turn that did not stop does not get it back; a new
+  # turn's plan mints a fresh capability under the new grant.
   app_consent.set_connection(app, "google/gmail", True)
   db.commit()
+  assert not admitted()
+  token = mint()
   assert admitted()
-  # Another chat's capability is not this one's.
+  # Revoking and accepting the app's access again also retires it.
+  app.manifest_url = STORE_URL + "opt-broker"
+  db.commit()
+  app_consent.revoke(app)
+  app_consent.accept(app, app_consent.request_digest(app_consent.current_rows(app)))
+  app_consent.set_connection(app, "google/gmail", True)
+  db.commit()
+  assert not admitted()
+  # A grant state copied onto another chat names that chat's grant, not this one's.
   outsider = _chat(db, "opt-broker-outsider", _app(db, "opt-broker-other", _contract()))
   forged = connectors.mint_broker_capability(
     gmail.id, gmail.capability_id, owner_id=owner.id, owner_epoch=owner.token_epoch,
-    app_chat_id=outsider.id)
+    app_chat_id=outsider.id,
+    app_grant=connectors.app_grant_state(db, chat.id, GMAIL_URL))
   with pytest.raises(connectors.ConnectorError):
     connectors.verify_broker_capability(forged, gmail.id, gmail.capability_id, db=db)
+
+
+def test_a_withdrawal_before_dispatch_stops_the_request_reaching_the_provider(monkeypatch):
+  import asyncio
+
+  import httpx
+  from fastapi import HTTPException
+  from starlette.requests import Request
+
+  from app import connectors as core
+  from app.routes import connectors as routes
+
+  sent = []
+
+  async def never_send(self, request, **_kwargs):
+    sent.append(request)
+    raise AssertionError("the provider must not receive a withdrawn request")
+
+  monkeypatch.setattr(core, "_safe_endpoint", lambda url: (url, "provider.example", "provider.example"))
+  monkeypatch.setattr(httpx.AsyncClient, "send", never_send)
+  # Withdrawn after admission, while the request was being prepared.
+  monkeypatch.setattr(routes, "_broker_lineage_active", lambda _connector_id, _snapshot: False)
+  snapshot = routes._BrokerSnapshot(
+    url="https://provider.example/mcp", auth_header=None, secret=None,
+    connector_id=1, generation="g", lineage={})
+  request = Request({"type": "http", "method": "POST", "path": "/", "headers": [],
+                     "query_string": b""})
+  with pytest.raises(HTTPException) as refused:
+    asyncio.run(routes._open_broker_upstream(request, snapshot, body=b"{}"))
+  assert refused.value.status_code == 401 and sent == []
 
 
 def test_an_app_grant_change_wakes_open_exchanges():

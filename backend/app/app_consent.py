@@ -695,13 +695,20 @@ def accept(app: models.App, digest: str, *, via: str = "owner") -> bool:
 
   The owner's one-by-one answers about optional connections survive it, except
   for a connection the request now asks for outright: accepting the request
-  answers that one."""
+  answers that one. An optional connection allowed only because an earlier
+  version asked for it outright keeps that yes as its own answer, since the
+  new record no longer holds the row it came from."""
   rows = current_rows(app)
   if digest != request_digest(rows):
     return False
+  answers = _answers(app)
+  inherited = {
+    name: {"allowed": True, "rev": 0}
+    for name in granted_connections(app) if name not in answers
+  }
   record = _record(rows, via)
   required = next((set(r.get("scope") or ()) for r in rows if r["id"] == "agent_connections"), set())
-  kept = {name: answer for name, answer in _answers(app).items() if name not in required}
+  kept = {name: answer for name, answer in {**inherited, **answers}.items() if name not in required}
   app.accepted_consent = {**record, "connection_answers": kept} if kept else record
   return True
 

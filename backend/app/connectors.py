@@ -226,14 +226,17 @@ def mint_broker_capability(
   browser_grant_id: str | None = None,
   chat_id: str | None = None,
   app_chat_id: str | None = None,
+  app_grant: str | None = None,
 ) -> str:
   """Mint one short-lived, connector-scoped credential for a provider turn.
 
   ``chat_id`` is informational, not authority: it names the chat an owner
   confirmation came from. ``app_chat_id`` binds the credential to an app's
   grant: the app chat whose connections the turn was given
-  (``agent_roles.connection_origin``); the broker checks on every use that the
-  app still gives that chat this connection.
+  (``agent_roles.connection_origin``), and ``app_grant`` the state of that
+  grant when it was minted (``app_grant_state``). The broker checks on every
+  use that the app still gives that chat this connection in that same state,
+  so a credential withdrawn once never comes back with a later grant.
   """
   if not isinstance(capability_id, str) or len(capability_id) < 32:
     raise ConnectorError("The MCP connection has no broker identity.")
@@ -252,10 +255,13 @@ def mint_broker_capability(
     payload_dict.update(browser_grant_id=browser_grant_id)
   if isinstance(chat_id, str) and chat_id:
     payload_dict.update(chat_id=chat_id[:128])
+  if (app_chat_id is None) != (app_grant is None):
+    raise ConnectorError("Incomplete broker app grant.")
   if app_chat_id is not None:
-    if not isinstance(app_chat_id, str) or not app_chat_id:
+    if (not isinstance(app_chat_id, str) or not app_chat_id
+        or not isinstance(app_grant, str) or not app_grant):
       raise ConnectorError("Invalid broker app grant.")
-    payload_dict.update(app_chat_id=app_chat_id)
+    payload_dict.update(app_chat_id=app_chat_id, app_grant=app_grant)
   payload = json.dumps(payload_dict, separators=(",", ":")).encode()
   return _broker_fernet().encrypt(payload).decode()
 
@@ -313,25 +319,41 @@ def validate_broker_lineage(db, payload: dict) -> None:
       raise ConnectorError("The MCP broker browser grant is unavailable.")
 
 
-def _app_grant_allows(db, payload: dict) -> bool:
-  """Whether the app chat the capability is bound to may still use its connection.
+def app_grant_state(db, app_chat_id: str, url: str) -> str | None:
+  """The state of an app's grant of the connection at ``url`` to one of its
+  chats, or None when the app does not give that chat the connection.
 
-  The same answer the turn's plan came from (``agent_roles.connections_for_chat``),
-  read now: an app's withdrawn connection, revoked access or deletion ends a
-  turn's use of it here, whether or not that turn was stopped."""
+  The same answer a turn's plan comes from (``agent_roles.connections_for_chat``),
+  named by ``app_consent.connection_generation``: it changes when the owner
+  withdraws or allows the connection again, and when the app's access is
+  revoked and accepted again."""
+  from app import app_consent
   from app.agent_roles import connections_for_chat
 
+  chat = db.get(models.Chat, app_chat_id)
+  if chat is None or chat.created_by_app_id is None:
+    return None
+  app = db.get(models.App, chat.created_by_app_id)
+  for name in connections_for_chat(app, chat):
+    service = connection_managers.service_named(name)
+    if service is not None and service.url == url:
+      return app_consent.connection_generation(app, name)
+  return None
+
+
+def _app_grant_allows(db, payload: dict) -> bool:
+  """Whether the app chat the capability is bound to may still use its
+  connection, under the grant it was minted for: an app's withdrawn
+  connection, revoked access or deletion ends a turn's use of it here, whether
+  or not that turn was stopped, and a later grant does not revive it."""
   chat_id = payload.get("app_chat_id")
   if db is None or not isinstance(chat_id, str):
     return False
-  chat = db.get(models.Chat, chat_id)
   row = db.get(models.Connector, payload.get("connector_id"))
-  if chat is None or chat.created_by_app_id is None or row is None:
+  if row is None:
     return False
-  app = db.get(models.App, chat.created_by_app_id)
-  return str(row.url) in {
-    service.url for service in connection_managers.services_named(connections_for_chat(app, chat))
-  }
+  state = app_grant_state(db, chat_id, str(row.url))
+  return state is not None and state == payload.get("app_grant")
 
 
 # ── Pure naming/auth helpers ─────────────────────────────────────
@@ -935,11 +957,16 @@ def build_turn_plan(
     try:
       server_key = f"mobius_connector_{row.id}_{slugify(row.slug)}"
       broker_url = _broker_url(row.id)
+      app_grant = None
+      if app_chat_id is not None:
+        app_grant = app_grant_state(db, app_chat_id, str(row.url))
+        if app_grant is None:
+          continue
       capability = mint_broker_capability(
         row.id, row.capability_id,
         owner_id=owner_id, owner_epoch=owner_epoch,
         browser_grant_id=browser_grant_id, chat_id=chat_id,
-        app_chat_id=app_chat_id,
+        app_chat_id=app_chat_id, app_grant=app_grant,
       )
       env_var = f"MOBIUS_CONNECTOR_CAPABILITY_{row.id}_{slugify(row.slug).upper()}"
 
