@@ -811,7 +811,8 @@ is protected from that too, as long as it is locked.
   wrapped together with AES-GCM under a key that Argon2id derives from the
   owner's vault password (`LOCK_KDF`, about 0.2 s and 128 MiB per guess, one
   guess at a time). Changing the password rewraps the same private halves,
-  so no locked key is resealed.
+  so no locked key is resealed. It may also hold an email reset wrap of the
+  same halves (`recovery`, see Forgotten password).
 - **Sealing.** A locked key's secret parts are sealed to both public halves:
   an ephemeral X25519 exchange and an ML-KEM-768 encapsulation feed one
   HKDF key (bound to the X25519 exchange and the ML-KEM ciphertext, as
@@ -863,9 +864,86 @@ is protected from that too, as long as it is locked.
   X25519 alone is resealed to the hybrid lock, still locked (audited as
   `resealed`). A part that seal can't open is left for its own unlock to
   report.
-- **Forgotten password.** It cannot be recovered. Without the current
-  password, a new one can be set only while no key is locked: delete the
-  locked keys, set a new password, add them again.
+- **Forgotten password.** The password itself is never recoverable, but
+  with **email reset** on, a new one can be set with a code the owner's
+  mobius.you account emails, and every locked key survives. Email reset is
+  offered only on deployments mobius.you manages, which reach the account
+  with their own instance credential, so each share is bound to exactly one
+  Möbius; a self-hosted Möbius, linked to an account or not, reports it
+  unavailable (`managed_only`) and offers only Turn off, for a vault that
+  somehow keeps a split. Turning it on
+  (Settings › Keys, with the password; offered when the first password is
+  set) wraps the lock's private halves a second time, under a key HKDF
+  derives from a random 32-byte recovery key R, AES-GCM with a fresh nonce.
+  R is split as A XOR B and never stored: `lock.json` keeps the wrap and A
+  (an optional `recovery` field; a lock without it simply has no email
+  reset), and B leaves the vault once, for the server to hand to the
+  account (`PUT /api/instance/v1/identity/vault-recovery/share`, through
+  the identity broker with the managed instance credential). Forgot your
+  password? on the Keys gate asks the account to email an 8-digit code (8
+  digits because anything with root on this server holds the account
+  credential and could guess codes directly: 5 tries a code and 3 codes an
+  hour face 10^8 codes); the code and the new password (typed twice,
+  checked before the code is spent) make the account hand B back, burning
+  the code. A failure before the vault resets costs only that code.
+  The vault opens the wrap with A XOR B, wraps the same private halves under
+  the new password (same Argon2id parameters, a new salt), makes a fresh
+  split and writes `lock.json` atomically; the new B replaces the used one
+  at the account. The server makes one such change at a time.
+
+  Each split has a random generation, which the account stores as its
+  share's revision; a delete keeps the revision (a tombstone), so a
+  revision never comes back once replaced or deleted. Every write to the
+  account names a revision: an upload the one it replaces (the revision the
+  account last reported), a delete the exact one it removes, and the account
+  makes the write only while it holds that revision (409 `revision_conflict`
+  otherwise). So a write the server stopped waiting for (a timeout; the
+  server waits out the broker's whole upstream wait) can land late without
+  undoing a newer one: a delayed delete from turning email reset off never
+  erases the share a later Turn on uploaded, and a late upload never
+  replaces a newer share. Whenever the server learns which revision the
+  account holds (an upload's answer, a read, a code redeemed) it tells the
+  vault (`/lock/recovery/account`), which confirms the split of that
+  generation, and email reset is on exactly while the account holds the
+  confirmed split's revision: the two halves provably match, and no code is
+  sent otherwise. When the two disagree the server reads again and matches
+  them rather than overwriting; a 409 on its own write is answered the same
+  way.
+
+  Each split also records the revision its upload replaces, and the lock
+  keeps only splits whose B the account may hold or still take: the
+  confirmed one until another is confirmed (a repeated or failed Turn on
+  never disturbs a working email reset; a Turn on while one works changes
+  nothing), the used one until its successor is (so a reset whose answer
+  was lost, or whose new B never reached the account, is made again with
+  the same B and another code), and one whose upload outcome is unknown
+  until a split is confirmed whose revision it doesn't replace: its upload
+  can never land then (at most eight). Reading that the account holds no
+  share, or one this vault doesn't keep, drops nothing. A late upload
+  that does land is confirmed by the next read, with no new Turn on. An
+  upload the account refused, or found a newer revision for, drops only its
+  own split. Turning email reset off, or a new lock, drops every split and
+  remembers their generations (the last eight): a share of one of them
+  that the account holds, then or after a late upload, opens nothing and is
+  removed by exactly that revision. A share whose revision this vault never
+  made is never removed, only replaced by the owner's next Turn on.
+  A password reset already written answers its new B
+  even if its audit line fails (reported like any change saved but not
+  audited). A changed password keeps email reset; a new lock (below) has
+  none, and the account's share goes too. Turning it off drops the vault's
+  wrap first, so it works while the account is out of reach; the account's
+  share, which opens nothing then, is removed once it answers. Only the
+  owner's own session turns it on or off, asks for a code, or resets: agents
+  and apps are refused, and no code, password or share is logged. Neither
+  half opens anything alone:
+  A with the vault's files, B with the account's database (where it is
+  encrypted at rest). Someone holding both this server (its files and its
+  account credential) and the owner's email inbox could reset the
+  password: the trade the owner accepts by turning it on.
+
+  Without email reset, a new password can be set without the current one
+  only while no key is locked, as an explicit new lock: delete the locked
+  keys, replace the lock, add them again.
 
 What it does not cover: while a key is unlocked its value is in the vault's
 memory, which root can read, and server code changed to capture the password

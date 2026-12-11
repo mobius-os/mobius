@@ -430,6 +430,47 @@ async def _linked_remote(
   return _identity_contract(payload)
 
 
+_VAULT_RECOVERY_PATH = "/vault-recovery"
+# How long this server waits for the broker on a vault-recovery call: longer
+# than the broker's whole upstream wait (30 s each to connect, send and read),
+# so this server never stops waiting while the broker still might hear back.
+_VAULT_RECOVERY_TIMEOUT = 100.0
+
+
+class VaultRecoveryUnavailable(Exception):
+  """The owner's account cannot hold the vault's email reset share now.
+
+  ``reason`` is ``managed_only`` (a self-hosted Möbius, linked to an
+  account or not: email reset is offered only to deployments mobius.you
+  manages, which hold their own instance credential) or ``unavailable``.
+  """
+
+  def __init__(self, reason: str) -> None:
+    super().__init__(reason)
+    self.reason = reason
+
+
+async def vault_recovery_remote(method: str, suffix: str = "", *, json: dict | None = None) -> httpx.Response:
+  """One call to mobius.you's vault-recovery API with the managed instance
+  credential (through the identity broker). Returns the account service's
+  answer as is, apart from what makes it unusable
+  (``VaultRecoveryUnavailable``). Shares and codes travel in the body and
+  are never logged here."""
+  if not get_settings().mobius_sso_enabled:
+    raise VaultRecoveryUnavailable("managed_only")
+  kwargs = {"json": json} if json is not None else {}
+  try:
+    response = await _managed_response(
+      method, _REMOTE_PATH + _VAULT_RECOVERY_PATH + suffix, timeout=_VAULT_RECOVERY_TIMEOUT, **kwargs,
+    )
+  except HTTPException:
+    raise VaultRecoveryUnavailable("unavailable") from None
+  # A wrong code is a 403: the caller reads that one.
+  if response.status_code >= 500 or response.status_code in (401, 405):
+    raise VaultRecoveryUnavailable("unavailable")
+  return response
+
+
 async def _agent_remote(
   db: Session, owner_id: int, method: str,
 ) -> dict | None:

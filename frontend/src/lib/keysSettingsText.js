@@ -363,6 +363,87 @@ export function shownRequests(pending, showAll) {
   return showAll ? pending : pending.slice(0, REQUESTS_SHOWN)
 }
 
+/** Why a self-hosted Möbius has no email reset, for now. */
+export const MANAGED_ONLY = 'Email reset is available on Möbius deployments managed by mobius.you.'
+
+/**
+ * Why the vault password can't be reset by email here, in a short line; ''
+ * when it can (or while the answer loads, so nothing flickers). On a managed
+ * Möbius it is turned on with the vault password.
+ */
+export function recoveryHint(recovery) {
+  if (!recovery || recovery.enabled) return ''
+  if (recovery.available) {
+    return recovery.configured
+      ? 'Email reset isn’t confirmed, so a forgotten password can’t be reset by email yet. Turn it on again from the Keys page.'
+      : 'Email reset is off, so a forgotten password can’t be reset. Turn it on from the Keys page.'
+  }
+  if (recovery.reason === 'managed_only') return MANAGED_ONLY
+  return recovery.configured
+    ? 'Email reset is set up, but your Möbius account can’t be reached to check it right now.'
+    : 'Email reset can’t be reached right now.'
+}
+
+/**
+ * What the Email reset row offers: 'on' while the account can take a share
+ * and email reset isn't on, 'off' while the vault keeps its half (even with
+ * the account out of reach: turning off starts in the vault). A setup the
+ * account hasn't confirmed offers both: finish it, or revoke it here.
+ */
+export function recoveryActions(recovery) {
+  if (!recovery) return []
+  const actions = []
+  if (recovery.available && !recovery.enabled) actions.push('on')
+  if (recovery.enabled || recovery.configured) actions.push('off')
+  return actions
+}
+
+/** The Keys page's Email reset row: its title and one quiet line. */
+export function recoveryRow(recovery) {
+  if (!recovery) return { title: 'Email reset', sub: 'Checking…' }
+  if (recovery.enabled) {
+    return {
+      title: 'Email reset is on',
+      sub: `Forgot the password? A code sent to ${recovery.email_hint || 'your account’s email'} sets a new one. Locked keys stay locked.`,
+    }
+  }
+  if (recovery.account_cleanup_pending) {
+    return {
+      title: 'Email reset is off',
+      sub: 'Your Möbius account couldn’t be reached, so it still keeps its old half, which opens nothing now. Möbius removes it once the account answers.',
+    }
+  }
+  if (recovery.available) {
+    return recovery.configured
+      ? {
+        title: 'Email reset isn’t confirmed',
+        sub: 'It’s set up here, but your Möbius account hasn’t confirmed it holds the matching half. Turn it on again to finish, or turn it off.',
+      }
+      : { title: 'Email reset is off', sub: 'Turn it on so a code emailed to you can reset a forgotten password.' }
+  }
+  if (recovery.configured) {
+    return { title: 'Email reset is set up here', sub: `${recoveryHint(recovery)} Turning it off works here regardless.` }
+  }
+  return { title: 'Email reset', sub: recoveryHint(recovery) }
+}
+
+/** What a refused reset code says: attempts left, or ask for a new code. */
+export function resetCodeError(error) {
+  const detail = error?.detail
+  if (error?.code === 'wrong_code' && typeof detail?.attempts_left === 'number') {
+    const left = detail.attempts_left
+    return left > 0
+      ? `That code is wrong or has expired. ${left} ${left === 1 ? 'try' : 'tries'} left.`
+      : 'That code is wrong or has expired. Ask for a new code.'
+  }
+  return error?.message || 'The password couldn’t be reset.'
+}
+
+/** A typed reset code as the eight digits it holds (spaces and dashes ignored). */
+export function resetCodeDigits(text) {
+  return String(text || '').replace(/[\s-]/g, '')
+}
+
 /** What every place a key request shows says while the vault is down. */
 export const VAULT_DOWN = 'The key vault isn’t running. It starts with Möbius; a restart usually brings it back.'
 
