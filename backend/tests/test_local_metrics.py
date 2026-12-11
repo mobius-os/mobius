@@ -85,3 +85,47 @@ def test_nested_cgroup_v2_reads_the_container_not_its_ancestor(system):
   assert local_metrics._cpu_quota_cores(groups) == 2
   memory = local_metrics._memory_section(groups)
   assert memory == {"label": "512 MB", "limit_label": "1 GB", "percent": "50%"}
+
+
+class _Clock:
+  """A controllable clock, CPU counter and network counter."""
+
+  def __init__(self, monkeypatch):
+    self.t, self.cpu_usec, self.net = 100.0, 1_000_000, (0, 0)
+    monkeypatch.setattr(local_metrics, "time", self)
+    monkeypatch.setattr(local_metrics, "_cpu_usage_usec", lambda groups: self.cpu_usec)
+    monkeypatch.setattr(local_metrics, "_net_totals", lambda: self.net)
+
+  def monotonic(self):
+    return self.t
+
+  def sleep(self, seconds):
+    self.t += seconds
+
+
+def test_an_overlapping_poll_never_rewinds_the_newer_baseline(monkeypatch):
+  import threading
+  import time as real_time
+
+  clock = _Clock(monkeypatch)
+  monkeypatch.setattr(local_metrics, "_last", None)
+  groups = {"cpu": [], "cpuacct": [], "memory": []}
+  out = []
+  with local_metrics._lock:
+    waiting = threading.Thread(target=lambda: out.append(local_metrics._sample_pair(groups)))
+    waiting.start()
+    real_time.sleep(0.05)  # the waiting poll is now blocked on the lock
+    # Meanwhile another poll publishes a newer sample.
+    newer = local_metrics._Sample(115.0, 2_000_000, (5 * 1024 ** 2, 0))
+    local_metrics._last = newer
+    clock.t, clock.cpu_usec, clock.net = 116.0, 2_000_000, (5 * 1024 ** 2, 0)
+  waiting.join()
+
+  prev, now = out[0]
+  assert prev is newer
+  assert now.at == 116.0 and local_metrics._last is now
+  # No CPU time and no traffic since the newer sample: nothing is counted twice.
+  clock.t = 131.0
+  prev, now = local_metrics._sample_pair(groups)
+  assert local_metrics._cpu_section(groups, prev, now)["label"] == "0.00 vCPU"
+  assert now.net == prev.net

@@ -7,8 +7,8 @@ instead, shaped into the same contract the Settings › Möbius meters render
 (see ``_railway_metrics_contract``).
 
 CPU and network are rates: each reading is the change since the previous poll,
-so the first call takes one short CPU sample to avoid a blank meter and reports
-no network yet. The last sample is cached per worker process between requests.
+so the first call takes one short sample to avoid a blank meter. The last sample
+is cached per worker process between requests.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import os
 import shutil
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import get_settings
@@ -25,9 +26,17 @@ _PROC = Path("/proc")
 _CGROUP = Path("/sys/fs/cgroup")
 _MIN_SAMPLE_S = 0.1
 
-# Last reading per worker, guarded because several chats can poll at once.
+
+@dataclass(frozen=True)
+class _Sample:
+  at: float  # time.monotonic()
+  cpu_usec: int | None
+  net: tuple[int, int] | None  # bytes received, transmitted
+
+
+# Last sample per worker, guarded because several chats can poll at once.
 _lock = threading.Lock()
-_last: dict[str, tuple[float, float] | tuple[float, int, int]] = {}
+_last: _Sample | None = None
 
 
 def _read_text(path: Path | str) -> str | None:
@@ -193,6 +202,10 @@ def _net_totals() -> tuple[int, int] | None:
   return rx, tx
 
 
+def _take_sample(groups: dict[str, list[Path]]) -> _Sample:
+  return _Sample(time.monotonic(), _cpu_usage_usec(groups), _net_totals())
+
+
 def _trim(value: float) -> str:
   return f"{value:.2f}".rstrip("0").rstrip(".")
 
@@ -222,28 +235,11 @@ def _percent(used: float | None, limit: float | None) -> str:
   return f"{max(0, min(100, round(used / limit * 100)))}%"
 
 
-def _cpu_section(groups: dict[str, list[Path]]) -> dict:
+def _cpu_section(groups: dict[str, list[Path]], prev: _Sample, now: _Sample) -> dict:
   limit = _cpu_limit_cores(groups)
-  usage = _cpu_usage_usec(groups)
   cores: float | None = None
-  if usage is not None:
-    now = time.monotonic()
-    with _lock:
-      prev = _last.get("cpu")
-      if prev is None:
-        # No prior reading: sample briefly so the first meter is not blank.
-        time.sleep(_MIN_SAMPLE_S)
-        later = _cpu_usage_usec(groups)
-        now2 = time.monotonic()
-        if later is not None and now2 > now:
-          cores = ((later - usage) / 1e6) / (now2 - now)
-        _last["cpu"] = (now2, later if later is not None else usage)
-      else:
-        prev_t, prev_usage = prev
-        dt = now - prev_t
-        if dt > 0 and usage >= prev_usage:
-          cores = ((usage - prev_usage) / 1e6) / dt
-        _last["cpu"] = (now, usage)
+  if prev.cpu_usec is not None and now.cpu_usec is not None and now.cpu_usec >= prev.cpu_usec:
+    cores = ((now.cpu_usec - prev.cpu_usec) / 1e6) / (now.at - prev.at)
   return {
     "label": f"{cores:.2f} vCPU" if cores is not None else "",
     "limit_label": f"{_trim(limit)} vCPU",
@@ -273,18 +269,33 @@ def _volume_section() -> dict:
   }
 
 
-def _network_section() -> dict:
-  totals = _net_totals()
+def _network_section(prev: _Sample, now: _Sample) -> dict:
   rx = tx = 0
-  if totals is not None:
-    now = time.monotonic()
-    with _lock:
-      prev = _last.get("net")
-      if isinstance(prev, tuple) and len(prev) == 3 and now > prev[0]:
-        rx = max(0, totals[0] - prev[1])
-        tx = max(0, totals[1] - prev[2])
-      _last["net"] = (now, totals[0], totals[1])
+  if prev.net is not None and now.net is not None:
+    rx = max(0, now.net[0] - prev.net[0])
+    tx = max(0, now.net[1] - prev.net[1])
   return {"rx_label": _fmt_mb(rx), "tx_label": _fmt_mb(tx), "percent": ""}
+
+
+def _sample_pair(groups: dict[str, list[Path]]) -> tuple[_Sample, _Sample]:
+  """The previous sample and a new one at least ``_MIN_SAMPLE_S`` after it.
+
+  The new sample is taken while holding the lock, so samples are stored in the
+  order they were read and a slower request can never put back an older
+  baseline. With no previous sample (the first poll), or one taken a moment
+  ago by another tab, it waits out the short window so the rates are not blank
+  or noise.
+  """
+  global _last
+  with _lock:
+    sample = _take_sample(groups)
+    prev = sample if _last is None else _last
+    wait = _MIN_SAMPLE_S - (sample.at - prev.at)
+    if wait > 0:
+      time.sleep(wait)
+      sample = _take_sample(groups)
+    _last = sample
+  return prev, sample
 
 
 def collect_local_metrics() -> dict:
@@ -295,6 +306,7 @@ def collect_local_metrics() -> dict:
   unavailable, which the meters render as a dash rather than failing.
   """
   groups = _container_cgroups()
+  prev, now = _sample_pair(groups)
   return {
     "runtime": {
       "status_label": "Online and ready",
@@ -302,8 +314,8 @@ def collect_local_metrics() -> dict:
       "latest_deployment_at": "",
       "data_status": "",
     },
-    "cpu": _cpu_section(groups),
+    "cpu": _cpu_section(groups, prev, now),
     "memory": _memory_section(groups),
     "volume": _volume_section(),
-    "network": _network_section(),
+    "network": _network_section(prev, now),
   }
