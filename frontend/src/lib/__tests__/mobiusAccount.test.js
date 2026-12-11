@@ -77,21 +77,30 @@ test('this deployment comes first and Railway instances join their bridge card b
   assert.equal(cards[0].railway.id, mine.id)
 })
 
-test('only a developer Möbius tags a deployment its launcher created, and never a linked one', () => {
-  const mineInstance = { id: 'r1', name: 'Mine', status: 'ready', url: 'https://mine.example.com' }
-  const [mine, hosted, linked] = mergeDeployments([
+test('only a developer Möbius tags a deployment its launcher created with a Railway project', () => {
+  const project = 'https://railway.com/project/1'
+  const [mine, hosted, linked, registered] = mergeDeployments([
     { ...here, id: 'r1', url: 'https://mine.example.com' },
     { id: 'x', name: 'Hosted', status: 'active', url: 'https://hosted.example.com', current: false },
     { id: 'l', name: 'Laptop', status: 'linked', url: 'https://laptop.example.com', current: false },
-  ], [mineInstance, { id: 'x', name: 'Hosted', status: 'ready', url: 'https://hosted.example.com' }])
+    { id: 'reg', name: 'Registered', status: 'active', url: 'https://registered.example.com', current: false },
+  ], [
+    { id: 'r1', name: 'Mine', status: 'ready', url: 'https://mine.example.com', railway_url: project },
+    { id: 'x', name: 'Hosted', status: 'ready', url: 'https://hosted.example.com', railway_url: project },
+    // A workspace a developer registered from the other launcher: listed under its own id, no Railway project.
+    { id: 'reg', name: 'Registered', status: 'ready', url: 'https://registered.example.com', railway_url: null },
+  ])
   assert.equal(linked.railway, null)
+  assert.equal(registered.railway.railway_url, null)
   const onStaging = { available: true, side: 'staging' }
   const onProduction = { available: true, side: 'production' }
   assert.equal(deploymentEnvironment(hosted, onStaging), 'staging')
   assert.equal(deploymentEnvironment(hosted, onProduction), 'production')
   assert.equal(deploymentEnvironment(mine, onProduction), 'production')
-  assert.equal(deploymentEnvironment(linked, onStaging), null)
-  assert.equal(deploymentEnvironment(linked, onProduction), null)
+  for (const card of [linked, registered]) {
+    assert.equal(deploymentEnvironment(card, onStaging), null)
+    assert.equal(deploymentEnvironment(card, onProduction), null)
+  }
   assert.equal(deploymentEnvironment(hosted, null), null)
   assert.equal(deploymentEnvironment(hosted, { available: false, side: 'production' }), null)
 })

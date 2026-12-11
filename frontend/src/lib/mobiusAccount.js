@@ -443,13 +443,14 @@ function deploymentOrigin(value) {
 /**
  * The mobius.you a deployment card was created on: 'production' or 'staging'
  * for a developer's Möbius with a staging setup, null everywhere else, so
- * ordinary owners see no tag. Only a card with a Railway instance was created by
- * the launcher in use now (it provisioned it and lists it); the launcher also
- * lists self-hosted installations linked to the account, whose origin is
- * unknown, so those get no tag.
+ * ordinary owners see no tag. The positive signal is a Railway project: the
+ * launcher makes one for every deployment it creates, and a Möbius it only
+ * records (a self-hosted account link, or a workspace registered from a
+ * developer's other launcher) has none, so its origin is unknown and it gets
+ * no tag. Being listed by the launcher in use proves nothing by itself.
  */
 export function deploymentEnvironment(card, launcherSide) {
-  return launcherSide?.available && card.railway ? launcherSide.side : null
+  return launcherSide?.available && card.railway?.railway_url ? launcherSide.side : null
 }
 
 /**
