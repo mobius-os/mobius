@@ -347,8 +347,12 @@ export function newKeyName(typed, value, existingNames) {
  * Each pending request gets its own form, and so its own typed value. A request
  * replacing another (an app that reused a removed app's id) keeps the id, the
  * app and key, but not the ticket, so nothing typed for the old one is sent.
+ * An ask for a fresh value is also a new form once who uses the key, or where
+ * it is sent, changed (``key_access``): the card the owner then sees starts
+ * asleep, so a press begun on the old list never saves for the new one.
  */
 export function requestFormKey(request) {
+  if (request.renew) return `${request.id}:${request.ticket}:${request.key_access ?? ''}`
   return `${request.id}:${request.ticket}`
 }
 

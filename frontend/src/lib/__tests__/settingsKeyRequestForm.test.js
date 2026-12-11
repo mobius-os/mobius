@@ -409,6 +409,14 @@ test('a refused fresh value reads apart from refused access: the app may ask aga
   assert.match(deniedGroupNote([access, renewal]), /until you let the app ask again.*can ask again on its own/)
 })
 
+test('an ask for a fresh value is a new form once who uses the key or where it is sent changed', () => {
+  const renew = { id: '5-k:renew', ticket: 't', renew: true, key_access: 'aaaa' }
+  assert.notEqual(requestFormKey(renew), requestFormKey({ ...renew, key_access: 'bbbb' }))
+  assert.equal(requestFormKey(renew), requestFormKey({ ...renew }))
+  // Other asks keep their form across such a refresh: they carry no snapshot.
+  assert.equal(requestFormKey({ id: '5-k', ticket: 't' }), '5-k:t')
+})
+
 test('every site a fresh value reaches is listed once, from the same copy, without switched-off apps', () => {
   const site = host => ({ host, methods: ['GET'], paths: ['/v1/*'] })
   const request = {
