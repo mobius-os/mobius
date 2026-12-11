@@ -34,7 +34,8 @@ afterEach(() => { delete globalThis.document })
 
 test("a visible app asks its own pending request in a dialog, with no way to put it off", () => {
   const html = render({ appId: 7 }, waiting)
-  assert.match(html, /role="dialog" aria-modal="true" aria-label="Weather asks to use maps"/)
+  // Modal to its own app's pane only, so a chat open beside the app stays usable.
+  assert.match(html, /role="dialog" aria-modal="false" aria-label="Weather asks to use maps"/)
   assert.match(html, /<span>Let <\/span><strong>Weather<\/strong>/)
   assert.match(html, /<strong>maps<\/strong>/)
   assert.match(html, /Weather says:<\/span> Fetch tiles/)
@@ -82,4 +83,14 @@ test('the card is not drawn while the page is hidden, so it waits afresh when th
 
 test('an app with nothing pending shows no card', () => {
   assert.equal(render({ appId: 9 }, waiting), '')
+})
+
+// The dialog makes everything else in its pane inert. Two copies over one app
+// each make the other inert, so neither can be answered: only AppCanvas, which
+// knows what covers the app, may draw it.
+test('only the app canvas draws the dialog, so two modals never lock each other out', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const source = name => readFile(new URL(name, import.meta.url), 'utf8')
+  assert.doesNotMatch(await source('../Shell.jsx'), /AppKeyRequestCard/)
+  assert.equal((await source('../../AppCanvas/AppCanvas.jsx')).match(/<AppKeyRequestCard\b/g)?.length, 1)
 })

@@ -103,6 +103,22 @@ function keyOwner(target) {
   return holder && !holder.container.contains(top.container) ? holder : top
 }
 
+/**
+ * Whether opening a dialog may move the keyboard focus into it. A modal always
+ * does. A local modal blocks only its own surface while the panes beside it
+ * stay usable, so it may appear while the owner is typing in one of them: it
+ * takes focus only when focus is inside its surface or nowhere in particular.
+ */
+export function dialogTakesFocus({ modal, boundary, active, body }) {
+  if (modal || !boundary || !active || active === body) return true
+  return boundary.contains(active)
+}
+
+/** Whether focus is in a closing dialog or was lost with it, rather than put elsewhere. */
+export function dialogDroppedFocus(container, active, body) {
+  return !active || active === body || container.contains(active)
+}
+
 // A normal modal blocks every branch up to body; a local one only the branches
 // inside its boundary; a non-modal dialog without a boundary blocks nothing.
 function blockedElements(container, modal, boundaryRef) {
@@ -148,6 +164,9 @@ export default function useDialogFocus({
     const stackEntry = { container }
     dialogStack.push(stackEntry)
     const previouslyFocused = document.activeElement
+    const takesFocus = dialogTakesFocus({
+      modal, boundary: inertBoundaryRefRef.current?.current, active: previouslyFocused, body: document.body,
+    })
     const explicitRestoreTarget = restoreFocusRef?.current
     if (lockScroll) lockBodyScroll()
 
@@ -163,6 +182,7 @@ export default function useDialogFocus({
     const focusInitial = () => {
       if (
         !active
+        || !takesFocus
         || !container.isConnected
         || dialogStack.at(-1) !== stackEntry
       ) return
@@ -220,6 +240,9 @@ export default function useDialogFocus({
       if (blockedRef.current === blocked) blockedRef.current = null
       if (lockScroll) unlockBodyScroll()
       if (shouldRestoreFocus?.() === false) return
+      // Focus it never took stays where the owner has since put it; focus the
+      // closing dialog dropped goes back to where the owner was.
+      if (!takesFocus && !dialogDroppedFocus(container, document.activeElement, document.body)) return
       if (explicitRestoreTarget) {
         explicitRestoreTarget.focus?.({ preventScroll: true })
       } else {

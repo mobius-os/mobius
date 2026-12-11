@@ -222,11 +222,12 @@ function Lead({ segments }) {
  * a time: it asks whether to allow the request; a key the owner has no value
  * for yet takes a second step, after Continue, that asks only for the value
  * (Back returns). ``onAnswered`` hears ``'allow'`` or ``'deny'`` once the
- * vault accepted it. As the ``dialog`` over an app it is modal: it takes the
- * keyboard from the app's frame, starting on Not now, and Escape is Not now.
+ * vault accepted it. As the dialog over an app (``dialogPane`` is a ref to
+ * that app's pane) it is modal to that pane only: the app waits inert behind
+ * it while other panes stay usable. It starts on Not now, and Escape is Not now.
  * ``children`` follow the answers.
  */
-export default function KeyRequest({ request, names, onAnswered, lockSet = false, dialog = false, children }) {
+export default function KeyRequest({ request, names, onAnswered, lockSet = false, dialogPane = null, children }) {
   const answer = useKeyAnswer(request, names, { lockSet })
   const { words, guard } = answer
   const [pasting, setPasting] = useState(false)
@@ -247,7 +248,9 @@ export default function KeyRequest({ request, names, onAnswered, lockSet = false
     }
   }
   useDialogFocus({
-    open: dialog,
+    open: Boolean(dialogPane),
+    modal: false,
+    inertBoundaryRef: dialogPane || undefined,
     containerRef: guard.cardProps.ref,
     initialFocusRef: denyRef,
     onClose: () => { if (guard.active && !busy) respond('deny') },
@@ -289,7 +292,7 @@ export default function KeyRequest({ request, names, onAnswered, lockSet = false
   return (
     <div
       className="settings-keys__request"
-      {...(dialog ? { role: 'dialog', 'aria-modal': 'true' } : { role: 'group' })}
+      {...(dialogPane ? { role: 'dialog', 'aria-modal': 'false' } : { role: 'group' })}
       aria-label={second ? words.pasteTitle : `${words.who} asks to use ${request.key}`}
       {...guard.cardProps}
     >
