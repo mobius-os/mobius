@@ -173,7 +173,12 @@ def wait_for_proof(repo: str, sha: str, sleep=time.sleep) -> str:
 
 
 def record(repo: str, tag: str, sha: str, digest: str, state: str) -> None:
-    """Write the draft and its release.json, or confirm a resumed one matches."""
+    """Write the draft and its release.json, or confirm a resumed one matches.
+
+    This runs after the proof wait and before any image tag moves, so it checks
+    again that the tag still names the commit this run validated.
+    """
+    require_tag_names(tag, sha)
     wanted = {"version": tag, "commit": sha, "image": f"{IMAGE}@{digest}"}
     if state == "resume":
         own = next(r for r in releases(repo) if r["tag_name"] == tag)

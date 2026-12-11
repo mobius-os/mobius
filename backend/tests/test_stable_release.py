@@ -120,7 +120,20 @@ def test_a_failed_image_publication_ends_the_wait(monkeypatch):
     release.wait_for_proof("o/r", SHA, sleep=lambda seconds: None)
 
 
+def test_the_tag_is_checked_again_before_the_image_tags_move(monkeypatch):
+  # record is the last step before the image tags move: a tag corrected during
+  # the proof wait must stop the run there, before any draft or image change.
+  calls = []
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: OTHER)
+  monkeypatch.setattr(release, "run", lambda *args, **kwargs: calls.append(args))
+  for state in ("new", "resume"):
+    with pytest.raises(release.Refused, match="not the checked commit"):
+      release.record("o/r", "v1.0.0", SHA, DIGEST, state)
+  assert calls == []
+
+
 def test_a_resumed_release_keeps_the_image_it_recorded(monkeypatch):
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: SHA)
   recorded = {"version": "v1.0.0", "commit": SHA, "image": f"{release.IMAGE}@{DIGEST}"}
   monkeypatch.setattr(release, "releases", lambda repo: [{"tag_name": "v1.0.0", "draft": True}])
   monkeypatch.setattr(release, "read_record", lambda found: recorded)
