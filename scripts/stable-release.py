@@ -3,14 +3,20 @@
 
 A version tag on stable becomes a release in steps that are each safe to rerun:
 
-  gate     the tag is a commit of stable and newer than every other release
+  gate     the tag is a built commit of stable and newer than every other release
   proof    the exact image that passed its launcher proof, by digest
   record   a draft release carrying release.json, before any image tag moves
   publish  the draft becomes the release, last
 
-The draft is the record of a release in progress. Because it exists before the
-image tags move, a later tag is always checked against an interrupted release,
-and a rerun continues the same release without publishing a different image.
+The draft is the record of a release in progress. The request that creates it
+writes the version, commit and image into its notes, so a rerun knows its own
+draft even when the release.json upload was interrupted: it finishes that
+upload and promotes the image the draft names, without choosing a build again.
+Because the draft exists before the image tags move, a later tag is always
+checked against an interrupted release.
+
+`seed` serves .github/workflows/main-image.yml: it names the published release
+that a new image on stable must be upgrade-tested from.
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,6 +37,9 @@ PROOF_ARTIFACT = "image-proof"
 IMAGE_WORKFLOW = "main-image.yml"
 PROOF_POLLS = 120
 PROOF_POLL_SECONDS = 30
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# One line of the draft's notes, hidden where the notes are rendered.
+INTENT = re.compile(r"<!-- mobius-stable-release (\{.*?\}) -->")
 
 
 class Refused(Exception):
@@ -71,18 +81,64 @@ def require_tag_names(tag: str, sha: str) -> None:
         raise Refused(f"{tag} names {current or 'nothing'} on GitHub now, not the checked commit {sha}.")
 
 
-def require_on_stable(tag: str, sha: str) -> None:
+def stable_commits() -> list[str]:
+    """The commits that merges added to stable itself, newest first."""
     git("fetch", "-q", "origin", "stable")
-    if sha not in git("rev-list", "--first-parent", "FETCH_HEAD").splitlines():
+    return git("rev-list", "--first-parent", "FETCH_HEAD").splitlines()
+
+
+def require_on_stable(tag: str, sha: str) -> None:
+    if sha not in stable_commits():
         raise Refused(f"{tag} is not on stable.")
+
+
+def release_record(tag: str, sha: str, digest: str) -> dict:
+    return {"version": tag, "commit": sha, "image": f"{IMAGE}@{digest}"}
+
+
+def recorded_digest(record: dict, tag: str, sha: str) -> str:
+    """The digest a release record names, once it is exactly this release's."""
+    digest = str(record.get("image", "")).removeprefix(f"{IMAGE}@")
+    if not DIGEST.fullmatch(digest) or record != release_record(tag, sha, digest):
+        raise Refused(f"The release record of {tag} does not name one image of {sha}.")
+    return digest
+
+
+def intent_note(wanted: dict) -> str:
+    return f"<!-- mobius-stable-release {json.dumps(wanted, sort_keys=True)} -->"
+
+
+def read_intent(release: dict) -> dict | None:
+    """The release this workflow wrote into a draft's notes when it created it."""
+    found = INTENT.search(release.get("body") or "")
+    try:
+        return json.loads(found.group(1)) if found else None
+    except ValueError:
+        return None
+
+
+def record_asset(release: dict) -> dict | None:
+    """A release's finished release.json upload; an interrupted one is no record."""
+    return next((
+        asset for asset in release.get("assets", [])
+        if asset["name"] == RECORD_NAME and asset.get("state") == "uploaded"
+    ), None)
 
 
 def read_record(release: dict) -> dict | None:
     """The release.json this workflow attached to a release, if it has one."""
-    for asset in release.get("assets", []):
-        if asset["name"] == RECORD_NAME:
-            return json.loads(gh_api(asset["url"], "-H", "Accept: application/octet-stream"))
-    return None
+    asset = record_asset(release)
+    return json.loads(gh_api(asset["url"], "-H", "Accept: application/octet-stream")) if asset else None
+
+
+def recorded(release: dict) -> dict | None:
+    """What this workflow recorded for a release, or None when it made none.
+
+    A draft is known by the intent in its notes, which exists from the request
+    that created it; its release.json may still be missing. A published release
+    is read from the release.json it was published with.
+    """
+    return read_intent(release) if release["draft"] else read_record(release)
 
 
 def own_state(release: dict | None, record: dict | None, tag: str, sha: str) -> str:
@@ -95,6 +151,17 @@ def own_state(release: dict | None, record: dict | None, tag: str, sha: str) -> 
     if record.get("commit") != sha:
         raise Refused(f"The {kind} {tag} records commit {record.get('commit')}, not {sha}.")
     return "resume" if release["draft"] else "done"
+
+
+def last_release_before(published: dict[str, str], sha: str, ancestor=is_ancestor) -> str | None:
+    """The tag of the newest published release that this commit comes after."""
+    newest = None
+    for tag, commit in published.items():
+        if commit == sha or not ancestor(commit, sha):
+            continue
+        if newest is None or ancestor(published[newest], commit):
+            newest = tag
+    return newest
 
 
 def blocking_releases(others: dict[str, str], sha: str, ancestor=is_ancestor) -> list[str]:
@@ -127,12 +194,70 @@ def releases(repo: str) -> list[dict]:
     return [release for page in pages for release in page]
 
 
+def predecessor(repo: str, sha: str) -> dict | None:
+    """The release.json of the Stable release an owner runs before this commit's.
+
+    Only this workflow's published releases carry release.json. None is the
+    first-release baseline: no Stable release is published yet.
+    """
+    stable = {r["tag_name"]: r for r in releases(repo) if not r["draft"] and record_asset(r)}
+    published = {tag: tag_commit(tag) for tag in stable}
+    unknown = sorted(tag for tag, commit in published.items() if commit is None)
+    if unknown:
+        # Choosing an older release instead would test the wrong upgrade.
+        raise Refused(f"These published releases have no fetched tag: {', '.join(unknown)}.")
+    tag = last_release_before(published, sha)
+    if tag is None:
+        return None
+    found = read_record(stable[tag]) or {}
+    recorded_digest(found, tag, published[tag])
+    return found
+
+
+def seed_outputs(repo: str, sha: str) -> dict[str, str]:
+    """What the launcher proof of a new stable image installs first."""
+    seed = predecessor(repo, sha)
+    if seed is None:
+        return {"seed": "null", "commit": "", "digest": ""}
+    return {"seed": json.dumps(seed), "commit": seed["commit"], "digest": seed["image"].rpartition("@")[2]}
+
+
+def image_runs(repo: str, sha: str) -> list[dict]:
+    """The image publications of a commit that ran for stable.
+
+    Only a run for stable proves its launcher by digest and from the published
+    release, so the run main made for the same commit is not a release proof.
+    """
+    path = f"repos/{repo}/actions/workflows/{IMAGE_WORKFLOW}/runs?head_sha={sha}&branch=stable"
+    return json.loads(gh_api(path))["workflow_runs"]
+
+
+def require_built_commit(repo: str, tag: str, sha: str) -> None:
+    """Refuse a commit that no image publication will ever build.
+
+    The merge queue can add several merges to stable in one update, and only
+    the last commit of an update starts main-image.yml. The newest commit may
+    still be waiting for GitHub to list its run; an older one with no run has
+    none coming, so the proof wait would only run out.
+    """
+    commits = stable_commits()
+    newer = commits[:commits.index(sha)]
+    if not newer or image_runs(repo, sha):
+        return
+    built = next((commit for commit in reversed(newer) if image_runs(repo, commit)), None)
+    raise Refused(
+        f"{tag} names {sha}, which stable received together with later merges in one update. "
+        f"Only the last commit of an update gets an image{f': {built}' if built else ''}. "
+        "Tag the commit that was built, with a new version."
+    )
+
+
 def gate(repo: str, tag: str, sha: str) -> str:
     require_on_stable(tag, sha)
     require_tag_names(tag, sha)
     listed = releases(repo)
     own = next((r for r in listed if r["tag_name"] == tag), None)
-    state = own_state(own, read_record(own) if own else None, tag, sha)
+    state = own_state(own, recorded(own) if own else None, tag, sha)
     others = {
         r["tag_name"]: commit for r in listed
         if r["tag_name"] != tag and (commit := tag_commit(r["tag_name"]))
@@ -140,21 +265,35 @@ def gate(repo: str, tag: str, sha: str) -> str:
     blocking = blocking_releases(others, sha)
     if blocking:
         raise Refused(f"{tag} is not newer than these releases: {', '.join(blocking)}.")
+    if state == "new":
+        require_built_commit(repo, tag, sha)
     return state
 
 
-def image_runs(repo: str, sha: str) -> list[dict]:
-    path = f"repos/{repo}/actions/workflows/{IMAGE_WORKFLOW}/runs?head_sha={sha}"
-    return json.loads(gh_api(path))["workflow_runs"]
+def download_proof(repo: str, run_id: int) -> dict:
+    """The artifact the last job of an image publication uploaded."""
+    with tempfile.TemporaryDirectory() as folder:
+        run("gh", "run", "download", str(run_id), "--repo", repo, "--name", PROOF_ARTIFACT, "--dir", folder)
+        return json.loads((Path(folder) / "image-proof.json").read_text(encoding="utf-8"))
 
 
 def proven_digest(repo: str, run_id: int, sha: str) -> str:
-    """The digest that run proved, from the artifact its last job uploaded."""
-    with tempfile.TemporaryDirectory() as folder:
-        run("gh", "run", "download", str(run_id), "--repo", repo, "--name", PROOF_ARTIFACT, "--dir", folder)
-        proof = json.loads((Path(folder) / "image-proof.json").read_text(encoding="utf-8"))
+    """The digest that run proved, if its proof still holds for this release.
+
+    The launcher proof upgraded from the release that was published when the
+    image was built. A release published since then is what owners run now, and
+    the upgrade from it to this image was never tested.
+    """
+    proof = download_proof(repo, run_id)
     if proof.get("commit") != sha:
         raise Refused(f"The image proof of run {run_id} is for {proof.get('commit')}, not {sha}.")
+    seed, current = proof.get("seed"), predecessor(repo, sha)
+    if seed != current:
+        names = [found["version"] if found else "no Stable release" for found in (seed, current)]
+        raise Refused(
+            f"The image of {sha} was upgrade-tested from {names[0]}, but owners now run {names[1]}. "
+            f"Rerun its image publication (run {run_id}), then this release."
+        )
     return proof["digest"]
 
 
@@ -172,26 +311,61 @@ def wait_for_proof(repo: str, sha: str, sleep=time.sleep) -> str:
     raise Refused(f"No image publication for {sha} succeeded within 60 minutes.")
 
 
-def record(repo: str, tag: str, sha: str, digest: str, state: str) -> None:
-    """Write the draft and its release.json, or confirm a resumed one matches.
+def write_record(folder: str, wanted: dict) -> str:
+    path = Path(folder) / RECORD_NAME
+    path.write_text(json.dumps(wanted, indent=2) + "\n", encoding="utf-8")
+    return str(path)
 
-    This runs after the proof wait and before any image tag moves, so it checks
-    again that the tag still names the commit this run validated.
+
+def own_draft(repo: str, tag: str) -> dict:
+    found = next((r for r in releases(repo) if r["tag_name"] == tag and r["draft"]), None)
+    if found is None:
+        raise Refused(f"The draft release {tag} is gone; rerun the release.")
+    return found
+
+
+def resume_draft(repo: str, tag: str, sha: str) -> str:
+    """Finish the draft an earlier run left and return the digest it names.
+
+    The draft is the only source of that digest: a rebuild of the same commit
+    or an expired proof must not change or stop a release that already started.
+    """
+    own = own_draft(repo, tag)
+    wanted = read_intent(own) or {}
+    digest = recorded_digest(wanted, tag, sha)
+    if read_record(own) is None:
+        with tempfile.TemporaryDirectory() as folder:
+            # --clobber replaces what an interrupted upload left under the name.
+            run("gh", "release", "upload", tag, write_record(folder, wanted), "--repo", repo, "--clobber")
+        own = own_draft(repo, tag)
+    if read_record(own) != wanted:
+        raise Refused(f"The release.json of the draft release {tag} is not the release its notes name.")
+    return digest
+
+
+def record(repo: str, tag: str, sha: str, digest: str, state: str) -> str:
+    """Write the draft and its release.json, or finish a resumed one.
+
+    Returns the digest to promote. This runs after the proof wait and before
+    any image tag moves, so it checks again that the tag still names the commit
+    this run validated.
     """
     require_tag_names(tag, sha)
-    wanted = {"version": tag, "commit": sha, "image": f"{IMAGE}@{digest}"}
     if state == "resume":
-        own = next(r for r in releases(repo) if r["tag_name"] == tag)
-        if read_record(own) != wanted:
+        resumed = resume_draft(repo, tag, sha)
+        if digest and digest != resumed:
             raise Refused(f"The draft release {tag} records another image than the proven {digest}.")
-        return
+        return resumed
+    wanted = release_record(tag, sha, digest)
+    recorded_digest(wanted, tag, sha)
     with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / RECORD_NAME
-        path.write_text(json.dumps(wanted, indent=2) + "\n", encoding="utf-8")
+        # The notes carry the intent in the request that creates the draft; the
+        # file is uploaded by a second request that can fail on its own.
         run(
-            "gh", "release", "create", tag, str(path), "--repo", repo, "--draft",
-            "--verify-tag", "--generate-notes", "--title", f"Möbius {tag}",
+            "gh", "release", "create", tag, write_record(folder, wanted), "--repo", repo, "--draft",
+            "--verify-tag", "--notes", intent_note(wanted), "--generate-notes", "--title", f"Möbius {tag}",
         )
+    return digest
 
 
 def publish(repo: str, tag: str, sha: str) -> None:
@@ -204,22 +378,30 @@ def write_output(name: str, value: str) -> None:
         out.write(f"{name}={value}\n")
 
 
+def run_step(args: argparse.Namespace, repo: str, ref: str, sha: str) -> dict[str, str]:
+    """Run one step and return the outputs its workflow reads."""
+    if args.step == "gate":
+        return {"state": gate(repo, ref, sha)}
+    if args.step == "proof":
+        return {"digest": wait_for_proof(repo, sha)}
+    if args.step == "record":
+        return {"digest": record(repo, ref, sha, args.digest, args.state)}
+    if args.step == "seed":
+        return seed_outputs(repo, sha)
+    publish(repo, ref, sha)
+    return {}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("step", choices=("gate", "proof", "record", "publish"))
+    parser.add_argument("step", choices=("gate", "proof", "record", "publish", "seed"))
     parser.add_argument("--digest", default="")
     parser.add_argument("--state", default="")
     args = parser.parse_args()
-    repo, tag, sha = (os.environ[name] for name in ("GITHUB_REPOSITORY", "GITHUB_REF_NAME", "GITHUB_SHA"))
+    repo, ref, sha = (os.environ[name] for name in ("GITHUB_REPOSITORY", "GITHUB_REF_NAME", "GITHUB_SHA"))
     try:
-        if args.step == "gate":
-            write_output("state", gate(repo, tag, sha))
-        elif args.step == "proof":
-            write_output("digest", wait_for_proof(repo, sha))
-        elif args.step == "record":
-            record(repo, tag, sha, args.digest, args.state)
-        else:
-            publish(repo, tag, sha)
+        for name, value in run_step(args, repo, ref, sha).items():
+            write_output(name, value)
     except Refused as refusal:
         print(refusal, file=sys.stderr)
         return 1

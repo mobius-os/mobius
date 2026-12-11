@@ -126,22 +126,51 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
+    outputs:
+      digest: ${{ steps.launcher.outputs.digest }}
+      seed: ${{ steps.seed.outputs.seed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: The published worker arrives through the installed launcher
+      # An owner on Stable runs the last published release, not the last merge
+      # into stable: a merge is offered only once its version tag is released.
+      - id: seed
+        name: Find the published Stable release this image upgrades from
+        if: github.ref == 'refs/heads/stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/stable-release.py seed
+      - id: launcher
+        name: The published worker arrives through the installed launcher
+        env:
+          EXPECTED_DIGEST: ${{ needs.publish.outputs.digest }}
+          SEED_COMMIT: ${{ steps.seed.outputs.commit }}
+          SEED_DIGEST: ${{ steps.seed.outputs.digest }}
         run: |
           image=ghcr.io/mobius-os/mobius
-          previous=""
-          for sha in $(git rev-list --first-parent --max-count=200 "${GITHUB_SHA}~1"); do
-            if docker manifest inspect "$image:sha-$sha" >/dev/null 2>&1; then previous=$sha; break; fi
-          done
+          # On main, and on stable before its first release, the previous
+          # release is the nearest earlier commit with a published image.
+          previous="$SEED_COMMIT"
+          if [ -z "$previous" ]; then
+            for sha in $(git rev-list --first-parent --max-count=200 "${GITHUB_SHA}~1"); do
+              if docker manifest inspect "$image:sha-$sha" >/dev/null 2>&1; then previous=$sha; break; fi
+            done
+          fi
           [ -n "$previous" ] || { echo "no earlier published release"; exit 1; }
           # The installer runs as root over this runner-owned checkout.
           sudo git config --global --add safe.directory '*'
-          sudo scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"
+          if [ "$GITHUB_REF" != refs/heads/stable ]; then
+            sudo scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"
+            exit 0
+          fi
+          # A Stable release promotes this build by digest and replaces the
+          # recorded image of the published release. The proof must have run
+          # exactly those two images, whatever their sha tags name by now.
+          sudo env MOBIUS_PREVIOUS_DIGEST="$SEED_DIGEST" MOBIUS_TARGET_DIGEST="$EXPECTED_DIGEST" \
+            scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"
+          echo "digest=$EXPECTED_DIGEST" >> "$GITHUB_OUTPUT"
 
   prove:
     # A Stable release promotes the exact image that passed, by digest. The sha
@@ -154,6 +183,8 @@ jobs:
       - name: Record the digest that the launcher proof ran against
         env:
           EXPECTED_DIGEST: ${{ needs.publish.outputs.digest }}
+          LAUNCHER_DIGEST: ${{ needs.host-helper-adoption.outputs.digest }}
+          SEED: ${{ needs.host-helper-adoption.outputs.seed }}
           SHA_IMAGE: ${{ env.MOBIUS_IMAGE_REPOSITORY }}:sha-${{ github.sha }}
         run: |
           set -euo pipefail
@@ -164,8 +195,14 @@ jobs:
             echo "The sha tag names $tested, not the $EXPECTED_DIGEST this run published." >&2
             exit 1
           fi
-          jq -n --arg commit "$GITHUB_SHA" --arg digest "$EXPECTED_DIGEST" \
-            '{commit: $commit, digest: $digest}' > image-proof.json
+          # On stable the launcher proof itself names the manifest it ran, and
+          # the published release it upgraded from. A Stable release reads both.
+          if [ "$GITHUB_REF" = refs/heads/stable ] && [ "$LAUNCHER_DIGEST" != "$EXPECTED_DIGEST" ]; then
+            echo "The launcher proof ran ${LAUNCHER_DIGEST:-no verified image}, not the $EXPECTED_DIGEST this run published." >&2
+            exit 1
+          fi
+          jq -n --arg commit "$GITHUB_SHA" --arg digest "$EXPECTED_DIGEST" --argjson seed "${SEED:-null}" \
+            '{commit: $commit, digest: $digest, seed: $seed}' > image-proof.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-proof

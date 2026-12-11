@@ -957,6 +957,13 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   )
   assert steps == sorted(steps)
   assert steps[2] < move < steps[3]
+  # Only a new release chooses a build. Every release, resumed or new, moves
+  # the image tags to the digest its draft names.
+  proof = release.split("      - id: proof\n", 1)[1].split("      - id: record\n", 1)[0]
+  assert "if: steps.gate.outputs.state == 'new'" in proof
+  assert release.count("steps.proof.outputs.digest") == 1
+  moving = release.split("      - name: Move the stable and version image tags", 1)[1]
+  assert "DIGEST: ${{ steps.record.outputs.digest }}" in moving.split("        run:", 1)[0]
   for action in (
     "actions/checkout", "docker/setup-buildx-action", "docker/login-action",
   ):
@@ -977,6 +984,32 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   assert "needs: [publish, host-helper-adoption]" in prove
   assert "name: image-proof" in prove
   _assert_pinned_action(prove, "actions/upload-artifact")
+  # On stable the launcher proof starts from the published release owners run
+  # and binds both images by digest; the proof records what it verified.
+  launcher = image_workflow.split("\n  host-helper-adoption:\n", 1)[1].split("\n  prove:\n", 1)[0]
+  seed = launcher.split("      - id: seed\n", 1)[1].split("      - id: launcher\n", 1)[0]
+  assert "if: github.ref == 'refs/heads/stable'" in seed
+  assert "run: python3 scripts/stable-release.py seed" in seed
+  assert 'previous="$SEED_COMMIT"' in launcher
+  bound = (
+    'sudo env MOBIUS_PREVIOUS_DIGEST="$SEED_DIGEST" MOBIUS_TARGET_DIGEST="$EXPECTED_DIGEST" \\\n'
+    '            scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"\n'
+    '          echo "digest=$EXPECTED_DIGEST" >> "$GITHUB_OUTPUT"\n'
+  )
+  assert launcher.rstrip("\n").endswith(bound.rstrip("\n"))
+  # main keeps its launcher proof and its promotion exactly as they were.
+  unbound = (
+    '          if [ "$GITHUB_REF" != refs/heads/stable ]; then\n'
+    '            sudo scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"\n'
+    '            exit 0\n'
+    '          fi\n'
+  )
+  assert unbound in launcher and launcher.index(unbound) < launcher.index(bound)
+  assert "digest: ${{ steps.launcher.outputs.digest }}" in launcher
+  assert "seed: ${{ steps.seed.outputs.seed }}" in launcher
+  assert '[ "$GITHUB_REF" = refs/heads/stable ] && [ "$LAUNCHER_DIGEST" != "$EXPECTED_DIGEST" ]' in prove
+  assert "'{commit: $commit, digest: $digest, seed: $seed}' > image-proof.json" in prove
+  assert "LAUNCHER_DIGEST" not in promote and "SEED" not in promote
 
 
 def test_hosted_concurrency_is_scoped_to_the_pull_request():

@@ -130,18 +130,39 @@ release is a version tag on it. Instances do not read Stable releases yet.
    from a release branch made from `stable` that picks the changes to release.
 2. Add it to the merge queue. The queue tests the merged tree and adds it as a
    merge commit, so `stable` keeps the history of `main`. `main-image.yml`
-   publishes the image of that commit and records the digest that passed its
-   launcher proof.
-3. Tag that commit and push the tag: `git tag v1.2.3 <commit>` and
-   `git push origin v1.2.3`. `.github/workflows/stable-release.yml` checks the
-   tag, waits for the image proof, records a draft release with `release.json`
-   (version, commit and image digest), moves the `stable` and `v1.2.3` image
-   tags to that digest, and publishes the release last.
+   publishes the image of the commit that `stable` points at after the queue's
+   update and records the digest that passed its launcher proof. When the
+   queue adds several pull requests in one update, only the last merge commit
+   gets an image; the merge commits under it cannot be released by themselves.
+3. Tag the commit that got the image and push the tag: `git tag v1.2.3 <commit>`
+   and `git push origin v1.2.3`. `.github/workflows/stable-release.yml` checks
+   the tag, waits for the image proof, records a draft release with
+   `release.json` (version, commit and image digest), moves the `stable` and
+   `v1.2.3` image tags to that digest, and publishes the release last.
 
 The merge alone offers nothing; the tag does. Tags are released in order, one
-at a time. A tag that is not newer than every recorded release is refused, and
-a rerun continues the release it recorded. The decisions are in
+at a time. A tag that is not newer than every recorded release is refused. So
+is a tag on a commit that got no image; a version tag cannot be moved, so tag
+the built commit with the next version. The decisions are in
 `scripts/stable-release.py`.
+
+A rerun continues the release its draft names. The draft's notes carry the
+version, commit and image from the request that creates it, so a rerun adds a
+`release.json` whose upload was interrupted and promotes that same image. It
+does not choose a build again.
+
+The launcher proof of an image on `stable` first installs the last published
+Stable release, the commit and image in its `release.json`, because that is
+what owners on Stable run. Before the first Stable release it installs the
+nearest earlier commit with a published image, as on `main`. It checks by
+digest that it ran the recorded image of that release and the image its own
+run published. Only an image publication that ran for `stable` proves a
+release, so the commit `stable` was created from is not released by itself.
+If another release is published after an image was proven, the release of that
+image is refused until its image publication is rerun. Do not rerun the image
+publication of a commit that is already released: that replaces its `sha-`
+tag, and the next launcher proof refuses a previous release that is no longer
+the released image.
 
 Two repository rules must exist before the first release: `stable` merges only
 through a merge queue that uses merge commits, and `v*` tags cannot be moved or

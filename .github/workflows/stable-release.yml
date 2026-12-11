@@ -35,13 +35,16 @@ jobs:
           fetch-depth: 0
       # The decisions live in scripts/stable-release.py, where tests run them.
       - id: gate
-        name: Require a commit of stable that is newer than every release
+        name: Require a built commit of stable that is newer than every release
         run: python3 scripts/stable-release.py gate
+      # A resumed release promotes the image its draft names. It must not
+      # choose a build again, or depend on a proof artifact that can expire.
       - id: proof
         name: Wait for the image that passed its launcher proof
-        if: steps.gate.outputs.state != 'done'
+        if: steps.gate.outputs.state == 'new'
         run: python3 scripts/stable-release.py proof
-      - name: Record the release as a draft before any image tag moves
+      - id: record
+        name: Record the release as a draft before any image tag moves
         if: steps.gate.outputs.state != 'done'
         env:
           DIGEST: ${{ steps.proof.outputs.digest }}
@@ -58,7 +61,7 @@ jobs:
       - name: Move the stable and version image tags to the proven image
         if: steps.gate.outputs.state != 'done'
         env:
-          DIGEST: ${{ steps.proof.outputs.digest }}
+          DIGEST: ${{ steps.record.outputs.digest }}
         run: |
           set -euo pipefail
           # Promote the digest itself: the sha tag can be rebuilt after its proof.
