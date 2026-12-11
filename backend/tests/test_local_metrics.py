@@ -193,3 +193,10 @@ def test_with_no_container_limit_the_meters_compare_against_the_host(system):
   memory = local_metrics._memory_section(groups)
   assert memory["limit_label"].endswith(" host")
   assert memory["percent"] == "26%"
+
+
+def test_the_local_card_adds_no_runtime_line_that_repeats_it():
+  # The card already shows "Self-hosted" and its Active badge; empty runtime
+  # labels make the meters leave the line out.
+  runtime = local_metrics.collect_local_metrics()["runtime"]
+  assert not any(runtime.values())

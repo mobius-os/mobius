@@ -324,9 +324,11 @@ def collect_local_metrics() -> dict:
   groups = _container_cgroups()
   prev, now = _sample_pair(groups)
   return {
+    # The card already says it is self-hosted and Active; an empty runtime
+    # line is left out rather than repeating that.
     "runtime": {
-      "status_label": "Online and ready",
-      "region_label": "Self-hosted",
+      "status_label": "",
+      "region_label": "",
       "latest_deployment_at": "",
       "data_status": "",
     },
