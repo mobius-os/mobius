@@ -72,6 +72,7 @@ export default function ProjectsDirectory({
   onColor,
   onPin,
   onDelete,
+  onOpenRemote,
 }) {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState(readSort)
@@ -120,7 +121,7 @@ export default function ProjectsDirectory({
               <ProjectCreateMenu showLabel templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} className="projects-add-menu" />
             </div>
           </header>
-          <ProjectInvitations onOpenProject={onOpen} />
+          <ProjectInvitations onOpenRemote={onOpenRemote} />
           {status === 'loading' ? (
             <p className="projects-empty" role="status">Loading projects…</p>
           ) : status === 'error' ? (

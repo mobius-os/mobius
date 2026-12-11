@@ -90,6 +90,7 @@ from app.routes import (
   admin_router, agent_coordination_router, apps_router, app_services_router,
   app_consent_router,
   agent_gateway_router,
+  agent_relay_router,
   app_agent_router,
   app_tools_router,
   auth_router, browser_access_router,
@@ -134,10 +135,12 @@ from app.routes import (
   project_handle_invites_router,
   project_clashes_router,
   project_agent_router,
-  live_copy_source_router,
+  project_agent_relay_router,
+  project_member_access_router,
+  remote_projects_router,
+  remote_project_chats_router,
   project_change_stream_router,
   project_guest_chats_router,
-  live_copies_router,
   connect_offers_router,
   shared_apps_router,
   router_import_failures,
@@ -1205,10 +1208,12 @@ app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
 app.include_router(project_agent_router)
-app.include_router(live_copy_source_router)
+app.include_router(project_agent_relay_router)
+app.include_router(project_member_access_router)
+app.include_router(remote_projects_router)
+app.include_router(remote_project_chats_router)
 app.include_router(project_change_stream_router)
 app.include_router(project_guest_chats_router)
-app.include_router(live_copies_router)
 app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
@@ -1221,6 +1226,7 @@ app.include_router(model_relay_router)
 app.include_router(agent_coordination_router)
 app.include_router(app_tools_router)
 app.include_router(agent_gateway_router)
+app.include_router(agent_relay_router)
 app.include_router(app_agent_router)
 app.include_router(delegations_router)
 app.include_router(chat_waits_router)

@@ -8,6 +8,8 @@ and carries the same delegation lineage, so it stays a delegated credential. A
 top-level agent's app token carries the agent's chat (``via_agent_chat``): it still
 works wherever an app token does, but a route that wants the owner's own tap
 refuses it, so an agent cannot turn its bearer into a clean app credential there.
+An app service or tool invocation an agent starts carries the same chat into its
+APP_TOKEN (app_services.request_actor), so that hop cannot launder it either.
 """
 
 import asyncio
@@ -915,10 +917,15 @@ async def providers_status(
   window, so the sign-in can end up to three days before it.
   """
   require_chat_embed_operation(principal, "models:read")
-  is_owner_caller = (
+  return await provider_statuses(for_owner=(
     principal.app_id is None and principal.scope == "owner"
     and not acts_for_guest(principal)
-  )
+  ))
+
+
+async def provider_statuses(*, for_owner: bool) -> dict:
+  """Each provider's availability here, as ``providers_status`` answers it.
+  ``for_owner`` adds what only this Möbius's owner sees."""
   from app.providers import PROVIDERS, provider_selectable
   data_dir = get_settings().data_dir
   from app.providers import refresh_app_model_providers
@@ -937,12 +944,12 @@ async def providers_status(
       "error": error,
       "available": enabled,
     }
-    if pid == "mobius" and error is None and is_owner_caller:
+    if pid == "mobius" and error is None and for_owner:
       try:
         out[pid]["trial"] = await run_in_threadpool(provider.trial_status)
       except Exception:
         out[pid]["trial"] = None
-    if pid == "claude" and error is None and is_owner_caller:
+    if pid == "claude" and error is None and for_owner:
       from app.providers import claude_login_expires_at
       out[pid]["login_expires_at"] = await run_in_threadpool(
         claude_login_expires_at, data_dir,

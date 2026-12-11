@@ -58,10 +58,21 @@ capture a different width, override the environment variables for that one
 invocation (`VIEWPORT_WIDTH=390 VIEWPORT_HEIGHT=844 bash
 "$SCRIPTS_DIR/agent-screenshot.sh" …`). The helper's auth probe requires the
 server to be reachable: it cannot capture while the backend is down, by design.
-A capture narrower than 1024 px swaps the browser for one without the desktop
-pointer settings, so your next plain `agent-browser` command restarts the
-session on a blank page. Take the phone-width capture last, after your
-interaction and desktop captures, or prepare the page again afterwards.
+Desktop pointer settings apply from 1024 px wide. An override that crosses
+1024 px from the owner's width, in either direction, relaunches the shared
+browser with the other launch settings, and only the helper's own process sees
+them, so your next plain `agent-browser` command relaunches it again on a blank
+page. Take that capture last, after your interaction and owner-width captures,
+or prepare the page again afterwards. To interact at the other width, the
+helper prints the `AGENT_BROWSER_EXECUTABLE_PATH` value it launched with; give
+your own `agent-browser` commands that value until you return to the owner's
+width. That is the one exception to keeping `AGENT_BROWSER_*` unchanged above:
+the printed value matches the browser the helper left running.
+
+A hidden page (a background tab or minimized window) cannot paint, so a
+capture never waits on one: a normal capture relaunches the browser once, and
+`--current-page` stops and tells you to close the other tabs and select the
+page with `agent-browser tab <id>`.
 
 Font fidelity: if the container's fontconfig lacks a sans-serif alias (a fresh
 container before setup restores it), generic `sans-serif`/`system-ui` stacks
@@ -163,6 +174,26 @@ The frame context scopes refs and snapshots, not everything:
   view actually moves (a wheel at the very top moves nothing and loads
   nothing), and wait for the page; each burst loads one older page. To read
   older messages as data, use `mapi "/api/chats/$CHAT_ID?limit=500"`.
+- **Network output contains credentials.** A HAR, `network request <id>` and
+  raw `network requests` output can include `Authorization` and `Cookie`
+  header values, tokens in URLs, and request and response bodies (the shell's
+  `/api/auth/app-token` reply is a bearer token), and anything printed lands in
+  the transcript. For timings and statuses, record without bodies
+  (`agent-browser network har start --content none`, then `network har stop
+  "$TMPDIR/app.har"`); keep a HAR in `$TMPDIR` and never share or commit it.
+  Never print it whole or `cat`/`grep` it; summarize it instead, keeping each
+  URL's path and only the names of headers sent:
+
+```bash
+python3 -I - "$TMPDIR/app.har" <<'EOF'
+import json, sys, urllib.parse
+for e in json.load(open(sys.argv[1]))["log"]["entries"]:
+  r = e["request"]
+  names = ",".join(sorted({h["name"].lower() for h in r["headers"]}))
+  print(r["method"], e["response"]["status"], round(e["time"]), "ms",
+        urllib.parse.urlsplit(r["url"]).path, "headers:", names)
+EOF
+```
 
 For press-and-hold or drag, let a ref place the pointer, then press (on the
 standalone page; in a shell frame the hover shares the offset shift above):

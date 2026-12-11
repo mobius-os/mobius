@@ -36,7 +36,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
-import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, BASE, chatPath } from '../../api/client.js'
+import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
 import { invalidateSharedRuntimeRead, sharedRuntimeRead } from './runtimeReads.js'
 import {
   chatMessagesQueryKey,
@@ -46,6 +46,7 @@ import {
 } from '../../hooks/queries.js'
 import useStreamConnection from './useStreamConnection.js'
 import useScrollMode from './useScrollMode.js'
+import { PIN_OFFSET } from './chatContract.js'
 import usePaginationLifecycle, {
   cancelOlderPageWork,
   olderPageIsCurrent,
@@ -122,6 +123,7 @@ import BrainUsageButton from './BrainUsageButton.jsx'
 import ConnectionStatus from './ConnectionStatus.jsx'
 import ProgressRail from './ProgressRail.jsx'
 import useFootReveal from './hooks/useFootReveal.js'
+import { attachShortChatSpring } from './shortChatSpring.js'
 import GoalPlanDetails from './GoalPlanDetails.jsx'
 import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
@@ -222,7 +224,7 @@ import {
 import { beginFinishedReplyHandoff, reconcileFinishedReplyHandoff } from './finishedReplyHandoff.js'
 import { assistantReplyGroups } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
-import { footerCopyParts, footerHasCopy, replyFooters } from './replyFooter.js'
+import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from './replyFooter.js'
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
 import { olderHistoryBatches } from './olderHistoryBatches.js'
 import {
@@ -274,7 +276,6 @@ import {
 import {
   clearFailedSendAttempt,
   coordinateFailedSendRecovery,
-  sendAttemptIsDurable,
   settleFailedSendConfirmation,
 } from './sendAttemptRecovery.js'
 import {
@@ -452,6 +453,10 @@ export default function ChatView({
   // An embedded chat whose session may not send (someone else's shared
   // project chat): no composer.
   readOnly = false,
+  // An embedded chat's session operations (routes/chat_embed). Its controls
+  // follow them: a project member's own chat that they pay for carries
+  // `chat:lifecycle` (condense, switch provider) and `chat:usage`.
+  embedOperations = null,
   guidance = null,
   quickActions = null,
   getContext = null,
@@ -951,6 +956,13 @@ export default function ChatView({
   const [showChanges, setShowChanges] = useState(false)
   const [showUsage, setShowUsage] = useState(false)
   const [showNetwork, setShowNetwork] = useState(false)
+  // What this chat may do here. Outside an embed: everything its owner may.
+  // An embedded session reads its own usage only with `chat:usage`, and
+  // condenses (or changes provider) only with `chat:lifecycle`. Its summary,
+  // the agent's context, changes and network stay the owner's: they read her
+  // system prompt, her other chats and her agents.
+  const canReadUsage = !embedded || Boolean(embedOperations?.includes('chat:usage'))
+  const canCondense = !embedded || Boolean(embedOperations?.includes('chat:lifecycle'))
   const changesReturnFocusRef = useRef(null)
   const [visibleMessageMetaKey, setVisibleMessageMetaKey] = useState(null)
   const messageMetaTimerRef = useRef(null)
@@ -4551,7 +4563,7 @@ export default function ChatView({
     preparing: preparingCompaction, compactionProgress,
     runCompactCommand, continueCompaction, stopCompactCommand, stopComposerWork,
   } = useCompactCommands({
-    chatId, provisionalNewChat, hidden, embedded, serverCompactingKind,
+    chatId, provisionalNewChat, hidden, compactionAvailable: canCondense, serverCompactingKind,
     activationSettledRef, inputValueRef, setComposerInput, setSendFailure, fetchMessages,
     stopTurn: handleStop,
     // /context measures the parts on demand with a short-lived cache; a
@@ -4810,9 +4822,10 @@ export default function ChatView({
     void runCompactCommandRef.current?.('', null)
   }, [])
   // The fresh session is the /compact handoff, which the server reserves for
-  // the owner's lifecycle control: a chat embed has no manual compaction and a
-  // shared-workspace guest is refused, so neither is offered the button.
-  const canStartFreshSession = canStartRefusalFreshSession({ embedded })
+  // the owner's lifecycle control (or an embed holding `chat:lifecycle`): any
+  // other chat embed has no manual compaction and a shared-workspace guest is
+  // refused, so neither is offered the button.
+  const canStartFreshSession = canStartRefusalFreshSession({ embedded: !canCondense })
   // Cancel one queued message via DELETE. Keep reconciliation scoped to that
   // CID: full queue snapshots can arrive out of order when two rows are
   // cancelled quickly and would otherwise resurrect a sibling cancellation.
@@ -5004,7 +5017,7 @@ export default function ChatView({
       // The latest runtime read after a Stop request that carried the queue.
       let serverQueue = null
       const requestStopOnce = async () => {
-        const stopRes = await fetch(`${BASE}/api/chat/stop`, {
+        const stopRes = await fetch(apiUrl('/api/chat/stop'), {
           method: 'POST',
           headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ chat_id: chatId }),
@@ -5730,6 +5743,10 @@ export default function ChatView({
   // the loaded page changes re-checks both.
   useFootReveal(scrollRef, footRef, footHandoffsRef, !showEmpty && !showLoadError)
   const hasTranscript = !showEmpty && !showLoadError
+  useEffect(() => {
+    if (embedded || hidden || !hasTranscript || !transcriptPaintable || !scrollRef.current) return
+    return attachShortChatSpring(scrollRef.current)
+  }, [chatId, embedded, hidden, hasTranscript, transcriptPaintable])
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!el) {
@@ -6397,8 +6414,9 @@ export default function ChatView({
   // One footer per complete answer. Only the current answer follows the live
   // surface: it keeps its line, without controls, while the same answer
   // continues (a question answered inside its row), and leaves it to the new
-  // reply when another turn starts. An answer a still-running run wrote
-  // (before a visible steer) stays working until that run settles.
+  // reply when another turn starts. A visible owner message settles the
+  // answer before it even while the run that wrote it continues; Branch on
+  // such an answer waits for its footer's `branchReady`.
   const footerLiveIndex = showActiveAssistantSurface
     ? (activeMirrorMsgIdx >= 0 ? activeMirrorMsgIdx : messages.length) : -1
   const runningRoot = turnActive
@@ -6563,12 +6581,13 @@ export default function ChatView({
       liveQuestionId={answerableQuestionId}
       pendingQuestionRef={pendingQuestionRef}
       resumeCardRef={resumeCardRef}
-      isStreaming={continuingRun || (active && activeAssistantIsStreaming)}
+      isStreaming={groupFooter?.state !== 'settled' && (continuingRun || (active && activeAssistantIsStreaming))}
       isLastMsg={last}
       previousMsg={last ? previousVisibleMessage(peerTimeline.messages, tail.index) : null}
       // Each complete answer keeps its own footer; only one the running turn
       // is still writing, or briefly the one it is leaving, has no controls.
       footer={groupFooter?.state ?? null}
+      copyPending={footerCopyPending(groupFooter, stretchStartRows)}
       copy={footerHasCopy(groupFooter, {
         startRows: stretchStartRows, messages: peerTimeline.messages, liveQuestionId: answerableQuestionId,
       })
@@ -6581,7 +6600,7 @@ export default function ChatView({
       // move the transcript; they are usable again once it settles.
       stretchSourceRows={groupFooter?.sourceRows ?? null}
       // A chat an app owns stays with that app: no Branch.
-      onBranch={onBranchChat && chatInfo?.created_by_app_id == null ? branchFromReply : undefined}
+      onBranch={groupFooter?.branchReady && onBranchChat && chatInfo?.created_by_app_id == null ? branchFromReply : undefined}
       suppressedQuestionKeys={showActiveAssistantSurface ? streamItemQuestionKeys : null}
       sealedSteerAssistant={active ? sealedSteerAssistant : sealedAssistantBeforeSteer(messages, group.start)}
     />
@@ -6779,7 +6798,7 @@ export default function ChatView({
           <ChatNetworkInspector chatId={chatId} onClose={() => setShowNetwork(false)} />
         </LazySurface>
       )}
-      {!embedded && showUsage && (
+      {canReadUsage && showUsage && (
         <LazySurface key={chatId} label="chat-usage-inspector" onDismiss={() => setShowUsage(false)}>
           <ChatUsageInspector
             chatId={chatId}
@@ -6885,8 +6904,11 @@ export default function ChatView({
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <ChatSurfaceHiddenContext.Provider value={hidden}>
         <PeerTimelineContext.Provider value={peerTimeline}>
-        <ul className="chat__list" style={{ minHeight: ownerFloorHeld && !ownerSubmitFootprint && ownerHandoffListHeight?.chatId === chatId
-          ? ownerHandoffListHeight.height : 0 }}>
+        <ul className="chat__list" style={{
+          minHeight: ownerFloorHeld && !ownerSubmitFootprint && ownerHandoffListHeight?.chatId === chatId
+            ? ownerHandoffListHeight.height : 0,
+          '--chat-list-top-inset': `${PIN_OFFSET}px`,
+        }}>
           {/* One keyed list, so the block of open requests keeps its state
               when it moves from its place in the conversation to the end. */}
           {[
@@ -7317,9 +7339,9 @@ export default function ChatView({
                 settingsSaveTailRef={settingsSaveTailRef}
                 composerInputRef={inputRef}
                 modelSelectionRequest={modelSelectionRequest}
-                onOpenInspector={() => setShowInspector(true)}
-                onOpenSummary={() => setShowSummary(true)}
-                onOpenUsage={() => setShowUsage(true)}
+                onOpenInspector={embedded ? undefined : () => setShowInspector(true)}
+                onOpenSummary={embedded ? undefined : () => setShowSummary(true)}
+                onOpenUsage={canReadUsage ? () => setShowUsage(true) : undefined}
                 onOpenNetwork={() => setShowNetwork(true)}
                 onOpenChanges={handleOpenChanges}
                 initialChangeEntries={chatDiffEntries}

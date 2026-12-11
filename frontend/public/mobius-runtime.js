@@ -2909,17 +2909,21 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 			const targetChatId = chatId;
 			const targetInstanceId = instanceId;
 			return makeEmbedAuthorizationHandoff({
-				mint: () => mintEmbedCapability(targetChatId, targetInstanceId),
-				post: ({ authorizationId, capability }) => {
+				mint: async () => ({
+					capability: await mintEmbedCapability(targetChatId, targetInstanceId),
+					apiRoot: embedUrls.apiRoot ? await embedUrls.apiRoot(targetChatId) : void 0
+				}),
+				post: ({ authorizationId, capability: grant }) => {
 					if (targetFrame !== iframe || targetChatId !== chatId || targetInstanceId !== instanceId || !targetFrame.contentWindow) throw new Error("embedded-chat frame was replaced");
 					const msg = {
 						type: EMBED_INIT,
 						instanceId: targetInstanceId,
 						chatId: targetChatId,
 						authorizationId,
-						bootstrapCapability: capability,
+						bootstrapCapability: grant.capability,
 						picker: pickerOn
 					};
+					if (grant.apiRoot) msg.apiRoot = grant.apiRoot;
 					if (quickActions && quickActions.length > 0) msg.quickActions = quickActions;
 					if (guidance) msg.guidance = guidance;
 					targetFrame.contentWindow.postMessage(msg, "*");

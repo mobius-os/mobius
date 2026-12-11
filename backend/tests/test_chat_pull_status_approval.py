@@ -24,6 +24,7 @@ CASES = [
   ("request-review", {"reviewers": ["alice", "bob"]}),
   ("request-reviewers", {"reviewers": ["alice"]}),
   ("ask-approval", {"people": ["alice"], "note": "@alice please approve this exact version."}),
+  ("ready", {}),
 ]
 
 
@@ -184,7 +185,7 @@ def test_agent_cannot_rewrite_or_self_answer_platform_scope(status_harness):
 def test_real_guarded_status_effect_with_mock_github(client, chat, db, monkeypatch, action, extra):
   """The chat approval dispatches through the existing live PR-machine path."""
   auth = inputs.start_run(db, chat.id, f"github-status-{chat.id}")
-  github = looked_again() if action == "ask-approval" else StatusGitHub()
+  github = looked_again() if action == "ask-approval" else StatusGitHub(draft=action == "ready")
   if action == "request-reviewers":
     github.reviews = [{**APPROVAL, "commit": {"oid": OLDER}}]
   monkeypatch.setattr(routes, "_gh", github)
@@ -278,3 +279,66 @@ def test_platform_status_approval_uses_normal_show_anchor(status_harness):
   assert row.shown_spec_json == {**row.spec_json, "_asking_run_id": run.id}
   assert chat.owner_block_run_id == run.id
   assert chat.owner_requests_version > 0
+
+
+def test_merge_card_merges_the_exact_version_once_through_the_owner_merge_path(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"merge-{chat.id}")
+  github = StatusGitHub()
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, "method": "squash"}}
+  approval_id = ask(client, auth, body)
+  card = db.get(models.OwnerInputRequest, approval_id).spec_json
+  assert "Squash and merge" in card["context"] and "cannot be undone" in card["context"]
+  assert card["github_identity"] == {"repo": NAME, "pr_id": TARGET["pr_id"], "method": "squash", "actor_id": 42}
+  assert apply(client, auth, approval_id, body).status_code == 403
+  assert github.merges == []
+  owner_answer(db, approval_id)
+  other_method = {**body, "payload": {**body["payload"], "method": "merge"}}
+  assert apply(client, auth, approval_id, other_method).status_code == 403
+  response = apply(client, auth, approval_id, body)
+  assert response.status_code == 200, response.text
+  assert response.json()["state"] == "merged"
+  assert apply(client, auth, approval_id, body).status_code == 409
+  assert [merge["sha"] for merge in github.merges] == [SHA]
+
+
+def test_merge_card_refuses_a_changed_account_or_version_without_writing(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"merge-drift-{chat.id}")
+  github = StatusGitHub()
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  approval_id = ask(client, auth, body)
+  owner_answer(db, approval_id)
+  original = github.__call__
+
+  def changed_account(cwd, *args, **kwargs):
+    if args == ("api", "user"):
+      return github._answer({"id": 999, "login": "another-user", "type": "User"})
+    return original(cwd, *args, **kwargs)
+
+  monkeypatch.setattr(routes, "_gh", changed_account)
+  assert apply(client, auth, approval_id, body).status_code == 409
+  monkeypatch.setattr(routes, "_gh", github)
+  # The refused card is spent; a fresh one is refused when the version moved.
+  approval_id = ask(client, auth, body)
+  owner_answer(db, approval_id)
+  github.pull["head"] = {"sha": "e" * 40}
+  assert apply(client, auth, approval_id, body).status_code == 409
+  assert github.merges == []
+
+
+@pytest.mark.parametrize("change", ["default-method", "merge-queue"])
+def test_merge_card_refuses_a_method_other_than_the_one_shown(client, chat, db, monkeypatch, change):
+  auth = inputs.start_run(db, chat.id, f"merge-method-{chat.id}")
+  github = StatusGitHub()
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  approval_id = ask(client, auth, body)
+  assert "Squash and merge" in db.get(models.OwnerInputRequest, approval_id).spec_json["context"]
+  owner_answer(db, approval_id)
+  if change == "default-method":
+    github.repo["allow_squash_merge"] = False
+  else:
+    github.checks["isMergeQueueEnabled"] = True
+  assert apply(client, auth, approval_id, body).status_code == 409
+  assert github.merges == [] and github.enqueues == []
