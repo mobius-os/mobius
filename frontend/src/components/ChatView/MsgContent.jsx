@@ -605,8 +605,6 @@ function MsgContentInner({
               {...(block.key_request ? { keyRequest: block.key_request } : {})}
               submittedOptions={block.selected_options}
               attachments={block.attachments}
-              // A connected service's card takes only its listed choices.
-              choicesOnly={Boolean(block.questions?.[0]?.owner_only)}
               onAnswer={answerable ? answerHandler : undefined}
               onPrepareAnswer={answerable ? onQuestionSubmitIntent : undefined}
               onCancelAnswer={answerable ? onQuestionSubmitCancel : undefined}

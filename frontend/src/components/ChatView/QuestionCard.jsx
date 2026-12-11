@@ -5,6 +5,8 @@ import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import './QuestionCard.css'
+// A connected service's owner-only card borrows the owner-requests block's look.
+import './OwnerRequestsPanel.css'
 import {
   clearQuestionDraft,
   questionDraftKey,
@@ -38,7 +40,7 @@ import { questionActionCompleted } from './questionOpen.js'
 import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import KeyRequestDetails from './KeyRequestDetails.jsx'
-import { optionRow } from './optionRow.jsx'
+import { APPROVAL_LABEL, optionRow } from './optionRow.jsx'
 import { KeyUnlockDetails, KeyUnlockField } from './KeyUnlockDetails.jsx'
 import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
 import { dpx } from '../../lib/desktopDensity.js'
@@ -222,8 +224,6 @@ export default function QuestionCard({
   platformAction,
   // An agent's key ask (KeyQuestionCard.jsx): the card answers the vault first.
   keyCard = null,
-  // Fixed choices only: no typed reply and no files.
-  choicesOnly: onlyChoices = false,
   submittedOptions,
   attachments,
   onAnswer,
@@ -411,7 +411,12 @@ export default function QuestionCard({
     writtenRestartAction && platformAction?.status === 'responded'
   )
   // A key card takes only its choices: no typed reply and no files.
-  const choicesOnly = Boolean(onlyChoices || platformAction || keyCard)
+  // A connected service's card (Google's permission and held-action cards)
+  // only the owner may answer: its listed choices only, drawn as an approval
+  // entry of the owner-requests block (OwnerRequestsPanel.css). It waits
+  // inside the turn, but reads as the chat's other requests do.
+  const ownerOnly = Boolean(questions[0]?.owner_only)
+  const choicesOnly = Boolean(ownerOnly || platformAction || keyCard)
   const chosenKeyOption = keyCard
     ? (questions[0]?.options || []).find(option => option.label === answers[questions[0]?.question])?.id
     : null
@@ -639,8 +644,15 @@ export default function QuestionCard({
     }
   }
 
+  // An owner-only card closed without the owner's choice (it expired, or its
+  // turn ended): nothing was submitted.
+  const closedWithoutChoice = ownerOnly && answered && questions.some(q => {
+    const value = displayAnswers[q.question]
+    return value && !(q.options || []).some(option => option.label === value)
+  })
   let submitLabel = writtenRestartAction ? 'Continue' : 'Submit'
   if (answered) submitLabel = 'Submitted'
+  if (closedWithoutChoice) submitLabel = 'Closed'
   if (submitting) submitLabel = 'Submitting…'
   if (locallyQueued) submitLabel = localAnswer.deliveryOutcome === 'delivered'
     ? 'Confirming answer…' : 'Queued on this device'
@@ -667,7 +679,7 @@ export default function QuestionCard({
 
   return (
     <div
-      className={`qcard${grouped ? ' qcard--grouped' : ''}${answered ? ' qcard--answered' : ''}`}
+      className={`qcard${grouped ? ' qcard--grouped' : ''}${answered ? ' qcard--answered' : ''}${ownerOnly ? ` owner-requests qcard--request-look${answered ? ' owner-requests--record' : ''}` : ''}`}
       data-scroll-anchor-key={draftKey}
       data-question-id={questionId}
       tabIndex={-1}
@@ -710,6 +722,8 @@ export default function QuestionCard({
         const selectedArr = isMulti
           ? (Array.isArray(selected) ? selected : [])
           : []
+        // An owner-requests entry captions only a several-choice question.
+        const showsChoiceHint = isMulti || !ownerOnly
         const isOtherSelected = isMulti
           ? selectedArr.includes('__other__')
           : selected === '__other__'
@@ -748,19 +762,19 @@ export default function QuestionCard({
         return (
           <div
             key={qi}
-            className={`qcard__q${showMissing && needsAnswers && unanswered.includes(q) ? ' qcard__q--missing' : ''}`}
+            className={`qcard__q${showMissing && needsAnswers && unanswered.includes(q) ? ' qcard__q--missing' : ''}${ownerOnly ? ' owner-requests__entry' : ''}`}
             data-question-index={qi}
           >
-            {q.header && (
-              <div className="qcard__header"><InlineMarkdown text={q.header} /></div>
-            )}
+            {ownerOnly
+              ? <div className="qcard__header">{APPROVAL_LABEL}</div>
+              : q.header && <div className="qcard__header"><InlineMarkdown text={q.header} /></div>}
             <div className="qcard__text" id={questionTextId}><StandardMarkdown text={q.question} literalTags onInternalNav={onInternalNav} /></div>
             {keyCard && !answered && (keyCard.unlock ? <KeyUnlockDetails card={keyCard} /> : <KeyRequestDetails card={keyCard} />)}
             {/* Single- vs multi-select was indistinguishable until you tapped
                 and watched whether a prior pick cleared. Surface it up front:
                 a caption (with a live count for multi) plus a per-option glyph
                 (□ checkbox for multi, ○ radio for single). */}
-            {!completedAction && showsAnswerControls && hasOptions && (
+            {!completedAction && showsAnswerControls && hasOptions && showsChoiceHint && (
               <div className="qcard__hint">
                 {writtenRestartAction
                   ? platformAction.observation?.observed_at
@@ -801,16 +815,22 @@ export default function QuestionCard({
                   selectionRef: pointerSelectionRef,
                   onPick: () => selectOption(q.question, opt.label),
                   onInternalNav,
+                  number: ownerOnly ? oi + 1 : undefined,
                 })
               })}
             </div>}
+            {/* An owner-only card takes no typed reply, so an answer that is none
+                of its choices is how it closed ("No answer in time…"): say so. */}
+            {ownerOnly && selectionLocked && writtenAnswer && (
+              <div className="qcard__action-status" role="status">{writtenAnswer}</div>
+            )}
             {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW && (
               keyCard.unlock
                 ? <KeyUnlockField card={keyCard} disabled={inactive} />
                 : <KeyPasteField answer={keyCard.answer} disabled={inactive} />
             )}
             {(!completedAction || respondedRestartAction)
-              && !keyCard && !onlyChoices
+              && !keyCard && !ownerOnly
               && (!restartAction || writtenRestartAction) && (
               <div className="qcard__answer-row">
                 {/* Each answer has its own paperclip on the left of its box.

@@ -111,6 +111,31 @@
   color: var(--text);
 }
 
+/* A connected service's card drawn as an owner-requests entry
+   (OwnerRequestsPanel.css). Its question is one Markdown text, so a shell
+   from before an update still shows all of it: the bold prompt first, as the
+   block's prompt reads; a plain line of why in the block's muted context
+   style; then the service's preview (the email a held send would deliver) in
+   its quote box at reading size. Answered, only the unchosen choices fade:
+   the prompt and preview stay legible as the record of what was approved.
+   That block puts Submit in its foot; here it is the card's own last child,
+   at the same trailing edge. */
+.qcard.owner-requests.qcard--request-look .qcard__text {
+  font-weight: 400;
+}
+.qcard.owner-requests.qcard--request-look .qcard__text > .md-blocks > .md-paragraph:not(:first-child) {
+  color: color-mix(in srgb, var(--muted) 72%, var(--text));
+  font-size: 14px;
+  line-height: 1.5;
+}
+.qcard.owner-requests.qcard--request-look .qcard__text .md-blockquote {
+  color: var(--text);
+  font-size: 14.5px;
+}
+.qcard.owner-requests.qcard--request-look > .qcard__submit {
+  margin: 12px 0 0 auto;
+}
+
 /* Reuse chat Markdown without its transcript gutter or roomier line height. */
 .qcard .md-blocks {
   min-width: 0;
