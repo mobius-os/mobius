@@ -309,10 +309,10 @@ def _assert_provider_defaults(provider_names) -> None:
 
 @asynccontextmanager
 async def lifespan(app):
+  stopwatch = BootStopwatch.started_in_this_process()
   _log = logging.getLogger(__name__)
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
-  stopwatch = BootStopwatch.started_in_this_process()
   # Before anything is spawned: no agent or tool may inherit server secrets.
   from app.config import withhold_server_secrets_from_children
   withhold_server_secrets_from_children()
