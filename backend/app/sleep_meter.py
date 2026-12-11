@@ -37,8 +37,9 @@ log = logging.getLogger("mobius.sleep_meter")
 # never skips a tick and doubles the interval, while a faster caller is held to
 # about one look a minute.
 MIN_GAP_BETWEEN_LOOKS = timedelta(seconds=45)
-# A look that hangs (a locked database, a stuck ``crontab -l``) must not hold the
-# sweep it rides on; late collection results can never reach the recorder.
+# A look that hangs (a locked database, a stuck ``crontab -l``) or a history
+# write that stalls must not hold the sweep it rides on. Collection never
+# records, so a late result is dropped; a stalled write is left to finish alone.
 LOOK_TIMEOUT_SECS = 20.0
 
 
@@ -46,7 +47,8 @@ class SleepMeter:
   """Process-lifetime state: the idle clock and the state last written down."""
 
   def __init__(self, started_at: datetime) -> None:
-    self._lock = threading.Lock()
+    self._lock = threading.Lock()  # in-memory state only; never held over file I/O
+    self._writing = threading.Lock()  # at most one history read or write at a time
     self._clock = IdleClock(busy_at=started_at, work_busy_at=started_at)
     self._looked_at: datetime | None = None
     self._recorded: tuple[bool, bool] | None = None
@@ -66,13 +68,23 @@ class SleepMeter:
 
   def observe(self, signals: SleepSignals, now: datetime) -> SleepVerdict | None:
     """Judge a look, advance the clock and write the line if a verdict changed."""
-    data_dir = get_settings().data_dir
     with self._lock:
       if self._looked_at is not None and now <= self._looked_at:
         return None
       self._clock = self._clock.seen(signals, now)
       self._looked_at = now
       verdict = assess(signals, self._clock, now)
+    self._record(verdict, now)
+    return verdict
+
+  def _record(self, verdict: SleepVerdict, now: datetime) -> None:
+    """Write the line when the verdict changed. While an earlier read or write is
+    still in flight (stalled storage) this look skips it rather than queueing
+    another; the next look writes whatever state is then current."""
+    if not self._writing.acquire(blocking=False):
+      return
+    try:
+      data_dir = get_settings().data_dir
       if not self._recorded_loaded:
         self._recorded = sleep_history.last_recorded_state(data_dir)
         self._recorded_loaded = True
@@ -80,7 +92,8 @@ class SleepMeter:
         record = sleep_history.transition_record(verdict, now)
         if sleep_history.record_transition(data_dir, record):
           self._recorded = verdict.state
-      return verdict
+    finally:
+      self._writing.release()
 
 
 _meter = SleepMeter(datetime.now(UTC))
@@ -97,7 +110,7 @@ async def observe_sleep_state() -> None:
     live = capture_live_state()
     async with asyncio.timeout(LOOK_TIMEOUT_SECS):
       signals = await asyncio.to_thread(collect_signals, live, now, meter.looked_at)
-    await asyncio.to_thread(meter.observe, signals, now)
+      await asyncio.to_thread(meter.observe, signals, now)
   except asyncio.CancelledError:
     raise
   except Exception:

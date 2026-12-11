@@ -195,6 +195,47 @@ async def test_a_timed_out_collector_cannot_overwrite_a_newer_sample(data_dir, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", ["read", "append"])
+async def test_stalled_history_storage_cannot_hold_the_sweep_or_queue_more_writes(
+  data_dir, monkeypatch, stalled,
+):
+  meter = SleepMeter(STARTED)
+  release = threading.Event()
+  entered = []
+  real = {"read": sleep_history.last_recorded_state, "append": sleep_history.record_transition}
+
+  def stall(name):
+    def call(*args, **kwargs):
+      if name == stalled:
+        entered.append(name)
+        release.wait(timeout=5)
+      return real[name](*args, **kwargs)
+    return call
+
+  monkeypatch.setattr(sleep_meter, "_meter", meter)
+  monkeypatch.setattr(sleep_meter, "capture_live_state", lambda: None)
+  monkeypatch.setattr(sleep_meter, "collect_signals", lambda *_args: busy("agent turn"))
+  monkeypatch.setattr(sleep_meter, "LOOK_TIMEOUT_SECS", 0.1)
+  monkeypatch.setattr(sleep_meter, "MIN_GAP_BETWEEN_LOOKS", timedelta(0))
+  monkeypatch.setattr(sleep_history, "last_recorded_state", stall("read"))
+  monkeypatch.setattr(sleep_history, "record_transition", stall("append"))
+  try:
+    for _ in range(3):
+      await asyncio.wait_for(sleep_meter.observe_sleep_state(), timeout=1)
+      await asyncio.sleep(0.01)
+    # The owner's live status never waits on the recorder either.
+    await asyncio.wait_for(asyncio.to_thread(meter.preview, SleepSignals(), datetime.now(UTC)), timeout=1)
+    assert entered == [stalled]  # one write in flight; later sweeps skipped, none queued
+  finally:
+    release.set()
+  for _ in range(100):
+    if lines(data_dir):
+      break
+    await asyncio.sleep(0.02)
+  assert states(data_dir) == [(False, False)]
+
+
+@pytest.mark.asyncio
 async def test_a_second_tick_inside_the_minimum_gap_does_not_look_again(data_dir, monkeypatch):
   meter = SleepMeter(datetime.now(UTC) - timedelta(hours=1))
   monkeypatch.setattr(sleep_meter, "_meter", meter)
