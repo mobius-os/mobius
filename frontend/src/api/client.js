@@ -1266,7 +1266,6 @@ export const api = {
     // Email reset of a forgotten vault password: a code from the owner's mobius.you account.
     recovery: (options = {}) => apiFetch('/keys/lock/recovery', options),
     turnOnRecovery: (password) => apiFetch('/keys/lock/recovery', { method: 'POST', body: JSON.stringify({ password }) }),
-    turnOffRecovery: (password) => apiFetch('/keys/lock/recovery', { method: 'DELETE', body: JSON.stringify({ password }) }),
     sendResetCode: () => apiFetch('/keys/lock/recovery/code', { method: 'POST' }),
     resetPassword: (code, password) => apiFetch('/keys/lock/recovery/reset', {
       method: 'POST',

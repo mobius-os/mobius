@@ -13,7 +13,7 @@ import { api, isSharedBrowserAuth, jsonOrThrow } from '../../api/client.js'
 import {
   BEARER, relativeTime, savedByApp, replaceWarning, siteLine, sentToLine, usedByLine, lastUseByCaller, usedByRows, newKeyName, requestFormKey, shownRequests, requestAppName, requestAppPaused, usageWhat,
   REQUESTS_SHOWN, VAULT_DOWN, keyParts, partLabel, signInState, deniedGroupNote, deniedRow,
-  recoveryActions, recoveryHint, recoveryRow, resetCodeDigits, resetCodeError,
+  forgotWithoutReset, offersSetUp, recoveryRow, resetCodeDigits, resetCodeError,
 } from '../../lib/keysSettingsText.js'
 import { keyFileDropProps } from '../../lib/keyFileDrop.js'
 import KeyRequest from './KeyRequest.jsx'
@@ -951,10 +951,10 @@ function PasswordInput({ id, value, onChange, label, autoFocus, autoComplete = '
  * The Keys page's vault password row: set it once, then change it with the
  * current one (the same lock, so locked keys and email reset carry on).
  * Without the current one the owner may explicitly replace the lock, only
- * while no key is locked (the vault refuses otherwise): a new lock has no
- * email reset, which the form says, and offers turning it on again. With
- * email reset on, a forgotten password is reset from the Keys gate by a
- * code mobius.you emails instead.
+ * while no key is locked (the vault refuses otherwise). Email reset is
+ * always on where this Möbius can keep it: the server sets it up with
+ * whichever password is saved here, so there is nothing to choose. A
+ * forgotten password is reset from the Keys gate by a code mobius.you emails.
  */
 export function VaultPassword({ lock, anyLocked, recovery, onSaved, initialMode = null }) {
   const queryClient = useQueryClient()
@@ -963,17 +963,13 @@ export function VaultPassword({ lock, anyLocked, recovery, onSaved, initialMode 
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const [again, setAgain] = useState('')
-  const [emailReset, setEmailReset] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
   const replacing = mode === 'replace'
   const short = next.length > 0 && next.length < lock.min_password
   const mismatch = again.length > 0 && again !== next
-  // A new lock has no email reset: offered with it, when this Möbius can keep a share.
-  const offerEmailReset = (mode === 'set' || replacing) && Boolean(recovery?.available)
-  const resettable = (mode === 'change' && recovery?.enabled) || (offerEmailReset && emailReset)
-  const losesEmailReset = replacing && Boolean(recovery?.enabled || recovery?.configured)
+  // The saved password sets email reset up wherever this Möbius can keep it.
+  const resettable = Boolean(recovery?.enabled || recovery?.available)
 
   function close() {
     setMode(null)
@@ -993,20 +989,13 @@ export function VaultPassword({ lock, anyLocked, recovery, onSaved, initialMode 
     event.preventDefault()
     setBusy(true)
     setError('')
-    setNotice('')
     try {
       const body = mode === 'change' ? { password: next, current_password: current }
         : replacing ? { password: next, replace: true }
           : { password: next }
       await jsonOrThrow(await api.keys.setPassword(body), 'Vault password')
-      if (offerEmailReset && emailReset) {
-        try {
-          await jsonOrThrow(await api.keys.turnOnRecovery(next), 'Email reset')
-        } catch (err) {
-          setNotice(`Password set, but email reset couldn’t be turned on: ${err.message}`)
-        }
-      }
-      // A change keeps email reset, a new lock drops it: either way, ask again.
+      // The server sets email reset up with the new password; the status
+      // read waits for it.
       queryClient.invalidateQueries({ queryKey: RECOVERY_QUERY })
       close()
       onSaved()
@@ -1045,7 +1034,6 @@ export function VaultPassword({ lock, anyLocked, recovery, onSaved, initialMode 
             {replacing && (
               <p className="settings-field__hint settings-field__hint--error" role="note">
                 A new lock replaces this one, without your current password. No key is locked now, so none is lost.
-                {losesEmailReset && ' Email reset is turned off: your Möbius account’s half won’t open the new lock.'}
               </p>
             )}
             {mode === 'change' && (
@@ -1053,15 +1041,6 @@ export function VaultPassword({ lock, anyLocked, recovery, onSaved, initialMode 
             )}
             <PasswordInput value={next} onChange={setNext} label="New password" autoComplete="new-password" autoFocus={mode !== 'change'} />
             <PasswordInput value={again} onChange={setAgain} label="New password again" autoComplete="new-password" />
-            {offerEmailReset && (
-              <SwitchRow
-                title="Reset it by email if I forget it"
-                sub={`A code sent to ${recovery.email_hint || 'your Möbius account’s email'} sets a new password. Locked keys stay locked.`}
-                checked={emailReset}
-                onChange={setEmailReset}
-                disabled={busy}
-              />
-            )}
             <p className="settings-field__hint" role="note">
               At least {lock.min_password} characters; a few unrelated words work well.
               {resettable
@@ -1095,32 +1074,28 @@ export function VaultPassword({ lock, anyLocked, recovery, onSaved, initialMode 
         )}
         {lock.password_set && <EmailResetRow recovery={recovery} />}
       </div>
-      {notice && <p className="settings-message settings-message--error" role="alert">{notice}</p>}
     </Group>
   )
 }
 
 /**
- * The Keys page's Email reset row: on or off, and Turn on / Turn off with the
- * vault password. On means the vault keeps one share of a recovery key and
- * the owner's mobius.you account the other.
+ * The Keys page's Email reset row. Email reset is always on where this
+ * Möbius can keep it, so there is no Turn off: the row says it is on, or
+ * offers Set up now when the account was out of reach the last time the
+ * vault password set it up. On means the vault keeps one share of a
+ * recovery key and the owner's mobius.you account the other.
  */
-export function EmailResetRow({ recovery, initialOpen = null }) {
+export function EmailResetRow({ recovery, initialOpen = false }) {
   const queryClient = useQueryClient()
-  // The action the owner chose ('on' or 'off'), fixed while its form is open:
-  // a status refresh meanwhile never turns a Turn off into a Turn on.
-  const [chosen, setChosen] = useState(initialOpen)
+  const [settingUp, setSettingUp] = useState(initialOpen)
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const passwordId = useId()
   const { title, sub } = recoveryRow(recovery)
-  // Turn off follows the vault's own half, so it stays while the account is out of reach.
-  const actions = recoveryActions(recovery)
-  const turningOff = chosen === 'off'
 
   function close() {
-    setChosen(null)
+    setSettingUp(false)
     setPassword('')
     setError('')
   }
@@ -1130,10 +1105,7 @@ export function EmailResetRow({ recovery, initialOpen = null }) {
     setBusy(true)
     setError('')
     try {
-      const answer = await jsonOrThrow(
-        await (turningOff ? api.keys.turnOffRecovery(password) : api.keys.turnOnRecovery(password)),
-        'Email reset',
-      )
+      const answer = await jsonOrThrow(await api.keys.turnOnRecovery(password), 'Email reset')
       queryClient.setQueryData(RECOVERY_QUERY, answer)
       close()
     } catch (err) {
@@ -1151,36 +1123,25 @@ export function EmailResetRow({ recovery, initialOpen = null }) {
           <span className="settings-item__title">{title}</span>
           <span className="settings-item__sub settings-item__sub--wrap">{sub}</span>
         </span>
-        {!chosen && actions.length > 0 && (
-          <span className="settings-keys-recovery__actions">
-            {actions.map(action => (
-              <button
-                key={action}
-                type="button"
-                className="settings__btn settings__btn--outline settings__btn--sm"
-                onClick={() => setChosen(action)}
-              >
-                {action === 'off' ? 'Turn off' : 'Turn on'}
-              </button>
-            ))}
-          </span>
+        {!settingUp && offersSetUp(recovery) && (
+          <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => setSettingUp(true)}>
+            Set up now
+          </button>
         )}
       </div>
-      {chosen && (
+      {settingUp && (
         <form className="settings-item-panel settings-keys-form" onSubmit={submit} autoComplete="off">
           <label className="settings-field" htmlFor={passwordId}>
             <span className="settings-field__label">Vault password</span>
             <PasswordInput id={passwordId} value={password} onChange={setPassword} label="Vault password" autoFocus />
             <span className="settings-field__hint">
-              {turningOff
-                ? 'Without email reset, a forgotten password can’t be reset and locked keys stay closed for good.'
-                : 'Your Möbius account keeps half of a reset key; this Möbius keeps the other half. Neither opens a locked key alone.'}
+              Your Möbius account keeps half of a reset key; this Möbius keeps the other half. Neither opens a locked key alone.
             </span>
           </label>
           {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
           <div className="settings-actions">
             <button type="submit" className="settings__btn settings__btn--sm" disabled={busy || !password}>
-              {busy ? 'Checking…' : turningOff ? 'Turn off email reset' : 'Turn on email reset'}
+              {busy ? 'Checking…' : 'Set up email reset'}
             </button>
             <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={close} disabled={busy}>Cancel</button>
           </div>
@@ -1356,6 +1317,8 @@ export function KeysGate({ children }) {
     setPassword('')
     setForgot(false)
     setOpenedAt(Date.now())
+    // The password may just have set email reset up.
+    queryClient.invalidateQueries({ queryKey: RECOVERY_QUERY })
   }
 
   async function submit(event) {
@@ -1370,6 +1333,17 @@ export function KeysGate({ children }) {
     } finally {
       setBusy(false)
     }
+  }
+
+  if (forgot && !recovery?.enabled) {
+    return (
+      <NoEmailReset
+        recovery={recovery}
+        onBack={() => setForgot(false)}
+        onRetry={() => recoveryQuery.refetch()}
+        checking={recoveryQuery.isFetching}
+      />
+    )
   }
 
   if (forgot) {
@@ -1388,7 +1362,6 @@ export function KeysGate({ children }) {
     )
   }
 
-  const hint = recoveryHint(recovery)
   return (
     <form className="settings-keys-page" onSubmit={submit} autoComplete="off">
       <div className="settings-card settings-keys-form settings-keys-form--card">
@@ -1404,15 +1377,41 @@ export function KeysGate({ children }) {
           <button type="submit" className="settings__btn" disabled={busy || !password}>
             {busy ? 'Checking…' : 'Open Keys'}
           </button>
-          {recovery?.enabled && (
-            <button type="button" className="settings-link" onClick={() => { setError(''); setForgot(true) }}>
-              Forgot your password?
-            </button>
-          )}
+          <button type="button" className="settings-link" onClick={() => { setError(''); setForgot(true) }}>
+            Forgot your password?
+          </button>
         </div>
-        {hint && <p className="settings-field__hint">{hint}</p>}
       </div>
     </form>
+  )
+}
+
+/**
+ * Forgot your password? where no code can be sent: email reset isn't set up
+ * on this vault yet (it sets itself up at the next password), this Möbius
+ * can't keep it, or the account is out of reach for now.
+ */
+export function NoEmailReset({ recovery, onBack, onRetry, checking = false }) {
+  const { lede, sub, retry } = forgotWithoutReset(recovery)
+  return (
+    <div className="settings-keys-page">
+      <div className="settings-card settings-keys-form settings-keys-form--card">
+        <p className="settings-group__desc settings-keys-gate__lede">
+          <Mail {...BUTTON_ICON} /> <span>{lede}</span>
+        </p>
+        <p className="settings-field__hint">{sub}</p>
+        <div className="settings-actions settings-keys-gate__actions">
+          {retry && (
+            <button type="button" className="settings__btn" onClick={onRetry} disabled={checking}>
+              {checking ? 'Checking…' : 'Try again'}
+            </button>
+          )}
+          <button type="button" className={`settings__btn${retry ? ' settings__btn--outline' : ''}`} onClick={onBack}>
+            Back
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -1477,7 +1476,7 @@ export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initia
             <ShieldLock {...BUTTON_ICON} /> Your vault password is reset, and your locked keys open with the new one.
           </p>
           <p className="settings-field__hint">
-            Email reset is off for now. Turn it on again from the Keys page so you can reset by email next time.
+            Email reset isn’t set up again yet. It sets itself up the next time you open Keys with your password.
           </p>
           <div className="settings-actions">
             <button type="button" className="settings__btn" onClick={onDone}>Open Keys</button>
