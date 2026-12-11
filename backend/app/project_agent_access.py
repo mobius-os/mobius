@@ -244,7 +244,9 @@ class ProjectRoom(Room):
 
   @property
   def control_tools(self) -> tuple[str, ...]:
-    tools = super().control_tools
+    from app.platform_tools import PEER_TOOL_NAMES
+    # Every agent in the project knows the others and leaves them notes.
+    tools = (*super().control_tools, *PEER_TOOL_NAMES)
     if self.role.spec.data == "write":
       from app.platform_tools import DELETION_TOOL_NAMES
       tools = (*tools, *DELETION_TOOL_NAMES)
@@ -291,9 +293,19 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
   copy removes many files at once (``deletion_cards``)."""
   from app.agent_roles import ROLES
   role = ROLES.get(key.role)
-  if role is None or role.data != "write":
+  if role is None:
     return []
+  # Every agent in the project, whoever's, sees the others working on it and
+  # leaves them notes (the peer tools, ``agent_coordination``).
+  peers = [
+    (frozenset({"GET"}), r"/api/agent-coordination/room"),
+    (frozenset({"POST"}), r"/api/agent-coordination/messages"),
+    (frozenset({"GET"}), r"/api/agent-coordination/messages/[^/]+"),
+  ]
+  if role.data != "write":
+    return peers
   return [
+    *peers,
     (frozenset({"GET"}), rf"/api/project-agent/{chat}/notes"),
     (frozenset({"POST"}), rf"/api/chats/{chat}/deletion-confirmation(/[^/]+/settle)?"),
   ]

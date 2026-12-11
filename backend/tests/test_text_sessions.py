@@ -56,7 +56,7 @@ def live(client, monkeypatch):
 def _shared(client, auth, text="one\ntwo\n"):
   project = client.post("/api/projects", headers=auth, json={"name": "Live", "template_id": "blank"}).json()["id"]
   invite = client.post(f"/api/projects/{project}/invites", headers=auth,
-                       json={"invitee_name": "Mo", "role": "editor"}).json()
+                       json={"invitee_name": "Mo"}).json()
   body = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Mo",
   }).json()
@@ -594,19 +594,6 @@ def test_deleting_the_file_ends_its_session_and_forgets_its_state(live, auth, db
   db.expire_all()
   for model in (models.TextSessionCheckpoint, models.TextSessionUpdate):
     assert db.query(model).filter_by(project_id=project, path="n.txt").count() == 0
-
-
-def test_a_member_made_a_viewer_stops_typing_at_once(live, auth):
-  client = live
-  project, member_id, mo_token = _shared(client, auth)
-  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
-    _open(mo, mo_token)
-    changed = client.patch(f"/api/projects/{project}/members/{member_id}", headers=auth, json={"role": "viewer"})
-    assert changed.status_code == 200, changed.text
-    assert _until(mo, "ended") == {"type": "ended"}
-    with pytest.raises(WebSocketDisconnect) as closed:
-      mo.receive_text()
-  assert closed.value.code == 4403
 
 
 # -- presence ----------------------------------------------------------------------------

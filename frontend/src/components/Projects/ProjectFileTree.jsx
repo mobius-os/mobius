@@ -1,4 +1,5 @@
-/* The Finder's file tree: folders expand in place and load on first open; each row carries the file actions menu. */
+/* The Finder's file tree: folders expand in place and load on first open; each row carries the file actions menu
+   (its ⋯ button, a right-click, or on a touch screen a long press). */
 import { useCallback, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
@@ -117,6 +118,27 @@ function TreeRow({ entry, depth, open, tree }) {
 
   usePopoverDismiss(!!menu, menuRef, useCallback(() => setMenu(null), []))
 
+  // A long press opens the menu on touch screens, where the ⋯ button stays
+  // hidden; iOS never sends the contextmenu event that does it on Android.
+  // The tap that ends a long press is swallowed so it does not open the file.
+  const pressRef = useRef(null)
+  const pressedRef = useRef(false)
+  function cancelPress() { clearTimeout(pressRef.current?.timer); pressRef.current = null }
+  const longPress = hasMenu ? {
+    onPointerDown: event => {
+      pressedRef.current = false
+      if (event.pointerType !== 'touch') return
+      const { clientX: x, clientY: y } = event
+      pressRef.current = { x, y, timer: setTimeout(() => { pressRef.current = null; pressedRef.current = true; openMenuAt(x, y) }, 500) }
+    },
+    onPointerMove: event => {
+      const press = pressRef.current
+      if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelPress()
+    },
+    onPointerUp: cancelPress,
+    onPointerCancel: cancelPress,
+  } : {}
+
   function openMenuAt(x, y) {
     setMenu({
       left: Math.max(8, Math.min(x, window.innerWidth - MENU_WIDTH - 8)),
@@ -153,6 +175,7 @@ function TreeRow({ entry, depth, open, tree }) {
       className={`project-tree__row${active ? ' project-tree__row--active' : ''}`}
       style={indent}
       onContextMenu={hasMenu ? event => { event.preventDefault(); openMenuAt(event.clientX, event.clientY) } : undefined}
+      {...longPress}
     >
       <button
         type="button"
@@ -161,7 +184,11 @@ function TreeRow({ entry, depth, open, tree }) {
         title={entry.path}
         aria-current={active ? 'true' : undefined}
         aria-expanded={isDir ? open : undefined}
-        onClick={() => (isDir ? tree.toggle(entry.path) : tree.onOpen(entry.path))}
+        onClick={() => {
+          if (pressedRef.current) { pressedRef.current = false; return }
+          if (isDir) tree.toggle(entry.path)
+          else tree.onOpen(entry.path)
+        }}
       >
         <span className={`project-tree__chevron${open ? ' project-tree__chevron--open' : ''}`} aria-hidden="true">{isDir && <ChevronRight size={13} />}</span>
         <span className="project-tree__icon" aria-hidden="true">{entryIcon(entry, 15, open)}</span>

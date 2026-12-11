@@ -313,6 +313,9 @@ async def lifespan(app):
   _log = logging.getLogger(__name__)
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
+  # Project changes committed from worker threads are delivered on this loop.
+  from app import project_feed
+  project_feed.bind_loop(asyncio.get_running_loop())
   # Before anything is spawned: no agent or tool may inherit server secrets.
   from app.config import withhold_server_secrets_from_children
   withhold_server_secrets_from_children()
