@@ -21,14 +21,6 @@ import './ProjectCollaborationPanel.css'
 
 export const COLLABORATOR_INTRO = 'Everyone here works on the same project, and changes reach them within seconds.'
 
-// What each role may do; new invitations join as editors.
-const ROLES = [
-  { value: 'maintainer', name: 'Maintainer', copy: 'Files, previews, and local commits' },
-  { value: 'editor', name: 'Editor', copy: 'Files, previews, and builds' },
-  { value: 'viewer', name: 'Viewer', copy: 'Files and built outputs' },
-]
-const INVITE_ROLE = 'editor'
-
 function initials(name) {
   return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
 }
@@ -71,11 +63,11 @@ function memberLine(member, ownHandle) {
   return joined ? `Joined ${joined}` : ''
 }
 
-// One person with access. The owner changes a member's role or removes them.
-function MemberRow({ member, account, onRole = null, onRemove = null, busy = false }) {
+// One person with access: the owner, or a member (everyone else is one kind
+// of member, routes/projects MEMBER_ROLE). The owner removes a member.
+function MemberRow({ member, account, onRemove = null, busy = false }) {
   const line = memberLine(member, account.handle)
   const picture = member.you ? account.avatarUrl : null
-  const role = ROLES.find(item => item.value === member.role)
   return <li>
     <span className="share-avatar">{picture ? <img src={picture} alt="" /> : initials(member.display_name)}</span>
     <span className="share-people__who">
@@ -84,11 +76,7 @@ function MemberRow({ member, account, onRole = null, onRemove = null, busy = fal
     </span>
     <span className="share-people__end">
       {onRemove && <button type="button" className="share-icon-button share-people__remove" aria-label={`Remove ${member.display_name}`} title="Remove access" disabled={busy} onClick={onRemove}><Trash2 size={15} /></button>}
-      {onRole ? (
-        <select className="share-people__role-picker" aria-label={`Role for ${member.display_name}`} title={role?.copy} value={member.role} disabled={busy} onChange={event => onRole(event.target.value)}>
-          {ROLES.map(item => <option key={item.value} value={item.value}>{item.name}</option>)}
-        </select>
-      ) : <span className="share-people__role">{member.role === 'owner' ? 'Owner' : role?.name || member.role}</span>}
+      <span className="share-people__role">{member.role === 'owner' ? 'Owner' : 'Member'}</span>
     </span>
   </li>
 }
@@ -133,14 +121,11 @@ function PeopleSection({ project, collaboration }) {
     setSentInvite(null)
     void act('invite', 'Could not send that invitation.', async () => {
       setSentInvite(await jsonOrThrow(await api.projects.sendHandleInvite({
-        project_id: project.id, handle: cleanHandle, role: INVITE_ROLE,
+        project_id: project.id, handle: cleanHandle,
       }), 'Invitation failed:'))
       setHandle('')
     })
   }
-  const changeRole = (memberId, role) => act(memberId, 'Could not update that role.', async () => {
-    await jsonOrThrow(await api.projects.updateMember(project.id, memberId, { role }), 'Role update failed:')
-  })
   const removeMember = (memberId, name) => {
     if (!window.confirm(`Remove ${name} from this project?`)) return
     void act(memberId, 'Could not remove that person.', async () => okOrThrow(await api.projects.revokeMember(project.id, memberId), 'Removal failed:'))
@@ -171,7 +156,6 @@ function PeopleSection({ project, collaboration }) {
       : collaboration.isLoading ? <p className="share-note">Loading people…</p>
       : <ul className="share-people share-card" aria-label="People with access">
         {members.map(member => <MemberRow key={member.id} member={member} account={account}
-          onRole={member.id !== 'owner' ? role => void changeRole(member.id, role) : null}
           onRemove={member.id !== 'owner' ? () => removeMember(member.id, member.display_name) : null} busy={busy === member.id} />)}
         {invites.map(invite => <li key={invite.id} className="is-pending">
           <span className="share-avatar share-avatar--pending">{invite.invitee_name ? initials(invite.invitee_name) : <Link2 size={14} aria-hidden="true" />}</span>
@@ -202,7 +186,7 @@ function InviteLink({ project, collaboration }) {
     if (busy) return
     setBusy(true); setError(''); setCopied(false)
     try {
-      const invite = await jsonOrThrow(await api.projects.createInvite(project.id, { invitee_name: null, role: INVITE_ROLE }), 'Invitation failed:')
+      const invite = await jsonOrThrow(await api.projects.createInvite(project.id, { invitee_name: null }), 'Invitation failed:')
       setCreated(invite)
       await collaboration.refetch()
     } catch (cause) {

@@ -132,7 +132,6 @@ def test_real_delegated_bearer_is_rejected_across_owner_control_surface(
   cases = [
     ("POST", "/api/projects/missing/invites", {"role": "viewer"}, None),
     ("DELETE", "/api/projects/missing/invites/missing", None, None),
-    ("PATCH", "/api/projects/missing/members/missing", {"role": "viewer"}, None),
     ("DELETE", "/api/projects/missing/members/missing", None, None),
     ("POST", "/api/shared-apps/missing/invites", {"role": "viewer"}, None),
     ("DELETE", "/api/shared-apps/missing/invites/missing", None, None),

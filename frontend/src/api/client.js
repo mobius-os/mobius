@@ -1460,6 +1460,8 @@ export const api = {
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),
+    // The chats members shared with the owner's project, which she reads.
+    memberChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/member-chats`),
     // A member's own assistant chats (routes/project_guest_chats).
     guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
     startGuestChat: (projectId, choice) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
@@ -1515,10 +1517,6 @@ export const api = {
     removeReceivedInvite: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}`, { method: 'DELETE' },
     ),
-    updateMember: (projectId, memberId, payload) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}`,
-      { method: 'PATCH', body: JSON.stringify(payload) },
-    ),
     revokeMember: (projectId, memberId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}`,
       { method: 'DELETE' },
@@ -1538,7 +1536,15 @@ export const api = {
       body: payload ? JSON.stringify(payload) : undefined,
     }),
     chats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/chats`),
+    // Share one of the owner's project chats with its members (read-only), or stop.
+    shareChat: (projectId, chatId, shared) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/sharing`,
+      { method: 'PUT', body: JSON.stringify({ shared }) },
+    ),
     agents: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agents`),
+    // Every agent on the project and the notes between them: the owner and
+    // every member see the same.
+    agentNetwork: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agent-network`),
     agentMessages: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/agent-messages?chat_id=${encodeURIComponent(chatId)}`,
     ),

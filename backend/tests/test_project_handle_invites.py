@@ -81,9 +81,9 @@ def make_project(client, auth, name="Shared garden"):
   return response.json()
 
 
-def send(client, auth, project, handle="@Bob", role="editor"):
+def send(client, auth, project, handle="@Bob"):
   return client.post("/api/project-invites/send", headers=auth, json={
-    "project_id": project["id"], "handle": handle, "role": role,
+    "project_id": project["id"], "handle": handle,
   })
 
 
@@ -100,7 +100,8 @@ def test_handle_invite_arrives_verified_notifies_and_accepting_joins_as_handle(c
   invite = received[0]
   assert invite["from_handle"] == "ana"
   assert invite["project_name"] == "Shared garden"
-  assert invite["role"] == "editor" and invite["status"] == "pending"
+  # Everyone joins as the one kind of member (routes/projects MEMBER_ROLE).
+  assert invite["role"] == "maintainer" and invite["status"] == "pending"
   row = db.get(models.ReceivedProjectInvite, invite["id"])
   assert row.invite_secret_sealed and len(row.invite_secret_sealed) > 43
 
@@ -119,7 +120,7 @@ def test_handle_invite_arrives_verified_notifies_and_accepting_joins_as_handle(c
   assert body["status"] == "accepted"
   assert body["open_url"].startswith(f"https://{HOST}/shared/project/{project['id']}#access=")
   member = db.query(models.ProjectMember).filter_by(project_id=project["id"]).one()
-  assert member.display_name == "@bob" and member.role == "editor"
+  assert member.display_name == "@bob" and member.role == "maintainer"
   # The shared project says how long this access lasts.
   row = db.get(models.ReceivedProjectInvite, invite["id"])
   db.refresh(row)
@@ -203,6 +204,78 @@ def test_decline_hides_and_remove_deletes(client, auth, db, peers):
   assert db.get(models.ReceivedProjectInvite, invite_id) is None
 
 
+def test_declining_tells_the_sender_who_stops_listing_it_as_pending(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  pending = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["invites"]
+  assert [item["invitee_name"] for item in pending] == ["@bob"]
+  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+
+  declined = client.post(f"/api/project-invites/{invite_id}/decline", headers=auth)
+  assert declined.status_code == 200, declined.text
+  assert (HOST, "/api/project-invites/decline") in peers["calls"]
+  # The sender withdrew it: no longer pending, and its owner is told.
+  assert client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["invites"] == []
+  sent = db.query(models.ProjectInvite).filter_by(project_id=project["id"]).one()
+  assert sent.revoked_at is not None and sent.consumed_at is None
+  note = db.query(models.Notification).filter_by(source_id=sent.id).one()
+  assert note.title == "@bob declined your invitation"
+  assert note.target == f"/shell/?project={project['id']}"
+
+
+def test_a_decline_the_sender_cannot_hear_still_declines_here(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+  peers["directory"]["ana"] = ["dead.example"]
+  db.get(models.ReceivedProjectInvite, invite_id).from_host = "dead.example"
+  db.commit()
+  declined = client.post(f"/api/project-invites/{invite_id}/decline", headers=auth)
+  assert declined.status_code == 200 and declined.json()["status"] == "declined"
+
+
+def test_only_the_secret_of_a_live_handle_invitation_withdraws_it(client, auth, db, peers):
+  project = make_project(client, auth)
+  link = link_invite(client, auth, project)
+  secret = link["join_url"].rsplit("#", 1)[1]
+  answer = client.post("/api/project-invites/decline", json={"invite": secret})
+  assert answer.status_code == 200
+  # A plain invite link is not an @handle invitation: it stays usable.
+  assert db.get(models.ProjectInvite, link["id"]).revoked_at is None
+
+
+def _received_secret(client, auth, db):
+  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+  return invite_id, invites._unseal(db.get(models.ReceivedProjectInvite, invite_id).invite_secret_sealed)
+
+
+def test_a_decline_after_redemption_records_no_decline_and_sends_no_notice(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id, secret = _received_secret(client, auth, db)
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200
+
+  assert client.post("/api/project-invites/decline", json={"invite": secret}).status_code == 200
+  db.expire_all()
+  sent = db.query(models.ProjectInvite).filter_by(project_id=project["id"]).one()
+  assert sent.consumed_at is not None and sent.revoked_at is None
+  assert db.query(models.Notification).filter_by(source_id=sent.id).count() == 0
+
+
+def test_declining_an_expired_invitation_does_not_notify_the_owner(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  _, secret = _received_secret(client, auth, db)
+  sent = db.query(models.ProjectInvite).filter_by(project_id=project["id"]).one()
+  sent.expires_at = now_naive_utc() - timedelta(minutes=1)
+  db.commit()
+
+  assert client.post("/api/project-invites/decline", json={"invite": secret}).status_code == 200
+  db.expire_all()
+  assert db.get(models.ProjectInvite, sent.id).revoked_at is None
+  assert db.query(models.Notification).filter_by(source_id=sent.id).count() == 0
+
+
 def test_owner_only_endpoints_require_the_owner(client, peers):
   assert client.get("/api/project-invites").status_code == 401
   assert client.post("/api/project-invites/send", json={"project_id": "x", "handle": "bob"}).status_code == 401
@@ -226,7 +299,7 @@ def test_one_sender_cannot_crowd_the_inbox(client, auth, db, peers):
 
 def link_invite(client, auth, project, invitee_name=None):
   response = client.post(f"/api/projects/{project['id']}/invites", headers=auth, json={
-    "invitee_name": invitee_name, "role": "editor",
+    "invitee_name": invitee_name,
   })
   assert response.status_code == 200, response.text
   return response.json()

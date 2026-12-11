@@ -2253,6 +2253,7 @@ def _apply_chat_patch(
     # drawer and tab updates without a later poll. Agent-chosen names are
     # published by the continuity checkpoint route.
     get_system_broadcast().publish(renamed_event(chat))
+    project_guest_chats.report_listed(db, chat)
   # Record a real provider switch (Claude <-> Codex) once, after this first
   # commit — NOT after the owner-provider mirror commit below, which would
   # double-log. Model/effort tweaks within a provider are deliberately not
@@ -3226,6 +3227,7 @@ async def soft_delete_chat(chat_id: str, owner: models.Owner, db: Session) -> Re
         get_system_broadcast().publish(
           {"type": "chat_deleted", "chatId": str(chat_id)}
         )
+        project_guest_chats.report_listed(db, chat)
         publish_recovery_notification(recovery_notification_id)
       # Flag the chat soft-deleted in the registry (NOT forget_chat, which resets
       # the generation counter to a reusable 0). mark_chat_deleted preserves the
@@ -3350,6 +3352,7 @@ async def recover_chat(
       get_system_broadcast().publish(
         {"type": "chat_recovered", "chatId": str(chat_id)}
       )
+      project_guest_chats.report_listed(db, chat)
   response = {"ok": True}
   if completed_at is not None:
     response["completed_at"] = completed_at
@@ -4297,6 +4300,19 @@ def _app_chat_access(requested: dict | None, app_id: int, db: Session) -> dict |
   app_role = role_from_contract(
     getattr(db.get(models.App, app_id), "capability_contract", None)
   )
+  if "scope" not in access:
+    # The app's own access with only some of its connections: an Admin app's,
+    # naming only connections it declares.
+    declared = (
+      set(app_role.connections) | set(app_role.optional_connections)
+      if app_role is not None and not app_role.confined else set()
+    )
+    if not set(access["connections"]) <= declared:
+      raise HTTPException(
+        status_code=422,
+        detail="agent_access can name only connections this app declares.",
+      )
+    return access
   wanted = AgentRole(access["scope"], tuple(access["allow_tools"]), "")
   if app_role is not None and not app_role.covers(wanted):
     raise HTTPException(

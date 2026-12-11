@@ -537,7 +537,7 @@ def _link_member(client, auth):
   project = _project(client, auth)["id"]
   invite = client.post(
     f"/api/projects/{project}/invites", headers=auth,
-    json={"invitee_name": "Sam", "role": "editor"},
+    json={"invitee_name": "Sam"},
   ).json()
   body = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",

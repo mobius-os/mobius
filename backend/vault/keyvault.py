@@ -202,14 +202,16 @@ MAX_REDIRECT_URI = 2048
 # What a sign-in's answer may relay from the provider: a standard OAuth error
 # code (RFC 6749 5.2, RFC 7009 and the common ones; any other is left out, so
 # a provider can't pass text through it), the scope it granted
-# (space-separated scope names or URLs) and the email of the account (from its
-# id_token), each only in a strict, bounded form.
+# (space-separated scope names or URLs), the email of the account (from its
+# id_token) and the provider's id for that account (``signed_in_account``),
+# each only in a strict, bounded form.
 OAUTH_ERRORS = frozenset({
   "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
   "invalid_scope", "access_denied", "unsupported_token_type", "server_error", "temporarily_unavailable",
 })
 OAUTH_SCOPE_RE = re.compile(r"[A-Za-z0-9._:/~+=-]{1,256}(?: [A-Za-z0-9._:/~+=-]{1,256}){0,31}")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}")
+ACCOUNT_RE = re.compile(r"[A-Za-z0-9._:@|-]{1,255}")
 PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 # A token endpoint that refuses in a 2xx answer (``{"ok": false, "error":
 # "invalid_code"}``, Slack's way) names a code of this shape; these ones
@@ -236,6 +238,9 @@ MAX_REQUESTS = 200
 # One app may not crowd out the others' requests or flood the owner with asks;
 # the owner's agents together are held to the same number.
 MAX_REQUESTS_PER_APP = 10
+# An app's ask for a fresh value of a key it already uses is its own request,
+# beside any ask for sites: ``<app>-<key>:renew`` (a key name never holds a colon).
+RENEW_SUFFIX = ":renew"
 # Where an agent refused a key, or a site for it, asks the owner instead.
 AGENT_ASK = "the request_key tool"
 # What a locked key tells an agent. The owner types the vault password only
@@ -2335,7 +2340,8 @@ class Vault:
     write fails (a full disk) is put back as it is on disk, and the error
     goes to the caller, so retrying the change really saves it. A refusal
     raised by the body discards the whole change. A change made inside
-    another joins it.
+    another joins it. Every change ends by retiring the asks for a fresh
+    value it left without a grant to justify them (``_retire_lost_renewals``).
 
     The body audits itself with ``_audit_change``; those lines are appended
     only once the outermost change is saved, so a failed write never leaves a
@@ -2354,6 +2360,7 @@ class Vault:
       try:
         try:
           yield
+          self._retire_lost_renewals()
         except BaseException:
           for attr, state in before.items():
             setattr(self, attr, state)
@@ -2378,6 +2385,17 @@ class Vault:
         except OSError as exc:
           print(f"key vault: saved, but could not audit {fields['outcome']!r} on {fields['key']!r} "
                 f"by {fields['caller']!r} ({type(exc).__name__})", file=sys.stderr, flush=True)
+
+  def _retire_lost_renewals(self) -> None:
+    """Drop every ask for a fresh value whose asker may no longer have one
+    (``_renewable``): the key was deleted or stopped being the owner's one
+    value, or the asker's grant was removed, given up or paused. A renewal
+    lives only as long as the grant that justified it, so a card still open
+    can't save it, and allowing the app again never revives the old ask or
+    its refusal. The running change holds the lock."""
+    for rid, item in list(self._requests.items()):
+      if item.get("renew") and not _renewable(self._records.get(item["key"]), item):
+        del self._requests[rid]
 
   def _audit_change(self, key: str, caller: str, outcome: str, *, reason: str | None = None) -> None:
     """Audit what the running ``_change`` does, once it is saved."""
@@ -2617,9 +2635,16 @@ class Vault:
       if kept_origin:
         self._records[name]["origin"] = kept_origin
         self._drop_orphaned_origin(self._records[name])
-      # A request is settled once its asker may reach every site it asked for.
+      if existing is not None and existing.get("signed_in_by") and _keeps_sign_in(existing, self._records[name], body):
+        # Still the same sign-in (an edit of who may use it, or where): it
+        # still names who signed in. A new or removed token, or another
+        # client, is another sign-in or none, and names no one yet.
+        self._records[name]["signed_in_by"] = existing["signed_in_by"]
+      # A request is settled once its asker may reach every site it asked for,
+      # and an ask for a fresh value once any new value is saved, wherever.
       for rid in [rid for rid, item in self._requests.items()
-                  if item["key"] == name and _sites_covered(asker_grant(grants, item), item["sites"])]:
+                  if item["key"] == name and (_grant_settles(asker_grant(grants, item), item)
+                                              or (new_values and item.get("renew")))]:
         del self._requests[rid]
       self._audit_change(name, actor, "added" if existing is None else "updated")
       if locking:
@@ -2799,6 +2824,35 @@ class Vault:
         return None
       deleted = self._release_locked(name, app_id)
       self._audit_change(name, f"app:{app_id}:{install}", "revoked" if deleted else "released")
+    return {"name": name, "deleted": deleted}
+
+  def give_up(self, name: str, app_id: int, install: str) -> dict:
+    """Let an app stop using key ``name``, in one locked step, for instance
+    because the account the key belongs to is gone.
+
+    A key the app created for itself is released as ``release_owned`` does:
+    deleted unless the owner shared it with other apps. Any other key is the
+    owner's, lent to the app: it only loses this app's grant and stays, with
+    its value and the owner's settings, even when nothing else uses it any
+    more. Lending a key never lets the app delete it; the owner deletes it in
+    Settings › Keys. Answers ``{name, deleted}``; 404 when the app holds no
+    grant on the key.
+    """
+    validate_name(name)
+    caller = f"app:{app_id}:{install}"
+    with self._change():
+      record = self._records.get(name)
+      if record is None or app_grant(record["grants"], app_id, install) is None:
+        raise VaultError(404, "This app doesn't use that key.")
+      origin = record.get("origin") or {}
+      if origin.get("app") == app_id and origin.get("install") == install:
+        deleted = self._release_locked(name, app_id)
+      else:
+        deleted = False
+        record["grants"]["apps"] = without_app(record["grants"], app_id)
+        self._drop_orphaned_origin(record)
+        self._touch(record)
+      self._audit_change(name, caller, "revoked" if deleted else "released")
     return {"name": name, "deleted": deleted}
 
   @staticmethod
@@ -3205,6 +3259,11 @@ class Vault:
       raise VaultError(400, "Ask for fewer sites or paths at once.")
     inject = validate_inject(body["inject"]) if body.get("inject") is not None else None
     specs = validate_part_specs(body["parts"]) if body.get("parts") is not None else None
+    renew = body.get("renew", False)
+    if not isinstance(renew, bool):
+      raise VaultError(400, "renew is true or false.")
+    if renew and (inject is not None or specs is not None or sites):
+      raise VaultError(400, "A fresh value is asked for alone: the key keeps its sites and how it is sent.")
     request_id = f"{id_prefix}-{name}"
     with self._change():
       record = self._records.get(name)
@@ -3226,6 +3285,13 @@ class Vault:
         if record is None and specs is not None and not _sends_a_secret(inject, specs):
           raise VaultError(400, "The recipe sends no secret part; mark the secret one secret.")
       grant = asker_grant(record["grants"], asker) if record is not None else None
+      if renew and grant is not None:
+        # Asked for a key the asker can't use yet (or one that's gone), a
+        # fresh value is an ordinary ask: allowing it, or pasting a new key.
+        return self._ask_renew(name, record, grant, reason, asker, request_id + RENEW_SUFFIX, caller)
+      renewing = self._requests.get(request_id + RENEW_SUFFIX) if grant is not None else None
+      renew_state = ({"renew": renewing["status"]}
+                     if renewing is not None and renewing.get("install") == asker.get("install") else {})
       existing = self._requests.get(request_id)
       if existing is not None and existing.get("install") != asker.get("install"):
         # Another installation's ask under the same id (one gone, or one from
@@ -3248,8 +3314,8 @@ class Vault:
           # The asker may already do this. A stored request of its own is
           # left alone: ``put_key`` settled it if the grant covers it, and
           # otherwise it still waits for the owner or stands refused.
-          return {"status": status, "key": name}
-        answer = {"status": status, "key": name, "id": request_id, "sites_not_allowed": missing}
+          return {"status": status, "key": name, **renew_state}
+        answer = {"status": status, "key": name, "id": request_id, "sites_not_allowed": missing, **renew_state}
         # A request already stored answers for any later ask until the owner
         # answers it, and the answer names what it stores: whatever shows the
         # request (a card, the dialog over an app) shows what approving grants.
@@ -3261,18 +3327,7 @@ class Vault:
       elif existing is not None:
         self._asked_again(existing, asker)
         return {"status": existing["status"], "key": name, "id": request_id, **_asked(existing)}
-      # Only waiting requests count: a refusal is the owner's answer, kept
-      # until they let the asker ask again, and blocks nothing else.
-      waiting = [item for item in self._requests.values() if item["status"] == "pending"]
-      if sum(1 for item in waiting if _asked_by(item, asker)) >= MAX_REQUESTS_PER_APP:
-        who = "This app has" if asker["requester"] == "app" else "Your agents have"
-        raise VaultError(
-          429, f"{who} {MAX_REQUESTS_PER_APP} key requests waiting for an answer; "
-          "ask the owner to answer or remove them in Settings › Keys.",
-        )
-      if len(waiting) >= MAX_REQUESTS:
-        raise VaultError(429, "Too many key requests are waiting; ask the owner to answer or remove "
-                         "them in Settings › Keys.")
+      self._refuse_too_many(asker)
       now = _now_precise()
       self._requests[request_id] = {
         "id": request_id, **asker,
@@ -3288,6 +3343,59 @@ class Vault:
     if grant is not None:
       return {**answer, "sites_request": "pending", **asked}
     return {"status": "pending", "key": name, "id": request_id, **asked}
+
+  def _refuse_too_many(self, asker: dict) -> None:
+    """Refuse a new request while too many wait. Only waiting requests
+    count: a refusal is the owner's answer, kept until they let the asker ask
+    again, and blocks nothing else. The caller holds a change open."""
+    waiting = [item for item in self._requests.values() if item["status"] == "pending"]
+    if sum(1 for item in waiting if _asked_by(item, asker)) >= MAX_REQUESTS_PER_APP:
+      who = "This app has" if asker["requester"] == "app" else "Your agents have"
+      raise VaultError(
+        429, f"{who} {MAX_REQUESTS_PER_APP} key requests waiting for an answer; "
+        "ask the owner to answer or remove them in Settings › Keys.",
+      )
+    if len(waiting) >= MAX_REQUESTS:
+      raise VaultError(429, "Too many key requests are waiting; ask the owner to answer or remove "
+                       "them in Settings › Keys.")
+
+  def _ask_renew(self, name: str, record: dict, grant: dict, reason: str, asker: dict,
+                 request_id: str, caller: str) -> dict:
+    """An asker that may use ``name`` says its value stopped working (an
+    expired or revoked token) and asks the owner for a fresh one.
+
+    Only the owner's own answer replaces the value: pasted on the card, as a
+    new key's is, and never seen by the asker. Only a key the owner saved
+    with one value takes it; a key an app saved for itself is replaced where
+    it was saved, and a key of several parts or a sign-in on its page.
+    The answer carries ``renew``: ``pending`` while the owner hasn't
+    answered, and each later ordinary ask reports it (``pending`` or
+    ``denied``) until a new value is saved, on the card or in Settings, which
+    settles it. A refusal
+    answers that one ask: asking again (the owner tapped the app's button
+    again) asks anew. The caller holds a change open.
+    """
+    if grant.get("paused"):
+      return {"status": "paused", "key": name}
+    if record.get("origin"):
+      raise VaultError(400, f"{name} was saved by an app for itself; that app saves a fresh value itself.")
+    if [part["name"] for part in record.get("parts") or []] != [VALUE_PART]:
+      raise VaultError(400, f"{name} has several parts or signs in; the owner replaces it on its page in Settings › Keys.")
+    existing = self._requests.get(request_id)
+    if existing is not None and (existing.get("install") != asker.get("install") or existing["status"] != "pending"):
+      del self._requests[request_id]
+      existing = None
+    if existing is not None:
+      return {"status": "granted", "key": name, "id": request_id, "renew": "pending", "reason": existing["reason"]}
+    self._refuse_too_many(asker)
+    now = _now_precise()
+    self._requests[request_id] = {
+      "id": request_id, **asker,
+      "key": name, "reason": reason, "sites": [], "inject": None, "renew": True,
+      "status": "pending", "created_at": now, "asked_at": now, "ticket": secrets.token_hex(8),
+    }
+    self._audit_change(name, caller, "asked for a fresh value")
+    return {"status": "granted", "key": name, "id": request_id, "renew": "pending", "reason": reason, "created": True}
 
   def _asked_again(self, request: dict, asker: dict) -> None:
     """The chat that made waiting agent request ``request`` asked for it again:
@@ -3330,6 +3438,12 @@ class Vault:
         # The parts a new key is pasted as on the card: the request's, or the
         # one ``value``. An existing key's own parts are listed with the key.
         item["parts"] = item.get("parts") if record is None else None
+        if item.get("renew") and record is not None:
+          # A fresh value reaches everyone who uses the key, wherever it is
+          # sent: the card names them from this copy and answers with its
+          # digest, so Save is refused once they changed.
+          item["key_grants"] = copy.deepcopy(record["grants"])
+          item["key_access"] = key_access(record)
     return sorted(requests, key=lambda item: item["created_at"], reverse=True)
 
   def approve_request(self, request_id: str, body: dict, *, actor: str = "owner") -> dict:
@@ -3358,7 +3472,11 @@ class Vault:
     """
     if actor != "owner":
       raise VaultError(403, "Only the owner can answer a key request, from Settings › Keys.")
-    if self.lock.is_set and (body.get("value") is not None or body.get("parts") is not None):
+    with self._lock:
+      renewing = bool((self._requests.get(request_id) or {}).get("renew"))
+    # A fresh value for a key that exists is saved as Settings saves one: no
+    # vault password, and a locked key stays locked.
+    if not renewing and self.lock.is_set and (body.get("value") is not None or body.get("parts") is not None):
       # A new key, pasted on the card: confirmed with the vault password like
       # one added in Settings. Checked before the store is held (it is slow).
       if not body.get("password"):
@@ -3377,6 +3495,8 @@ class Vault:
       for_agents = request["requester"] == "agent"
       if not for_agents and request.get("install") is None:
         raise VaultError(409, "That app's request is still being checked; try again in a moment.")
+      if request.get("renew"):
+        return self._approve_renew(request_id, request, body, actor=actor)
       sites = validate_sites(body.get("sites"), "You and your agents" if for_agents else "An app")
       existing = self._records.get(name)
       if existing is not None:
@@ -3413,6 +3533,36 @@ class Vault:
       self._requests.pop(request_id, None)
       self._audit_change(name, actor, f"granted {_asker_label(request)}")
     return {**result, "granted": request["app"] if not for_agents else "agents"}
+
+  def _approve_renew(self, request_id: str, request: dict, body: dict, *, actor: str) -> dict:
+    """Save the fresh value the owner pasted for ``request`` (``_ask_renew``).
+    Only the value changes: who may use the key, where and how it is sent
+    stay as they are.
+
+    Checked in the same locked change as the write: the ask still waits (Not
+    now, in any window, answered it), its asker may still be given one
+    (``_renewable``), and the answer's ``access`` is the key's ``key_access``
+    the card showed, so the value never reaches anyone the card didn't name.
+    The caller holds a change open."""
+    name = request["key"]
+    record = self._records.get(name)
+    if request["status"] != "pending":
+      raise VaultError(409, "You already said Not now to this ask; the app asks again if it still needs a fresh value.")
+    if record is None:
+      raise VaultError(409, f"{name} was deleted since it was asked for.")
+    if not _renewable(record, request):
+      who = "Your agents" if request["requester"] == "agent" else "That app"
+      raise VaultError(409, f"{who} may no longer be given a fresh {name}.")
+    if body.get("access") != key_access(record):
+      raise VaultError(409, f"Who uses {name}, or where it is sent, changed since this was shown; review it again.")
+    if any(body.get(field) is not None for field in ("parts", "inject", "sites")):
+      raise VaultError(400, "A fresh value changes only the value.")
+    if body.get("value") is None:
+      raise VaultError(400, f"Paste the fresh value for {name}.")
+    # Saving the value settles this ask and any other app's for the same key.
+    result = self.put_key(name, {"value": body["value"]}, actor=actor)
+    self._audit_change(name, actor, f"saved a fresh value for {_asker_label(request)}")
+    return {**result, "renewed": request["app"] if request["requester"] != "agent" else "agents"}
 
   def deny_request(self, request_id: str, body: dict | None = None, *, actor: str = "owner") -> dict:
     """Refuse an ask. A ``ticket`` in ``body`` must be the request's, as when
@@ -3530,7 +3680,7 @@ class Vault:
           stamped += 1
       for rid, item in list(self._requests.items()):
         record = self._records.get(item["key"])
-        if record is not None and _sites_covered(asker_grant(record["grants"], item), item["sites"]):
+        if record is not None and _grant_settles(asker_grant(record["grants"], item), item):
           del self._requests[rid]
     return {"stamped": stamped, **withdrawn}
 
@@ -3643,18 +3793,24 @@ class Vault:
     return record
 
   def sign_in_status(self, name: str, caller: tuple[str, str]) -> dict:
-    """Whether sign-in key ``name`` is signed in, where it renews, and its
+    """Whether sign-in key ``name`` is signed in, where it renews, its
     client id (always plain), which an app needs to send the owner
-    to the provider's consent page."""
+    to the provider's consent page, and who signed it in: the provider's id
+    for that account (``signed_in_account``), None when it didn't say or the
+    key isn't signed in."""
     validate_name(name)
     with self._lock:
       record = self._sign_in_record(name, caller)
       inject = record["inject"]
       client = _part(record, inject["client_id"])
+      signed_in = _part(record, inject["refresh_token"]) is not None
       return {
-        "signed_in": _part(record, inject["refresh_token"]) is not None,
+        "signed_in": signed_in,
         "token_host": endpoint_target(inject["token_endpoint"])[0],
         "client_id": client["text"],
+        # Anything that drops the refresh token (signing out, new credentials)
+        # hides it, and the next sign-in replaces it.
+        "signed_in_by": record.get("signed_in_by") if signed_in else None,
       }
 
   def sign_in_parts(self, name: str, caller: tuple[str, str]) -> tuple[dict, dict]:
@@ -3670,14 +3826,15 @@ class Vault:
 
   def save_sign_in(
     self, name: str, inject: dict, refresh_token: str | None, *,
-    caller: tuple[str, str], replaces: str | None = None,
+    caller: tuple[str, str], replaces: str | None = None, account: str | None = None,
   ) -> bool:
     """Save ``refresh_token`` as sign-in key ``name``'s, or with None remove
     it (signing out), while the key is still sent with ``inject`` and
     ``caller`` may still sign it in. A renewal names the token it ``replaces``
     and is saved only while the key still holds that one, so it never undoes
-    a sign-out or a newer sign-in. Audited under ``caller``; returns whether
-    the key changed.
+    a sign-out or a newer sign-in. A new sign-in records ``account``, who
+    signed in (``signed_in_account``); a renewal keeps it. Audited under
+    ``caller``; returns whether the key changed.
 
     On a locked key the token is sealed to the vault password like every
     other part, and one saved while the key is unlocked stays usable for the
@@ -3688,7 +3845,8 @@ class Vault:
       if outer:
         self._fresh_seals = {}
       try:
-        changed = self._save_sign_in(name, inject, refresh_token, caller=caller, replaces=replaces)
+        changed = self._save_sign_in(name, inject, refresh_token, caller=caller, replaces=replaces,
+                                     account=account)
         if outer and changed:
           self._carry_unlock(name, created=False, open_unlock=False, actor=caller_text(caller))
         return changed
@@ -3698,7 +3856,7 @@ class Vault:
 
   def _save_sign_in(
     self, name: str, inject: dict, refresh_token: str | None, *,
-    caller: tuple[str, str], replaces: str | None,
+    caller: tuple[str, str], replaces: str | None, account: str | None = None,
   ) -> bool:
     with self._change():
       record = self._sign_in_record(name, caller)
@@ -3713,6 +3871,7 @@ class Vault:
         if current is None:
           return False
         record["parts"] = kept
+        record.pop("signed_in_by", None)
         outcome = "signed out"
       else:
         if len(kept) >= MAX_PARTS:
@@ -3720,6 +3879,11 @@ class Vault:
         meta = {"name": part_name, "label": (current or {}).get("label") or SIGN_IN_LABEL, "secret": True}
         record["parts"] = [*kept, self._seal_part(name, meta, validate_value(refresh_token),
                                                     locked=bool(record.get("locked")))]
+        if replaces is None:
+          if account:
+            record["signed_in_by"] = account
+          else:
+            record.pop("signed_in_by", None)
         outcome = "sign-in renewed" if replaces is not None else "signed in"
       self._touch(record)
       self._audit_change(name, caller_text(caller), outcome)
@@ -3967,6 +4131,48 @@ def _with_sites(current: list[dict], added: list[dict]) -> list[dict]:
 def _sites_covered(grant: dict | None, wanted: list[dict]) -> bool:
   """Whether a grant (``asker_grant``) already allows everything in ``wanted``."""
   return grant is not None and not sites_outside(grant["sites"], wanted)
+
+
+def _keeps_sign_in(before: dict, after: dict, body: dict) -> bool:
+  """Whether an edit (``body``) that turned key record ``before`` into
+  ``after`` left its sign-in as it was: both sign in at the same token
+  endpoint with the same client id and refresh token parts, the refresh token
+  is still there, and the edit gave neither part a new value nor removed it."""
+  old, new = before["inject"], after["inject"]
+  if old["type"] != "oauth2_refresh" or new["type"] != "oauth2_refresh":
+    return False
+  if any(old[field] != new[field] for field in ("token_endpoint", "client_id", "refresh_token")):
+    return False
+  touched = set(body.get("remove_parts") or [])
+  touched |= {str(item.get("name") or "").strip() for item in body.get("parts") or []
+              if isinstance(item, dict) and item.get("value") is not None}
+  if body.get("value") is not None:
+    touched.add(VALUE_PART)
+  return _part(after, new["refresh_token"]) is not None and not touched & {new["client_id"], new["refresh_token"]}
+
+
+def _renewable(record: dict | None, request: dict) -> bool:
+  """Whether ``request``'s asker may still be given a fresh value of key
+  ``record``: the key exists as the owner's own, with one value, and the
+  asker holds a grant on it that isn't paused."""
+  if record is None or record.get("origin") or [part["name"] for part in record.get("parts") or []] != [VALUE_PART]:
+    return False
+  grant = asker_grant(record["grants"], request)
+  return grant is not None and not grant.get("paused")
+
+
+def key_access(record: dict) -> str:
+  """A short digest of who may use key ``record`` and where and how it is
+  sent (its grants and recipe). The card asking for a fresh value shows those
+  and answers with this, so a value saved after they changed is refused."""
+  shown = json.dumps({"grants": record["grants"], "inject": record["inject"]}, sort_keys=True, separators=(",", ":"))
+  return hashlib.sha256(shown.encode()).hexdigest()[:16]
+
+
+def _grant_settles(grant: dict | None, request: dict) -> bool:
+  """Whether ``grant`` already gives ``request`` what it asks. An ask for a
+  fresh value is settled only by the owner's answer, never by a grant."""
+  return not request.get("renew") and _sites_covered(grant, request["sites"])
 
 
 def _refuse_an_agent_widening(existing: dict | None, grants: dict) -> None:
@@ -4305,8 +4511,8 @@ def oauth2_access(host: str, answer: dict, now: float) -> tuple[str, float]:
   return _usable_token(host, answer.get("access_token")), now + min(lifetime, OAUTH_MAX_LIFETIME)
 
 
-def id_token_email(answer: dict) -> str | None:
-  """The ``email`` an OpenID token endpoint's ``id_token`` names, or None.
+def _id_token_claims(answer: dict) -> dict:
+  """The claims of an OpenID token endpoint's ``id_token``, or {}.
 
   Read without checking its signature: the vault received it straight from
   the token endpoint the owner approved, over TLS, so it says what that
@@ -4315,19 +4521,37 @@ def id_token_email(answer: dict) -> str | None:
     payload = str(answer.get("id_token") or "").split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
   except (IndexError, ValueError, binascii.Error):
-    return None
-  email = claims.get("email") if isinstance(claims, dict) else None
+    return {}
+  return claims if isinstance(claims, dict) else {}
+
+
+def id_token_email(answer: dict) -> str | None:
+  """The ``email`` an OpenID token endpoint's ``id_token`` names, or None."""
+  email = _id_token_claims(answer).get("email")
   return email if isinstance(email, str) and len(email) <= 254 and EMAIL_RE.fullmatch(email) else None
 
 
+def signed_in_account(answer: dict) -> str | None:
+  """The provider's own id for the account that signed in, or None: Slack's
+  ``authed_user.id`` (the person who added the app to the workspace), else
+  the OpenID ``id_token``'s ``sub``. An app uses it to know who signed in,
+  for example to greet the person who installed it."""
+  slack = answer.get("authed_user")
+  account = slack.get("id") if isinstance(slack, dict) else None
+  if account is None:
+    account = _id_token_claims(answer).get("sub")
+  return account if isinstance(account, str) and ACCOUNT_RE.fullmatch(account) else None
+
+
 def signed_in_answer(answer: dict, *known: str) -> dict:
-  """What finishing a sign-in answers: that it worked, the ``scope`` granted
-  and the account's ``email``, each only in its strict form and dropped (None)
-  if it holds any ``known`` secret (the client secret, a refresh, access or
-  id token, the code), so a provider can't pass one to the caller there."""
+  """What finishing a sign-in answers: that it worked, the ``scope`` granted,
+  the account's ``email`` and the provider's id for it (``signed_in_by``),
+  each only in its strict form and dropped (None) if it holds any ``known``
+  secret (the client secret, a refresh, access or id token, the code), so a
+  provider can't pass one to the caller there."""
   scope = answer.get("scope")
   shown = {"scope": scope if isinstance(scope, str) and len(scope) <= 2048 and OAUTH_SCOPE_RE.fullmatch(scope) else None,
-           "email": id_token_email(answer)}
+           "email": id_token_email(answer), "signed_in_by": signed_in_account(answer)}
   for field, text in shown.items():
     if text is not None and any(secret and secret in text for secret in known):
       shown[field] = None
@@ -4474,6 +4698,11 @@ class VaultHandler(BaseHTTPRequestHandler):
       self._send_json(200, self._sign_in(parts[1], self._json_body()))
     elif method == "POST" and len(parts) == 4 and parts[:1] + parts[2:] == ["keys", "oauth2", "disconnect"]:
       self._send_json(200, self._sign_out(parts[1]))
+    elif method == "POST" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "give-up":
+      caller = parse_caller(self.headers.get("X-Vault-Caller"))
+      if caller[0] != "app":
+        raise VaultError(403, "Only an app gives up a key it uses; you delete keys in Settings › Keys.")
+      self._send_json(200, vault.give_up(parts[1], *app_caller(caller[1])))
     elif method == "GET" and parts == ["lock"]:
       self._send_json(200, vault.lock_status())
     elif method == "POST" and parts == ["lock", "check"]:
@@ -4715,8 +4944,8 @@ class VaultHandler(BaseHTTPRequestHandler):
     """Finish a sign-in: exchange the authorization ``code`` the provider
     sent back to ``redirect_uri`` (with the PKCE ``code_verifier``, if the
     sign-in began with one) for a refresh token, and keep it as the key's.
-    Answers only whether it worked, the scope granted and the account's
-    email: never a token."""
+    Answers only whether it worked, the scope granted, the account's
+    email and the provider's id for it: never a token."""
     caller = parse_caller(self.headers.get("X-Vault-Caller"))
     grant = _authorization_code_grant(body)
     with self.server.tokens.sign_in_lock(name):
@@ -4728,12 +4957,14 @@ class VaultHandler(BaseHTTPRequestHandler):
                          "for offline access, and for consent again if this account signed in before.")
       refresh = _usable_token(host, refresh)
       token, expires = oauth2_access(host, answer, time.time())
-      self.vault.save_sign_in(name, inject, refresh, caller=caller)
+      shown = signed_in_answer(answer, values[inject["client_secret"]], values.get(inject["refresh_token"]),
+                               refresh, token, str(answer.get("id_token") or ""), grant["code"],
+                               grant.get("code_verifier"))
+      self.vault.save_sign_in(name, inject, refresh, caller=caller, account=shown["signed_in_by"])
       self.server.tokens.drop_prefix(f"oauth2:{name}:")
       self.server.tokens.put(_sign_in_cache_key(name, inject, {**values, inject["refresh_token"]: refresh}),
                              token, expires)
-    return signed_in_answer(answer, values[inject["client_secret"]], values.get(inject["refresh_token"]), refresh,
-                            token, str(answer.get("id_token") or ""), grant["code"], grant.get("code_verifier"))
+    return shown
 
   def _sign_out(self, name: str) -> dict:
     """Sign key ``name`` out: revoke its refresh token where the recipe says

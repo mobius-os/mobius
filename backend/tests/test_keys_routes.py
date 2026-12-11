@@ -256,6 +256,42 @@ ASK = {"key": "weather_api", "reason": "Show the forecast", "sites": [SITE],
        "inject": {"type": "header", "name": "Authorization", "prefix": "Bearer "}}
 
 
+def test_an_app_asks_the_owner_for_a_fresh_value_it_never_sees(client, auth, db, vault, pushes, nudges):
+  weather = _app(db, "weather")
+  app_auth = _app_auth(db, weather)
+  client.post("/api/keys/requests", headers=app_auth, json=ASK)
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  client.post(f"/api/keys/requests/{request['id']}/approve", headers=auth,
+              json={"value": DUMMY, "ticket": request["ticket"], "sites": request["sites"]})
+
+  renew = {"key": "weather_api", "reason": "The forecast service refused the key", "renew": True}
+  asked = client.post("/api/keys/requests", headers=app_auth, json=renew).json()
+  assert asked["status"] == "granted" and asked["renew"] == "pending" and "created" not in asked
+  assert nudges[-1] == {"type": "key_requests_changed"}
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  assert request["renew"] is True and request["app"] == weather.id
+  # Only the owner answers; the app can't paste its own value in.
+  assert client.post(f"/api/keys/requests/{request['id']}/approve", headers=app_auth,
+                     json={"value": "x" * 30, "ticket": request["ticket"]}).status_code == 403
+  fresh = "fresh-forecast-key-0123456789"
+  # The card answers with the users it showed; the vault checks them again.
+  nudged = len(nudges)
+  assert client.post(f"/api/keys/requests/{request['id']}/approve", headers=auth,
+                     json={"value": fresh, "ticket": request["ticket"],
+                           "access": request["key_access"]}).status_code == 200
+  # Every open card re-reads the requests, so this ask closes in other windows too.
+  assert nudges[nudged:] == [{"type": "key_requests_changed"}]
+  assert client.post("/api/keys/requests", headers=app_auth, json=ASK).json() == {
+    "status": "granted", "key": "weather_api"}
+  assert vault.reveal("weather_api", ("owner", "")) == fresh
+  assert pushes == []
+  # An answer to a request that is gone nudges too: a stale card re-reads and closes.
+  nudged = len(nudges)
+  assert client.post(f"/api/keys/requests/{request['id']}/deny", headers=auth,
+                     json={"ticket": request["ticket"]}).status_code == 404
+  assert nudges[nudged:] == [{"type": "key_requests_changed"}]
+
+
 def test_handshake_from_request_to_use_without_seeing_the_value(client, auth, db, vault, pushes, nudges):
   weather = _app(db, "weather")
   app_auth = _app_auth(db, weather)
@@ -325,6 +361,30 @@ def test_an_app_cannot_borrow_another_apps_grant(client, auth, db, vault):
   forged = {**_app_auth(db, other), "X-Vault-Caller": f"app:{weather.id}:{weather.install_id}"}
   assert client.get(path, headers=forged).status_code == 403
   assert client.get(path, headers=_app_auth(db, weather)).status_code == 200
+
+
+def test_an_app_gives_up_a_key_only_it_uses_and_the_owners_key_stays(client, auth, db, vault, pushes):
+  weather = _app(db, "weather")
+  app_auth = _app_auth(db, weather)
+  client.post("/api/keys/requests", headers=app_auth, json=ASK)
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  client.post(f"/api/keys/requests/{request['id']}/approve", headers=auth,
+              json={"value": DUMMY, "ticket": request["ticket"], "sites": request["sites"]})
+
+  # Neither the owner, an agent nor another app gives it up for the app.
+  assert client.post("/api/keys/weather_api/give-up", headers=auth).status_code == 403
+  assert client.post("/api/keys/weather_api/give-up", headers=_agent_auth(db)).status_code == 403
+  other = _app_auth(db, _app(db, "other"))
+  assert client.post("/api/keys/weather_api/give-up", headers=other).status_code == 404
+
+  answer = client.post("/api/keys/weather_api/give-up", headers=app_auth)
+  # The key was pasted by the owner on the app's card: it is theirs, so it stays, used by nobody.
+  assert answer.status_code == 200 and answer.json() == {"name": "weather_api", "deleted": False}
+  [kept] = [k for k in client.get("/api/keys", headers=auth).json()["keys"] if k["name"] == "weather_api"]
+  assert kept["grants"]["apps"] == []
+  assert vault.reveal("weather_api", ("owner", "")) == DUMMY
+  assert client.post("/api/keys/weather_api/give-up", headers=app_auth).status_code == 404
+  assert pushes == []
 
 
 def test_an_app_asks_for_exact_sites_only(client, auth, db, vault, pushes):

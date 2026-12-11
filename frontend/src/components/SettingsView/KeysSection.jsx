@@ -12,7 +12,7 @@ import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { api, isSharedBrowserAuth, jsonOrThrow } from '../../api/client.js'
 import {
   BEARER, relativeTime, savedByApp, replaceWarning, siteLine, sentToLine, usedByLine, lastUseByCaller, usedByRows, newKeyName, requestFormKey, shownRequests, requestAppName, requestAppPaused, usageWhat,
-  REQUESTS_SHOWN, VAULT_DOWN, keyParts, partLabel, signInState,
+  REQUESTS_SHOWN, VAULT_DOWN, keyParts, partLabel, signInState, deniedGroupNote, deniedRow,
   recoveryActions, recoveryHint, recoveryRow, resetCodeDigits, resetCodeError,
 } from '../../lib/keysSettingsText.js'
 import { keyFileDropProps } from '../../lib/keyFileDrop.js'
@@ -201,6 +201,7 @@ export function KeysPage({ onOpenKey, onAddKey, onOpenChat }) {
                   names={names}
                   lockSet={Boolean(data?.lock?.password_set)}
                   onAnswered={refresh}
+                  onStale={refresh}
                 />
                 <RequestChat request={request} onOpenChat={onOpenChat} />
               </div>
@@ -262,7 +263,7 @@ export function KeysPage({ onOpenKey, onAddKey, onOpenChat }) {
       )}
 
       {data?.available && denied.length > 0 && (
-        <Group title="You said no" desc="These can't ask for the key again until you let them.">
+        <Group title="You said no" desc={deniedGroupNote(denied)}>
           <div className="settings-list">
             {denied.map(request => (
               <DeniedRequest key={request.id} request={request} names={names} onAnswered={refresh} />
@@ -286,14 +287,15 @@ function DeniedRequest({ request, names, onAnswered }) {
     }
   }
   const who = requestAppName(request, names)
+  const row = deniedRow(request)
   return (
     <div className="settings-item">
       <span className="settings-item__body">
         <span className="settings-item__title">{who}</span>
-        <span className="settings-item__sub settings-item__sub--wrap">Asked to use {request.key}</span>
+        <span className="settings-item__sub settings-item__sub--wrap">{row.line}</span>
       </span>
       <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={forget} disabled={busy}>
-        Let it ask again
+        {row.action}
       </button>
     </div>
   )

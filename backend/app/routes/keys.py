@@ -717,6 +717,9 @@ async def put_key(
     elif allowed.get("revision") is None:
       allowed["revision"] = existing["revision"]
   result = await _relay("PUT", f"/keys/{quote(name, safe='')}", allowed, caller=caller)
+  # A new value, or a grant changed, may settle or retire requests (a fresh
+  # value asked for in another window, say): every open card re-reads them.
+  _key_requests_changed()
   changes = _agent_changes(existing, allowed) if existing and _is_agent(principal) else []
   if changes:
     # Agents may set keys up, but a silent change could point every grantee
@@ -735,7 +738,10 @@ async def put_key(
 
 @router.delete("/{name}", dependencies=[*owner_only, Depends(reject_cross_site)])
 async def revoke_key(name: str, principal: Principal = Depends(get_principal)) -> dict:
-  return await _relay("DELETE", f"/keys/{quote(name, safe='')}", caller=_caller(principal))
+  answer = await _relay("DELETE", f"/keys/{quote(name, safe='')}", caller=_caller(principal))
+  # Its requests may be settled or retired with it.
+  _key_requests_changed()
+  return answer
 
 
 @router.get("/{name}/value")
@@ -816,9 +822,10 @@ async def _tell_owner_a_key_was_signed_by(
 
 @router.get("/{name}/oauth2")
 async def sign_in_status(name: str, principal: Principal = Depends(get_principal)) -> dict:
-  """``{signed_in, token_host, client_id}``: whether the key is signed in,
-  where the vault renews it, and its client id (always plain: an app builds
-  the provider's consent address with it)."""
+  """``{signed_in, token_host, client_id, signed_in_by}``: whether the key is
+  signed in, where the vault renews it, its client id (always plain: an app
+  builds the provider's consent address with it), and the provider's id for
+  who signed it in (Slack's installing user, an OpenID ``sub``), or null."""
   return await _sign_in_call("GET", f"/keys/{quote(name, safe='')}/oauth2", principal)
 
 
@@ -830,7 +837,7 @@ async def sign_in(
 ) -> dict:
   """Finish a sign-in: the vault exchanges the ``code`` the provider sent to
   ``redirect_uri`` (and the PKCE ``code_verifier``) for a refresh token it
-  keeps. Answers ``{signed_in, scope, email}``, never a token."""
+  keeps. Answers ``{signed_in, scope, email, signed_in_by}``, never a token."""
   _refuse_helpers_signing_in(principal)
   payload = {k: body[k] for k in ("code", "code_verifier", "redirect_uri") if k in body}
   answer = await _sign_in_call("POST", f"/keys/{quote(name, safe='')}/oauth2/exchange", principal, payload)
@@ -847,6 +854,35 @@ async def sign_out(
   _refuse_helpers_signing_in(principal)
   answer = await _sign_in_call("POST", f"/keys/{quote(name, safe='')}/oauth2/disconnect", principal)
   await _tell_owner_a_key_was_signed(db, principal, name, "signed it out")
+  return answer
+
+
+@router.post("/{name}/give-up", dependencies=[Depends(reject_cross_site)])
+async def give_up_key(
+  name: str, principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+) -> dict:
+  """An app stops using a key, for instance because the account it belongs
+  to was deleted. Its grant goes. A key the app saved for itself goes too,
+  unless another app shares it; a key you saved stays yours, in Settings ›
+  Keys, even when nothing uses it any more. Answers ``{name, deleted}``."""
+  if principal.browser is not None:
+    raise HTTPException(403, _SHARED_BROWSER_REFUSAL)
+  refuse_app_agent(principal, "give up keys; its app does")
+  if principal.app_id is None:
+    raise HTTPException(403, "Only apps give up keys they use; you delete keys in Settings › Keys.")
+  app = db.query(models.App).filter(
+    models.App.id == principal.app_id, models.App.deleted_at.is_(None),
+  ).first()
+  if app is None:
+    raise HTTPException(404, "App not found.")
+  try:
+    async with key_vault.for_live_app(app.id, authorized_app_nonce(principal, app)):
+      answer = await _relay("POST", f"/keys/{quote(name, safe='')}/give-up", caller=_caller(principal))
+  except key_vault.AppGone:
+    raise HTTPException(404, "App not found.") from None
+  activity.log_event("key_given_up", app_id=app.id, key=answer["name"], deleted=answer["deleted"])
+  # Its ask for a fresh value goes with its grant: an open card closes.
+  _key_requests_changed()
   return answer
 
 
@@ -1003,9 +1039,14 @@ async def approve_request(
   Letting an app use a key is the owner's own decision, so agents are refused.
   """
   _refuse_unless_owners_own_input(principal)
-  allowed = {k: body[k] for k in ("value", "parts", "inject", "sites", "ticket", "password") if k in body}
-  return await _relay("POST", f"/requests/{quote(request_id, safe='')}/approve", allowed,
-                      caller=_caller(principal))
+  allowed = {k: body[k] for k in ("value", "parts", "inject", "sites", "ticket", "password", "access") if k in body}
+  try:
+    return await _relay("POST", f"/requests/{quote(request_id, safe='')}/approve", allowed,
+                        caller=_caller(principal))
+  finally:
+    # Settled or refused, every open card re-reads the requests: one answered
+    # here, or a stale one, never lingers in another window.
+    _key_requests_changed()
 
 
 @router.post("/requests/{request_id}/deny", dependencies=[*owner_only, Depends(reject_cross_site)])
@@ -1019,8 +1060,11 @@ async def deny_request(
   """
   _refuse_unless_owners_own_input(principal)
   allowed = {k: body[k] for k in ("ticket",) if k in body}
-  return await _relay("POST", f"/requests/{quote(request_id, safe='')}/deny", allowed,
-                      caller=_caller(principal))
+  try:
+    return await _relay("POST", f"/requests/{quote(request_id, safe='')}/deny", allowed,
+                        caller=_caller(principal))
+  finally:
+    _key_requests_changed()
 
 
 @router.delete("/requests/{request_id}", dependencies=[*owner_only, Depends(reject_cross_site)])
@@ -1028,7 +1072,9 @@ async def forget_request(request_id: str, principal: Principal = Depends(get_pri
   """Remove a request, or let an asker the owner refused ask again: the
   owner's own choice, never an agent's."""
   _refuse_unless_owners_own_input(principal)
-  return await _relay("DELETE", f"/requests/{quote(request_id, safe='')}", caller=_caller(principal))
+  answer = await _relay("DELETE", f"/requests/{quote(request_id, safe='')}", caller=_caller(principal))
+  _key_requests_changed()
+  return answer
 
 
 _ONLY_YOU_ANSWER = "Only you can answer or remove a key request, from Settings › Keys."
@@ -1069,7 +1115,7 @@ async def request_key(
     # the owner can't answer it.
     raise HTTPException(403, "Only apps ask here. An agent asks with the request_key tool, which shows "
                         "the owner a card in its chat; you manage keys in Settings › Keys.")
-  payload = {k: body[k] for k in ("key", "reason", "sites", "inject", "parts") if k in body}
+  payload = {k: body[k] for k in ("key", "reason", "sites", "inject", "parts", "renew") if k in body}
   app = db.query(models.App).filter(
     models.App.id == principal.app_id, models.App.deleted_at.is_(None),
   ).first()

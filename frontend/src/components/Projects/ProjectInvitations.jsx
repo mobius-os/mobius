@@ -7,8 +7,11 @@ import { isSharedWithYou, receivedInvitesQuery } from '../../lib/receivedProject
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import './ProjectInvitations.css'
 
+// Members are one kind (routes/projects MEMBER_ROLE, sent as maintainer); a
+// Möbius from before still may invite someone as a viewer or editor.
 function roleLabel(role) {
-  return role ? role[0].toUpperCase() + role.slice(1) : 'Editor'
+  if (!role || role === 'maintainer') return 'Member'
+  return role[0].toUpperCase() + role.slice(1)
 }
 
 // The shared workspace lives on the inviter's Möbius. Open its tab during the

@@ -77,8 +77,9 @@ import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
 import { buildEventProjectId, isArtifactBuildEvent, projectEntryTarget, resultDisplayName } from '../../lib/projectArtifacts.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
-import { guestChatsKey, guestChatsQuery, startGuestChat } from '../../lib/projectGuestChats.js'
+import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
+import { refreshProjectTopics } from '../../lib/projectLive.js'
 import {
   appSourceProjectId,
   linkedProjectAppId,
@@ -1885,33 +1886,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     })
   }
 
-  // A remote project's chat in its own tab, like any chat (RemoteProjectChat).
-  function openRemoteChat(projectId, chatId) {
-    if (!projectId || !chatId) return
-    navTo('remote-chat', { projectId, chatId })
-    const tab = tabModel.remoteChatTab(projectId, chatId)
-    const key = tabModel.tabKey(tab)
-    dispatchWorkspace({
-      type: 'APPLY_PLACEMENT',
-      resolve: (current) => {
-        let next = paneModel.setViewMode(current, 'panes')
-        if (!paneModel.paneOf(next, key)) next = paneModel.openTab(next, tab)
-        const pane = paneModel.paneOf(next, key)
-        if (!pane) return next
-        next = paneModel.setActiveTab(next, pane.id, key)
-        return paneModel.focusPane(next, pane.id)
-      },
-    })
-  }
-
-  // New chat in a remote project: the member's own chat on its owner's
-  // Möbius, opened in its tab.
-  async function newRemoteChat(projectId) {
-    const chat = await startGuestChat(projectId)
-    await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-    openRemoteChat(projectId, String(chat.id))
-  }
-
   function closeRemoteChat(projectId, chatId) {
     const tab = tabModel.remoteChatTab(projectId, chatId)
     tombstoneRoute(tab.kind, tab.id)
@@ -3618,6 +3592,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       // chat count and can change its live line. The projects list is not
       // refetched on window focus, so invalidate it here to keep both fresh.
       void projectQueries.list.invalidate(queryClient)
+    } else if (ev.type === 'project_touched') {
+      // A project's chats, people or results changed (backend project_feed).
+      if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)
+    } else if (ev.type === 'project_invites_changed') {
+      void queryClient.invalidateQueries({ queryKey: receivedInvitesQuery.queryKey })
     } else if (ev.type === 'project_file_changed') {
       const projectId = ev.projectId == null ? null : String(ev.projectId)
       if (projectId) {
@@ -5986,9 +5965,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   <RemoteProject
                     projectId={projectId}
                     invite={remote}
-                    onOpenChat={chat => openRemoteChat(projectId, String(chat.id))}
-                    onCreateChat={() => newRemoteChat(projectId)}
+                    requestedTab={String(projectTabRequest?.projectId) === String(projectId) ? projectTabRequest : null}
                     visible={visible}
+                    inFront={covering}
                     onBack={backToProjects}
                     entryFile={projectEntryFile?.projectId === projectId ? projectEntryFile : null}
                     onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === projectId ? null : current))}

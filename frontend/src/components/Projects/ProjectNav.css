@@ -80,6 +80,7 @@
   cursor: pointer;
 }
 .project-nav__icon:hover { color: var(--text); background: var(--surface); }
+.project-nav__settings { margin-left: auto; }
 /* The header stands in for the Möbius bar: the same height and the same gap
    above the first row, so New chat lands where it does in the Möbius sidebar. */
 .project-nav__header {
@@ -202,9 +203,13 @@
 .project-finder-side .project-tree__row--active .project-tree__name { color: var(--accent-text, var(--accent)); }
 .project-finder-side .project-tree__main { padding-left: calc(8px + var(--tree-depth, 0) * 14px); font-size: 14px; }
 .project-finder-side .project-finder__list { padding: 0 0 12px; }
-.project-finder-side .project-finder__resources { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border-light); }
 .project-finder-side .project-inline-create { margin: 0 2px 8px; }
-.project-nav--overlay .project-finder-side .project-tree__row { min-height: 44px; }
+/* A phone's drawer keeps the desktop tree's look: compact rows and no ⋯ on
+   every row. A long press (or a focused row) brings the file actions. */
+.project-nav--overlay .project-finder-side .project-tree__row { min-height: 36px; -webkit-touch-callout: none; user-select: none; }
+.project-nav--overlay .project-finder-side .project-tree__menu-button { width: 32px; flex-basis: 32px; opacity: 0; }
+.project-nav--overlay .project-finder-side .project-tree__row:focus-within .project-tree__menu-button,
+.project-nav--overlay .project-finder-side .project-tree__menu-button[aria-expanded="true"] { opacity: 1; }
 .project-nav:not(.project-nav--overlay) .project-finder-side .project-finder__tool { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
 
 /* Changes, one level in: branch and line counts on one row, every line on
@@ -214,9 +219,16 @@
 .project-finder__changes-view .project-finder__git-controls .project-finder__git-summary { margin-right: 0; }
 .project-finder__changes-view .project-finder__commit { border-bottom: 0; }
 .project-finder__changes-view .project-finder__change-list { display: flex; flex-direction: column; padding: 0 4px; }
-.project-nav__subtitle .project-changes-count { margin-left: auto; }
+/* "1 changed" beside the Files title: small and quiet, like the Files row's
+   own count. Prefixed to outrank the workspace's `button { font: inherit }`. */
+.project-nav .project-nav__subtitle .project-changes-count { margin-left: auto; color: var(--muted); font: 500 12.5px/1 var(--font); }
+.project-nav .project-nav__subtitle .project-changes-count:hover { color: var(--text); }
 /* The workspace's `button { font: inherit }` would give these the sidebar's
    15px; keep the Finder's own sizes. */
 .project-nav .project-finder-side .project-finder__version-action { font-size: 11px; font-weight: 650; }
 .project-nav .project-finder-side .project-finder__commit input { min-height: 34px; font-size: 13px; }
 .project-nav .project-finder-side .project-finder__commit button { min-height: 34px; font-size: 11px; font-weight: 700; }
+
+/* My chats / Shared chats: the Möbius sidebar's Recents / Archived toggle. */
+.project-nav__chats-head { display: flex; align-items: center; gap: 6px; padding-right: 6px; }
+.project-nav__chats-head .drawer__tabs { display: flex; align-items: center; padding: 0 6px 0 2px; }
