@@ -73,7 +73,11 @@ Status: draft for review.
    switched off on that key) `paused`; asking again is how the app
    checks. No request notifies the owner: a new one only nudges an open
    shell (a content-free `key_requests_changed` system event) to re-read
-   the requests, and the owner is asked in the moment. One app, and the
+   the requests, and the owner is asked in the moment. Every answer, and
+   every change to a key or its grants, nudges the same way, so a card
+   answered or settled in one window closes in the others; a card whose
+   answer the vault refuses as gone or changed (404 or 409) re-reads the
+   requests too, so it never stays over the app. One app, and the
    owner's agents together, may each have at most ten requests waiting for
    an answer; a refusal doesn't count. A granted app that asks for sites its grant lacks
    keeps using what it has, is told which are missing (`sites_not_allowed`),
@@ -86,6 +90,29 @@ Status: draft for review.
    the `sites` and `reason` it stores, so whatever shows a request (an
    agent's card, the dialog over an app) shows exactly what approving it
    grants. A refused request stands until the owner lets the asker ask again.
+   An app that may use a key and finds its value stopped working (a token
+   that expired or was revoked) asks with `renew: true` and nothing else.
+   That stores its own request (`<app>-<key>:renew`, beside any ask for
+   sites), which no grant settles: the dialog over the app asks the owner to
+   paste a fresh value, as for a new key, and Allow saves only that value,
+   with no vault password, as Settings saves one. Who may use the key, where
+   and how it is sent stay as they are, and the app never sees the value.
+   Every later ordinary ask reports it (`renew`: `pending` or `denied`)
+   until a new value is saved, on the card or in Settings, which settles
+   every app's ask for that key; Not now answers that ask only, so the app's
+   next `renew` asks anew. Only a key the owner saved with one value takes
+   it: a key an app saved for itself is replaced by that app, and a key of
+   several parts or a sign-in on its page. An app not yet allowed, or a key
+   that is gone, gets an ordinary ask instead, and a paused app hears
+   `paused`. The card names everyone the value reaches, from the vault's copy
+   of the key's grants that comes with the request (`key_grants`), and
+   answers with its digest (`access`). Save is checked in the same locked
+   step as the write: it is refused (409) once who uses the key or where it
+   is sent changed (the card reads them again), and once the ask was answered
+   Not now in any window. An ask lives only as long as the grant that
+   justified it: pausing, removing or giving up the grant, deleting the key
+   or giving it more parts retires it at once, refusal included, so allowing
+   the app again never revives it.
 2. **Approve.** The owner sees the app's name, reason, requested sites,
    methods and paths and, for a new key, how it would be sent, and approves
    or denies; only the owner's own input can approve. The card asks where
@@ -153,6 +180,18 @@ Status: draft for review.
    preflight allows whichever header names the app asks for, so a site's own
    headers (a version header, say) reach it, while every other route keeps
    the platform's fixed list.
+4. **Give up.** An app that no longer needs a key it may use (the account the
+   key belongs to was deleted, say) sends `POST /api/keys/<key>/give-up` with
+   its app token. Its grant goes, in one locked step (`Vault.give_up`). A key
+   the app saved for itself is released as its own (deleted unless the owner
+   shared it with other apps, whatever the agents switch says, since such
+   keys start shared with the agents). A key the owner saved is only lent:
+   it keeps its value and the owner's settings even when nothing uses it any
+   more, and only the owner deletes it, in Settings › Keys. Lending a key
+   never gives an app the power to delete it. Only giving up is possible: an app still cannot
+   change or delete a key anyone else uses, and nothing notifies the owner,
+   since giving up only narrows. The answer is `{name, deleted}`; an app
+   without a grant on the key, in its own installation, gets 404.
 
 Approving, denying and changing keys is refused to apps, shared-browser
 guests and delegated helpers. An edit carries the revision of the key it was
