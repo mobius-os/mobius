@@ -1055,6 +1055,20 @@ def _resolve_commit(
   return oid if proc.returncode == 0 and _HEX_OID.fullmatch(oid) else None
 
 
+# The platform's official history is every commit of main, and of the stable
+# release branch once it is fetched: a stable release is a merge commit on
+# ``stable`` (the previous release, then the main commit it ships), so main's
+# history never contains it. ``scripts/request-container-upgrade.py`` keeps a
+# copy, which ``test_request_container_upgrade`` pins.
+OFFICIAL_HISTORY_REFS = ("refs/remotes/origin/main", "refs/remotes/origin/stable")
+
+
+def official_history(source_dir: str | Path) -> list[str]:
+  """Commit ids of the fetched official branch tips, main first."""
+  repo = Path(source_dir)
+  return [tip for ref in OFFICIAL_HISTORY_REFS if (tip := _resolve_commit(repo, ref))]
+
+
 def _tree_oid(
   repo: Path, ref: str, *, read_only: bool = False,
 ) -> str | None:
@@ -4123,10 +4137,10 @@ def _expand_legacy_squash(
 
 def overlay_units(
   source_dir: str | Path, local: str, upstream: str,
-  *, official: str = "refs/remotes/origin/main",
 ) -> list[OverlayUnit]:
   """Partition the local commits ``upstream`` lacks into units.
 
+  Official commits beyond ``upstream`` (``official_history``) are not local.
   ``paths`` partition the delta by last touch; ``touched`` lists every path a
   unit contributed to. A unit whose paths later units all took over is still
   returned for its ``touched`` paths. The transient ``working-tree`` unit is
@@ -4143,7 +4157,7 @@ def overlay_units(
   newer commit never drops an owner's choice); else the newest recorded.
   """
   repo = Path(source_dir)
-  exclude = [upstream, *([official] if _resolve_commit(repo, official) else [])]
+  exclude = [upstream, *official_history(repo)]
   claims = [
     claim for commit in _overlay_commits(repo, local, exclude)
     for claim in _commit_claims(repo, commit, commit.paths, exclude)
