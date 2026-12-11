@@ -50,8 +50,6 @@ KNOWN_CACHES: tuple[KnownCache, ...] = (
   KnownCache("parent_activity_published", "app.delegations:_PARENT_ACTIVITY_PUBLISHED"),
   KnownCache("client_signal_recent", "app.routes.client_signal:_recent_by_app"),
   KnownCache("client_signal_seen_ids", "app.routes.client_signal:_seen_ids_by_app"),
-  KnownCache("live_copy_revision_caches", "app.routes.live_copy_source:_caches"),
-  KnownCache("live_copy_runtimes", "app.live_copy_sync:_runtimes"),
   KnownCache("project_write_locks", "app.project_writes:_locks"),
   KnownCache("service_preload_hosts", "app.service_preload:_hosts"),
   KnownCache("public_app_usage", "app.public_app_transport:_usage"),
