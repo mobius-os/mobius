@@ -287,13 +287,14 @@ async def ask_owner(
   """
   options = sorted(request.options, key=_is_refusal)  # refusals last
   # One Markdown text, as the chat's other approvals read: the service's
-  # question in bold, one plain line of why, then its preview (say a
+  # question in bold, one plain line of why that stays true once answered or
+  # expired, then its preview (say a
   # recipient, subject and the email itself) in the chat's quote box. Kept in
   # the question itself so a shell loaded before an update still shows the
   # preview the owner is approving.
   body = _card_text(
     request.question,
-    f"{service} won’t do this until you OK it. The agent is waiting for your answer.",
+    f"{service} only does this once you OK it.",
     _quoted(request.message) if request.message else "",
   )
   label = await _ask_in_chat(chat_id, {

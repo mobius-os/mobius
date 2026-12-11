@@ -645,8 +645,15 @@ export default function QuestionCard({
     }
   }
 
+  // An owner-only card closed without the owner's choice (it expired, or its
+  // turn ended): nothing was submitted.
+  const closedWithoutChoice = ownerOnly && answered && questions.some(q => {
+    const value = displayAnswers[q.question]
+    return value && !(q.options || []).some(option => option.label === value)
+  })
   let submitLabel = writtenRestartAction ? 'Continue' : 'Submit'
   if (answered) submitLabel = 'Submitted'
+  if (closedWithoutChoice) submitLabel = 'Closed'
   if (submitting) submitLabel = 'Submitting…'
   if (locallyQueued) submitLabel = localAnswer.deliveryOutcome === 'delivered'
     ? 'Confirming answer…' : 'Queued on this device'
@@ -758,7 +765,6 @@ export default function QuestionCard({
             key={qi}
             className={`qcard__q${showMissing && needsAnswers && unanswered.includes(q) ? ' qcard__q--missing' : ''}${ownerOnly ? ' owner-requests__entry' : ''}`}
             data-question-index={qi}
-            data-state={ownerOnly && answered ? 'sent' : undefined}
           >
             {ownerOnly
               ? <div className="qcard__header">{APPROVAL_LABEL}</div>
@@ -814,6 +820,11 @@ export default function QuestionCard({
                 })
               })}
             </div>}
+            {/* An owner-only card takes no typed reply, so an answer that is none
+                of its choices is how it closed ("No answer in time…"): say so. */}
+            {ownerOnly && selectionLocked && writtenAnswer && (
+              <div className="qcard__action-status" role="status">{writtenAnswer}</div>
+            )}
             {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW && (
               keyCard.unlock
                 ? <KeyUnlockField card={keyCard} disabled={inactive} />

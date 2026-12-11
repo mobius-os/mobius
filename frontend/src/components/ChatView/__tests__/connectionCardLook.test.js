@@ -16,7 +16,7 @@ afterEach(() => unmountAll())
 
 const HELD = [{
   header: 'Gmail needs your OK', // a card saved before the look; the label is the shell's
-  question: '**Allow Möbius to send this email?**\n\nGmail won’t do this until you OK it. The agent is waiting for your answer.\n\n> **To:** Sam',
+  question: '**Allow Möbius to send this email?**\n\nGmail only does this once you OK it.\n\n> **To:** Sam',
   options: [{ label: 'Allow once', description: 'Just this time.' }, { label: 'Don\'t allow', description: 'Nothing happens.' }],
   multiSelect: false,
   owner_only: true,
@@ -34,7 +34,7 @@ test('a connected service’s card reads as an owner-requests entry', () => {
   assert.equal(byClass(view, 'qcard__header')[0].textContent, 'Approval')
   // The preview is part of the question text, never a field an older shell would drop.
   const text = byClass(view, 'qcard__text')[0]
-  assert.match(text.textContent, /won’t do this until you OK it/)
+  assert.match(text.textContent, /only does this once you OK it/)
   assert.equal(byClass(view, 'md-blockquote').length, 1)
   assert.match(byClass(view, 'md-blockquote')[0].textContent, /To: Sam/)
 })
@@ -45,4 +45,17 @@ test('an ordinary question card keeps its own look', () => {
   assert.equal(byClass(view, 'qcard__mark--num').length, 0)
   assert.match(byClass(view, 'qcard')[0].textContent, /Choose one/)
   assert.equal(byClass(view, 'qcard__header')[0].textContent, 'Gmail needs your OK')
+})
+
+test('an answered owner-only card keeps its text at full strength and says how it closed', () => {
+  const question = HELD[0].question
+  const allowed = mount(h(QuestionCard, { chatId: 'c', questionId: 'q', questions: HELD, answeredMap: { [question]: 'Allow once' } }))
+  // Only the unchosen choices fade; the entry itself is never greyed as sent.
+  assert.equal(byClass(allowed, 'owner-requests__entry')[0].getAttribute('data-state'), null)
+  assert.equal(byClass(allowed, 'qcard__action-status').length, 0)
+  assert.equal(byClass(allowed, 'qcard__submit')[0].textContent, 'Submitted')
+
+  const expired = mount(h(QuestionCard, { chatId: 'c', questionId: 'q2', questions: HELD, answeredMap: { [question]: 'No answer in time — nothing was done' } }))
+  assert.equal(byClass(expired, 'qcard__action-status')[0].textContent, 'No answer in time — nothing was done')
+  assert.equal(byClass(expired, 'qcard__submit')[0].textContent, 'Closed')
 })

@@ -155,7 +155,7 @@ def test_a_held_send_is_asked_in_the_agents_chat_and_replayed_with_the_owners_al
   # quote box: one text, so a shell from before an update still shows the preview.
   assert card["question"] == (
     "**Allow Möbius to use send_message?**\n\n"
-    "Gmail won’t do this until you OK it. The agent is waiting for your answer.\n\n"
+    "Gmail only does this once you OK it.\n\n"
     "> **To:** friend@example.com  \n> **Subject:** Hello"
   )
   assert [(o["label"], o["description"]) for o in card["options"]] == [
