@@ -12,7 +12,8 @@
 # Set MOBIUS_PREVIOUS_DIGEST and MOBIUS_TARGET_DIGEST (sha256:...) to also
 # require that each release ran as exactly that published manifest. A Stable
 # release needs both: it promotes the target by digest, and its owners run the
-# recorded image of the previous release, while a sha tag can be rebuilt.
+# recorded image of the previous release, while a sha tag can be rebuilt. The
+# previous release then also starts from that digest instead of its sha tag.
 # The image and the served source are separate: an image replacement serves
 # the existing /data/platform checkout unless an update was prepared for it,
 # and /api/version's "sha" names the image. So the proof prepares the target
@@ -62,6 +63,13 @@ for digest in "$PREVIOUS_DIGEST" "$TARGET_DIGEST"; do
     || { echo "an image digest must be sha256: and 64 hex digits" >&2; exit 2; }
 done
 IMAGE=ghcr.io/mobius-os/mobius
+# BEGIN SEED IMAGE
+# The image an owner on the previous release runs. A published Stable release
+# starts as the manifest its release.json records: its sha tag can be rebuilt
+# after the release, and the recorded image is still there by digest.
+SEED_IMAGE="$IMAGE:sha-$PREVIOUS"
+[[ -z $PREVIOUS_DIGEST ]] || SEED_IMAGE="$IMAGE@$PREVIOUS_DIGEST"
+# END SEED IMAGE
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 STATUS=/var/lib/mobius-rebuild/status.json
 ENV_FILE=$(mktemp /tmp/mobius-host-helper.XXXXXX.env)
@@ -231,13 +239,13 @@ prove_compose_name_fence() {
     || fail "Compose fence proof requires an admitted app"
   # Fetch dependencies before the negative assertions: registry failure must
   # never masquerade as the intended daemon name conflict.
-  MOBIUS_IMAGE="$IMAGE:sha-$PREVIOUS" docker compose --env-file "$ENV_FILE" pull caddy \
+  MOBIUS_IMAGE="$SEED_IMAGE" docker compose --env-file "$ENV_FILE" pull caddy \
     || fail "could not prepare Caddy for the raw Compose proof"
   output="$TPROOF/compose-name-conflict.log"
   for mode in all caddy force; do
     local -a selection=()
     case $mode in caddy) selection=(caddy);; force) selection=(--force-recreate app);; esac
-    if MOBIUS_IMAGE="$IMAGE:sha-$PREVIOUS" timeout 90 docker compose --env-file "$ENV_FILE" \
+    if MOBIUS_IMAGE="$SEED_IMAGE" timeout 90 docker compose --env-file "$ENV_FILE" \
         up -d --no-build --pull never "${selection[@]}" >"$output" 2>&1; then
       fail "raw Compose $mode unexpectedly succeeded beside a managed app"
     else
@@ -268,7 +276,7 @@ PROXY_FUNCTIONS=""
 proxy_env() {  # <domain> <gateway> <command...>: the deploy's exported prod environment
   local domain=$1 gateway=$2; shift 2
   (cd "$PROXY_CANDIDATE" && env -u COMPOSE_FILE -u COMPOSE_PROFILES \
-    SECRET_KEY=host-helper-regression-key-0123456789abcdef MOBIUS_IMAGE="$IMAGE:sha-$PREVIOUS" \
+    SECRET_KEY=host-helper-regression-key-0123456789abcdef MOBIUS_IMAGE="$SEED_IMAGE" \
     DOMAIN="$domain" MOBIUS_SERVICE_GATEWAY_ORIGIN="$gateway" "$@")
 }
 proxy_override() {  # <active|disabled> [image]: the owner override for this step
@@ -577,7 +585,7 @@ PY
 
 echo "1. the previous release runs as an owner deploys it"
 cd "$SEED"
-MOBIUS_IMAGE="$IMAGE:sha-$PREVIOUS" docker compose --env-file "$ENV_FILE" \
+MOBIUS_IMAGE="$SEED_IMAGE" docker compose --env-file "$ENV_FILE" \
   up -d --no-build --no-deps app
 for _ in $(seq 1 60); do
   [[ $(docker inspect -f '{{.State.Health.Status}}' "$(app_container)" 2>/dev/null) == healthy ]] && break

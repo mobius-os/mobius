@@ -77,6 +77,40 @@ def test_a_digest_bound_proof_requires_the_manifest_the_running_image_was_pulled
   assert _runs_digest(tmp_path, f"{image}@{rebuilt}\n{image}@{built}\n", built).returncode == 0
 
 
+def _seed_image(tmp_path, previous_digest: str) -> str:
+  """The real seed-image region of the harness: what the previous release starts from."""
+  source = HARNESS.read_text()
+  start = source.index("# BEGIN SEED IMAGE\n")
+  region = source[start:source.index("# END SEED IMAGE\n", start)]
+  script = f"""set -euo pipefail
+IMAGE=ghcr.io/mobius-os/mobius
+PREVIOUS={"a" * 40}
+{region}
+printf '%s' "$SEED_IMAGE"
+"""
+  ran = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=True,
+                       env={"PATH": str(tmp_path), "PREVIOUS_DIGEST": previous_digest})
+  return ran.stdout
+
+
+def test_a_published_previous_release_starts_from_its_recorded_manifest_not_its_sha_tag(tmp_path):
+  image, recorded = "ghcr.io/mobius-os/mobius", "sha256:" + "1" * 64
+  # A rebuild can move the sha tag of a released commit; the digest still names the release.
+  assert _seed_image(tmp_path, recorded) == f"{image}@{recorded}"
+  # Main, and stable before its first release, have no recorded image to start from.
+  assert _seed_image(tmp_path, "") == f"{image}:sha-{'a' * 40}"
+
+
+def test_every_start_of_the_previous_release_uses_the_one_seed_image():
+  source = HARNESS.read_text()
+  # Compose reuses the image it is told to run without pulling it again, so a
+  # second name for the previous release would miss the image that was started.
+  assert 'MOBIUS_IMAGE="$IMAGE:sha-$PREVIOUS"' not in source
+  started = source.index('echo "1. the previous release runs as an owner deploys it"')
+  assert source.index('MOBIUS_IMAGE="$SEED_IMAGE" docker compose --env-file "$ENV_FILE" \\\n  up -d --no-build --no-deps app', started) > started
+  assert source.count('MOBIUS_IMAGE="$SEED_IMAGE"') == 4
+
+
 def test_the_digest_binding_covers_both_releases_and_is_never_vacuous():
   source = HARNESS.read_text()
   # The previous release is bound once it runs, the target right after the

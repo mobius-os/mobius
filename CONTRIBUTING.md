@@ -161,10 +161,11 @@ digest that it ran the recorded image of that release and the image its own
 run published. Only an image publication that ran for `stable` proves a
 release, so the commit `stable` was created from is not released by itself.
 If another release is published after an image was proven, the release of that
-image is refused until its image publication is rerun. Do not rerun the image
-publication of a commit that is already released: that replaces its `sha-`
-tag, and the next launcher proof refuses a previous release that is no longer
-the released image.
+image is refused until its image publication is rerun. The proof starts the
+previous release from the digest in its `release.json`, not from its `sha-`
+tag, so a later rebuild of that tag does not change what is tested. Still, do
+not rerun the image publication of a commit that is already released: it
+replaces the `sha-` tag with a build that was never released.
 
 Two repository rules must exist before the first release: `stable` merges only
 through a merge queue that uses merge commits, and `v*` tags cannot be moved or
