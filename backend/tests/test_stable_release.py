@@ -18,10 +18,13 @@ SHA = "a" * 40
 OTHER = "b" * 40
 DIGEST = "sha256:" + "1" * 64
 RECORD = {"version": "v1.0.0", "commit": SHA, "image": f"{release.IMAGE}@{DIGEST}"}
+# The author GitHub gives a release that a workflow's own token creates.
+ACTIONS_BOT = {"login": "github-actions[bot]", "type": "Bot"}
 
 
 def _draft(body: str = "", **fields) -> dict:
-  return {"tag_name": "v1.0.0", "draft": True, "body": body, "assets": [], **fields}
+  """A draft of v1.0.0 that the workflow's token created, unless told otherwise."""
+  return {"tag_name": "v1.0.0", "draft": True, "body": body, "assets": [], "author": ACTIONS_BOT, **fields}
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -201,12 +204,50 @@ def test_a_new_release_without_a_proven_digest_writes_nothing(monkeypatch):
   assert calls == []
 
 
-def test_a_draft_whose_release_file_upload_was_interrupted_is_this_workflows_own():
+def test_the_actions_bots_draft_whose_release_file_upload_was_interrupted_is_resumed():
   # gh creates the draft, then uploads release.json; a failed upload leaves the
   # draft without assets. No image tag has moved, so the rerun must continue.
-  interrupted = _draft(f"{release.intent_note(RECORD)}\n## What's Changed\n")
+  interrupted = _draft(f"{release.intent_note(RECORD)}\n## What's Changed\n", author=ACTIONS_BOT)
   assert release.recorded(interrupted) == RECORD
   assert release.own_state(interrupted, release.recorded(interrupted), "v1.0.0", SHA) == "resume"
+
+
+@pytest.mark.parametrize("author, creator", [
+  ({"login": "octocat", "type": "User"}, "octocat"),
+  ({"login": "some-app[bot]", "type": "Bot"}, r"some-app\[bot\]"),
+  ({"login": "github-actions[bot]", "type": "User"}, r"github-actions\[bot\]"),
+  (None, "an unknown author"),
+])
+def test_a_draft_with_this_workflows_notes_from_anyone_else_is_never_resumed_or_promoted(
+  three_merges, monkeypatch, author, creator,
+):
+  # A resume promotes the draft's image without a new proof. Anyone who can
+  # create a release can copy the notes and attach a release.json, so only the
+  # author GitHub records for the workflow's own token makes a draft resumable.
+  _, (_, _, tip) = three_merges
+  wanted = {**RECORD, "commit": tip}
+  attached = {"name": "release.json", "state": "uploaded", "url": "assets/1"}
+  forged = _draft(release.intent_note(wanted), author=author, assets=[attached])
+  git, writes = release.run, []
+  monkeypatch.setattr(release, "run", lambda *args, **kwargs: (
+    git(*args, **kwargs) if args[0] == "git" else writes.append(args)
+  ))
+  monkeypatch.setattr(release, "releases", lambda repo: [forged])
+  monkeypatch.setattr(release, "read_record", lambda found: wanted)
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: tip)
+  refusal = f"this workflow did not create; {creator} created it"
+  assert release.recorded(forged) is None
+  with pytest.raises(release.Refused, match=refusal):
+    release.gate("o/r", "v1.0.0", tip)
+  # Even when a run reaches the record step with that draft in place.
+  for digest in ("", DIGEST):
+    with pytest.raises(release.Refused, match=refusal):
+      release.record("o/r", "v1.0.0", tip, digest, "resume")
+  # The same draft from the workflow's own token is resumed.
+  forged["author"] = ACTIONS_BOT
+  assert release.gate("o/r", "v1.0.0", tip) == "resume"
+  assert release.record("o/r", "v1.0.0", tip, "", "resume") == DIGEST
+  assert writes == []
 
 
 @pytest.mark.parametrize("body", [
@@ -256,16 +297,16 @@ def test_a_release_file_that_differs_from_the_drafts_intent_is_refused(monkeypat
   assert uploads == []
 
 
-@pytest.mark.parametrize("intent", [
-  {**RECORD, "version": "v9.9.9"},
-  {**RECORD, "commit": OTHER},
-  {**RECORD, "image": f"ghcr.io/elsewhere/mobius@{DIGEST}"},
-  {**RECORD, "image": f"{release.IMAGE}:stable"},
-  {**RECORD, "extra": "field"},
+@pytest.mark.parametrize("intent, refusal", [
+  ({**RECORD, "version": "v9.9.9"}, "does not name one image"),
+  ({**RECORD, "commit": OTHER}, f"records commit {OTHER}"),
+  ({**RECORD, "image": f"ghcr.io/elsewhere/mobius@{DIGEST}"}, "does not name one image"),
+  ({**RECORD, "image": f"{release.IMAGE}:stable"}, "does not name one image"),
+  ({**RECORD, "extra": "field"}, "does not name one image"),
 ])
-def test_a_draft_that_names_another_release_is_never_promoted(monkeypatch, intent):
+def test_a_draft_that_names_another_release_is_never_promoted(monkeypatch, intent, refusal):
   uploads = _resumed_draft(monkeypatch, _draft(release.intent_note(intent)))
-  with pytest.raises(release.Refused, match="does not name one image"):
+  with pytest.raises(release.Refused, match=refusal):
     release.record("o/r", "v1.0.0", SHA, "", "resume")
   assert uploads == []
 

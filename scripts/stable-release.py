@@ -12,6 +12,8 @@ The draft is the record of a release in progress. The request that creates it
 writes the version, commit and image into its notes, so a rerun knows its own
 draft even when the release.json upload was interrupted: it finishes that
 upload and promotes the image the draft names, without choosing a build again.
+Only a draft that this workflow's token created is its own: the notes alone
+never make a draft from anyone else promotable.
 Because the draft exists before the image tags move, a later tag is always
 checked against an interrupted release.
 
@@ -40,6 +42,8 @@ PROOF_POLL_SECONDS = 30
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 # One line of the draft's notes, hidden where the notes are rendered.
 INTENT = re.compile(r"<!-- mobius-stable-release (\{.*?\}) -->")
+# The author GitHub gives a release that a workflow's own token creates.
+WORKFLOW_AUTHOR = ("github-actions[bot]", "Bot")
 
 
 class Refused(Exception):
@@ -131,14 +135,23 @@ def read_record(release: dict) -> dict | None:
     return json.loads(gh_api(asset["url"], "-H", "Accept: application/octet-stream")) if asset else None
 
 
+def author_of(release: dict) -> tuple[str | None, str | None]:
+    author = release.get("author") or {}
+    return author.get("login"), author.get("type")
+
+
 def recorded(release: dict) -> dict | None:
     """What this workflow recorded for a release, or None when it made none.
 
     A draft is known by the intent in its notes, which exists from the request
-    that created it; its release.json may still be missing. A published release
-    is read from the release.json it was published with.
+    that created it; its release.json may still be missing. A resumed draft is
+    promoted without a new proof, so the notes count only when this workflow's
+    token wrote them: anyone who can create a release could copy the notes. A
+    published release is read from the release.json it was published with.
     """
-    return read_intent(release) if release["draft"] else read_record(release)
+    if not release["draft"]:
+        return read_record(release)
+    return read_intent(release) if author_of(release) == WORKFLOW_AUTHOR else None
 
 
 def own_state(release: dict | None, record: dict | None, tag: str, sha: str) -> str:
@@ -147,7 +160,8 @@ def own_state(release: dict | None, record: dict | None, tag: str, sha: str) -> 
         return "new"
     kind = "draft release" if release["draft"] else "release"
     if record is None:
-        raise Refused(f"A {kind} named {tag} exists that this workflow did not create.")
+        creator = author_of(release)[0] or "an unknown author"
+        raise Refused(f"A {kind} named {tag} exists that this workflow did not create; {creator} created it.")
     if record.get("commit") != sha:
         raise Refused(f"The {kind} {tag} records commit {record.get('commit')}, not {sha}.")
     return "resume" if release["draft"] else "done"
@@ -331,7 +345,8 @@ def resume_draft(repo: str, tag: str, sha: str) -> str:
     or an expired proof must not change or stop a release that already started.
     """
     own = own_draft(repo, tag)
-    wanted = read_intent(own) or {}
+    wanted = recorded(own)
+    own_state(own, wanted, tag, sha)
     digest = recorded_digest(wanted, tag, sha)
     if read_record(own) is None:
         with tempfile.TemporaryDirectory() as folder:
