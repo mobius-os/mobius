@@ -7,7 +7,6 @@ import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, use
 import './QuestionCard.css'
 // A connected service's owner-only card borrows the owner-requests block's look.
 import './OwnerRequestsPanel.css'
-import { APPROVAL_LABEL } from './ownerRequests.js'
 import {
   clearQuestionDraft,
   questionDraftKey,
@@ -41,7 +40,7 @@ import { questionActionCompleted } from './questionOpen.js'
 import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import KeyRequestDetails from './KeyRequestDetails.jsx'
-import { optionRow } from './optionRow.jsx'
+import { APPROVAL_LABEL, optionRow } from './optionRow.jsx'
 import { KeyUnlockDetails, KeyUnlockField } from './KeyUnlockDetails.jsx'
 import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
 import { dpx } from '../../lib/desktopDensity.js'

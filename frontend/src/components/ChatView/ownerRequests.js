@@ -18,9 +18,6 @@ export const SECRET_CONSUMING = 'secret_consuming'
 export const SECRET_DONE = 'secret_done' // this tab entered or cancelled it
 export const RESTART_PRESSING = 'restart_pressing'
 export const RESTART_REQUESTED = 'restart_requested'
-// The label of an entry whose choice is an authority, not an answer: an
-// approval request, and a connected service's owner-only card (QuestionCard).
-export const APPROVAL_LABEL = 'Approval'
 
 // States the owner can still edit, and the shared Submit carry an answer from.
 const ANSWERABLE = new Set([OFFERED, DRAFTED, UPDATED, CHANGED])
