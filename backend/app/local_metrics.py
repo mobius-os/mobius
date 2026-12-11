@@ -19,7 +19,9 @@ import time
 from pathlib import Path
 
 from app.config import get_settings
+from app.memory_observability import _cgroup_path_levels
 
+_PROC = Path("/proc")
 _CGROUP = Path("/sys/fs/cgroup")
 _MIN_SAMPLE_S = 0.1
 
@@ -45,37 +47,89 @@ def _read_int(path: Path | str) -> int | None:
     return None
 
 
-def _cpu_usage_usec() -> int | None:
+def _v1_controller_dirs(controller: str) -> list[Path]:
+  """One cgroup v1 controller's directory for this process, then its ancestors.
+
+  ``/proc/self/cgroup`` names the controller's path from the hierarchy's root.
+  When that path is visible under the mount (a host cgroup namespace with the
+  whole hierarchy mounted) it is the container's own group; when it is not
+  (Docker mounts the container's group as the controller root), the mount
+  itself is the container's group.
+  """
+  membership = _read_text(_PROC / "self" / "cgroup") or ""
+  for line in membership.splitlines():
+    parts = line.split(":", 2)
+    if len(parts) != 3 or controller not in parts[1].split(","):
+      continue
+    for name in (parts[1], controller):
+      mount = _CGROUP / name
+      if mount.is_dir():
+        leaf = mount / parts[2].lstrip("/")
+        if not leaf.is_dir():
+          leaf = mount
+        return [leaf, *(p for p in leaf.parents if p.is_relative_to(mount))]
+  return []
+
+
+def _container_cgroups() -> dict[str, list[Path]]:
+  """This container's own cgroup, then its ancestors, for CPU and memory.
+
+  Usage is read from the first (the container's own group); a limit is the
+  tightest one set on it or any visible ancestor. Reading the top of the
+  hierarchy instead would report an ancestor's usage under a host or nested
+  cgroup namespace.
+  """
+  if (_CGROUP / "cgroup.controllers").exists():  # cgroup v2: one hierarchy
+    levels = _cgroup_path_levels(proc_root=_PROC, cgroup_root=_CGROUP)
+    return {"cpu": levels, "cpuacct": levels, "memory": levels}
+  return {name: _v1_controller_dirs(name) for name in ("cpu", "cpuacct", "memory")}
+
+
+def _cpu_usage_usec(groups: dict[str, list[Path]]) -> int | None:
   """Cumulative CPU time the container has used, in microseconds."""
-  text = _read_text(_CGROUP / "cpu.stat")  # cgroup v2
+  if not groups["cpuacct"]:
+    return None
+  leaf = groups["cpuacct"][0]
+  text = _read_text(leaf / "cpu.stat")  # cgroup v2
   if text is not None:
     for line in text.splitlines():
       if line.startswith("usage_usec"):
         try:
           return int(line.split()[1])
         except (IndexError, ValueError):
-          break
-  nanos = _read_int("/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage")  # cgroup v1
+          return None
+  nanos = _read_int(leaf / "cpuacct.usage")  # cgroup v1
   return nanos // 1000 if nanos is not None else None
 
 
-def _cpu_limit_cores() -> float:
+def _cpu_quota_cores(groups: dict[str, list[Path]]) -> float | None:
+  """The tightest CPU quota on the container's group or an ancestor, in vCPU."""
+  limits = []
+  for level in groups["cpu"]:
+    text = _read_text(level / "cpu.max")  # cgroup v2: "<quota|max> <period>"
+    if text is not None:
+      parts = text.split()
+      quota, period = (parts + ["", ""])[:2]
+    else:  # cgroup v1: a quota of -1 means none
+      quota = (_read_text(level / "cpu.cfs_quota_us") or "").strip()
+      period = (_read_text(level / "cpu.cfs_period_us") or "").strip()
+    try:
+      quota_us, period_us = int(quota), int(period)
+    except ValueError:
+      continue
+    if quota_us > 0 and period_us > 0:
+      limits.append(quota_us / period_us)
+  return min(limits) if limits else None
+
+
+def _cpu_limit_cores(groups: dict[str, list[Path]]) -> float:
   """vCPU the container may use: its cgroup quota, else the host core count."""
-  text = _read_text(_CGROUP / "cpu.max")  # cgroup v2: "<quota|max> <period>"
-  if text is not None:
-    parts = text.split()
-    if len(parts) == 2 and parts[0] != "max":
-      try:
-        quota, period = int(parts[0]), int(parts[1])
-        if quota > 0 and period > 0:
-          return quota / period
-      except ValueError:
-        pass
-  return float(os.cpu_count() or 1)
+  quota = _cpu_quota_cores(groups)
+  return quota if quota is not None else float(os.cpu_count() or 1)
 
 
 def _host_mem_total() -> int | None:
-  text = _read_text("/proc/meminfo")
+  text = _read_text(_PROC / "meminfo")
   if text is None:
     return None
   for line in text.splitlines():
@@ -87,32 +141,38 @@ def _host_mem_total() -> int | None:
   return None
 
 
-def _mem_current() -> int | None:
-  current = _read_int(_CGROUP / "memory.current")  # cgroup v2
+def _mem_current(groups: dict[str, list[Path]]) -> int | None:
+  if not groups["memory"]:
+    return None
+  leaf = groups["memory"][0]
+  current = _read_int(leaf / "memory.current")  # cgroup v2
   if current is not None:
     return current
-  return _read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")  # cgroup v1
+  return _read_int(leaf / "memory.usage_in_bytes")  # cgroup v1
 
 
-def _mem_limit() -> int | None:
-  text = _read_text(_CGROUP / "memory.max")  # cgroup v2
+def _mem_limit(groups: dict[str, list[Path]]) -> int | None:
+  """The tightest memory limit on the container's group or an ancestor.
+
+  A limit at or above host RAM (cgroup v1 reports "no limit" as a huge number,
+  v2 as ``max``) is effectively unlimited, so host RAM stands in for it.
+  """
   host = _host_mem_total()
-  if text is not None and text.strip() != "max":
-    try:
-      limit = int(text.strip())
-      # A cgroup limit above host RAM is effectively unlimited.
-      return limit if host is None or limit <= host else host
-    except ValueError:
-      pass
-  v1 = _read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")  # cgroup v1
-  if v1 is not None and host is not None and v1 <= host:
-    return v1
+  limits = []
+  for level in groups["memory"]:
+    for name in ("memory.max", "memory.limit_in_bytes"):  # cgroup v2, v1
+      value = _read_int(level / name)
+      if value is not None:
+        limits.append(value)
+        break
+  if limits and (host is None or min(limits) < host):
+    return min(limits)
   return host
 
 
 def _net_totals() -> tuple[int, int] | None:
   """Bytes received and transmitted across real interfaces (loopback aside)."""
-  text = _read_text("/proc/net/dev")
+  text = _read_text(_PROC / "net" / "dev")
   if text is None:
     return None
   rx = tx = 0
@@ -162,9 +222,9 @@ def _percent(used: float | None, limit: float | None) -> str:
   return f"{max(0, min(100, round(used / limit * 100)))}%"
 
 
-def _cpu_section() -> dict:
-  limit = _cpu_limit_cores()
-  usage = _cpu_usage_usec()
+def _cpu_section(groups: dict[str, list[Path]]) -> dict:
+  limit = _cpu_limit_cores(groups)
+  usage = _cpu_usage_usec(groups)
   cores: float | None = None
   if usage is not None:
     now = time.monotonic()
@@ -173,7 +233,7 @@ def _cpu_section() -> dict:
       if prev is None:
         # No prior reading: sample briefly so the first meter is not blank.
         time.sleep(_MIN_SAMPLE_S)
-        later = _cpu_usage_usec()
+        later = _cpu_usage_usec(groups)
         now2 = time.monotonic()
         if later is not None and now2 > now:
           cores = ((later - usage) / 1e6) / (now2 - now)
@@ -191,9 +251,9 @@ def _cpu_section() -> dict:
   }
 
 
-def _memory_section() -> dict:
-  used = _mem_current()
-  limit = _mem_limit()
+def _memory_section(groups: dict[str, list[Path]]) -> dict:
+  used = _mem_current(groups)
+  limit = _mem_limit(groups)
   return {
     "label": _fmt_bytes(used),
     "limit_label": _fmt_bytes(limit),
@@ -234,6 +294,7 @@ def collect_local_metrics() -> dict:
   threadpool. Every field degrades to an empty string when its source is
   unavailable, which the meters render as a dash rather than failing.
   """
+  groups = _container_cgroups()
   return {
     "runtime": {
       "status_label": "Online and ready",
@@ -241,8 +302,8 @@ def collect_local_metrics() -> dict:
       "latest_deployment_at": "",
       "data_status": "",
     },
-    "cpu": _cpu_section(),
-    "memory": _memory_section(),
+    "cpu": _cpu_section(groups),
+    "memory": _memory_section(groups),
     "volume": _volume_section(),
     "network": _network_section(),
   }
