@@ -1,7 +1,8 @@
 """The meter's state machine, its one look per tick, and the owner-only routes."""
 
+import asyncio
 import json
-import time
+import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -149,7 +150,7 @@ async def test_the_tick_hook_never_raises_into_the_loop_that_calls_it(monkeypatc
     raise RuntimeError("the meter broke")
 
   monkeypatch.setattr(sleep_meter, "_meter", SleepMeter(STARTED))
-  monkeypatch.setattr(sleep_meter, "_look_and_observe", broken)
+  monkeypatch.setattr(sleep_meter, "collect_signals", broken)
 
   await sleep_meter.observe_sleep_state()
 
@@ -157,19 +158,40 @@ async def test_the_tick_hook_never_raises_into_the_loop_that_calls_it(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_a_look_that_hangs_is_abandoned_so_it_cannot_hold_the_sweep_it_rides_on(monkeypatch, caplog):
+async def test_a_timed_out_collector_cannot_overwrite_a_newer_sample(data_dir, monkeypatch, caplog):
+  meter = SleepMeter(STARTED)
+  release = threading.Event()
+  delivered = asyncio.Event()
+  loop = asyncio.get_running_loop()
+  run_in_thread = asyncio.to_thread
+
   def hangs(*_args):
-    time.sleep(0.5)
+    release.wait(timeout=3)
+    return busy("old agent turn")
 
-  monkeypatch.setattr(sleep_meter, "_meter", SleepMeter(STARTED))
-  monkeypatch.setattr(sleep_meter, "_look_and_observe", hangs)
+  async def notify_when_thread_returns(func, *args):
+    def run():
+      try:
+        return func(*args)
+      finally:
+        loop.call_soon_threadsafe(delivered.set)
+    return await run_in_thread(run)
+
+  monkeypatch.setattr(sleep_meter, "_meter", meter)
+  monkeypatch.setattr(sleep_meter, "collect_signals", hangs)
   monkeypatch.setattr(sleep_meter, "LOOK_TIMEOUT_SECS", 0.05)
-  started = time.monotonic()
-
-  await sleep_meter.observe_sleep_state()
-
-  assert time.monotonic() - started < 0.4
-  assert "sleep meter look failed" in caplog.text
+  monkeypatch.setattr(asyncio, "to_thread", notify_when_thread_returns)
+  try:
+    await asyncio.wait_for(sleep_meter.observe_sleep_state(), timeout=0.5)
+    assert "sleep meter look failed" in caplog.text
+    newer = datetime.now(UTC) + timedelta(seconds=1)
+    meter.observe(SleepSignals(), newer)
+    expected_history = sleep_history.read_transitions(data_dir)
+  finally:
+    release.set()
+  await asyncio.wait_for(delivered.wait(), timeout=1)
+  assert meter.looked_at == newer
+  assert sleep_history.read_transitions(data_dir) == expected_history
 
 
 @pytest.mark.asyncio
@@ -178,7 +200,7 @@ async def test_a_second_tick_inside_the_minimum_gap_does_not_look_again(data_dir
   monkeypatch.setattr(sleep_meter, "_meter", meter)
   looks = []
   monkeypatch.setattr(
-    sleep_meter, "_look_and_observe", lambda live, now: looks.append(now) or meter.observe(SleepSignals(), now),
+    sleep_meter, "collect_signals", lambda live, now, since: looks.append(now) or SleepSignals(),
   )
   monkeypatch.setattr(sleep_meter, "capture_live_state", lambda: None)
 
@@ -196,7 +218,7 @@ def quiet_instance(tmp_path, monkeypatch):
   monkeypatch.setattr(sleep_meter, "get_settings", lambda: SimpleNamespace(data_dir=str(tmp_path)))
   monkeypatch.setattr(sleep_meter, "_meter", SleepMeter(datetime.now(UTC) - timedelta(hours=2)))
   # An every-minute line is always due within the horizon, whatever the clock says.
-  monkeypatch.setattr(sleep_signals, "_crontab", CrontabCache(lambda: "* * * * * /data/apps/tidy/job.sh\n"))
+  monkeypatch.setattr(sleep_signals, "_crontab", CrontabCache(lambda: "* * * * * python3 /app/scripts/app-job-runner.py --scheduled 4 /data/apps/tidy/job.sh\n"))
   monkeypatch.setattr(sleep_signals, "running_raw_cron_jobs", lambda: ())
   monkeypatch.setattr(platform_auto_update, "STATE_PATH", tmp_path / "auto-update.json")
   monkeypatch.setattr(instance_idle, "busy_reasons", lambda data_dir, *, live_chat_ids: ())

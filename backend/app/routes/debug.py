@@ -346,7 +346,8 @@ async def debug_sleep_status(
   is open, the instance has been idle for 30 minutes and nothing falls due
   within 10; ``reasons`` says what blocks it otherwise.
   ``could_sleep_ignoring_schedules`` applies the same rule with scheduled app
-  jobs set aside. ``next_due`` is the soonest chat wait, park, automatic update
+  jobs set aside; owner-written cron still counts. ``next_due`` is the soonest
+  chat wait, park, automatic update
   or cron fire. Browser tabs: the shell reports which apps it shows, not
   whether its page is visible, so ``shell.visibility`` is ``unknown`` and every
   open stream counts. This read records nothing; ``/sleep-history`` is fed by

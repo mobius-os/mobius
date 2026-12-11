@@ -10,7 +10,7 @@ nothing busy, no open connection, idle for ``IDLE_BEFORE_SLEEP``, nothing due
 within ``DUE_HORIZON``. ``could_sleep_ignoring_schedules`` is the same rule
 with scheduled app jobs set aside, as if every app declared that it need not
 wake the instance. A crontab with jobs every few minutes keeps the first false
-all day; the second shows what owners and agents alone leave.
+all day; the second still accounts for owner-written cron, owners and agents.
 """
 
 from __future__ import annotations
@@ -43,14 +43,15 @@ class SleepSignals:
   # Needs the instance awake whatever the crontab says: live turns, a build,
   # open connections, an update step in progress.
   work_busy: tuple[str, ...] = ()
-  # Scheduled jobs running or just run, and a crontab that cannot be read.
+  # Managed app jobs running or just run.
   schedule_busy: tuple[str, ...] = ()
   # The soonest chat wait, provider park and automatic update.
   work_due: tuple[DueItem, ...] = ()
-  # The soonest crontab fire.
+  # The soonest managed app job fire.
   schedule_due: tuple[DueItem, ...] = ()
   # Counts and names the report shows; the verdict never reads them.
   facts: dict[str, Any] = field(default_factory=dict)
+  last_turn_end: datetime | None = None  # a turn may finish between looks
 
 
 @dataclass(frozen=True)
@@ -62,9 +63,12 @@ class IdleClock:
   work_busy_at: datetime  # anything but scheduled jobs
 
   def seen(self, signals: SleepSignals, now: datetime) -> IdleClock:
+    turn_end = signals.last_turn_end
+    busy_at = max(self.busy_at, turn_end) if turn_end is not None else self.busy_at
+    work_at = max(self.work_busy_at, turn_end) if turn_end is not None else self.work_busy_at
     return IdleClock(
-      busy_at=now if signals.work_busy or signals.schedule_busy else self.busy_at,
-      work_busy_at=now if signals.work_busy else self.work_busy_at,
+      busy_at=max(busy_at, now) if signals.work_busy or signals.schedule_busy else busy_at,
+      work_busy_at=max(work_at, now) if signals.work_busy else work_at,
     )
 
 

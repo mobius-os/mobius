@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from app import cron_tz, sleep_history
 from app.config import get_settings
-from app.sleep_signals import LiveState, capture_live_state, collect_signals
+from app.sleep_signals import capture_live_state, collect_signals
 from app.sleep_status import (
   DUE_HORIZON,
   IDLE_BEFORE_SLEEP,
@@ -38,7 +38,7 @@ log = logging.getLogger("mobius.sleep_meter")
 # about one look a minute.
 MIN_GAP_BETWEEN_LOOKS = timedelta(seconds=45)
 # A look that hangs (a locked database, a stuck ``crontab -l``) must not hold the
-# sweep it rides on; its thread finishes or fails on its own.
+# sweep it rides on; late collection results can never reach the recorder.
 LOOK_TIMEOUT_SECS = 20.0
 
 
@@ -64,10 +64,12 @@ class SleepMeter:
     with self._lock:
       return assess(signals, self._clock.seen(signals, now), now)
 
-  def observe(self, signals: SleepSignals, now: datetime) -> SleepVerdict:
+  def observe(self, signals: SleepSignals, now: datetime) -> SleepVerdict | None:
     """Judge a look, advance the clock and write the line if a verdict changed."""
     data_dir = get_settings().data_dir
     with self._lock:
+      if self._looked_at is not None and now <= self._looked_at:
+        return None
       self._clock = self._clock.seen(signals, now)
       self._looked_at = now
       verdict = assess(signals, self._clock, now)
@@ -84,11 +86,6 @@ class SleepMeter:
 _meter = SleepMeter(datetime.now(UTC))
 
 
-def _look_and_observe(live: LiveState, now: datetime) -> SleepVerdict:
-  signals = collect_signals(live, now, _meter.looked_at)
-  return _meter.observe(signals, now)
-
-
 async def observe_sleep_state() -> None:
   """One look for the host loop; it never raises, so the loop's own work cannot
   depend on the meter. Skips the look when the last one was under a minute ago."""
@@ -96,9 +93,11 @@ async def observe_sleep_state() -> None:
   if not _meter.due_for_look(now):
     return
   try:
+    meter = _meter
     live = capture_live_state()
     async with asyncio.timeout(LOOK_TIMEOUT_SECS):
-      await asyncio.to_thread(_look_and_observe, live, now)
+      signals = await asyncio.to_thread(collect_signals, live, now, meter.looked_at)
+    await asyncio.to_thread(meter.observe, signals, now)
   except asyncio.CancelledError:
     raise
   except Exception:

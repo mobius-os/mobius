@@ -122,19 +122,20 @@ def collect_signals(
   with SessionLocal() as db:
     turn_rows = _durable_turn_reasons(db, live)
     waits = (_soonest_chat_wait(db, now), _soonest_chat_park(db))
+    last_turn_end = _latest_turn_end(db, now)
   update_busy, update_due = _automatic_update(now)
   cron = _cron_reading((crontab or _crontab).text(), now, since)
   raw_jobs = running_raw_cron_jobs()
   return SleepSignals(
     work_busy=(
       *lock_work, *turn_rows, *_connection_reasons(live), *update_busy,
+      *cron.raw.busy, *(f"cron job running: {job}" for job in raw_jobs),
     ),
-    schedule_busy=(
-      *lock_schedule, *cron.busy, *(f"cron job running: {job}" for job in raw_jobs),
-    ),
-    work_due=tuple(item for item in (*waits, update_due) if item is not None),
-    schedule_due=cron.due,
+    schedule_busy=(*lock_schedule, *cron.app.busy),
+    work_due=(*tuple(item for item in (*waits, update_due) if item is not None), *cron.raw.due),
+    schedule_due=cron.app.due,
     facts=_facts(live, raw_jobs, cron.lines),
+    last_turn_end=last_turn_end,
   )
 
 
@@ -156,6 +157,14 @@ def _durable_turn_reasons(db: Session, live: LiveState) -> tuple[str, ...]:
   if running_chat_ids(db) - live.live_chat_ids:
     return ("agent turn (database row only)",)
   return ()
+
+
+def _latest_turn_end(db: Session, now: datetime) -> datetime | None:
+  ended_at = models.ChatRun.ended_at
+  last = db.query(ended_at).filter(ended_at <= now.replace(tzinfo=None)).order_by(
+    ended_at.desc(),
+  ).limit(1).scalar()
+  return _as_utc(last) if last is not None else None
 
 
 def _soonest_chat_wait(db: Session, now: datetime) -> DueItem | None:
@@ -237,18 +246,30 @@ def _facts(
 # --- the crontab ---
 
 @dataclass(frozen=True)
+class _CronSignals:
+  busy: tuple[str, ...] = ()
+  due: tuple[DueItem, ...] = ()
+
+
+@dataclass(frozen=True)
 class _CronReading:
-  busy: tuple[str, ...]
-  due: tuple[DueItem, ...]
+  raw: _CronSignals
+  app: _CronSignals
   lines: int
 
 
 def _cron_reading(text: str | None, now: datetime, since: datetime | None) -> _CronReading:
   if text is None:
-    # Without the crontab a job due any minute cannot be ruled out.
-    return _CronReading(("crontab unreadable",), (), 0)
+    # Without the crontab, neither verdict can rule out a job.
+    return _CronReading(_CronSignals(("crontab unreadable",)), _CronSignals(), 0)
   zone = ZoneInfo(cron_tz.server_timezone_name())
   lines = cron_next.crontab_lines(text, zone)
+  raw = [line for line in lines if not line.managed_app_job]
+  app = [line for line in lines if line.managed_app_job]
+  return _CronReading(_cron_signals(raw, now, since), _cron_signals(app, now, since), len(lines))
+
+
+def _cron_signals(lines: list[cron_next.CronLine], now: datetime, since: datetime | None) -> _CronSignals:
   unreadable = tuple(
     f"crontab line not understood: {line.label}" for line in lines if line.problem
   )
@@ -257,11 +278,7 @@ def _cron_reading(text: str | None, now: datetime, since: datetime | None) -> _C
     for line in lines if _fired_between(line, since, now)
   )
   soonest = _soonest_cron(lines, now)
-  return _CronReading(
-    busy=(*unreadable, *fired),
-    due=(soonest,) if soonest is not None else (),
-    lines=len(lines),
-  )
+  return _CronSignals((*unreadable, *fired), (soonest,) if soonest is not None else ())
 
 
 def _fired_between(line: cron_next.CronLine, since: datetime | None, now: datetime) -> bool:

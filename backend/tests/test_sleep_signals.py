@@ -130,7 +130,7 @@ def test_the_crontab_is_read_once_per_refresh_period_but_a_failed_read_is_retrie
 def test_an_unreadable_crontab_cannot_rule_out_a_job_so_it_blocks():
   reading = sleep_signals._cron_reading(None, NOW, None)
 
-  assert reading.busy == ("crontab unreadable",) and reading.due == ()
+  assert reading.raw.busy == ("crontab unreadable",) and reading.raw.due == ()
 
 
 def test_a_crontab_yields_its_soonest_fire_and_names_lines_it_cannot_read():
@@ -138,10 +138,10 @@ def test_a_crontab_yields_its_soonest_fire_and_names_lines_it_cannot_read():
 
   reading = sleep_signals._cron_reading(text, NOW, None)
 
-  assert reading.due[0].kind == "cron job"
-  assert reading.due[0].detail == "tidy/job.sh"
-  assert reading.due[0].at == datetime(2026, 12, 8, 12, 7, tzinfo=UTC)
-  assert reading.busy == ("crontab line not understood: bad/job.sh",)
+  assert reading.raw.due[0].kind == "cron job"
+  assert reading.raw.due[0].detail == "tidy/job.sh"
+  assert reading.raw.due[0].at == datetime(2026, 12, 8, 12, 7, tzinfo=UTC)
+  assert reading.raw.busy == ("crontab line not understood: bad/job.sh",)
   assert reading.lines == 3
 
 
@@ -153,9 +153,9 @@ def test_a_job_that_fired_between_two_looks_counts_as_busy_even_though_it_finish
   first_look = sleep_signals._cron_reading(text, NOW, None)
   between_fires = sleep_signals._cron_reading(text, NOW + timedelta(minutes=2), NOW)
 
-  assert fired.busy == ("scheduled job ran since the last check: monitor/job.py",)
-  assert first_look.busy == ()
-  assert between_fires.busy == ()
+  assert fired.raw.busy == ("scheduled job ran since the last check: monitor/job.py",)
+  assert first_look.raw.busy == ()
+  assert between_fires.raw.busy == ()
 
 
 # --- the database ---
@@ -392,11 +392,49 @@ def test_locks_connections_and_cron_are_filed_as_work_or_schedule(isolated_insta
 
   assert signals.work_busy == (
     "agent turn", "build", "open shell connections: 2", "Connect streams: 1",
-    "shared-project change streams: 1",
+    "shared-project change streams: 1", "cron job running: _self-reminders/job.sh",
   )
-  assert signals.schedule_busy == ("app job", "cron job running: _self-reminders/job.sh")
-  assert [item.detail for item in signals.schedule_due] == ["x/job.sh"]
+  assert signals.schedule_busy == ("app job",)
+  assert [item.detail for item in signals.work_due] == ["x/job.sh"]
   assert signals.facts["shell"] == {
     "streams": 2, "reporting_shells": 1, "visible_app_tabs": 1, "visibility": "unknown",
   }
   assert signals.facts["cron_jobs_running"] == ["_self-reminders/job.sh"]
+
+def test_a_turn_that_ends_between_looks_resets_both_idle_clocks(chat, db, isolated_instance):
+  from app.sleep_status import IdleClock, assess
+
+  before = NOW - timedelta(hours=2)
+  previous = NOW - timedelta(minutes=1)
+  end = NOW - timedelta(seconds=20)
+  db.add(models.ChatRun(
+    id="between-looks", chat_id=chat.id, status="completed",
+    started_at=(NOW - timedelta(seconds=35)).replace(tzinfo=None),
+    ended_at=end.replace(tzinfo=None),
+  ))
+  db.commit()
+
+  signals = collect_signals(quiet_live(), NOW, previous, CrontabCache(lambda: ""))
+  clock = IdleClock(before, before).seen(signals, NOW)
+  verdict = assess(signals, clock, NOW)
+
+  assert clock.busy_at == clock.work_busy_at == end
+  assert verdict.state == (False, False)
+
+
+@pytest.mark.parametrize("source", ["running", "recent", "due"])
+def test_hand_written_cron_still_blocks_the_app_jobs_only_comparison(isolated_instance, monkeypatch, source):
+  from app.sleep_status import IdleClock, assess
+
+  monkeypatch.setattr(sleep_signals.cron_tz, "server_timezone_name", lambda: "UTC")
+  previous = NOW - timedelta(minutes=1)
+  text = {
+    "running": "",
+    "recent": "0 12 * * * /scripts/backup.sh",
+    "due": "5 12 * * * /scripts/backup.sh",
+  }[source]
+  if source == "running":
+    monkeypatch.setattr(sleep_signals, "running_raw_cron_jobs", lambda: ("scripts/backup.sh",))
+  signals = collect_signals(quiet_live(), NOW, previous, CrontabCache(lambda: text))
+  old = NOW - timedelta(hours=2)
+  assert assess(signals, IdleClock(old, old).seen(signals, NOW), NOW).state == (False, False)

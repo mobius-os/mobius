@@ -16,7 +16,7 @@ Nothing here starts, changes or reads a job; it only answers "when".
 from __future__ import annotations
 
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -219,6 +219,7 @@ class CronLine:
   zone: tzinfo = UTC
   # Why the line cannot be evaluated; its due time is then unknown, not never.
   problem: str | None = None
+  managed_app_job: bool = False
 
   def next_fire(self, after: datetime) -> datetime | None:
     """Next due instant after ``after``; ``None`` for ``@reboot`` and a bad line."""
@@ -237,7 +238,8 @@ def crontab_lines(text: str, zone: tzinfo = UTC) -> list[CronLine]:
     line = raw.strip()
     if not line or line.startswith("#") or "=" in line.split(None, 1)[0]:
       continue
-    jobs.append(_parse_job_line(line, zone))
+    job = _parse_job_line(line, zone)
+    jobs.append(replace(job, managed_app_job=True) if app_cron.is_supervised_crontab_entry(line) else job)
   return jobs
 
 
