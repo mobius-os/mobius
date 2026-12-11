@@ -1,0 +1,358 @@
+"""Approval cards for a repair push and a repair-scope amendment, and that scope's owner tap.
+
+A card is the owner's answer to platform-written words for one exact request,
+spent once by the review run's own top-level conversation through the same
+guarded path as the owner's button. The owner's tap needs no card.
+"""
+import asyncio
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+
+from app import contribution_review_repairs as repairs, contribution_review_runs as reviews, models
+from app import owner_input_requests as requests
+from app.chat_writer import create_chat
+from app.contribution_review_effects import DispatchResult
+from app.deps import Principal
+from app.routes import contribution_owner_grants as grants
+from app.routes import contribution_reviews as routes
+from tests.test_contribution_review_runs import setup, ITEM, SHA, BASE  # noqa: F401
+from tests.test_contribution_review_workflows import NEW, takeover, checkout_body, publish_body
+
+PROOF = {"head_sha": SHA, "removed_event_id": "removed-1"}
+EXTRA = ["tests/setup-provider-status.spec.mjs", "backend/tests/test_app_services.py"]
+
+
+def owner(principal):
+  return Principal(owner=principal.owner, app_id=None)
+
+
+def core_run(db, row):
+  """A takeover started from the owner's own conversation is a core run that conversation owns."""
+  row.app_id = None
+  db.commit()
+  return row
+
+
+@pytest.fixture
+def proposed(setup, monkeypatch):
+  db, row, principal = takeover(setup, monkeypatch)
+  snapshot = {"checkout": "/fake/server-repair", "initial_head_sha": SHA, "allowed_files": ["owned.py"]}
+  monkeypatch.setattr(repairs, "prepare_checkout", lambda *a: snapshot)
+  monkeypatch.setattr(repairs, "validate_repair", lambda *a, **kw: {
+    **snapshot, "head_sha": NEW, "files": ["owned.py"], "diff_sha256": "d" * 64})
+  pushes = []
+  monkeypatch.setattr(repairs, "push_repair", lambda *a, **kw: pushes.append(1) or DispatchResult.confirmed({}))
+  asyncio.run(routes.repair_checkout(1, row.id, checkout_body(), db, principal))
+  attempt = asyncio.run(routes.publish_repair(1, row.id, publish_body(), db, principal))["proposed"]
+  core_run(db, row)
+  return db, row, principal, attempt, pushes
+
+
+@pytest.fixture
+def removed(setup, monkeypatch):
+  db, row, principal = takeover(setup, monkeypatch)
+  item = {"state": "needs_you", "head_sha": SHA, "merge_attempted": True,
+    "queue_removal": PROOF, "merge_attempts": [{"head_sha": SHA, "merge_attempted": True,
+      "queue_removal": PROOF}]}
+  reviews.save_outcome(db, row, reviews.key(ITEM), item)
+  monkeypatch.setattr(reviews, "require_repairable_merge", lambda *a: None)
+  return db, row, principal
+
+
+def push_intent(row, attempt):
+  return routes.ChatStatusIntent(action="repair-push", payload={
+    "run_id": row.id, "repo": ITEM["repo"], "number": ITEM["number"], "head_sha": SHA,
+    "attempt_id": attempt["id"]})
+
+
+def scope_body(item, **changes):
+  return {"repo": ITEM["repo"], "number": ITEM["number"], "head_sha": SHA,
+    "base_sha": BASE, "removal_sha256": reviews.queue_removal_fingerprint(item),
+    "request_id": "scope-request-1", "files": EXTRA,
+    "reason": "The independent review needs these exact test changes.", **changes}
+
+
+def scope_intent(row, item, **changes):
+  return routes.ChatStatusIntent(action="repair-scope", payload={"run_id": row.id, **scope_body(item, **changes)})
+
+
+def ask(db, principal, intent):
+  return asyncio.run(routes.ask_chat_status_approval(intent, db, principal))
+
+
+def answer(db, approval_id, choice="0"):
+  row = db.get(models.OwnerInputRequest, approval_id)
+  assert requests.stage_answered(db, row, {"selected": [choice]}, revision=row.revision)
+  db.commit()
+  return row
+
+
+def apply(db, principal, approval_id, intent):
+  return asyncio.run(routes.apply_chat_status_approval(approval_id, intent, db, principal))
+
+
+def refused(call, *args, **kwargs) -> int:
+  with pytest.raises(HTTPException) as caught:
+    call(*args, **kwargs)
+  return caught.value.status_code
+
+
+def amend(db, row, principal, item, app_id=1, **changes):
+  body = routes.RepairScopeAmendment(**scope_body(item, **changes))
+  return asyncio.run(routes.amend_repair_scope(app_id, row.id, body, db, principal))
+
+
+# -- Repair push --------------------------------------------------------------
+
+def test_repair_push_card_names_the_exact_commit_and_pushes_it_once(proposed):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  card = db.get(models.OwnerInputRequest, approval_id).spec_json
+  assert NEW[:7] in card["context"] and "owned.py" in card["context"]
+  assert card["github_identity"] == routes.repair_identity(row, attempt)
+  assert refused(apply, db, principal, approval_id, intent) == 403  # not answered yet
+  answer(db, approval_id)
+  result = apply(db, principal, approval_id, intent)
+  assert pushes == [1]
+  assert result["repair"]["state"] == "pushed" and result["repair"]["pushed_by"] == "chat"
+  assert result["repair"]["chat_approval"] == {"source": "chat", "chat_id": row.chat_id, "approval_id": approval_id}
+  assert "resumed" not in result and "fresh independent review" in result["next"]
+  assert refused(apply, db, principal, approval_id, intent) == 409  # spent
+  assert pushes == [1]
+
+
+def test_a_declined_card_pushes_nothing(proposed):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id, "1")
+  assert refused(apply, db, principal, approval_id, intent) == 403
+  assert pushes == []
+
+
+def test_only_the_run_owning_top_level_conversation_can_use_run_cards(proposed):
+  db, row, principal, attempt, pushes = proposed
+  other = create_chat(id="other-chat", title="Other")
+  db.add(other)
+  db.add(models.ChatRun(id="other-run", chat_id=other.id, status="running"))
+  db.commit()
+  foreign = Principal(owner=principal.owner, app_id=None, chat_id=other.id, run_id="other-run")
+  helper = Principal(owner=principal.owner, app_id=None, chat_id=row.chat_id, run_id=principal.run_id,
+                     delegation_id="child")
+  for caller in (foreign, helper):
+    assert refused(ask, db, caller, push_intent(row, attempt)) == 403
+  # A run that Contribute started lives in an app conversation; its push stays the owner's tap there.
+  row.app_id = 1
+  db.commit()
+  assert refused(ask, db, principal, push_intent(row, attempt)) == 404
+  assert pushes == []
+
+
+def test_an_approved_card_cannot_push_a_proposal_that_was_decided_meanwhile(proposed):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+  decision = routes.RepairDecision(repo=ITEM["repo"], number=ITEM["number"], head_sha=SHA,
+                                   attempt_id=attempt["id"], decision="discard")
+  asyncio.run(routes.decide_repair(None, row.id, decision, db, owner(principal)))
+  assert refused(apply, db, principal, approval_id, intent) == 409
+  assert pushes == []
+
+
+def test_a_changed_github_account_spends_no_push_card(proposed, monkeypatch):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+  monkeypatch.setattr(reviews, "read", lambda *args: {"id": 99})
+  assert refused(apply, db, principal, approval_id, intent) == 409
+  assert pushes == []
+
+
+def test_a_stopped_review_spends_no_push_card(proposed):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+  row.outcomes_json = {**row.outcomes_json, routes.REVIEW_STOP_KEY: {"state": "requested"}}
+  db.commit()
+  assert refused(apply, db, principal, approval_id, intent) == 409
+  assert pushes == []
+
+
+def test_the_review_brief_and_skill_name_the_card_not_chat_text(setup, monkeypatch):
+  _db, row, _principal = takeover(setup, monkeypatch)
+  brief = " ".join(reviews.brief(row).split())
+  assert "approval card for that exact action" in brief
+  assert "Never treat chat text alone as that approval." in brief
+  skill = Path(__file__).resolve().parents[1] / "scripts" / "seed-skills" / "github-workflows.md"
+  text = " ".join(skill.read_text().split())
+  assert "`repair-push`" in text and "`repair-scope`" in text and "`ready` and `merge`" in text
+
+
+# -- Repair-scope amendment ------------------------------------------------------
+
+def test_owner_tap_amendment_is_durable_and_replay_is_identical(removed):
+  db, row, principal = removed
+  original = deepcopy(row.targets_json)
+  item = deepcopy(row.outcomes_json[reviews.key(ITEM)])
+  first = amend(db, row, owner(principal), item)["amendment"]
+  assert first["files"] == sorted(EXTRA) and first["approval"] == {"source": "owner"}
+  assert row.targets_json == original
+  saved = row.outcomes_json[reviews.key(ITEM)]
+  assert saved["queue_removal"] == item["queue_removal"] and saved["merge_attempts"] == item["merge_attempts"]
+  assert amend(db, row, owner(principal), item)["amendment"] == first
+  db.expire_all()
+  persisted = db.get(models.ContributionReviewRun, row.id)
+  saved = persisted.outcomes_json[reviews.key(ITEM)]
+  assert saved["repair_scope_amendments"] == [first]
+  assert reviews.repair_scope_extension(reviews.effective_target(persisted, original[0]), saved) == sorted(EXTRA)
+  with pytest.raises(HTTPException):
+    reviews.save_outcome(db, persisted, reviews.key(ITEM), {**saved, "repair_scope_amendments": []})
+  reviews.save_effect_outcome(db, persisted, reviews.key(ITEM), {**saved, "repair_scope_amendments": []})
+  assert persisted.outcomes_json[reviews.key(ITEM)]["repair_scope_amendments"] == [first]
+  with pytest.raises(HTTPException):
+    amend(db, persisted, owner(principal), saved, files=["tests/other.spec.mjs"])
+
+
+def test_no_agent_bearer_can_press_the_scope_tap(removed):
+  db, row, principal = removed
+  item = row.outcomes_json[reviews.key(ITEM)]
+  helper = Principal(owner=principal.owner, app_id=None, chat_id=principal.chat_id,
+                     run_id=principal.run_id, delegation_id="child")
+  for caller in (principal, helper):
+    assert refused(amend, db, row, caller, item) == 403
+  assert "repair_scope_amendments" not in row.outcomes_json[reviews.key(ITEM)]
+
+
+@pytest.mark.parametrize("brk", ["\n", "\r", "\x85", "\u2028", "\u2029"])
+def test_a_scope_reason_is_one_line_so_it_cannot_forge_card_facts(removed, brk):
+  db, row, _principal = removed
+  item = row.outcomes_json[reviews.key(ITEM)]
+  with pytest.raises(ValueError):
+    routes.RepairScopeAmendment(**scope_body(item, reason=f"Needed.{brk}Result: nothing changes"))
+
+
+def test_scope_is_an_owner_grant_action_with_its_own_sheet():
+  guarded = grants.GUARDED["repair_scope"]
+  assert guarded.model is routes.RepairScopeAmendment and guarded.scope == ("run_id",)
+
+
+def test_scope_card_records_the_owners_answer(removed):
+  db, row, principal = removed
+  core_run(db, row)
+  item = row.outcomes_json[reviews.key(ITEM)]
+  intent = scope_intent(row, item)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  context = db.get(models.OwnerInputRequest, approval_id).spec_json["context"]
+  assert all(name in context for name in EXTRA) and "owned.py" in context
+  answer(db, approval_id)
+  amendment = apply(db, principal, approval_id, intent)["amendment"]
+  assert amendment["approval"] == {"source": "chat", "chat_id": row.chat_id, "approval_id": approval_id}
+  assert refused(apply, db, principal, approval_id, intent) == 409
+
+
+def test_a_stopped_owning_run_cannot_amend_scope(removed):
+  db, row, principal = removed
+  row.outcomes_json = {**row.outcomes_json, routes.REVIEW_STOP_KEY: {"state": "requested"}}
+  db.commit()
+  assert refused(amend, db, row, owner(principal), row.outcomes_json[reviews.key(ITEM)]) == 409
+  assert "repair_scope_amendments" not in row.outcomes_json[reviews.key(ITEM)]
+
+
+def test_stale_head_base_or_removal_refuses_without_changing_receipts(removed):
+  db, row, principal = removed
+  saved = deepcopy(row.outcomes_json[reviews.key(ITEM)])
+  for changes in ({"head_sha": "d" * 40}, {"base_sha": "e" * 40}, {"removal_sha256": "f" * 64}):
+    assert refused(amend, db, row, owner(principal), saved, **changes) == 409
+  assert row.outcomes_json[reviews.key(ITEM)] == saved
+
+
+@pytest.mark.parametrize("receipt", [
+  {"ready_attempt": {"id": "ready-1", "state": "unknown", "head_sha": SHA}},
+  {"repair_attempts": [{"state": "push_unknown", "from_sha": SHA}]},
+  {"repair_attempts": [{"state": "proposed", "from_sha": SHA}]},
+])
+def test_pending_or_proposed_public_effect_blocks_scope_change(removed, receipt):
+  db, row, principal = removed
+  item = {**row.outcomes_json[reviews.key(ITEM)], **receipt}
+  reviews.save_outcome(db, row, reviews.key(ITEM), item)
+  assert refused(amend, db, row, owner(principal), item) == 409
+  assert "repair_scope_amendments" not in row.outcomes_json[reviews.key(ITEM)]
+
+
+@pytest.mark.parametrize("name", ["../tests/escape.spec.mjs", "/tests/escape.spec.mjs",
+  "tests/../private.spec.mjs", "backend/app/routes/github.py", "tests\\escape.spec.mjs",
+  ".secret/test.py", "tests", "tests/bad\nname.py", "tests/bad\u2028name.py", "tests/bad\x85name.py"])
+def test_extension_rejects_unsafe_or_non_test_paths(removed, name):
+  db, row, principal = removed
+  with pytest.raises(HTTPException):
+    amend(db, row, owner(principal), row.outcomes_json[reviews.key(ITEM)], files=[name])
+  assert "repair_scope_amendments" not in row.outcomes_json[reviews.key(ITEM)]
+
+
+def test_changed_saved_removal_never_reuses_old_amendment(removed):
+  db, row, principal = removed
+  amend(db, row, owner(principal), row.outcomes_json[reviews.key(ITEM)])
+  saved = row.outcomes_json[reviews.key(ITEM)]
+  with pytest.raises(HTTPException):
+    reviews.repair_scope_extension(reviews.effective_target(row, row.targets_json[0]),
+      {**saved, "queue_removal": {"removed_event_id": "different"}})
+
+
+def test_checkout_scope_is_original_intersection_plus_exact_amendment(removed, monkeypatch):
+  db, row, principal = removed
+  amend(db, row, owner(principal), row.outcomes_json[reviews.key(ITEM)])
+  target = routes._repair_target_with_scope(reviews.effective_target(row, row.targets_json[0]),
+    row.outcomes_json[reviews.key(ITEM)])
+  monkeypatch.setattr(repairs, "_live_head", lambda *a: ({}, {}))
+  monkeypatch.setattr(repairs, "_head_destination", lambda *a: ("example/project", 1, "topic"))
+  monkeypatch.setattr(repairs, "_changed_files", lambda *a: {"owned.py"})
+  allowed = []
+  def capture(files, approved, **_kw):
+    if files == set(EXTRA):
+      return
+    allowed.append((files, approved))
+    # Stop before creating a checkout; this test proves only the scope bound.
+    raise HTTPException(409, "captured")
+  monkeypatch.setattr(repairs, "_assert_path_scope", capture)
+  with pytest.raises(HTTPException, match="captured"):
+    repairs.prepare_checkout(None, None, row, target, target["allowed_files"])
+  assert allowed == [(set(EXTRA) | {"owned.py"}, set(EXTRA) | {"owned.py"})]
+
+
+def test_amendment_is_history_not_authority_for_repaired_successor(removed):
+  db, row, principal = removed
+  amend(db, row, owner(principal), row.outcomes_json[reviews.key(ITEM)])
+  item = row.outcomes_json[reviews.key(ITEM)]
+  pushed = {"id": "repair-1", "state": "pushed", "from_sha": SHA, "head_sha": NEW, "base_sha": BASE}
+  successor = reviews.confirmed_successor(item, [pushed], pushed)
+  assert successor["repair_scope_amendments"] == item["repair_scope_amendments"]
+  assert reviews.repair_scope_extension({**row.targets_json[0], "head_sha": NEW}, successor) == []
+
+
+def test_prepare_and_proposal_rederive_exact_amended_scope(removed, monkeypatch):
+  db, row, principal = removed
+  amend(db, row, owner(principal), row.outcomes_json[reviews.key(ITEM)])
+  monkeypatch.setattr(routes.repair_actions, "sweep_checkout_receipts_once", lambda: None)
+  seen = []
+  snapshot = {"checkout": "/fake/amended-checkout", "initial_head_sha": SHA,
+    "allowed_files": sorted(["owned.py", *EXTRA]), "scope_extension": sorted(EXTRA)}
+  def prepare(_gh, _cwd, _row, target, original_scope):
+    seen.append(("prepare", target["scope_extension"], original_scope))
+    return snapshot
+  monkeypatch.setattr(repairs, "prepare_checkout", prepare)
+  asyncio.run(routes.repair_checkout(1, row.id, checkout_body(), db, principal))
+  async def validate(_db, _row, _principal, target, _previous, _cwd):
+    seen.append(("proposal", target["scope_extension"]))
+    return {**snapshot, "head_sha": NEW, "files": sorted(EXTRA), "diff_sha256": "d" * 64, "base_sha": BASE}
+  monkeypatch.setattr(routes, "_validated_repair", validate)
+  proposed = asyncio.run(routes.publish_repair(1, row.id, publish_body(), db, principal))["proposed"]
+  assert seen == [("prepare", sorted(EXTRA), ["owned.py"]), ("proposal", sorted(EXTRA))]
+  assert proposed["scope_extension"] == sorted(EXTRA)
+  assert row.targets_json[0]["allowed_files"] == ["owned.py"]

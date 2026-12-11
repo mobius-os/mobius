@@ -1,260 +1,264 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+/* Project sharing on one page: invite, everyone with access, then sending a copy. */
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
+import Check from 'lucide-react/dist/esm/icons/check.mjs'
+import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
+import Files from 'lucide-react/dist/esm/icons/files.mjs'
 import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
-import Crown from 'lucide-react/dist/esm/icons/crown.mjs'
-import Eye from 'lucide-react/dist/esm/icons/eye.mjs'
-import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
+import GitFork from 'lucide-react/dist/esm/icons/git-fork.mjs'
 import ShieldCheck from 'lucide-react/dist/esm/icons/shield-check.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
-import UserPlus from 'lucide-react/dist/esm/icons/user-plus.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
-import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
-import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
-import ProjectCopyPanel from './ProjectCopyPanel.jsx'
+import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
+import { formatProjectDate } from '../../lib/relativeTime.js'
+import ProjectCopyPanel, { activeCopyShareCount, useProjectCopyShares } from './ProjectCopyPanel.jsx'
 import ProjectGithubSharing from './ProjectGithubSharing.jsx'
-import { ArrowLeft } from '@openai/apps-sdk-ui/components/Icon'
 import './ProjectCollaborationPanel.css'
 
-const ROLES = [
-  { name: 'Owner', Icon: Crown, copy: 'People, commits, agents, and publishing' },
-  { name: 'Maintainer', Icon: ShieldCheck, copy: 'Files, previews, and local commits' },
-  { name: 'Editor', Icon: Pencil, copy: 'Files, previews, and builds' },
-  { name: 'Viewer', Icon: Eye, copy: 'Files and built outputs' },
-]
-const SHARE_ROLES = ROLES.filter(role => role.name !== 'Owner')
+export const COLLABORATOR_INTRO = 'Everyone here works on the same project, and changes reach them within seconds.'
 
 function initials(name) {
   return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
 }
 
-function ProjectLiveCollaboration({ project }) {
-  const queryClient = useQueryClient()
-  const [inviteOpen, setInviteOpen] = useState(false)
-  const [inviteVia, setInviteVia] = useState('link')
-  const [inviteeName, setInviteeName] = useState('')
-  const [inviteeHandle, setInviteeHandle] = useState('')
-  const [sentInvite, setSentInvite] = useState(null)
-  const [inviteRole, setInviteRole] = useState('editor')
-  const [createdInvite, setCreatedInvite] = useState(null)
-  const [busy, setBusy] = useState('')
-  const [error, setError] = useState('')
-  const [copied, setCopied] = useState(false)
+// A request that answers 204 or an error body: throws the error's message.
+async function okOrThrow(response, prefix) {
+  if (!response.ok) await jsonOrThrow(response, prefix)
+}
 
-  const collaborationKey = useMemo(
-    () => ['projects', 'collaboration', project.id],
-    [project.id],
-  )
-  const collaborationQuery = useQuery({
-    queryKey: collaborationKey,
-    queryFn: async () => jsonOrThrow(
-      await api.projects.collaboration(project.id), 'Project access failed:',
-    ),
+// Who has access, refreshed while People is open; the heartbeat marks the
+// owner present so members see them online.
+function useCollaboration(projectId) {
+  const queryClient = useQueryClient()
+  const key = useMemo(() => ['projects', 'collaboration', projectId], [projectId])
+  const query = useQuery({
+    queryKey: key,
+    queryFn: async () => jsonOrThrow(await api.projects.collaboration(projectId), 'Project access failed:'),
     refetchInterval: 10_000,
   })
   useEffect(() => {
     let active = true
     const beat = async () => {
       try {
-        await api.projects.heartbeat(project.id)
-        if (active) queryClient.invalidateQueries({ queryKey: collaborationKey })
+        await api.projects.heartbeat(projectId)
+        if (active) queryClient.invalidateQueries({ queryKey: key })
       } catch { /* presence is helpful, never a gate on sharing */ }
     }
     void beat()
     const timer = window.setInterval(beat, 25_000)
     return () => { active = false; window.clearInterval(timer) }
-  }, [project.id, queryClient, collaborationKey])
+  }, [projectId, queryClient, key])
+  return query
+}
 
-  const collaboration = collaborationQuery.data || {}
-  const members = collaboration.members || []
-  const invites = collaboration.invites || []
-  async function createInvite(event) {
-    event.preventDefault()
+// The short line under a name: your own @handle, or whether they are here now.
+function memberLine(member, ownHandle) {
+  if (member.you) return ownHandle ? `@${ownHandle}` : 'Online'
+  if (member.online) return 'Online'
+  const joined = formatProjectDate(member.joined_at)
+  return joined ? `Joined ${joined}` : ''
+}
+
+// One person with access: the owner, or a member (everyone else is one kind
+// of member, routes/projects MEMBER_ROLE). The owner removes a member.
+function MemberRow({ member, account, onRemove = null, busy = false }) {
+  const line = memberLine(member, account.handle)
+  const picture = member.you ? account.avatarUrl : null
+  return <li>
+    <span className="share-avatar">{picture ? <img src={picture} alt="" /> : initials(member.display_name)}</span>
+    <span className="share-people__who">
+      <strong>{member.display_name}{member.you && <em>You</em>}</strong>
+      {line && <small className={member.online && !member.you ? 'is-online' : undefined}>{line}</small>}
+    </span>
+    <span className="share-people__end">
+      {onRemove && <button type="button" className="share-icon-button share-people__remove" aria-label={`Remove ${member.display_name}`} title="Remove access" disabled={busy} onClick={onRemove}><Trash2 size={15} /></button>}
+      <span className="share-people__role">{member.role === 'owner' ? 'Owner' : 'Member'}</span>
+    </span>
+  </li>
+}
+
+// The result note after sending an @handle invite. `POST /project-invites/send`
+// answers with `delivery: "unconfirmed"` when the recipient's Möbius never
+// confirmed receipt, so warn instead of claiming it arrived; the invite still
+// sits under Pending to revoke.
+export function InviteResult({ sentInvite }) {
+  if (!sentInvite) return null
+  if (sentInvite.delivery === 'unconfirmed') {
+    return <p className="share-note" role="status">Couldn’t confirm @{sentInvite.handle} received it. It may still have arrived and stays under Pending below — revoke it there if they don’t see it.</p>
+  }
+  return <p className="share-note share-note--ok" role="status"><Check size={14} aria-hidden="true" /> Invitation sent to @{sentInvite.handle}. They’ll appear below once they accept.</p>
+}
+
+function PeopleSection({ project, collaboration }) {
+  const account = useMobiusAccountSummary()
+  const [handle, setHandle] = useState('')
+  const [sentInvite, setSentInvite] = useState(null)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState('')
+  const members = collaboration.data?.members || []
+  const invites = collaboration.data?.invites || []
+  const cleanHandle = handle.trim().replace(/^@/, '')
+
+  // Runs one action under `key` (the button it disables), then refreshes the list.
+  async function act(key, failure, work) {
     if (busy) return
-    setBusy('invite'); setError(''); setCopied(false); setSentInvite(null)
+    setBusy(key); setError('')
     try {
-      if (inviteVia === 'handle') {
-        const sent = await jsonOrThrow(await api.projects.sendHandleInvite({
-          project_id: project.id, handle: inviteeHandle.trim(), role: inviteRole,
-        }), 'Invitation failed:')
-        setSentInvite(sent)
-        setCreatedInvite(null)
-        setInviteeHandle('')
-        setInviteOpen(false)
-        await collaborationQuery.refetch()
-        return
-      }
-      const invite = await jsonOrThrow(await api.projects.createInvite(project.id, {
-        invitee_name: inviteeName.trim() || null,
-        role: inviteRole,
-      }), 'Invitation failed:')
-      setCreatedInvite(invite)
-      setInviteeName('')
-      await collaborationQuery.refetch()
+      await work()
+      await collaboration.refetch()
     } catch (cause) {
-      setError(cause?.message || 'Could not create that invitation.')
+      setError(cause?.message || failure)
     } finally { setBusy('') }
   }
 
-  async function copyInvite() {
-    if (!createdInvite?.join_url) return
-    try {
-      await navigator.clipboard.writeText(createdInvite.join_url)
-      setCopied(true)
-    } catch {
-      setError('Copy failed. Select the invitation link and copy it manually.')
-    }
+  const sendInvite = event => {
+    event.preventDefault()
+    if (!cleanHandle) return
+    setSentInvite(null)
+    void act('invite', 'Could not send that invitation.', async () => {
+      setSentInvite(await jsonOrThrow(await api.projects.sendHandleInvite({
+        project_id: project.id, handle: cleanHandle,
+      }), 'Invitation failed:'))
+      setHandle('')
+    })
   }
-
-  async function changeRole(memberId, role) {
-    setBusy(memberId); setError('')
-    try {
-      await jsonOrThrow(await api.projects.updateMember(project.id, memberId, { role }), 'Role update failed:')
-      await collaborationQuery.refetch()
-    } catch (cause) {
-      setError(cause?.message || 'Could not update that role.')
-    } finally { setBusy('') }
-  }
-
-  async function removeMember(memberId, name) {
+  const removeMember = (memberId, name) => {
     if (!window.confirm(`Remove ${name} from this project?`)) return
-    setBusy(memberId); setError('')
-    try {
-      const response = await api.projects.revokeMember(project.id, memberId)
-      if (!response.ok) await jsonOrThrow(response, 'Removal failed:')
-      await collaborationQuery.refetch()
-    } catch (cause) {
-      setError(cause?.message || 'Could not remove that person.')
-    } finally { setBusy('') }
+    void act(memberId, 'Could not remove that person.', async () => okOrThrow(await api.projects.revokeMember(project.id, memberId), 'Removal failed:'))
   }
-
-  async function trustAgain() {
+  const trustAgain = () => {
     if (!window.confirm('Trust this project again? Its agents get full access, and Möbius runs Git with the settings in its .git folder, including any a collaborator’s agent wrote while it was shared.')) return
-    setBusy('trust'); setError('')
-    try {
-      const response = await api.projects.trust(project.id)
-      if (!response.ok) await jsonOrThrow(response, 'Trust failed:')
-      await collaborationQuery.refetch()
-    } catch (cause) {
-      setError(cause?.message || 'Could not trust this project again.')
-    } finally { setBusy('') }
+    void act('trust', 'Could not trust this project again.', async () => okOrThrow(await api.projects.trust(project.id), 'Trust failed:'))
   }
-
-  async function revokeInvite(inviteId) {
-    setBusy(inviteId); setError('')
-    try {
-      const response = await api.projects.revokeInvite(project.id, inviteId)
-      if (!response.ok) await jsonOrThrow(response, 'Invitation removal failed:')
-      if (createdInvite?.id === inviteId) setCreatedInvite(null)
-      await collaborationQuery.refetch()
-    } catch (cause) {
-      setError(cause?.message || 'Could not revoke that invitation.')
-    } finally { setBusy('') }
-  }
+  const revokeInvite = inviteId => act(inviteId, 'Could not revoke that invitation.', async () => okOrThrow(await api.projects.revokeInvite(project.id, inviteId), 'Invitation removal failed:'))
 
   return <>
-    <p className="project-sharing__description">Edit the same project together. Send a private link that works without a GitHub account or a Möbius of their own, or invite someone by their Möbius @handle.</p>
-          {linkedProjectAppId(project) && <p className="project-collab__empty">Share the app’s source files here. Only the owner can update the installed app; access to its data is separate.</p>}
-          <section aria-labelledby="project-people-heading">
-            <div className="project-collab__section-head"><h3 id="project-people-heading">People</h3><span>Private · {members.length} {members.length === 1 ? 'person' : 'people'}</span></div>
-            {collaborationQuery.isError ? <button type="button" onClick={() => collaborationQuery.refetch()}>Retry people</button> : collaborationQuery.isLoading ? <p className="project-collab__empty">Loading people…</p> : members.map(member => (
-              <div className="project-collab__person" key={member.id}>
-                <span className="project-collab__avatar">{initials(member.display_name)}</span>
-                <span><strong>{member.you ? `${member.display_name} · You` : member.display_name}</strong><small>{member.role} · {ROLES.find(role => role.name.toLowerCase() === member.role)?.copy}</small></span>
-                {member.id === 'owner' ? <span className={member.online ? 'project-collab__online' : 'project-collab__offline'}>{member.online ? 'Online' : 'Away'}</span> : <div className="project-collab__member-actions">
-                  <select className="project-collab__role-picker" aria-label={`Role for ${member.display_name}`} value={member.role} disabled={busy === member.id} onChange={event => void changeRole(member.id, event.target.value)}>
-                    {SHARE_ROLES.map(({ name }) => <option key={name} value={name.toLowerCase()}>{name}</option>)}
-                  </select>
-                  <button type="button" className="project-collab__remove" aria-label={`Remove ${member.display_name}`} disabled={busy === member.id} onClick={() => void removeMember(member.id, member.display_name)}><Trash2 size={14} /></button>
-                </div>}
-              </div>
-            ))}
+    <form className="share-invite" onSubmit={sendInvite}>
+      <label className="share-invite__field">
+        <AtSign size={15} aria-hidden="true" />
+        <input value={handle} maxLength={40} placeholder="Invite by @handle" aria-label="Their Möbius @handle" autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={event => setHandle(event.target.value)} />
+      </label>
+      <button type="submit" className="share-button share-button--primary" disabled={busy === 'invite' || !cleanHandle}>{busy === 'invite' ? 'Sending…' : 'Invite'}</button>
+    </form>
+    <InviteResult sentInvite={sentInvite} />
+    {collaboration.data?.confined && members.length === 1 && <div className="share-note share-trust" role="status">
+      <p><strong>Agents here still work locked down.</strong> While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
+      <button type="button" className="share-button" disabled={busy === 'trust'} onClick={trustAgain}><ShieldCheck size={14} aria-hidden="true" /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</button>
+    </div>}
+    {linkedProjectAppId(project) && <p className="share-note">This shares the app’s source files. Only you can update the installed app; its data stays separate.</p>}
+    {error && <p className="share-error" role="alert">{error}</p>}
 
-            {!inviteOpen ? <button type="button" className="project-collab__invite-toggle" onClick={() => { setInviteOpen(true); setCreatedInvite(null); setSentInvite(null); setError('') }}><UserPlus size={15} /> Invite someone</button> : <form className="project-collab__invite" onSubmit={createInvite}>
-              <div className="project-collab__invite-via" role="radiogroup" aria-label="How to invite">
-                <button type="button" role="radio" aria-checked={inviteVia === 'link'} onClick={() => setInviteVia('link')}><Link2 size={13} /> Private link</button>
-                <button type="button" role="radio" aria-checked={inviteVia === 'handle'} onClick={() => setInviteVia('handle')}><AtSign size={13} /> Möbius @handle</button>
-              </div>
-              {inviteVia === 'handle'
-                ? <label>Their Möbius @handle<input autoFocus value={inviteeHandle} maxLength={40} placeholder="@friend" autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={event => setInviteeHandle(event.target.value)} /><small className="project-collab__invite-hint">They’ll get a notification and can accept from their Projects.</small></label>
-                : <label>Who is this for?<input autoFocus value={inviteeName} maxLength={128} placeholder="Name (optional)" onChange={event => setInviteeName(event.target.value)} /></label>}
-              <fieldset className="project-collab__invite-roles"><legend>Access</legend><div role="radiogroup" aria-label="Invitation access">
-                {SHARE_ROLES.map(({ name, Icon, copy }) => { const value = name.toLowerCase(); return <button key={name} type="button" role="radio" aria-checked={inviteRole === value} onClick={() => setInviteRole(value)}><Icon size={14} /><span><strong>{name}</strong><small>{copy}</small></span></button> })}
-              </div></fieldset>
-              <div><button type="submit" disabled={busy === 'invite' || (inviteVia === 'handle' && !inviteeHandle.trim().replace(/^@/, ''))}>{busy === 'invite' ? (inviteVia === 'handle' ? 'Sending…' : 'Creating…') : (inviteVia === 'handle' ? 'Send invitation' : 'Create invitation')}</button><button type="button" onClick={() => { setInviteOpen(false); setCreatedInvite(null) }}>Cancel</button></div>
-            </form>}
-
-            {sentInvite && <div className="project-collab__invite-result" role="status">
-              {sentInvite.delivery === 'unconfirmed'
-                ? <><strong>Couldn’t confirm @{sentInvite.handle} received it</strong><p>The invitation may still have arrived, so it stays under Pending invitations. Revoke it there if they don’t see it.</p></>
-                : <><strong>Invitation sent to @{sentInvite.handle}</strong><p>It’s waiting in their Möbius notifications and Projects. They’ll appear under People when they accept.</p></>}
-            </div>}
-
-            {createdInvite && <div className="project-collab__invite-result" role="status">
-              <strong>Invitation ready</strong><p>Send this private link to {createdInvite.invitee_name || 'your collaborator'}. It works once and expires in 7 days.</p>
-              <div><input readOnly value={createdInvite.join_url} aria-label="Invitation link" onFocus={event => event.currentTarget.select()} /><button type="button" onClick={copyInvite}><Copy size={14} /> {copied ? 'Copied' : 'Copy'}</button></div>
-            </div>}
-
-            {collaboration.confined && members.length === 1 && <div className="project-collab__invite-result" role="status">
-              <strong>Agents here still work locked down</strong><p>While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
-              <div><button type="button" disabled={busy === 'trust'} onClick={() => void trustAgain()}><ShieldCheck size={14} /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</button></div>
-            </div>}
-
-            {invites.length > 0 && <div className="project-collab__pending"><small>Pending invitations</small>{invites.map(invite => <div key={invite.id}><span><strong>{invite.invitee_name || 'Invitation link'}</strong><small>{invite.role}</small></span><button type="button" aria-label={`Revoke invitation for ${invite.invitee_name || 'collaborator'}`} disabled={busy === invite.id} onClick={() => void revokeInvite(invite.id)}><X size={14} /></button></div>)}</div>}
-          </section>
-
-          {error && <p className="projects-error" role="alert">{error}</p>}
+    {collaboration.isError ? <button type="button" className="share-button" onClick={() => collaboration.refetch()}>Retry</button>
+      : collaboration.isLoading ? <p className="share-note">Loading people…</p>
+      : <ul className="share-people share-card" aria-label="People with access">
+        {members.map(member => <MemberRow key={member.id} member={member} account={account}
+          onRemove={member.id !== 'owner' ? () => removeMember(member.id, member.display_name) : null} busy={busy === member.id} />)}
+        {invites.map(invite => <li key={invite.id} className="is-pending">
+          <span className="share-avatar share-avatar--pending">{invite.invitee_name ? initials(invite.invitee_name) : <Link2 size={14} aria-hidden="true" />}</span>
+          <span className="share-people__who">
+            <strong>{invite.invitee_name || 'Invite link'}</strong>
+            <small>Not joined yet</small>
+          </span>
+          <span className="share-people__end">
+            <button type="button" className="share-icon-button share-people__remove" aria-label={`Revoke invitation for ${invite.invitee_name || 'invite link'}`} title="Revoke invitation" disabled={busy === invite.id} onClick={() => void revokeInvite(invite.id)}><X size={15} /></button>
+            <span className="share-people__role">Pending</span>
+          </span>
+        </li>)}
+      </ul>}
   </>
 }
 
-export default function ProjectCollaborationPanel({ project, onClose, onOpenGithub }) {
-  const [mode, setMode] = useState(null)
-  const cardRef = useRef(null)
-  const closeRef = useRef(null)
-  useDialogFocus({ containerRef: cardRef, initialFocusRef: closeRef, onClose })
-  const title = mode === 'copy' ? 'Share a copy' : mode === 'live' ? 'Work together live' : mode === 'github' ? 'Work together with GitHub' : 'Share project'
-  return createPortal(
-    <div className="project-collab__overlay" onPointerDown={event => { if (event.target === event.currentTarget) onClose?.() }}>
-      <aside ref={cardRef} className="project-collab" role="dialog" aria-modal="true" aria-labelledby="project-collab-title" tabIndex={-1}>
-        <header className="project-collab__head">
-          <ProjectIdentityIcon project={project} size={34} />
-          <div><h2 id="project-collab-title">{title}</h2><span>{project.name}</span></div>
-          <button ref={closeRef} type="button" aria-label="Close sharing panel" onClick={onClose}><X size={18} /></button>
-        </header>
-        <div className="project-collab__body">
-          {mode && <button type="button" className="project-sharing__back" onClick={() => setMode(null)}><ArrowLeft width={16} height={16} /> Sharing options</button>}
-          {!mode && <>
-            <section className="project-sharing__group" aria-labelledby="project-share-copy-heading">
-              <h3 id="project-share-copy-heading">Give someone a copy</h3>
-              <button type="button" className="project-sharing__choice" onClick={() => setMode('copy')}>
-                <strong>Share a copy</strong>
-                <span>A separate, editable copy.</span>
-                <small>No GitHub needed</small>
-              </button>
-            </section>
-            <section className="project-sharing__group" aria-labelledby="project-share-together-heading">
-              <h3 id="project-share-together-heading">Work together</h3>
-              <button type="button" className="project-sharing__choice" onClick={() => setMode('live')}>
-                <strong>Work together live</strong>
-                <span>Edit the same project.</span>
-                <small>No GitHub needed</small>
-              </button>
-              <button type="button" className="project-sharing__choice" onClick={() => setMode('github')}>
-                <strong>Work together with GitHub</strong>
-                <span>Separate versions, reviewed changes.</span>
-                <small>GitHub accounts needed</small>
-              </button>
-            </section>
-          </>}
-          {mode === 'copy' && <ProjectCopyPanel key={project.id} project={project} />}
-          {mode === 'live' && <ProjectLiveCollaboration key={project.id} project={project} />}
-          {mode === 'github' && <ProjectGithubSharing key={project.id} project={project} onOpenGithub={onOpenGithub} />}
-        </div>
-      </aside>
-    </div>, document.body,
+// A one-time private link for someone without Möbius. Pending links show in
+// the people list below, where they are revoked like any other invitation.
+function InviteLink({ project, collaboration }) {
+  const [created, setCreated] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [copied, setCopied] = useState(false)
+  // Hide the link once it is revoked or used: it no longer works.
+  const live = created && (collaboration.data?.invites || []).some(invite => invite.id === created.id) ? created : null
+
+  async function createLink() {
+    if (busy) return
+    setBusy(true); setError(''); setCopied(false)
+    try {
+      const invite = await jsonOrThrow(await api.projects.createInvite(project.id, { invitee_name: null }), 'Invitation failed:')
+      setCreated(invite)
+      await collaboration.refetch()
+    } catch (cause) {
+      setError(cause?.message || 'Could not create that link.')
+    } finally { setBusy(false) }
+  }
+  async function copyLink() {
+    try { await navigator.clipboard.writeText(live.join_url); setCopied(true) }
+    catch { setError('Copy failed. Select the link and copy it manually.') }
+  }
+
+  return <div className="share-way">
+    <button type="button" className="share-way__head" disabled={busy} onClick={() => void createLink()}>
+      <span className="share-way__icon"><Link2 size={17} aria-hidden="true" /></span>
+      <span className="share-way__copy">
+        <strong>{busy ? 'Creating link…' : live ? 'Create another invite link' : 'Create an invite link'}</strong>
+        <small>For someone without Möbius. Works once and expires in 7 days.</small>
+      </span>
+    </button>
+    {live && <div className="share-way__body share-link-box">
+      <div className="share-link">
+        <input readOnly value={live.join_url} aria-label="Invitation link" onFocus={event => event.currentTarget.select()} />
+        <button type="button" className={`share-button${copied ? ' is-done' : ''}`} onClick={copyLink}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</button>
+      </div>
+    </div>}
+    {error && <p className="share-error" role="alert">{error}</p>}
+  </div>
+}
+
+// One way to share that opens its controls in place.
+function ShareWay({ id, Icon, title, copy, status = null, children }) {
+  const [open, setOpen] = useState(false)
+  return <div className={`share-way${open ? ' is-open' : ''}`}>
+    <button type="button" className="share-way__head" aria-expanded={open} aria-controls={id} onClick={() => setOpen(value => !value)}>
+      <span className="share-way__icon"><Icon size={17} aria-hidden="true" /></span>
+      <span className="share-way__copy">
+        <strong>{title}</strong>
+        <small>{copy}</small>
+        {status}
+      </span>
+      <ChevronRight className="share-way__chevron" size={17} aria-hidden="true" />
+    </button>
+    {open && <div id={id} className="share-way__body">{children}</div>}
+  </div>
+}
+
+function MoreWays({ project, collaboration, onOpenVersionControl }) {
+  const shares = useProjectCopyShares(project.id)
+  const activeCopies = activeCopyShareCount(shares.data)
+  return <>
+    <h3 className="share-pane__label">Other ways to share</h3>
+    <div className="share-card">
+      <InviteLink project={project} collaboration={collaboration} />
+      <ShareWay id="share-way-copy" Icon={Files} title="Send a copy" copy="They get their own copy, not this project."
+        status={activeCopies > 0 && <span className="share-way__status"><i className="is-on" aria-hidden="true" />{activeCopies} copy link{activeCopies === 1 ? '' : 's'} active</span>}>
+        <ProjectCopyPanel project={project} />
+      </ShareWay>
+      <ShareWay id="share-way-github" Icon={GitFork} title="Work together with GitHub" copy="They fork it on GitHub and send changes for you to review.">
+        <ProjectGithubSharing project={project} onOpenGithub={onOpenVersionControl} />
+      </ShareWay>
+    </div>
+  </>
+}
+
+// The project's sharing, the People section of its settings: invite, everyone
+// with access, then sending a copy.
+export default function ProjectCollaborationPanel({ project, onOpenVersionControl = null }) {
+  const collaboration = useCollaboration(project.id)
+  return (
+    <div className="share-panel">
+      <PeopleSection key={project.id} project={project} collaboration={collaboration} />
+      <MoreWays key={`ways-${project.id}`} project={project} collaboration={collaboration} onOpenVersionControl={onOpenVersionControl} />
+    </div>
   )
 }

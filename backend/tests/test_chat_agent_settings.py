@@ -275,6 +275,27 @@ def test_patch_chat_writes_override(client, auth, chat):
   assert body["effective"]["model"] == "claude-opus-4-7"
 
 
+def test_owner_pick_keeps_the_chat_choice_when_defaults_file_is_unreadable(
+  client, auth, chat,
+):
+  """The best-effort defaults mirror leaves an unreadable file as it was."""
+  shared = Path(os.environ["DATA_DIR"]) / "shared"
+  shared.mkdir(parents=True, exist_ok=True)
+  path = shared / "agent-settings.json"
+  broken = '{"model": "x", "tool_output_retention_days": "forever",}'
+  path.write_text(broken)
+
+  r = client.patch(
+    f"/api/chats/{chat.id}",
+    headers=auth,
+    json={"agent_settings_json": {"model": "claude-opus-4-7"}},
+  )
+
+  assert r.status_code == 200, r.text
+  assert r.json()["agent_settings_json"] == {"model": "claude-opus-4-7"}
+  assert path.read_text() == broken
+
+
 def test_patch_chat_merges_partial_updates(client, auth, chat):
   """Sending only `effort` must NOT clear a previously-set `model`."""
   _write_global_settings({})

@@ -1,9 +1,10 @@
-/* A project's Chats list: every row opens its chat and offers the sidebar's
+/* A project's Chats list, drawn like the Möbius sidebar's Recents: the same
+   rows and status markers. Every row opens its chat and offers the sidebar's
    chat actions menu through the same right-click, hold, and keyboard gestures. */
 
 import { useEffect, useRef, useState } from 'react'
-import { Chat as MessageSquare } from '@openai/apps-sdk-ui/components/Icon'
 import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
+import DrawerStatusMarker from '../Drawer/DrawerStatusMarker.jsx'
 import InlineRenameInput from '../Drawer/InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from '../Drawer/useItemMenuGestures.js'
 import { drawerNameMaxLength } from '../Drawer/drawerRename.js'
@@ -11,37 +12,45 @@ import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectChatStatus } from '../../lib/projectChats.js'
 import { writeClipboardText } from '../../runtime/clipboard.js'
 
+const EMPTY_SET = new Set()
+
 function chatLabel(chat) {
   return chat?.title || 'New chat'
 }
 
-function ProjectChatRow({ chat, onOpen, onOpenMenu }) {
+function ProjectChatRow({ chat, active, ownerRequired, onOpen, onOpenMenu }) {
   const { triggerProps, consumeHeldClick } = useItemMenuGestures(
     (point, trigger, options) => onOpenMenu(chat, point, trigger, options),
   )
-  const status = projectChatStatus(chat)
+  // A running chat shows the sidebar's streaming dot; Archived, Empty and
+  // Shared stay a quiet word at the row's end.
+  const status = chat.running ? null : projectChatStatus(chat) || (chat.shared ? 'Shared' : null)
   return (
     <button
       type="button"
-      className="project-chats__row"
+      className={`drawer__item project-chat-row${active ? ' drawer__item--active' : ''}`}
+      aria-current={active ? 'page' : undefined}
       onClick={() => {
         if (consumeHeldClick()) return
         onOpen(chat)
       }}
       {...triggerProps}
     >
-      <MessageSquare width={16} height={16} aria-hidden="true" />
-      <span><strong>{chatLabel(chat)}</strong>{status && <small className={chat.running ? 'project-chats__status--working' : undefined}>{status}</small>}</span>
+      <span className="drawer__item-text">{chatLabel(chat)}</span>
+      {status && <small className="project-chat-row__status">{status}</small>}
+      {/* The Möbius sidebar's trailing status column. */}
+      <span className="drawer__status-slot">
+        <DrawerStatusMarker streaming={!!chat.running} ownerRequired={ownerRequired} />
+      </span>
     </button>
   )
 }
 
 function ProjectChatRename({ chat, onSubmit, onCancel }) {
   return (
-    <div className="project-chats__row project-chats__row--editing">
-      <MessageSquare width={16} height={16} aria-hidden="true" />
+    <div className="drawer__item drawer__item--editing">
       <InlineRenameInput
-        className="project-chats__rename"
+        className="drawer__rename-input"
         initialValue={chat.title || ''}
         maxLength={drawerNameMaxLength('chat')}
         ariaLabel="Rename chat"
@@ -56,7 +65,13 @@ export default function ProjectChatList({
   chats,
   pinnedChatIds,
   chatActions,
+  ownerInputChatIds = EMPTY_SET,
+  // The chat whose tab is in front, highlighted like the sidebar's current chat.
+  activeChatId = '',
   onOpenChat,
+  // (chat, shared) => shares the chat with the project's members, or stops:
+  // the menu offers it in Archive's place.
+  onShare,
   onError,
 }) {
   const [menu, setMenu] = useState(null)
@@ -104,6 +119,8 @@ export default function ProjectChatList({
           <ProjectChatRow
             key={chat.id}
             chat={chat}
+            active={String(chat.id) === activeChatId}
+            ownerRequired={(ownerInputChatIds || EMPTY_SET).has(String(chat.id))}
             onOpen={onOpenChat}
             onOpenMenu={openMenu}
           />
@@ -120,7 +137,11 @@ export default function ProjectChatList({
         restoreFocusRef={restoreFocusRef}
         onClose={closeMenu}
         onPin={() => void chatActions.onPin(menuChatId, !pinned)}
-        onArchive={() => void chatActions.onSetArchived(menuChatId, !archived)}
+        onArchive={onShare ? undefined : () => void chatActions.onSetArchived(menuChatId, !archived)}
+        shareAction={onShare && menuChat ? {
+          label: menuChat.shared ? 'Stop sharing' : 'Share with project',
+          onClick: () => void onShare(menuChat, !menuChat.shared),
+        } : undefined}
         onCopy={() => void writeClipboardText(label).then(copied => {
           if (!copied) onError?.("Couldn't copy the name.")
         })}

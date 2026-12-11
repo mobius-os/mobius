@@ -178,7 +178,7 @@ def test_caller_identity_is_honoured_only_inside_a_helper_host(monkeypatch, tmp_
   control = _control(monkeypatch, CHAT_ID="host-chat", AGENT_TOKEN="host-token")
   seen = []
   monkeypatch.setitem(control._TOOL_HANDLERS, control.LIST_AGENTS_TOOL,
-                      lambda args: seen.append(control.os.environ["CHAT_ID"]) or {})
+                      lambda args: seen.append(control._run_environ()["CHAT_ID"]) or {})
 
   control._call_tool({"name": control.LIST_AGENTS_TOOL,
                       "arguments": {control.CALLER_ENV_ARGUMENT: str(env_file)}})
@@ -187,7 +187,9 @@ def test_caller_identity_is_honoured_only_inside_a_helper_host(monkeypatch, tmp_
                       "arguments": {control.CALLER_ENV_ARGUMENT: str(env_file)}})
 
   assert seen == ["host-chat", "helper-chat"]
-  assert control.os.environ["CHAT_ID"] == "host-chat"  # restored after the call
+  # Bound to the one call, never written into the shared host's environment.
+  assert control._run_environ()["CHAT_ID"] == "host-chat"
+  assert control.os.environ["CHAT_ID"] == "host-chat"
 
 
 def test_codex_host_tool_server_adopts_its_turn_identity_file(monkeypatch, tmp_path):
@@ -247,8 +249,8 @@ def test_a_working_or_stopped_helper_cannot_be_messaged(client, owner_token, db)
   gone = client.post(f"/api/delegations/{stopped_id}/messages",
                      json={"message": "x"}, headers=headers)
   assert busy.status_code == 409 and "still working" in busy.text
-  assert "send_agent_message(recipients, body)" in busy.text
-  assert "list_agent_peers" in busy.text
+  # The refusal names the exact peer chat id that steers the busy helper.
+  assert "send_agent_message" in busy.text and "child-busy" in busy.json()["detail"]
   assert gone.status_code == 409 and "stopped" in gone.text
 
 
@@ -820,3 +822,35 @@ def test_helper_preview_distinguishes_ordinary_failure_from_completion(
   assert client.get(
     f"/api/chats/{child}/helpers/{delegation}", headers=headers,
   ).status_code == 404
+
+
+def test_spawn_and_list_receipts_name_the_helpers_peer_chat_id(monkeypatch):
+  # Steering a live helper takes its chat id, not helper_id; the receipts
+  # carry it so no list_agent_peers round trip is needed.
+  control = _control(monkeypatch, CHAT_ID="parent-1")
+  _fake_capabilities(control)
+  _capture_api(control, monkeypatch, {
+    "/api/delegations?parent_chat_id=parent-1": {"items": [
+      _row(id="del-1", task_key="review", child_chat_id="child-chat-1"),
+    ]},
+    "/api/delegations/del-1/result-read": _row(
+      id="del-1", child_chat_id="child-chat-1", result="Done.",
+    ),
+    "/api/delegations": _row(id="del-1", child_chat_id="child-chat-1"),
+  })
+
+  spawned = control._call_spawn_agent({"name": "review", "task": "t", "provider": "claude"})
+  assert (spawned["helper_id"], spawned["peer_chat_id"]) == ("del-1", "child-chat-1")
+  listed = control._call_list_agents({})["helpers"][0]
+  assert (listed["helper_id"], listed["peer_chat_id"]) == ("del-1", "child-chat-1")
+  assert control._call_list_agents({"helper": "review"})["peer_chat_id"] == "child-chat-1"
+
+
+def test_helper_and_peer_tool_descriptions_name_peer_chat_id(monkeypatch):
+  control = _control(monkeypatch, CHAT_ID="parent-1")
+  descriptions = {
+    name: json.dumps(definition)
+    for name, definition in control._TOOL_DEFINITIONS.items()
+  }
+  for name in ("spawn_agent", "list_agents", "message_agent", "send_agent_message"):
+    assert "peer_chat_id" in descriptions[name], name

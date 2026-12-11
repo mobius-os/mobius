@@ -15,8 +15,14 @@ import {
   isArtifactBuildEvent,
   isBuilding,
   normalizeArtifacts,
-  queueArtifactBuildsAfterSourceChange,
 } from '../projectArtifacts.js'
+import {
+  dropBuildLogsOfBuilding,
+  hostRebuildsResults,
+  pinnedPreviewRevision,
+  queueArtifactBuildsAfterSourceChange,
+  settleBuildLog,
+} from '../projectArtifactViews.js'
 
 test('normalizeArtifacts reads a bare array or an envelope, and drops malformed rows', () => {
   assert.deepEqual(normalizeArtifacts([{ id: 'a' }, { id: 'b' }]).map(r => r.id), ['a', 'b'])
@@ -40,24 +46,6 @@ test('build uses the registered result ID rather than the colliding filename hin
   const id = await buildProjectFileArtifact(client, response => response, 'project', 'Q1-summary.jsx', 'app')
   assert.equal(id, 'q1-summary-2')
   assert.deepEqual(built, [['project', 'q1-summary-2']])
-})
-
-test('a source change queues one idle envelope artifact and preserves build filters', async () => {
-  const queued = []
-  const outcomes = await queueArtifactBuildsAfterSourceChange({
-    artifacts: [
-      { id: 'site', status: 'idle' },
-      { id: 'busy', status: 'building' },
-      { id: 'missing', status: 'idle', source_missing: true },
-      { id: '' },
-    ],
-  }, async artifactId => {
-    queued.push(artifactId)
-  })
-
-  assert.deepEqual(queued, ['site'])
-  assert.equal(outcomes.length, 1)
-  assert.equal(outcomes[0].status, 'fulfilled')
 })
 
 test('artifactStatus and pill map the four states, unknown reads as idle', () => {
@@ -207,4 +195,58 @@ test('a collaborator source change refreshes a mounted, settled result to out of
     unsubscribe()
     client.clear()
   }
+})
+
+test('a preview keeps the last successful output while a rebuild runs or after it fails', () => {
+  const built = { status: 'ok', has_output: true, updated_at: '2026-01-01T00:00:00Z' }
+  let shown = pinnedPreviewRevision('', built)
+  assert.equal(shown, '2026-01-01T00:00:00Z')
+  shown = pinnedPreviewRevision(shown, { ...built, status: 'building' })
+  assert.equal(shown, '2026-01-01T00:00:00Z')
+  shown = pinnedPreviewRevision(shown, { ...built, status: 'error' })
+  assert.equal(shown, '2026-01-01T00:00:00Z')
+  assert.equal(pinnedPreviewRevision(shown, { ...built, updated_at: '2026-01-02T00:00:00Z' }), '2026-01-02T00:00:00Z')
+  assert.equal(pinnedPreviewRevision('', { status: 'building', has_output: true }), '')
+})
+
+test('an open build log is dropped when its result builds again, so a rebuild never shows the old failure', () => {
+  const logs = { paper: { text: 'first failure' }, site: { text: 'site log' } }
+  assert.deepEqual(dropBuildLogsOfBuilding(logs, new Set(['paper'])), { site: { text: 'site log' } })
+  assert.equal(dropBuildLogsOfBuilding(logs, new Set(['other'])), logs)
+})
+
+test('a build log read does not reopen a panel closed or dropped while it loaded', () => {
+  const entry = { text: 'log', truncated: false }
+  assert.deepEqual(settleBuildLog({ paper: { loading: true } }, 'paper', entry), { paper: entry })
+  const closed = {}
+  assert.equal(settleBuildLog(closed, 'paper', entry), closed)
+  const reopenedWithText = { paper: { text: 'newer' } }
+  assert.equal(settleBuildLog(reopenedWithText, 'paper', entry), reopenedWithText)
+})
+
+test('a save asks for builds only on a host that does not rebuild results by itself', () => {
+  // The owner's own Möbius rebuilds after any save.
+  assert.equal(hostRebuildsResults({ id: 'p' }), true)
+  // A member reaching a current host: it says so.
+  assert.equal(hostRebuildsResults({ id: 'remote-1', autobuild: true }, { member: true }), true)
+  // A member reaching an older host, which never says so: the save asks.
+  assert.equal(hostRebuildsResults({ id: 'remote-1' }, { member: true }), false)
+})
+
+test('a save on an older host queues every idle result and preserves build filters', async () => {
+  const queued = []
+  const outcomes = await queueArtifactBuildsAfterSourceChange({
+    artifacts: [
+      { id: 'site', status: 'idle' },
+      { id: 'busy', status: 'building' },
+      { id: 'missing', status: 'idle', source_missing: true },
+      { id: '' },
+    ],
+  }, async artifactId => {
+    queued.push(artifactId)
+  })
+
+  assert.deepEqual(queued, ['site'])
+  assert.equal(outcomes.length, 1)
+  assert.equal(outcomes[0].status, 'fulfilled')
 })

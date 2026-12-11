@@ -1,6 +1,7 @@
 """Project Git projections stay confined, bounded, and useful for diffs."""
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -25,6 +26,19 @@ def _git(cwd: Path, *args: str) -> str:
     },
   )
   return result.stdout.strip()
+
+
+@pytest.fixture
+def shared_data_root():
+  """The test data dir, which a test may turn into the shared /data repo.
+
+  The data dir lives for the whole worker session, so a repository left at
+  its root would sit above every later test's files: another route's "no
+  repository here" answer would find it instead. Remove it afterwards."""
+  data_root = Path(os.environ["DATA_DIR"])
+  yield data_root
+  shutil.rmtree(data_root / ".git", ignore_errors=True)
+  (data_root / "outside.txt").unlink(missing_ok=True)
 
 
 def _project_root(db, project: dict) -> Path:
@@ -65,14 +79,14 @@ def test_project_without_git_reports_ordinary_unavailability(client, auth):
 
 
 def test_shared_repository_is_scoped_to_project_and_exposes_changed_lines(
-  client, auth, db,
+  client, auth, db, shared_data_root,
 ):
   project = client.post(
     "/api/projects", headers=auth,
     json={"name": "Git project", "template_id": "blank"},
   ).json()
   root = _project_root(db, project)
-  data_root = Path(os.environ["DATA_DIR"])
+  data_root = shared_data_root
   main_revision = _write_file(
     client, auth, project["id"], "main.py", "one\ntwo\nthree\n",
   )
@@ -211,13 +225,15 @@ def test_cancelled_init_holds_the_source_lock_until_git_finishes(
   assert (root / ".git").is_dir()
 
 
-def test_commit_route_refuses_to_stage_the_shared_data_repository(client, auth, db):
+def test_commit_route_refuses_to_stage_the_shared_data_repository(
+  client, auth, db, shared_data_root,
+):
   project = client.post(
     "/api/projects", headers=auth,
     json={"name": "Nested project", "template_id": "blank"},
   ).json()
   root = _project_root(db, project)
-  data_root = Path(os.environ["DATA_DIR"])
+  data_root = shared_data_root
   main_revision = _write_file(
     client, auth, project["id"], "main.py", "first\n",
   )
@@ -617,3 +633,192 @@ def test_project_file_diff_is_independent_of_the_status_summary_limit(tmp_path, 
   assert diff["changed_lines"] == [1]
   assert "+new selected" in diff["patch"]
   assert "new earlier" not in diff["patch"]
+
+
+def _change_rows(db, project_id: str, path: str) -> list[models.ProjectChange]:
+  db.expire_all()
+  return db.query(models.ProjectChange).filter_by(
+    project_id=project_id, path=path,
+  ).order_by(models.ProjectChange.id).all()
+
+
+def _committed_project(client, auth, db, files: dict[str, str]) -> tuple[dict, Path]:
+  project = client.post(
+    "/api/projects", headers=auth,
+    json={"name": "Discard", "template_id": "blank"},
+  ).json()
+  for path, content in files.items():
+    _write_file(client, auth, project["id"], path, content)
+  initialized = client.post(f"/api/projects/{project['id']}/git/init", headers=auth)
+  assert initialized.status_code == 200, initialized.text
+  return project, _project_root(db, project)
+
+
+def test_discard_takes_one_file_back_and_keeps_what_it_held(client, auth, db):
+  from app import project_versions
+
+  project, root = _committed_project(client, auth, db, {"a.txt": "a\n", "b.txt": "b\n"})
+  _write_file(client, auth, project["id"], "a.txt", "a changed\n", project_versions.revision_of(b"a\n"))
+  _write_file(client, auth, project["id"], "b.txt", "b changed\n", project_versions.revision_of(b"b\n"))
+
+  response = client.post(
+    f"/api/projects/{project['id']}/git/discard", headers=auth,
+    json={"paths": ["a.txt", "not-changed.txt"]},
+  )
+
+  assert response.status_code == 200, response.text
+  body = response.json()
+  assert body["changed"] == 1
+  assert [row["path"] for row in body["changes"]] == ["b.txt"]
+  assert (root / "a.txt").read_text() == "a\n"
+  assert (root / "b.txt").read_text() == "b changed\n"
+  # Through the project's write path: recorded as the owner's change, and
+  # what the file held is kept in its versions.
+  row = _change_rows(db, project["id"], "a.txt")[-1]
+  assert (row.kind, row.actor_key) == ("file_saved", "owner")
+  assert row.revision == project_versions.revision_of(b"a\n")
+  assert project_versions.read(project["id"], row.base_revision) == b"a changed\n"
+  assert _git(root, "rev-list", "--count", "HEAD") == "1"
+
+
+def test_discard_all_takes_every_kind_of_change_back_and_leaves_the_rest(client, auth, db):
+  from app import project_versions
+
+  project, root = _committed_project(client, auth, db, {
+    "keep.txt": "keep\n", "edit.txt": "edit\n", "gone.txt": "gone\n", "run.sh": "echo hi\n",
+  })
+  (root / "run.sh").chmod(0o755)
+  _git(root, "add", "run.sh")
+  _git(root, "commit", "-m", "Executable")
+  (root / "run.sh").chmod(0o644)
+  keep_stat = (root / "keep.txt").stat()
+  (root / "edit.txt").write_text("edited\n")
+  (root / "gone.txt").unlink()
+  (root / "new.txt").write_text("brand new\n")
+  (root / "staged.txt").write_text("staged\n")
+  _git(root, "add", "staged.txt", "edit.txt")
+  listed = [row["path"] for row in client.get(
+    f"/api/projects/{project['id']}/git/status", headers=auth,
+  ).json()["changes"]]
+  # Created after the owner's list was read: Discard all never touches it.
+  (root / "unseen.txt").write_text("an agent's work\n")
+
+  response = client.post(
+    f"/api/projects/{project['id']}/git/discard", headers=auth, json={"paths": listed},
+  )
+
+  assert response.status_code == 200, response.text
+  body = response.json()
+  assert body["changed"] == 5
+  assert body["staging_error"] is None
+  assert [row["path"] for row in body["changes"]] == ["unseen.txt"]
+  assert (root / "unseen.txt").read_text() == "an agent's work\n"
+  assert _git(root, "status", "--porcelain") == "?? unseen.txt"
+  assert (root / "edit.txt").read_text() == "edit\n"
+  assert (root / "gone.txt").read_text() == "gone\n"
+  assert (root / "run.sh").stat().st_mode & 0o111
+  assert not (root / "new.txt").exists()
+  assert not (root / "staged.txt").exists()
+  assert (root / "keep.txt").stat().st_mtime_ns == keep_stat.st_mtime_ns
+  assert _change_rows(db, project["id"], "keep.txt")[-1].kind == "file_saved"  # only its first save
+  removed = _change_rows(db, project["id"], "new.txt")[-1]
+  assert removed.kind == "path_deleted"
+  assert project_versions.read(project["id"], removed.base_revision) == b"brand new\n"
+  restored = _change_rows(db, project["id"], "gone.txt")[-1]
+  assert restored.kind == "file_saved" and restored.base_revision is None
+  assert len({row.txn_id for row in (
+    _change_rows(db, project["id"], "edit.txt")[-1], removed, restored,
+  )}) == 1
+
+
+def test_discard_needs_the_listed_paths(client, auth, db):
+  project, root = _committed_project(client, auth, db, {"a.txt": "a\n"})
+  (root / "a.txt").write_text("changed\n")
+  discard = f"/api/projects/{project['id']}/git/discard"
+  for body in ({}, {"paths": None}, {"paths": []}):
+    assert client.post(discard, headers=auth, json=body).status_code == 422
+  assert (root / "a.txt").read_text() == "changed\n"
+
+
+def test_a_landed_discard_is_published_and_reported_when_git_keeps_it_staged(
+  client, auth, db, monkeypatch,
+):
+  from app.routes import projects as project_routes
+
+  project, root = _committed_project(client, auth, db, {"a.txt": "a\n"})
+  (root / "a.txt").write_text("staged edit\n")
+  _git(root, "add", "a.txt")
+  published = []
+  monkeypatch.setattr(project_routes, "_publish_project_change", lambda _id, row: published.append(row.path))
+  # Another Git process (an agent's add or commit) holding the index.
+  (root / ".git" / "index.lock").write_text("")
+  try:
+    response = client.post(
+      f"/api/projects/{project['id']}/git/discard", headers=auth, json={"paths": ["a.txt"]},
+    )
+  finally:
+    (root / ".git" / "index.lock").unlink()
+
+  assert response.status_code == 200, response.text
+  body = response.json()
+  assert body["changed"] == 1
+  assert body["staging_error"].startswith("Changes discarded, but Git's staging area could not be updated")
+  assert (root / "a.txt").read_text() == "a\n"
+  assert published == ["a.txt"]
+  assert _git(root, "status", "--porcelain") == "MM a.txt"  # the edit stays staged
+
+  # Discarding again, with the index free, only unstages it.
+  again = client.post(
+    f"/api/projects/{project['id']}/git/discard", headers=auth, json={"paths": ["a.txt"]},
+  )
+  assert again.status_code == 200, again.text
+  assert again.json()["staging_error"] is None
+  assert _git(root, "status", "--porcelain") == ""
+  assert (root / "a.txt").read_text() == "a\n"
+
+
+def test_discard_refuses_without_a_commit_a_conflict_or_the_owner(client, auth, db):
+  from urllib.parse import urlsplit
+
+  project = client.post(
+    "/api/projects", headers=auth,
+    json={"name": "Not yet", "template_id": "blank"},
+  ).json()
+  root = _project_root(db, project)
+  discard = f"/api/projects/{project['id']}/git/discard"
+  _write_file(client, auth, project["id"], "a.txt", "a\n")
+  _git(root, "init", "-b", "main")
+  no_commit = client.post(discard, headers=auth, json={"paths": ["a.txt"]})
+  assert no_commit.status_code == 409
+  assert "Commit something first" in no_commit.json()["detail"]
+  assert (root / "a.txt").read_text() == "a\n"
+
+  _git(root, "add", "a.txt")
+  _git(root, "commit", "-m", "Base")
+  _git(root, "checkout", "-q", "-b", "other")
+  (root / "a.txt").write_text("other\n")
+  _git(root, "commit", "-qam", "Other")
+  _git(root, "checkout", "-q", "main")
+  (root / "a.txt").write_text("main\n")
+  _git(root, "commit", "-qam", "Main")
+  with pytest.raises(subprocess.CalledProcessError):
+    _git(root, "merge", "-q", "other")
+  assert _git(root, "status", "--porcelain") == "UU a.txt"
+  conflict = client.post(discard, headers=auth, json={"paths": ["a.txt"]})
+  assert conflict.status_code == 409
+  assert "Finish the merge of a.txt" in conflict.json()["detail"]
+  _git(root, "merge", "--abort")
+
+  (root / "a.txt").write_text("changed\n")
+  invite = client.post(
+    f"/api/projects/{project['id']}/invites", headers=auth,
+    json={"invitee_name": "Mo"},
+  )
+  assert invite.status_code == 200, invite.text
+  redeemed = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite.json()["join_url"]).fragment, "display_name": "Mo",
+  })
+  member = {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
+  refused = client.post(discard, headers=member, json={"paths": ["a.txt"]})
+  assert refused.status_code in (401, 403)
+  assert (root / "a.txt").read_text() == "changed\n"

@@ -2,18 +2,28 @@
    their local interaction never asks the workspace shell to render again. */
 import {
   forwardRef,
+  lazy,
   useCallback,
   useEffect,
   useImperativeHandle,
   useRef,
   useState,
 } from 'react'
+import { createPortal } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
-import GlobalSearch, { GlobalSearchButton } from '../GlobalSearch/GlobalSearch.jsx'
+import LazySurface from '../ErrorBoundary/LazySurface.jsx'
+import GlobalSearchButton from '../GlobalSearch/GlobalSearchButton.jsx'
 import KeyboardShortcutsDialog from '../KeyboardShortcuts/KeyboardShortcutsDialog.jsx'
 import NotificationsView from '../NotificationsView/NotificationsView.jsx'
 import NotificationBell from './NotificationBell.jsx'
 import useNotificationCenter from './useNotificationCenter.js'
+import { keepTypingFocus } from '../../lib/softKeyboard.js'
+
+// The search dialog is not needed to paint the shell, so it loads on first
+// open. Its LazySurface renders in the body, as the dialog does, so the
+// loading line and a failed-download notice sit at the top of the view rather
+// than inside this small header box.
+const GlobalSearch = lazy(() => import('../GlobalSearch/GlobalSearch.jsx'))
 
 const NotificationCenter = forwardRef(function NotificationCenter(
   {
@@ -96,14 +106,32 @@ const NotificationCenter = forwardRef(function NotificationCenter(
     onUpdateNow?.()
   }, [close, onUpdateNow])
 
-  const deferUpdate = useCallback(() => {
+  const deferUpdate = useCallback((event) => {
     setUpdateNoticeSeen(true)
     close()
-    bellRef.current?.focus()
-  }, [bellRef, close])
+    // A keyboard-activated tray action needs a focus return. A touch action
+    // may have left focus in the chat's draft on purpose.
+    if (event?.detail === 0 || rootRef.current?.contains(document.activeElement)) {
+      bellRef.current?.focus()
+    }
+  }, [bellRef, close, rootRef])
 
   return (
-    <div ref={rootRef} className="notification-center">
+    <div
+      ref={rootRef}
+      className="notification-center"
+      onPointerDownCapture={(event) => {
+        // Bell and tray actions must not steal an already-open phone keyboard
+        // from the chat draft. Leave scrolling, selection, and keyboard
+        // activation native; only a touch press on a control needs this.
+        const control = event.target.closest?.('button, [role="button"]')
+        if (
+          control
+          && (control === bellRef.current || control.closest('#notification-preview'))
+          && document.activeElement?.closest('.chat__input')
+        ) keepTypingFocus(event)
+      }}
+    >
       <span className="notification-center__announcement" role="status" aria-live="polite" aria-atomic="true">
         {announcement && <span key={announcement.id}>{announcement.title}</span>}
       </span>
@@ -136,10 +164,15 @@ const NotificationCenter = forwardRef(function NotificationCenter(
         />
       )}
       {searchOpen && (
-        <GlobalSearch
-          onClose={() => setSearchOpen(false)}
-          onOpenTarget={openTarget}
-        />
+        createPortal(
+          <LazySurface label="global-search" onDismiss={() => setSearchOpen(false)}>
+            <GlobalSearch
+              onClose={() => setSearchOpen(false)}
+              onOpenTarget={openTarget}
+            />
+          </LazySurface>,
+          document.body,
+        )
       )}
       {shortcutsOpen && (
         <KeyboardShortcutsDialog

@@ -50,14 +50,12 @@
    focus throughout. Hover shares the same treatment so pointer and keyboard
    never disagree about which row is "the one".
 
-   --surface-2 rather than --accent-dim: the accent tint is 8% alpha, which is
-   legible as a wash behind large elements but nearly invisible on a single
-   row against --surface. The inset bar carries the accent instead, where a
-   solid 2px of it actually reads. */
+   The neutral selected fill plus a solid 2px ink bar, so the row reads
+   without colour. */
 .slash-menu__item--active,
 .slash-menu__item:hover {
-  background: var(--surface-2);
-  box-shadow: inset 2px 0 0 var(--accent);
+  background: var(--sel-fill, var(--surface-2));
+  box-shadow: inset 2px 0 0 var(--text);
 }
 
 .slash-menu__item--unavailable {
@@ -80,7 +78,7 @@
   font-family: var(--mono);
   font-size: 0.9rem;
   font-weight: 600;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
 }
 
 /* The other name a command answers to. Quiet, and kept whole: it is what

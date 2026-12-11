@@ -18,14 +18,16 @@
   text-decoration: none;
   white-space: nowrap;
 }
-.mobius-account a.settings__btn:not(.settings__btn--outline):not(.settings__btn--danger) { color: var(--accent-fg); }
+.mobius-account a.settings__btn:not(.settings__btn--outline):not(.settings__btn--danger) { color: var(--text); }
 .mobius-account__btn svg { flex: none; }
 
 .mobius-account__text-btn {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
   font: inherit;
   cursor: pointer;
 }
@@ -84,7 +86,7 @@
   color: var(--muted);
   font-size: 14px;
 }
-.mobius-account__field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.mobius-account__field:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .mobius-account__field.is-invalid { border-color: color-mix(in srgb, var(--danger) 60%, var(--border)); }
 .mobius-account__field input,
 .mobius-account__input {
@@ -107,7 +109,7 @@
   background: var(--bg, var(--surface));
   font-size: 14px;
 }
-.mobius-account__input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.mobius-account__input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 
 .mobius-account__hint {
   margin: 6px 0 0;
@@ -177,7 +179,7 @@
 /* ── Deployments ─────────────────────────────────────────────────────── */
 .mobius-account__deploy-mark { background: var(--surface-2); padding: 6px; }
 .mobius-account__deploy-mark img { object-fit: contain; }
-.mobius-account__here { color: var(--accent-text, var(--accent)); font-weight: 500; }
+.mobius-account__here { color: var(--text); font-weight: 500; }
 .mobius-account__live { display: inline-flex; align-items: center; gap: 6px; }
 .mobius-account__deploy-panel { display: grid; gap: 14px; padding-left: 62px; }
 .mobius-account__deploy-panel > .settings-item-panel__text { margin: 0; }

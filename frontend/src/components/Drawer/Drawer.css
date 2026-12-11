@@ -79,7 +79,19 @@
 
 /* ── Panel ─────────────────────────────────────────── */
 
+/* Three text levels: primary actions and the current destination at full
+   contrast, list titles one step quieter, section headings quieter still.
+   Selection and unread state change this ink, never the weight. The project
+   sidebar reuses the drawer's rows and labels, so it carries the same levels. */
+.drawer,
+.project-nav {
+  --drawer-heading: color-mix(in srgb, var(--text) 74%, var(--bg));
+  --drawer-row: var(--shell-secondary-ink);
+}
+
 .drawer {
+  /* A selected row is painted with the composer's frosted pigment. */
+  --drawer-selected: var(--composer-fill);
   z-index: 95;
   background: var(--bg);
   border-right: 1px solid var(--border-light);
@@ -208,18 +220,15 @@
 
 /* ── New chat ──────────────────────────────────────── */
 
-/* Placement and weight distinguish the fixed primary action; keeping the base
-   row treatment makes New chat feel like part of the navigation rather than a
-   separate card. */
+/* Placement and the primary ink and weight (below) distinguish the fixed
+   action; keeping the base row treatment makes New chat feel like part of the
+   navigation rather than a separate card. */
 .drawer__item--new {
-  color: var(--text);
-  font-weight: 500;
   margin: 0;
 }
 
 .drawer__item--new:hover {
-  color: var(--text);
-  background: var(--surface);
+  background-color: var(--surface);
 }
 
 /* ── Navigation sections ──────────────────────────── */
@@ -238,35 +247,22 @@
 }
 
 
-/* Pinned and Recents use the same type scale as every navigation row, but
-   whitespace and weight make them clear section boundaries. */
+/* Section headings (Pinned, Recents / Archived) share one level: a step
+   smaller than the rows and in the quietest ink, so they label the lists
+   without competing with them. */
 .drawer__label {
   display: flex;
   align-items: center;
-  font-size: 14px;
+  font-size: 13px;
   line-height: 20px;
   font-weight: 600;
   letter-spacing: 0;
   text-transform: none;
-  color: var(--text);
+  color: var(--drawer-heading);
   padding: 6px 12px;
   margin: 12px 0 4px;
 }
 .drawer__label span { line-height: inherit; }
-/* A section title (Pinned) sits one step below the rows and in the muted
-   colour, so it labels the list without competing with it. The doubled class
-   also outranks the phone-size .drawer__label rule below. */
-.drawer__label.drawer__label--section {
-  font-size: 13px;
-  color: var(--muted);
-}
-
-.drawer__label .drawer__label-count {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
 
 /* One scroll owner keeps long histories continuous and avoids nested-scroll
    gesture arbitration on phones. */
@@ -297,7 +293,6 @@
 
 .drawer__item--projects {
   min-width: 0;
-  font-weight: 500;
 }
 
 .drawer__now-playing {
@@ -438,11 +433,18 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
+  /* 4px padding inside the 2px edges below keeps a 6px inset, so a row with
+     a 28px app icon still fits its 40px slot. */
+  padding: 4px 12px;
   background: none;
-  border: none;
+  /* A transparent top and bottom edge insets the fill, so two highlighted
+     rows (selected and hovered) keep a gap between them while the whole
+     40px row stays the tap target. */
+  border: 0 solid transparent;
+  border-block-width: 2px;
+  background-clip: padding-box;
   border-radius: 10px;
-  color: var(--text);
+  color: var(--drawer-row);
   font-size: 15px;
   font-family: var(--font);
   font-weight: 400;
@@ -465,26 +467,52 @@
    navigated AWAY from. Matches the @openai/apps-sdk-ui convention
    used across their components. */
 @media (hover: hover) and (pointer: fine) {
+  /* background-color, not the shorthand: the shorthand would reset
+     background-clip and paint the fill over the row gutters. */
   .drawer__item:hover {
     color: var(--text);
-    background: var(--surface);
+    background-color: var(--surface);
   }
 }
 
-/* The selected row is the open chat's bold title on the same --surface-2 fill
-   as a selected tab: no accent wash or accent text, but visible at a glance.
-   It stays the same under the pointer, so hover (the lighter --surface) never
-   competes with it. */
+/* The selected row is the open chat's title on the composer's frosted
+   pigment with a one-pixel raised rim: no accent wash or accent text, but
+   visible at a glance. It stays the same under the pointer, so the --surface
+   hover never competes with it. A project-owned chat paints the same surface
+   around both its controls. The fill is the row's own background, clipped to
+   the padding box so the transparent row gutters stay clear. The fallback
+   restates the composer's recipe from index.css so the theme contrast audit,
+   which knows only the palette, measures the title on the real pigment. */
 .drawer__item.drawer__item--active {
   color: var(--text);
-  font-weight: 600;
-  background: var(--surface-2);
+  background: var(--drawer-selected, color-mix(in srgb, var(--surface-2) 60%, transparent));
+  background-clip: padding-box;
+}
+.drawer__item.drawer__item--active,
+.drawer__row--project-owned.drawer__row--active {
+  position: relative;
+  isolation: isolate;
+}
+
+/* The one-pixel rim traces the fill's padding-box edge: the 10px corner
+   less the 2px top and bottom gutters is 10px across and 8px down, so the
+   rim and the pigment are one rounded shape without a second contour. */
+.drawer__item.drawer__item--active:not(.drawer__row--project-owned > .drawer__item)::before,
+.drawer__row--project-owned.drawer__row--active::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: 10px / 8px;
+  border: 1px solid var(--surface-rim);
+  border-top-color: var(--surface-rim-light);
 }
 
 /* Press feedback stays on the row surface rather than scaling the button.
    Scaling a drawer row rasterizes its text at a transient smaller size, which
    makes chat names visibly shrink and grow during otherwise unrelated chat
-   handoffs. The selected row keeps its own steady fill. */
+   handoffs. The selected row keeps its own steady pigment. */
 .drawer__item:not(.drawer__item--active):active {
   background-color: var(--surface);
 }
@@ -494,6 +522,8 @@
    The vertical follow/settle transform lives on the parent .drawer__row. */
 .drawer__item[data-reordering="true"] {
   background: var(--surface);
+  /* Fill the transparent row gutters so the fill meets the drag shadow. */
+  background-clip: border-box;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.30);
   cursor: grabbing;
 }
@@ -501,7 +531,7 @@
 /* Keyboard focus ring — applies to all interactive drawer rows.
    Without this, tab navigation lands on rows with no visual cue
    for screen-reader / keyboard users. The accent ring matches
-   the composer pill's focus halo so the platform reads as a
+   the Brain button's keyboard ring so the platform reads as a
    single design system. */
 .drawer__item:focus-visible,
 .drawer__rename-input:focus-visible {
@@ -541,8 +571,9 @@
 }
 .drawer__status-slot:empty { display: none; }
 
+/* An app with unread items brightens its title beside the count badge. */
 .drawer__item-text--unread {
-  font-weight: 600;
+  color: var(--text);
 }
 
 /* An app's own unread count, e.g. Social's unread messages. Matches the
@@ -568,14 +599,6 @@
   font-size: 9px;
 }
 
-.drawer__pin-chat-icon {
-  display: grid;
-  place-items: center;
-  flex: 0 0 28px;
-  height: 28px;
-  font-size: 18px;
-}
-
 /* ── Context-menu row ──────────────────────────────── */
 
 .drawer__row {
@@ -596,32 +619,40 @@
    both controls sit above it and therefore read as one full-width selection. */
 .drawer__row--project-owned {
   width: 100%;
+  border: 0 solid transparent;
+  border-block-width: 2px;
+  background-clip: padding-box;
   border-radius: 10px;
 }
 
 .drawer__row--project-owned.drawer__row--active {
   color: var(--text);
-  background: var(--surface-2);
+  background: var(--drawer-selected);
+  background-clip: padding-box;
 }
 
 .drawer__row--project-owned.drawer__row--active .drawer__item {
   color: inherit;
   background: transparent;
-  font-weight: 600;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .drawer__row--project-owned:hover {
-    background: var(--surface);
+  .drawer__row--project-owned:not(.drawer__row--active):hover {
+    background-color: var(--surface);
   }
 
   .drawer__row--project-owned:hover .drawer__item {
+    color: var(--text);
     background: transparent;
   }
+}
 
-  .drawer__row--project-owned.drawer__row--active:hover {
-    background: var(--surface-2);
-  }
+/* Forced colours paint even transparent borders, so hide the row gutters on
+   the canvas. The selected row's ::before rim stays forced visible and marks
+   the selection on its own. */
+@media (forced-colors: active) {
+  .drawer__item,
+  .drawer__row--project-owned { border-block-color: Canvas; }
 }
 
 /* Quiet project context: artwork carries identity while the name stays
@@ -832,7 +863,7 @@
   width: 100%;
   padding: 5px 8px;
   background: var(--surface);
-  border: 1px solid var(--accent);
+  border: 1px solid var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
   border-radius: 6px;
   color: var(--text);
   font-size: 13px;
@@ -892,13 +923,26 @@
   border-top: 1px solid var(--border-light);
 }
 
+/* The fixed primary actions keep full-contrast ink and one weight whether or
+   not they are the current destination. */
+.drawer__item--new,
+.drawer__item--projects,
+.drawer__item--settings {
+  color: var(--text);
+  font-weight: 600;
+}
+
 /* Desktop's collapsed rail and expanded drawer are two presentations of the
    same three actions. Match their 20px glyphs and exact centers. Row labels use
    the same readable 15px scale at every width; section labels retain their own
    desktop treatment below. */
 @media (min-width: 1024px) {
+  .drawer__item--new,
+  .drawer__item--projects,
+  .drawer__item--settings {
+    font-weight: 500;
+  }
   /* Selection gains ink without changing glyph advances or row geometry. */
-  .drawer__item.drawer__item--active { font-weight: 400; }
   .drawer__item--active .drawer__item-text,
   .drawer__row--active .drawer__item-text {
     -webkit-text-stroke: 0.38px currentColor;
@@ -1084,7 +1128,7 @@
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--muted);
+  color: var(--drawer-heading);
   font: inherit;
   cursor: pointer;
 }
@@ -1183,24 +1227,27 @@
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-.drawer__apps-card-open--active { color: var(--accent-text, var(--accent)); }
+/* The open Apps screen is marked by weight, not colour. */
+.drawer__apps-card-open--active { color: var(--text); font-weight: 700; }
 @media (hover: hover) and (pointer: fine) {
   .drawer__apps-card-open:hover { text-decoration: underline; text-underline-offset: 3px; }
 }
 
-/* Section counts (Pinned) match the Apps heading's count. */
+/* Section counts (Pinned) match the Apps heading's count in size and weight,
+   in the ink of their own heading. */
 .drawer__section-count {
   margin-left: 6px;
   font-weight: 500;
-  color: var(--muted);
+  color: var(--drawer-heading);
   font-size: 13px;
 }
 
-/* Small leading icon on each sidebar section heading (Pinned, Apps, Recents, Archived). */
+/* Small leading icon on each sidebar section heading (Pinned, Recents,
+   Archived), in the ink of its label. */
 .drawer__section-icon {
   flex: none;
   align-self: center;
   margin-right: 6px;
-  color: var(--muted);
+  color: currentColor;
 }
 .drawer__tab .drawer__section-icon { margin-right: 0; }

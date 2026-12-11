@@ -18,7 +18,11 @@ def _noop_runner(monkeypatch):
 
 
 def _listed(client, auth, chat_id):
-  rows = client.get("/api/chats", headers=auth).json()
+  """The chat's drawer row from Recents or the separately paged Archived list."""
+  rows = [
+    *client.get("/api/chats", headers=auth).json(),
+    *client.get("/api/chats?archived=true", headers=auth).json(),
+  ]
   return next((row for row in rows if row["id"] == chat_id), None)
 
 
@@ -715,7 +719,7 @@ def test_project_collaborators_cannot_see_or_archive_project_chats(
 ):
   """Project chats, and so their archive state, belong to the owner alone.
 
-  An invited editor shares the project's files and previews but receives no
+  An invited member shares the project's files and previews but receives no
   chat list, cannot open, message, search, or archive a project chat, and the
   owner archiving one changes nothing in the collaborator's project view.
   """
@@ -730,7 +734,7 @@ def test_project_collaborators_cannot_see_or_archive_project_chats(
   transcript_rows.replace_all(object_session(row), row, [{"role": "user", "content": "owner-only notes", "ts": 1}])
   row.has_messages = True
   db.commit()
-  _invite_payload, secret = _invite(client, auth, project["id"], role="editor")
+  _invite_payload, secret = _invite(client, auth, project["id"])
   _joined, sam = _redeem(client, secret)
 
   before = client.get(f"/api/projects/{project['id']}", headers=sam)

@@ -315,10 +315,13 @@ function AppFileExportDialog({ appName, themeColor, request, onCancel, onConfirm
 // make them, never a hidden passive or buffered frame):
 //   - {type: 'moebius:new-chat', draft?}                     frame → host
 //     (always an editable draft; see appHostRequest)
-//   - {type: 'moebius:open-chat', chatId, draft?}            frame → host
-//   - {type: 'moebius:open-existing-chat', requestId, chatId, draft?}
+//   - {type: 'moebius:open-chat', chatId, draft?, preview?}  frame → host
+//     (`preview: true`: a read-only preview in the app's own pane where the
+//     host supports it; otherwise the full chat opens)
+//   - {type: 'moebius:open-existing-chat', requestId, chatId, draft?, preview?}
 //     → {type: 'moebius:open-chat-result', requestId, ok, result: {outcome}}
-//     (that exact chat or an outcome, never a new-chat fallback)
+//     (that exact chat or an outcome, never a new-chat fallback; a preview
+//     for an app that left the screen meanwhile is `unavailable`)
 //   - {type: 'moebius:open-app', appId, intent?}             frame → host
 //   - {type: 'moebius:open-settings', section?}              frame → host
 // App crashes are separately attributed here and sent to `onAppError`.

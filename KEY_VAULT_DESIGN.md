@@ -73,7 +73,11 @@ Status: draft for review.
    switched off on that key) `paused`; asking again is how the app
    checks. No request notifies the owner: a new one only nudges an open
    shell (a content-free `key_requests_changed` system event) to re-read
-   the requests, and the owner is asked in the moment. One app, and the
+   the requests, and the owner is asked in the moment. Every answer, and
+   every change to a key or its grants, nudges the same way, so a card
+   answered or settled in one window closes in the others; a card whose
+   answer the vault refuses as gone or changed (404 or 409) re-reads the
+   requests too, so it never stays over the app. One app, and the
    owner's agents together, may each have at most ten requests waiting for
    an answer; a refusal doesn't count. A granted app that asks for sites its grant lacks
    keeps using what it has, is told which are missing (`sites_not_allowed`),
@@ -86,6 +90,29 @@ Status: draft for review.
    the `sites` and `reason` it stores, so whatever shows a request (an
    agent's card, the dialog over an app) shows exactly what approving it
    grants. A refused request stands until the owner lets the asker ask again.
+   An app that may use a key and finds its value stopped working (a token
+   that expired or was revoked) asks with `renew: true` and nothing else.
+   That stores its own request (`<app>-<key>:renew`, beside any ask for
+   sites), which no grant settles: the dialog over the app asks the owner to
+   paste a fresh value, as for a new key, and Allow saves only that value,
+   with no vault password, as Settings saves one. Who may use the key, where
+   and how it is sent stay as they are, and the app never sees the value.
+   Every later ordinary ask reports it (`renew`: `pending` or `denied`)
+   until a new value is saved, on the card or in Settings, which settles
+   every app's ask for that key; Not now answers that ask only, so the app's
+   next `renew` asks anew. Only a key the owner saved with one value takes
+   it: a key an app saved for itself is replaced by that app, and a key of
+   several parts or a sign-in on its page. An app not yet allowed, or a key
+   that is gone, gets an ordinary ask instead, and a paused app hears
+   `paused`. The card names everyone the value reaches, from the vault's copy
+   of the key's grants that comes with the request (`key_grants`), and
+   answers with its digest (`access`). Save is checked in the same locked
+   step as the write: it is refused (409) once who uses the key or where it
+   is sent changed (the card reads them again), and once the ask was answered
+   Not now in any window. An ask lives only as long as the grant that
+   justified it: pausing, removing or giving up the grant, deleting the key
+   or giving it more parts retires it at once, refusal included, so allowing
+   the app again never revives it.
 2. **Approve.** The owner sees the app's name, reason, requested sites,
    methods and paths and, for a new key, how it would be sent, and approves
    or denies; only the owner's own input can approve. The card asks where
@@ -153,6 +180,18 @@ Status: draft for review.
    preflight allows whichever header names the app asks for, so a site's own
    headers (a version header, say) reach it, while every other route keeps
    the platform's fixed list.
+4. **Give up.** An app that no longer needs a key it may use (the account the
+   key belongs to was deleted, say) sends `POST /api/keys/<key>/give-up` with
+   its app token. Its grant goes, in one locked step (`Vault.give_up`). A key
+   the app saved for itself is released as its own (deleted unless the owner
+   shared it with other apps, whatever the agents switch says, since such
+   keys start shared with the agents). A key the owner saved is only lent:
+   it keeps its value and the owner's settings even when nothing uses it any
+   more, and only the owner deletes it, in Settings › Keys. Lending a key
+   never gives an app the power to delete it. Only giving up is possible: an app still cannot
+   change or delete a key anyone else uses, and nothing notifies the owner,
+   since giving up only narrows. The answer is `{name, deleted}`; an app
+   without a grant on the key, in its own installation, gets 404.
 
 Approving, denying and changing keys is refused to apps, shared-browser
 guests and delegated helpers. An edit carries the revision of the key it was
@@ -580,6 +619,28 @@ each minted token to the key's redaction set.
       it (`signed out`) and forgets the cached access tokens; answers
       `{signed_in: false, revoked}`.
 
+    - **Where Möbius receives the redirect.** An app's frame has no address
+      a provider can send the browser back to, so the server lends one.
+      `GET /api/keys/oauth2/redirect` → `{redirect_uri}`
+      (`<origin>/api/keys/oauth2/return`, or null when this Möbius has no
+      HTTPS address); `POST /api/keys/<key>/oauth2/start` → `{state,
+      redirect_uri}`, after asking the vault that the caller may sign the key
+      in. The caller sends the owner to the consent page with those; the
+      provider's redirect lands on `/api/keys/oauth2/return` (public, a
+      top-level navigation), which exchanges the code in the vault as the
+      caller that started it and shows a page that posts
+      `{type: 'mobius-key-sign-in', ok}` to its opener. The code never
+      reaches the caller. `state` is sealed with the instance secret (no
+      stored record, restart-safe), names the key and the caller, lasts 15
+      minutes and is spent once per server process; an app's sign-in is
+      finished only while that installation is still live. The owner is
+      notified as for an exchange.
+    - A token endpoint that refuses in a 2xx answer saying `ok: false`
+      (Slack's `oauth.v2.access`) is read as a refusal naming its short
+      lowercase `error` code; renewing treats `invalid_refresh_token`,
+      `invalid_grant`, `token_revoked` and `app_uninstalled` as
+      `reauth_required`.
+
     These are open to the owner, top-level agents while the key's Agents
     switch is on and an app with a live (not paused) grant that has a site
     on the key; an app without one hears what a borrow without a grant
@@ -608,6 +669,42 @@ each minted token to the key's redaction set.
   added one provider at a time when someone needs one, not as a generic
   template. A generic HMAC recipe would let a caller choose the string to be
   signed, which makes the vault a signing oracle.
+
+### Keeping fields of an answer
+
+Some APIs create a credential and hand it back in their answer: Slack's
+`apps.manifest.create` answers with the new app's client id and secret,
+GitHub's App manifest flow with a client secret and private key. A borrow
+relays that answer whole (redaction hides only values the vault already
+knows), so the app would hold the new secret. Instead an app may send
+`X-Vault-Keep: {name, parts: [{name, field, label?, secret?}]}` with the
+borrow (apps only; the server forwards it and the site never sees it):
+
+- `field` is a dotted path of object keys in a JSON answer
+  (`credentials.client_secret`); parts are secret unless `secret: false`, at
+  least one is secret, at most `MAX_PARTS`, and the spec is at most 2048
+  characters.
+- The vault reads the answer whole (at most 1 MiB) before relaying it. On a
+  2xx JSON answer holding every field as text, it saves them as the app's
+  own key (`Vault.keep_owned`: origin `{app, install, name}`, the scoped name
+  `app<id>-<name>`, counted against `MAX_OWNED_PER_APP`) and every secret
+  value reads as `[kept in key vault]` wherever it appears in the answer.
+  `X-Vault-Kept` names the key. Plain parts stay readable (a client id the
+  app shows to a consent page). An answer missing a field, or not 2xx,
+  keeps nothing and passes as any borrow's would; when saving fails,
+  `X-Vault-Keep-Refused` says why and the secret still never reaches the app.
+- A new kept key is granted to the app and the agents with **no sites**, and
+  its recipe sends its first secret part as a bearer token, as a key an app
+  saves for itself is. Sent nowhere, the first request the owner approves
+  for it sets how it is sent and where (`sets_inject`): the app asks for the
+  key with its recipe (an `oauth2_refresh` sign-in, say) and sites, and the
+  card shows both. Keeping again under the same name replaces those parts,
+  keeps the owner's choices and removes every other part, so new
+  credentials sign a sign-in key out.
+
+This is no new power: the app could save those values as its own key
+anyway, and without keeping it would read them. Keeping only means it never
+holds them.
 
 ### Asking and approving
 
@@ -714,7 +811,8 @@ is protected from that too, as long as it is locked.
   wrapped together with AES-GCM under a key that Argon2id derives from the
   owner's vault password (`LOCK_KDF`, about 0.2 s and 128 MiB per guess, one
   guess at a time). Changing the password rewraps the same private halves,
-  so no locked key is resealed.
+  so no locked key is resealed. It may also hold an email reset wrap of the
+  same halves (`recovery`, see Forgotten password).
 - **Sealing.** A locked key's secret parts are sealed to both public halves:
   an ephemeral X25519 exchange and an ML-KEM-768 encapsulation feed one
   HKDF key (bound to the X25519 exchange and the ML-KEM ciphertext, as
@@ -766,9 +864,86 @@ is protected from that too, as long as it is locked.
   X25519 alone is resealed to the hybrid lock, still locked (audited as
   `resealed`). A part that seal can't open is left for its own unlock to
   report.
-- **Forgotten password.** It cannot be recovered. Without the current
-  password, a new one can be set only while no key is locked: delete the
-  locked keys, set a new password, add them again.
+- **Forgotten password.** The password itself is never recoverable, but
+  with **email reset** on, a new one can be set with a code the owner's
+  mobius.you account emails, and every locked key survives. Email reset is
+  offered only on deployments mobius.you manages, which reach the account
+  with their own instance credential, so each share is bound to exactly one
+  Möbius; a self-hosted Möbius, linked to an account or not, reports it
+  unavailable (`managed_only`) and offers only Turn off, for a vault that
+  somehow keeps a split. Turning it on
+  (Settings › Keys, with the password; offered when the first password is
+  set) wraps the lock's private halves a second time, under a key HKDF
+  derives from a random 32-byte recovery key R, AES-GCM with a fresh nonce.
+  R is split as A XOR B and never stored: `lock.json` keeps the wrap and A
+  (an optional `recovery` field; a lock without it simply has no email
+  reset), and B leaves the vault once, for the server to hand to the
+  account (`PUT /api/instance/v1/identity/vault-recovery/share`, through
+  the identity broker with the managed instance credential). Forgot your
+  password? on the Keys gate asks the account to email an 8-digit code (8
+  digits because anything with root on this server holds the account
+  credential and could guess codes directly: 5 tries a code and 3 codes an
+  hour face 10^8 codes); the code and the new password (typed twice,
+  checked before the code is spent) make the account hand B back, burning
+  the code. A failure before the vault resets costs only that code.
+  The vault opens the wrap with A XOR B, wraps the same private halves under
+  the new password (same Argon2id parameters, a new salt), makes a fresh
+  split and writes `lock.json` atomically; the new B replaces the used one
+  at the account. The server makes one such change at a time.
+
+  Each split has a random generation, which the account stores as its
+  share's revision; a delete keeps the revision (a tombstone), so a
+  revision never comes back once replaced or deleted. Every write to the
+  account names a revision: an upload the one it replaces (the revision the
+  account last reported), a delete the exact one it removes, and the account
+  makes the write only while it holds that revision (409 `revision_conflict`
+  otherwise). So a write the server stopped waiting for (a timeout; the
+  server waits out the broker's whole upstream wait) can land late without
+  undoing a newer one: a delayed delete from turning email reset off never
+  erases the share a later Turn on uploaded, and a late upload never
+  replaces a newer share. Whenever the server learns which revision the
+  account holds (an upload's answer, a read, a code redeemed) it tells the
+  vault (`/lock/recovery/account`), which confirms the split of that
+  generation, and email reset is on exactly while the account holds the
+  confirmed split's revision: the two halves provably match, and no code is
+  sent otherwise. When the two disagree the server reads again and matches
+  them rather than overwriting; a 409 on its own write is answered the same
+  way.
+
+  Each split also records the revision its upload replaces, and the lock
+  keeps only splits whose B the account may hold or still take: the
+  confirmed one until another is confirmed (a repeated or failed Turn on
+  never disturbs a working email reset; a Turn on while one works changes
+  nothing), the used one until its successor is (so a reset whose answer
+  was lost, or whose new B never reached the account, is made again with
+  the same B and another code), and one whose upload outcome is unknown
+  until a split is confirmed whose revision it doesn't replace: its upload
+  can never land then (at most eight). Reading that the account holds no
+  share, or one this vault doesn't keep, drops nothing. A late upload
+  that does land is confirmed by the next read, with no new Turn on. An
+  upload the account refused, or found a newer revision for, drops only its
+  own split. Turning email reset off, or a new lock, drops every split and
+  remembers their generations (the last eight): a share of one of them
+  that the account holds, then or after a late upload, opens nothing and is
+  removed by exactly that revision. A share whose revision this vault never
+  made is never removed, only replaced by the owner's next Turn on.
+  A password reset already written answers its new B
+  even if its audit line fails (reported like any change saved but not
+  audited). A changed password keeps email reset; a new lock (below) has
+  none, and the account's share goes too. Turning it off drops the vault's
+  wrap first, so it works while the account is out of reach; the account's
+  share, which opens nothing then, is removed once it answers. Only the
+  owner's own session turns it on or off, asks for a code, or resets: agents
+  and apps are refused, and no code, password or share is logged. Neither
+  half opens anything alone:
+  A with the vault's files, B with the account's database (where it is
+  encrypted at rest). Someone holding both this server (its files and its
+  account credential) and the owner's email inbox could reset the
+  password: the trade the owner accepts by turning it on.
+
+  Without email reset, a new password can be set without the current one
+  only while no key is locked, as an explicit new lock: delete the locked
+  keys, replace the lock, add them again.
 
 What it does not cover: while a key is unlocked its value is in the vault's
 memory, which root can read, and server code changed to capture the password

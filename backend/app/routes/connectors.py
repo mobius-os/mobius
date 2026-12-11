@@ -461,6 +461,13 @@ async def _open_broker_upstream(
     )
     upstream_request.headers["host"] = host_header
     upstream_request.extensions["sni_hostname"] = sni_host
+    # The last moment before the provider receives anything: access withdrawn
+    # while the request was read or the address resolved must stop it here,
+    # not only suppress the reply. Work already sent keeps its stream checks.
+    if snapshot.connector_id is not None and not await asyncio.to_thread(
+      _broker_lineage_active, snapshot.connector_id, snapshot,
+    ):
+      raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
     upstream = await client.send(upstream_request, stream=True)
     if upstream.status_code in _REDIRECT_STATUSES:
       await upstream.aclose()

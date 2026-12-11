@@ -72,7 +72,7 @@ def test_linked_preview_migration_preserves_sources_other_outputs_and_old_copy_p
 
 def test_theme_is_effective_read_only_and_confined_to_active_project_members(client, auth, db, linked):
   app, project, source = linked
-  _, secret = _invite(client, auth, project['id'], role='editor')
+  _, secret = _invite(client, auth, project['id'])
   session, guest = _redeem(client, secret)
   url = f"/api/projects/{project['id']}/theme"
   expected = client.get('/api/theme', headers=auth).json()
@@ -157,9 +157,9 @@ def test_theme_source_shows_a_non_utf8_theme_css_instead_of_failing(client, auth
     theme_path.unlink()
 
 
-def test_theme_source_is_read_only_and_confined_to_active_viewers(client, auth, linked):
+def test_theme_source_is_read_only_and_confined_to_active_members(client, auth, linked):
   _, project, _ = linked
-  _, secret = _invite(client, auth, project['id'], role='viewer')
+  _, secret = _invite(client, auth, project['id'])
   session, guest = _redeem(client, secret)
   url = f"/api/projects/{project['id']}/theme/source"
   assert client.get(url).status_code == 401

@@ -21,7 +21,9 @@ import useAuthedImageUrl from '../../hooks/useAuthedImageUrl.js'
 import { AVATAR_PATH, avatarKey, mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
 import {
   AVATAR_TYPES,
-  HANDLE_PATTERN,
+  NEW_HANDLE_HINT,
+  NEW_HANDLE_PATTERN,
+  cleanHandleInput,
   avatarProblem,
   deploymentCanOpen,
   deploymentCanRecover,
@@ -188,7 +190,7 @@ function HandleDialog({ current, onClose, onSave }) {
   const [error, setError] = useState('')
   const dialogRef = useRef(null)
   const inputRef = useRef(null)
-  const valid = HANDLE_PATTERN.test(value)
+  const valid = NEW_HANDLE_PATTERN.test(value)
   const close = useCallback(() => { if (!pending) onClose() }, [pending, onClose])
   useDialogFocus({ containerRef: dialogRef, initialFocusRef: inputRef, onClose: close })
 
@@ -229,7 +231,7 @@ function HandleDialog({ current, onClose, onSave }) {
         </p>
         <HandleField inputRef={inputRef} value={value} disabled={pending} invalid={Boolean(error)} onChange={next => { setValue(next); setError('') }} />
         <p className={`mobius-account__hint${error ? ' is-error' : ''}`} id="mobius-handle-hint" role={error ? 'alert' : undefined}>
-          {error || (valid ? 'We’ll confirm it’s available when you save.' : 'Use 3–30 lowercase letters, numbers or underscores.')}
+          {error || (valid ? 'We’ll confirm it’s available when you save.' : NEW_HANDLE_HINT)}
         </p>
         <div className="settings-actions mobius-account__dialog-actions">
           <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={pending} onClick={close}>Cancel</button>
@@ -260,7 +262,7 @@ function HandleField({ inputRef, value, disabled, invalid, onChange, id = 'mobiu
         aria-invalid={invalid || undefined}
         aria-describedby="mobius-handle-hint"
         disabled={disabled}
-        onChange={event => onChange(event.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))}
+        onChange={event => onChange(cleanHandleInput(event.target.value))}
       />
     </div>
   )
@@ -271,7 +273,7 @@ function ClaimHandle({ onSave }) {
   const [value, setValue] = useState('')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
-  const valid = HANDLE_PATTERN.test(value)
+  const valid = NEW_HANDLE_PATTERN.test(value)
   const submit = async event => {
     event.preventDefault()
     if (!valid || pending) return
@@ -296,7 +298,7 @@ function ClaimHandle({ onSave }) {
         <button type="submit" className="settings__btn settings__btn--sm" disabled={!valid || pending}>{pending ? 'Claiming…' : 'Claim handle'}</button>
       </div>
       <p className={`mobius-account__hint${error ? ' is-error' : ''}`} id="mobius-handle-hint" role={error ? 'alert' : undefined}>
-        {error || 'Use 3–30 lowercase letters, numbers or underscores.'}
+        {error || NEW_HANDLE_HINT}
       </p>
     </form>
   )

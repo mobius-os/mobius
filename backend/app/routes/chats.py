@@ -9,22 +9,26 @@ import re
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import AfterValidator, BaseModel, Field, field_validator
-from sqlalchemy import JSON, Text, case, cast, func, select
+from sqlalchemy import JSON, Text, and_, case, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.context_budget import CLAIM_SUMMARY_CHARS, CLAIM_TEXT_CHARS
 from app import chat_writer, transcript_rows
-from app.app_chat_scopes import SCOPE_MAX, ScopedStartRefused, chat_scope
+from app.app_chat_scopes import (
+  SCOPE_MAX, ScopedStartRefused, chat_scope, chat_scope_is,
+)
 from app.chat_handoffs import project_handoff
 from app import (
   activity,
+  agent_relay,
   auth,
   chat_archive,
   chat_failure_activity,
@@ -40,6 +44,7 @@ from app import (
 )
 from app.chat_visibility import (
   coerce_agent_settings,
+  listed_in_owner_drawer,
   provider_switch_allowed,
   visible_in_owner_drawer,
 )
@@ -56,6 +61,7 @@ from app.chat_waits import (
 from app.config import get_settings
 from app.chat import (
   _finish_run,
+  _global_stop_targets,
   bump_run_generation,
   is_chat_running,
   is_chat_busy,
@@ -86,13 +92,19 @@ from app.settled import run_settled
 from app.delegations import (
   background_helper_chat_ids, delegation_statuses, serialize_background_helpers,
 )
-from app.goal_plans import presented_goal, presented_deferred_goals, presented_dependency_goals
+from app.goal_plans import (
+  goal_handoff_candidate_chat_ids,
+  presented_deferred_goals,
+  presented_dependency_goals,
+  presented_goal,
+)
 from app.helper_transcripts import read_helper_conversation
 from app.memory_observability import record_memory_checkpoint_once
 from app.owner_input import OwnerInputKind
 from app.deps import (
   Principal, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control,
+  get_chat_lifecycle_observer, get_chat_lifecycle_principal,
   get_chat_view_principal, get_owner_or_chat_embed_principal,
   get_current_owner, get_principal,
   reject_cross_site, require_nondelegated_owner_control,
@@ -532,6 +544,25 @@ _visible_in_owner_drawer = visible_in_owner_drawer
 _MAX_CHAT_SUMMARY_IDS = 200
 
 
+def _owner_waiting_kind(
+  chat,
+  shows_requests: set[str],
+  secure_input_chats: frozenset[str],
+  *,
+  running: bool,
+) -> OwnerInputKind | None:
+  """Which owner interaction a drawer row waits on, if any.
+
+  The same signal surfaces a normally hidden chat in the drawer
+  (``listed_in_owner_drawer``) and marks the row's "waiting for you" state.
+  """
+  if questions.owner_waiting(
+    chat.pending_question_id, chat.id in shows_requests, running=running,
+  ):
+    return "question"
+  return "secure_input" if chat.id in secure_input_chats else None
+
+
 @router.post(
   "/{chat_id}/media-token",
   dependencies=[Depends(reject_cross_site)],
@@ -671,11 +702,11 @@ def _chat_message_matches_key(
 def _question_anchor_index(messages, anchor_key):
   """Locate the nested card without hydrating every historical message.
 
-  Converted transcripts search nested JSON in storage and return one scalar
-  coordinate. Legacy bodies are already resident; live overlays stay dominant.
+  Saved rows are searched as nested JSON in storage, returning one scalar
+  coordinate; an in-memory list is scanned. Live overlays stay dominant.
   """
   from app.chat_transcript import MaterializedHistory
-  if not isinstance(messages, MaterializedHistory) or messages.history.legacy is not None:
+  if not isinstance(messages, MaterializedHistory):
     return next((index for index, message in enumerate(messages)
       if _chat_message_matches_key(message, index, anchor_key)), None)
   if messages.live is not None and _chat_message_matches_key(messages.live, 0, anchor_key):
@@ -1084,27 +1115,235 @@ def _chat_detail_response(
   return response
 
 
+@dataclass(frozen=True)
+class _DrawerAttention:
+  """The drawer state facts, each read from its own small table in one pass.
+
+  A chat that is running, waits on its owner, has a non-"none" handoff or an
+  unseen failure must be visible wherever it sits in Recents, so the first
+  drawer read takes these facts for every chat (the tables hold only the few
+  live rows) instead of per listed chat; ``chat_ids`` names the chats they
+  surface. A read of known rows scopes the costlier facts to those rows.
+  """
+
+  secure_input_chats: frozenset[str]
+  # Open requests the owner has been shown (owner_input_requests).
+  request_chat_ids: set[str]
+  durable_running: set[str]
+  # In-process runs are re-checked per row (``running``); this snapshot only
+  # finds them.
+  live_running: set[str]
+  wait_chat_ids: set[str]
+  helper_chat_ids: set[str]
+  park_chat_ids: set[str]
+  unseen_failures: dict[str, int]
+  # The normally shown chats among them: the ones worth adding to the read
+  # (every chat when reading all, else none: known rows add nothing).
+  listed_unseen_failures: set[str]
+  goal_chat_ids: set[str]
+
+  @classmethod
+  def read(
+    cls, db: Session, chat_ids: list[str] | None, *,
+    request_chat_ids: set[str], secure_input_chats: frozenset[str],
+  ) -> "_DrawerAttention":
+    """``request_chat_ids`` and ``secure_input_chats`` come from the caller,
+    which already read them (any superset of ``chat_ids``' answer works)."""
+    parked = db.query(models.ChatRun.chat_id).filter(
+      models.ChatRun.status.in_(("parked", "resume_pending")),
+    )
+    if chat_ids is not None:
+      parked = parked.filter(models.ChatRun.chat_id.in_(chat_ids))
+    return cls(
+      secure_input_chats=secure_input_chats,
+      request_chat_ids=request_chat_ids,
+      durable_running=running_chat_ids(db, chat_ids),
+      live_running=_global_stop_targets(),
+      wait_chat_ids=outstanding_wait_chat_ids(db),
+      # Helper wake eligibility is the costliest fact (per-helper checks), so
+      # it is the one most worth scoping when the rows are already known.
+      helper_chat_ids=background_helper_chat_ids(db, chat_ids),
+      park_chat_ids={str(row[0]) for row in parked.distinct().all()},
+      unseen_failures=chat_failure_activity.unseen_versions(db, chat_ids),
+      listed_unseen_failures=(
+        chat_failure_activity.drawer_unseen_chat_ids(db) if chat_ids is None else set()
+      ),
+      goal_chat_ids=goal_handoff_candidate_chat_ids(db),
+    )
+
+  def running(self, chat_id: str) -> bool:
+    return chat_id in self.durable_running or is_chat_running(chat_id)
+
+  def chat_ids(self) -> set[str]:
+    """Chats any of these facts could surface (a superset; rows settle it)."""
+    return (
+      self.secure_input_chats | self.request_chat_ids | self.durable_running
+      | self.live_running | self.wait_chat_ids | self.helper_chat_ids
+      | self.park_chat_ids | self.listed_unseen_failures | self.goal_chat_ids
+    )
+
+
+# The drawer's bounded read (see list_chats). A page is small enough to build
+# cheaply and large enough to fill a tall sidebar before the owner scrolls.
+DRAWER_PAGE_SIZE = 60
+_MAX_DRAWER_PAGE_SIZE = 200
+# The position after a page's last row, or absent when nothing follows. Its
+# value is ``<sort stamp>|<chat id>``: the stamp is the row's stored sort time
+# (``activity_at`` falling back to ``updated_at`` in Recents, ``archived_at``
+# in Archived), which the shell compares to its rows to know which part of
+# the list a response covered. The response body stays a plain row list.
+CHAT_LIST_NEXT_CURSOR_HEADER = "X-Chat-List-Next-Cursor"
+
+
+def _drawer_segment_order(archived: bool):
+  """A drawer segment's membership and its stored sort stamp as text.
+
+  Keyset paging compares the same text the ORDER BY sorts, so a legacy stamp
+  stored without fractional seconds still pages exactly once. Pinned chats are
+  not Recents rows: every first read returns all of them.
+  """
+  if archived:
+    return models.Chat.archived_at.is_not(None), cast(models.Chat.archived_at, Text)
+  return (
+    models.Chat.archived_at.is_(None) & models.Chat.pinned_at.is_(None),
+    cast(func.coalesce(models.Chat.activity_at, models.Chat.updated_at), Text),
+  )
+
+
+def _parse_drawer_cursor(raw: str) -> tuple[str, str]:
+  stamp, separator, chat_id = raw.partition("|")
+  try:
+    datetime.fromisoformat(stamp)
+  except ValueError:
+    stamp = ""
+  if not separator or not stamp or not chat_id:
+    raise HTTPException(status_code=422, detail="Malformed chat list cursor.")
+  return stamp, chat_id
+
+
+def _drawer_page(
+  db: Session,
+  *,
+  archived: bool,
+  cursor: tuple[str, str] | None,
+  limit: int,
+  shows_requests: set[str],
+  secure_input_chats: frozenset[str],
+) -> tuple[list[str], str | None]:
+  """One page of listed drawer rows after ``cursor``, and the cursor after it.
+
+  Reads only the ``ix_chats_drawer_v2`` covering index, in batches, keeping the
+  rows the drawer lists (``listed_in_owner_drawer``). Hidden app and helper
+  chats are most rows, so a page reads past them. A hidden chat that could be
+  waiting on its owner keeps its place in the page (``list_chats`` settles it
+  once running is known), so a later page never drops a surfaced row.
+  """
+  scope, sort_at = _drawer_segment_order(archived)
+  base = db.query(
+    models.Chat.id,
+    sort_at.label("sort_at"),
+    models.Chat.created_by_app_id,
+    models.Chat.agent_settings_json,
+    models.Chat.pending_question_id,
+  ).filter(
+    models.Chat.deleted_at.is_(None),
+    ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
+    scope,
+  ).order_by(
+    sort_at.desc(), models.Chat.id.desc(),
+  )
+  batch = max(2 * limit, 100)
+  listed = []
+  after = cursor
+  while len(listed) <= limit:
+    query = base
+    if after is not None:
+      query = query.filter(
+        (sort_at < after[0]) | ((sort_at == after[0]) & (models.Chat.id < after[1])),
+      )
+    rows = query.limit(batch).all()
+    listed.extend(row for row in rows if listed_in_owner_drawer(
+      row, waiting_on_owner=_owner_waiting_kind(
+        row, shows_requests, secure_input_chats, running=False,
+      ) is not None,
+    ))
+    if len(rows) < batch:
+      break
+    after = (rows[-1].sort_at, rows[-1].id)
+  page = listed[:limit]
+  next_cursor = (
+    f"{page[-1].sort_at}|{page[-1].id}" if len(listed) > limit else None
+  )
+  return [row.id for row in page], next_cursor
+
+
+def _always_listed_chat_ids(db: Session, attention: _DrawerAttention) -> set[str]:
+  """Chats the drawer shows wherever they sit: pins and anything needing note."""
+  marked = db.query(models.Chat.id).filter(
+    models.Chat.deleted_at.is_(None),
+    models.Chat.pinned_at.is_not(None) | models.Chat.pending_question_id.is_not(None),
+  ).all()
+  return {row[0] for row in marked} | attention.chat_ids()
+
+
 @router.get("")
 def list_chats(
   include_app_chats: bool = False,
   ids: list[str] | None = Query(default=None),
+  limit: int = Query(default=DRAWER_PAGE_SIZE, ge=1, le=_MAX_DRAWER_PAGE_SIZE),
+  cursor: str | None = Query(default=None, max_length=512),
+  archived: bool = False,
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
-  """Returns all active chats ordered by most recently updated.
+  """The owner's drawer rows, a page at a time, in drawer order.
+
+  Without ``cursor`` the answer is the first ``limit`` Recents rows (unpinned,
+  unarchived, newest owner activity first) plus every chat the drawer shows
+  wherever it sits: all pinned chats and every chat that is running, waits on
+  its owner, has a non-"none" handoff or an unseen failure (archived or not).
+  ``cursor`` (the ``X-Chat-List-Next-Cursor`` of the previous page) continues
+  Recents with just its next page. ``archived`` pages the Archived section the
+  same way, most recently archived first, without the always-shown chats.
 
   ``ids`` narrows the same projection to those chats so a run or wait event
-  can refresh its rows without re-reading the whole list. An id missing from
-  the answer is deleted or no longer visible; the caller drops that row.
+  can refresh its rows without re-reading the list. An id missing from the
+  answer is deleted or no longer visible; the caller drops that row.
+
+  ``include_app_chats`` returns the complete roster including hidden app and
+  helper chats, unpaged: owner apps (Workflows) reconcile against all of it.
   """
   if ids is not None and len(ids) > _MAX_CHAT_SUMMARY_IDS:
     raise HTTPException(
       status_code=422,
       detail=f"At most {_MAX_CHAT_SUMMARY_IDS} chat ids per request.",
     )
-  if ids is None:
-    # Startup memory evidence describes the complete drawer read, not a row refresh.
+  drawer_page = ids is None and not include_app_chats
+  first_drawer_read = drawer_page and cursor is None and not archived
+  if first_drawer_read:
+    # Startup memory evidence describes the drawer's first read, not a row refresh.
     record_memory_checkpoint_once("shell_chat_list_first_request")
+  next_cursor = None
+  scope = ids
+  page_ids: set[str] = set()
+  # Read the open requests and pending secure inputs once: the global sets
+  # answer any scoped membership check too.
+  shows_requests = waiting_chat_ids(db, None if drawer_page else ids)
+  secure_input_chats = secure_inputs.pending_chat_ids()
+  if drawer_page:
+    scope, next_cursor = _drawer_page(
+      db, archived=archived,
+      cursor=None if cursor is None else _parse_drawer_cursor(cursor), limit=limit,
+      shows_requests=shows_requests,
+      secure_input_chats=secure_input_chats,
+    )
+    page_ids = set(scope)
+  attention = _DrawerAttention.read(
+    db, None if first_drawer_read or scope is None else scope,
+    request_chat_ids=shows_requests, secure_input_chats=secure_input_chats,
+  )
+  if first_drawer_read:
+    scope = [*scope, *_always_listed_chat_ids(db, attention)]
 
   # Pinned chats sort first (newest pin at top of the pinned group),
   # then unpinned by owner-send recency. `activity_at` is the drawer
@@ -1162,8 +1401,11 @@ def list_chats(
     # A project member's own chats are theirs alone (project_guest_chats).
     ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
   )
-  if ids is not None:
-    q = q.filter(models.Chat.id.in_(ids))
+  if scope is not None:
+    # Match the id as an expression, not the bare column: given an id list
+    # SQLite may otherwise choose the primary-key index, whose row reads walk
+    # each chat's inline transcript, instead of scanning the covering index.
+    q = q.filter(cast(models.Chat.id, Text).in_(scope))
   chats = (
     q.order_by(
       models.Chat.pinned_at.is_(None),
@@ -1176,57 +1418,68 @@ def list_chats(
     # Drawer history is the owner's browse list. Most app-attributed chats are
     # embedded app panels and stay hidden; an app can opt a spawned, first-class
     # owner conversation into the drawer by setting owner_visible at creation.
-    chats = [c for c in chats if _visible_in_owner_drawer(c)]
-  durable_running = running_chat_ids(db, (chat.id for chat in chats))
-  wait_chat_ids = outstanding_wait_chat_ids(db)
-  helper_chat_ids = background_helper_chat_ids(db, (chat.id for chat in chats))
-  park_candidates = {
-    row[0] for row in db.query(models.ChatRun.chat_id).filter(
-      models.ChatRun.chat_id.in_([chat.id for chat in chats]),
-      models.ChatRun.status.in_(("parked", "resume_pending")),
-    ).distinct().all()
+    # A hidden chat waiting on the owner is listed too (listed_in_owner_drawer);
+    # the first drawer read always reads it (_always_listed_chat_ids), so paging
+    # never pushes it out. Running is not known yet, so keep every chat that
+    # could be waiting (the not-running reading is the wider one) and settle it
+    # once it is.
+    chats = [c for c in chats if listed_in_owner_drawer(
+      c, waiting_on_owner=_owner_waiting_kind(
+        c, shows_requests, secure_input_chats, running=False,
+      ) is not None,
+    )]
+  owner_kinds = {
+    chat.id: _owner_waiting_kind(
+      chat, shows_requests, secure_input_chats,
+      running=attention.running(chat.id),
+    )
+    for chat in chats
   }
-  unseen_failures = chat_failure_activity.unseen_versions(
-    db, (chat.id for chat in chats),
-  )
-  secure_input_chats = secure_inputs.pending_chat_ids()
-  if ids is None:
+  if not include_app_chats:
+    chats = [c for c in chats if listed_in_owner_drawer(
+      c, waiting_on_owner=owner_kinds[c.id] is not None,
+    )]
+  if first_drawer_read:
     record_memory_checkpoint_once(
       "shell_chat_list_first_response",
       chat_count=len(chats),
     )
-  # Read from the request rows, as every projection does; this also keeps
-  # every drawer column on one covering index (see
-  # test_chat_list_projects_summaries_without_hydrating_transcripts).
-  shows_requests = waiting_chat_ids(db, [chat.id for chat in chats])
-  dependency_goals = presented_dependency_goals(db, (chat.id for chat in chats))
-  deferred_goals = presented_deferred_goals(db, (chat.id for chat in chats))
+  dependency_goals = presented_dependency_goals(
+    db, (chat.id for chat in chats if chat.id in attention.goal_chat_ids),
+  )
+  deferred_goals = presented_deferred_goals(
+    db, (chat.id for chat in chats if chat.id in attention.goal_chat_ids),
+  )
   result = []
   for chat in chats:
-    row_running = chat.id in durable_running or is_chat_running(chat.id)
-    owner_kind = "question" if questions.owner_waiting(
-      chat.pending_question_id, chat.id in shows_requests, running=row_running,
-    ) else (
-      "secure_input" if chat.id in secure_input_chats else None
-    )
+    owner_kind = owner_kinds[chat.id]
     waits = [serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)] \
-      if chat.id in wait_chat_ids else []
-    park = continuation_handoff_for_chat(db, chat.id) if chat.id in park_candidates \
+      if chat.id in attention.wait_chat_ids else []
+    park = continuation_handoff_for_chat(db, chat.id) if chat.id in attention.park_chat_ids \
       else {"kind": "none", "reason": None}
     handoff = project_handoff(
       owner_input=bool(owner_kind),
-      running=chat.id in durable_running or is_chat_running(chat.id),
+      running=attention.running(chat.id),
       waits=waits,
-      helper_count=1 if chat.id in helper_chat_ids else 0,
+      helper_count=1 if chat.id in attention.helper_chat_ids else 0,
       park=park,
       goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),
     )
+    unseen_failure = attention.unseen_failures.get(chat.id)
+    if (
+      first_drawer_read and chat.id not in page_ids and chat.pinned_at is None
+      and handoff["kind"] == "none" and unseen_failure is None
+    ):
+      # Read as a possible attention row from a loose candidate set (a stopped
+      # Goal without a hold, a park with no handoff), but quiet: it belongs at
+      # its own place in Recents, which a later page lists.
+      continue
     result.append(_owner_chat_summary(
       chat,
-      durable_running=chat.id in durable_running,
+      durable_running=chat.id in attention.durable_running,
       handoff=handoff,
       transient_owner_input_kind=owner_kind,
-      unseen_failure_version=unseen_failures.get(chat.id),
+      unseen_failure_version=unseen_failure,
       project_ref=(
         {
           "id": chat.project_ref_id,
@@ -1238,9 +1491,12 @@ def list_chats(
       ),
     ))
   # Every row is already plain JSON (isoformat strings, dicts, lists), so skip
-  # FastAPI's generic re-encoding walk: on the full drawer list it cost about
-  # as much as building the rows.
-  return JSONResponse(result)
+  # FastAPI's generic re-encoding walk: on a long list it cost about as much as
+  # building the rows.
+  response = JSONResponse(result)
+  if next_cursor is not None:
+    response.headers[CHAT_LIST_NEXT_CURSOR_HEADER] = next_cursor
+  return response
 
 
 class ChatFailureSeenRequest(BaseModel):
@@ -1265,16 +1521,8 @@ def mark_chat_failure_seen(
   return Response(status_code=204)
 
 
-# Drawer chats whose titles are searchable but whose message text is not yet:
-# the previous release wrote them and they await conversion
-# (chat_search.unindexed_chat_count). Additive to the result list, which stays
-# the response body.
-SEARCH_UNINDEXED_HEADER = "X-Search-Unindexed-Chats"
-
-
 @router.get("/search")
 def search_chats(
-  response: Response,
   q: str = Query("", max_length=256),
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
@@ -1283,13 +1531,9 @@ def search_chats(
 
   Registered before ``/{chat_id}`` so the literal path wins. Search entries
   are maintained by schema triggers with every write (see ``chat_search``).
-  A chat the previous release wrote is searchable by title at once and by
-  message text once converted; ``X-Search-Unindexed-Chats`` counts those
-  still waiting, so the shell can say results may be incomplete. Snippets
-  mark matches with private-use sentinels U+E000/U+E001; the drawer converts
-  them to highlight marks.
+  Snippets mark matches with private-use sentinels U+E000/U+E001; the drawer
+  converts them to highlight marks.
   """
-  response.headers[SEARCH_UNINDEXED_HEADER] = str(chat_search.unindexed_chat_count(db))
   query = q.strip()
   if not query:
     return []
@@ -1673,33 +1917,43 @@ async def update_chat(
   if body.messages is not None:
     require_nondelegated_owner_control(principal)
 
-  get_active_chat_or_404(db, chat_id)
-  if body.messages is not None:
-    from app.chat_queue import get_transition_lock
-
-    async with get_transition_lock(chat_id):
-      db.rollback()
-      get_active_chat_or_404(db, chat_id)
-      ack = get_writer().submit(
-        ReplaceTranscript(
-          chat_id=chat_id,
-          run_token="",
-          messages=body.messages,
-          title=body.title,  # None leaves the title unchanged
-        )
-      )
-      await await_ack(ack)
+  # Database reads and the commit run off the event loop: a chat row read can
+  # walk a long transcript, and a commit can wait out SQLite's busy timeout.
+  if body.messages is None:
+    await run_settled(_rename_chat_directly, db, chat_id, body.title)
     return {"ok": True}
 
-  # Title-only update — direct write (no transcript mutation).
+  from app.chat_queue import get_transition_lock
+
+  await run_settled(get_active_chat_or_404, db, chat_id)
+
+  def recheck_after_lock():
+    db.rollback()
+    get_active_chat_or_404(db, chat_id)
+
+  async with get_transition_lock(chat_id):
+    await run_settled(recheck_after_lock)
+    ack = get_writer().submit(
+      ReplaceTranscript(
+        chat_id=chat_id,
+        run_token="",
+        messages=body.messages,
+        title=body.title,  # None leaves the title unchanged
+      )
+    )
+    await await_ack(ack)
+  return {"ok": True}
+
+
+def _rename_chat_directly(db: Session, chat_id: str, title: str | None) -> None:
+  """``PUT /api/chats/{id}`` without messages: a direct title-column write."""
   chat = get_active_chat_or_404(db, chat_id)
-  if body.title is not None:
-    chat.title = body.title
+  if title is not None:
+    chat.title = title
   # Touch updated_at (generic modified time). Ordering is driven by
   # activity_at (owner-send only), so a rename does not reorder the drawer.
   chat.updated_at = datetime.now(UTC)
   db.commit()
-  return {"ok": True}
 
 
 @router.patch("/{chat_id}", dependencies=[Depends(reject_cross_site)])
@@ -1725,9 +1979,6 @@ async def patch_chat(
   commit would clobber keys from the earlier one. The same gate excludes sends
   while a provider handoff is being synthesized and committed.
   """
-  from sqlalchemy.orm.attributes import flag_modified
-  from app.config import get_settings as get_app_settings
-  from app.providers import effective_agent_settings
   from app.chat_queue import get_transition_lock
 
   if principal.scope == "app":
@@ -1753,304 +2004,318 @@ async def patch_chat(
     )
 
   async with get_transition_lock(chat_id):
-    chat = get_active_chat_for_principal(db, chat_id, principal)
-    agent_settings_patch = (
-      body.agent_settings_json.model_dump(exclude_unset=True)
-      if body.agent_settings_json is not None else {}
-    )
-    picker_settings_changed = bool(
-      {"model", "effort", "effort_by_provider"} & agent_settings_patch.keys()
+    # Off the event loop: the row read can walk a long transcript and the
+    # commit can wait out SQLite's busy timeout, stalling every other request.
+    # Settled, so a cancelled request keeps the lock (and its session) until
+    # the patch has finished.
+    return await run_settled(_apply_chat_patch, db, chat_id, body, principal)
+
+
+def _apply_chat_patch(
+  db: Session, chat_id: str, body: ChatPatch, principal: Principal,
+) -> dict:
+  """Apply one ``PATCH /api/chats/{id}`` under the chat's transition lock."""
+  from sqlalchemy.orm.attributes import flag_modified
+  from app.config import get_settings as get_app_settings
+  from app.providers import effective_agent_settings
+
+  chat = get_active_chat_for_principal(db, chat_id, principal)
+  agent_settings_patch = (
+    body.agent_settings_json.model_dump(exclude_unset=True)
+    if body.agent_settings_json is not None else {}
+  )
+  picker_settings_changed = bool(
+    {"model", "effort", "effort_by_provider"} & agent_settings_patch.keys()
+  )
+
+  # Naming precedence (user > agent > first-message). A clear resets the name;
+  # a manual rename locks it; an agent by_agent sync only fills the name when
+  # it isn't locked, so it can never clobber a name the owner chose.
+  previous_title = chat.title
+  if body.clear_title:
+    chat.title = first_user_message_title(transcript_rows.history(chat)) or "New chat"
+    chat.title_locked = False
+  elif body.title is not None:
+    new_title = body.title.strip()
+    if new_title:
+      if body.by_agent:
+        apply_generated_title(chat, new_title)
+      else:
+        chat.title = new_title
+        chat.title_locked = True
+
+  data_dir = get_app_settings().data_dir
+  if "model" in agent_settings_patch and not (
+    isinstance(agent_settings_patch.get("model"), str)
+    and agent_settings_patch["model"].strip()
+  ):
+    raise HTTPException(
+      status_code=422,
+      detail="A chat must always keep an explicitly selected model.",
     )
 
-    # Naming precedence (user > agent > first-message). A clear resets the name;
-    # a manual rename locks it; an agent by_agent sync only fills the name when
-    # it isn't locked, so it can never clobber a name the owner chose.
-    previous_title = chat.title
-    if body.clear_title:
-      chat.title = first_user_message_title(transcript_rows.history(chat)) or "New chat"
-      chat.title_locked = False
-    elif body.title is not None:
-      new_title = body.title.strip()
-      if new_title:
-        if body.by_agent:
-          apply_generated_title(chat, new_title)
-        else:
-          chat.title = new_title
-          chat.title_locked = True
+  # Resolve provider identity before mutating either the provider column or
+  # its model/settings companion. Hidden chats are pinned at creation even
+  # while empty; all direct and model-implied switch paths must reject under
+  # this transition lock so the row cannot land half-switched.
+  target_provider = body.provider
+  new_model = agent_settings_patch.get("model")
+  if target_provider is None and new_model:
+    current_provider = chat.provider or "claude"
+    if providers._model_belongs_to_other_provider(new_model, current_provider):
+      target_provider = providers.provider_of_model(new_model)
+  provider_changing = (
+    target_provider is not None
+    and target_provider != (chat.provider or "claude")
+  )
+  if provider_changing and not provider_switch_allowed(chat):
+    raise HTTPException(
+      status_code=409,
+      detail=(
+        "This chat runs in the background and stays on its original "
+        "provider; its provider can't be switched."
+      ),
+    )
 
-    data_dir = get_app_settings().data_dir
-    if "model" in agent_settings_patch and not (
-      isinstance(agent_settings_patch.get("model"), str)
-      and agent_settings_patch["model"].strip()
+  if (target_provider or chat.provider or "claude") == "mobius" and (
+    "model" in agent_settings_patch or "effort" in agent_settings_patch
+  ):
+    selected_model = new_model or _coerce_agent_settings(chat.agent_settings_json).get("model")
+    selected_effort = agent_settings_patch.get(
+      "effort", _coerce_agent_settings(chat.agent_settings_json).get("effort"),
+    )
+    if "model" in agent_settings_patch and "effort" not in agent_settings_patch and (
+      providers.PROVIDERS["mobius"].model_effort_levels(selected_model) == []
     ):
+      selected_effort = None
+      agent_settings_patch["effort"] = None
+    if not providers.PROVIDERS["mobius"].validate_model_effort(
+      selected_model, selected_effort,
+    ):
+      raise HTTPException(
+        status_code=422, detail="Effort does not belong to the selected Möbius model.",
+      )
+
+  if body.clear_agent_settings:
+    # Clearing picker overrides must not erase independent lifecycle state
+    # attached to an update resolver or an auto-filed Goal chat.
+    existing = _coerce_agent_settings(chat.agent_settings_json)
+    lifecycle = {key: existing[key] for key in (
+      "_app_update_resolver_batch", "archive_on_goal_complete", "drawer_hidden",
+      "recent_context",
+    ) if key in existing}
+    snapshot = providers.snapshot_chat_agent_settings(
+      data_dir,
+      chat.provider or "claude",
+      fallback_model=providers.DEFAULT_MODELS.get(chat.provider or "claude"),
+    )
+    chat.agent_settings_json = {**(snapshot or {}), **lifecycle} or None
+  elif body.agent_settings_json is not None:
+    existing = _coerce_agent_settings(chat.agent_settings_json)
+    for k, v in agent_settings_patch.items():
+      if v is None:
+        existing.pop(k, None)
+      else:
+        existing[k] = v
+    chat.agent_settings_json = existing or None
+    # SQLAlchemy doesn't always notice in-place JSON mutations even
+    # after a fresh dict assignment in older versions; flag_modified
+    # is the belt-and-suspenders fix.
+    flag_modified(chat, "agent_settings_json")
+
+  if body.auto_resume_on_limit is not None:
+    chat.auto_resume_on_limit = body.auto_resume_on_limit
+    # Existing chats keep their own stored policy. This only seeds the next
+    # chat, matching other "last picked" defaults without making the setting
+    # global at runtime. Only the owner's own input records that choice: an
+    # agent adjusting one chat must not rewrite the default for later chats.
+    if is_owner_input_principal(principal):
+      principal.owner.auto_resume_on_limit_default = body.auto_resume_on_limit
+
+  # Determine the effective target provider. The body may set it
+  # explicitly, OR it may be implied by a model-only PATCH whose
+  # `model` belongs to a different provider than the chat is
+  # currently on. The latter case used to leak through silently,
+  # leaving `chat.provider=codex` + `chat.agent_settings_json.model
+  # = claude-sonnet-X`; the runner's own cross-provider fallback
+  # (claude_sdk_runner / codex_sdk_runner) then re-normalized at
+  # turn time, masking the picker bug and running the wrong model.
+  # Infer the provider from the model whenever the user didn't
+  # state one explicitly so the chat row stays self-consistent.
+  if new_model:
+    from app.providers import _model_belongs_to_other_provider
+    model_provider = target_provider or chat.provider or "claude"
+    if _model_belongs_to_other_provider(new_model, model_provider):
       raise HTTPException(
         status_code=422,
-        detail="A chat must always keep an explicitly selected model.",
+        detail="The selected model does not belong to that provider.",
       )
 
-    # Resolve provider identity before mutating either the provider column or
-    # its model/settings companion. Hidden chats are pinned at creation even
-    # while empty; all direct and model-implied switch paths must reject under
-    # this transition lock so the row cannot land half-switched.
-    target_provider = body.provider
-    new_model = agent_settings_patch.get("model")
-    if target_provider is None and new_model:
-      current_provider = chat.provider or "claude"
-      if providers._model_belongs_to_other_provider(new_model, current_provider):
-        target_provider = providers.provider_of_model(new_model)
-    provider_changing = (
-      target_provider is not None
-      and target_provider != (chat.provider or "claude")
-    )
-    if provider_changing and not provider_switch_allowed(chat):
+  # Capture the provider BEFORE any mutation so provider_switch logs the
+  # real transition, and only when it actually changes (see after the commit).
+  prev_provider = chat.provider
+  latest_message = transcript_rows.at(db, chat, -1)
+  legacy_handoff_ready = (
+    isinstance(latest_message, dict)
+    and latest_message.get("kind") == "compaction"
+    and latest_message.get("legacy_switch_ready") is True
+    and latest_message.get("from_provider") == (chat.provider or "claude")
+  )
+  if provider_changing:
+    if is_chat_busy(db, chat):
       raise HTTPException(
         status_code=409,
-        detail=(
-          "This chat runs in the background and stays on its original "
-          "provider; its provider can't be switched."
-        ),
+        detail="Chat is busy — finish or stop the current turn before switching.",
       )
-
-    if (target_provider or chat.provider or "claude") == "mobius" and (
-      "model" in agent_settings_patch or "effort" in agent_settings_patch
-    ):
-      selected_model = new_model or _coerce_agent_settings(chat.agent_settings_json).get("model")
-      selected_effort = agent_settings_patch.get(
-        "effort", _coerce_agent_settings(chat.agent_settings_json).get("effort"),
-      )
-      if "model" in agent_settings_patch and "effort" not in agent_settings_patch and (
-        providers.PROVIDERS["mobius"].model_effort_levels(selected_model) == []
-      ):
-        selected_effort = None
-        agent_settings_patch["effort"] = None
-      if not providers.PROVIDERS["mobius"].validate_model_effort(
-        selected_model, selected_effort,
-      ):
-        raise HTTPException(
-          status_code=422, detail="Effort does not belong to the selected Möbius model.",
-        )
-
-    if body.clear_agent_settings:
-      # Clearing picker overrides must not erase independent lifecycle state
-      # attached to an update resolver or an auto-filed Goal chat.
-      existing = _coerce_agent_settings(chat.agent_settings_json)
-      lifecycle = {key: existing[key] for key in (
-        "_app_update_resolver_batch", "archive_on_goal_complete", "drawer_hidden",
-        "recent_context",
-      ) if key in existing}
-      snapshot = providers.snapshot_chat_agent_settings(
-        data_dir,
-        chat.provider or "claude",
-        fallback_model=providers.DEFAULT_MODELS.get(chat.provider or "claude"),
-      )
-      chat.agent_settings_json = {**(snapshot or {}), **lifecycle} or None
-    elif body.agent_settings_json is not None:
-      existing = _coerce_agent_settings(chat.agent_settings_json)
-      for k, v in agent_settings_patch.items():
-        if v is None:
-          existing.pop(k, None)
-        else:
-          existing[k] = v
-      chat.agent_settings_json = existing or None
-      # SQLAlchemy doesn't always notice in-place JSON mutations even
-      # after a fresh dict assignment in older versions; flag_modified
-      # is the belt-and-suspenders fix.
-      flag_modified(chat, "agent_settings_json")
-
-    if body.auto_resume_on_limit is not None:
-      chat.auto_resume_on_limit = body.auto_resume_on_limit
-      # Existing chats keep their own stored policy. This only seeds the next
-      # chat, matching other "last picked" defaults without making the setting
-      # global at runtime. Only the owner's own input records that choice: an
-      # agent adjusting one chat must not rewrite the default for later chats.
-      if is_owner_input_principal(principal):
-        principal.owner.auto_resume_on_limit_default = body.auto_resume_on_limit
-
-    # Determine the effective target provider. The body may set it
-    # explicitly, OR it may be implied by a model-only PATCH whose
-    # `model` belongs to a different provider than the chat is
-    # currently on. The latter case used to leak through silently,
-    # leaving `chat.provider=codex` + `chat.agent_settings_json.model
-    # = claude-sonnet-X`; the runner's own cross-provider fallback
-    # (claude_sdk_runner / codex_sdk_runner) then re-normalized at
-    # turn time, masking the picker bug and running the wrong model.
-    # Infer the provider from the model whenever the user didn't
-    # state one explicitly so the chat row stays self-consistent.
-    if new_model:
-      from app.providers import _model_belongs_to_other_provider
-      model_provider = target_provider or chat.provider or "claude"
-      if _model_belongs_to_other_provider(new_model, model_provider):
-        raise HTTPException(
-          status_code=422,
-          detail="The selected model does not belong to that provider.",
-        )
-
-    # Capture the provider BEFORE any mutation so provider_switch logs the
-    # real transition, and only when it actually changes (see after the commit).
-    prev_provider = chat.provider
-    latest_message = transcript_rows.at(db, chat, -1)
-    legacy_handoff_ready = (
-      isinstance(latest_message, dict)
-      and latest_message.get("kind") == "compaction"
-      and latest_message.get("legacy_switch_ready") is True
-      and latest_message.get("from_provider") == (chat.provider or "claude")
+  if (
+    provider_changing
+    and _has_real_assistant_turn(chat)
+    and not legacy_handoff_ready
+  ):
+    raise HTTPException(
+      status_code=409,
+      detail=(
+        "This chat already has assistant turns. Use the provider-switch "
+        "handoff so the incoming provider can continue its context."
+      ),
     )
+  if target_provider is not None and target_provider in providers.PROVIDERS:
+    # Reject a switch to a disconnected provider — the picker may
+    # have raced ahead of /auth/providers/status, or the user may
+    # be on stale state. Without this check the PATCH would succeed
+    # silently and then every subsequent message turn would fail
+    # auth, leaving the user confused. 409 surfaces the real
+    # problem at pick-time. Only a real switch is checked: the picker sends
+    # the provider with every pick, and a same-provider pick must not hang
+    # on a sign-in check (a network call for Möbius) it did not change.
     if provider_changing:
-      if is_chat_busy(db, chat):
+      from app.providers import get_provider
+      candidate = get_provider(target_provider)
+      auth_error = agent_relay.sign_in_error(candidate, get_app_settings().data_dir, chat.id)
+      if auth_error is not None:
         raise HTTPException(
           status_code=409,
-          detail="Chat is busy — finish or stop the current turn before switching.",
+          detail=(
+            f"{candidate.name} is not connected. "
+            "Open Settings to connect, then try again."
+          ),
         )
-    if (
-      provider_changing
-      and _has_real_assistant_turn(chat)
-      and not legacy_handoff_ready
-    ):
-      raise HTTPException(
-        status_code=409,
-        detail=(
-          "This chat already has assistant turns. Use the provider-switch "
-          "handoff so the incoming provider can continue its context."
-        ),
-      )
-    if target_provider is not None and target_provider in providers.PROVIDERS:
-      # Reject a switch to a disconnected provider — the picker may
-      # have raced ahead of /auth/providers/status, or the user may
-      # be on stale state. Without this check the PATCH would succeed
-      # silently and then every subsequent message turn would fail
-      # auth, leaving the user confused. 409 surfaces the real
-      # problem at pick-time. Only a real switch is checked: the picker sends
-      # the provider with every pick, and a same-provider pick must not hang
-      # on a sign-in check (a network call for Möbius) it did not change.
-      if provider_changing:
-        from app.providers import get_provider
-        candidate = get_provider(target_provider)
-        auth_error = await run_in_threadpool(  # unsettled: read-only (provider sign-in check)
-          candidate.check_auth, get_app_settings().data_dir
-        )
-        if auth_error is not None:
-          raise HTTPException(
-            status_code=409,
-            detail=(
-              f"{candidate.name} is not connected. "
-              "Open Settings to connect, then try again."
-            ),
-          )
-      if chat.provider != target_provider:
-        # Sessions aren't cross-provider portable: a Claude session id
-        # is not a valid Codex thread id and vice versa. Wipe the
-        # session id when the provider actually changes so the next
-        # turn starts a fresh session for the new provider. This direct
-        # PATCH path is limited to chats without assistant turns; populated
-        # chats use the atomic handoff endpoint below.
-        chat.session_id = None
-      chat.provider = target_provider
+    if chat.provider != target_provider:
+      # Sessions aren't cross-provider portable: a Claude session id
+      # is not a valid Codex thread id and vice versa. Wipe the
+      # session id when the provider actually changes so the next
+      # turn starts a fresh session for the new provider. This direct
+      # PATCH path is limited to chats without assistant turns; populated
+      # chats use the atomic handoff endpoint below.
+      chat.session_id = None
+    chat.provider = target_provider
 
-    if chat.title != previous_title and chat.project_id is not None:
-      # Project chat names are part of the active workspace. Unlike ordinary
-      # auto-retitles, an explicit owner rename should reliably reorder that
-      # one chat in Recents.
-      chat.activity_at = now_naive_utc()
-    if body.pinned is not None:
-      # Pin order is one cross-resource collection. Join its commit boundary
-      # only after every awaited validation above has completed.
-      with drawer_pins.serialized_write():
-        superseded = drawer_pins.intent_is_superseded(
+  if chat.title != previous_title and chat.project_id is not None:
+    # Project chat names are part of the active workspace. Unlike ordinary
+    # auto-retitles, an explicit owner rename should reliably reorder that
+    # one chat in Recents.
+    chat.activity_at = now_naive_utc()
+  if body.pinned is not None:
+    # Pin order is one cross-resource collection. Join its commit boundary
+    # only after every validation above has completed.
+    with drawer_pins.serialized_write():
+      superseded = drawer_pins.intent_is_superseded(
+        body.pin_intent_client, body.pin_intent_version,
+      )
+      if not superseded and body.pinned:
+        # Pinning keeps a chat in view; archiving files it away and clears
+        # the pin (app.chat_archive). One conditional UPDATE decides both,
+        # so a stale client cannot pin a chat archived meanwhile.
+        pinned = db.query(models.Chat).filter(
+          models.Chat.id == chat.id,
+          models.Chat.archived_at.is_(None),
+        ).update(
+          {models.Chat.pinned_at: now_naive_utc()},
+          synchronize_session="fetch",
+        )
+        if not pinned:
+          db.rollback()
+          raise HTTPException(
+            status_code=409, detail="Restore this chat before pinning it.",
+          )
+      elif not superseded:
+        chat.pinned_at = None
+      db.commit()
+      if not superseded:
+        drawer_pins.record_committed_intent(
           body.pin_intent_client, body.pin_intent_version,
         )
-        if not superseded and body.pinned:
-          # Pinning keeps a chat in view; archiving files it away and clears
-          # the pin (app.chat_archive). One conditional UPDATE decides both,
-          # so a stale client cannot pin a chat archived meanwhile.
-          pinned = db.query(models.Chat).filter(
-            models.Chat.id == chat.id,
-            models.Chat.archived_at.is_(None),
-          ).update(
-            {models.Chat.pinned_at: now_naive_utc()},
-            synchronize_session="fetch",
-          )
-          if not pinned:
-            db.rollback()
-            raise HTTPException(
-              status_code=409, detail="Restore this chat before pinning it.",
-            )
-        elif not superseded:
-          chat.pinned_at = None
-        db.commit()
-        if not superseded:
-          drawer_pins.record_committed_intent(
-            body.pin_intent_client, body.pin_intent_version,
-          )
-    else:
-      db.commit()
-    db.refresh(chat)
-    if chat.title != previous_title:
-      # Manual renames publish committed route truth here so every open
-      # drawer and tab updates without a later poll. Agent-chosen names are
-      # published by the continuity checkpoint route.
-      get_system_broadcast().publish(renamed_event(chat))
-    # Record a real provider switch (Claude <-> Codex) once, after this first
-    # commit — NOT after the owner-provider mirror commit below, which would
-    # double-log. Model/effort tweaks within a provider are deliberately not
-    # logged here (high-frequency picker noise the digest doesn't need).
-    if target_provider is not None and chat.provider != prev_provider:
-      activity.log_event(
-        "provider_switch",
-        chat_id=chat.id,
-        provider=chat.provider,
-        from_provider=prev_provider,
-      )
-    # Mirror the new pick to the global default immediately. New
-    # chats read /data/shared/agent-settings.json on creation, so
-    # the user's latest model/effort/provider becomes the seed for
-    # the next new chat. Mirror is best-effort + ADDITIVE: only
-    # keys actually set on the chat are written, preserving any
-    # other keys already in the global file.
-    settings_obj = _coerce_agent_settings(chat.agent_settings_json) or {}
-    # Only the owner's own pick in her own chats seeds the next new chat: not
-    # an agent configuring one chat, and not an embedded chat, whose session
-    # may be an app's or a project member's. Model and provider are one
-    # picker choice, so both mirrors below follow this one rule.
-    owners_default_pick = principal.scope != "chat_embed" and is_owner_input_principal(principal)
-    # An auto-resume/title/pin-only PATCH must not mirror this chat's old
-    # model snapshot back into the global defaults. Only an actual picker
-    # mutation owns that side effect.
-    if owners_default_pick and settings_obj and picker_settings_changed:
-      # Model + provider are one picker choice. Persist them in one atomic
-      # shared-file update so concurrent chats cannot split the pair.
-      mirror_patch = {"provider": chat.provider}
-      for key in ("model", "effort", "effort_by_provider"):
-        value = settings_obj.get(key)
-        if value is not None:
-          mirror_patch[key] = value
-      if mirror_patch:
-        providers.update_agent_settings(
-          data_dir,
-          lambda current: {**current, **mirror_patch},
-        )
-    # Provider is part of the picker default, so mirror it only when this
-    # PATCH actually represents a picker/provider choice. A title, pin, or
-    # auto-resume-only PATCH on a historical chat must not change which
-    # provider the next new chat inherits.
-    if owners_default_pick and not body.by_agent and chat.provider:
-      if target_provider is not None or picker_settings_changed:
-        owner = db.query(models.Owner).first()
-        if owner is not None:
-          owner.provider = chat.provider
-          db.commit()
-
-    return {
-      "ok": True,
-      "pinned_at": chat.pinned_at,
-      "agent_settings_json": _coerce_agent_settings(chat.agent_settings_json) or None,
-      "provider": chat.provider or "claude",
-      "auto_resume_on_limit": bool(chat.auto_resume_on_limit),
-      "effective": effective_agent_settings(
+  else:
+    db.commit()
+  db.refresh(chat)
+  if chat.title != previous_title:
+    # Manual renames publish committed route truth here so every open
+    # drawer and tab updates without a later poll. Agent-chosen names are
+    # published by the continuity checkpoint route.
+    get_system_broadcast().publish(renamed_event(chat))
+    project_guest_chats.report_listed(db, chat)
+  # Record a real provider switch (Claude <-> Codex) once, after this first
+  # commit — NOT after the owner-provider mirror commit below, which would
+  # double-log. Model/effort tweaks within a provider are deliberately not
+  # logged here (high-frequency picker noise the digest doesn't need).
+  if target_provider is not None and chat.provider != prev_provider:
+    activity.log_event(
+      "provider_switch",
+      chat_id=chat.id,
+      provider=chat.provider,
+      from_provider=prev_provider,
+    )
+  # Mirror the new pick to the global default immediately. New
+  # chats read /data/shared/agent-settings.json on creation, so
+  # the user's latest model/effort/provider becomes the seed for
+  # the next new chat. Mirror is best-effort + ADDITIVE: only
+  # keys actually set on the chat are written, preserving any
+  # other keys already in the global file.
+  settings_obj = _coerce_agent_settings(chat.agent_settings_json) or {}
+  # Only the owner's own pick in her own chats seeds the next new chat: not
+  # an agent configuring one chat, and not an embedded chat, whose session
+  # may be an app's or a project member's. Model and provider are one
+  # picker choice, so both mirrors below follow this one rule.
+  owners_default_pick = principal.scope != "chat_embed" and is_owner_input_principal(principal)
+  # An auto-resume/title/pin-only PATCH must not mirror this chat's old
+  # model snapshot back into the global defaults. Only an actual picker
+  # mutation owns that side effect.
+  if owners_default_pick and settings_obj and picker_settings_changed:
+    # Model + provider are one picker choice. Persist them in one atomic
+    # shared-file update so concurrent chats cannot split the pair.
+    mirror_patch = {"provider": chat.provider}
+    for key in ("model", "effort", "effort_by_provider"):
+      value = settings_obj.get(key)
+      if value is not None:
+        mirror_patch[key] = value
+    if mirror_patch:
+      providers.update_agent_settings(
         data_dir,
-        _coerce_agent_settings(chat.agent_settings_json) or None,
-        provider=chat.provider or "claude",
-      ),
-    }
+        lambda current: {**current, **mirror_patch},
+      )
+  # Provider is part of the picker default, so mirror it only when this
+  # PATCH actually represents a picker/provider choice. A title, pin, or
+  # auto-resume-only PATCH on a historical chat must not change which
+  # provider the next new chat inherits.
+  if owners_default_pick and not body.by_agent and chat.provider:
+    if target_provider is not None or picker_settings_changed:
+      owner = db.query(models.Owner).first()
+      if owner is not None:
+        owner.provider = chat.provider
+        db.commit()
+
+  return {
+    "ok": True,
+    "pinned_at": chat.pinned_at,
+    "agent_settings_json": _coerce_agent_settings(chat.agent_settings_json) or None,
+    "provider": chat.provider or "claude",
+    "auto_resume_on_limit": bool(chat.auto_resume_on_limit),
+    "effective": effective_agent_settings(
+      data_dir,
+      _coerce_agent_settings(chat.agent_settings_json) or None,
+      provider=chat.provider or "claude",
+    ),
+  }
 
 
 @router.post("/{chat_id}/archive", dependencies=[Depends(reject_cross_site)])
@@ -2710,8 +2975,9 @@ def get_chat_usage(
 ):
   """Return provider-neutral token accounting for every durable chat run.
 
-  The owner reads any chat's; an app reads its own chat's through that
-  chat's embedded session, which carries ``chat:usage``.
+  The owner reads any chat's; an app, or a project member who pays for
+  their own chat, reads that chat's through its embedded session, which
+  carries ``chat:usage``.
 
   Historical rows created before usage capture remain visible with null
   counters, so callers can distinguish zero usage from missing coverage.
@@ -2961,6 +3227,7 @@ async def soft_delete_chat(chat_id: str, owner: models.Owner, db: Session) -> Re
         get_system_broadcast().publish(
           {"type": "chat_deleted", "chatId": str(chat_id)}
         )
+        project_guest_chats.report_listed(db, chat)
         publish_recovery_notification(recovery_notification_id)
       # Flag the chat soft-deleted in the registry (NOT forget_chat, which resets
       # the generation counter to a reusable 0). mark_chat_deleted preserves the
@@ -3085,6 +3352,7 @@ async def recover_chat(
       get_system_broadcast().publish(
         {"type": "chat_recovered", "chatId": str(chat_id)}
       )
+      project_guest_chats.report_listed(db, chat)
   response = {"ok": True}
   if completed_at is not None:
     response["completed_at"] = completed_at
@@ -3097,8 +3365,7 @@ async def recover_chat(
 async def switch_chat_provider(
   body: ChatProviderSwitch,
   chat_id: str,
-  principal: Principal = Depends(get_principal),
-  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  principal: Principal = Depends(get_chat_lifecycle_principal),
   db: Session = Depends(get_db),
 ):
   """Move a chat to another provider and atomically commit its handover.
@@ -3109,12 +3376,16 @@ async def switch_chat_provider(
   either provider is out of allowance. The writer appends that context,
   changes provider/settings, and clears the outgoing session in one
   transaction. Any contention failure leaves every durable field unchanged.
+  A project member who pays for their own chat switches it through its
+  embedded session (``get_chat_lifecycle_principal``); their pick never
+  becomes the owner's default for new chats.
   """
   from app.chat_queue import get_transition_lock
 
   async with get_transition_lock(chat_id):
     return await _switch_chat_provider_locked(
-      body, chat_id, db, owner_pick=is_owner_input_principal(principal),
+      body, chat_id, db, principal,
+      owner_pick=principal.scope != "chat_embed" and is_owner_input_principal(principal),
     )
 
 
@@ -3140,6 +3411,7 @@ async def _switch_chat_provider_locked(
   body: ChatProviderSwitch,
   chat_id: str,
   db: Session,
+  principal: Principal,
   *,
   owner_pick: bool,
 ):
@@ -3149,7 +3421,7 @@ async def _switch_chat_provider_locked(
     messages_fingerprint,
   )
 
-  chat = get_active_chat_or_404(db, chat_id)
+  chat = get_active_chat_for_principal(db, chat_id, principal)
   if not provider_switch_allowed(chat):
     raise HTTPException(
       status_code=409,
@@ -3227,7 +3499,9 @@ async def _switch_chat_provider_locked(
     )
   data_dir = get_settings().data_dir
   candidate = providers.get_provider(body.provider)
-  auth_error = await run_in_threadpool(candidate.check_auth, data_dir)
+  auth_error = await run_in_threadpool(
+    agent_relay.sign_in_error, candidate, data_dir, chat_id,
+  )
   if auth_error is not None:
     raise HTTPException(status_code=409, detail=auth_error)
 
@@ -3308,7 +3582,7 @@ async def _switch_chat_provider_locked(
 async def compact_chat(
   chat_id: str,
   body: ChatCompactRequest | None = None,
-  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  principal: Principal = Depends(get_chat_lifecycle_principal),
   db: Session = Depends(get_db),
 ):
   """Compact the next turn while keeping the old two-call switch compatible.
@@ -3316,8 +3590,12 @@ async def compact_chat(
   Manual compaction stores a briefing and resets the current provider session
   atomically. Older clients may then PATCH the provider; the marker remains
   tagged so ``patch_chat`` accepts it exactly once as the handoff proof. New
-  provider switches use the atomic ``/provider-switch`` route.
+  provider switches use the atomic ``/provider-switch`` route. A project
+  member who pays for their own chat condenses it through its embedded
+  session (``get_chat_lifecycle_principal``); its summary is asked of the
+  model through their Möbius (``compaction._summary_access``).
   """
+  require_active_chat_access(db, chat_id, principal)
   if body is not None and body.recovery_id is not None and body.batch_id is None:
     raise HTTPException(422, "Continue compaction requires a new batch request identity.")
   if body is not None and body.batch_id is not None:
@@ -3340,7 +3618,7 @@ async def compact_chat(
   )
 
   async with get_transition_lock(chat_id):
-    chat = get_active_chat_or_404(db, chat_id)
+    chat = get_active_chat_for_principal(db, chat_id, principal)
     if not provider_switch_allowed(chat):
       raise HTTPException(
         status_code=409,
@@ -3383,6 +3661,7 @@ async def compact_chat(
           model=settings_obj.get("model"),
           effort=settings_obj.get("effort"),
           custom_instructions=instructions,
+          chat_id=chat_id,
         )
       except CompactionError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -3420,23 +3699,23 @@ async def compact_chat(
 @router.get("/{chat_id}/compact-progress")
 def get_compaction_progress(
   chat_id: str,
-  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+  principal: Principal = Depends(get_chat_lifecycle_observer),
   db: Session = Depends(get_db),
 ):
   """Read saved manual preparation; observing it never starts provider work."""
   from app.manual_compaction import latest_progress
-  return {"progress": latest_progress(db, get_active_chat_or_404(db, chat_id))}
+  return {"progress": latest_progress(db, get_active_chat_for_principal(db, chat_id, principal))}
 
 
 @router.post("/{chat_id}/compact-stop", dependencies=[Depends(reject_cross_site)])
 async def stop_manual_compaction(
   chat_id: str,
-  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+  principal: Principal = Depends(get_chat_lifecycle_observer),
   db: Session = Depends(get_db),
 ):
   """Cancel context preparation only, leaving queued input and session intact."""
   from app.runner_registry import RunnerKind, registry
-  get_active_chat_or_404(db, chat_id)
+  require_active_chat_access(db, chat_id, principal)
   db.close()
   handle = registry.get_handle(chat_id, RunnerKind.COMPACTION)
   if handle is not None:
@@ -3833,17 +4112,52 @@ def _app_chat_started(chat: models.Chat, db: Session) -> bool:
   )
 
 
+# Every column `_app_chat_summary` reads. SQLite stores the legacy transcript
+# inline before most of these, so reading them from the chat row walks that
+# chat's whole history; the ``ix_chats_app_list`` covering index (migration
+# 0123) serves them instead. A new summary column needs a new migration that
+# replaces the index under a new name (IF NOT EXISTS matches names only).
+_APP_CHAT_SUMMARY_COLUMNS = (
+  models.Chat.id,
+  models.Chat.title,
+  models.Chat.title_locked,
+  models.Chat.created_by_app_id,
+  models.Chat.created_at,
+  models.Chat.updated_at,
+  models.Chat.activity_at,
+  models.Chat.has_messages,
+  models.Chat.pending_question_id,
+  models.Chat.provider,
+  models.Chat.agent_settings_json,
+  models.Chat.agent_access,
+)
+# Newest first, as `_app_chat_sort_ts` orders loaded chats; the id breaks ties
+# so a page boundary is exact. Typed as the stored text so a page cursor
+# compares the exact stored value rather than a re-formatted datetime.
+_APP_CHAT_SORT_AT = func.coalesce(
+  models.Chat.activity_at, models.Chat.updated_at, models.Chat.created_at,
+  type_=Text,
+)
+
+
 @app_chat_router.get("")
 def list_app_chats(
   scope: str | None = None,
+  limit: int | None = Query(default=None, ge=1, le=500),
+  before: str | None = Query(default=None, max_length=64),
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ):
-  """Lists active app-owned chats for the calling app token.
+  """Lists active app-owned chats for the calling app token, newest first.
 
   `scope` is an app-defined grouping key for embedded UX (for example, a
   workout session id). Owner tokens stay on `/api/chats`; this endpoint is the
   app's private chat index and never returns another app's rows.
+
+  Without `limit` the answer is the complete list. With it, the answer is one
+  page; pass the last row's id as `before` for the next one, until a page is
+  shorter than `limit`. `before` resolves that chat's current position, so a
+  chat whose activity moves between reads may appear on two pages.
   """
   if principal.app_id is None:
     raise HTTPException(
@@ -3854,13 +4168,38 @@ def list_app_chats(
     clean_scope = _clean_app_chat_text(scope, _CHAT_SCOPE_MAX, "scope")
   except ValueError as exc:
     raise HTTPException(status_code=422, detail=str(exc))
-  chats = db.query(models.Chat).filter(
-    models.Chat.deleted_at.is_(None),
+  query = db.query(*_APP_CHAT_SUMMARY_COLUMNS).filter(
     models.Chat.created_by_app_id == principal.app_id,
-  ).all()
+    models.Chat.deleted_at.is_(None),
+  )
   if clean_scope is not None:
-    chats = [c for c in chats if chat_scope(c) == clean_scope]
-  chats.sort(key=_app_chat_sort_ts, reverse=True)
+    query = query.filter(chat_scope_is(clean_scope))
+  if before is not None:
+    # A deleted chat still marks its place, so a page walk survives the app
+    # deleting the row it last read.
+    cursor = db.query(_APP_CHAT_SORT_AT, models.Chat.id).filter(
+      models.Chat.id == before,
+      models.Chat.created_by_app_id == principal.app_id,
+    ).first()
+    if cursor is None:
+      raise HTTPException(status_code=422, detail="Unknown app chat cursor.")
+    cursor_at, cursor_id = cursor
+    # SQLite sorts undated chats last in a descending order.
+    undated_after = and_(
+      _APP_CHAT_SORT_AT.is_(None), models.Chat.id < cursor_id,
+    )
+    query = query.filter(
+      or_(
+        _APP_CHAT_SORT_AT < cursor_at,
+        and_(_APP_CHAT_SORT_AT == cursor_at, models.Chat.id < cursor_id),
+        _APP_CHAT_SORT_AT.is_(None),
+      )
+      if cursor_at is not None else undated_after,
+    )
+  query = query.order_by(_APP_CHAT_SORT_AT.desc(), models.Chat.id.desc())
+  if limit is not None:
+    query = query.limit(limit)
+  chats = query.all()
   usage_by_chat: dict[str, dict] = {}
   if chats:
     aggregate_fields = [
@@ -3961,6 +4300,19 @@ def _app_chat_access(requested: dict | None, app_id: int, db: Session) -> dict |
   app_role = role_from_contract(
     getattr(db.get(models.App, app_id), "capability_contract", None)
   )
+  if "scope" not in access:
+    # The app's own access with only some of its connections: an Admin app's,
+    # naming only connections it declares.
+    declared = (
+      set(app_role.connections) | set(app_role.optional_connections)
+      if app_role is not None and not app_role.confined else set()
+    )
+    if not set(access["connections"]) <= declared:
+      raise HTTPException(
+        status_code=422,
+        detail="agent_access can name only connections this app declares.",
+      )
+    return access
   wanted = AgentRole(access["scope"], tuple(access["allow_tools"]), "")
   if app_role is not None and not app_role.covers(wanted):
     raise HTTPException(
@@ -4112,11 +4464,11 @@ def _resolve_scoped_start(
       db.commit()
       binding = None
   if binding is None:
-    candidates = db.query(models.Chat).filter(
-      models.Chat.deleted_at.is_(None),
+    matches = db.query(models.Chat).filter(
       models.Chat.created_by_app_id == app_id,
+      models.Chat.deleted_at.is_(None),
+      chat_scope_is(scope),
     ).all()
-    matches = [chat for chat in candidates if chat_scope(chat) == scope]
     if not matches:
       return "absent", None, None
     chat = max(matches, key=_app_chat_sort_ts)

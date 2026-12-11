@@ -227,6 +227,11 @@ MANAGED_EXACT_ROUTES = frozenset({
   ("POST", "/api/instance/v1/credits/key"),
   ("POST", "/api/instance/v1/railway/connect/start"),
   ("POST", "/api/instance/v1/railway/plan/refresh"),
+  # Email reset of the vault password: the owner's account keeps one share
+  # of this installation's recovery key (the identity family covers its
+  # GET and POST routes).
+  ("PUT", "/api/instance/v1/identity/vault-recovery/share"),
+  ("DELETE", "/api/instance/v1/identity/vault-recovery/share"),
 })
 # Opt-in read extensions, each spelled exactly ``<name>=1`` in canonical order.
 MANAGED_QUERY_ROUTES = {
@@ -242,6 +247,10 @@ MANAGED_RAILWAY_INSTANCE_WRITES = (
   )),
 )
 MANAGED_USER_AGENT = "mobius-managed-deployment/1"
+# Each phase of a managed upstream call (connect, send, read) waits this long.
+# The app's vault-recovery calls wait longer than all three together, so the
+# app never gives up on a share write the broker may still hear back about.
+MANAGED_UPSTREAM_TIMEOUT = 30.0
 
 # Monotonic marker read (without importing this module) by the frozen launcher
 # and runtime provenance. Bump it whenever the served app starts depending on
@@ -252,8 +261,9 @@ MANAGED_USER_AGENT = "mobius-managed-deployment/1"
 # 5 = account review routes; 6 = shared access; 7 = recipient invitation response;
 # 8 = native push relay routes; 9 = Railway inventory read options;
 # 10 = community listing sort; 11 = Railway display-only cost read option;
-# 12 = managed credits key for one-tap credits pairing.
-BROKER_ROUTE_EPOCH = 12
+# 12 = managed credits key for one-tap credits pairing;
+# 13 = vault email reset share upload and removal.
+BROKER_ROUTE_EPOCH = 13
 
 # Declarative public forwarding policy. Callers never supply a target URL,
 # audience, or arbitrary upstream path. Contribution and community routes are
@@ -266,6 +276,19 @@ INFERENCE_ROUTES = {
     "inference:responses", "mobius-agent-gateway", "gateway"
   ),
 }
+
+# A gateway that says so on its runtime responses (``x-mobius-gateway-direct:
+# v1``) verifies this instance's own signed request itself, so a model call no
+# longer waits for the launcher to mint a capability first. The signed request
+# carries the same binding as a capability request but its own audience, which
+# the launcher never exchanges, so it authorizes exactly one gateway call. Until
+# a gateway says so, and for a while after it refuses one, every call uses a
+# launcher capability exactly as before.
+GATEWAY_AUDIENCE = "mobius-agent-gateway"
+GATEWAY_DIRECT_AUDIENCE = "mobius-agent-gateway-direct"
+GATEWAY_DIRECT_HEADER = "x-mobius-gateway-direct"
+GATEWAY_DIRECT_TOKEN_PREFIX = "mxa1."
+GATEWAY_DIRECT_PAUSE_SECONDS = 60.0
 
 # Native push: the relay holds the FCM credentials for every installation,
 # so it authenticates each request by its capability (installation + linked
@@ -911,6 +934,8 @@ class Broker:
     self.client = httpx.Client(timeout=30.0, follow_redirects=False)
     # Codex's opaque ref_ids are local to one search session, not a durable index.
     self.search_sessions: dict[str, dict[str, Any]] = {}
+    self.gateway_direct = False
+    self.gateway_direct_paused_until = 0.0
     _adopt_historical_launcher_files()
     self.state = self._load_state()
 
@@ -1376,7 +1401,7 @@ class Broker:
     material += b"\0" + metadata + b"\0" + body
     return "broker:" + hashlib.sha256(material).hexdigest()
 
-  def _capability(
+  def _request_claims(
     self,
     *,
     audience: str,
@@ -1386,7 +1411,7 @@ class Broker:
     body: bytes,
     request_id: str,
     idempotency_key: str = "",
-  ) -> str:
+  ) -> dict[str, Any]:
     with self.lock:
       state = dict(self.state or {})
     if not state:
@@ -1413,9 +1438,12 @@ class Broker:
       claims["idempotency_key_sha256"] = hashlib.sha256(
         idempotency_key.encode("utf-8")
       ).hexdigest()
+    return claims
+
+  def _capability(self, **binding: Any) -> str:
     response = self.client.post(
       f"{IDENTITY_BASE_URL}/identity/capabilities",
-      json={"assertion": self._sign(claims)},
+      json={"assertion": self._sign(self._request_claims(**binding))},
       headers={"Accept": "application/json"},
     )
     response.raise_for_status()
@@ -1424,6 +1452,34 @@ class Broker:
     if not isinstance(token, str) or token.count(".") != 2:
       raise ValueError("identity service returned an invalid capability")
     return token
+
+  def _direct_gateway_token(self, **binding: Any) -> str:
+    """This instance's own signed request, for a gateway that verifies it."""
+    claims = self._request_claims(**{**binding, "audience": GATEWAY_DIRECT_AUDIENCE})
+    envelope = json.dumps(
+      self._sign(claims), sort_keys=True, separators=(",", ":")
+    ).encode()
+    return GATEWAY_DIRECT_TOKEN_PREFIX + _b64(envelope)
+
+  def _use_gateway_direct(self) -> bool:
+    return self.gateway_direct and time.monotonic() >= self.gateway_direct_paused_until
+
+  @staticmethod
+  def _gateway_refused_direct(response: httpx.Response) -> bool:
+    # The gateway's own refusal comes before it reserves or forwards anything.
+    # A 401 relayed from the model service carries the reservation the gateway
+    # already settled, so that request must not be sent a second time.
+    return (
+      response.status_code == 401
+      and "x-mobius-reservation-id" not in response.headers
+    )
+
+  def _note_gateway_response(self, response: httpx.Response, *, direct: bool) -> None:
+    self.gateway_direct = response.headers.get(GATEWAY_DIRECT_HEADER) == "v1"
+    if direct and self._gateway_refused_direct(response):
+      self.gateway_direct_paused_until = (
+        time.monotonic() + GATEWAY_DIRECT_PAUSE_SECONDS
+      )
 
   def proxy(
     self,
@@ -1458,7 +1514,7 @@ class Broker:
         issuer + managed_path,
         content=body if body else None,
         headers=forwarded,
-        timeout=30.0,
+        timeout=MANAGED_UPSTREAM_TIMEOUT,
       )
       return self.client.send(request, stream=True)
     declared = INFERENCE_ROUTES.get((method, route_path)) if not split.query else None
@@ -1513,38 +1569,56 @@ class Broker:
       "mobius-push-relay",
     } and not idempotency_key:
       raise ValueError("an idempotency key is required")
-    capability = self._capability(
-      audience=audience,
-      scope=scope,
-      method=method,
-      path=path,
-      body=body,
-      request_id=request_id,
-      idempotency_key=idempotency_key,
-    )
-    forwarded = {
-      "Authorization": f"Bearer {capability}",
-      "Accept": headers.get("accept", "*/*"),
-      "Accept-Encoding": "identity",
-      "Content-Type": headers.get("content-type", "application/json"),
-      "X-Mobius-Request-Id": request_id,
+    binding = {
+      "audience": audience,
+      "scope": scope,
+      "method": method,
+      "path": path,
+      "body": body,
+      "request_id": request_id,
+      "idempotency_key": idempotency_key,
     }
-    metadata = headers.get("x-codex-turn-metadata")
-    if metadata:
-      forwarded["x-codex-turn-metadata"] = metadata
-    if idempotency_key:
-      forwarded["Idempotency-Key"] = idempotency_key
-    request = self.client.build_request(
-      method,
-      target + path,
-      content=body if body else None,
-      headers=forwarded,
-      timeout=None if path == "/v1/responses" else 30.0,
+
+    def send(authorization: str) -> httpx.Response:
+      forwarded = {
+        "Authorization": f"Bearer {authorization}",
+        "Accept": headers.get("accept", "*/*"),
+        "Accept-Encoding": "identity",
+        "Content-Type": headers.get("content-type", "application/json"),
+        "X-Mobius-Request-Id": request_id,
+      }
+      metadata = headers.get("x-codex-turn-metadata")
+      if metadata:
+        forwarded["x-codex-turn-metadata"] = metadata
+      if idempotency_key:
+        forwarded["Idempotency-Key"] = idempotency_key
+      request = self.client.build_request(
+        method,
+        target + path,
+        content=body if body else None,
+        headers=forwarded,
+        timeout=None if path == "/v1/responses" else 30.0,
+      )
+      # Do not buffer Responses API streams in the privileged broker. Besides
+      # preserving token-by-token UX, this bounds the broker's memory footprint
+      # for a response controlled by the upstream provider.
+      return self.client.send(request, stream=True)
+
+    if audience != GATEWAY_AUDIENCE:
+      return send(self._capability(**binding))
+    direct = self._use_gateway_direct()
+    response = send(
+      self._direct_gateway_token(**binding) if direct else self._capability(**binding)
     )
-    # Do not buffer Responses API streams in the privileged broker. Besides
-    # preserving token-by-token UX, this bounds the broker's memory footprint
-    # for a response controlled by the upstream provider.
-    return self.client.send(request, stream=True)
+    self._note_gateway_response(response, direct=direct)
+    if direct and self._gateway_refused_direct(response):
+      # The gateway refused before it admitted or forwarded anything, so sending
+      # the same request once more with a launcher capability cannot run it
+      # twice; that path stays authoritative for every refusal.
+      response.close()
+      response = send(self._capability(**binding))
+      self._note_gateway_response(response, direct=False)
+    return response
 
 
 class RequestBodyTooLarge(ValueError):

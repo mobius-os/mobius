@@ -59,20 +59,20 @@
 
 .pa__btn {
   align-self: inherit;
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
-  border: none;
+  background: var(--btn-fill, var(--surface-2));
+  color: var(--text);
+  border: 1px solid var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
   /* Unified primary-CTA radius with .settings__btn (8px). Compact
      action chips like .provider-row__action stay pill-shaped
      (999px); .pa__btn is a form CTA, not a chip, so it joins the
      primary family. */
-  /* Match .settings__btn exactly (8px radius / 10px 18px / weight 500)
-     so the provider CTA and the settings Save button read as one button
-     family — they previously drifted to 20px padding + weight 600. */
+  /* Match .settings__btn exactly (neutral fill, faint ink edge, 8px radius,
+     10px 18px, bold label) so the provider CTA and the settings Save button
+     read as one button family. */
   border-radius: 8px;
   padding: 10px 18px;
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   transition: background 0.15s;
 }
@@ -84,7 +84,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .pa__btn:hover:not(:disabled) {
-    background: var(--accent-fill-hover, var(--accent-hover));
+    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
   }
 }
 
@@ -96,6 +96,7 @@
 .pa__btn--sm {
   padding: 5px 12px;
   font-size: 13px;
+  font-weight: 500;
   background: transparent;
   color: var(--text);
   border: 1px solid var(--border);
@@ -119,7 +120,8 @@
 }
 
 .pa__muted a {
-  color: var(--accent-text, var(--accent));
+  color: inherit;
+  text-underline-offset: 2px;
   text-decoration: underline;
 }
 
@@ -195,7 +197,7 @@
 }
 
 .codex-auth__step a {
-  color: var(--accent-text, var(--accent));
+  color: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -450,7 +452,7 @@
   width: 22px; height: 22px; display: grid; place-items: center; border-radius: 50%;
   border: 1px solid var(--border, var(--border-light)); color: var(--muted); font-size: 11.5px;
 }
-.gemini-step__n--now { border-color: var(--accent); color: var(--accent-text, var(--accent)); }
+.gemini-step__n--now { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); color: var(--text); font-weight: 700; }
 .gemini-step__body { display: grid; gap: 6px; min-width: 0; }
 .gemini-step__title { font-weight: 600; color: var(--text); }
 

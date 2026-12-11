@@ -8,7 +8,8 @@ import useAuthedImageUrl from '../../hooks/useAuthedImageUrl.js'
 import { AVATAR_PATH, avatarKey, mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
 import {
   AVATAR_TYPES,
-  HANDLE_PATTERN,
+  NEW_HANDLE_PATTERN,
+  cleanHandleInput,
   avatarProblem,
   profileInitial,
 } from '../../lib/mobiusAccount.js'
@@ -101,7 +102,7 @@ export default function WalkthroughProfile({ controller }) {
   const [error, setError] = useState('')
   const profile = identity?.profile
   const handle = profile?.handle
-  const valid = HANDLE_PATTERN.test(value)
+  const valid = NEW_HANDLE_PATTERN.test(value)
   const signedOut = identity && !profile && identity.account_mode === 'signed_out'
   const canEdit = Boolean(profile) && !identity?.account_unavailable
 
@@ -162,10 +163,10 @@ export default function WalkthroughProfile({ controller }) {
         <label htmlFor="wt-handle">{handle ? 'New handle' : 'Choose your handle'}</label>
         <div className={`wt-handle__field${error ? ' has-error' : ''}`}>
           <span aria-hidden="true">@</span>
-          <input id="wt-handle" value={value} onChange={event => { setValue(event.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '')); setError('') }} maxLength={30} autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="yourname" aria-invalid={Boolean(error)} aria-describedby="wt-handle-hint" />
+          <input id="wt-handle" value={value} onChange={event => { setValue(cleanHandleInput(event.target.value)); setError('') }} maxLength={30} autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="yourname" aria-invalid={Boolean(error)} aria-describedby="wt-handle-hint" />
           {valid && <span className="wt-handle__ok"><CheckIcon size={15} /></span>}
         </div>
-        <p id="wt-handle-hint" className="wt-profile__fine">Use 3 to 30 lowercase letters, numbers, or underscores. We’ll tell you if it is taken.</p>
+        <p id="wt-handle-hint" className="wt-profile__fine">Use 3 to 30 letters or numbers, with hyphens only between them. We’ll tell you if it is taken.</p>
         <div className="wt-profile__actions">
           <button type="submit" className="wt-btn wt-btn--primary" disabled={!valid || saving}>{saving ? 'Claiming…' : 'Claim handle'}</button>
           {handle && <button type="button" className="wt-btn" onClick={() => { setEditing(false); setError('') }}>Cancel</button>}

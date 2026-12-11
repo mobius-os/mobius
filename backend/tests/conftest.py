@@ -55,6 +55,15 @@ os.environ["MOBIUS_BAKED_BACKEND"] = f"{_tmp}/no-baked-backend"
 for _name in [name for name in os.environ if name.startswith("RAILWAY_")]:
   del os.environ[_name]
 
+# DATA_DIR above isolates derived paths only; a hardcoded /data write would
+# still hit a host's live volume and pass here while CI degrades. Deny those
+# writes before any app module (or its import-time startup code) loads.
+from tests import data_write_guard as _data_write_guard
+
+_data_write_guard.install(
+  str(Path(__file__).resolve().parents[2]), _tmp, tempfile.gettempdir(),
+)
+
 # Production entrypoint proves the image-owned filesystem half before FastAPI
 # starts. Reproduce that boundary in the host-only runtime so startup can
 # combine it with the configured test database migration.
@@ -116,11 +125,20 @@ if (
     returncode=2,
   )
 
-from app.schema_migrations import _add_transcript_rows, _create_chat_search_tables
+from app.schema_migrations import (
+  _add_transcript_rows, _create_chat_search_tables, _retire_transcript_mirror,
+)
 from app.main import app
 from app.routes import auth as auth_module
 from app.routes.auth import _limiter as auth_limiter
 from app.routes.notifications import limiter as notifications_limiter
+
+# platform_boot is image-owned boot code that runs before Settings exists, so
+# its /data paths are literal by design. Point them at the test DATA_DIR.
+from app import platform_boot as _platform_boot
+
+_platform_boot.UNREADY_BOOTS = Path(_tmp) / ".platform-unready-boots.json"
+_platform_boot.BOOT_LOG = Path(_tmp) / "logs" / "platform-boot.jsonl"
 
 # Disable rate limiters during tests.
 app.state.limiter.enabled = False
@@ -173,6 +191,14 @@ def real_end_orphaned_hosts(monkeypatch):
   real = helper_hosts.end_orphaned_hosts
   monkeypatch.setattr(helper_hosts, "end_orphaned_hosts", lambda: 0)
   return real
+
+
+@pytest.fixture(autouse=True)
+def no_real_download_exit(monkeypatch):
+  """Shared projects' rooms and builds get the download exit's address
+  without starting the real one (``egress_proxy``)."""
+  from app import egress_proxy
+  monkeypatch.setattr(egress_proxy, "address", lambda: ("127.0.0.1", 18129))
 
 
 @pytest.fixture(autouse=True)
@@ -260,113 +286,11 @@ def _isolate_git_env(monkeypatch, tmp_path, tmp_path_factory):
   )
 
 
-def _assert_legacy_mirrors_rows(connection) -> None:
-  """Suite-wide guard: a converted chat's legacy column equals its rows.
-
-  The previous release reads only ``chats.messages``; every committed state
-  this suite produces must leave it the decoded value of the rows.
-  """
-  import json as _json
-
-  def canonical(value):
-    return _json.dumps(value, sort_keys=True)
-
-  for chat_id, legacy in connection.exec_driver_sql(
-    "SELECT c.id, c.messages FROM chats c JOIN chat_transcript_state s ON s.chat_id = c.id"
-  ).fetchall():
-    rows = [_json.loads(body) for (body,) in connection.exec_driver_sql(
-      "SELECT body FROM chat_messages WHERE chat_id = ? ORDER BY seq", (chat_id,),
-    ).fetchall()]
-    assert canonical(_json.loads(legacy)) == canonical(rows), (
-      f"chat {chat_id}: chats.messages does not mirror its rows"
-    )
-
-
-_ALL_UNCONVERTED_PAUSED = [False]
-
-
 def pytest_configure(config):
-  config.addinivalue_line(
-    "markers", "converted_chats: keep chats converted in all-unconverted mode",
-  )
   config.addinivalue_line(
     "markers",
     "real_in_process_restart: run the real restart_this_worker (its signals stubbed)",
   )
-
-
-@pytest.fixture(autouse=True)
-def _converted_chats_marker(request):
-  _ALL_UNCONVERTED_PAUSED[0] = request.node.get_closest_marker("converted_chats") is not None
-  yield
-  _ALL_UNCONVERTED_PAUSED[0] = False
-
-
-def _install_all_unconverted_mode():
-  """All-unconverted mode (MOBIUS_TEST_ALL_UNCONVERTED=1).
-
-  At every commit every chat loses its conversion marker, as if the previous
-  release had just written all of them: the state a first boot after an
-  update serves, at every moment of every test. Readers must then serve each
-  chat exactly from its legacy value, and each write converts its chat
-  inline again. Two guards hold throughout: no conversion runs on the event
-  loop's thread, and the event loop never blocks waiting for the writer.
-  Off by default. A test marked ``converted_chats`` pins the converted state
-  itself (conversion mechanics, converted-only search prose, row-path query
-  shapes) and runs with conversion left as it is.
-  """
-  if os.environ.get("MOBIUS_TEST_ALL_UNCONVERTED") != "1":
-    return
-  import asyncio
-  import functools
-
-  from sqlalchemy import event as sa_event
-  from sqlalchemy import text as sa_text
-  from sqlalchemy.orm import Session as SASession
-
-  from app import chat_writer as mode_chat_writer
-  from app import transcript_rows as mode_transcript_rows
-
-  def on_event_loop() -> bool:
-    try:
-      asyncio.get_running_loop()
-    except RuntimeError:
-      return False
-    return True
-
-  # Registered after transcript_rows' mirror listener, so it runs after it.
-  @sa_event.listens_for(SASession, "before_commit")
-  def unconvert_every_chat(session):
-    if _ALL_UNCONVERTED_PAUSED[0] or session.in_nested_transaction():
-      return
-    if session.execute(sa_text("SELECT 1 FROM chat_transcript_state LIMIT 1")).first():
-      session.execute(sa_text("DELETE FROM chat_transcript_state"))
-
-  # The process fact would otherwise end every per-read marker check.
-  mode_transcript_rows.mark_all_converted = lambda _db: None
-
-  import sys
-
-  def called_by_test_code() -> bool:
-    # A test seeding its own fixture state directly is not a production path.
-    frame = sys._getframe(2)
-    while frame is not None and frame.f_code.co_filename.endswith("transcript_rows.py"):
-      frame = frame.f_back
-    return frame is not None and "/tests/" in frame.f_code.co_filename
-
-  def off_the_loop(function):
-    @functools.wraps(function)
-    def wrapper(*args, **kwargs):
-      assert not on_event_loop() or called_by_test_code(), (
-        f"{function.__name__} ran on the event loop")
-      return function(*args, **kwargs)
-    return wrapper
-
-  mode_transcript_rows.convert = off_the_loop(mode_transcript_rows.convert)
-  mode_chat_writer.wait_ack = off_the_loop(mode_chat_writer.wait_ack)
-
-
-_install_all_unconverted_mode()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -379,6 +303,7 @@ def _test_schema():
   # ORM model, so install their migration-owned schema explicitly here.
   _create_chat_search_tables(engine)
   _add_transcript_rows(engine)
+  _retire_transcript_mirror(engine)
   yield
   with engine.begin() as connection:
     connection.exec_driver_sql("DROP TABLE IF EXISTS chat_search_entries_fts")
@@ -428,6 +353,7 @@ def fresh_db():
   restart_util_mod._RESTART_ADMITTED = False
   chat_mod._clear_after_terminal_generation.clear()
   chat_mod._clear_after_terminal_status.clear()
+  chat_mod._clear_after_terminal_broadcast.clear()
   chat_mod._park_handoffs.clear()
   chat_mod._next_limit_auto_resume_at = 0.0
   bc_mod._broadcasts.clear() if hasattr(bc_mod, "_broadcasts") else None
@@ -453,11 +379,6 @@ def fresh_db():
   # would otherwise hold a stale identity map across the drop/create.
   from app import chat_writer as chat_writer_mod
   chat_writer_mod.stop_writer(timeout=5)
-  # Per-engine schema and "all converted" facts describe one database; the
-  # suite reuses one engine across tests that rebuild its state.
-  from app import transcript_rows as transcript_rows_mod
-  transcript_rows_mod.reset_conversion_facts()
-  chat_writer_mod.transcript_conversion_status.update(state="idle", error=None, failed={})
   from app.database import SessionLocal as _WriterSession
   chat_writer_mod.start_writer(_WriterSession)
   # start_writer intentionally publishes before its worker opens and probes
@@ -526,12 +447,10 @@ def fresh_db():
   # The writer is already stopped, so no background transaction can race this
   # cleanup; the next test still gets a fresh actor and SQLAlchemy session.
   with engine.begin() as connection:
-    _assert_legacy_mirrors_rows(connection)
-    # These disposable tables are migration-owned rather than ORM-owned, so
-    # Base.metadata cannot include them in the generic deletion pass. Deleting
+    # This disposable table is migration-owned rather than ORM-owned, so
+    # Base.metadata cannot include it in the generic deletion pass. Deleting
     # search rows first also drives the SQLite external-content FTS triggers.
-    for name in ("chat_search_docs", "chat_search_state", "chat_search_entries"):
-      connection.exec_driver_sql(f'DELETE FROM "{name}"')
+    connection.exec_driver_sql('DELETE FROM "chat_search_entries"')
     for table in reversed(Base.metadata.sorted_tables):
       connection.execute(table.delete())
 
@@ -712,6 +631,21 @@ def pytest_sessionfinish(session):
     return
   record = {path: round(seconds, 1) for path, seconds in sorted(_recorded_weights.items())}
   _SHARD_WEIGHTS.write_text(_json.dumps(record, indent=2) + "\n")
+
+
+@pytest.fixture(autouse=True)
+def _no_literal_data_writes():
+  """Fail a test whose code wrote a literal /data path, even if it swallowed
+  the PermissionError the guard raised (see tests/data_write_guard.py).
+  Denials from import time or a lingering thread surface on the next test."""
+  yield
+  violations = _data_write_guard.take_violations()
+  if violations:
+    pytest.fail(
+      "wrote the live /data volume instead of DATA_DIR: "
+      + "; ".join(sorted(set(violations))[:10]),
+      pytrace=False,
+    )
 
 
 @pytest.fixture(autouse=True)

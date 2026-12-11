@@ -14,7 +14,8 @@ import uuid
 from datetime import UTC, datetime
 from typing import Awaitable
 
-from app import tracing
+from app import project_watch, tracing
+from app.activity import log_event
 from app.agent_lifecycle import normalize_chat_event
 from app.broadcast import get_broadcast
 from app.chat_logging import get_logger as _get_logger
@@ -49,7 +50,7 @@ from app.events import (
   tool_output_exit_code,
   undo_question_scrub,
 )
-from app.config import agent_scratch_root
+from app.config import agent_scratch_root, get_settings
 from app.generated_files import PUBLICATION_UNCERTAIN, _settle_capture
 from app.agent_activity import (
   EMPTY_AGENT_ACTIVITY_BINDING,
@@ -74,6 +75,7 @@ from app.owner_card_receipts import turn_end_receipt_id as _turn_end_receipt_id
 from app.runtime_types import ChatEvent
 from app.screenshot_steps import SAVED_IMAGE_FIELD, saved_screenshot_file
 from app.secure_inputs import redact_reveal_markers
+from app.silent_chat_note import record_failures, split_notes
 from app.tool_edit_preview import edit_diff_sidecar_id
 
 
@@ -360,6 +362,7 @@ class ChatEventSink:
     *,
     agent_activity_binding: AgentActivityBinding = EMPTY_AGENT_ACTIVITY_BINDING,
     provider_id: str | None = None,
+    silent_chat_note: bool = False,
   ):
     self.bc = bc
     self.chat_id = chat_id
@@ -424,6 +427,18 @@ class ChatEventSink:
     self._turn_end_ids: set[str] = set()
     # Open tracing spans for this turn's tool calls, keyed by tool_use_id.
     self._tool_spans: dict[str, object] = {}
+    # Chat-note blocks (app.silent_chat_note). Off (a confined room agent, or
+    # no model run): text passes through untouched. On: each assistant text
+    # item's raw stream is kept per item so only its note-free prefix is
+    # broadcast and persisted, and its blocks are saved once the item is
+    # complete.
+    self._silent_note = silent_chat_note
+    self._note_streams: dict[str, dict] = {}
+    self._note_anon = 0
+    self._note_last: asyncio.Task | None = None
+    self._note_pending: list[tuple[asyncio.Task, object]] = []
+    self._note_outcomes: list[dict] = []
+    self._notes_settled = False
 
   def _start_side_task(
     self,
@@ -1119,6 +1134,149 @@ class ChatEventSink:
       tracing.end_span(handle, error="turn ended before the tool finished")
     self._tool_spans.clear()
 
+  def _filter_note_text(self, event: ChatEvent) -> bool:
+    """Withhold chat-note blocks from assistant text; False drops it.
+
+    Runs before any reduction or broadcast, so neither the live stream, its
+    catch-up log nor the transcript ever holds block text. Applies only to
+    this run's provider text events, never tool output or user messages.
+    """
+    event_type = event.get("type")
+    if event_type not in ("text", "text_final"):
+      abandoned = self._note_streams.get(event.get("replace_text_item_id") or "")
+      if event_type == "text_boundary" and abandoned is not None:
+        abandoned["final"] = True  # the provider discarded this item's text
+      if event_type not in ("done", "usage"):
+        self._note_anon += 1
+      return True
+    content = event.get("content")
+    if not isinstance(content, str):
+      return True
+    key = event.get("text_item_id") or f"anon-{self._note_anon}"
+    stream = self._note_streams.setdefault(
+      key, {"raw": "", "shown": "", "applied": 0, "final": False,
+            "item": event.get("text_item_id")},
+    )
+    if event_type == "text":
+      if stream["final"]:
+        return False
+      stream["raw"] += content
+      visible = split_notes(stream["raw"], final=False).visible
+      if not visible.startswith(stream["shown"]):
+        return False
+      event["content"] = visible[len(stream["shown"]):]
+      stream["shown"] = visible
+      return bool(event["content"])
+    if stream["item"] is None:
+      # An anonymous final may follow its deltas across a boundary event; it
+      # is authoritative for the stream it completes, so that stream's
+      # blocks are counted here rather than settled a second time.
+      for other in self._note_streams.values():
+        if (other is not stream and other["item"] is None and not other["final"]
+            and content.startswith(other["raw"])):
+          other["final"] = True
+          stream["applied"] = max(stream["applied"], other["applied"])
+    stream["raw"], stream["final"] = content, True
+    split = split_notes(content, final=True)
+    self._queue_note_blocks(stream, split.blocks)
+    stream["shown"] = split.visible
+    event["content"] = split.visible if split.visible.strip() else ""
+    return True
+
+  @property
+  def wrote_note_text(self) -> bool:
+    """Whether the agent wrote any assistant text, even if all of it was a
+    hidden chat-note block."""
+    return any(stream["raw"].strip() for stream in self._note_streams.values())
+
+  def _queue_note_blocks(self, stream: dict, blocks: list) -> None:
+    """Save each new block in order, through the note's one save path."""
+    for block in blocks[stream["applied"]:]:
+      if block.fields is None:
+        self._note_outcomes.append({
+          "outcome": "shown" if block.shown else "malformed",
+          "reason": block.error, "body": block.body,
+        })
+        continue
+      self._note_last = asyncio.create_task(
+        self._apply_note(self._note_last, block),
+      )
+      self._note_pending.append((self._note_last, block))
+    stream["applied"] = max(stream["applied"], len(blocks))
+
+  async def _apply_note(self, previous: asyncio.Task | None, block) -> None:
+    from pydantic import ValidationError
+    from app.routes.chat_continuity import (
+      CheckpointBody, CheckpointRefused, save_checkpoint,
+    )
+    if previous is not None:
+      await asyncio.wait({previous})
+    try:
+      await save_checkpoint(
+        self.chat_id, self.run_token or "", CheckpointBody.model_validate(block.fields),
+      )
+    except ValidationError as exc:
+      reason = "; ".join(
+        f"{'.'.join(map(str, e.get('loc', ())))}: {e.get('msg')}" for e in exc.errors()
+      )
+      self._note_outcomes.append({"outcome": "refused", "reason": reason, "body": block.body})
+    except CheckpointRefused as exc:
+      self._note_outcomes.append({"outcome": "refused", "reason": str(exc), "body": block.body})
+    except Exception as exc:
+      _get_logger().warning("silent chat note save failed chat_id=%s", self.chat_id, exc_info=True)
+      self._note_outcomes.append({
+        "outcome": "refused", "reason": f"the save failed ({type(exc).__name__}).",
+        "body": block.body,
+      })
+    else:
+      self._note_outcomes.append({"outcome": "applied"})
+
+  async def _settle_silent_notes(self, *, transition_lock_held: bool) -> None:
+    """Close every unfinished text item, await its saves, record the run."""
+    for stream in list(self._note_streams.values()):
+      if stream["final"]:
+        continue
+      stream["final"] = True
+      split = split_notes(stream["raw"], final=True)
+      self._queue_note_blocks(stream, split.blocks)
+      tail = split.visible[len(stream["shown"]):]
+      if tail and split.visible.startswith(stream["shown"]):
+        # A withheld partial line that never became a marker is prose.
+        stream["shown"] = split.visible
+        tail_event = {"type": "text", "content": tail}
+        if stream["item"]:
+          tail_event["text_item_id"] = stream["item"]
+        process_event(tail_event, self.assistant_blocks)
+        self.bc.publish(tail_event)
+    pending = [task for task, _block in self._note_pending if not task.done()]
+    # Each save takes the chat's transition lock, so a caller that ends the
+    # turn while holding it (a storage pause, a failed compaction) must not
+    # wait for them: they are reported instead.
+    if pending and not transition_lock_held:
+      await asyncio.wait(pending, timeout=15)
+    for task, block in self._note_pending:
+      if not task.done():
+        task.cancel()
+        self._note_outcomes.append({
+          "outcome": "refused", "body": block.body,
+          "reason": "the save did not finish before the turn ended; read the "
+                    "note before writing it again so nothing is added twice.",
+        })
+    failures = [o for o in self._note_outcomes if o["outcome"] != "applied"]
+    log_event(
+      "silent_chat_note", chat_id=self.chat_id, run_id=self.run_token,
+      provider=self.provider_id,
+      applied=sum(o["outcome"] == "applied" for o in self._note_outcomes),
+      failures=[{"outcome": o["outcome"], "reason": o["reason"]} for o in failures],
+    )
+    if failures:
+      try:
+        record_failures(get_settings().data_dir, self.chat_id, failures)
+      except Exception:
+        _get_logger().warning(
+          "silent chat note failures not recorded chat_id=%s", self.chat_id, exc_info=True,
+        )
+
   def publish(self, event: ChatEvent) -> bool:
     """Publishes an ordinary event and routes any due save to the actor.
 
@@ -1142,7 +1300,16 @@ class ChatEventSink:
       # normal writer snapshot, never a second user-visible text broadcast.
       content = event.get("content")
       if isinstance(content, str):
+        if self._silent_note:
+          visible = split_notes(content, final=True).visible
+          if content.strip() and not visible.strip():
+            # A report that was only a note block is no report; the
+            # transcript's last text stands instead of an empty result.
+            return True
+          content = visible
         self._assistant_result = (self.assistant_message_id, content)
+      return True
+    if self._silent_note and not self._filter_note_text(event):
       return True
     assert event_type != "question", (
       "question events must go through publish_question(), not publish()"
@@ -1220,6 +1387,8 @@ class ChatEventSink:
           event["content"] = event["content"][-TOOL_OUTPUT_INLINE_THRESHOLD:]
       else:
         output_reduced = self._reduce_tool_output(event)
+        # Its edits reach everyone on the project now, not at the turn's end.
+        project_watch.tool_finished(self.chat_id)
       if not output_reduced and event.get("output_exit_code") is None:
         exit_code = tool_output_exit_code(full_tool_output)
         if exit_code is not None:
@@ -1342,6 +1511,7 @@ class ChatEventSink:
 
   async def finalize(
     self, *, incorporate_activity_delivery: bool = False,
+    transition_lock_held: bool = False,
   ) -> None:
     """Submit the terminal assistant-message write and await its ack.
 
@@ -1365,10 +1535,17 @@ class ChatEventSink:
     than vanishing from the transcript after the 30s in-memory event log expires.
     The error block shape matches the renderer's "error" branch (see
     reconcile_interrupted_chats and MsgContent.jsx: keyed on block["message"]).
+
+    A caller that already holds the chat's transition lock says so with
+    ``transition_lock_held``: chat-note saves need that lock, so they are
+    reported to the next turn rather than awaited.
     """
     self._end_open_tool_spans()
     if not (self.chat_id and self.run_token):
       return
+    if self._silent_note and not self._notes_settled:
+      self._notes_settled = True
+      await self._settle_silent_notes(transition_lock_held=transition_lock_held)
     # A timed-out RecordGeneratedFile may still be ahead of us in the same
     # FIFO writer. Resolve it before Finalize can replace its atomic live
     # snapshot with this sink's file-less in-memory state. If the writer is
@@ -1520,6 +1697,7 @@ class ChatEventSink:
         AppendSteeredUserMessage(
           chat_id=self.chat_id,
           run_token="",
+          reply_segment_id=self.assistant_message_id,
           user_msgs=user_msgs,
           consume_pending_cids=consume_pending_cids,
           active_model=(

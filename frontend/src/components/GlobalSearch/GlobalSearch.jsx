@@ -31,8 +31,6 @@ import {
   searchInstalledApps,
   searchProjects,
   visibleChatSearchState,
-  unindexedChatCount,
-  unindexedChatsNote,
 } from './globalSearchModel.js'
 import {
   clearRecentSelections,
@@ -187,25 +185,6 @@ function GlobalSearchResult({
   )
 }
 
-export function GlobalSearchButton({ active = false, buttonRef, onClick }) {
-  const shortcut = shortcutLabel(SHELL_SHORTCUTS.openSearch)
-  const label = active ? 'Close search' : 'Search and commands'
-  return (
-    <button
-      ref={buttonRef}
-      type="button"
-      className={`global-search-button${active ? ' global-search-button--active' : ''}`}
-      aria-label={label}
-      aria-expanded={active}
-      aria-controls="global-search-dialog"
-      title={`${label} (${shortcut})`}
-      onClick={onClick}
-    >
-      <MagnifyingGlassSearch width={19} height={19} aria-hidden="true" />
-    </button>
-  )
-}
-
 export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onRunCommand }) {
   const dialogRef = useRef(null)
   const inputRef = useRef(null)
@@ -223,6 +202,9 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
   const pointerPositionRef = useRef(null)
   const appsQuery = appQueries.list.useQuery()
   const chatsQuery = chatQueries.list.useQuery()
+  // Recent destinations resolve against the loaded drawer rows, which are
+  // paged; read any older recent chat's row by id.
+  chatQueries.list.useRowsPresent(recentSelectionRefs, chatsQuery.data)
   const projectsQuery = projectQueries.list.useQuery()
 
   useDialogFocus({
@@ -252,7 +234,6 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
         if (!response.ok) throw new Error(`CHAT_SEARCH_${response.status}`)
         const payload = await response.json()
         if (controller.signal.aborted || chatSearchControllerRef.current !== controller) return
-        const unindexed = unindexedChatCount(response.headers)
         const results = (Array.isArray(payload) ? payload : []).map(result => {
           const snippet = searchSnippetPresentation(result.snippet)
           return {
@@ -262,7 +243,7 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
             snippetParts: snippet.parts,
           }
         })
-        setChatState({ query: normalizedQuery, status: 'ready', results, unindexed })
+        setChatState({ query: normalizedQuery, status: 'ready', results })
       } catch (error) {
         if (
           error?.name !== 'AbortError'
@@ -432,7 +413,6 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
       ?.scrollIntoView({ block: 'nearest' })
   }, [activeResultIndex])
 
-  const coverageNote = normalizedQuery ? unindexedChatsNote(visibleChats) : null
   const noResults = normalizedQuery
     && visibleChats.status === 'ready'
     && visibleChats.results.length === 0
@@ -581,9 +561,6 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
                   <h3>No matches</h3>
                   <p>Try a shorter phrase or an app detail such as “offline”, “schedule”, or a skill name.</p>
                 </div>
-              )}
-              {coverageNote && (
-                <p className="global-search__note" role="note">{coverageNote}</p>
               )}
             </div>
           )}

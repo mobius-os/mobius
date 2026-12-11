@@ -224,6 +224,15 @@ of the app's source, so it is reviewed, versioned and published with the code:
   needs an agent to create one first, preserving its existing permissions,
   capabilities, and any schedule; a listing save will not guess that contract.
 - Publishing itself stays the owner's action in the Store.
+- Never rewrite or force-push the history of an app the Store already lists:
+  every install updates only along that history, so a rewritten one stops
+  all their updates. When a rewrite is genuinely required (leaked personal
+  data or a secret), publish the next release declaring a history restart
+  with a short, plain reason (`history_restart_reason`); the Store refuses an
+  undeclared one (`release_history_restarted`), and each install then shows
+  the owner that reason and lets them choose to update. Also delete the
+  repository's old `mobius-release-*` branches that still hold the removed
+  data, and treat a leaked secret as compromised: rotate it.
 
 **Don't hand-bump a version constant in app source.** If an app carries its released version inline (e.g. `const APP_VERSION = '1.2.0'`), leave that line alone — the catalog/installer sets it per release, not your edits. Bumping it locally guarantees a merge conflict on the *next* update: your bump and the new release's bump land on the same line, so every update stops to ask the owner to reconcile a version number. Git already tracks your edits — you never need a version bump to record them. (This is the single most common avoidable update conflict.)
 
@@ -857,7 +866,9 @@ if (res.headers.get('X-Vault-Denied')) { /* not approved, or wrong site/path */ 
 const forecast = await res.json()
 ```
 
-**A user's sign-in (OAuth 2: Gmail, Calendar, other Google APIs).** Ask for a key of `parts` `client_id` (`secret: false`, required) and `client_secret`, never a refresh token (clients without a secret are not supported), with `inject` `{type: oauth2_refresh, client_id: 'client_id', client_secret: 'client_secret', refresh_token: 'refresh_token', token_endpoint, revoke_endpoint?, client_auth?: 'post'|'basic'}`. The owner pastes the client on the card and approves the endpoints with the sites. Signing in then fills `refresh_token`, inside the vault: the app sends the owner to the provider's consent page itself (from a click, `window.open`; ask for offline access so the provider gives a refresh token), gets the `code` back at a `redirect_uri` registered for the client, and hands it to `POST /api/keys/<key>/oauth2/exchange` `{code, redirect_uri, code_verifier?}`, which answers only `{signed_in, scope, email}`. `GET /api/keys/<key>/oauth2` answers `{signed_in, token_host, client_id}`, and `POST /api/keys/<key>/oauth2/disconnect` signs out (`{signed_in: false, revoked}`). Borrows are sent with an access token the vault renews and caches; the app never sees the client secret, the refresh token or any access token, and can sign in only a key it may already use. A borrow answers 409 with `code: 'not_signed_in'` before anyone signed in, and `code: 'reauth_required'` once the provider refuses the sign-in: show a sign-in button for both. Signing in decides which account the key acts as for everyone who uses it, so the owner is notified, naming your app, whenever it signs the key in or out (never when the vault renews it).
+**A user's sign-in (OAuth 2: Gmail, Calendar, other Google APIs).** Ask for a key of `parts` `client_id` (`secret: false`, required) and `client_secret`, never a refresh token (clients without a secret are not supported), with `inject` `{type: oauth2_refresh, client_id: 'client_id', client_secret: 'client_secret', refresh_token: 'refresh_token', token_endpoint, revoke_endpoint?, client_auth?: 'post'|'basic'}`. The owner pastes the client on the card and approves the endpoints with the sites. Signing in then fills `refresh_token`, inside the vault: the app sends the owner to the provider's consent page itself (from a click, `window.open`; ask for offline access so the provider gives a refresh token), gets the `code` back at a `redirect_uri` registered for the client, and hands it to `POST /api/keys/<key>/oauth2/exchange` `{code, redirect_uri, code_verifier?}`, which answers only `{signed_in, scope, email}`. `GET /api/keys/<key>/oauth2` answers `{signed_in, token_host, client_id}`, and `POST /api/keys/<key>/oauth2/disconnect` signs out (`{signed_in: false, revoked}`). Borrows are sent with an access token the vault renews and caches; the app never sees the client secret, the refresh token or any access token, and can sign in only a key it may already use. A borrow answers 409 with `code: 'not_signed_in'` before anyone signed in, and `code: 'reauth_required'` once the provider refuses the sign-in: show a sign-in button for both. Signing in decides which account the key acts as for everyone who uses it, so the owner is notified, naming your app, whenever it signs the key in or out (never when the vault renews it). An app's frame has no address of its own for the provider's redirect, so Möbius lends one: register `redirect_uri` from `GET /api/keys/oauth2/redirect` (null when this Möbius has no HTTPS address: keep a paste fallback), call `POST /api/keys/<key>/oauth2/start` for `{state, redirect_uri}`, and open the consent page with them; Möbius finishes the sign-in itself at that address (the code never reaches the app), shows a done page that posts `{type: 'mobius-key-sign-in', ok}` to its opener, and the app re-checks `GET /api/keys/<key>/oauth2`.
+
+**Keeping a credential an API creates.** When an API answers with a new secret (Slack's `apps.manifest.create` returns the app's client id and secret), send `X-Vault-Keep: {"name": "...", "parts": [{"name": "client_id", "field": "credentials.client_id", "secret": false}, {"name": "client_secret", "field": "credentials.client_secret"}]}` with that borrow. On a 2xx JSON answer with every field, the vault saves them as your app's own key, each secret reads as `[kept in key vault]` in the answer, and `X-Vault-Kept` names the key (an app-scoped name: read it, never guess it); `X-Vault-Keep-Refused` says why when it couldn't. The kept key has no sites: ask for it with `POST /api/keys/requests` (its `inject`, such as an `oauth2_refresh` recipe, and `sites`, no `parts`) and the owner approves both on one card. Keeping again under the same name replaces the parts and signs the key out.
 
 ```jsx
 const GOOGLE = { type: 'oauth2_refresh', client_id: 'client_id', client_secret: 'client_secret',
@@ -1166,7 +1177,9 @@ await publicWrite(...) // the same request as always
 
 The action ids are `merge`, `open_for_review`, `back_to_draft`, `close`,
 `ask_rereview`, `ask_approval`, `verdict` and `repair` (scope `{run_id}`),
-`follow` (scope `{record_id}`) and `respond_post`. The shell draws its own sheet outside your frame, and the server
+`follow` (scope `{record_id}`), `respond_post`, and `connection` (body
+`{connection}`, for an optional connection; always required, with or
+without `owner_confirm`). The shell draws its own sheet outside your frame, and the server
 writes its words from what it knows, so pass identifiers, never text for the
 owner to read. The promise resolves `true` once the owner tapped Confirm,
 `false` if they cancelled or the frame was hidden, and rejects with the
@@ -1599,10 +1612,36 @@ the app's permission popup, and Möbius enforces it outside the agent:
   unless an `admin` declaration names them:
   `"connections": ["google/calendar"]` (each `<manager>/<service>`; Google's
   are `google/gmail`, `google/calendar` and `google/drive`). Its chats, and
-  their helpers, then get only those, while a chat started with narrower
-  `agent_access` gets none. A Store app asks the owner for them, and again
+  their helpers, then get only those, while a chat started with a confined
+  `agent_access` scope gets none. A Store app asks the owner for them, and again
   when an update adds one. A Möbius older than this field refuses the
   manifest.
+- **Ask for a connection when a feature needs it.** A connection only one
+  optional feature uses (email from a chat bridge, meetings) belongs in
+  `"optional_connections": ["google/gmail"]` beside `connections`, never in
+  both. It is not in the first-open popup, never pauses the app, and its chats
+  get it only once the owner allows it, typically on the app's own
+  integrations or settings screen:
+  1. `GET /api/apps/<id>/connections` (the app's token) lists each with
+     `allowed`, `connected` (set up in Möbius at all), `managed_in` and
+     `settings_section` (for "Connect it in Settings › Google").
+  2. To turn one on, ask the shell:
+     `window.mobius.ownerGrant.request('connection', {}, {connection: 'google/gmail'})`
+     (see Owner confirmation below), then
+     `POST /api/apps/<id>/connections` with that same body. Without the
+     owner's tap it is refused `403 owner_grant_required`, whatever the
+     manifest says. The tap is good only for the state it was given in:
+     after the connection is turned off, or the app's access is taken back
+     and accepted again, ask again (an old tap is refused the same way).
+  3. `DELETE /api/apps/<id>/connections` with the body turns it off without
+     asking. It ends at once: running agent turns lose the connection and
+     those that had it stop.
+  A Store update carries each answer on its own: one that moves a connection
+  from `connections` to `optional_connections` keeps the owner's earlier yes,
+  and one that moves a connection the owner turned off back to `connections`
+  asks the owner again. Revoking the app's access or reinstalling it forgets
+  every answer. A Möbius older than this
+  field refuses the manifest.
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.
@@ -1616,13 +1655,22 @@ the app's permission popup, and Möbius enforces it outside the agent:
   the chat is created, and a reused scope asked for different access answers
   409 `access_mismatch`. Use a new scope for new access: a narrower agent
   never inherits a wider chat's transcript.
+- **One chat with fewer connections.** An `admin` app may instead pass
+  `agent_access: {"connections": ["google/calendar"]}`: the chat keeps the
+  app's own access but gets only the named connections, each only while it is
+  declared and (when optional) allowed, and never any other. For example, a
+  chat bridge gives Gmail only to the people the owner chose. Name only
+  connections from `connections` or `optional_connections` (otherwise 422);
+  `[]` gives the chat none. A confined app cannot name any. Start it in the two
+  steps below and check that the response echoes `connections`.
 - **Start a confined chat in two steps.** A Möbius older than this feature
   ignores `agent_access` and runs the chat with the app's own access, and an
   app can be installed on any Möbius version. So `/start` with
   `agent_access` alone would send the first turn at full access there. This
   sequence is required whenever the app may run on an older Möbius:
   1. `POST /api/app-chats` with the `scope` and `agent_access`, and no message.
-  2. Check that the response's `agent_access` has the `scope` you asked for.
+  2. Check that the response's `agent_access` has the `scope` (or
+     `connections`) you asked for.
      **If it is missing or `null`, do not send the turn**: this Möbius cannot
      confine the chat. Tell the requester it needs a Möbius update; never fall
      back to an unconfined chat.
@@ -1791,6 +1839,13 @@ window.parent.postMessage({ type: 'moebius:open-existing-chat', requestId, chatI
 // outcome: 'opened' | 'target_missing' (deleted) | 'unavailable' (not reachable
 // now, or the chat holds a failed message the owner must resolve first)
 ```
+
+For a chat the owner usually reads rather than continues, such as an update
+resolver your app started, add `preview: true` (without `draft` or
+`view`). The shell then shows a read-only preview inside your app's pane,
+docked beside the app when it is wide or as a sheet when it is narrow, with
+Open chat as the way into the full conversation. Hosts without previews ignore
+the option and open the full chat.
 
 The opaque app document cannot name the shell as a target origin, so raw
 app-to-shell messages use `'*'`. For reply protocols, require
