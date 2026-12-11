@@ -7197,7 +7197,7 @@ async def _run_chat_impl_with_db(
   # only plain values; a registry/decryption failure degrades this turn to the
   # provider's native tools instead of breaking chat.
   try:
-    from app.agent_roles import owner_connection_urls
+    from app.agent_roles import connection_origin, owner_connection_urls
     from app.connectors import build_turn_plan
     # The owner's chats, and helpers acting for them, get every connection.
     # An app's chats (embedded panels, bridges, scheduled runs) and their
@@ -7224,6 +7224,11 @@ async def _run_chat_impl_with_db(
       browser_grant_id=run_lineage.browser_grant_id,
       chat_id=chat_id or None,
       only_urls=only_urls,
+      # An app's connections stay bound to its current grant at the broker.
+      app_chat_id=(
+        connection_origin(db, chat_row, run_policy).id
+        if only_urls is not None and include_owner_connectors else None
+      ),
     )
   except Exception:
     log.warning(

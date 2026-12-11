@@ -4300,6 +4300,19 @@ def _app_chat_access(requested: dict | None, app_id: int, db: Session) -> dict |
   app_role = role_from_contract(
     getattr(db.get(models.App, app_id), "capability_contract", None)
   )
+  if "scope" not in access:
+    # The app's own access with only some of its connections: an Admin app's,
+    # naming only connections it declares.
+    declared = (
+      set(app_role.connections) | set(app_role.optional_connections)
+      if app_role is not None and not app_role.confined else set()
+    )
+    if not set(access["connections"]) <= declared:
+      raise HTTPException(
+        status_code=422,
+        detail="agent_access can name only connections this app declares.",
+      )
+    return access
   wanted = AgentRole(access["scope"], tuple(access["allow_tools"]), "")
   if app_role is not None and not app_role.covers(wanted):
     raise HTTPException(
