@@ -219,3 +219,29 @@ def test_a_container_pinned_to_some_cores_reads_them_as_its_limit(system, monkey
   # A quota tighter than the pinned cores still wins.
   _write(cgroup, "cpu.max", "50000 100000\n")
   assert local_metrics._cpu_limit(groups) == (0.5, False)
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_memory_leaves_out_file_cache_the_kernel_can_drop(system, version):
+  proc, cgroup = system
+  gb = 1024 ** 3
+  if version == "v2":
+    _write(cgroup, "cgroup.controllers", "cpu memory\n")
+    _write(proc, "self/cgroup", "0::/\n")
+    _write(cgroup, "memory.current", str(int(3.8 * gb)))
+    _write(cgroup, "memory.max", str(4 * gb))
+    _write(cgroup, "memory.stat", f"anon {int(1.8 * gb)}\nactive_file {gb}\ninactive_file {gb}\n")
+  else:
+    _write(proc, "self/cgroup", "3:memory:/docker/abc\n")
+    _write(cgroup, "memory/memory.usage_in_bytes", str(int(3.8 * gb)))
+    _write(cgroup, "memory/memory.limit_in_bytes", str(4 * gb))
+    # v1 usage is hierarchical, so the hierarchical total_* counters apply.
+    _write(cgroup, "memory/memory.stat", (
+      f"active_file 1\ninactive_file 1\n"
+      f"total_active_file {gb}\ntotal_inactive_file {gb}\n"
+    ))
+
+  # 3.8 GB in use, 2 GB of it file cache: the working set is 1.8 GB (45%),
+  # not 95%.
+  memory = local_metrics._memory_section(local_metrics._container_cgroups())
+  assert memory == {"label": "1.8 GB", "limit_label": "4 GB", "percent": "45%"}

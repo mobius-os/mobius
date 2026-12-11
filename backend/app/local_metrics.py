@@ -20,7 +20,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import get_settings
-from app.memory_observability import _cgroup_path_levels
+from app.memory_observability import (
+  _cgroup_path_levels,
+  _read_int,
+  _read_text,
+  cgroup_memory_stat,
+  cgroup_working_set_bytes,
+)
 
 _PROC = Path("/proc")
 _CGROUP = Path("/sys/fs/cgroup")
@@ -37,23 +43,6 @@ class _Sample:
 # Last sample per worker, guarded because several chats can poll at once.
 _lock = threading.Lock()
 _last: _Sample | None = None
-
-
-def _read_text(path: Path | str) -> str | None:
-  try:
-    return Path(path).read_text()
-  except OSError:
-    return None
-
-
-def _read_int(path: Path | str) -> int | None:
-  text = _read_text(path)
-  if text is None:
-    return None
-  try:
-    return int(text.strip())
-  except ValueError:
-    return None
 
 
 def _v1_controller_dirs(controller: str) -> list[Path]:
@@ -163,13 +152,21 @@ def _host_mem_total() -> int | None:
 
 
 def _mem_current(groups: dict[str, list[Path]]) -> int | None:
+  """Memory the container is using, without the file cache it can drop.
+
+  Raw usage counts page cache that greps, tests and builds fill quickly, so an
+  idle container would read nearly full. The working set is what the
+  platform's own memory pressure check uses too.
+  """
   if not groups["memory"]:
     return None
   leaf = groups["memory"][0]
   current = _read_int(leaf / "memory.current")  # cgroup v2
-  if current is not None:
-    return current
-  return _read_int(leaf / "memory.usage_in_bytes")  # cgroup v1
+  if current is None:
+    current = _read_int(leaf / "memory.usage_in_bytes")  # cgroup v1
+  if current is None:
+    return None
+  return cgroup_working_set_bytes(current, cgroup_memory_stat(leaf))
 
 
 def _mem_limit(groups: dict[str, list[Path]]) -> tuple[int | None, bool]:
