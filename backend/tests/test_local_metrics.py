@@ -174,3 +174,22 @@ def test_the_first_poll_measures_a_short_window_instead_of_reporting_zero(monkey
   prev, now = local_metrics._sample_pair({"cpu": [], "cpuacct": [], "memory": []})
   assert now.at - prev.at == pytest.approx(local_metrics._MIN_SAMPLE_S)
   assert local_metrics._network_section(prev, now)["rx_label"] == "100 KB/s"
+
+
+def test_with_no_container_limit_the_meters_compare_against_the_host(system):
+  proc, cgroup = system
+  _write(cgroup, "cgroup.controllers", "cpu memory\n")
+  _write(proc, "self/cgroup", "0::/\n")
+  _write(cgroup, "cpu.max", "max 100000\n")
+  _write(cgroup, "memory.max", "max\n")
+  _write(cgroup, "memory.current", str(4 * 1024 ** 3))
+
+  groups = local_metrics._container_cgroups()
+  sample = local_metrics._Sample(1.0, 0, None)
+  later = local_metrics._Sample(2.0, 4_000_000, None)
+  # No quota: the bar fills against the whole machine, labelled as the host's.
+  cpu = local_metrics._cpu_section(groups, sample, later)
+  assert cpu == {"label": "4.00 vCPU", "limit_label": "16 host vCPU", "percent": "25%"}
+  memory = local_metrics._memory_section(groups)
+  assert memory["limit_label"].endswith(" host")
+  assert memory["percent"] == "26%"

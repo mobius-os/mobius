@@ -131,10 +131,16 @@ def _cpu_quota_cores(groups: dict[str, list[Path]]) -> float | None:
   return min(limits) if limits else None
 
 
-def _cpu_limit_cores(groups: dict[str, list[Path]]) -> float:
-  """vCPU the container may use: its cgroup quota, else the host core count."""
+def _cpu_limit(groups: dict[str, list[Path]]) -> tuple[float, bool]:
+  """vCPU the container may use, and whether that is the whole host.
+
+  With no quota the container can use every core of the machine, so the meter
+  compares against the host and says so rather than calling it a limit.
+  """
   quota = _cpu_quota_cores(groups)
-  return quota if quota is not None else float(os.cpu_count() or 1)
+  if quota is not None:
+    return quota, False
+  return float(os.cpu_count() or 1), True
 
 
 def _host_mem_total() -> int | None:
@@ -160,11 +166,13 @@ def _mem_current(groups: dict[str, list[Path]]) -> int | None:
   return _read_int(leaf / "memory.usage_in_bytes")  # cgroup v1
 
 
-def _mem_limit(groups: dict[str, list[Path]]) -> int | None:
-  """The tightest memory limit on the container's group or an ancestor.
+def _mem_limit(groups: dict[str, list[Path]]) -> tuple[int | None, bool]:
+  """The tightest memory limit on the container's group or an ancestor, and
+  whether that is the host's RAM.
 
   A limit at or above host RAM (cgroup v1 reports "no limit" as a huge number,
-  v2 as ``max``) is effectively unlimited, so host RAM stands in for it.
+  v2 as ``max``) is effectively unlimited, so the meter compares against host
+  RAM and says so rather than calling it a limit.
   """
   host = _host_mem_total()
   limits = []
@@ -175,8 +183,8 @@ def _mem_limit(groups: dict[str, list[Path]]) -> int | None:
         limits.append(value)
         break
   if limits and (host is None or min(limits) < host):
-    return min(limits)
-  return host
+    return min(limits), False
+  return host, True
 
 
 def _net_totals() -> tuple[int, int] | None:
@@ -236,23 +244,23 @@ def _percent(used: float | None, limit: float | None) -> str:
 
 
 def _cpu_section(groups: dict[str, list[Path]], prev: _Sample, now: _Sample) -> dict:
-  limit = _cpu_limit_cores(groups)
+  limit, host = _cpu_limit(groups)
   cores: float | None = None
   if prev.cpu_usec is not None and now.cpu_usec is not None and now.cpu_usec >= prev.cpu_usec:
     cores = ((now.cpu_usec - prev.cpu_usec) / 1e6) / (now.at - prev.at)
   return {
     "label": f"{cores:.2f} vCPU" if cores is not None else "",
-    "limit_label": f"{_trim(limit)} vCPU",
+    "limit_label": f"{_trim(limit)} {'host ' if host else ''}vCPU",
     "percent": _percent(cores, limit),
   }
 
 
 def _memory_section(groups: dict[str, list[Path]]) -> dict:
   used = _mem_current(groups)
-  limit = _mem_limit(groups)
+  limit, host = _mem_limit(groups)
   return {
     "label": _fmt_bytes(used),
-    "limit_label": _fmt_bytes(limit),
+    "limit_label": f"{_fmt_bytes(limit)} host" if host and limit else _fmt_bytes(limit),
     "percent": _percent(used, limit),
   }
 
