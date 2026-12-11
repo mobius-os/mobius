@@ -26,9 +26,12 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from starlette.concurrency import run_in_threadpool
+
 from app import models
 from app.config import get_settings
 from app.database import get_db
+from app.local_metrics import collect_local_metrics
 from app.deps import (
   get_handle_directory_reader,
   get_identity_reader,
@@ -1269,6 +1272,18 @@ async def disconnect_railway(
   owner: models.Owner = Depends(get_owner_or_app_with_railway_manage),
 ):
   _confirm_on_account()
+
+
+@router.get("/local/metrics")
+async def read_local_metrics(
+  owner: models.Owner = Depends(get_identity_reader),
+):
+  """Live CPU, memory, storage and network for this self-hosted container.
+
+  The current "This Möbius" card has no Railway instance to proxy, so its
+  meters read the local container directly, shaped like the managed metrics.
+  """
+  return _railway_metrics_contract(await run_in_threadpool(collect_local_metrics))
 
 
 @router.get("/railway/deployments/{instance_id}/metrics")

@@ -987,6 +987,37 @@ def test_railway_metrics_cost_opt_in_forwards_and_preserves_older_services(
   ]
 
 
+def test_local_metrics_reports_the_container_without_the_account_service(
+  client, auth, monkeypatch,
+):
+  from app.routes import identity
+
+  # The current self-hosted card has no Railway instance; its meters read the
+  # local container through this endpoint, shaped like the managed metrics but
+  # with no cost row (cost is managed-only and the contract rejects it here).
+  payload = _railway_metrics()
+  monkeypatch.setattr(identity, "collect_local_metrics", lambda: payload)
+
+  granted = _app_auth(client, auth, granted=True)
+  response = client.get("/api/identity/local/metrics", headers=granted)
+  assert response.status_code == 200, response.text
+  assert response.json() == payload
+
+  # The reader grant gates it, like the rest of the account bridge.
+  denied = _app_auth(client, auth, granted=False)
+  assert client.get("/api/identity/local/metrics", headers=denied).status_code == 403
+
+
+def test_local_metrics_collector_returns_the_meter_contract_shape():
+  from app.local_metrics import collect_local_metrics
+  from app.routes.identity import _railway_metrics_contract
+
+  # Whatever this container exposes, the collector must stay contract-valid so
+  # the endpoint never 502s on its own live reading.
+  metrics = collect_local_metrics()
+  assert _railway_metrics_contract(metrics) == metrics
+
+
 @pytest.mark.parametrize("cost", [
   None, [], "raw", 0, {}, {"heading": "missing fields"},
   _railway_cost(heading=4), _railway_cost(note=False), _railway_cost(percent=None),

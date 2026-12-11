@@ -683,9 +683,11 @@ function formatDeployedAt(iso) {
   return `Deployed ${then.toLocaleDateString()}`
 }
 
-/* Live metrics for one ready deployment, refreshed every 15 s while the page is
-   visible. Only the newest request schedules the next one. */
-function DeploymentMetrics({ instanceId, active }) {
+/* Live metrics for one deployment, refreshed every 15 s while the page is
+   visible. Only the newest request schedules the next one. `source` is the
+   metrics path: a managed deployment's Railway proxy, or the local container
+   endpoint for the current self-hosted Möbius. */
+function DeploymentMetrics({ source, active }) {
   const [metrics, setMetrics] = useState(null)
   const [failed, setFailed] = useState(false)
   useEffect(() => {
@@ -699,7 +701,7 @@ function DeploymentMetrics({ instanceId, active }) {
       const request = new AbortController()
       controller = request
       try {
-        const body = await mobiusAccessRequest(`/identity/railway/deployments/${encodeURIComponent(instanceId)}/metrics?cost=1`, { signal: request.signal })
+        const body = await mobiusAccessRequest(source, { signal: request.signal })
         if (!cancelled && !request.signal.aborted) { setMetrics(parseDeploymentMetrics(body)); setFailed(false) }
       } catch {
         if (!cancelled && !request.signal.aborted) setFailed(true)
@@ -720,7 +722,7 @@ function DeploymentMetrics({ instanceId, active }) {
       controller?.abort()
       document.removeEventListener('visibilitychange', resume)
     }
-  }, [instanceId, active])
+  }, [source, active])
 
   if (failed && !metrics) return <p className="settings-item-panel__text">Live metrics are unavailable right now.</p>
   const runtime = metrics?.runtime || {}
@@ -802,10 +804,14 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, onRena
   const canOpen = deploymentCanOpen(instance || card)
   const failed = ['error', 'delete_failed'].includes(String(instance?.status || '').toLowerCase())
   const ready = String(instance?.status || '').toLowerCase() === 'ready'
-  const meta = [card.region, card.current && selfHosted && !instance ? 'Self-hosted' : ''].filter(Boolean).join(' · ')
+  // The current self-hosted Möbius has no Railway instance; its meters read the
+  // local container while it is online.
+  const localCurrent = card.current && selfHosted && !instance
+  const localActive = localCurrent && state.tone === 'success'
+  const meta = [card.region, localCurrent ? 'Self-hosted' : ''].filter(Boolean).join(' · ')
   const openable = card.url && !card.current && canOpen
   const hasActions = instance && (openable || instance.railway_url || deploymentCanRecover(instance) || (instance.actions.retry && failed) || instance.actions.delete || (ready && canManage))
-  const hasPanel = (state.detail && state.detail !== state.label) || hasActions || ready || failed || renaming
+  const hasPanel = (state.detail && state.detail !== state.label) || hasActions || ready || localActive || failed || renaming
 
   return (
     <div className="mobius-account__deployment">
@@ -837,7 +843,8 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, onRena
           {state.detail && state.detail !== state.label && (
             <p className={`settings-item-panel__text${state.tone === 'danger' ? ' mobius-account__danger-text' : ''}`}>{state.detail}</p>
           )}
-          {ready && <DeploymentMetrics instanceId={instance.id} active={active} />}
+          {ready && <DeploymentMetrics source={`/identity/railway/deployments/${encodeURIComponent(instance.id)}/metrics?cost=1`} active={active} />}
+          {localActive && <DeploymentMetrics source="/identity/local/metrics" active={active} />}
           {ready && (
             <div className="mobius-account__resources">
               <span><strong>Resources</strong> {resourceSummary(instance.resources)}</span>
