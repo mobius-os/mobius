@@ -397,6 +397,25 @@ function renewHosts(request) {
 }
 
 /**
+ * Every site the key of an ask for a fresh value is sent to now, from the
+ * same copy (``key_grants``): the owner's and agents' sites and each app's
+ * own unless that app is switched off, each once. The card's Details lists
+ * them all, however many its short line names.
+ */
+export function renewSites(request) {
+  const grants = request.key_grants || {}
+  const sites = [
+    ...(grants.sites || []),
+    ...(grants.apps || []).filter(grant => !grant.paused).flatMap(grant => grant.sites || []),
+  ]
+  const seen = new Set()
+  return sites.filter(site => {
+    const id = JSON.stringify([site.host, site.methods, site.paths])
+    return !seen.has(id) && seen.add(id)
+  })
+}
+
+/**
  * The "You said no" group in Settings › Keys: what a refusal means depends
  * on what was refused. Refused access stands until you let the asker ask
  * again; a refused fresh value answers that one ask, and the app may ask anew.

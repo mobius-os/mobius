@@ -5,7 +5,7 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import useKeyAnswerGuard, { earlyAnswerHint } from './useKeyAnswerGuard.js'
 import {
-  approvalBody, newKeyParts, partLabel, partsFilled, plainPartsNote, requestWording, sentAs, signedRequestLimit, signInEndpoints,
+  approvalBody, newKeyParts, partLabel, partsFilled, plainPartsNote, renewSites, requestWording, sentAs, signedRequestLimit, signInEndpoints,
   signInNote, siteLine, tokenClaims,
 } from '../../lib/keysSettingsText.js'
 import { keyFileDropProps } from '../../lib/keyFileDrop.js'
@@ -64,7 +64,8 @@ export function useKeyAnswer(request, names, { lockSet = false } = {}) {
  * words) and, one tap away, the technical details.
  */
 export function KeyRequestBody({ request, words, note = true }) {
-  const sites = request.sites || []
+  // A fresh value asks for no sites: Details lists every site the key is sent to now instead.
+  const sites = request.renew ? renewSites(request) : request.sites || []
   const signedLimit = signedRequestLimit(words.slot || request.key_inject)
   const signIn = signInNote(words.slot)
   return (

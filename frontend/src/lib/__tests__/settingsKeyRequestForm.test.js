@@ -22,7 +22,7 @@ const {
   requestFormKey, savedByApp, replaceWarning, requestSubject, siteLine, shownRequests, distinctAppNames,
   requestWording, requestAppName, serviceForValue, freeKeyName, newKeyName, hostList, keyHosts, sentToLine,
   usedByLine, usedByRows, lastUseByCaller, usageWhat, approvalBody, BEARER, requestKeySharers, sharersLine,
-  deniedGroupNote, deniedRow,
+  deniedGroupNote, deniedRow, renewSites,
 } = await vite.ssrLoadModule('/src/lib/keysSettingsText.js')
 after(() => vite.close())
 
@@ -407,4 +407,21 @@ test('a refused fresh value reads apart from refused access: the app may ask aga
   assert.doesNotMatch(deniedGroupNote([renewal]), /until you let/)
   assert.match(deniedGroupNote([renewal]), /can ask again/)
   assert.match(deniedGroupNote([access, renewal]), /until you let the app ask again.*can ask again on its own/)
+})
+
+test('every site a fresh value reaches is listed once, from the same copy, without switched-off apps', () => {
+  const site = host => ({ host, methods: ['GET'], paths: ['/v1/*'] })
+  const request = {
+    renew: true,
+    key_grants: {
+      sites: [site('a.example')],
+      apps: [
+        { id: 5, sites: [site('a.example'), site('b.example')], paused: false },
+        { id: 7, sites: [site('c.example'), site('d.example')], paused: false },
+        { id: 9, sites: [site('off.example')], paused: true },
+      ],
+    },
+  }
+  assert.deepEqual(renewSites(request).map(item => item.host), ['a.example', 'b.example', 'c.example', 'd.example'])
+  assert.deepEqual(renewSites({ renew: true }), [])
 })
