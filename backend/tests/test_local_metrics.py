@@ -129,3 +129,48 @@ def test_an_overlapping_poll_never_rewinds_the_newer_baseline(monkeypatch):
   prev, now = local_metrics._sample_pair(groups)
   assert local_metrics._cpu_section(groups, prev, now)["label"] == "0.00 vCPU"
   assert now.net == prev.net
+
+
+def test_network_is_a_rate_whatever_the_gap_between_polls(monkeypatch):
+  clock = _Clock(monkeypatch)
+  monkeypatch.setattr(local_metrics, "_last", None)
+  groups = {"cpu": [], "cpuacct": [], "memory": []}
+  local_metrics._sample_pair(groups)
+  labels = []
+  # A steady 1 MiB/s stream, polled after 15 s, 1 s and 15 s.
+  for gap in (15, 1, 15):
+    clock.t += gap
+    clock.net = (clock.net[0] + gap * 1024 ** 2, clock.net[1] + gap * 512 * 1024)
+    prev, now = local_metrics._sample_pair(groups)
+    labels.append(local_metrics._network_section(prev, now))
+  assert labels == [{"rx_label": "1 MB/s", "tx_label": "512 KB/s", "percent": ""}] * 3
+
+
+def test_network_that_cannot_be_read_is_unknown_not_zero(monkeypatch):
+  clock = _Clock(monkeypatch)
+  monkeypatch.setattr(local_metrics, "_last", None)
+  monkeypatch.setattr(local_metrics, "_net_totals", lambda: None)
+  groups = {"cpu": [], "cpuacct": [], "memory": []}
+  prev, now = local_metrics._sample_pair(groups)
+  assert local_metrics._network_section(prev, now) == {"rx_label": "", "tx_label": "", "percent": ""}
+  # A counter that went backwards (an interface was reset) is unknown too.
+  reset = local_metrics._network_section(
+    local_metrics._Sample(1.0, None, (500, 500)), local_metrics._Sample(2.0, None, (10, 10)),
+  )
+  assert reset == {"rx_label": "", "tx_label": "", "percent": ""}
+
+
+def test_the_first_poll_measures_a_short_window_instead_of_reporting_zero(monkeypatch):
+  clock = _Clock(monkeypatch)
+  monkeypatch.setattr(local_metrics, "_last", None)
+  real_take = local_metrics._take_sample
+
+  def take(groups):
+    sample = real_take(groups)
+    clock.net = (clock.net[0] + 10 * 1024, clock.net[1])  # 10 KB per read
+    return sample
+
+  monkeypatch.setattr(local_metrics, "_take_sample", take)
+  prev, now = local_metrics._sample_pair({"cpu": [], "cpuacct": [], "memory": []})
+  assert now.at - prev.at == pytest.approx(local_metrics._MIN_SAMPLE_S)
+  assert local_metrics._network_section(prev, now)["rx_label"] == "100 KB/s"

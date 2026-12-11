@@ -225,8 +225,8 @@ def _fmt_bytes(value: int | None) -> str:
   return f"{value} B"
 
 
-def _fmt_mb(value: int) -> str:
-  return f"{round(value / 1024 ** 2)} MB"
+def _fmt_rate(bytes_per_second: float) -> str:
+  return f"{_fmt_bytes(round(bytes_per_second))}/s"
 
 
 def _percent(used: float | None, limit: float | None) -> str:
@@ -270,11 +270,18 @@ def _volume_section() -> dict:
 
 
 def _network_section(prev: _Sample, now: _Sample) -> dict:
-  rx = tx = 0
+  """Receive and transmit rates over the time between the two samples.
+
+  A rate does not depend on how often the card polls. An unreadable source or
+  a counter that went backwards (an interface reset) is unknown, not zero.
+  """
+  rx = tx = ""
   if prev.net is not None and now.net is not None:
-    rx = max(0, now.net[0] - prev.net[0])
-    tx = max(0, now.net[1] - prev.net[1])
-  return {"rx_label": _fmt_mb(rx), "tx_label": _fmt_mb(tx), "percent": ""}
+    seconds = now.at - prev.at
+    received, sent = now.net[0] - prev.net[0], now.net[1] - prev.net[1]
+    if received >= 0 and sent >= 0:
+      rx, tx = _fmt_rate(received / seconds), _fmt_rate(sent / seconds)
+  return {"rx_label": rx, "tx_label": tx, "percent": ""}
 
 
 def _sample_pair(groups: dict[str, list[Path]]) -> tuple[_Sample, _Sample]:
@@ -301,9 +308,10 @@ def _sample_pair(groups: dict[str, list[Path]]) -> tuple[_Sample, _Sample]:
 def collect_local_metrics() -> dict:
   """Live metrics for this self-hosted container, in the meter contract shape.
 
-  Runs blocking sysfs reads and one short CPU sample, so callers invoke it in a
-  threadpool. Every field degrades to an empty string when its source is
-  unavailable, which the meters render as a dash rather than failing.
+  Runs blocking sysfs reads and, on a first poll, one short sample, so
+  callers invoke it in a threadpool. Every field degrades to an empty string
+  when its source is unavailable, which the meters render as a dash rather
+  than failing.
   """
   groups = _container_cgroups()
   prev, now = _sample_pair(groups)
