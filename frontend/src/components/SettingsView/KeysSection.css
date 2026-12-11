@@ -208,3 +208,19 @@
   flex: none;
   margin-top: 3px;
 }
+/* Forgot your password? sits after Open Keys as a quiet link. */
+.settings-keys-gate__actions { gap: 10px 16px; }
+/* The emailed reset code: six digits, spaced so they read at a glance. */
+.settings-input.settings-keys-code {
+  max-width: 14em;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.25em;
+}
+/* An unconfirmed email reset offers Turn on and Turn off side by side. */
+.settings-keys-recovery__actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
