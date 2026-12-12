@@ -959,15 +959,17 @@ def test_the_deprecated_secret_routes_use_the_vault(client, auth, db, vault):
   saved = client.put(path, headers=app_auth, json={"value": "saved-by-app"})
   assert saved.status_code == 204 and saved.headers["Deprecation"] == "true"
   assert client.head(path, headers=app_auth).status_code == 204
-  # No app token reads a value back; the owner and agents still can.
-  assert client.get(path, headers=app_auth).status_code == 403
+  # An app reads back a key it owns itself (it must, to sign with a private
+  # key the vault cannot wield for it); the owner and agents still can too.
+  assert client.get(path, headers=app_auth).text == "saved-by-app"
   assert client.get(path, headers=_agent_auth(db)).text == "saved-by-app"
   [record] = vault.list_keys()
   assert record["name"] == f"app{weather.id}-provider-key" and _ids(record["grants"]) == [weather.id]
   assert record["grants"]["sites"] == []   # borrowing waits for the owner's sites
-  # Another app cannot touch it.
+  # Another app cannot touch it, nor read its value.
   other = _app(db, "other")
   assert client.head(path, headers=_app_auth(db, other)).status_code == 403
+  assert client.get(path, headers=_app_auth(db, other)).status_code == 403
   # Deleting a shared key only withdraws this app's grant.
   vault.put_key(record["name"], {"inject": record["inject"],
                                  "grants": {**record["grants"], "apps": [{"id": weather.id, "install": weather.install_id, "sites": []}, {"id": other.id, "install": other.install_id, "sites": []}]}})
@@ -984,8 +986,10 @@ def test_borrowing_a_key_never_lets_an_app_replace_it(client, auth, db, vault):
   vault.put_key(f"app{weather.id}-provider-key", {**owner_record, "grants": {"apps": [], "sites": []}})
   path = f"/api/apps/{weather.id}/secrets/provider-key"
   app_auth = _app_auth(db, weather)
-  # The old routes do not even see a key the app only borrows.
+  # The old routes do not even see a key the app only borrows, so the narrow
+  # own-key read never reaches a borrowed key's value either.
   assert client.head(path, headers=app_auth).status_code == 404
+  assert client.get(path, headers=app_auth).status_code == 404
   assert client.put(path, headers=app_auth, json={"value": "app-chosen"}).status_code == 204
   assert vault.reveal("provider-key", ("owner", "")) == DUMMY
   assert vault.reveal(f"app{weather.id}-provider-key", ("owner", "")) == DUMMY
