@@ -10,7 +10,9 @@ mapped files; exact tool executables may advise unused pages even when shared.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import logging
+import mmap
 import os
 import shutil
 import stat
@@ -74,6 +76,67 @@ def _files(paths: Iterable[Path]):
     for base, _dirs, names in os.walk(root):
       for name in names:
         yield Path(base) / name
+
+
+def files_at_least(paths: Iterable[str | Path], min_bytes: int) -> list[Path]:
+  """Regular files of at least ``min_bytes`` beneath ``paths``, never symlinks.
+
+  Walking is the cost worth sharing between passes: advising a file the walk
+  found is one open and one syscall, while finding it touches every directory.
+  """
+  large: list[Path] = []
+  for path in _files(Path(value) for value in paths):
+    try:
+      status = path.lstat()
+    except OSError:
+      continue
+    if stat.S_ISREG(status.st_mode) and status.st_size >= min_bytes:
+      large.append(path)
+  return large
+
+
+# Only the lowest bit of each byte ``mincore`` fills in is defined: set means resident.
+_RESIDENT_BIT = bytes(value & 1 for value in range(256))
+
+
+def resident_bytes(path: str | Path) -> int | None:
+  """Bytes of ``path`` the page cache holds right now, or ``None`` if unknown.
+
+  Asks the kernel with ``mincore`` over a read-only mapping that is never
+  touched, so nothing is read or faulted in. The answer is only true for a
+  file the caller could write: for anyone else's file the kernel reports every
+  page as cached, so use it on the instance's own data (the database), never on
+  image files.
+  """
+  try:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+  except (AttributeError, OSError):
+    return None
+  try:
+    size = os.fstat(fd).st_size
+    if not size:
+      return 0
+    address = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+    if address in (None, ctypes.c_void_p(-1).value):
+      return None
+    try:
+      vector = ctypes.create_string_buffer(-(-size // mmap.PAGESIZE))
+      if libc.mincore(address, size, vector) != 0:
+        return None
+      pages = vector.raw.translate(_RESIDENT_BIT).count(1)
+      return min(pages * mmap.PAGESIZE, size)
+    finally:
+      libc.munmap(address, size)
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
 
 
 def reclaim_file_cache(
@@ -270,12 +333,13 @@ def reclaim_accumulated_cache(data_dir: str | Path) -> dict | None:
 
   The settled-turn, app-job and boot boundaries run only after work ends, so
   one long turn, or several overlapping ones, leaves these pages billable for
-  hours. The capacity monitor's existing tick calls this; it does nothing
-  while the container's file cache is under the floor or unreadable.
+  hours. The idle cache sweeper, on the capacity monitor's tick, calls this
+  first on every pass; it does nothing while the container's file cache is
+  under the floor or unreadable.
 
   Returns the container's file-cache reading on each side of the pass so the
-  caller can log what it achieved, or ``None`` when the floor declined to run
-  one. Like every reading here that pair is an observation, not attribution:
+  caller can report what it achieved, or ``None`` when the floor declined to
+  run one. Like every reading here that pair is an observation, not attribution:
   concurrent work moves the same counter, so a pass that races a busy turn can
   show no drop at all.
   """
