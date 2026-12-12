@@ -275,3 +275,12 @@ writer, reconciliation, cron, and database supervisors. Recovery repairs the
 database externally, then the partner approves one normal restart so boot can
 verify the database and start those owners coherently. Do not hand-edit the
 in-memory readiness verdict or try to start skipped owners piecemeal.
+
+Dropping the older transcript format, or deleting chats, leaves free pages in the database file, and only a
+`VACUUM` returns them to the volume. It blocks every writer and needs about
+twice the compacted database free, so it is never automatic.
+`python3 /data/platform/backend/scripts/compact-database.py` only reports what
+it would return, which is safe for an agent to run. `--vacuum` is for the
+owner, from Recovery or a host shell with the service stopped: an agent runs as
+a child of the service, so it cannot stop it and the script refuses while the
+service holds the database.
