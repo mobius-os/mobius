@@ -1267,6 +1267,7 @@ export const api = {
     recovery: (options = {}) => apiFetch('/keys/lock/recovery', options),
     turnOnRecovery: (password) => apiFetch('/keys/lock/recovery', { method: 'POST', body: JSON.stringify({ password }) }),
     sendResetCode: () => apiFetch('/keys/lock/recovery/code', { method: 'POST' }),
+    checkResetCode: (code) => apiFetch('/keys/lock/recovery/check', { method: 'POST', body: JSON.stringify({ code }) }),
     resetPassword: (code, password) => apiFetch('/keys/lock/recovery/reset', {
       method: 'POST',
       body: JSON.stringify({ code, password }),

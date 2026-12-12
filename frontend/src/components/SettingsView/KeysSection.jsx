@@ -1416,13 +1416,19 @@ export function NoEmailReset({ recovery, onBack, onRetry, checking = false }) {
 }
 
 /**
- * Forgot your password? A code mobius.you emails, then a new password typed
- * twice. The vault sets it with the share the code releases, so every locked
- * key stays locked and opens with the new password. Agents never reach it:
- * the routes answer only the owner's own session.
+ * Forgot your password? Three steps: a code mobius.you emails, that code
+ * (checked by the account without spending it, so a typo is caught before
+ * anything else is asked), then the new password typed twice. The vault sets
+ * it with the share the code releases, so every locked key stays locked and
+ * opens with the new one. Agents never reach it: the routes answer only the
+ * owner's own session.
  */
-export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initialSent = null, initialDone = null }) {
+export function ForgotPassword({
+  recovery, minPassword, onCancel, onDone, initialSent = null, initialChecked = null, initialDone = null,
+}) {
   const [sent, setSent] = useState(initialSent)
+  // The account's answer to the code: the password step shows once it is in.
+  const [checked, setChecked] = useState(initialChecked)
   const [done, setDone] = useState(initialDone)
   const [code, setCode] = useState('')
   const [next, setNext] = useState('')
@@ -1436,24 +1442,30 @@ export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initia
   const short = next.length > 0 && next.length < minPassword
   const mismatch = again.length > 0 && again !== next
 
-  async function sendCode() {
+  async function run(step) {
     setBusy(true)
     setError('')
     try {
-      setSent(await jsonOrThrow(await api.keys.sendResetCode(), 'Reset code'))
-      setCode('')
+      await step()
     } catch (err) {
-      setError(err.message)
+      setError(resetCodeError(err))
+      if (err.code === 'too_many_attempts') setCode('')
     } finally {
       setBusy(false)
     }
   }
 
-  async function submit(event) {
-    event.preventDefault()
-    if (!sent) return sendCode()
-    setBusy(true)
-    setError('')
+  const sendCode = () => run(async () => {
+    setSent(await jsonOrThrow(await api.keys.sendResetCode(), 'Reset code'))
+    setChecked(null)
+    setCode('')
+  })
+
+  const checkCode = () => run(async () => {
+    setChecked(await jsonOrThrow(await api.keys.checkResetCode(digits), 'Reset code'))
+  })
+
+  const reset = () => run(async () => {
     try {
       const answer = await jsonOrThrow(await api.keys.resetPassword(digits, next), 'Reset password')
       setNext('')
@@ -1461,11 +1473,17 @@ export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initia
       if (answer.recovery_enabled) onDone()
       else setDone(answer)
     } catch (err) {
-      setError(resetCodeError(err))
-      if (err.code === 'too_many_attempts') setCode('')
-    } finally {
-      setBusy(false)
+      // The code ran out meanwhile: back to it, keeping what was typed.
+      if (err.code === 'wrong_code' || err.code === 'too_many_attempts') setChecked(null)
+      throw err
     }
+  })
+
+  function submit(event) {
+    event.preventDefault()
+    if (!sent) return sendCode()
+    if (!checked) return checkCode()
+    return reset()
   }
 
   if (done) {
@@ -1486,37 +1504,45 @@ export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initia
     )
   }
 
+  const minutes = Math.round((sent?.expires_in || 900) / 60)
+  let lede = `We'll email a code to ${hint}. With it you set a new vault password; your locked keys stay locked and open with the new one.`
+  if (checked) {
+    lede = checked.checked === false
+      ? 'Now choose a new vault password. Your locked keys stay locked and open with it.'
+      : 'Code accepted. Choose a new vault password; your locked keys stay locked and open with it.'
+  } else if (sent) {
+    lede = sent.delayed
+      ? `Your code is on its way to ${hint}, but the email is taking longer than usual. It works for ${minutes} minutes from when you asked; if it doesn't arrive, ask for a new one.`
+      : `We sent an 8-digit code to ${hint}. It works for ${minutes} minutes.`
+  }
+
   return (
     <form className="settings-keys-page" onSubmit={submit} autoComplete="off">
       <div className="settings-card settings-keys-form settings-keys-form--card">
         <p className="settings-group__desc settings-keys-gate__lede">
-          <Mail {...BUTTON_ICON} />
-          <span>
-            {sent
-              ? sent.delayed
-                ? `Your code is on its way to ${hint}, but the email is taking longer than usual. It works for ${Math.round((sent.expires_in || 900) / 60)} minutes from when you asked; if it doesn't arrive, ask for a new one.`
-                : `We sent an 8-digit code to ${hint}. It works for ${Math.round((sent.expires_in || 900) / 60)} minutes.`
-              : `We'll email a code to ${hint}. With it you set a new vault password; your locked keys stay locked and open with the new one.`}
-          </span>
+          {checked ? <ShieldLock {...BUTTON_ICON} /> : <Mail {...BUTTON_ICON} />}
+          <span>{lede}</span>
         </p>
-        {sent && (
+        {sent && !checked && (
+          <label className="settings-field" htmlFor={codeId}>
+            <span className="settings-field__label">Code from the email</span>
+            <input
+              id={codeId}
+              className="settings-input settings-keys-code"
+              value={code}
+              onChange={e => setCode(e.target.value)}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={12}
+              placeholder="1234 5678"
+              spellCheck={false}
+              autoFocus
+            />
+          </label>
+        )}
+        {checked && (
           <>
-            <label className="settings-field" htmlFor={codeId}>
-              <span className="settings-field__label">Code from the email</span>
-              <input
-                id={codeId}
-                className="settings-input settings-keys-code"
-                value={code}
-                onChange={e => setCode(e.target.value)}
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                maxLength={12}
-                placeholder="1234 5678"
-                spellCheck={false}
-                autoFocus
-              />
-            </label>
-            <PasswordInput value={next} onChange={setNext} label="New password" autoComplete="new-password" />
+            <PasswordInput value={next} onChange={setNext} label="New password" autoComplete="new-password" autoFocus />
             <PasswordInput value={again} onChange={setAgain} label="New password again" autoComplete="new-password" />
             <p className="settings-field__hint" role="note">At least {minPassword} characters; a few unrelated words work well.</p>
             {short && <p className="settings-field__hint settings-field__hint--error">Use at least {minPassword} characters.</p>}
@@ -1525,18 +1551,24 @@ export function ForgotPassword({ recovery, minPassword, onCancel, onDone, initia
         )}
         {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
         <div className="settings-actions settings-keys-gate__actions">
-          {sent ? (
-            <button type="submit" className="settings__btn" disabled={busy || !codeReady || short || !next || again !== next}>
-              {busy ? 'Resetting…' : 'Reset password'}
-            </button>
-          ) : (
+          {!sent && (
             <button type="submit" className="settings__btn" disabled={busy}>
               {busy ? 'Sending…' : 'Send code'}
             </button>
           )}
-          {sent && (
-            <button type="button" className="settings__btn settings__btn--outline" onClick={sendCode} disabled={busy}>
-              Send a new code
+          {sent && !checked && (
+            <>
+              <button type="submit" className="settings__btn" disabled={busy || !codeReady}>
+                {busy ? 'Checking…' : 'Continue'}
+              </button>
+              <button type="button" className="settings__btn settings__btn--outline" onClick={sendCode} disabled={busy}>
+                Send a new code
+              </button>
+            </>
+          )}
+          {checked && (
+            <button type="submit" className="settings__btn" disabled={busy || short || !next || again !== next}>
+              {busy ? 'Resetting…' : 'Reset password'}
             </button>
           )}
           <button type="button" className="settings-link" onClick={onCancel} disabled={busy}>Back</button>

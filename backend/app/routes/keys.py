@@ -618,6 +618,54 @@ async def send_lock_recovery_code(principal: Principal = Depends(get_principal))
           "delayed": response.status_code == 202}
 
 
+def _reset_code(body: dict) -> str:
+  """The emailed 8-digit code, spaces and dashes ignored, or a 400."""
+  code = re.sub(r"[\s-]", "", body.get("code")) if isinstance(body.get("code"), str) else ""
+  if not re.fullmatch(r"[0-9]{8}", code):
+    raise HTTPException(400, "Enter the 8-digit code from the email.")
+  return code
+
+
+def _refuse_a_wrong_code(response) -> None:
+  """The account's answer to a wrong (403) or burned (429) code, as ours.
+  Checking and redeeming spend the same 5 tries a code."""
+  if response.status_code == 403:
+    attempts = _account_json(response).get("attempts_left")
+    raise HTTPException(403, {
+      "code": "wrong_code",
+      "message": _account_detail(response, "That code is wrong or has expired."),
+      "attempts_left": attempts if isinstance(attempts, int) and attempts >= 0 else 0,
+    })
+  if response.status_code == 429:
+    raise HTTPException(429, {"code": "too_many_attempts",
+                              "message": _account_detail(response, "Too many attempts. Ask for a new code.")})
+
+
+@router.post("/lock/recovery/check", dependencies=[*owner_only, Depends(reject_cross_site)])
+async def check_lock_recovery_code(
+  body: dict = Body(...), principal: Principal = Depends(get_principal),
+) -> dict:
+  """Check the emailed code before the new password is asked for. The
+  account checks it without spending it (a wrong one spends one of the
+  code's 5 tries, as a reset's does) and releases nothing; the reset then
+  redeems it. ``checked`` is false when the account can't check codes yet
+  (an older mobius.you): the reset still checks it."""
+  _refuse_unless_owners_own_input(principal, _ONLY_YOU_RESET)
+  code = _reset_code(body)
+  lock = await _relay("GET", "/lock")
+  if not lock.get("recovery_handed_over"):
+    raise HTTPException(409, "Email reset is not turned on for this Möbius.")
+  response = await _recovery_remote("POST", "/check", {"code": code})
+  _refuse_a_wrong_code(response)
+  if response.status_code == 404:
+    return {"ok": True, "checked": False, "expires_in": None}
+  if response.status_code != 200:
+    raise _recovery_refusal("unavailable")
+  expires_in = _account_json(response).get("expires_in")
+  return {"ok": True, "checked": True,
+          "expires_in": expires_in if isinstance(expires_in, int) and expires_in >= 0 else None}
+
+
 @router.post("/lock/recovery/reset", dependencies=[*owner_only, Depends(reject_cross_site)])
 async def reset_lock_password(
   body: dict = Body(...), principal: Principal = Depends(get_principal),
@@ -631,9 +679,7 @@ async def reset_lock_password(
   vault resets costs only the code."""
   _refuse_unless_owners_own_input(principal, _ONLY_YOU_RESET)
   caller = _caller(principal)
-  code = re.sub(r"[\s-]", "", body.get("code")) if isinstance(body.get("code"), str) else ""
-  if not re.fullmatch(r"[0-9]{8}", code):
-    raise HTTPException(400, "Enter the 8-digit code from the email.")
+  code = _reset_code(body)
   password = body.get("password")
   async with vault_recovery_changes:
     lock = await _relay("GET", "/lock")
@@ -645,16 +691,7 @@ async def reset_lock_password(
       raise HTTPException(409, "Email reset is not turned on for this Möbius.")
 
     response = await _recovery_remote("POST", "/redeem", {"code": code})
-    if response.status_code == 403:
-      attempts = _account_json(response).get("attempts_left")
-      raise HTTPException(403, {
-        "code": "wrong_code",
-        "message": _account_detail(response, "That code is wrong or has expired."),
-        "attempts_left": attempts if isinstance(attempts, int) and attempts >= 0 else 0,
-      })
-    if response.status_code == 429:
-      raise HTTPException(429, {"code": "too_many_attempts",
-                                "message": _account_detail(response, "Too many attempts. Ask for a new code.")})
+    _refuse_a_wrong_code(response)
     if response.status_code == 404:
       raise HTTPException(409, _account_detail(response, "Email reset is not turned on for this Möbius."))
     redeemed = _account_json(response) if response.status_code == 200 else {}
