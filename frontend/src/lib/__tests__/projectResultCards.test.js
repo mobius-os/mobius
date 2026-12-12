@@ -56,7 +56,7 @@ test('the viewer offers full screen only where the browser supports it', () => {
   assert.doesNotMatch(view(), />Full screen</)
   globalThis.document = { fullscreenEnabled: true }
   try {
-    assert.match(view(), /role="toolbar" aria-label="Result actions"><button type="button">Full screen</)
+    assert.match(view(), /role="toolbar" aria-label="Artifact actions"><button type="button">Full screen</)
   } finally {
     delete globalThis.document
   }

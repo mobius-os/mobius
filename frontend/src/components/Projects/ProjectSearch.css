@@ -1,0 +1,16 @@
+/* The project finder (Ctrl+P), ProjectSearch.jsx. */
+.project-quick-open { position: fixed; inset: 0; z-index: 420; display: flex; justify-content: center; align-items: flex-start; padding-top: 72px; background: rgba(0, 0, 0, .3); }
+.project-quick-open__box { width: min(560px, 92vw); overflow: hidden; border: 1px solid var(--border); border-radius: 11px; background: var(--surface); box-shadow: 0 22px 60px rgba(0, 0, 0, .45); }
+.project-quick-open__box > input { width: 100%; height: 42px; padding: 0 14px; border: 0; border-bottom: 1px solid var(--border); outline: 0; color: var(--text); background: transparent; font: inherit; font-size: 14px; }
+.project-quick-open__list { max-height: 340px; overflow-y: auto; padding: 4px; }
+.project-quick-open__list button { width: 100%; display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 10px; border: 0; border-radius: 6px; color: var(--text); background: transparent; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.project-quick-open__list button span:first-child { color: var(--muted); display: grid; }
+.project-quick-open__list button small { margin-left: auto; color: var(--muted); font-size: 11px; }
+.project-quick-open__list button.is-active { background: var(--surface-2); }
+.project-quick-open__heading { margin: 6px 10px 2px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.project-quick-open__list button.project-quick-open__hit > span:nth-child(2) { flex: 0 0 auto; max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-quick-open__hit code { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.project-quick-open__hit code mark { color: var(--text); background: var(--accent-dim); border-radius: 2px; }
+.project-quick-open__hint { margin: 0; padding: 6px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+/* A text hit's folder and line number, shortened when the folder is long. */
+.project-quick-open__list button.project-quick-open__hit small { flex: 0 1 auto; max-width: 34%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -13,10 +13,17 @@ const SAFE_PROJECT_PREVIEW_CSP = [
 // truthful place for disposable test data. The opaque frame delegates this
 // tiny storage surface to its parent; ProjectPreviewFrame owns the browser-
 // private namespace and never hands the frame a shell or project credential.
-function projectPreviewRuntime(dataScope = 'personal') {
+//
+// `saved` is what the host already holds for this frame (an artifact tab's
+// server-side saves). It is embedded so a page can read it synchronously at
+// start with storage.peek(path), before the asynchronous bridge connects.
+function projectPreviewRuntime(dataScope = 'personal', saved = null) {
   const scope = dataScope === 'shared' ? 'shared' : 'personal'
+  const snapshot = JSON.stringify(saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {})
+    .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
   return `<script data-mobius-project-preview-runtime>
 (() => {
+  const cache = ${snapshot};
   const pending = new Map();
   const listeners = new Map();
   let connected = false;
@@ -62,13 +69,15 @@ function projectPreviewRuntime(dataScope = 'personal') {
       return;
     }
     if (message.type === 'mobius:project-preview-storage-changed') {
+      if (message.value == null) delete cache[message.path]; else cache[message.path] = message.value;
       for (const listener of listeners.get(message.path) || []) listener(message.value);
     }
   });
   const storage = {
     get: path => call('get', path),
-    set: (path, value) => call('set', path, value),
-    delete: path => call('delete', path),
+    set: (path, value) => { cache[path] = value; return call('set', path, value) },
+    delete: path => { delete cache[path]; return call('delete', path) },
+    peek: path => Object.hasOwn(cache, path) ? cache[path] : null,
     list: (prefix = '') => call('list', prefix),
     subscribe(path, listener) {
       if (typeof listener !== 'function') return () => {};
@@ -83,13 +92,13 @@ function projectPreviewRuntime(dataScope = 'personal') {
 </script>`
 }
 
-export function safeProjectHtmlDocument(source, dataScope = 'personal') {
+export function safeProjectHtmlDocument(source, dataScope = 'personal', saved = null) {
   const csp = `<meta http-equiv="Content-Security-Policy" content="${SAFE_PROJECT_PREVIEW_CSP}">`
   // Keep the policy ahead of every untrusted byte. Inserting it after a
   // literal <head> is not sufficient: malformed HTML can place a fetching
   // element before that tag, causing the parser to issue a request (and ignore
   // the now-late head) before it ever encounters the policy.
-  return `${csp}${projectPreviewRuntime(dataScope)}${String(source ?? '')}`
+  return `${csp}${projectPreviewRuntime(dataScope, saved)}${String(source ?? '')}`
 }
 
 export function projectPreviewSandbox() {
@@ -122,7 +131,7 @@ function escapeInlineScript(source) {
  * interactive preview without exposing a project directory as a public URL.
  * Missing or remote dependencies stay in the document and are blocked by CSP.
  */
-export async function assembleProjectHtmlPreview(source, entryPath, loadText, loadDataUri = null, dataScope = 'personal') {
+export async function assembleProjectHtmlPreview(source, entryPath, loadText, loadDataUri = null, dataScope = 'personal', saved = null) {
   let document = String(source ?? '')
   const stylesheet = /<link\b([^>]*\brel=["']?stylesheet["']?[^>]*)>/gi
   const script = /<script\b([^>]*\bsrc=["']([^"']+)["'][^>]*)><\/script\s*>/gi
@@ -210,5 +219,5 @@ export async function assembleProjectHtmlPreview(source, entryPath, loadText, lo
     }
   }
 
-  return safeProjectHtmlDocument(document, dataScope)
+  return safeProjectHtmlDocument(document, dataScope, saved)
 }

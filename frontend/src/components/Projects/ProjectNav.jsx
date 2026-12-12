@@ -5,19 +5,21 @@
    level at a time (`sub`: Files, then Changes), with Back to the level above. Its header is one
    row the height of the Möbius bar (back to All projects, the project's icon
    and name, and Settings at its end), so New chat sits where it does in the Möbius sidebar. */
-import { useEffect, useRef } from 'react'
+import { useContext, useEffect, useRef } from 'react'
 import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
+import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
+import { DesktopSidebarContext } from '../Shell/useDesktopSidebar.js'
 import './ProjectNav.css'
 
 // One row: icon, label and a quiet count at its end. A row that opens a
 // window (`popup: 'dialog'`) says so to assistive tech.
 function NavRow({ item }) {
-  const { label, Icon, current, end, onClick, disabled, popup } = item
+  const { label, Icon, current, end, onClick, disabled, popup, className = '' } = item
   return (
     <button
       type="button"
-      className={`drawer__item project-nav__row${current ? ' drawer__item--active' : ''}`}
+      className={`drawer__item project-nav__row${className ? ` ${className}` : ''}${current ? ' drawer__item--active' : ''}`}
       aria-current={current ? 'page' : undefined}
       aria-haspopup={popup}
       disabled={disabled}
@@ -37,8 +39,10 @@ export default function ProjectNav({
   onAllProjects = null,
   // What that button says: a link member's tab leaves the project instead.
   allProjectsLabel = 'All projects',
-  // An icon button at the header's end, beside the name (Settings).
+  // An icon button at the header's end, beside the name.
   headerAction = null,
+  // The bottom row, where the Möbius sidebar keeps Settings.
+  footer = null,
   // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled, popup }].
   items,
   // The project's results, right under its rows (ProjectArtifactRows).
@@ -54,6 +58,9 @@ export default function ProjectNav({
   overlay = null,
 }) {
   const touchRef = useRef(null)
+  const navRef = useRef(null)
+  // On desktop the project's sidebar resizes with the Möbius sidebar's width.
+  const sidebar = useContext(DesktopSidebarContext)
   const onCloseRef = useRef(overlay?.onClose)
   onCloseRef.current = overlay?.onClose
   const overlayOpen = !!overlay?.open
@@ -66,6 +73,7 @@ export default function ProjectNav({
 
   const nav = (
     <nav
+      ref={navRef}
       className={`project-nav${overlay ? ' project-nav--overlay' : ''}${inside ? ' is-in' : ''}`}
       aria-label={`${project.name} project`}
       {...(overlay ? {
@@ -77,6 +85,10 @@ export default function ProjectNav({
         },
       } : {})}
     >
+      {!overlay && sidebar && (
+        <SidebarResizeHandle width={sidebar.width} onWidthChange={sidebar.onWidthChange} panelRef={navRef} resizingClass="project-nav--resizing" />
+      )}
+      <div className="project-nav__viewport">
       <div className="project-nav__track">
         <div className="project-nav__level project-nav__level--home" inert={inside || undefined} aria-hidden={inside ? 'true' : undefined}>
           <div className="project-nav__header">
@@ -100,6 +112,7 @@ export default function ProjectNav({
             ))}
             {chats}
           </div>
+          {footer && <div className="drawer__group drawer__group--bottom">{footer}</div>}
         </div>
         <div className="project-nav__level project-nav__level--in" inert={inside ? undefined : true} aria-hidden={inside ? undefined : 'true'}>
           <div className="project-nav__top">
@@ -110,6 +123,7 @@ export default function ProjectNav({
           <div className="project-nav__subtitle"><h2>{sub?.title || ''}</h2>{sub?.aside}</div>
           <div className="project-nav__sub">{sub?.content}</div>
         </div>
+      </div>
       </div>
     </nav>
   )

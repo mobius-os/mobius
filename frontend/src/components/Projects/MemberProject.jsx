@@ -45,6 +45,21 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
     await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
     openChat(chat)
   }
+  // Opening the project lands in a chat, as it does for the owner: the
+  // member's untouched blank one, or a new one (the host never stacks two).
+  // A viewer has none, and a member whose own Möbius or model can't carry a
+  // chat here (403, 422) keeps the Start a chat button, which says why.
+  async function startingChat() {
+    if (!membership.canEdit) return null
+    try {
+      const chat = await startGuestChat(projectId)
+      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
+      return chat
+    } catch (cause) {
+      if (cause?.status === 403 || cause?.status === 422) return null
+      throw cause
+    }
+  }
   useEffect(() => {
     const feed = followProject(projectId, queryClient)
     return () => feed.stop()
@@ -89,6 +104,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
       requestedTab={tabRequest}
       onOpenChat={openChat}
       onCreateChat={createChat}
+      onStartChat={startingChat}
       renderChat={chatId => <MemberProjectChat projectId={projectId} chatId={chatId} />}
       project={{ ...detail.data, id: projectId }}
       membership={{

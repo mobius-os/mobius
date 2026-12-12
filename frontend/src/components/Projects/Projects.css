@@ -19,8 +19,9 @@
   container-name: project-workspace;
 }
 
+/* The sidebar's rows are the Möbius sidebar's own (Drawer.css) and keep its type. */
 .projects-directory button,
-.project-workspace button,
+.project-workspace button:not(:where(.drawer__item)),
 .projects-directory input,
 .projects-directory select,
 .project-workspace input,
@@ -255,8 +256,9 @@
   padding: 0 13px;
   border: 0;
   border-radius: 9px;
-  color: var(--accent-fg);
-  background: var(--accent-fill, var(--accent));
+  color: var(--text);
+  background: var(--btn-fill, var(--surface-2));
+  box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
   font-weight: 600;
   cursor: pointer;
 }
@@ -394,9 +396,10 @@
   cursor: pointer;
 }
 .projects-collection__rename > button[type="submit"] {
-  border-color: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
-  background: var(--accent-fill, var(--accent));
+  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+  color: var(--text);
+  background: var(--btn-fill, var(--surface-2));
+  font-weight: 600;
 }
 .project-workspace__bar {
   flex: 0 0 auto;
@@ -564,41 +567,6 @@
 .project-use-together-button:hover { background: color-mix(in srgb, var(--accent) 20%, var(--surface)); }
 .project-use-together-button:disabled { opacity: .6; cursor: wait; }
 .project-use-together-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.project-inline-create {
-  min-height: 54px;
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px clamp(14px, 3vw, 30px);
-  border-bottom: 1px solid var(--border-light);
-  background: var(--surface);
-}
-.project-inline-create label { flex: 0 0 auto; color: var(--muted); font-size: 12px; font-weight: 600; }
-.project-inline-create input {
-  min-width: 80px;
-  max-width: 420px;
-  height: 38px;
-  flex: 1;
-  padding: 0 10px;
-  border: 1px solid var(--border-light);
-  border-radius: 9px;
-  outline: 0;
-  color: var(--text);
-  background: transparent;
-}
-.project-inline-create input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.project-inline-create button {
-  min-height: 36px;
-  padding: 0 10px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-  color: var(--text);
-  background: transparent;
-  font-weight: 600;
-  cursor: pointer;
-}
-.project-inline-create button[type="submit"] { border-color: var(--accent-fill, var(--accent)); color: var(--accent-fg); background: var(--accent-fill, var(--accent)); }
 
 .project-actions--context-only { position: absolute; inset: 0 auto auto 0; width: 0; height: 0; }
 .project-preview { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
@@ -644,7 +612,7 @@
   font-weight: 650;
   cursor: pointer;
 }
-.project-finder__conflict button:first-child { border-color: var(--accent-fill, var(--accent)); color: var(--accent-fg); background: var(--accent-fill, var(--accent)); }
+.project-finder__conflict button:first-child { border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); color: var(--text); background: var(--btn-fill, var(--surface-2)); font-weight: 600; }
 
 /* ── Finder ─────────────────────────────────────────────────────────────────── */
 .project-finder {
@@ -735,7 +703,7 @@
 .project-finder__commit > label { display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 11px; font-weight: 700; }
 .project-finder__commit > div { display: flex; gap: 7px; }
 .project-finder__commit input { min-width: 0; flex: 1; min-height: 38px; padding: 7px 9px; border: 1px solid var(--border-light); border-radius: 8px; color: var(--text); background: transparent; font: inherit; }
-.project-finder__commit button { min-height: 38px; padding: 7px 10px; border: 0; border-radius: 8px; color: var(--accent-fg); background: var(--accent-fill, var(--accent)); font: inherit; font-size: 11px; font-weight: 700; }
+.project-finder__commit button { min-height: 38px; padding: 7px 10px; border: 0; border-radius: 8px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); font: inherit; font-size: 11px; font-weight: 700; }
 .project-finder__commit small { color: var(--muted); font-size: 10px; }
 .project-finder__changes[open] > summary { color: var(--text); background: var(--surface); }
 .project-finder__change-list {
@@ -849,8 +817,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder__search:focus-within { color: var(--text); }
 .project-finder__search input::placeholder { color: var(--muted); opacity: .8; }
 .project-finder__search input::-webkit-search-cancel-button { display: none; }
-.project-finder__explorer .project-inline-create { flex-wrap: wrap; padding: 7px 10px; }
-.project-finder__explorer .project-inline-create label { width: 100%; }
 .project-finder__list { min-height: 0; padding: 4px 0 16px; }
 .project-finder__pane {
   display: none;
@@ -944,12 +910,51 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-tree__menu-button:hover { color: var(--text); }
 .project-tree__note { margin: 0; padding: 4px 10px 4px calc(30px + var(--tree-depth, 0) * 14px); color: var(--muted); font-size: 12px; }
 .project-tree__note button { padding: 0; border: 0; color: var(--text); background: none; font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
-.project-tree__form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 10px 6px calc(10px + var(--tree-depth, 0) * 14px); }
-.project-tree__form label { width: 100%; color: var(--muted); font-size: 11px; }
-.project-tree__form input { flex: 1; min-width: 80px; height: 30px; padding: 0 8px; border: 1px solid var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); border-radius: 7px; outline: 0; color: var(--text); background: transparent; font: inherit; font-size: 12px; }
-.project-tree__form input:focus { box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.project-tree__form button { height: 30px; padding: 0 10px; border: 1px solid var(--border-light); border-radius: 7px; color: var(--text); background: transparent; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
-.project-tree__form button[type="submit"] { border-color: var(--strong-fill, var(--text)); color: var(--strong-fg, var(--bg)); background: var(--strong-fill, var(--text)); }
+/* Naming in place: the same height, indent and type as a tree row. */
+.project-name-row {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 2px 0;
+  padding: 0 4px 0 calc(8px + var(--tree-depth, 0) * 14px);
+  border-radius: 8px;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 30%, var(--border)));
+  font-size: 13px;
+}
+.project-name-row::before { content: ''; width: 14px; flex: 0 0 14px; }
+.project-name-row__input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 2px;
+  border: 0;
+  outline: 0;
+  color: var(--text);
+  background: transparent;
+  font: inherit;
+}
+.project-name-row__input::placeholder { color: var(--muted); }
+.project-name-row .project-name-row__input:is(:focus, :focus-visible) { outline: none; box-shadow: none; }
+.project-name-row:focus-within { box-shadow: inset 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 45%, var(--border))); }
+.project-name-row__cancel {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+}
+.project-name-row__cancel:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+.project-name-row :is(button):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.project-finder-side .project-name-row { font-size: 14px; }
+
 .project-tree__menu {
   position: fixed;
   z-index: 400;
@@ -1074,7 +1079,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   margin: 0 auto;
   padding: clamp(24px, 6vw, 64px);
   color: var(--text);
-  font: 16px/1.72 ui-serif, Georgia, Cambria, "Times New Roman", serif;
+  font: 15px/1.65 var(--font);
 }
 .project-markdown > :first-child { margin-top: 0; }
 .project-markdown > :last-child { margin-bottom: 0; }
@@ -1087,6 +1092,14 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-markdown p,
 .project-markdown ul,
 .project-markdown ol { margin: 0 0 1.1em; }
+.project-markdown ul,
+.project-markdown ol { padding-left: 1.5em; }
+.project-markdown ul { list-style: disc; }
+.project-markdown ol { list-style: decimal; }
+.project-markdown li { margin: .25em 0; padding-left: .2em; }
+.project-markdown li::marker { color: var(--muted); }
+.project-markdown li > ul,
+.project-markdown li > ol { margin: .25em 0 0; }
 .project-markdown blockquote { margin: 1.8em 0; padding: 1em 1.2em; border-left: 3px solid var(--accent); background: var(--surface); color: color-mix(in srgb, var(--text) 82%, var(--muted)); font-size: 1.08em; }
 .project-markdown code { padding: .15em .35em; border-radius: 5px; background: var(--surface); font: .85em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .project-markdown a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
@@ -1265,7 +1278,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-artifacts__tools { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
 .project-artifacts__tools:empty { display: none; }
 .project-artifacts__card .project-artifacts__action { min-width: 40px; }
-.project-artifacts__action--text { padding: 0 8px; }
+.project-artifacts__action--text { padding: 0 8px; font-size: 12.5px; }
 .project-artifacts__action--danger:hover { color: var(--danger-text); }
 .project-artifacts__log {
   margin: 0 8px 8px;
@@ -1393,8 +1406,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .projects-collection__rename > label { flex-basis: calc(100% - 42px); }
   .projects-collection__rename > button { flex: 1; }
   .projects-directory__actions .projects-add-menu { margin-left: 2px; }
-  .project-inline-create { flex-wrap: wrap; }
-  .project-inline-create label { width: 100%; }
   .project-workspace__rename { max-width: min(150px, 38vw); }
   .artifact-workspace__header {
     display: flex;
@@ -1532,7 +1543,10 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-change-diff:hover { background: var(--surface); }
 .project-change-diff--active { background: var(--surface-2); }
 .project-change-diff__open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
-.project-change-diff__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.project-change-diff__name { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
+.project-change-diff__name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+/* Who changed it, under the name. */
+.project-change-diff__name > small { overflow: hidden; color: var(--muted); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
 .project-change-diff small { color: var(--muted); font-size: 11px; }
 .project-change-diff__undo { flex: 0 0 auto; display: grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; opacity: 0; }
 .project-change-diff:hover .project-change-diff__undo, .project-change-diff__undo:focus-visible { opacity: 1; }

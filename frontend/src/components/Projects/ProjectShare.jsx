@@ -4,6 +4,7 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
+import { confirmDialog } from '../../lib/confirmDialog.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
 import './ProjectShare.css'
@@ -101,7 +102,14 @@ export default function ProjectShare() {
     } finally { setJoining(false) }
   }
 
-  function leave() {
+  // An invitation opens once, so leaving asks first.
+  async function leave() {
+    if (!(await confirmDialog({
+      title: 'Leave this project?',
+      message: 'You’ll need a new invitation to come back.',
+      confirmLabel: 'Leave',
+      tone: 'danger',
+    }))) return
     try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
     clearEphemeralAuthSession()
     setPhase('expired')

@@ -77,8 +77,8 @@ test('desktop pointers keep the composer clear of the screen edge while the embe
   )
   assert.match(
     chatCss,
-    /\.chat-embed \.chat__foot\s*\{[^}]*padding-bottom:\s*8px;/,
-    'the more specific embedded-composer rule keeps its flat 8px gutter',
+    /\.chat-embed:not\(\.chat-embed--project\) \.chat__foot\s*\{[^}]*padding-bottom:\s*8px;/,
+    'the more specific app-embedded composer rule keeps its flat 8px gutter (a project chat keeps the owner\'s)',
   )
 })
 

@@ -81,7 +81,7 @@ export function artifactTypeName(artifact) {
   if (typeof artifact?.type_name === 'string' && artifact.type_name) {
     return artifact.type_name
   }
-  return artifact?.builder === 'app' ? 'App' : 'Result'
+  return artifact?.builder === 'app' ? 'App' : 'Artifact'
 }
 
 // Where a result stands alone (a tab, a Recents row) it is named for its
@@ -147,11 +147,12 @@ export function artifactVisualKind(artifact) {
 // A sidebar row's quiet status: App, Building, Build failed, Not built, or
 // when it was last built ("Built 2h ago" within a week, then a plain date).
 export function artifactRowStatus(artifact, now = Date.now()) {
-  if (artifact?.app || artifact?.builder === 'app') return { tone: '', text: 'App' }
   const status = artifactStatus(artifact)
   if (status === 'building') return { tone: 'building', text: 'Building' }
   if (status === 'error') return { tone: 'failed', text: 'Build failed' }
+  if (artifact?.app || artifact?.builder === 'app') return { tone: '', text: 'App' }
   if (status === 'idle') return { tone: '', text: 'Not built' }
+  if (artifact?.out_of_date) return { tone: '', text: 'Out of date' }
   const relative = formatRelativeTime(artifact.updated_at, now)
   const when = /ago$|^now$/.test(relative) ? relative : formatProjectDate(artifact.updated_at, now)
   if (!when) return null

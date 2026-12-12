@@ -17,12 +17,11 @@ from sqlalchemy.orm import Session
 from app import fs_locks, settled, storage_io
 from app.artifact_data import (
   ArtifactDataError,
-  MAX_ARTIFACT_KEYS,
-  MAX_ARTIFACT_TOTAL_BYTES,
+  ArtifactQuotaError,
   MAX_ARTIFACT_VALUE_BYTES,
   artifact_dir_path,
   artifact_file_path,
-  artifact_usage,
+  check_artifact_write,
   canonical_json,
   list_artifact_keys,
   parse_json,
@@ -332,19 +331,11 @@ async def artifact_data_value(
       return Response(status_code=204)
 
     try:
-      total, key_count = artifact_usage(artifact_root)
+      old_size = check_artifact_write(artifact_root, file_path, len(value_bytes))
+    except ArtifactQuotaError as exc:
+      raise HTTPException(exc.status_code, str(exc)) from exc
     except ArtifactDataError as exc:
       raise HTTPException(400, str(exc)) from exc
-    try:
-      old_size = file_path.stat().st_size if file_path.is_file() else 0
-    except OSError:
-      old_size = 0
-    is_new_key = not file_path.is_file()
-    if is_new_key and key_count >= MAX_ARTIFACT_KEYS:
-      raise HTTPException(400, "Artifact data is limited to 100 keys.")
-    projected = total - old_size + len(value_bytes)
-    if projected > MAX_ARTIFACT_TOTAL_BYTES:
-      raise HTTPException(413, "Artifact data exceeds the 1 MB quota.")
     # The per-artifact caps above bound ONE namespace, and artifact_id is
     # caller-chosen — inventing namespaces would otherwise multiply them
     # without limit. The per-app backstop every other storage write already

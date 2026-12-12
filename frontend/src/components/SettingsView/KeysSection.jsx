@@ -9,6 +9,7 @@ import {
   ChevronDown, EditPencil, Eye, EyeOff, Globe, Key, Lock, Mail, Plus, ShieldLock, Sparkles, Trash, X,
 } from '@openai/apps-sdk-ui/components/Icon'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import '../ui/Switch.css'
 import { api, isSharedBrowserAuth, jsonOrThrow } from '../../api/client.js'
 import {
   BEARER, relativeTime, savedByApp, replaceWarning, siteLine, sentToLine, usedByLine, lastUseByCaller, usedByRows, newKeyName, requestFormKey, shownRequests, requestAppName, requestAppPaused, usageWhat,

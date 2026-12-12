@@ -29,6 +29,14 @@ export function isAtOrUnder(path, folder) {
   return path === folder || path.startsWith(`${folder}/`)
 }
 
+// The folder new files go into after a folder is toggled: opening one makes
+// it the place; closing one hands that back to the folder around it when the
+// place was it or inside it.
+export function folderAfterToggle(current, path, closing) {
+  if (!closing) return path
+  return isAtOrUnder(current, path) ? parentPath(path) : current
+}
+
 // Where `path` ends up when the file or folder `from` moves to `to`.
 export function movedPath(path, from, to) {
   return isAtOrUnder(path, from) ? `${to}${path.slice(from.length)}` : path

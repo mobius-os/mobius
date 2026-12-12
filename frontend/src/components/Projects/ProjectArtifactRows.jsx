@@ -1,67 +1,115 @@
-/* The project sidebar's results as ordinary rows under Files: each with its
-   icon, name and when it was built; past three, a small Results label with
-   See all. */
-// A per-file icon, loaded with the project screen rather than at first paint.
-import Box from 'lucide-react/dist/esm/icons/box.mjs'
+/* The project sidebar's artifacts as the Möbius sidebar's Apps carousel: an
+   "Artifacts" heading (opening the Artifacts page: delete, edit source, build
+   log) with its count, one sideways row of icons, and Show all to see them all
+   as a grid. Built from the same icon strip (ui/IconStrip) as Apps. */
+import { useLayoutEffect, useRef, useState } from 'react'
+import { Grid } from '@openai/apps-sdk-ui/components/Icon'
 import ArtifactIdentityIcon from './ArtifactIdentityIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
+import {
+  ICON_STRIP_GAP, ICON_STRIP_TILE, IconStripToggle, updateIconStripEdges, useIconStripTooltip,
+} from '../ui/IconStrip.jsx'
+import { dpx } from '../../lib/desktopDensity.js'
 import { artifactRowStatus } from '../../lib/projectArtifacts.js'
 
-// Rows shown before the list folds into "See all" (the Results page).
-export const ARTIFACT_ROWS = 3
+// A tile's one status mark, in the Apps tiles' vocabulary.
+function marker(status) {
+  if (status?.tone === 'building') return 'building'
+  if (status?.tone === 'failed') return 'needs'
+  return null
+}
 
-function ArtifactRow({ artifact, active, onOpen }) {
+function ArtifactTile({ artifact, active, onOpen, showTip, hideTip }) {
   const status = artifactRowStatus(artifact)
-  const name = artifact.name || 'Result'
+  const name = artifact.name || 'Artifact'
+  const mark = marker(status)
   return (
     <button
       type="button"
-      className={`drawer__item project-nav__row project-nav__artifact${active ? ' drawer__item--active' : ''}`}
+      className={`icon-strip__tile${active ? ' icon-strip__tile--active' : ''}`}
       aria-current={active ? 'page' : undefined}
       aria-label={status ? `${name}, ${status.text}` : name}
-      onClick={() => onOpen(String(artifact.id))}
+      onMouseEnter={event => showTip(event.currentTarget, name)}
+      onMouseLeave={hideTip}
+      onFocus={event => { if (event.currentTarget.matches(':focus-visible')) showTip(event.currentTarget, name) }}
+      onBlur={hideTip}
+      onClick={() => { hideTip(); onOpen(String(artifact.id)) }}
     >
-      <span className="drawer__item-icon" aria-hidden="true">
-        {artifact.app
-          ? <AppIcon item={artifact.app} label={name} className="project-nav__artifact-icon" />
-          : <ArtifactIdentityIcon artifact={artifact} size={18} />}
-      </span>
-      <span className="drawer__item-text">{name}</span>
-      {status && (
-        <span className={`drawer__item-count project-nav__artifact-status${status.tone ? ` project-nav__artifact-status--${status.tone}` : ''}`}>
-          {status.tone === 'building' && <span className="project-nav__artifact-spinner" aria-hidden="true" />}
-          {status.text}
-        </span>
-      )}
+      {artifact.app
+        ? <AppIcon item={artifact.app} label={name} className="icon-strip__icon" />
+        : <ArtifactIdentityIcon artifact={artifact} size={36} className="icon-strip__icon" />}
+      {mark && <span className={`drawer__apps-card-dot drawer__apps-card-dot--${mark}`} aria-hidden="true" />}
     </button>
   )
 }
 
-// `activeId` is the result whose tab is in front; `pageOpen` the Results page.
+// `activeId` is the artifact whose tab is in front; `pageOpen` the Artifacts page.
 export default function ProjectArtifactRows({ artifacts, activeId = '', onOpen, pageOpen, onOpenAll }) {
-  // Nothing built yet: one row into the Results page, where builds start.
-  if (artifacts.length === 0) {
-    return (
-      <div className="project-nav__artifacts">
-        <button type="button" className={`drawer__item project-nav__row project-nav__row--muted${pageOpen ? ' drawer__item--active' : ''}`} aria-current={pageOpen ? 'page' : undefined} onClick={onOpenAll}>
-          <span className="drawer__item-icon" aria-hidden="true"><Box width="1em" height="1em" className="navigation-action-icon" /></span>
-          <span className="drawer__item-text">Results</span>
-        </button>
-      </div>
-    )
-  }
-  const folded = artifacts.length > ARTIFACT_ROWS
+  const sectionRef = useRef(null)
+  const rowRef = useRef(null)
+  const [expanded, setExpanded] = useState(false)
+  const [perRow, setPerRow] = useState(Infinity)
+  const { showTip, hideTip, tooltip } = useIconStripTooltip(sectionRef, rowRef)
+
+  useLayoutEffect(() => {
+    const row = rowRef.current
+    const section = sectionRef.current
+    if (!row || !section) return undefined
+    const measure = () => {
+      const tile = dpx(ICON_STRIP_TILE)
+      const gap = dpx(ICON_STRIP_GAP)
+      setPerRow(Math.max(1, Math.floor((section.clientWidth - dpx(8) + gap) / (tile + gap))))
+      if (!expanded) updateIconStripEdges(row)
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(section)
+    return () => observer.disconnect()
+  }, [artifacts.length, expanded])
+
   return (
-    <section className={`project-nav__artifacts${folded ? ' project-nav__artifacts--labelled' : ''}`} aria-label="Results">
-      {folded && (
-        <div className="project-nav__artifacts-head">
-          <span>Results <span className="project-nav__artifacts-count">{artifacts.length}</span></span>
-          <button type="button" className="project-nav__artifacts-all" aria-current={pageOpen ? 'page' : undefined} onClick={onOpenAll}>See all</button>
-        </div>
-      )}
-      {artifacts.slice(0, ARTIFACT_ROWS).map(artifact => (
-        <ArtifactRow key={artifact.id} artifact={artifact} active={String(artifact.id) === activeId} onOpen={onOpen} />
-      ))}
+    <section ref={sectionRef} className="drawer__apps-card project-nav__artifacts" aria-labelledby="project-artifacts-label">
+      <div className="icon-strip__header">
+        <h2 id="project-artifacts-label" className="icon-strip__title">
+          <button
+            type="button"
+            className={`drawer__apps-card-open${pageOpen ? ' drawer__apps-card-open--active' : ''}`}
+            aria-current={pageOpen ? 'page' : undefined}
+            aria-label={`Artifacts, ${artifacts.length}. Open all artifacts`}
+            onClick={onOpenAll}
+          >
+            <Grid className="icon-strip__title-icon" width={16} height={16} aria-hidden="true" />
+            Artifacts <span className="icon-strip__count">{artifacts.length}</span>
+          </button>
+        </h2>
+        {artifacts.length > perRow && (
+          <IconStripToggle
+            expanded={expanded}
+            controls="project-artifacts-strip"
+            itemsLabel="artifacts"
+            onToggle={() => { hideTip(); setExpanded(value => !value) }}
+          />
+        )}
+      </div>
+      <ul
+        id="project-artifacts-strip"
+        ref={rowRef}
+        className={`icon-strip__grid icon-strip__grid--${expanded ? 'expanded' : 'row'}`}
+        onScroll={expanded ? undefined : () => { hideTip(); updateIconStripEdges(rowRef.current) }}
+      >
+        {artifacts.map(artifact => (
+          <li key={artifact.id}>
+            <ArtifactTile
+              artifact={artifact}
+              active={String(artifact.id) === activeId}
+              onOpen={onOpen}
+              showTip={showTip}
+              hideTip={hideTip}
+            />
+          </li>
+        ))}
+      </ul>
+      {tooltip}
     </section>
   )
 }

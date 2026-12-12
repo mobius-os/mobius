@@ -18,11 +18,12 @@ import { formatProjectDate } from '../../lib/relativeTime.js'
 import ProjectCopyPanel, { activeCopyShareCount, useProjectCopyShares } from './ProjectCopyPanel.jsx'
 import ProjectGithubSharing from './ProjectGithubSharing.jsx'
 import './ProjectCollaborationPanel.css'
+import { confirmDialog } from '../../lib/confirmDialog.js'
 
 export const COLLABORATOR_INTRO = 'Everyone here works on the same project, and changes reach them within seconds.'
 
 function initials(name) {
-  return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
+  return String(name || '?').trim().replace(/^@/, '').split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() || '?'
 }
 
 // A request that answers 204 or an error body: throws the error's message.
@@ -55,9 +56,10 @@ function useCollaboration(projectId) {
   return query
 }
 
-// The short line under a name: your own @handle, or whether they are here now.
-function memberLine(member, ownHandle) {
-  if (member.you) return ownHandle ? `@${ownHandle}` : 'Online'
+// The short line under a name: your own @handle (unless it is already the
+// name), or whether they are here now.
+function memberLine(member, ownHandle, name) {
+  if (member.you) return ownHandle && name !== `@${ownHandle}` ? `@${ownHandle}` : 'Online'
   if (member.online) return 'Online'
   const joined = formatProjectDate(member.joined_at)
   return joined ? `Joined ${joined}` : ''
@@ -66,12 +68,14 @@ function memberLine(member, ownHandle) {
 // One person with access: the owner, or a member (everyone else is one kind
 // of member, routes/projects MEMBER_ROLE). The owner removes a member.
 function MemberRow({ member, account, onRemove = null, busy = false }) {
-  const line = memberLine(member, account.handle)
+  // The owner goes by their Möbius @handle, never the local sign-in name.
+  const name = member.you && member.role === 'owner' && account.handle ? `@${account.handle}` : member.display_name
+  const line = memberLine(member, account.handle, name)
   const picture = member.you ? account.avatarUrl : null
   return <li>
-    <span className="share-avatar">{picture ? <img src={picture} alt="" /> : initials(member.display_name)}</span>
+    <span className="share-avatar">{picture ? <img src={picture} alt="" /> : initials(name)}</span>
     <span className="share-people__who">
-      <strong>{member.display_name}{member.you && <em>You</em>}</strong>
+      <strong>{name}{member.you && <em>You</em>}</strong>
       {line && <small className={member.online && !member.you ? 'is-online' : undefined}>{line}</small>}
     </span>
     <span className="share-people__end">
@@ -126,12 +130,12 @@ function PeopleSection({ project, collaboration }) {
       setHandle('')
     })
   }
-  const removeMember = (memberId, name) => {
-    if (!window.confirm(`Remove ${name} from this project?`)) return
+  const removeMember = async (memberId, name) => {
+    if (!(await confirmDialog({ title: `Remove ${name} from this project?`, message: 'They lose access straight away. You can invite them again later.', confirmLabel: 'Remove', tone: 'danger' }))) return
     void act(memberId, 'Could not remove that person.', async () => okOrThrow(await api.projects.revokeMember(project.id, memberId), 'Removal failed:'))
   }
-  const trustAgain = () => {
-    if (!window.confirm('Trust this project again? Its agents get full access, and Möbius runs Git with the settings in its .git folder, including any a collaborator’s agent wrote while it was shared.')) return
+  const trustAgain = async () => {
+    if (!(await confirmDialog({ title: 'Trust this project again?', message: 'Its agents get full access, and Möbius runs Git with the settings in its .git folder, including any a collaborator’s agent wrote while it was shared.', confirmLabel: 'Trust again' }))) return
     void act('trust', 'Could not trust this project again.', async () => okOrThrow(await api.projects.trust(project.id), 'Trust failed:'))
   }
   const revokeInvite = inviteId => act(inviteId, 'Could not revoke that invitation.', async () => okOrThrow(await api.projects.revokeInvite(project.id, inviteId), 'Invitation removal failed:'))

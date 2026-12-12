@@ -224,6 +224,7 @@ import {
 } from './PaneStrip.jsx'
 import useAppIntentNavigation from './useAppIntentNavigation.js'
 import useDesktopSidebar, {
+  DesktopSidebarContext,
   desktopContentWidthAfterSidebarToggle,
 } from './useDesktopSidebar.js'
 import useWorkspaceSession from './useWorkspaceSession.js'
@@ -1781,7 +1782,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       const sourceApp = parsed ? sourceAppByWorkspaceId.get(parsed.projectId) : null
       if (sourceApp) return `${sourceApp.name} · Source`
       const artifact = projectArtifactByRef.get(tab.id)
-      if (!artifact) return parsed?.artifactId || 'Result'
+      if (!artifact) return parsed?.artifactId || 'Artifact'
       return resultDisplayName(projectById.get(parsed.projectId), artifact)
     }
     return appById.get(tab.id)?.name || 'App'
@@ -2138,6 +2139,45 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     ]
     queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
     openProject(project)
+    return project
+  }
+
+  // New project › From your computer: a private blank project, then every
+  // chosen file written into it (four at a time), then open it.
+  async function importProjectFromFiles({ name, files, onProgress }) {
+    const response = await api.projects.create({
+      name: String(name || 'Imported project').slice(0, 256),
+      template_id: 'blank',
+      recovery_request_id: crypto.randomUUID(),
+    })
+    const project = await jsonOrThrow(response, 'Project creation failed:')
+    const failures = []
+    let done = 0
+    let next = 0
+    const worker = async () => {
+      while (next < files.length) {
+        const file = files[next++]
+        try {
+          const bytes = await file.read()
+          await jsonOrThrow(await api.projects.writeBytes(project.id, file.path, bytes, null), `${file.path}:`)
+        } catch (cause) {
+          failures.push(`${file.path} (${cause?.message || 'failed'})`)
+        }
+        done += 1
+        onProgress?.(done)
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker))
+    projectsRef.current = [
+      project,
+      ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
+    ]
+    queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
+    queryClient.invalidateQueries({ queryKey: ['projects', 'files', project.id] })
+    openProject(project)
+    if (failures.length) {
+      notifyShell(`Imported ${files.length - failures.length} of ${files.length} files. Not imported: ${failures.slice(0, 3).join(', ')}${failures.length > 3 ? ` and ${failures.length - 3} more` : ''}.`, { variant: 'error' })
+    }
     return project
   }
 
@@ -3592,6 +3632,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       // chat count and can change its live line. The projects list is not
       // refetched on window focus, so invalidate it here to keep both fresh.
       void projectQueries.list.invalidate(queryClient)
+    } else if (ev.type === 'project_chat_linked') {
+      // An existing chat was filed under a project (possibly moved from another).
+      for (const id of [ev.projectId, ev.previousProjectId]) {
+        if (id != null) void queryClient.invalidateQueries({ queryKey: projectQueries.keys.chats(String(id)), exact: true })
+      }
+      void chatQueries.list.invalidate(queryClient)
+      void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_touched') {
       // A project's chats, people or results changed (backend project_feed).
       if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)
@@ -4944,20 +4991,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     }
     const chatIds = projectChats.map(chat => String(chat.id))
+    // A failure throws its reason, the server's own when it gave one; the
+    // delete control that called this shows it beside itself.
     let res
     try {
       res = await api.projects.remove(projectId)
     } catch {
-      notifyShell("Couldn't delete — check your connection.", { variant: 'error' })
-      return false
+      throw new Error("Couldn't delete this project. Check your connection and try again.")
     }
     if (!res.ok && res.status !== 404) {
-      if (res.status === 409) {
-        notifyShell('The project agent is still working — stop it and retry.')
-      } else {
-        notifyShell("Couldn't delete this project — please try again.", { variant: 'error' })
-      }
-      return false
+      const body = await res.json().catch(() => null)
+      const detail = typeof body?.detail === 'string' ? body.detail : body?.detail?.message
+      throw new Error(detail || (res.status === 409
+        ? 'The project agent is still working. Stop it and try again.'
+        : "Couldn't delete this project. Try again."))
     }
 
     for (const chatId of chatIds) {
@@ -5231,7 +5278,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     )
   }
 
+  const desktopSidebarContext = useMemo(() => (desktopSidebarMode
+    ? { width: desktopSidebarWidth, onWidthChange: setDesktopSidebarWidth }
+    : null), [desktopSidebarMode, desktopSidebarWidth, setDesktopSidebarWidth])
   return (
+    <DesktopSidebarContext.Provider value={desktopSidebarContext}>
     <WaitingPaymentsPushedContext.Provider value>
     <HistoryDismissProvider
       openHistoryDismiss={openHistoryDismiss}
@@ -5897,6 +5948,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onCreate={createProjectFromTemplate}
                     onImportGithub={importProjectFromGithub}
                     onImportSource={importProjectSource}
+                    onImportFiles={importProjectFromFiles}
                     onRename={renameProject}
                     onColor={setProjectColor}
                     onPin={pinProject}
@@ -6342,5 +6394,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     </div>
     </HistoryDismissProvider>
     </WaitingPaymentsPushedContext.Provider>
+    </DesktopSidebarContext.Provider>
   )
 }

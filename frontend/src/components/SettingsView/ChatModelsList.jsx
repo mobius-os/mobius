@@ -2,6 +2,7 @@
 import { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import '../ui/Switch.css'
 import { modelQueries } from '../../hooks/queries.js'
 import { catalogProviders } from '../../lib/modelCatalog.js'
 import { GEMINI_PAID_ONLY_MODELS } from '../ProviderAuth/GeminiConnection.jsx'

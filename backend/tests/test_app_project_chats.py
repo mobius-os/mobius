@@ -232,3 +232,18 @@ def test_making_a_project_files_a_helpers_parent_and_skips_hidden_chats(client, 
   assert _project_of(db, "owner-chat") == project["id"]
   assert _project_of(db, "builder-helper") is None
   assert _project_of(db, "panel-chat") is None
+
+
+def test_an_app_a_builder_names_as_its_source_files_its_chats_under_that_project(client, auth, db):
+  """A builder (Game Studio publishing a game) names its Project in the app's
+  mobius.json as ``source_project``; that Project owns the app, so a chat's
+  first update files it there and the Project lists the app as built from it."""
+  project = client.post("/api/projects", headers=auth, json={"name": "Studio", "template_id": "blank"}).json()
+  source = _source("built-by-studio")
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest["source_project"] = project["id"]
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  _chat(db, "publisher")
+  app_id = _apply(client, auth, source, "publisher", "one")
+  assert _project_of(db, "publisher") == project["id"]
+  app = db.get(models.App, app_id)
