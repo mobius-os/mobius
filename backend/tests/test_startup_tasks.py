@@ -370,8 +370,11 @@ async def test_server_start_applies_the_running_checkouts_skill_templates(
 ):
   # Templates follow the served source: the startup plan runs this checkout's
   # reconciler, so a template-only release needs a restart, not a new image.
-  assert "reconcile platform skills" in [
+  assert "start platform skills reconcile" in [
     task.name for task in startup.PROCESS_STARTUP_TASKS
+  ]
+  assert "reconcile platform skills" in [
+    task.name for task in startup.DATABASE_STARTUP_TASKS
   ]
   monkeypatch.setenv("DATA_DIR", str(tmp_path))
   build_info = tmp_path / "build-info.json"
@@ -379,6 +382,7 @@ async def test_server_start_applies_the_running_checkouts_skill_templates(
   monkeypatch.setenv("MOBIUS_BUILD_INFO_PATH", str(build_info))
   ctx = context()
 
+  startup._start_platform_skills_reconcile(ctx)
   await startup._reconcile_platform_skills(ctx)
 
   seeds = startup._SKILL_RECONCILER.parent / "seed-skills"
@@ -400,7 +404,10 @@ async def test_an_image_that_still_reconciles_skills_keeps_the_job(
     '{"image_inputs": {"backend/scripts/init_skills.py": "x"}}'
   )
   monkeypatch.setenv("MOBIUS_BUILD_INFO_PATH", str(build_info))
+  ctx = context()
 
-  await startup._reconcile_platform_skills(context())
+  startup._start_platform_skills_reconcile(ctx)
+  await startup._reconcile_platform_skills(ctx)
 
+  assert ctx.platform_skills is None
   assert not (tmp_path / "shared" / "skills").exists()

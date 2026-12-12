@@ -212,19 +212,24 @@ def wait_ack(ack: Future, *, timeout: float | None = None):
   return ack.result(timeout=ACK_TIMEOUT_SECS if timeout is None else timeout)
 
 
-def _end_uncommitted_writes(db) -> None:
-  """Roll back writes a command left uncommitted, releasing the write lock.
+def _end_command_transaction(db) -> None:
+  """End whatever transaction a command left open, returning its connection.
 
   A command that returns without committing (a duplicate, a no-op) must not
-  hold SQLite's write transaction until the next command. Only an open
-  database write transaction is ended, so the identity map of a command
-  that committed is left alone.
+  hold SQLite's write transaction until the next command. A command that
+  commits and then reads (FinishRun's goal-runtime lookup, a read-only
+  command) leaves a read-only transaction that pysqlite never reports as
+  `in_transaction` (a SELECT runs in autocommit), yet SQLAlchemy keeps the
+  pooled connection checked out for it until the actor's next command, which
+  may be a minute away. So the open transaction is rolled back whatever the
+  driver says.
+
+  Nothing loaded survives the command anyway: the session expires on every
+  commit, `_run` calls `expire_all` before each command, and commands return
+  plain values (dicts, bools, dataclasses), never ORM instances.
   """
   get_transaction = getattr(db, "get_transaction", None)  # Test stubs have none.
-  if get_transaction is None or get_transaction() is None:
-    return
-  driver = db.connection().connection.driver_connection
-  if getattr(driver, "in_transaction", False):
+  if get_transaction is not None and get_transaction() is not None:
     db.rollback()
 
 
@@ -2158,7 +2163,7 @@ class ChatWriterActor:
           # clobber that write.
           self._db.expire_all()
           result = self._dispatch(self._db, cmd)
-          _end_uncommitted_writes(self._db)
+          _end_command_transaction(self._db)
           _safe_set_result(cmd.ack, result)
         except SQLAlchemyError as exc:
           # A DB-level failure (broken session / commit error the helpers

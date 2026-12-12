@@ -15,19 +15,17 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _BACKEND_DIR = _SCRIPT_DIR.parent
 if str(_BACKEND_DIR) not in sys.path:
   sys.path.insert(0, str(_BACKEND_DIR))
-from app import app_python_env, cron_tz
-from app.process_groups import RUN_MARKER_ENV, run_marker
-from app.resource_pressure import disk_is_critical
-from app.manifest_contract import (
-  ManifestContractError,
-  job_interpreter,
-)
+# The every-minute wall-clock gate answers "not due" for most invocations, so
+# only the stdlib-only schedule module loads up front. The app modules that pull
+# in FastAPI load once a job really runs (see _execute_job and _job_command).
+from app import cron_tz
 
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -51,7 +49,6 @@ WALL_CLOCK_STATE_DIR = DATA_DIR / "run" / "app-wall-clock"
 
 
 def _log(app_id: object, message: str) -> None:
-  from datetime import datetime, timezone
   stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
   try:
     SUPERVISOR_LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -137,42 +134,65 @@ def _acquire_app_run_lock(app_id: int):
   return handle
 
 
+def _claimed_local_date(state_path: Path, schedule: dict) -> date | None:
+  """The last local date claimed under exactly this schedule, if any.
+
+  No state, unreadable state, or state kept for another job, zone or cron
+  all count as none: the gate is seeing this schedule for the first time.
+  """
+  try:
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    claimed = date.fromisoformat(state.pop("local_date"))
+  except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    return None
+  return claimed if state == schedule else None
+
+
 def _claim_wall_clock_run(
   app_id: int,
   job: Path,
   tz_name: str,
   zone_cron: str,
+  now: datetime | None = None,
 ) -> bool:
-  """Atomically claim today's due wall-clock occurrence.
+  """Atomically claim the due wall-clock occurrence, once per local date.
 
-  cron invokes this gate every minute. The durable state prevents the repeated
-  hour at a fall-back transition (and concurrent cron processes) from
-  launching the same app schedule twice.
+  cron invokes this gate every minute, but a restart or a late wake can cover
+  an occurrence's own minute, so an occurrence stays claimable until
+  CATCH_UP_LIMIT later. The durable per-date state is what keeps the repeated
+  hour at a fall-back transition, the catch-up minutes after an on-time run,
+  and concurrent cron processes from launching a schedule twice for one date.
+
+  A schedule seen for the first time (a fresh install, or an edited job, zone
+  or cron) after its occurrence has passed is settled without running: that
+  occurrence predates the schedule, so a new schedule never fires a burst of
+  runs nobody asked for. Its own occurrence minute still runs, and so does
+  every later day it misses.
   """
-  due_date = cron_tz.due_wall_clock_date(zone_cron, tz_name)
+  now = now or datetime.now(timezone.utc)
+  due_date = cron_tz.due_wall_clock_date(
+    zone_cron, tz_name, now=now, late_limit=cron_tz.CATCH_UP_LIMIT,
+  )
   if due_date is None:
     return False
-  WALL_CLOCK_STATE_DIR.mkdir(parents=True, exist_ok=True)
-  lock_path = WALL_CLOCK_STATE_DIR / f"{app_id}.lock"
-  state_path = WALL_CLOCK_STATE_DIR / f"{app_id}.json"
-  identity = {
+  schedule = {
     "schema": 1,
     "app_id": app_id,
     "job": str(job),
     "timezone": tz_name,
     "zone_cron": zone_cron,
-    "local_date": due_date.isoformat(),
   }
+  WALL_CLOCK_STATE_DIR.mkdir(parents=True, exist_ok=True)
+  lock_path = WALL_CLOCK_STATE_DIR / f"{app_id}.lock"
+  state_path = WALL_CLOCK_STATE_DIR / f"{app_id}.json"
   with lock_path.open("a", encoding="utf-8") as lock:
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-    try:
-      previous = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-      previous = None
-    if previous == identity:
+    claimed = _claimed_local_date(state_path, schedule)
+    if claimed is not None and claimed >= due_date:
       return False
-    _atomic_json(state_path, identity)
-    return True
+    on_time = cron_tz.due_wall_clock_date(zone_cron, tz_name, now=now) is not None
+    _atomic_json(state_path, {**schedule, "local_date": due_date.isoformat()})
+    return claimed is not None or on_time
 
 
 def _app_is_live(app_id: int, token: str | None = None) -> bool:
@@ -324,6 +344,8 @@ def _job_command(job: Path, app_id: int, python_env: Path | None) -> list[str]:
   filename, executable bit, or historical Bash convention. A Python shebang in
   an app that declares a Python lock runs with that app's own environment.
   """
+  from app import app_python_env
+  from app.manifest_contract import job_interpreter
   with job.open("rb") as script:
     interpreter = job_interpreter(script.read(257))
   interpreter = app_python_env.job_command_interpreter(interpreter, python_env)
@@ -354,6 +376,10 @@ def _execute_job(
   run_lock_fd: int,
 ) -> int:
   """Execute one already-validated job."""
+  from app import app_python_env
+  from app.manifest_contract import ManifestContractError
+  from app.process_groups import RUN_MARKER_ENV, run_marker
+  from app.resource_pressure import disk_is_critical
   # API launches already create a session; cron launches do not.
   try:
     if os.getsid(0) != os.getpid():

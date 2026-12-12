@@ -54,7 +54,7 @@ context = StartupContext(
 # The skill reconciler runs in its own interpreter and takes ~30 s.
 tasks = tuple(
     task for task in PROCESS_STARTUP_TASKS
-    if task.name != 'reconcile platform skills'
+    if task.name != 'start platform skills reconcile'
 )
 asyncio.run(run_startup_tasks(context, tasks))
 for name in ('app.claude_sdk_runner', 'app.codex_sdk_runner',

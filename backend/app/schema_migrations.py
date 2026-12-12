@@ -8079,6 +8079,34 @@ def _add_peer_note_project_audience(eng) -> None:
     ))
 
 
+def _add_chat_run_lifecycle_snapshot_index(eng) -> None:
+  """Let boot compare chat runs with their lifecycle cursor without row reads.
+
+  ``agent_lifecycle.reconcile_run_updates`` scans every ``chat_runs`` row for
+  five small columns that SQLite stores after the row's large ``usage_json``,
+  so a cold restart read each row and its overflow pages (about 4,500 pages,
+  seconds on a small volume). This covering index holds exactly those columns
+  and the run id, so the scan reads only the index. The overflow layout is
+  SQLite's; other databases need no such index, and a schema lacking a column
+  skips it.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if eng.dialect.name != "sqlite":
+    return
+  inspector = sa_inspect(eng)
+  if "chat_runs" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("chat_runs")}
+  if not {"id", "chat_id", "provider", "status", "started_at", "ended_at"} <= columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chat_runs_lifecycle_snapshot "
+      "ON chat_runs (id, chat_id, provider, status, started_at, ended_at)"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8231,6 +8259,10 @@ _SCHEMA_MIGRATIONS = (
   ("0128_text_sessions", _add_text_sessions),
   ("0129_one_member_role", _one_member_role),
   ("0130_peer_note_project_audience", _add_peer_note_project_audience),
+  # Main's 0122 is another migration: this index keeps its own ID (full IDs
+  # are identities, not sequence positions) and is appended after main's
+  # ledger, so it runs once wherever it has not.
+  ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
 )
 
 
