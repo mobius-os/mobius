@@ -121,6 +121,56 @@ After protected merges, `.github/workflows/main-image.yml` publishes the
 prebuilt `ghcr.io/mobius-os/mobius:main` Railway image without repeating the
 test suite.
 
+## Stable releases
+
+`stable` is a protected branch that receives reviewed releases of `main`. A
+release is a version tag on it. Instances do not read Stable releases yet.
+
+1. Open a pull request into `stable`: from `main` to release everything, or
+   from a release branch made from `stable` that picks the changes to release.
+2. Add it to the merge queue. The queue tests the merged tree and adds it as a
+   merge commit, so `stable` keeps the history of `main`. `main-image.yml`
+   publishes the image of the commit that `stable` points at after the queue's
+   update and records the digest that passed its launcher proof. When the
+   queue adds several pull requests in one update, only the last merge commit
+   gets an image; the merge commits under it cannot be released by themselves.
+3. Tag the commit that got the image and push the tag: `git tag v1.2.3 <commit>`
+   and `git push origin v1.2.3`. `.github/workflows/stable-release.yml` checks
+   the tag, waits for the image proof, records a draft release with
+   `release.json` (version, commit and image digest), moves the `stable` and
+   `v1.2.3` image tags to that digest, and publishes the release last.
+
+The merge alone offers nothing; the tag does. Tags are released in order, one
+at a time. A tag that is not newer than every recorded release is refused. So
+is a tag on a commit that got no image; a version tag cannot be moved, so tag
+the built commit with the next version. The decisions are in
+`scripts/stable-release.py`.
+
+A rerun continues the release its draft names. The draft's notes carry the
+version, commit and image from the request that creates it, so a rerun adds a
+`release.json` whose upload was interrupted and promotes that same image. It
+does not choose a build again. Only a draft that the workflow's own token
+created (author `github-actions[bot]`) is continued; a draft from anyone else
+is a conflict, whatever its notes say.
+
+The launcher proof of an image on `stable` first installs the last published
+Stable release, the commit and image in its `release.json`, because that is
+what owners on Stable run. Before the first Stable release it installs the
+nearest earlier commit with a published image, as on `main`. It checks by
+digest that it ran the recorded image of that release and the image its own
+run published. Only an image publication that ran for `stable` proves a
+release, so the commit `stable` was created from is not released by itself.
+If another release is published after an image was proven, the release of that
+image is refused until its image publication is rerun. The proof starts the
+previous release from the digest in its `release.json`, not from its `sha-`
+tag, so a later rebuild of that tag does not change what is tested. Still, do
+not rerun the image publication of a commit that is already released: it
+replaces the `sha-` tag with a build that was never released.
+
+Two repository rules must exist before the first release: `stable` merges only
+through a merge queue that uses merge commits, and `v*` tags cannot be moved or
+deleted.
+
 ## Submitting a session branch
 
 Install the repository's shared privacy and quality gates once after cloning,

@@ -9,6 +9,11 @@
 # Set MOBIUS_RELEASE_REPLAY=1 to also prove automatic dependency restoration
 # with a strictly newer worker. Set MOBIUS_TRANSCRIPT_PROOF=1 to also prove
 # that per-message transcript storage survives real container replacements.
+# Set MOBIUS_PREVIOUS_DIGEST and MOBIUS_TARGET_DIGEST (sha256:...) to also
+# require that each release ran as exactly that published manifest. A Stable
+# release needs both: it promotes the target by digest, and its owners run the
+# recorded image of the previous release, while a sha tag can be rebuilt. The
+# previous release then also starts from that digest instead of its sha tag.
 # The image and the served source are separate: an image replacement serves
 # the existing /data/platform checkout unless an update was prepared for it,
 # and /api/version's "sha" names the image. So the proof prepares the target
@@ -51,7 +56,20 @@ TRANSCRIPTS=${MOBIUS_TRANSCRIPT_PROOF:-0}
 [[ $REPLAY == 0 || $TRANSCRIPTS == 0 ]] \
   || { echo "the release replay and the transcript proof each prepare their own update; run one" >&2; exit 2; }
 [[ $REPLAY == 0 || $REPLAY == 1 ]] || { echo "MOBIUS_RELEASE_REPLAY must be 0 or 1" >&2; exit 2; }
+PREVIOUS_DIGEST=${MOBIUS_PREVIOUS_DIGEST:-}
+TARGET_DIGEST=${MOBIUS_TARGET_DIGEST:-}
+for digest in "$PREVIOUS_DIGEST" "$TARGET_DIGEST"; do
+  [[ -z $digest || $digest =~ ^sha256:[0-9a-f]{64}$ ]] \
+    || { echo "an image digest must be sha256: and 64 hex digits" >&2; exit 2; }
+done
 IMAGE=ghcr.io/mobius-os/mobius
+# BEGIN SEED IMAGE
+# The image an owner on the previous release runs. A published Stable release
+# starts as the manifest its release.json records: its sha tag can be rebuilt
+# after the release, and the recorded image is still there by digest.
+SEED_IMAGE="$IMAGE:sha-$PREVIOUS"
+[[ -z $PREVIOUS_DIGEST ]] || SEED_IMAGE="$IMAGE@$PREVIOUS_DIGEST"
+# END SEED IMAGE
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 STATUS=/var/lib/mobius-rebuild/status.json
 ENV_FILE=$(mktemp /tmp/mobius-host-helper.XXXXXX.env)
@@ -183,6 +201,22 @@ replaced_with() {  # <sha>: the container runs that image (not necessarily its s
     || fail "the container's image does not report sha-$1"
 }
 
+# BEGIN IMAGE DIGEST BINDING
+# The checks above compare the container with the local sha tag, which names
+# whatever the registry served when it was pulled. Docker records the manifest
+# an image was pulled as, so this binds the container that actually runs to
+# one published build.
+runs_digest() {  # <digest> <which release>: the running image was pulled as that manifest
+  local image pulled
+  image=$(docker inspect -f '{{.Image}}' "$(app_container)") \
+    || fail "cannot identify the image the $2 release runs"
+  pulled=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image") \
+    || fail "cannot read how the $2 release's image was pulled"
+  [[ $'\n'"$pulled"$'\n' == *$'\n'"$IMAGE@$1"$'\n'* ]] \
+    || fail "the $2 release runs an image pulled as ${pulled//$'\n'/ }, not $IMAGE@$1"
+}
+# END IMAGE DIGEST BINDING
+
 single_data_writer() {  # <owner CID>: no other container mounts its /data writable
   # Inspect mounts too: label-only discovery could miss an unwrapped writer.
   docker inspect $(docker ps --no-trunc -q) | python3 -c '
@@ -205,13 +239,13 @@ prove_compose_name_fence() {
     || fail "Compose fence proof requires an admitted app"
   # Fetch dependencies before the negative assertions: registry failure must
   # never masquerade as the intended daemon name conflict.
-  MOBIUS_IMAGE="$IMAGE:sha-$PREVIOUS" docker compose --env-file "$ENV_FILE" pull caddy \
+  MOBIUS_IMAGE="$SEED_IMAGE" docker compose --env-file "$ENV_FILE" pull caddy \
     || fail "could not prepare Caddy for the raw Compose proof"
   output="$TPROOF/compose-name-conflict.log"
   for mode in all caddy force; do
     local -a selection=()
     case $mode in caddy) selection=(caddy);; force) selection=(--force-recreate app);; esac
-    if MOBIUS_IMAGE="$IMAGE:sha-$PREVIOUS" timeout 90 docker compose --env-file "$ENV_FILE" \
+    if MOBIUS_IMAGE="$SEED_IMAGE" timeout 90 docker compose --env-file "$ENV_FILE" \
         up -d --no-build --pull never "${selection[@]}" >"$output" 2>&1; then
       fail "raw Compose $mode unexpectedly succeeded beside a managed app"
     else
@@ -242,7 +276,7 @@ PROXY_FUNCTIONS=""
 proxy_env() {  # <domain> <gateway> <command...>: the deploy's exported prod environment
   local domain=$1 gateway=$2; shift 2
   (cd "$PROXY_CANDIDATE" && env -u COMPOSE_FILE -u COMPOSE_PROFILES \
-    SECRET_KEY=host-helper-regression-key-0123456789abcdef MOBIUS_IMAGE="$IMAGE:sha-$PREVIOUS" \
+    SECRET_KEY=host-helper-regression-key-0123456789abcdef MOBIUS_IMAGE="$SEED_IMAGE" \
     DOMAIN="$domain" MOBIUS_SERVICE_GATEWAY_ORIGIN="$gateway" "$@")
 }
 proxy_override() {  # <active|disabled> [image]: the owner override for this step
@@ -473,6 +507,7 @@ echo "host helper: installed at sha-${PREVIOUS:0:12}, updating to sha-${TARGET:0
 git -C "$ROOT" worktree add --detach -q "$SEED" "$PREVIOUS"
 if [[ ! -f $SEED/scripts/mobius-rebuild-launcher.py ]]; then
   [[ $REPLAY == 0 ]] || fail "replay requires a previous release with the launcher"
+  [[ -z $PREVIOUS_DIGEST$TARGET_DIGEST ]] || fail "a digest-bound proof requires a previous release with the launcher"
   echo "host helper: sha-${PREVIOUS:0:12} predates the launcher; nothing to prove yet"
   exit 0
 fi
@@ -550,7 +585,7 @@ PY
 
 echo "1. the previous release runs as an owner deploys it"
 cd "$SEED"
-MOBIUS_IMAGE="$IMAGE:sha-$PREVIOUS" docker compose --env-file "$ENV_FILE" \
+MOBIUS_IMAGE="$SEED_IMAGE" docker compose --env-file "$ENV_FILE" \
   up -d --no-build --no-deps app
 for _ in $(seq 1 60); do
   [[ $(docker inspect -f '{{.State.Health.Status}}' "$(app_container)" 2>/dev/null) == healthy ]] && break
@@ -558,6 +593,7 @@ for _ in $(seq 1 60); do
 done
 [[ $(docker inspect -f '{{.State.Health.Status}}' "$(app_container)") == healthy ]] \
   || fail "the previous release did not become healthy"
+[[ -z $PREVIOUS_DIGEST ]] || runs_digest "$PREVIOUS_DIGEST" previous
 original_app_name=$(docker inspect -f '{{.Name}}' "$(app_container)")
 # The worker's chat drain authenticates with the owner's service token.
 # A release with a one-time owner setup code issues it on the status read;
@@ -638,6 +674,7 @@ echo "3. the app requests the target release"
 nonce=$(queue "$TARGET")
 wait_status "$nonce" succeeded
 replaced_with "$TARGET"
+[[ -z $TARGET_DIGEST ]] || runs_digest "$TARGET_DIGEST" target
 [[ $(docker inspect -f '{{.Id}}' "$(app_container)") != "$before" ]] || fail "container was not replaced"
 if [[ $TRANSCRIPTS == 1 ]]; then
   serves_source platform "$TARGET"

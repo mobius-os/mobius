@@ -1,0 +1,79 @@
+name: Publish Stable release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    # Forks inherit workflow files. Never move this repository's image tags or
+    # publish its releases from anywhere else.
+    if: github.repository == 'mobius-os/mobius'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: write  # write the draft and publish the release
+      packages: write  # move the stable and version image tags
+      actions: read    # read the merged commit's image proof
+    # One Stable release at a time. Later tags wait in order, and each checks
+    # when it starts that it is still newer than every release.
+    concurrency:
+      group: mobius-stable-release
+      cancel-in-progress: false
+      queue: max
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STABLE_IMAGE: ghcr.io/mobius-os/mobius:stable
+      VERSION_IMAGE: ghcr.io/mobius-os/mobius:${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # The decisions live in scripts/stable-release.py, where tests run them.
+      - id: gate
+        name: Require a built commit of stable that is newer than every release
+        run: python3 scripts/stable-release.py gate
+      # A resumed release promotes the image its draft names. It must not
+      # choose a build again, or depend on a proof artifact that can expire.
+      - id: proof
+        name: Wait for the image that passed its launcher proof
+        if: steps.gate.outputs.state == 'new'
+        run: python3 scripts/stable-release.py proof
+      - id: record
+        name: Record the release as a draft before any image tag moves
+        if: steps.gate.outputs.state != 'done'
+        env:
+          DIGEST: ${{ steps.proof.outputs.digest }}
+          STATE: ${{ steps.gate.outputs.state }}
+        run: python3 scripts/stable-release.py record --digest "$DIGEST" --state "$STATE"
+      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        if: steps.gate.outputs.state != 'done'
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.gate.outputs.state != 'done'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move the stable and version image tags to the proven image
+        if: steps.gate.outputs.state != 'done'
+        env:
+          DIGEST: ${{ steps.record.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # Promote the digest itself: the sha tag can be rebuilt after its proof.
+          docker buildx imagetools create --prefer-index=false \
+            --tag "$VERSION_IMAGE" --tag "$STABLE_IMAGE" "ghcr.io/mobius-os/mobius@$DIGEST"
+          for image in "$VERSION_IMAGE" "$STABLE_IMAGE"; do
+            moved="$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -er '.digest')"
+            if [ "$moved" != "$DIGEST" ]; then
+              echo "$image resolved to $moved, expected $DIGEST." >&2
+              exit 1
+            fi
+          done
+      - name: Publish the release
+        if: steps.gate.outputs.state != 'done'
+        run: python3 scripts/stable-release.py publish

@@ -2,12 +2,13 @@ name: Publish main Möbius image
 
 on:
   push:
-    branches: [main]
+    branches: [main, stable]
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
+  actions: read  # read the merge queue's test run of a stable commit
 
 env:
   DOCKER_BUILD_RECORD_UPLOAD: 'false'
@@ -17,13 +18,36 @@ jobs:
   publish:
     # Forks inherit workflow files. Never allocate a runner or attempt a
     # package write outside the one repository that owns this image channel.
-    # Only main publishes: self-hosted launchers run the worker carried by
-    # these images as root, so a manual run on another ref must not publish.
-    if: github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main'
+    # Only the two protected branches publish: self-hosted launchers run the
+    # worker carried by these images as root, so a manual run on another ref
+    # must not publish. Both change only through a checked pull request.
+    # Creating stable from a commit of main brings no new commit, and main has
+    # already published that one: rebuilding it would replace its image.
+    if: >-
+      github.repository == 'mobius-os/mobius'
+      && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable')
+      && github.event.created != true
     runs-on: ubuntu-latest
     outputs:
       digest: ${{ steps.publish.outputs.digest }}
     steps:
+      - name: Require that stable received a tested merge
+        if: github.ref == 'refs/heads/stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A green pull request proves its tree against the base it was
+          # tested on, not the tree that lands after another merge. The merge
+          # queue tests the exact commit it adds to stable; publish only that.
+          tested="$(
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs?head_sha=$GITHUB_SHA&event=merge_group&status=success" \
+              --jq '.total_count'
+          )"
+          if [ "$tested" = 0 ]; then
+            echo "No merge queue test run passed for $GITHUB_SHA. Stable must merge through its merge queue." >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -96,31 +120,100 @@ jobs:
     # itself. Install the helper from the previous published release, replace
     # it with this image, and require this image's worker to become active
     # through the real launcher, as owners' hosts will.
-    if: github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main'
+    if: github.repository == 'mobius-os/mobius' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable')
     needs: publish
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
       contents: read
+    outputs:
+      digest: ${{ steps.launcher.outputs.digest }}
+      seed: ${{ steps.seed.outputs.seed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: The published worker arrives through the installed launcher
+      # An owner on Stable runs the last published release, not the last merge
+      # into stable: a merge is offered only once its version tag is released.
+      - id: seed
+        name: Find the published Stable release this image upgrades from
+        if: github.ref == 'refs/heads/stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/stable-release.py seed
+      - id: launcher
+        name: The published worker arrives through the installed launcher
+        env:
+          EXPECTED_DIGEST: ${{ needs.publish.outputs.digest }}
+          SEED_COMMIT: ${{ steps.seed.outputs.commit }}
+          SEED_DIGEST: ${{ steps.seed.outputs.digest }}
         run: |
           image=ghcr.io/mobius-os/mobius
-          previous=""
-          for sha in $(git rev-list --first-parent --max-count=200 "${GITHUB_SHA}~1"); do
-            if docker manifest inspect "$image:sha-$sha" >/dev/null 2>&1; then previous=$sha; break; fi
-          done
+          # On main, and on stable before its first release, the previous
+          # release is the nearest earlier commit with a published image.
+          previous="$SEED_COMMIT"
+          if [ -z "$previous" ]; then
+            for sha in $(git rev-list --first-parent --max-count=200 "${GITHUB_SHA}~1"); do
+              if docker manifest inspect "$image:sha-$sha" >/dev/null 2>&1; then previous=$sha; break; fi
+            done
+          fi
           [ -n "$previous" ] || { echo "no earlier published release"; exit 1; }
           # The installer runs as root over this runner-owned checkout.
           sudo git config --global --add safe.directory '*'
-          sudo scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"
+          if [ "$GITHUB_REF" != refs/heads/stable ]; then
+            sudo scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"
+            exit 0
+          fi
+          # A Stable release promotes this build by digest and replaces the
+          # recorded image of the published release. The proof must have run
+          # exactly those two images, whatever their sha tags name by now.
+          sudo env MOBIUS_PREVIOUS_DIGEST="$SEED_DIGEST" MOBIUS_TARGET_DIGEST="$EXPECTED_DIGEST" \
+            scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"
+          echo "digest=$EXPECTED_DIGEST" >> "$GITHUB_OUTPUT"
+
+  prove:
+    # A Stable release promotes the exact image that passed, by digest. The sha
+    # tag is not that proof: a rerun or manual run rebuilds and replaces it.
+    if: github.repository == 'mobius-os/mobius' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable')
+    needs: [publish, host-helper-adoption]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+      - name: Record the digest that the launcher proof ran against
+        env:
+          EXPECTED_DIGEST: ${{ needs.publish.outputs.digest }}
+          LAUNCHER_DIGEST: ${{ needs.host-helper-adoption.outputs.digest }}
+          SEED: ${{ needs.host-helper-adoption.outputs.seed }}
+          SHA_IMAGE: ${{ env.MOBIUS_IMAGE_REPOSITORY }}:sha-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # The launcher proof pulled the sha tag. It proved this run's image
+          # only if the tag still names the digest this run published.
+          tested="$(docker buildx imagetools inspect "$SHA_IMAGE" --format '{{json .Manifest}}' | jq -er '.digest')"
+          if [ "$tested" != "$EXPECTED_DIGEST" ]; then
+            echo "The sha tag names $tested, not the $EXPECTED_DIGEST this run published." >&2
+            exit 1
+          fi
+          # On stable the launcher proof itself names the manifest it ran, and
+          # the published release it upgraded from. A Stable release reads both.
+          if [ "$GITHUB_REF" = refs/heads/stable ] && [ "$LAUNCHER_DIGEST" != "$EXPECTED_DIGEST" ]; then
+            echo "The launcher proof ran ${LAUNCHER_DIGEST:-no verified image}, not the $EXPECTED_DIGEST this run published." >&2
+            exit 1
+          fi
+          jq -n --arg commit "$GITHUB_SHA" --arg digest "$EXPECTED_DIGEST" --argjson seed "${SEED:-null}" \
+            '{commit: $commit, digest: $digest, seed: $seed}' > image-proof.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-proof
+          path: image-proof.json
+          if-no-files-found: error
+          retention-days: 90
 
   promote-main:
-    if: github.repository == 'mobius-os/mobius'
+    # The moving main tag follows main only. A Stable image is offered by its
+    # version tag (stable-release.yml), never by the merge alone.
+    if: github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main'
     # A release is promoted only once its worker has proven it reaches an
     # installed launcher by itself. (Until the previous release has a
     # launcher, that check passes with nothing to prove.)
