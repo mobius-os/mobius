@@ -39,7 +39,7 @@ OPEN_ITEM_TOOL_NAME = "open_item"
 OWNER_INPUT_TOOL_NAME = "owner_input"
 # App building is ordinary work a helper may do too; owner-facing interaction
 # (pushes, workspace placement, cards) stays with the top-level turn.
-APP_BUILD_TOOL_NAMES = ("list_apps", "apply_app", "screenshot")
+APP_BUILD_TOOL_NAMES = ("list_apps", "store_search", "apply_app", "screenshot")
 LIST_PEERS_TOOL_NAME = "list_agent_peers"
 SEND_MESSAGE_TOOL_NAME = "send_agent_message"
 READ_MESSAGE_TOOL_NAME = "read_agent_message"
