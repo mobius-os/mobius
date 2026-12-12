@@ -88,9 +88,32 @@ def artifact_file_path(
   key: str,
 ) -> tuple[Path, Path]:
   """Return the artifact directory and key file after literal confinement."""
+  return artifact_key_path(artifact_dir_path(settings, app_id, artifact_id), key)
+
+
+def project_artifact_data_dir(project_root: Path, artifact_id: str) -> Path:
+  """Return one Project result's saved-data directory after confinement.
+
+  The data lives beside the build output (``artifacts/<id>/data``) inside the
+  project's reserved build area, which project commits ignore, so saves never
+  enter the project's history. A rebuild replaces only ``output``; deleting the
+  result removes its data with it.
+  """
+  if not validate_artifact_id(artifact_id):
+    raise ArtifactDataError("Invalid artifact id.")
+  artifacts_root = project_root / "artifacts"
+  artifact_root = artifacts_root / artifact_id
+  data_root = artifact_root / "data"
+  for component in (artifacts_root, artifact_root, data_root):
+    if component.is_symlink():
+      raise ArtifactDataError("Symlinks are not allowed in artifact storage.")
+  return data_root
+
+
+def artifact_key_path(artifact_root: Path, key: str) -> tuple[Path, Path]:
+  """Return the artifact directory and one key's file after confinement."""
   if not validate_artifact_key(key):
     raise ArtifactDataError("Invalid artifact id or key.")
-  artifact_root = artifact_dir_path(settings, app_id, artifact_id)
   file_path = artifact_root / f"{key}.json"
   if file_path.is_symlink():
     raise ArtifactDataError("Symlinks are not allowed in artifact storage.")
@@ -201,3 +224,29 @@ def artifact_usage(artifact_root: Path) -> tuple[int, int]:
     if name.endswith(".json") and validate_artifact_key(name[:-5]):
       keys += 1
   return total, keys
+
+
+class ArtifactQuotaError(ArtifactDataError):
+  """A write would exceed one artifact's key or byte cap."""
+
+  def __init__(self, status_code: int, message: str):
+    super().__init__(message)
+    self.status_code = status_code
+
+
+def check_artifact_write(artifact_root: Path, file_path: Path, new_size: int) -> int:
+  """Enforce one artifact's 100-key and 1 MB caps for a pending write.
+
+  Returns the size of the value being replaced (0 for a new key) so callers
+  with a wider backstop can charge only the difference.
+  """
+  total, key_count = artifact_usage(artifact_root)
+  try:
+    old_size = file_path.stat().st_size if file_path.is_file() else 0
+  except OSError:
+    old_size = 0
+  if not file_path.is_file() and key_count >= MAX_ARTIFACT_KEYS:
+    raise ArtifactQuotaError(400, "Artifact data is limited to 100 keys.")
+  if total - old_size + new_size > MAX_ARTIFACT_TOTAL_BYTES:
+    raise ArtifactQuotaError(413, "Artifact data exceeds the 1 MB quota.")
+  return old_size

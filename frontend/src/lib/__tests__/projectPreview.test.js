@@ -254,3 +254,10 @@ test('inherited theme updates as text from the parent without widening preview p
   assert.equal(projectPreviewSandbox(), 'allow-scripts')
   assert.match(html, /default-src 'none'/)
 })
+
+test('saved values are embedded for a synchronous first read and cannot break out of the script', () => {
+  const result = safeProjectHtmlDocument('<p>game</p>', 'personal', { saves: { level: 2, note: '</script><img src=x>' } })
+  assert.match(result, /const cache = \{"saves":\{"level":2,"note":"\\u003c\/script>\\u003cimg src=x>"\}\};/)
+  assert.match(result, /peek: path =>/)
+  assert.equal(result.split('</script>').length, 2)
+})

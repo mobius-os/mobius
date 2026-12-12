@@ -1,20 +1,4 @@
-/* Project activity (ProjectActivityPanel), shown inside the Settings window. */
-.project-collab__body { color: var(--text); }
-.project-collab__body > section { padding: 15px 1px; }
-.project-collab__body > section:first-child { padding-top: 0; }
-.project-collab__body > section + section { border-top: 1px solid var(--border-light); }
-
-.project-collab__section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 7px;
-}
-.project-collab__section-head h3 { margin: 0; font-size: 12px; }
-.project-collab__section-head > span { color: var(--muted); font-size: 10px; }
-
-.project-collab__agent,
+/* People in a project (Settings › People) and sharing it. */
 .project-collab__claim {
   min-height: 47px;
   display: grid;
@@ -32,54 +16,25 @@
   border-radius: 50%;
   color: var(--text);
   background: color-mix(in srgb, var(--accent) 10%, var(--surface));
-  font-size: 11px;
-  font-weight: 750;
+  font-size: 12.5px;
+  font-weight: 700;
 }
-.project-collab__agent > span:nth-child(2),
 .project-collab__claim > span:nth-child(2) { min-width: 0; display: grid; gap: 1px; }
-.project-collab__agent strong,
-.project-collab__claim strong { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.project-collab__agent small,
-.project-collab__claim small { overflow: hidden; color: var(--muted); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
-.project-collab__agent i,
+.project-collab__claim strong { overflow: hidden; font-size: 13.5px; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+.project-collab__claim small { overflow: hidden; color: var(--muted); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
 .project-collab__claim i {
   overflow: hidden;
-  max-width: 92px;
+  max-width: 120px;
   color: var(--muted);
-  font-size: 9px;
+  font-size: 12.5px;
   font-style: normal;
   font-weight: 650;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.project-collab__agents,
 .project-collab__claims { display: grid; gap: 1px; }
-.project-collab__agent-icon {
-  width: 30px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  border-radius: 9px;
-  color: var(--muted);
-  background: var(--surface);
-}
-.project-collab__agent-icon.is-active { color: var(--accent); background: var(--accent-dim); }
-.project-collab__empty { margin: 0; padding: 8px 3px; color: var(--muted); font-size: 11px; }
-.project-collab__retry {
-  min-height: 36px;
-  padding: 7px 10px;
-  border: 1px solid var(--border-light);
-  border-radius: 9px;
-  color: var(--text);
-  background: var(--surface);
-}
-.project-collab__agent-note { margin: 8px 3px 0; color: var(--muted); font-size: 10px; line-height: 1.45; }
-
-.project-collab__body :is(button, input, summary):focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
+.project-collab__empty { margin: 0; padding: 8px 3px; color: var(--muted); font-size: 13px; }
 
 .project-sharing__github { display: grid; gap: 14px; padding-block: 12px; }
 .project-sharing__github p { margin: 0; font-size: 14px; line-height: 1.55; }
@@ -118,8 +73,7 @@
   transition: border-color .15s, box-shadow .15s;
 }
 .share-invite__field:focus-within {
-  border-color: color-mix(in srgb, var(--accent) 70%, var(--border));
-  box-shadow: 0 0 0 3px var(--accent-dim);
+  border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
 }
 .share-invite__field input {
   flex: 1; min-width: 0; height: 42px; padding: 0;
@@ -136,8 +90,8 @@
   transition: background .15s, border-color .15s, opacity .15s;
 }
 .share-button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--text) 22%, var(--border)); }
-.share-button--primary { border-color: var(--accent); color: var(--accent-fg); background: var(--accent); }
-.share-button--primary:hover:not(:disabled) { border-color: var(--accent-hover, var(--accent)); background: var(--accent-hover, var(--accent)); }
+.share-button--primary { border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); color: var(--text); background: var(--btn-fill, var(--surface-2)); font-weight: 600; }
+.share-button--primary:hover:not(:disabled) { border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text))); }
 .share-button:disabled { opacity: .45; cursor: default; }
 .share-note { display: flex; align-items: center; gap: 6px; margin: 8px 2px 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
 .share-note--ok { color: var(--green); }
@@ -211,11 +165,13 @@
   color: var(--muted); background: var(--share-raised); font: inherit; font-size: 13px;
   text-overflow: ellipsis;
 }
-.share-link input:focus { outline: none; border-color: color-mix(in srgb, var(--text) 30%, var(--border)); color: var(--text); }
+.share-link input:focus { outline: none; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); color: var(--text); }
 .share-link .share-button { min-height: 44px; background: transparent; }
 .share-link .share-button:hover:not(:disabled) { background: var(--share-raised); }
 .share-link .share-button.is-done { color: var(--green); }
-.share-panel :is(button, input, summary, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Accent rings mark keyboard focus on controls; text boxes take the neutral edge. */
+.share-panel :is(button, summary, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.share-panel input:focus-visible { outline: none; }
 /* The field draws its own focus ring; the input inside it never adds a second one (other panels' generic input rings load later). */
 .share-invite .share-invite__field input:focus-visible { outline: none; }
 @media (pointer: coarse) {

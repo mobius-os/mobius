@@ -10,10 +10,18 @@ import {
 } from '../../lib/projectPreviewStorage.js'
 
 // `allowFullscreen` lets the page take the whole screen itself (a slideshow or
-// a video). `readOnlyStorage` (a thumbnail) answers the page's reads but never
-// stores its writes, so a picture of a result cannot change its test data.
-export default function ProjectPreviewFrame({ projectId, sourcePath, title, className, srcDoc, allowFullscreen = false, readOnlyStorage = false }) {
+// a video, or a game). `readOnlyStorage` (a
+// thumbnail) answers the page's reads but never stores its writes, so a
+// picture of a result cannot change its test data. `savedStore` (a result's
+// own tab) replaces the browser-private namespace with the result's server-side
+// saves: { values, save(path, value), remove(path) }; `values` must be the same
+// snapshot embedded in srcDoc.
+export default function ProjectPreviewFrame({ projectId, sourcePath, title, className, srcDoc, allowFullscreen = false, readOnlyStorage = false, savedStore = null }) {
   const frameRef = useRef(null)
+  const savedRef = useRef(null)
+  savedRef.current = savedStore
+  const savedValues = useRef({})
+  useEffect(() => { savedValues.current = { ...(savedStore?.values || {}) } }, [savedStore])
   const inheritsTheme = useMemo(() => {
     if (typeof document === 'undefined') return false
     // Template contents remain inert: checking opt-in cannot fetch HTML resources.
@@ -44,6 +52,15 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
       const response = {
         type: 'mobius:project-preview-storage-result',
         requestId: message.requestId,
+      }
+      const remote = savedRef.current
+      if (remote) {
+        const reply = event.source
+        void applySavedStoreRequest(remote, savedValues.current, message).then(
+          value => { response.value = value },
+          cause => { response.error = cause?.message || 'Saved data could not be stored.' },
+        ).then(() => reply.postMessage(response, '*'))
+        return
       }
       try {
         response.value = applyProjectPreviewStorageRequest(localStorage, storageKey, message, { readOnly: readOnlyStorage })
@@ -102,4 +119,21 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
       sendTheme()
     }}
   /></>
+}
+
+async function applySavedStoreRequest(store, values, message) {
+  const path = message.path == null ? '' : String(message.path)
+  if (message.method === 'list') return Object.keys(values).filter(key => key.startsWith(path)).sort()
+  if (message.method === 'get') return Object.hasOwn(values, path) ? values[path] : null
+  if (message.method === 'set') {
+    await store.save(path, message.value)
+    values[path] = message.value
+    return message.value
+  }
+  if (message.method === 'delete') {
+    await store.remove(path)
+    delete values[path]
+    return null
+  }
+  throw new Error('Unsupported storage operation.')
 }

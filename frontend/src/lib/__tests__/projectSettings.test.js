@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
-const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
+const { ProjectSettingsCard, escapeClosesSettings } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { InviteResult } = await vite.ssrLoadModule('/src/components/Projects/ProjectCollaborationPanel.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const { guestChatsKey } = await vite.ssrLoadModule('/src/lib/projectGuestChats.js')
@@ -24,9 +24,10 @@ function render(element, seed = []) {
 
 const card = props => React.createElement(ProjectSettingsCard, { project: PROJECT, onSection() {}, onClose() {}, ...props })
 
-test('settings list General, People, Version control and Activity for the project owner, and no sharing on a live copy', () => {
+test('settings list General, Knowledge, People and Version control for the project owner, and no sharing on a live copy', () => {
   const owner = render(card())
-  for (const name of ['General', 'People', 'Version control', 'Activity']) {
+  for (const name of ['General', 'Knowledge', 'People', 'Version control']) {
+    assert.doesNotMatch(owner, /<span>Activity<\/span>/)
     assert.match(owner, new RegExp(`project-settings__nav-item"[^>]*><svg[^]*?<span>${name}</span>`))
   }
   const copy = render(card({ canShare: false }))
@@ -72,18 +73,19 @@ test('a sent invite confirms delivery, but an unconfirmed one warns and points a
 
 const navRow = (label, attrs = '') => new RegExp(`<button type="button" class="drawer__item project-nav__row"${attrs}>[^]*?<span class="drawer__item-text">${label}</span>`)
 
-test('the project sidebar has no Project section; Settings opens from an icon beside its name', () => {
+test('the project sidebar has no Project section; Settings is its bottom row, as in the Möbius sidebar', () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
   const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
     React.createElement(ProjectWorkspace, { project: PROJECT })))
   assert.doesNotMatch(markup, /project-nav__group" aria-label="Project"/)
-  assert.doesNotMatch(markup, /drawer__item-text">(Share|Activity|Settings)</)
+  assert.doesNotMatch(markup, /drawer__item-text">(Share|Activity)</)
+  assert.match(markup, /<div class="drawer__group drawer__group--bottom"><button type="button" class="drawer__item drawer__item--settings project-nav__settings" aria-label="Project settings" aria-haspopup="dialog">[^]*?drawer__item-text">Settings<\/span>/)
   const header = markup.match(/<div class="project-nav__header">[^]*?<div class="project-nav__scroll">/)?.[0] || ''
-  assert.match(header, /<div class="project-nav__name">[^]*?<button type="button" class="project-nav__icon project-nav__settings" aria-label="Project settings"[^>]*aria-haspopup="dialog"/)
+  assert.doesNotMatch(header, /project-nav__settings/)
 })
 
-test('a member of a remote project gets the settings icon too, and its window holds only Activity', () => {
+test('a member gets the settings icon too, and its window holds Knowledge and a read-only People list', () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const remote = { ...PROJECT, id: 'remote-invite-1' }
   client.setQueryData(guestChatsKey(remote.id), [])
@@ -92,8 +94,32 @@ test('a member of a remote project gets the settings icon too, and its window ho
   assert.match(markup, /project-nav__settings/)
   assert.doesNotMatch(markup, /drawer__item-text">Share</)
   const membership = { role: 'editor', members: [{ id: 'm1', display_name: 'Ana', role: 'editor', online: true, you: true }] }
-  const view = render(card({ project: remote, membership, section: 'activity' }))
-  assert.match(view, /<span>Activity<\/span>/)
-  assert.doesNotMatch(view, /<span>(General|People|Version control)<\/span>/)
+  const view = render(card({ project: remote, membership, section: 'people' }))
+  assert.match(view, /<span>Knowledge<\/span>/)
+  assert.match(view, /<span>People<\/span>/)
+  assert.doesNotMatch(view, /<span>(General|Activity|Version control)<\/span>/)
   assert.match(view, /Ana · You/)
+})
+
+test('Escape inside any text box stays with the box instead of closing the window', () => {
+  // The window asks the key's target whether it sits in a text box.
+  const target = inTextBox => ({ closest: selector => {
+    assert.match(selector, /textarea/)
+    assert.match(selector, /input:not\(\[type="checkbox"\]\)/)
+    return inTextBox ? {} : null
+  } })
+  assert.equal(escapeClosesSettings(target(true)), false)
+  assert.equal(escapeClosesSettings(target(false)), true)
+  assert.equal(escapeClosesSettings(null), true)
+})
+
+const KNOWLEDGE = {
+  paths: { instructions: 'AGENTS.md', memory: '.mobius/memory.md', skills: '.mobius/skills' },
+  instructions: { path: 'AGENTS.md' }, skills: [], review_pending: false,
+}
+
+test('Knowledge has no lock: the instructions are edited like any other file', () => {
+  const markup = render(card({ section: 'knowledge' }), [[['projects', 'knowledge', PROJECT.id], KNOWLEDGE]])
+  assert.match(markup, />Instructions</)
+  assert.doesNotMatch(markup, /Lock instructions|approv/i)
 })

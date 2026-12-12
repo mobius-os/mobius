@@ -81,6 +81,18 @@ def test_a_member_opens_their_own_chat_in_the_ordinary_embedded_chat(client, aut
   assert client.get(f"/api/chats/{other['id']}", headers=headers).status_code == 403
 
 
+def test_a_members_list_says_which_chats_they_never_wrote_in(client, auth, db):
+  # The member's sidebar leaves untouched blanks out, as the Möbius sidebar does.
+  project, _member_id, sam = _member(client, auth)
+  used = _start(client, project, sam)
+  assert used["has_messages"] is False
+  _used(db, used["id"])
+  blank = _start(client, project, sam)
+  assert blank["id"] != used["id"]
+  listed = {row["id"]: row["has_messages"] for row in client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()}
+  assert listed == {used["id"]: True, blank["id"]: False}
+
+
 def test_a_members_chat_is_private_until_shared_and_then_read_only(client, auth):
   project, _sam_id, sam = _member(client, auth, name="Sam")
   _project, _kim_id, kim = _member(client, auth, name="Kim", project=project)
@@ -486,6 +498,9 @@ def test_the_owner_shares_her_chat_and_members_only_read_it(client, auth, db):
   shared = client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": True})
   assert shared.status_code == 200, shared.text
   assert shared.json()["shared"] is True
+  # The project itself reports it too, so the owner's sidebar offers Stop sharing.
+  detail = client.get(f"/api/projects/{project}", headers=auth).json()
+  assert [c["shared"] for c in detail["chats"] if c["id"] == own] == [True]
   assert client.get(f"/api/projects/{project}/chats", headers=auth).json()[0]["shared"] is True
   [listed] = client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()
   assert (listed["id"], listed["mine"], listed["shared"]) == (own, False, True)

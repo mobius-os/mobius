@@ -727,17 +727,18 @@
 }
 
 /* Keep desktop drafting and reading at one regular type size. The desktop
-   density transform renders 16px source text at 14px; phone and embeds keep
-   their existing metrics. */
+   density transform renders 16px source text at 14px; phone and app embeds
+   keep their existing metrics. A project's embedded chat (ChatEmbed) reads as
+   the owner's project chats do, so these rules include it. */
 @media (min-width: 1024px) {
-  .chat:not(.chat-embed *) :is(.chat__text--assistant, .chat__text--user, .chat__input) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__text--assistant, .chat__text--user, .chat__input) {
     --reading-leading: 1.625;
     font-size: 16px;
     line-height: var(--reading-leading);
     font-weight: 400;
   }
-  .chat:not(.chat-embed *) .chat__text--user { --reading-leading: calc(20 / 14); }
-  .chat:not(.chat-embed *) .chat__input { --reading-leading: calc(24 / 14); }
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__text--user { --reading-leading: calc(20 / 14); }
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__input { --reading-leading: calc(24 / 14); }
 }
 
 /* Bubble layout only — background/color/box-shadow live in index.css (the
@@ -2422,16 +2423,16 @@
 
 @media (min-width: 1024px) {
   /* The prose gutter, not a wider transcript, sets command-row alignment. */
-  .chat:not(.chat-embed *) .chat__tools { padding-left: 8px; }
-  .chat:not(.chat-embed *) :is(.chat__activity-header, .chat__tool--compact .chat__tool-header) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__tools { padding-left: 8px; }
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-header, .chat__tool--compact .chat__tool-header) {
     min-height: 36px;
     gap: 8px;
   }
-  .chat:not(.chat-embed *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
     position: relative;
     top: 1px;
   }
-  .chat:not(.chat-embed *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
     font: 400 16px/1.5 var(--font);
   }
 }
@@ -2653,8 +2654,9 @@
 /* In the embedded composer the app sheet owns the safe area (see the
    `.chat-embed .chat` rule), so there is no device gesture strip to fill and
    the shorter, flat-bottomed foot doesn't want the tall fade. Keep it subtle:
-   just enough to soften content under the pill. */
-.chat-embed .chat__foot::before {
+   just enough to soften content under the pill. A project's chat fills the
+   member's tab as the owner's fills the shell, so it keeps the owner's foot. */
+.chat-embed:not(.chat-embed--project) .chat__foot::before {
   top: -44px;
 }
 
@@ -2703,9 +2705,10 @@
    and the bottom padding flat so the pill sits flush in the embed
    (and the iOS tuck in the base rule can't shift it). The bottom gap is
    zeroed at its one source, so the foot, its fade and blur, and the list's
-   clearance all agree on the flush edge. */
-.chat-embed .chat { --chat-foot-safe-bottom: 0px; }
-.chat-embed .chat__foot {
+   clearance all agree on the flush edge. A project's chat is not in an app
+   sheet: like the owner's, its foot keeps the desktop gutter and safe area. */
+.chat-embed:not(.chat-embed--project) .chat { --chat-foot-safe-bottom: 0px; }
+.chat-embed:not(.chat-embed--project) .chat__foot {
   padding-bottom: 8px;
   /* The fade starts at the field's bottom edge, so its room is this same
      gutter; without it the desktop 20px room would start the fade 12px inside
@@ -3641,7 +3644,7 @@
    Reserve the lines CodeMirror actually paints, rather than only a box tall
    enough for six phone lines. */
 @media (min-width: 1024px) {
-  .chat:not(.chat-embed *) .chat__pill--with-attach {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__pill--with-attach {
     --composer-text-floor: calc(6 * 16px * 24 / 14 + 8px);
   }
 }

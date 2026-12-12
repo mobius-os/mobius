@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronRight, SettingsWrench as Hammer, EditPencil as Pencil } from '@openai/apps-sdk-ui/components/Icon'
+import { ChevronRight, EditPencil as Pencil } from '@openai/apps-sdk-ui/components/Icon'
+import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw.mjs'
 import ScrollText from 'lucide-react/dist/esm/icons/scroll-text.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -16,6 +17,7 @@ import AppIcon from '../AppIcon.jsx'
 import ApplyAppSourceButton from './ApplyAppSourceButton.jsx'
 import ResultThumbnail from './ResultThumbnail.jsx'
 import './Projects.css'
+import { confirmDialog } from '../../lib/confirmDialog.js'
 
 // The Artifacts zone: a project's buildable outputs. The project owns the
 // source and the build; the artifact itself opens in its own independent
@@ -32,7 +34,7 @@ export function projectArtifactsQuery(projectId) {
     queryKey: projectQueries.keys.artifacts(projectId),
     queryFn: async ({ signal }) => normalizeArtifacts(await jsonOrThrow(
       await api.projects.artifacts(projectId, { signal }),
-      'Project results failed:',
+      'Project artifacts failed:',
     )),
     // The owner shell forwards build-status events into this cache; a
     // collaborator route has no such stream, so poll only while a build runs.
@@ -108,7 +110,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
 
   // Removes the result and its built output; its source files stay.
   async function remove(artifact, name) {
-    if (busyId || !window.confirm(`Delete the result “${name}”? Its built output is removed; the source files stay, so you can build it again.`)) return
+    if (busyId || !(await confirmDialog({ title: `Delete the artifact “${name}”?`, message: 'Its built output and anything saved in it are removed. Its source files stay, so you can build it again.', confirmLabel: 'Delete', tone: 'danger' }))) return
     setBusyId(artifact.id); setError('')
     try {
       const response = await api.projects.deleteArtifact(projectId, artifact.id)
@@ -116,7 +118,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
       setLogs(({ [artifact.id]: _, ...rest }) => rest)
       await queryClient.invalidateQueries({ queryKey: projectQueries.keys.artifacts(projectId) })
     } catch (cause) {
-      setError(cause?.message || 'Could not delete that result.')
+      setError(cause?.message || 'Could not delete that artifact.')
     } finally { setBusyId('') }
   }
 
@@ -132,9 +134,9 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
         {canBuild && <div className="project-artifacts__build"><ApplyAppSourceButton projectId={projectId} app={linkedApp} onError={setError} className="project-artifacts__action" /></div>}
       </div>}
       {artifactsQuery.isLoading ? (
-        <p className="projects-empty" role="status">Loading results…</p>
+        <p className="projects-empty" role="status">Loading artifacts…</p>
       ) : artifactsQuery.isError ? (
-        <div className="projects-empty" role="alert"><p>Results are unavailable.</p><button type="button" onClick={() => artifactsQuery.refetch()}>Try again</button></div>
+        <div className="projects-empty" role="alert"><p>Artifacts are unavailable.</p><button type="button" onClick={() => artifactsQuery.refetch()}>Try again</button></div>
       ) : artifacts.length === 0 ? (
         !linkedApp && <p className="projects-empty project-artifacts__empty">Build a supported file from its actions, or ask a project chat to create something.</p>
       ) : (
@@ -162,25 +164,28 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
                   </button>
                   <div className="project-artifacts__tools">
                     {onEditSource && artifact.source && !artifact.source_missing && (
-                      <button type="button" className="project-artifacts__action" aria-label={`Edit source of ${name}`} title="Edit source" onClick={() => onEditSource(artifact.source)}><Pencil width={15} height={15} aria-hidden="true" /></button>
+                      <button type="button" className="project-artifacts__action project-artifacts__action--text" aria-label={`Edit source of ${name}`} title="Edit source" onClick={() => onEditSource(artifact.source)}><Pencil width={15} height={15} aria-hidden="true" /><span>Edit</span></button>
                     )}
-                    {canBuild && (
-                      <button
-                        type="button"
-                        className="project-artifacts__action"
-                        aria-label={`${artifact.has_output ? 'Rebuild' : 'Build'} ${name}`}
-                        title={building ? 'Building…' : artifact.has_output ? 'Rebuild' : 'Build'}
-                        disabled={building || artifact.source_missing}
-                        onClick={() => void build(artifact)}
-                      ><Hammer width={15} height={15} aria-hidden="true" className={building ? 'project-artifacts__action-icon--busy' : undefined} /></button>
-                    )}
+                    {canBuild && (() => {
+                      const verb = artifact.has_output ? 'Rebuild' : 'Build'
+                      return (
+                        <button
+                          type="button"
+                          className="project-artifacts__action project-artifacts__action--text"
+                          aria-label={`${verb} ${name}`}
+                          title={verb}
+                          disabled={building || artifact.source_missing}
+                          onClick={() => void build(artifact)}
+                        ><RefreshCw size={14} aria-hidden="true" className={building ? 'project-artifacts__action-icon--busy' : undefined} /><span>{building ? 'Building…' : verb}</span></button>
+                      )
+                    })()}
                     {(artifact.status === 'error' || logs[artifact.id]) && (
                       <button type="button" className="project-artifacts__action project-artifacts__action--text" aria-expanded={!!logs[artifact.id]} onClick={() => void toggleLog(artifact)}>
                         <ScrollText size={15} aria-hidden="true" /><span>{logs[artifact.id] ? 'Hide build log' : 'Build log'}</span>
                       </button>
                     )}
                     {canBuild && (
-                      <button type="button" className="project-artifacts__action project-artifacts__action--danger" aria-label={`Delete ${name}`} title="Delete result" disabled={building} onClick={() => void remove(artifact, name)}>
+                      <button type="button" className="project-artifacts__action project-artifacts__action--danger" aria-label={`Delete ${name}`} title="Delete artifact" disabled={building} onClick={() => void remove(artifact, name)}>
                         <Trash2 size={15} aria-hidden="true" />
                       </button>
                     )}

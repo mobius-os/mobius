@@ -63,17 +63,17 @@ function renderWorkspace(props = {}, status, projectFields = {}) {
   )
 }
 
-test('the project sidebar lists New chat, Files, Results, then Chats, beside the Results page', () => {
+test('the project sidebar lists New chat, Files, Artifacts, then Chats, beside the Artifacts page', () => {
   const markup = renderWorkspace({ onBack() {} })
   // No project tabs open yet; the only tabs are the chat lists' toggle.
   assert.doesNotMatch(markup, /aria-label="Project tabs"/)
   const sidebar = sidebarOf(markup)
   assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"/)
-  const order = ['>New chat<', '>Files<', '>Results<', 'My chats</button>'].map(label => sidebar.indexOf(label))
+  const order = ['>New chat<', '>Files<', 'Artifacts <span class="icon-strip__count">', 'My chats</button>'].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   // New chat is an action, never a place: like the Möbius sidebar's, it is never highlighted.
-  assert.match(sidebar, /class="drawer__item project-nav__row"><span class="drawer__item-icon" aria-hidden="true">.*?<\/span><span class="drawer__item-text">New chat</)
+  assert.match(sidebar, /class="drawer__item project-nav__row drawer__item--new"><span class="drawer__item-icon" aria-hidden="true">.*?<\/span><span class="drawer__item-text">New chat</)
   // Until its first chat opens, the page shows a new Möbius chat's empty state.
   const page = markup.slice(markup.indexOf('</nav>'))
   assert.match(page, /What’s on your mind\?/)
@@ -81,7 +81,7 @@ test('the project sidebar lists New chat, Files, Results, then Chats, beside the
   assert.doesNotMatch(renderWorkspace(), /aria-label="All projects"/)
 })
 
-test('the project shows its chats, results, Files and Results as its own tabs', () => {
+test('the project shows its chats, artifacts, Files and the Artifacts page as its own tabs', () => {
   const markup = renderWorkspace({
     requestedTab: { tab: 'chat:plan', key: 1 },
     pinnedChatIds: new Set(),
@@ -95,9 +95,9 @@ test('the project shows its chats, results, Files and Results as its own tabs', 
   // The chat in front is the sidebar's current chat.
   assert.match(sidebarOf(markup), /drawer__item project-chat-row drawer__item--active" aria-current="page"/)
   const results = renderWorkspace(RESULTS)
-  assert.match(results, /data-kind="page"[^]*?>Results</)
-  assert.match(results.slice(results.indexOf('project-tabs__body')), />Results<\/h2>/)
-  assert.match(sidebarOf(results), /aria-current="page"[^>]*><span class="drawer__item-icon"[^]*?>Results</)
+  assert.match(results, /data-kind="page"[^]*?>Artifacts</)
+  assert.match(results.slice(results.indexOf('project-tabs__body')), />Artifacts<\/h2>/)
+  assert.match(sidebarOf(results), /class="drawer__apps-card-open drawer__apps-card-open--active" aria-current="page"[^]*?>Artifacts </)
 })
 
 test('Files steps the sidebar into the project\'s files, and an open file is one of its tabs', () => {
@@ -154,7 +154,7 @@ test('project chat rows are the Möbius sidebar rows whose actions open only on 
   assert.doesNotMatch(markup, /role="menu"/)
 })
 
-test('the sidebar lists a project\'s results with their state and folds past three into See all', () => {
+test('the sidebar shows a project\'s artifacts as the Apps carousel: a heading with its count and one row of icon tiles', () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(projectQueries.keys.artifacts('project-1'), [
     { id: 'site', name: 'Website', builder: 'website', status: 'building' },
@@ -164,13 +164,14 @@ test('the sidebar lists a project\'s results with their state and folds past thr
   ])
   const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
     React.createElement(ProjectWorkspace, { project: { id: 'project-1', name: 'Research notes', chats: [] }, onCreateChat() {} })))
-  const results = sidebarOf(markup).slice(sidebarOf(markup).indexOf('aria-label="Results"'))
-  assert.match(results, />Results <span class="project-nav__artifacts-count">4<\/span>/)
-  assert.match(results, />See all</)
-  assert.match(results, /aria-label="Website, Building"/)
-  assert.match(results, /aria-label="Paper, Build failed"/)
-  assert.match(results, /aria-label="Draft, Not built"/)
-  assert.doesNotMatch(results, /Notes/)
+  const strip = sidebarOf(markup).slice(sidebarOf(markup).indexOf('class="drawer__apps-card project-nav__artifacts"'))
+  assert.match(strip, /aria-label="Artifacts, 4\. Open all artifacts"/)
+  assert.match(strip, />Artifacts <span class="icon-strip__count">4<\/span>/)
+  assert.match(strip, /class="icon-strip__grid icon-strip__grid--row"/)
+  assert.match(strip, /class="icon-strip__tile" aria-label="Website, Building"[^]*?drawer__apps-card-dot--building/)
+  assert.match(strip, /aria-label="Paper, Build failed"[^]*?drawer__apps-card-dot--needs/)
+  assert.match(strip, /aria-label="Draft, Not built"/)
+  assert.match(strip, /aria-label="Notes, Not built"/)
 })
 
 test('the first build shows progress instead of requesting a nonexistent Creation', () => {
@@ -180,7 +181,7 @@ test('the first build shows progress instead of requesting a nonexistent Creatio
   }])
   const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, {client},
     React.createElement(ArtifactWorkspace, { projectId: 'building-project', artifactId: 'game' })))
-  assert.match(markup, /Building your Result/)
+  assert.match(markup, /Building your artifact/)
   assert.doesNotMatch(markup, /<iframe/)
   assert.match(markup, /disabled=""/)
 })
@@ -192,7 +193,7 @@ test('a failed rebuild keeps the previous Creation and explains what is shown', 
   }])
   const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, {client},
     React.createElement(ArtifactWorkspace, { projectId: 'failed-project', artifactId: 'game' })))
-  assert.match(markup, /Showing the last successful Result/)
+  assert.match(markup, /Showing the last successful artifact/)
   assert.doesNotMatch(markup, /Nothing built yet/)
 })
 
@@ -204,7 +205,7 @@ test('linked app Projects open and explicitly build the real app without a dupli
   assert.match(markup, />Build &amp; update app<\/button>/)
   assert.match(markup, /Save your files first/)
   assert.match(markup, />Open app<\/span>/)
-  assert.match(markup, />Results<\/h2>/)
+  assert.match(markup, />Artifacts<\/h2>/)
   assert.match(markup, /Open running Clock/)
   assert.doesNotMatch(markup, /draft preview/)
   assert.doesNotMatch(markup, /Editing the app’s linked source|class="project-source-notice"/)
@@ -227,7 +228,7 @@ test('ordinary preserved copies use the normal Project workspace', () => {
     id: 'preserved-copy', name: 'Preserved copy', chats: [], template: {},
   }, ...RESULTS })
   assert.match(markup, /aria-label="Preserved copy project"/)
-  assert.match(markup, />Results<\/h2>/)
+  assert.match(markup, />Artifacts<\/h2>/)
   assert.match(sidebarOf(markup), /aria-label="Project settings"/)
   assert.doesNotMatch(markup, /app-source-workspace|>Build &amp; update app<\/button>/)
 })
@@ -291,7 +292,7 @@ test('Files shows only the project files, and the sidebar has no Project section
   assert.doesNotMatch(files, /theme reference/i)
   const markup = renderWorkspace({ entryFile: OPEN_FILE })
   const sidebar = sidebarOf(markup)
-  assert.doesNotMatch(sidebar, /aria-label="Project"|drawer__item-text">(Share|Activity|Settings)<\/span>/)
+  assert.doesNotMatch(sidebar, /aria-label="Project"|drawer__item-text">(Share|Activity)<\/span>/)
   assert.match(sidebar, /aria-label="Project settings"/)
   assert.doesNotMatch(markup, /No uncommitted changes|Checking local changes/)
 })
@@ -507,16 +508,15 @@ test('a remote project opens in the ordinary project workspace, without its owne
     props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } },
   })
   const sidebar = sidebarOf(markup)
-  // The same workspace as any project: its sidebar, Files, and Settings for Activity.
+  // The same workspace as any project: its sidebar, Files, and Settings (Knowledge and People).
   assert.match(sidebar, /drawer__item-text">Files<\/span>/)
   assert.match(sidebar, /aria-label="Project settings"/)
   // Its name alone, as the owner's sidebar reads: no owner or role under it.
   assert.match(sidebar, /project-nav__title">Garden</)
   assert.doesNotMatch(sidebar, /’s project|· Member/)
-  // Renaming, sharing, Settings and the GitHub connection are the owner's.
+  // Renaming, sharing and the GitHub connection are the owner's.
   assert.doesNotMatch(markup, /aria-label="Rename Garden"/)
   assert.doesNotMatch(sidebar, /drawer__item-text">Share</)
-  assert.doesNotMatch(sidebar, /drawer__item-text">Settings</)
   assert.doesNotMatch(markup, />GitHub</)
   // Its Chats are the member's own and those shared with the project.
   assert.match(sidebar, /drawer__item-text">New chat<\/span>/)
@@ -583,4 +583,22 @@ test('an app\'s View source offers Build & update app whenever saved source is n
   assert.match(unpublished, /Saved changes require Build &amp; update app/)
   const published = view({ available: true, counts: {}, changes: [] })
   assert.doesNotMatch(published, />Build &amp; update app<\/button>|class="project-source-notice"/)
+})
+
+test('the project finder searches file names and text from the file tree and Ctrl+P', async () => {
+  const markup = renderWorkspace({ entryFile: OPEN_FILE })
+  // The file tree draws into the sidebar; the finder's button sits in its bar.
+  const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const finder = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(ProjectFinder, { projectId: 'project-1', projectName: 'Research notes', onSearch() {} })))
+  assert.match(finder, /aria-label="Search file names and text \(Ctrl\+P\)"/)
+  assert.doesNotMatch(renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(ProjectFinder, { projectId: 'project-1', projectName: 'Research notes' }))), /Search file names and text/)
+  assert.doesNotMatch(markup, /role="dialog" aria-label="Search this project"/)
+})
+
+test('the owner files an existing chat under the project from its Chats heading', () => {
+  const sidebar = sidebarOf(renderWorkspace())
+  assert.match(sidebar, /class="project-nav__chats-head"><div class="drawer__label drawer__tabs" role="tablist"[^]*?<\/div><button type="button" class="project-nav__chats-add" aria-label="Add an existing chat"/)
 })

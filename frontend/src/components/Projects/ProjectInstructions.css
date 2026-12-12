@@ -1,0 +1,75 @@
+/* A project's instructions, shown in the Instructions section of its settings. */
+.knowledge__body { display: grid; gap: 14px; }
+.knowledge__muted { margin: 0; color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px; }
+
+.knowledge__editor { display: grid; gap: 10px; }
+.knowledge__editor textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 220px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: 14px/1.6 var(--font);
+  /* Grows with its text, so the window scrolls once instead of each box. */
+  field-sizing: content;
+  max-height: none;
+  resize: none;
+}
+.knowledge__editor textarea:focus { outline: 0; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+
+.knowledge__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.knowledge__actions button,
+.knowledge__review button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.knowledge .knowledge__primary { border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); background: var(--btn-fill, var(--surface-2)); color: var(--text); font-weight: 600; }
+.knowledge button:disabled { opacity: .5; cursor: default; }
+.knowledge__status { color: var(--muted); font-size: 12.5px; }
+
+.knowledge__review {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  background: color-mix(in srgb, var(--warning) 9%, transparent);
+  font-size: 13px;
+}
+.knowledge__review > svg { flex: none; color: var(--warning); }
+.knowledge__review > span { flex: 1 1 260px; display: grid; gap: 2px; }
+.knowledge__review small { color: var(--muted); }
+
+@media (pointer: coarse) {
+  .knowledge__actions button, .knowledge__review button { min-height: 44px; }
+}
+
+/* Memory and Skills, below the instructions in the same section. */
+.knowledge__heading { margin: 10px 0 -6px; font-size: 14px; font-weight: 600; }
+.knowledge__heading--first { margin-top: 0; }
+.knowledge__section { display: grid; gap: 10px; }
+.knowledge__skills { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.knowledge__skill { width: 100%; display: grid; gap: 2px; text-align: left; padding: 10px 12px; border: 1px solid var(--border-light, var(--border)); border-radius: 10px; background: transparent; color: var(--text); font: inherit; cursor: pointer; min-height: 44px; }
+.knowledge__skill:hover, .knowledge__skill[aria-expanded="true"] { background: var(--sel-fill, var(--surface-2)); }
+.knowledge__skill strong { font-size: 13.5px; }
+.knowledge__skill small { color: var(--muted); font-size: 12.5px; }
+.knowledge__skill:focus-visible { outline: 2px solid var(--focus-edge, var(--accent)); outline-offset: 1px; }
+/* As tall as the Add skill button beside it (44px on touch, below). */
+.knowledge__name { flex: 1; min-width: 160px; height: 32px; box-sizing: border-box; font: inherit; font-size: 13.5px; padding: 0 10px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px; background: var(--surface); color: var(--text); }
+.knowledge__name:focus { outline: 0; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+@media (pointer: coarse) { .knowledge__name { height: 44px; font-size: 16px; } }

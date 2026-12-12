@@ -105,7 +105,7 @@ test('artifact presentation comes from the provider contract, not builder ids', 
   assert.equal(artifactTypeName(custom), 'Poster')
   assert.equal(artifactPreviewKind(custom), 'image')
   assert.equal(artifactEntryPath(custom), 'render/final.png')
-  assert.equal(artifactTypeName({ builder: 'latex' }), 'Result')
+  assert.equal(artifactTypeName({ builder: 'latex' }), 'Artifact')
 })
 
 test('artifact icons use only declared transport plus the platform App type', () => {

@@ -55,9 +55,10 @@
   cursor: pointer;
 }
 .project-invitations__actions .project-invitations__accept {
-  border-color: transparent;
-  color: var(--accent-fg);
-  background: var(--accent);
+  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+  color: var(--text);
+  background: var(--btn-fill, var(--surface-2));
+  font-weight: 600;
 }
 .project-invitations__actions button:disabled { opacity: .6; cursor: default; }
 .project-invitations__external { flex: none; color: var(--muted); }

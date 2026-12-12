@@ -1,5 +1,10 @@
 import { DESKTOP_DENSITY, DESKTOP_DENSITY_MEDIA } from '../../lib/desktopDensity.js'
-import { useCallback, useEffect, useState } from 'react'
+import { createContext, useCallback, useEffect, useState } from 'react'
+
+// The one shared desktop sidebar width, for sidebars drawn inside the shell's
+// content (a project's), so they resize together with the Möbius sidebar.
+// Null outside the shell or when there is no persistent desktop sidebar.
+export const DesktopSidebarContext = createContext(null)
 
 export const DESKTOP_SIDEBAR_QUERY = DESKTOP_DENSITY_MEDIA
 export const DESKTOP_SIDEBAR_STORAGE_KEY = 'mobius:desktop-sidebar-open:v1'

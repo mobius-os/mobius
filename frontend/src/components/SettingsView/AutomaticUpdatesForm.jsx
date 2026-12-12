@@ -1,5 +1,6 @@
 /** The Schedule panel's choices: on or off, how often, and one centred line with the day and time. */
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import '../ui/Switch.css'
 import { ordinal } from '../../lib/dateTimeFormat.js'
 import { DAY_NAMES } from '../../lib/platformAutoUpdate.js'
 

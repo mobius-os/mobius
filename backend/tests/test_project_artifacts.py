@@ -1185,3 +1185,105 @@ def test_editor_delete_removes_a_linked_artifact_without_following_it(
   assert deleted.status_code == 204, deleted.text
   assert (outside / "keep.txt").read_text() == "owner data"
   assert not os.path.lexists(root / "artifacts" / "site")
+
+
+def test_result_saves_persist_beside_output_and_outside_history(client, auth, db):
+  """A result tab's saves (a game's progress) stay with the project on the
+  server, out of its files and history, survive a rebuild's output swap and
+  keep the per-result caps."""
+  project = _make_project(client, auth, name="Game")
+  _write_file(client, auth, project, "index.html", "<h1>Play</h1>")
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Play", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+  artifact_id = created.json()["id"]
+  base = f"/api/projects/{project['id']}/artifacts/{artifact_id}/data"
+
+  assert client.get(base, headers=auth).json() == {"values": {}}
+  saved = client.put(f"{base}/saves", headers=auth, json={"level": 3, "coins": 12})
+  assert saved.status_code == 204, saved.text
+  assert client.get(base, headers=auth).json() == {"values": {"saves": {"coins": 12, "level": 3}}}
+  root = _project_root(db, project["id"])
+  assert (root / "artifacts" / artifact_id / "data" / "saves.json").is_file()
+
+  files = client.get(f"/api/projects/{project['id']}/files", headers=auth)
+  assert "saves.json" not in files.text
+
+  assert client.put(f"{base}/Bad Key", headers=auth, json=1).status_code == 400
+  assert client.put(f"{base}/big", headers=auth, content=b'"' + b"x" * (70 * 1024) + b'"').status_code == 413
+  assert client.put(
+    f"/api/projects/{project['id']}/artifacts/missing/data/saves", headers=auth, json=1,
+  ).status_code == 404
+
+  assert client.delete(f"{base}/saves", headers=auth).status_code == 204
+  assert client.get(base, headers=auth).json() == {"values": {}}
+
+
+def test_result_saves_cap_keys_and_refuse_a_linked_data_folder(client, auth, db, tmp_path, monkeypatch):
+  from app import artifact_data
+
+  project = _make_project(client, auth, name="Game")
+  _write_file(client, auth, project, "index.html", "<h1>Play</h1>")
+  artifact_id = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Play", "builder": "website", "source": "index.html"},
+  ).json()["id"]
+  base = f"/api/projects/{project['id']}/artifacts/{artifact_id}/data"
+  monkeypatch.setattr(artifact_data, "MAX_ARTIFACT_KEYS", 2)
+  assert client.put(f"{base}/a", headers=auth, json=1).status_code == 204
+  assert client.put(f"{base}/b", headers=auth, json=2).status_code == 204
+  assert client.put(f"{base}/a", headers=auth, json=3).status_code == 204
+  assert client.put(f"{base}/c", headers=auth, json=4).status_code == 400
+
+  data = _project_root(db, project["id"]) / "artifacts" / artifact_id / "data"
+  for child in data.iterdir():
+    child.unlink()
+  data.rmdir()
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  data.symlink_to(outside, target_is_directory=True)
+  assert client.put(f"{base}/a", headers=auth, json=1).status_code == 400
+  assert client.get(base, headers=auth).status_code == 400
+  assert list(outside.iterdir()) == []
+
+
+def test_result_saves_belong_to_those_who_may_edit(client, auth):
+  """Editors share the project's saved result data; a viewer plays with
+  browser-private saves, so the server refuses them."""
+  project = _make_project(client, auth, name="Game")
+  _write_file(client, auth, project, "index.html", "<h1>Play</h1>")
+  artifact_id = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Play", "builder": "website", "source": "index.html"},
+  ).json()["id"]
+  base = f"/api/projects/{project['id']}/artifacts/{artifact_id}/data"
+  assert client.put(f"{base}/saves", headers=auth, json={"level": 2}).status_code == 204
+
+  editor = _guest_headers(client, auth, project["id"], "editor")
+  assert client.get(base, headers=editor).json() == {"values": {"saves": {"level": 2}}}
+  assert client.put(f"{base}/saves", headers=editor, json={"level": 5}).status_code == 204
+
+  viewer = _guest_headers(client, auth, project["id"], "viewer")
+  assert client.get(base, headers=viewer).status_code == 403
+  assert client.put(f"{base}/saves", headers=viewer, json={"level": 9}).status_code == 403
+  assert client.get(base, headers=auth).json() == {"values": {"saves": {"level": 5}}}
+
+
+def test_build_output_leaves_out_what_the_gitignore_holds_back(client, auth, db):
+  """Result output is served to everyone who may open it, so a git-ignored
+  folder (a project's hidden answers) never rides along into it."""
+  project = _make_project(client, auth, name="Held back")
+  root = _project_root(db, project["id"])
+  _write_file(client, auth, project, ".gitignore", "hidden/\n*.secret\n")
+  _write_file(client, auth, project, "report.html", "<h1>Scores</h1>")
+  (root / "hidden").mkdir()
+  (root / "hidden" / "answers.jsonl").write_text('{"answer": "x"}\n')
+  (root / "keys.secret").write_text("k")
+  out = root / "copy"
+  project_builders._copy_project_sources(root, out)
+  assert (out / "report.html").is_file()
+  assert (out / ".gitignore").is_file()
+  assert not (out / "hidden").exists()
+  assert not (out / "keys.secret").exists()
