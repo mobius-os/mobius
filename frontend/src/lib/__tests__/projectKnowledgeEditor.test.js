@@ -1,0 +1,188 @@
+/* The Knowledge editors keep a draft tied to the file it was typed on: a
+   collaborator's newer save is a conflict, not silently overwritten; typing
+   during a save stays unsaved; a closed skill keeps its draft; and a viewer
+   reads the knowledge without being offered edits it can never save. */
+import test, { after, beforeEach } from 'node:test'
+import assert from 'node:assert/strict'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createSsrRenderServer } from './ssrRenderServer.mjs'
+import { QUERY_SHIM, HOOK_SHIM, elementsOf, shimHooksFor } from './componentHooksHarness.mjs'
+
+// The editors run their own hooks; the file calls are stand-ins a test answers.
+const hooks = shimHooksFor({
+  '/components/Projects/ProjectInstructions.jsx?hooks': {
+    '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args) } }
+      export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`,
+    '../../api/projectFiles.js': 'export function writeProjectFile(...args) { return globalThis.__knowledge.write(...args) }',
+  },
+})
+
+const vite = await createSsrRenderServer({ plugins: [hooks] })
+const { FileEditor, SkillsSection, editDraft } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
+const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
+const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
+after(() => vite.close())
+
+// The 'Saved' note clears on a browser timer.
+globalThis.window ??= globalThis
+
+const PROJECT_ID = 'project-1'
+const PATH = 'AGENTS.md'
+const fileKey = path => ['projects', 'knowledge-file', PROJECT_ID, path]
+// Query notifications and the stand-ins' promises settle on the next turns.
+const settle = () => new Promise(resolve => setTimeout(resolve, 5))
+
+let client
+let server
+beforeEach(() => {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  setShimQueryClient(client)
+  // The file on the server, and every write the editor sent.
+  server = { file: { content: 'v1', revision: 'r1' }, writes: [], write: null }
+  globalThis.__knowledge = {
+    read: async () => ({ status: 200, body: { ...server.file } }),
+    write: (projectId, path, content, expectedRevision) => {
+      server.writes.push({ content, expectedRevision })
+      return server.write ? server.write(content, expectedRevision) : Promise.resolve({ body: accept(content) })
+    },
+  }
+})
+
+function accept(content) {
+  const revision = `r${Number(server.file.revision.slice(1)) + 1}`
+  server.file = { content, revision }
+  return { ok: true, path: PATH, revision }
+}
+
+function editor(props = {}) {
+  client.setQueryData(fileKey(PATH), { ...server.file })
+  const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', ...props }))
+  const find = predicate => elementsOf(view.result.current).find(predicate)
+  return {
+    view,
+    textarea: () => find(element => element.type === 'textarea'),
+    type: text => find(element => element.type === 'textarea').props.onChange({ target: { value: text } }),
+    save: () => find(element => element.type === 'button' && element.props.className === 'knowledge__primary'),
+    status: () => find(element => element.props.className === 'knowledge__status')?.props.children,
+  }
+}
+
+test('a draft keeps the revision it was typed on, so a collaborator’s newer save is a conflict', async () => {
+  const view = editor()
+  try {
+    view.type('my text')
+    // A collaborator saves; the refetch brings their newer revision.
+    server.file = { content: 'their text', revision: 'r2' }
+    client.setQueryData(fileKey(PATH), { ...server.file })
+    await settle()
+    assert.equal(view.textarea().props.value, 'my text')
+    assert.match(view.status(), /Someone else saved this since you started/)
+    server.write = async () => ({ error: Object.assign(new Error('conflict'), { status: 412 }) })
+    view.save().props.onClick()
+    await settle()
+    assert.deepEqual(server.writes, [{ content: 'my text', expectedRevision: 'r1' }])
+    assert.match(view.status(), /Someone else changed this meanwhile/)
+    assert.equal(view.textarea().props.value, 'my text')
+    assert.equal(server.file.content, 'their text')
+  } finally { view.view.unmount() }
+})
+
+test('typing during a save stays unsaved, and the next save builds on the saved one', async () => {
+  const view = editor()
+  try {
+    view.type('first')
+    let finish
+    server.write = content => new Promise(resolve => { finish = () => resolve({ body: accept(content) }) })
+    view.save().props.onClick()
+    await settle()
+    view.type('first and more')
+    finish()
+    await settle()
+    assert.equal(view.textarea().props.value, 'first and more')
+    assert.equal(view.status(), 'Unsaved changes')
+    assert.equal(view.save().props.disabled, false)
+    server.write = null
+    view.save().props.onClick()
+    await settle()
+    assert.deepEqual(server.writes, [
+      { content: 'first', expectedRevision: 'r1' },
+      { content: 'first and more', expectedRevision: 'r2' },
+    ])
+    assert.equal(view.status(), 'Saved')
+    assert.equal(view.textarea().props.value, 'first and more')
+    assert.equal(view.save().props.disabled, true)
+  } finally { view.view.unmount() }
+})
+
+test('a viewer reads the file with nothing to save', () => {
+  const view = editor({ readOnly: true })
+  try {
+    assert.equal(view.textarea().props.readOnly, true)
+    assert.equal(view.textarea().props.value, 'v1')
+    assert.equal(view.save(), undefined)
+    assert.equal(view.status(), undefined)
+  } finally { view.view.unmount() }
+})
+
+const SKILL = { path: '.mobius/skills/deploy/SKILL.md', name: 'deploy', description: 'Ship it.' }
+const KNOWLEDGE = {
+  paths: { instructions: PATH, memory: '.mobius/memory.md', skills: '.mobius/skills' },
+  skills: [SKILL], review_pending: false,
+}
+
+test('closing a skill keeps its unsaved draft, and the settings window still knows it is unsaved', () => {
+  const reports = new Map()
+  const onDirtyChange = (key, name) => { if (name) reports.set(key, name); else reports.delete(key) }
+  const view = renderHook(() => SkillsSection({ projectId: PROJECT_ID, knowledge: KNOWLEDGE, onChanged() {}, onDirtyChange }))
+  try {
+    const all = () => elementsOf(view.result.current)
+    const toggle = () => all().find(element => element.props.className === 'knowledge__skill').props.onClick()
+    const skillEditor = () => all().find(element => element.type === FileEditor)
+    toggle()
+    const loaded = { content: 'steps', revision: 'r7' }
+    skillEditor().props.onDraft(current => editDraft(current, 'better steps', loaded))
+    assert.equal(skillEditor().props.draft.text, 'better steps')
+    toggle()
+    assert.equal(skillEditor(), undefined)
+    assert.ok(all().some(element => element.props.className === 'knowledge__unsaved'))
+    assert.deepEqual([...reports], [[SKILL.path, 'the deploy skill']])
+    toggle()
+    assert.deepEqual(skillEditor().props.draft, { text: 'better steps', revision: 'r7', base: 'steps' })
+    // Discarding it there clears it for good.
+    skillEditor().props.onDraft(null)
+    assert.equal(skillEditor().props.draft, null)
+    assert.equal(reports.size, 0)
+  } finally { view.unmount() }
+})
+
+test('a viewer gets no Add skill', () => {
+  const view = renderHook(() => SkillsSection({ projectId: PROJECT_ID, knowledge: KNOWLEDGE, onChanged() {}, readOnly: true }))
+  try {
+    const all = elementsOf(view.result.current)
+    assert.equal(all.some(element => element.type === 'form'), false)
+    assert.equal(all.some(element => element.props.children === 'Add skill'), false)
+  } finally { view.unmount() }
+})
+
+function knowledgeFor(role) {
+  const seeded = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  seeded.setQueryData(['projects', 'knowledge', PROJECT_ID], KNOWLEDGE)
+  seeded.setQueryData(fileKey(PATH), { content: 'Be kind.', revision: 'r1' })
+  seeded.setQueryData(fileKey(KNOWLEDGE.paths.memory), { content: '', revision: null })
+  const membership = { role, members: [] }
+  return renderToStaticMarkup(React.createElement(QueryClientProvider, { client: seeded },
+    React.createElement(ProjectSettingsCard, { project: { id: PROJECT_ID, name: 'Notes' }, section: 'knowledge', membership, onSection() {}, onClose() {} })))
+}
+
+test('Knowledge follows the member’s role: a viewer reads it, an editor edits it', () => {
+  const viewer = knowledgeFor('viewer')
+  assert.match(viewer, /<textarea aria-label="Instructions"[^>]*readOnly=""[^>]*>Be kind\.<\/textarea>/i)
+  assert.doesNotMatch(viewer, />Save<|>Add skill<|New skill name/)
+  assert.match(viewer, /deploy/)
+  const editorView = knowledgeFor('editor')
+  assert.doesNotMatch(editorView, /readOnly=""/i)
+  assert.match(editorView, />Save<[^]*>Add skill</)
+})

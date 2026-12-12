@@ -44,20 +44,24 @@ function Highlighted({ text, needle }) {
   return parts.map((part, index) => (part.toLowerCase() === needle.toLowerCase() ? <mark key={index}>{part}</mark> : part))
 }
 
+const IDLE = { status: 'idle', results: [], searched: 0, limited: false, query: '', source: null }
+
 // Searches every file name and the text of up to MAX_SEARCHED_FILES text
-// files for `query`.
+// files for `query`. Each state names the query and source it was computed
+// for (`query`, `source`), so a reader can tell a finished search for what is
+// typed now from one still standing for an earlier query.
 export function useProjectTextSearch(source, query, enabled = true) {
-  const [state, setState] = useState({ status: 'idle', results: [], searched: 0, limited: false })
+  const [state, setState] = useState(IDLE)
   const index = useProjectFileIndex(source, enabled && !!source)
   const needle = query.trim()
 
   useEffect(() => {
     const indexed = index.data?.files
-    if (!enabled || !needle || !indexed) { setState({ status: 'idle', results: [], searched: 0, limited: false }); return undefined }
+    if (!enabled || !needle || !indexed) { setState(IDLE); return undefined }
     const controller = new AbortController()
     const lower = needle.toLowerCase()
     const timer = window.setTimeout(async () => {
-      setState(current => ({ ...current, status: 'searching' }))
+      setState({ ...IDLE, status: 'searching', query: needle, source })
       const results = []
       const candidates = indexed.filter(entry => TEXT_EXTS.has(extensionOf(entry.name)) && !(entry.size > MAX_FILE_BYTES))
       const files = candidates.slice(0, MAX_SEARCHED_FILES)
@@ -85,13 +89,42 @@ export function useProjectTextSearch(source, query, enabled = true) {
         }
       }
       if (!controller.signal.aborted) {
-        setState({ status: 'done', results, searched: files.length, limited: candidates.length > files.length })
+        setState({ status: 'done', results, searched: files.length, limited: candidates.length > files.length, query: needle, source })
       }
     }, 250)
     return () => { controller.abort(); window.clearTimeout(timer) }
   }, [enabled, index.data, needle, source])
 
-  return { ...state, index, needle }
+  return { ...state, index }
+}
+
+const NO_HITS = []
+
+// The text hits to show for `needle` in `source`: the results of the search
+// that was run for exactly that query in that source, once it has finished.
+// While a newer search is pending, an earlier query's hits are not shown and
+// cannot be opened. null until the search for `needle` has settled.
+export function textHitsFor(text, needle, source) {
+  if (!needle) return NO_HITS
+  return text?.status === 'done' && text.query === needle && text.source === source ? text.results : null
+}
+
+// The finder's rows for `needle`: file names that match, best first, then the
+// lines of text inside files from `hits` (textHitsFor; null while pending).
+export function quickOpenRows(files, needle, hits) {
+  const lower = needle.toLowerCase()
+  const named = lower
+    ? (files || []).filter(entry => entry.path.toLowerCase().includes(lower))
+      .sort((a, b) => Number(!a.name.toLowerCase().startsWith(lower)) - Number(!b.name.toLowerCase().startsWith(lower)) || a.path.length - b.path.length)
+    : files || []
+  const rows = named.slice(0, 50).map(entry => ({ key: entry.path, entry, path: entry.path, line: null }))
+  for (const result of hits || NO_HITS) {
+    for (const hit of result.lines) {
+      if (rows.length >= 150) break
+      rows.push({ key: `${result.path}:${hit.line}`, entry: result.entry, path: result.path, line: hit.line + 1, text: hit.text.trim().slice(0, 200) })
+    }
+  }
+  return rows
 }
 
 // The finder (Ctrl+P): type part of a file name or some text; arrows move,
@@ -103,25 +136,11 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
   const text = useProjectTextSearch(source, query)
   const inputRef = useRef(null)
   const needle = query.trim()
-  const matches = useMemo(() => {
-    const lower = needle.toLowerCase()
-    const files = index.data?.files || []
-    const named = lower
-      ? files.filter(entry => entry.path.toLowerCase().includes(lower))
-        .sort((a, b) => Number(!a.name.toLowerCase().startsWith(lower)) - Number(!b.name.toLowerCase().startsWith(lower)) || a.path.length - b.path.length)
-      : files
-    const rows = named.slice(0, 50).map(entry => ({ key: entry.path, entry, path: entry.path, line: null }))
-    if (lower && text.needle === needle) {
-      for (const result of text.results) {
-        for (const hit of result.lines) {
-          if (rows.length >= 150) break
-          rows.push({ key: `${result.path}:${hit.line}`, entry: result.entry, path: result.path, line: hit.line + 1, text: hit.text.trim().slice(0, 200) })
-        }
-      }
-    }
-    return rows
-  }, [index.data, needle, text.needle, text.results])
-  const searchingText = !!needle && text.status !== 'done'
+  // Only hits computed for what is typed now: Enter never opens a line found
+  // for an earlier query while the search for this one is still running.
+  const hits = textHitsFor(text, needle, source)
+  const matches = useMemo(() => quickOpenRows(index.data?.files, needle, hits), [index.data, needle, hits])
+  const searchingText = hits === null
   const firstLine = matches.findIndex(row => row.line != null)
   const open = row => { onOpen(row.path, true, row.line); onClose() }
   useEffect(() => { inputRef.current?.focus() }, [])

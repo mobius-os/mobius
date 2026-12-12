@@ -12,6 +12,7 @@ import X from 'lucide-react/dist/esm/icons/x.mjs'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open.mjs'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
+import { roleAllows } from '../../lib/projectMembership.js'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import ProjectInstructions, { KNOWLEDGE_COPY } from './ProjectInstructions.jsx'
@@ -169,7 +170,7 @@ export function ProjectSettingsCard({
         </header>
         <div className="project-settings__body">
           {current.id === 'general' && <GeneralSection key={project.id} project={project} onRename={onRename} onDelete={onDelete} />}
-          {current.id === 'knowledge' && <ProjectInstructions key={project.id} project={project} isOwner={membership == null} onDirtyChange={onDirtyChange} />}
+          {current.id === 'knowledge' && <ProjectInstructions key={project.id} project={project} isOwner={membership == null} readOnly={membership != null && !roleAllows(membership.role, 'editor')} onDirtyChange={onDirtyChange} />}
           {current.id === 'people' && (membership != null
             ? <MemberPeople people={membership.members || []} />
             : <ProjectCollaborationPanel project={project} onOpenVersionControl={() => onSection('version-control')} />)}

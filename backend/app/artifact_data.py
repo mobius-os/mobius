@@ -1,10 +1,13 @@
 """Strict, capped filesystem primitives for shared artifact JSON values."""
 
+import hashlib
 import json
 import os
 import re
 import stat
+import unicodedata
 from pathlib import Path
+from urllib.parse import quote
 
 _ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ARTIFACT_KEY_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
@@ -207,21 +210,24 @@ def list_artifact_keys(artifact_root: Path) -> list[str]:
   return sorted(keys)
 
 
-def artifact_usage(artifact_root: Path) -> tuple[int, int]:
+def artifact_usage(artifact_root: Path, is_key=None) -> tuple[int, int]:
   """Return regular-file bytes and JSON-key count.
 
   Strict and EXACT: this feeds the write path's quota check under the app lock,
   so an unexpected entry (symlink, subdir, device) is an error rather than a
   silently-skipped row. The tree it accounts for is owner-capped, so exhausting
-  the scan is fine.
+  the scan is fine. ``is_key`` says which file names count as keys (default:
+  the strict ``<key>.json`` names).
   """
+  if is_key is None:
+    is_key = lambda name: name.endswith(".json") and validate_artifact_key(name[:-5])  # noqa: E731
   total = 0
   keys = 0
   for name, info in _iter_artifact_entries(artifact_root):
     if not stat.S_ISREG(info.st_mode):
       raise ArtifactDataError("Artifact storage contains a non-file entry.")
     total += info.st_size
-    if name.endswith(".json") and validate_artifact_key(name[:-5]):
+    if is_key(name):
       keys += 1
   return total, keys
 
@@ -234,13 +240,15 @@ class ArtifactQuotaError(ArtifactDataError):
     self.status_code = status_code
 
 
-def check_artifact_write(artifact_root: Path, file_path: Path, new_size: int) -> int:
+def check_artifact_write(
+  artifact_root: Path, file_path: Path, new_size: int, is_key=None,
+) -> int:
   """Enforce one artifact's 100-key and 1 MB caps for a pending write.
 
   Returns the size of the value being replaced (0 for a new key) so callers
   with a wider backstop can charge only the difference.
   """
-  total, key_count = artifact_usage(artifact_root)
+  total, key_count = artifact_usage(artifact_root, is_key)
   try:
     old_size = file_path.stat().st_size if file_path.is_file() else 0
   except OSError:
@@ -250,3 +258,98 @@ def check_artifact_write(artifact_root: Path, file_path: Path, new_size: int) ->
   if total - old_size + new_size > MAX_ARTIFACT_TOTAL_BYTES:
     raise ArtifactQuotaError(413, "Artifact data exceeds the 1 MB quota.")
   return old_size
+
+
+# A Project result's saves use the same path grammar as the browser-private
+# preview store (frontend ``validProjectPreviewPath``), so one page saves the
+# same way whether its data stays in this browser or with the project: up to
+# 200 UTF-16 units of letters, numbers, spaces and ``. _ / @ + -``, not
+# starting with ``/`` and with no ``..`` segment. ``slots/one.json`` is one
+# path, not a folder: each path is one flat file whose name is the path
+# percent-encoded (a sha256 when that would be long), and whose body holds the
+# exact path beside the value, so no path can name a folder or leave ``data``.
+MAX_PROJECT_SAVE_PATH_LENGTH = 200
+_PROJECT_SAVE_PUNCTUATION = frozenset("._/@+ -")
+_PROJECT_SAVE_NAME_BYTES = 200
+
+
+def validate_project_save_path(path) -> bool:
+  if not isinstance(path, str) or not path:
+    return False
+  if not all(
+    ch in _PROJECT_SAVE_PUNCTUATION or unicodedata.category(ch)[0] in "LN"
+    for ch in path
+  ):
+    return False
+  if len(path.encode("utf-16-le")) // 2 > MAX_PROJECT_SAVE_PATH_LENGTH:
+    return False
+  return not path.startswith("/") and ".." not in path.split("/")
+
+
+def project_save_file_name(path: str) -> str:
+  """The one file name a valid save path is stored under.
+
+  Encoded names only use ``A-Za-z0-9._-%`` and never start with a dot (a
+  leading one is ``%2E``, so no save is a hidden or temporary file); the
+  grammar has no ``~``, so a hashed ``~<sha256>`` name never equals an encoded
+  one.
+  """
+  encoded = quote(path, safe="")
+  if encoded.startswith("."):
+    encoded = "%2E" + encoded[1:]
+  if len(encoded) <= _PROJECT_SAVE_NAME_BYTES:
+    return f"{encoded}.json"
+  return f"~{hashlib.sha256(path.encode('utf-8')).hexdigest()}.json"
+
+
+def is_project_save_file(name: str) -> bool:
+  return name.endswith(".json") and not name.startswith(".")
+
+
+def project_save_file(data_root: Path, path: str) -> Path:
+  """One save path's file inside the result's data folder, after confinement."""
+  if not validate_project_save_path(path):
+    raise ArtifactDataError("Invalid save path.")
+  file_path = data_root / project_save_file_name(path)
+  if file_path.is_symlink():
+    raise ArtifactDataError("Symlinks are not allowed in artifact storage.")
+  return file_path
+
+
+def project_save_bytes(path: str, value) -> tuple[bytes, int]:
+  """The stored record for one save and the size of its value alone."""
+  value_bytes = canonical_json(value)
+  return canonical_json({"path": path, "value": value}), len(value_bytes)
+
+
+def read_project_saves(data_root: Path) -> dict:
+  """Every readable save, keyed by its exact path.
+
+  Lenient and bounded like ``list_artifact_keys``: a file that is not a
+  well-formed record stored under its own path's name is skipped.
+  """
+  values = {}
+  examined = 0
+  for name, info in _iter_artifact_entries(data_root):
+    examined += 1
+    if examined > MAX_ARTIFACT_SCAN_ENTRIES or len(values) >= MAX_ARTIFACT_KEYS:
+      break
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ARTIFACT_READ_BYTES:
+      continue
+    if not is_project_save_file(name):
+      continue
+    try:
+      record = read_json_file(data_root / name)
+    except ArtifactDataError:
+      continue
+    if not isinstance(record, dict) or set(record) != {"path", "value"}:
+      continue
+    path = record["path"]
+    if validate_project_save_path(path) and project_save_file_name(path) == name:
+      values[path] = record["value"]
+  return values
+
+
+def check_project_save_write(data_root: Path, file_path: Path, new_size: int) -> int:
+  """The per-result 100-save and 1 MB caps for one pending save."""
+  return check_artifact_write(data_root, file_path, new_size, is_project_save_file)

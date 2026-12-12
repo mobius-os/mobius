@@ -1187,10 +1187,8 @@ def test_editor_delete_removes_a_linked_artifact_without_following_it(
   assert not os.path.lexists(root / "artifacts" / "site")
 
 
-def test_result_saves_persist_beside_output_and_outside_history(client, auth, db):
-  """A result tab's saves (a game's progress) stay with the project on the
-  server, out of its files and history, survive a rebuild's output swap and
-  keep the per-result caps."""
+def _play_result(client, auth, db):
+  """A built single-page result, as a result's own tab saves for."""
   project = _make_project(client, auth, name="Game")
   _write_file(client, auth, project, "index.html", "<h1>Play</h1>")
   created = client.post(
@@ -1199,10 +1197,25 @@ def test_result_saves_persist_beside_output_and_outside_history(client, auth, db
   )
   assert created.status_code == 201, created.text
   artifact_id = created.json()["id"]
-  base = f"/api/projects/{project['id']}/artifacts/{artifact_id}/data"
+  (_project_root(db, project["id"]) / "artifacts" / artifact_id / "output").mkdir(
+    parents=True, exist_ok=True,
+  )
+  return project, artifact_id, f"/api/projects/{project['id']}/artifacts/{artifact_id}/data"
+
+
+def _save(client, headers, base, path, value=None, *, content=None):
+  if content is not None:
+    return client.put(base, headers=headers, params={"path": path}, content=content)
+  return client.put(base, headers=headers, params={"path": path}, json=value)
+
+
+def test_result_saves_persist_beside_output_and_outside_history(client, auth, db):
+  """A result tab's saves (a game's progress) stay with the project on the
+  server, out of its files and history, and keep the per-result caps."""
+  project, artifact_id, base = _play_result(client, auth, db)
 
   assert client.get(base, headers=auth).json() == {"values": {}}
-  saved = client.put(f"{base}/saves", headers=auth, json={"level": 3, "coins": 12})
+  saved = _save(client, auth, base, "saves", {"level": 3, "coins": 12})
   assert saved.status_code == 204, saved.text
   assert client.get(base, headers=auth).json() == {"values": {"saves": {"coins": 12, "level": 3}}}
   root = _project_root(db, project["id"])
@@ -1211,31 +1224,69 @@ def test_result_saves_persist_beside_output_and_outside_history(client, auth, db
   files = client.get(f"/api/projects/{project['id']}/files", headers=auth)
   assert "saves.json" not in files.text
 
-  assert client.put(f"{base}/Bad Key", headers=auth, json=1).status_code == 400
-  assert client.put(f"{base}/big", headers=auth, content=b'"' + b"x" * (70 * 1024) + b'"').status_code == 413
+  assert _save(client, auth, base, "big", content=b'"' + b"x" * (70 * 1024) + b'"').status_code == 413
   assert client.put(
-    f"/api/projects/{project['id']}/artifacts/missing/data/saves", headers=auth, json=1,
+    f"/api/projects/{project['id']}/artifacts/missing/data",
+    params={"path": "saves"}, headers=auth, json=1,
   ).status_code == 404
 
-  assert client.delete(f"{base}/saves", headers=auth).status_code == 204
+  assert client.delete(base, params={"path": "saves"}, headers=auth).status_code == 204
   assert client.get(base, headers=auth).json() == {"values": {}}
+
+
+def test_result_saves_take_the_browser_preview_path_grammar(client, auth, db):
+  """A page saves with the same paths whether its data stays in the browser or
+  with the project (validProjectPreviewPath): nested-looking paths, spaces,
+  capitals and letters of any script, but never a way out of the data folder."""
+  project, artifact_id, base = _play_result(client, auth, db)
+  data = _project_root(db, project["id"]) / "artifacts" / artifact_id / "data"
+  paths = [
+    "slots/one.json", "Slot 2", "a//b", "./x", "ñandú/𝒜", "@me+you", "x" * 200, "𝒜" * 100,
+    "y" * 199 + "/",
+  ]
+  for index, path in enumerate(paths):
+    assert _save(client, auth, base, path, {"n": index}).status_code == 204, path
+  stored = client.get(base, headers=auth).json()["values"]
+  assert sorted(stored) == sorted(paths)
+  assert stored == {path: {"n": index} for index, path in enumerate(paths)}
+  # Every path is one flat file inside data; nothing nests or escapes.
+  assert all(child.is_file() for child in data.iterdir())
+  assert len(list(data.iterdir())) == len(paths)
+
+  for bad in [
+    "", "/abs", "../up", "a/../b", "..", "back\\slash", "tab\there", "q?x",
+    "x" * 201, "𝒜" * 101, "dino 🦖", "nul\x00",
+  ]:
+    assert _save(client, auth, base, bad, 1).status_code == 400, bad
+  assert client.put(base, headers=auth, json=1).status_code == 400
+  assert not (data.parent.parent / "up.json").exists()
+
+  assert client.delete(base, params={"path": "slots/one.json"}, headers=auth).status_code == 204
+  assert "slots/one.json" not in client.get(base, headers=auth).json()["values"]
+
+
+def test_result_saves_skip_files_that_do_not_hold_their_own_path(client, auth, db):
+  project, artifact_id, base = _play_result(client, auth, db)
+  assert _save(client, auth, base, "real", 1).status_code == 204
+  data = _project_root(db, project["id"]) / "artifacts" / artifact_id / "data"
+  (data / "forged.json").write_text('{"path":"other","value":2}')
+  (data / "bare.json").write_text("3")
+  assert client.get(base, headers=auth).json() == {"values": {"real": 1}}
 
 
 def test_result_saves_cap_keys_and_refuse_a_linked_data_folder(client, auth, db, tmp_path, monkeypatch):
   from app import artifact_data
 
-  project = _make_project(client, auth, name="Game")
-  _write_file(client, auth, project, "index.html", "<h1>Play</h1>")
-  artifact_id = client.post(
-    f"/api/projects/{project['id']}/artifacts", headers=auth,
-    json={"name": "Play", "builder": "website", "source": "index.html"},
-  ).json()["id"]
-  base = f"/api/projects/{project['id']}/artifacts/{artifact_id}/data"
+  project, artifact_id, base = _play_result(client, auth, db)
   monkeypatch.setattr(artifact_data, "MAX_ARTIFACT_KEYS", 2)
-  assert client.put(f"{base}/a", headers=auth, json=1).status_code == 204
-  assert client.put(f"{base}/b", headers=auth, json=2).status_code == 204
-  assert client.put(f"{base}/a", headers=auth, json=3).status_code == 204
-  assert client.put(f"{base}/c", headers=auth, json=4).status_code == 400
+  assert _save(client, auth, base, "slots/a", 1).status_code == 204
+  assert _save(client, auth, base, "slots/b", 2).status_code == 204
+  assert _save(client, auth, base, "slots/a", 3).status_code == 204
+  assert _save(client, auth, base, "slots/c", 4).status_code == 400
+
+  monkeypatch.setattr(artifact_data, "MAX_ARTIFACT_KEYS", 100)
+  monkeypatch.setattr(artifact_data, "MAX_ARTIFACT_TOTAL_BYTES", 120)
+  assert _save(client, auth, base, "slots/c", "x" * 200).status_code == 413
 
   data = _project_root(db, project["id"]) / "artifacts" / artifact_id / "data"
   for child in data.iterdir():
@@ -1244,31 +1295,162 @@ def test_result_saves_cap_keys_and_refuse_a_linked_data_folder(client, auth, db,
   outside = tmp_path / "outside"
   outside.mkdir()
   data.symlink_to(outside, target_is_directory=True)
-  assert client.put(f"{base}/a", headers=auth, json=1).status_code == 400
+  assert _save(client, auth, base, "a", 1).status_code == 400
   assert client.get(base, headers=auth).status_code == 400
   assert list(outside.iterdir()) == []
 
 
-def test_result_saves_belong_to_those_who_may_edit(client, auth):
+def test_result_saves_belong_to_those_who_may_edit(client, auth, db):
   """Editors share the project's saved result data; a viewer plays with
   browser-private saves, so the server refuses them."""
+  _project, _artifact_id, base = _play_result(client, auth, db)
+  project_id = _project["id"]
+  assert _save(client, auth, base, "saves", {"level": 2}).status_code == 204
+
+  editor = _guest_headers(client, auth, project_id, "editor")
+  assert client.get(base, headers=editor).json() == {"values": {"saves": {"level": 2}}}
+  assert _save(client, editor, base, "saves", {"level": 5}).status_code == 204
+
+  viewer = _guest_headers(client, auth, project_id, "viewer")
+  assert client.get(base, headers=viewer).status_code == 403
+  assert _save(client, viewer, base, "saves", {"level": 9}).status_code == 403
+  assert client.get(base, headers=auth).json() == {"values": {"saves": {"level": 5}}}
+
+
+def _editor_member(client, auth, project_id):
+  from urllib.parse import urlsplit
+
+  invite = client.post(
+    f"/api/projects/{project_id}/invites", headers=auth, json={"invitee_name": "ed"},
+  )
+  redeemed = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite.json()["join_url"]).fragment, "display_name": "ed",
+  })
+  assert redeemed.status_code == 200, redeemed.text
+  member_id = redeemed.json()["member_id"]
+  set_member_role(member_id, "editor")
+  return member_id, {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
+
+
+def _while_reading_the_body(monkeypatch, change):
+  """Run ``change`` after the save was authorized, before it takes the lock."""
+  from app import storage_io
+
+  real = storage_io.read_capped_body
+
+  async def read_then_change(request, *args, **kwargs):
+    body = await real(request, *args, **kwargs)
+    change()
+    return body
+
+  monkeypatch.setattr(storage_io, "read_capped_body", read_then_change)
+
+
+@pytest.mark.parametrize("change", ["revoked", "removed", "viewer"])
+def test_a_pending_save_is_refused_once_the_member_loses_edit_access(
+  client, auth, db, monkeypatch, change,
+):
+  from app.database import SessionLocal
+  from datetime import datetime
+
+  project, artifact_id, base = _play_result(client, auth, db)
+  member_id, editor = _editor_member(client, auth, project["id"])
+  assert _save(client, editor, base, "saves", 1).status_code == 204
+
+  def lose_access():
+    with SessionLocal() as other:
+      member = other.get(models.ProjectMember, member_id)
+      if change == "revoked":
+        member.revoked_at = datetime(2026, 1, 1)
+      elif change == "removed":
+        other.delete(member)
+      else:
+        member.role = "viewer"
+      other.commit()
+
+  _while_reading_the_body(monkeypatch, lose_access)
+  refused = _save(client, editor, base, "saves", 2)
+
+  assert refused.status_code == 403, refused.text
+  monkeypatch.undo()
+  assert client.get(base, headers=auth).json() == {"values": {"saves": 1}}
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_a_pending_save_never_recreates_a_deleted_result(client, auth, db, monkeypatch, method):
+  project, artifact_id, base = _play_result(client, auth, db)
+  assert _save(client, auth, base, "saves", 1).status_code == 204
+  root = _project_root(db, project["id"])
+
+  def delete_the_result():
+    # The deletion the route performs, completed while the save is pending.
+    from app.database import SessionLocal
+    import shutil
+
+    shutil.rmtree(root / "artifacts" / artifact_id)
+    with SessionLocal() as other:
+      row = other.get(models.Project, project["id"])
+      row.artifacts_json = [
+        entry for entry in row.artifacts_json if entry.get("id") != artifact_id
+      ] or None
+      flag_modified(row, "artifacts_json")
+      other.commit()
+
+  if method == "PUT":
+    _while_reading_the_body(monkeypatch, delete_the_result)
+    refused = _save(client, auth, base, "saves", 2)
+  else:
+    from app.routes import projects as project_routes
+
+    real = project_routes._artifact_data_lock
+
+    def lock_after_delete(*args):
+      delete_the_result()
+      return real(*args)
+
+    monkeypatch.setattr(project_routes, "_artifact_data_lock", lock_after_delete)
+    refused = client.delete(base, params={"path": "saves"}, headers=auth)
+
+  assert refused.status_code == 404, refused.text
+  assert not os.path.lexists(root / "artifacts" / artifact_id)
+
+
+def test_a_save_never_creates_the_folder_of_an_unbuilt_result(client, auth, db):
   project = _make_project(client, auth, name="Game")
   _write_file(client, auth, project, "index.html", "<h1>Play</h1>")
   artifact_id = client.post(
     f"/api/projects/{project['id']}/artifacts", headers=auth,
     json={"name": "Play", "builder": "website", "source": "index.html"},
   ).json()["id"]
+  root = _project_root(db, project["id"])
+  artifact_root = root / "artifacts" / artifact_id
+  if artifact_root.exists():
+    import shutil
+    shutil.rmtree(artifact_root)
   base = f"/api/projects/{project['id']}/artifacts/{artifact_id}/data"
-  assert client.put(f"{base}/saves", headers=auth, json={"level": 2}).status_code == 204
 
-  editor = _guest_headers(client, auth, project["id"], "editor")
-  assert client.get(base, headers=editor).json() == {"values": {"saves": {"level": 2}}}
-  assert client.put(f"{base}/saves", headers=editor, json={"level": 5}).status_code == 204
+  assert _save(client, auth, base, "saves", 1).status_code == 409
+  assert not os.path.lexists(artifact_root)
 
-  viewer = _guest_headers(client, auth, project["id"], "viewer")
-  assert client.get(base, headers=viewer).status_code == 403
-  assert client.put(f"{base}/saves", headers=viewer, json={"level": 9}).status_code == 403
-  assert client.get(base, headers=auth).json() == {"values": {"saves": {"level": 5}}}
+
+def test_deleting_a_result_waits_for_its_saves(client, auth, db, monkeypatch):
+  """Deletion holds the same lock as saves while it removes the folder."""
+  from app.routes import projects as project_routes
+
+  project, artifact_id, base = _play_result(client, auth, db)
+  held = []
+  real = project_routes._artifact_data_lock
+
+  def record(project_row, locked_id):
+    held.append(locked_id)
+    return real(project_row, locked_id)
+
+  monkeypatch.setattr(project_routes, "_artifact_data_lock", record)
+  assert _save(client, auth, base, "saves", 1).status_code == 204
+  assert client.delete(
+    f"/api/projects/{project['id']}/artifacts/{artifact_id}", headers=auth,
+  ).status_code == 204
+  assert held == [artifact_id, artifact_id]
 
 
 def test_build_output_leaves_out_what_the_gitignore_holds_back(client, auth, db):

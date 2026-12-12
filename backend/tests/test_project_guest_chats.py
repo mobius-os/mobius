@@ -520,6 +520,43 @@ def test_the_owner_shares_her_chat_and_members_only_read_it(client, auth, db):
   assert client.get(f"/api/projects/{project}/guest-chats", headers=sam).json() == []
 
 
+def test_a_chat_in_a_shared_project_cannot_be_filed_elsewhere(client, auth, db):
+  # Its history holds what members wrote and it runs in the project's agent
+  # room, so, as with taking it out, it stays in that project.
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  own = _owner_chat(db, project)
+  client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": True})
+  other = client.post("/api/projects", headers=auth, json={"name": "Other", "template_id": "blank"}).json()["id"]
+
+  moved = client.put(f"/api/projects/{other}/chats/{own}/link", headers=auth)
+  assert moved.status_code == 409, moved.text
+  db.expire_all()
+  assert db.get(models.Chat, own).project_id == project
+  assert [row["id"] for row in client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()] == [own]
+
+
+def test_filing_a_chat_elsewhere_ends_its_old_share(client, auth, db):
+  # A share was a decision about the source project's members: the
+  # destination's members see the chat only if the owner shares it there.
+  source = client.post("/api/projects", headers=auth, json={"name": "Source", "template_id": "blank"}).json()["id"]
+  own = _owner_chat(db, source)
+  db.add(models.ProjectSharedChat(chat_id=own))
+  db.commit()
+  destination, _kim_id, kim = _member(client, auth, name="Kim")
+
+  moved = client.put(f"/api/projects/{destination}/chats/{own}/link", headers=auth)
+  assert moved.status_code == 200, moved.text
+  assert moved.json()["shared"] is False
+  db.expire_all()
+  assert db.get(models.ProjectSharedChat, own) is None
+  assert client.get(f"/api/projects/{destination}/guest-chats", headers=kim).json() == []
+  refused = client.post(
+    f"/api/projects/{destination}/guest-chats/{own}/embed-capability",
+    headers=kim, json={"instance_id": "kim-instance-00001"},
+  )
+  assert refused.status_code == 404
+
+
 def _owner_open(client, project, chat_id, auth, instance="owner-reader-00001"):
   minted = client.post(
     f"/api/projects/{project}/member-chats/{chat_id}/embed-capability",

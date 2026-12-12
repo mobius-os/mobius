@@ -1,11 +1,12 @@
 /* A project's instructions, the Instructions section of its settings. The
    instructions are an ordinary project file, so edits use the file endpoints
    (revision checks, a record of who changed what, live updates), and
-   everyone on the project edits them alike. The owner's review of an
+   everyone on the project who may write files edits them alike; a viewer
+   reads them (`readOnly`). The owner's review of an
    imported repository is the only knowledge-specific call. Memory and skills
    are ordinary project files too, edited below the instructions the same
    way; reference files have no screen of their own. */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -26,23 +27,57 @@ async function readText(projectId, path) {
   return { content: body?.content ?? '', revision: body?.revision ?? null }
 }
 
+// A draft is the text being typed and the file as it stood when typing began
+// ({ text, revision, base }). The save sends that revision, so a collaborator's
+// newer save is reported as a conflict instead of being overwritten, and a
+// refetch while typing never moves it.
+export function editDraft(draft, text, loaded) {
+  const revision = loaded?.revision ?? null
+  const content = loaded?.content ?? ''
+  // Typing back to the file as it is now leaves nothing to save.
+  if (text === content && (draft == null || draft.revision === revision)) return null
+  return draft ? { ...draft, text } : { text, revision, base: content }
+}
+
+export function draftIsDirty(draft) {
+  return draft != null && draft.text !== draft.base
+}
+
+// After `sent` was saved as `revision`: nothing is left when the text is still
+// what was sent; typing that came meanwhile stays unsaved, now on top of the
+// saved text.
+export function draftAfterSave(draft, sent, revision) {
+  if (draft == null || draft.text === sent.text) return null
+  if (draft.revision !== sent.revision) return draft
+  return { ...draft, revision, base: sent.text }
+}
+
 // One Markdown file, edited in place with a revision check so two people
 // saving at once never overwrite each other silently.
 // `name` is how the settings window's discard question refers to it, and
 // onDirtyChange(path, name | null) tells the window while text is unsaved.
-function FileEditor({ projectId, path, placeholder, onSaved, label, name = label, onDirtyChange = null, rows = 12 }) {
+// A parent that keeps the draft while the editor is closed (skills) passes
+// `draft` and `onDraft(update)` and reports unsaved text itself. `readOnly`
+// shows the file to someone whose role cannot save it.
+export function FileEditor({ projectId, path, placeholder, onSaved, label, name = label, onDirtyChange = null, rows = 12, draft: keptDraft = null, onDraft = null, readOnly = false }) {
   const fileQuery = useQuery({
     queryKey: ['projects', 'knowledge-file', String(projectId), path],
     queryFn: () => readText(projectId, path),
     staleTime: 5_000,
   })
-  const [draft, setDraft] = useState(null)
+  const [ownDraft, setOwnDraft] = useState(null)
+  const draft = onDraft ? keptDraft : ownDraft
+  const setDraft = onDraft || setOwnDraft
+  // The draft as last drawn, for deciding what a finished save leaves.
+  const draftRef = useRef(draft)
+  draftRef.current = draft
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const loaded = fileQuery.data
-  const value = draft ?? loaded?.content ?? ''
-  const dirty = draft != null && draft !== (loaded?.content ?? '')
-  useEffect(() => { setDraft(null); setStatus('') }, [path])
+  const value = readOnly ? (loaded?.content ?? '') : (draft?.text ?? loaded?.content ?? '')
+  const dirty = !readOnly && draftIsDirty(draft)
+  // A collaborator saved since this draft began: saving it will say so.
+  const behind = dirty && loaded != null && loaded.revision !== draft.revision
   useEffect(() => {
     onDirtyChange?.(path, dirty ? name : null)
     return () => onDirtyChange?.(path, null)
@@ -56,12 +91,15 @@ function FileEditor({ projectId, path, placeholder, onSaved, label, name = label
 
   async function save() {
     if (!dirty || busy) return
+    const sent = draft
     setBusy(true); setStatus('')
     try {
-      const saved = await jsonOrThrow(await writeProjectFile(projectId, path, draft, loaded?.revision ?? null), 'Save failed')
-      await fileQuery.refetch()
-      setDraft(null)
-      setStatus('Saved')
+      const saved = await jsonOrThrow(await writeProjectFile(projectId, path, sent.text, sent.revision), 'Save failed')
+      const fresh = await fileQuery.refetch()
+      const revision = saved?.revision ?? fresh?.data?.revision ?? null
+      const left = draftAfterSave(draftRef.current, sent, revision)
+      setDraft(current => draftAfterSave(current, sent, revision))
+      setStatus(left ? '' : 'Saved')
       await onSaved?.(saved)
     } catch (error) {
       setStatus(error.status === 409 || error.status === 412
@@ -80,16 +118,19 @@ function FileEditor({ projectId, path, placeholder, onSaved, label, name = label
         aria-label={label}
         value={value}
         rows={rows}
-        spellCheck
-        placeholder={placeholder}
-        onChange={event => { setDraft(event.target.value); setStatus('') }}
-        onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === 's') { event.preventDefault(); void save() } }}
+        spellCheck={!readOnly}
+        readOnly={readOnly}
+        placeholder={readOnly ? 'Nothing here yet.' : placeholder}
+        onChange={event => { if (readOnly) return; const text = event.target.value; setDraft(current => editDraft(current, text, loaded)); setStatus('') }}
+        onKeyDown={event => { if (!readOnly && (event.metaKey || event.ctrlKey) && event.key === 's') { event.preventDefault(); void save() } }}
       />
-      <div className="knowledge__actions">
-        <button type="button" className="knowledge__primary" disabled={!dirty || busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save'}</button>
-        {dirty && <button type="button" disabled={busy} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>}
-        <span className="knowledge__status" role="status">{status || (dirty ? 'Unsaved changes' : '')}</span>
-      </div>
+      {!readOnly && (
+        <div className="knowledge__actions">
+          <button type="button" className="knowledge__primary" disabled={!dirty || busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save'}</button>
+          {draft != null && <button type="button" disabled={busy} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>}
+          <span className="knowledge__status" role="status">{status || (behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : '')}</span>
+        </div>
+      )}
     </div>
   )
 }
@@ -97,14 +138,34 @@ function FileEditor({ projectId, path, placeholder, onSaved, label, name = label
 const SKILL_TEMPLATE = name => `---\nname: ${name}\ndescription: When agents should use this skill, in one sentence.\n---\n\n# ${name}\n\nThe steps an agent follows.\n`
 
 // The project's skills: each is a SKILL.md in its own folder that agents read
-// when its description fits their task. Opening one edits it in place.
-function SkillsSection({ projectId, knowledge, onChanged, onDirtyChange }) {
+// when its description fits their task. Opening one edits it in place; its
+// draft is kept here by path, so closing it loses nothing and the settings
+// window still asks before discarding it.
+export function SkillsSection({ projectId, knowledge, onChanged, onDirtyChange, readOnly = false }) {
   const [open, setOpen] = useState(null)
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [drafts, setDrafts] = useState({})
   const skills = knowledge.skills || []
   const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  const skillName = path => skills.find(skill => skill.path === path)?.name
+  const unsaved = JSON.stringify(Object.keys(drafts).filter(path => draftIsDirty(drafts[path]))
+    .map(path => [path, skillName(path) ? `the ${skillName(path)} skill` : 'a skill']))
+  useEffect(() => {
+    if (!onDirtyChange) return undefined
+    const entries = JSON.parse(unsaved)
+    for (const [path, label] of entries) onDirtyChange(path, label)
+    return () => { for (const [path] of entries) onDirtyChange(path, null) }
+  }, [onDirtyChange, unsaved])
+  const draftUpdater = path => update => setDrafts(all => {
+    const next = typeof update === 'function' ? update(all[path] ?? null) : update
+    if (next === (all[path] ?? null)) return all
+    const copy = { ...all }
+    if (next == null) delete copy[path]
+    else copy[path] = next
+    return copy
+  })
 
   async function create(event) {
     event.preventDefault()
@@ -121,30 +182,33 @@ function SkillsSection({ projectId, knowledge, onChanged, onDirtyChange }) {
 
   return (
     <div className="knowledge__section">
-      {skills.length === 0 && <p className="knowledge__muted">No skills yet. Agents in this project use a skill when its description fits their task.</p>}
+      {skills.length === 0 && <p className="knowledge__muted">{readOnly ? 'No skills yet.' : 'No skills yet. Agents in this project use a skill when its description fits their task.'}</p>}
       <ul className="knowledge__skills">
         {skills.map(skill => (
           <li key={skill.path}>
             <button type="button" className="knowledge__skill" aria-expanded={open === skill.path} onClick={() => setOpen(open === skill.path ? null : skill.path)}>
               <strong>{skill.name}</strong>
               <small>{skill.description}</small>
+              {!readOnly && open !== skill.path && draftIsDirty(drafts[skill.path]) && <small className="knowledge__unsaved">Unsaved changes</small>}
             </button>
             {open === skill.path && (
-              <FileEditor key={skill.path} projectId={projectId} path={skill.path} label={`Skill ${skill.name}`} name={`the ${skill.name} skill`} rows={14} onSaved={onChanged} onDirtyChange={onDirtyChange} />
+              <FileEditor key={skill.path} projectId={projectId} path={skill.path} label={`Skill ${skill.name}`} name={`the ${skill.name} skill`} rows={14} onSaved={onChanged} readOnly={readOnly} draft={drafts[skill.path] ?? null} onDraft={draftUpdater(skill.path)} />
             )}
           </li>
         ))}
       </ul>
-      <form className="knowledge__actions" onSubmit={create}>
-        <input className="knowledge__name" aria-label="New skill name" placeholder="New skill name" value={name} maxLength={64} autoComplete="off" enterKeyHint="done" onChange={event => { setName(event.target.value); setError('') }} />
-        <button type="submit" disabled={!slug || busy}>{busy ? 'Adding…' : 'Add skill'}</button>
-      </form>
+      {!readOnly && (
+        <form className="knowledge__actions" onSubmit={create}>
+          <input className="knowledge__name" aria-label="New skill name" placeholder="New skill name" value={name} maxLength={64} autoComplete="off" enterKeyHint="done" onChange={event => { setName(event.target.value); setError('') }} />
+          <button type="submit" disabled={!slug || busy}>{busy ? 'Adding…' : 'Add skill'}</button>
+        </form>
+      )}
       {error && <p className="projects-error" role="alert">{error}</p>}
     </div>
   )
 }
 
-export default function ProjectInstructions({ project, isOwner = true, onDirtyChange = null }) {
+export default function ProjectInstructions({ project, isOwner = true, readOnly = false, onDirtyChange = null }) {
   const projectId = project.id
   const queryClient = useQueryClient()
   const query = useQuery({
@@ -189,6 +253,7 @@ export default function ProjectInstructions({ project, isOwner = true, onDirtyCh
         placeholder={'What is this project, and how should agents work on it?\n\nFor example:\n- This is a pixel-art platformer for phones.\n- Keep levels short; test every change on a narrow screen.\n- Ask before changing the save format.'}
         onSaved={() => query.refetch()}
         onDirtyChange={onDirtyChange}
+        readOnly={readOnly}
       />
       <h3 className="knowledge__heading">Memory</h3>
       <p className="knowledge__muted">The project's shared notes: decisions, lessons, what was tried. Agents read its opening lines every time and add to it as they work.</p>
@@ -201,9 +266,10 @@ export default function ProjectInstructions({ project, isOwner = true, onDirtyCh
         placeholder={'# Notes\n\n- What we decided, and why.\n- What worked, what did not.'}
         onSaved={() => query.refetch()}
         onDirtyChange={onDirtyChange}
+        readOnly={readOnly}
       />
       <h3 className="knowledge__heading">Skills</h3>
-      <SkillsSection projectId={projectId} knowledge={knowledge} onChanged={() => void query.refetch()} onDirtyChange={onDirtyChange} />
+      <SkillsSection projectId={projectId} knowledge={knowledge} onChanged={() => void query.refetch()} onDirtyChange={onDirtyChange} readOnly={readOnly} />
     </div>
   )
 }

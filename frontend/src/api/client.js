@@ -1570,12 +1570,14 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data`,
       { signal },
     ),
-    putArtifactData: (projectId, artifactId, key, value) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data/${encodeURIComponent(key)}`,
+    // `path` is any browser-preview storage path (`slots/one.json`), so it
+    // travels as a query value, never as URL segments a browser may normalize.
+    putArtifactData: (projectId, artifactId, path, value) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data?path=${encodeURIComponent(path)}`,
       { method: 'PUT', body: JSON.stringify(value) },
     ),
-    deleteArtifactData: (projectId, artifactId, key) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data/${encodeURIComponent(key)}`,
+    deleteArtifactData: (projectId, artifactId, path) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data?path=${encodeURIComponent(path)}`,
       { method: 'DELETE' },
     ),
     // Files one of the owner's existing chats under the project (moving it from another).

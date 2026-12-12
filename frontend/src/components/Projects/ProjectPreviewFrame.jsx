@@ -1,7 +1,7 @@
 /* ProjectPreviewFrame gives opaque project HTML a browser-private test-data namespace. */
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import useProjectTheme from '../../hooks/useProjectTheme.js'
-import { projectPreviewSandbox } from '../../lib/projectPreview.js'
+import { applySharedSavesRequest, projectPreviewSandbox } from '../../lib/projectPreview.js'
 import {
   applyProjectPreviewStorageRequest,
   PROJECT_PREVIEW_STORAGE_EVENT,
@@ -56,7 +56,7 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
       const remote = savedRef.current
       if (remote) {
         const reply = event.source
-        void applySavedStoreRequest(remote, savedValues.current, message).then(
+        void applySharedSavesRequest(remote, savedValues.current, message).then(
           value => { response.value = value },
           cause => { response.error = cause?.message || 'Saved data could not be stored.' },
         ).then(() => reply.postMessage(response, '*'))
@@ -119,21 +119,4 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
       sendTheme()
     }}
   /></>
-}
-
-async function applySavedStoreRequest(store, values, message) {
-  const path = message.path == null ? '' : String(message.path)
-  if (message.method === 'list') return Object.keys(values).filter(key => key.startsWith(path)).sort()
-  if (message.method === 'get') return Object.hasOwn(values, path) ? values[path] : null
-  if (message.method === 'set') {
-    await store.save(path, message.value)
-    values[path] = message.value
-    return message.value
-  }
-  if (message.method === 'delete') {
-    await store.remove(path)
-    delete values[path]
-    return null
-  }
-  throw new Error('Unsupported storage operation.')
 }

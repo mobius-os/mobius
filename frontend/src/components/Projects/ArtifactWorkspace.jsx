@@ -15,7 +15,13 @@ import {
 import { pinnedPreviewRevision } from '../../lib/projectArtifactViews.js'
 import ProjectPdfPreview from './ProjectPdfPreview.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
-import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
+import {
+  assembleProjectHtmlPreview,
+  copyPrivateSaves,
+  dismissPrivateSavesOffer,
+  privateSavesOffer,
+} from '../../lib/projectPreview.js'
+import { projectPreviewStorageKey } from '../../lib/projectPreviewStorage.js'
 import ArtifactIdentityIcon from './ArtifactIdentityIcon.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
 import { saveBlobAs } from '../../lib/saveFile.js'
@@ -186,18 +192,29 @@ export function ResultPreview({ projectId, artifact, version, thumbnail = false,
 // the owner token). Uninlined/remote refs are CSP-blocked so a missing local
 // dependency stays visible rather than silently loading. A superseded fetch is
 // aborted; `version` re-assembles after a rebuild (the hot-swap).
-function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version, name, thumbnail, saves }) {
+// `saves` keeps the page's data with the project (see ResultPreview). When the
+// shared saves cannot load, the page does not start on this browser's private
+// saves behind the person's back: they retry, or choose to play with saves
+// kept on this device only.
+export function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version, name, thumbnail, saves }) {
   const [doc, setDoc] = useState('')
   const [savedStore, setSavedStore] = useState(null)
   const [error, setError] = useState('')
+  const [savesError, setSavesError] = useState('')
+  const [deviceOnly, setDeviceOnly] = useState(false)
+  const [offer, setOffer] = useState(null)
+  const [copying, setCopying] = useState(false)
+  const [offerError, setOfferError] = useState('')
   const [loading, setLoading] = useState(true)
   const [reload, setReload] = useState(0)
   const [width, setWidth] = useState('desktop')
   const entry = entryPath
+  const shared = saves && !deviceOnly
+  const storageKey = projectPreviewStorageKey(projectId, sourcePath || entry)
   useEffect(() => {
     const controller = new AbortController()
     let active = true
-    setLoading(true); setError('')
+    setLoading(true); setError(''); setSavesError('')
     ;(async () => {
       try {
         const res = await api.projects.artifactOutput(projectId, artifactId, entry, { signal: controller.signal })
@@ -222,10 +239,25 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
             reader.readAsDataURL(blob)
           })
         }
-        const store = saves ? await loadResultSaves(projectId, artifactId, controller.signal) : null
+        let store = null
+        if (shared) {
+          try {
+            store = await loadResultSaves(projectId, artifactId, controller.signal)
+          } catch (cause) {
+            if (cause?.name === 'AbortError') throw cause
+            if (active) {
+              setSavedStore(null); setDoc(''); setOffer(null)
+              setSavesError(cause?.message || 'The shared saves could not load.')
+            }
+            return
+          }
+        }
         if (!active) return
         const assembled = await assembleProjectHtmlPreview(html, entry, loadText, loadDataUri, 'personal', store?.values)
-        if (active) { setSavedStore(store); setDoc(assembled) }
+        if (active) {
+          setSavedStore(store); setDoc(assembled)
+          setOffer(store ? privateSavesOffer(browserStorage(), storageKey) : null)
+        }
       } catch (cause) {
         if (active && cause?.name !== 'AbortError') setError(cause?.message || 'The artifact could not be loaded.')
       } finally {
@@ -233,20 +265,48 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
       }
     })()
     return () => { active = false; controller.abort() }
-  }, [projectId, artifactId, entry, version, reload, saves])
+  }, [projectId, artifactId, entry, version, reload, shared, storageKey])
+
+  const copyOffer = async () => {
+    setCopying(true); setOfferError('')
+    try {
+      await copyPrivateSaves(browserStorage(), storageKey, savedStore.save)
+      dismissPrivateSavesOffer(browserStorage(), storageKey, offer.signature)
+      setOffer(null)
+      // The page started from the earlier snapshot; restart it on the copies.
+      setReload(value => value + 1)
+    } catch (cause) {
+      setOfferError(cause?.message || 'The saves could not be copied.')
+    } finally {
+      setCopying(false)
+    }
+  }
+  const dismissOffer = () => {
+    dismissPrivateSavesOffer(browserStorage(), storageKey, offer.signature)
+    setOffer(null)
+  }
 
   if (error) return <div className="project-document__empty" role="alert"><h2>Couldn’t load this artifact</h2><p>{error}</p></div>
+  if (savesError) return <SharedSavesUnavailable message={savesError}
+    onRetry={() => setReload(value => value + 1)} onPlayOnDevice={() => setDeviceOnly(true)} />
   if (loading && !doc) return <div className="project-document__empty" role="status"><p>Loading artifact…</p></div>
+  const replaced = offer && savedStore ? offer.paths.filter(path => Object.hasOwn(savedStore.values, path)).length : 0
   return (
     <div className="artifact-viewer__website">
       {!thumbnail && <div className="artifact-viewer__actions" role="toolbar" aria-label="Website preview controls">
         <button type="button" onClick={() => setReload(value => value + 1)}>Reload</button>
         <button type="button" aria-pressed={width === 'phone'} onClick={() => setWidth('phone')}>Phone</button>
         <button type="button" aria-pressed={width === 'desktop'} onClick={() => setWidth('desktop')}>Desktop</button>
+        {saves && deviceOnly && <>
+          <span className="artifact-saves__device-note">Saves stay on this device only</span>
+          <button type="button" onClick={() => setDeviceOnly(false)}>Use shared saves</button>
+        </>}
       </div>}
+      {offer && savedStore && <PrivateSavesOffer count={offer.paths.length} replaced={replaced}
+        copying={copying} error={offerError} onCopy={copyOffer} onDismiss={dismissOffer} />}
       <div className={`artifact-preview artifact-preview--${width}`}>
         <ProjectPreviewFrame
-          key={`${artifactId}:${version}:${reload}`}
+          key={`${artifactId}:${version}:${reload}:${shared ? 'shared' : 'device'}`}
           projectId={projectId}
           sourcePath={sourcePath || entry}
           title={`${name} preview`}
@@ -259,6 +319,43 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
       </div>
     </div>
   )
+}
+
+export function SharedSavesUnavailable({ message, onRetry, onPlayOnDevice }) {
+  return (
+    <div className="project-document__empty" role="alert">
+      <h2>Couldn’t load the shared saves</h2>
+      <p>{message}</p>
+      <p>This result keeps its saves with the project. Try again, or play with saves kept on this device only; they won’t be shared or reach the project.</p>
+      <div className="artifact-saves__choices">
+        <button type="button" onClick={onRetry}>Retry</button>
+        <button type="button" onClick={onPlayOnDevice}>Play with saves on this device only</button>
+      </div>
+    </div>
+  )
+}
+
+export function PrivateSavesOffer({ count, replaced, copying, error, onCopy, onDismiss }) {
+  return (
+    <div className="artifact-saves__offer" role="region" aria-label="Saves from this browser">
+      <p>
+        {count === 1 ? 'A save from this browser isn’t shared.' : `${count} saves from this browser aren’t shared.`}
+        {' '}Copy {count === 1 ? 'it' : 'them'} to the project?
+        {replaced > 0 && ` This replaces ${replaced === 1 ? 'a shared save' : `${replaced} shared saves`} with the same name.`}
+      </p>
+      {error && <p role="alert">{error}</p>}
+      <button type="button" onClick={onCopy} disabled={copying}>{copying ? 'Copying…' : 'Copy to project'}</button>
+      <button type="button" onClick={onDismiss} disabled={copying}>Dismiss</button>
+    </div>
+  )
+}
+
+function browserStorage() {
+  try {
+    return globalThis.localStorage ?? null
+  } catch {
+    return null
+  }
 }
 
 // The PDF preview: fetch compiled bytes through the authenticated output route
@@ -343,27 +440,32 @@ function ImagePreview({ projectId, artifactId, entryPath, version, name }) {
   return <div className="artifact-preview artifact-preview--image"><img src={src} alt={`${name} preview`} /></div>
 }
 
-// A result's server-side saves, or null (the tab then keeps the
-// browser-private namespace) when they cannot be read.
-async function loadResultSaves(projectId, artifactId, signal) {
+// A result's server-side saves. A read that fails rejects (the tab then asks
+// before playing without them), and so does every refused save or removal.
+export async function loadResultSaves(projectId, artifactId, signal) {
+  const failure = async (response, fallback) => {
+    let detail = ''
+    try { detail = (await response.json())?.detail || '' } catch { /* not JSON */ }
+    return new Error(typeof detail === 'string' && detail ? detail : `${fallback} (${response.status}).`)
+  }
+  let res
   try {
-    const res = await api.projects.artifactData(projectId, artifactId, { signal })
-    if (!res.ok) return null
-    const body = await res.json()
-    const values = body?.values && typeof body.values === 'object' ? body.values : {}
-    const write = async response => {
-      if (response.ok) return
-      let detail = ''
-      try { detail = (await response.json())?.detail || '' } catch { /* not JSON */ }
-      throw new Error(typeof detail === 'string' && detail ? detail : `Saving failed (${response.status}).`)
-    }
-    return {
-      values,
-      save: async (key, value) => write(await api.projects.putArtifactData(projectId, artifactId, key, value)),
-      remove: async key => write(await api.projects.deleteArtifactData(projectId, artifactId, key)),
-    }
+    res = await api.projects.artifactData(projectId, artifactId, { signal })
   } catch (cause) {
     if (cause?.name === 'AbortError') throw cause
-    return null
+    throw new Error('The shared saves could not be reached.')
+  }
+  if (!res.ok) throw await failure(res, 'The shared saves could not load')
+  const body = await res.json().catch(() => null)
+  if (!body?.values || typeof body.values !== 'object' || Array.isArray(body.values)) {
+    throw new Error('The shared saves could not be read.')
+  }
+  const write = async response => {
+    if (!response.ok) throw await failure(response, 'Saving failed')
+  }
+  return {
+    values: body.values,
+    save: async (path, value) => write(await api.projects.putArtifactData(projectId, artifactId, path, value)),
+    remove: async path => write(await api.projects.deleteArtifactData(projectId, artifactId, path)),
   }
 }

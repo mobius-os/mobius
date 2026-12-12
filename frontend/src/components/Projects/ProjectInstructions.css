@@ -68,6 +68,9 @@
 .knowledge__skill:hover, .knowledge__skill[aria-expanded="true"] { background: var(--sel-fill, var(--surface-2)); }
 .knowledge__skill strong { font-size: 13.5px; }
 .knowledge__skill small { color: var(--muted); font-size: 12.5px; }
+/* A closed skill that still holds unsaved text. */
+.knowledge__skill .knowledge__unsaved { color: var(--warning); }
+.knowledge__editor textarea[readonly] { background: transparent; }
 .knowledge__skill:focus-visible { outline: 2px solid var(--focus-edge, var(--accent)); outline-offset: 1px; }
 /* As tall as the Add skill button beside it (44px on touch, below). */
 .knowledge__name { flex: 1; min-width: 160px; height: 32px; box-sizing: border-box; font: inherit; font-size: 13.5px; padding: 0 10px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px; background: var(--surface); color: var(--text); }

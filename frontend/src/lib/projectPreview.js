@@ -1,3 +1,5 @@
+import { readProjectPreviewStore, validProjectPreviewPath } from './projectPreviewStorage.js'
+
 const SAFE_PROJECT_PREVIEW_CSP = [
   "default-src 'none'",
   "style-src 'unsafe-inline'",
@@ -38,6 +40,19 @@ function projectPreviewRuntime(dataScope = 'personal', saved = null) {
     pending.set(requestId, { resolve, reject, timeout, message });
     if (connected) parent.postMessage(message, '*');
   });
+  // A write shows at once in peek(), and is undone there if it is refused,
+  // so the page never reads back a save that was not kept.
+  const change = (path, value, apply, request) => {
+    const had = Object.hasOwn(cache, path);
+    const before = cache[path];
+    apply();
+    return request.catch(error => {
+      if (Object.hasOwn(cache, path) ? cache[path] === value : value == null) {
+        if (had) cache[path] = before; else delete cache[path];
+      }
+      throw error;
+    });
+  };
   addEventListener('message', event => {
     if (event.source !== parent || !event.data) return;
     const message = event.data;
@@ -75,8 +90,8 @@ function projectPreviewRuntime(dataScope = 'personal', saved = null) {
   });
   const storage = {
     get: path => call('get', path),
-    set: (path, value) => { cache[path] = value; return call('set', path, value) },
-    delete: path => { delete cache[path]; return call('delete', path) },
+    set: (path, value) => change(path, value, () => { cache[path] = value }, call('set', path, value)),
+    delete: path => change(path, null, () => { delete cache[path] }, call('delete', path)),
     peek: path => Object.hasOwn(cache, path) ? cache[path] : null,
     list: (prefix = '') => call('list', prefix),
     subscribe(path, listener) {
@@ -220,4 +235,83 @@ export async function assembleProjectHtmlPreview(source, entryPath, loadText, lo
   }
 
   return safeProjectHtmlDocument(document, dataScope, saved)
+}
+
+// One storage request from a result's frame, answered from its shared saves:
+// `store` is { save(path, value), remove(path) } and `values` the snapshot the
+// page started with, kept current here. Paths follow the browser-private
+// store's grammar, so a page saves the same way in either place, and a save
+// the server refuses rejects the page's request instead of being acknowledged.
+export async function applySharedSavesRequest(store, values, request) {
+  const method = String(request?.method || '')
+  const path = request?.path == null ? '' : String(request.path)
+  if (method === 'list') {
+    if (!validProjectPreviewPath(path, { allowEmpty: true })) throw new Error('Invalid preview storage prefix.')
+    return Object.keys(values).filter(key => key.startsWith(path)).sort()
+  }
+  if (!validProjectPreviewPath(path)) throw new Error('Invalid preview storage path.')
+  if (method === 'get') return Object.hasOwn(values, path) ? values[path] : null
+  if (method === 'set') {
+    await store.save(path, request.value)
+    values[path] = request.value
+    return request.value
+  }
+  if (method === 'delete') {
+    await store.remove(path)
+    delete values[path]
+    return null
+  }
+  throw new Error('Unsupported storage operation.')
+}
+
+// Saves a page kept in this browser before its tab shared them with the
+// project. They are never copied on their own: the tab offers to, once for
+// each set of saves (a dismissal or a copy is remembered until they change).
+const offerKey = storageKey => `mobius:project-preview-shared-offer:${storageKey}`
+
+function privateSaves(storage, storageKey) {
+  const store = readProjectPreviewStore(storage, storageKey)
+  return Object.keys(store).filter(path => validProjectPreviewPath(path)).sort()
+    .map(path => [path, store[path]])
+}
+
+function signatureOf(entries) {
+  // FNV-1a over the saves themselves: cheap, stable, and changes with them.
+  let hash = 0x811c9dc5
+  for (const char of JSON.stringify(entries)) {
+    hash ^= char.codePointAt(0)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16)
+}
+
+// { paths, signature } when this browser holds private saves for the preview
+// that have been neither copied nor dismissed; otherwise null.
+export function privateSavesOffer(storage, storageKey) {
+  if (!storage) return null
+  try {
+    const entries = privateSaves(storage, storageKey)
+    if (!entries.length) return null
+    const signature = signatureOf(entries)
+    if (storage.getItem(offerKey(storageKey)) === signature) return null
+    return { paths: entries.map(([path]) => path), signature }
+  } catch {
+    return null
+  }
+}
+
+export function dismissPrivateSavesOffer(storage, storageKey, signature) {
+  try {
+    storage?.setItem(offerKey(storageKey), signature)
+  } catch {
+    // Storage full or blocked: the offer simply shows again next time.
+  }
+}
+
+// Copy every private save to the shared store, one save at a time; the first
+// refusal rejects. The browser's own copies stay where they are.
+export async function copyPrivateSaves(storage, storageKey, save) {
+  const entries = privateSaves(storage, storageKey)
+  for (const [path, value] of entries) await save(path, value)
+  return entries.length
 }
