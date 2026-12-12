@@ -3256,24 +3256,54 @@ def test_resolver_omits_two_sided_review_for_a_flag_without_snapshots(
 def test_resolver_reviews_both_exact_inputs_including_saved_working_edits(
   parked_resolution, stage, replay,
 ):
-  parked = {**parked_resolution, "stage": stage, "replay": replay}
+  parked = {
+    **parked_resolution, "stage": stage, "replay": replay, "merged": "f" * 40,
+  }
   source = parked["pre"] if stage == "working" else parked["served"]
   content = pu._platform_conflict_resolver_message("e" * 40, [], parked)
 
-  assert f"git diff {parked['base']} {source} --" in content
-  assert f"git diff {parked['base']} {parked['right']} --" in content
-  assert f"git diff --cached {source} --" in content
-  assert f"git diff --cached {parked['right']} --" in content
+  assert f"git diff {parked['base']} {source} -- <file>" in content
+  assert f"git diff {parked['base']} {parked['right']} -- <file>" in content
+  assert f"git diff --cached {source} -- <file>" in content
+  assert f"git diff --cached {parked['right']} -- <file>" in content
+  assert f"git diff --cached --name-status {parked['merged']} --" in content
+  assert "a rename Git followed" in content
+  assert "compare it with both inputs" in content
+  assert "only if it has no conflict markers" in content
   assert "PR status is not evidence" in content
   assert "tests from both input snapshots" in content
   assert "ask the owner about genuinely incompatible behavior" in content
   assert "tests belong with the side" not in content
 
 
+def test_resolver_never_reads_whole_side_diffs(parked_resolution):
+  """Git already merged everything but the marked files; repeating each
+  side's whole change floods the resolver's context (tens of thousands of
+  lines for a three-file conflict)."""
+  parked = {**parked_resolution, "merged": "f" * 40}
+  content = pu._platform_conflict_resolver_message("e" * 40, ["x.py"], parked)
+
+  diffs = [part for part in content.split("`") if part.startswith("git diff ")]
+  assert diffs and all(
+    part.endswith("-- <file>") or "--name-status" in part for part in diffs
+  )
+
+
+def test_resolver_skips_the_beyond_merge_check_without_a_recorded_merge(
+  parked_resolution,
+):
+  content = pu._platform_conflict_resolver_message("e" * 40, [], parked_resolution)
+
+  assert "git diff --cached" in content and "-- <file>" in content
+  assert "--name-status" not in content
+  assert "tests from both input snapshots" in content
+
+
 def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
-  """Selecting a whole side (including its tests) looks green in that side's
-  diff. The other frozen input reveals the lost contract even after fetching
-  a newer release which contains the local feature."""
+  """Selecting a whole side (including its tests) passes that side's own
+  tests. The check against Git's merge lists the other side's dropped test
+  by name, even after fetching a newer release which contains the local
+  feature, without either side's whole diff."""
   origin, platform = clone_env
   code = "backend/app/foo.py"
   local_test = "backend/tests/test_native_steering.py"
@@ -3292,9 +3322,18 @@ def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
   message = pu._platform_conflict_resolver_message(
     target, result.conflict_paths, result.overlay,
   )
-  commands = [part.split() for part in message.split("`")
+  assert result.conflict_paths == [code]
+  commands = [part.replace("<file>", code).split() for part in message.split("`")
               if part.startswith("git diff ")]
-  assert len(commands) == 4
+  assert len(commands) == 5
+  local_side, incoming_side, answer_vs_local, answer_vs_incoming, beyond_merge = commands
+  merged = result.overlay["merged"]
+  # Kept reachable while it waits, like the parked incoming side: no commit
+  # holds this tree, so without the ref Git's own collection would delete it
+  # and every check below would fail with "bad object".
+  assert _git(platform, "rev-parse", pu._CONFLICT_MERGED_REF).stdout.strip() == merged
+  _git(platform, "reflog", "expire", "--expire=now", "--all")
+  _git(platform, "gc", "--prune=now")
 
   # The next release is now published; it must not replace either review input.
   newer = _advance_origin(origin, edits={
@@ -3302,30 +3341,33 @@ def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
   })
   pu._fetch(platform)
   assert newer not in message
-  for command, contract in zip(commands[:2], (local_contract, incoming_contract)):
-    diff = _git(candidate, *command[1:]).stdout
-    assert contract.strip() in diff.replace("+", "")
+  assert "'native'" in _git(candidate, *local_side[1:]).stdout
+  assert "'interrupt'" in _git(candidate, *incoming_side[1:]).stdout
+
+  def listed() -> str:
+    return _git(candidate, *beyond_merge[1:]).stdout
 
   # Choosing upstream loses native steering AND the test that would catch it.
   _git(candidate, "read-tree", "--reset", "-u", target)
-  local_diff = _git(candidate, *commands[2][1:]).stdout
-  assert "-assert VALUE[0] == 'native'" in local_diff
-  assert "deleted file mode" in local_diff
-  assert _git(candidate, *commands[3][1:]).stdout == ""
+  assert f"D\t{local_test}" in listed()
+  # Inside the marked file, the per-file check shows local's change undone.
+  assert "-VALUE = ('native', False)" in _git(candidate, *answer_vs_local[1:]).stdout
+  assert _git(candidate, *answer_vs_incoming[1:]).stdout == ""
+  restore = next(part for part in message.split("`") if part.startswith("git restore "))
+  _git(candidate, *restore.replace("<file>", local_test).split()[1:])
+  assert (candidate / local_test).read_text() == local_contract
+  assert local_test not in listed()
 
   # Choosing local instead loses the incoming protection and its test.
   _git(candidate, "read-tree", "--reset", "-u", source)
-  incoming_diff = _git(candidate, *commands[3][1:]).stdout
-  assert "-assert VALUE[1] is True" in incoming_diff
-  assert "deleted file mode" in incoming_diff
-  assert _git(candidate, *commands[2][1:]).stdout == ""
+  assert f"D\t{incoming_test}" in listed()
 
-  # One implementation can satisfy both contracts, without chasing newer.
+  # One implementation can satisfy both contracts, without chasing newer;
+  # then only the marked file is listed.
   (candidate / code).write_text("VALUE = ('native', True)\n")
   (candidate / incoming_test).write_text(incoming_contract)
   _git(candidate, "add", code, incoming_test)
-  for command in commands[2:]:
-    assert "deleted file mode" not in _git(candidate, *command[1:]).stdout
+  assert listed().strip() == f"M\t{code}"
   assert pu.continue_platform_overlay_update(platform) == "prepared"
   assert pu.read_prepared_update()["target"] == target
   assert _served_sha(platform) == source
@@ -9671,8 +9713,7 @@ def test_retired_copies_leave_only_the_residual_conflict_for_the_resolver(clone_
   # The resolver reviews against the candidate's local side, not the served
   # commit that still carries the set-aside draft.
   message = pu._platform_conflict_resolver_message(target, res.conflict_paths, parked)
-  assert f"`git diff --cached {parked['left']} --`" in message
-  assert f"`git diff {parked['base']} {parked['left']} --`" in message
+  assert f"`git diff {parked['base']} {parked['left']} -- <file>`" in message
   assert served not in message
   worktree = Path(parked["worktree"])
   assert (worktree / "backend/app/foo.py").read_text() == _FOO_MERGED
