@@ -203,6 +203,10 @@ async def test_reset_park_subscription_exists_only_while_its_task_runs(
   # Reset-park recovery and typed wait wakeups each own one bounded
   # subscription for their supervisor task's lifetime.
   assert len(broadcast.subscribers) == 2
+  # Both are the server's own waiters: the sleep meter must not count them as
+  # connected client pages.
+  assert all(sub.internal for sub in broadcast.subscribers)
+  assert broadcast.client_subscriptions() == ()
 
   await supervisors.stop()
   assert broadcast.subscribers == []
@@ -516,3 +520,52 @@ async def test_existing_runtime_sweep_recovers_revocations_after_ready_boot(monk
     await asyncio.wait_for(recovered.wait(), timeout=1)
   finally:
     await supervisors.stop()
+
+
+@pytest.mark.asyncio
+async def test_the_sleep_meter_looks_on_each_wedged_run_sweep_tick_even_when_the_sweep_fails(
+  monkeypatch,
+):
+  import app.chat as chat_module
+  import app.runtime_supervisors as supervisors_module
+  import app.saved_secure_inputs as secure_inputs_module
+  import app.sleep_meter as meter_module
+
+  real_sleep = asyncio.sleep
+  looks = 0
+  second_look = asyncio.Event()
+
+  async def look():
+    nonlocal looks
+    looks += 1
+    if looks == 2:
+      second_look.set()
+
+  async def failing_sweep(*_args, **_kwargs):
+    raise RuntimeError("sweep broke")
+
+  async def no_recovery():
+    return None
+
+  async def only_the_sweep_tick_is_quick(delay, *args):
+    task = asyncio.current_task()
+    is_sweep = task is not None and task.get_name() == "mobius:wedged-marker-sweep"
+    if is_sweep and delay == 60 and looks < 2:
+      await real_sleep(0)
+      return
+    await real_sleep(delay, *args)
+
+  monkeypatch.setattr(meter_module, "observe_sleep_state", look)
+  monkeypatch.setattr(chat_module, "sweep_wedged_runs", failing_sweep)
+  monkeypatch.setattr(secure_inputs_module, "recover_interrupted", no_recovery)
+  monkeypatch.setattr(supervisors_module, "SessionLocal", _EmptySession)
+  monkeypatch.setattr(asyncio, "sleep", only_the_sweep_tick_is_quick)
+
+  supervisors = _supervisors()
+  await supervisors._start_chat_supervisors()
+  try:
+    await asyncio.wait_for(second_look.wait(), timeout=2)
+  finally:
+    await supervisors.stop()
+
+  assert looks == 2

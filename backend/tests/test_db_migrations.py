@@ -1960,6 +1960,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0128_text_sessions",
     "0129_one_member_role",
     "0130_peer_note_project_audience",
+    "0131_chat_run_end_index",
   ]
   assert second == first
 
@@ -5361,3 +5362,16 @@ def test_embed_delegation_lineage_columns_added_idempotently(tmp_path):
     )).one()
   assert tuple(row) == (None, None, None, None)
   eng.dispose()
+
+def test_sleep_meter_turn_end_index_upgrades_an_existing_runs_table(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'old-runs.db'}")
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE chat_runs (id TEXT PRIMARY KEY, ended_at DATETIME)"))
+  migrations._index_chat_run_end_time(eng)
+  migrations._index_chat_run_end_time(eng)
+  with eng.connect() as conn:
+    plan = conn.execute(text(
+      "EXPLAIN QUERY PLAN SELECT ended_at FROM chat_runs WHERE ended_at <= :end "
+      "ORDER BY ended_at DESC LIMIT 1"
+    ), {"end": "2026-12-10"}).one()
+  assert "ix_chat_runs_ended_at" in plan[-1]

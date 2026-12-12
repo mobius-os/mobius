@@ -12,7 +12,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, sleep_meter
 from app.allocator import allocator_status
 from app.broadcast import (
   broadcast_memory_diagnostics,
@@ -333,3 +333,40 @@ def debug_logs(
   # an otherwise line-bounded diagnostic response.
   result = [elide(line, 4000)[0] for line in all_lines[-lines:]]
   return {"lines": result, "total_size": total_size}
+
+
+@router.get("/sleep-status")
+async def debug_sleep_status(
+  _owner: models.Owner = Depends(get_current_owner),
+):
+  """Could this instance have slept right now, and what falls due next?
+
+  A read-only observation; nothing here sleeps, stops or skips anything.
+  ``could_sleep`` is true when nothing is busy, no client or Connect connection
+  is open, the instance has been idle for 30 minutes and nothing falls due
+  within 10; ``reasons`` says what blocks it otherwise.
+  ``could_sleep_ignoring_schedules`` applies the same rule with scheduled app
+  jobs set aside; owner-written cron still counts. ``next_due`` is the soonest
+  chat wait, park, automatic update
+  or cron fire. Browser tabs: the shell reports which apps it shows, not
+  whether its page is visible, so ``shell.visibility`` is ``unknown`` and every
+  open stream counts. This read records nothing; ``/sleep-history`` is fed by
+  the wedged-run sweep's existing once-a-minute tick, which writes a line only
+  when a verdict changes.
+  """
+  return await sleep_meter.current_status()
+
+
+@router.get("/sleep-history")
+async def debug_sleep_history(
+  _owner: models.Owner = Depends(get_current_owner),
+  days: int = Query(default=14, ge=1, le=60),
+  tz: str | None = Query(default=None, max_length=64),
+):
+  """Minutes per local day the instance could have slept, from the recorded
+  transitions (``/data/logs/sleep-transitions.jsonl``), with the longest
+  stretches. ``tz`` is an IANA zone name; the default is the server's zone."""
+  try:
+    return await sleep_meter.history(days, tz)
+  except ValueError as exc:
+    raise HTTPException(status_code=422, detail=str(exc)) from exc

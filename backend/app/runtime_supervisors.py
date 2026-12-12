@@ -353,6 +353,7 @@ class RuntimeSupervisors:
     )
 
     async def wedged_marker_loop():
+      from app.sleep_meter import observe_sleep_state
       while True:
         await asyncio.sleep(60)
         try:
@@ -365,6 +366,9 @@ class RuntimeSupervisors:
           raise
         except Exception as exc:
           self.log.error("wedged-marker sweep failed: %s", exc, exc_info=True)
+        # The sleep meter rides this existing minute tick instead of owning a
+        # timer, and never raises into it.
+        await observe_sleep_state()
 
     async def sweep_reset_parks_once():
       try:
@@ -390,7 +394,7 @@ class RuntimeSupervisors:
 
     async def reset_park_loop():
       system_broadcast = get_system_broadcast()
-      events = system_broadcast.subscribe()
+      events = system_broadcast.subscribe(internal=True)
       last_sweep = startup_sweep
       try:
         while True:
@@ -433,7 +437,7 @@ class RuntimeSupervisors:
       # makes a declared wait restart-immune.
       from app.chat_waits import sweep_due_waits
       system_broadcast = get_system_broadcast()
-      events = system_broadcast.subscribe()
+      events = system_broadcast.subscribe(internal=True)
       try:
         while True:
           force_kind = None
