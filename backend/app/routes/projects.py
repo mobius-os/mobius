@@ -2289,7 +2289,6 @@ async def link_project_chat(
   project_id: str,
   chat_id: str,
   _: models.Owner = Depends(get_current_owner),
-  db: Session = Depends(get_db),
 ):
   """File one of the owner's existing chats under this project.
 
@@ -2300,31 +2299,38 @@ async def link_project_chat(
   filed; a running chat keeps the project it started with until it stops.
   """
   async with serialize_project_lifecycle(project_id):
-    db.rollback()
     async with chat_queue.get_transition_lock(chat_id):
-      with PROJECT_LIFECYCLE_LOCK:
-        project = _live_project(db, project_id)
-        chat = _owner_project_chats(db).filter(models.Chat.id == chat_id).first()
-        if chat is None:
-          raise HTTPException(404, "Chat not found.")
-        previous = chat.project_id
-        if previous != project.id:
-          if is_chat_running(chat_id):
-            raise HTTPException(
-              409, "The chat is working; stop it before moving it into the project.",
-            )
-          chat.project_id = project.id
-          project.updated_at = now_naive_utc()
-          db.commit()
-          db.refresh(chat)
-  if previous != project.id:
+      view, previous, moved = await settled.run_settled(_file_chat_in_project, project_id, chat_id)
+  if moved:
     get_system_broadcast().publish({
       "type": "project_chat_linked",
-      "projectId": str(project.id),
+      "projectId": str(project_id),
       "previousProjectId": str(previous) if previous else None,
-      "chatId": str(chat.id),
+      "chatId": str(chat_id),
     })
-  return _project_chat_response(chat)
+  return view
+
+
+def _file_chat_in_project(project_id: str, chat_id: str) -> tuple[dict, str | None, bool]:
+  """The transaction of ``link_project_chat``, off the event loop: the
+  chat's response, the project it was in before, and whether it moved."""
+  from app.database import SessionLocal
+
+  with SessionLocal() as db, PROJECT_LIFECYCLE_LOCK:
+    project = _live_project(db, project_id)
+    chat = _owner_project_chats(db).filter(models.Chat.id == chat_id).first()
+    if chat is None:
+      raise HTTPException(404, "Chat not found.")
+    previous = chat.project_id
+    if previous == project.id:
+      return _project_chat_response(chat), previous, False
+    if is_chat_running(chat_id):
+      raise HTTPException(409, "The chat is working; stop it before moving it into the project.")
+    chat.project_id = project.id
+    project.updated_at = now_naive_utc()
+    db.commit()
+    db.refresh(chat)
+    return _project_chat_response(chat), previous, True
 
 
 @router.delete(
