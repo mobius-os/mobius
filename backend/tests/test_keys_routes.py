@@ -3015,12 +3015,15 @@ def test_changing_the_password_keeps_email_reset_and_replacing_the_lock_is_chose
   # No key is locked, yet an empty current password is not a new lock.
   unchosen = client.put("/api/keys/lock/password", json={"password": "a whole new lock here"}, headers=auth)
   assert unchosen.status_code == 400 and "replace the lock" in unchosen.text
-  assert account.share is not None
+  old_share = account.share
+  assert old_share is not None
   replaced = client.put("/api/keys/lock/password", json={"password": "a whole new lock here", "replace": True},
                         headers=auth)
-  assert replaced.status_code == 200 and replaced.json()["recovery"] is False
-  assert account.share is None, "the account's share opens nothing now"
-  assert client.get("/api/keys/lock/recovery", headers=auth).json()["enabled"] is False
+  assert replaced.status_code == 200 and replaced.json()["recovery"] is False, "the old email reset went with the lock"
+  # Email reset is always on: the new password set up a fresh one, so the
+  # old share, which opens nothing now, is gone.
+  assert account.share is not None and account.share != old_share
+  assert client.get("/api/keys/lock/recovery", headers=auth).json()["enabled"] is True
 
 
 def test_a_delayed_code_email_is_reported_as_delayed_not_failed(client, auth, db, vault, monkeypatch, account):
@@ -3245,3 +3248,61 @@ def test_the_app_waits_out_the_brokers_whole_upstream_wait_on_share_writes():
   broker.__spec__.loader.exec_module(broker)
   # Connect, send and read each wait the broker's timeout.
   assert identity._VAULT_RECOVERY_TIMEOUT > 3 * broker.MANAGED_UPSTREAM_TIMEOUT
+
+
+# -- email reset is always on ---------------------------------------------------
+
+
+def test_setting_the_first_password_turns_email_reset_on(client, auth, db, vault, monkeypatch, account):
+  monkeypatch.setattr(kv, "LOCK_KDF", {"name": "argon2id", "iterations": 1, "lanes": 1, "memory_kib": 8})
+  set_ = client.put("/api/keys/lock/password", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert set_.status_code == 200, set_.text
+  assert account.share is not None
+  assert client.get("/api/keys/lock/recovery", headers=auth).json()["enabled"] is True
+
+
+def test_the_password_sets_up_email_reset_on_a_lock_from_before_it(client, auth, db, vault, monkeypatch, account):
+  _locked_shared(vault, monkeypatch)
+  vault.put_key("shared", {"locked": True})
+  assert vault.lock_status()["recovery"] is False, "a lock from before email reset"
+  wrong = client.post("/api/keys/lock/check", json={"password": "not the password"}, headers=auth)
+  assert wrong.status_code == 403
+  assert account.calls == [] and account.share is None, "a wrong password asks the account nothing"
+  opened = client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert opened.status_code == 200, opened.text
+  assert account.share is not None
+  assert client.get("/api/keys/lock/recovery", headers=auth).json()["enabled"] is True
+  # A confirmed one is left alone, without asking the account.
+  calls = len(account.calls)
+  assert client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=auth).status_code == 200
+  assert len(account.calls) == calls
+
+
+def test_unlocking_a_key_sets_up_email_reset_too(client, auth, db, vault, monkeypatch, account):
+  _locked_shared(vault, monkeypatch)
+  vault.put_key("shared", {"locked": True})
+  unlocked = client.post("/api/keys/shared/unlock", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert unlocked.status_code == 200, unlocked.text
+  assert client.get("/api/keys/lock/recovery", headers=auth).json()["enabled"] is True
+
+
+def test_an_account_out_of_reach_never_holds_up_the_password(client, auth, db, vault, monkeypatch, account):
+  _locked_shared(vault, monkeypatch)
+  account.fail[("GET", "")] = "down"
+  opened = client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert opened.status_code == 200, opened.text
+  assert vault.lock_status()["recovery"] is False
+  account.fail.clear()
+  assert client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=auth).status_code == 200
+  assert client.get("/api/keys/lock/recovery", headers=auth).json()["enabled"] is True, "tried again next time"
+
+
+def test_a_self_hosted_moebius_opens_keys_without_asking_the_account(client, auth, db, vault, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+
+  def no_account_call(*args, **kwargs):
+    raise AssertionError("a self-hosted Möbius never asks mobius.you about email reset")
+
+  monkeypatch.setattr("app.routes.identity.broker_async_client", no_account_call)
+  assert client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=auth).status_code == 200
+  assert vault.lock_status()["recovery"] is False
