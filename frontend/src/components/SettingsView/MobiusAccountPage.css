@@ -193,11 +193,15 @@
   color: var(--muted);
   font-size: 12px;
 }
+/* Two columns only when each is wide enough for a full reading (the longest,
+   "↓ 1024 MB · ↑ 512 MB", needs about 180px); a reading that still does not
+   fit wraps under its label rather than being clipped by the card. */
 .mobius-account__meters {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
   gap: 12px 18px;
 }
+.mobius-account__meters .settings-meter__label { flex-wrap: wrap; }
 .mobius-account__meter-limit { color: var(--muted); }
 .mobius-account__cost { display: grid; gap: 4px; }
 .mobius-account__cost .settings-item-panel__text { margin: 0; font-size: 12px; }
