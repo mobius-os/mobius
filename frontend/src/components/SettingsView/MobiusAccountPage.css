@@ -183,6 +183,15 @@
 .mobius-account__live { display: inline-flex; align-items: center; gap: 6px; }
 .mobius-account__deploy-panel { display: grid; gap: 14px; padding-left: 62px; }
 .mobius-account__deploy-panel > .settings-item-panel__text { margin: 0; }
+/* Developer instances only: the mobius.you each deployment was created on. Staging
+   uses the shell's STAGING amber as an outline with no tint, which keeps the 12 px
+   label above 4.5:1 in the light theme; production stays quiet. The border keeps
+   the tag outlined in forced-colors mode, and the word itself carries the meaning. */
+.mobius-account__env { border: 1px solid color-mix(in srgb, var(--muted) 45%, transparent); background: transparent; color: var(--muted); }
+.mobius-account__env--staging {
+  border-color: color-mix(in srgb, var(--warning) 55%, transparent);
+  color: var(--warning-text, color-mix(in srgb, var(--warning) 70%, var(--text)));
+}
 .mobius-account__danger-text { color: var(--danger-text, var(--danger)) !important; }
 .mobius-account__metrics { display: grid; gap: 10px; }
 .mobius-account__runtime {
@@ -237,6 +246,9 @@
 
 @container settings (max-width: 400px) {
   .mobius-account__deploy-panel { padding-left: 14px; }
+  /* A tagged card puts its tags on a second line under the name, so the name keeps its width. */
+  .mobius-account__row--tagged { flex-wrap: wrap; }
+  .mobius-account__row--tagged .settings-item__trail { flex: 1 1 100%; flex-wrap: wrap; margin-left: 46px; }
   .mobius-account__meters { grid-template-columns: minmax(0, 1fr); }
   .mobius-account__claim-row { flex-direction: column; align-items: stretch; }
   .mobius-account__claim-row .mobius-account__field { flex: none; max-width: none; }
