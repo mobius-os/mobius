@@ -4460,8 +4460,8 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     clone, and a container-only upgrade fetches nothing), so the image's
     build-recorded lineage (``image_lineage``) also proves the recorded
     release's own declarations are not newer;
-  - declared in the official history (``origin/main``) but never in the
-    image's: a newer official release (``newer``);
+  - declared in the official history (``app_git.official_history``) but never
+    in the image's: a newer official release (``newer``);
   - declared in neither: a local package declaration.
 
   Official history is the proof, not the recorded release marker, which older
@@ -4474,7 +4474,7 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     return []
   # Absence from history proves nothing in a shallow clone (images seed one),
   # so only a complete clone may call an input local by its absence.
-  official = "" if _is_shallow(repo) else _rev(repo, "refs/remotes/origin/main")
+  official = [] if _is_shallow(repo) else app_git.official_history(repo)
   release = recorded_upstream_sha(repo)
   release_in_image = bool(release) and release in image_lineage()
   unmet = []
@@ -4487,7 +4487,7 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     if release_in_image and _git_blob(repo, release, path) == served:
       continue
     if official:
-      newer = _declared_in_history(repo, official, path, served)
+      newer = any(_declared_in_history(repo, tip, path, served) for tip in official)
     else:
       newer = bool(release) and _git_blob(repo, release, path) == served
     unmet.append((path, served, newer))
@@ -4519,8 +4519,8 @@ def python_package_gap(
         name=name, declared=spec, installed=installed, kind=kind,
         origin="official_newer" if is_newer else "local",
       )
-  official = _rev(repo, "refs/remotes/origin/main")
-  excluded = ["--not", official] if official else []
+  official = app_git.official_history(repo)
+  excluded = ["--not", *official] if official else []
   local_commit = None
   if local:
     local_commit = _git(
@@ -4529,7 +4529,10 @@ def python_package_gap(
     ).stdout.strip() or None
   if newer:
     path, served = newer[0]
-    declared_by = _commit_declaring(repo, official or "HEAD", path, served)
+    declared_by = next((
+      commit for tip in official or ["HEAD"]
+      if (commit := _commit_declaring(repo, tip, path, served))
+    ), None)
     release = _latest_known_release(repo)
     if not (release and all(_git_blob(repo, release, p) == b for p, b in newer)):
       release = declared_by
@@ -4632,7 +4635,8 @@ def restart_blocker(repo: Path = PLATFORM_REPO) -> PackageGap | None:
   )
   key = (
     str(repo), frozen_image_sha(), image_boot_checks_packages(), inputs,
-    _rev(repo, "refs/remotes/origin/main"), recorded_upstream_sha(repo),
+    *(_rev(repo, ref) for ref in app_git.OFFICIAL_HISTORY_REFS),
+    recorded_upstream_sha(repo),
     _installed_distributions_stamp(),
   )
   with _RESTART_BLOCKER_LOCK:

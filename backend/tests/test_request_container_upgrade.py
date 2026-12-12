@@ -415,6 +415,51 @@ def test_the_script_and_backend_requirement_judgments_agree():
       ), (spec, installed)
 
 
+def test_the_script_and_backend_name_the_same_official_branches():
+  from app import app_git
+
+  assert upgrade.OFFICIAL_HISTORY_REFS == app_git.OFFICIAL_HISTORY_REFS
+
+
+def _stable_release(install) -> str:
+  """A stable release shipping ``new`` over the installed release, with main
+  already on other packages; not yet fetched as ``origin/stable``."""
+  platform = install["platform"]
+  _git(platform, "reset", "-q", "--hard", install["new"])
+  ahead = _commit(platform, "main-moves-on", lock="pkg==5\n", bridge=True)
+  _git(platform, "reset", "-q", "--hard", install["old"])
+  _git(platform, "update-ref", "refs/remotes/origin/main", ahead)
+  return _git(
+    platform, "commit-tree", f"{install['new']}^{{tree}}",
+    "-p", install["old"], "-p", install["new"], "-m", "stable release",
+  )
+
+
+def test_a_stable_release_is_an_official_target_only_once_stable_is_fetched(install, capsys):
+  release = _stable_release(install)
+
+  assert upgrade.main(["--target", release]) == 1
+  assert "not part of the fetched official history" in capsys.readouterr().err
+
+  _git(install["platform"], "update-ref", "refs/remotes/origin/stable", release)
+
+  assert upgrade.main(["--target", release]) == 0
+  assert json.loads(_request(install).read_text())["expected_sha"] == release
+
+
+def test_a_fetched_stable_branch_does_not_make_an_unrelated_commit_official(install, capsys):
+  release = _stable_release(install)
+  platform = install["platform"]
+  _git(platform, "update-ref", "refs/remotes/origin/stable", release)
+  _git(platform, "reset", "-q", "--hard", install["new"])
+  unrelated = _commit(platform, "feature-work", bridge=True)
+  _git(platform, "reset", "-q", "--hard", install["old"])
+
+  assert upgrade.main(["--target", unrelated]) == 1
+  assert "not part of the fetched official history" in capsys.readouterr().err
+  assert not _request(install).exists()
+
+
 def test_a_direct_requirement_the_target_keeps_as_a_dependency_is_allowed(install):
   """The image installs the lock, not requirements.txt: a package the target
   stops listing directly but still locks as a dependency is not lost."""

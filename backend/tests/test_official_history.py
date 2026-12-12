@@ -1,0 +1,87 @@
+"""Official history is main, plus the stable release branch once it is fetched."""
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from app import app_git
+
+_MAIN = "refs/remotes/origin/main"
+_STABLE = "refs/remotes/origin/stable"
+
+
+def _git(repo: Path, *args: str) -> str:
+  return subprocess.run(
+    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+     "-C", str(repo), *args],
+    capture_output=True, text=True, check=True, env=app_git._git_env(repo),
+  ).stdout.strip()
+
+
+def _commit(repo: Path, name: str) -> str:
+  (repo / name).write_text(name + "\n")
+  _git(repo, "add", "-A")
+  _git(repo, "commit", "-q", "-m", name)
+  return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def clone(tmp_path):
+  """A platform clone with main ``shipped -> newest`` fetched, and a stable
+  release that merges ``shipped`` over the previous release but is not yet
+  fetched as ``origin/stable``."""
+  repo = tmp_path / "platform"
+  repo.mkdir()
+  _git(repo, "init", "-q", "-b", "main")
+  previous = _commit(repo, "previous-release")
+  shipped = _commit(repo, "shipped-main-commit")
+  newest = _commit(repo, "newest-main-commit")
+  _git(repo, "update-ref", _MAIN, newest)
+  _git(repo, "checkout", "-q", "-b", "stable", previous)
+  _git(repo, "merge", "-q", "--no-ff", "-m", "stable release", shipped)
+  release = _git(repo, "rev-parse", "HEAD")
+  assert _git(repo, "rev-list", "--parents", "-1", release).split() == [
+    release, previous, shipped,
+  ]
+  return {
+    "repo": repo, "previous": previous, "shipped": shipped, "newest": newest,
+    "release": release,
+  }
+
+
+def test_a_stable_release_is_official_only_once_stable_is_fetched(clone):
+  repo, release = clone["repo"], clone["release"]
+
+  assert app_git.official_history(repo) == [clone["newest"]]
+
+  _git(repo, "update-ref", _STABLE, release)
+
+  assert app_git.official_history(repo) == [clone["newest"], release]
+
+
+def test_no_fetched_official_branch_makes_nothing_official(clone):
+  repo = clone["repo"]
+  _git(repo, "update-ref", "-d", _MAIN)
+
+  assert app_git.official_history(repo) == []
+
+
+def test_a_stable_release_under_local_work_is_not_a_local_unit(clone):
+  """An instance following stable can hold a release whose main commit its
+  main ref has not reached; only the stable ref shows that commit is not
+  local work."""
+  repo = clone["repo"]
+  _git(repo, "update-ref", _MAIN, clone["previous"])
+  _git(repo, "branch", "upstream", clone["previous"])
+  local = _commit(repo, "local-work")
+
+  def subjects() -> list[str]:
+    return [unit.subject for unit in app_git.overlay_units(repo, local, "upstream")]
+
+  assert subjects() == ["shipped-main-commit", "local-work"]
+
+  _git(repo, "update-ref", _STABLE, clone["release"])
+
+  assert subjects() == ["local-work"]

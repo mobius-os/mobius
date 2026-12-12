@@ -7510,6 +7510,59 @@ def test_a_local_package_gap_names_the_local_commit_and_never_refuses(clone_env,
   assert pu.settle_prepared_update_for_this_image(platform) == "none"
 
 
+def test_a_stable_release_s_packages_are_official_only_once_stable_is_fetched(
+  clone_env, monkeypatch,
+):
+  """A stable release is a merge commit main's history lacks: until the
+  stable ref is fetched its packages read as a local declaration, and after
+  that an image lacking them is refused like any other official release's."""
+  origin, platform = clone_env
+  _with_python_inputs(platform, origin)
+  image = _served_sha(platform)
+  image_lock = (platform / "backend/requirements.lock").read_bytes()
+  shipped = _advance_origin(origin, edits={
+    "backend/requirements.lock": "fastapi==1\nstable-added==1\n",
+  })
+  _git(platform, "fetch", "-q", "origin", shipped)
+  _git(platform, "merge", "-q", "--no-ff", "-m", "stable release", shipped)
+  release = _served_sha(platform)
+  assert _parents(platform) == [image, shipped]
+  pu._set_upstream(platform, release)
+  _boot_image(image)
+  _record_image_inputs(platform, image_lock)
+  monkeypatch.setattr(pu, "_installed_version", {"fastapi": "1"}.get)
+
+  gap = pu.python_package_gap(platform)
+  assert gap["origin"] == "local" and gap["blocking"] is False
+
+  _git(platform, "update-ref", "refs/remotes/origin/stable", release)
+
+  gap = pu.python_package_gap(platform)
+  assert gap["origin"] == "official_newer" and gap["declared_by"] == release
+  assert gap["fix"] == {"action": "replace_container", "target_sha": release}
+  assert gap["blocking"] is True
+
+
+def test_restart_blocker_is_recomputed_once_stable_is_fetched(clone_env, monkeypatch):
+  from app import restart_util
+
+  _origin, platform = clone_env
+  verdicts = []
+  monkeypatch.setattr(
+    restart_util, "image_package_verdict",
+    lambda root: verdicts.append(root) or (True, None, True),
+  )
+  pu._RESTART_BLOCKER_CACHE.clear()
+
+  pu.restart_blocker(platform)
+  pu.restart_blocker(platform)
+  assert len(verdicts) == 1
+
+  _git(platform, "update-ref", "refs/remotes/origin/stable", "HEAD")
+  pu.restart_blocker(platform)
+  assert len(verdicts) == 2
+
+
 def test_status_reports_the_verdict_restart_admission_acts_on(clone_env, monkeypatch):
   """Status and restart admission share ``restart_util.image_package_verdict``:
   an image without ``check-packages`` refuses any official-newer gap, and one
