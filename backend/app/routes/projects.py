@@ -3853,6 +3853,105 @@ async def write_project_artifact_data(
   return Response(status_code=204)
 
 
+def _read_save_file(file_path: Path) -> bytes | None:
+  """One save file's exact bytes (None when absent), never through a link."""
+  try:
+    fd = os.open(file_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+  except FileNotFoundError:
+    return None
+  try:
+    chunks = []
+    while chunk := os.read(fd, 65536):
+      chunks.append(chunk)
+    return b"".join(chunks)
+  finally:
+    os.close(fd)
+
+
+@router.patch(
+  "/{project_id}/artifacts/{artifact_id}/data",
+  dependencies=[Depends(reject_cross_site)],
+)
+async def merge_project_artifact_data(
+  project_id: str,
+  artifact_id: str,
+  request: Request,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """Save several values together, all or none (copying a browser's saves).
+
+  The body is ``{"values": {path: value}}``. Every path, every value's 64 KB
+  cap and the result's 100-save and 1 MB caps for the whole set are checked
+  before anything is written, under the same data lock and live access check
+  as a single save. A write that fails partway puts back what it replaced, so
+  the shared saves hold either all of the set or none of it.
+  """
+  from app.artifact_data import (
+    MAX_ARTIFACT_KEYS, MAX_ARTIFACT_TOTAL_BYTES, MAX_ARTIFACT_VALUE_BYTES,
+    ArtifactDataError, ArtifactQuotaError, check_project_save_batch,
+    parse_json, project_save_bytes, project_save_file,
+  )
+  from app.storage_io import atomic_write, read_capped_body
+
+  project = _project_for(db, project_id, principal, "editor")
+  data_root = _artifact_data_root(project, artifact_id)
+  # The values plus their paths (at most 200 characters each) and the JSON
+  # around them: more than this can never fit the 1 MB the saves hold.
+  raw = await read_capped_body(
+    request, cap=MAX_ARTIFACT_TOTAL_BYTES + MAX_ARTIFACT_KEYS * 1024,
+    too_large="These saves are larger than the 1 MB the shared saves hold.",
+  )
+  try:
+    body = parse_json(raw)
+  except ArtifactDataError as exc:
+    raise HTTPException(400, str(exc)) from exc
+  values = body.get("values") if isinstance(body, dict) and set(body) == {"values"} else None
+  if not isinstance(values, dict) or not values:
+    raise HTTPException(400, 'The body must be {"values": {path: value}} with at least one save.')
+  if len(values) > MAX_ARTIFACT_KEYS:
+    raise HTTPException(400, f"The shared saves hold at most {MAX_ARTIFACT_KEYS} saves.")
+  writes: list[tuple[Path, bytes]] = []
+  for path, value in values.items():
+    try:
+      file_path = project_save_file(data_root, path)
+      record, value_size = project_save_bytes(path, value)
+    except ArtifactDataError as exc:
+      raise HTTPException(400, f"“{path}”: {exc}") from exc
+    if value_size > MAX_ARTIFACT_VALUE_BYTES:
+      raise HTTPException(413, f"“{path}” is larger than the 64 KB one shared save holds.")
+    writes.append((file_path, record))
+  async with _artifact_data_lock(project, artifact_id):
+    _recheck_save_writer(db, project_id, artifact_id, principal)
+    try:
+      check_project_save_batch(data_root, [(file_path, len(record)) for file_path, record in writes])
+    except ArtifactQuotaError as exc:
+      raise HTTPException(exc.status_code, str(exc)) from exc
+    except ArtifactDataError as exc:
+      raise HTTPException(400, str(exc)) from exc
+    _ensure_artifact_data_dir(project, artifact_id)
+    try:
+      replaced = [_read_save_file(file_path) for file_path, _record in writes]
+    except OSError as exc:
+      raise HTTPException(400, "A shared save could not be read; nothing was copied.") from exc
+    done: list[tuple[Path, bytes | None]] = []
+    try:
+      for (file_path, record), previous in zip(writes, replaced):
+        done.append((file_path, previous))
+        atomic_write(file_path, record)
+    except OSError as exc:
+      for file_path, previous in reversed(done):
+        try:
+          if previous is None:
+            file_path.unlink(missing_ok=True)
+          else:
+            atomic_write(file_path, previous)
+        except OSError:
+          log.warning("Could not restore a save of %s/%s", project.id, artifact_id)
+      raise HTTPException(507, "The saves could not be stored; none were copied.") from exc
+  return Response(status_code=204)
+
+
 @router.get("/{project_id}/artifacts/{artifact_id}/log")
 def read_project_artifact_log(
   project_id: str,

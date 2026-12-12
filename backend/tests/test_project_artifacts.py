@@ -1433,6 +1433,90 @@ def test_a_save_never_creates_the_folder_of_an_unbuilt_result(client, auth, db):
   assert not os.path.lexists(artifact_root)
 
 
+def _copy(client, headers, base, values):
+  return client.patch(base, headers=headers, json={"values": values})
+
+
+def test_copying_saves_writes_all_of_them_or_none(client, auth, db, monkeypatch):
+  """Copying a browser's saves to the project is one request: a save the
+  shared store cannot hold refuses the whole copy before any is written, so
+  a shared save is never replaced while another stays behind."""
+  from app import artifact_data
+
+  project, artifact_id, base = _play_result(client, auth, db)
+  assert _save(client, auth, base, "progress", 10).status_code == 204
+
+  too_big = _copy(client, auth, base, {"progress": 25, "replay": "x" * (70 * 1024)})
+  assert too_big.status_code == 413, too_big.text
+  assert "replay" in too_big.json()["detail"]
+  bad_path = _copy(client, auth, base, {"progress": 25, "../up": 1})
+  assert bad_path.status_code == 400, bad_path.text
+  assert client.get(base, headers=auth).json() == {"values": {"progress": 10}}
+
+  monkeypatch.setattr(artifact_data, "MAX_ARTIFACT_KEYS", 2)
+  assert _copy(client, auth, base, {"progress": 25, "a": 1, "b": 2}).status_code == 400
+  monkeypatch.setattr(artifact_data, "MAX_ARTIFACT_KEYS", 100)
+  monkeypatch.setattr(artifact_data, "MAX_ARTIFACT_TOTAL_BYTES", 120)
+  assert _copy(client, auth, base, {"progress": 25, "a": "x" * 100}).status_code == 413
+  monkeypatch.undo()
+  assert client.get(base, headers=auth).json() == {"values": {"progress": 10}}
+
+  for body in ({}, {"values": {}}, {"values": [1]}, {"values": {"a": 1}, "more": 1}):
+    assert client.patch(base, headers=auth, json=body).status_code == 400, body
+
+  copied = _copy(client, auth, base, {"progress": 25, "slots/one.json": {"coins": 3}})
+  assert copied.status_code == 204, copied.text
+  assert client.get(base, headers=auth).json() == {
+    "values": {"progress": 25, "slots/one.json": {"coins": 3}},
+  }
+
+  viewer = _guest_headers(client, auth, project["id"], "viewer")
+  assert _copy(client, viewer, base, {"progress": 99}).status_code == 403
+  assert client.get(base, headers=auth).json()["values"]["progress"] == 25
+
+
+def test_a_copy_that_fails_partway_puts_back_what_it_replaced(client, auth, db, monkeypatch):
+  from app import storage_io
+
+  _project, _artifact_id, base = _play_result(client, auth, db)
+  assert _save(client, auth, base, "progress", 10).status_code == 204
+  real = storage_io.atomic_write
+  calls = []
+
+  def fail_second(file_path, content, **kwargs):
+    calls.append(file_path.name)
+    if len(calls) == 2:
+      raise OSError(28, "No space left on device")
+    return real(file_path, content, **kwargs)
+
+  monkeypatch.setattr(storage_io, "atomic_write", fail_second)
+  failed = _copy(client, auth, base, {"progress": 25, "best": 7})
+  monkeypatch.undo()
+
+  assert failed.status_code == 507, failed.text
+  assert client.get(base, headers=auth).json() == {"values": {"progress": 10}}
+
+
+def test_a_pending_copy_is_refused_once_the_member_loses_edit_access(client, auth, db, monkeypatch):
+  from app.database import SessionLocal
+
+  project, _artifact_id, base = _play_result(client, auth, db)
+  member_id, editor = _editor_member(client, auth, project["id"])
+  assert _save(client, editor, base, "progress", 1).status_code == 204
+
+  def make_viewer():
+    with SessionLocal() as other:
+      other.get(models.ProjectMember, member_id).role = "viewer"
+      other.commit()
+
+  _while_reading_the_body(monkeypatch, make_viewer)
+  refused = _copy(client, editor, base, {"progress": 2, "best": 3})
+  monkeypatch.undo()
+
+  assert refused.status_code == 403, refused.text
+  assert client.get(base, headers=auth).json() == {"values": {"progress": 1}}
+
+
 def test_deleting_a_result_waits_for_its_saves(client, auth, db, monkeypatch):
   """Deletion holds the same lock as saves while it removes the folder."""
   from app.routes import projects as project_routes

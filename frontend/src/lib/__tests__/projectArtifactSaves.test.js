@@ -17,11 +17,18 @@ import {
   privateSavesOffer,
   safeProjectHtmlDocument,
 } from '../projectPreview.js'
-import { applyProjectPreviewStorageRequest, projectPreviewStorageKey } from '../projectPreviewStorage.js'
+import {
+  applyProjectPreviewStorageRequest,
+  PROJECT_PREVIEW_STORAGE_EVENT,
+  projectPreviewStorageKey,
+} from '../projectPreviewStorage.js'
 
 const CLIENT_STUB = 'export const api = globalThis.__artifactSavesApi; export const BASE = ""; export const jsonOrThrow = response => response.json()'
 const hooks = shimHooksFor({
   '/components/Projects/ArtifactWorkspace.jsx?hooks': { '../../api/client.js': CLIENT_STUB },
+  '/components/Projects/ProjectPreviewFrame.jsx?hooks': {
+    '../../hooks/useProjectTheme.js': 'export default () => ({ data: null, isError: false, refetch() {} })',
+  },
 })
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
@@ -29,9 +36,10 @@ globalThis.__artifactSavesApi = { projects: {} }
 const {
   WebsitePreview, SharedSavesUnavailable, PrivateSavesOffer, loadResultSaves,
 } = await vite.ssrLoadModule('/src/components/Projects/ArtifactWorkspace.jsx?hooks')
+const { default: ProjectPreviewFrame } = await vite.ssrLoadModule('/src/components/Projects/ProjectPreviewFrame.jsx?hooks')
 const plain = await vite.ssrLoadModule('/src/components/Projects/ArtifactWorkspace.jsx')
 after(() => vite.close())
-afterEach(() => { delete globalThis.localStorage })
+afterEach(() => { delete globalThis.localStorage; delete globalThis.window })
 
 function memoryStorage(initial = {}) {
   const items = new Map(Object.entries(initial))
@@ -45,7 +53,7 @@ function memoryStorage(initial = {}) {
 
 const json = (status, body) => ({ ok: status < 300, status, json: async () => body })
 
-function fakeApi({ data }) {
+function fakeApi({ data, copy = () => json(204) }) {
   const calls = []
   const api = {
     calls,
@@ -54,10 +62,17 @@ function fakeApi({ data }) {
       artifactData: async () => { calls.push(['read']); return data() },
       putArtifactData: async (_project, _artifact, path, value) => { calls.push(['put', path, value]); return json(204) },
       deleteArtifactData: async (_project, _artifact, path) => { calls.push(['delete', path]); return json(204) },
+      copyArtifactData: async (_project, _artifact, values) => { calls.push(['copy', values]); return copy(values) },
     },
   }
   Object.assign(globalThis.__artifactSavesApi.projects, api.projects)
   return api
+}
+
+function deferred() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
 }
 
 async function settle() {
@@ -206,7 +221,8 @@ test('saves earlier kept in this browser are offered, copied only on request, an
 
   await preview.offer().props.onCopy()
   await settle()
-  assert.deepEqual(calls.filter(([kind]) => kind === 'put'), [['put', 'best', 7], ['put', 'slots/one.json', { progress: 25 }]])
+  assert.deepEqual(calls.filter(([kind]) => kind === 'put'), [])
+  assert.deepEqual(calls.filter(([kind]) => kind === 'copy'), [['copy', { best: 7, 'slots/one.json': { progress: 25 } }]])
   assert.notEqual(preview.frame().key, frameKey)
   assert.equal(preview.offer(), undefined)
   // The browser keeps its own copies; the offer stays answered.
@@ -253,13 +269,130 @@ test('a dismissed offer returns only when this browser holds different saves', (
   assert.equal(privateSavesOffer(null, key), null)
 })
 
-test('a copy stops at the first refused save', async () => {
+test('a copy sends every private save in one request', async () => {
   const key = projectPreviewStorageKey('p', 'index.html')
   const storage = memoryStorage({ [key]: JSON.stringify({ a: 1, b: 2 }) })
-  const saved = []
-  await assert.rejects(copyPrivateSaves(storage, key, async (path) => {
-    if (path === 'b') throw new Error('Saving failed (413).')
-    saved.push(path)
+  const sent = []
+  await assert.rejects(copyPrivateSaves(storage, key, async values => {
+    sent.push(values)
+    throw new Error('Saving failed (413).')
   }), /413/)
-  assert.deepEqual(saved, ['a'])
+  assert.deepEqual(sent, [{ a: 1, b: 2 }])
+  assert.equal(await copyPrivateSaves(memoryStorage(), key, async () => { throw new Error('not called') }), 0)
+})
+
+// Finding: a restart kept the old document and store renderable while the
+// replacement loaded, so leaving device-only mounted a frame on the private
+// store, and a copy's restart autosaved the old snapshot over the copy.
+test('leaving device-only starts no frame until the shared saves have loaded', async () => {
+  let reply = () => json(503, {})
+  fakeApi({ data: () => reply() })
+  const preview = openPreview()
+  await settle()
+  preview.unavailable().props.onPlayOnDevice()
+  await settle()
+  const deviceFrame = preview.frame()
+  assert.equal(deviceFrame.props.savedStore, null)
+
+  const read = deferred()
+  reply = () => read.promise
+  preview.button('Use shared saves').props.onClick()
+  assert.equal(preview.frame(), undefined)
+  await settle()
+  assert.equal(preview.frame(), undefined)
+  assert.doesNotMatch(preview.text(), /Saves stay on this device only/)
+
+  read.resolve(json(200, { values: { progress: 10 } }))
+  await settle()
+  assert.equal(preview.frame().props.savedStore.values.progress, 10)
+  assert.match(preview.frame().props.srcDoc, /"progress":10/)
+  assert.notEqual(preview.frame().key, deviceFrame.key)
+})
+
+test('a copy takes the page down and restarts it only on a fresh read of the shared saves', async () => {
+  const key = projectPreviewStorageKey('p', 'index.html')
+  globalThis.localStorage = memoryStorage({ [key]: JSON.stringify({ progress: 25 }) })
+  let reply = () => json(200, { values: { progress: 10 } })
+  const copied = deferred()
+  fakeApi({ data: () => reply(), copy: () => copied.promise })
+  const preview = openPreview()
+  await settle()
+  const before = preview.frame()
+  assert.equal(before.props.savedStore.values.progress, 10)
+
+  const read = deferred()
+  reply = () => read.promise
+  const copying = preview.offer().props.onCopy()
+  // No page runs (and autosaves) while the copy is in flight...
+  assert.equal(preview.frame(), undefined)
+  copied.resolve(json(204))
+  await copying
+  await settle()
+  // ...nor on the earlier snapshot while the shared saves are read again.
+  assert.equal(preview.frame(), undefined)
+
+  read.resolve(json(200, { values: { progress: 25 } }))
+  await settle()
+  assert.equal(preview.frame().props.savedStore.values.progress, 25)
+  assert.match(preview.frame().props.srcDoc, /"progress":25/)
+  assert.notEqual(preview.frame().key, before.key)
+  assert.match(preview.text(), /Copied 1 save to the project\./)
+})
+
+// Finding: each path committed on its own, so a refused second save left the
+// first one replaced while the tab still offered both and retried both.
+test('a copy the server refuses changes nothing, says so, and restarts on the shared saves', async () => {
+  const key = projectPreviewStorageKey('p', 'index.html')
+  globalThis.localStorage = memoryStorage({ [key]: JSON.stringify({ progress: 25, replay: 'frames' }) })
+  const api = fakeApi({
+    data: () => json(200, { values: { progress: 10 } }),
+    copy: () => json(413, { detail: '“replay” is larger than the 64 KB one shared save holds.' }),
+  })
+  const preview = openPreview()
+  await settle()
+  const before = preview.frame()
+
+  await preview.offer().props.onCopy()
+  await settle()
+  assert.deepEqual(api.calls.filter(([kind]) => kind !== 'read'), [['copy', { progress: 25, replay: 'frames' }]])
+  assert.equal(preview.offer().props.count, 2)
+  assert.equal(preview.offer().props.error, 'Nothing was copied. “replay” is larger than the 64 KB one shared save holds.')
+  assert.equal(api.calls.filter(([kind]) => kind === 'read').length, 2)
+  assert.notEqual(preview.frame().key, before.key)
+  assert.equal(preview.frame().props.savedStore.values.progress, 10)
+  assert.doesNotMatch(preview.text(), /Copied/)
+})
+
+// Finding: a private preview's save notified a shared frame of the same
+// source, changing what its page peeked without any shared write.
+test('only a frame on the browser-private store hears of private saves', () => {
+  const key = projectPreviewStorageKey('p', 'index.html')
+  globalThis.localStorage = memoryStorage({ [key]: JSON.stringify({ progress: 99 }) })
+  const listeners = new Map()
+  globalThis.window = {
+    addEventListener: (type, fn) => listeners.set(type, [...(listeners.get(type) || []), fn]),
+    removeEventListener: (type, fn) => listeners.set(type, (listeners.get(type) || []).filter(other => other !== fn)),
+  }
+  const fire = (type, event) => { for (const fn of listeners.get(type) || []) fn(event) }
+  const notices = []
+  const mount = savedStore => renderHook(() => withRefs(ProjectPreviewFrame({
+    projectId: 'p', sourcePath: 'index.html', title: 'Game', srcDoc: '<p>game</p>', savedStore,
+  }), () => ({ contentWindow: { postMessage: message => notices.push(message) } })))
+  const privateSave = () => {
+    fire(PROJECT_PREVIEW_STORAGE_EVENT, { detail: { storageKey: key, path: 'progress', value: 99 } })
+    fire('storage', { key, oldValue: JSON.stringify({ progress: 10 }) })
+  }
+
+  const shared = mount({ values: { progress: 10 }, save: async () => {}, remove: async () => {} })
+  privateSave()
+  assert.deepEqual(notices, [])
+  shared.unmount()
+
+  const local = mount(null)
+  privateSave()
+  assert.deepEqual(notices, [
+    { type: 'mobius:project-preview-storage-changed', path: 'progress', value: 99 },
+    { type: 'mobius:project-preview-storage-changed', path: 'progress', value: 99 },
+  ])
+  local.unmount()
 })

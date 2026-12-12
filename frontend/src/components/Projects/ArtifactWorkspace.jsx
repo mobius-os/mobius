@@ -196,25 +196,31 @@ export function ResultPreview({ projectId, artifact, version, thumbnail = false,
 // shared saves cannot load, the page does not start on this browser's private
 // saves behind the person's back: they retry, or choose to play with saves
 // kept on this device only.
+// A frame runs only on the view loaded for exactly what it shows now: its
+// document, its store and its identity are committed together once they are
+// ready. A reload, a rebuild, a copy or a change of where saves are kept takes
+// the frame down until its replacement has loaded, so no page keeps writing
+// from a snapshot that is no longer the one it would start from.
 export function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version, name, thumbnail, saves }) {
-  const [doc, setDoc] = useState('')
-  const [savedStore, setSavedStore] = useState(null)
+  const [view, setView] = useState(null)
   const [error, setError] = useState('')
   const [savesError, setSavesError] = useState('')
   const [deviceOnly, setDeviceOnly] = useState(false)
   const [offer, setOffer] = useState(null)
   const [copying, setCopying] = useState(false)
   const [offerError, setOfferError] = useState('')
-  const [loading, setLoading] = useState(true)
+  const [copied, setCopied] = useState(0)
   const [reload, setReload] = useState(0)
   const [width, setWidth] = useState('desktop')
   const entry = entryPath
   const shared = saves && !deviceOnly
   const storageKey = projectPreviewStorageKey(projectId, sourcePath || entry)
+  const request = previewRequest({ projectId, artifactId, entry, version, reload, shared, storageKey })
+  const current = view?.request === request ? view : null
   useEffect(() => {
     const controller = new AbortController()
     let active = true
-    setLoading(true); setError(''); setSavesError('')
+    setError(''); setSavesError('')
     ;(async () => {
       try {
         const res = await api.projects.artifactOutput(projectId, artifactId, entry, { signal: controller.signal })
@@ -246,79 +252,91 @@ export function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, v
           } catch (cause) {
             if (cause?.name === 'AbortError') throw cause
             if (active) {
-              setSavedStore(null); setDoc(''); setOffer(null)
+              setOffer(null)
               setSavesError(cause?.message || 'The shared saves could not load.')
             }
             return
           }
         }
         if (!active) return
-        const assembled = await assembleProjectHtmlPreview(html, entry, loadText, loadDataUri, 'personal', store?.values)
+        const doc = await assembleProjectHtmlPreview(html, entry, loadText, loadDataUri, 'personal', store?.values)
         if (active) {
-          setSavedStore(store); setDoc(assembled)
+          setView({ request, doc, store })
           setOffer(store ? privateSavesOffer(browserStorage(), storageKey) : null)
         }
       } catch (cause) {
         if (active && cause?.name !== 'AbortError') setError(cause?.message || 'The artifact could not be loaded.')
-      } finally {
-        if (active) setLoading(false)
       }
     })()
     return () => { active = false; controller.abort() }
-  }, [projectId, artifactId, entry, version, reload, shared, storageKey])
+  }, [projectId, artifactId, entry, version, reload, shared, storageKey, request])
 
+  // One request keeps all the copies or none. Either way the page restarts on
+  // a fresh read of the shared saves; until then it is not running, so it
+  // cannot save over what was just copied.
   const copyOffer = async () => {
-    setCopying(true); setOfferError('')
+    if (!current?.store || !offer) return
+    setCopying(true); setOfferError(''); setCopied(0)
     try {
-      await copyPrivateSaves(browserStorage(), storageKey, savedStore.save)
+      const count = await copyPrivateSaves(browserStorage(), storageKey, current.store.copy)
       dismissPrivateSavesOffer(browserStorage(), storageKey, offer.signature)
       setOffer(null)
-      // The page started from the earlier snapshot; restart it on the copies.
-      setReload(value => value + 1)
+      setCopied(count)
     } catch (cause) {
-      setOfferError(cause?.message || 'The saves could not be copied.')
+      setOfferError(`Nothing was copied. ${cause?.message || 'The saves could not be copied.'}`)
     } finally {
       setCopying(false)
+      setReload(value => value + 1)
     }
   }
   const dismissOffer = () => {
     dismissPrivateSavesOffer(browserStorage(), storageKey, offer.signature)
-    setOffer(null)
+    setOffer(null); setOfferError('')
   }
 
   if (error) return <div className="project-document__empty" role="alert"><h2>Couldn’t load this artifact</h2><p>{error}</p></div>
   if (savesError) return <SharedSavesUnavailable message={savesError}
     onRetry={() => setReload(value => value + 1)} onPlayOnDevice={() => setDeviceOnly(true)} />
-  if (loading && !doc) return <div className="project-document__empty" role="status"><p>Loading artifact…</p></div>
-  const replaced = offer && savedStore ? offer.paths.filter(path => Object.hasOwn(savedStore.values, path)).length : 0
+  if (!current || copying) return <div className="project-document__empty" role="status"><p>{copying ? 'Copying saves to the project…' : 'Loading artifact…'}</p></div>
+  const store = current.store
+  const replaced = offer && store ? offer.paths.filter(path => Object.hasOwn(store.values, path)).length : 0
   return (
     <div className="artifact-viewer__website">
       {!thumbnail && <div className="artifact-viewer__actions" role="toolbar" aria-label="Website preview controls">
         <button type="button" onClick={() => setReload(value => value + 1)}>Reload</button>
         <button type="button" aria-pressed={width === 'phone'} onClick={() => setWidth('phone')}>Phone</button>
         <button type="button" aria-pressed={width === 'desktop'} onClick={() => setWidth('desktop')}>Desktop</button>
-        {saves && deviceOnly && <>
+        {saves && !store && <>
           <span className="artifact-saves__device-note">Saves stay on this device only</span>
           <button type="button" onClick={() => setDeviceOnly(false)}>Use shared saves</button>
         </>}
       </div>}
-      {offer && savedStore && <PrivateSavesOffer count={offer.paths.length} replaced={replaced}
+      {offer && store && <PrivateSavesOffer count={offer.paths.length} replaced={replaced}
         copying={copying} error={offerError} onCopy={copyOffer} onDismiss={dismissOffer} />}
+      {!offer && store && copied > 0 && <p className="artifact-saves__copied" role="status">
+        {copied === 1 ? 'Copied 1 save to the project.' : `Copied ${copied} saves to the project.`}
+      </p>}
       <div className={`artifact-preview artifact-preview--${width}`}>
         <ProjectPreviewFrame
-          key={`${artifactId}:${version}:${reload}:${shared ? 'shared' : 'device'}`}
+          key={current.request}
           projectId={projectId}
           sourcePath={sourcePath || entry}
           title={`${name} preview`}
           className="artifact-preview__frame"
-          srcDoc={doc}
+          srcDoc={current.doc}
           allowFullscreen={!thumbnail}
           readOnlyStorage={thumbnail}
-          savedStore={savedStore}
+          savedStore={store}
         />
       </div>
     </div>
   )
+}
+
+// What a preview frame is loaded for. A view committed for any other request
+// is stale and is never shown.
+function previewRequest({ projectId, artifactId, entry, version, reload, shared, storageKey }) {
+  return JSON.stringify([projectId, artifactId, entry, version, reload, shared ? 'shared' : 'device', storageKey])
 }
 
 export function SharedSavesUnavailable({ message, onRetry, onPlayOnDevice }) {
@@ -441,7 +459,8 @@ function ImagePreview({ projectId, artifactId, entryPath, version, name }) {
 }
 
 // A result's server-side saves. A read that fails rejects (the tab then asks
-// before playing without them), and so does every refused save or removal.
+// before playing without them), and so does every refused save, removal or
+// copy.
 export async function loadResultSaves(projectId, artifactId, signal) {
   const failure = async (response, fallback) => {
     let detail = ''
@@ -467,5 +486,7 @@ export async function loadResultSaves(projectId, artifactId, signal) {
     values: body.values,
     save: async (path, value) => write(await api.projects.putArtifactData(projectId, artifactId, path, value)),
     remove: async path => write(await api.projects.deleteArtifactData(projectId, artifactId, path)),
+    // Several saves at once, all kept or none (copying this browser's saves).
+    copy: async values => write(await api.projects.copyArtifactData(projectId, artifactId, values)),
   }
 }

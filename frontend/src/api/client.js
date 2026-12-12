@@ -1580,6 +1580,11 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data?path=${encodeURIComponent(path)}`,
       { method: 'DELETE' },
     ),
+    // `values` ({ path: value }) are stored together or not at all.
+    copyArtifactData: (projectId, artifactId, values) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data`,
+      { method: 'PATCH', body: JSON.stringify({ values }) },
+    ),
     // Files one of the owner's existing chats under the project (moving it from another).
     linkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,

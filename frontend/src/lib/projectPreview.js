@@ -308,10 +308,12 @@ export function dismissPrivateSavesOffer(storage, storageKey, signature) {
   }
 }
 
-// Copy every private save to the shared store, one save at a time; the first
-// refusal rejects. The browser's own copies stay where they are.
-export async function copyPrivateSaves(storage, storageKey, save) {
+// Copy every private save to the shared store in one request, which keeps all
+// of them or none: `copy({ path: value })` rejects when the server refuses the
+// set, and then no shared save has changed. The browser's own copies stay
+// where they are.
+export async function copyPrivateSaves(storage, storageKey, copy) {
   const entries = privateSaves(storage, storageKey)
-  for (const [path, value] of entries) await save(path, value)
+  if (entries.length) await copy(Object.fromEntries(entries))
   return entries.length
 }

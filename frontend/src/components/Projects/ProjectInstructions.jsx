@@ -32,11 +32,22 @@ async function readText(projectId, path) {
 // newer save is reported as a conflict instead of being overwritten, and a
 // refetch while typing never moves it.
 export function editDraft(draft, text, loaded) {
+  // While a save is in flight (`pending`) every edit is kept, even one back to
+  // the old text: the save may commit something else, and draftAfterSave
+  // compares against what it committed.
+  if (draft?.pending) return { ...draft, text }
   const revision = loaded?.revision ?? null
   const content = loaded?.content ?? ''
   // Typing back to the file as it is now leaves nothing to save.
   if (text === content && (draft == null || draft.revision === revision)) return null
   return draft ? { ...draft, text } : { text, revision, base: content }
+}
+
+// The draft while its save is in flight, and again once that save failed.
+export function draftSaving(draft, saving) {
+  if (draft == null) return draft
+  const { pending: _pending, ...rest } = draft
+  return saving ? { ...rest, pending: true } : rest
 }
 
 export function draftIsDirty(draft) {
@@ -45,11 +56,12 @@ export function draftIsDirty(draft) {
 
 // After `sent` was saved as `revision`: nothing is left when the text is still
 // what was sent; typing that came meanwhile stays unsaved, now on top of the
-// saved text.
+// saved text, even when it went back to the text from before the save.
 export function draftAfterSave(draft, sent, revision) {
   if (draft == null || draft.text === sent.text) return null
-  if (draft.revision !== sent.revision) return draft
-  return { ...draft, revision, base: sent.text }
+  const kept = draftSaving(draft, false)
+  if (kept.revision !== sent.revision) return kept
+  return { ...kept, revision, base: sent.text }
 }
 
 // One Markdown file, edited in place with a revision check so two people
@@ -91,8 +103,9 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
 
   async function save() {
     if (!dirty || busy) return
-    const sent = draft
+    const sent = draftSaving(draft, false)
     setBusy(true); setStatus('')
+    setDraft(current => draftSaving(current, true))
     try {
       const saved = await jsonOrThrow(await writeProjectFile(projectId, path, sent.text, sent.revision), 'Save failed')
       const fresh = await fileQuery.refetch()
@@ -102,6 +115,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       setStatus(left ? '' : 'Saved')
       await onSaved?.(saved)
     } catch (error) {
+      setDraft(current => draftSaving(current, false))
       setStatus(error.status === 409 || error.status === 412
         ? 'Someone else changed this meanwhile. Copy your text, reload, and apply it again.'
         : error.message)

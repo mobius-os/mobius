@@ -353,3 +353,26 @@ def read_project_saves(data_root: Path) -> dict:
 def check_project_save_write(data_root: Path, file_path: Path, new_size: int) -> int:
   """The per-result 100-save and 1 MB caps for one pending save."""
   return check_artifact_write(data_root, file_path, new_size, is_project_save_file)
+
+
+def check_project_save_batch(data_root: Path, writes: list[tuple[Path, int]]) -> None:
+  """The per-result caps for several saves written together.
+
+  ``writes`` is ``[(file_path, new_size)]`` for distinct save files. Each
+  replaced save's size is charged back, so the set fits exactly when all of it
+  together ends within 100 saves and 1 MB.
+  """
+  total, key_count = artifact_usage(data_root, is_project_save_file)
+  for file_path, new_size in writes:
+    try:
+      existing = file_path.is_file()
+      old_size = file_path.stat().st_size if existing else 0
+    except OSError:
+      existing, old_size = False, 0
+    if not existing:
+      key_count += 1
+    total += new_size - old_size
+  if key_count > MAX_ARTIFACT_KEYS:
+    raise ArtifactQuotaError(400, f"The shared saves hold at most {MAX_ARTIFACT_KEYS} saves.")
+  if total > MAX_ARTIFACT_TOTAL_BYTES:
+    raise ArtifactQuotaError(413, "These saves would take the shared saves past their 1 MB limit.")

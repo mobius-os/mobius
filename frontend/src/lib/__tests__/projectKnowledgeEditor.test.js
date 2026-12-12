@@ -117,6 +117,34 @@ test('typing during a save stays unsaved, and the next save builds on the saved 
   } finally { view.view.unmount() }
 })
 
+test('typing back to the original text during a save keeps it, and the next save sends it', async () => {
+  const view = editor()
+  try {
+    view.type('edited')
+    let finish
+    server.write = content => new Promise(resolve => { finish = () => resolve({ body: accept(content) }) })
+    view.save().props.onClick()
+    await settle()
+    // Back to the file as it was loaded, while the save of 'edited' is in flight.
+    view.type('v1')
+    finish()
+    await settle()
+    // The save committed 'edited'; what the user typed afterwards still stands.
+    assert.equal(view.textarea().props.value, 'v1')
+    assert.equal(view.status(), 'Unsaved changes')
+    assert.equal(view.save().props.disabled, false)
+    server.write = null
+    view.save().props.onClick()
+    await settle()
+    assert.deepEqual(server.writes, [
+      { content: 'edited', expectedRevision: 'r1' },
+      { content: 'v1', expectedRevision: 'r2' },
+    ])
+    assert.equal(view.status(), 'Saved')
+    assert.equal(server.file.content, 'v1')
+  } finally { view.view.unmount() }
+})
+
 test('a viewer reads the file with nothing to save', () => {
   const view = editor({ readOnly: true })
   try {

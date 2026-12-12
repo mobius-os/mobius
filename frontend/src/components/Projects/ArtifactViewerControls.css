@@ -28,3 +28,4 @@
 .artifact-saves__device-note { color: var(--muted); font-size: 12px; }
 .artifact-saves__offer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 10px; border-bottom: 1px solid var(--border-light); background: var(--surface); font-size: 12px; }
 .artifact-saves__offer p { flex: 1 1 240px; margin: 0; }
+.artifact-saves__copied { margin: 0; padding: 6px 10px; border-bottom: 1px solid var(--border-light); background: var(--surface); color: var(--muted); font-size: 12px; }

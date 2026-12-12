@@ -42,9 +42,15 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
   )
 
   useEffect(() => {
-    const notifyFrame = (path, value) => frameRef.current?.contentWindow?.postMessage({
-      type: 'mobius:project-preview-storage-changed', path, value,
-    }, '*')
+    // Changes to the browser-private namespace (another preview of the same
+    // source, another tab) reach only a frame that runs on it; a frame on
+    // shared saves never sees a private value as if it were shared.
+    const notifyFrame = (path, value) => {
+      if (savedRef.current) return
+      frameRef.current?.contentWindow?.postMessage({
+        type: 'mobius:project-preview-storage-changed', path, value,
+      }, '*')
+    }
     const onMessage = event => {
       if (event.source !== frameRef.current?.contentWindow) return
       const message = event.data
@@ -81,7 +87,7 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
       }
     }
     const onStorage = event => {
-      if (event.key !== storageKey) return
+      if (event.key !== storageKey || savedRef.current) return
       let previous = {}
       try {
         previous = event.oldValue ? JSON.parse(event.oldValue) : {}
