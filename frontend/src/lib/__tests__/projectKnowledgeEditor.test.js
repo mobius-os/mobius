@@ -366,7 +366,8 @@ test('a refused save fetches their version, says how to merge, and keeps the rea
       await settle(); await settle()
       assert.equal(kept.text, 'mine')
       assert.equal(kept.error, CONFLICT_MESSAGE)
-      assert.match(CONFLICT_MESSAGE, /press Discard to see their version/)
+      assert.match(CONFLICT_MESSAGE, /Replace theirs with mine/)
+      assert.match(CONFLICT_MESSAGE, /press Discard to see theirs/)
       assert.ok(reads > before, 'their version is fetched after the refusal')
     } finally { editorWithDraft.unmount() }
     // A skill closed meanwhile shows the reason when opened again.
@@ -442,6 +443,55 @@ test('the leave question learns which unsaved drafts are still being sent', () =
     view.result.current.updaterFor('AGENTS.md')({ text: 'x', revision: 'r1', base: 'v1', pending: true })
     view.rerender()
     assert.deepEqual(reports.at(-1), ['AGENTS.md', 'Instructions', true])
+  } finally { view.unmount() }
+})
+
+test('Ctrl+S on a removed file’s draft sends nothing, like the disabled Save', async () => {
+  client.setQueryData(fileKey(PATH), { content: '', revision: null })
+  const kept = { text: 'my rules', revision: 'r1', base: 'old rules' }
+  const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft() {} }))
+  try {
+    elementsOf(view.result.current).find(element => element.type === 'textarea').props.onKeyDown({ key: 's', ctrlKey: true, preventDefault() {} })
+    await settle()
+    assert.deepEqual(server.writes, [])
+  } finally { view.unmount() }
+})
+
+test('after someone else saves, Replace theirs with mine keeps the draft on its own file and saves over their version', async () => {
+  // Their save (r2) is loaded; the draft began on r1.
+  client.setQueryData(fileKey(PATH), { content: 'their rules', revision: 'r2' })
+  server.file = { content: 'their rules', revision: 'r2' }
+  let kept = { text: 'my rules', revision: 'r1', base: 'v1' }
+  const props = () => ({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } })
+  const view = renderHook(() => FileEditor(props()))
+  try {
+    const all = () => elementsOf(view.result.current)
+    all().find(element => element.type === 'button' && element.props.children === 'Replace theirs with mine').props.onClick()
+    view.rerender()
+    assert.deepEqual(kept, { text: 'my rules', revision: 'r2', base: 'their rules', error: null })
+    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    await settle()
+    assert.deepEqual(server.writes.at(-1), { content: 'my rules', expectedRevision: 'r2' })
+  } finally { view.unmount() }
+})
+
+test('a new skill may not take the name an unsaved draft still belongs to', async () => {
+  // A draft for a skill someone removed: its row is an orphan now.
+  const view = renderHook(() => {
+    const kept = useKeptDrafts(null, () => 'the foo skill')
+    if (!kept.drafts['.mobius/skills/foo/SKILL.md']) kept.updaterFor('.mobius/skills/foo/SKILL.md')({ text: 'mine', revision: 'r3', base: 'old' })
+    return SkillsSection({ projectId: PROJECT_ID, knowledge: { ...KNOWLEDGE, skills: [] }, onChanged() {}, drafts: kept.drafts, draftFor: kept.updaterFor })
+  })
+  try {
+    view.rerender()
+    const all = () => elementsOf(view.result.current)
+    all().find(element => element.props['aria-label'] === 'New skill name').props.onChange({ target: { value: 'foo' } })
+    view.rerender()
+    all().find(element => element.type === 'form').props.onSubmit({ preventDefault() {} })
+    await settle()
+    view.rerender()
+    assert.deepEqual(server.writes, [])
+    assert.ok(all().some(element => element.props.className === 'projects-error' && element.props.children === 'A skill with that name already exists.'))
   } finally { view.unmount() }
 })
 

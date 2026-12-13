@@ -79,7 +79,7 @@ import { buildEventProjectId, isArtifactBuildEvent, projectEntryTarget, resultDi
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
-import { refreshProjectTopics } from '../../lib/projectLive.js'
+import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectLive.js'
 import {
   appSourceProjectId,
   linkedProjectAppId,
@@ -3654,6 +3654,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         void queryClient.invalidateQueries({
           queryKey: ['projects', 'git', projectId],
         })
+        refreshProjectKnowledge(queryClient, projectId)
         window.dispatchEvent(new CustomEvent('mobius:project-change', {
           detail: ev,
         }))
@@ -3895,6 +3896,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           void queryClient.invalidateQueries({
             queryKey: ['projects', 'git', String(projectId)],
           })
+          refreshProjectKnowledge(queryClient, projectId)
           // The same fact as the cursor's agent_run_completed row: an open
           // project refreshes its selected file now instead of on its next poll.
           window.dispatchEvent(new CustomEvent('mobius:project-change', {

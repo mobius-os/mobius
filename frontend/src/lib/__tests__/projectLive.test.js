@@ -7,7 +7,7 @@ globalThis.CustomEvent ??= class CustomEvent extends Event {
 }
 globalThis.location ??= { protocol: 'https:', host: 'me.example' }
 
-const { followProject, projectFeedUrl, applyProjectChanges } = await import('../projectLive.js')
+const { followProject, projectFeedUrl, applyProjectChanges, refreshProjectKnowledge } = await import('../projectLive.js')
 
 function fakeClient() {
   const invalidated = []
@@ -197,4 +197,12 @@ test('a file change also refreshes open Knowledge files and the Knowledge manife
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.ok(read.includes(JSON.stringify(['projects', 'knowledge-file', 'p1'])))
   assert.ok(read.includes(JSON.stringify(['projects', 'knowledge', 'p1'])))
+})
+
+test('the owner’s change events refresh Knowledge the same way', async () => {
+  const read = []
+  const queryClient = { cancelQueries: async () => {}, invalidateQueries: async filter => { read.push(JSON.stringify(filter.queryKey)) } }
+  refreshProjectKnowledge(queryClient, 7)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(read.sort(), [JSON.stringify(['projects', 'knowledge', '7']), JSON.stringify(['projects', 'knowledge-file', '7'])].sort())
 })
