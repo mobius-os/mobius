@@ -133,10 +133,21 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     }
   }
 
-  if (fileQuery.isLoading) return <p className="knowledge__muted" role="status">Loading…</p>
-  if (fileQuery.isError) return <p className="projects-error" role="alert">{fileQuery.error.message}</p>
+  // Only a file that never loaded blocks the editor: a failed refresh keeps
+  // the text box, and with it any draft, and says so beside it.
+  if (loaded == null) {
+    if (fileQuery.isError) return <div role="alert"><p className="projects-error">{fileQuery.error.message}</p><button type="button" onClick={() => void fileQuery.refetch()}>Try again</button></div>
+    return <p className="knowledge__muted" role="status">Loading…</p>
+  }
+  const refreshFailed = fileQuery.isError
   return (
     <div className="knowledge__editor">
+      {refreshFailed && (
+        <div className="knowledge__refresh-error" role="alert">
+          <p className="projects-error">Couldn’t refresh this file: {fileQuery.error.message}</p>
+          <button type="button" onClick={() => void fileQuery.refetch()}>Try again</button>
+        </div>
+      )}
       <textarea
         aria-label={label}
         value={value}
@@ -247,10 +258,21 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
   }
   const [reviewBusy, setReviewBusy] = useState(false)
 
-  if (query.isLoading) return <p className="knowledge__muted" role="status">Loading…</p>
-  if (query.isError) return <div role="alert"><p className="projects-error">{query.error.message}</p><button type="button" onClick={() => query.refetch()}>Try again</button></div>
+  // The blocking error is for a first load only. A failed background refresh
+  // keeps the editors mounted, so their drafts and the leave warning survive,
+  // and shows the error with Try again above them.
+  if (knowledge == null) {
+    if (query.isError) return <div role="alert"><p className="projects-error">{query.error.message}</p><button type="button" onClick={() => query.refetch()}>Try again</button></div>
+    return <p className="knowledge__muted" role="status">Loading…</p>
+  }
   return (
     <div className="knowledge knowledge__body">
+      {query.isError && (
+        <div className="knowledge__refresh-error" role="alert">
+          <p className="projects-error">Couldn’t refresh Knowledge: {query.error.message} Your unsaved text is kept.</p>
+          <button type="button" onClick={() => void query.refetch()}>Try again</button>
+        </div>
+      )}
       {knowledge.review_pending && (
         <div className="knowledge__review" role="status">
           <ShieldAlert size={18} aria-hidden="true" />

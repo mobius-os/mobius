@@ -13,14 +13,14 @@ import { QUERY_SHIM, HOOK_SHIM, elementsOf, shimHooksFor } from './componentHook
 // The editors run their own hooks; the file calls are stand-ins a test answers.
 const hooks = shimHooksFor({
   '/components/Projects/ProjectInstructions.jsx?hooks': {
-    '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args) } }
+    '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
       export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`,
     '../../api/projectFiles.js': 'export function writeProjectFile(...args) { return globalThis.__knowledge.write(...args) }',
   },
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { FileEditor, SkillsSection, editDraft } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
@@ -222,6 +222,55 @@ test('an editor reopened while its kept draft is still saving sends nothing more
     // Still protected until the first save settles.
     assert.equal(reported.get(PATH), 'Instructions')
   } finally { view.view.unmount() }
+})
+
+const unavailable = () => ({ error: Object.assign(new Error('Service unavailable.'), { status: 503 }) })
+
+test('a failed refresh of a file keeps its editor, its draft and the leave warning', async () => {
+  const { reported, onDirtyChange } = dirtyReports()
+  const view = editor({ onDirtyChange })
+  try {
+    view.type('my unsaved text')
+    globalThis.__knowledge.read = async () => unavailable()
+    await client.refetchQueries({ queryKey: fileKey(PATH) })
+    await settle()
+    assert.equal(view.textarea().props.value, 'my unsaved text')
+    assert.equal(reported.get(PATH), 'Instructions')
+    const notice = elementsOf(view.view.result.current).find(element => element.props.className === 'knowledge__refresh-error')
+    assert.ok(notice, 'the refresh error shows beside the editor')
+    // Recovery brings the file back without touching the draft.
+    globalThis.__knowledge.read = async () => ({ status: 200, body: { ...server.file } })
+    await client.refetchQueries({ queryKey: fileKey(PATH) })
+    await settle()
+    assert.equal(view.textarea().props.value, 'my unsaved text')
+    assert.equal(elementsOf(view.view.result.current).some(element => element.props.className === 'knowledge__refresh-error'), false)
+  } finally { view.view.unmount() }
+})
+
+test('a failed background refresh of Knowledge keeps the editors mounted', async () => {
+  const knowledgeKey = ['projects', 'knowledge', PROJECT_ID]
+  client.setQueryData(knowledgeKey, KNOWLEDGE)
+  globalThis.__knowledge.knowledge = async () => unavailable()
+  const view = renderHook(() => ProjectInstructions({ project: { id: PROJECT_ID }, onDirtyChange() {} }))
+  try {
+    await client.refetchQueries({ queryKey: knowledgeKey })
+    await settle()
+    const all = elementsOf(view.result.current)
+    assert.ok(all.some(element => element.props.className === 'knowledge__refresh-error'), 'the error shows above the editors')
+    assert.ok(all.filter(element => element.type === FileEditor).length >= 2, 'Instructions and Memory editors stay mounted')
+    assert.ok(all.some(element => element.type === SkillsSection), 'the skills stay mounted')
+  } finally { view.unmount() }
+})
+
+test('Knowledge that never loaded shows the error with Try again instead of editors', async () => {
+  globalThis.__knowledge.knowledge = async () => unavailable()
+  const view = renderHook(() => ProjectInstructions({ project: { id: PROJECT_ID }, onDirtyChange() {} }))
+  try {
+    await settle(); await settle()
+    const all = elementsOf(view.result.current)
+    assert.equal(all.some(element => element.type === FileEditor), false)
+    assert.ok(all.some(element => element.type === 'button' && element.props.children === 'Try again'))
+  } finally { view.unmount() }
 })
 
 test('a viewer reads the file with nothing to save', () => {
