@@ -16,7 +16,8 @@ import {
   CONTEXT_REQUEST, CONTEXT_RESPONSE, CONTEXT_RESPONSE_TIMEOUT_MS,
   isEmbedMessage, isProjectChatInstance, retainEmbedSessionAfterExchangeFailure, sanitizeEmbedGuidance,
 } from '../../lib/chatEmbed.js'
-import { DESKTOP_DENSITY_CLASS, followDesktopBreakpoint } from '../../lib/desktopDensity.js'
+import { DESKTOP_DENSITY_CLASS } from '../../lib/desktopDensity.js'
+import { followDesktopBreakpoint } from '../../lib/followDesktopBreakpoint.js'
 import {
   EMPTY_TURN_DONE_GATE,
   advanceTurnDoneGate,

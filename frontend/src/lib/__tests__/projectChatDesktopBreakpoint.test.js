@@ -8,8 +8,8 @@ import {
   DESKTOP_DENSITY_CLASS,
   DESKTOP_DENSITY_FOLLOW_ATTR,
   desktopDensityScale,
-  followDesktopBreakpoint,
 } from '../desktopDensity.js'
+import { followDesktopBreakpoint } from '../followDesktopBreakpoint.js'
 import { makeChat } from '../../../public/mobius-runtime.js'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 import { shimHooksFor, flush } from './componentHooksHarness.mjs'

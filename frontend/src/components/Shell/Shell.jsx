@@ -2151,23 +2151,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'Project creation failed:')
-    const failures = []
-    let done = 0
-    let next = 0
-    const worker = async () => {
-      while (next < files.length) {
-        const file = files[next++]
-        try {
-          const bytes = await file.read()
-          await jsonOrThrow(await api.projects.writeBytes(project.id, file.path, bytes, null), `${file.path}:`)
-        } catch (cause) {
-          failures.push(`${file.path} (${cause?.message || 'failed'})`)
-        }
-        done += 1
-        onProgress?.(done)
-      }
-    }
-    await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker))
+    const { writeImportedFiles } = await import('../../lib/projectImportFiles.js')
+    const failures = await writeImportedFiles(files, async (path, bytes) => {
+      await jsonOrThrow(await api.projects.writeBytes(project.id, path, bytes, null), `${path}:`)
+    }, onProgress)
     projectsRef.current = [
       project,
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),

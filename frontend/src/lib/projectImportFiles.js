@@ -112,3 +112,26 @@ export function entriesFromZip(buffer) {
   }
   return entries
 }
+
+// Write each chosen file into the new project, four at a time, reporting
+// progress; returns the files that could not be written, with why. The shell
+// loads this only when an import starts.
+export async function writeImportedFiles(files, write, onProgress) {
+  const failures = []
+  let done = 0
+  let next = 0
+  const worker = async () => {
+    while (next < files.length) {
+      const file = files[next++]
+      try {
+        await write(file.path, await file.read())
+      } catch (cause) {
+        failures.push(`${file.path} (${cause?.message || 'failed'})`)
+      }
+      done += 1
+      onProgress?.(done)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker))
+  return failures
+}
