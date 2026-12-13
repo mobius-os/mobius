@@ -81,6 +81,20 @@ test('a member’s open project stays, with its settings and drafts, when a back
   assert.match(markup, /Your open work is kept/)
 })
 
+test('a member removed from the project is told plainly, and can still copy unsaved text', () => {
+  const projectId = 'project-11'
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(['projects', 'detail', projectId], { id: projectId, name: 'Garden' })
+  client.setQueryData(['projects', 'collaboration', projectId], { role: 'editor', members: [] })
+  client.getQueryCache().find({ queryKey: ['projects', 'collaboration', projectId] })
+    .setState({ status: 'error', error: Object.assign(new Error('Project access has been revoked.'), { status: 403 }) })
+  globalThis.__memberWorkspaceProps = null
+  const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(MemberProject, { projectId })))
+  assert.ok(globalThis.__memberWorkspaceProps)
+  assert.match(markup, /You no longer have access to Garden\. Copy anything you still need/)
+})
+
 function memberWorkspace(role) {
   const projectId = 'project-9'
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })

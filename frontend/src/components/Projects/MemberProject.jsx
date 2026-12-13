@@ -102,12 +102,18 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
     )
   }
   const refreshError = detail.error || membership.query.error
+  // Removed from the project (or the project is gone), as opposed to the
+  // owner's Möbius being briefly out of reach: the screen still stays, so
+  // unsaved text can be copied, but it says plainly that nothing saves now.
+  const accessEnded = [401, 403, 404].includes(refreshError?.status)
   const owner = membership.members.find(member => member.role === 'owner')
   return (
     <>
     {(detail.isError || membership.query.isError) && (
       <div className="member-project__refresh-error" role="alert">
-        <span>Couldn’t reach {name}: {refreshError?.message || 'the project is unavailable right now.'} Your open work is kept.</span>
+        <span>{accessEnded
+          ? `You no longer have access to ${name}. Copy anything you still need: it can’t be saved here.`
+          : `Couldn’t reach ${name}: ${refreshError?.message || 'the project is unavailable right now.'} Your open work is kept.`}</span>
         <button type="button" onClick={retry}>Try again</button>
       </div>
     )}
