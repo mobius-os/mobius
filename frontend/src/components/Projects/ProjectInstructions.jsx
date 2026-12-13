@@ -146,6 +146,18 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     onDirtyChange?.(path, dirty ? name : null)
     return () => onDirtyChange?.(path, null)
   }, [onDirtyChange, path, name, dirty])
+  // A newer read than the one the draft began on shows exactly its text on
+  // the server (a save whose answer was lost, or a collaborator saving the
+  // same words): it is confirmed there, so nothing is left unsaved. The read
+  // the draft began on can't confirm anything: after a refusal it is the
+  // stale one, from before the change that caused it.
+  const confirmedBy = read => read != null && read.revision != null && read.content != null
+  const confirmedOnServer = draft != null && !draft.pending && confirmedBy(loaded)
+    && loaded.revision !== draft.revision && draft.text === loaded.content
+  useEffect(() => {
+    if (!confirmedOnServer) return
+    setDraft(current => (current != null && !current.pending && current.revision !== loaded.revision && current.text === loaded.content ? null : current))
+  }, [confirmedOnServer, setDraft, loaded])
   // 'Saved' clears by itself after a few seconds; errors stay until the next edit.
   useEffect(() => {
     if (status !== 'Saved') return undefined

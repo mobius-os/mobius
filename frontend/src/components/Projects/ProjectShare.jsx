@@ -102,13 +102,24 @@ export default function ProjectShare() {
       if (projectId) {
         try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
       }
-      // Taken before the project's screen goes, while its drafts still exist.
-      setLeftBehind(unsavedKnowledgeSnapshot())
+      // Taken before the project's screen goes, while its drafts still exist,
+      // and only once: every request that meets the ended session reports it,
+      // and a later report comes after the screen (and its drafts) are gone.
+      setLeftBehind(current => (current.length ? current : unsavedKnowledgeSnapshot()))
       setPhase('expired')
     }
     window.addEventListener('mobius:ephemeral-auth-expired', expired)
     return () => window.removeEventListener('mobius:ephemeral-auth-expired', expired)
   }, [projectId])
+
+  // The unsaved text lives only in this tab now: closing or reloading it asks.
+  const holdingText = leftBehind.length > 0
+  useEffect(() => {
+    if (!holdingText) return undefined
+    const onBeforeUnload = event => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [holdingText])
 
   async function join(event) {
     event.preventDefault()

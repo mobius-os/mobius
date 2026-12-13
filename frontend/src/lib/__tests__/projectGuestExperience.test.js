@@ -312,6 +312,15 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
     assert.equal(all().some(element => element.type?.name === 'SharedProjectWorkspace'), false)
     const rescue = all().find(element => element.type === UnsavedTextToCopy)
     assert.deepEqual(rescue.props.drafts, [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
+    // Every request that meets the ended session reports it; a later report,
+    // after the editor is gone, must not wipe the copy.
+    listeners.get('mobius:ephemeral-auth-expired')()
+    view.rerender()
+    assert.deepEqual(all().find(element => element.type === UnsavedTextToCopy).props.drafts.map(entry => entry.text), ['my unsaved rules'])
+    // Closing or reloading the tab asks while the text is only here.
+    const leave = { prevented: false, preventDefault() { this.prevented = true } }
+    listeners.get('beforeunload')(leave)
+    assert.equal(leave.prevented, true)
     const markup = renderToStaticMarkup(React.createElement(UnsavedTextToCopy, { drafts: rescue.props.drafts, onDone() {} }))
     assert.match(markup, /This session has ended|Your unsaved text/)
     assert.match(markup, /<textarea[^>]*readOnly=""[^>]*>my unsaved rules<\/textarea>|readonly/i)

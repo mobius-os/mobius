@@ -574,6 +574,22 @@ test('the draft store keeps its unsaved text outside the screen until it is save
   assert.deepEqual(mine(), [])
 })
 
+test('a refresh that shows exactly the draft’s text on the server clears it', async () => {
+  // A save whose answer was lost: the draft is kept on the old revision.
+  client.setQueryData(fileKey(PATH), { content: 'v1', revision: 'r1' })
+  let kept = { text: 'edited', revision: 'r1', base: 'v1', error: UNCONFIRMED_MESSAGE }
+  const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } }))
+  try {
+    // A refresh still showing something else keeps it.
+    view.rerender()
+    assert.equal(kept?.text, 'edited')
+    // The refresh shows the save landed: exactly this text, newer revision.
+    client.setQueryData(fileKey(PATH), { content: 'edited', revision: 'r2' })
+    await settle(); view.rerender(); await settle()
+    assert.equal(kept, null)
+  } finally { view.unmount() }
+})
+
 test('a viewer reads the file with nothing to save', () => {
   const view = editor({ readOnly: true })
   try {

@@ -18,3 +18,7 @@
 .project-share__unsaved textarea { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: 13px/1.5 var(--font-mono, ui-monospace, monospace); resize: vertical; }
 .project-share__unsaved button { justify-self: start; min-height: 36px; padding: 0 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); color: var(--text); font: inherit; cursor: pointer; }
 @media (pointer: coarse) { .project-share__unsaved button { min-height: 44px; } }
+
+/* The end screen can hold copyable text taller than a phone: it scrolls
+   (the app's root is fixed and clips), and stays centred when it fits. */
+.project-share--center { height: 100dvh; box-sizing: border-box; overflow-y: auto; align-items: safe center; }
