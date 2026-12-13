@@ -58,7 +58,8 @@ const { GuestChatList } = await vite.ssrLoadModule('/src/components/Projects/Gue
 const { isProjectChatInstance, PROJECT_CHAT_EMBED_ID } = await vite.ssrLoadModule('/src/lib/chatEmbed.js')
 const { DESKTOP_DENSITY_CLASS } = await vite.ssrLoadModule('/src/lib/desktopDensity.js')
 const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx?hooks')
-const { default: ProjectShare } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
+const { default: ProjectShare, UnsavedTextToCopy } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
+const { reportUnsavedKnowledge, unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 const openChatEmbed = await chatEmbedDriver(vite)
@@ -270,5 +271,52 @@ test('leaving a link-shared project asks first: the invitation opened once', asy
       if (value === undefined) delete globalThis[name]
       else globalThis[name] = value
     }
+  }
+})
+
+test('unsaved Knowledge text is held by file, replaced on each report, and forgotten with []', () => {
+  reportUnsavedKnowledge('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'one' }])
+  reportUnsavedKnowledge('b', [{ path: '.mobius/memory.md', label: 'Memory', text: 'notes' }])
+  reportUnsavedKnowledge('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'two' }])
+  assert.deepEqual(unsavedKnowledgeSnapshot().map(entry => entry.text).sort(), ['notes', 'two'])
+  reportUnsavedKnowledge('a', [])
+  reportUnsavedKnowledge('b', [])
+  assert.deepEqual(unsavedKnowledgeSnapshot(), [])
+})
+
+test('when a guest’s session ends, the end screen offers their unsaved Knowledge text to copy, and nothing else', async () => {
+  const stored = new Map([['mobius:project-session:project-9', 'member-pass']])
+  const listeners = new Map()
+  const saved = { window: globalThis.window, sessionStorage: globalThis.sessionStorage, document: globalThis.document, __shareSession: globalThis.__shareSession }
+  globalThis.__shareSession = { cleared: 0, confirm: async () => false }
+  globalThis.window = {
+    location: { pathname: '/shared/project/project-9', hash: '', search: '' },
+    history: { replaceState() {} },
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: type => listeners.delete(type),
+    setTimeout() {},
+  }
+  globalThis.sessionStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) }
+  globalThis.document = { getElementById: () => null }
+  // The guest's Knowledge editor holds an unsaved draft when access is revoked.
+  reportUnsavedKnowledge('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
+  const view = renderHook(() => ProjectShare())
+  try {
+    const all = () => elementsOf(view.result.current)
+    assert.ok(all().some(element => element.type?.name === 'SharedProjectWorkspace'))
+    // The request layer reports the revoked session.
+    listeners.get('mobius:ephemeral-auth-expired')()
+    // The workspace goes, and with it the editor's report.
+    reportUnsavedKnowledge('guest-editor', [])
+    view.rerender()
+    assert.equal(all().some(element => element.type?.name === 'SharedProjectWorkspace'), false)
+    const rescue = all().find(element => element.type === UnsavedTextToCopy)
+    assert.deepEqual(rescue.props.drafts, [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
+    const markup = renderToStaticMarkup(React.createElement(UnsavedTextToCopy, { drafts: rescue.props.drafts, onDone() {} }))
+    assert.match(markup, /This session has ended|Your unsaved text/)
+    assert.match(markup, /<textarea[^>]*readOnly=""[^>]*>my unsaved rules<\/textarea>|readonly/i)
+  } finally {
+    view.unmount()
+    Object.assign(globalThis, saved)
   }
 })

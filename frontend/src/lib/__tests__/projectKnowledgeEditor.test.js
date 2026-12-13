@@ -20,9 +20,10 @@ const hooks = shimHooksFor({
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, conflictAdvice, draftOverCurrent } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, UNCONFIRMED_MESSAGE, conflictAdvice, draftOverCurrent } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
+const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 after(() => vite.close())
 
@@ -144,6 +145,11 @@ test('typing back to the original text during a save keeps it, and the next save
     assert.equal(server.file.content, 'v1')
   } finally { view.view.unmount() }
 })
+
+// Reports one kept draft the way the Knowledge draft store does.
+function useKeptDraftsReporter(onDirtyChange) {
+  return draft => { if (draft != null) onDirtyChange(PATH, 'Instructions'); else onDirtyChange(PATH, null) }
+}
 
 function dirtyReports() {
   // The settings window asks before closing whatever the editors report unsaved.
@@ -341,13 +347,66 @@ test('saving a kept Instructions draft writes its original file, then follows th
   } finally { view.unmount() }
 })
 
-test('typing a draft back to the text it began from, or to the current file, leaves nothing to save', () => {
+test('a draft goes only when its text is what the file says, not when it matches where it began', () => {
   const draft = { text: 'mine', revision: 'r1', base: 'v1' }
   // A collaborator's newer save (r2) is what the editor has loaded now.
   const loaded = { content: 'theirs', revision: 'r2' }
-  assert.equal(editDraft(draft, 'v1', loaded), null)
+  // Back to where it began: the file no longer says that, so the text is kept.
+  assert.deepEqual(editDraft(draft, 'v1', loaded), { text: 'v1', revision: 'r1', base: 'v1', error: null })
+  // Exactly what the file says now: nothing is unsaved.
   assert.equal(editDraft(draft, 'theirs', loaded), null)
-  assert.deepEqual(editDraft(draft, 'mine too', loaded), { text: 'mine too', revision: 'r1', base: 'v1', error: null })
+  // Same file, typed back to it: nothing is unsaved.
+  assert.equal(editDraft(draft, 'v1', { content: 'v1', revision: 'r1' }), null)
+})
+
+test('a save refused after the text went back to where it began keeps that text and its warning', async () => {
+  client.setQueryData(fileKey(PATH), { ...server.file })
+  const { reported, onDirtyChange } = dirtyReports()
+  let kept = null
+  const store = update => { kept = typeof update === 'function' ? update(kept) : update }
+  const props = () => ({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: store })
+  const view = renderHook(() => FileEditor(props()))
+  const kept2 = useKeptDraftsReporter(onDirtyChange)
+  try {
+    const all = () => elementsOf(view.result.current)
+    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'edited' } })
+    view.rerender()
+    let refuse
+    server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('Conflict'), { status: 409 }) }) })
+    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    await settle(); view.rerender()
+    // Back to where it began while the save is still being sent.
+    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'v1' } })
+    refuse()
+    await settle(); view.rerender()
+    assert.equal(kept.text, 'v1')
+    assert.equal(kept.error, CONFLICT_MESSAGE)
+    kept2(kept)
+    assert.equal(reported.get(PATH), 'Instructions')
+  } finally { view.unmount() }
+})
+
+test('a save whose answer never came keeps the later text and says it couldn’t be confirmed', async () => {
+  client.setQueryData(fileKey(PATH), { ...server.file })
+  let kept = null
+  const store = update => { kept = typeof update === 'function' ? update(kept) : update }
+  const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: store }))
+  try {
+    const all = () => elementsOf(view.result.current)
+    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'edited' } })
+    view.rerender()
+    let drop
+    server.write = content => new Promise(resolve => { drop = () => { accept(content); resolve({ error: new TypeError('Failed to fetch') }) } })
+    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    await settle(); view.rerender()
+    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'edited and more' } })
+    // The write landed on the server, but its answer was lost on the way back.
+    drop()
+    await settle(); view.rerender()
+    assert.equal(kept.text, 'edited and more')
+    assert.equal(kept.error, UNCONFIRMED_MESSAGE)
+    assert.equal(all().find(element => element.type === 'textarea').props.value, 'edited and more')
+  } finally { view.unmount() }
 })
 
 test('a refused save fetches their version, says how to merge, and keeps the reason with the draft', async () => {
@@ -495,6 +554,24 @@ test('a new skill may not take the name an unsaved draft still belongs to', asyn
     assert.deepEqual(server.writes, [])
     assert.ok(all().some(element => element.props.className === 'projects-error' && element.props.children === 'A skill with that name already exists.'))
   } finally { view.unmount() }
+})
+
+test('the draft store keeps its unsaved text outside the screen until it is saved, discarded or closed', () => {
+  // Only this store's text: other tests' editors may still be reporting.
+  const mine = () => unsavedKnowledgeSnapshot().filter(entry => entry.path === 'rescue/AGENTS.md')
+  const view = renderHook(() => useKeptDrafts(null, () => 'Instructions'))
+  try {
+    view.result.current.updaterFor('rescue/AGENTS.md')({ text: 'my rules', revision: 'r1', base: 'v1' })
+    view.rerender()
+    assert.deepEqual(mine(), [{ path: 'rescue/AGENTS.md', label: 'Instructions', text: 'my rules' }])
+    view.result.current.updaterFor('rescue/AGENTS.md')(null)
+    view.rerender()
+    assert.deepEqual(mine(), [])
+    view.result.current.updaterFor('rescue/AGENTS.md')({ text: 'again', revision: 'r1', base: 'v1' })
+    view.rerender()
+    assert.equal(mine().length, 1)
+  } finally { view.unmount() }
+  assert.deepEqual(mine(), [])
 })
 
 test('a viewer reads the file with nothing to save', () => {

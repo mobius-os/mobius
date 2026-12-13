@@ -6,11 +6,12 @@
    imported repository is the only knowledge-specific call. Memory and skills
    are ordinary project files too, edited below the instructions the same
    way; reference files have no screen of their own. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { writeProjectFile } from '../../api/projectFiles.js'
+import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import './ProjectInstructions.css'
 
 // How long a 'Saved' note stays (ProjectSettings uses the same).
@@ -27,22 +28,23 @@ async function readText(projectId, path) {
   return { content: body?.content ?? '', revision: body?.revision ?? null }
 }
 
-// A draft is the text being typed and the file as it stood when typing began
-// ({ text, revision, base }). The save sends that revision, so a collaborator's
-// newer save is reported as a conflict instead of being overwritten, and a
-// refetch while typing never moves it.
+// A draft is text that is not confirmed on the server: the text being typed
+// and the file as it stood when typing began ({ text, revision, base }). The
+// save sends that revision, so a collaborator's newer save is reported as a
+// conflict instead of being overwritten, and a refetch never moves it.
+//
+// Its lifetime has one rule: a draft goes only when its exact text is known
+// to be on the server (the file as last read says exactly this, or a save
+// of exactly this text was confirmed) or when the person presses Discard. A
+// refused save, a save whose answer never came, or text that merely matches
+// where the draft began all keep it, with its leave protection.
 export function editDraft(draft, text, loaded) {
-  // While a save is in flight (`pending`) every edit is kept, even one back to
-  // the old text: the save may commit something else, and draftAfterSave
-  // compares against what it committed.
+  // While a save is in flight (`pending`) every edit is kept: the save may
+  // commit something else, and draftAfterSave compares against what it did.
   if (draft?.pending) return { ...draft, text, error: null }
-  const revision = loaded?.revision ?? null
-  const content = loaded?.content ?? ''
-  // Typing back to the text the draft began from, or to the file as it is
-  // now, leaves nothing to save: the draft goes, and the editor shows the
-  // current file (a collaborator's newer save included).
-  if (text === content || (draft != null && text === draft.base)) return null
-  return draft ? { ...draft, text, error: null } : { text, revision, base: content }
+  // The file as last read already says exactly this: nothing is unsaved.
+  if (loaded != null && text === (loaded.content ?? '')) return null
+  return draft ? { ...draft, text, error: null } : { text, revision: loaded?.revision ?? null, base: loaded?.content ?? '' }
 }
 
 // The draft while its save is in flight, and again once that save failed.
@@ -52,13 +54,11 @@ export function draftSaving(draft, saving) {
   return saving ? { ...rest, pending: true } : rest
 }
 
-// Unsaved: different from the file it was typed on, or sent but not yet
-// confirmed. A save in flight can still be refused (a collaborator saved
-// first), so until it succeeds the draft is the only copy: the settings
-// window's leave question uses this same answer.
+// Unsaved: every kept draft, sending or not, by the lifetime rule above. The
+// settings window's leave question, the tab-close prompt and a removed guest's
+// copy screen all use this same answer.
 export function draftIsDirty(draft) {
-  if (draft == null) return false
-  return draft.pending === true || draft.text !== draft.base
+  return draft != null
 }
 
 // After `sent` was saved as `revision`: nothing is left when the text is still
@@ -71,15 +71,16 @@ export function draftAfterSave(draft, sent, revision) {
   return { ...kept, revision, base: sent.text }
 }
 
-// After a save was refused with `message`: the draft stays, no longer
-// sending, and carries the reason, so a skill closed meanwhile still shows
-// why when it is opened again. Nothing is left if it was typed back to the
-// text it began from.
+// After a save was refused, or its answer never came, with `message`: the
+// draft stays, no longer sending, and carries the reason, so a skill closed
+// meanwhile still shows why when it is opened again. Nothing was confirmed,
+// so the text is kept whatever it says.
 export function draftAfterRefusal(draft, message) {
   const kept = draftSaving(draft, false)
-  if (kept == null || kept.text === kept.base) return null
-  return { ...kept, error: message }
+  return kept == null ? null : { ...kept, error: message }
 }
+
+export const UNCONFIRMED_MESSAGE = 'This save couldn’t be confirmed, so your text is kept. Check the file, then save again or discard.'
 
 // The file was removed or renamed since the draft began (its revision is
 // gone): the draft can only be saved as a new file, never over another one.
@@ -167,7 +168,9 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       await onSaved?.(saved)
     } catch (error) {
       const conflict = error.status === 409 || error.status === 412
-      const message = conflict ? CONFLICT_MESSAGE : error.message
+      // No answer at all (the connection dropped): the save may or may not
+      // have landed, so the text stays and says so.
+      const message = conflict ? CONFLICT_MESSAGE : error.status == null ? UNCONFIRMED_MESSAGE : error.message
       setDraft(current => draftAfterRefusal(current, message))
       setStatus(message)
       // Their version is what Discard shows next, so fetch it now.
@@ -239,6 +242,15 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
 // is told about every unsaved draft from this one place.
 export function useKeptDrafts(onDirtyChange, labelFor) {
   const [drafts, setDrafts] = useState({})
+  // The same unsaved text, held outside the screen for a link guest whose
+  // session ends (lib/unsavedKnowledge.js): it is all they can still copy.
+  const owner = useId()
+  const unsavedText = JSON.stringify(Object.keys(drafts).filter(path => draftIsDirty(drafts[path]))
+    .map(path => ({ path, label: labelFor(path), text: drafts[path].text })))
+  useEffect(() => {
+    reportUnsavedKnowledge(owner, JSON.parse(unsavedText))
+    return () => reportUnsavedKnowledge(owner, [])
+  }, [owner, unsavedText])
   const unsaved = JSON.stringify(Object.keys(drafts).filter(path => draftIsDirty(drafts[path]))
     .map(path => [path, labelFor(path), drafts[path].pending === true]))
   useEffect(() => {

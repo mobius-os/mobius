@@ -7,3 +7,14 @@
 /* A link member's tab (SharedProjectWorkspace): the project screen fills it. */
 .project-share-tab{height:100dvh;display:flex;flex-direction:column;color:var(--text);background:var(--bg);container:projects / inline-size}
 .project-share-tab>*{flex:1 1 auto;min-height:0}
+
+/* A removed guest's unsaved Knowledge text, read-only, to copy. */
+.project-share__unsaved { width: min(560px, calc(100vw - 32px)); margin-top: 16px; display: grid; gap: 10px; text-align: left; }
+.project-share__unsaved h2 { margin: 0; font-size: 16px; }
+.project-share__unsaved p { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.5; }
+.project-share__unsaved-item { display: grid; gap: 6px; }
+.project-share__unsaved-item label { font-size: 13px; font-weight: 600; }
+.project-share__unsaved-item code { font-weight: 400; color: var(--muted); }
+.project-share__unsaved textarea { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: 13px/1.5 var(--font-mono, ui-monospace, monospace); resize: vertical; }
+.project-share__unsaved button { justify-self: start; min-height: 36px; padding: 0 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); color: var(--text); font: inherit; cursor: pointer; }
+@media (pointer: coarse) { .project-share__unsaved button { min-height: 44px; } }
