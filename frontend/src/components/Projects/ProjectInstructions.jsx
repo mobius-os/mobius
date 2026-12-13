@@ -6,7 +6,7 @@
    imported repository is the only knowledge-specific call. Memory and skills
    are ordinary project files too, edited below the instructions the same
    way; reference files have no screen of their own. */
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -169,37 +169,53 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   )
 }
 
-const SKILL_TEMPLATE = name => `---\nname: ${name}\ndescription: When agents should use this skill, in one sentence.\n---\n\n# ${name}\n\nThe steps an agent follows.\n`
-
-// The project's skills: each is a SKILL.md in its own folder that agents read
-// when its description fits their task. Opening one edits it in place; its
-// draft is kept here by path, so closing it loses nothing and the settings
-// window still asks before discarding it.
-export function SkillsSection({ projectId, knowledge, onChanged, onDirtyChange, readOnly = false }) {
-  const [open, setOpen] = useState(null)
-  const [name, setName] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+// Every Knowledge draft lives here, keyed by the file it was typed for, until
+// it is saved or discarded: an editor that closes, or a file that stops being
+// the one shown (another instructions file takes over, a skill leaves the
+// list), never takes a draft with it. The settings window's leave question
+// is told about every unsaved draft from this one place.
+export function useKeptDrafts(onDirtyChange, labelFor) {
   const [drafts, setDrafts] = useState({})
-  const skills = knowledge.skills || []
-  const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
-  const skillName = path => skills.find(skill => skill.path === path)?.name
   const unsaved = JSON.stringify(Object.keys(drafts).filter(path => draftIsDirty(drafts[path]))
-    .map(path => [path, skillName(path) ? `the ${skillName(path)} skill` : 'a skill']))
+    .map(path => [path, labelFor(path)]))
   useEffect(() => {
     if (!onDirtyChange) return undefined
     const entries = JSON.parse(unsaved)
     for (const [path, label] of entries) onDirtyChange(path, label)
     return () => { for (const [path] of entries) onDirtyChange(path, null) }
   }, [onDirtyChange, unsaved])
-  const draftUpdater = path => update => setDrafts(all => {
+  const updaterFor = useCallback(path => update => setDrafts(all => {
     const next = typeof update === 'function' ? update(all[path] ?? null) : update
     if (next === (all[path] ?? null)) return all
     const copy = { ...all }
     if (next == null) delete copy[path]
     else copy[path] = next
     return copy
-  })
+  }), [])
+  return { drafts, updaterFor }
+}
+
+const isSkillPath = path => path.endsWith('/SKILL.md')
+const skillFolderName = path => path.split('/').slice(-2, -1)[0] || 'skill'
+
+const SKILL_TEMPLATE = name => `---\nname: ${name}\ndescription: When agents should use this skill, in one sentence.\n---\n\n# ${name}\n\nThe steps an agent follows.\n`
+
+// The project's skills: each is a SKILL.md in its own folder that agents read
+// when its description fits their task. Opening one edits it in place; its
+// draft is kept here by path, so closing it loses nothing and the settings
+// window still asks before discarding it.
+export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFor, readOnly = false }) {
+  const [open, setOpen] = useState(null)
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const listed = knowledge.skills || []
+  // A skill with a draft that left the list (renamed, moved or removed by
+  // someone else) stays here with its draft until it is saved or discarded.
+  const orphans = Object.keys(drafts).filter(path => isSkillPath(path) && !listed.some(skill => skill.path === path))
+    .map(path => ({ path, name: skillFolderName(path), description: 'No longer in this project’s skills. Save to write it back, or discard your changes.', orphan: true }))
+  const skills = [...listed, ...orphans]
+  const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
 
   async function create(event) {
     event.preventDefault()
@@ -216,17 +232,17 @@ export function SkillsSection({ projectId, knowledge, onChanged, onDirtyChange, 
 
   return (
     <div className="knowledge__section">
-      {skills.length === 0 && <p className="knowledge__muted">{readOnly ? 'No skills yet.' : 'No skills yet. Agents in this project use a skill when its description fits their task.'}</p>}
+      {listed.length === 0 && orphans.length === 0 && <p className="knowledge__muted">{readOnly ? 'No skills yet.' : 'No skills yet. Agents in this project use a skill when its description fits their task.'}</p>}
       <ul className="knowledge__skills">
         {skills.map(skill => (
           <li key={skill.path}>
-            <button type="button" className="knowledge__skill" aria-expanded={open === skill.path} onClick={() => setOpen(open === skill.path ? null : skill.path)}>
+            <button type="button" className={`knowledge__skill${skill.orphan ? ' knowledge__skill--orphan' : ''}`} aria-expanded={open === skill.path} onClick={() => setOpen(open === skill.path ? null : skill.path)}>
               <strong>{skill.name}</strong>
               <small>{skill.description}</small>
               {!readOnly && open !== skill.path && draftIsDirty(drafts[skill.path]) && <small className="knowledge__unsaved">Unsaved changes</small>}
             </button>
             {open === skill.path && (
-              <FileEditor key={skill.path} projectId={projectId} path={skill.path} label={`Skill ${skill.name}`} name={`the ${skill.name} skill`} rows={14} onSaved={onChanged} readOnly={readOnly} draft={drafts[skill.path] ?? null} onDraft={draftUpdater(skill.path)} />
+              <FileEditor key={skill.path} projectId={projectId} path={skill.path} label={`Skill ${skill.name}`} name={`the ${skill.name} skill`} rows={14} onSaved={onChanged} readOnly={readOnly} draft={drafts[skill.path] ?? null} onDraft={draftFor(skill.path)} />
             )}
           </li>
         ))}
@@ -257,6 +273,25 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
     void queryClient.invalidateQueries({ queryKey: ['projects', 'knowledge-file', String(projectId)] })
   }
   const [reviewBusy, setReviewBusy] = useState(false)
+  const skills = knowledge?.skills
+  const memoryPath = knowledge?.paths.memory
+  const labelFor = useCallback(path => {
+    if (path === memoryPath) return 'Memory'
+    if (!isSkillPath(path)) return 'Instructions'
+    const skill = (skills || []).find(entry => entry.path === path)
+    return `the ${skill?.name || skillFolderName(path)} skill`
+  }, [skills, memoryPath])
+  const kept = useKeptDrafts(onDirtyChange, labelFor)
+  // The instructions file the editor shows. It follows the project's current
+  // one (AGENTS.md, or CLAUDE.md when only that exists), except while a draft
+  // typed for another file is kept: that draft stays on its own file until it
+  // is saved or discarded, and the editor says which file it will write.
+  const currentInstructions = knowledge?.paths.instructions
+  const [instructionsPath, setInstructionsPath] = useState(null)
+  const shownInstructions = instructionsPath && kept.drafts[instructionsPath] != null ? instructionsPath : currentInstructions
+  useEffect(() => {
+    if (shownInstructions && shownInstructions !== instructionsPath) setInstructionsPath(shownInstructions)
+  }, [shownInstructions, instructionsPath])
 
   // The blocking error is for a first load only. A failed background refresh
   // keeps the editors mounted, so their drafts and the leave warning survive,
@@ -290,14 +325,20 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
       )}
       <h3 className="knowledge__heading knowledge__heading--first">Instructions</h3>
       <p className="knowledge__muted">What this project is and how to work on it. Agents always follow these.</p>
+      {shownInstructions !== currentInstructions && (
+        <p className="knowledge__file-note" role="status">
+          Your unsaved edits are for <code>{shownInstructions}</code>. Agents now follow <code>{currentInstructions}</code>: save to update <code>{shownInstructions}</code>, or discard your edits to open <code>{currentInstructions}</code>.
+        </p>
+      )}
       <FileEditor
-        key={knowledge.paths.instructions}
+        key={shownInstructions}
         projectId={projectId}
-        path={knowledge.paths.instructions}
+        path={shownInstructions}
         label="Instructions"
         placeholder={'What is this project, and how should agents work on it?\n\nFor example:\n- This is a pixel-art platformer for phones.\n- Keep levels short; test every change on a narrow screen.\n- Ask before changing the save format.'}
         onSaved={() => query.refetch()}
-        onDirtyChange={onDirtyChange}
+        draft={kept.drafts[shownInstructions] ?? null}
+        onDraft={kept.updaterFor(shownInstructions)}
         readOnly={readOnly}
       />
       <h3 className="knowledge__heading">Memory</h3>
@@ -310,11 +351,12 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
         rows={10}
         placeholder={'# Notes\n\n- What we decided, and why.\n- What worked, what did not.'}
         onSaved={() => query.refetch()}
-        onDirtyChange={onDirtyChange}
+        draft={kept.drafts[knowledge.paths.memory] ?? null}
+        onDraft={kept.updaterFor(knowledge.paths.memory)}
         readOnly={readOnly}
       />
       <h3 className="knowledge__heading">Skills</h3>
-      <SkillsSection projectId={projectId} knowledge={knowledge} onChanged={() => void query.refetch()} onDirtyChange={onDirtyChange} readOnly={readOnly} />
+      <SkillsSection projectId={projectId} knowledge={knowledge} onChanged={() => void query.refetch()} drafts={kept.drafts} draftFor={kept.updaterFor} readOnly={readOnly} />
     </div>
   )
 }

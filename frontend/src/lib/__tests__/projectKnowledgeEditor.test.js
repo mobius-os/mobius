@@ -20,7 +20,7 @@ const hooks = shimHooksFor({
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
@@ -273,6 +273,74 @@ test('Knowledge that never loaded shows the error with Try again instead of edit
   } finally { view.unmount() }
 })
 
+test('an Instructions draft stays on its own file when another file takes over, until it is saved or discarded', async () => {
+  const knowledgeKey = ['projects', 'knowledge', PROJECT_ID]
+  const claudeOnly = { ...KNOWLEDGE, paths: { ...KNOWLEDGE.paths, instructions: 'CLAUDE.md' } }
+  client.setQueryData(knowledgeKey, claudeOnly)
+  client.setQueryData(fileKey('CLAUDE.md'), { content: 'old rules', revision: 'c1' })
+  client.setQueryData(fileKey('AGENTS.md'), { content: 'new rules', revision: 'a1' })
+  client.setQueryData(fileKey(KNOWLEDGE.paths.memory), { content: '', revision: null })
+  const { reported, onDirtyChange } = dirtyReports()
+  const view = renderHook(() => ProjectInstructions({ project: { id: PROJECT_ID }, onDirtyChange }))
+  const all = () => elementsOf(view.result.current)
+  const instructions = () => all().find(element => element.type === FileEditor && element.props.label === 'Instructions')
+  const note = () => all().find(element => element.props.className === 'knowledge__file-note')
+  try {
+    instructions().props.onDraft(current => editDraft(current, 'my edit', { content: 'old rules', revision: 'c1' }))
+    await settle()
+    // A collaborator adds AGENTS.md; the refreshed manifest now prefers it.
+    client.setQueryData(knowledgeKey, KNOWLEDGE)
+    await settle()
+    assert.equal(instructions().props.path, 'CLAUDE.md')
+    assert.equal(instructions().props.draft.text, 'my edit')
+    assert.ok(note(), 'the editor says which file the edits are for')
+    assert.equal(reported.get('CLAUDE.md'), 'Instructions')
+    // Discarding lets the editor follow the project to AGENTS.md.
+    instructions().props.onDraft(null)
+    await settle()
+    assert.equal(instructions().props.path, 'AGENTS.md')
+    assert.equal(note(), undefined)
+    assert.equal(reported.size, 0)
+  } finally { view.unmount() }
+})
+
+test('saving a kept Instructions draft writes its original file, then follows the project', async () => {
+  const knowledgeKey = ['projects', 'knowledge', PROJECT_ID]
+  const claudeOnly = { ...KNOWLEDGE, paths: { ...KNOWLEDGE.paths, instructions: 'CLAUDE.md' } }
+  client.setQueryData(knowledgeKey, claudeOnly)
+  client.setQueryData(fileKey('CLAUDE.md'), { content: 'old rules', revision: 'c1' })
+  client.setQueryData(fileKey('AGENTS.md'), { content: 'new rules', revision: 'a1' })
+  client.setQueryData(fileKey(KNOWLEDGE.paths.memory), { content: '', revision: null })
+  const writes = []
+  globalThis.__knowledge.write = (projectId, path, content, expectedRevision) => {
+    writes.push({ path, content, expectedRevision })
+    return Promise.resolve({ body: { ok: true, path, revision: 'c2' } })
+  }
+  globalThis.__knowledge.read = async () => ({ status: 200, body: { content: 'my edit', revision: 'c2' } })
+  globalThis.__knowledge.knowledge = async () => ({ body: KNOWLEDGE })
+  const view = renderHook(() => ProjectInstructions({ project: { id: PROJECT_ID }, onDirtyChange() {} }))
+  const instructions = () => elementsOf(view.result.current).find(element => element.type === FileEditor && element.props.label === 'Instructions')
+  try {
+    instructions().props.onDraft(current => editDraft(current, 'my edit', { content: 'old rules', revision: 'c1' }))
+    client.setQueryData(knowledgeKey, KNOWLEDGE)
+    await settle()
+    assert.equal(instructions().props.path, 'CLAUDE.md')
+    // Saving through the kept draft, as the editor's Save does.
+    const editorView = renderHook(() => FileEditor({ ...instructions().props }))
+    const save = elementsOf(editorView.result.current).find(element => element.type === 'button' && element.props.className === 'knowledge__primary')
+    save.props.onClick()
+    await settle(); await settle()
+    editorView.unmount()
+    assert.deepEqual(writes, [{ path: 'CLAUDE.md', content: 'my edit', expectedRevision: 'c1' }])
+    // The harness re-renders only the last-rendered hook on a state change.
+    view.rerender()
+    await settle()
+    view.rerender()
+    assert.equal(instructions().props.draft, null)
+    assert.equal(instructions().props.path, 'AGENTS.md')
+  } finally { view.unmount() }
+})
+
 test('a viewer reads the file with nothing to save', () => {
   const view = editor({ readOnly: true })
   try {
@@ -289,10 +357,42 @@ const KNOWLEDGE = {
   skills: [SKILL], review_pending: false,
 }
 
+// The skills list as ProjectInstructions draws it: its drafts are kept by the
+// one Knowledge draft store, which also tells the settings window.
+function useSkillsWithKeptDrafts({ knowledge, onDirtyChange = null, readOnly = false }) {
+  const kept = useKeptDrafts(onDirtyChange, path => `the ${(knowledge.skills.find(skill => skill.path === path) || { name: path.split('/').slice(-2, -1)[0] }).name} skill`)
+  return SkillsSection({ projectId: PROJECT_ID, knowledge, onChanged() {}, drafts: kept.drafts, draftFor: kept.updaterFor, readOnly })
+}
+
+test('a skill that leaves the list while it has a draft stays reachable until it is saved or discarded', () => {
+  const reports = new Map()
+  const onDirtyChange = (key, name) => { if (name) reports.set(key, name); else reports.delete(key) }
+  let knowledge = KNOWLEDGE
+  const view = renderHook(() => useSkillsWithKeptDrafts({ knowledge, onDirtyChange }))
+  try {
+    const all = () => elementsOf(view.result.current)
+    const row = () => all().find(element => element.type === 'button' && String(element.props.className).startsWith('knowledge__skill'))
+    const skillEditor = () => all().find(element => element.type === FileEditor)
+    row().props.onClick()
+    skillEditor().props.onDraft(current => editDraft(current, 'better steps', { content: 'steps', revision: 'r7' }))
+    // Someone else removes or moves the skill: the refreshed list no longer has it.
+    knowledge = { ...KNOWLEDGE, skills: [] }
+    view.rerender()
+    assert.equal(row().props.className, 'knowledge__skill knowledge__skill--orphan')
+    assert.equal(skillEditor().props.path, SKILL.path)
+    assert.equal(skillEditor().props.draft.text, 'better steps')
+    assert.deepEqual([...reports], [[SKILL.path, 'the deploy skill']])
+    // Discarding it lets it go.
+    skillEditor().props.onDraft(null)
+    assert.equal(row(), undefined)
+    assert.equal(reports.size, 0)
+  } finally { view.unmount() }
+})
+
 test('closing a skill keeps its unsaved draft, and the settings window still knows it is unsaved', () => {
   const reports = new Map()
   const onDirtyChange = (key, name) => { if (name) reports.set(key, name); else reports.delete(key) }
-  const view = renderHook(() => SkillsSection({ projectId: PROJECT_ID, knowledge: KNOWLEDGE, onChanged() {}, onDirtyChange }))
+  const view = renderHook(() => useSkillsWithKeptDrafts({ knowledge: KNOWLEDGE, onDirtyChange }))
   try {
     const all = () => elementsOf(view.result.current)
     const toggle = () => all().find(element => element.props.className === 'knowledge__skill').props.onClick()
@@ -315,7 +415,7 @@ test('closing a skill keeps its unsaved draft, and the settings window still kno
 })
 
 test('a viewer gets no Add skill', () => {
-  const view = renderHook(() => SkillsSection({ projectId: PROJECT_ID, knowledge: KNOWLEDGE, onChanged() {}, readOnly: true }))
+  const view = renderHook(() => useSkillsWithKeptDrafts({ knowledge: KNOWLEDGE, readOnly: true }))
   try {
     const all = elementsOf(view.result.current)
     assert.equal(all.some(element => element.type === 'form'), false)
