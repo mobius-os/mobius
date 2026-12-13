@@ -43,20 +43,20 @@ export function editDraft(draft, text, loaded) {
   return draft ? { ...draft, text } : { text, revision, base: content }
 }
 
-// The draft while its save is in flight (`sent` is the text being saved), and
-// again once that save failed.
+// The draft while its save is in flight, and again once that save failed.
 export function draftSaving(draft, saving) {
   if (draft == null) return draft
-  const { pending: _pending, sent: _sent, ...rest } = draft
-  return saving ? { ...rest, pending: true, sent: rest.text } : rest
+  const { pending: _pending, ...rest } = draft
+  return saving ? { ...rest, pending: true } : rest
 }
 
-// Unsaved: different from the file it was typed on, or, while a save is in
-// flight, from the text being saved. The settings window's leave question
-// uses the same answer, so leaving mid-save never drops a later edit.
+// Unsaved: different from the file it was typed on, or sent but not yet
+// confirmed. A save in flight can still be refused (a collaborator saved
+// first), so until it succeeds the draft is the only copy: the settings
+// window's leave question uses this same answer.
 export function draftIsDirty(draft) {
   if (draft == null) return false
-  return draft.pending ? draft.text !== draft.sent : draft.text !== draft.base
+  return draft.pending === true || draft.text !== draft.base
 }
 
 // After `sent` was saved as `revision`: nothing is left when the text is still
@@ -147,7 +147,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
         <div className="knowledge__actions">
           <button type="button" className="knowledge__primary" disabled={!dirty || busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save'}</button>
           {draft != null && <button type="button" disabled={busy} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>}
-          <span className="knowledge__status" role="status">{status || (behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : '')}</span>
+          <span className="knowledge__status" role="status">{status || (busy ? '' : behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : '')}</span>
         </div>
       )}
     </div>

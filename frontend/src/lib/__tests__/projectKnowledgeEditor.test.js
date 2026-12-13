@@ -145,26 +145,63 @@ test('typing back to the original text during a save keeps it, and the next save
   } finally { view.view.unmount() }
 })
 
-test('leaving during a save asks first when the text differs from what is being saved', async () => {
+function dirtyReports() {
   // The settings window asks before closing whatever the editors report unsaved.
   const reported = new Map()
-  const view = editor({ onDirtyChange: (path, name) => { if (name) reported.set(path, name); else reported.delete(path) } })
+  return { reported, onDirtyChange: (path, name) => { if (name) reported.set(path, name); else reported.delete(path) } }
+}
+
+test('a sent save stays protected until it is confirmed, and a later edit stays unsaved', async () => {
+  const { reported, onDirtyChange } = dirtyReports()
+  const view = editor({ onDirtyChange })
   try {
     view.type('edited')
     let finish
     server.write = content => new Promise(resolve => { finish = () => resolve({ body: accept(content) }) })
     view.save().props.onClick()
     await settle()
-    // Only the text being saved: nothing more to lose by leaving.
-    assert.equal(reported.has(PATH), false)
-    // Back to the old text while 'edited' is still saving: leaving would drop it.
-    view.type('v1')
-    await settle()
+    // Sent, not yet saved: leaving now would ask.
     assert.equal(reported.get(PATH), 'Instructions')
+    // Back to the old text while 'edited' is still saving.
+    view.type('v1')
     finish()
     await settle()
+    // 'edited' is saved; the later edit is still unsaved and still protected.
     assert.equal(reported.get(PATH), 'Instructions')
     assert.equal(view.textarea().props.value, 'v1')
+    assert.equal(view.status(), 'Unsaved changes')
+  } finally { view.view.unmount() }
+})
+
+test('a sent save that is refused keeps the draft protected and says why', async () => {
+  const { reported, onDirtyChange } = dirtyReports()
+  const view = editor({ onDirtyChange })
+  try {
+    view.type('edited')
+    let refuse
+    server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('Conflict'), { status: 409 }) }) })
+    view.save().props.onClick()
+    await settle()
+    assert.equal(reported.get(PATH), 'Instructions')
+    // A collaborator saved first; no edit since the save was sent.
+    refuse()
+    await settle()
+    assert.equal(reported.get(PATH), 'Instructions')
+    assert.equal(view.textarea().props.value, 'edited')
+    assert.match(String(view.status()), /Someone else changed this meanwhile/)
+    assert.equal(view.save().props.disabled, false)
+  } finally { view.view.unmount() }
+})
+
+test('a confirmed save with no later edit leaves nothing to protect', async () => {
+  const { reported, onDirtyChange } = dirtyReports()
+  const view = editor({ onDirtyChange })
+  try {
+    view.type('edited')
+    view.save().props.onClick()
+    await settle()
+    assert.equal(reported.has(PATH), false)
+    assert.equal(view.status(), 'Saved')
   } finally { view.view.unmount() }
 })
 
