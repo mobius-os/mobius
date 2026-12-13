@@ -198,6 +198,18 @@ function MemberPeople({ people }) {
   )
 }
 
+// What the browser's Back does to the settings window. With nothing unsaved
+// it closes at once. Otherwise the window stays (keepOpen puts its history
+// entry back) and asks; it closes only if the person discards.
+export function dismissSettingsFromHistory(guard, { closeNow, keepOpen, closeAfterDiscard }) {
+  if (!guard?.hasUnsaved()) { closeNow(); return Promise.resolve(true) }
+  keepOpen()
+  return guard.confirm().then(discard => {
+    if (discard) closeAfterDiscard()
+    return discard
+  })
+}
+
 export default function ProjectSettings(props) {
   const cardRef = useRef(null)
   // Editors holding unsaved text, by key, with the name the question uses.
@@ -206,20 +218,43 @@ export default function ProjectSettings(props) {
     if (name) dirtyRef.current.set(key, name)
     else dirtyRef.current.delete(key)
   }, [])
+  // Whether the window may go: true when nothing is unsaved, or once the
+  // person agrees to discard it.
+  const confirmLeave = useCallback(async () => {
+    const names = [...dirtyRef.current.values()]
+    if (!names.length) return true
+    const discard = await confirmDialog({
+      title: `Discard unsaved changes to ${listNames(names)}?`,
+      message: 'Your edits haven’t been saved.',
+      confirmLabel: 'Discard',
+      tone: 'danger',
+    })
+    if (discard) dirtyRef.current.clear()
+    return discard
+  }, [])
+  // The browser's Back closes the window through the page around it, which
+  // checks for unsaved edits and asks the same question here (leaveRef).
+  const { leaveRef } = props
+  useEffect(() => {
+    if (!leaveRef) return undefined
+    const guard = { hasUnsaved: () => dirtyRef.current.size > 0, confirm: confirmLeave }
+    leaveRef.current = guard
+    return () => { if (leaveRef.current === guard) leaveRef.current = null }
+  }, [leaveRef, confirmLeave])
+  // Closing or reloading the browser tab gets the browser's own leave
+  // question while an edit is unsaved.
+  useEffect(() => {
+    const onBeforeUnload = event => {
+      if (dirtyRef.current.size === 0) return
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [])
   // Leaving a section or the window asks first when an edit would be lost.
   async function leave(action) {
-    const names = [...dirtyRef.current.values()]
-    if (names.length) {
-      const discard = await confirmDialog({
-        title: `Discard unsaved changes to ${listNames(names)}?`,
-        message: 'Your edits haven’t been saved.',
-        confirmLabel: 'Discard',
-        tone: 'danger',
-      })
-      if (!discard) return
-      dirtyRef.current.clear()
-    }
-    action()
+    if (await confirmLeave()) action()
   }
   const close = () => void leave(props.onClose)
   const showSection = id => {

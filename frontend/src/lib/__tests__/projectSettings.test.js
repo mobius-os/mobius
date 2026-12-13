@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
-const { ProjectSettingsCard, escapeClosesSettings } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
+const { ProjectSettingsCard, escapeClosesSettings, dismissSettingsFromHistory } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { InviteResult } = await vite.ssrLoadModule('/src/components/Projects/ProjectCollaborationPanel.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const { guestChatsKey } = await vite.ssrLoadModule('/src/lib/projectGuestChats.js')
@@ -122,4 +122,25 @@ test('Knowledge has no lock: the instructions are edited like any other file', (
   const markup = render(card({ section: 'knowledge' }), [[['projects', 'knowledge', PROJECT.id], KNOWLEDGE]])
   assert.match(markup, />Instructions</)
   assert.doesNotMatch(markup, /Lock instructions|approv/i)
+})
+
+test('Back closes the settings window at once only when nothing is unsaved', async () => {
+  const calls = []
+  const steps = { closeNow: () => calls.push('close'), keepOpen: () => calls.push('keep'), closeAfterDiscard: () => calls.push('discarded') }
+  await dismissSettingsFromHistory(null, steps)
+  await dismissSettingsFromHistory({ hasUnsaved: () => false, confirm: async () => assert.fail('nothing to ask') }, steps)
+  assert.deepEqual(calls, ['close', 'close'])
+})
+
+test('Back with unsaved Knowledge keeps the window and asks; Cancel keeps the edits, Discard closes', async () => {
+  const run = async answer => {
+    const calls = []
+    const asked = []
+    const result = await dismissSettingsFromHistory({ hasUnsaved: () => true, confirm: async () => { asked.push(true); return answer } }, {
+      closeNow: () => calls.push('close'), keepOpen: () => calls.push('keep'), closeAfterDiscard: () => calls.push('discarded'),
+    })
+    return { calls, asked: asked.length, result }
+  }
+  assert.deepEqual(await run(false), { calls: ['keep'], asked: 1, result: false })
+  assert.deepEqual(await run(true), { calls: ['keep', 'discarded'], asked: 1, result: true })
 })

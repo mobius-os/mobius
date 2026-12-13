@@ -28,7 +28,7 @@ import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
-import ProjectSettings from './ProjectSettings.jsx'
+import ProjectSettings, { dismissSettingsFromHistory } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
@@ -105,7 +105,14 @@ export default function ProjectWorkspace({
   const [quickOpen, setQuickOpen] = useState(false)
   // Filing one of the owner's existing chats under this project.
   const [linkingChat, setLinkingChat] = useState(false)
-  const settingsHistory = useHistoryDismiss(() => setSettingsSection(null))
+  // Back closes the settings window, but never past unsaved Knowledge text:
+  // the window puts its history entry back and asks first (settingsLeaveRef).
+  const settingsLeaveRef = useRef(null)
+  const settingsHistory = useHistoryDismiss(() => void dismissSettingsFromHistory(settingsLeaveRef.current, {
+    closeNow: () => setSettingsSection(null),
+    keepOpen: () => settingsHistory.open(),
+    closeAfterDiscard: () => settingsHistory.close(),
+  }))
   const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front.
@@ -716,6 +723,7 @@ export default function ProjectWorkspace({
         section={settingsSection}
         onSection={setSettingsSection}
         onClose={settingsHistory.close}
+        leaveRef={settingsLeaveRef}
         canShare={!member}
         membership={membership}
         onRename={onRename}
