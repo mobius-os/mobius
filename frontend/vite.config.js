@@ -190,6 +190,17 @@ export default defineConfig({
               name: 'codemirror',
               test: /[\\/]node_modules[\\/](?:@codemirror|@lezer|codemirror|style-mod|w3c-keyname|crelt)[\\/]/,
             },
+            // How peer notes read (PeerNoteBody) and their card model are
+            // shared by several first-paint chunks and a few lazy ones. Left
+            // alone, each became its own tiny first-paint chunk; grouped, they
+            // share one chunk with the first-paint modules they depend on, so
+            // the shell's first download stays within its budget
+            // (scripts/check-bundle-budget.mjs). Nothing moves between
+            // first-paint and lazy code.
+            {
+              name: 'peerNotes',
+              test: /[\\/]src[\\/]components[\\/]ChatView[\\/](?:PeerNoteBody\.jsx|peerMessageCard\.js)$/,
+            },
           ],
         },
       },

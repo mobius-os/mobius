@@ -16,7 +16,8 @@ import Rows2 from 'lucide-react/dist/esm/icons/rows-2.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
-import ProjectFileTree, { CODE_EXTS, entryIcon, extensionOf } from './ProjectFileTree.jsx'
+import ProjectFileTree, { CODE_EXTS, ProjectNameRow, entryIcon, extensionOf } from './ProjectFileTree.jsx'
+import { useProjectFileIndex } from './ProjectSearch.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
 import {
   keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, writeProjectFile,
@@ -47,6 +48,7 @@ import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import {
   ancestorFolders,
   filterEntries,
+  folderAfterToggle,
   isAtOrUnder,
   joinPath,
   movedPath,
@@ -65,6 +67,7 @@ import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 import './ProjectSourceEditor.css'
 import { dpx } from '../../lib/desktopDensity.js'
+import { confirmDialog } from '../../lib/confirmDialog.js'
 
 // A scan that settles inside this window swaps content with no spinner at all —
 // only a genuinely slow read surfaces the indicator (deepseek-harness pattern).
@@ -87,7 +90,7 @@ function readDiffLayout() {
 const HLJS_LANG = {
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
   ts: 'typescript', tsx: 'typescript', py: 'python', sh: 'bash', bash: 'bash',
-  yml: 'yaml', html: 'xml', htm: 'xml', svg: 'xml', json: 'json', css: 'css',
+  yml: 'yaml', jsonl: 'json', ndjson: 'json', ipynb: 'json', html: 'xml', htm: 'xml', svg: 'xml', json: 'json', css: 'css',
   sql: 'sql',
 }
 
@@ -134,6 +137,8 @@ export default function ProjectFinder({
   // Inside a project, which level the sidebar shows: the tree ('files') or
   // the project's changes ('changes').
   explorerView = 'files',
+  // Opens the project's finder (file names and text inside files).
+  onSearch = null,
 }) {
   const inProject = !!onOpenFile
   const queryClient = useQueryClient()
@@ -259,15 +264,18 @@ export default function ProjectFinder({
     if (!inProject && !selected) closeFileView()
   }, [closeFileView, inProject, selected])
 
+  // Opening a folder makes it where new files go; closing it hands that back
+  // to the folder around it.
   const toggleFolder = useCallback(path => {
-    setFolder(path)
+    const closing = expanded.has(path)
+    setFolder(current => folderAfterToggle(current, path, closing))
     setExpanded(current => {
       const next = new Set(current)
-      if (next.has(path)) next.delete(path)
+      if (closing) next.delete(path)
       else next.add(path)
       return next
     })
-  }, [])
+  }, [expanded])
 
   // A new project starts with closed folders and no kept edits.
   const firstSourceRef = useRef(source.id)
@@ -313,9 +321,28 @@ export default function ProjectFinder({
   }
   const [versionBusy, setVersionBusy] = useState(false)
   const [versionError, setVersionError] = useState('')
-  // Type-to-filter narrows the tree's files (every folder opens while it is
-  // set); Enter opens the first matching file at the top level.
+  // Type-to-filter narrows the tree to matching files and the folders that
+  // hold them (from one recursive listing, not a read of every folder); Enter
+  // opens the best match wherever it is.
   const [filter, setFilter] = useState('')
+  const filterNeedle = filter.trim()
+  const fileIndex = useProjectFileIndex(source, !!filterNeedle)
+  const filterMatch = useMemo(() => {
+    if (!filterNeedle || !fileIndex.data) return null
+    if (fileIndex.data.truncated) return { folders: null, first: null }
+    const lower = filterNeedle.toLowerCase()
+    const matches = filterEntries(fileIndex.data.files, filterNeedle)
+    const folders = new Set(matches.flatMap(entry => ancestorFolders(entry.path)))
+    const depth = path => path.split('/').length
+    const first = [...matches].sort((a, b) => (
+      Number(!a.name.toLowerCase().startsWith(lower)) - Number(!b.name.toLowerCase().startsWith(lower))
+      || depth(a.path) - depth(b.path)
+      || a.path.localeCompare(b.path)
+    ))[0] || null
+    return { folders, first }
+  }, [fileIndex.data, filterNeedle])
+  // undefined while the index loads; null when it cannot tell (see ProjectFileTree).
+  const filterFolders = !filterNeedle ? undefined : filterMatch ? filterMatch.folders : fileIndex.isError ? null : undefined
   const [slowScan, setSlowScan] = useState(false)
   useEffect(() => {
     if (!filesQuery.isFetching) { setSlowScan(false); return undefined }
@@ -339,8 +366,15 @@ export default function ProjectFinder({
   const [viewSelection, setViewSelection] = useState(null)
   const [highlighted, setHighlighted] = useState(null)
   const [lightboxOpen, setLightboxOpen] = useState(false)
+  // File actions (create, move, delete, upload) hold the tree; saving typing
+  // has its own flag, so the tree stays usable while a file saves itself.
   const [busy, setBusy] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  // "A file named … already exists here", from a new file or an upload; it
+  // goes once another file opens or a new name is typed.
+  const [existsError, setExistsError] = useState('')
+  useEffect(() => { setExistsError('') }, [selected])
   const dirty = fileKind === 'text' && editing && content !== baseline
   liveFileRef.current = { selected, dirty, editing, revision, content, baseline }
   const savingRef = useRef(false)
@@ -523,6 +557,8 @@ export default function ProjectFinder({
   })
   const previewable = (fileKind === 'text' && (markdownLike || htmlLike || csvLike)) || ['image', 'pdf', 'binary'].includes(fileKind)
   const fileView = viewSelection?.sourceId === source.id && viewSelection.path === selected ? viewSelection.mode : selectedGitChange?.status === 'deleted' ? 'changes' : previewable ? 'preview' : 'code'
+  // The view switch shows only when there is something to switch between.
+  const viewCount = Number(previewable) + Number(fileKind === 'text') + Number(!!gitStatus?.available)
   function selectView(mode) { setViewSelection({ sourceId: source.id, path: selected, mode }) }
   function openChange(filePath) {
     setViewSelection({ sourceId: source.id, path: filePath, mode: 'changes' })
@@ -919,7 +955,7 @@ export default function ProjectFinder({
   const canDiscard = !readOnly && gitStatus?.repository_scope === 'project' && !!source.discardGit
   const discardChanges = canDiscard ? async paths => {
     const one = paths.length === 1
-    if (!window.confirm(`Discard ${one ? `changes to ${paths[0]}` : `all ${paths.length} changes`}? ${one ? 'It goes' : 'Every changed file goes'} back to the last commit.`)) return
+    if (!(await confirmDialog({ title: `Discard ${one ? `changes to ${paths[0]}` : `all ${paths.length} changes`}?`, message: `${one ? 'It goes' : 'Every changed file goes'} back to the last commit.`, confirmLabel: 'Discard', tone: 'danger' }))) return
     setDiscardBusy(true); setDiscardError('')
     try {
       const result = await jsonOrThrow(await source.discardGit(paths), 'Discard failed:')
@@ -942,7 +978,7 @@ export default function ProjectFinder({
     const text = content
     savingRef.current = true
     failedTextRef.current = null
-    setBusy(true); setError('')
+    setSaving(true); setError('')
     try {
       const result = await persistText(path, text, baseline, revision)
       if (liveFileRef.current?.selected !== path || liveUpRef.current === path) return
@@ -970,22 +1006,22 @@ export default function ProjectFinder({
       }
     } finally {
       savingRef.current = false
-      setBusy(false)
+      setSaving(false)
     }
   }
 
   // No Save button: typing saves itself shortly after each pause.
   useEffect(() => {
-    if (!dirty || busy || remoteChange || content === failedTextRef.current) return undefined
+    if (!dirty || busy || saving || remoteChange || content === failedTextRef.current) return undefined
     const timer = window.setTimeout(() => { void saveFile() }, AUTOSAVE_MS)
     return () => window.clearTimeout(timer)
     // saveFile reads the current render's state; the timer restarts with it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dirty, busy, remoteChange, content])
+  }, [dirty, busy, saving, remoteChange, content])
   useEffect(() => () => window.clearTimeout(afterSaveTimer.current), [])
 
   async function saveConflictCopy() {
-    if (!selected || busy) return
+    if (!selected || busy || saving) return
     const slash = selected.lastIndexOf('/')
     const dir = slash >= 0 ? selected.slice(0, slash + 1) : ''
     const name = slash >= 0 ? selected.slice(slash + 1) : selected
@@ -1042,8 +1078,27 @@ export default function ProjectFinder({
     }
   }
 
-  async function deleteEntry(entryPath) {
-    if (busy || !window.confirm(`Delete “${entryPath}”?`)) return
+  // How many files a folder holds, when one bounded listing can say; null
+  // when it cannot (too many to list, or the listing failed).
+  async function filesInFolder(folderPath) {
+    try {
+      const data = await jsonOrThrow(await source.files(folderPath, { recursive: true }), 'Files failed:')
+      return data?.truncated ? null : (data?.entries || []).filter(entry => entry.type !== 'directory').length
+    } catch { return null }
+  }
+
+  async function deleteEntry(entryPath, entry = null) {
+    if (busy) return
+    const parent = parentPath(entryPath)
+    let message = parent ? `From ${parent}.` : undefined
+    if (entry?.type === 'directory') {
+      const count = await filesInFolder(entryPath)
+      const where = parent ? ` from ${parent}` : ''
+      message = count === 0
+        ? `This deletes the folder${where}. It holds no files.`
+        : `This deletes the folder${where} and everything in it${count ? `: ${count} ${count === 1 ? 'file' : 'files'}` : ''}.`
+    }
+    if (!(await confirmDialog({ title: `Delete “${entryPath.split('/').pop()}”?`, message, confirmLabel: 'Delete', tone: 'danger' }))) return
     setBusy(true); setError('')
     try {
       await jsonOrThrow(await source.deleteFile(entryPath), 'File deletion failed:')
@@ -1082,7 +1137,7 @@ export default function ProjectFinder({
     const name = creationName.trim()
     if (!name || !creation || busy) return
     const target = joinPath(folder, name)
-    setBusy(true); setError('')
+    setBusy(true); setError(''); setExistsError('')
     try {
       if (creation === 'file') {
         await jsonOrThrow(await source.writeFile(target, '', null), 'File creation failed:')
@@ -1093,19 +1148,24 @@ export default function ProjectFinder({
       await refetchWorkspace()
       if (creation === 'file') {
         await refreshOutputAfterSourceChange(target)
+        // A new file is there to be written: it opens in the editor.
+        if (!readOnly) pendingEditRef.current = target
         openFileAt(target)
       }
     } catch (cause) {
-      setError(cause?.message || `Could not create that ${creation}.`)
+      if (alreadyExists(cause)) setExistsError(`A file named “${name}” already exists here.`)
+      else setError(cause?.message || `Could not create that ${creation}.`)
     } finally { setBusy(false) }
   }
   async function uploadFiles(event) {
     const files = [...(event.target.files || [])]
     event.target.value = ''
     if (files.length === 0) return
-    setBusy(true); setError('')
+    setBusy(true); setError(''); setExistsError('')
+    let current = null
     try {
       for (const file of files) {
+        current = file
         await jsonOrThrow(
           await source.writeBytes(joinPath(folder, file.name), await file.arrayBuffer(), null),
           `Upload of ${file.name} failed:`,
@@ -1116,7 +1176,11 @@ export default function ProjectFinder({
         files.length ? joinPath(folder, files[files.length - 1].name) : folder,
       )
     } catch (cause) {
-      setError(cause?.message || 'Could not upload that file.')
+      if (alreadyExists(cause) && current) {
+        setExistsError(`A file named “${current.name}” already exists here.`)
+        // Files before it did upload; show them.
+        await refetchWorkspace().catch(() => {})
+      } else setError(cause?.message || 'Could not upload that file.')
     } finally { setBusy(false) }
   }
 
@@ -1151,7 +1215,7 @@ export default function ProjectFinder({
             <span>{gitIdentityLabel(gitStatus)}</span>
           </div>
         )}
-        {inProject && gitStatus?.available && !onlyNewSharedFiles && <ChangeLineCounts {...(gitStatus.line_stats?.available ? gitStatus.line_stats : gitTotal === 0 ? { additions: 0, deletions: 0 } : {})} />}
+        {inProject && gitStatus?.available && !onlyNewSharedFiles && <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />}
         {!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus) && source.initGit && (
           <button
             type="button"
@@ -1169,7 +1233,7 @@ export default function ProjectFinder({
         <form className="project-finder__commit" onSubmit={commitChanges}>
           <label htmlFor={`project-commit-${source.id}`}><GitCommitHorizontal size={13} aria-hidden="true" /> Commit changes</label>
           <div><input id={`project-commit-${source.id}`} value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit locally'}</button></div>
-          <small>The owner controls publishing separately.</small>
+          {String(source.id).startsWith('member:') && <small>The owner controls publishing separately.</small>}
         </form>
       )}
       {versionError && <p className="projects-error" role="alert">{versionError}</p>}
@@ -1211,7 +1275,7 @@ export default function ProjectFinder({
             <span><GitBranch size={14} aria-hidden="true" /> {onlyNewSharedFiles ? 'New files' : 'Changes'}</span>
             {onlyNewSharedFiles
               ? <span>{gitTotal} {gitTotal === 1 ? 'file' : 'files'}</span>
-              : <ChangeLineCounts {...(gitStatus.line_stats?.available ? gitStatus.line_stats : gitTotal === 0 ? { additions: 0, deletions: 0 } : {})} />}
+              : <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />}
           </summary>
           {changesBody}
         </details>
@@ -1231,7 +1295,7 @@ export default function ProjectFinder({
               if (e.key === 'Escape' && filter) { e.stopPropagation(); setFilter('') }
               if (e.key === 'Enter') {
                 const files = (filesQuery.data?.entries || []).filter(entry => entry.type !== 'directory')
-                const first = filterEntries(files, filter)[0]
+                const first = filterMatch?.first || filterEntries(files, filter)[0]
                 if (!first) return
                 e.preventDefault()
                 setFilter('')
@@ -1240,27 +1304,26 @@ export default function ProjectFinder({
             }}
           />
         </label>
+        {onSearch && <button type="button" className="project-finder__tool" aria-label="Search file names and text (Ctrl+P)" title="Search file names and text (Ctrl+P)" onClick={onSearch}><Search size={15} aria-hidden="true" /></button>}
 
         {!readOnly && <FilesAddMenu busy={busy} folder={folder} onCreate={kind => { setCreation(kind); setCreationName('') }} onUpload={() => uploadRef.current?.click()} />}
         <input ref={uploadRef} type="file" multiple hidden onChange={uploadFiles} />
       </div>
 
       {!readOnly && creation && (
-        <form className="project-inline-create" onSubmit={submitCreate} onKeyDown={e => { if (e.key === 'Escape' && !busy) setCreation(null) }}>
-          <label htmlFor="project-finder-create">{creation === 'file' ? 'New file' : 'New folder'}</label>
-          <input
-            id="project-finder-create"
-            autoFocus
-            value={creationName}
-            maxLength={2048}
-            placeholder={folder ? `${folder}/name` : 'name'}
-            onChange={e => setCreationName(e.target.value)}
-          />
-          <button type="submit" disabled={busy || !creationName.trim()}>{busy ? 'Creating…' : 'Create'}</button>
-          <button type="button" disabled={busy} onClick={() => setCreation(null)}>Cancel</button>
-        </form>
+        <ProjectNameRow
+          icon={creation === 'file' ? <File size={15} /> : <FolderPlus size={15} />}
+          label={creation === 'file' ? `New file${folder ? ` in ${folder}` : ''}` : `New folder${folder ? ` in ${folder}` : ''}`}
+          value={creationName}
+          placeholder={creation === 'file' ? 'File name' : 'Folder name'}
+          busy={busy}
+          onChange={name => { setCreationName(name); setExistsError('') }}
+          onSubmit={submitCreate}
+          onCancel={() => { setCreation(null); setExistsError('') }}
+        />
       )}
 
+      {existsError && <p className="projects-error" role="alert">{existsError}</p>}
       {error && <p className="projects-error" role="alert">{error}</p>}
 
       <div className="project-finder__list">
@@ -1269,6 +1332,7 @@ export default function ProjectFinder({
           tree={{
             source,
             filter,
+            filterFolders,
             expanded,
             toggle: toggleFolder,
             selected,
@@ -1282,7 +1346,7 @@ export default function ProjectFinder({
             onRename: (entry, next) => moveEntry(entry.path, joinPath(parentPath(entry.path), next)),
             onMove: (entry, toDir) => moveEntry(entry.path, joinPath(toDir, entry.name)),
             onDownload: path => downloadFile(path),
-            onDelete: path => deleteEntry(path),
+            onDelete: (path, entry) => deleteEntry(path, entry),
             onBuildAs: onBuildFile ? (path, type) => onBuildFile(path, type.id) : null,
           }}
         />
@@ -1301,7 +1365,7 @@ export default function ProjectFinder({
           {!inspecting ? (
             <div className="project-finder__placeholder" role="status">
               <File size={38} strokeWidth={1.3} aria-hidden="true" />
-              <h2>Your workspace</h2><p>Select a file to read or edit it.<br />{sourceDescription || 'Open a result, or start a project chat to make changes.'}</p>
+              <h2>Your workspace</h2><p>Select a file to read or edit it.<br />{sourceDescription || 'Open an artifact, or start a project chat to make changes.'}</p>
             </div>
           ) : (
             <>
@@ -1311,11 +1375,7 @@ export default function ProjectFinder({
                   <strong>{selectedName}</strong>
                   <small>{selected}</small>
                 </div>
-                {gitDiff?.available && gitDiff.status !== 'clean' && (
-                  <span className="project-finder__diff-total" aria-label={`${gitDiff.additions} additions and ${gitDiff.deletions} deletions`}>
-                    <b>+{gitDiff.additions}</b><i>−{gitDiff.deletions}</i>
-                  </span>
-                )}
+                {gitDiff?.available && gitDiff.status !== 'clean' && <ChangeLineCounts {...countedLines({ available: true, additions: gitDiff.additions, deletions: gitDiff.deletions })} />}
                 <div className="project-finder__pane-actions">
                   {['image', 'pdf', 'binary'].includes(fileKind) && (
                     <button type="button" onClick={() => downloadFile()}>Download</button>
@@ -1332,13 +1392,13 @@ export default function ProjectFinder({
                           ))}
                         </span>
                       )}
-                      <span className="project-source-editor__state" role="status">{busy ? 'Saving…' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
-                      <button type="button" disabled={busy} onClick={() => void saveFile({ finish: true })}>Done</button>
+                      <span className="project-source-editor__state" role="status">{saving ? 'Saving…' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
+                      <button type="button" disabled={saving} onClick={() => void saveFile({ finish: true })}>Done</button>
                     </>
                   )}
                 </div>
               </header>
-              <div className="project-finder__view-switch" role="group" aria-label="File view">
+              {(viewCount > 1 || fileView === 'changes') && <div className="project-finder__view-switch" role="group" aria-label="File view">
                 {previewable && <button type="button" aria-pressed={fileView === 'preview'} onClick={() => selectView('preview')}>Preview</button>}
                 {fileKind === 'text' && <button type="button" aria-pressed={fileView === 'code'} onClick={() => selectView('code')}>Code{dirty || unconfirmed ? ' •' : ''}</button>}
                 {gitStatus?.available && <button type="button" aria-pressed={fileView === 'changes'} onClick={() => selectView('changes')}>Changes</button>}
@@ -1348,7 +1408,7 @@ export default function ProjectFinder({
                     <button type="button" aria-pressed={diffLayout === 'unified'} onClick={() => setDiffLayout('unified')}><Rows2 size={13} aria-hidden="true" /> Inline</button>
                   </div>
                 )}
-              </div>
+              </div>}
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}
               {remoteChange && (
                 <div className="project-finder__conflict" role="alert">
@@ -1359,12 +1419,12 @@ export default function ProjectFinder({
                       : 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'}</span>
                   </div>
                   <div>
-                    <button type="button" disabled={busy} onClick={() => void saveConflictCopy()}>
+                    <button type="button" disabled={busy || saving} onClick={() => void saveConflictCopy()}>
                       Keep as a new file
                     </button>
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || saving}
                       onClick={() => {
                         setRemoteChange(null)
                         setEditing(false)
@@ -1429,7 +1489,7 @@ export default function ProjectFinder({
                     </div>
                   ) : htmlLike && fileView === 'preview' ? (
                     <div className="project-preview">
-                      <p>Live preview of your files. Results update when you build.</p>
+                      <p>Live preview of your files. Artifacts update when you build.</p>
                       {htmlPreviewError
                         ? <div className="project-document__empty" role="alert"><p>{htmlPreviewError}</p></div>
                         : <ProjectPreviewFrame projectId={projectId} sourcePath={selected} title={`${selected} preview`} srcDoc={htmlPreview} />}
@@ -1481,6 +1541,19 @@ export default function ProjectFinder({
       )}
     </section>
   )
+}
+
+// A new file's or upload's write found a file already at that name: the
+// server answers it as a revision conflict against "no file" (expected null).
+export function alreadyExists(cause) {
+  return cause?.code === 'file_revision_conflict' && cause?.detail?.expected_revision == null
+}
+
+// Line counts worth showing. A clean tree reads "+0"; changes that count no
+// lines (new empty or binary files) show none rather than "+0".
+function countedLines(stats, clean = false) {
+  if (clean) return { additions: 0, deletions: 0 }
+  return stats?.available && (stats.additions > 0 || stats.deletions > 0) ? stats : {}
 }
 
 // The "+" beside the filter: a new file or folder in the current folder, or uploads.

@@ -1185,3 +1185,21 @@ def test_editor_delete_removes_a_linked_artifact_without_following_it(
   assert deleted.status_code == 204, deleted.text
   assert (outside / "keep.txt").read_text() == "owner data"
   assert not os.path.lexists(root / "artifacts" / "site")
+
+
+def test_build_output_leaves_out_what_the_gitignore_holds_back(client, auth, db):
+  """Result output is served to everyone who may open it, so a git-ignored
+  folder (a project's hidden answers) never rides along into it."""
+  project = _make_project(client, auth, name="Held back")
+  root = _project_root(db, project["id"])
+  _write_file(client, auth, project, ".gitignore", "hidden/\n*.secret\n")
+  _write_file(client, auth, project, "report.html", "<h1>Scores</h1>")
+  (root / "hidden").mkdir()
+  (root / "hidden" / "answers.jsonl").write_text('{"answer": "x"}\n')
+  (root / "keys.secret").write_text("k")
+  out = root / "copy"
+  project_builders._copy_project_sources(root, out)
+  assert (out / "report.html").is_file()
+  assert (out / ".gitignore").is_file()
+  assert not (out / "hidden").exists()
+  assert not (out / "keys.secret").exists()

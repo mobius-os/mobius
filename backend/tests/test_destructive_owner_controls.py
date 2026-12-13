@@ -130,7 +130,7 @@ def test_real_delegated_bearer_is_rejected_across_owner_control_surface(
   )
   idempotency = {"Idempotency-Key": "owner-control-0001"}
   cases = [
-    ("POST", "/api/projects/missing/invites", {"role": "viewer"}, None),
+    ("POST", "/api/projects/missing/invites", {}, None),
     ("DELETE", "/api/projects/missing/invites/missing", None, None),
     ("DELETE", "/api/projects/missing/members/missing", None, None),
     ("POST", "/api/shared-apps/missing/invites", {"role": "viewer"}, None),

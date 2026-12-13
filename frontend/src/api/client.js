@@ -1557,6 +1557,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // The project's knowledge (project_knowledge): instructions, memory and skills.
+    knowledge: (projectId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
+    ),
+    // The owner turns on an imported repository's instructions and skills.
+    reviewKnowledge: projectId => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
+    ),
+    // Files one of the owner's existing chats under the project (moving it from another).
+    linkChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
+      { method: 'PUT' },
+    ),
     // Takes the chat out of the project, back to the owner's ordinary chats; the chat is kept.
     unlinkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,

@@ -237,3 +237,24 @@ def test_expired_work_claim_can_be_refreshed(client, auth, db):
   assert refreshed.status_code == 200, refreshed.text
   assert refreshed.json()["id"] == created.json()["id"]
   assert refreshed.json()["path"] == "done.md"
+
+
+def test_people_name_the_owner_by_their_handle_not_the_local_username(client, auth, monkeypatch):
+  from app.routes import identity, projects
+
+  async def handle(_db, _owner):
+    return "ana"
+
+  project = _project(client, auth)
+  monkeypatch.setattr(projects, "_owner_labels", {})
+  monkeypatch.setattr(identity, "owner_handle", handle)
+  owner = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["members"][0]
+  assert owner["id"] == "owner" and owner["display_name"] == "@ana"
+
+  async def unreachable(_db, _owner):
+    raise RuntimeError("account service down")
+
+  monkeypatch.setattr(projects, "_owner_labels", {})
+  monkeypatch.setattr(identity, "owner_handle", unreachable)
+  owner = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["members"][0]
+  assert owner["display_name"] and not owner["display_name"].startswith("@")

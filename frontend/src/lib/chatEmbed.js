@@ -36,6 +36,9 @@ export const BOOTSTRAP_READY = NS + 'bootstrap-ready' // child listener is insta
 // Parent (app frame) → child (embed frame).
 export const INIT = NS + 'init' // hand the embed its config + correlation id
 export const GUIDANCE = NS + 'guidance' // update app-authored empty-state guidance
+// A project chat's window desktop decision ({ desktop: boolean }); INIT carries
+// the first value. See PROJECT_CHAT_EMBED_ID below.
+export const DESKTOP = NS + 'desktop'
 
 export const EMBED_GUIDANCE_MAX_LENGTH = 300
 
@@ -43,6 +46,20 @@ export function sanitizeEmbedGuidance(value) {
   if (typeof value !== 'string') return null
   const guidance = value.trim()
   return guidance ? guidance.slice(0, EMBED_GUIDANCE_MAX_LENGTH) : null
+}
+
+// A project's chats (a member's own, or one shared with the project) open in
+// this frame under this embed id, so their instance ids begin with it. The
+// frame then draws them as the owner's project chats look: the new-chat
+// greeting and the shell's desktop density, not an app's bare sheet. Only how
+// the chat looks; the server-verified session alone decides what it may do.
+// The shell is desktop by its WINDOW width, and this frame sits beside the
+// project sidebar, so the page around it sends its decision (INIT's `desktop`,
+// then DESKTOP on every change) and the frame follows that, not its own width.
+export const PROJECT_CHAT_EMBED_ID = 'project-guest'
+
+export function isProjectChatInstance(instanceId) {
+  return typeof instanceId === 'string' && instanceId.startsWith(`${PROJECT_CHAT_EMBED_ID}:`)
 }
 
 // Context protocol (send-time app state injection).

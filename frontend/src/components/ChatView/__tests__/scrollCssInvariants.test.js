@@ -226,12 +226,12 @@ test('the fade below the composer starts at the field on desktop too', () => {
 })
 
 test('the embedded chat zeroes its bottom gap at the one source the foot, fade and list share', () => {
-  assert.match(css, /\n\.chat-embed \.chat \{ --chat-foot-safe-bottom: 0px; \}/)
+  assert.match(css, /\n\.chat-embed:not\(\.chat-embed--project\) \.chat \{ --chat-foot-safe-bottom: 0px; \}/)
   // No embedded rule pins a geometry piece by hand: each follows the shared gap,
   // so the fade cannot start inside the field when the device has a bottom inset.
-  assert.doesNotMatch(css, /\.chat-embed \.chat__foot(::before|::after)?[^{]*\{[^}]*bottom: 0;/)
+  assert.doesNotMatch(css, /\.chat-embed(:not\(\.chat-embed--project\))? \.chat__foot(::before|::after)?[^{]*\{[^}]*bottom: 0;/)
   // Its fade starts at its own flat gutter, not the desktop composer's.
-  const embedFoot = ruleBody('.chat-embed .chat__foot')
+  const embedFoot = ruleBody('.chat-embed:not(.chat-embed--project) .chat__foot')
   const gutter = embedFoot.match(/padding-bottom:\s*(\d+px);/)?.[1]
   assert.ok(gutter, 'the embedded foot sets its gutter')
   assert.match(embedFoot, new RegExp(`--chat-foot-fade-room:\\s*${gutter};`))

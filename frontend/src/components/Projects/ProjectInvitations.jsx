@@ -6,6 +6,7 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { isSharedWithYou, receivedInvitesQuery } from '../../lib/receivedProjectInvites.js'
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import './ProjectInvitations.css'
+import { confirmDialog } from '../../lib/confirmDialog.js'
 
 // Members are one kind (routes/projects MEMBER_ROLE, sent as maintainer); a
 // Möbius from before still may invite someone as a viewer or editor.
@@ -128,7 +129,7 @@ export default function ProjectInvitations({ onOpenRemote }) {
                 title="Remove from your list"
                 disabled={!!busy}
                 onClick={() => {
-                  if (window.confirm(`Remove “${row.project_name}” from your Projects? @${row.from_handle} still controls your access to it.`)) void remove(row)
+                  void confirmDialog({ title: `Remove “${row.project_name}” from your Projects?`, message: `@${row.from_handle} still controls your access to it.`, confirmLabel: 'Remove' }).then(ok => { if (ok) void remove(row) })
                 }}
               ><X size={15} /></button>
             </div>
