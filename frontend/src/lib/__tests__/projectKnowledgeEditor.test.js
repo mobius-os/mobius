@@ -20,7 +20,7 @@ const hooks = shimHooksFor({
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, UNCONFIRMED_MESSAGE, conflictAdvice, draftOverCurrent, confirmsDraft } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, UNCONFIRMED_MESSAGE, conflictAdvice, draftOverCurrent } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
@@ -347,16 +347,17 @@ test('saving a kept Instructions draft writes its original file, then follows th
   } finally { view.unmount() }
 })
 
-test('a draft goes only when its text is what the file says, not when it matches where it began', () => {
+test('a draft goes on plain undo only: back to where it began, never saved, on the same version', () => {
   const draft = { text: 'mine', revision: 'r1', base: 'v1' }
-  // A collaborator's newer save (r2) is what the editor has loaded now.
-  const loaded = { content: 'theirs', revision: 'r2' }
-  // Back to where it began: the file no longer says that, so the text is kept.
-  assert.deepEqual(editDraft(draft, 'v1', loaded), { text: 'v1', revision: 'r1', base: 'v1', error: null })
-  // Exactly what the file says now: nothing is unsaved.
-  assert.equal(editDraft(draft, 'theirs', loaded), null)
-  // Same file, typed back to it: nothing is unsaved.
+  // Undo before any save was tried, while the editor still shows r1.
   assert.equal(editDraft(draft, 'v1', { content: 'v1', revision: 'r1' }), null)
+  // A collaborator's r2 is loaded now: matching where it began or what the
+  // file now says proves nothing, so the text is kept.
+  assert.deepEqual(editDraft(draft, 'v1', { content: 'theirs', revision: 'r2' }), { text: 'v1', revision: 'r1', base: 'v1', error: null })
+  assert.deepEqual(editDraft(draft, 'theirs', { content: 'theirs', revision: 'r2' }), { text: 'theirs', revision: 'r1', base: 'v1', error: null })
+  // Once a save was tried, only an acknowledged save or Discard ends it.
+  const tried = { ...draft, tried: true }
+  assert.deepEqual(editDraft(tried, 'v1', { content: 'v1', revision: 'r1' }), { ...tried, text: 'v1', error: null })
 })
 
 test('a save refused after the text went back to where it began keeps that text and its warning', async () => {
@@ -531,8 +532,8 @@ test('after someone else saves, Save mine over theirs saves the draft over their
     // One click saves, on purpose over their version (r2), to the same file.
     assert.deepEqual(server.writes, [{ content: 'my rules', expectedRevision: 'r2' }])
     assert.equal(kept, null)
-    // When their version already says the same, there is nothing to save.
-    assert.equal(draftOverCurrent({ text: 'same', revision: 'r1', base: 'v1' }, { content: 'same', revision: 'r2' }), null)
+    // Rebasing never ends a draft by itself: only the acknowledged save does.
+    assert.deepEqual(draftOverCurrent({ text: 'same', revision: 'r1', base: 'v1' }, { content: 'same', revision: 'r2' }), { text: 'same', revision: 'r2', base: 'same', error: null })
   } finally { view.unmount() }
 })
 
@@ -574,30 +575,24 @@ test('the draft store keeps its unsaved text outside the screen until it is save
   assert.deepEqual(mine(), [])
 })
 
-test('a refresh that shows exactly the draft’s text on the server clears it', async () => {
+test('a refresh never clears a draft, even one showing its exact text', async () => {
   // A save whose answer was lost: the draft is kept on the old revision.
   client.setQueryData(fileKey(PATH), { content: 'v1', revision: 'r1' })
-  let kept = { text: 'edited', revision: 'r1', base: 'v1', error: UNCONFIRMED_MESSAGE }
+  let kept = { text: 'edited', revision: 'r1', base: 'v1', tried: true, error: UNCONFIRMED_MESSAGE }
   const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } }))
   try {
-    // A refresh still showing something else keeps it.
-    view.rerender()
-    assert.equal(kept?.text, 'edited')
-    // The refresh shows the save landed: exactly this text, newer revision.
+    // A refresh shows the save landed: the text stays until it is saved
+    // again (acknowledged) or discarded.
     client.setQueryData(fileKey(PATH), { content: 'edited', revision: 'r2' })
     await settle(); view.rerender(); await settle()
+    assert.equal(kept?.text, 'edited')
+    // Saving it over that version is acknowledged, and only then does it go.
+    server.file = { content: 'edited', revision: 'r2' }
+    elementsOf(view.result.current).find(element => element.type === 'button' && element.props.children === 'Save mine over theirs').props.onClick()
+    await settle()
+    assert.deepEqual(server.writes.at(-1), { content: 'edited', expectedRevision: 'r2' })
     assert.equal(kept, null)
   } finally { view.unmount() }
-})
-
-test('only a read newer than every revision a draft builds on or moved past confirms it', () => {
-  const draft = { text: 'C1', revision: 'R2', base: 'X', older: ['R1'] }
-  assert.equal(confirmsDraft({ content: 'C1', revision: 'R1' }, draft), false)
-  assert.equal(confirmsDraft({ content: 'C1', revision: 'R2' }, draft), false)
-  assert.equal(confirmsDraft({ content: 'C1', revision: 'R3' }, draft), true)
-  assert.equal(confirmsDraft({ content: 'other', revision: 'R3' }, draft), false)
-  assert.equal(confirmsDraft({ content: 'C1', revision: null }, draft), false)
-  assert.equal(confirmsDraft({ content: 'C1', revision: 'R3' }, { ...draft, pending: true }), false)
 })
 
 test('typing back to a version the draft already moved past keeps the text', () => {
@@ -666,7 +661,6 @@ test('after a conflict, the read held before it never clears the draft, while th
   try {
     // The cached B predates the conflict: the draft (B) stays, protected.
     assert.equal(kept()?.text, 'B')
-    assert.equal(all().some(element => element.type === 'button' && element.props.children === 'Save mine over theirs'), false)
     // The fresh read shows C: B is still unsaved, and can be saved over C.
     deliver({ status: 200, body: { content: 'C', revision: 'rC' } })
     await settle(); view.rerender(); await settle(); view.rerender()
@@ -683,7 +677,7 @@ test('after a conflict whose fresh read fails, the draft stays', async () => {
   })
   try {
     assert.equal(kept()?.text, 'B')
-    assert.ok((kept().older ?? []).includes('rB'))
+    assert.equal(kept().error, CONFLICT_MESSAGE)
   } finally { view.unmount() }
 })
 

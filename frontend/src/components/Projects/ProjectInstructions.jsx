@@ -33,39 +33,32 @@ async function readText(projectId, path) {
 // save sends that revision, so a collaborator's newer save is reported as a
 // conflict instead of being overwritten, and a refetch never moves it.
 //
-// Its lifetime has one rule: a draft goes only when its exact text is known
-// to be on the server (the file as last read says exactly this, or a save
-// of exactly this text was confirmed) or when the person presses Discard. A
-// refused save, a save whose answer never came, or text that merely matches
-// where the draft began all keep it, with its leave protection.
+// Its lifetime has one rule: a draft goes only when the person presses
+// Discard, or when the server acknowledges a save of exactly its text. Reads
+// never clear a draft: a refresh can be late, cancelled or older than a
+// conflict, so matching one proves nothing. The one exception is plain undo:
+// typing back to where the draft began, before any save of it was tried,
+// while the editor still shows that same version.
 export function editDraft(draft, text, loaded) {
   // While a save is in flight (`pending`) every edit is kept: the save may
   // commit something else, and draftAfterSave compares against what it did.
   if (draft?.pending) return { ...draft, text, error: null }
-  // The file as last read already says exactly this: nothing is unsaved.
-  // Unless that read is one the draft already moved past (a refetch after
-  // its save came back stale): then the server holds something newer.
-  const stale = draft != null && loaded != null && (draft.older ?? []).includes(loaded.revision)
-  if (loaded != null && !stale && text === (loaded.content ?? '')) return null
-  return draft ? { ...draft, text, error: null } : { text, revision: loaded?.revision ?? null, base: loaded?.content ?? '' }
-}
-
-// Whether `read` (the file as fetched) confirms that `draft`'s exact text is
-// on the server: a revision the draft neither builds on nor knows can't
-// confirm it (`older`: revisions it moved past, and the read the editor held
-// when a save was refused or went unanswered, which predates what the server
-// holds now).
-export function confirmsDraft(read, draft) {
-  if (draft == null || draft.pending || read == null || read.revision == null || read.content == null) return false
-  if (read.revision === draft.revision || (draft.older ?? []).includes(read.revision)) return false
-  return draft.text === read.content
+  if (draft == null) {
+    // Typing that leaves the file as shown starts nothing.
+    if (loaded != null && text === (loaded.content ?? '')) return null
+    return { text, revision: loaded?.revision ?? null, base: loaded?.content ?? '' }
+  }
+  const undone = !draft.tried && loaded != null && loaded.revision === draft.revision && text === draft.base
+  return undone ? null : { ...draft, text, error: null }
 }
 
 // The draft while its save is in flight, and again once that save failed.
+// A draft whose save was tried is never undone by typing (editDraft): only
+// an acknowledged save or Discard ends it.
 export function draftSaving(draft, saving) {
   if (draft == null) return draft
   const { pending: _pending, ...rest } = draft
-  return saving ? { ...rest, pending: true } : rest
+  return saving ? { ...rest, pending: true, tried: true } : rest
 }
 
 // Unsaved: every kept draft, sending or not, by the lifetime rule above. The
@@ -75,46 +68,32 @@ export function draftIsDirty(draft) {
   return draft != null
 }
 
-// The draft now builds on `revision`. The revision it leaves is older than
-// that one, so a read of it (a refetch cancelled or failed after a save, say)
-// can never confirm the draft: it is remembered in `older`.
-function draftOnRevision(draft, revision) {
-  if (draft.revision === revision) return draft
-  const older = draft.revision == null ? (draft.older ?? []) : [...(draft.older ?? []), draft.revision]
-  return { ...draft, revision, older }
-}
-
-// After `sent` was saved as `revision`: nothing is left when the text is still
-// what was sent; typing that came meanwhile stays unsaved, now on top of the
-// saved text, even when it went back to the text from before the save.
+// After `sent` was saved as `revision` (acknowledged by the server): nothing
+// is left when the text is still what was sent; typing that came meanwhile
+// stays unsaved, now on top of the saved text, even when it went back to the
+// text from before the save.
 export function draftAfterSave(draft, sent, revision) {
   if (draft == null || draft.text === sent.text) return null
   const kept = { ...draftSaving(draft, false), error: null }
   if (kept.revision !== sent.revision) return kept
-  return { ...draftOnRevision(kept, revision), base: sent.text }
+  return { ...kept, revision, base: sent.text }
 }
 
 // After a save was refused, or its answer never came, with `message`: the
 // draft stays, no longer sending, and carries the reason, so a skill closed
 // meanwhile still shows why when it is opened again. Nothing was confirmed,
-// so the text is kept whatever it says. `heldRevision` is the read the editor
-// held at that moment: the refusal means the server moved past it, so it can
-// never confirm this draft, however late a refresh is or if it fails.
-export function draftAfterRefusal(draft, message, heldRevision = null) {
+// so the text is kept whatever it says.
+export function draftAfterRefusal(draft, message) {
   const kept = draftSaving(draft, false)
-  if (kept == null) return null
-  const older = kept.older ?? []
-  const untrusted = heldRevision != null && heldRevision !== kept.revision && !older.includes(heldRevision)
-    ? [...older, heldRevision] : older
-  return { ...kept, older: untrusted, error: message }
+  return kept == null ? null : { ...kept, error: message }
 }
 
-export const UNCONFIRMED_MESSAGE = 'This save couldn’t be confirmed, so your text is kept. Check the file, then save again or discard.'
+export const UNCONFIRMED_MESSAGE = 'This save couldn’t be confirmed, so your text is kept. Save again, or discard it if the file already has it.'
 
 // The file was removed or renamed since the draft began (its revision is
 // gone): the draft can only be saved as a new file, never over another one.
 export function draftAsNewFile(draft) {
-  return draft == null ? draft : { ...draftOnRevision(draftSaving(draft, false), null), base: '', error: null }
+  return draft == null ? draft : { ...draftSaving(draft, false), revision: null, base: '', error: null }
 }
 
 export const CONFLICT_MESSAGE = 'Someone else changed this meanwhile.'
@@ -129,14 +108,12 @@ export function conflictAdvice({ behind, removed }) {
 }
 
 // Keep the draft's text but base it on the version now loaded, so its next
-// save replaces that version on purpose. The draft stays on its own file.
+// save replaces that version on purpose. The draft stays on its own file and
+// ends only when that save is acknowledged: if the version shown is already
+// out of date, the save is refused and the text stays.
 export function draftOverCurrent(draft, loaded) {
   if (draft == null || loaded == null) return draft
-  // A read the draft knows can't confirm it is no version to save over.
-  if ((draft.older ?? []).includes(loaded.revision)) return draft
-  // Their version already says exactly this: nothing is left to save.
-  if (draft.text === (loaded.content ?? '')) return null
-  return { ...draftOnRevision(draftSaving(draft, false), loaded.revision ?? null), base: loaded.content ?? '', error: null }
+  return { ...draftSaving(draft, false), revision: loaded.revision ?? null, base: loaded.content ?? '', error: null }
 }
 
 // One Markdown file, edited in place with a revision check so two people
@@ -165,9 +142,6 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   // either way no second save goes out until that one settles.
   const saving = busy || draft?.pending === true
   const loaded = fileQuery.data
-  // The read as last drawn, for what a refused save marks untrusted.
-  const loadedRef = useRef(loaded)
-  loadedRef.current = loaded
   // A kept draft always shows, even to someone who can no longer save it, so
   // its text can still be read and copied before it is discarded.
   const value = draft?.text ?? loaded?.content ?? ''
@@ -175,25 +149,11 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   // The file this draft began from is gone (removed or renamed meanwhile).
   const removed = draft != null && loaded != null && loaded.revision == null && draft.revision != null
   // A collaborator saved since this draft began: saving it will say so.
-  // The read on screen is one this draft knows predates the server's state
-  // (held when its save was refused): wait for a fresh one before offering
-  // to save over "their version".
-  const untrustedRead = draft != null && loaded != null && (draft.older ?? []).includes(loaded.revision)
-  const behind = dirty && !removed && !untrustedRead && loaded != null && loaded.revision !== draft.revision
+  const behind = dirty && !removed && loaded != null && loaded.revision !== draft.revision
   useEffect(() => {
     onDirtyChange?.(path, dirty ? name : null)
     return () => onDirtyChange?.(path, null)
   }, [onDirtyChange, path, name, dirty])
-  // A newer read than any the draft builds on shows exactly its text on the
-  // server (a save whose answer was lost, or a collaborator saving the same
-  // words): it is confirmed there, so nothing is left unsaved. Neither the
-  // read the draft builds on nor any it moved past (`older`) can confirm
-  // anything: after a refusal, or a refetch cancelled after a save, the
-  // editor may still hold one of those.
-  useEffect(() => {
-    if (!confirmsDraft(loaded, draft)) return
-    setDraft(current => (confirmsDraft(loaded, current) ? null : current))
-  }, [setDraft, loaded, draft])
   // 'Saved' clears by itself after a few seconds; errors stay until the next edit.
   useEffect(() => {
     if (status !== 'Saved') return undefined
@@ -219,7 +179,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       // No answer at all (the connection dropped): the save may or may not
       // have landed, so the text stays and says so.
       const message = conflict ? CONFLICT_MESSAGE : error.status == null ? UNCONFIRMED_MESSAGE : error.message
-      setDraft(current => draftAfterRefusal(current, message, loadedRef.current?.revision ?? null))
+      setDraft(current => draftAfterRefusal(current, message))
       setStatus(message)
       // Their version is what Discard shows next, so fetch it now.
       if (conflict) void fileQuery.refetch()
