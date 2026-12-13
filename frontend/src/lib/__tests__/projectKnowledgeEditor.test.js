@@ -20,7 +20,7 @@ const hooks = shimHooksFor({
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
@@ -338,6 +338,110 @@ test('saving a kept Instructions draft writes its original file, then follows th
     view.rerender()
     assert.equal(instructions().props.draft, null)
     assert.equal(instructions().props.path, 'AGENTS.md')
+  } finally { view.unmount() }
+})
+
+test('typing a draft back to the text it began from, or to the current file, leaves nothing to save', () => {
+  const draft = { text: 'mine', revision: 'r1', base: 'v1' }
+  // A collaborator's newer save (r2) is what the editor has loaded now.
+  const loaded = { content: 'theirs', revision: 'r2' }
+  assert.equal(editDraft(draft, 'v1', loaded), null)
+  assert.equal(editDraft(draft, 'theirs', loaded), null)
+  assert.deepEqual(editDraft(draft, 'mine too', loaded), { text: 'mine too', revision: 'r1', base: 'v1', error: null })
+})
+
+test('a refused save fetches their version, says how to merge, and keeps the reason with the draft', async () => {
+  let kept = null
+  let reads = 0
+  globalThis.__knowledge.read = async () => { reads += 1; return { status: 200, body: { ...server.file } } }
+  const view = editor({ draft: null, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } })
+  try {
+    elementsOf(view.view.result.current).find(element => element.type === 'textarea').props.onChange({ target: { value: 'mine' } })
+    view.view.rerender()
+    const before = reads
+    server.write = async () => ({ error: Object.assign(new Error('Conflict'), { status: 409 }) })
+    const editorWithDraft = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } }))
+    try {
+      elementsOf(editorWithDraft.result.current).find(element => element.type === 'button' && element.props.className === 'knowledge__primary').props.onClick()
+      await settle(); await settle()
+      assert.equal(kept.text, 'mine')
+      assert.equal(kept.error, CONFLICT_MESSAGE)
+      assert.match(CONFLICT_MESSAGE, /press Discard to see their version/)
+      assert.ok(reads > before, 'their version is fetched after the refusal')
+    } finally { editorWithDraft.unmount() }
+    // A skill closed meanwhile shows the reason when opened again.
+    const reopened = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft() {} }))
+    try {
+      const status = elementsOf(reopened.result.current).find(element => element.props.className === 'knowledge__status')
+      assert.equal(status.props.children, CONFLICT_MESSAGE)
+    } finally { reopened.unmount() }
+  } finally { view.view.unmount() }
+})
+
+test('a draft whose file was removed can only be saved as a new file, never over another', async () => {
+  // The file is gone now (no revision); the draft began on r1.
+  client.setQueryData(fileKey(PATH), { content: '', revision: null })
+  let kept = { text: 'my rules', revision: 'r1', base: 'old rules' }
+  const props = () => ({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } })
+  const view = renderHook(() => FileEditor(props()))
+  try {
+    const all = () => elementsOf(view.result.current)
+    assert.ok(all().some(element => element.props.className === 'knowledge__file-note'))
+    assert.equal(all().find(element => element.props.className === 'knowledge__primary').props.disabled, true)
+    all().find(element => element.type === 'button' && element.props.children === 'Save as a new file here').props.onClick()
+    view.rerender()
+    server.write = content => Promise.resolve({ body: accept(content) })
+    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    await settle()
+    assert.deepEqual(server.writes.at(-1), { content: 'my rules', expectedRevision: null })
+  } finally { view.unmount() }
+})
+
+test('someone who can no longer edit still sees a kept draft, can copy it, and can discard it', () => {
+  let kept = { text: 'my unsaved rules', revision: 'r1', base: 'v1' }
+  const view = editor({ readOnly: true, draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } })
+  try {
+    assert.equal(view.textarea().props.value, 'my unsaved rules')
+    assert.equal(view.textarea().props.readOnly, true)
+    const all = elementsOf(view.view.result.current)
+    assert.ok(all.some(element => element.props.className === 'knowledge__file-note'))
+    assert.equal(all.some(element => element.props.className === 'knowledge__primary'), false)
+    all.find(element => element.type === 'button' && element.props.children === 'Discard').props.onClick()
+    assert.equal(kept, null)
+  } finally { view.view.unmount() }
+})
+
+test('Ctrl+S saves with Caps Lock on', async () => {
+  const view = editor()
+  try {
+    view.type('edited')
+    view.textarea().props.onKeyDown({ key: 'S', ctrlKey: true, preventDefault() {} })
+    await settle()
+    assert.deepEqual(server.writes, [{ content: 'edited', expectedRevision: 'r1' }])
+  } finally { view.view.unmount() }
+})
+
+test('a new skill may not reuse the name of one already listed', async () => {
+  const view = renderHook(() => useSkillsWithKeptDrafts({ knowledge: { ...KNOWLEDGE, skills: [{ path: '.claude/skills/deploy/SKILL.md', name: 'deploy', description: '' }] } }))
+  try {
+    const all = () => elementsOf(view.result.current)
+    all().find(element => element.props['aria-label'] === 'New skill name').props.onChange({ target: { value: 'Deploy' } })
+    view.rerender()
+    all().find(element => element.type === 'form').props.onSubmit({ preventDefault() {} })
+    await settle()
+    view.rerender()
+    assert.deepEqual(server.writes, [])
+    assert.ok(all().some(element => element.props.className === 'projects-error' && element.props.children === 'A skill with that name already exists.'))
+  } finally { view.unmount() }
+})
+
+test('the leave question learns which unsaved drafts are still being sent', () => {
+  const reports = []
+  const view = renderHook(() => useKeptDrafts((path, name, info) => reports.push([path, name, info?.sending ?? null]), () => 'Instructions'))
+  try {
+    view.result.current.updaterFor('AGENTS.md')({ text: 'x', revision: 'r1', base: 'v1', pending: true })
+    view.rerender()
+    assert.deepEqual(reports.at(-1), ['AGENTS.md', 'Instructions', true])
   } finally { view.unmount() }
 })
 

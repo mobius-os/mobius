@@ -62,6 +62,11 @@ export function applyProjectChanges(queryClient, projectId, changes, { truncated
   const list = Array.isArray(changes) ? changes : []
   if (!truncated && list.length === 0) return
   readAfter(queryClient, { queryKey: ['projects', 'files', id] })
+  // Knowledge files and their manifest are project files too: an open editor
+  // learns of a collaborator's save before its own Save is refused (its
+  // draft stays on the revision it was typed on).
+  readAfter(queryClient, { queryKey: ['projects', 'knowledge-file', id] })
+  readAfter(queryClient, { queryKey: ['projects', 'knowledge', id] })
   readAfter(queryClient, { queryKey: ['projects', 'git', id] })
   readAfter(queryClient, { queryKey: ['projects', 'artwork', id] })
   // A result's "out of date" follows its files.

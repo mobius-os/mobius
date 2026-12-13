@@ -64,6 +64,23 @@ const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 const openChatEmbed = await chatEmbedDriver(vite)
 after(() => vite.close())
 
+test('a member’s open project stays, with its settings and drafts, when a background check fails', () => {
+  const projectId = 'project-9'
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(['projects', 'detail', projectId], { id: projectId, name: 'Garden' })
+  client.setQueryData(['projects', 'collaboration', projectId], { role: 'editor', members: [] })
+  // The owner's Möbius is briefly unreachable: the last checks failed.
+  for (const key of [['projects', 'detail', projectId], ['projects', 'collaboration', projectId]]) {
+    client.getQueryCache().find({ queryKey: key }).setState({ status: 'error', error: new Error('Service unavailable.') })
+  }
+  globalThis.__memberWorkspaceProps = null
+  const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(MemberProject, { projectId })))
+  assert.ok(globalThis.__memberWorkspaceProps, 'the project screen stays mounted')
+  assert.match(markup, /class="member-project__refresh-error" role="alert"/)
+  assert.match(markup, /Your open work is kept/)
+})
+
 function memberWorkspace(role) {
   const projectId = 'project-9'
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })

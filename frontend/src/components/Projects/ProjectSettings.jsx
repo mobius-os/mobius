@@ -214,18 +214,21 @@ export default function ProjectSettings(props) {
   const cardRef = useRef(null)
   // Editors holding unsaved text, by key, with the name the question uses.
   const dirtyRef = useRef(new Map())
-  const onDirtyChange = useCallback((key, name) => {
-    if (name) dirtyRef.current.set(key, name)
+  const onDirtyChange = useCallback((key, name, { sending = false } = {}) => {
+    if (name) dirtyRef.current.set(key, { name, sending })
     else dirtyRef.current.delete(key)
   }, [])
   // Whether the window may go: true when nothing is unsaved, or once the
   // person agrees to discard it.
   const confirmLeave = useCallback(async () => {
-    const names = [...dirtyRef.current.values()]
-    if (!names.length) return true
+    const entries = [...dirtyRef.current.values()]
+    if (!entries.length) return true
     const discard = await confirmDialog({
-      title: `Discard unsaved changes to ${listNames(names)}?`,
-      message: 'Your edits haven’t been saved.',
+      title: `Discard unsaved changes to ${listNames(entries.map(entry => entry.name))}?`,
+      // A save already sent can still land after the window closes.
+      message: entries.some(entry => entry.sending)
+        ? 'A save is still being sent and may still finish. Anything else you typed hasn’t been saved.'
+        : 'Your edits haven’t been saved.',
       confirmLabel: 'Discard',
       tone: 'danger',
     })

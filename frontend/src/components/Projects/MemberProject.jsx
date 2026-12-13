@@ -89,16 +89,28 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
   if (detail.isLoading || membership.query.isLoading) {
     return <p className="projects-empty" role="status">Opening {name}…</p>
   }
-  if (detail.isError || membership.query.isError || !detail.data) {
+  const retry = () => { void detail.refetch(); void membership.query.refetch() }
+  // Only a project that never opened shows the error instead of itself. A
+  // failed background check (the owner's Möbius briefly unreachable) keeps
+  // the open project, its settings and any unsaved text, and says so.
+  if (!detail.data || !membership.query.data) {
     return (
       <div className="projects-empty" role="alert">
         <p>{detail.error?.message || membership.query.error?.message || `Couldn’t open ${name}.`}</p>
-        <button type="button" onClick={() => { void detail.refetch(); void membership.query.refetch() }}>Try again</button>
+        <button type="button" onClick={retry}>Try again</button>
       </div>
     )
   }
+  const refreshError = detail.error || membership.query.error
   const owner = membership.members.find(member => member.role === 'owner')
   return (
+    <>
+    {(detail.isError || membership.query.isError) && (
+      <div className="member-project__refresh-error" role="alert">
+        <span>Couldn’t reach {name}: {refreshError?.message || 'the project is unavailable right now.'} Your open work is kept.</span>
+        <button type="button" onClick={retry}>Try again</button>
+      </div>
+    )}
     <ProjectWorkspace
       {...workspace}
       requestedTab={tabRequest}
@@ -113,6 +125,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
         members: membership.members,
       }}
     />
+    </>
   )
 }
 

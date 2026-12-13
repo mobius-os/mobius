@@ -23,7 +23,8 @@
 .knowledge__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .knowledge__actions button,
 .knowledge__review button,
-.knowledge__refresh-error button {
+.knowledge__refresh-error button,
+.knowledge__file-note button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -57,7 +58,7 @@
 .knowledge__review small { color: var(--muted); }
 
 @media (pointer: coarse) {
-  .knowledge__actions button, .knowledge__review button, .knowledge__refresh-error button { min-height: 44px; }
+  .knowledge__actions button, .knowledge__review button, .knowledge__refresh-error button, .knowledge__file-note button { min-height: 44px; }
 }
 
 /* Memory and Skills, below the instructions in the same section. */
@@ -83,6 +84,6 @@
 .knowledge__refresh-error .projects-error { margin: 0; flex: 1 1 220px; }
 
 /* Edits kept for a file other than the one Knowledge now shows. */
-.knowledge__file-note { margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); color: var(--text); font-size: 13px; line-height: 1.45; }
+.knowledge__file-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); color: var(--text); font-size: 13px; line-height: 1.45; }
 .knowledge__file-note code { font-size: 12.5px; }
 .knowledge__skill--orphan small:first-of-type { font-style: italic; }

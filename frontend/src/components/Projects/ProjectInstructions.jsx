@@ -35,12 +35,14 @@ export function editDraft(draft, text, loaded) {
   // While a save is in flight (`pending`) every edit is kept, even one back to
   // the old text: the save may commit something else, and draftAfterSave
   // compares against what it committed.
-  if (draft?.pending) return { ...draft, text }
+  if (draft?.pending) return { ...draft, text, error: null }
   const revision = loaded?.revision ?? null
   const content = loaded?.content ?? ''
-  // Typing back to the file as it is now leaves nothing to save.
-  if (text === content && (draft == null || draft.revision === revision)) return null
-  return draft ? { ...draft, text } : { text, revision, base: content }
+  // Typing back to the text the draft began from, or to the file as it is
+  // now, leaves nothing to save: the draft goes, and the editor shows the
+  // current file (a collaborator's newer save included).
+  if (text === content || (draft != null && text === draft.base)) return null
+  return draft ? { ...draft, text, error: null } : { text, revision, base: content }
 }
 
 // The draft while its save is in flight, and again once that save failed.
@@ -64,10 +66,28 @@ export function draftIsDirty(draft) {
 // saved text, even when it went back to the text from before the save.
 export function draftAfterSave(draft, sent, revision) {
   if (draft == null || draft.text === sent.text) return null
-  const kept = draftSaving(draft, false)
+  const kept = { ...draftSaving(draft, false), error: null }
   if (kept.revision !== sent.revision) return kept
   return { ...kept, revision, base: sent.text }
 }
+
+// After a save was refused with `message`: the draft stays, no longer
+// sending, and carries the reason, so a skill closed meanwhile still shows
+// why when it is opened again. Nothing is left if it was typed back to the
+// text it began from.
+export function draftAfterRefusal(draft, message) {
+  const kept = draftSaving(draft, false)
+  if (kept == null || kept.text === kept.base) return null
+  return { ...kept, error: message }
+}
+
+// The file was removed or renamed since the draft began (its revision is
+// gone): the draft can only be saved as a new file, never over another one.
+export function draftAsNewFile(draft) {
+  return draft == null ? draft : { ...draftSaving(draft, false), revision: null, base: '', error: null }
+}
+
+export const CONFLICT_MESSAGE = 'Someone else changed this meanwhile. Copy your text, press Discard to see their version, then paste your changes back.'
 
 // One Markdown file, edited in place with a revision check so two people
 // saving at once never overwrite each other silently.
@@ -95,10 +115,14 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   // either way no second save goes out until that one settles.
   const saving = busy || draft?.pending === true
   const loaded = fileQuery.data
-  const value = readOnly ? (loaded?.content ?? '') : (draft?.text ?? loaded?.content ?? '')
-  const dirty = !readOnly && draftIsDirty(draft)
+  // A kept draft always shows, even to someone who can no longer save it, so
+  // its text can still be read and copied before it is discarded.
+  const value = draft?.text ?? loaded?.content ?? ''
+  const dirty = draftIsDirty(draft)
+  // The file this draft began from is gone (removed or renamed meanwhile).
+  const removed = draft != null && loaded != null && loaded.revision == null && draft.revision != null
   // A collaborator saved since this draft began: saving it will say so.
-  const behind = dirty && loaded != null && loaded.revision !== draft.revision
+  const behind = dirty && !removed && loaded != null && loaded.revision !== draft.revision
   useEffect(() => {
     onDirtyChange?.(path, dirty ? name : null)
     return () => onDirtyChange?.(path, null)
@@ -124,10 +148,12 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       setStatus(left ? '' : 'Saved')
       await onSaved?.(saved)
     } catch (error) {
-      setDraft(current => draftSaving(current, false))
-      setStatus(error.status === 409 || error.status === 412
-        ? 'Someone else changed this meanwhile. Copy your text, reload, and apply it again.'
-        : error.message)
+      const conflict = error.status === 409 || error.status === 412
+      const message = conflict ? CONFLICT_MESSAGE : error.message
+      setDraft(current => draftAfterRefusal(current, message))
+      setStatus(message)
+      // Their version is what Discard shows next, so fetch it now.
+      if (conflict) void fileQuery.refetch()
     } finally {
       setBusy(false)
     }
@@ -148,6 +174,15 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
           <button type="button" onClick={() => void fileQuery.refetch()}>Try again</button>
         </div>
       )}
+      {readOnly && draft != null && (
+        <p className="knowledge__file-note" role="status">You can no longer edit here, so this text can’t be saved. Copy it if you need it, then discard it.</p>
+      )}
+      {!readOnly && removed && !saving && (
+        <div className="knowledge__file-note" role="status">
+          <span>This file was removed or renamed since you started. Your text is still here: copy it, or save it as a new file at <code>{path}</code>.</span>
+          <button type="button" onClick={() => setDraft(current => draftAsNewFile(current))}>Save as a new file here</button>
+        </div>
+      )}
       <textarea
         aria-label={label}
         value={value}
@@ -156,13 +191,18 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
         readOnly={readOnly}
         placeholder={readOnly ? 'Nothing here yet.' : placeholder}
         onChange={event => { if (readOnly) return; const text = event.target.value; setDraft(current => editDraft(current, text, loaded)); setStatus('') }}
-        onKeyDown={event => { if (!readOnly && (event.metaKey || event.ctrlKey) && event.key === 's') { event.preventDefault(); void save() } }}
+        onKeyDown={event => { if (!readOnly && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void save() } }}
       />
+      {readOnly && draft != null && (
+        <div className="knowledge__actions">
+          <button type="button" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>
+        </div>
+      )}
       {!readOnly && (
         <div className="knowledge__actions">
-          <button type="button" className="knowledge__primary" disabled={!dirty || saving} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
+          <button type="button" className="knowledge__primary" disabled={!dirty || saving || removed} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
           {draft != null && <button type="button" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>}
-          <span className="knowledge__status" role="status">{status || (saving ? '' : behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : '')}</span>
+          <span className="knowledge__status" role="status">{status || (saving ? '' : draft?.error || (behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : ''))}</span>
         </div>
       )}
     </div>
@@ -177,11 +217,11 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
 export function useKeptDrafts(onDirtyChange, labelFor) {
   const [drafts, setDrafts] = useState({})
   const unsaved = JSON.stringify(Object.keys(drafts).filter(path => draftIsDirty(drafts[path]))
-    .map(path => [path, labelFor(path)]))
+    .map(path => [path, labelFor(path), drafts[path].pending === true]))
   useEffect(() => {
     if (!onDirtyChange) return undefined
     const entries = JSON.parse(unsaved)
-    for (const [path, label] of entries) onDirtyChange(path, label)
+    for (const [path, label, sending] of entries) onDirtyChange(path, label, { sending })
     return () => { for (const [path] of entries) onDirtyChange(path, null) }
   }, [onDirtyChange, unsaved])
   const updaterFor = useCallback(path => update => setDrafts(all => {
@@ -213,13 +253,24 @@ export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFo
   // A skill with a draft that left the list (renamed, moved or removed by
   // someone else) stays here with its draft until it is saved or discarded.
   const orphans = Object.keys(drafts).filter(path => isSkillPath(path) && !listed.some(skill => skill.path === path))
-    .map(path => ({ path, name: skillFolderName(path), description: 'No longer in this project’s skills. Save to write it back, or discard your changes.', orphan: true }))
+    .map(path => ({
+      path, name: skillFolderName(path), orphan: true,
+      description: readOnly
+        ? 'No longer one of this project’s skills. Open it to copy your text.'
+        : 'No longer one of this project’s skills. Open it to save or copy your text.',
+    }))
   const skills = [...listed, ...orphans]
   const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
 
   async function create(event) {
     event.preventDefault()
     if (!slug || busy) return
+    // Agents use the first skill of a name, so a second one would be ignored
+    // (or hide the one already there).
+    if (listed.some(skill => skill.name === slug || skillFolderName(skill.path) === slug)) {
+      setError('A skill with that name already exists.')
+      return
+    }
     const path = `${knowledge.paths.skills}/${slug}/SKILL.md`
     setBusy(true); setError('')
     try {
@@ -239,7 +290,7 @@ export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFo
             <button type="button" className={`knowledge__skill${skill.orphan ? ' knowledge__skill--orphan' : ''}`} aria-expanded={open === skill.path} onClick={() => setOpen(open === skill.path ? null : skill.path)}>
               <strong>{skill.name}</strong>
               <small>{skill.description}</small>
-              {!readOnly && open !== skill.path && draftIsDirty(drafts[skill.path]) && <small className="knowledge__unsaved">Unsaved changes</small>}
+              {open !== skill.path && draftIsDirty(drafts[skill.path]) && <small className="knowledge__unsaved">Unsaved changes</small>}
             </button>
             {open === skill.path && (
               <FileEditor key={skill.path} projectId={projectId} path={skill.path} label={`Skill ${skill.name}`} name={`the ${skill.name} skill`} rows={14} onSaved={onChanged} readOnly={readOnly} draft={drafts[skill.path] ?? null} onDraft={draftFor(skill.path)} />
@@ -273,6 +324,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
     void queryClient.invalidateQueries({ queryKey: ['projects', 'knowledge-file', String(projectId)] })
   }
   const [reviewBusy, setReviewBusy] = useState(false)
+  const [reviewError, setReviewError] = useState('')
   const skills = knowledge?.skills
   const memoryPath = knowledge?.paths.memory
   const labelFor = useCallback(path => {
@@ -318,16 +370,21 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
               : 'Agents don’t use them until the project owner turns them on.'}</small>
           </span>
           {isOwner && <button type="button" className="knowledge__primary" disabled={reviewBusy} onClick={async () => {
-            setReviewBusy(true)
-            try { setKnowledge(await jsonOrThrow(await api.projects.reviewKnowledge(projectId), 'Could not turn them on')) } finally { setReviewBusy(false) }
+            setReviewBusy(true); setReviewError('')
+            try { setKnowledge(await jsonOrThrow(await api.projects.reviewKnowledge(projectId), 'Could not turn them on')) } catch (error) { setReviewError(error.message) } finally { setReviewBusy(false) }
           }}>Use them</button>}
+          {reviewError && <p className="projects-error" role="alert">{reviewError}</p>}
         </div>
       )}
       <h3 className="knowledge__heading knowledge__heading--first">Instructions</h3>
       <p className="knowledge__muted">What this project is and how to work on it. Agents always follow these.</p>
       {shownInstructions !== currentInstructions && (
         <p className="knowledge__file-note" role="status">
-          Your unsaved edits are for <code>{shownInstructions}</code>. Agents now follow <code>{currentInstructions}</code>: save to update <code>{shownInstructions}</code>, or discard your edits to open <code>{currentInstructions}</code>.
+          {readOnly
+            ? <>These unsaved edits are for <code>{shownInstructions}</code>; agents now follow <code>{currentInstructions}</code>.</>
+            : shownInstructions === 'AGENTS.md' && currentInstructions === 'CLAUDE.md'
+              ? <>Your unsaved edits are for <code>AGENTS.md</code>, which doesn’t exist yet; agents now follow <code>CLAUDE.md</code>. Saving creates <code>AGENTS.md</code>, and agents then follow it instead of <code>CLAUDE.md</code>. Discard your edits to open <code>CLAUDE.md</code>.</>
+              : <>Your unsaved edits are for <code>{shownInstructions}</code>, but agents now follow <code>{currentInstructions}</code>. Save to update <code>{shownInstructions}</code> anyway, or discard your edits to open <code>{currentInstructions}</code>.</>}
         </p>
       )}
       <FileEditor
