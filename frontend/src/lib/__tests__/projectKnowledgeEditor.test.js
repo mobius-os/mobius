@@ -205,6 +205,25 @@ test('a confirmed save with no later edit leaves nothing to protect', async () =
   } finally { view.view.unmount() }
 })
 
+test('an editor reopened while its kept draft is still saving sends nothing more', async () => {
+  // A skill collapsed mid-save and opened again: its parent kept the draft,
+  // still pending from the first editor.
+  const { reported, onDirtyChange } = dirtyReports()
+  const kept = { text: 'edited', revision: 'r1', base: 'v1', pending: true }
+  const view = editor({ draft: kept, onDraft() {}, onDirtyChange })
+  try {
+    assert.equal(view.save().props.disabled, true)
+    assert.equal(view.save().props.children, 'Saving…')
+    view.save().props.onClick()
+    await settle()
+    assert.deepEqual(server.writes, [])
+    const discard = elementsOf(view.view.result.current).find(element => element.type === 'button' && element.props.children === 'Discard')
+    assert.equal(discard.props.disabled, true)
+    // Still protected until the first save settles.
+    assert.equal(reported.get(PATH), 'Instructions')
+  } finally { view.view.unmount() }
+})
+
 test('a viewer reads the file with nothing to save', () => {
   const view = editor({ readOnly: true })
   try {

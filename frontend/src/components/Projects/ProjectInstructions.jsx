@@ -90,6 +90,10 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   draftRef.current = draft
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
+  // A save is in flight when this editor sent one, or when the kept draft is
+  // still pending from an editor that closed (a skill collapsed mid-save):
+  // either way no second save goes out until that one settles.
+  const saving = busy || draft?.pending === true
   const loaded = fileQuery.data
   const value = readOnly ? (loaded?.content ?? '') : (draft?.text ?? loaded?.content ?? '')
   const dirty = !readOnly && draftIsDirty(draft)
@@ -107,7 +111,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   }, [status])
 
   async function save() {
-    if (!dirty || busy) return
+    if (!dirty || saving) return
     const sent = draftSaving(draft, false)
     setBusy(true); setStatus('')
     setDraft(current => draftSaving(current, true))
@@ -145,9 +149,9 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       />
       {!readOnly && (
         <div className="knowledge__actions">
-          <button type="button" className="knowledge__primary" disabled={!dirty || busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save'}</button>
-          {draft != null && <button type="button" disabled={busy} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>}
-          <span className="knowledge__status" role="status">{status || (busy ? '' : behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : '')}</span>
+          <button type="button" className="knowledge__primary" disabled={!dirty || saving} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
+          {draft != null && <button type="button" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>}
+          <span className="knowledge__status" role="status">{status || (saving ? '' : behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : '')}</span>
         </div>
       )}
     </div>
