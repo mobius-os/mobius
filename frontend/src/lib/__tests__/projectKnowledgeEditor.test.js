@@ -145,6 +145,29 @@ test('typing back to the original text during a save keeps it, and the next save
   } finally { view.view.unmount() }
 })
 
+test('leaving during a save asks first when the text differs from what is being saved', async () => {
+  // The settings window asks before closing whatever the editors report unsaved.
+  const reported = new Map()
+  const view = editor({ onDirtyChange: (path, name) => { if (name) reported.set(path, name); else reported.delete(path) } })
+  try {
+    view.type('edited')
+    let finish
+    server.write = content => new Promise(resolve => { finish = () => resolve({ body: accept(content) }) })
+    view.save().props.onClick()
+    await settle()
+    // Only the text being saved: nothing more to lose by leaving.
+    assert.equal(reported.has(PATH), false)
+    // Back to the old text while 'edited' is still saving: leaving would drop it.
+    view.type('v1')
+    await settle()
+    assert.equal(reported.get(PATH), 'Instructions')
+    finish()
+    await settle()
+    assert.equal(reported.get(PATH), 'Instructions')
+    assert.equal(view.textarea().props.value, 'v1')
+  } finally { view.view.unmount() }
+})
+
 test('a viewer reads the file with nothing to save', () => {
   const view = editor({ readOnly: true })
   try {

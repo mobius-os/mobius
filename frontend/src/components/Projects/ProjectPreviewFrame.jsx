@@ -1,7 +1,7 @@
 /* ProjectPreviewFrame gives opaque project HTML a browser-private test-data namespace. */
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import useProjectTheme from '../../hooks/useProjectTheme.js'
-import { applySharedSavesRequest, projectPreviewSandbox } from '../../lib/projectPreview.js'
+import { projectPreviewSandbox } from '../../lib/projectPreview.js'
 import {
   applyProjectPreviewStorageRequest,
   PROJECT_PREVIEW_STORAGE_EVENT,
@@ -10,18 +10,10 @@ import {
 } from '../../lib/projectPreviewStorage.js'
 
 // `allowFullscreen` lets the page take the whole screen itself (a slideshow or
-// a video, or a game). `readOnlyStorage` (a
-// thumbnail) answers the page's reads but never stores its writes, so a
-// picture of a result cannot change its test data. `savedStore` (a result's
-// own tab) replaces the browser-private namespace with the result's server-side
-// saves: { values, save(path, value), remove(path) }; `values` must be the same
-// snapshot embedded in srcDoc.
-export default function ProjectPreviewFrame({ projectId, sourcePath, title, className, srcDoc, allowFullscreen = false, readOnlyStorage = false, savedStore = null }) {
+// a video). `readOnlyStorage` (a thumbnail) answers the page's reads but never
+// stores its writes, so a picture of a result cannot change its test data.
+export default function ProjectPreviewFrame({ projectId, sourcePath, title, className, srcDoc, allowFullscreen = false, readOnlyStorage = false }) {
   const frameRef = useRef(null)
-  const savedRef = useRef(null)
-  savedRef.current = savedStore
-  const savedValues = useRef({})
-  useEffect(() => { savedValues.current = { ...(savedStore?.values || {}) } }, [savedStore])
   const inheritsTheme = useMemo(() => {
     if (typeof document === 'undefined') return false
     // Template contents remain inert: checking opt-in cannot fetch HTML resources.
@@ -42,15 +34,9 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
   )
 
   useEffect(() => {
-    // Changes to the browser-private namespace (another preview of the same
-    // source, another tab) reach only a frame that runs on it; a frame on
-    // shared saves never sees a private value as if it were shared.
-    const notifyFrame = (path, value) => {
-      if (savedRef.current) return
-      frameRef.current?.contentWindow?.postMessage({
-        type: 'mobius:project-preview-storage-changed', path, value,
-      }, '*')
-    }
+    const notifyFrame = (path, value) => frameRef.current?.contentWindow?.postMessage({
+      type: 'mobius:project-preview-storage-changed', path, value,
+    }, '*')
     const onMessage = event => {
       if (event.source !== frameRef.current?.contentWindow) return
       const message = event.data
@@ -58,15 +44,6 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
       const response = {
         type: 'mobius:project-preview-storage-result',
         requestId: message.requestId,
-      }
-      const remote = savedRef.current
-      if (remote) {
-        const reply = event.source
-        void applySharedSavesRequest(remote, savedValues.current, message).then(
-          value => { response.value = value },
-          cause => { response.error = cause?.message || 'Saved data could not be stored.' },
-        ).then(() => reply.postMessage(response, '*'))
-        return
       }
       try {
         response.value = applyProjectPreviewStorageRequest(localStorage, storageKey, message, { readOnly: readOnlyStorage })
@@ -87,7 +64,7 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
       }
     }
     const onStorage = event => {
-      if (event.key !== storageKey || savedRef.current) return
+      if (event.key !== storageKey) return
       let previous = {}
       try {
         previous = event.oldValue ? JSON.parse(event.oldValue) : {}

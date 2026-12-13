@@ -18,14 +18,3 @@
 .artifact-workspace__bar-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
 .artifact-workspace__bar .artifact-viewer__actions { margin-left: auto; padding: 0; border: 0; background: transparent; }
 .artifact-viewer__actions a { font-size: 12px; }
-/* Shared saves: the choice when they cannot load, the device-only note, and the offer to bring this browser's saves along. */
-.artifact-saves__choices { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-.artifact-saves__choices button, .artifact-saves__offer button { min-height: 32px; padding: 0 12px; border: 1px solid var(--border-light); border-radius: 7px; color: var(--text); background: transparent; font: inherit; font-size: 13px; cursor: pointer; }
-.artifact-saves__choices button:first-child { border-color: var(--accent); }
-.artifact-saves__choices button:hover, .artifact-saves__offer button:hover:not(:disabled) { background: var(--surface-2); }
-.artifact-saves__choices button:focus-visible, .artifact-saves__offer button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.artifact-saves__offer button:disabled { opacity: .5; cursor: default; }
-.artifact-saves__device-note { color: var(--muted); font-size: 12px; }
-.artifact-saves__offer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 10px; border-bottom: 1px solid var(--border-light); background: var(--surface); font-size: 12px; }
-.artifact-saves__offer p { flex: 1 1 240px; margin: 0; }
-.artifact-saves__copied { margin: 0; padding: 6px 10px; border-bottom: 1px solid var(--border-light); background: var(--surface); color: var(--muted); font-size: 12px; }

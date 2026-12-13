@@ -43,15 +43,20 @@ export function editDraft(draft, text, loaded) {
   return draft ? { ...draft, text } : { text, revision, base: content }
 }
 
-// The draft while its save is in flight, and again once that save failed.
+// The draft while its save is in flight (`sent` is the text being saved), and
+// again once that save failed.
 export function draftSaving(draft, saving) {
   if (draft == null) return draft
-  const { pending: _pending, ...rest } = draft
-  return saving ? { ...rest, pending: true } : rest
+  const { pending: _pending, sent: _sent, ...rest } = draft
+  return saving ? { ...rest, pending: true, sent: rest.text } : rest
 }
 
+// Unsaved: different from the file it was typed on, or, while a save is in
+// flight, from the text being saved. The settings window's leave question
+// uses the same answer, so leaving mid-save never drops a later edit.
 export function draftIsDirty(draft) {
-  return draft != null && draft.text !== draft.base
+  if (draft == null) return false
+  return draft.pending ? draft.text !== draft.sent : draft.text !== draft.base
 }
 
 // After `sent` was saved as `revision`: nothing is left when the text is still

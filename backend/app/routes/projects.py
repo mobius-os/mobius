@@ -3606,35 +3606,32 @@ async def delete_project_artifact(
     raise HTTPException(400, "Invalid artifact id.")
   if project_builders.is_build_live(project.id, artifact_id):
     raise HTTPException(409, "A build is in progress for this artifact.")
-  # Held through the commit: a save waiting on this lock then finds the result
-  # unregistered and refuses, instead of recreating its folder.
-  async with _artifact_data_lock(project, artifact_id):
-    entries = project_builders.read_artifacts(project)
-    remaining = [entry for entry in entries if entry.get("id") != artifact_id]
-    if len(remaining) == len(entries):
-      raise HTTPException(404, "Artifact not found.")
-    # Only a linked ``artifacts`` makes removal unsafe. Inside it, a linked
-    # ``<id>`` or any link below it is removed as the link, never followed.
+  entries = project_builders.read_artifacts(project)
+  remaining = [entry for entry in entries if entry.get("id") != artifact_id]
+  if len(remaining) == len(entries):
+    raise HTTPException(404, "Artifact not found.")
+  # Only a linked ``artifacts`` makes removal unsafe. Inside it, a linked
+  # ``<id>`` or any link below it is removed as the link, never followed.
+  try:
+    artifacts_fd = project_builders.open_project_dir(root, "artifacts")
+  except FileNotFoundError:
+    artifacts_fd = None
+  except OSError as exc:
+    raise HTTPException(
+      409, "The project's artifacts folder is a link to another place. "
+      "Remove that link from the project, then delete this artifact again.",
+    ) from exc
+  if artifacts_fd is not None:
     try:
-      artifacts_fd = project_builders.open_project_dir(root, "artifacts")
-    except FileNotFoundError:
-      artifacts_fd = None
-    except OSError as exc:
-      raise HTTPException(
-        409, "The project's artifacts folder is a link to another place. "
-        "Remove that link from the project, then delete this artifact again.",
-      ) from exc
-    if artifacts_fd is not None:
-      try:
-        project_builders.remove_entry(artifacts_fd, artifact_id)
-      except OSError:
-        log.warning("Could not remove artifact files for %s/%s", project.id, artifact_id)
-      finally:
-        os.close(artifacts_fd)
-    project.artifacts_json = remaining or None
-    flag_modified(project, "artifacts_json")
-    project.updated_at = now_naive_utc()
-    db.commit()
+      project_builders.remove_entry(artifacts_fd, artifact_id)
+    except OSError:
+      log.warning("Could not remove artifact files for %s/%s", project.id, artifact_id)
+    finally:
+      os.close(artifacts_fd)
+  project.artifacts_json = remaining or None
+  flag_modified(project, "artifacts_json")
+  project.updated_at = now_naive_utc()
+  db.commit()
   from app import project_feed
   project_feed.touch(str(project.id), "results")
   return Response(status_code=204)
@@ -3684,272 +3681,6 @@ async def build_project_artifact(
   _refuse_artifact_symlink(root, artifact_id, "output")
   project_builders.start_build(project.id, artifact_id)
   return _artifact_view(project, root, entry)
-
-
-def _artifact_data_root(project: models.Project, artifact_id: str) -> Path:
-  """One registered result's saved-data directory (404 when unregistered)."""
-  from app.artifact_data import ArtifactDataError, project_artifact_data_dir
-
-  if not any(e.get("id") == artifact_id for e in project_builders.read_artifacts(project)):
-    raise HTTPException(404, "Artifact not found.")
-  try:
-    return project_artifact_data_dir(_project_root(project), artifact_id)
-  except ArtifactDataError as exc:
-    raise HTTPException(400, str(exc)) from exc
-
-
-def _artifact_data_lock(project: models.Project, artifact_id: str):
-  """The one lock over a result's saves: reads, writes and deleting the result.
-
-  Keyed by the data folder's literal path, so it exists before the folder does
-  and after deletion removes it.
-  """
-  return fs_locks.source_dir_lock(
-    str(_project_root(project) / "artifacts" / artifact_id / "data"),
-  )
-
-
-def _recheck_save_writer(
-  db: Session, project_id: str, artifact_id: str, principal: ProjectPrincipal,
-) -> None:
-  """Revalidate, at the point of mutation, what the request was checked for.
-
-  A save waits for its body and for the data lock, so the member may have
-  been removed or made a viewer, or the result deleted, since the request was
-  authorized. Read the live rows again (the rollback drops this request's
-  snapshot and cached rows; nothing was written) and refuse when either is gone.
-  """
-  db.rollback()
-  project = _live_project(db, project_id)
-  if not principal.is_owner:
-    member = db.query(models.ProjectMember).filter(
-      models.ProjectMember.id == principal.member_id,
-      models.ProjectMember.project_id == project.id,
-      models.ProjectMember.revoked_at.is_(None),
-    ).first()
-    if member is None:
-      raise HTTPException(403, "Project access has been revoked.")
-    if _PROJECT_ROLES.get(str(member.role), -1) < _PROJECT_ROLES["editor"]:
-      raise HTTPException(403, "Editor access is required.")
-  if not any(e.get("id") == artifact_id for e in project_builders.read_artifacts(project)):
-    raise HTTPException(404, "Artifact not found.")
-
-
-def _ensure_artifact_data_dir(project: models.Project, artifact_id: str) -> None:
-  """Create only ``artifacts/<id>/data``, never the folders above it.
-
-  The result's own folder must still exist: a save never recreates the tree of
-  a deleted (or never built) result. Links are refused, not followed.
-  """
-  from stat import S_ISDIR
-
-  try:
-    artifact_fd = project_builders.open_project_dir(
-      _project_root(project), "artifacts", artifact_id,
-    )
-  except FileNotFoundError as exc:
-    raise HTTPException(409, "This result has not been built yet.") from exc
-  except OSError as exc:
-    raise HTTPException(400, "Symlinks are not allowed in artifact storage.") from exc
-  try:
-    try:
-      os.mkdir("data", dir_fd=artifact_fd)
-    except FileExistsError:
-      pass
-    info = os.stat("data", dir_fd=artifact_fd, follow_symlinks=False)
-    if not S_ISDIR(info.st_mode):
-      raise HTTPException(400, "Invalid artifact storage directory.")
-  finally:
-    os.close(artifact_fd)
-
-
-@router.get(
-  "/{project_id}/artifacts/{artifact_id}/data",
-  dependencies=[Depends(reject_cross_site)],
-)
-async def read_project_artifact_data(
-  project_id: str,
-  artifact_id: str,
-  principal: ProjectPrincipal = Depends(get_project_principal),
-  db: Session = Depends(get_db),
-):
-  """Every value a result has saved (a game's progress), in one read.
-
-  At most 100 saves and 1 MB, keyed by the same paths a preview's
-  browser-private storage takes. The result's tab loads these before the page
-  starts, so a game can read its saves synchronously. The saves stay with the
-  project on this server, so they follow the owner across devices. Those who
-  may edit the project share them; viewers play with browser-private saves.
-  """
-  from app.artifact_data import ArtifactDataError, read_project_saves
-
-  project = _project_for(db, project_id, principal, "editor")
-  data_root = _artifact_data_root(project, artifact_id)
-  async with _artifact_data_lock(project, artifact_id):
-    try:
-      values = read_project_saves(data_root)
-    except ArtifactDataError as exc:
-      raise HTTPException(400, str(exc)) from exc
-  return {"values": values}
-
-
-@router.api_route(
-  "/{project_id}/artifacts/{artifact_id}/data",
-  methods=["PUT", "DELETE"],
-  dependencies=[Depends(reject_cross_site)],
-)
-async def write_project_artifact_data(
-  project_id: str,
-  artifact_id: str,
-  request: Request,
-  path: str = Query(""),
-  principal: ProjectPrincipal = Depends(get_project_principal),
-  db: Session = Depends(get_db),
-):
-  """Save or remove one JSON value at ``path`` (64 KB each, 1 MB in all).
-
-  ``path`` follows the browser-private preview store's grammar (for example
-  ``slots/one.json``). The values live in ``artifacts/<id>/data`` beside the
-  build output, which project history ignores, so saves never become project
-  changes. Membership and the result are checked again under the data lock
-  that deleting the result also takes, so a save that outlives either is
-  refused rather than written.
-  """
-  from app.artifact_data import (
-    MAX_ARTIFACT_VALUE_BYTES, ArtifactDataError, ArtifactQuotaError,
-    check_project_save_write, parse_json, project_save_bytes, project_save_file,
-  )
-  from app.storage_io import atomic_write, read_capped_body
-
-  project = _project_for(db, project_id, principal, "editor")
-  data_root = _artifact_data_root(project, artifact_id)
-  try:
-    file_path = project_save_file(data_root, path)
-  except ArtifactDataError as exc:
-    raise HTTPException(400, str(exc)) from exc
-  record = b""
-  if request.method == "PUT":
-    raw = await read_capped_body(request, cap=MAX_ARTIFACT_VALUE_BYTES)
-    try:
-      record, value_size = project_save_bytes(path, parse_json(raw))
-    except ArtifactDataError as exc:
-      raise HTTPException(400, str(exc)) from exc
-    if value_size > MAX_ARTIFACT_VALUE_BYTES:
-      raise HTTPException(413, "Artifact value exceeds 64 KB.")
-  async with _artifact_data_lock(project, artifact_id):
-    _recheck_save_writer(db, project_id, artifact_id, principal)
-    if request.method == "DELETE":
-      if file_path.is_file() and not file_path.is_symlink():
-        file_path.unlink()
-      return Response(status_code=204)
-    try:
-      check_project_save_write(data_root, file_path, len(record))
-    except ArtifactQuotaError as exc:
-      raise HTTPException(exc.status_code, str(exc)) from exc
-    except ArtifactDataError as exc:
-      raise HTTPException(400, str(exc)) from exc
-    _ensure_artifact_data_dir(project, artifact_id)
-    atomic_write(file_path, record)
-  return Response(status_code=204)
-
-
-def _read_save_file(file_path: Path) -> bytes | None:
-  """One save file's exact bytes (None when absent), never through a link."""
-  try:
-    fd = os.open(file_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-  except FileNotFoundError:
-    return None
-  try:
-    chunks = []
-    while chunk := os.read(fd, 65536):
-      chunks.append(chunk)
-    return b"".join(chunks)
-  finally:
-    os.close(fd)
-
-
-@router.patch(
-  "/{project_id}/artifacts/{artifact_id}/data",
-  dependencies=[Depends(reject_cross_site)],
-)
-async def merge_project_artifact_data(
-  project_id: str,
-  artifact_id: str,
-  request: Request,
-  principal: ProjectPrincipal = Depends(get_project_principal),
-  db: Session = Depends(get_db),
-):
-  """Save several values together, all or none (copying a browser's saves).
-
-  The body is ``{"values": {path: value}}``. Every path, every value's 64 KB
-  cap and the result's 100-save and 1 MB caps for the whole set are checked
-  before anything is written, under the same data lock and live access check
-  as a single save. A write that fails partway puts back what it replaced, so
-  the shared saves hold either all of the set or none of it.
-  """
-  from app.artifact_data import (
-    MAX_ARTIFACT_KEYS, MAX_ARTIFACT_TOTAL_BYTES, MAX_ARTIFACT_VALUE_BYTES,
-    ArtifactDataError, ArtifactQuotaError, check_project_save_batch,
-    parse_json, project_save_bytes, project_save_file,
-  )
-  from app.storage_io import atomic_write, read_capped_body
-
-  project = _project_for(db, project_id, principal, "editor")
-  data_root = _artifact_data_root(project, artifact_id)
-  # The values plus their paths (at most 200 characters each) and the JSON
-  # around them: more than this can never fit the 1 MB the saves hold.
-  raw = await read_capped_body(
-    request, cap=MAX_ARTIFACT_TOTAL_BYTES + MAX_ARTIFACT_KEYS * 1024,
-    too_large="These saves are larger than the 1 MB the shared saves hold.",
-  )
-  try:
-    body = parse_json(raw)
-  except ArtifactDataError as exc:
-    raise HTTPException(400, str(exc)) from exc
-  values = body.get("values") if isinstance(body, dict) and set(body) == {"values"} else None
-  if not isinstance(values, dict) or not values:
-    raise HTTPException(400, 'The body must be {"values": {path: value}} with at least one save.')
-  if len(values) > MAX_ARTIFACT_KEYS:
-    raise HTTPException(400, f"The shared saves hold at most {MAX_ARTIFACT_KEYS} saves.")
-  writes: list[tuple[Path, bytes]] = []
-  for path, value in values.items():
-    try:
-      file_path = project_save_file(data_root, path)
-      record, value_size = project_save_bytes(path, value)
-    except ArtifactDataError as exc:
-      raise HTTPException(400, f"“{path}”: {exc}") from exc
-    if value_size > MAX_ARTIFACT_VALUE_BYTES:
-      raise HTTPException(413, f"“{path}” is larger than the 64 KB one shared save holds.")
-    writes.append((file_path, record))
-  async with _artifact_data_lock(project, artifact_id):
-    _recheck_save_writer(db, project_id, artifact_id, principal)
-    try:
-      check_project_save_batch(data_root, [(file_path, len(record)) for file_path, record in writes])
-    except ArtifactQuotaError as exc:
-      raise HTTPException(exc.status_code, str(exc)) from exc
-    except ArtifactDataError as exc:
-      raise HTTPException(400, str(exc)) from exc
-    _ensure_artifact_data_dir(project, artifact_id)
-    try:
-      replaced = [_read_save_file(file_path) for file_path, _record in writes]
-    except OSError as exc:
-      raise HTTPException(400, "A shared save could not be read; nothing was copied.") from exc
-    done: list[tuple[Path, bytes | None]] = []
-    try:
-      for (file_path, record), previous in zip(writes, replaced):
-        done.append((file_path, previous))
-        atomic_write(file_path, record)
-    except OSError as exc:
-      for file_path, previous in reversed(done):
-        try:
-          if previous is None:
-            file_path.unlink(missing_ok=True)
-          else:
-            atomic_write(file_path, previous)
-        except OSError:
-          log.warning("Could not restore a save of %s/%s", project.id, artifact_id)
-      raise HTTPException(507, "The saves could not be stored; none were copied.") from exc
-  return Response(status_code=204)
 
 
 @router.get("/{project_id}/artifacts/{artifact_id}/log")

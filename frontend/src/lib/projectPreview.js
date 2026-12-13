@@ -1,5 +1,3 @@
-import { readProjectPreviewStore, validProjectPreviewPath } from './projectPreviewStorage.js'
-
 const SAFE_PROJECT_PREVIEW_CSP = [
   "default-src 'none'",
   "style-src 'unsafe-inline'",
@@ -15,17 +13,10 @@ const SAFE_PROJECT_PREVIEW_CSP = [
 // truthful place for disposable test data. The opaque frame delegates this
 // tiny storage surface to its parent; ProjectPreviewFrame owns the browser-
 // private namespace and never hands the frame a shell or project credential.
-//
-// `saved` is what the host already holds for this frame (an artifact tab's
-// server-side saves). It is embedded so a page can read it synchronously at
-// start with storage.peek(path), before the asynchronous bridge connects.
-function projectPreviewRuntime(dataScope = 'personal', saved = null) {
+function projectPreviewRuntime(dataScope = 'personal') {
   const scope = dataScope === 'shared' ? 'shared' : 'personal'
-  const snapshot = JSON.stringify(saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {})
-    .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
   return `<script data-mobius-project-preview-runtime>
 (() => {
-  const cache = ${snapshot};
   const pending = new Map();
   const listeners = new Map();
   let connected = false;
@@ -40,19 +31,6 @@ function projectPreviewRuntime(dataScope = 'personal', saved = null) {
     pending.set(requestId, { resolve, reject, timeout, message });
     if (connected) parent.postMessage(message, '*');
   });
-  // A write shows at once in peek(), and is undone there if it is refused,
-  // so the page never reads back a save that was not kept.
-  const change = (path, value, apply, request) => {
-    const had = Object.hasOwn(cache, path);
-    const before = cache[path];
-    apply();
-    return request.catch(error => {
-      if (Object.hasOwn(cache, path) ? cache[path] === value : value == null) {
-        if (had) cache[path] = before; else delete cache[path];
-      }
-      throw error;
-    });
-  };
   addEventListener('message', event => {
     if (event.source !== parent || !event.data) return;
     const message = event.data;
@@ -84,15 +62,13 @@ function projectPreviewRuntime(dataScope = 'personal', saved = null) {
       return;
     }
     if (message.type === 'mobius:project-preview-storage-changed') {
-      if (message.value == null) delete cache[message.path]; else cache[message.path] = message.value;
       for (const listener of listeners.get(message.path) || []) listener(message.value);
     }
   });
   const storage = {
     get: path => call('get', path),
-    set: (path, value) => change(path, value, () => { cache[path] = value }, call('set', path, value)),
-    delete: path => change(path, null, () => { delete cache[path] }, call('delete', path)),
-    peek: path => Object.hasOwn(cache, path) ? cache[path] : null,
+    set: (path, value) => call('set', path, value),
+    delete: path => call('delete', path),
     list: (prefix = '') => call('list', prefix),
     subscribe(path, listener) {
       if (typeof listener !== 'function') return () => {};
@@ -107,13 +83,13 @@ function projectPreviewRuntime(dataScope = 'personal', saved = null) {
 </script>`
 }
 
-export function safeProjectHtmlDocument(source, dataScope = 'personal', saved = null) {
+export function safeProjectHtmlDocument(source, dataScope = 'personal') {
   const csp = `<meta http-equiv="Content-Security-Policy" content="${SAFE_PROJECT_PREVIEW_CSP}">`
   // Keep the policy ahead of every untrusted byte. Inserting it after a
   // literal <head> is not sufficient: malformed HTML can place a fetching
   // element before that tag, causing the parser to issue a request (and ignore
   // the now-late head) before it ever encounters the policy.
-  return `${csp}${projectPreviewRuntime(dataScope, saved)}${String(source ?? '')}`
+  return `${csp}${projectPreviewRuntime(dataScope)}${String(source ?? '')}`
 }
 
 export function projectPreviewSandbox() {
@@ -146,7 +122,7 @@ function escapeInlineScript(source) {
  * interactive preview without exposing a project directory as a public URL.
  * Missing or remote dependencies stay in the document and are blocked by CSP.
  */
-export async function assembleProjectHtmlPreview(source, entryPath, loadText, loadDataUri = null, dataScope = 'personal', saved = null) {
+export async function assembleProjectHtmlPreview(source, entryPath, loadText, loadDataUri = null, dataScope = 'personal') {
   let document = String(source ?? '')
   const stylesheet = /<link\b([^>]*\brel=["']?stylesheet["']?[^>]*)>/gi
   const script = /<script\b([^>]*\bsrc=["']([^"']+)["'][^>]*)><\/script\s*>/gi
@@ -234,86 +210,5 @@ export async function assembleProjectHtmlPreview(source, entryPath, loadText, lo
     }
   }
 
-  return safeProjectHtmlDocument(document, dataScope, saved)
-}
-
-// One storage request from a result's frame, answered from its shared saves:
-// `store` is { save(path, value), remove(path) } and `values` the snapshot the
-// page started with, kept current here. Paths follow the browser-private
-// store's grammar, so a page saves the same way in either place, and a save
-// the server refuses rejects the page's request instead of being acknowledged.
-export async function applySharedSavesRequest(store, values, request) {
-  const method = String(request?.method || '')
-  const path = request?.path == null ? '' : String(request.path)
-  if (method === 'list') {
-    if (!validProjectPreviewPath(path, { allowEmpty: true })) throw new Error('Invalid preview storage prefix.')
-    return Object.keys(values).filter(key => key.startsWith(path)).sort()
-  }
-  if (!validProjectPreviewPath(path)) throw new Error('Invalid preview storage path.')
-  if (method === 'get') return Object.hasOwn(values, path) ? values[path] : null
-  if (method === 'set') {
-    await store.save(path, request.value)
-    values[path] = request.value
-    return request.value
-  }
-  if (method === 'delete') {
-    await store.remove(path)
-    delete values[path]
-    return null
-  }
-  throw new Error('Unsupported storage operation.')
-}
-
-// Saves a page kept in this browser before its tab shared them with the
-// project. They are never copied on their own: the tab offers to, once for
-// each set of saves (a dismissal or a copy is remembered until they change).
-const offerKey = storageKey => `mobius:project-preview-shared-offer:${storageKey}`
-
-function privateSaves(storage, storageKey) {
-  const store = readProjectPreviewStore(storage, storageKey)
-  return Object.keys(store).filter(path => validProjectPreviewPath(path)).sort()
-    .map(path => [path, store[path]])
-}
-
-function signatureOf(entries) {
-  // FNV-1a over the saves themselves: cheap, stable, and changes with them.
-  let hash = 0x811c9dc5
-  for (const char of JSON.stringify(entries)) {
-    hash ^= char.codePointAt(0)
-    hash = Math.imul(hash, 0x01000193) >>> 0
-  }
-  return hash.toString(16)
-}
-
-// { paths, signature } when this browser holds private saves for the preview
-// that have been neither copied nor dismissed; otherwise null.
-export function privateSavesOffer(storage, storageKey) {
-  if (!storage) return null
-  try {
-    const entries = privateSaves(storage, storageKey)
-    if (!entries.length) return null
-    const signature = signatureOf(entries)
-    if (storage.getItem(offerKey(storageKey)) === signature) return null
-    return { paths: entries.map(([path]) => path), signature }
-  } catch {
-    return null
-  }
-}
-
-export function dismissPrivateSavesOffer(storage, storageKey, signature) {
-  try {
-    storage?.setItem(offerKey(storageKey), signature)
-  } catch {
-    // Storage full or blocked: the offer simply shows again next time.
-  }
-}
-
-// Copy every private save to the shared store in one request, which keeps all
-// of them or none: `copy({ path: value })` rejects when the server refuses the
-// set, and then no shared save has changed. The browser's own copies stay
-// where they are.
-export async function copyPrivateSaves(storage, storageKey, copy) {
-  const entries = privateSaves(storage, storageKey)
-  if (entries.length) await copy(Object.fromEntries(entries))
-  return entries.length
+  return safeProjectHtmlDocument(document, dataScope)
 }

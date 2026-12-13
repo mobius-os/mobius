@@ -1565,26 +1565,6 @@ export const api = {
     reviewKnowledge: projectId => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
     ),
-    // A result's server-side saves (a game's progress), kept beside its build output.
-    artifactData: (projectId, artifactId, { signal } = {}) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data`,
-      { signal },
-    ),
-    // `path` is any browser-preview storage path (`slots/one.json`), so it
-    // travels as a query value, never as URL segments a browser may normalize.
-    putArtifactData: (projectId, artifactId, path, value) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data?path=${encodeURIComponent(path)}`,
-      { method: 'PUT', body: JSON.stringify(value) },
-    ),
-    deleteArtifactData: (projectId, artifactId, path) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data?path=${encodeURIComponent(path)}`,
-      { method: 'DELETE' },
-    ),
-    // `values` ({ path: value }) are stored together or not at all.
-    copyArtifactData: (projectId, artifactId, values) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/data`,
-      { method: 'PATCH', body: JSON.stringify({ values }) },
-    ),
     // Files one of the owner's existing chats under the project (moving it from another).
     linkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
