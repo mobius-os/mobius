@@ -633,6 +633,60 @@ test('typing back to the original during a save survives a refetch that returns 
   } finally { view.unmount() }
 })
 
+async function conflictWhileCacheMatches({ refreshAfterConflict }) {
+  // The file is A (rA). A save of 'mine' starts from it and is held.
+  client.setQueryData(fileKey(PATH), { content: 'A', revision: 'rA' })
+  let kept = null
+  const store = update => { kept = typeof update === 'function' ? update(kept) : update }
+  const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: store }))
+  const all = () => elementsOf(view.result.current)
+  all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'mine' } })
+  view.rerender()
+  let refuse
+  server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('Conflict'), { status: 409 }) }) })
+  globalThis.__knowledge.read = refreshAfterConflict
+  all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+  await settle(); view.rerender()
+  // A collaborator's B arrives by refresh; the person types B while saving.
+  client.setQueryData(fileKey(PATH), { content: 'B', revision: 'rB' })
+  view.rerender()
+  all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'B' } })
+  view.rerender()
+  // Meanwhile the collaborator saved C; the held write is refused.
+  refuse()
+  await settle(); view.rerender(); await settle(); view.rerender()
+  return { view, all, kept: () => kept }
+}
+
+test('after a conflict, the read held before it never clears the draft, while the fresh read is delayed', async () => {
+  let deliver
+  const { view, all, kept } = await conflictWhileCacheMatches({
+    refreshAfterConflict: () => new Promise(resolve => { deliver = resolve }),
+  })
+  try {
+    // The cached B predates the conflict: the draft (B) stays, protected.
+    assert.equal(kept()?.text, 'B')
+    assert.equal(all().some(element => element.type === 'button' && element.props.children === 'Save mine over theirs'), false)
+    // The fresh read shows C: B is still unsaved, and can be saved over C.
+    deliver({ status: 200, body: { content: 'C', revision: 'rC' } })
+    await settle(); view.rerender(); await settle(); view.rerender()
+    assert.equal(kept()?.text, 'B')
+    assert.equal(all().find(element => element.type === 'textarea').props.value, 'B')
+    assert.ok(all().some(element => element.type === 'button' && element.props.children === 'Save mine over theirs'))
+    assert.equal(all().find(element => element.props.className === 'knowledge__primary').props.disabled, false)
+  } finally { view.unmount() }
+})
+
+test('after a conflict whose fresh read fails, the draft stays', async () => {
+  const { view, kept } = await conflictWhileCacheMatches({
+    refreshAfterConflict: async () => ({ error: Object.assign(new Error('Service unavailable.'), { status: 503 }) }),
+  })
+  try {
+    assert.equal(kept()?.text, 'B')
+    assert.ok((kept().older ?? []).includes('rB'))
+  } finally { view.unmount() }
+})
+
 test('a viewer reads the file with nothing to save', () => {
   const view = editor({ readOnly: true })
   try {
