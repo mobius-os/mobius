@@ -20,7 +20,7 @@ const hooks = shimHooksFor({
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, conflictAdvice, draftOverCurrent } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
@@ -366,15 +366,16 @@ test('a refused save fetches their version, says how to merge, and keeps the rea
       await settle(); await settle()
       assert.equal(kept.text, 'mine')
       assert.equal(kept.error, CONFLICT_MESSAGE)
-      assert.match(CONFLICT_MESSAGE, /Replace theirs with mine/)
-      assert.match(CONFLICT_MESSAGE, /press Discard to see theirs/)
+      assert.match(conflictAdvice({ behind: true, removed: false }), /Save mine over theirs/)
+      assert.doesNotMatch(conflictAdvice({ behind: false, removed: false }), /Save mine over theirs/)
+      assert.match(conflictAdvice({ behind: false, removed: true }), /removed or renamed/)
       assert.ok(reads > before, 'their version is fetched after the refusal')
     } finally { editorWithDraft.unmount() }
     // A skill closed meanwhile shows the reason when opened again.
     const reopened = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft() {} }))
     try {
       const status = elementsOf(reopened.result.current).find(element => element.props.className === 'knowledge__status')
-      assert.equal(status.props.children, CONFLICT_MESSAGE)
+      assert.ok(String(status.props.children).startsWith(CONFLICT_MESSAGE))
     } finally { reopened.unmount() }
   } finally { view.view.unmount() }
 })
@@ -457,7 +458,7 @@ test('Ctrl+S on a removed file’s draft sends nothing, like the disabled Save',
   } finally { view.unmount() }
 })
 
-test('after someone else saves, Replace theirs with mine keeps the draft on its own file and saves over their version', async () => {
+test('after someone else saves, Save mine over theirs saves the draft over their version on its own file', async () => {
   // Their save (r2) is loaded; the draft began on r1.
   client.setQueryData(fileKey(PATH), { content: 'their rules', revision: 'r2' })
   server.file = { content: 'their rules', revision: 'r2' }
@@ -466,12 +467,13 @@ test('after someone else saves, Replace theirs with mine keeps the draft on its 
   const view = renderHook(() => FileEditor(props()))
   try {
     const all = () => elementsOf(view.result.current)
-    all().find(element => element.type === 'button' && element.props.children === 'Replace theirs with mine').props.onClick()
-    view.rerender()
-    assert.deepEqual(kept, { text: 'my rules', revision: 'r2', base: 'their rules', error: null })
-    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    all().find(element => element.type === 'button' && element.props.children === 'Save mine over theirs').props.onClick()
     await settle()
-    assert.deepEqual(server.writes.at(-1), { content: 'my rules', expectedRevision: 'r2' })
+    // One click saves, on purpose over their version (r2), to the same file.
+    assert.deepEqual(server.writes, [{ content: 'my rules', expectedRevision: 'r2' }])
+    assert.equal(kept, null)
+    // When their version already says the same, there is nothing to save.
+    assert.equal(draftOverCurrent({ text: 'same', revision: 'r1', base: 'v1' }, { content: 'same', revision: 'r2' }), null)
   } finally { view.unmount() }
 })
 

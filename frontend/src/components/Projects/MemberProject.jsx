@@ -105,7 +105,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
   // Removed from the project (or the project is gone), as opposed to the
   // owner's Möbius being briefly out of reach: the screen still stays, so
   // unsaved text can be copied, but it says plainly that nothing saves now.
-  const accessEnded = [401, 403, 404].includes(refreshError?.status)
+  const accessEnded = [detail.error, membership.query.error].some(error => [401, 403, 404].includes(error?.status))
   const owner = membership.members.find(member => member.role === 'owner')
   return (
     <>

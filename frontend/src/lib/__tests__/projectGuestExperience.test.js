@@ -95,6 +95,20 @@ test('a member removed from the project is told plainly, and can still copy unsa
   assert.match(markup, /You no longer have access to Garden\. Copy anything you still need/)
 })
 
+test('lost access is recognised from either background check', () => {
+  const projectId = 'project-12'
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(['projects', 'detail', projectId], { id: projectId, name: 'Garden' })
+  client.setQueryData(['projects', 'collaboration', projectId], { role: 'editor', members: [] })
+  // The project details failed on the network; the membership check says access ended.
+  client.getQueryCache().find({ queryKey: ['projects', 'detail', projectId] }).setState({ status: 'error', error: new Error('Network error.') })
+  client.getQueryCache().find({ queryKey: ['projects', 'collaboration', projectId] })
+    .setState({ status: 'error', error: Object.assign(new Error('Project access has been revoked.'), { status: 403 }) })
+  const markup = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(MemberProject, { projectId })))
+  assert.match(markup, /You no longer have access to Garden/)
+})
+
 function memberWorkspace(role) {
   const projectId = 'project-9'
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })

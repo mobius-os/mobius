@@ -87,12 +87,23 @@ export function draftAsNewFile(draft) {
   return draft == null ? draft : { ...draftSaving(draft, false), revision: null, base: '', error: null }
 }
 
-export const CONFLICT_MESSAGE = 'Someone else changed this meanwhile. Choose Replace theirs with mine to save your text over their version, or copy your text and press Discard to see theirs.'
+export const CONFLICT_MESSAGE = 'Someone else changed this meanwhile.'
+
+// What a refused save says next to the editor, naming only what is offered:
+// Save mine over theirs once their version is loaded (`behind`), the
+// removed-file note when the file is gone, otherwise copying by hand.
+export function conflictAdvice({ behind, removed }) {
+  if (removed) return `${CONFLICT_MESSAGE} The file was removed or renamed: see the note above.`
+  if (behind) return `${CONFLICT_MESSAGE} Save mine over theirs replaces their version with your text, or copy your text and press Discard to see theirs.`
+  return `${CONFLICT_MESSAGE} Copy your text and press Discard to see their version.`
+}
 
 // Keep the draft's text but base it on the version now loaded, so its next
 // save replaces that version on purpose. The draft stays on its own file.
 export function draftOverCurrent(draft, loaded) {
   if (draft == null || loaded == null) return draft
+  // Their version already says exactly this: nothing is left to save.
+  if (draft.text === (loaded.content ?? '')) return null
   return { ...draftSaving(draft, false), revision: loaded.revision ?? null, base: loaded.content ?? '', error: null }
 }
 
@@ -141,9 +152,9 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     return () => window.clearTimeout(timer)
   }, [status])
 
-  async function save() {
-    if (!dirty || saving || removed) return
-    const sent = draftSaving(draft, false)
+  async function save(from = draft) {
+    if (!draftIsDirty(from) || saving || removed) return
+    const sent = draftSaving(from, false)
     setBusy(true); setStatus('')
     setDraft(current => draftSaving(current, true))
     try {
@@ -209,8 +220,12 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
         <div className="knowledge__actions">
           <button type="button" className="knowledge__primary" disabled={!dirty || saving || removed} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
           {draft != null && <button type="button" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>}
-          {behind && !saving && <button type="button" onClick={() => { setDraft(current => draftOverCurrent(current, loaded)); setStatus('') }}>Replace theirs with mine</button>}
-          <span className="knowledge__status" role="status">{status || (saving ? '' : draft?.error || (behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : ''))}</span>
+          {behind && !saving && <button type="button" onClick={() => {
+            const mine = draftOverCurrent(draft, loaded)
+            setDraft(() => mine); setStatus('')
+            if (mine) void save(mine)
+          }}>Save mine over theirs</button>}
+          <span className="knowledge__status" role="status">{(status === CONFLICT_MESSAGE || (!status && draft?.error === CONFLICT_MESSAGE)) ? conflictAdvice({ behind, removed }) : status || (saving ? '' : draft?.error || (behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : ''))}</span>
         </div>
       )}
     </div>
