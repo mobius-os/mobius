@@ -20,7 +20,7 @@ const hooks = shimHooksFor({
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, UNCONFIRMED_MESSAGE, conflictAdvice, draftOverCurrent } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, UNCONFIRMED_MESSAGE, conflictAdvice, draftOverCurrent, confirmsDraft } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
@@ -587,6 +587,49 @@ test('a refresh that shows exactly the draft’s text on the server clears it', 
     client.setQueryData(fileKey(PATH), { content: 'edited', revision: 'r2' })
     await settle(); view.rerender(); await settle()
     assert.equal(kept, null)
+  } finally { view.unmount() }
+})
+
+test('only a read newer than every revision a draft builds on or moved past confirms it', () => {
+  const draft = { text: 'C1', revision: 'R2', base: 'X', older: ['R1'] }
+  assert.equal(confirmsDraft({ content: 'C1', revision: 'R1' }, draft), false)
+  assert.equal(confirmsDraft({ content: 'C1', revision: 'R2' }, draft), false)
+  assert.equal(confirmsDraft({ content: 'C1', revision: 'R3' }, draft), true)
+  assert.equal(confirmsDraft({ content: 'other', revision: 'R3' }, draft), false)
+  assert.equal(confirmsDraft({ content: 'C1', revision: null }, draft), false)
+  assert.equal(confirmsDraft({ content: 'C1', revision: 'R3' }, { ...draft, pending: true }), false)
+})
+
+test('typing back to a version the draft already moved past keeps the text', () => {
+  // Saved as r2; the editor's read is still the stale r1.
+  const draft = { text: 'X and more', revision: 'r2', base: 'X', older: ['r1'] }
+  assert.deepEqual(editDraft(draft, 'v1', { content: 'v1', revision: 'r1' }), { ...draft, text: 'v1', error: null })
+  // The read it builds on still lets typing back clear it.
+  assert.equal(editDraft(draft, 'X', { content: 'X', revision: 'r2' }), null)
+})
+
+test('typing back to the original during a save survives a refetch that returns the stale version', async () => {
+  client.setQueryData(fileKey(PATH), { content: 'v1', revision: 'r1' })
+  let kept = null
+  const store = update => { kept = typeof update === 'function' ? update(kept) : update }
+  const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: store }))
+  try {
+    const all = () => elementsOf(view.result.current)
+    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'X' } })
+    view.rerender()
+    let finish
+    server.write = content => new Promise(resolve => { finish = () => resolve({ body: accept(content) }) })
+    // The refetch after the save comes back with the stale version (cancelled
+    // by a change event, or failed): the server holds X at r2 meanwhile.
+    globalThis.__knowledge.read = async () => ({ status: 200, body: { content: 'v1', revision: 'r1' } })
+    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    await settle(); view.rerender()
+    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'v1' } })
+    finish()
+    await settle(); view.rerender(); await settle(); view.rerender()
+    // The draft builds on r2 now and moved past r1: the stale r1 read can't clear it.
+    assert.equal(kept?.text, 'v1')
+    assert.equal(kept.revision, 'r2')
   } finally { view.unmount() }
 })
 

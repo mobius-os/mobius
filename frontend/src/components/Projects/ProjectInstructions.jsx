@@ -43,8 +43,19 @@ export function editDraft(draft, text, loaded) {
   // commit something else, and draftAfterSave compares against what it did.
   if (draft?.pending) return { ...draft, text, error: null }
   // The file as last read already says exactly this: nothing is unsaved.
-  if (loaded != null && text === (loaded.content ?? '')) return null
+  // Unless that read is one the draft already moved past (a refetch after
+  // its save came back stale): then the server holds something newer.
+  const stale = draft != null && loaded != null && (draft.older ?? []).includes(loaded.revision)
+  if (loaded != null && !stale && text === (loaded.content ?? '')) return null
   return draft ? { ...draft, text, error: null } : { text, revision: loaded?.revision ?? null, base: loaded?.content ?? '' }
+}
+
+// Whether `read` (the file as fetched) confirms that `draft`'s exact text is
+// on the server: a revision the draft neither builds on nor moved past.
+export function confirmsDraft(read, draft) {
+  if (draft == null || draft.pending || read == null || read.revision == null || read.content == null) return false
+  if (read.revision === draft.revision || (draft.older ?? []).includes(read.revision)) return false
+  return draft.text === read.content
 }
 
 // The draft while its save is in flight, and again once that save failed.
@@ -61,6 +72,15 @@ export function draftIsDirty(draft) {
   return draft != null
 }
 
+// The draft now builds on `revision`. The revision it leaves is older than
+// that one, so a read of it (a refetch cancelled or failed after a save, say)
+// can never confirm the draft: it is remembered in `older`.
+function draftOnRevision(draft, revision) {
+  if (draft.revision === revision) return draft
+  const older = draft.revision == null ? (draft.older ?? []) : [...(draft.older ?? []), draft.revision]
+  return { ...draft, revision, older }
+}
+
 // After `sent` was saved as `revision`: nothing is left when the text is still
 // what was sent; typing that came meanwhile stays unsaved, now on top of the
 // saved text, even when it went back to the text from before the save.
@@ -68,7 +88,7 @@ export function draftAfterSave(draft, sent, revision) {
   if (draft == null || draft.text === sent.text) return null
   const kept = { ...draftSaving(draft, false), error: null }
   if (kept.revision !== sent.revision) return kept
-  return { ...kept, revision, base: sent.text }
+  return { ...draftOnRevision(kept, revision), base: sent.text }
 }
 
 // After a save was refused, or its answer never came, with `message`: the
@@ -85,7 +105,7 @@ export const UNCONFIRMED_MESSAGE = 'This save couldn’t be confirmed, so your t
 // The file was removed or renamed since the draft began (its revision is
 // gone): the draft can only be saved as a new file, never over another one.
 export function draftAsNewFile(draft) {
-  return draft == null ? draft : { ...draftSaving(draft, false), revision: null, base: '', error: null }
+  return draft == null ? draft : { ...draftOnRevision(draftSaving(draft, false), null), base: '', error: null }
 }
 
 export const CONFLICT_MESSAGE = 'Someone else changed this meanwhile.'
@@ -105,7 +125,7 @@ export function draftOverCurrent(draft, loaded) {
   if (draft == null || loaded == null) return draft
   // Their version already says exactly this: nothing is left to save.
   if (draft.text === (loaded.content ?? '')) return null
-  return { ...draftSaving(draft, false), revision: loaded.revision ?? null, base: loaded.content ?? '', error: null }
+  return { ...draftOnRevision(draftSaving(draft, false), loaded.revision ?? null), base: loaded.content ?? '', error: null }
 }
 
 // One Markdown file, edited in place with a revision check so two people
@@ -146,18 +166,16 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     onDirtyChange?.(path, dirty ? name : null)
     return () => onDirtyChange?.(path, null)
   }, [onDirtyChange, path, name, dirty])
-  // A newer read than the one the draft began on shows exactly its text on
-  // the server (a save whose answer was lost, or a collaborator saving the
-  // same words): it is confirmed there, so nothing is left unsaved. The read
-  // the draft began on can't confirm anything: after a refusal it is the
-  // stale one, from before the change that caused it.
-  const confirmedBy = read => read != null && read.revision != null && read.content != null
-  const confirmedOnServer = draft != null && !draft.pending && confirmedBy(loaded)
-    && loaded.revision !== draft.revision && draft.text === loaded.content
+  // A newer read than any the draft builds on shows exactly its text on the
+  // server (a save whose answer was lost, or a collaborator saving the same
+  // words): it is confirmed there, so nothing is left unsaved. Neither the
+  // read the draft builds on nor any it moved past (`older`) can confirm
+  // anything: after a refusal, or a refetch cancelled after a save, the
+  // editor may still hold one of those.
   useEffect(() => {
-    if (!confirmedOnServer) return
-    setDraft(current => (current != null && !current.pending && current.revision !== loaded.revision && current.text === loaded.content ? null : current))
-  }, [confirmedOnServer, setDraft, loaded])
+    if (!confirmsDraft(loaded, draft)) return
+    setDraft(current => (confirmsDraft(loaded, current) ? null : current))
+  }, [setDraft, loaded, draft])
   // 'Saved' clears by itself after a few seconds; errors stay until the next edit.
   useEffect(() => {
     if (status !== 'Saved') return undefined
