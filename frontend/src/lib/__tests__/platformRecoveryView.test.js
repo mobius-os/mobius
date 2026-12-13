@@ -7,6 +7,8 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 const { PlatformUpdatesView } = await vite.ssrLoadModule('/src/components/SettingsView/PlatformUpdates.jsx')
+const repairLib = await vite.ssrLoadModule('/src/lib/platformUpdateRepair.js')
+const recovery = await vite.ssrLoadModule('/src/lib/errorRecovery.js')
 after(() => vite.close())
 
 const target = 'c'.repeat(40)
@@ -101,4 +103,58 @@ test('Settings warns when the container installs older packages than the source 
     update: { ...update, platform: { ...platform, restart_blocker: null } }, onOpenChat: () => {},
   }))
   assert.doesNotMatch(current, /packages are behind/)
+})
+
+test('a repair whose chat failed to open shows its note under the row, not among the actions', () => {
+  const platform = { state: 'ready', contained_upstream_sha: target,
+    unfinished_update: { stage: 'finish', action: 'replace', cancellable: true, target_sha: target } }
+  const rebuild = { state: 'needs_recovery', expected_sha: target, request_nonce: 'e'.repeat(32) }
+  const update = {
+    platform, cachedPlatform: null, rebuild, version: null, phase: 'idle', busy: false,
+    reconnecting: false, error: '', errorCode: '', checkResult: '',
+  }
+  const saved = new Map()
+  const previous = globalThis.sessionStorage
+  globalThis.sessionStorage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, String(value)),
+    removeItem: key => saved.delete(key),
+  }
+  try {
+    const evidence = repairLib.platformUpdateRepairEvidence({ platform, rebuild, error: '', errorCode: '' })
+    recovery.writeErrorRecoveryAttempt({
+      surfaceKey: 'platform-update', fingerprint: repairLib.platformUpdateRepairFingerprint(evidence), phase: 'agent-failed',
+    })
+    const html = renderToStaticMarkup(createElement(PlatformUpdatesView, { update, onOpenChat: () => {} }))
+    const actions = html.match(/platform-updates__actions">([\s\S]*?)<\/span><\/div>/)?.[1] || ''
+    const notes = html.match(/platform-updates__notes">([\s\S]*?)<\/div>/)?.[1] || ''
+    assert.match(actions, />Ask Möbius<\/button>/)
+    assert.doesNotMatch(actions, /Couldn’t open the chat/)
+    assert.match(notes, /Couldn’t open the chat\. Try again; the same request will be reused\./)
+  } finally {
+    globalThis.sessionStorage = previous
+  }
+})
+
+test('the Updates view reads no saved repair attempt while nothing needs repair', () => {
+  // A read under another failure's fingerprint discards the saved attempt, so
+  // the view must not read one before its status says a repair is needed.
+  const update = {
+    platform: { state: 'available', available: true, contained_upstream_sha: target },
+    cachedPlatform: null, rebuild: null, version: null, phase: 'idle', busy: false,
+    reconnecting: false, error: '', errorCode: '', checkResult: '',
+  }
+  const removed = []
+  const previous = globalThis.sessionStorage
+  globalThis.sessionStorage = {
+    getItem: () => JSON.stringify({ fingerprint: 'other', phase: 'agent-failed', at: Date.now() }),
+    setItem: () => {},
+    removeItem: key => removed.push(key),
+  }
+  try {
+    renderToStaticMarkup(createElement(PlatformUpdatesView, { update, onOpenChat: () => {} }))
+    assert.deepEqual(removed, [])
+  } finally {
+    globalThis.sessionStorage = previous
+  }
 })

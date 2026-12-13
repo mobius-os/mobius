@@ -20,7 +20,6 @@
   from { color: var(--text); background: color-mix(in srgb, var(--accent) 22%, transparent); }
   to { background: transparent; }
 }
-.platform-updates .auto-update__open { grid-column: 3; align-self: end; }
 .platform-updates .auto-update__open[aria-expanded="true"] { background: var(--surface-2); }
 
 /* The Schedule panel floats over the page, so opening it never moves

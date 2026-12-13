@@ -28,6 +28,7 @@ const REACT_QUERY_SHIM = new URL('./react-query-shim.mjs', import.meta.url).href
 // silently swap React out from under anything that later imports for real.
 const REACT_SHIMMED_MODULES = [
   '/components/AppIcon.jsx',
+  '/components/Drawer/recentsByDate.js',
   '/components/SettingsView/GithubConnection.jsx',
   '/components/SettingsView/useSettingsFocus.js',
   '/components/SettingsView/useUpdateAgentChoice.jsx',

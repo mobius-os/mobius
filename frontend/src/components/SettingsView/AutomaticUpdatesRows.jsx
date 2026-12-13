@@ -29,14 +29,23 @@ export default function AutomaticUpdatesRows({ active }) {
   const panelId = useId()
   const [open, setOpen] = useState(false)
   return <>
-    <hr className="platform-updates__rule" />
-    <dl className="platform-updates__versions">
-      <dt>Automatic</dt><dd><Schedule view={view} error={error} savedAt={savedAt} /></dd>
-      <dt>Last run</dt><dd><LastRun view={view} /></dd>
-    </dl>
+    <div className="settings-item platform-updates__row">
+      <span className="settings-item__body">
+        <span className="settings-item__title">Automatic updates</span>
+        <span className="settings-item__sub settings-item__sub--wrap"><Schedule view={view} error={error} savedAt={savedAt} /></span>
+      </span>
+      <span className="settings-item__trail">
+        <button type="button" popoverTarget={panelId} disabled={!view} aria-expanded={open}
+          className="settings__btn settings__btn--outline settings__btn--sm auto-update__open">Schedule</button>
+      </span>
+    </div>
+    <div className="settings-item platform-updates__row">
+      <span className="settings-item__body">
+        <span className="settings-item__title">Last run</span>
+        <span className="settings-item__sub settings-item__sub--wrap"><LastRun view={view} /></span>
+      </span>
+    </div>
     {open && <span className="auto-update__dim" aria-hidden="true" />}
-    <button type="button" popoverTarget={panelId} disabled={!view} aria-expanded={open}
-      className="settings__btn settings__btn--outline settings__btn--sm auto-update__open">Schedule</button>
     <div id={panelId} popover="auto" className="auto-update__panel" aria-label="Automatic updates"
       onToggle={event => setOpen(event.newState === 'open')}>
       {view && <AutomaticUpdatesForm view={view} save={save} />}
