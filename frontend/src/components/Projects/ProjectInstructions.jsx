@@ -88,7 +88,7 @@ export function draftAfterRefusal(draft, message) {
   return kept == null ? null : { ...kept, error: message }
 }
 
-export const UNCONFIRMED_MESSAGE = 'This save couldn’t be confirmed, so your text is kept. Save again, or discard it if the file already has it.'
+export const UNCONFIRMED_MESSAGE = 'This save couldn’t be confirmed and may have gone through, so your text is kept. Save again; if it then says someone else changed this, that may be your own save: Save mine over theirs finishes it. Or discard it if the file already has it.'
 
 // The file was removed or renamed since the draft began (its revision is
 // gone): the draft can only be saved as a new file, never over another one.
