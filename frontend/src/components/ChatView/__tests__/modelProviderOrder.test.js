@@ -185,8 +185,14 @@ test('a near-limit usage bar is the same orange in dark and light', async () => 
 
 test('the Möbius mark is its colour logo wherever provider marks appear', async () => {
   const { readFileSync } = await import('node:fs')
-  const css = readFileSync(new URL('../ChatSettingsPanel.css', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('../providerRegistry.css', import.meta.url), 'utf8')
   const mark = css.match(/\n\.csp__mobius-logo \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(mark, /background: url\('\/moebius\.png'\)/)
   assert.doesNotMatch(mark, /mask|currentColor/, 'not the one-colour silhouette')
+  // The mark's stylesheet travels with the component that renders it, so a
+  // surface that shows it (Settings) never waits for the deferred chat picker.
+  const registry = readFileSync(new URL('../providerRegistry.jsx', import.meta.url), 'utf8')
+  assert.match(registry, /import '\.\/providerRegistry\.css'/)
+  const picker = readFileSync(new URL('../ChatSettingsPanel.css', import.meta.url), 'utf8')
+  assert.doesNotMatch(picker, /\.csp__mobius-logo/)
 })
