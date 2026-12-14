@@ -77,7 +77,10 @@ RECONCILE_LOCK = DATA / ".platform-reconcile.lock"
 SERVED_CODE_FLOOR = "531c08dc98f10dbd4ca0a11b6430c97b0a5e3056"
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 # A copy of ``app_git.OFFICIAL_HISTORY_REFS`` (this script cannot import it):
-# a stable release is a merge commit that main's history never contains.
+# a stable release is a merge commit that main's history never contains. It
+# tells an official release's package declaration from a local one
+# (``check_served_packages_survive``); it does not make a stable release a
+# target (``check_target``).
 OFFICIAL_HISTORY_REFS = ("refs/remotes/origin/main", "refs/remotes/origin/stable")
 
 
@@ -308,7 +311,10 @@ def check_target(target: str) -> str:
     image = running_image()
     if target == image:
         raise Refused("this container already runs that release")
-    official = official_history()
+    # A target is a release of the branch Settings installs afterwards, which
+    # is origin/main (``platform_update._latest_known_release``): a stable
+    # release's image may lack the packages of the update Settings then offers.
+    official = resolve("refs/remotes/origin/main")
     if not official:
         raise Refused("fetch origin main first; no official history is available")
     # The checks below reason from what history does not contain, which only
@@ -318,10 +324,7 @@ def check_target(target: str) -> str:
             "the platform checkout has shallow history; fetch it completely "
             "first (git fetch --unshallow origin)"
         )
-    # Main's commits are also in stable's history, so the first branch that
-    # contains the target is the one it is a release of.
-    latest = next((tip for tip in official if descends(target, tip)), "")
-    if not latest:
+    if not descends(target, official):
         raise Refused("the target is not part of the fetched official history")
     if not descends(image, target):
         raise Refused("the target is not newer than the running container")
@@ -332,10 +335,10 @@ def check_target(target: str) -> str:
             "the installed platform code predates 23 September 2026 (#1311) and "
             "could not install the release afterwards; update it first"
         )
-    # Settings then targets that branch's current release, so the new image
+    # Settings then targets the current official release, so the new image
     # must carry exactly that release's packages.
     for path in PYTHON_INPUTS:
-        if resolve_blob(target, path) != resolve_blob(latest, path):
+        if resolve_blob(target, path) != resolve_blob(official, path):
             raise Refused(
                 "the target's Python packages differ from the latest official "
                 "release's; use the latest release"

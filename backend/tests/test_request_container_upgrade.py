@@ -435,16 +435,24 @@ def _stable_release(install) -> str:
   )
 
 
-def test_a_stable_release_is_an_official_target_only_once_stable_is_fetched(install, capsys):
+@pytest.mark.parametrize("stable_fetched", [False, True])
+def test_a_stable_release_is_not_a_target_while_settings_installs_main(
+  install, capsys, stable_fetched,
+):
+  """Settings installs origin/main once the container is replaced, and this
+  release's image lacks the packages main has moved on to."""
   release = _stable_release(install)
+  lock = "backend/requirements.lock"
+  assert upgrade.resolve_blob(release, lock) != upgrade.resolve_blob(
+    "refs/remotes/origin/main", lock,
+  )
+  if stable_fetched:
+    _git(install["platform"], "update-ref", "refs/remotes/origin/stable", release)
 
-  assert upgrade.main(["--target", release]) == 1
-  assert "not part of the fetched official history" in capsys.readouterr().err
-
-  _git(install["platform"], "update-ref", "refs/remotes/origin/stable", release)
-
-  assert upgrade.main(["--target", release]) == 0
-  assert json.loads(_request(install).read_text())["expected_sha"] == release
+  for request in (["--check"], []):
+    assert upgrade.main([*request, "--target", release]) == 1
+    assert "not part of the fetched official history" in capsys.readouterr().err
+  assert not _request(install).exists()
 
 
 def test_a_fetched_stable_branch_does_not_make_an_unrelated_commit_official(install, capsys):
@@ -458,6 +466,30 @@ def test_a_fetched_stable_branch_does_not_make_an_unrelated_commit_official(inst
   assert upgrade.main(["--target", unrelated]) == 1
   assert "not part of the fetched official history" in capsys.readouterr().err
   assert not _request(install).exists()
+
+
+def test_packages_only_a_fetched_stable_release_declares_are_that_release_s(install, capsys):
+  """The source serves a stable release whose packages main never declared.
+  Until stable is fetched they read as a local declaration the owner may
+  give up; after that they are an official release's, which no override
+  covers."""
+  platform = install["platform"]
+  _git(platform, "merge", "-q", "--no-ff", "--no-commit", install["new"])
+  release = _commit(platform, "stable-release", lock="pkg==7\n")
+  assert _git(platform, "show", "-s", "--format=%P", release).split() == [
+    install["old"], install["new"],
+  ]
+
+  assert upgrade.main(["--check"]) == 1
+  assert f"revert local commit {release[:7]}" in capsys.readouterr().err
+  assert upgrade.main(["--check", "--allow-package-loss"]) == 0
+
+  _git(platform, "update-ref", "refs/remotes/origin/stable", release)
+
+  assert upgrade.main(["--check", "--allow-package-loss"]) == 1
+  assert (
+    f"they come from release {release[:12]}, so choose a target that includes it"
+  ) in capsys.readouterr().err
 
 
 def test_a_direct_requirement_the_target_keeps_as_a_dependency_is_allowed(install):
