@@ -1,12 +1,13 @@
-/** Saved edits synchronize across independent project guests without GitHub.
- * Keep this separate from keystroke co-editing: unsaved drafts stay local and
- * stale saves must never overwrite a collaborator's newer revision.
+/** Project members invited by link edit one file together, live, without GitHub.
+ * Everyone in a shared project is one kind of member, so there is no read-only
+ * guest to deny. Typing meets in one co-editing session per file, which saves
+ * the shared text to the owner's project; nothing is deployed or pushed.
  */
 import { expect, test } from '@playwright/test'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
-test('two editors share saves, preserve conflicting drafts, and deny viewer writes', async ({ page, request, browser }) => {
+test('two members co-edit a file live and their typing is saved to the project', async ({ page, request, browser }) => {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   const token = await page.evaluate(() => localStorage.getItem('token'))
   expect(token).toBeTruthy()
@@ -27,71 +28,51 @@ test('two editors share saves, preserve conflicting drafts, and deny viewer writ
     expect(seeded.ok()).toBeTruthy()
     const initialized = await request.post(`${url}/git/init`, { headers })
     expect(initialized.ok()).toBeTruthy()
-    async function guest(name, role) {
-      const invited = await request.post(`${url}/invites`, {
-        headers, data: { invitee_name: name, role },
-      })
+    async function member(name) {
+      const invited = await request.post(`${url}/invites`, { headers, data: { invitee_name: name } })
       expect(invited.ok()).toBeTruthy()
       const { join_url: joinUrl } = await invited.json()
       const context = await browser.newContext({ storageState: { cookies: [], origins: [] } })
       contexts.push(context)
-      const guestPage = await context.newPage()
-      guestPage.on('request', req => {
+      const memberPage = await context.newPage()
+      memberPage.on('request', req => {
         if (/\/apps\/apply(?:\?|$)|\/apply-source(?:\?|$)|\/artifacts\/[^/]+\/build(?:\?|$)/.test(req.url()) && req.method() === 'POST') deployments.push(req.url())
         if (/\/git\/(?:fetch|pull|push)|api\.github\.com/.test(req.url())) githubCalls.push(req.url())
       })
       // Use the current test origin, not an externally configured public URL.
       const join = new URL(joinUrl)
-      await guestPage.goto(`${BASE}${join.pathname}${join.search}${join.hash}`)
-      await guestPage.getByLabel('Your name', { exact: true }).fill(name)
-      await guestPage.getByRole('button', { name: 'Join project', exact: true }).click()
-      await expect(guestPage.locator('.project-finder')).toBeVisible()
-      await guestPage.locator('.project-tree__main').filter({ hasText: 'notes.txt' }).click()
-      await expect(guestPage.locator('.project-finder__pane-title')).toContainText('notes.txt')
-      return guestPage
+      await memberPage.goto(`${BASE}${join.pathname}${join.search}${join.hash}`)
+      await memberPage.getByLabel('Your name', { exact: true }).fill(name)
+      await memberPage.getByRole('button', { name: 'Join project', exact: true }).click()
+      // A member sees the owner's project screen; Files steps its sidebar into the file tree.
+      await memberPage.locator('.project-nav__level--home').getByRole('button', { name: /^Files/ }).click()
+      await memberPage.locator('.project-nav__files .project-tree__main').filter({ hasText: 'notes.txt' }).click()
+      await expect(memberPage.locator('.project-finder__pane-title')).toContainText('notes.txt')
+      await memberPage.getByRole('button', { name: 'Edit', exact: true }).click()
+      // The code editor (CodeMirror, once loaded; a plain textarea stands in until then).
+      const editor = memberPage.locator('.cm-content[aria-label="Edit notes.txt"]')
+      await expect(editor).toContainText('original')
+      return { page: memberPage, editor }
     }
-    const alice = await guest('Editor Alice', 'editor')
-    const bob = await guest('Editor Bob', 'editor')
-    await alice.getByRole('button', { name: 'Edit', exact: true }).click()
-    await alice.getByRole('textbox', { name: 'Edit notes.txt', exact: true }).fill('Alice shared save\n')
-    await alice.getByRole('button', { name: 'Save', exact: true }).click()
-    await expect(alice.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
-    // Bob is a different browser context: this can only arrive through the
-    // real changes feed and revision read, not shared query cache or events.
-    await expect(bob.locator('.project-finder__surface')).toContainText('Alice shared save', { timeout: 15000 })
-    await bob.getByRole('button', { name: 'Edit', exact: true }).click()
-    await bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true }).fill('Bob unsaved draft\n')
-    await expect(bob.getByText('Editing · unsaved changes', { exact: true })).toBeVisible()
-    bob.once('dialog', dialog => dialog.dismiss())
-    await bob.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await expect(bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })).toHaveValue('Bob unsaved draft\n')
-    await alice.getByRole('button', { name: 'Edit', exact: true }).click()
-    await alice.getByRole('textbox', { name: 'Edit notes.txt', exact: true }).fill('Alice newer save\n')
-    await alice.getByRole('button', { name: 'Save', exact: true }).click()
-    await expect(bob.getByText('This file changed elsewhere', { exact: true })).toBeVisible({ timeout: 15000 })
-    await expect(bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })).toHaveValue('Bob unsaved draft\n')
-    await bob.getByRole('button', { name: 'Changes', exact: true }).click()
-    await expect(bob.getByText('Showing saved changes. Your unsaved draft is preserved in Code.')).toBeVisible()
-    await bob.getByRole('button', { name: /^Code/ }).click()
-    await expect(bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })).toHaveValue('Bob unsaved draft\n')
-    const staleSave = bob.waitForResponse(response => response.url().includes('/file?path=notes.txt') && response.request().method() === 'PUT')
-    await bob.getByRole('button', { name: 'Save', exact: true }).click()
-    expect((await staleSave).status()).toBe(409)
-    await expect(bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })).toHaveValue('Bob unsaved draft\n')
-    const saved = await request.get(`${url}/file?path=notes.txt`, { headers })
-    expect((await saved.json()).content).toBe('Alice newer save\n')
+    async function typeAtEnd({ page: memberPage, editor }, text) {
+      await editor.click()
+      await memberPage.keyboard.press('ControlOrMeta+End')
+      await memberPage.keyboard.insertText(text)
+    }
+    const alice = await member('Editor Alice')
+    const bob = await member('Editor Bob')
 
-    const viewer = await guest('Read only Robin', 'viewer')
-    await expect(viewer.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0)
-    const denied = await viewer.evaluate(async ({ projectId, apiUrl }) => {
-      const guestToken = sessionStorage.getItem(`mobius:project-session:${projectId}`)
-      const response = await fetch(`${apiUrl}/file?path=blocked.txt`, {
-        method: 'PUT', headers: { Authorization: `Bearer ${guestToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: 'must not save', expected_revision: null }),
-      })
-      return response.status
-    }, { projectId: project.id, apiUrl: url })
-    expect(denied).toBe(403)
+    // Each member's typing reaches the other's open editor while they type.
+    await typeAtEnd(alice, 'from Alice\n')
+    await expect(bob.editor).toContainText('from Alice', { timeout: 15000 })
+    await typeAtEnd(bob, 'from Bob\n')
+    await expect(alice.editor).toContainText('from Bob', { timeout: 15000 })
+
+    // The session saves the shared text to the owner's project.
+    await expect.poll(async () => (await (await request.get(`${url}/file?path=notes.txt`, { headers })).json()).content, { timeout: 20000 })
+      .toBe('original\nfrom Alice\nfrom Bob\n')
+    await expect(alice.page.locator('.project-source-editor__state')).toHaveText('Saved')
+    await expect(bob.page.locator('.project-source-editor__state')).toHaveText('Saved')
     expect(deployments).toEqual([])
     expect(githubCalls).toEqual([])
   } finally {
