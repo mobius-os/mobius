@@ -33,6 +33,19 @@ class FakeGmail:
     params = body.get("params") or {}
     meta = params.get("_meta") or {}
     capable = meta.get("io.modelcontextprotocol/clientCapabilities", {}).get("elicitation")
+    if request.url.host == "gmailmcp.googleapis.com":
+      version = meta.get("io.modelcontextprotocol/protocolVersion")
+      expected_name = params.get("name") if body["method"] == "tools/call" else None
+      if (
+        version != "2026-07-28"
+        or request.headers.get("mcp-protocol-version") != version
+        or request.headers.get("mcp-method") != body["method"]
+        or request.headers.get("mcp-name") != expected_name
+        or "mcp-session-id" in request.headers
+      ):
+        return httpx.Response(400, json={"jsonrpc": "2.0", "id": body["id"], "error": {
+          "code": -32020, "message": "Header mismatch",
+        }})
     if body.get("method") == "tools/list":
       return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
         "tools": [{"name": "send_message"}],
@@ -109,6 +122,8 @@ def _call(row, *, chat_id="chat-123", method="tools/call"):
         "Authorization": f"Bearer {capability}",
         "Accept": "application/json, text/event-stream",
         "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2025-06-18",
+        "Mcp-Session-Id": "legacy-session",
       },
       json={"jsonrpc": "2.0", "id": 7, "method": method, "params": {
         "name": "send_message",
@@ -326,7 +341,7 @@ def test_the_agent_cannot_answer_an_owner_only_card(client, auth, chat):
   assert refused.json()["detail"] == "Only the owner can answer this."
 
 
-def test_tools_list_declares_the_capability_to_google(db, gmail):
+def test_legacy_tools_list_reaches_google_with_matching_stateless_headers(db, gmail):
   row = _connection(db)
   listed = _call(row, method="tools/list")
   assert listed.json()["result"]["tools"] == [{"name": "send_message"}]
