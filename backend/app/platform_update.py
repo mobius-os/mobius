@@ -785,8 +785,8 @@ def _update_plan_id(
 
   ``evidence`` is ``app_git.overlay_evidence_fingerprint``: a disposition note
   or merged-contribution witness written after Review, or an official branch
-  fetched after it, changes what Apply sets aside, so it makes the reviewed
-  plan stale.
+  fetched or deepened after it, changes what Apply sets aside, so it makes
+  the reviewed plan stale.
   """
   if image_digest:
     material = f"mobius-platform-update-v2\0{current_sha}\0{target_sha}\0{image_digest}"
@@ -3157,9 +3157,10 @@ def _reconcile_pass(
         progress(PlatformUpdatePhase.FETCHING)
       _fetch_unshallow(repo)
       # That fetch follows the clone's own refspec, so it can bring in an
-      # official branch the reviewed plan was not validated against. Only
-      # the carried edits have moved so far: release them and stop, so the
-      # owner reviews what the update sets aside with that branch known.
+      # official branch the reviewed plan was not validated against, and
+      # deepening shows more of a known one's history behind the same tip.
+      # Only the carried edits have moved so far: release them and stop, so
+      # the owner reviews what the update sets aside with that history known.
       if reviewed_evidence is not None and (
         app_git.overlay_evidence_fingerprint(repo) != reviewed_evidence
       ):

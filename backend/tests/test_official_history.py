@@ -101,3 +101,27 @@ def test_the_stable_tip_is_overlay_evidence_and_main_s_is_not(clone):
   first = app_git.overlay_evidence_fingerprint(repo)
   _git(repo, "update-ref", _STABLE, clone["release"])
   assert first and app_git.overlay_evidence_fingerprint(repo) not in ("", first)
+
+
+def test_a_shallow_boundary_is_overlay_evidence_only_while_stable_is_known(clone, tmp_path):
+  """Deepening moves no ref, but shows more of stable's history, so it can
+  change which commits are local. Without a stable ref it adds nothing: a
+  shallow clone that follows only main keeps the plan ids it always had."""
+  shallow = tmp_path / "shallow"
+  _git(tmp_path, "clone", "-q", "--depth", "1", "--branch", "main",
+       f"file://{clone['repo']}", str(shallow))
+  assert _git(shallow, "rev-parse", "--is-shallow-repository") == "true"
+  assert app_git.overlay_evidence_fingerprint(shallow) == ""
+
+  _git(shallow, "update-ref", _STABLE, "HEAD")
+  bounded = app_git.overlay_evidence_fingerprint(shallow)
+  linked = tmp_path / "linked"
+  _git(shallow, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+  assert bounded and app_git.overlay_evidence_fingerprint(linked) == bounded
+
+  _git(shallow, "fetch", "-q", "--unshallow", "origin")
+  assert _git(shallow, "rev-parse", _STABLE) == clone["newest"]
+  assert app_git.overlay_evidence_fingerprint(shallow) not in ("", bounded)
+
+  _git(shallow, "update-ref", "-d", _STABLE)
+  assert app_git.overlay_evidence_fingerprint(shallow) == ""

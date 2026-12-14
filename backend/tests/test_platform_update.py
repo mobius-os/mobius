@@ -10002,6 +10002,21 @@ def _shallow_install_on_a_stable_release_origin_publishes_later(
   return platform
 
 
+def _fetch_a_newer_stable_release_one_commit_deep(platform: Path, origin: Path) -> str:
+  """Origin publishes a newer stable release on top of the one the install
+  serves, and the install fetches it one commit deep: it knows the stable
+  tip but cannot see that the tip contains its own release."""
+  newer = _origin_stable_release(origin, _served_sha(platform), "refs/heads/stable")
+  _git(
+    platform, "fetch", "-q", "--depth", "1", "origin",
+    f"+refs/heads/stable:{_STABLE_REF}",
+  )
+  assert pu._is_shallow(platform) and pu._rev(platform, _STABLE_REF) == newer
+  assert _parents(origin, newer)[0] == _served_sha(platform)
+  assert _parents(platform, newer) == []
+  return newer
+
+
 def _checkout_state(platform: Path) -> dict:
   return {
     "head": _git(platform, "rev-parse", "HEAD", "main").stdout,
@@ -10045,6 +10060,94 @@ async def test_a_reviewed_apply_whose_deepening_fetches_stable_is_stale_and_chan
   fresh = pu.platform_update_preview(platform)
   assert fresh["plan_id"] != reviewed["plan_id"]
   assert [item["path"] for item in fresh["retired_paths"]] == ["backend/app/main.py"]
+
+
+@pytest.mark.parametrize("track_all_branches", [False, True])
+@pytest.mark.asyncio
+async def test_a_reviewed_apply_whose_deepening_reveals_stable_s_history_is_stale_and_changes_nothing(
+  clone_env, tmp_path, track_all_branches,
+):
+  """The stable tip is known but fetched one commit deep. Deepening moves no
+  ref, yet shows that stable contains the release the install serves, which
+  would retire the local hunk Review showed as kept."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=track_all_branches,
+  )
+  newer = _fetch_a_newer_stable_release_one_commit_deep(platform, origin)
+  reviewed = pu.platform_update_preview(platform)
+  assert (reviewed["conflict_paths"], reviewed["retired_paths"]) == ([], [])
+  before = _checkout_state(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^update_plan_stale$"):
+    await pu.apply_platform_update(
+      SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+    )
+
+  assert not pu._is_shallow(platform) and pu._rev(platform, _STABLE_REF) == newer
+  assert _checkout_state(platform) == before
+  assert before["flags"] == [False, False, False]
+  assert _LOCAL_HUNK in (platform / "backend/app/main.py").read_text()
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+  fresh = pu.platform_update_preview(platform)
+  assert fresh["plan_id"] != reviewed["plan_id"]
+  assert [item["path"] for item in fresh["retired_paths"]] == ["backend/app/main.py"]
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_apply_whose_deepening_fails_plans_with_the_history_it_reviewed(
+  clone_env, tmp_path, monkeypatch,
+):
+  """Offline, the checkout stays as shallow as Review saw it, so the plan the
+  owner reviewed is the plan Apply computes: nothing went stale."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=False,
+  )
+  _fetch_a_newer_stable_release_one_commit_deep(platform, origin)
+  reviewed = pu.platform_update_preview(platform)
+  assert (reviewed["conflict_paths"], reviewed["retired_paths"]) == ([], [])
+  monkeypatch.setattr(pu, "_fetch_unshallow", lambda repo: None)
+
+  await pu.apply_platform_update(
+    SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+  )
+
+  assert pu._is_shallow(platform)
+  assert pu._is_ancestor(platform, reviewed["target_sha"], "main")
+  main_py = (platform / "backend/app/main.py").read_text()
+  assert _LOCAL_HUNK in main_py and _MERGED_HUNK in main_py
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+
+
+def test_status_overlay_is_recomputed_when_a_shallow_checkout_that_knows_stable_deepens(
+  clone_env, tmp_path, monkeypatch,
+):
+  """Polling must not recompute the summary, and deepening must: it changes
+  which local commits stable is seen to contain without moving a ref."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=False,
+  )
+  _fetch_a_newer_stable_release_one_commit_deep(platform, origin)
+  computed = []
+  compute = pu._compute_overlay_summary
+  monkeypatch.setattr(
+    pu, "_compute_overlay_summary",
+    lambda *args: computed.append(args) or compute(*args),
+  )
+
+  for _poll in range(2):
+    overlay = pu.platform_status(platform)["local_overlay"]
+    assert overlay["retirable"] == {"files": 0, "prs": []}
+  assert len(computed) == 1
+
+  pu._fetch_unshallow(platform)
+
+  assert pu.platform_status(platform)["local_overlay"]["retirable"] == {
+    "files": 1, "prs": [77],
+  }
+  assert len(computed) == 2
 
 
 @pytest.mark.asyncio

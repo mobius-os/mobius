@@ -4299,15 +4299,33 @@ def overlay_evidence_fingerprint(source_dir: str | Path) -> str:
   decides the commits ``overlay_units`` does not count as local. Main's tip
   is not listed: a reviewed plan names its exact release and stays valid
   when a later check advances main. Empty when none exist.
+
+  A shallow clone shows such a branch's history only down to its shallow
+  boundary, so while one is listed the boundary is evidence too: deepening
+  moves no ref, yet reveals official commits behind the same tip.
   """
+  repo = Path(source_dir)
+  beyond_main = tuple(ref for ref in OFFICIAL_HISTORY_REFS if ref != _MAIN_HISTORY_REF)
   proc = _run(
-    Path(source_dir), "for-each-ref", "--format=%(refname) %(objectname)",
+    repo, "for-each-ref", "--format=%(refname) %(objectname)",
     OVERLAY_NOTES_REF, MERGED_CONTRIBUTION_PREFIX, _SUPERSEDED_DRAFT_PREFIX,
-    *(ref for ref in OFFICIAL_HISTORY_REFS if ref != _MAIN_HISTORY_REF),
-    check=False,
+    *beyond_main, check=False,
   )
   listing = proc.stdout.strip()
+  if any(line.split(" ")[0] in beyond_main for line in listing.splitlines()):
+    boundary = _shallow_boundary_commits(repo)
+    if boundary:
+      listing += "\nshallow " + " ".join(boundary)
   return hashlib.sha256(listing.encode("utf-8")).hexdigest() if listing else ""
+
+
+def _shallow_boundary_commits(repo: Path) -> list[str]:
+  """The commits a shallow clone's history stops at, sorted; none when complete."""
+  shallow = Path(_run(repo, "rev-parse", "--git-path", "shallow").stdout.strip())
+  try:
+    return sorted((repo / shallow).read_text(encoding="utf-8").split())
+  except FileNotFoundError:
+    return []
 
 
 def mark_overlay_disposition(
