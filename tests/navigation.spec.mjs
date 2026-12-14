@@ -3532,3 +3532,53 @@ test.describe('Split-pane navigation (PR2 gate)', () => {
     expect(await frameA.evaluate(() => window.__navBack)).toBe(0)
   })
 })
+
+test.describe('Files mentioned in chat', () => {
+  test.use({ serviceWorkers: 'block' })
+
+  for (const width of [384, 1512]) {
+    test(`opens the original file and returns to chat at ${width}px`, async ({ page }) => {
+      const file = '/data/notes/a #1.html'
+      const originalSource = '<h1>Original file, not executable markup</h1>'
+      const observedPaths = []
+      await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+      await page.route('**/api/fs/read?*', route => {
+        const query = new URL(route.request().url()).searchParams
+        observedPaths.push(query.get('path'))
+        return query.has('meta')
+          ? route.fulfill({ json: { mime_type: 'text/html', is_binary: false } })
+          : route.fulfill({ contentType: 'text/html', body: originalSource })
+      })
+      await setup(page, { width, height: 900 }, { assistantContent: `Open the file \`${file}\`.` })
+      const chat = page.locator('[data-chat-surface="painted"]')
+      const link = chat.getByRole('link', { name: file, exact: true })
+      await link.click()
+      const pane = page.getByRole('region', { name: 'File: a #1.html' })
+      await expect(pane.getByLabel('File contents')).toHaveText(originalSource)
+      await expect(pane.getByRole('heading', { name: 'Original file, not executable markup' })).toHaveCount(0)
+      expect(observedPaths).toEqual(['notes/a #1.html', 'notes/a #1.html'])
+      if (width > 1000) {
+        await expect(chat).toBeVisible()
+        const [chatBox, fileBox] = await Promise.all([chat.boundingBox(), pane.boundingBox()])
+        expect(chatBox.x + chatBox.width).toBeLessThanOrEqual(fileBox.x + 1)
+        await traverseHistory(page, 'back')
+      } else {
+        await expect(chat).not.toBeVisible()
+        await pane.getByRole('button', { name: 'Back', exact: true }).click()
+      }
+      await expect(link).toBeVisible()
+    })
+  }
+
+  test('a direct file link opens after a fresh load with a cache-buster', async ({ page }) => {
+    await setup(page)
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'text/plain', is_binary: false } }
+        : { contentType: 'text/plain', body: 'Direct-link file contents' },
+    ))
+    await page.goto(`${BASE}/shell/?file=%2Fdata%2Fnotes.txt&__mobius_capture=1`, { waitUntil: 'domcontentloaded' })
+    await expect(page.getByRole('region', { name: 'File: notes.txt' }).getByLabel('File contents')).toHaveText('Direct-link file contents')
+  })
+})

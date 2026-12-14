@@ -14,7 +14,9 @@ import { projectFileDownloadTarget, fetchProjectFileDownload } from './projectFi
 import { useHistoryDismiss } from '../../../hooks/useHistoryDismiss.jsx'
 import { captureLayoutSpace, clientLengthToLayout } from '../../../lib/layoutSpace.js'
 import { saveBlobAs } from '../../../lib/saveFile.js'
-import { isPlainLeftClick } from '../internalLink.js'
+import { isPlainLeftClick, openInternalLink } from '../internalLink.js'
+import { isOwnerWorkspace } from '../../../lib/workspaceStorage.js'
+import { workspaceFileHref, workspaceFileLink, workspaceFilePath } from '../../../lib/workspaceFile.js'
 import '../lightbox.css'
 
 const SAFE_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
@@ -80,7 +82,9 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
   }
 
   if (token.type === 'codespan') {
-    return <code className="md-inline-code">{token.text}</code>
+    const code = <code className="md-inline-code">{token.text}</code>
+    const file = onInternalNav && isOwnerWorkspace() && workspaceFilePath(token.text)
+    return file ? <WorkspaceFileLink path={file} onInternalNav={onInternalNav}>{code}</WorkspaceFileLink> : code
   }
 
   if (token.type === 'link') {
@@ -93,6 +97,14 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
           mediaDimensions={mediaDimensions}
         />
       )
+    }
+    const url = new URL(href, location.origin)
+    const file = url.origin === location.origin && workspaceFileLink(url)
+    if (file) {
+      const label = <InlineContent tokens={token.tokens} />
+      return onInternalNav && isOwnerWorkspace()
+        ? <WorkspaceFileLink path={file} onInternalNav={onInternalNav}>{label}</WorkspaceFileLink>
+        : label
     }
     const projectDownload = projectFileDownloadTarget(href, location.origin, BASE)
     if (projectDownload) return <ProjectFileDownloadLink target={projectDownload} token={token} />
@@ -131,7 +143,6 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
       >
         <InlineContent
           tokens={token.tokens}
-          onInternalNav={onInternalNav}
           mediaDimensions={mediaDimensions}
         />
       </a>
@@ -171,6 +182,16 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
 
   // Fallback: render raw text.
   return token.raw || token.text || ''
+}
+
+function WorkspaceFileLink({ path, onInternalNav, children }) {
+  const href = workspaceFileHref(path)
+  return (
+    <a className="md-workspace-file" href={href} title={`Open file: ${path}`}
+      onClick={event => openInternalLink(event, href, onInternalNav)}>
+      {children}
+    </a>
+  )
 }
 
 function ProjectFileDownloadLink({ target, token }) {
