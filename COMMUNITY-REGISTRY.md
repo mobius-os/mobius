@@ -59,10 +59,12 @@ records above must be safe.
 `GET /api/store/v2/search` and `GET /api/store/v2/apps/<id>` on the registry
 (mobius.you `services/mobius_launch/store_catalog.py`).
 
-One read model holds official and community apps alike. An app is official
-only because the official catalogue lists it; a registry listing of the same
-repository adds its ratings and installs to that entry, and a listing from
-another repository that reuses an official manifest id is left out.
+One search covers official and community apps alike: community listings are
+searched in the registry's own table, and the official catalogue, which the
+registry keeps in memory, joins the same query. An app is official only
+because the official catalogue lists it; its own registry listing (same
+repository and manifest id) adds its ratings and installs to that entry, and
+any other listing that reuses an official manifest id is left out.
 
 Search query fields: `q`, `channel` (`official` or `community`), `category`
 (comma-separated slugs), `sort` (`relevance`, `rating`, `installs`,
