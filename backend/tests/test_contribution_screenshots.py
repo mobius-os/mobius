@@ -1150,7 +1150,7 @@ def test_native_attachments_need_a_user_token_with_write_access(monkeypatch, sou
     assert "Nothing was sent" in raised.value.message
 
 
-@pytest.mark.parametrize("outcome", ["success", "partial", "unknown", "changed"])
+@pytest.mark.parametrize("outcome", ["success", "failed_before_edit", "partial", "unknown", "changed"])
 def test_private_existing_pr_native_attachment_never_uploads_a_landed_edit_twice(
   fork, monkeypatch, outcome,
 ):
@@ -1186,8 +1186,14 @@ def test_private_existing_pr_native_attachment_never_uploads_a_landed_edit_twice
       assert (workdir / args[args.index("--body-file") + 1]).read_text() == shots.native_body(BODY, fork["entries"])
       edits.append(outcome)
       first = len(edits) == 1
-      if outcome == "partial" and first:
-        return _cp(returncode=1)  # some uploads failed; the body was not edited
+      if outcome == "failed_before_edit" and first:
+        return _cp(returncode=1)  # gh failed before it edited the PR
+      if outcome == "partial":
+        # gh edits the PR with the images that uploaded and exits nonzero.
+        first_name = fork["entries"][0]["name"]
+        partial = shots.native_body(BODY, fork["entries"]).replace(f"./{first_name}", urls[first_name])
+        live.update(title="Reviewed title", body=partial)
+        return _cp(returncode=1)
       live.update(title="Reviewed title", body=landed)
       if outcome == "unknown" and first:
         raise subprocess.TimeoutExpired("gh", 1)  # the edit landed; its answer was lost
@@ -1218,9 +1224,17 @@ def test_private_existing_pr_native_attachment_never_uploads_a_landed_edit_twice
     assert raised.value.code == "update_unconfirmed"
     assert "last_submit_screenshots" not in patch
     assert [event[1]["action"] for event in events] == ["native_attach_pr"]
+  if outcome == "partial":
+    # Mixed text is neither the old nor the reviewed edit: stop, never upload again.
+    with pytest.raises(ContributionSubmitError) as raised:
+      call()
+    assert raised.value.code == "review_refresh_needed"
+    assert edits == ["partial"] and "last_submit_screenshots" not in patch
+    return
   # A retry reads the PR first: old text uploads again, a landed edit never does.
   call()
-  assert edits == {"success": ["success"], "partial": ["partial"] * 2, "unknown": ["unknown"]}[outcome]
+  assert edits == {"success": ["success"], "failed_before_edit": ["failed_before_edit"] * 2,
+                   "unknown": ["unknown"]}[outcome]
   assert patch["last_submit_screenshots"] == {"repo": "org/project", "native": True, "urls": urls}
   assert publishing._published_pr_body(record["plan"], BODY, patch, "fix/header") == landed
   assert events[-1][1] == {**events[0][1], "action": "update_pr", "title": "Reviewed title", "body": landed}
