@@ -29,6 +29,7 @@ const REACT_QUERY_SHIM = new URL('./react-query-shim.mjs', import.meta.url).href
 const REACT_SHIMMED_MODULES = [
   '/components/AppIcon.jsx',
   '/components/SettingsView/GithubConnection.jsx',
+  '/components/SettingsView/GithubStandingGrant.jsx',
   '/components/SettingsView/useSettingsFocus.js',
   '/components/SettingsView/useUpdateAgentChoice.jsx',
   '/components/Shell/useAppIntentNavigation.js',
