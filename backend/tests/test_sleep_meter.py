@@ -252,10 +252,51 @@ async def test_stalled_history_reads_keep_their_worker_and_never_take_the_shared
     assert entered == [1]
   finally:
     release.set()
-    await wait_until_idle(sleep_meter._history_io)
+    await wait_until_idle(sleep_meter._history_reads)
     shared_pool.shutdown(wait=True)
   monkeypatch.undo()
   assert (await sleep_meter.history(7, "UTC"))["days"] is not None
+
+
+@pytest.mark.asyncio
+async def test_reading_the_history_never_costs_the_recorder_a_transition(data_dir, monkeypatch):
+  """A history GET in flight must not make the recorder skip a write: a change that
+  reverts before the next writable tick would otherwise vanish from the report."""
+  meter = SleepMeter(datetime.now(UTC) - timedelta(hours=2))
+  release = threading.Event()
+  entered = threading.Event()
+  due_soon = iter([False, True, False])  # quiet, work due within the horizon, quiet again
+
+  def signals(_live, now, _since):
+    if next(due_soon):
+      return SleepSignals(work_due=(DueItem("chat wait", now + timedelta(minutes=5), "x"),))
+    return SleepSignals()
+
+  def stalled_read(*_args):
+    entered.set()
+    release.wait(timeout=5)
+    return []
+
+  monkeypatch.setattr(sleep_meter, "_meter", meter)
+  monkeypatch.setattr(sleep_meter, "capture_live_state", lambda: None)
+  monkeypatch.setattr(sleep_meter, "collect_signals", signals)
+  monkeypatch.setattr(sleep_meter, "MIN_GAP_BETWEEN_LOOKS", timedelta(0))
+  real_read = sleep_history.read_transitions
+  await sleep_meter.observe_sleep_state()  # quiet: could sleep
+  monkeypatch.setattr(sleep_history, "read_transitions", stalled_read)
+  reader = asyncio.create_task(sleep_meter.history(7, "UTC"))
+  try:
+    await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), timeout=3)
+    await asyncio.sleep(0.01)
+    await sleep_meter.observe_sleep_state()  # work due: cannot sleep
+    await asyncio.sleep(0.01)
+    await sleep_meter.observe_sleep_state()  # quiet again: could sleep
+  finally:
+    release.set()
+    await reader
+  monkeypatch.setattr(sleep_history, "read_transitions", real_read)
+
+  assert states(data_dir) == [(True, True), (False, False), (True, True)]
 
 
 @pytest.mark.asyncio

@@ -76,9 +76,11 @@ class _Lane:
     return asyncio.wrap_future(future)
 
 
-# One lane reads the instance; one does every history read and write.
+# One lane reads the instance, one only writes the history and one only reads it
+# for the owner: reading the report must never keep the recorder from writing it.
 _collection = _Lane("sleep-meter-look")
-_history_io = _Lane("sleep-meter-history")
+_history_writes = _Lane("sleep-meter-record")
+_history_reads = _Lane("sleep-meter-history")
 
 
 class SleepMeter:
@@ -151,7 +153,7 @@ async def observe_sleep_state() -> None:
       signals = await _collection.start(collect_signals, live, now, meter.looked_at)
       verdict = meter.advance(signals, now)
       if verdict is not None:
-        await _history_io.start(meter.record, verdict, now)
+        await _history_writes.start(meter.record, verdict, now)
   except asyncio.CancelledError:
     raise
   except LookUnavailable:
@@ -178,7 +180,7 @@ async def history(days: int, zone_name: str | None) -> dict:
   zone = _zone(zone_name)
   try:
     async with asyncio.timeout(LOOK_TIMEOUT_SECS):
-      records = await _history_io.start(
+      records = await _history_reads.start(
         sleep_history.read_transitions, get_settings().data_dir,
       )
   except TimeoutError as exc:
