@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session, defer
 from app import chat_writer
 from app import (
   activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
-  app_cron, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
+  app_cron, cron_activation, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
   git_transfers, icon_cache, models, pending_update, private_shares, project_git,
   providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
@@ -3737,6 +3737,8 @@ async def delete_app(
       resolved_source = _resolve_app_source_dir(app_source_dir)
       async with fs_locks.source_dir_lock(str(resolved_source)):
         await settled.run_settled(_drop_cron_only, resolved_source)
+      # The deleted app's schedule is not active: recovery starts a new interval.
+      cron_activation.clear_activation(app_cron.schedule_state_dir(app_id))
     except Exception:
       log.exception(
         "App %s was deleted but its source cron could not be disabled",
@@ -3992,6 +3994,11 @@ async def recover_app(
         "App %s was recovered but its cron declaration could not be restored",
         app_id,
       )
+    try:
+      await settled.run_settled(app_cron.activate_declared_schedule, app_id)
+    except Exception:
+      log.exception("App %s was recovered but its schedule could not be activated", app_id)
+
     def _reconcile_recovered_cron():
       # The request Session belongs to FastAPI's dependency worker. Give the
       # blocking subprocess reconciliation its own Session in its own thread.

@@ -1114,7 +1114,8 @@ def test_schedule_restored_after_its_occurrence_does_not_claim_yesterdays_claim(
   restored = _utc(2026, 12, 8, 8, 20)  # 09:20 Berlin
   runner_activation = _load_activation()
   runner_activation.ensure_activation(
-    wall_clock_gate.schedule_dir, "Europe/Berlin", "0 9 * * *", restored,
+    wall_clock_gate.schedule_dir, "fetch.sh", "Europe/Berlin", "0 9 * * *",
+    restored,
   )
 
   assert wall_clock_gate(restored) is False
@@ -1128,7 +1129,7 @@ def test_schedule_ticking_before_a_covered_occurrence_catches_up_without_a_claim
 ):
   """Active at 08:59 with no claim yet; a restart covers 09:00."""
   _load_activation().ensure_activation(
-    wall_clock_gate.schedule_dir, "Europe/Berlin", "0 9 * * *",
+    wall_clock_gate.schedule_dir, "fetch.sh", "Europe/Berlin", "0 9 * * *",
     _utc(2026, 12, 8, 7, 0),
   )
 
@@ -1142,9 +1143,22 @@ def test_gate_records_the_activation_of_a_schedule_it_meets_without_one(
   assert wall_clock_gate(_utc(2026, 12, 8, 8, 0)) is True
 
   recorded = _load_activation().activation(
-    wall_clock_gate.schedule_dir, "Europe/Berlin", "0 9 * * *",
+    wall_clock_gate.schedule_dir, "fetch.sh", "Europe/Berlin", "0 9 * * *",
   )
   assert recorded == _utc(2026, 12, 8, 8, 0)
+
+
+def test_a_new_job_for_the_same_zone_and_time_does_not_inherit_the_activation(
+  wall_clock_gate,
+):
+  """Scripts switched at 09:20 keeping the zone and expression."""
+  _load_activation().ensure_activation(
+    wall_clock_gate.schedule_dir, "old.sh", "Europe/Berlin", "0 9 * * *",
+    _utc(2026, 12, 8, 7, 0),
+  )
+
+  # The gate's job is fetch.sh: no activation for it, so 09:00 is settled.
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 20)) is False
 
 
 def _load_activation():

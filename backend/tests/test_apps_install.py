@@ -768,7 +768,7 @@ def test_register_cron_keeps_an_unchanged_schedules_activation_and_replaces_othe
   zone, cron = "Europe/Belgrade", "30 2 * * *"
 
   _register_zone_cron(tmp_path, app_dir, zone, cron)
-  first = cron_activation.activation(state, zone, cron)
+  first = cron_activation.activation(state, "fetch.sh", zone, cron)
   assert first is not None
   # Boot replay or a repeated apply: same schedule, same activation.
   (state / "wall-clock-activation.json").write_text(
@@ -777,12 +777,12 @@ def test_register_cron_keeps_an_unchanged_schedules_activation_and_replaces_othe
     ),
   )
   _register_zone_cron(tmp_path, app_dir, zone, cron)
-  assert cron_activation.activation(state, zone, cron).year == 2026
-  assert cron_activation.activation(state, zone, cron).month == 1
+  assert cron_activation.activation(state, "fetch.sh", zone, cron).year == 2026
+  assert cron_activation.activation(state, "fetch.sh", zone, cron).month == 1
   # A different schedule is a new activation, and the old one is gone.
   _register_zone_cron(tmp_path, app_dir, zone, "45 2 * * *")
-  assert cron_activation.activation(state, zone, cron) is None
-  assert cron_activation.activation(state, zone, "45 2 * * *") is not None
+  assert cron_activation.activation(state, "fetch.sh", zone, cron) is None
+  assert cron_activation.activation(state, "fetch.sh", zone, "45 2 * * *") is not None
 
 
 def test_dropping_a_schedule_forgets_its_activation_so_a_restore_starts_afresh(
@@ -795,7 +795,7 @@ def test_dropping_a_schedule_forgets_its_activation_so_a_restore_starts_afresh(
   app = SimpleNamespace(id=42, slug="reflection", source_dir=str(tmp_path / "app"))
   state = tmp_path / "state"
   cron_activation.ensure_activation(
-    state, "Europe/Belgrade", "30 2 * * *",
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
     datetime(2026, 12, 7, 1, 0, tzinfo=UTC),
   )
 
@@ -803,7 +803,111 @@ def test_dropping_a_schedule_forgets_its_activation_so_a_restore_starts_afresh(
        patch("app.app_cron.schedule_state_dir", lambda _id: state):
     install._sync_manifest_cron(app, {}, True, False, [], None)
 
-  assert cron_activation.activation(state, "Europe/Belgrade", "30 2 * * *") is None
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) is None
+
+
+def test_an_unrelated_update_that_keeps_the_schedule_keeps_its_activation(
+  tmp_path,
+):
+  """Apply drops and re-registers the manifest schedule; nothing changed."""
+  from types import SimpleNamespace
+
+  from app import cron_activation, install
+
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/sh\n")
+  app = SimpleNamespace(id=42, slug="reflection", source_dir=str(tmp_path / "app"))
+  state = tmp_path / "state"
+  cron_activation.ensure_activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+    datetime(2026, 12, 7, 1, 0, tzinfo=UTC),
+  )
+
+  with patch("app.install.CRON_SCAFFOLD", scaffold), \
+       patch("app.install._drop_app_cron"), \
+       patch("app.app_cron.register_cron"), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state):
+    install._sync_manifest_cron(
+      app, {"schedule": {"default": "30 2 * * *", "job": "fetch.sh"}},
+      True, False, [], "Europe/Belgrade",
+    )
+
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) == datetime(2026, 12, 7, 1, 0, tzinfo=UTC)
+
+
+_DECLARATION = (
+  'ENTRY="* * * * * python3 /app/scripts/app-job-runner.py --scheduled '
+  "--wall-clock Europe/Belgrade '30 2 * * *' 42 {job}\"\n"
+  'SCHEDULE_TZ="Europe/Belgrade"\nSCHEDULE_SOURCE="30 2 * * *"\n'
+)
+
+
+def test_replaying_an_unchanged_legacy_declaration_keeps_the_time_it_was_written(
+  tmp_path,
+):
+  """Upgrade: no activation yet, the declaration has been live since it was written."""
+  from app import cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  state.mkdir()
+  declaration = state / "init-cron.sh"
+  declaration.write_text(_DECLARATION.format(job=app_dir / "fetch.sh"))
+  written = datetime(2026, 12, 1, 9, 30, tzinfo=UTC)
+  os.utime(declaration, (written.timestamp(), written.timestamp()))
+
+  _register_zone_cron(tmp_path, app_dir, "Europe/Belgrade", "30 2 * * *")
+
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) == written
+
+
+def test_replaying_a_declaration_for_another_job_starts_a_new_activation(
+  tmp_path,
+):
+  from app import cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  state.mkdir()
+  declaration = state / "init-cron.sh"
+  declaration.write_text(_DECLARATION.format(job=app_dir / "other.sh"))
+  os.utime(declaration, (0, 0))
+
+  _register_zone_cron(tmp_path, app_dir, "Europe/Belgrade", "30 2 * * *")
+
+  recorded = cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  )
+  assert recorded is not None and recorded.year >= 2026
+
+
+def test_recovery_starts_the_declared_schedule_once_and_retries_keep_it(tmp_path):
+  from app import app_cron, cron_activation
+
+  state = tmp_path / "state"
+  state.mkdir()
+  (state / "init-cron.sh").write_text(
+    _DECLARATION.format(job=tmp_path / "reflection" / "fetch.sh"),
+  )
+  with patch("app.app_cron.schedule_state_dir", lambda _id: state):
+    app_cron.activate_declared_schedule(42)
+    first = cron_activation.activation(
+      state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+    )
+    assert first is not None
+    app_cron.activate_declared_schedule(42)
+
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) == first
 
 
 def test_register_cron_omits_app_id_when_none(tmp_path):

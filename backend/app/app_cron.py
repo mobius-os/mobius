@@ -194,6 +194,39 @@ def owner_schedule_to_keep(
   return None
 
 
+def _declared_schedule(init_path: Path) -> tuple[str, str, str, datetime] | None:
+  """(job name, timezone, zone cron, written at) of a zone-local declaration."""
+  from app import cron_tz
+
+  try:
+    text = init_path.read_text()
+    written = datetime.fromtimestamp(init_path.stat().st_mtime, dt_timezone.utc)
+    zone = cron_tz.parse_zone_declaration(text)
+  except (OSError, ValueError):
+    return None
+  match = _DECLARED_ENTRY.search(text)
+  entry = (match.group(1) or match.group(2)) if match else ""
+  job = crontab_command_path(entry)
+  if zone is None or not job:
+    return None
+  return Path(job).name, zone[0], zone[1], written
+
+
+def activate_declared_schedule(app_id: int) -> None:
+  """Start the activation of the schedule an app's declaration holds, now.
+
+  A recovered app's declaration survives its deletion but its activation does
+  not, so recovery starts the new interval here, once: repeating it keeps the
+  first.
+  """
+  state_dir = schedule_state_dir(app_id)
+  declared = _declared_schedule(state_dir / "init-cron.sh")
+  if declared is not None:
+    cron_activation.ensure_activation(
+      state_dir, *declared[:3], datetime.now(dt_timezone.utc),
+    )
+
+
 def register_cron(
   slug: str,
   schedule_expr: str,
@@ -244,6 +277,11 @@ def register_cron(
       raise CronDeclarationError(
         500, f"Zone-owned schedule must be a fixed wall time: {zone_cron!r}",
       )
+  # The scaffold rewrites the declaration: read what was declared before it.
+  previous = (
+    _declared_schedule(schedule_state_dir(app_id) / "init-cron.sh")
+    if app_id is not None and timezone is not None else None
+  )
   active_scaffold = scaffold or cron_scaffold()
   if not active_scaffold.exists():
     raise CronInfrastructureError(
@@ -283,9 +321,15 @@ def register_cron(
     if timezone is None:
       cron_activation.clear_activation(schedule_state_dir(app_id))
     else:
+      # An unchanged declaration from before activation was recorded has been
+      # live since it was written; anything else starts now.
+      identity = (job_path.name, timezone, zone_cron)
+      since = (
+        previous[3] if previous is not None and previous[:3] == identity
+        else datetime.now(dt_timezone.utc)
+      )
       cron_activation.ensure_activation(
-        schedule_state_dir(app_id), timezone, zone_cron,
-        datetime.now(dt_timezone.utc),
+        schedule_state_dir(app_id), *identity, since,
       )
 
 

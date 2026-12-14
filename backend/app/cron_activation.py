@@ -7,10 +7,12 @@ has none. Catch-up needs the question "was this schedule live then?", so the
 moment it became live is recorded beside the durable declaration, in the
 platform-owned schedule directory (``app-schedules/<app id>/``).
 
-Registration records it, unchanged re-registration (boot replay, a repeated
-apply) keeps it, a different schedule or one removed and restored gets a new
-one, and the runner records one for a schedule it meets with none (declared
-before this record existed). Stdlib only: the every-minute gate loads it.
+A schedule is one job at one zone-local time. Registration records its
+activation; unchanged re-registration (boot replay, an unrelated apply) keeps
+it; a different job, zone or time replaces it; removing the schedule or
+deleting the app clears it, so restoring starts a new interval. The runner
+records one for a schedule it meets with none. Stdlib only: the every-minute
+gate loads it.
 """
 
 import json
@@ -27,11 +29,17 @@ def _minute(moment: datetime) -> datetime:
   return moment.astimezone(timezone.utc).replace(second=0, microsecond=0)
 
 
-def activation(state_dir: Path, tz_name: str, zone_cron: str) -> datetime | None:
+def activation(
+  state_dir: Path, job: str, tz_name: str, zone_cron: str,
+) -> datetime | None:
   """The recorded activation of exactly this schedule, or ``None``."""
   try:
     value = json.loads((state_dir / _ACTIVATION_FILE).read_text(encoding="utf-8"))
-    if value["timezone"] != tz_name or value["zone_cron"] != zone_cron:
+    if (
+      value["job"] != job
+      or value["timezone"] != tz_name
+      or value["zone_cron"] != zone_cron
+    ):
       return None
     return datetime.fromisoformat(value["activated_at"]).astimezone(timezone.utc)
   except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -40,25 +48,27 @@ def activation(state_dir: Path, tz_name: str, zone_cron: str) -> datetime | None
 
 def ensure_activation(
   state_dir: Path,
+  job: str,
   tz_name: str,
   zone_cron: str,
-  now: datetime,
+  since: datetime,
 ) -> datetime:
-  """The activation of this schedule, recording ``now`` when it has none.
+  """The activation of this schedule, recording ``since`` when it has none.
 
   Minute precision: a schedule met in its own occurrence minute still owns
   that occurrence.
   """
-  recorded = activation(state_dir, tz_name, zone_cron)
+  recorded = activation(state_dir, job, tz_name, zone_cron)
   if recorded is not None:
     return recorded
-  moment = _minute(now)
+  moment = _minute(since)
   state_dir.mkdir(parents=True, exist_ok=True)
   fd, tmp = tempfile.mkstemp(dir=str(state_dir), prefix=".activation-", suffix=".tmp")
   try:
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
       json.dump({
         "schema": 1,
+        "job": job,
         "timezone": tz_name,
         "zone_cron": zone_cron,
         "activated_at": moment.isoformat(),
