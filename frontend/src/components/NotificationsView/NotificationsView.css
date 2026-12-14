@@ -296,8 +296,8 @@
 }
 
 .notifications__row-shell {
-  display: flex;
-  align-items: flex-start;
+  --dismiss-clearance: 34px;
+  display: grid;
 }
 
 .notifications__row-shell:hover {
@@ -308,19 +308,23 @@
   background: transparent;
 }
 
-.notifications__row-shell > .notifications__row {
-  flex: 1;
-  width: auto;
-  min-width: 0;
+.notifications__row-shell > .notifications__row,
+.notifications__dismiss {
+  grid-area: 1 / 1;
+}
+
+.notifications__row-shell :is(.notifications__row-body, .notifications__recovery) {
+  margin-inline-end: var(--dismiss-clearance);
 }
 
 .notifications__dismiss {
-  flex: none;
+  place-self: start end;
   display: grid;
   place-items: center;
   width: 40px;
   height: 40px;
-  margin: 7px 8px 0 0;
+  margin-block-start: 32px;
+  margin-inline-end: 8px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -487,8 +491,11 @@
 
 .notifications__row-time {
   flex: none;
+  min-inline-size: var(--dismiss-clearance);
+  margin-inline-start: auto;
   color: var(--muted);
   font-size: 11px;
+  text-align: end;
   white-space: nowrap;
 }
 
