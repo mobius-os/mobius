@@ -875,7 +875,30 @@ def test_a_failed_activation_write_leaves_the_previous_live_schedule_in_place(
        patch("app.app_cron._install_declared_entry") as install_entry, \
        patch("app.app_cron.schedule_state_dir", lambda _id: tmp_path / "state"), \
        patch("app.cron_activation.ensure_activation", side_effect=OSError("disk")), \
-       pytest.raises(OSError):
+       pytest.raises(app_cron.CronDeclarationError):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone="Europe/Belgrade", zone_cron="30 2 * * *", scaffold=scaffold,
+    )
+  install_entry.assert_not_called()
+
+
+def test_an_unreadable_activation_record_rejects_only_its_own_schedule(tmp_path):
+  """A per-app error: reconciliation disables this entry, not everyone's cron."""
+  from app import app_cron, cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  (state / cron_activation.ACTIVATION_FILE).mkdir(parents=True)  # not a readable file
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry") as install_entry, \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state), \
+       pytest.raises(app_cron.CronDeclarationError):
     run.return_value = MagicMock(returncode=0, stderr="")
     app_cron.register_cron(
       "reflection", "* * * * *", app_dir / "fetch.sh", 42,

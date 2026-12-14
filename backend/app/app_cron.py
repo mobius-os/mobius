@@ -342,23 +342,31 @@ def register_cron(
     # leaves the previous schedule running. A failure of the live write undoes
     # it: a schedule that never went live was never active, and a retry later
     # must not claim an occurrence from before it did.
+    # The record is this app's own state: when it cannot be read or written,
+    # only this schedule is rejected (reconciliation disables its entry) and
+    # the other apps' cron carries on.
     try:
       before = record.read_bytes()
       mode = record.stat().st_mode & 0o7777
     except FileNotFoundError:
       before, mode = None, None
     except OSError as exc:
-      raise CronInfrastructureError(
-        500, "Could not read the current schedule activation.",
+      raise CronDeclarationError(
+        500, f"Could not read this schedule's activation record: {exc}",
       ) from exc
     try:
-      if timezone is None:
-        cron_activation.clear_activation(state_dir)
-      else:
-        cron_activation.ensure_activation(
-          state_dir, job_path.name, timezone, zone_cron,
-          datetime.now(dt_timezone.utc),
-        )
+      try:
+        if timezone is None:
+          cron_activation.clear_activation(state_dir)
+        else:
+          cron_activation.ensure_activation(
+            state_dir, job_path.name, timezone, zone_cron,
+            datetime.now(dt_timezone.utc),
+          )
+      except OSError as exc:
+        raise CronDeclarationError(
+          500, f"Could not write this schedule's activation record: {exc}",
+        ) from exc
       _install_declared_entry(state_dir / "init-cron.sh")
     except BaseException:
       try:
