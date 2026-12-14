@@ -365,37 +365,57 @@ def test_fresh_signed_preupload_refusal_releases_without_dispatch(
   assert events[0]["certainty"] == "none"
 
 
-@pytest.mark.parametrize("earlier", ["replay", "partial"])
-def test_preupload_proof_cannot_replace_earlier_uncertain_execution(
-  client, owner_token, monkeypatch, earlier,
+def test_a_normalized_execution_cannot_sign_a_preupload_refusal(
+  client, owner_token, monkeypatch,
 ):
-  from app.contribution_errors import ContributionSubmitError
   _write_token(login="octocat", user_id=42)
   app_id, _ = _app_token(client, owner_token, github_access=True)
-  _repo, record, _diff = _prepared_real_review(app_id, f"preupload-{earlier}")
+  _repo, record, _diff = _prepared_real_review(app_id, "preupload-partial")
+  # The same screenshot plan the accepted proof has: only the execution differs.
+  record["plan"]["screenshots"] = [{"name": "header"}]
+  _write_contribution(app_id, record["id"], record, _diff)
   _quiet_source(monkeypatch)
+  calls = []
   def refuse(_record, _diff, *, attempt_event, **_kwargs):
-    if earlier == "partial":
-      attempt_event("normalizing", {"action": "normalize"}, {})
+    calls.append("preflight")
+    attempt_event("normalizing", {"action": "normalize"}, {})
     attempt_event("preupload_refused", {"action": "screenshot_private_fork",
       "repo": _record["plan"]["repo"], "branch": _record["plan"]["branch"]}, {})
-    raise ContributionSubmitError("Refused", code="screenshot_private_fork")
+    raise AssertionError("an unprovable refusal must not be signed")
   monkeypatch.setattr(routes, "_submit_prepared_pr", refuse)
-  path, _ = routes._record_paths(app_id, record["id"])
-  if earlier == "replay":
-    claimed = {**record, "status": "submitting", "submitter": "contribute-submit-button"}
-    claimed["personal_submit_input_sha256"] = routes._personal_publication_input_sha256(claimed)
-    routes._write_record(path, claimed)
-    owner = routes._PersonalAttemptOwner(app_id=app_id, record_id=record["id"],
-      record_path=path, claimed=claimed, action_input={"action": "submit"})
-    owner.arm_claim()
   response = client.post(
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
-  assert response.status_code in {409, 503}, response.text
-  receipt = routes._read_personal_attempt(path, app_id=app_id, record_id=record["id"])
-  assert receipt is not None and receipt["phase"] in {"armed", "normalizing"}
+  assert calls == ["preflight"]
+  assert response.status_code == 503 and "publication_unconfirmed" in response.text, response.text
+  path, _ = routes._record_paths(app_id, record["id"])
+  assert routes._read_personal_attempt(path, app_id=app_id, record_id=record["id"])["phase"] == "normalizing"
+
+
+def test_only_the_arming_execution_can_sign_a_preupload_refusal(client, owner_token):
+  from app.contribution_errors import ContributionSubmitError
+  _write_token(login="octocat", user_id=42)
+  app_id, _ = _app_token(client, owner_token, github_access=True)
+  _repo, record, _diff = _prepared_real_review(app_id, "preupload-replay")
+  record["plan"]["screenshots"] = [{"name": "header"}]
+  path, _ = routes._record_paths(app_id, record["id"])
+  claimed = {**record, "status": "submitting", "submitter": "test-submit"}
+  claimed["personal_submit_input_sha256"] = routes._personal_publication_input_sha256(claimed)
+  routes._write_record(path, claimed)
+  owner = lambda: routes._PersonalAttemptOwner(app_id=app_id, record_id=record["id"],
+    record_path=path, claimed=claimed, action_input={"action": "test-submit"})
+  refusal = {"action": "screenshot_private_fork",
+             "repo": claimed["plan"]["repo"], "branch": claimed["plan"]["branch"]}
+  armed = owner()
+  armed.arm_claim()
+  # A later execution replaying the same armed receipt does not know its history.
+  with pytest.raises(ContributionSubmitError) as raised:
+    owner().event("preupload_refused", refusal, {})
+  assert raised.value.code == "publication_unconfirmed"
+  assert routes._read_personal_attempt(path, app_id=app_id, record_id=record["id"])["phase"] == "armed"
+  armed.event("preupload_refused", refusal, {})
+  assert routes._read_personal_attempt(path, app_id=app_id, record_id=record["id"])["phase"] == "preupload_refused"
 
 
 @pytest.mark.parametrize("damage", [None, "missing", "wrong", "stale", "partial"])

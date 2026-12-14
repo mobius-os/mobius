@@ -29,7 +29,6 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-import uuid
 from collections.abc import Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -397,7 +396,6 @@ class _PersonalAttemptOwner:
     if phase == _PROVEN_PREUPLOAD_REFUSAL:
       prior = self.receipt()
       if (not self.fresh_arm or not prior or prior.get("phase") != "armed"
-          or not isinstance(prior.get("execution_id"), str)
           or not _is_preupload_refusal(effective_request, self.claim_input)
           or record_patch):
         raise ContributionSubmitError(
@@ -412,9 +410,6 @@ class _PersonalAttemptOwner:
       "claim_input": self.claim_input,
       "preclaim_input": self.preclaim_input,
       "action_input": self.action_input,
-      "execution_id": (
-        (self.receipt() or {}).get("execution_id") or uuid.uuid4().hex
-      ),
       "phase": phase,
       "effective_request": effective_request,
       "record_patch": record_patch or {},
@@ -785,8 +780,6 @@ def _personal_resume_allowed(
          and _personal_publication_input_sha256(current) == receipt.get("claim_sha256"))
         or (current.get("status") == "prepared" and _receipt_claims_prepared(receipt, current))
       )
-      or not isinstance(receipt.get("execution_id"), str)
-      or not re.fullmatch(r"[0-9a-f]{32}", receipt["execution_id"])
       or not _is_preupload_refusal(receipt.get("effective_request"), claim)
       or patch != {}
     ):
@@ -3393,6 +3386,9 @@ def _observed_pr_record(record: dict, attempt: dict, result: dict) -> dict:
     "last_submit_push_sha": result["head_sha"], "last_submit_stage": "pushed",
     "last_submit_base_branch": result["base_branch"], "updated_at": now,
   }
+  if result.get("last_submit_screenshots"):
+    # An observed native attachment edit: its live image URLs are the witness.
+    settled["last_submit_screenshots"] = result["last_submit_screenshots"]
   if result.get("labels_requested"):
     settled["last_submit_labels_requested"] = result["labels_requested"]
     settled["last_submit_labels_applied"] = result["labels_applied"]
