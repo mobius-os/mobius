@@ -304,7 +304,6 @@ def reconcile_app_cron_supervision(
   from app.applied_app_runtime import runtime_root, AppliedRuntimeUnavailable
   runtime_roots = {}
   apps = db.query(models.App).filter(models.App.deleted_at.is_(None)).all()
-  warnings.extend(app_cron.record_legacy_activations(app.id for app in apps))
   for app in apps:
     try:
       accepted_root = runtime_root(app)

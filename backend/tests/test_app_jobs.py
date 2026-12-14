@@ -206,7 +206,7 @@ def wall_clock_gate(monkeypatch, tmp_path):
   gate.schedule_dir = tmp_path / "schedules" / "57"
   gate.state = lambda: json.loads(gate.state_path.read_text())
   # A schedule that has been running: its per-date claim and the activation
-  # the upgrade migration (or its registration) recorded long ago.
+  # its registration recorded long ago.
   gate.seed = lambda local_date, zone_cron="0 9 * * *": (
     state_dir.mkdir(parents=True, exist_ok=True),
     gate.state_path.write_text(json.dumps({

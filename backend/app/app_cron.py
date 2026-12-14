@@ -196,61 +196,6 @@ def owner_schedule_to_keep(
   return None
 
 
-def declared_schedule(init_path: Path) -> tuple[str, str, str, datetime] | None:
-  """(job name, timezone, zone cron, written at) of a zone-local declaration."""
-  from app import cron_tz
-
-  try:
-    text = init_path.read_text()
-    written = datetime.fromtimestamp(init_path.stat().st_mtime, dt_timezone.utc)
-    zone = cron_tz.parse_zone_declaration(text)
-  except (OSError, ValueError):
-    return None
-  match = _DECLARED_ENTRY.search(text)
-  entry = (match.group(1) or match.group(2)) if match else ""
-  job = crontab_command_path(entry)
-  if zone is None or not job:
-    return None
-  return Path(job).name, zone[0], zone[1], written
-
-
-_LEGACY_BASELINE_MARKER = ".legacy-activations-recorded"
-
-
-def record_legacy_activations(app_ids) -> list[str]:
-  """Record, once, when each already-declared zone-local schedule became active.
-
-  Before activation was recorded, a schedule running for weeks and one removed
-  and restored looked alike. No record now means not active, so the first boot
-  records every live app's declared schedule, dated by its declaration: it has
-  been live at least since. A failure stays with its app (reported, never
-  raised, so a file error cannot take the database or the other schedules
-  down) and the marker waits, so the next boot retries from the same
-  baseline. Deleted apps are not passed in; their recovery starts afresh.
-  """
-  root = Path(get_settings().data_dir) / cron_activation.SCHEDULES_DIRNAME
-  marker = root / _LEGACY_BASELINE_MARKER
-  if marker.exists():
-    return []
-  failures = []
-  for app_id in app_ids:
-    state_dir = schedule_state_dir(app_id)
-    try:
-      declared = declared_schedule(state_dir / "init-cron.sh")
-      if declared is not None:
-        job, tz_name, zone_cron, written = declared
-        cron_activation.ensure_activation(state_dir, job, tz_name, zone_cron, written)
-    except OSError as exc:
-      failures.append(f"app {app_id}: schedule activation not recorded: {exc}")
-  if not failures:
-    try:
-      root.mkdir(parents=True, exist_ok=True)
-      marker.touch()
-    except OSError as exc:
-      failures.append(f"schedule activation baseline not marked: {exc}")
-  return failures
-
-
 def register_cron(
   slug: str,
   schedule_expr: str,
