@@ -1,49 +1,124 @@
-/** Reads the cached automatic update schedule and saves changes; the newest save always wins. */
-import { useCallback, useRef, useState } from 'react'
+/** Server state stays in the query cache; only Save schedule writes a draft. */
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
 import { platformAutoUpdateQueries } from '../../hooks/queries.js'
 import { deviceTimeZone } from '../../lib/platformAutoUpdate.js'
 
-async function readBody(response) {
+// A dismissed/unmounted editor may still have an explicitly requested write in
+// flight. Do not let a second editor race that write on this query client.
+const writing = new WeakSet()
+const EDITABLE = ['enabled', 'frequency', 'weekday', 'day_of_month', 'time']
+
+async function readBody(response, fallback) {
   const body = await response.json().catch(() => null)
-  if (response.ok) return body
+  if (response.ok && body?.schedule) return body
   const detail = body?.detail
-  throw new Error(detail?.message || (typeof detail === 'string' && detail)
-    || 'Möbius could not save this choice. Try again.')
+  throw new Error(detail?.message || (typeof detail === 'string' && detail) || fallback)
 }
 
 export default function useAutomaticUpdates({ active }) {
   const queryClient = useQueryClient()
   const query = platformAutoUpdateQueries.current.useQuery({ enabled: active })
   const view = query.data || null
+  const key = platformAutoUpdateQueries.current.key
+  const [editor, setEditor] = useState(null)
+  const editorRef = useRef(null)
+  const session = useRef(0)
+  const mounted = useRef(false)
+  const busy = useRef(false)
+  const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [savedAt, setSavedAt] = useState(0)
-  const latest = useRef(0)
-  const key = platformAutoUpdateQueries.current.key
 
-  // Each change saves at once. A slower earlier reply must not undo a later
-  // choice, so only the newest request may replace the shown schedule.
-  const save = useCallback(async patch => {
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false; session.current += 1 }
+  }, [])
+
+  const dismiss = useCallback(() => {
+    session.current += 1
+    editorRef.current = null
+    setEditor(null)
+    setError('')
+  }, [])
+  useEffect(() => { if (!active) dismiss() }, [active, dismiss])
+
+  const beginEdit = useCallback(() => {
     const current = queryClient.getQueryData(key)
-    if (!current) return
-    const schedule = { ...current.schedule, ...patch, timezone: deviceTimeZone() }
-    const request = latest.current + 1
-    latest.current = request
-    queryClient.setQueryData(key, { ...current, schedule })
-    try {
-      const body = await readBody(await api.platform.saveAutoUpdate(schedule))
-      if (request !== latest.current) return
-      queryClient.setQueryData(key, body)
-      setError('')
-      setSavedAt(Date.now())
-    } catch (cause) {
-      if (request !== latest.current) return
-      setError(cause.message)
-      queryClient.invalidateQueries({ queryKey: key })
-    }
-  }, [queryClient, key])
+    if (!active || !current?.schedule || busy.current) return
+    session.current += 1
+    // Times are wall-clock times on this device, as before: saving adopts its zone.
+    const zone = deviceTimeZone()
+    const next = { base: { ...current.schedule }, patch: zone === current.schedule.timezone ? {} : { timezone: zone } }
+    editorRef.current = next
+    setEditor(next)
+    setError('')
+  }, [active, queryClient, key])
 
-  const loadError = !view && query.isError ? 'Could not load the schedule. Open Settings again to retry.' : ''
-  return { view, error: error || loadError, savedAt, save }
+  const change = useCallback(patch => {
+    if (!editorRef.current || busy.current) return
+    const current = editorRef.current
+    const nextPatch = { ...current.patch }
+    for (const field of EDITABLE) {
+      if (!Object.hasOwn(patch, field)) continue
+      if (patch[field] === current.base[field]) delete nextPatch[field]
+      else nextPatch[field] = patch[field]
+    }
+    const next = { ...current, patch: nextPatch }
+    editorRef.current = next
+    setEditor(next)
+    setError('')
+  }, [])
+
+  const save = useCallback(async () => {
+    const draft = editorRef.current
+    if (!active || !draft || !Object.keys(draft.patch).length || busy.current) return false
+    if (writing.has(queryClient)) {
+      setError('A schedule is still being saved. Try again in a moment.')
+      return false
+    }
+    busy.current = true
+    writing.add(queryClient)
+    const started = session.current
+    setSaving(true)
+    setError('')
+    try {
+      // Cached/persisted data and a focus refetch may be stale. Rebase only the
+      // owner's edited fields and this device's zone on a fresh schedule,
+      // preserving every unknown server field. Never optimistically publish a draft.
+      await queryClient.cancelQueries({ queryKey: key, exact: true })
+      const current = await readBody(await api.platform.autoUpdate(), 'Could not refresh the schedule. Try saving again.')
+      const schedule = { ...current.schedule, ...draft.patch, timezone: deviceTimeZone() }
+      const body = await readBody(await api.platform.saveAutoUpdate(schedule), 'Möbius could not save the schedule. Try again.')
+      // A read begun during the PUT must not land after the saved response.
+      await queryClient.cancelQueries({ queryKey: key, exact: true })
+      queryClient.setQueryData(key, body)
+      if (mounted.current && started === session.current) {
+        setSavedAt(Date.now())
+        editorRef.current = null
+        setEditor(null)
+      }
+      return mounted.current && started === session.current
+    } catch (cause) {
+      // Keep exactly this draft for retry, without rolling the query cache back
+      // to an old snapshot or closing a newer editing session.
+      if (mounted.current && started === session.current) setError(cause?.message || 'Could not save the schedule. Try again.')
+      return false
+    } finally {
+      writing.delete(queryClient)
+      busy.current = false
+      if (mounted.current) setSaving(false)
+    }
+  }, [active, queryClient, key])
+
+  const loadError = query.isError ? 'Could not refresh the schedule. Try again.' : ''
+  return {
+    view, loadError, error, savedAt, saving,
+    loading: query.isFetching || (!view && !query.isError),
+    draft: editor ? { ...editor.base, ...editor.patch } : null,
+    dirty: !!editor && Object.keys(editor.patch).length > 0,
+    beginEdit, change, dismiss, save,
+    retryLoading: query.refetch,
+  }
 }
