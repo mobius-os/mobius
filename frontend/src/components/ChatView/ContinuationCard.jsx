@@ -2,6 +2,7 @@
 
 import { ArrowRotateCw } from '@openai/apps-sdk-ui/components/Icon'
 import MarkerCard from './MarkerCard.jsx'
+import HelperResultCard from './HelperResultCard.jsx'
 import { pauseRecordTitle } from './PauseRecordCard.jsx'
 import { formatDateTime, formatTime } from '../../lib/dateTimeFormat.js'
 import { RESOURCE_PAUSE_LABELS } from './waitingPresentation.js'
@@ -21,7 +22,7 @@ export function continuationTitle(reason) {
   return reason === 'manual' ? 'Resumed manually' : 'Resumed automatically'
 }
 
-export default function ContinuationCard({ msg }) {
+export default function ContinuationCard({ msg, chatId }) {
   const manual = msg?.continuation_reason === 'manual'
   const reason = msg?.continuation_reason
   const title = continuationTitle(reason)
@@ -43,6 +44,8 @@ export default function ContinuationCard({ msg }) {
   const events = msg?.recovery_events || []
   const pauses = events.filter(event => event.type === 'pause')
   const causes = [...new Set(pauses.map(event => pauseRecordTitle(event.source)))]
+  const helpers = events.filter(event => event.type === 'helper').length
+  if (helpers) causes.push(helpers === 1 ? '1 helper interrupted' : `${helpers} helpers interrupted`)
   return (
     <MarkerCard
       title={Number.isFinite(msg?.ts) ? <>
@@ -54,11 +57,16 @@ export default function ContinuationCard({ msg }) {
       icon={<ArrowRotateCw width={14} height={14} aria-hidden="true" />}
     >
       {events.length > 0 && <ol className="chat__recovery-events">
-        {events.map((event, index) => <li key={index}>
-          <span>{event.type === 'pause' ? pauseRecordTitle(event.source)
-            : continuationTitle(event.reason)}</span>
-          <EventTime ts={event.ts} />
-        </li>)}
+        {events.map((event, index) => event.type === 'helper'
+          ? <li key={`helper-${event.source.activityId || event.source.id}`} className="chat__recovery-helper">
+            <HelperResultCard event={event.source} chatId={chatId} />
+            <EventTime ts={event.ts} />
+          </li>
+          : <li key={index}>
+            <span>{event.type === 'pause' ? pauseRecordTitle(event.source)
+              : continuationTitle(event.reason)}</span>
+            <EventTime ts={event.ts} />
+          </li>)}
       </ol>}
     </MarkerCard>
   )

@@ -1471,6 +1471,46 @@ def test_detail_carries_when_each_reply_run_ended_without_changing_row_identity(
   assert "run_ended_ts" not in stored, "the field is read-side only"
 
 
+def test_restart_pause_time_survives_the_resumed_run_updating_its_end(client, auth, db):
+  paused = datetime(2026, 11, 14, 9, 30)
+  resumed = paused + timedelta(minutes=3)
+  error = {"type": "error", "resumable": True, "pause": {"kind": "restart"}}
+  db.add(create_chat(id="parked-chat", messages=[
+    {"role": "assistant", "id": "parked-run", "blocks": [{"type": "text", "content": "Working."}], "ts": 1},
+    {"role": "assistant", "id": "parked-run:assistant:1", "blocks": [error], "ts": 2},
+  ]))
+  run = models.ChatRun(
+    id="parked-run", chat_id="parked-chat", status="parked",
+    park_reason="restart", ended_at=paused,
+  )
+  db.add(run)
+  db.commit()
+  run.status = "completed"
+  run.ended_at = resumed
+  db.commit()
+  response = client.get("/api/chats/parked-chat", headers=auth)
+  assert response.status_code == 200
+  first, second = response.json()["messages"]
+  assert "restart_paused_ts" not in first
+  assert second["restart_paused_ts"] == round(paused.replace(tzinfo=UTC).timestamp() * 1000)
+  assert second["run_ended_ts"] == round(resumed.replace(tzinfo=UTC).timestamp() * 1000)
+
+
+def test_a_restart_park_found_at_startup_reports_when_it_was_recorded(client, auth, db):
+  error = {"type": "error", "resumable": True, "pause": {"kind": "restart"}}
+  db.add(create_chat(id="startup-parked", messages=[
+    {"role": "assistant", "id": "startup-run", "blocks": [error], "ts": 1},
+  ]))
+  # Startup recovery parks a restart run without recording an end.
+  db.add(models.ChatRun(
+    id="startup-run", chat_id="startup-parked", status="parked", park_reason="restart",
+  ))
+  db.commit()
+  recorded = db.query(models.ChatRunUpdate.observed_at).filter_by(chat_run_id="startup-run").scalar()
+  [row] = client.get("/api/chats/startup-parked", headers=auth).json()["messages"]
+  assert row["restart_paused_ts"] == round(recorded.replace(tzinfo=UTC).timestamp() * 1000)
+
+
 def test_detail_end_times_skip_runs_closed_by_recovery_and_follow_branches(client, auth, db):
   """A run closed by startup recovery records the recovery, not the reply's
   end, so it has none. A branch's copied replies keep their source's runs."""
