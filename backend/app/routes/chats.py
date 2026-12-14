@@ -801,7 +801,9 @@ def _branch_origin_ref(db: Session, chat: models.Chat) -> dict | None:
 
 def _project_run_ended_times(db: Session, chat_id: str, page: list) -> list:
   """Give each assistant row of an ended run that run's end, `run_ended_ts`
-  (see app.run_end_times), without touching the stored row."""
+  (see app.run_end_times), and each restart-paused row its park time,
+  `restart_paused_ts` (a resumed run moves `run_ended_ts`), without touching
+  the stored row."""
   def run_of(message):
     return (assistant_message_run_id(message.get("id"))
             if isinstance(message, dict) and message.get("role") == "assistant" else None)

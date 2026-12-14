@@ -10,7 +10,7 @@ import { TEST_MODEL_REGISTRY } from './modelRegistryRender.js'
 const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: Message } = await vite.ssrLoadModule('/src/components/ChatView/MsgContent.jsx')
-const { combineRecoveryHistory, supersedeResumedPauseBlocks } = await vite.ssrLoadModule('/src/components/ChatView/chatRuntimeState.js')
+const { combineRecoveryHistory, foldBesideRecovery, supersedeResumedPauseBlocks } = await vite.ssrLoadModule('/src/components/ChatView/chatRuntimeState.js')
 const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
 const client = new QueryClient()
 client.setQueryData(['models', 'registry'], TEST_MODEL_REGISTRY)
@@ -34,7 +34,7 @@ const { foldPeerActivity } = await vite.ssrLoadModule('/src/components/ChatView/
 const project = (rows, events = []) => {
   const settled = supersedeResumedPauseBlocks(rows)
   const recovery = combineRecoveryHistory({ ...projectChatActivity(settled, events, 'chat'), messages: settled })
-  return foldPeerActivity(recovery.messages, recovery, 'chat').messages
+  return foldBesideRecovery(recovery, rows => foldPeerActivity(rows, recovery, 'chat')).messages
 }
 const show = (msg, panel = null) => mount(h(Message, { msg, chatId: 'chat', messageKey: msg.id }), {
   wrap: node => h(QueryClientProvider, { client }, h(HelperPanelContext.Provider, { value: panel }, node)),
@@ -90,4 +90,35 @@ test('a helper result that arrived during the pause keeps the pause card above i
   const after = text(show(resumeRow))
   assert.match(after, /Resumed manually/)
   assert.doesNotMatch(after, /Paused for a platform update/)
+})
+
+test('a helper that finished before a folded restart pause stays above the resumed reply', () => {
+  const earlier = {
+    id: 'earlier', role: 'assistant', ts: Date.UTC(2026, 0, 1, 9),
+    blocks: [{ type: 'text', content: 'Started the work.' }],
+  }
+  const pauseOnly = {
+    id: 'pause-only', role: 'assistant', ts: Date.UTC(2026, 0, 1, 10), restart_paused_ts: Date.UTC(2026, 0, 1, 10),
+    blocks: [{ type: 'error', resumable: true, pause: { kind: 'restart' } }],
+  }
+  const resumedWithTool = {
+    id: 'resumed-tool', role: 'assistant', continuation_reason: 'restart', ts: Date.UTC(2026, 0, 1, 11),
+    blocks: [{ type: 'tool', tool: 'Bash', tool_use_id: 'tool-1', status: 'done' }],
+  }
+  const helper = {
+    id: 'helper:done', type: 'helper_result', title: 'Finished check',
+    delegation_id: 'done', child_chat_id: 'helper-chat', provider: 'claude', model: 'test',
+    status: 'completed', duration_ms: 1_000,
+    created_at: '2026-01-01T09:30:00Z', started_at: '2026-01-01T09:29:00Z',
+  }
+  const settled = supersedeResumedPauseBlocks([earlier, pauseOnly, resumedWithTool])
+  const recovery = combineRecoveryHistory({ ...projectChatActivity(settled, [helper], 'chat'), messages: settled })
+  const timeline = foldBesideRecovery(recovery, rows => foldPeerActivity(rows, recovery, 'chat'))
+  const [, pauseRow, resumeRow] = timeline.messages
+  assert.equal(pauseRow.hidden, true, 'the pause-only row folds into the resume notice')
+  assert.ok(resumeRow.recovery_events?.length, 'the resumed reply carries the recovery notice')
+  assert.ok(!resumeRow.blocks.some(block => block.type === 'helper_result'),
+    'the earlier helper is not drawn below the resumed card')
+  const slotted = [...timeline.slots.entries()].find(([, notes]) => notes.some(note => note.id === helper.id))
+  assert.ok(slotted && slotted[0] <= 1, 'the helper keeps its place before the pause')
 })

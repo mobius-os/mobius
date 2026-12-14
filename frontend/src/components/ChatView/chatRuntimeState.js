@@ -318,7 +318,7 @@ export function combineRecoveryHistory(timeline) {
         for (const key of slotKeys) remainingSlots.delete(key)
         for (const key of positionKeys) remainingPositions.delete(key)
         write(previousIndex, folds
-          ? { ...previous, blocks: [], hidden: true }
+          ? { ...previous, blocks: [], hidden: true, recovery_folded: true }
           : { ...previous, blocks: remaining })
         write(index, withRecoveryEvents(row, [
           ...(folds ? previous.recovery_events || [] : []),
@@ -332,6 +332,18 @@ export function combineRecoveryHistory(timeline) {
   }
   return result === messages ? timeline
     : { ...timeline, messages: result, slots: remainingSlots, positions: remainingPositions }
+}
+
+/** Run ordinary activity folding beside a combined recovery timeline. Folding
+ * looks past hidden rows for an adjoining tool stretch, but a pause row folded
+ * into a resume notice still marks where the pause happened: mail from before
+ * it must not jump into the resumed reply. Show the fold that row as an empty
+ * boundary, then hide it again. */
+export function foldBesideRecovery(recovery, fold) {
+  const { messages } = recovery
+  if (!messages.some(row => row?.recovery_folded)) return fold(messages)
+  const folded = fold(messages.map(row => (row?.recovery_folded ? { ...row, hidden: false } : row)))
+  return { ...folded, messages: folded.messages.map((row, index) => (messages[index]?.recovery_folded ? messages[index] : row)) }
 }
 
 /** A visible transcript row authored by the owner, excluding product events
