@@ -343,9 +343,12 @@ class SystemSubscription(asyncio.Queue):
   wait, raising after the publisher's own work already committed.
   """
 
-  def __init__(self):
+  def __init__(self, *, internal: bool = False):
     super().__init__(maxsize=256)
     self.id = secrets.token_urlsafe(16)
+    # A supervisor loop waiting for events stands for no client; every other
+    # subscriber is a client page: a shell tab, an installed app, an embedded chat.
+    self.internal = internal
     self.visible_app_ids: frozenset[str] = frozenset()
     self.visible_apps_sequence = 0
     # None when created outside a running loop (synchronous tests and
@@ -415,14 +418,19 @@ class SystemBroadcast:
     for q in tuple(self.subscribers):
       q.offer(event)
 
-  def subscribe(self) -> SystemSubscription:
+  def subscribe(self, *, internal: bool = False) -> SystemSubscription:
     """Returns a queue that receives live events. The caller MUST
     call unsubscribe() in a finally block — a leaked queue keeps
     the subscriber list growing and silently consumes events that
-    no one will read."""
-    q = SystemSubscription()
+    no one will read. A server-side waiter passes ``internal=True`` so it is
+    not counted as a connected client."""
+    q = SystemSubscription(internal=internal)
     self.subscribers.append(q)
     return q
+
+  def client_subscriptions(self) -> tuple[SystemSubscription, ...]:
+    """Live subscribers that are client pages, not the server's own waiters."""
+    return tuple(sub for sub in self.subscribers if not sub.internal)
 
   def unsubscribe(self, q: asyncio.Queue) -> None:
     try:

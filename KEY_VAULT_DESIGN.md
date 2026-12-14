@@ -870,10 +870,16 @@ is protected from that too, as long as it is locked.
   offered only on deployments mobius.you manages, which reach the account
   with their own instance credential, so each share is bound to exactly one
   Möbius; a self-hosted Möbius, linked to an account or not, reports it
-  unavailable (`managed_only`) and offers only Turn off, for a vault that
-  somehow keeps a split. Turning it on
-  (Settings › Keys, with the password; offered when the first password is
-  set) wraps the lock's private halves a second time, under a key HKDF
+  unavailable (`managed_only`). There it is always on, with no switch:
+  whenever the owner's own session gives the vault password (setting or
+  changing it, a new lock, opening Settings › Keys, unlocking a key), the
+  server sets email reset up if the lock has no confirmed split, after the
+  answer is sent so a slow account never holds the owner up, and a status
+  read waits for that setup. An account out of reach is tried again at the
+  next password, and the Keys page offers Set up now meanwhile. So a lock
+  made before email reset existed gets it the next time its password is
+  given; until then Forgot your password? on the Keys gate says so. Setting
+  it up wraps the lock's private halves a second time, under a key HKDF
   derives from a random 32-byte recovery key R, AES-GCM with a fresh nonce.
   R is split as A XOR B and never stored: `lock.json` keeps the wrap and A
   (an optional `recovery` field; a lock without it simply has no email
@@ -883,8 +889,13 @@ is protected from that too, as long as it is locked.
   password? on the Keys gate asks the account to email an 8-digit code (8
   digits because anything with root on this server holds the account
   credential and could guess codes directly: 5 tries a code and 3 codes an
-  hour face 10^8 codes); the code and the new password (typed twice,
-  checked before the code is spent) make the account hand B back, burning
+  hour face 10^8 codes). The code is checked first, on its own
+  (`/lock/recovery/check`): the account checks it without spending it or
+  releasing anything, a wrong one spending one of the same 5 tries a
+  redeem would, and only then is the new password asked for (an older
+  account service without the check answers 404, and the reset checks the
+  code instead). The code and the new password (typed twice, checked
+  before the code is spent) then make the account hand B back, burning
   the code. A failure before the vault resets costs only that code.
   The vault opens the wrap with A XOR B, wraps the same private halves under
   the new password (same Argon2id parameters, a new salt), makes a fresh
@@ -929,17 +940,20 @@ is protected from that too, as long as it is locked.
   made is never removed, only replaced by the owner's next Turn on.
   A password reset already written answers its new B
   even if its audit line fails (reported like any change saved but not
-  audited). A changed password keeps email reset; a new lock (below) has
-  none, and the account's share goes too. Turning it off drops the vault's
-  wrap first, so it works while the account is out of reach; the account's
-  share, which opens nothing then, is removed once it answers. Only the
-  owner's own session turns it on or off, asks for a code, or resets: agents
+  audited). A changed password keeps email reset; a new lock (below) drops
+  the old one, and the account's share goes too, and its password sets up
+  a fresh one. Settings offers no Turn off; the server's turn-off route
+  remains (it drops the vault's wrap first, so it works while the account
+  is out of reach, and the account's share, which opens nothing then, is
+  removed once it answers). Only the owner's own session sets it up, asks
+  for a code, or resets: agents
   and apps are refused, and no code, password or share is logged. Neither
   half opens anything alone:
   A with the vault's files, B with the account's database (where it is
   encrypted at rest). Someone holding both this server (its files and its
   account credential) and the owner's email inbox could reset the
-  password: the trade the owner accepts by turning it on.
+  password: the trade every managed Möbius makes, since a forgotten
+  password otherwise loses every locked key.
 
   Without email reset, a new password can be set without the current one
   only while no key is locked, as an explicit new lock: delete the locked

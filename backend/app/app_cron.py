@@ -412,6 +412,12 @@ _PYTHON_EXECUTABLE = re.compile(r"^python(?:3(?:\.\d+)*)?$")
 
 def _supervised_job_path(tokens: list[str]) -> str | None:
   """Return JOB only for the app-job runner's complete supported CLI."""
+  call = _runner_call(tokens)
+  return call[1] if call is not None else None
+
+
+def _runner_call(tokens: list[str]) -> tuple[str, str] | None:
+  """``(runner path as written, JOB)`` for the runner's complete supported CLI."""
   index = 0
   while index < len(tokens) and _SHELL_ASSIGNMENT.match(tokens[index]):
     index += 1
@@ -429,6 +435,7 @@ def _supervised_job_path(tokens: list[str]) -> str | None:
     or Path(tokens[index]).name != "app-job-runner.py"
   ):
     return None
+  runner = tokens[index]
   argv = tokens[index + 1:]
   if argv[:1] == ["--wait-for-ready"]:
     argv = argv[1:]
@@ -440,7 +447,27 @@ def _supervised_job_path(tokens: list[str]) -> str | None:
     argv = argv[3:]
   if len(argv) != 2 or not argv[0].isdigit():
     return None
-  return argv[1]
+  return runner, argv[1]
+
+
+def invokes_installed_runner(tokens: list[str]) -> bool:
+  """Whether these shell words run the app-job runner this platform installed
+  (its live or baked path), through its complete supported CLI. A script that
+  only shares the runner's file name is not the runner."""
+  from app.app_jobs import installed_runner_paths
+
+  call = _runner_call(tokens)
+  return call is not None and os.path.normpath(call[0]) in installed_runner_paths()
+
+
+def is_installed_runner_entry(line: str) -> bool:
+  """Whether one crontab line runs the installed app-job runner."""
+  return invokes_installed_runner(_crontab_command_tokens(line))
+
+
+def is_installed_wall_clock_gate(line: str) -> bool:
+  """``is_wall_clock_gate``, for the installed runner only."""
+  return is_installed_runner_entry(line) and "--wall-clock" in _crontab_command_tokens(line)
 
 
 def is_supervised_crontab_entry(line: str) -> bool:

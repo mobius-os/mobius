@@ -457,6 +457,9 @@ export default function ChatView({
   // follow them: a project member's own chat that they pay for carries
   // `chat:lifecycle` (condense, switch provider) and `chat:usage`.
   embedOperations = null,
+  // An embedded project chat greets like a new Möbius chat (ChatEmbed)
+  // rather than opening on an app's bare composer.
+  embedGreeting = false,
   guidance = null,
   quickActions = null,
   getContext = null,
@@ -1262,6 +1265,11 @@ export default function ChatView({
   // useStreamConnection and is exposed below as `isStreamingRef`.
   const sendingRef = useRef(false)
   sendingRef.current = sending
+  // The answer the attached stream says is running, or null with no stream.
+  // Called only from callbacks, after useStreamConnection below has run.
+  function liveStreamAssistantOwner() {
+    return isStreamingRef.current ? latestAssistantMessageIdRef.current : null
+  }
   // Identity of the one fresh-send request that has rendered locally but has
   // not settled its POST yet. This is deliberately a transaction ref, not a
   // fourth "running" flag: it never renders UI and is cleared by the exact
@@ -1714,6 +1722,9 @@ export default function ChatView({
         runtimeRunning: !!data.running,
         localAuthoritative: preserveLocalTurn,
         authoritativeRefresh: authoritative,
+        runtimeOwner: data.active_assistant_message_id,
+        liveOwner: liveStreamAssistantOwner(),
+        messages: messagesRef.current,
       })
       if (adoptAssistantOwner) {
         setActiveAssistantMessageId(data.active_assistant_message_id || null)
@@ -1871,6 +1882,9 @@ export default function ChatView({
       const adoptAssistantOwner = shouldAdoptRuntimeAssistantOwner({
         runtimeRunning: runtime.running,
         localAuthoritative,
+        runtimeOwner: runtime.activeAssistantMessageId,
+        liveOwner: liveStreamAssistantOwner(),
+        messages: messagesRef.current,
       })
       if (adoptAssistantOwner) {
         setActiveAssistantMessageId(runtime.activeAssistantMessageId)
@@ -6177,12 +6191,15 @@ export default function ChatView({
   // across the split; the mount-ts bridge exists only for id-less history. For
   // multi-turn flow with no mirror, the prior assistant and current stream are
   // different rows, so the live row uses its eventual absolute index.
+  const activeSourceId = activeMirrorMsg?.id || streamAssistantMessageId || activeAssistantMessageId
   const streamingDataKey = chooseActiveAssistantDataKey({
     latched: activeAssistantDataKeyRef.current,
     mirroredMsg: activeMirrorMsg,
     mirrorIndex: activeMirrorMsgIdx,
     hasLivePayload: hasLiveAssistantPayload,
     appendIndex: offset + messages.length,
+    ownerId: activeSourceId,
+    ownerDisplayKey: assistantDisplayKeys.get(activeSourceId),
   })
   const activeSteerContinuationIndex = activeMirrorMsgIdx >= 0
     ? activeMirrorMsgIdx
@@ -6202,23 +6219,27 @@ export default function ChatView({
   }, [showActiveAssistantSurface, sealedSteerAssistant, activeSteerContinuationIndex, useDbActivePayload, activeMirrorMsg,
     hasLiveAssistantPayload, streamAssistantMessageId, activeAssistantMessageId, streamItems, activeAssistantIsStreaming])
   useLayoutEffect(() => {
-    const sourceId = activeMirrorMsg?.id || streamAssistantMessageId || activeAssistantMessageId
-    if (showActiveAssistantSurface && sourceId) assistantDisplayKeys.set(sourceId, streamingDataKey)
+    if (showActiveAssistantSurface && activeSourceId) assistantDisplayKeys.set(activeSourceId, streamingDataKey)
     if (!turnActive) {
       activeAssistantDataKeyRef.current = null
       return
     }
-    if (showActiveAssistantSurface
-        && activeAssistantDataKeyRef.current?.key !== streamingDataKey) {
-      activeAssistantDataKeyRef.current = {
-        key: streamingDataKey,
-        mirrorKey: activeMirrorMsg
-          ? (activeMirrorMsg.id
-              || `${activeMirrorMsg.role}-${activeMirrorMsg.ts ?? activeMirrorMsgIdx}`)
-          : null,
-      }
+    if (!showActiveAssistantSurface) return
+    const latched = activeAssistantDataKeyRef.current
+    if (latched?.key === streamingDataKey) {
+      // A live answer can paint before its id is known; bind the latch once it is.
+      latched.ownerId ||= activeSourceId
+      return
     }
-  }, [turnActive, showActiveAssistantSurface, streamingDataKey, activeMirrorMsg, activeMirrorMsgIdx, streamAssistantMessageId, activeAssistantMessageId, assistantDisplayKeys])
+    activeAssistantDataKeyRef.current = {
+      key: streamingDataKey,
+      ownerId: activeSourceId,
+      mirrorKey: activeMirrorMsg
+        ? (activeMirrorMsg.id
+            || `${activeMirrorMsg.role}-${activeMirrorMsg.ts ?? activeMirrorMsgIdx}`)
+        : null,
+    }
+  }, [turnActive, showActiveAssistantSurface, streamingDataKey, activeMirrorMsg, activeMirrorMsgIdx, activeSourceId, assistantDisplayKeys])
 
   // Polite aria-live status: announced once per state transition, not per
   // token. Visually hidden via the sr-only utility in ChatView.css.
@@ -6841,7 +6862,7 @@ export default function ChatView({
       )}
       {showEmpty && (
         <div className="chat__empty-wrap">
-          {embedded ? (
+          {embedded && !embedGreeting ? (
             // Guidance is the current contextual instruction and therefore
             // takes precedence. Older apps keep their quick-action chips until
             // they deliberately migrate; an app may also choose a bare composer.

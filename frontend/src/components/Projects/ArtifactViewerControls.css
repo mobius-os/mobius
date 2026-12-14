@@ -14,3 +14,7 @@
 .project-pdf__toolbar button:disabled { opacity: .45; }
 .artifact-workspace .project-pdf__viewport { justify-content: flex-start; }
 .artifact-workspace .project-pdf__viewport canvas { max-width: none; margin: 0 auto; }
+.artifact-workspace__bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 46px; padding: 6px 10px 6px 14px; border-bottom: 1px solid var(--border-light); background: var(--surface); }
+.artifact-workspace__bar-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
+.artifact-workspace__bar .artifact-viewer__actions { margin-left: auto; padding: 0; border: 0; background: transparent; }
+.artifact-viewer__actions a { font-size: 12px; }

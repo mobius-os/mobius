@@ -460,24 +460,6 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 .provider-usage__window .settings-meter__track { height: 8px; }
 .provider-usage__msg { margin: 4px 0 0; }
 
-/* Switches use the theme's ink rather than the SDK's default blue, the same
-   treatment as the chat menu's .chat-policy-switch: "on" is a --text track
-   with a --bg knob, so knob position and fill say on/off without colour;
-   disabled-on is a mid grey that reads as asleep. The keyboard ring stays
-   the accent. */
-.settings-switch {
-  --switch-track-color: var(--border);
-  --switch-track-color-hover: var(--surface-2);
-  --switch-track-color-checked: var(--text);
-  --switch-track-color-disabled: var(--surface);
-  --switch-track-color-checked-disabled: color-mix(in srgb, var(--text) 30%, var(--surface));
-  --color-ring: var(--accent);
-}
-.settings-switch button[role="switch"] { background: var(--switch-track-color); border-radius: var(--radius-full, 9999px); }
-.settings-switch button[role="switch"][data-state="checked"] { --switch-thumb-color: var(--bg); background: var(--switch-track-color-checked); }
-.settings-switch button[role="switch"][data-disabled] { background: var(--switch-track-color-disabled); }
-.settings-switch button[role="switch"][data-disabled][data-state="checked"] { background: var(--switch-track-color-checked-disabled); }
-
 /* ── Sub-page header ──────────────────────────────────────────────────── */
 .settings-subhead {
   display: flex;

@@ -86,7 +86,7 @@ export function AppCreditsPaymentDialog({
     containerRef: dialogRef, initialFocusRef: cancelRef, onClose: refusal ? onClose : onCancel,
   })
   const name = appName || payment.app_name || 'This app'
-  const { figure, ceiling } = paymentAmount(payment)
+  const figure = paymentAmount(payment)
   return (
     <div className="canvas-credits" role="dialog" aria-modal="true"
       aria-labelledby={titleId} ref={dialogRef} tabIndex={-1}
@@ -123,11 +123,6 @@ export function AppCreditsPaymentDialog({
           </>
         ) : (
           <>
-            {ceiling && (
-              <p className="app-consent__meta">
-                If the creator’s price rises first, {name} pays at most {ceiling} in credits.
-              </p>
-            )}
             <p className="app-consent__meta">Nothing is paid until you confirm.</p>
             {error && <p className="app-consent__error" role="alert">{error}</p>}
             <div className="app-consent__actions">

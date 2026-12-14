@@ -81,6 +81,14 @@ export function useRef(initial) {
   return _slots[i]
 }
 
+// A stable id per hook slot, as React's useId gives one per component.
+let idCounter = 0
+export function useId() {
+  const ref = useRef(null)
+  if (ref.current == null) ref.current = `:shim${(idCounter += 1)}:`
+  return ref.current
+}
+
 export function useCallback(fn, deps) {
   const i = _slotIndex++
   if (_slots[i] === undefined) {
