@@ -196,8 +196,15 @@ _AGENT_SETTINGS_LOCK = threading.RLock()
 # unmanaged note store under the Claude login directory and injects its index
 # into every Claude request; Möbius memory is the Memory app, so the CLI's own
 # is disabled for every Claude process Möbius launches.
+#
+# A Möbius chat belongs to its owner whichever Claude sign-in is connected.
+# Claude Code 2.1.341+ makes `claude -p` refuse to resume a session another
+# account or API key started (a rolling change); after the owner reconnects
+# with a different login, every resumed turn, fork and side question would
+# fail. The account dialog opt-out lets those sessions continue.
 CLAUDE_CLI_POLICY_ENV: dict[str, str] = {
   "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+  "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
 }
 
 class _SettingsOverride(Protocol):
@@ -1096,10 +1103,12 @@ class CodexProvider(BaseProvider):
   cli_cmd = "codex"
   auth_dir = "codex"
   runtime_kind = "codex_sdk"
-  # Newer catalogs extend ReasoningEffort with max/ultra. Preserve those
-  # picker-valid levels at the atomic switch boundary too.
+  # Newer catalogs extend ReasoningEffort with max/ultra and, from 0.177.3,
+  # the long-running `persistent` level. Preserve those picker-valid levels
+  # at the atomic switch boundary too.
   switch_efforts = frozenset({
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "persistent",
   })
 
   async def fetch_models(self, data_dir: str) -> list[Any]:

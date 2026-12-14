@@ -707,7 +707,7 @@ def test_schedule_update_with_timezone_materializes_and_declares(
   assert r.status_code == 200, r.text
   assert r.json() == {
     "cron": "* * * * *", "job": "fetch.sh",
-    "timezone": "Europe/Belgrade", "zone_cron": "0 5 * * *",
+    "timezone": "Europe/Belgrade", "zone_cron": "0 5 * * *", "paused": False,
   }
   assert calls == [
     ("memory", "* * * * *", "fetch.sh", app_id,
@@ -1190,6 +1190,7 @@ def test_app_schedules_are_readable_by_app_tokens(client, auth):
     "timezone": None,
     "zone_cron": None,
     "server_timezone": cron_tz.server_timezone_name(),
+    "paused": False,
   }]
 
 

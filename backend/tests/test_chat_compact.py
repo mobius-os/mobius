@@ -3,6 +3,7 @@ from sqlalchemy.orm import object_session
 from app import transcript_rows
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from app.chat_writer import create_chat
@@ -1005,6 +1006,27 @@ def test_codex_agent_text_reads_completed_message():
     b'"text":"portable handoff"}}\n'
   )
   assert compaction._codex_agent_text(stdout) == "portable handoff"
+
+
+def _agent_message(text, phase=None):
+  item = {"type": "agent_message", "text": text}
+  if phase:
+    item["phase"] = phase
+  return json.dumps({"type": "item.completed", "item": item}).encode() + b"\n"
+
+
+def test_codex_agent_text_leaves_commentary_out_of_the_handoff():
+  stdout = (
+    _agent_message("Let me read the transcript first. ", "commentary")
+    + _agent_message("portable ", "partial_answer")
+    + _agent_message("handoff", "final_answer")
+  )
+  assert compaction._codex_agent_text(stdout) == "portable handoff"
+
+
+def test_codex_agent_text_keeps_commentary_when_it_is_all_there_is():
+  stdout = _agent_message("only commentary", "commentary")
+  assert compaction._codex_agent_text(stdout) == "only commentary"
 
 
 @pytest.mark.asyncio
