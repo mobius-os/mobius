@@ -3556,7 +3556,7 @@ def _park_net_conflict(
     "mode": "net", "worktree": str(worktree), "served": carried.served,
     "pre": carried.pre, "target": target, "paths": paths,
     "stage": stage, "base": base, "right": right, "parked_at": _parked_at(target),
-    "merged": _git_merge_tree(repo, source, right, base),
+    **_recorded_merge(repo, source, right, base),
     **_conflict_units(repo, carried.served, target, paths, reconciliation),
   }
   if stage == "committed" and source != carried.served:
@@ -3573,23 +3573,30 @@ def _park_net_conflict(
   )
 
 
-def _git_merge_tree(
+def _recorded_merge(
   repo: Path, left: str, right: str, base: str | None,
-) -> str | None:
-  """The tree Git's own merge of the parked inputs gives, markers included.
+) -> dict:
+  """What Git's own merge of the parked inputs gave, for the resolver.
+
+  ``merged`` is the tree, markers included; ``merged_conflicts`` names every
+  path Git reports as conflicted. The candidate marks only some of them: a
+  rename plus an edit of a binary is marked under the old name while Git
+  conflicts at the new one, with one side's bytes and no markers.
 
   The resolver lists what its staged answer changes beyond this tree rather
   than re-reading both sides' whole diffs: Git already merged the rest, so
   only the marked files, and anything the answer touched besides them, show.
+  The tree is one no commit holds, so it is kept reachable like the parked
+  incoming side.
   """
   try:
     merged = app_git.merge_refs(repo, left, right, merge_base=base)
   except RuntimeError:
     log.warning("platform: could not record Git's merge for the resolver", exc_info=True)
-    return None
+    return {"merged": None}
   tree = merged.merged_tree_oid or merged.conflict_tree_oid
   _git("update-ref", _CONFLICT_MERGED_REF, tree, repo=repo)
-  return tree
+  return {"merged": tree, "merged_conflicts": merged.conflict_paths}
 
 
 def _conflict_units(
@@ -3662,7 +3669,7 @@ def _park_for_repair(
     "mode": "net", "worktree": str(worktree), "served": source, "pre": source,
     "target": target, "paths": paths, "stage": "committed", "base": base,
     # The candidate ran Git's ordinary merge above, so its own merge base.
-    "right": target, "merged": _git_merge_tree(repo, left, target, None),
+    "right": target, **_recorded_merge(repo, left, target, None),
     "image_digest": image_digest, "parked_at": _parked_at(target),
     **({"left": left} if left != source else {}),
   }
@@ -7424,10 +7431,15 @@ def _platform_conflict_resolver_message(
   # written without the fixed snapshots (an older updater) gets no
   # two-sided review text rather than an error.
   source = right = base = merged = None
+  unmarked: list[str] = []
   if overlay and overlay.get("mode") == "net":
     source = _parked_left(overlay)
     right, base = overlay.get("right"), overlay.get("base")
     merged = overlay.get("merged")
+    marked = set(overlay.get("paths") or conflict_paths)
+    unmarked = [
+      path for path in overlay.get("merged_conflicts") or [] if path not in marked
+    ]
   if source and right and base:
     review = (
       "Integrate the intended changes from both fixed snapshots, not a winning "
@@ -7445,7 +7457,7 @@ def _platform_conflict_resolver_message(
       "check each marked file against both inputs, so neither side's intended "
       f"change is undone: `git diff --cached {source} -- <file>` (what changes "
       f"for local) and `git diff --cached {right} -- <file>` (what changes "
-      "for incoming). " + _beyond_git_merge_check(merged) + "Use tests from both input "
+      "for incoming). " + _beyond_git_merge_check(merged, unmarked) + "Use tests from both input "
       "snapshots as evidence of intended behavior; adapt tests when needed "
       "without dropping their protections. Verify the affected contracts from "
       "both sides in the candidate (`scripts/wt-pytest.sh <tests>` for Python; "
@@ -7509,21 +7521,37 @@ def _platform_conflict_resolver_message(
   )
 
 
-def _beyond_git_merge_check(merged: str | None) -> str:
+def _beyond_git_merge_check(merged: str | None, unmarked: list[str]) -> str:
   """The short after-resolution check that still catches a lost side: a
   file Git merged cleanly (often one side's test) that the answer changed or
-  dropped is listed by name. A flag from an older updater has no recorded
-  merge, so it gets no check rather than whole-tree diffs."""
+  dropped is listed by name. Paths Git itself reported as conflicted but the
+  candidate did not mark (a renamed and edited file's new name) are named
+  too, because the answer can match Git's merge there and still drop a side.
+  A flag from an older updater has no recorded merge, so it gets no check
+  rather than whole-tree diffs."""
   if not merged:
     return ""
+  conflicted = (
+    "Git's merge also recorded a conflict, with no markers in the candidate, "
+    f"at: {', '.join(f'`{path}`' for path in unmarked)}. Usually one side "
+    "renamed a file the other edited, or the file is binary, and Git left "
+    "one side's bytes there. Treat each as a marked file, and for a rename "
+    "read the per-file diffs above under both the old and the new name. "
+    "Your answer must carry both sides' changes at the name you keep; "
+    "deleting the old name while leaving Git's bytes at the new one drops "
+    "a side even when nothing is listed beyond Git's merge. "
+  ) if unmarked else ""
   return (
     "Then list what your answer changes beyond "
     f"Git's merge: `git diff --cached --name-status {merged} --`. A path outside "
     "the marked files may be a dropped test or a rename Git followed. "
     "Use the same per-file staged diffs above to compare it with both inputs. "
     "Keep your answer if it preserves both sides' intent. If it does not, "
-    "restore the recorded version only if it has no conflict markers, with "
+    "restore the recorded version only if it has no conflict markers and "
+    "Git's merge did not record a conflict there (a conflicted binary or "
+    "renamed file holds one side's bytes without markers), with "
     f"`git restore --source {merged} --staged --worktree -- <file>`. "
+    + conflicted
   )
 
 

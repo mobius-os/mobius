@@ -11021,3 +11021,81 @@ def test_confirmed_resolver_archive_retries_after_activation_clears(
   assert chat.archived_at is not None
   assert db.get(models.Chat, chat.id).deleted_at is None
   assert not marker.exists()
+
+
+_BLOB = bytes(range(256)) * 40
+
+
+def _binary_rename_conflict(clone_env):
+  """Upstream renames a binary and edits it; local edits it under the old name."""
+  origin, platform = clone_env
+  work = origin.parent / "origin-work"
+  _git(work, "pull", "-q", "origin", "main")
+  (work / "assets").mkdir(exist_ok=True)
+  (work / "assets/logo.bin").write_bytes(_BLOB)
+  _git(work, "add", "-A")
+  _git(work, "commit", "-q", "-m", "add binary")
+  _git(work, "push", "-q", "origin", "main")
+  _git(platform, "pull", "-q", "--ff-only", "origin", "main")
+  (platform / "assets/logo.bin").write_bytes(b"LOCAL" + _BLOB[5:])
+  _git(platform, "add", "-A")
+  _git(platform, "commit", "-q", "-m", "local binary edit")
+  _git(work, "pull", "-q", "origin", "main")
+  _git(work, "mv", "assets/logo.bin", "assets/brand.bin")
+  (work / "assets/brand.bin").write_bytes(_BLOB[:-8] + b"INCOMING")
+  _git(work, "add", "-A")
+  _git(work, "commit", "-q", "-m", "rename and edit binary")
+  _git(work, "push", "-q", "origin", "main")
+  return pu.reconcile_clone(platform)
+
+
+def test_resolver_names_a_conflict_git_recorded_that_the_candidate_did_not_mark(
+  clone_env,
+):
+  """A rename plus an edit of a binary is marked under the old name, while
+  Git's merge conflicts at the new one and keeps one side's bytes there with
+  no markers. Dropping the old name then matches Git's merge exactly, so the
+  beyond-merge list is empty and only the recorded conflict path shows that
+  the incoming edit is gone."""
+  _, platform = clone_env
+  result = _binary_rename_conflict(clone_env)
+  assert result.status == "conflict"
+  parked = result.overlay
+  assert parked["paths"] == ["assets/logo.bin"]
+  assert parked["merged_conflicts"] == ["assets/brand.bin"]
+
+  message = pu._platform_conflict_resolver_message(
+    "e" * 40, result.conflict_paths, parked,
+  )
+  assert "`assets/brand.bin`" in message
+  assert "old and the new name" in message
+  assert "Git's merge did not record a conflict there" in message
+
+  # The lossy answer: restore the recorded blob (local's bytes, no markers)
+  # at the new name and drop the old one.
+  candidate = Path(parked["worktree"])
+  _git(candidate, "restore", "--source", parked["merged"], "--staged", "--worktree",
+       "--", "assets/brand.bin")
+  _git(candidate, "rm", "-q", "-f", "assets/logo.bin")
+  beyond = _git(candidate, "diff", "--cached", "--name-status", parked["merged"], "--")
+  assert beyond.stdout == ""
+  # Only the review of the recorded conflict path shows the incoming edit gone.
+  per_file = [
+    part.replace("<file>", "assets/brand.bin")
+    for part in message.split("`")
+    if part.startswith(f"git diff --cached {parked['right']} ")
+  ]
+  assert per_file and _git(candidate, *per_file[0].split()[1:]).stdout
+
+
+def test_resolver_adds_no_recorded_conflict_paragraph_when_all_are_marked(
+  parked_resolution,
+):
+  parked = {
+    **parked_resolution, "merged": "f" * 40, "paths": ["x.py"],
+    "merged_conflicts": ["x.py"],
+  }
+  content = pu._platform_conflict_resolver_message("e" * 40, ["x.py"], parked)
+
+  assert "also recorded a conflict" not in content
+
