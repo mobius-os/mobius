@@ -5813,7 +5813,8 @@ class ChatWriterActor:
       "from_provider": source.provider, "recovery_run_id": run.id,
       # A direct handover, not a model briefing: a later handover or
       # compaction must not carry it forward (``latest_model_briefing``).
-      # Only "direct" renders as a provider switch in the shell.
+      # Only "direct" renders as a provider switch in the shell;
+      # "recovery" renders as a refreshed session.
       "handover": "recovery",
       # The replayed block points the fresh session at these originals.
       "source_evidence": {"chat_id": chat.id, "message_count": len(messages)},

@@ -34,6 +34,13 @@ test('a direct handover row with saved text is expandable and one without is a p
   assert.doesNotMatch(render(directRow({ content: '' })), /<button/)
 })
 
+test('an oversized-session recovery row reads as a refreshed session, not a summary', () => {
+  const html = render(directRow({ handover: 'recovery', from_provider: 'claude' }))
+  assert.match(html, />Session refreshed</)
+  assert.match(html, /continuing from this chat’s recent messages and journal/)
+  assert.doesNotMatch(html, /Conversation summarized|Switched to/)
+})
+
 test('a row without a handover marker keeps the summary wording', () => {
   const plain = render({ kind: 'compaction', content: 'Goal: keep context.' })
   assert.match(plain, />Conversation summarized</)

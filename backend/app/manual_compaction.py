@@ -55,6 +55,20 @@ def evidence_reference(chat_id: str, count: int) -> str:
   )
 
 
+def _blocks(message) -> list[dict]:
+  return [b for b in message.get("blocks", []) if isinstance(b, dict)] if isinstance(message, dict) else []
+
+
+def _has_tool(message) -> bool:
+  return any(b.get("type") == "tool" for b in _blocks(message))
+
+
+def _has_attachments(message) -> bool:
+  return (isinstance(message, dict) and bool(message.get("attachments"))) or any(
+    bool(b.get("attachments")) for b in _blocks(message)
+  )
+
+
 def _matches_source(db, chat, state: dict) -> bool:
   from app.run_state import has_nonterminal_run
   from app.continuations import has_runnable_pending
@@ -196,8 +210,8 @@ async def compact_batch(chat_id: str, body, db):
       messages = list(transcript_rows.history(chat))
       note = _note(chat_id)
       evidence = {"message_count": len(messages),
-                  "tool_messages": sum(any(b.get("type") == "tool" for b in m.get("blocks", []) if isinstance(b, dict)) for m in messages if isinstance(m, dict)),
-                  "attachment_messages": sum(bool(m.get("attachments")) or any(bool(b.get("attachments")) for b in m.get("blocks", []) if isinstance(b, dict)) for m in messages if isinstance(m, dict))}
+                  "tool_messages": sum(_has_tool(m) for m in messages),
+                  "attachment_messages": sum(_has_attachments(m) for m in messages)}
       try:
         material = build_synthesis_source(messages, note)
       except CompactionError:
@@ -206,14 +220,7 @@ async def compact_batch(chat_id: str, body, db):
         # the refusal stands, so a repeated press never replaces that briefing.
         briefing = latest_model_briefing(messages)
         unsummarized = messages[briefing[0] + 1:] if briefing else messages
-        if not any(
-          isinstance(m, dict) and (
-            bool(m.get("attachments"))
-            or any(isinstance(b, dict) and (b.get("type") == "tool" or b.get("attachments"))
-                   for b in m.get("blocks", []))
-          )
-          for m in unsummarized
-        ):
+        if not any(_has_tool(m) or _has_attachments(m) for m in unsummarized):
           raise
         material = build_synthesis_source(
           messages, note, evidence=evidence_reference(chat_id, len(messages)),
