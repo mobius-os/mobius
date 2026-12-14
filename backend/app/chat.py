@@ -244,6 +244,12 @@ class _ParkHandoff:
 
 
 _park_handoffs: dict[str, _ParkHandoff] = {}
+# A park handoff an owner's Stop took over while the restart drain was still
+# interrupting that turn (see _stop_chat_for_locked). The drain closes the run
+# as stopped only when it finds its own handoff here; the turn's own teardown
+# also removes the entry from `_park_handoffs`, so its absence alone proves
+# nothing.
+_stop_drain_takeovers: dict[str, _ParkHandoff] = {}
 
 
 def _handoff_owns_run(chat_id: str | None, run_token: str | None) -> bool:
@@ -1758,6 +1764,7 @@ async def _interrupt_and_park_live_turns(
   restart_nonce: str = "",
   label: str,
   transition_lock_held: bool = False,
+  stopped_runs: list[dict[str, str]] | None = None,
 ) -> list[dict[str, str]]:
   """Interrupt each chat's live turn and move its exact run to a durable park.
 
@@ -1768,7 +1775,8 @@ async def _interrupt_and_park_live_turns(
   handle concurrently, then finalize the transcript and ``ParkRun`` with
   ``park_reason``. ``parked_until=None`` means due now. A restart parks only a
   nonce-bound run: without that binding authenticated boot recovery owns it.
-  Returns the exact runs that reached the durable park.
+  Returns the exact runs that reached the durable park; a run an owner's Stop
+  took over is closed as stopped instead and added to ``stopped_runs``.
   """
   log = _get_logger()
   parked_runs: list[dict[str, str]] = []
@@ -1845,6 +1853,9 @@ async def _interrupt_and_park_live_turns(
   for (chat_id, _handles, sink, handoff), all_interrupted in zip(
     candidates, stop_results, strict=True,
   ):
+    stop_took_over = _stop_drain_takeovers.get(chat_id) is handoff
+    if stop_took_over:
+      del _stop_drain_takeovers[chat_id]
     if all_interrupted:
       run_token = sink.run_token if sink is not None else None
       # Own the terminal snapshot fence here instead of assuming the runner's
@@ -1862,9 +1873,9 @@ async def _interrupt_and_park_live_turns(
             label, chat_id, run_token, exc_info=True,
           )
           continue
-      if _park_handoffs.get(chat_id) is not handoff:
+      if stop_took_over:
         # The owner's Stop took this turn over while it was being interrupted
-        # (_stop_chat_for_locked withdrew the handoff). Parking it would
+        # (_stop_chat_for_locked moved the handoff aside). Parking it would
         # resume work the owner stopped; close the exact run as stopped
         # instead, before a restart can end the process ahead of the turn's
         # own teardown.
@@ -1873,6 +1884,8 @@ async def _interrupt_and_park_live_turns(
             chat_id, run_token or "", terminal_status="stopped",
             only_if_running=True,
           )
+          if stopped_runs is not None and run_token:
+            stopped_runs.append({"chat_id": chat_id, "run_token": run_token})
         except Exception:
           log.warning(
             "%s could not close a run the owner stopped chat_id=%s "
@@ -2058,6 +2071,7 @@ async def drain_all_for_restart(
   # lets the card render in the calm "Paused" family instead of the danger-red
   # error styling reserved for genuine failures.
   note = _pause_note(PAUSED_FOR_RESTART_MESSAGE, kind="restart")
+  stopped_runs: list[dict[str, str]] = []
   parked_runs = await _interrupt_and_park_live_turns(
     sorted(registry.all_alive_chat_ids()),
     note=note,
@@ -2066,6 +2080,7 @@ async def drain_all_for_restart(
     timeout=timeout,
     restart_nonce=restart_nonce,
     label="drain-for-restart",
+    stopped_runs=stopped_runs,
   )
   # Turns that finished just before the restart may still be closing their
   # Claude process, which flushes the session the resumed chat will need.
@@ -2083,15 +2098,17 @@ async def drain_all_for_restart(
     )
   if restart_runs:
     parked_ids = {item["chat_id"] for item in parked_runs}
+    stopped_ids = {item["chat_id"] for item in stopped_runs}
     fallback_ids = [
       item["chat_id"] for item in restart_runs
-      if item["chat_id"] not in parked_ids
+      if item["chat_id"] not in parked_ids | stopped_ids
     ]
     log.info(
       "drain-for-restart authenticated %d exact turn(s); parked=%d "
-      "boot-recovery=%d%s",
+      "stopped=%d boot-recovery=%d%s",
       len(restart_runs),
       len(parked_ids),
+      len(stopped_ids),
       len(fallback_ids),
       f" ({', '.join(fallback_ids)})" if fallback_ids else "",
     )
@@ -3780,9 +3797,9 @@ async def _stop_chat_for_locked(
   # The restart drain is still interrupting this exact turn (it does not hold
   # the transition lock, unlike the storage pause, so its park may still be
   # ahead). The owner's Stop takes the turn over: it keeps the drain's
-  # generation fence, records the outcome as stopped and withdraws the park
-  # handoff, so the drain closes the run instead of parking it to resume
-  # after the restart, and the turn's own terminal transition saves its reply
+  # generation fence, records the outcome as stopped and moves the park
+  # handoff into `_stop_drain_takeovers`, so the drain closes the run instead
+  # of parking it to resume after the restart, and the turn's own terminal transition saves its reply
   # as stopped.
   park_handoff = _park_handoffs.get(chat_id)
   active_sink = get_active_sink(chat_id)
@@ -3801,7 +3818,7 @@ async def _stop_chat_for_locked(
     )
   )
   if drain_takeover:
-    del _park_handoffs[chat_id]
+    _stop_drain_takeovers[chat_id] = _park_handoffs.pop(chat_id)
     _clear_after_terminal_status[chat_id] = "stopped"
     _clear_after_terminal_broadcast[chat_id] = get_broadcast(chat_id)
   # Stop owns the lifecycle fence for linked activation waits too. Unlike a
@@ -3820,7 +3837,7 @@ async def _stop_chat_for_locked(
   # when this boundary fails: escaping here would leave the provider running
   # and the queue unsettled. The boundary alone holds the Goal and cancels a
   # linked activation, so a failed one makes the Stop unconfirmed (no
-  # receipt, `stopped=False`) and the caller retries.
+  # receipt, `stopped=False`): Stop must be pressed again to hold the Goal.
   prepared = None
   try:
     prepared = await _await_ack(get_writer().submit(PrepareChatStop(
