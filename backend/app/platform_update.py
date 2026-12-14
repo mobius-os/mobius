@@ -786,8 +786,9 @@ def _update_plan_id(
   """Deterministic identity for the exact local tip + reviewed release pair.
 
   ``evidence`` is ``app_git.overlay_evidence_fingerprint``: a disposition note
-  or merged-contribution witness written after Review changes what Apply
-  sets aside, so it makes the reviewed plan stale.
+  or merged-contribution witness written after Review, or an official branch
+  fetched or deepened after it, changes what Apply sets aside, so it makes
+  the reviewed plan stale.
   """
   if image_digest:
     material = f"mobius-platform-update-v2\0{current_sha}\0{target_sha}\0{image_digest}"
@@ -805,17 +806,22 @@ def _validate_update_plan(
   current_sha: str,
   target_sha: str,
   image_digest: str | None = None,
-) -> None:
-  """Reject a stale or substituted preview before reconcile mutates the tree."""
+) -> str:
+  """Reject a stale or substituted preview before reconcile mutates the tree.
+
+  Returns the overlay evidence the plan was validated against. A caller that
+  fetches afterwards must find that evidence unchanged before it touches the
+  checkout (``_deepen_before_reviewed_pass``).
+  """
   if not re.fullmatch(r"[0-9a-f]{40,64}", current_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
   if not re.fullmatch(r"[0-9a-f]{40,64}", target_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
   if image_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
     raise PlatformUpdateError("update_plan_invalid")
+  evidence = app_git.overlay_evidence_fingerprint(repo)
   if plan_id != _update_plan_id(
-    current_sha, target_sha, image_digest,
-    evidence=app_git.overlay_evidence_fingerprint(repo),
+    current_sha, target_sha, image_digest, evidence=evidence,
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
@@ -833,6 +839,7 @@ def _validate_update_plan(
     pending["target_sha"] != target_sha or pending["stage"] == "settling"
   ):
     raise PlatformUpdateError("finish_update_first")
+  return evidence
 
 
 def _scrubbed_git_env(repo: Path) -> dict:
@@ -3059,6 +3066,7 @@ def _reconcile_pass(
   *,
   target_ref: str,
   fetch_remote: bool,
+  deepen: bool,
   progress: Callable[[PlatformUpdatePhase], None] | None,
 ) -> ReconcileResult:
   """One reconcile pass; see :func:`reconcile_clone` for the contract."""
@@ -3145,8 +3153,9 @@ def _reconcile_pass(
     # chain, so Git can prove the overwhelmingly common fast-forward directly.
     # Only a shallow clone whose ancestry is still ambiguous needs the expensive
     # full-history fallback before we choose between fast-forward and merge.
+    # ``_pass_would_deepen`` answers this same question before the carry.
     fast_forward = bool(pre) and _is_ancestor(repo, pre, target)
-    if _is_shallow(repo) and not fast_forward:
+    if deepen and _is_shallow(repo) and not fast_forward:
       if progress:
         progress(PlatformUpdatePhase.FETCHING)
       _fetch_unshallow(repo)
@@ -3358,13 +3367,17 @@ def reconcile_clone(
   *,
   target_ref: str = DEFAULT_TARGET_REF,
   fetch_remote: bool = True,
+  deepen: bool = True,
   progress: Callable[[PlatformUpdatePhase], None] | None = None,
 ) -> ReconcileResult:
   """Reconcile the served clone onto ``target_ref``, safely.
 
   Explicit updates only; startup never calls this source-changing path.
   Owner Apply passes a full reviewed oid with ``fetch_remote=False`` so it does
-  not repeat network work or change the selected release. A success that
+  not repeat network work or change the selected release, and
+  ``deepen=False``: it deepened a shallow clone before its final validation
+  (``_deepen_before_reviewed_pass``), so the pass fetches nothing after the
+  plan was validated. A success that
   changes backend code still needs a restart. Never raises for an operational
   failure (offline, conflict, import-broken) — it returns a
   :class:`ReconcileResult` describing the outcome and normally leaves
@@ -3373,7 +3386,7 @@ def reconcile_clone(
   it must not be imported as a settled source.
   """
   result = _reconcile_pass(
-    repo, target_ref=target_ref, fetch_remote=fetch_remote,
+    repo, target_ref=target_ref, fetch_remote=fetch_remote, deepen=deepen,
     progress=progress,
   )
   if result.status == "skipped":
@@ -4492,8 +4505,8 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     clone, and a container-only upgrade fetches nothing), so the image's
     build-recorded lineage (``image_lineage``) also proves the recorded
     release's own declarations are not newer;
-  - declared in the official history (``origin/main``) but never in the
-    image's: a newer official release (``newer``);
+  - declared in the official history (``app_git.official_history``) but never
+    in the image's: a newer official release (``newer``);
   - declared in neither: a local package declaration.
 
   Official history is the proof, not the recorded release marker, which older
@@ -4506,7 +4519,7 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     return []
   # Absence from history proves nothing in a shallow clone (images seed one),
   # so only a complete clone may call an input local by its absence.
-  official = "" if _is_shallow(repo) else _rev(repo, "refs/remotes/origin/main")
+  official = [] if _is_shallow(repo) else app_git.official_history(repo)
   release = recorded_upstream_sha(repo)
   release_in_image = bool(release) and release in image_lineage()
   unmet = []
@@ -4519,7 +4532,7 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     if release_in_image and _git_blob(repo, release, path) == served:
       continue
     if official:
-      newer = _declared_in_history(repo, official, path, served)
+      newer = any(_declared_in_history(repo, tip, path, served) for tip in official)
     else:
       newer = bool(release) and _git_blob(repo, release, path) == served
     unmet.append((path, served, newer))
@@ -4551,8 +4564,8 @@ def python_package_gap(
         name=name, declared=spec, installed=installed, kind=kind,
         origin="official_newer" if is_newer else "local",
       )
-  official = _rev(repo, "refs/remotes/origin/main")
-  excluded = ["--not", official] if official else []
+  official = app_git.official_history(repo)
+  excluded = ["--not", *official] if official else []
   local_commit = None
   if local:
     local_commit = _git(
@@ -4561,7 +4574,10 @@ def python_package_gap(
     ).stdout.strip() or None
   if newer:
     path, served = newer[0]
-    declared_by = _commit_declaring(repo, official or "HEAD", path, served)
+    declared_by = next((
+      commit for tip in official or ["HEAD"]
+      if (commit := _commit_declaring(repo, tip, path, served))
+    ), None)
     release = _latest_known_release(repo)
     if not (release and all(_git_blob(repo, release, p) == b for p, b in newer)):
       release = declared_by
@@ -4664,7 +4680,8 @@ def restart_blocker(repo: Path = PLATFORM_REPO) -> PackageGap | None:
   )
   key = (
     str(repo), frozen_image_sha(), image_boot_checks_packages(), inputs,
-    _rev(repo, "refs/remotes/origin/main"), recorded_upstream_sha(repo),
+    *(_rev(repo, ref) for ref in app_git.OFFICIAL_HISTORY_REFS),
+    recorded_upstream_sha(repo),
     _installed_distributions_stamp(),
   )
   with _RESTART_BLOCKER_LOCK:
@@ -5540,6 +5557,49 @@ def _drop_parked_resolution(repo: Path) -> None:
     PREPARED_UPDATE_PATH.unlink(missing_ok=True)
 
 
+def _pass_would_deepen(repo: Path, served: str, target: str) -> bool:
+  """Whether a pass from ``served`` to ``target`` reaches its deepening fetch.
+
+  Answers ``_reconcile_pass``'s own question without writing anything: the
+  pass deepens a shallow clone unless it returns first (the release is already
+  contained, or a merge is parked) or fast-forwards a tip that carries no
+  working edits. The carry commits when ``git status`` lists something,
+  which is asked here read-only; an interrupted merge counts too, since the
+  pass aborts it and carries what is left. Never narrower than the pass: a
+  wrong yes only deepens early, and the one carry a clean status hides, a
+  tracked runtime file leaving the index, needs a local commit that tracks
+  it, which already keeps the tip from fast-forwarding.
+  """
+  if not _is_shallow(repo) or _is_ancestor(repo, target, served):
+    return False
+  if _parked_overlay_for(repo, served) is not None:
+    return False
+  carries = _reconcile_in_progress(repo) or app_git.worktree_dirty(repo)
+  return carries or not _is_ancestor(repo, served, target)
+
+
+def _deepen_before_reviewed_pass(
+  repo: Path, served: str, target: str, evidence: str,
+  progress: Callable[[PlatformUpdatePhase], None] | None,
+) -> None:
+  """Do a reviewed pass's deepening before anything in the checkout moves.
+
+  The fetch follows the clone's own refspec, so it can bring in an official
+  branch the plan was not validated against, and deepening shows more of a
+  known one's history behind the same tip. Either changes ``evidence``: the
+  plan is then stale, and because the pass has not started, HEAD, the index,
+  working files, flags and recovery refs are as the owner left them. A fetch
+  that fails changes nothing, and the pass plans with the history it reviewed.
+  """
+  if not _pass_would_deepen(repo, served, target):
+    return
+  if progress:
+    progress(PlatformUpdatePhase.FETCHING)
+  _fetch_unshallow(repo)
+  if app_git.overlay_evidence_fingerprint(repo) != evidence:
+    raise PlatformUpdateError("update_plan_stale")
+
+
 def _reconcile_under_lock(
   repo: Path,
   *,
@@ -5554,15 +5614,18 @@ def _reconcile_under_lock(
   """Serialize source updates with startup recovery using RECONCILE_LOCK.
 
   Owner Apply additionally validates its immutable review plan under the same
-  lock. The lock covers source, dependency installation, the frontend build
-  and rollback; browser progress reads use the durable phase record.
+  lock and does all its fetching before the pass: deepening that changes the
+  evidence the plan was validated against refuses it as stale with the
+  checkout untouched. The lock covers source, dependency installation, the
+  frontend build and rollback; browser progress reads use the durable phase
+  record.
   """
   guard = contextlib.nullcontext() if lock_already_held else _reconcile_flock()
   with guard:
     if plan_id is not None:
       if current_sha is None:
         raise PlatformUpdateError("update_plan_invalid")
-      _validate_update_plan(
+      evidence = _validate_update_plan(
         repo,
         plan_id=plan_id,
         current_sha=current_sha,
@@ -5581,13 +5644,16 @@ def _reconcile_under_lock(
           impact["required_actions"]
         ):
           raise PlatformUpdateError("image_rebuild_required")
+      _deepen_before_reviewed_pass(repo, current_sha, target_ref, evidence, progress)
     result = reconcile_clone(
       repo,
       target_ref=target_ref,
       # A reviewed Apply already proved the immutable object exists. Fetching a
-      # moving remote again adds latency and changes no reviewed decision.
-      # Unreviewed operator calls refresh first; a shallow replay may deepen.
+      # moving remote again adds latency and changes no reviewed decision, and
+      # it deepened above. Unreviewed operator calls refresh first and deepen
+      # a shallow replay in the pass.
       fetch_remote=plan_id is None,
+      deepen=plan_id is None,
       progress=progress,
     )
     # `upstream` is moved only by a successful/contained reconcile to the
@@ -6024,8 +6090,8 @@ def park_update_for_agent(
 
 
 # Status is polled; the summary walks local history, so it is recomputed only
-# when the local tip, the installed release, the checked target, or a
-# disposition note or merged-contribution witness moves.
+# when the local tip, the installed release, the checked target, or the
+# overlay evidence (``app_git.overlay_evidence_fingerprint``) moves.
 _overlay_summary_cache: dict[tuple, dict | None] = {}
 _OVERLAY_SUMMARY_MISS = object()
 _LARGE_OVERLAY_FILES = 100
@@ -6541,6 +6607,10 @@ def _platform_update_preview_unlocked(
   image_digest: str | None = None,
 ) -> PlatformUpdatePreview:
   """Build one preview while the reconcile lock holds its source snapshot."""
+  # Read before the merge is planned: evidence written meanwhile then leaves
+  # this preview's id behind the plan it shows, which Apply refuses, instead
+  # of approving a plan the owner never saw.
+  evidence = app_git.overlay_evidence_fingerprint(repo)
   local_sha = _update_source_tip(repo)
   if target_sha:
     if not re.fullmatch(r"[0-9a-f]{40}", target_sha):
@@ -6569,8 +6639,7 @@ def _platform_update_preview_unlocked(
         actionable=True,
         operation="finish",
         plan_id=_update_plan_id(
-          local_sha, target, image_digest,
-          evidence=app_git.overlay_evidence_fingerprint(repo),
+          local_sha, target, image_digest, evidence=evidence,
         ),
         activation=activation,
       )
@@ -6587,10 +6656,8 @@ def _platform_update_preview_unlocked(
       actionable=True, operation="update",
       current_sha=local_sha, target_sha=target,
       plan_id=(
-        _update_plan_id(
-          local_sha, target, image_digest,
-          evidence=app_git.overlay_evidence_fingerprint(repo),
-        ) if local_sha else None
+        _update_plan_id(local_sha, target, image_digest, evidence=evidence)
+        if local_sha else None
       ),
       image_digest=image_digest,
       activation=incoming_activation,
@@ -6625,10 +6692,8 @@ def _platform_update_preview_unlocked(
     actionable=True, operation="update",
     current_sha=local_sha, target_sha=target,
     plan_id=(
-      _update_plan_id(
-        local_sha, target, image_digest,
-        evidence=app_git.overlay_evidence_fingerprint(repo),
-      ) if local_sha else None
+      _update_plan_id(local_sha, target, image_digest, evidence=evidence)
+      if local_sha else None
     ),
     image_digest=image_digest,
     activation=incoming_activation,
