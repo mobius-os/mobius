@@ -808,7 +808,7 @@ class ChatStopRequest(BaseModel):
 # One effort vocabulary for owner and app-attributed chat configuration.
 AgentEffort = Literal[
   "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-  "ultracode",
+  "persistent", "ultracode",
 ]
 
 
@@ -825,7 +825,8 @@ class AgentSettingsOverride(BaseModel):
   #   Codex `ReasoningEffort` (openai-codex): none, minimal, low,
   #     medium, high, xhigh — and, since rust-v0.145.0-alpha.13, a
   #     forgiving `str` enum that also accepts the efforts newer models
-  #     advertise (gpt-5.6-sol: max, ultra) instead of rejecting them.
+  #     advertise (gpt-5.6-sol: max, ultra; gpt-6.3-astra: persistent)
+  #     instead of rejecting them.
   #     The picker scopes which values it actually offers per model.
   #   Claude `EffortLevel` (claude-agent-sdk): low, medium, high,
   #     xhigh, max (xhigh + max are Opus-tier only).
