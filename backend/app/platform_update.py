@@ -4116,7 +4116,10 @@ def _retire_swap(repo: Path, record: PreparedUpdate) -> None:
 
 
 def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
-  """Archive only after the exact update is confirmed; retain on DB failure."""
+  """Archive only after the exact update is confirmed; retain on DB failure.
+
+  The caller holds the reconcile lock, which every binding writer also holds.
+  """
   try:
     binding = json.loads(_completed_resolver_path(repo).read_text(encoding="utf-8"))
   except (OSError, ValueError):
@@ -4141,6 +4144,27 @@ def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
     log.warning("platform: confirmed update resolver could not be archived", exc_info=True)
     return
   _completed_resolver_path(repo).unlink(missing_ok=True)
+
+
+def _archive_observed_update_resolver(repo: Path, target: str) -> None:
+  """File the resolver from a status read, under the reconcile lock.
+
+  Status is the only reader that sees host certification clear the last
+  activation step, so no later completion path would file the chat. Without
+  the lock, a reconcile could write the next resolver's binding between this
+  read and the unlink, and the new binding would be lost. Never wait: while
+  another reconcile holds the lock, a later status read files the chat.
+  """
+  if not _completed_resolver_path(repo).exists():
+    return
+  try:
+    with _reconcile_flock(blocking=False):
+      _archive_confirmed_update_resolver(repo, target)
+  except PlatformUpdateError:
+    pass  # A live reconcile holds the lock.
+  except OSError:
+    # Filing is best effort here; a status read must not fail because of it.
+    log.warning("platform: resolver filing could not take the reconcile lock", exc_info=True)
 
 
 def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
@@ -6256,7 +6280,7 @@ def _read_platform_status(
   pending = unfinished_update(repo)
   if (pending is None and not activation["required_actions"]
       and read_prepared_update() is None and upstream_sha):
-    _archive_confirmed_update_resolver(repo, upstream_sha)
+    _archive_observed_update_resolver(repo, upstream_sha)
   pinned = pending["target_sha"] if pending else None
   newer_available = bool(
     target and pinned and target != pinned
