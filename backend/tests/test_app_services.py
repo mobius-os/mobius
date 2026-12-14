@@ -2417,7 +2417,9 @@ async def test_decode_estimates_cover_measured_allocation_peaks(shape):
   # Exclude one-time codec module imports, and a coverage tracer's growing
   # record of newly started code objects, from the measurements.
   with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
-    await app_services.render_json(await admission.decode(raw))
+    await admission.decode(raw)
+  with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
+    await app_services.render_json(await admission.decode_response(raw))
   for direction in ("request", "response"):
     gc.collect()
     with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
