@@ -33,3 +33,10 @@
 .platform-updates__notes:empty { display: none; }
 .platform-updates__description { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .platform-updates__description p { margin: 0 0 8px; }
+
+/* A status dot on an icon tile: accent for a waiting update, green when
+   automatic updates are on, red when they are off. */
+.settings-item__icon--dot { position: relative; }
+.settings-item__icon--dot::after { content: ""; position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.settings-item__icon--dot-on::after { background: var(--green); }
+.settings-item__icon--dot-off::after { background: var(--danger); }

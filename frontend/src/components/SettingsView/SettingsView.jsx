@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ArrowLeft, Credits, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowLeft, Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -1296,7 +1296,8 @@ export default function SettingsView({
             </div>
           </div>
           <div className="settings-list">
-            <div className="settings-item">
+            <div className="settings-item settings-item--icon-row">
+              <span className="settings-item__icon" aria-hidden="true"><Desktop width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title">{onLeaveSharedAccess ? 'Shared access' : 'This device'}</span>
                 {signOutConfirm && !signingOut && (

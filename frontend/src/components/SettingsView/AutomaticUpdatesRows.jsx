@@ -1,15 +1,27 @@
 /** Automatic scheduling is one coherent subgroup of the existing Updates list. */
 import { useEffect, useId, useRef, useState } from 'react'
-import { lastRunSummary, runTimeLabel, scheduleRule } from '../../lib/platformAutoUpdate.js'
+import { Calendar, X } from '@openai/apps-sdk-ui/components/Icon'
+import { lastRunSummary, runDateLabel, runOutcomeBrief, scheduleRule } from '../../lib/platformAutoUpdate.js'
 import useAutomaticUpdates from './useAutomaticUpdates.js'
 import AutomaticUpdatesForm from './AutomaticUpdatesForm.jsx'
 import './AutomaticUpdates.css'
 
-function LastRun({ view }) {
-  if (!view) return 'Checking…'
+/** The second row line: a status dot, then the last run in one short sentence. */
+function lastRunLine(view, loadError) {
+  if (!view) return loadError ? 'Last run unavailable' : 'Checking…'
   const last = lastRunSummary(view)
-  if (!last) return 'None yet'
-  return <span className={last.tone ? `auto-update__last auto-update__last--${last.tone}` : 'auto-update__last'}>{last.when}. {last.text}</span>
+  if (!last) return 'Last run: none yet'
+  const brief = runOutcomeBrief(last.text)
+  return `Last run ${last.when}${brief ? ` · ${brief}` : ''}`
+}
+
+/** "Every day at 03:00 · next Tue 15 Dec", or Off, or the loading state. */
+function scheduleLine(view, loadError) {
+  if (!view) return loadError ? 'Unavailable' : 'Checking…'
+  if (!view.schedule.enabled) return 'Off · updates only when you review them'
+  const rule = scheduleRule(view.schedule)
+  const next = view.schedule.enabled && view.next_run ? runDateLabel(view.next_run, view.schedule.timezone) : ''
+  return next ? `${rule} · next ${next}` : rule
 }
 
 export default function AutomaticUpdatesRows({ active }) {
@@ -55,18 +67,19 @@ export default function AutomaticUpdatesRows({ active }) {
   }
 
   return <section className="platform-updates__group auto-update__group" aria-label="Automatic updates">
-    <div className="auto-update__heading">
-      <h3 className="settings-item__title">Automatic updates</h3>
-      <button type="button" popoverTarget={panelId} disabled={!active || !view || saving} aria-expanded={open}
-        className="settings__btn settings__btn--outline settings__btn--sm auto-update__open">Edit schedule</button>
+    <div className="settings-item settings-item--icon-row auto-update__heading">
+      <span className={`settings-item__icon${view ? ` settings-item__icon--dot settings-item__icon--dot-${view.schedule.enabled ? 'on' : 'off'}` : ''}`} aria-hidden="true"><Calendar width={18} height={18} /></span>
+      <span className="settings-item__body">
+        <h3 className="settings-item__title">Automatic updates</h3>
+        <span key={savedAt} className={`settings-item__sub settings-item__sub--wrap${savedAt ? ' auto-update__saved' : ''}`}>{scheduleLine(view, loadError)}</span>
+        <span className={`settings-item__sub settings-item__sub--wrap auto-update__last${view && lastRunSummary(view)?.tone ? ` auto-update__last--${lastRunSummary(view).tone}` : ''}`}>{lastRunLine(view, loadError)}</span>
+      </span>
+      <span className="settings-item__trail">
+        <button type="button" popoverTarget={panelId} disabled={!active || !view || saving} aria-expanded={open}
+          className="settings__btn settings__btn--outline settings__btn--sm auto-update__open">Edit schedule</button>
+      </span>
     </div>
-    <dl className="auto-update__metadata">
-      <div><dt>Schedule</dt><dd>{view ? scheduleRule(view.schedule) : loadError ? 'Unavailable' : 'Checking…'}</dd></div>
-      <div><dt>Next run</dt><dd>{!view ? (loadError ? 'Unavailable' : 'Checking…') : !view.schedule.enabled ? 'Not scheduled' : view.next_run
-        ? <span key={savedAt} className={savedAt ? 'auto-update__saved' : undefined}>{runTimeLabel(view.next_run, view.schedule.timezone)}</span> : 'Not scheduled'}</dd></div>
-      <div><dt>Last run</dt><dd>{!view && loadError ? 'Unavailable' : <LastRun view={view} />}</dd></div>
-    </dl>
-    {loadError && <div className="auto-update__load-error">
+    {loadError && <div className="auto-update__load-error settings-item-panel">
       <p className="auto-update__error" role="alert">{loadError}</p>
       <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={loading}
         onClick={() => retryLoading()}>{loading ? 'Checking…' : 'Retry schedule'}</button>
@@ -91,8 +104,8 @@ export default function AutomaticUpdatesRows({ active }) {
         }} onPointerCancel={() => { drag.current = null }}><span /></button>
       <div className="auto-update__panel-heading">
         <h2 id={`${panelId}-title`}>Update schedule</h2>
-        <button ref={closeRef} type="button" className="settings__btn settings__btn--outline settings__btn--sm auto-update__close"
-          popoverTarget={panelId} popoverTargetAction="hide">Close</button>
+        <button ref={closeRef} type="button" className="auto-update__close" aria-label="Close update schedule"
+          popoverTarget={panelId} popoverTargetAction="hide"><X width={16} height={16} aria-hidden="true" /></button>
       </div>
       {shown && <AutomaticUpdatesForm schedule={shown} change={change} save={submit} saving={saving} dirty={dirty} error={error} />}
     </div>

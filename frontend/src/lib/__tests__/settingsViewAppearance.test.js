@@ -298,10 +298,10 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   assert.match(updates, /platform-updates__heading[\s\S]*role="status"/)
   assert.doesNotMatch(updates, /No action needed\./)
   assert.match(updates, /Confirm restart/)
-  assert.match(updates, /className={`settings__btn settings__btn--sm/)
+  assert.match(updates, /className="settings__btn settings__btn--sm settings__btn--outline"/)
   // The same list and row classes as the other Settings sections, two rows.
   assert.match(updates, /className="settings-list platform-updates"/)
-  assert.equal((updates.match(/className="settings-item platform-updates__row"/g) || []).length, 2)
+  assert.equal((updates.match(/className="settings-item settings-item--icon-row platform-updates__row"/g) || []).length, 2)
   // Both versions describe the update, not the Restart action.
   assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code [^\n]+\n\s*<span className="settings-item__sub[^"]*">Container /)
   assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Briefly pauses active chats<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
@@ -313,6 +313,24 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   assert.doesNotMatch(updateCss, /platform-updates__maintenance/)
 })
 
+
+test('Updates, Sidebar and Session rows are the ordinary icon row of Keys and Shared folders', () => {
+  // The accent dot marks a waiting update; green and red mark the schedule.
+  const dot = updateCss.match(/\.settings-item__icon--dot::after\s*\{([^}]*)\}/)[1]
+  for (const decl of ['top: 4px', 'right: 4px', 'width: 6px', 'height: 6px']) assert.ok(dot.includes(decl), decl)
+  const iconRows = [
+    [updates, /<DownloadCircle /], [updates, /<Reload /],
+    [readFileSync(new URL('../../components/SettingsView/AutomaticUpdatesRows.jsx', import.meta.url), 'utf8'), /<Calendar /],
+    [readFileSync(new URL('../../components/SettingsView/SidebarSettings.jsx', import.meta.url), 'utf8'), /<SidebarLeft /],
+    [view, /<Desktop /],
+  ]
+  for (const [src, icon] of iconRows) {
+    assert.match(src, /settings-item settings-item--icon-row/)
+    assert.match(src, /<span className=[^>]*settings-item__icon[^>]*aria-hidden="true">/)
+    assert.match(src, icon)
+  }
+  assert.match(pageCss, /\.settings-item--icon-row\s*\{\s*min-height:\s*66px;/)
+})
 
 test('Updates offers one repair-or-next-step action and hides raw error dumps', () => {
   // The repair path is folded into the single primary action, not a second

@@ -35,7 +35,19 @@ export function runTimeLabel(iso, timeZone) {
 export function lastRunSummary(view) {
   const step = view?.pending || view?.last_run
   if (!step) return null
-  return { tone: step.tone || '', when: runTimeLabel(step.since || step.at, view.schedule?.timezone), text: step.text || '' }
+  const tone = FAILED_OUTCOMES.has(step.outcome) ? 'bad' : step.tone || ''
+  return { tone, when: runTimeLabel(step.since || step.at, view.schedule?.timezone), text: step.text || '' }
+}
+
+/** Runs that ended without applying the update: their dot is red, not amber. */
+const FAILED_OUTCOMES = new Set(['failed', 'checks_failed'])
+
+/** The server's sentence, shortened for a one-line row:
+    "Updated. Your local changes are kept." -> "updated, your changes kept". */
+export function runOutcomeBrief(text) {
+  const brief = String(text || '').trim().replace(/\.\s+(\p{Lu})/gu, (_, c) => `, ${c.toLowerCase()}`).replace(/\.$/, '')
+    .replace(/\byour local changes are kept\b/i, 'your changes kept')
+  return brief.charAt(0).toLowerCase() + brief.slice(1)
 }
 
 /** This device's IANA time zone, saved with the schedule. */

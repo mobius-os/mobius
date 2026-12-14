@@ -125,6 +125,11 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   display: block;
 }
 .settings-item--top { align-items: flex-start; }
+/* A one-line row with a leading icon keeps the height of the two-line ones
+   (Keys, Shared folders): 66px on the phone; on desktop the 0.9 density step
+   turns 71px into the 64px those rows measure there. */
+.settings-item--icon-row { min-height: 66px; }
+@media (min-width: 1024px) { .settings-item--icon-row { min-height: 71px; } }
 
 .settings-item__icon {
   box-sizing: border-box;
@@ -454,9 +459,19 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
-/* Compact meter in a top-level row: label under a short bar. */
-.settings-meter--compact { width: 92px; }
-.settings-meter--compact .settings-meter__label { justify-content: flex-end; }
+/* Compact meter in a top-level row: under the row's text, a bar that grows
+   with the label to its right. */
+.settings-meter--compact { display: contents; }
+.settings-meter--compact .settings-meter__label { grid-column: 3; grid-row: 2; align-self: baseline; justify-self: end; gap: 4px; font-size: 13px; }
+.settings-meter--compact .settings-meter__value { color: inherit; font-size: inherit; font-weight: 600; }
+.settings-meter--danger.settings-meter--compact .settings-meter__value { color: var(--danger-text, var(--danger)); }
+.settings-meter--compact .settings-meter__track { grid-column: 2 / 4; grid-row: 3; margin-top: 10px; }
+/* A phone is too narrow to share the Background line with the figure without
+   cutting the model name, so there the figure takes its own line above the bar. */
+@container settings (max-width: 480px) {
+  .settings-meter--compact .settings-meter__label { grid-column: 2 / 4; grid-row: 3; margin-top: 8px; }
+  .settings-meter--compact .settings-meter__track { grid-row: 4; margin-top: 4px; }
+}
 
 /* A full usage window on a provider page: name and figure, bar, reset time. */
 .provider-usage__window { gap: 8px; }
