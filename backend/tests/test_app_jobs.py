@@ -205,12 +205,18 @@ def wall_clock_gate(monkeypatch, tmp_path):
   gate.state_path = state_dir / "57.json"
   gate.schedule_dir = tmp_path / "schedules" / "57"
   gate.state = lambda: json.loads(gate.state_path.read_text())
+  # A schedule that has been running: its per-date claim and the activation
+  # the upgrade migration (or its registration) recorded long ago.
   gate.seed = lambda local_date, zone_cron="0 9 * * *": (
     state_dir.mkdir(parents=True, exist_ok=True),
     gate.state_path.write_text(json.dumps({
       "app_id": 57, "job": str(job), "local_date": local_date,
       "schema": 1, "timezone": "Europe/Berlin", "zone_cron": zone_cron,
     })),
+    _load_activation().ensure_activation(
+      gate.schedule_dir, job.name, "Europe/Berlin", zone_cron,
+      _utc(2026, 1, 1),
+    ),
   )
   return gate
 
@@ -1113,6 +1119,7 @@ def test_schedule_restored_after_its_occurrence_does_not_claim_yesterdays_claim(
   wall_clock_gate.seed("2026-12-07")  # yesterday's run, kept by the removal
   restored = _utc(2026, 12, 8, 8, 20)  # 09:20 Berlin
   runner_activation = _load_activation()
+  runner_activation.clear_activation(wall_clock_gate.schedule_dir)  # the removal
   runner_activation.ensure_activation(
     wall_clock_gate.schedule_dir, "fetch.sh", "Europe/Berlin", "0 9 * * *",
     restored,
@@ -1135,6 +1142,16 @@ def test_schedule_ticking_before_a_covered_occurrence_catches_up_without_a_claim
 
   assert wall_clock_gate(_utc(2026, 12, 8, 8, 20)) is True
   assert wall_clock_gate(_utc(2026, 12, 8, 8, 21)) is False
+
+
+def test_a_claim_without_an_activation_is_not_proof_the_schedule_was_active(
+  wall_clock_gate,
+):
+  """The claim outlives a deletion; only an activation says it was running."""
+  wall_clock_gate.seed("2026-12-07")
+  _load_activation().clear_activation(wall_clock_gate.schedule_dir)
+
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 20)) is False
 
 
 def test_gate_records_the_activation_of_a_schedule_it_meets_without_one(

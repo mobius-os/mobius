@@ -839,75 +839,49 @@ def test_an_unrelated_update_that_keeps_the_schedule_keeps_its_activation(
   ) == datetime(2026, 12, 7, 1, 0, tzinfo=UTC)
 
 
-_DECLARATION = (
-  'ENTRY="* * * * * python3 /app/scripts/app-job-runner.py --scheduled '
-  "--wall-clock Europe/Belgrade '30 2 * * *' 42 {job}\"\n"
-  'SCHEDULE_TZ="Europe/Belgrade"\nSCHEDULE_SOURCE="30 2 * * *"\n'
-)
-
-
-def test_replaying_an_unchanged_legacy_declaration_keeps_the_time_it_was_written(
+def test_registering_without_an_activation_starts_one_now_not_at_the_declarations_age(
   tmp_path,
 ):
-  """Upgrade: no activation yet, the declaration has been live since it was written."""
+  """Reinstall or recovery: a retained declaration is not a running schedule."""
   from app import cron_activation
 
   app_dir = tmp_path / "reflection"
   app_dir.mkdir()
   state = tmp_path / "state"
   state.mkdir()
-  declaration = state / "init-cron.sh"
-  declaration.write_text(_DECLARATION.format(job=app_dir / "fetch.sh"))
-  written = datetime(2026, 12, 1, 9, 30, tzinfo=UTC)
-  os.utime(declaration, (written.timestamp(), written.timestamp()))
+  (state / "init-cron.sh").write_text("old declaration")
+  os.utime(state / "init-cron.sh", (0, 0))
 
   _register_zone_cron(tmp_path, app_dir, "Europe/Belgrade", "30 2 * * *")
 
-  assert cron_activation.activation(
+  started = cron_activation.activation(
     state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
-  ) == written
+  )
+  assert started is not None and started.year >= 2026
 
 
-def test_replaying_a_declaration_for_another_job_starts_a_new_activation(
+def test_a_failed_activation_write_leaves_the_previous_live_schedule_in_place(
   tmp_path,
 ):
-  from app import cron_activation
+  """A rejected edit must not have replaced the live entry first."""
+  from app import app_cron
 
   app_dir = tmp_path / "reflection"
   app_dir.mkdir()
-  state = tmp_path / "state"
-  state.mkdir()
-  declaration = state / "init-cron.sh"
-  declaration.write_text(_DECLARATION.format(job=app_dir / "other.sh"))
-  os.utime(declaration, (0, 0))
-
-  _register_zone_cron(tmp_path, app_dir, "Europe/Belgrade", "30 2 * * *")
-
-  recorded = cron_activation.activation(
-    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
-  )
-  assert recorded is not None and recorded.year >= 2026
-
-
-def test_recovery_starts_the_declared_schedule_once_and_retries_keep_it(tmp_path):
-  from app import app_cron, cron_activation
-
-  state = tmp_path / "state"
-  state.mkdir()
-  (state / "init-cron.sh").write_text(
-    _DECLARATION.format(job=tmp_path / "reflection" / "fetch.sh"),
-  )
-  with patch("app.app_cron.schedule_state_dir", lambda _id: state):
-    app_cron.activate_declared_schedule(42)
-    first = cron_activation.activation(
-      state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry") as install_entry, \
+       patch("app.app_cron.schedule_state_dir", lambda _id: tmp_path / "state"), \
+       patch("app.cron_activation.ensure_activation", side_effect=OSError("disk")), \
+       pytest.raises(OSError):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone="Europe/Belgrade", zone_cron="30 2 * * *", scaffold=scaffold,
     )
-    assert first is not None
-    app_cron.activate_declared_schedule(42)
-
-  assert cron_activation.activation(
-    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
-  ) == first
+  install_entry.assert_not_called()
 
 
 def test_register_cron_omits_app_id_when_none(tmp_path):

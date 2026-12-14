@@ -170,8 +170,7 @@ def _claim_wall_clock_run(
   occurrence (a fresh install, an edited job, zone or cron, one removed and
   restored) settles that date without running, so a new schedule never fires a
   burst of runs nobody asked for. Its own occurrence minute still runs, and so
-  does every later day it misses. A schedule whose per-date state predates the
-  activation record counts as active since the date it last ran.
+  does every later day it misses.
   """
   now = now or datetime.now(timezone.utc)
   due_date = cron_tz.due_wall_clock_date(
@@ -198,9 +197,6 @@ def _claim_wall_clock_run(
     active_since = cron_activation.activation(
       state_dir, job.name, tz_name, zone_cron,
     )
-    if active_since is None and claimed is not None:
-      # State written before the activation record existed.
-      active_since = cron_tz.wall_clock_occurrence(claimed, zone_cron, tz_name)
     if active_since is None:
       active_since = cron_activation.ensure_activation(
         state_dir, job.name, tz_name, zone_cron, now,

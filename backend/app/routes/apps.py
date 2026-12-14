@@ -3994,11 +3994,6 @@ async def recover_app(
         "App %s was recovered but its cron declaration could not be restored",
         app_id,
       )
-    try:
-      await settled.run_settled(app_cron.activate_declared_schedule, app_id)
-    except Exception:
-      log.exception("App %s was recovered but its schedule could not be activated", app_id)
-
     def _reconcile_recovered_cron():
       # The request Session belongs to FastAPI's dependency worker. Give the
       # blocking subprocess reconciliation its own Session in its own thread.

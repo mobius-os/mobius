@@ -125,7 +125,9 @@ def schedule_choice_rollback(app_id: int):
   a failed snapshot must refuse the save before either durable file changes.
   """
   snapshots = []
-  for name in (_SCHEDULE_CHOICE_FILE, "init-cron.sh"):
+  for name in (
+    _SCHEDULE_CHOICE_FILE, "init-cron.sh", cron_activation.ACTIVATION_FILE,
+  ):
     path = schedule_state_dir(app_id) / name
     try:
       try:
@@ -194,7 +196,7 @@ def owner_schedule_to_keep(
   return None
 
 
-def _declared_schedule(init_path: Path) -> tuple[str, str, str, datetime] | None:
+def declared_schedule(init_path: Path) -> tuple[str, str, str, datetime] | None:
   """(job name, timezone, zone cron, written at) of a zone-local declaration."""
   from app import cron_tz
 
@@ -210,21 +212,6 @@ def _declared_schedule(init_path: Path) -> tuple[str, str, str, datetime] | None
   if zone is None or not job:
     return None
   return Path(job).name, zone[0], zone[1], written
-
-
-def activate_declared_schedule(app_id: int) -> None:
-  """Start the activation of the schedule an app's declaration holds, now.
-
-  A recovered app's declaration survives its deletion but its activation does
-  not, so recovery starts the new interval here, once: repeating it keeps the
-  first.
-  """
-  state_dir = schedule_state_dir(app_id)
-  declared = _declared_schedule(state_dir / "init-cron.sh")
-  if declared is not None:
-    cron_activation.ensure_activation(
-      state_dir, *declared[:3], datetime.now(dt_timezone.utc),
-    )
 
 
 def register_cron(
@@ -277,11 +264,6 @@ def register_cron(
       raise CronDeclarationError(
         500, f"Zone-owned schedule must be a fixed wall time: {zone_cron!r}",
       )
-  # The scaffold rewrites the declaration: read what was declared before it.
-  previous = (
-    _declared_schedule(schedule_state_dir(app_id) / "init-cron.sh")
-    if app_id is not None and timezone is not None else None
-  )
   active_scaffold = scaffold or cron_scaffold()
   if not active_scaffold.exists():
     raise CronInfrastructureError(
@@ -317,20 +299,16 @@ def register_cron(
       f"Cron registration failed: {result.stderr.strip()[:400]}",
     )
   if app_id is not None:
-    _install_declared_entry(schedule_state_dir(app_id) / "init-cron.sh")
+    # Before the live entry replaces the old one: a failure here must leave
+    # the previous schedule running, and the owner-save rollback restores it.
     if timezone is None:
       cron_activation.clear_activation(schedule_state_dir(app_id))
     else:
-      # An unchanged declaration from before activation was recorded has been
-      # live since it was written; anything else starts now.
-      identity = (job_path.name, timezone, zone_cron)
-      since = (
-        previous[3] if previous is not None and previous[:3] == identity
-        else datetime.now(dt_timezone.utc)
-      )
       cron_activation.ensure_activation(
-        schedule_state_dir(app_id), *identity, since,
+        schedule_state_dir(app_id), job_path.name, timezone, zone_cron,
+        datetime.now(dt_timezone.utc),
       )
+    _install_declared_entry(schedule_state_dir(app_id) / "init-cron.sh")
 
 
 def _install_declared_entry(init_path: Path) -> None:

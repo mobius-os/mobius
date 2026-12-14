@@ -7,10 +7,12 @@ has none. Catch-up needs the question "was this schedule live then?", so the
 moment it became live is recorded beside the durable declaration, in the
 platform-owned schedule directory (``app-schedules/<app id>/``).
 
-A schedule is one job at one zone-local time. Registration records its
-activation; unchanged re-registration (boot replay, an unrelated apply) keeps
-it; a different job, zone or time replaces it; removing the schedule or
-deleting the app clears it, so restoring starts a new interval. The runner
+A schedule is one job at one zone-local time. No record means not active: the
+one-off migration ``0131_wall_clock_schedule_activation`` records every
+schedule already declared when it ran. Registration records an activation;
+unchanged re-registration (boot replay, an unrelated apply) keeps it; a
+different job, zone or time replaces it; removing the schedule or deleting the
+app clears it, so restoring or recovering starts a new interval. The runner
 records one for a schedule it meets with none. Stdlib only: the every-minute
 gate loads it.
 """
@@ -22,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEDULES_DIRNAME = "app-schedules"
-_ACTIVATION_FILE = "wall-clock-activation.json"
+ACTIVATION_FILE = "wall-clock-activation.json"
 
 
 def _minute(moment: datetime) -> datetime:
@@ -34,7 +36,7 @@ def activation(
 ) -> datetime | None:
   """The recorded activation of exactly this schedule, or ``None``."""
   try:
-    value = json.loads((state_dir / _ACTIVATION_FILE).read_text(encoding="utf-8"))
+    value = json.loads((state_dir / ACTIVATION_FILE).read_text(encoding="utf-8"))
     if (
       value["job"] != job
       or value["timezone"] != tz_name
@@ -73,7 +75,7 @@ def ensure_activation(
         "zone_cron": zone_cron,
         "activated_at": moment.isoformat(),
       }, handle, sort_keys=True)
-    os.replace(tmp, state_dir / _ACTIVATION_FILE)
+    os.replace(tmp, state_dir / ACTIVATION_FILE)
   except BaseException:
     try:
       os.unlink(tmp)
@@ -85,4 +87,4 @@ def ensure_activation(
 
 def clear_activation(state_dir: Path) -> None:
   """The schedule is no longer declared: the next one starts afresh."""
-  (state_dir / _ACTIVATION_FILE).unlink(missing_ok=True)
+  (state_dir / ACTIVATION_FILE).unlink(missing_ok=True)

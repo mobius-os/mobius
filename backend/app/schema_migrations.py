@@ -8107,6 +8107,64 @@ def _add_chat_run_lifecycle_snapshot_index(eng) -> None:
     ))
 
 
+def _record_wall_clock_schedule_activations(eng) -> None:
+  """Record when each already-declared zone-local schedule became active.
+
+  Before this, nothing recorded it, so a catch-up could not tell a schedule
+  that had been running for weeks from one that was removed and restored.
+  Now no record means not active, so every live app's declared schedule gets
+  one here, dated by when its declaration was written: that schedule has been
+  live at least since. A deleted app is skipped; its recovery starts a new
+  interval. An existing record is kept. Runs once from the ledger, and
+  repeating it changes nothing.
+
+  The record's format is the runner's (``app/cron_activation.py``), written
+  here directly: a migration must not depend on runtime modules.
+  """
+  import re
+  import tempfile
+  from datetime import UTC, datetime
+
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "apps" not in inspector.get_table_names():
+    return
+  if "deleted_at" not in {c["name"] for c in inspector.get_columns("apps")}:
+    return
+  data_dir = Path(os.environ.get("DATA_DIR", "/data"))
+  with eng.connect() as conn:
+    app_ids = conn.execute(
+      text("SELECT id FROM apps WHERE deleted_at IS NULL")
+    ).scalars().all()
+  for app_id in app_ids:
+    state_dir = data_dir / "app-schedules" / str(int(app_id))
+    declaration, record = state_dir / "init-cron.sh", state_dir / "wall-clock-activation.json"
+    try:
+      if record.exists():
+        continue
+      source = declaration.read_text()
+      written = datetime.fromtimestamp(declaration.stat().st_mtime, UTC)
+    except OSError:
+      continue
+    tz_name = re.search(r'^SCHEDULE_TZ="([A-Za-z0-9_+/-]+)"\s*$', source, re.M)
+    zone_cron = re.search(r'^SCHEDULE_SOURCE="([^"\n]+)"\s*$', source, re.M)
+    entry = re.search(r"""^\s*ENTRY=(?:"([^"]+)"|'([^']+)')\s*$""", source, re.M)
+    job = re.search(r"(\S+)\s*$", (entry.group(1) or entry.group(2)) if entry else "")
+    if not (tz_name and zone_cron and job):
+      continue
+    fd, tmp = tempfile.mkstemp(dir=str(state_dir), prefix=".activation-", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+      json.dump({
+        "schema": 1,
+        "job": Path(job.group(1)).name,
+        "timezone": tz_name.group(1),
+        "zone_cron": zone_cron.group(1).strip(),
+        "activated_at": written.replace(second=0, microsecond=0).isoformat(),
+      }, handle, sort_keys=True)
+    os.replace(tmp, record)
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8263,6 +8321,7 @@ _SCHEMA_MIGRATIONS = (
   # are identities, not sequence positions) and is appended after main's
   # ledger, so it runs once wherever it has not.
   ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
+  ("0131_wall_clock_schedule_activation", _record_wall_clock_schedule_activations),
 )
 
 

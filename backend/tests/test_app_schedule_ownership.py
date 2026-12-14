@@ -533,3 +533,45 @@ def test_wall_clock_gate_is_read_the_way_cron_runs_the_line():
   assert not app_cron.is_wall_clock_gate(
     "* * * * * /data/apps/memory/fetch.sh --wall-clock Europe/Belgrade",
   )
+
+
+def test_activation_migration_records_live_declared_schedules_once(tmp_path):
+  from datetime import UTC, datetime
+
+  from sqlalchemy import create_engine
+
+  import app.schema_migrations as migrations
+  from app import cron_activation
+
+  eng = create_engine(f"sqlite:///{tmp_path / 'activation.db'}")
+  models.Base.metadata.create_all(eng)
+  data_dir = Path(get_settings().data_dir)
+  with Session(eng) as db:
+    for app_id, deleted in ((9151, None), (9152, datetime(2026, 12, 1)), (9153, None)):
+      db.add(models.App(
+        id=app_id, name=f"a{app_id}", slug=f"a{app_id}",
+        source_dir=str(data_dir / "apps" / f"a{app_id}"), deleted_at=deleted,
+      ))
+    db.commit()
+  _write_zone_declaration(9151, "a9151", "Europe/Belgrade", "30 2 * * *")
+  _write_zone_declaration(9152, "a9152", "Europe/Belgrade", "30 2 * * *")
+  _write_server_declaration(9153, "a9153", "0 6 * * *")
+  written = datetime(2026, 12, 1, 9, 30, tzinfo=UTC)
+  for app_id in (9151, 9152, 9153):
+    declaration = app_cron.schedule_state_dir(app_id) / "init-cron.sh"
+    os.utime(declaration, (written.timestamp(), written.timestamp()))
+
+  migrations._record_wall_clock_schedule_activations(eng)
+  migrations._record_wall_clock_schedule_activations(eng)
+
+  def recorded(app_id):
+    return cron_activation.activation(
+      app_cron.schedule_state_dir(app_id), "fetch.sh",
+      "Europe/Belgrade", "30 2 * * *",
+    )
+
+  assert recorded(9151) == written  # live: running since its declaration
+  assert recorded(9152) is None  # deleted: recovery starts its own interval
+  assert not (
+    app_cron.schedule_state_dir(9153) / cron_activation.ACTIVATION_FILE
+  ).exists()  # a server-time schedule has no wall-clock gate
