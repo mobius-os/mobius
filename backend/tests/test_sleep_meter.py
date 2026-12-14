@@ -158,12 +158,12 @@ async def test_the_tick_hook_never_raises_into_the_loop_that_calls_it(monkeypatc
   assert "sleep meter look failed" in caplog.text
 
 
-async def wait_until_collection_ends() -> None:
+async def wait_until_idle(lane) -> None:
   for _ in range(200):
-    if not sleep_meter.collection_in_flight():
+    if not lane.busy():
       return
     await asyncio.sleep(0.01)
-  raise AssertionError("the collector never finished")
+  raise AssertionError("the worker never finished")
 
 
 @pytest.mark.asyncio
@@ -186,7 +186,7 @@ async def test_a_timed_out_collector_cannot_overwrite_a_newer_sample(data_dir, m
     expected_history = sleep_history.read_transitions(data_dir)
   finally:
     release.set()
-  await wait_until_collection_ends()
+  await wait_until_idle(sleep_meter._collection)
   assert meter.looked_at == newer
   assert sleep_history.read_transitions(data_dir) == expected_history
 
@@ -220,13 +220,42 @@ async def test_a_stalled_collector_keeps_its_slot_until_its_worker_exits(data_di
       await asyncio.wait_for(sleep_meter.current_status(), timeout=1)
     # The shared pool still has both workers for the work the sweep actually owns.
     assert await asyncio.wait_for(asyncio.to_thread(lambda: "ran"), timeout=1) == "ran"
-    assert len(entered) == 1 and sleep_meter.collection_in_flight()
+    assert len(entered) == 1 and sleep_meter._collection.busy()
   finally:
     release.set()
-    await wait_until_collection_ends()
+    await wait_until_idle(sleep_meter._collection)
     shared_pool.shutdown(wait=True)
   await sleep_meter.observe_sleep_state()  # the slot is free again, so the next look runs
   assert len(entered) == 2
+
+
+@pytest.mark.asyncio
+async def test_stalled_history_reads_keep_their_worker_and_never_take_the_shared_pool(data_dir, monkeypatch):
+  loop = asyncio.get_running_loop()
+  shared_pool = ThreadPoolExecutor(max_workers=2)
+  loop.set_default_executor(shared_pool)
+  release = threading.Event()
+  entered = []
+
+  def stalls(*_args):
+    entered.append(1)
+    release.wait(timeout=5)
+    return []
+
+  monkeypatch.setattr(sleep_history, "read_transitions", stalls)
+  monkeypatch.setattr(sleep_meter, "LOOK_TIMEOUT_SECS", 0.05)
+  try:
+    for _ in range(3):  # the first times out; the others are refused, not queued
+      with pytest.raises(sleep_meter.LookUnavailable):
+        await asyncio.wait_for(sleep_meter.history(7, "UTC"), timeout=1)
+    assert await asyncio.wait_for(asyncio.to_thread(lambda: "ran"), timeout=1) == "ran"
+    assert entered == [1]
+  finally:
+    release.set()
+    await wait_until_idle(sleep_meter._history_io)
+    shared_pool.shutdown(wait=True)
+  monkeypatch.undo()
+  assert (await sleep_meter.history(7, "UTC"))["days"] is not None
 
 
 @pytest.mark.asyncio
@@ -254,10 +283,15 @@ async def test_stalled_history_storage_cannot_hold_the_sweep_or_queue_more_write
   monkeypatch.setattr(sleep_meter, "MIN_GAP_BETWEEN_LOOKS", timedelta(0))
   monkeypatch.setattr(sleep_history, "last_recorded_state", stall("read"))
   monkeypatch.setattr(sleep_history, "record_transition", stall("append"))
+  loop = asyncio.get_running_loop()
+  shared_pool = ThreadPoolExecutor(max_workers=2)
+  loop.set_default_executor(shared_pool)
   try:
     for _ in range(3):
       await asyncio.wait_for(sleep_meter.observe_sleep_state(), timeout=1)
       await asyncio.sleep(0.01)
+    # The stalled write sits on the meter's own worker: the shared pool is untouched.
+    assert await asyncio.wait_for(asyncio.to_thread(lambda: "ran"), timeout=1) == "ran"
     # The owner's live status never waits on the recorder either.
     await asyncio.wait_for(asyncio.to_thread(meter.preview, SleepSignals(), datetime.now(UTC)), timeout=1)
     assert entered == [stalled]  # one write in flight; later sweeps skipped, none queued
@@ -267,6 +301,7 @@ async def test_stalled_history_storage_cannot_hold_the_sweep_or_queue_more_write
     if lines(data_dir):
       break
     await asyncio.sleep(0.02)
+  shared_pool.shutdown(wait=True)
   assert states(data_dir) == [(False, False)]
 
 
@@ -330,11 +365,11 @@ def test_the_status_route_reports_the_verdict_what_blocks_it_and_what_is_due(
 def test_the_status_route_answers_503_while_an_earlier_reading_is_still_running(
   client, auth, quiet_instance,
 ):
-  assert sleep_meter._collecting.acquire(blocking=False)
+  assert sleep_meter._collection._slot.acquire(blocking=False)
   try:
     response = client.get("/api/debug/sleep-status", headers=auth)
   finally:
-    sleep_meter._collecting.release()
+    sleep_meter._collection._slot.release()
 
   assert response.status_code == 503
   assert client.get("/api/debug/sleep-status", headers=auth).status_code == 200

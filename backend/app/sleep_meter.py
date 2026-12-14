@@ -45,32 +45,40 @@ LOOK_TIMEOUT_SECS = 20.0
 
 
 class LookUnavailable(RuntimeError):
-  """A reading was refused because an earlier one is still running."""
+  """A meter read was refused because an earlier one is still running."""
 
 
-# Collection runs on a worker of its own, one at a time, so a stalled reading can
-# never take a thread from the pool the rest of the server shares. A timeout
-# ends the wait, not the worker: the slot is freed only when the worker exits,
-# and the periodic look and the owner's fresh read ask for it the same way.
-_collector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sleep-meter")
-_collecting = threading.Lock()
+class _Lane:
+  """A worker of the meter's own with room for one job at a time.
+
+  Meter file and process reads never borrow a thread from the pool the rest of
+  the server shares, so a stalled read cannot starve chat-wait recovery. A
+  timeout ends the caller's wait, not the worker: the slot is freed only when
+  the worker exits, and a job asked for while it is taken is refused, not queued.
+  """
+
+  def __init__(self, name: str) -> None:
+    self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
+    self._slot = threading.Lock()
+
+  def busy(self) -> bool:
+    return self._slot.locked()
+
+  def start(self, fn, *args) -> asyncio.Future:
+    if not self._slot.acquire(blocking=False):
+      raise LookUnavailable("an earlier sleep meter read is still running")
+    try:
+      future = self._pool.submit(fn, *args)
+    except BaseException:
+      self._slot.release()
+      raise
+    future.add_done_callback(lambda _done: self._slot.release())
+    return asyncio.wrap_future(future)
 
 
-def collection_in_flight() -> bool:
-  return _collecting.locked()
-
-
-def _start_collection(live, now: datetime, since: datetime | None) -> asyncio.Future:
-  """Start one reading, or refuse while an earlier one has not finished."""
-  if not _collecting.acquire(blocking=False):
-    raise LookUnavailable("an earlier sleep reading is still running")
-  try:
-    future = _collector.submit(collect_signals, live, now, since)
-  except BaseException:
-    _collecting.release()
-    raise
-  future.add_done_callback(lambda _done: _collecting.release())
-  return asyncio.wrap_future(future)
+# One lane reads the instance; one does every history read and write.
+_collection = _Lane("sleep-meter-look")
+_history_io = _Lane("sleep-meter-history")
 
 
 class SleepMeter:
@@ -78,7 +86,6 @@ class SleepMeter:
 
   def __init__(self, started_at: datetime) -> None:
     self._lock = threading.Lock()  # in-memory state only; never held over file I/O
-    self._writing = threading.Lock()  # at most one history read or write at a time
     self._clock = IdleClock(busy_at=started_at, work_busy_at=started_at)
     self._looked_at: datetime | None = None
     self._recorded: tuple[bool, bool] | None = None
@@ -96,34 +103,36 @@ class SleepMeter:
     with self._lock:
       return assess(signals, self._clock.seen(signals, now), now)
 
-  def observe(self, signals: SleepSignals, now: datetime) -> SleepVerdict | None:
-    """Judge a look, advance the clock and write the line if a verdict changed."""
+  def advance(self, signals: SleepSignals, now: datetime) -> SleepVerdict | None:
+    """Judge a look and advance the clock, in memory only; None for a look that
+    is not newer than the last one."""
     with self._lock:
       if self._looked_at is not None and now <= self._looked_at:
         return None
       self._clock = self._clock.seen(signals, now)
       self._looked_at = now
-      verdict = assess(signals, self._clock, now)
-    self._record(verdict, now)
-    return verdict
+      return assess(signals, self._clock, now)
 
-  def _record(self, verdict: SleepVerdict, now: datetime) -> None:
-    """Write the line when the verdict changed. While an earlier read or write is
-    still in flight (stalled storage) this look skips it rather than queueing
-    another; the next look writes whatever state is then current."""
-    if not self._writing.acquire(blocking=False):
-      return
-    try:
-      data_dir = get_settings().data_dir
-      if not self._recorded_loaded:
-        self._recorded = sleep_history.last_recorded_state(data_dir)
-        self._recorded_loaded = True
-      if verdict.state != self._recorded:
-        record = sleep_history.transition_record(verdict, now)
-        if sleep_history.record_transition(data_dir, record):
-          self._recorded = verdict.state
-    finally:
-      self._writing.release()
+  def record(self, verdict: SleepVerdict, now: datetime) -> None:
+    """Write the line when the verdict changed: the only part that touches the
+    history file. The caller runs one at a time, so a look that finds one still
+    in flight (stalled storage) skips it and the next look writes the then
+    current state."""
+    data_dir = get_settings().data_dir
+    if not self._recorded_loaded:
+      self._recorded = sleep_history.last_recorded_state(data_dir)
+      self._recorded_loaded = True
+    if verdict.state != self._recorded:
+      record = sleep_history.transition_record(verdict, now)
+      if sleep_history.record_transition(data_dir, record):
+        self._recorded = verdict.state
+
+  def observe(self, signals: SleepSignals, now: datetime) -> SleepVerdict | None:
+    """Judge a look, advance the clock and write the line if a verdict changed."""
+    verdict = self.advance(signals, now)
+    if verdict is not None:
+      self.record(verdict, now)
+    return verdict
 
 
 _meter = SleepMeter(datetime.now(UTC))
@@ -139,8 +148,10 @@ async def observe_sleep_state() -> None:
     meter = _meter
     live = capture_live_state()
     async with asyncio.timeout(LOOK_TIMEOUT_SECS):
-      signals = await _start_collection(live, now, meter.looked_at)
-      await asyncio.to_thread(meter.observe, signals, now)
+      signals = await _collection.start(collect_signals, live, now, meter.looked_at)
+      verdict = meter.advance(signals, now)
+      if verdict is not None:
+        await _history_io.start(meter.record, verdict, now)
   except asyncio.CancelledError:
     raise
   except LookUnavailable:
@@ -156,7 +167,7 @@ async def current_status() -> dict:
 
   try:
     async with asyncio.timeout(LOOK_TIMEOUT_SECS):
-      signals = await _start_collection(live, now, _meter.looked_at)
+      signals = await _collection.start(collect_signals, live, now, _meter.looked_at)
   except TimeoutError as exc:
     raise LookUnavailable("the sleep reading timed out") from exc
   return status_payload(signals, _meter.preview(signals, now), now, _meter.looked_at)
@@ -165,9 +176,13 @@ async def current_status() -> dict:
 async def history(days: int, zone_name: str | None) -> dict:
   """The recorded transitions folded into minutes per local day."""
   zone = _zone(zone_name)
-  records = await asyncio.to_thread(
-    sleep_history.read_transitions, get_settings().data_dir,
-  )
+  try:
+    async with asyncio.timeout(LOOK_TIMEOUT_SECS):
+      records = await _history_io.start(
+        sleep_history.read_transitions, get_settings().data_dir,
+      )
+  except TimeoutError as exc:
+    raise LookUnavailable("the sleep history read timed out") from exc
   return sleep_history.summarize(records, datetime.now(UTC), zone, days)
 
 

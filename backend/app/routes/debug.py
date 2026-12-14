@@ -352,8 +352,8 @@ async def debug_sleep_status(
   whether its page is visible, so ``shell.visibility`` is ``unknown`` and every
   open stream counts. This read records nothing; ``/sleep-history`` is fed by
   the wedged-run sweep's existing once-a-minute tick, which writes a line only
-  when a verdict changes. One reading runs at a time; while an earlier one is
-  stuck this answers 503 instead of queueing behind it.
+  when a verdict changes. One reading runs at a time on the meter's own worker; while an
+  earlier one is stuck this answers 503 instead of queueing behind it.
   """
   try:
     return await sleep_meter.current_status()
@@ -369,8 +369,11 @@ async def debug_sleep_history(
 ):
   """Minutes per local day the instance could have slept, from the recorded
   transitions (``/data/logs/sleep-transitions.jsonl``), with the longest
-  stretches. ``tz`` is an IANA zone name; the default is the server's zone."""
+  stretches. ``tz`` is an IANA zone name; the default is the server's zone. Like
+  the status read, it answers 503 while an earlier read is stuck."""
   try:
     return await sleep_meter.history(days, tz)
   except ValueError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
+  except sleep_meter.LookUnavailable as exc:
+    raise HTTPException(status_code=503, detail=str(exc)) from exc
