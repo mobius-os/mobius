@@ -1019,7 +1019,7 @@
     gap: 8px;
   }
   /* The third choice is a button like the other two, so it spans the card. */
-  .chat__recovery-action--auto { width: 100%; margin-top: 6px; }
+  .chat__recovery-action--auto { margin-top: 6px; }
 }
 .chat__recovery-action--outline {
   border-color: var(--border);
@@ -5752,7 +5752,7 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   .chat__handoffs .chat__wait-card:has(> .chat__wait-action) > :not(.chat__wait-line):not(.chat__wait-action) {
     grid-column: 1 / -1;
   }
-  .chat__handoffs .chat__wait-card > .chat__wait-action { padding: 0 8px 0 0; }
+  .chat__handoffs .chat__wait-card > .chat__wait-action.chat__wait-action { padding: 5px 8px 5px 0; } /* outranks the :root:root spacing-token rule */
   .chat__handoffs .chat__wait-card > .chat__wait-action .chat__wait-cancel { padding-inline: 8px; }
   .chat__handoffs .chat__wait-card:has(> .chat__wait-action) .chat__wait-summary { gap: 8px; padding-right: 4px; }
   .chat__handoffs .chat__wait-summary { flex-wrap: wrap; }
@@ -5771,5 +5771,20 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   /* The last transcript card sits closer to the status bar above the composer. */
   .chat__list:has(.chat__recovery-actionbar) {
     padding-bottom: calc(var(--composer-h, 80px) + var(--chat-foot-safe-bottom) + 4px);
+  }
+}
+
+/* Phone only: Auto-continue is a button like its pair; wider screens keep the quiet text choice. */
+@media (max-width: 560px) {
+  .chat__recovery-action--auto {
+    width: 100%;
+    padding-inline: 14px;
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .chat__recovery-action--auto:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--text) 30%, var(--border));
+    background: var(--surface-2);
+    color: var(--text);
   }
 }

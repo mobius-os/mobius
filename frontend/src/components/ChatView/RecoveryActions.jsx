@@ -41,7 +41,7 @@ export default function RecoveryActions({
       {autoResume && (
         <button
           type="button"
-          className="chat__recovery-action chat__recovery-action--outline chat__recovery-action--auto"
+          className="chat__recovery-action chat__recovery-action--text chat__recovery-action--auto"
           onClick={autoResume.onToggle}
           disabled={autoResume.saving || submissionBlocked}
         >
