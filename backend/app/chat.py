@@ -1302,14 +1302,12 @@ def reconcile_startup_chats(
     log.exception("reconcile_startup_chats: orphan run sweep failed")
 
   # Boot never starts idle queued work; the age-gated runtime sweep claims it.
+  # Only non-empty queues are read, through their partial index: reading
+  # pending_messages for every chat walked every inline transcript, about 30 s
+  # on a cold page cache, which is the normal state of a boot after idle.
   try:
-    candidates = (
-      db.query(models.Chat.id, models.Chat.pending_messages)
-      .filter(models.Chat.deleted_at.is_(None))
-      .all()
-    )
     from app.run_state import has_nonterminal_run
-    for chat_id, pending_messages in candidates:
+    for chat_id, pending_messages, _question_id in _nonempty_pending_queues(db):
       if has_runnable_pending(pending_messages) and not has_nonterminal_run(db, chat_id):
         log.warning(
           "reconcile_startup_chats: idle pending queue chat_id=%s "
@@ -6024,7 +6022,10 @@ MIN_VIEWPORT_PIXEL_RATIO = 0.5
 MAX_VIEWPORT_PIXEL_RATIO = 4.0
 AVAILABLE_SKILLS_CONTEXT_LIMIT = 64
 DEFAULT_AGENT_BROWSER_CONFIG = "/app/agent-browser-config.json"
-DEFAULT_AGENT_BROWSER_IDLE_TIMEOUT_MS = "600000"
+# An idle browser holds 0.3-1.4 GB the container is billed for, and the next
+# command relaunches it in about two seconds, so it closes after a few minutes
+# without a command. The turn's own end still closes it first.
+DEFAULT_AGENT_BROWSER_IDLE_TIMEOUT_MS = "180000"
 # Same threshold and wrapper as agent-screenshot.sh's desktop pointer switch.
 DESKTOP_POINTER_MIN_WIDTH = 1024
 DESKTOP_POINTER_WRAPPER = (
@@ -7196,7 +7197,7 @@ async def _run_chat_impl_with_db(
   # only plain values; a registry/decryption failure degrades this turn to the
   # provider's native tools instead of breaking chat.
   try:
-    from app.agent_roles import owner_connection_urls
+    from app.agent_roles import connection_origin, owner_connection_urls
     from app.connectors import build_turn_plan
     # The owner's chats, and helpers acting for them, get every connection.
     # An app's chats (embedded panels, bridges, scheduled runs) and their
@@ -7223,6 +7224,11 @@ async def _run_chat_impl_with_db(
       browser_grant_id=run_lineage.browser_grant_id,
       chat_id=chat_id or None,
       only_urls=only_urls,
+      # An app's connections stay bound to its current grant at the broker.
+      app_chat_id=(
+        connection_origin(db, chat_row, run_policy).id
+        if only_urls is not None and include_owner_connectors else None
+      ),
     )
   except Exception:
     log.warning(

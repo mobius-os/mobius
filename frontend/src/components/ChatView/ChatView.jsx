@@ -457,6 +457,9 @@ export default function ChatView({
   // follow them: a project member's own chat that they pay for carries
   // `chat:lifecycle` (condense, switch provider) and `chat:usage`.
   embedOperations = null,
+  // An embedded project chat greets like a new Möbius chat (ChatEmbed)
+  // rather than opening on an app's bare composer.
+  embedGreeting = false,
   guidance = null,
   quickActions = null,
   getContext = null,
@@ -6841,7 +6844,7 @@ export default function ChatView({
       )}
       {showEmpty && (
         <div className="chat__empty-wrap">
-          {embedded ? (
+          {embedded && !embedGreeting ? (
             // Guidance is the current contextual instruction and therefore
             // takes precedence. Older apps keep their quick-action chips until
             // they deliberately migrate; an app may also choose a bare composer.

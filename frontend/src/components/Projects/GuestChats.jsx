@@ -6,6 +6,7 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import { api, apiFetch, BASE, getToken, jsonOrThrow, remoteProjectInvite, remoteProjectPath } from '../../api/client.js'
 import { guestChatsKey, guestChatsQuery, memberChatsKey, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { makeChat } from '../../runtime/chat.js'
+import { PROJECT_CHAT_EMBED_ID } from '../../lib/chatEmbed.js'
 // The chat pane's own layout (.project-share__chat, .remote-project-chat).
 import './ProjectShare.css'
 import { writeClipboardText } from '../../runtime/clipboard.js'
@@ -14,6 +15,7 @@ import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
 import InlineRenameInput from '../Drawer/InlineRenameInput.jsx'
 import { drawerNameMaxLength } from '../Drawer/drawerRename.js'
 import useItemMenuGestures, { itemMenuPlacement } from '../Drawer/useItemMenuGestures.js'
+import { confirmDialog } from '../../lib/confirmDialog.js'
 
 // A project member's own assistant chats, and those others shared. A chat
 // opens in the ordinary embedded chat; its grant comes from the project
@@ -44,8 +46,9 @@ function embedUrlsFor(projectId, segment = 'guest-chats') {
 }
 
 // The project sidebar's My chats / Shared chats toggle, drawn like the Möbius
-// sidebar's Recents / Archived. `tab` is 'mine' or 'shared'.
-export function ProjectChatTabs({ tab, onTab, id }) {
+// sidebar's Recents / Archived. `tab` is 'mine' or 'shared'; `extra` sits at
+// the row's end (the owner's Add an existing chat).
+export function ProjectChatTabs({ tab, onTab, extra = null, id }) {
   const tabs = [['mine', 'My chats', User], ['shared', 'Shared chats', Users]]
   return (
     <div className="project-nav__chats-head">
@@ -82,6 +85,7 @@ export function ProjectChatTabs({ tab, onTab, id }) {
           </Fragment>
         ))}
       </div>
+      {extra}
     </div>
   )
 }
@@ -133,7 +137,12 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
   const restoreFocusRef = useRef(null)
   const { open: openMenuHistory, close: closeMenu } = useHistoryDismiss(() => setMenu(null))
   const menuChat = menu ? chats.find(chat => String(chat.id) === menu.chatId) || null : null
-  const ordered = pinnedFirst(chats, pins)
+  // Untouched blanks stay out of the list, as in the Möbius sidebar (Start a
+  // chat reopens them), except the one open now.
+  const listed = chats.filter(chat => (
+    chat.has_messages !== false || String(chat.id) === String(activeChatId) || pins.has(String(chat.id))
+  ))
+  const ordered = pinnedFirst(listed, pins)
 
   useEffect(() => {
     if (menu && !menuChat) closeMenu()
@@ -155,7 +164,7 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
   }
 
   async function remove(chat) {
-    if (!window.confirm(`Delete “${chat.title}”? It can’t be brought back.`)) return
+    if (!(await confirmDialog({ title: `Delete “${chat.title}”?`, message: 'It can’t be brought back.', confirmLabel: 'Delete', tone: 'danger' }))) return
     try {
       const response = await api.projects.deleteGuestChat(projectId, chat.id)
       if (!response.ok) throw new Error('Could not delete the chat.')
@@ -267,7 +276,7 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack = null, onErro
     const mount = mountRef.current
     if (!mount) return undefined
     const embed = makeChat({
-      appId: 'project-guest',
+      appId: PROJECT_CHAT_EMBED_ID,
       getToken: async () => getToken(),
       storage: null,
       embedUrls: embedUrlsFor(projectId, owner ? 'member-chats' : 'guest-chats'),

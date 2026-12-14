@@ -45,6 +45,21 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
     await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
     openChat(chat)
   }
+  // Opening the project lands in a chat, as it does for the owner: the
+  // member's untouched blank one, or a new one (the host never stacks two).
+  // A viewer has none, and a member whose own Möbius or model can't carry a
+  // chat here (403, 422) keeps the Start a chat button, which says why.
+  async function startingChat() {
+    if (!membership.canEdit) return null
+    try {
+      const chat = await startGuestChat(projectId)
+      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
+      return chat
+    } catch (cause) {
+      if (cause?.status === 403 || cause?.status === 422) return null
+      throw cause
+    }
+  }
   useEffect(() => {
     const feed = followProject(projectId, queryClient)
     return () => feed.stop()
@@ -74,21 +89,40 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
   if (detail.isLoading || membership.query.isLoading) {
     return <p className="projects-empty" role="status">Opening {name}…</p>
   }
-  if (detail.isError || membership.query.isError || !detail.data) {
+  const retry = () => { void detail.refetch(); void membership.query.refetch() }
+  // Only a project that never opened shows the error instead of itself. A
+  // failed background check (the owner's Möbius briefly unreachable) keeps
+  // the open project, its settings and any unsaved text, and says so.
+  if (!detail.data || !membership.query.data) {
     return (
       <div className="projects-empty" role="alert">
         <p>{detail.error?.message || membership.query.error?.message || `Couldn’t open ${name}.`}</p>
-        <button type="button" onClick={() => { void detail.refetch(); void membership.query.refetch() }}>Try again</button>
+        <button type="button" onClick={retry}>Try again</button>
       </div>
     )
   }
+  const refreshError = detail.error || membership.query.error
+  // Removed from the project (or the project is gone), as opposed to the
+  // owner's Möbius being briefly out of reach: the screen still stays, so
+  // unsaved text can be copied, but it says plainly that nothing saves now.
+  const accessEnded = [detail.error, membership.query.error].some(error => [401, 403, 404].includes(error?.status))
   const owner = membership.members.find(member => member.role === 'owner')
   return (
+    <>
+    {(detail.isError || membership.query.isError) && (
+      <div className="member-project__refresh-error" role="alert">
+        <span>{accessEnded
+          ? `You no longer have access to ${name}. Copy anything you still need: it can’t be saved here.`
+          : `Couldn’t reach ${name}: ${refreshError?.message || 'the project is unavailable right now.'} Your open work is kept.`}</span>
+        <button type="button" onClick={retry}>Try again</button>
+      </div>
+    )}
     <ProjectWorkspace
       {...workspace}
       requestedTab={tabRequest}
       onOpenChat={openChat}
       onCreateChat={createChat}
+      onStartChat={startingChat}
       renderChat={chatId => <MemberProjectChat projectId={projectId} chatId={chatId} />}
       project={{ ...detail.data, id: projectId }}
       membership={{
@@ -97,6 +131,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
         members: membership.members,
       }}
     />
+    </>
   )
 }
 

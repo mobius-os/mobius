@@ -419,6 +419,37 @@ def test_reconcile_warns_on_markerless_pending_queue_but_leaves_it(db, caplog):
   ), "an accumulating idle queue must be surfaced as a warning"
 
 
+def test_reconcile_reads_pending_queues_through_their_partial_index(db):
+  """Boot must not read every chat's pending queue: the column sits after the
+  inline transcript, so that scan walks every transcript (about 30 s cold)."""
+  from sqlalchemy import event
+
+  from app.database import engine
+
+  _make_chat(db, "idle-empty", pending_messages=[])
+  _make_chat(
+    db, "idle-queued",
+    pending_messages=[{"role": "user", "content": "queued", "ts": 1}],
+  )
+  statements = []
+
+  def _capture(_conn, _cursor, statement, _params, _context, _many):
+    if "pending_messages" in statement and "FROM chats" in statement:
+      statements.append(statement)
+
+  event.listen(engine, "before_cursor_execute", _capture)
+  try:
+    chat_mod.reconcile_startup_chats(db)
+  finally:
+    event.remove(engine, "before_cursor_execute", _capture)
+
+  assert statements, "the idle-queue scan should still run"
+  with engine.connect() as conn:
+    for statement in statements:
+      plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement).fetchall()
+      assert any("ix_chats_pending_queue" in row[-1] for row in plan), plan
+
+
 def test_reconcile_preserved_queue_drains_on_next_post(db):
   """End-to-end of the owner-reported fix: a restart preserves the queue
   (reconcile leaves pending_messages set with no running row), and the

@@ -34,7 +34,7 @@ from app import contribution_pr_machine as machine
 from app import contribution_pull_status as pull_status
 from app import contribution_review_post_findings as post_findings
 from app import contribution_review_runs as reviews
-from app import contribution_records, models, owner_grants, schemas
+from app import app_connections, contribution_records, models, owner_grants, schemas
 from app.config import get_settings
 from app.database import get_db
 from app.deps import Principal, get_agent_run_principal, get_principal, reject_cross_site
@@ -95,11 +95,22 @@ class Ask:
   body: Any
 
 
+def _github_app(ask: Ask) -> str | None:
+  """The asking app's install nonce, checked as its own token is at a GitHub
+  route, which needs github_access."""
+  return _validate_submit_app(
+    ask.app_id, Principal(owner=ask.principal.owner, app_id=ask.app_id, scope="app"), ask.db)
+
+
 @dataclass(frozen=True)
 class Guarded:
   model: type[BaseModel]  # the guarded route's own request model
   describe: Callable[[Ask], Awaitable[dict]]  # the sheet: headline, facts, verb, tone
   scope: tuple[str, ...] = ()  # the route's path parameters besides the app id
+  app_nonce: Callable[[Ask], str | None] = _github_app  # may this app ask; its install nonce
+  # The body the grant is bound to, when the route binds more than the request
+  # names (the state it was confirmed in); the route spends it with the same.
+  bound: Callable[[Ask], BaseModel] | None = None
 
 
 def _fact(label: str, value) -> dict:
@@ -426,6 +437,18 @@ async def _describe_follow(ask: Ask) -> dict:
   ], "Follow" if starts else "Change", "caution")
 
 
+async def _describe_connection(ask: Ask) -> dict:
+  return app_connections.confirm_sheet(ask.db, ask.app_id, ask.body)[1]
+
+
+def _connection_app(ask: Ask) -> str | None:
+  return app_connections.confirm_sheet(ask.db, ask.app_id, ask.body)[0]
+
+
+def _connection_bound(ask: Ask) -> BaseModel:
+  return app_connections.bound_choice(app_connections.live_app(ask.db, ask.app_id), ask.body)
+
+
 # The one list of actions a grant can cover: the owner-tap routes of
 # contribution_reviews.py (Merge, the six status changes, a verdict decision,
 # a repair decision and a repair-scope amendment), Post, and Follow (a first follow-up grant for a sent
@@ -444,6 +467,10 @@ async def _describe_follow(ask: Ask) -> dict:
 # narrow case is settled: update-existing for a pull request followed in
 # ask-before-push mode refuses every caller but the owner's own press (no grant
 # is spent), so an agent cannot publish what it only prepared.
+#
+# Connection is not a GitHub action: it allows an app one of its declared
+# optional owner connections (app_connections.py), so the asking app is
+# checked by that declaration rather than by github_access.
 GUARDED = {
   "merge": Guarded(routes.DirectMerge, _describe_merge),
   "open_for_review": Guarded(routes.PullStatusChange, partial(_describe_status, name="ready")),
@@ -458,6 +485,8 @@ GUARDED = {
   "post_findings": Guarded(routes.PostFindings, _describe_post_findings, ("run_id",)),
   "respond_post": Guarded(RespondPost, _describe_respond_post),
   "follow": Guarded(publication.AutopilotToggleBody, _describe_follow, ("record_id",)),
+  "connection": Guarded(app_connections.ConnectionChoice, _describe_connection,
+                        app_nonce=_connection_app, bound=_connection_bound),
 }
 
 
@@ -496,10 +525,11 @@ async def _described(ask: GrantAsk, principal: Principal, db: Session) -> tuple[
     body = guarded.model.model_validate(ask.body)
   except ValidationError as exc:
     raise HTTPException(422, "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())) from exc
-  # Checked as the asking app's own token is at the route, which needs github_access.
-  nonce = _validate_submit_app(ask.app_id, Principal(owner=principal.owner, app_id=ask.app_id, scope="app"), db)
-  sheet = await guarded.describe(Ask(db, principal, ask.app_id, ask.scope, body))
-  binding = owner_grants.binding_sha256(ask.action, ask.app_id, ask.scope, body)
+  described = Ask(db, principal, ask.app_id, ask.scope, body)
+  nonce = guarded.app_nonce(described)
+  sheet = await guarded.describe(described)
+  bound = guarded.bound(described) if guarded.bound is not None else body
+  binding = owner_grants.binding_sha256(ask.action, ask.app_id, ask.scope, bound)
   return nonce, binding, sheet, owner_grants.sha256_json({"binding": binding, "sheet": sheet})
 
 

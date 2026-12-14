@@ -363,6 +363,100 @@ export function shownRequests(pending, showAll) {
   return showAll ? pending : pending.slice(0, REQUESTS_SHOWN)
 }
 
+/** Why a self-hosted Möbius has no email reset, for now. */
+export const MANAGED_ONLY = 'Email reset is available on Möbius deployments managed by mobius.you.'
+
+/** How email reset gets set up: there is no switch, the vault password does it. */
+export const SETS_ITSELF_UP = 'It sets itself up the next time you open Keys with your vault password.'
+
+/**
+ * Why the vault password can't be reset by email here, in a short line; ''
+ * when it can (or while the answer loads, so nothing flickers). On a managed
+ * Möbius email reset is always on: the vault password sets it up.
+ */
+export function recoveryHint(recovery) {
+  if (!recovery || recovery.enabled) return ''
+  if (recovery.available) return `Email reset isn’t set up yet. ${SETS_ITSELF_UP}`
+  if (recovery.reason === 'managed_only') return MANAGED_ONLY
+  return recovery.configured
+    ? 'Email reset is set up, but your Möbius account can’t be reached to check it right now.'
+    : 'Email reset can’t be reached right now.'
+}
+
+/**
+ * What "Forgot your password?" says when no code can be sent: email reset
+ * isn't set up on this vault yet, this Möbius can't keep it, or the account
+ * is out of reach for now.
+ */
+export function forgotWithoutReset(recovery) {
+  if (recovery?.available) {
+    return {
+      lede: 'Email reset isn’t set up on this vault yet, so a code can’t reset the password.',
+      sub: `${SETS_ITSELF_UP} Until then, a forgotten password can’t be reset and locked keys stay locked.`,
+      retry: false,
+    }
+  }
+  if (recovery?.reason === 'managed_only') {
+    return {
+      lede: MANAGED_ONLY,
+      sub: 'On this Möbius a forgotten password can’t be reset, and locked keys stay locked.',
+      retry: false,
+    }
+  }
+  return {
+    lede: 'Your Möbius account can’t be reached right now, so no code can be sent.',
+    sub: 'Try again shortly. Your password and keys are unchanged.',
+    retry: true,
+  }
+}
+
+/**
+ * Whether the Email reset row offers Set up now: only while this Möbius can
+ * keep a share and email reset isn't on (the account was out of reach when
+ * the password last set it up). There is no Turn off.
+ */
+export function offersSetUp(recovery) {
+  return Boolean(recovery?.available && !recovery.enabled)
+}
+
+/** The Keys page's Email reset row: its title and one quiet line. */
+export function recoveryRow(recovery) {
+  if (!recovery) return { title: 'Email reset', sub: 'Checking…' }
+  if (recovery.enabled) {
+    return {
+      title: 'Email reset is on',
+      sub: `Forgot the password? A code sent to ${recovery.email_hint || 'your account’s email'} sets a new one. Locked keys stay locked.`,
+    }
+  }
+  if (recovery.available) {
+    return {
+      title: 'Email reset isn’t set up yet',
+      sub: recovery.configured
+        ? 'Your Möbius account hasn’t confirmed it holds its half yet. Set it up now to finish.'
+        : 'Your Möbius account couldn’t be reached when it last tried. Set it up now with your vault password.',
+    }
+  }
+  if (recovery.configured) return { title: 'Email reset is set up here', sub: recoveryHint(recovery) }
+  return { title: 'Email reset', sub: recoveryHint(recovery) }
+}
+
+/** What a refused reset code says: attempts left, or ask for a new code. */
+export function resetCodeError(error) {
+  const detail = error?.detail
+  if (error?.code === 'wrong_code' && typeof detail?.attempts_left === 'number') {
+    const left = detail.attempts_left
+    return left > 0
+      ? `That code is wrong or has expired. ${left} ${left === 1 ? 'try' : 'tries'} left.`
+      : 'That code is wrong or has expired. Ask for a new code.'
+  }
+  return error?.message || 'The password couldn’t be reset.'
+}
+
+/** A typed reset code as the eight digits it holds (spaces and dashes ignored). */
+export function resetCodeDigits(text) {
+  return String(text || '').replace(/[\s-]/g, '')
+}
+
 /** What every place a key request shows says while the vault is down. */
 export const VAULT_DOWN = 'The key vault isn’t running. It starts with Möbius; a restart usually brings it back.'
 

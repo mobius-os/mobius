@@ -8,7 +8,7 @@ import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { CustomAnswerArea } from './QuestionCard.jsx'
 import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
-import { numberMark, optionRow } from './optionRow.jsx'
+import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
@@ -550,7 +550,7 @@ const foldsAside = entry => isEditable(entry.state) || entry.state === SECRET_OP
 
 function entryHead(entry) {
   // Only an approval is labelled: its choice is an authority, not an answer.
-  const label = entry.request.kind === 'approval' ? 'Approval' : ''
+  const label = entry.request.kind === 'approval' ? APPROVAL_LABEL : ''
   const tag = entry.state === UPDATED || entry.state === CHANGED ? 'Updated' : ''
   if (!label && !tag) return null
   return (

@@ -1263,6 +1263,15 @@ export const api = {
       body: JSON.stringify({ password, ...(forGood ? { for_good: true } : {}) }),
     }),
     relock: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/relock`, { method: 'POST' }),
+    // Email reset of a forgotten vault password: a code from the owner's mobius.you account.
+    recovery: (options = {}) => apiFetch('/keys/lock/recovery', options),
+    turnOnRecovery: (password) => apiFetch('/keys/lock/recovery', { method: 'POST', body: JSON.stringify({ password }) }),
+    sendResetCode: () => apiFetch('/keys/lock/recovery/code', { method: 'POST' }),
+    checkResetCode: (code) => apiFetch('/keys/lock/recovery/check', { method: 'POST', body: JSON.stringify({ code }) }),
+    resetPassword: (code, password) => apiFetch('/keys/lock/recovery/reset', {
+      method: 'POST',
+      body: JSON.stringify({ code, password }),
+    }),
     usage: (name, limit = 8) => apiFetch(
       `/keys/usage?${new URLSearchParams({ key: name, limit: String(limit) })}`,
     ),
@@ -1548,6 +1557,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // The project's knowledge (project_knowledge): instructions, memory and skills.
+    knowledge: (projectId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
+    ),
+    // The owner turns on an imported repository's instructions and skills.
+    reviewKnowledge: projectId => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
+    ),
+    // Files one of the owner's existing chats under the project (moving it from another).
+    linkChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
+      { method: 'PUT' },
+    ),
     // Takes the chat out of the project, back to the owner's ordinary chats; the chat is kept.
     unlinkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,

@@ -2,6 +2,7 @@
    its drawer on a phone. Rows and labels are the Möbius sidebar's own
    (Drawer.css); this file lays out the levels around them. */
 .project-nav {
+  position: relative;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -80,7 +81,6 @@
   cursor: pointer;
 }
 .project-nav__icon:hover { color: var(--text); background: var(--surface); }
-.project-nav__settings { margin-left: auto; }
 /* The header stands in for the Möbius bar: the same height and the same gap
    above the first row, so New chat lands where it does in the Möbius sidebar. */
 .project-nav__header {
@@ -126,25 +126,9 @@
 .project-nav__row .drawer__item-count { font-size: 12px; }
 .project-nav__group { display: flex; flex-direction: column; gap: 1px; margin-top: 10px; }
 
-/* Results: ordinary rows under Files; past three, a small label with See all. */
-.project-nav__artifacts { flex: none; display: grid; }
-.project-nav__artifacts--labelled { margin-top: 10px; }
-.project-nav__artifacts-head { display: flex; align-items: center; min-height: 30px; padding: 0 10px; color: var(--text); font-size: 14px; line-height: 20px; font-weight: 600; }
-.project-nav__artifacts-count { margin-left: 4px; color: var(--muted); font-weight: 500; }
-.project-nav__artifacts .project-nav__artifacts-all { margin-left: auto; padding: 4px 0; border: 0; color: var(--accent-text, var(--accent)); background: transparent; font: 500 12.5px/1 var(--font); cursor: pointer; }
-.project-nav__artifacts .project-nav__artifacts-all:hover { text-decoration: underline; text-underline-offset: 3px; }
-/* Result tiles take the line icons' exact size (the slot's font-size is its
-   icon size), so the name keeps the rows' shared gap. A fixed size, not 100%:
-   the slot's auto grid column would otherwise grow around an app icon's
-   fallback letters. */
-.project-nav__artifact .project-nav__artifact-icon,
-.project-nav__artifact .artifact-identity-icon { width: 1em; height: 1em; flex-basis: auto; border-radius: 5px; }
-.project-nav__artifact .project-nav__artifact-icon > span { font-size: .42em; line-height: 1; }
-.project-nav__artifact-status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.project-nav__artifact-status--failed { color: var(--danger); }
-.project-nav__artifact-spinner { width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--accent); animation: project-nav-spin .8s linear infinite; }
-@keyframes project-nav-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .project-nav__artifact-spinner { animation: none; } }
+/* Artifacts: the Möbius sidebar's Apps carousel (Drawer.css .drawer__apps-card,
+   ui/IconStrip.css). */
+.project-nav__artifacts { flex: none; }
 
 /* The project's chats: the Möbius sidebar's own rows under a Chats label. */
 .project-nav__chats { display: flex; flex-direction: column; gap: 1px; margin-top: 10px; }
@@ -200,10 +184,19 @@
 .project-finder-side .project-finder__explorer-scroll::-webkit-scrollbar { display: none; }
 .project-finder-side .project-finder__bar { padding: 0 2px 0 4px; border: 0; }
 .project-finder-side .project-tree__row { min-height: 34px; border-radius: 8px; }
-.project-finder-side .project-tree__row--active .project-tree__name { color: var(--accent-text, var(--accent)); }
+/* The open file reads in medium weight; its name keeps a changed file's
+   status colour, and is plain text otherwise. */
+.project-finder-side .project-tree__row--active .project-tree__name { font-weight: 500; }
+.project-finder-side .project-tree__row--active .project-tree__name:not([class*="project-tree__name--"]) { color: var(--text); }
+/* The filter's focus marks the whole pill with the neutral edge, as the name
+   row does, instead of the accent ring hugging (and clipping) the bare input. */
+.project-finder-side .project-finder__search { padding: 0 8px 0 4px; border-radius: 8px; }
+.project-finder-side .project-finder__search:focus-within { box-shadow: inset 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+.project-nav .project-finder-side .project-finder__search input:is(:focus, :focus-visible) { outline: none; box-shadow: none; }
+/* Move…: the item's name before the destination field. */
+.project-name-row__prefix { flex: 0 1 auto; max-width: 45%; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
 .project-finder-side .project-tree__main { padding-left: calc(8px + var(--tree-depth, 0) * 14px); font-size: 14px; }
 .project-finder-side .project-finder__list { padding: 0 0 12px; }
-.project-finder-side .project-inline-create { margin: 0 2px 8px; }
 /* A phone's drawer keeps the desktop tree's look: compact rows and no ⋯ on
    every row. A long press (or a focused row) brings the file actions. */
 .project-nav--overlay .project-finder-side .project-tree__row { min-height: 36px; -webkit-touch-callout: none; user-select: none; }
@@ -229,6 +222,24 @@
 .project-nav .project-finder-side .project-finder__commit input { min-height: 34px; font-size: 13px; }
 .project-nav .project-finder-side .project-finder__commit button { min-height: 34px; font-size: 11px; font-weight: 700; }
 
-/* My chats / Shared chats: the Möbius sidebar's Recents / Archived toggle. */
-.project-nav__chats-head { display: flex; align-items: center; gap: 6px; padding-right: 6px; }
+/* My chats / Shared chats: the Möbius sidebar's Recents / Archived toggle,
+   and at its end the owner's "add an existing chat" button. */
+.project-nav__chats-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-right: 6px; }
 .project-nav__chats-head .drawer__tabs { display: flex; align-items: center; padding: 0 6px 0 2px; }
+.project-nav__chats-add { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; color: var(--muted); background: transparent; cursor: pointer; }
+.project-nav__chats-add:hover, .project-nav__chats-add:focus-visible { color: var(--text); background: var(--surface-2); }
+.project-chat-linker { display: flex; flex-direction: column; gap: 1px; margin: 2px 0 8px; }
+.project-chat-linker__bar { display: flex; align-items: center; gap: 6px; padding: 0 6px 6px 8px; }
+.project-chat-linker__bar input { flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface); font: inherit; font-size: 13px; }
+.project-chat-linker__bar button { flex: 0 0 auto; height: 30px; padding: 0 10px; border: 0; border-radius: 8px; color: var(--text); background: var(--surface-2); font: inherit; font-size: 13px; cursor: pointer; }
+
+/* The edge grip and the bottom Settings row are the Möbius sidebar's own
+   (Drawer.css); the grip needs room outside the clipped nav. */
+.project-nav:not(.project-nav--overlay) { overflow: visible; }
+.project-nav__viewport { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.project-nav--resizing,
+.project-nav--resizing * { cursor: col-resize !important; user-select: none !important; }
+.project-nav__level--home .drawer__group--bottom { flex: none; }
+@media (min-width: 1024px) {
+  .project-nav:not(.project-nav--overlay) .project-nav__level { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+}

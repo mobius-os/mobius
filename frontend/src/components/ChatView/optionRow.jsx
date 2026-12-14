@@ -9,6 +9,12 @@ import {
 } from '../../lib/selectableTextControl.js'
 
 
+// The label of an owner card whose choice is an authority, not an answer: an
+// approval request (OwnerRequestsPanel), and a connected service's owner-only
+// card (QuestionCard). Kept here, with the row both already import, so neither
+// card pulls the other's module into its chunk.
+export const APPROVAL_LABEL = 'Approval'
+
 /**
  * The numbered mark of an owner-requests row, in its question's shape, as
  * radio buttons and checkboxes are told apart: a round chip for one choice

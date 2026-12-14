@@ -188,6 +188,9 @@ def test_self_and_unknown_handles_are_refused_before_creating_an_invite(client, 
   assert send(client, auth, project, handle="@ana").status_code == 400
   assert send(client, auth, project, handle="@nobody").status_code == 404
   assert send(client, auth, project, handle="not a handle!").status_code == 400
+  # Neither rule mobius.you has issued handles under allows these.
+  for malformed in ("-abc", "abc-", "-_-"):
+    assert send(client, auth, project, handle=malformed).status_code == 400
   assert db.query(models.ProjectInvite).count() == 0
 
 

@@ -60,8 +60,10 @@
   margin-top: 0;
 }
 
+/* Both classes: the solid hover above outweighs a lone .settings__btn--outline,
+   which turned every outline button solid on hover. */
 @media (hover: hover) and (pointer: fine) {
-  .settings__btn--outline:hover:not([aria-disabled="true"]) {
+  .settings__btn.settings__btn--outline:hover:not(:disabled):not([aria-disabled="true"]) {
     background: var(--surface-2);
   }
 }

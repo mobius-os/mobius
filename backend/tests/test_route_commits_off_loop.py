@@ -25,8 +25,6 @@ _ROUTES = Path(__file__).resolve().parents[1] / "app" / "routes"
 _ROUTE_METHODS = {"get", "post", "put", "patch", "delete", "api_route"}
 
 _KNOWN_LOOP_COMMITS = {
-  "app_consent.py:accept_consent",
-  "app_consent.py:revoke_consent",
   "apps.py:delete_app",
   "apps.py:delete_app_data",
   "apps.py:publish_hosted_app",

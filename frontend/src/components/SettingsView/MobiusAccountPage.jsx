@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import '../ui/Switch.css'
 import {
   ArrowUpRight,
   Camera,
@@ -21,10 +22,13 @@ import useAuthedImageUrl from '../../hooks/useAuthedImageUrl.js'
 import { AVATAR_PATH, avatarKey, mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
 import {
   AVATAR_TYPES,
-  HANDLE_PATTERN,
+  NEW_HANDLE_HINT,
+  NEW_HANDLE_PATTERN,
+  cleanHandleInput,
   avatarProblem,
   deploymentCanOpen,
   deploymentCanRecover,
+  deploymentEnvironment,
   deploymentIsBuilding,
   deploymentNeedsTracking,
   deploymentPresentation,
@@ -43,6 +47,7 @@ import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { showsCreditsRow, walletGlance } from '../../lib/creditsWallet.js'
 import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
 import LauncherSideSection from './LauncherSideSection.jsx'
+import useLauncherSide from './useLauncherSide.js'
 import Spinner from '../ui/Spinner.jsx'
 import './SettingsPage.css'
 import './MobiusAccountPage.css'
@@ -188,7 +193,7 @@ function HandleDialog({ current, onClose, onSave }) {
   const [error, setError] = useState('')
   const dialogRef = useRef(null)
   const inputRef = useRef(null)
-  const valid = HANDLE_PATTERN.test(value)
+  const valid = NEW_HANDLE_PATTERN.test(value)
   const close = useCallback(() => { if (!pending) onClose() }, [pending, onClose])
   useDialogFocus({ containerRef: dialogRef, initialFocusRef: inputRef, onClose: close })
 
@@ -229,7 +234,7 @@ function HandleDialog({ current, onClose, onSave }) {
         </p>
         <HandleField inputRef={inputRef} value={value} disabled={pending} invalid={Boolean(error)} onChange={next => { setValue(next); setError('') }} />
         <p className={`mobius-account__hint${error ? ' is-error' : ''}`} id="mobius-handle-hint" role={error ? 'alert' : undefined}>
-          {error || (valid ? 'We’ll confirm it’s available when you save.' : 'Use 3–30 lowercase letters, numbers or underscores.')}
+          {error || (valid ? 'We’ll confirm it’s available when you save.' : NEW_HANDLE_HINT)}
         </p>
         <div className="settings-actions mobius-account__dialog-actions">
           <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={pending} onClick={close}>Cancel</button>
@@ -260,7 +265,7 @@ function HandleField({ inputRef, value, disabled, invalid, onChange, id = 'mobiu
         aria-invalid={invalid || undefined}
         aria-describedby="mobius-handle-hint"
         disabled={disabled}
-        onChange={event => onChange(event.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))}
+        onChange={event => onChange(cleanHandleInput(event.target.value))}
       />
     </div>
   )
@@ -271,7 +276,7 @@ function ClaimHandle({ onSave }) {
   const [value, setValue] = useState('')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
-  const valid = HANDLE_PATTERN.test(value)
+  const valid = NEW_HANDLE_PATTERN.test(value)
   const submit = async event => {
     event.preventDefault()
     if (!valid || pending) return
@@ -296,7 +301,7 @@ function ClaimHandle({ onSave }) {
         <button type="submit" className="settings__btn settings__btn--sm" disabled={!valid || pending}>{pending ? 'Claiming…' : 'Claim handle'}</button>
       </div>
       <p className={`mobius-account__hint${error ? ' is-error' : ''}`} id="mobius-handle-hint" role={error ? 'alert' : undefined}>
-        {error || 'Use 3–30 lowercase letters, numbers or underscores.'}
+        {error || NEW_HANDLE_HINT}
       </p>
     </form>
   )
@@ -795,7 +800,18 @@ function RenameForm({ name, onSave, onClose }) {
   )
 }
 
-function DeploymentCard({ card, dashboard, selfHosted, active, canManage, onRename }) {
+const ENVIRONMENT_LABEL = { production: 'Production', staging: 'Staging' }
+
+/* Which mobius.you the launcher created a deployment on; only a developer's Möbius with a staging setup gets one. */
+function EnvironmentTag({ side }) {
+  return (
+    <span className={`settings-badge settings-badge--plain mobius-account__env mobius-account__env--${side}`} title={`Created on ${side === 'staging' ? 'staging.mobius.you' : 'mobius.you'}`}>
+      {ENVIRONMENT_LABEL[side]}
+    </span>
+  )
+}
+
+function DeploymentCard({ card, dashboard, selfHosted, active, canManage, environment, onRename }) {
   const [renaming, setRenaming] = useState(false)
   const instance = card.railway
   const name = instance?.name || card.name
@@ -815,7 +831,7 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, onRena
 
   return (
     <div className="mobius-account__deployment">
-      <div className="settings-item">
+      <div className={`settings-item${environment ? ' mobius-account__row--tagged' : ''}`}>
         <span className="settings-item__icon mobius-account__deploy-mark"><img src="/moebius.png" alt="" /></span>
         <span className="settings-item__body">
           <span className="settings-item__title">{name}</span>
@@ -827,6 +843,7 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, onRena
           </span>
         </span>
         <span className="settings-item__trail">
+          {environment && <EnvironmentTag side={environment} />}
           <span className={`settings-badge ${TONE_BADGE[state.tone] || ''}`}>
             {state.tone === 'progress' && <Spinner size={11} />}
             {state.label}
@@ -1032,7 +1049,7 @@ function RailwayRows({ railway, connect, onReconnectAccount }) {
   )
 }
 
-function DeploymentsSection({ identity, signedIn, active, railwayQuery, onReconnectAccount }) {
+function DeploymentsSection({ identity, signedIn, active, railwayQuery, launcherSide, onReconnectAccount }) {
   const queryClient = useQueryClient()
   const usable = signedIn && !identity.account_unavailable
   const railway = usable ? railwayQuery.data : null
@@ -1065,6 +1082,7 @@ function DeploymentsSection({ identity, signedIn, active, railwayQuery, onReconn
             selfHosted={identity.account_mode !== 'managed'}
             active={active}
             canManage={canManage}
+            environment={deploymentEnvironment(card, launcherSide)}
             onRename={rename}
           />
         ))}
@@ -1202,6 +1220,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
   // 'disconnect' | 'reconnect' while the Account confirm is open; 'signin-again' after a reconnect unlink.
   const [intent, setIntent] = useState(null)
   const wasActiveRef = useRef(active)
+  const launcherSide = useLauncherSide(Boolean(identity))
 
   useEffect(() => {
     if (active && !wasActiveRef.current) mobiusAccountQueries.invalidate(queryClient)
@@ -1274,6 +1293,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
         signedIn={accountSignedIn}
         active={active}
         railwayQuery={railwayQuery}
+        launcherSide={launcherSide}
         onReconnectAccount={mode === 'linked' ? () => setIntent('reconnect') : null}
       />
       {accountSignedIn && (
@@ -1285,7 +1305,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
           dashboard={dashboard}
         />
       )}
-      <LauncherSideSection />
+      <LauncherSideSection status={launcherSide} />
     </div>
   )
 }

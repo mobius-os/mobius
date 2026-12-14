@@ -7,7 +7,7 @@ globalThis.CustomEvent ??= class CustomEvent extends Event {
 }
 globalThis.location ??= { protocol: 'https:', host: 'me.example' }
 
-const { followProject, projectFeedUrl } = await import('../projectLive.js')
+const { followProject, projectFeedUrl, applyProjectChanges, refreshProjectKnowledge } = await import('../projectLive.js')
 
 function fakeClient() {
   const invalidated = []
@@ -185,4 +185,24 @@ test('a touch during a read that began before it starts another read, which is t
   feed.stop()
   unsubscribe()
   client.clear()
+})
+
+test('a file change also refreshes open Knowledge files and the Knowledge manifest', async () => {
+  const read = []
+  const queryClient = {
+    cancelQueries: async () => {},
+    invalidateQueries: async filter => { read.push(JSON.stringify(filter.queryKey)) },
+  }
+  applyProjectChanges(queryClient, 'p1', [{ kind: 'file_saved', path: 'AGENTS.md' }])
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(read.includes(JSON.stringify(['projects', 'knowledge-file', 'p1'])))
+  assert.ok(read.includes(JSON.stringify(['projects', 'knowledge', 'p1'])))
+})
+
+test('the owner’s change events refresh Knowledge the same way', async () => {
+  const read = []
+  const queryClient = { cancelQueries: async () => {}, invalidateQueries: async filter => { read.push(JSON.stringify(filter.queryKey)) } }
+  refreshProjectKnowledge(queryClient, 7)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(read.sort(), [JSON.stringify(['projects', 'knowledge', '7']), JSON.stringify(['projects', 'knowledge-file', '7'])].sort())
 })

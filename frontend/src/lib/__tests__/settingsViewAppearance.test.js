@@ -333,6 +333,16 @@ test('only top provider actions are pills; Updates inherits standard Settings co
   assert.match(providerCss, /\.provider-row__action\s*\{[^}]*border-radius:\s*999px;/s)
 })
 
+test('an outline button keeps its quiet hover instead of the solid one', () => {
+  const buttonCss = readFileSync(new URL('../../components/SettingsView/settingsButtons.css', import.meta.url), 'utf8')
+  const solid = buttonCss.match(/(\.settings__btn:hover[^{]*)\{/)?.[1]
+  const outline = buttonCss.match(/(\.settings__btn\.settings__btn--outline:hover[^{]*)\{[^}]*background:\s*var\(--surface-2\)/s)?.[1]
+  assert.ok(solid && outline, 'both hover rules exist')
+  // Selector weight in classes, pseudo-classes and attributes: the outline rule must not be lighter.
+  const weight = selector => (selector.match(/\.[\w-]+|:(?!:)[\w-]+|\[[^\]]+\]/g) || []).length
+  assert.ok(weight(outline) >= weight(solid), 'outline hover is at least as specific as the solid hover')
+})
+
 test('the Schedule panel floats over the page: centred on the Updates card, or a sheet on a phone', () => {
   const scheduleCss = readFileSync(new URL('../../components/SettingsView/AutomaticUpdates.css', import.meta.url), 'utf8')
   assert.match(scheduleCss, /\.platform-updates\s*\{[^}]*anchor-name:\s*--updates-card;/s)
