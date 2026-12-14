@@ -317,7 +317,7 @@ def running_raw_cron_jobs(proc_root: Path = PROC_ROOT) -> tuple[str, ...]:
   commands = [_command_line(proc_root, pid) for pid in shells]
   return tuple(
     _job_label(argv) for argv in commands
-    if argv and not app_cron.is_supervised_command(_cron_job_words(argv))
+    if argv and not app_cron.invokes_installed_runner(_cron_job_words(argv))
   )
 
 

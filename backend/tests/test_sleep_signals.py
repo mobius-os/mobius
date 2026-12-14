@@ -85,6 +85,17 @@ def test_a_file_named_like_the_runner_does_not_hide_a_raw_job(tmp_path, command)
   assert running_raw_cron_jobs(tmp_path) != ()
 
 
+def test_an_unrelated_script_with_the_runners_basename_is_still_a_raw_job(tmp_path):
+  write_process(tmp_path, 1, 0, "init")
+  write_process(tmp_path, 10, 1, "cron")
+  write_process(tmp_path, 11, 10, "cron")
+  write_process(tmp_path, 12, 11, "sh", [
+    "/bin/sh", "-c", "python3 /backup/app-job-runner.py --scheduled 9 /data/apps/k/job.sh",
+  ])
+
+  assert running_raw_cron_jobs(tmp_path) == ("backup/app-job-runner.py",)
+
+
 def test_only_a_job_the_runner_invokes_is_left_to_its_own_lock(tmp_path):
   write_process(tmp_path, 1, 0, "init")
   write_process(tmp_path, 10, 1, "cron")

@@ -245,7 +245,7 @@ def crontab_lines(text: str, zone: tzinfo = UTC) -> list[CronLine]:
     if not line or line.startswith("#") or _SETTING.match(line):
       continue
     job = _parse_job_line(line, zone)
-    jobs.append(replace(job, managed_app_job=True) if app_cron.is_supervised_crontab_entry(line) else job)
+    jobs.append(replace(job, managed_app_job=True) if app_cron.is_installed_runner_entry(line) else job)
   return jobs
 
 
@@ -261,7 +261,7 @@ def _parse_job_line(line: str, zone: tzinfo) -> CronLine:
     if len(parts) < 6:
       return CronLine(label, problem="incomplete crontab line")
     expression, command = " ".join(parts[:5]), parts[5]
-  if app_cron.is_wall_clock_gate(line):
+  if app_cron.is_installed_wall_clock_gate(line):
     return _wall_clock_gate(label, command)
   try:
     return CronLine(label, schedule=parse_cron_expression(expression), zone=zone)

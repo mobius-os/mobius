@@ -210,12 +210,12 @@ def test_a_declaration_cron_tz_would_reject_is_refused():
 
 GATE = (
   "* * * * * API_BASE_URL=http://localhost:8080 python3 "
-  "/data/platform/backend/scripts/app-job-runner.py --scheduled --wall-clock "
+  "/app/scripts/app-job-runner.py --scheduled --wall-clock "
   r"Europe/Berlin 30\ 5\ \*\ \*\ \* 3 /data/apps/memory/job.sh"
 )
 SUPERVISED = (
   "*/15 * * * * API_BASE_URL=http://localhost:8080 python3 "
-  "/data/platform/backend/scripts/app-job-runner.py --scheduled 10 "
+  "/app/scripts/app-job-runner.py --scheduled 10 "
   "/data/apps/contribute/job.sh"
 )
 CRONTAB = "\n".join([
@@ -314,3 +314,24 @@ def test_a_job_line_that_is_really_unreadable_is_still_reported_not_taken_for_a_
   lines = crontab_lines("5 4 * *\n0 0 * * * bad = value\nnot a schedule = at all\n")
 
   assert [bool(line.problem) for line in lines] == [True, False, True]
+
+
+def test_only_the_installed_runner_marks_a_job_as_a_managed_app_job():
+  from app import app_jobs
+
+  live = str(app_jobs.runner_script())
+  impostor = "/backup/app-job-runner.py"
+  text = "\n".join(
+    f"0 12 * * * python3 {runner} --scheduled 9 /data/apps/k/job.sh"
+    for runner in (live, "/app/scripts/app-job-runner.py", impostor, "scripts/app-job-runner.py")
+  )
+
+  assert [line.managed_app_job for line in crontab_lines(text)] == [True, True, False, False]
+
+
+def test_a_look_alike_wall_clock_gate_is_not_read_as_a_platform_gate():
+  gate = "* * * * * python3 /backup/app-job-runner.py --scheduled --wall-clock UTC 0\\ 3\\ *\\ *\\ * 9 /data/apps/k/job.sh"
+
+  (line,) = crontab_lines(gate)
+
+  assert not line.managed_app_job and line.wall_clock is None
