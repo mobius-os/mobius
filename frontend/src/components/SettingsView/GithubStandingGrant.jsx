@@ -49,8 +49,8 @@ export default function GithubStandingGrant({ connected = true }) {
       <p className="settings-item-panel__text">
         <strong>Merge my reviewed pull requests.</strong> In a "Finish it for me" review started from your own
         conversation, agents may merge and open for review pull requests you authored in these organizations once
-        an independent review clears that exact version (and, for a merge, its checks pass), and push repairs the
-        review asked for. A repaired version is reviewed again before it can merge. Everything else still asks you.
+        an independent review clears that exact version (and, for a merge, its checks pass), and push repairs to a
+        reviewed version or to one the merge queue removed. A repaired version is reviewed again before it can merge. Everything else still asks you.
       </p>
       {grants.map(grant => (
         <div className="settings-actions" key={grant.id}>
