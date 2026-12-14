@@ -13,7 +13,7 @@ function args(chatId, refs) {
     provisionalNewChat: false,
     searchAnchorKey: null,
     searchRevealId: null,
-    loadingOlderRef: refs.loading,
+    loadingRef: refs.loading,
     pageRef: refs.page,
     followupRafRef: refs.followup,
     retryRef: refs.retry,

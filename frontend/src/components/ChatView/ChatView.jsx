@@ -227,7 +227,7 @@ import { assistantReplyGroups, runningReplyAtTail } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
 import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from './replyFooter.js'
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
-import { newerHistoryBatches, olderHistoryBatches } from './olderHistoryBatches.js'
+import { newerHistoryBatches, newerPageOutcome, olderHistoryBatches } from './olderHistoryBatches.js'
 import {
   assistantReplyRoot,
   projectSettledSteerContinuations,
@@ -327,6 +327,9 @@ const CHAT_FETCH_TIMEOUT_MS = 15000
 const OWNER_BLOCK_GRACE_MS = 30000
 
 const MESSAGE_META_VISIBLE_MS = 5000
+// Why a send from a window detached from the latest message did not go.
+const LATEST_LOAD_FAILED_MESSAGE = 'The latest messages could not be loaded, so nothing was sent. Try again.'
+const LATEST_STILL_LOADING_MESSAGE = 'The latest messages are still loading. Try again in a moment.'
 // The floating jump-to-latest control is driven by follow-state plus physical
 // tail distance. Reserved reply room remains part of that range, so an upward
 // reader escape can reveal the control even while the latest row is visible.
@@ -1387,7 +1390,7 @@ export default function ChatView({
     provisionalNewChat,
     searchAnchorKey: decisionAnchorKey || searchReveal?.anchorKey,
     searchRevealId: searchReveal?.id,
-    loadingOlderRef: loadingOlder,
+    loadingRef: loadingOlder,
     pageRef: olderPageRef,
     followupRafRef: paginationFollowupRafRef,
     retryRef: olderHistoryRetryRef,
@@ -1405,7 +1408,7 @@ export default function ChatView({
     provisionalNewChat,
     searchAnchorKey: decisionAnchorKey || searchReveal?.anchorKey,
     searchRevealId: searchReveal?.id,
-    loadingOlderRef: loadingNewer,
+    loadingRef: loadingNewer,
     pageRef: newerPageRef,
     followupRafRef: newerPageFollowupRafRef,
     retryRef: newerHistoryRetryRef,
@@ -3105,11 +3108,14 @@ export default function ChatView({
         return
       }
       const msgs = detailCache.messages
-      setHasUnloadedNewer(hasUnloadedNewerMessages(detailCache))
+      const detached = hasUnloadedNewerMessages(detailCache)
+      setHasUnloadedNewer(detached)
+      // A detached window ends before the latest rows, where a delivered send
+      // would be: it cannot prove one missing. Attaching checks again.
       await reconcileFailedSendOutbox({
         visibleMessages: msgs,
         pendingMessages: runtime.pending_messages || [],
-        authoritative: true,
+        authoritative: !detached,
         expectedAttempt: activationFailedAttempt,
         expectedFetchGeneration: gen,
       })
@@ -3404,7 +3410,7 @@ export default function ChatView({
   function cancelOlderPage() {
     cancelOlderPageWork({
       pageRef: olderPageRef,
-      loadingOlderRef: loadingOlder,
+      loadingRef: loadingOlder,
       followupRafRef: paginationFollowupRafRef,
       retryRef: olderHistoryRetryRef,
     })
@@ -3625,18 +3631,15 @@ export default function ChatView({
       .then(data => {
         if (!requestIsCurrent()) return
         newerHistoryRetryRef.current.attempts = 0
-        // Jump-to-latest or a send may have replaced the window meanwhile.
-        if (!hasUnloadedNewerRef.current
-            || offsetRef.current + messagesRef.current.length !== after) {
+        const outcome = newerPageOutcome({
+          after,
+          detached: hasUnloadedNewerRef.current,
+          windowEnd: offsetRef.current + messagesRef.current.length,
+          pageOffset: data.offset,
+        })
+        if (outcome !== 'extend') {
           releasePage()
-          return
-        }
-        if (data.offset !== after) {
-          // The transcript no longer continues at `after` (it was rewritten
-          // under this window), so this page cannot extend it. Install the
-          // latest page instead of guessing at a splice.
-          releasePage()
-          void followLatestIncludingUnloaded()
+          if (outcome === 'rewritten') void followLatestIncludingUnloaded()
           return
         }
         const newer = data.messages || []
@@ -3731,11 +3734,15 @@ export default function ChatView({
       // now owns the stream decision.
       if (snapshot === undefined) return
       if (snapshot) runtime = snapshot
+    } else {
+      // The refresh above checks a restored failed send itself; otherwise the
+      // window that now reaches the latest message is the first that can.
+      void reconcileFailedSendOutbox({ authoritative: true })
     }
     if (shouldAttachRunningStream(runtime) && !isStreamingRef.current) {
       void connectToStream(true)
     }
-  }, [connectToStream, fetchMessages, hasUnloadedNewerRef, isStreamingRef])
+  }, [connectToStream, fetchMessages, hasUnloadedNewerRef, isStreamingRef, reconcileFailedSendOutbox])
 
   // Jump to latest. A detached window installs the latest page in place of
   // itself (the reader asked to be there) and then behaves as attached.
@@ -3751,13 +3758,13 @@ export default function ChatView({
     // direction: an older page's rows belong above the window it replaces.
     cancelOlderPageWork({
       pageRef: newerPageRef,
-      loadingOlderRef: loadingNewer,
+      loadingRef: loadingNewer,
       followupRafRef: newerPageFollowupRafRef,
       retryRef: newerHistoryRetryRef,
     })
     cancelOlderPageWork({
       pageRef: olderPageRef,
-      loadingOlderRef: loadingOlder,
+      loadingRef: loadingOlder,
       followupRafRef: paginationFollowupRafRef,
       retryRef: olderHistoryRetryRef,
     })
@@ -3795,6 +3802,16 @@ export default function ChatView({
     followLatest, chatId, queryClient, applyMessagesToView, applyOwnerProjection,
     setHasUnloadedNewer, hasUnloadedNewerRef, resumeLatestAfterAttach,
   ])
+
+  // Anything that starts a turn installs the latest message first, so its rows
+  // and stream land at the real tail. Resolves null once attached, otherwise
+  // the reason nothing should be sent.
+  const installLatestBeforeSend = useCallback(async () => {
+    if (!hasUnloadedNewerRef.current) return null
+    const alreadyLoading = loadingLatestRef.current
+    if (await followLatestIncludingUnloaded()) return null
+    return alreadyLoading ? LATEST_STILL_LOADING_MESSAGE : LATEST_LOAD_FAILED_MESSAGE
+  }, [hasUnloadedNewerRef, followLatestIncludingUnloaded])
 
 
   // `opts.pin` allows the shared submit-time rule to pin the message. Normal
@@ -3867,8 +3884,12 @@ export default function ChatView({
     // A send continues the latest turn. From a window detached from the
     // latest message, first install that message (as jump-to-latest does) so
     // the new row lands at the real tail and the ordinary pin rule applies.
-    // A failed or concurrent load sends nothing and keeps the draft.
-    if (hasUnloadedNewerRef.current && !(await followLatestIncludingUnloaded())) return false
+    // A failed or concurrent load sends nothing, keeps the draft and says why.
+    const latestFailure = await installLatestBeforeSend()
+    if (latestFailure) {
+      if (opts.composer !== false) setSendFailure(latestFailure)
+      return false
+    }
 
     const pin = opts.pin !== false  // default true
     // `composer: false` sends a message that is not the composer's draft (an
@@ -4501,8 +4522,7 @@ export default function ChatView({
     inputValueRef,
     acknowledgeFirstMessageAccepted,
     internalNav,
-    followLatestIncludingUnloaded,
-    hasUnloadedNewerRef,
+    installLatestBeforeSend,
   ])
 
   useEffect(() => {
@@ -4812,6 +4832,9 @@ export default function ChatView({
   // block's record), and a turn they started attaches like a recovered card
   // answer. A refusal as changed keeps the drafts and re-reads the list.
   const submitOwnerAnswers = useCallback(async (body) => {
+    // A turn the answers start lands at the real tail, as a composer send does.
+    const latestFailure = await installLatestBeforeSend()
+    if (latestFailure) throw new Error(latestFailure)
     let data
     try {
       data = await jsonOrThrow(await api.chats.ownerAnswers(chatId, {
@@ -4838,7 +4861,8 @@ export default function ChatView({
     if (data.status === 'started' || data.status === 'queued') resumeFollowAfterEntryAnswer()
     onOwnerActivityRef.current?.()
     return data
-  }, [chatId, applyOwnerProjection, commitMessages, readOwnerRequests, attachStartedTurn, bridgeHook, setServerRunningState, resumeFollowAfterEntryAnswer])
+  }, [chatId, applyOwnerProjection, commitMessages, readOwnerRequests, attachStartedTurn, bridgeHook, setServerRunningState, resumeFollowAfterEntryAnswer,
+    installLatestBeforeSend])
 
   // A request with the owner's typed text left the list: read the list once
   // to confirm before that text moves (a late snapshot can lack it).
@@ -5134,9 +5158,8 @@ export default function ChatView({
   const sendResume = useCallback(async (text, attachments, options) => {
     // Like doSend: the resumed turn's rows and stream belong at the real
     // tail, so a window detached from the latest message installs it first.
-    if (hasUnloadedNewerRef.current && !(await followLatestIncludingUnloaded())) {
-      throw new Error('The latest messages could not be loaded.')
-    }
+    const latestFailure = await installLatestBeforeSend()
+    if (latestFailure) throw new Error(latestFailure)
     const request = { chatId: String(chatId) }
     resumeRequestRef.current = request
     try {
@@ -5148,7 +5171,7 @@ export default function ChatView({
     }
   }, [
     chatId, helperDelegationId, sendAfterSettingsSaved, settingsSaved,
-    hasUnloadedNewerRef, followLatestIncludingUnloaded,
+    installLatestBeforeSend,
   ])
   const { resume: handleResume, state: resumeState } = useResume({
     chatId,
@@ -5490,7 +5513,11 @@ export default function ChatView({
     setSendFailure(null)
     try {
       // Like doSend: the started rows belong at the real tail.
-      if (hasUnloadedNewerRef.current && !(await followLatestIncludingUnloaded())) return
+      const latestFailure = await installLatestBeforeSend()
+      if (latestFailure) {
+        setSendFailure(latestFailure)
+        return
+      }
       const result = await sendAfterSettingsSaved('', undefined, { continuation: 'queue' })
       // Accepted (started or queued behind other work): the server released
       // every hold, including rows this turn did not start.
@@ -5540,6 +5567,13 @@ export default function ChatView({
   async function steerRows(steerRowsList) {
     // A Stop that has already begun is ending the turn a steer would target.
     if (handlingStopRef.current) return
+    // The steered rows leave the tray on the live stream's split event, which
+    // only an attached window receives.
+    const latestFailure = await installLatestBeforeSend()
+    if (latestFailure) {
+      setSendFailure(latestFailure)
+      return
+    }
     await steerRowsImpl(steerRowsList)
   }
 
@@ -6728,13 +6762,11 @@ export default function ChatView({
     : activeMirrorMsgIdx >= 0
       ? peerTimeline.messages[activeMirrorMsgIdx] || activeMirrorMsg
       : activeMirrorMsg
-  let lastVisibleMessageIndex = -1
-  for (let i = displayedMessages.length - 1; i >= 0 && !hasUnloadedNewer; i -= 1) {
-    if (!displayedMessages[i].hidden) {
-      lastVisibleMessageIndex = i
-      break
-    }
-  }
+  // A window detached from the latest message has no last row: its bottom is
+  // not the conversation's tail, so tail-only presentation keys off -1.
+  const lastVisibleMessageIndex = hasUnloadedNewer
+    ? -1
+    : displayedMessages.findLastIndex(message => !message.hidden)
 
   // Answering a card starts the turn the moment it is submitted, before the
   // server acknowledges it; a failed answer ends it and the controls return
@@ -6825,9 +6857,10 @@ export default function ChatView({
   const footers = useMemo(() => replyFooters({
     messages: peerTimeline.messages, replyGroups, liveIndex: footerLiveIndex,
     lastVisibleIndex: lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot,
-    questionPending, thinkingShown,
+    questionPending, thinkingShown, endsBeforeLatest: hasUnloadedNewer,
   }), [peerTimeline.messages, replyGroups, footerLiveIndex,
-    lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot, questionPending, thinkingShown])
+    lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot, questionPending, thinkingShown,
+    hasUnloadedNewer])
   const footerEnd = footers.current?.end ?? null
   useLayoutEffect(() => {
     if (!turnStarting) {

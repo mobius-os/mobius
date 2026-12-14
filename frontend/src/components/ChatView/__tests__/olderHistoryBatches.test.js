@@ -1,7 +1,7 @@
 // History batches preserve contiguous offsets and indivisible display groups.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { newerHistoryBatches, olderHistoryBatches } from '../olderHistoryBatches.js'
+import { newerHistoryBatches, newerPageOutcome, olderHistoryBatches } from '../olderHistoryBatches.js'
 
 const user = id => ({ role: 'user', id })
 const assistant = id => ({ role: 'assistant', id })
@@ -79,4 +79,15 @@ test('newer batch cuts do not bisect a hidden-carrier assistant reply', () => {
     && batch.rows.includes(newer[3])),
     'the reply and its hidden steer carrier mount in one commit')
   assert.deepEqual(batches.flatMap(batch => batch.rows), newer)
+})
+
+test('a newer page extends only the detached window it was requested for', () => {
+  const base = { after: 40, detached: true, windowEnd: 40, pageOffset: 40 }
+  assert.equal(newerPageOutcome(base), 'extend')
+  assert.equal(newerPageOutcome({ ...base, detached: false }), 'stale',
+    'jump to latest or a send attached the window meanwhile')
+  assert.equal(newerPageOutcome({ ...base, windowEnd: 60 }), 'stale',
+    'another page already moved the window end, so this cursor is spent')
+  assert.equal(newerPageOutcome({ ...base, pageOffset: 35 }), 'rewritten',
+    'a server offset other than the cursor means the transcript changed under the window')
 })

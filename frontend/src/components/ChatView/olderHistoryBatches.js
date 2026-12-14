@@ -71,3 +71,12 @@ export function newerHistoryBatches(newer, visible, offset, targetSize = 5) {
   }
   return batches
 }
+
+// What a fetched newer page (`?after=`) may do to the window it was requested
+// for. 'stale': the window moved on (jump to latest, a send, another page),
+// so drop it. 'rewritten': the transcript no longer continues at `after`, so
+// install the latest page rather than guess at a splice. 'extend': append it.
+export function newerPageOutcome({ after, detached, windowEnd, pageOffset }) {
+  if (!detached || windowEnd !== after) return 'stale'
+  return pageOffset === after ? 'extend' : 'rewritten'
+}

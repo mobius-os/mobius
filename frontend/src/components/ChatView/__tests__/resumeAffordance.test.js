@@ -365,11 +365,28 @@ test('runtime-only refresh waits for Resume acknowledgement without blocking tra
 test('Resume from a window detached from the latest message installs that message first', () => {
   const sendResume = chatView.match(/const sendResume = useCallback\(async[\s\S]*?\n  \]\)/)?.[0] || ''
   assert.match(sendResume,
-    /if \(hasUnloadedNewerRef\.current && !\(await followLatestIncludingUnloaded\(\)\)\) \{\s*throw /,
+    /const latestFailure = await installLatestBeforeSend\(\)\s*if \(latestFailure\) throw new Error\(latestFailure\)/,
     'the transcript card and the Goal rail resume through sendResume, so its started rows '
     + 'and stream must land at the real tail, as a composer send does')
-  assert.ok(sendResume.indexOf('followLatestIncludingUnloaded()') < sendResume.indexOf('sendRecoveryResume('),
+  assert.ok(sendResume.indexOf('installLatestBeforeSend()') < sendResume.indexOf('sendRecoveryResume('),
     'the latest message is installed before the resume request is sent')
+})
+
+test('Every turn-starting path installs the latest message first and says why when it cannot', () => {
+  const install = chatView.match(/const installLatestBeforeSend = useCallback\(async[\s\S]*?\n  \}, \[/)?.[0] || ''
+  assert.match(install, /LATEST_STILL_LOADING_MESSAGE : LATEST_LOAD_FAILED_MESSAGE/,
+    'a concurrent load and a failed load each get their own reason')
+  for (const [name, start] of [
+    ['composer send', 'const doSend = useCallback('],
+    ['owner-request answers', 'const submitOwnerAnswers = useCallback('],
+    ['queue continuation', 'async function handleSendQueue('],
+    ['steer', 'async function steerRows('],
+  ]) {
+    const at = chatView.indexOf(start)
+    assert.ok(at >= 0, `${name} exists`)
+    const body = chatView.slice(at, at + 4000)
+    assert.match(body, /await installLatestBeforeSend\(\)/, `${name} installs the latest message first`)
+  }
 })
 
 test('Installing the latest page cancels history pages still loading in either direction', () => {

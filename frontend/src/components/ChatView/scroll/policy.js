@@ -35,15 +35,15 @@ export function olderHistoryRetryDelayMs(attempt) {
   return HISTORY_RETRY_DELAYS_MS[index]
 }
 
+function historyPrefetchDistance(viewportHeight) {
+  return Math.max(dpx(HISTORY_PREFETCH_MIN_PX), viewportHeight * HISTORY_PREFETCH_VIEWPORTS)
+}
+
 export function olderHistoryShouldLoad(scrollEl, { userDriven = false } = {}) {
   if (!scrollEl) return false
   const viewportHeight = Number(scrollEl.clientHeight) || 0
-  const prefetchDistance = Math.max(
-    dpx(HISTORY_PREFETCH_MIN_PX),
-    viewportHeight * HISTORY_PREFETCH_VIEWPORTS,
-  )
   return scrollEl.scrollHeight <= viewportHeight + 1
-    || (userDriven && scrollEl.scrollTop <= prefetchDistance)
+    || (userDriven && scrollEl.scrollTop <= historyPrefetchDistance(viewportHeight))
 }
 
 /** Mirror of olderHistoryShouldLoad for a window detached from the latest
@@ -52,13 +52,9 @@ export function olderHistoryShouldLoad(scrollEl, { userDriven = false } = {}) {
 export function newerHistoryShouldLoad(scrollEl, { userDriven = false } = {}) {
   if (!scrollEl) return false
   const viewportHeight = Number(scrollEl.clientHeight) || 0
-  const prefetchDistance = Math.max(
-    HISTORY_PREFETCH_MIN_PX,
-    viewportHeight * HISTORY_PREFETCH_VIEWPORTS,
-  )
   const distanceToBottom = scrollEl.scrollHeight - viewportHeight - scrollEl.scrollTop
   return scrollEl.scrollHeight <= viewportHeight + 1
-    || (userDriven && distanceToBottom <= prefetchDistance)
+    || (userDriven && distanceToBottom <= historyPrefetchDistance(viewportHeight))
 }
 
 /** Historical rows are inserted because of the reader's own upward gesture.
