@@ -10,6 +10,24 @@ export function getMediaChatId(src) {
   return match ? match[1] : null
 }
 
+// A plain link to this instance's chat media needs the signed-in viewer: a new
+// tab has no credential. Never treat a lookalike path on another origin, a URL
+// that carries its own query or fragment, or another API resource as one.
+export function privateChatImageLink(href, origin, base = '') {
+  try {
+    const url = new URL(href, origin)
+    if (url.origin !== origin || url.search || url.hash) return null
+    const prefix = `${base}/api/chats/`
+    if (!url.pathname.startsWith(prefix)) return null
+    const match = url.pathname.slice(prefix.length)
+      .match(/^([A-Za-z0-9-]+)\/media\/([A-Za-z0-9][A-Za-z0-9._-]*\.(?:png|jpe?g|gif|webp|avif|bmp))$/i)
+    if (!match || match[2].includes('..')) return null
+    return { chatId: match[1], path: url.pathname }
+  } catch {
+    return null
+  }
+}
+
 export function previewSrcForChatMedia(src) {
   const value = String(src || '')
   const match = value.match(CHAT_MEDIA_PATH_RE)
