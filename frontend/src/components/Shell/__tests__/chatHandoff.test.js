@@ -165,7 +165,7 @@ test('activation presents a confirmed running transcript while stream catch-up r
     'an activation error before ready must not erase the unconsumed saved coordinate')
   assert.match(
     chatView,
-    /setInitialEntryPhase\(activationEntryPhase\(\{\s*attachesToStream,\s*detached: hasUnloadedNewerRef\.current,\s*\}\)\)[\s\S]*if \(running\) \{[\s\S]*if \(attachesToStream\) \{\s*connectToStream\(false\)/,
+    /setInitialEntryPhase\(settledEntryPhase\(\{\s*attachesToStream,\s*detached: hasUnloadedNewerRef\.current,\s*\}\)\)[\s\S]*if \(running\) \{[\s\S]*if \(attachesToStream\) \{\s*connectToStream\(false\)/,
     'a running persisted frame keeps an explicit reconciliation phase while its stream attaches',
   )
   assert.match(

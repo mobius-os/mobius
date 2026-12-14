@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  activationEntryPhase,
+  settledEntryPhase,
   answerKeepsCurrentTurn,
   answerTurnDisposition,
   canFastForwardQueue,
@@ -403,9 +403,9 @@ test('a parked owner question uses compact history until its answer resumes the 
 })
 
 test('a running activation awaits stream catch-up only when its stream attaches now', () => {
-  assert.equal(activationEntryPhase({ attachesToStream: true }), 'stream-catchup')
-  assert.equal(activationEntryPhase({ attachesToStream: false }), 'ready')
-  assert.equal(activationEntryPhase({
+  assert.equal(settledEntryPhase({ attachesToStream: true }), 'stream-catchup')
+  assert.equal(settledEntryPhase({ attachesToStream: false }), 'ready')
+  assert.equal(settledEntryPhase({
     attachesToStream: true,
     detached: true,
   }), 'ready', 'a detached window defers its stream, so no catch-up can settle the phase')

@@ -487,7 +487,7 @@ export function shouldAttachRunningStream({
  * A detached window defers its stream, so no catch-up will arrive to end that
  * phase: it is ready at once.
  */
-export function activationEntryPhase({
+export function settledEntryPhase({
   attachesToStream = false,
   detached = false,
 } = {}) {

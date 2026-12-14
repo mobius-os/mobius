@@ -229,7 +229,6 @@ import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from 
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
 import { newerHistoryBatches, newerPageOutcome, olderHistoryBatches } from './olderHistoryBatches.js'
 import {
-  activationEntryPhase,
   assistantReplyRoot,
   projectSettledSteerContinuations,
   projectSteerContinuationMessage,
@@ -252,6 +251,7 @@ import {
   runtimeSnapshot,
   runtimeSnapshotTransition,
   shouldRepairRuntimeStream,
+  settledEntryPhase,
   shouldRetireRestoredQuestionSnapshot,
   shouldAttachRunningStream,
   shouldAdoptRuntimeAssistantOwner,
@@ -2988,7 +2988,7 @@ export default function ChatView({
       // stable in-progress assistant surface. Subscribe-time replay reconciles
       // into that same row after presentation instead of holding the outgoing
       // chat—and its stale reading cues—through the transport catch-up.
-      setInitialEntryPhase(activationEntryPhase({
+      setInitialEntryPhase(settledEntryPhase({
         attachesToStream,
         detached: hasUnloadedNewerRef.current,
       }))
