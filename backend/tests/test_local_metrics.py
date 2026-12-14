@@ -245,3 +245,20 @@ def test_memory_leaves_out_file_cache_the_kernel_can_drop(system, version):
   # not 95%.
   memory = local_metrics._memory_section(local_metrics._container_cgroups())
   assert memory == {"label": "1.8 GB", "limit_label": "4 GB", "percent": "45%"}
+
+
+@pytest.mark.parametrize("leaf_limit, inherited", [
+  (2 ** 63 - 4096, 1024 ** 3),  # unlimited leaf under a hidden 1 GB parent cap
+  (4 * 1024 ** 3, 1024 ** 3),   # a looser explicit leaf cap
+])
+def test_docker_cgroup_v1_reads_the_limit_inherited_from_a_hidden_parent(system, leaf_limit, inherited):
+  proc, cgroup = system
+  # Only the container's group is mounted, so its parents cannot be read; the
+  # kernel still reports the effective inherited cap in memory.stat.
+  _write(proc, "self/cgroup", "3:memory:/docker/abc\n")
+  _write(cgroup, "memory/memory.usage_in_bytes", str(512 * 1024 ** 2))
+  _write(cgroup, "memory/memory.limit_in_bytes", str(leaf_limit))
+  _write(cgroup, "memory/memory.stat", f"hierarchical_memory_limit {inherited}\n")
+
+  memory = local_metrics._memory_section(local_metrics._container_cgroups())
+  assert memory == {"label": "512 MB", "limit_label": "1 GB", "percent": "50%"}

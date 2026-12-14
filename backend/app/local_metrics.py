@@ -185,6 +185,12 @@ def _mem_limit(groups: dict[str, list[Path]]) -> tuple[int | None, bool]:
       if value is not None:
         limits.append(value)
         break
+    # cgroup v1 also reports the tightest cap inherited from ancestors, which
+    # matters when only the container's own group is mounted and its parents
+    # cannot be read.
+    inherited = cgroup_memory_stat(level).get("hierarchical_memory_limit")
+    if inherited is not None:
+      limits.append(inherited)
   if limits and (host is None or min(limits) < host):
     return min(limits), False
   return host, True
