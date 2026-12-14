@@ -3371,11 +3371,12 @@ async def switch_chat_provider(
   """Move a chat to another provider and atomically commit its handover.
 
   No provider is asked to prepare anything: the handover is assembled from the
-  chat's saved note and the messages after its digest (``direct_handover``),
+  chat's newest messages, summary and journal (``direct_handover``),
   so a switch takes the same moment whatever the chat's size and works while
   either provider is out of allowance. The writer appends that context,
   changes provider/settings, and clears the outgoing session in one
-  transaction. Any contention failure leaves every durable field unchanged.
+  transaction, refusing if the transcript changed after the handover was
+  built. Any contention failure leaves every durable field unchanged.
   A project member who pays for their own chat switches it through its
   embedded session (``get_chat_lifecycle_principal``); their pick never
   becomes the owner's default for new chats.
@@ -3389,22 +3390,16 @@ async def switch_chat_provider(
     )
 
 
-def _switch_handover(
-  data_dir: str, chat_id: str, messages: list[dict],
-) -> tuple[str, str | None]:
-  """Return the handover text and the digest hash its commit must still match."""
-  from app.chat_continuity import digest_fingerprint, read_note
-  from app.chat_notes import extract_full_digest
+def _switch_handover(data_dir: str, chat_id: str, messages: list[dict]) -> str:
+  """Return the handover text built from ``messages`` and the saved note."""
+  from app.chat_continuity import read_note
   from app.compaction import CompactionError
   from app.direct_handover import build_direct_handover
 
-  note = read_note(data_dir, chat_id)
   try:
-    handover = build_direct_handover(note, messages)
+    return build_direct_handover(read_note(data_dir, chat_id), messages)
   except CompactionError as exc:
     raise HTTPException(status_code=422, detail=str(exc))
-  digest = extract_full_digest(note)
-  return handover, digest_fingerprint(digest) if digest is not None else None
 
 
 async def _switch_chat_provider_locked(
@@ -3506,7 +3501,7 @@ async def _switch_chat_provider_locked(
     raise HTTPException(status_code=409, detail=auth_error)
 
   messages = list(transcript_rows.history(chat))
-  handover, source_digest_hash = _switch_handover(data_dir, chat_id, messages)
+  handover = _switch_handover(data_dir, chat_id, messages)
 
   ack = get_writer().submit(
     SwitchProviderWithCompaction(
@@ -3517,7 +3512,6 @@ async def _switch_chat_provider_locked(
       settings_patch=settings_patch,
       summary=handover,
       source_messages_hash=messages_fingerprint(messages),
-      source_digest_hash=source_digest_hash,
       data_dir=data_dir,
       request_fingerprint=request_fingerprint,
     )
@@ -3606,8 +3600,7 @@ async def compact_chat(
     except CompactionError as exc:
       raise HTTPException(422, str(exc)) from exc
   from app.chat_queue import get_transition_lock
-  from app.chat_continuity import read_note, recovery_source
-  from app.chat_notes import extract_full_digest
+  from app.chat_continuity import read_note
   from app.chat_writer import (
     PersistCompaction, alloc_run_token, await_ack, get_writer,
     messages_fingerprint,
@@ -3639,25 +3632,13 @@ async def compact_chat(
       messages = list(transcript_rows.history(chat))
       data_dir = get_settings().data_dir
       try:
-        note = read_note(data_dir, chat_id)
-        source_digest = extract_full_digest(note)
-        source_messages = messages
-        source_note_hash = None
-        try:
-          source_digest, source_messages = recovery_source(note, messages)
-        except ValueError:
-          # Legacy or changed notes cannot replace history. Preserve the old
-          # full-transcript backstop, including its existing work limits.
-          pass
-        else:
-          source_note_hash = hashlib.sha256(note.encode("utf-8")).hexdigest()
         instructions = body.instructions if body is not None else None
         settings_obj = chat.agent_settings_json or {}
         summary = await summarize_chat(
-          source_messages,
+          messages,
           data_dir=data_dir,
           provider_id=source_provider,
-          source_digest=source_digest,
+          note=read_note(data_dir, chat_id),
           model=settings_obj.get("model"),
           effort=settings_obj.get("effort"),
           custom_instructions=instructions,
@@ -3677,7 +3658,6 @@ async def compact_chat(
           summary=summary,
           expected_provider=source_provider,
           source_messages_hash=messages_fingerprint(messages),
-          source_note_hash=source_note_hash,
         )))
       except Exception:
         raise HTTPException(

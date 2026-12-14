@@ -4996,14 +4996,15 @@ def _park_exit(
 
 
 async def _recover_oversized_turn(*, sink, chat_id: str, run_gen: int | None):
-  """One source-fenced compaction, then the existing durable park/sweep handoff.
+  """One source-fenced recovery, then the existing durable park/sweep handoff.
 
-  Failed synthesis never retires the session. A durable claim precedes any
-  model call; a crash or another oversized response cannot renew its budget.
+  The fresh session continues from the direct handover (the newest messages
+  with the chat's summary, journal and latest briefing), built without a model
+  call. A durable claim precedes it, so a crash or another oversized response
+  cannot renew the one attempt; a failed attempt never retires the session.
   Queued owner input wins, and helpers never gain new replay permission.
   """
-  from app.compaction import PreparedNoteRecovery, RecoverySynthesisHandle
-  from app.config import get_settings
+  from app.compaction import PreparedNoteRecovery
 
   prepared = None
   try:
@@ -5014,28 +5015,8 @@ async def _recover_oversized_turn(*, sink, chat_id: str, run_gen: int | None):
         source = await _await_ack(get_writer().submit(BeginNoteRecovery(
           chat_id=chat_id, run_token=sink.run_token or "", generation=run_gen,
         )))
-    if source is not None:
-      if _run_generation_superseded(chat_id, run_gen) or draining:
-        return chat_queue.TerminalDisposition.STALE_NO_ACTION
-      task = asyncio.create_task(source.summarize(data_dir=get_settings().data_dir))
-      handle = RecoverySynthesisHandle(chat_id, task)
-      registry.register(handle)
-      # Restart/Stop must see this exact run while its isolated synthesis is
-      # active; late owner messages still queue (this handle cannot steer).
-      register_active_sink(chat_id, sink)
-      try:
-        briefing = await task
-        prepared = PreparedNoteRecovery(source, briefing)
-      except asyncio.CancelledError:
-        # Owner Stop/restart cancels the isolated synthesis, not another turn.
-        if not _run_generation_superseded(chat_id, run_gen) and not draining:
-          raise
-      finally:
-        unregister_active_sink(chat_id, sink)
-        if registry.get_handle(chat_id, handle.kind) is handle:
-          registry.unregister(chat_id, handle.kind)
-          if not _run_generation_superseded(chat_id, run_gen) and not draining:
-            registry.mark_starting(chat_id)
+        if source is not None:
+          prepared = PreparedNoteRecovery(source, source.handover())
   except Exception:
     _get_logger().warning("note-based recovery failed chat_id=%s", chat_id, exc_info=True)
 
@@ -6743,7 +6724,7 @@ async def _run_chat_impl_with_db(
 
   # A retired session is reseeded below from the chat's current saved state,
   # exactly as a lost session is. Replaying a stored handover as well would
-  # hand the same digest over twice.
+  # hand the same history over twice.
   if starts_fresh and not session_retired and run_policy is None:
     compaction_brief = _latest_compaction_brief(chat_row)
     if compaction_brief:

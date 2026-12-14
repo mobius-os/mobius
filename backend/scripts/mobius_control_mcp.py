@@ -2216,7 +2216,7 @@ _TOOL_DEFINITIONS = {
         "next_action": {"type": "string", "description": "Next step for unfinished work. Do not combine with complete."},
         "complete": {
           "type": "boolean", "enum": [True],
-          "description": "Set true after verifying the whole outcome. No separate success summary. Keep useful verification evidence in task results or the chat note; communicate the outcome and any consequential caveats in your normal final reply. Do not combine with next_action; final task edits may share this call.",
+          "description": "Set true after verifying the whole outcome. No separate success summary. Keep useful verification evidence in task results and the current state in the chat summary; communicate the outcome and any consequential caveats in your normal final reply. Do not combine with next_action; final task edits may share this call.",
         },
         "cannot_complete": {
           "type": "object", "additionalProperties": False,

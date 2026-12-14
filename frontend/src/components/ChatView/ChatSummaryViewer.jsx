@@ -1,4 +1,4 @@
-/* ChatSummaryViewer shows the chat name, replaceable chat summary, and append-only full digest. */
+/* ChatSummaryViewer shows the chat name, replaceable chat summary, and append-only journal. */
 
 import { useEffect, useRef, useState } from 'react'
 import { apiFetch, chatPath } from '../../api/client.js'
@@ -107,13 +107,13 @@ export default function ChatSummaryViewer({ chatId, onClose }) {
               </section>
               <section className="chat-summary__layer">
                 <div className="chat-summary__layer-head">
-                  <h3>Full digest</h3>
-                  <p>Accumulated decisions and evidence retained for safe continuation.</p>
+                  <h3>Journal</h3>
+                  <p>Decisions and findings recorded when they happened; not a full record.</p>
                 </div>
                 <div className="chat-summary__layer-body">
                   {state.layers.digest
                     ? <StandardMarkdown text={state.layers.digest} math={false} />
-                    : <p className="chat-summary__empty">No full digest entries have been saved yet.</p>}
+                    : <p className="chat-summary__empty">Nothing has been recorded in the journal yet.</p>}
                 </div>
               </section>
             </div>
