@@ -17,7 +17,7 @@ import path from 'node:path'
 // composer's editor moved behind a dynamic import).
 export const FIRST_PAINT_JS_GZIP_BUDGET = 580 * 1024
 // Chunks that must never be part of that closure.
-export const DEFERRED_CHUNK_NAMES = Object.freeze(['codemirror', 'MarkdownComposer', 'katex'])
+export const DEFERRED_CHUNK_NAMES = Object.freeze(['codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel'])
 
 const STATIC_IMPORT = /(?:^|[;\s}])(?:import|export)\s*(?:[\w$*{}\s,]*?from\s*)?["'](\.\/[^"']+\.js)["']/g
 
