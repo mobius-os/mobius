@@ -133,9 +133,15 @@ if [ "$mode" = "commits" ]; then
   for sha in "${commits[@]}"; do
     # A commit whose change upstream already has becomes empty; keep it so the
     # empty result below reports "nothing to prepare" rather than a conflict.
-    if ! git -C "$dest" cherry-pick --keep-redundant-commits "$sha" >/dev/null 2>&1; then
+    if ! output="$(git -C "$dest" cherry-pick --keep-redundant-commits "$sha" 2>&1)"; then
       conflicts="$(git -C "$dest" -c core.quotePath=false diff --name-only --diff-filter=U)"
       git -C "$dest" cherry-pick --abort >/dev/null 2>&1
+      if [ -z "$conflicts" ]; then
+        # Not a conflict (identity, hook, lock): git's own reason says what to fix.
+        err "could not cherry-pick $(git -C "$ROOT" log -1 --format='%h %s' "$sha"); nothing was kept:"
+        printf '%s\n' "$output" | sed 's/^/    /' >&2
+        exit 1
+      fi
       err "$(git -C "$ROOT" log -1 --format='%h %s' "$sha") does not apply to $remote/$base (${base_sha:0:12})."
       while IFS= read -r f; do
         [ -n "$f" ] && printf '    conflicts: %s\n' "$f" >&2
@@ -152,7 +158,7 @@ else
     mapfile -d '' -t source_files < <(git -C "$ROOT" ls-tree -r -z --name-only "$from" -- "${items[@]}")
   else
     mapfile -d '' -t source_files < <(git -C "$ROOT" ls-files -z --cached --others --exclude-standard -- "${items[@]}" \
-      | while IFS= read -r -d '' f; do [ -e "$ROOT/$f" ] && printf '%s\0' "$f"; done)
+      | while IFS= read -r -d '' f; do { [ -e "$ROOT/$f" ] || [ -L "$ROOT/$f" ]; } && printf '%s\0' "$f"; done)
   fi
   mapfile -d '' -t base_files < <(git -C "$dest" ls-files -z -- "${items[@]}")
   for f in "${base_files[@]}"; do
@@ -165,7 +171,8 @@ else
   else
     for f in "${source_files[@]}"; do
       mkdir -p "$dest/$(dirname "$f")"
-      cp -p "$ROOT/$f" "$dest/$f"
+      # -P copies a symlink as the link itself, never the file it points to.
+      cp -P -p "$ROOT/$f" "$dest/$f"
       git -C "$dest" add -- "$f"
     done
   fi
@@ -262,6 +269,6 @@ else
   echo "  OK (history, private paths and names, credential-like text)"
 fi
 echo "Nothing was pushed and no pull request was opened."
-echo "Remove the checkout when done: git -C $ROOT worktree remove --force $dest"
+printf 'Remove the checkout when done: git -C %q worktree remove --force %q\n' "$ROOT" "$dest"
 [ "${#privacy[@]}" -eq 0 ] || exit 1
 exit 0

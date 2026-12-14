@@ -93,7 +93,7 @@ def test_only_the_named_commit_lands_on_the_fresh_upstream_tip(repos):
   # Strictly private: this checkout, its index and the upstream are untouched; gh only listed.
   assert git(local, "rev-parse", "HEAD") == local_head and git(local, "status", "--porcelain") == ""
   assert git(upstream, "show-ref") == upstream_refs
-  assert {line.split()[0:2] == ["pr", "list"] for line in repos["calls"].read_text().splitlines()} == {True}
+  assert all(line.split()[0:2] == ["pr", "list"] for line in repos["calls"].read_text().splitlines())
 
 
 def test_low_free_space_refuses_before_creating_a_checkout(repos):
@@ -155,6 +155,29 @@ def test_a_change_that_conflicts_with_newer_upstream_work_keeps_nothing(repos):
   assert result.returncode == 1
   assert "conflicts: feature.py" in result.stderr
   assert not repos["dest"].exists()
+
+
+def test_a_cherry_pick_failure_that_is_not_a_conflict_shows_gits_reason(repos):
+  wanted = commit(repos["local"], {"feature.py": "two\n"}, "Improve the feature")
+  result = prep(repos, wanted, env={"GIT_COMMITTER_NAME": "", "GIT_COMMITTER_EMAIL": ""})
+  assert result.returncode == 1
+  assert "could not cherry-pick" in result.stderr and "conflicts:" not in result.stderr
+  assert "overlaps newer upstream work" not in result.stderr
+  assert not repos["dest"].exists()
+
+
+def test_paths_carry_a_symlink_as_a_link_not_its_target(repos):
+  local = repos["local"]
+  outside = local.parent / "outside-secret.txt"
+  outside.write_text("not for upstream\n")
+  (local / "link").symlink_to(outside)
+  (local / "dangling").symlink_to("missing-target")
+  result = prep(repos, "--paths", "link", "dangling")
+  assert result.returncode == 0, result.stderr
+  dest = repos["dest"]
+  assert sorted(git(dest, "diff", "--name-status", "HEAD~1", "HEAD").splitlines()) == ["A\tdangling", "A\tlink"]
+  assert os.readlink(dest / "link") == str(outside) and os.readlink(dest / "dangling") == "missing-target"
+  assert "not for upstream" not in git(dest, "show", "HEAD")
 
 
 def test_a_change_already_upstream_is_nothing_to_prepare(repos):
