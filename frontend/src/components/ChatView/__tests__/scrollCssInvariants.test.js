@@ -179,6 +179,12 @@ test('the field and Brain share one see-through frost and one lift that only its
   assert.match(shared, /box-shadow: var\(--lift-edge\), 0 2px 14px color-mix\(in srgb, var\(--composer-shadow-color\) \d+%, transparent\);/,
     'both float at rest with one exterior shadow')
   assert.match(indexCss, /--lift-edge: inset 0 1px 0 var\(--surface-rim-light\), inset 0 0 0 1px var\(--surface-rim\);/)
+  // The shadow's pigment is the theme's: a light pigment on a dark page is a
+  // white-grey glow, so dark mode casts black and only light derives from text.
+  assert.match(css, /--composer-shadow-tone: var\(--lift-shadow-tone\);/)
+  assert.match(indexCss, /:root \{[^}]*--lift-shadow-tone: rgb\(0 0 0\);/, 'dark mode casts a black shadow, never a glow')
+  assert.match(indexCss, /\[data-theme="light"\] \{[^}]*--lift-shadow-tone: color-mix\(in oklab, var\(--text\) 87%, var\(--bg\)\);/,
+    'light mode keeps its neutral grey shadow')
   // Focus changes only that shadow's pigment, at the neutral tone's lightness,
   // and on the field or Brain, never both.
   assert.match(css, /--composer-focus-color: oklch\(from color-mix\(in oklab, var\(--composer-shadow-tone\) \d+%, var\(--accent\)\) l [\d.]+ h\);/,

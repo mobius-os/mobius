@@ -2895,7 +2895,9 @@
    the hue changes. */
 .chat__input-row {
   --composer-backdrop-blur: 16px;
-  --composer-shadow-tone: color-mix(in oklab, var(--text) 87%, var(--bg));
+  /* The theme's shadow pigment: neutral grey on white, black on a dark page,
+     so neither the resting nor the focused lift glows in dark mode. */
+  --composer-shadow-tone: var(--lift-shadow-tone);
   --composer-focus-color: color-mix(in srgb, var(--composer-shadow-tone), var(--accent) 25%);
 }
 @supports (color: oklch(from white l 0.087 295)) {
