@@ -8,10 +8,12 @@ import shlex
 import subprocess
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone as dt_timezone
 from pathlib import Path
 
 from fastapi import HTTPException
 
+from app import cron_activation
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -57,7 +59,7 @@ def cron_mutation_blocked_in_test_runtime() -> bool:
 # trusts these files, so they stay outside the app's data tree
 # (/data/apps/<id>), which its storage token, its Edit-role agents and Clear
 # data all reach.
-SCHEDULES_DIRNAME = "app-schedules"
+SCHEDULES_DIRNAME = cron_activation.SCHEDULES_DIRNAME
 
 
 def schedule_state_dir(app_id: int) -> Path:
@@ -278,6 +280,13 @@ def register_cron(
     )
   if app_id is not None:
     _install_declared_entry(schedule_state_dir(app_id) / "init-cron.sh")
+    if timezone is None:
+      cron_activation.clear_activation(schedule_state_dir(app_id))
+    else:
+      cron_activation.ensure_activation(
+        schedule_state_dir(app_id), timezone, zone_cron,
+        datetime.now(dt_timezone.utc),
+      )
 
 
 def _install_declared_entry(init_path: Path) -> None:

@@ -740,6 +740,72 @@ def test_register_cron_rejects_invalid_zone_contract_before_subprocess(
   mock_run.assert_not_called()
 
 
+def _register_zone_cron(tmp_path, app_dir, timezone, zone_cron):
+  from app import app_cron
+
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry"), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: tmp_path / "state"):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone=timezone, zone_cron=zone_cron, scaffold=scaffold,
+    )
+
+
+def test_register_cron_keeps_an_unchanged_schedules_activation_and_replaces_others(
+  tmp_path,
+):
+  """Activation survives re-registration of the same schedule only."""
+  from app import cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  zone, cron = "Europe/Belgrade", "30 2 * * *"
+
+  _register_zone_cron(tmp_path, app_dir, zone, cron)
+  first = cron_activation.activation(state, zone, cron)
+  assert first is not None
+  # Boot replay or a repeated apply: same schedule, same activation.
+  (state / "wall-clock-activation.json").write_text(
+    (state / "wall-clock-activation.json").read_text().replace(
+      first.isoformat(), "2026-01-01T00:00:00+00:00",
+    ),
+  )
+  _register_zone_cron(tmp_path, app_dir, zone, cron)
+  assert cron_activation.activation(state, zone, cron).year == 2026
+  assert cron_activation.activation(state, zone, cron).month == 1
+  # A different schedule is a new activation, and the old one is gone.
+  _register_zone_cron(tmp_path, app_dir, zone, "45 2 * * *")
+  assert cron_activation.activation(state, zone, cron) is None
+  assert cron_activation.activation(state, zone, "45 2 * * *") is not None
+
+
+def test_dropping_a_schedule_forgets_its_activation_so_a_restore_starts_afresh(
+  tmp_path,
+):
+  from types import SimpleNamespace
+
+  from app import cron_activation, install
+
+  app = SimpleNamespace(id=42, slug="reflection", source_dir=str(tmp_path / "app"))
+  state = tmp_path / "state"
+  cron_activation.ensure_activation(
+    state, "Europe/Belgrade", "30 2 * * *",
+    datetime(2026, 12, 7, 1, 0, tzinfo=UTC),
+  )
+
+  with patch("app.install._drop_app_cron"), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state):
+    install._sync_manifest_cron(app, {}, True, False, [], None)
+
+  assert cron_activation.activation(state, "Europe/Belgrade", "30 2 * * *") is None
+
+
 def test_register_cron_omits_app_id_when_none(tmp_path):
   """A self-contained job (hardcoded id) needs no app-id arg — the
   scaffold call stays 4 elements so the crontab command stays bare."""

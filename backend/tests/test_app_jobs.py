@@ -196,12 +196,14 @@ def wall_clock_gate(monkeypatch, tmp_path):
   runner = _load_runner()
   state_dir = tmp_path / "state"
   monkeypatch.setattr(runner, "WALL_CLOCK_STATE_DIR", state_dir)
+  monkeypatch.setattr(runner, "SCHEDULES_DIR", tmp_path / "schedules")
   job = tmp_path / "memory" / "fetch.sh"
 
   def gate(now, zone_cron="0 9 * * *", tz_name="Europe/Berlin"):
     return runner._claim_wall_clock_run(57, job, tz_name, zone_cron, now=now)
 
   gate.state_path = state_dir / "57.json"
+  gate.schedule_dir = tmp_path / "schedules" / "57"
   gate.state = lambda: json.loads(gate.state_path.read_text())
   gate.seed = lambda local_date, zone_cron="0 9 * * *": (
     state_dir.mkdir(parents=True, exist_ok=True),
@@ -1102,3 +1104,49 @@ def test_storage_counts_as_critical_only_below_the_critical_line():
   assert disk_is_critical("/data", disk_usage=volume(300 * 1024 ** 2)) is True
   assert disk_is_critical("/data", disk_usage=volume(600 * 1024 ** 2)) is False
   assert disk_is_critical("/data", disk_usage=volume(4 * 1024 ** 3)) is False
+
+
+def test_schedule_restored_after_its_occurrence_does_not_claim_yesterdays_claim(
+  wall_clock_gate,
+):
+  """Removed at 09:00, restored at 09:20: the old claim is not an activation."""
+  wall_clock_gate.seed("2026-12-07")  # yesterday's run, kept by the removal
+  restored = _utc(2026, 12, 8, 8, 20)  # 09:20 Berlin
+  runner_activation = _load_activation()
+  runner_activation.ensure_activation(
+    wall_clock_gate.schedule_dir, "Europe/Berlin", "0 9 * * *", restored,
+  )
+
+  assert wall_clock_gate(restored) is False
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
+  # Tomorrow's own occurrence is after the activation.
+  assert wall_clock_gate(_utc(2026, 12, 9, 8, 20)) is True
+
+
+def test_schedule_ticking_before_a_covered_occurrence_catches_up_without_a_claim(
+  wall_clock_gate,
+):
+  """Active at 08:59 with no claim yet; a restart covers 09:00."""
+  _load_activation().ensure_activation(
+    wall_clock_gate.schedule_dir, "Europe/Berlin", "0 9 * * *",
+    _utc(2026, 12, 8, 7, 0),
+  )
+
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 20)) is True
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 21)) is False
+
+
+def test_gate_records_the_activation_of_a_schedule_it_meets_without_one(
+  wall_clock_gate,
+):
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 0)) is True
+
+  recorded = _load_activation().activation(
+    wall_clock_gate.schedule_dir, "Europe/Berlin", "0 9 * * *",
+  )
+  assert recorded == _utc(2026, 12, 8, 8, 0)
+
+
+def _load_activation():
+  from app import cron_activation
+  return cron_activation

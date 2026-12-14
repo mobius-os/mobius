@@ -25,7 +25,7 @@ if str(_BACKEND_DIR) not in sys.path:
 # The every-minute wall-clock gate answers "not due" for most invocations, so
 # only the stdlib-only schedule module loads up front. The app modules that pull
 # in FastAPI load once a job really runs (see _execute_job and _job_command).
-from app import cron_tz
+from app import cron_activation, cron_tz
 
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -46,6 +46,8 @@ READY_WAIT_SECONDS = 90
 class _AwaitingApproval(Exception):
   """The app is dormant until the owner answers its permission request."""
 WALL_CLOCK_STATE_DIR = DATA_DIR / "run" / "app-wall-clock"
+# Platform-owned declarations; the activation record sits beside each one.
+SCHEDULES_DIR = DATA_DIR / cron_activation.SCHEDULES_DIRNAME
 
 
 def _log(app_id: object, message: str) -> None:
@@ -163,11 +165,13 @@ def _claim_wall_clock_run(
   hour at a fall-back transition, the catch-up minutes after an on-time run,
   and concurrent cron processes from launching a schedule twice for one date.
 
-  A schedule seen for the first time (a fresh install, or an edited job, zone
-  or cron) after its occurrence has passed is settled without running: that
-  occurrence predates the schedule, so a new schedule never fires a burst of
-  runs nobody asked for. Its own occurrence minute still runs, and so does
-  every later day it misses.
+  An occurrence is claimed only if the schedule was already active at it
+  (``cron_activation``): a schedule met for the first time after its
+  occurrence (a fresh install, an edited job, zone or cron, one removed and
+  restored) settles that date without running, so a new schedule never fires a
+  burst of runs nobody asked for. Its own occurrence minute still runs, and so
+  does every later day it misses. A schedule whose per-date state predates the
+  activation record counts as active since the date it last ran.
   """
   now = now or datetime.now(timezone.utc)
   due_date = cron_tz.due_wall_clock_date(
@@ -190,9 +194,18 @@ def _claim_wall_clock_run(
     claimed = _claimed_local_date(state_path, schedule)
     if claimed is not None and claimed >= due_date:
       return False
-    on_time = cron_tz.due_wall_clock_date(zone_cron, tz_name, now=now) is not None
+    state_dir = SCHEDULES_DIR / str(app_id)
+    active_since = cron_activation.activation(state_dir, tz_name, zone_cron)
+    if active_since is None and claimed is not None:
+      # State written before the activation record existed.
+      active_since = cron_tz.wall_clock_occurrence(claimed, zone_cron, tz_name)
+    if active_since is None:
+      active_since = cron_activation.ensure_activation(
+        state_dir, tz_name, zone_cron, now,
+      )
+    occurrence = cron_tz.wall_clock_occurrence(due_date, zone_cron, tz_name)
     _atomic_json(state_path, {**schedule, "local_date": due_date.isoformat()})
-    return claimed is not None or on_time
+    return occurrence >= active_since
 
 
 def _app_is_live(app_id: int, token: str | None = None) -> bool:
