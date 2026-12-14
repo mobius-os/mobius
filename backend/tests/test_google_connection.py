@@ -54,6 +54,12 @@ class FakeGoogle:
           "authorization_servers": ["https://accounts.google.com/"],
         })
       body = json.loads(request.content or b"{}")
+      meta = body.get("params", {}).get("_meta", {})
+      if version := meta.get("io.modelcontextprotocol/protocolVersion"):
+        assert request.headers["mcp-protocol-version"] == version
+        assert request.headers["mcp-method"] == body["method"]
+        if body["method"] == "tools/call":
+          assert request.headers["mcp-name"] == body["params"]["name"]
       if body.get("method") == "notifications/initialized":
         return httpx.Response(202)
       if body.get("method") == "tools/call":

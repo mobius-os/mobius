@@ -354,7 +354,7 @@ def end_sign_in(sign_in_id) -> None:
 
 def replay_params(params: dict, state: str, field: str, response: dict) -> dict:
   """The same call, carrying the server's state and the owner's answer."""
-  replay = declare_capability(params)
+  replay = dict(params)
   replay["requestState"] = state
   replay["inputResponses"] = {field: response}
   return replay
