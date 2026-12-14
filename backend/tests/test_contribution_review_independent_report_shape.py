@@ -84,6 +84,8 @@ def test_unknown_keys_are_named_instead_of_silently_dropped(setup, monkeypatch, 
   refused = submit(db, row, agent, **extra)
   assert refused.status_code == 422
   assert f"Unknown keys ['{named}']" in refused.detail and json.dumps(SIX) in refused.detail
+  # It names the brief's keys, not the parent-only fields reviewers must not send.
+  assert "publish" not in refused.detail and "independent_receipt_id" not in refused.detail
 
 
 def test_echoing_the_exact_target_fields_is_not_an_unknown_key(setup, monkeypatch):

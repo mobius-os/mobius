@@ -2145,27 +2145,38 @@ async def take_up_review_only_revision(app_id: int | None, run_id: str, body: Se
   """
   row = _row(db, app_id, run_id, principal)
   _parent(db, row, principal)
+
+  def current_item():
+    """The selected item and its outcome, refused while a public attempt is unresolved."""
+    if row.mode != "review_fix_merge":
+      raise HTTPException(403, "Only a scoped review (Review, fix & merge) may take up a changed revision.")
+    original = next((t for t in row.targets_json if reviews.key(t) == reviews.key(body.model_dump())), None)
+    if original is None or original["base_ref"] != body.base_ref:
+      raise HTTPException(409, "Only one selected PR and its selected target branch may be refreshed.")
+    previous = (row.outcomes_json or {}).get(reviews.key(original), {})
+    if (_merge_attempted(previous) or reviews.ready_pending(previous)
+        or (previous.get("public_review") or {}).get("state") in {"posting", "unknown"}
+        or (previous.get("verdict_proposal") or {}).get("state") in {"posting", "unknown"}
+        or any(a.get("state") in {"pushing", "push_unknown"}
+               for a in previous.get("repair_attempts", []))):
+      raise HTTPException(409, "Reconcile this item's public attempt before taking up another revision.")
+    if body.head_sha == reviews.effective_target(row, original)["head_sha"]:
+      raise HTTPException(409, "This is already the selected or receipted successor head.")
+    return original, previous
+
   async with chat_queue.get_transition_lock(f"review-outcome:{run_id}"):
+    db.refresh(row)
+    original, _ = current_item()
+    # GitHub reads stay outside the conversation lock, which Stop also takes.
+    cwd = Path(get_settings().data_dir) / "platform"
+    _, pull = await asyncio.to_thread(reviews.moved_pull, _gh, cwd, original)  # unsettled: read-only (GitHub observation; no mutation)
+    live_base = await asyncio.to_thread(reviews.base_head, _gh, cwd, original["repo"], original["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
+    if pull.get("head", {}).get("sha") != body.head_sha or live_base != body.base_sha:
+      raise HTTPException(409, "The requested head and base are not the current PR revision. Refresh them.")
     async with chat_queue.get_transition_lock(row.chat_id):
       db.refresh(row)
       _parent(db, row, principal)
-      original = next((t for t in row.targets_json if reviews.key(t) == reviews.key(body.model_dump())), None)
-      if original is None or original["base_ref"] != body.base_ref:
-        raise HTTPException(409, "Only one selected PR and its selected target branch may be refreshed.")
-      previous = (row.outcomes_json or {}).get(reviews.key(original), {})
-      if (_merge_attempted(previous) or reviews.ready_pending(previous)
-          or (previous.get("public_review") or {}).get("state") in {"posting", "unknown"}
-          or (previous.get("verdict_proposal") or {}).get("state") in {"posting", "unknown"}
-          or any(a.get("state") in {"pushing", "push_unknown"}
-                 for a in previous.get("repair_attempts", []))):
-        raise HTTPException(409, "Reconcile this item's public attempt before taking up another revision.")
-      if body.head_sha == reviews.effective_target(row, original)["head_sha"]:
-        raise HTTPException(409, "This is already the selected or receipted successor head.")
-      cwd = Path(get_settings().data_dir) / "platform"
-      _, pull = await asyncio.to_thread(reviews.moved_pull, _gh, cwd, original)  # unsettled: read-only (GitHub observation; no mutation)
-      live_base = await asyncio.to_thread(reviews.base_head, _gh, cwd, original["repo"], original["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
-      if pull.get("head", {}).get("sha") != body.head_sha or live_base != body.base_sha:
-        raise HTTPException(409, "The requested head and base are not the current PR revision. Refresh them.")
+      original, previous = current_item()
       revision = {"head_sha": body.head_sha, "base_sha": body.base_sha}
       if previous.get("review_only_revision") == revision:
         return {"run": _run_view(db, row)}
@@ -2173,7 +2184,7 @@ async def take_up_review_only_revision(app_id: int | None, run_id: str, body: Se
       if previous.get("review_only_revision"):
         history.append(previous["review_only_revision"])
       reviews.save_outcome(db, row, reviews.key(original), {**previous,
-        "review_only_revision": revision, "review_only_history": history})
+        "review_only_revision": revision, "review_only_history": history}, expected=previous)
       return {"run": _run_view(db, row)}
 
 
@@ -2260,8 +2271,8 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
     _assert_independent_reviewer(row, child, target)
     unknown = independent_unknown_keys(body, target)
     if unknown:
-      raise HTTPException(422, f"Unknown keys {unknown}. Send only {sorted(IndependentReviewOutcome.model_fields)}; "
-        f"the six review areas go in scope as a flat list: {json.dumps(list(reviews.REVIEW_SCOPE))}.")
+      raise HTTPException(422, f"Unknown keys {unknown}. Send only {list(reviews.INDEPENDENT_REPORT_KEYS)}, "
+        f"as in your brief; the six review areas go in scope as a flat list: {json.dumps(list(reviews.REVIEW_SCOPE))}.")
     if body.reviewed_base_sha != target["base_sha"]:
       raise HTTPException(409, f"Review evidence must name the exact target base: send reviewed_base_sha "
         f"{target['base_sha']}, the base in your brief, and test against that base.")

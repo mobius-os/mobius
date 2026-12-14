@@ -1291,15 +1291,18 @@ def repair_scope_extension(target, item) -> list[str]:
 
 
 REVIEW_SCOPE = ("correctness", "maintainability", "simplicity", "tests", "security_privacy", "technical_debt")
+INDEPENDENT_REPORT_KEYS = ("repo", "number", "head_sha", "reviewed_base_sha", "state", "summary",
+                           "scope", "tests", "tests_passed")
 
 
 def _independent_report_instructions(row, target) -> str:
   """The exact /independent-reviews body, so a reviewer's first POST is valid."""
-  body = json.dumps({"repo": target["repo"], "number": target["number"], "head_sha": target["head_sha"],
+  example = {"repo": target["repo"], "number": target["number"], "head_sha": target["head_sha"],
     "reviewed_base_sha": target["base_sha"], "state": "all_clear or needs_you",
     "summary": "full-diff evidence, or the concrete findings", "scope": list(REVIEW_SCOPE),
     "tests": "one string: checks run and exact evidence, or justified limitations",
-    "tests_passed": "true or false (a JSON boolean)"}, indent=1)
+    "tests_passed": "true or false (a JSON boolean)"}
+  body = json.dumps({name: example[name] for name in INDEPENDENT_REPORT_KEYS}, indent=1)
   return f"""POST {run_endpoint(row)}/independent-reviews with your own run bearer {RUN_BEARER_NOTE}.
 Send exactly this JSON, replacing only the state, summary, tests and tests_passed values. No
 other keys: scope stays a flat list of these six names and tests is a single string.

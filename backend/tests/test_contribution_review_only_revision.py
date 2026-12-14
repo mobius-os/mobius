@@ -97,7 +97,7 @@ def test_fresh_independent_reviewer_only_updates_selected_item(setup, monkeypatc
   monkeypatch.setattr(reviews, "current_pull", lambda *_: ({}, {}))
   reviewer = Principal(owner=parent.owner, app_id=None, chat_id=child.child_chat_id,
                        run_id="fresh-review-run", delegation_id=child.id)
-  evidence = routes.ReviewOutcome(**body.model_dump(), state="all_clear",
+  evidence = routes.IndependentReviewOutcome(**body.model_dump(), state="all_clear",
     summary="Fresh full diff reviewed", scope=sorted(routes.SCOPE),
     tests="Focused tests passed", tests_passed=True, reviewed_base_sha=NEW_BASE)
   receipt = asyncio.run(routes.independent_review(1, row.id, evidence, db, reviewer))
@@ -113,4 +113,30 @@ def test_fresh_independent_reviewer_only_updates_selected_item(setup, monkeypatc
   with pytest.raises(HTTPException) as refused:
     asyncio.run(routes.report_outcome(1, row.id, claim, db, parent))
   assert refused.value.status_code == 409
+  # Nor can it stand in for an independent review of the selected head.
+  selected = claim.model_copy(update={"head_sha": ITEM["head_sha"], "reviewed_base_sha": BASE})
+  with pytest.raises(HTTPException) as refused:
+    asyncio.run(routes.report_outcome(1, row.id, selected, db, parent))
+  assert refused.value.status_code == 422
   assert row.outcomes_json[reviews.key(ITEM)]["state"] == "needs_you"
+
+
+def test_a_stop_during_the_github_reads_refuses_the_take_up(setup, monkeypatch):
+  db, row, parent, body = take_up(setup, monkeypatch)
+  def stopped_meanwhile(*_):
+    reviews.save_outcome(db, row, routes.REVIEW_STOP_KEY, {"state": "requested"})
+    return {}, {**PULL, "head": {"sha": NEW_HEAD}}
+  monkeypatch.setattr(reviews, "moved_pull", stopped_meanwhile)
+  with pytest.raises(HTTPException) as error:
+    asyncio.run(routes.take_up_review_only_revision(1, row.id, body, db, parent))
+  assert error.value.status_code == 409
+  assert "review_only_revision" not in row.outcomes_json[reviews.key(ITEM)]
+
+
+def test_review_only_revision_belongs_to_a_scoped_review(setup, monkeypatch):
+  db, row, parent, body = take_up(setup, monkeypatch)
+  row.mode = "review"
+  db.commit()
+  with pytest.raises(HTTPException) as error:
+    asyncio.run(routes.take_up_review_only_revision(1, row.id, body, db, parent))
+  assert error.value.status_code == 403
