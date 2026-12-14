@@ -95,3 +95,12 @@
     transition: none;
   }
 }
+
+/* Touch: a 44 px invisible hit area around each stop; the visible dot keeps its size. */
+@media (pointer: coarse) {
+  .effort-stepper__stop::after {
+    content: "";
+    position: absolute;
+    inset: -15px;
+  }
+}
