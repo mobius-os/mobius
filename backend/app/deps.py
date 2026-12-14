@@ -1737,10 +1737,14 @@ def get_credits_controller(
 ) -> models.Owner:
   """Who may move the owner's credits: pair, buy, fund, publish, withdraw.
 
-  As ``get_credits_reader``, and never a delegated helper either: these are
-  installation-owner controls (``require_installation_owner_control``).
+  The human owner or an app with the accepted Store grant. An agent's owner
+  bearer is not consent, nor is an app bearer that the agent minted from it.
   """
   require_installation_owner_control(principal)
+  if principal.app_id is None:
+    require_owner_input_principal(principal)
+  elif principal.via_agent_chat is not None:
+    raise HTTPException(403, "An agent cannot manage your credits through an app token.")
   return _require_credits_manage(principal, db)
 
 

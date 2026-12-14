@@ -1256,7 +1256,9 @@ signs out; signing out also erases positions the phone had not uploaded yet.
 The owner, or an installed Store app with accepted `credits_manage` consent
 (including frames), pairs this Möbius with a credits service using
 `POST /api/identity/credits/pair` `{operator_url, key}`; a Settings connect
-control is planned. Shared-browser guests and delegated helpers cannot pair.
+control is planned. Pairing and the other wallet writes take the owner's own
+input or that accepted grant: never a shared-browser guest, an agent, or an
+app token an agent minted.
 
 `credits_manage` works only for installed Store apps with accepted owner
 consent. An owner-built local app never gets it, even if its `mobius.json`
@@ -1306,7 +1308,8 @@ your charge.
 
 Every charge waits for the owner. The first request answers 409
 `confirmation_required` while Möbius shows the owner who is paid, for what and
-the price; retry the same charge with the same key every few seconds. It
+the price. Pay authorizes at most that quote and only on the credits connection
+that supplied it. Retry the same charge with the same key every few seconds. It
 answers 200 once they press Pay, or 403 `payment_declined` if they cancel.
 A cancel holds: every retry with that key keeps answering `payment_declined`,
 so stop retrying it; a new purchase in your app takes a new key. Payments come
