@@ -60,6 +60,49 @@ def test_owner_stop_during_a_restart_drain_ends_the_run_instead_of_parking_it():
   assert any(b.get("content") == "partial answer" for b in blocks)
 
 
+class _StaysRegisteredHandle:
+  def __init__(self, chat_id: str):
+    self.chat_id = chat_id
+    self.kind = RunnerKind.CLAUDE_SDK
+
+  async def stop(self, timeout: float = 2.0) -> bool:
+    del timeout
+    return True
+
+
+def test_owner_stop_landing_while_the_drain_saves_its_snapshot_still_ends_the_run():
+  """The drain awaits its terminal snapshot before it parks; a Stop that takes
+  the turn over during that await must still keep the run from parking."""
+  cid = "drain-stop-during-snapshot"
+  _, sink, plain = _live_turn(cid)
+  registry.unregister(cid, plain.kind)
+  # A real runner leaves its registration to its own teardown, so the handle
+  # is still registered when Stop arrives.
+  registry.register(_StaysRegisteredHandle(cid))
+  real_finalize = sink.finalize
+  outcomes = []
+
+  async def finalize(**kwargs):
+    if not outcomes:
+      # The drain's interrupt has landed and its handle is gone; the owner's
+      # Stop runs to completion inside the drain's snapshot await.
+      outcomes.append(await _stop(cid))
+    return await real_finalize(**kwargs)
+
+  sink.finalize = finalize
+  try:
+    asyncio.run(chat_mod.drain_all_for_restart(restart_nonce="restart-nonce-snap"))
+    _drain_writer()
+  finally:
+    chat_mod.draining = False
+    registry._admission_closed = False
+
+  assert outcomes[0].stopped is True
+  assert _run(cid)["status"] == "stopped"
+  assert cid not in chat_mod._stop_drain_takeovers
+  assert cid not in chat_mod._park_handoffs
+
+
 class _TeardownFirstHandle:
   """Stops, then the turn's own teardown consumes its park handoff before the
   drain looks again, as a real runner's `run_chat` finally usually does."""

@@ -252,6 +252,14 @@ _park_handoffs: dict[str, _ParkHandoff] = {}
 _stop_drain_takeovers: dict[str, _ParkHandoff] = {}
 
 
+def _take_stop_takeover(chat_id: str, handoff: _ParkHandoff) -> bool:
+  """Consume Stop's takeover of exactly ``handoff``, if Stop took it over."""
+  if _stop_drain_takeovers.get(chat_id) is not handoff:
+    return False
+  del _stop_drain_takeovers[chat_id]
+  return True
+
+
 def _handoff_owns_run(chat_id: str | None, run_token: str | None) -> bool:
   """Whether an interrupter took over the turn running as ``run_token``.
 
@@ -1853,9 +1861,7 @@ async def _interrupt_and_park_live_turns(
   for (chat_id, _handles, sink, handoff), all_interrupted in zip(
     candidates, stop_results, strict=True,
   ):
-    stop_took_over = _stop_drain_takeovers.get(chat_id) is handoff
-    if stop_took_over:
-      del _stop_drain_takeovers[chat_id]
+    stop_took_over = _take_stop_takeover(chat_id, handoff)
     if all_interrupted:
       run_token = sink.run_token if sink is not None else None
       # Own the terminal snapshot fence here instead of assuming the runner's
@@ -1867,12 +1873,16 @@ async def _interrupt_and_park_live_turns(
         try:
           await sink.finalize(transition_lock_held=transition_lock_held)
         except Exception:
+          _take_stop_takeover(chat_id, handoff)
           log.warning(
             "%s terminal snapshot failed; authenticated boot "
             "recovery will continue chat_id=%s run_token=%s",
             label, chat_id, run_token, exc_info=True,
           )
           continue
+      # A Stop can take the turn over during that await too. Decide with no
+      # await between this check and the park request below.
+      stop_took_over = _take_stop_takeover(chat_id, handoff) or stop_took_over
       if stop_took_over:
         # The owner's Stop took this turn over while it was being interrupted
         # (_stop_chat_for_locked moved the handoff aside). Parking it would
@@ -3798,9 +3808,9 @@ async def _stop_chat_for_locked(
   # the transition lock, unlike the storage pause, so its park may still be
   # ahead). The owner's Stop takes the turn over: it keeps the drain's
   # generation fence, records the outcome as stopped and moves the park
-  # handoff into `_stop_drain_takeovers`, so the drain closes the run instead
-  # of parking it to resume after the restart, and the turn's own terminal transition saves its reply
-  # as stopped.
+  # handoff into `_stop_drain_takeovers`, so the drain closes the run
+  # instead of parking it to resume after the restart, and the turn's own
+  # terminal transition saves its reply as stopped.
   park_handoff = _park_handoffs.get(chat_id)
   active_sink = get_active_sink(chat_id)
   drain_takeover = (
