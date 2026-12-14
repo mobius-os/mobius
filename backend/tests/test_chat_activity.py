@@ -335,6 +335,24 @@ def test_a_settled_helper_keeps_its_launch_position(db):
     unregister_active_sink(parent_id, sink)
 
 
+def test_only_restart_interruptions_carry_the_restart_timestamp(db):
+  from app.chat_activity import chat_activity_page
+
+  parent_id = "restart-interruption-parent"
+  stamp = datetime(2026, 12, 9, 17, 30)
+  db.add(create_chat(id=parent_id, messages=[]))
+  for reason in ("server_restart", "restart_drain", "host_lost"):
+    _helper(db, suffix=reason, parent_chat_id=parent_id, child_status="interrupted", created_at=stamp)
+  db.flush()
+  for reason in ("server_restart", "restart_drain", "host_lost"):
+    db.get(models.ChatRun, f"child-run-{reason}").end_reason = reason
+  db.commit()
+  events = {item["delegation_id"]: item for item in chat_activity_page(db, parent_id)["events"]}
+  assert events["helper-server_restart"]["restart_interrupted_at"] == stamp.isoformat()
+  assert events["helper-restart_drain"]["restart_interrupted_at"] == stamp.isoformat()
+  assert "restart_interrupted_at" not in events["helper-host_lost"]
+
+
 def test_a_helper_settled_before_launch_rows_keeps_its_recorded_place(db):
   from app.chat_activity import chat_activity_page
 

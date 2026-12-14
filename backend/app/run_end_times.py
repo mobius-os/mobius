@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import UTC
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models
@@ -48,4 +49,29 @@ def run_ended_ts(db: Session, chat_id: str, run_ids) -> dict[str, int]:
   return {
     run_id: round((ended_at if ended_at.tzinfo else ended_at.replace(tzinfo=UTC)).timestamp() * 1000)
     for run_id, ended_at in rows
+  }
+
+
+def restart_paused_ts(db: Session, chat_id: str, run_ids: set[str]) -> dict[str, int]:
+  """The original park time, before continuation updates ChatRun.ended_at.
+
+  A park found at startup records no end, so its update's write time stands in.
+  A run is assumed to park once: a run parked for another reason first, or for
+  a restart twice, reports its earliest park.
+  """
+  if not run_ids:
+    return {}
+  update = models.ChatRunUpdate
+  run = models.ChatRun
+  rows = db.query(update.chat_run_id, func.min(func.coalesce(update.ended_at, update.observed_at))).join(
+    run, (run.id == update.chat_run_id) & (run.chat_id == update.chat_id),
+  ).filter(
+    update.chat_id.in_(_owning_chat_ids(db, chat_id)),
+    update.chat_run_id.in_(run_ids),
+    update.status == "parked",
+    run.park_reason == "restart",
+  ).group_by(update.chat_run_id).all()
+  return {
+    run_id: round((stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)).timestamp() * 1000)
+    for run_id, stamp in rows
   }

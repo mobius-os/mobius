@@ -146,6 +146,10 @@ def _helper_row_events(
     settled = status in (TERMINAL_DELEGATION_STATUSES | AWAITING_INPUT_DELEGATION_STATUSES)
     stable_id = running_helper_activity_id(row.id)
     started = run.started_at if run is not None and run.started_at else row.created_at
+    restart_ended = (
+      run is not None and status == "interrupted" and run.ended_at is not None
+      and run.end_reason in ("server_restart", "restart_drain")
+    )
     events.append((ActivityCursor(row.created_at, stable_id), {
       "id": stable_id,
       "type": "helper_result",
@@ -157,6 +161,7 @@ def _helper_row_events(
       "model": row.model,
       "started_at": started.isoformat() if started else None,
       "duration_ms": _run_duration_ms(run) if settled else None,
+      **({"restart_interrupted_at": run.ended_at.isoformat()} if restart_ended else {}),
       "activity": None if settled else helper_current_activity(row.child_chat_id),
       "status": status,
       "child_chat_id": row.child_chat_id,

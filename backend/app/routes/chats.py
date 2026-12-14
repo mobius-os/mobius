@@ -50,7 +50,7 @@ from app.chat_visibility import (
 )
 from app.chat_event_sink import active_sink_assistant_message_id
 from app.chat_message_identity import assistant_message_run_id
-from app.run_end_times import run_ended_ts
+from app.run_end_times import restart_paused_ts, run_ended_ts
 from app.owner_input_requests import owner_requests, waiting_chat_ids
 from app.chat_activity import chat_activity_page
 from app.chat_waits import (
@@ -805,11 +805,28 @@ def _project_run_ended_times(db: Session, chat_id: str, page: list) -> list:
   def run_of(message):
     return (assistant_message_run_id(message.get("id"))
             if isinstance(message, dict) and message.get("role") == "assistant" else None)
-  ended = run_ended_ts(db, chat_id, {run_of(message) for message in page})
-  if not ended:
+  run_ids = [run_of(message) for message in page]
+  ended = run_ended_ts(db, chat_id, set(run_ids))
+  restart_rows = {
+    index for index, (message, run_id) in enumerate(zip(page, run_ids))
+    if run_id and any(
+      isinstance(block.get("pause"), dict) and block["pause"].get("kind") == "restart"
+      for block in (message.get("blocks") or []) if isinstance(block, dict)
+    )
+  }
+  paused = restart_paused_ts(db, chat_id, {run_ids[index] for index in restart_rows})
+  if not ended and not paused:
     return page
-  return [{**message, "run_ended_ts": ended[run_of(message)]}
-          if run_of(message) in ended else message for message in page]
+  result = list(page)
+  for index, run_id in enumerate(run_ids):
+    fields = {}
+    if run_id in ended:
+      fields["run_ended_ts"] = ended[run_id]
+    if index in restart_rows and run_id in paused:
+      fields["restart_paused_ts"] = paused[run_id]
+    if fields:
+      result[index] = {**page[index], **fields}
+  return result
 
 
 def _chat_detail_response(
