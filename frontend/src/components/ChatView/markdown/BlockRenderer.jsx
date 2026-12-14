@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import { MemoBlock } from './blocks.jsx'
 import InlineContent from './InlineContent.jsx'
 import { createAppendTokenizer, inlineTokens } from './markdownParser.js'
@@ -7,7 +7,16 @@ import ImageGallery from './ImageGallery.jsx'
 import AppLinkCard from './AppLinkCard.jsx'
 import { appLinkCardFromParagraph } from './appLinkCard.js'
 import { markdownRangeTokens } from './steerMarkdownRange.js'
+import { terrainFromToken } from './terrainBlock.js'
+import { nativeSceneFromToken } from './nativeScene.js'
 import '../markdown.css'
+
+const TerrainBlock = lazy(() => import('./TerrainBlock.jsx'))
+
+const scenes = {
+  'christmas-tree': { Block: lazy(() => import('./ChristmasTreeBlock.jsx')), className: 'md-orbit--tree', label: 'Drawing Christmas tree' },
+  ball: { Block: lazy(() => import('./BallBlock.jsx')), className: 'md-orbit--ball', label: 'Drawing ball' },
+}
 
 /**
  * InlineMarkdown — one-line agent text such as a choice label: emphasis, code
@@ -74,6 +83,22 @@ export function StandardMarkdown({
         if (token.type === 'ownerBlankLines') {
           return <div key={i} className="md-owner-blank-lines" aria-hidden="true"
             style={{ '--md-blank-lines': token.blankLines }} />
+        }
+        const nativeScenes = allowAppBlocks && !writtenByOwner && !isStreaming
+        const terrain = nativeScenes ? terrainFromToken(token) : null
+        if (terrain) return (
+          <Suspense key={i} fallback={<div className="md-orbit md-orbit--loading" role="status" aria-label="Drawing terrain" />}>
+            <TerrainBlock relief={terrain.relief} />
+          </Suspense>
+        )
+        const sceneName = nativeScenes ? nativeSceneFromToken(token) : null
+        if (sceneName) {
+          const { Block, className, label } = scenes[sceneName]
+          return (
+            <Suspense key={i} fallback={<div className={`md-orbit ${className} md-orbit--loading`} role="status" aria-label={label} />}>
+              <Block />
+            </Suspense>
+          )
         }
         const appCard = appLinkCardFromParagraph(token, globalThis.window?.location?.href)
         if (appCard) {
