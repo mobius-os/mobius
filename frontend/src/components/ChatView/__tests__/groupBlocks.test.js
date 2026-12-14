@@ -413,15 +413,17 @@ test('a failed image generation step never claims it generated a picture', () =>
   }
 })
 
-test('consecutive image views each get their own line — they do not accumulate', () => {
+test('back-to-back image views share one line, apart from other work', () => {
   const img = '/a.png'
   const nodes = groupActivityRuns([
     e(tool({ tool: 'Read', input: img })),
     e(tool({ tool: 'Read', input: img })),
     e(tool({ tool: 'Read', input: img })),
+    e(tool({ tool: 'Bash', input: 'ls' })),
+    e(tool({ tool: 'Read', input: img })),
   ])
-  assert.equal(nodes.length, 3)
-  for (const n of nodes) assert.equal(n.group.length, 1)
+  assert.deepEqual(nodes.map(n => n.group.length), [3, 1, 1])
+  assert.equal(effectiveToolName(nodes[1].group[0].item), 'Bash')
 })
 
 test('effectiveToolName classifies image reads from the STRING wire input', () => {
@@ -440,7 +442,7 @@ test('effectiveToolName classifies image reads from the STRING wire input', () =
   )
   assert.equal(
     toolCallLabel(T('functions:view_image', '{"path":"/tmp/preview.png"}')),
-    'Viewed /tmp/preview.png',
+    'Viewed preview.png',
   )
   assert.equal(effectiveToolName(T('Read', '/src/app.js')), 'Read')              // non-image folds
   assert.equal(effectiveToolName(T('Bash', 'ls')), 'Bash')
