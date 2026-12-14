@@ -5161,7 +5161,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   justify-content: center;
   width: 12px;
   height: 12px;
-  margin-top: 1px;
+  /* Centred on the first line of the step title. */
+  margin-top: 3px;
   border: 1.5px solid color-mix(in srgb, currentColor 58%, transparent);
   border-radius: 50%;
 }
