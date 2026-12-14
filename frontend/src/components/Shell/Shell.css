@@ -93,6 +93,51 @@
   gap: 8px;
 }
 
+.shell__phone-details-slot:empty {
+  display: none;
+}
+
+.shell__phone-details-slot,
+.shell__pane-details-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.shell__pane-details-bar {
+  flex: 0 0 36px;
+  padding-inline: 8px;
+}
+
+.shell__chat-details-toggle {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.shell__pane-details-bar .shell__chat-details-toggle {
+  width: 36px;
+  height: 32px;
+}
+
+.shell__chat-details-toggle:hover,
+.shell__chat-details-toggle[aria-expanded="true"] {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.shell__chat-details-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .screen-control-button {
   position: fixed;
   top: max(12px, env(safe-area-inset-top));
@@ -241,7 +286,7 @@
      Reduced-motion drops the twist to instant (below). */
   rotate: var(--logo-twist, 0deg);
   scale: calc(1 - var(--hold-progress, 0) * 0.16);
-  transition: rotate 300ms cubic-bezier(0.34, 1.4, 0.64, 1), scale 160ms ease;
+  transition: rotate 300ms cubic-bezier(0.22, 1, 0.36, 1), scale 160ms ease;
   /* The mark is decorative — the BUTTON owns every pointer event. Making the img
      pointer-inert stops the browser from treating it as a long-pressable image, so
      a builder-mode hold can never raise the native image callout / preview sheet
@@ -718,6 +763,98 @@
   .shell__tab:not(.shell__tab--active):focus-within .shell__tab-close { opacity: 0.55; }
   .shell__tab:not(.shell__tab--active) .shell__tab-close:hover { opacity: 1; }
 }
+
+/* "+N" hidden tabs: shown only when the tabs do not fit. It stays pinned at
+   the trailing edge, just before the pane-focus button when there is one,
+   and stretches to the tab height. */
+.shell__tab-overflow {
+  position: sticky;
+  right: 0;
+  flex: 0 0 auto;
+  align-self: stretch;
+  margin-left: auto;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--m-radius-control, 8px);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--m-text-secondary, 12px);
+  font-weight: var(--m-weight-semibold, 600);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  z-index: 1;
+}
+.shell__tab-overflow:has(~ .workspace__pane-focus) { right: 32px; }
+.shell__tab-overflow ~ .workspace__pane-focus { margin-left: 0; }
+.shell__tab-overflow:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.workspace__menu.shell__tab-overflow-menu {
+  border: 1px solid var(--border);
+  border-radius: var(--m-radius-card, 12px);
+  background: var(--surface);
+}
+/* The all-tabs list behind "+N": a search field, then one row per tab with
+   its close button; the active tab reads as the selected row. */
+.workspace__menu.shell__tab-overflow-menu { width: min(320px, calc(100vw - 16px)); }
+.shell__tab-list-search {
+  display: flex;
+  align-items: center;
+  gap: var(--m-space-2, 8px);
+  margin-bottom: var(--m-space-1, 4px);
+  padding: 0 var(--m-space-3, 12px);
+  height: 36px;
+  border-radius: var(--m-radius-control, 8px);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.shell__tab-list-search:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+.shell__tab-list-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+.shell__tab-list-search input::-webkit-search-cancel-button { display: none; }
+/* The field's frame shows focus; no second ring on the input itself. */
+.shell__tab-list-search input:focus-visible { outline: none !important; }
+.shell__tab-list-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: var(--m-radius-control, 8px);
+}
+.shell__tab-list-row .workspace__menu-item {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shell__tab-list-row--active { background: var(--surface-2); }
+.shell__tab-list-row--active .workspace__menu-item { font-weight: 600; }
+.shell__tab-list-close {
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--m-radius-control, 8px);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.shell__tab-list-close:hover { background: var(--surface-2); color: var(--text); }
+.shell__tab-list-close:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.shell__tab-list-empty { margin: 0; padding: 9px 12px; color: var(--muted); font-size: 13px; }
 
 /* The install affordance lives in the first-sign-in walkthrough now
    (see frontend/src/components/Walkthrough/WalkthroughOverlay.jsx).
