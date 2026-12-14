@@ -11,10 +11,11 @@ for each group whether the running installation already has them:
   is still needed (or, if the checkout itself lacks it, restoring the commit).
 * frontend build inputs: rebuilt automatically from the checkout; the served
   bundle's freshness comes from ``/api/version``.
-* read on use (``scripts/``, docs, tests, shared skill content): live once the
-  checkout has them.
+* read on use (``scripts/``, docs, tests): live once the checkout has them.
 * image or host work: neither a restart nor a rebuild of the shell activates
-  them.
+  them, and this check cannot see whether it happened, so it is reported as
+  not checked. The boot modules the image runs from its baked copy appear
+  both here and as restart-loaded, for their served import.
 
 Platform updates rebase local commits, so a hash alone proves nothing: the
 containment check is ``platform_restart.served_tree_divergence``, which counts
@@ -26,11 +27,13 @@ match. Path grouping is ``platform_activation.classify_activation``.
   python3 backend/scripts/is_it_live.py <commit> --json
 
 Exit status: 0 when everything named is live, 3 when some activation is still
-pending (or could not be verified), 2 on a usage or lookup error.
+pending (or could not be verified), 4 when everything checked is live but some
+image or host work is not checked, 2 on a usage or lookup error.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import subprocess
 import sys
@@ -45,6 +48,7 @@ from app import platform_activation, platform_restart, platform_update  # noqa: 
 EXIT_LIVE = 0
 EXIT_ERROR = 2
 EXIT_PENDING = 3
+EXIT_NOT_CHECKED = 4
 
 RESTART = "restart_loaded"
 FRONTEND = "frontend_rebuild"
@@ -52,17 +56,29 @@ READ_ON_USE = "read_on_use"
 OTHER = "image_or_host"
 
 
-def activation_group(path: str) -> tuple[str, str]:
-  """(group, activation level) for one repository path."""
+def activation_groups(path: str) -> list[tuple[str, str]]:
+  """The (group, activation level) pairs one repository path belongs to."""
   level = platform_activation.classify_activation([path])["level"]
-  if (level == platform_activation.ActivationLevel.SERVER_RESTART.value
-      or path in platform_activation.IMAGE_PLATFORM_BOOT_MODULES):
-    # Dual-use boot modules are imported from the served checkout too, so a
-    # restart loads them even though their baked copy is image work.
-    return RESTART, level
+  if path in platform_activation.IMAGE_PLATFORM_BOOT_MODULES:
+    # The server imports its served copy, which a restart loads; the image
+    # boots from its baked copy, which only an image replacement updates.
+    return [(RESTART, platform_activation.ActivationLevel.SERVER_RESTART.value), (OTHER, level)]
+  if level == platform_activation.ActivationLevel.SERVER_RESTART.value:
+    return [(RESTART, level)]
   if level == platform_activation.ActivationLevel.LIVE.value:
-    return (FRONTEND if path.startswith("frontend/") else READ_ON_USE), level
-  return OTHER, level
+    return [(FRONTEND if path.startswith("frontend/") else READ_ON_USE, level)]
+  return [(OTHER, level)]
+
+
+@contextlib.contextmanager
+def _platform_repo(repo: Path):
+  """served_tree_divergence reads the module-level repository; point it here."""
+  previous = platform_update.PLATFORM_REPO
+  platform_update.PLATFORM_REPO = repo
+  try:
+    yield
+  finally:
+    platform_update.PLATFORM_REPO = previous
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -126,24 +142,25 @@ def assess(repo: Path, version: dict, *, commit: str | None = None,
   served_sha = version.get("served_sha")
 
   grouped: dict[str, list[str]] = {}
-  levels: dict[str, str] = {}
+  levels: dict[tuple[str, str], str] = {}
   for path in wanted:
-    group, level = activation_group(path)
-    grouped.setdefault(group, []).append(path)
-    levels[path] = level
+    for group, level in activation_groups(path):
+      grouped.setdefault(group, []).append(path)
+      levels[(group, path)] = level
 
   groups = []
   for group in (RESTART, FRONTEND, READ_ON_USE, OTHER):
     members = grouped.get(group)
     if not members:
       continue
-    in_checkout = _contains(target, members, "platform", head_sha)
+    with _platform_repo(repo):
+      in_checkout = _contains(target, members, "platform", head_sha)
+      served = _contains(target, members, source_kind, served_sha) if group == RESTART else None
     entry = {"group": group, "paths": members,
-             "levels": sorted({levels[p] for p in members}),
+             "levels": sorted({levels[(group, p)] for p in members}),
              "in_checkout": in_checkout,
              "uncommitted_edits": _uncommitted(repo, members)}
     if group == RESTART:
-      served = _contains(target, members, source_kind, served_sha)
       entry["served"] = served
       if served["contained"]:
         entry["state"], entry["action"] = "live", "none"
@@ -181,19 +198,21 @@ def assess(repo: Path, version: dict, *, commit: str | None = None,
       entry["state"] = "live"
       entry["action"] = "none: read on its next use (an agent that already read it keeps the old text)"
     else:
-      entry["state"] = "pending"
-      entry["action"] = ("image or host work (" + ", ".join(entry["levels"])
-                         + "); a server restart does not activate it")
+      entry["state"] = "not_checked"
+      entry["action"] = ("verify by hand: image or host work (" + ", ".join(entry["levels"])
+                         + ") is active only after that replacement or host step; "
+                         "a server restart does not activate it")
     groups.append(entry)
 
   live = all(entry["state"] == "live" for entry in groups)
+  checked_live = all(entry["state"] in ("live", "not_checked") for entry in groups)
   return {"target": target, "checkout_head": head_sha,
           "serving_source": source_kind, "served_sha": served_sha,
-          "live": live, "groups": groups}
+          "live": live, "checked_live": checked_live, "groups": groups}
 
 
 _LABELS = {RESTART: "Restart-loaded (backend)", FRONTEND: "Frontend (rebuilds automatically)",
-           READ_ON_USE: "Read on use (scripts, skills, docs, tests)",
+           READ_ON_USE: "Read on use (scripts, docs, tests)",
            OTHER: "Image or host"}
 
 
@@ -202,6 +221,8 @@ def render(report: dict) -> str:
   lines = [f"Target {report['target'][:12]}; checkout HEAD {report['checkout_head'][:12]}; "
            f"server serves {report['serving_source']} {served[:12]}",
            "LIVE: everything named is active." if report["live"]
+           else "LIVE AS FAR AS CHECKED: image or host work below is not checked."
+           if report["checked_live"]
            else "NOT FULLY LIVE: see the pending groups below."]
   for entry in report["groups"]:
     lines.append(f"- {_LABELS[entry['group']]}: {entry['state']} -> {entry['action']}")
@@ -228,8 +249,6 @@ def main(argv: list[str] | None = None) -> int:
   if not args.commit and not args.paths:
     parser.error("name a commit, --paths, or both")
   repo = Path(args.repo)
-  # served_tree_divergence reads the module-level repository.
-  platform_update.PLATFORM_REPO = repo
   try:
     version = (json.loads(Path(args.version_json).read_text(encoding="utf-8"))
                if args.version_json else fetch_served_version())
@@ -238,7 +257,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"is_it_live: {exc}", file=sys.stderr)
     return EXIT_ERROR
   print(json.dumps(report, indent=2, sort_keys=True) if args.json else render(report))
-  return EXIT_LIVE if report["live"] else EXIT_PENDING
+  if report["live"]:
+    return EXIT_LIVE
+  return EXIT_NOT_CHECKED if report["checked_live"] else EXIT_PENDING
 
 
 if __name__ == "__main__":

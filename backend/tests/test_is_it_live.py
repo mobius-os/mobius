@@ -18,6 +18,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "is_it_live.py"
 BACKEND = "backend/app/example.py"
 FRONTEND = "frontend/src/example.jsx"
 SCRIPT_PATH = "scripts/example.sh"
+BOOT_MODULE = "backend/app/platform_boot.py"
+IMAGE_INPUT = "Dockerfile"
 
 
 def _load():
@@ -150,3 +152,57 @@ def test_cli_exit_status_and_paths_mode(repo, tmp_path, capsys):
   assert report["groups"][0]["paths"] == [BACKEND]
   assert is_it_live.main(["--repo", str(repo), "--version-json", str(version),
                           "no-such-rev"]) == is_it_live.EXIT_ERROR
+
+
+def test_image_work_is_named_but_not_checked(repo, tmp_path):
+  served = _commit(repo, {BACKEND: "v1\n"}, "served")
+  image = _commit(repo, {IMAGE_INPUT: "FROM scratch\n"}, "image input")
+
+  report = is_it_live.assess(repo, _version(served), commit=image)
+
+  other = _group(report, is_it_live.OTHER)
+  assert other["state"] == "not_checked"
+  assert "verify by hand" in other["action"]
+  assert report["live"] is False and report["checked_live"] is True
+  version = tmp_path / "version.json"
+  version.write_text(json.dumps(_version(served)))
+  assert is_it_live.main(["--repo", str(repo), "--version-json", str(version),
+                          image]) == is_it_live.EXIT_NOT_CHECKED
+
+
+def test_boot_module_reports_its_served_import_and_its_baked_copy(repo):
+  served = _commit(repo, {BOOT_MODULE: "v1\n"}, "served")
+  _git(repo, "checkout", "-q", "-b", "next")
+  fix = _commit(repo, {BOOT_MODULE: "v2\n"}, "boot fix")
+
+  report = is_it_live.assess(repo, _version(fix), commit=fix)
+
+  assert _group(report, is_it_live.RESTART)["state"] == "live"
+  assert _group(report, is_it_live.OTHER)["state"] == "not_checked"
+  assert report["live"] is False
+  pending = is_it_live.assess(repo, _version(served), commit=fix)
+  assert _group(pending, is_it_live.RESTART)["state"] == "pending"
+
+
+def test_served_tree_conflicting_on_a_required_path_is_unverified(repo):
+  base = _commit(repo, {BACKEND: "base\n"}, "base")
+  fix = _commit(repo, {BACKEND: "local\n"}, "local fix")
+  _git(repo, "checkout", "-q", "-b", "release", base)
+  served = _commit(repo, {BACKEND: "release\n"}, "release edit")
+
+  report = is_it_live.assess(repo, _version(served), commit=fix)
+
+  backend = _group(report, is_it_live.RESTART)
+  assert backend["state"] == "unverified"
+  assert backend["served"]["status"] == "unverified"
+
+
+def test_assess_compares_against_the_repository_it_is_given(repo, monkeypatch, tmp_path):
+  monkeypatch.setattr(platform_update, "PLATFORM_REPO", tmp_path / "elsewhere")
+  served = _commit(repo, {BACKEND: "v1\n"}, "served")
+  fix = _commit(repo, {BACKEND: "v2\n"}, "fix")
+
+  report = is_it_live.assess(repo, _version(served), commit=fix)
+
+  assert _group(report, is_it_live.RESTART)["state"] == "pending"
+  assert platform_update.PLATFORM_REPO == tmp_path / "elsewhere"
