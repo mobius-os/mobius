@@ -8079,6 +8079,19 @@ def _add_peer_note_project_audience(eng) -> None:
     ))
 
 
+def _index_chat_run_end_time(eng) -> None:
+  """Find the most recent turn end without scanning the full history."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if not inspector.has_table("chat_runs"):
+    return
+  if "ended_at" not in {col["name"] for col in inspector.get_columns("chat_runs")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_runs_ended_at ON chat_runs (ended_at)"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8231,6 +8244,7 @@ _SCHEMA_MIGRATIONS = (
   ("0128_text_sessions", _add_text_sessions),
   ("0129_one_member_role", _one_member_role),
   ("0130_peer_note_project_audience", _add_peer_note_project_audience),
+  ("0131_chat_run_end_index", _index_chat_run_end_time),
 )
 
 

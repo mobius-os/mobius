@@ -524,7 +524,7 @@ class ChatRun(Base):
   model_context_window = Column(Integer, nullable=True, default=None)
   usage_json = Column(JSON, nullable=True, default=None)
   started_at = Column(DateTime, default=lambda: datetime.now(UTC))
-  ended_at = Column(DateTime, nullable=True, default=None)
+  ended_at = Column(DateTime, nullable=True, default=None, index=True)
   # Provider rate/usage-limit parking (design §2.4). When a turn dies on a
   # provider limit, the run is PARKED instead of just cleared: `status` moves
   # to "parked", `parked_until` holds the bounded retry/check time (naive UTC, matching every
