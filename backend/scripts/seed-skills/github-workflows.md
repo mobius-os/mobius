@@ -54,7 +54,9 @@ test output from one review batch have filled it.
   same folder: `git -C "$W/repo" worktree add -q --detach "$W/pr-<n>" pr-<n>`.
   It fetches missing files on demand, so merging the base works too. Never
   add a worktree of the local clone itself: its registration would outlive
-  the scratch sweep that removes the checkout.
+  the scratch sweep that removes the checkout. Tell each helper never to use
+  `git stash`: all worktrees of one repository share one stash, so a pop can
+  apply another helper's changes. Commit to a temporary branch instead.
 - **Reuse installed packages.** Run with what is already installed; only
   when the PR changes dependencies or a test needs a missing package, make
   `python3 -m venv --system-site-packages "$W/venv"` and install just that.

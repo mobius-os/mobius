@@ -130,7 +130,9 @@ DECLARE_WAIT_DESCRIPTION = (
   "delay_secs. Prefer a command when readiness is observable in other ways; "
   "use a timer when no safe read-only check is available. A command exits 0 "
   "when met, silent exit 1 when not yet; it does not inherit turn-only API "
-  "credentials or environment."
+  "credentials or environment, so mapi and other authenticated Möbius API "
+  "calls fail inside it: check with gh, git or read-only local reads, or use "
+  "a timer."
 )
 CANCEL_WAIT_DESCRIPTION = (
   "Withdraw one exact armed wait or owed follow-up owned by this top-level chat when the owner's "
