@@ -67,6 +67,17 @@ outside the official releases; nothing needs doing. `/api/version` also reports
 `serving_source` and frontend freshness. Use those owning facts to verify a
 ready boot.
 
+To ask whether one change is running, use
+`python3 /data/platform/backend/scripts/is_it_live.py <commit>` (or `--paths
+<path>...` for their committed state; `--json` for the structured report).
+Updates rewrite local commit hashes, so it matches rebased and upstreamed
+copies by content against the served `served_sha`, and groups the paths by
+activation: restart-loaded backend files (live, or a restart is still needed),
+frontend inputs (rebuilt automatically; it reports the served bundle's
+freshness), and scripts, skills and docs (read on their next use). It also
+says when the checkout itself lacks the commit, where a restart would not help.
+Exit 0 means live, 3 means activation is still pending.
+
 ### Dependencies — live first, durable second
 
 1. Run `sudo -n true` once. Use `sudo` for apt or other system/global install
