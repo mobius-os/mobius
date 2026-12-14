@@ -535,34 +535,24 @@ def test_wall_clock_gate_is_read_the_way_cron_runs_the_line():
   )
 
 
-def test_activation_migration_records_live_declared_schedules_once(tmp_path):
+def test_legacy_activations_are_recorded_once_and_a_failure_stays_with_its_app(
+  monkeypatch,
+):
   from datetime import UTC, datetime
 
-  from sqlalchemy import create_engine
-
-  import app.schema_migrations as migrations
   from app import cron_activation
 
-  eng = create_engine(f"sqlite:///{tmp_path / 'activation.db'}")
-  models.Base.metadata.create_all(eng)
-  data_dir = Path(get_settings().data_dir)
-  with Session(eng) as db:
-    for app_id, deleted in ((9151, None), (9152, datetime(2026, 12, 1)), (9153, None)):
-      db.add(models.App(
-        id=app_id, name=f"a{app_id}", slug=f"a{app_id}",
-        source_dir=str(data_dir / "apps" / f"a{app_id}"), deleted_at=deleted,
-      ))
-    db.commit()
-  _write_zone_declaration(9151, "a9151", "Europe/Belgrade", "30 2 * * *")
-  _write_zone_declaration(9152, "a9152", "Europe/Belgrade", "30 2 * * *")
-  _write_server_declaration(9153, "a9153", "0 6 * * *")
   written = datetime(2026, 12, 1, 9, 30, tzinfo=UTC)
   for app_id in (9151, 9152, 9153):
+    _write_zone_declaration(app_id, f"a{app_id}", "Europe/Belgrade", "30 2 * * *")
     declaration = app_cron.schedule_state_dir(app_id) / "init-cron.sh"
     os.utime(declaration, (written.timestamp(), written.timestamp()))
+  ensure = cron_activation.ensure_activation
 
-  migrations._record_wall_clock_schedule_activations(eng)
-  migrations._record_wall_clock_schedule_activations(eng)
+  def failing_for_9152(state_dir, *args):
+    if state_dir.name == "9152":
+      raise PermissionError("denied")
+    return ensure(state_dir, *args)
 
   def recorded(app_id):
     return cron_activation.activation(
@@ -570,8 +560,18 @@ def test_activation_migration_records_live_declared_schedules_once(tmp_path):
       "Europe/Belgrade", "30 2 * * *",
     )
 
-  assert recorded(9151) == written  # live: running since its declaration
-  assert recorded(9152) is None  # deleted: recovery starts its own interval
-  assert not (
-    app_cron.schedule_state_dir(9153) / cron_activation.ACTIVATION_FILE
-  ).exists()  # a server-time schedule has no wall-clock gate
+  monkeypatch.setattr(cron_activation, "ensure_activation", failing_for_9152)
+  failures = app_cron.record_legacy_activations([9151, 9152, 9153])
+
+  # The other schedules are recorded; the failure is reported, not raised.
+  assert len(failures) == 1 and "app 9152" in failures[0]
+  assert recorded(9151) == written and recorded(9153) == written
+  assert recorded(9152) is None
+
+  # The next boot retries from the same baseline, then never again.
+  monkeypatch.setattr(cron_activation, "ensure_activation", ensure)
+  assert app_cron.record_legacy_activations([9151, 9152, 9153]) == []
+  assert recorded(9152) == written
+  cron_activation.clear_activation(app_cron.schedule_state_dir(9151))
+  assert app_cron.record_legacy_activations([9151]) == []
+  assert recorded(9151) is None  # an ended schedule is not re-imported

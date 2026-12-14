@@ -7,14 +7,14 @@ has none. Catch-up needs the question "was this schedule live then?", so the
 moment it became live is recorded beside the durable declaration, in the
 platform-owned schedule directory (``app-schedules/<app id>/``).
 
-A schedule is one job at one zone-local time. No record means not active: the
-one-off migration ``0131_wall_clock_schedule_activation`` records every
-schedule already declared when it ran. Registration records an activation;
-unchanged re-registration (boot replay, an unrelated apply) keeps it; a
-different job, zone or time replaces it; removing the schedule or deleting the
-app clears it, so restoring or recovering starts a new interval. The runner
-records one for a schedule it meets with none. Stdlib only: the every-minute
-gate loads it.
+A schedule is one job at one zone-local time. No record means not active. The
+first boot after this was introduced records every live app's already-declared
+schedule once (``app_cron.record_legacy_activations``); after that, registration
+records an activation; unchanged re-registration (boot replay, an unrelated
+apply) keeps it; a different job, zone or time replaces it; removing the
+schedule or deleting the app clears it, so restoring or recovering starts a new
+interval. The runner records one for a schedule it meets with none. Stdlib
+only: the every-minute gate loads it.
 """
 
 import json

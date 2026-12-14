@@ -884,6 +884,64 @@ def test_a_failed_activation_write_leaves_the_previous_live_schedule_in_place(
   install_entry.assert_not_called()
 
 
+def test_a_failed_live_write_leaves_no_activation_for_a_schedule_never_live(
+  tmp_path,
+):
+  """Pending at 08:59, retried at 09:20: the retry must not claim 09:00."""
+  from app import app_cron, cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry", side_effect=OSError("crontab")), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state), \
+       pytest.raises(OSError):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone="Europe/Belgrade", zone_cron="30 2 * * *", scaffold=scaffold,
+    )
+
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) is None
+
+
+def test_a_failed_live_write_restores_the_previous_schedules_activation(tmp_path):
+  from app import app_cron, cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  earlier = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
+  cron_activation.ensure_activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *", earlier,
+  )
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry", side_effect=OSError("crontab")), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state), \
+       pytest.raises(OSError):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone="Europe/Belgrade", zone_cron="45 2 * * *", scaffold=scaffold,
+    )
+
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) == earlier
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "45 2 * * *",
+  ) is None
+
+
 def test_register_cron_omits_app_id_when_none(tmp_path):
   """A self-contained job (hardcoded id) needs no app-id arg — the
   scaffold call stays 4 elements so the crontab command stays bare."""

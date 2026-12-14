@@ -214,6 +214,43 @@ def declared_schedule(init_path: Path) -> tuple[str, str, str, datetime] | None:
   return Path(job).name, zone[0], zone[1], written
 
 
+_LEGACY_BASELINE_MARKER = ".legacy-activations-recorded"
+
+
+def record_legacy_activations(app_ids) -> list[str]:
+  """Record, once, when each already-declared zone-local schedule became active.
+
+  Before activation was recorded, a schedule running for weeks and one removed
+  and restored looked alike. No record now means not active, so the first boot
+  records every live app's declared schedule, dated by its declaration: it has
+  been live at least since. A failure stays with its app (reported, never
+  raised, so a file error cannot take the database or the other schedules
+  down) and the marker waits, so the next boot retries from the same
+  baseline. Deleted apps are not passed in; their recovery starts afresh.
+  """
+  root = Path(get_settings().data_dir) / cron_activation.SCHEDULES_DIRNAME
+  marker = root / _LEGACY_BASELINE_MARKER
+  if marker.exists():
+    return []
+  failures = []
+  for app_id in app_ids:
+    state_dir = schedule_state_dir(app_id)
+    try:
+      declared = declared_schedule(state_dir / "init-cron.sh")
+      if declared is not None:
+        job, tz_name, zone_cron, written = declared
+        cron_activation.ensure_activation(state_dir, job, tz_name, zone_cron, written)
+    except OSError as exc:
+      failures.append(f"app {app_id}: schedule activation not recorded: {exc}")
+  if not failures:
+    try:
+      root.mkdir(parents=True, exist_ok=True)
+      marker.touch()
+    except OSError as exc:
+      failures.append(f"schedule activation baseline not marked: {exc}")
+  return failures
+
+
 def register_cron(
   slug: str,
   schedule_expr: str,
@@ -299,16 +336,36 @@ def register_cron(
       f"Cron registration failed: {result.stderr.strip()[:400]}",
     )
   if app_id is not None:
-    # Before the live entry replaces the old one: a failure here must leave
-    # the previous schedule running, and the owner-save rollback restores it.
-    if timezone is None:
-      cron_activation.clear_activation(schedule_state_dir(app_id))
-    else:
-      cron_activation.ensure_activation(
-        schedule_state_dir(app_id), job_path.name, timezone, zone_cron,
-        datetime.now(dt_timezone.utc),
-      )
-    _install_declared_entry(schedule_state_dir(app_id) / "init-cron.sh")
+    state_dir = schedule_state_dir(app_id)
+    record = state_dir / cron_activation.ACTIVATION_FILE
+    # Written before the live entry replaces the old one, so a failure here
+    # leaves the previous schedule running. A failure of the live write undoes
+    # it: a schedule that never went live was never active, and a retry later
+    # must not claim an occurrence from before it did.
+    try:
+      before = record.read_bytes()
+      mode = record.stat().st_mode & 0o7777
+    except FileNotFoundError:
+      before, mode = None, None
+    except OSError as exc:
+      raise CronInfrastructureError(
+        500, "Could not read the current schedule activation.",
+      ) from exc
+    try:
+      if timezone is None:
+        cron_activation.clear_activation(state_dir)
+      else:
+        cron_activation.ensure_activation(
+          state_dir, job_path.name, timezone, zone_cron,
+          datetime.now(dt_timezone.utc),
+        )
+      _install_declared_entry(state_dir / "init-cron.sh")
+    except BaseException:
+      try:
+        _restore_schedule_file(record, before, mode)
+      except OSError:
+        log.exception("Could not undo the schedule activation for app %s", app_id)
+      raise
 
 
 def _install_declared_entry(init_path: Path) -> None:
