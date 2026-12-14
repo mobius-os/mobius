@@ -51,12 +51,14 @@ test('the expanded desktop drawer edge continues through its header', () => {
   )
 })
 
-test('phone drawer increases row type without changing the section-title scale', () => {
-  const drawerItem = ruleBody(drawerCss, '.drawer__item')
-  const drawerLabel = ruleBody(drawerCss, '.drawer__label')
-
-  assert.equal(px(drawerItem, 'font-size'), 15)
-  assert.equal(px(drawerLabel, 'font-size'), 14)
+test('drawer rows sit a step above the section-title scale at every width', () => {
+  const desktop = drawerCss.slice(drawerCss.indexOf("/* Desktop's collapsed rail"))
+  assert.equal(px(ruleBody(drawerCss, '.drawer__item'), 'font-size'), 15)
+  assert.equal(px(ruleBody(drawerCss, '.drawer__label'), 'font-size'), 13)
+  assert.equal(px(ruleBody(desktop, '.drawer__label'), 'font-size'), 13)
+  assert.match(ruleBody(drawerCss, '.drawer__label'), /color: var\(--drawer-heading\);/)
+  assert.match(ruleBody(drawerCss, '.drawer__section-count'), /color: var\(--drawer-heading\);/,
+    'the Pinned count follows its heading ink')
 })
 
 test('now-playing actions keep full touch targets', () => {

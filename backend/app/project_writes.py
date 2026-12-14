@@ -110,9 +110,11 @@ def land(write: Write) -> Landed:
   return land_many([write])[0]
 
 
-def land_many(writes: list[Write], txn_id: str | None = None) -> list[Landed]:
+def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = True) -> list[Landed]:
   """One changeset of writes (and removals and moves) to one project's
-  files (see the module docstring). All writes share one project and root."""
+  files (see the module docstring). All writes share one project and root.
+  ``builds=False``: an agent's step mid-turn, which refreshes screens but
+  leaves rebuilding results to the turn's end (``append_project_change``)."""
   if not writes:
     return []
   txn_id = txn_id or str(uuid.uuid4())
@@ -134,7 +136,7 @@ def land_many(writes: list[Write], txn_id: str | None = None) -> list[Landed]:
         _expose(write, target, source)
         written += 1
       with SessionLocal() as db:
-        recorded = [_record(db, write, before, txn_id, at) for write, before in zip(writes, replaced)]
+        recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
         db.commit()
     except BaseException:
       _put_back(writes[:written], targets, sources, replaced)
@@ -168,7 +170,7 @@ def _put_back(writes: list[Write], targets: list[Path], sources: list[Path], rep
       log.exception("could not put back %s in %s", write.path, write.project_id)
 
 
-def _record(db, write: Write, before: str | None, txn_id: str, at: datetime) -> Landed:
+def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, builds: bool) -> Landed:
   """The change row(s), any clash, and any settled note for one write (the
   caller commits)."""
   from app import edit_clashes
@@ -181,12 +183,13 @@ def _record(db, write: Write, before: str | None, txn_id: str, at: datetime) -> 
     change = move_change = append_project_change(
       db, project_id=write.project_id, kind="path_moved", path=write.path, prior_path=write.moves_from,
       revision=before, txn_id=txn_id, actor_key=write.actor_key, display_name=write.display_name,
+      builds=builds,
     )
   if not write.moves_from or new_revision != before:
     change = append_project_change(
       db, project_id=write.project_id, kind="path_deleted" if write.deletes else "file_saved", path=write.path,
       revision=new_revision, base_revision=before, opened_revision=write.opened_revision, txn_id=txn_id,
-      actor_key=write.actor_key, display_name=write.display_name,
+      actor_key=write.actor_key, display_name=write.display_name, builds=builds,
     )
   clash_id = None
   if write.clash is not None:

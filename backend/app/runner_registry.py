@@ -157,8 +157,12 @@ class RunnerRegistry:
     ]
 
   def all_alive_chat_ids(self) -> set[str]:
-    """Returns the union of starting and registered chat ids."""
-    return self._starting | {cid for cid, _ in self._handles}
+    """Returns the union of starting and registered chat ids.
+
+    Taken under the admission lock, which every writer of ``_starting`` and
+    ``_handles`` holds, so a worker thread can read it safely."""
+    with self._admission_lock:
+      return set(self._starting) | {cid for cid, _ in self._handles}
 
   def starting_chat_ids(self) -> set[str]:
     """Returns a snapshot of chat ids reserved in the starting set."""
@@ -198,9 +202,10 @@ class RunnerRegistry:
     newer. Unlike `forget`, this is delete-time cleanup, not turn-end.
     """
     self._deleted.add(chat_id)
-    for kind in RunnerKind:
-      self._handles.pop((chat_id, kind), None)
-    self._starting.discard(chat_id)
+    with self._admission_lock:
+      for kind in RunnerKind:
+        self._handles.pop((chat_id, kind), None)
+      self._starting.discard(chat_id)
 
   def recover_generation(self, chat_id: str) -> int:
     """Converges a recovered chat to one finite post-delete generation.
@@ -220,9 +225,10 @@ class RunnerRegistry:
     """Drops ALL registry state for a chat (normal turn-end cleanup)."""
     self._generation.pop(chat_id, None)
     self._deleted.discard(chat_id)
-    for kind in RunnerKind:
-      self._handles.pop((chat_id, kind), None)
-    self._starting.discard(chat_id)
+    with self._admission_lock:
+      for kind in RunnerKind:
+        self._handles.pop((chat_id, kind), None)
+      self._starting.discard(chat_id)
 
   def forget_if_current(self, chat_id: str, run_gen: int | None) -> bool:
     """Forgets a chat only while `run_gen` is still the live generation.

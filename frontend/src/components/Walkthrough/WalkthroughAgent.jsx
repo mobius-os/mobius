@@ -20,7 +20,7 @@ import { ComposerAction } from './WalkthroughChrome.jsx'
 
 const CHAT_PROMPT = 'Build an expense tracker app and load in my latest receipts'
 const CHAT_FILE = 'receipts.pdf'
-// blank · tap the brain · picker opens · finger glides to the model row · tap · chosen · glides up to Attach files ·
+// blank · tap the brain · picker opens · finger glides to the model row · tap · chosen · glides up to Files or photos ·
 // tap · file attached · typing · thinking · building · done (ms each). One finger runs through phases 1 to 7.
 const CHAT_PHASES = [400, 1100, 450, 450, 450, 500, 800, 450, 1100, 2400, 1500, 2000, 4200]
 const PHASE = { blank: 0, tapBrain: 1, open: 2, aim: 3, tapRow: 4, chosen: 5, aimAttach: 6, tapAttach: 7, attached: 8, typing: 9, thinking: 10, building: 11, done: 12 }
@@ -64,7 +64,7 @@ export function AgentChatDemo() {
     if (!chat) return
     if (phase === PHASE.blank && brainRef.current) setBrainPos(fingerPath(brainRef.current, chat))
     else if (phase === PHASE.open && rowRef.current) setRowPos(fingerPath(rowRef.current, chat))
-    // The picker grows upward once the model's effort stepper appears, which moves Attach files, so
+    // The picker grows upward once the model's effort stepper appears, which moves Files or photos, so
     // it is measured only now, when the finger is about to go there.
     else if (phase === PHASE.aimAttach && attachRef.current) setAttachPos(fingerPath(attachRef.current, chat))
   }, [phase])
@@ -72,7 +72,7 @@ export function AgentChatDemo() {
   // the row is selected after that press (chosen).
   const finger = phase >= PHASE.aimAttach ? attachPos || rowPos : phase >= PHASE.aim ? rowPos || brainPos : brainPos
 
-  return <div className="wt-chatmock" role="img" aria-label="Looping demo of the Möbius chat. You pick a model from the brain button, attach a receipts PDF with Attach files, and ask for an expense tracker. The agent reads the file and builds it, and the finished app opens beside the conversation.">
+  return <div className="wt-chatmock" role="img" aria-label="Looping demo of the Möbius chat. You pick a model from the brain button, attach a receipts PDF with Files or photos, and ask for an expense tracker. The agent reads the file and builds it, and the finished app opens beside the conversation.">
     <div className="wt-chatmock__chat" ref={chatRef} aria-hidden="true">
       <div className="wt-chatmock__log">
         {phase >= PHASE.thinking && <div className="wt-sent">
@@ -94,7 +94,7 @@ export function AgentChatDemo() {
       {pickerOpen && <div className="wt-picker">
         <div ref={attachRef} className={`wt-picker__attach${phase >= PHASE.tapAttach ? ' is-aimed' : ''}`}>
           <span className="wt-picker__logo"><Paperclip width={18} height={18} /></span>
-          <span className="wt-picker__text"><strong>Attach files</strong><small>Images, PDFs, code</small></span>
+          <span className="wt-picker__text"><strong>Files or photos</strong></span>
         </div>
         <div className="wt-picker__heading">
           <div className="wt-picker__label">Model</div>

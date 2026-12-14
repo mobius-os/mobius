@@ -1,9 +1,12 @@
 import logging
+import time
 from types import SimpleNamespace
 
 import pytest
 
 import app.startup as startup
+from app import boot_timing
+from app.boot_timing import BootStopwatch
 from app.startup import (
   DatabaseBootResult,
   StartupContext,
@@ -77,16 +80,20 @@ async def test_checkpoints_record_only_successful_named_outcomes(monkeypatch):
 async def test_slow_startup_tasks_are_named_with_their_duration(monkeypatch, caplog):
   """A task that delays readiness is visible in the boot log, failed or not;
   quick tasks add no lines."""
-  clock = iter([0.0, 0.1, 10.0, 34.5, 50.0, 51.0])
+  ctx = context()
+  # The boot stopwatch times every task, and its laps are what the log names:
+  # one tick when it starts, then one per finished task.
+  clock = iter([0.0, 0.1, 24.6, 25.6])
   monkeypatch.setattr(
-    startup, "time", SimpleNamespace(monotonic=lambda: next(clock)),
+    boot_timing, "time", SimpleNamespace(monotonic=lambda: next(clock), time=time.time),
   )
+  ctx.stopwatch = BootStopwatch()
 
   def fail(_context):
     raise RuntimeError("optional unavailable")
 
   with caplog.at_level(logging.INFO, logger="test.startup"):
-    await run_startup_tasks(context(), (
+    await run_startup_tasks(ctx, (
       StartupTask("quick check", lambda _context: None),
       StartupTask("full table scan", lambda _context: None),
       StartupTask("slow failure", fail),

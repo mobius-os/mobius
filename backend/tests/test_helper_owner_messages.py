@@ -340,6 +340,54 @@ def test_a_helper_below_a_stopped_helper_refuses_the_owner(client, owner_token, 
   assert _parent_notes(db, inner) == []
 
 
+def test_a_helper_below_a_held_helper_says_to_resume_that_helper_first(
+  client, owner_token, db, child_turns,
+):
+  # top (running) -> middle (settled) -> inner (settled). A Stop of top's chat
+  # holds middle without cancelling it. inner was not stopped: messaging it
+  # must name middle's hold, not claim inner itself was stopped.
+  top = _seed(db, "held-top", child_status="running")
+  middle = _seed(db, "held-middle")
+  inner = _seed(db, "held-inner")
+  for row, above in ((middle, top), (inner, middle)):
+    stored = db.get(models.Delegation, row.id)
+    stored.parent_chat_id = above.child_chat_id
+    stored.parent_root_run_id = f"child-run-{above.id.removeprefix('helper-')}"
+  db.commit()
+  inner_row = lambda: db.get(models.Delegation, inner.id)  # noqa: E731
+  assert delegations.followup_refusal(db, inner_row(), running_ok=True) is None
+
+  assert asyncio.run(delegations.stop_helpers_under(top.child_chat_id)) == []
+
+  db.expire_all()
+  assert (inner_row().cancelled_at, db.get(models.Delegation, middle.id).cancelled_at) == (None, None)
+  assert delegations.followup_refusal(db, inner_row(), running_ok=True) == "parent_helper_stopped"
+  owner_send = _post(client, inner, "Keep going.", owner_token)
+  assert owner_send.status_code == 409, owner_send.text
+  detail = owner_send.json()["detail"]
+  assert detail["reason"] == "parent_helper_stopped"
+  assert detail["message"] == chats_stream._OWNER_HELPER_REFUSALS["parent_helper_stopped"]
+  assert detail["message"] != chats_stream._OWNER_HELPER_REFUSALS["helper_stopped"]
+  followup = client.post(
+    f"/api/delegations/{inner.id}/messages", json={"message": "Keep going."},
+    headers=_bearer(owner_token),
+  )
+  assert followup.status_code == 409, followup.text
+  assert followup.json()["detail"]["code"] == "followup_owner_unavailable"
+  assert followup.json()["detail"]["reason"] == "parent_helper_stopped"
+  assert child_turns == []
+
+  # Resuming middle (a newer run there) lifts the hold for inner's messages.
+  db.add(models.ChatRun(
+    id="middle-resumed", root_run_id="middle-resumed", chat_id=middle.child_chat_id,
+    status="completed", provider="claude", started_at=now_naive_utc(),
+    ended_at=now_naive_utc(), owner_input_at=now_naive_utc(),
+  ))
+  db.commit()
+  db.expire_all()
+  assert delegations.followup_refusal(db, inner_row(), running_ok=True) is None
+
+
 @pytest.mark.parametrize("change", ["stopped", "work_ended"])
 def test_admission_is_judged_under_the_helpers_own_lock(
   client, owner_token, db, child_turns, monkeypatch, change,

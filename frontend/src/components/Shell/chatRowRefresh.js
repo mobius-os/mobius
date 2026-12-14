@@ -4,26 +4,28 @@
  *
  * One scoped read is in flight at a time; ids that arrive meanwhile wait for
  * the next read, so two answers for the same row never land out of order.
- * Complete list reads still own first load, reconnects, and mutations:
- * - a complete read already in flight when a batch is due began before those
+ * List reads still own first load, reconnects, and mutations:
+ * - a list read already in flight when a batch is due began before those
  *   events and would overwrite their rows, so the batch waits for it to land
- *   and then reads the rows. It never starts another complete read: the
+ *   and then reads the rows. It never starts another list read: the
  *   server keeps computing a read the browser cancels, so replacing a slow
- *   complete read on every event piled up concurrent list builds under load;
- * - a complete read that starts after a scoped request and lands before its
- *   answer is newer, so the scoped answer is dropped. One that fails, is
- *   cancelled, or is still in flight does not suppress it: a later landing
- *   read is newer and simply overwrites the applied rows.
+ *   list read on every event piled up concurrent list builds under load;
+ * - a list read that starts after a scoped request and lands before its
+ *   answer is newer for the rows it covered, so the scoped answer is dropped
+ *   for those rows only. A list read is bounded (a page plus the always-shown
+ *   chats), so it says nothing about the rest. One that fails, is cancelled,
+ *   or is still in flight does not suppress it: a later landing read is newer
+ *   and simply overwrites the applied rows.
  * A failed scoped read, including one over the server's id bound, becomes a
- * complete read. cancel() is final.
+ * list read. cancel() is final.
  */
 export function createChatRowRefresh({
   readRows,
   applyRows,
   refreshAll,
-  fullReadInFlight,
-  fullReadMark,
-  fullReadLandedSince,
+  listReadInFlight,
+  listReadMark,
+  listReadCoveredSince,
   batchMs = 250,
   schedule = setTimeout,
   unschedule = clearTimeout,
@@ -44,13 +46,15 @@ export function createChatRowRefresh({
     const ids = [...pending]
     pending = new Set()
     try {
-      if (fullReadInFlight()) {
+      if (listReadInFlight()) {
         for (const id of ids) pending.add(id)
         return
       }
-      const mark = fullReadMark()
+      const mark = listReadMark()
       const rows = await readRows(ids)
-      if (!cancelled && !fullReadLandedSince(mark)) applyRows(ids, rows)
+      const superseded = listReadCoveredSince(mark)
+      const current = ids.filter(id => !superseded(id))
+      if (!cancelled && current.length > 0) applyRows(current, rows)
     } catch {
       if (!cancelled) await refreshAll()
     } finally {

@@ -176,7 +176,7 @@
   min-height: 44px;
   background: none;
   border: none;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font: inherit;
   font-size: 14px;
   font-weight: 500;
@@ -257,13 +257,17 @@
 
 @media (hover: hover) and (pointer: fine) {
   .model-sheet__row:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
   }
 }
 
-.model-sheet__row--sel {
-  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+/* Selected: the neutral selected fill plus a bolder title and the purple
+   filled check, never colour alone. */
+.model-sheet__row--sel,
+.model-sheet__row--sel:hover:not(:disabled) {
+  background: var(--sel-fill, var(--surface-2));
 }
+.model-sheet__row--sel .model-sheet__row-title { font-weight: 600; }
 
 .model-sheet__row:disabled { opacity: 0.45; cursor: not-allowed; }
 

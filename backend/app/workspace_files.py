@@ -51,8 +51,10 @@ TEXT_SUFFIXES = frozenset({
   ".go", ".h", ".hpp", ".htm", ".html", ".ini", ".java", ".js",
   ".json", ".jsx", ".log", ".md", ".mjs", ".py", ".rs", ".sh",
   ".sql", ".svg", ".tex", ".toml", ".ts", ".tsx", ".txt", ".xml",
-  ".yaml", ".yml",
+  ".yaml", ".yml", ".jsonl",
 })
+# Text files known by their whole name (they have no suffix).
+TEXT_NAMES = frozenset({".gitignore", ".gitattributes", ".editorconfig"})
 
 
 class InvalidWorkspacePath(ValueError):
@@ -206,6 +208,7 @@ def read_file(target: Path, path: str) -> tuple[dict | None, str]:
     media_type.startswith("text/")
     or media_type in TEXT_MEDIA_TYPES
     or target.suffix.lower() in TEXT_SUFFIXES
+    or target.name.lower() in TEXT_NAMES
   ):
     try:
       with target.open("rb") as handle:

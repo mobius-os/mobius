@@ -4,6 +4,8 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
+import { confirmDialog } from '../../lib/confirmDialog.js'
+import { unsavedKnowledgeSnapshot } from '../../lib/unsavedKnowledge.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
 import './ProjectShare.css'
@@ -43,6 +45,29 @@ function releaseSplash() {
   window.setTimeout(() => splash.remove(), 400)
 }
 
+// The text a guest had not saved when their session ended, to copy before it
+// is gone. Read-only: nothing here reads or writes the project.
+export function UnsavedTextToCopy({ drafts, onDone }) {
+  const [copied, setCopied] = useState('')
+  async function copy(entry) {
+    try { await navigator.clipboard.writeText(entry.text); setCopied(entry.path) } catch { setCopied('') }
+  }
+  return (
+    <section className="project-share__unsaved" aria-labelledby="project-share-unsaved-title">
+      <h2 id="project-share-unsaved-title">Your unsaved text</h2>
+      <p>This wasn’t saved before your access ended. Copy anything you want to keep: it’s gone once you leave this page.</p>
+      {drafts.map(entry => (
+        <div key={entry.path} className="project-share__unsaved-item">
+          <label htmlFor={`unsaved-${entry.path}`}>{entry.label} <code>{entry.path}</code></label>
+          <textarea id={`unsaved-${entry.path}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
+          <button type="button" onClick={() => void copy(entry)}>{copied === entry.path ? 'Copied' : 'Copy'}</button>
+        </div>
+      ))}
+      <button type="button" className="project-share__unsaved-done" onClick={onDone}>Done</button>
+    </section>
+  )
+}
+
 export default function ProjectShare() {
   const initialProjectId = routeProjectId()
   const [phase, setPhase] = useState('boot')
@@ -51,6 +76,9 @@ export default function ProjectShare() {
   const [displayName, setDisplayName] = useState('')
   const [error, setError] = useState('')
   const [joining, setJoining] = useState(false)
+  // Unsaved Knowledge text the guest had typed when their session ended:
+  // the end screen shows it to copy, with no project data or access.
+  const [leftBehind, setLeftBehind] = useState([])
 
   useEffect(() => {
     if (initialProjectId) {
@@ -74,11 +102,24 @@ export default function ProjectShare() {
       if (projectId) {
         try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
       }
+      // Taken before the project's screen goes, while its drafts still exist,
+      // and only once: every request that meets the ended session reports it,
+      // and a later report comes after the screen (and its drafts) are gone.
+      setLeftBehind(current => (current.length ? current : unsavedKnowledgeSnapshot()))
       setPhase('expired')
     }
     window.addEventListener('mobius:ephemeral-auth-expired', expired)
     return () => window.removeEventListener('mobius:ephemeral-auth-expired', expired)
   }, [projectId])
+
+  // The unsaved text lives only in this tab now: closing or reloading it asks.
+  const holdingText = leftBehind.length > 0
+  useEffect(() => {
+    if (!holdingText) return undefined
+    const onBeforeUnload = event => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [holdingText])
 
   async function join(event) {
     event.preventDefault()
@@ -101,7 +142,14 @@ export default function ProjectShare() {
     } finally { setJoining(false) }
   }
 
-  function leave() {
+  // An invitation opens once, so leaving asks first.
+  async function leave() {
+    if (!(await confirmDialog({
+      title: 'Leave this project?',
+      message: 'You’ll need a new invitation to come back.',
+      confirmLabel: 'Leave',
+      tone: 'danger',
+    }))) return
     try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
     clearEphemeralAuthSession()
     setPhase('expired')
@@ -131,6 +179,7 @@ export default function ProjectShare() {
         <p>Project access</p><h1>This session has ended</h1>
         <span>Ask the project owner for a new invitation if you still need access.</span>
       </section>
+      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => setLeftBehind([])} />}
     </main>
   )
 

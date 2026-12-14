@@ -6,7 +6,9 @@ import {
   deriveContentVisibility, deriveModeSnapshotPlan, projectFocusedPane,
   MODE_MOTION,
   EMPTY_SINGLE_SURFACE_KEY, panesShareScreen, screenShareRect,
+  withProjectChatsOnScreen,
 } from '../workspaceView.js'
+import { failedChatIds } from '../chatFailureAttention.js'
 
 const { makeTab, tabKey } = tabModel
 const CONTENT = { x: 0, y: 0, w: 1400, h: 900 }
@@ -651,4 +653,25 @@ test('the share box is never held before the first measurement', () => {
   const live = { w: 1400, h: 900 }
   assert.equal(screenShareRect({ applied: true, rect: { w: 0, h: 0 } }, live), live)
   assert.equal(screenShareRect(null, live), live)
+})
+
+// ── a project's chat tab is on screen ───────────────────────────────────────
+
+test('a chat in front of a visible project counts as on screen beside the layout chats', () => {
+  const layout = new Set(['pane-chat'])
+  const onScreen = withProjectChatsOnScreen(layout, new Map([['p1', 'project-chat']]).values())
+  assert.deepEqual([...onScreen].sort(), ['pane-chat', 'project-chat'])
+  // No project chat, or one the layout already shows: the same set, so
+  // effects keyed on it do not re-run.
+  assert.equal(withProjectChatsOnScreen(layout, []), layout)
+  assert.equal(withProjectChatsOnScreen(layout, ['pane-chat']), layout)
+})
+
+test('a failure in the project chat the owner is looking at is not left unseen', () => {
+  const chats = [
+    { id: 'project-chat', has_unseen_failure: true },
+    { id: 'hidden', has_unseen_failure: true },
+  ]
+  const onScreen = withProjectChatsOnScreen(new Set(), ['project-chat'])
+  assert.deepEqual([...failedChatIds(chats, onScreen)], ['hidden'])
 })

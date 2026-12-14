@@ -524,7 +524,7 @@ class ChatRun(Base):
   model_context_window = Column(Integer, nullable=True, default=None)
   usage_json = Column(JSON, nullable=True, default=None)
   started_at = Column(DateTime, default=lambda: datetime.now(UTC))
-  ended_at = Column(DateTime, nullable=True, default=None)
+  ended_at = Column(DateTime, nullable=True, default=None, index=True)
   # Provider rate/usage-limit parking (design §2.4). When a turn dies on a
   # provider limit, the run is PARKED instead of just cleared: `status` moves
   # to "parked", `parked_until` holds the bounded retry/check time (naive UTC, matching every
@@ -652,6 +652,20 @@ class Delegation(Base):
   # (The retired parent_woken_at/result_incorporated_at timestamp columns stay
   # in the table unmapped because a baked fallback platform may still map them.)
   incorporated_run_id = Column(String(64), nullable=True, default=None)
+  # The child ChatRun that was this helper's latest when a parent's Stop
+  # reached it. While that run is still the latest, the Stop holds: nothing
+  # automatic may start the helper and its result does not wake its parent.
+  # An explicit act (the parent's answer, a follow-up, the owner's message)
+  # starts a newer run, so this stops matching; only an explicit retry of the
+  # same parked attempt clears it. NULL means no Stop reached the helper;
+  # delegations.STOP_BEFORE_FIRST_RUN means it had no run yet and is held with
+  # the helper above it. See delegations.held_at_stop_boundary.
+  stop_boundary_run_id = Column(String(64), nullable=True, default=None)
+  # The question whose answer, accepted while that Stop held the helper, is
+  # its explicit resume. A later Stop clears it in its own commit; the start
+  # that admits the answer claims it in the commit that creates the run, so
+  # the two are ordered on this row. See delegations.admitted_under_stop_hold.
+  stop_resume_question_id = Column(String(64), nullable=True, default=None)
   # Retired: source-attached contribution preparation jobs, started from the
   # chat Changes panel, belonged to the source chat without a ChatRun there.
   # Nothing creates them any more; the columns stay mapped so stored history
@@ -1617,6 +1631,10 @@ class AgentCoordinationMessage(Base):
   # set, it is the note's text and ``body`` is empty; rows written before
   # shared bodies keep their text in ``body``.
   body_id = Column(String(64), nullable=True, index=True)
+  # The Project a direct note was sent within: both ends were that Project's
+  # agents when it was sent. A Project's shared Activity shows a direct note
+  # only with this provenance, never from where its chats happen to be now.
+  audience_project_id = Column(String(64), nullable=True)
   created_at = Column(DateTime, nullable=False, default=lambda: now_naive_utc())
 
 
@@ -1681,6 +1699,23 @@ class ProjectGuestChat(Base):
     nullable=False, index=True,
   )
   shared_at = Column(DateTime, nullable=True, default=None)
+
+
+class ProjectSharedChat(Base):
+  """One of the owner's own project chats, shared with the project's members.
+
+  Members may then read it, exactly as they read a chat another member shared
+  (``project_guest_chats.readable_by``); only the owner writes in it. Deleting
+  the row (or the chat) stops sharing it. A new table, so ``create_all`` adds
+  it.
+  """
+
+  __tablename__ = "project_shared_chats"
+
+  chat_id = Column(
+    String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True,
+  )
+  shared_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
 class AgentRelayGrant(Base):
@@ -2200,6 +2235,45 @@ class ProjectEditClash(Base):
   txn_id = Column(String(64), nullable=True, index=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   resolved_at = Column(DateTime, nullable=True, default=None)
+
+
+class TextSessionCheckpoint(Base):
+  """Where a file's co-editing session last wrote the file (``text_sessions``):
+  the file revision and the session version it holds."""
+
+  __tablename__ = "text_session_checkpoints"
+
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True,
+  )
+  path = Column(String(2048), primary_key=True)
+  revision = Column(String(64), nullable=True)
+  version = Column(Integer, nullable=False, default=0)
+  updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class TextSessionUpdate(Base):
+  """One accepted change of a co-editing session, stored before anyone is
+  told it was accepted (``text_sessions``). ``changes`` is CodeMirror's
+  ``ChangeSet.toJSON()``; ``client_id`` is the editor that made it (or
+  ``server`` for an outside change taken in)."""
+
+  __tablename__ = "text_session_updates"
+  __table_args__ = (
+    UniqueConstraint("project_id", "path", "version", name="uq_text_session_update_version"),
+  )
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True,
+  )
+  path = Column(String(2048), nullable=False)
+  version = Column(Integer, nullable=False)
+  client_id = Column(String(64), nullable=False)
+  changes = Column(Text, nullable=False)
+  actor_key = Column(String(72), nullable=False)
+  display_name = Column(String(256), nullable=False)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
 class AppActivityState(Base):

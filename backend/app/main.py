@@ -61,6 +61,7 @@ from app.frontend_assets import (
   resolve_frontend_dir,
 )
 from app.managed_paths import SERVED_STATIC_DIR
+from app.boot_timing import BootStopwatch
 from app.memory_observability import record_memory_checkpoint
 from app.net_utils import rate_limit_client
 from app.runtime_provenance import (
@@ -140,6 +141,7 @@ from app.routes import (
   remote_projects_router,
   remote_project_chats_router,
   project_change_stream_router,
+  project_documents_router,
   project_guest_chats_router,
   connect_offers_router,
   shared_apps_router,
@@ -309,9 +311,13 @@ def _assert_provider_defaults(provider_names) -> None:
 
 @asynccontextmanager
 async def lifespan(app):
+  stopwatch = BootStopwatch.started_in_this_process()
   _log = logging.getLogger(__name__)
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
+  # Project changes committed from worker threads are delivered on this loop.
+  from app import project_feed
+  project_feed.bind_loop(asyncio.get_running_loop())
   # Before anything is spawned: no agent or tool may inherit server secrets.
   from app.config import withhold_server_secrets_from_children
   withhold_server_secrets_from_children()
@@ -338,13 +344,16 @@ async def lifespan(app):
     install_pm_commit_launcher=_install_pm_commit_launcher,
     assert_provider_defaults=_assert_provider_defaults,
     logger=_log,
+    stopwatch=stopwatch,
   )
+  stopwatch.lap("prepare process")
   database_boot = await run_startup_plan(startup_context)
   _set_database_boot_state(database_boot)
   if database_boot.serviceable:
     # A database that failed its boot check is left untouched for Recovery.
     from app.database import open_wal_anchor
     open_wal_anchor()
+  stopwatch.lap("open database anchor")
   from app.runtime_supervisors import RuntimeSupervisors
   supervisors = RuntimeSupervisors(
     settings=settings,
@@ -355,6 +364,7 @@ async def lifespan(app):
   app.state.runtime_supervisors = supervisors
   await supervisors.start_process_services()
   record_memory_checkpoint("startup_frontend_watcher_started")
+  stopwatch.lap("start process services")
   if database_boot.serviceable:
     await supervisors.start_database_services()
     # Like cron mutation and restoration, the retry never runs in the test
@@ -364,8 +374,10 @@ async def lifespan(app):
       and os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
     ):
       supervisors.retry_bootstrap_apps(startup_context.bootstrap_retry)
+    stopwatch.lap("start database services")
     from app.saved_secure_inputs import recover_interrupted
     await recover_interrupted()
+    stopwatch.lap("recover interrupted secure inputs")
     from app.startup import _capture_platform_activation_snapshot
     try:
       _capture_platform_activation_snapshot(startup_context)
@@ -376,8 +388,15 @@ async def lifespan(app):
         "platform restart receipt could not be recorded: %s", exc,
         exc_info=True,
       )
+    stopwatch.lap("record ready boot snapshot")
     record_memory_checkpoint("startup_ready")
     supervisors.reclaim_boot_file_cache()
+  stopwatch.finish(
+    settings.data_dir,
+    boot_id=_BOOT_ID,
+    outcome="ready" if database_boot.serviceable else "degraded",
+    failed_tasks=startup_context.failed_tasks,
+  )
   from app import app_setup
   # Like cron mutation, restoration never runs inside the test runtime (its
   # readiness probe would reach other tests' HTTP doubles); its own tests
@@ -1044,14 +1063,15 @@ app.add_middleware(
   # A key borrow (/api/keys/use) relays the site's download and rate-limit
   # headers (routes/keys.py _RELAYED_RESPONSE_HEADERS; CORS has no prefixes,
   # so each family member is named), X-Vault-Denied (the vault, not the site,
-  # refused the request) and X-Vault-Location (where a site's redirect points,
-  # never followed for the app).
+  # refused the request), X-Vault-Location (where a site's redirect points,
+  # never followed for the app), and X-Vault-Kept / X-Vault-Keep-Refused (the
+  # key an answer's fields were kept in, or why they couldn't be).
   expose_headers=[
     "ETag", "X-Recovery-Notification-Id",
     "Content-Disposition", "Retry-After",
     "RateLimit", "RateLimit-Policy", "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
     "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
-    "X-Vault-Denied", "X-Vault-Location",
+    "X-Vault-Denied", "X-Vault-Location", "X-Vault-Kept", "X-Vault-Keep-Refused",
   ],
 )
 
@@ -1199,6 +1219,7 @@ app.include_router(project_member_access_router)
 app.include_router(remote_projects_router)
 app.include_router(remote_project_chats_router)
 app.include_router(project_change_stream_router)
+app.include_router(project_documents_router)
 app.include_router(project_guest_chats_router)
 app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
@@ -2158,6 +2179,14 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
       bg = get_bg_color(settings.data_dir)
       manifest["background_color"] = bg
       manifest["theme_color"] = bg
+      # The icons are painted onto this same background (app/shell_icon.py);
+      # a background-specific URL lets an installed app notice a new icon.
+      from app.shell_icon import icon_version
+      version = icon_version(bg)
+      for icon in manifest.get("icons") or []:
+        src = icon.get("src")
+        if isinstance(src, str) and "?" not in src:
+          icon["src"] = f"{src}?bg={version}"
       return JSONResponse(
         manifest,
         media_type="application/manifest+json",
@@ -2176,6 +2205,20 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
         # addressed; the meta theme-color sync it tried is already covered.
         headers={"Cache-Control": "no-cache, must-revalidate"},
       )
+
+    from app.shell_icon import MARK_PATH, THEMED_ICON_SIZES, themed_icon_png
+    if path in THEMED_ICON_SIZES:
+      mark = _contained_file(static_dir, MARK_PATH)
+      themed = await run_in_threadpool(
+        themed_icon_png, mark, path, get_bg_color(settings.data_dir),
+      )
+      if themed is not None:
+        # Revalidate like the manifest: the bytes follow the theme.
+        return Response(
+          themed,
+          media_type="image/png",
+          headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
 
     file = _contained_file(static_dir, path)
     if file is None and static_dir != _baked_dir and path != "index.html":

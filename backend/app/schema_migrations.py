@@ -7988,6 +7988,110 @@ def _add_project_member_relay(eng) -> None:
       conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_secret_sealed TEXT"))
 
 
+def _add_delegation_stop_boundary(eng) -> None:
+  """Helpers recorded before Stop boundaries existed have none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "delegations" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("delegations")}
+  if "stop_boundary_run_id" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE delegations ADD COLUMN stop_boundary_run_id VARCHAR(64)"
+      ))
+
+
+def _add_delegation_stop_resume(eng) -> None:
+  """No answer recorded before this column existed resumes a stopped helper."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "delegations" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("delegations")}
+  if "stop_resume_question_id" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE delegations ADD COLUMN stop_resume_question_id VARCHAR(64)"
+      ))
+
+
+def _add_text_sessions(eng) -> None:
+  """Co-editing sessions keep their accepted typing and where they last wrote
+  the file, so a restart loses nothing (``text_sessions``)."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "projects" not in sa_inspect(eng).get_table_names():
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS text_session_checkpoints ("
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, revision VARCHAR(64), version INTEGER NOT NULL, "
+      "updated_at DATETIME NOT NULL, PRIMARY KEY (project_id, path))"
+    ))
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS text_session_updates ("
+      "id INTEGER NOT NULL PRIMARY KEY, "
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, version INTEGER NOT NULL, client_id VARCHAR(64) NOT NULL, "
+      "changes TEXT NOT NULL, actor_key VARCHAR(72) NOT NULL, display_name VARCHAR(256) NOT NULL, "
+      "created_at DATETIME NOT NULL, "
+      "CONSTRAINT uq_text_session_update_version UNIQUE (project_id, path, version))"
+    ))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_text_session_updates_project_id "
+      "ON text_session_updates (project_id)"
+    ))
+
+
+def _one_member_role(eng) -> None:
+  """Every member of a shared project is one kind of member, stored as
+  ``maintainer`` (routes/projects ``MEMBER_ROLE``): viewer and editor members,
+  and invitations not yet used, move to it. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  tables = set(sa_inspect(eng).get_table_names())
+  with eng.begin() as conn:
+    for table in ("project_members", "project_invites"):
+      if table in tables:
+        conn.execute(text(
+          f"UPDATE {table} SET role = 'maintainer' WHERE role IN ('viewer', 'editor')"
+        ))
+
+
+def _add_peer_note_project_audience(eng) -> None:
+  """A direct peer note records the Project it was sent within; notes sent
+  before keep none and stay out of shared Project views. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "agent_coordination_messages" not in set(inspector.get_table_names()):
+    return
+  columns = {c["name"] for c in inspector.get_columns("agent_coordination_messages")}
+  if "audience_project_id" in columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "ALTER TABLE agent_coordination_messages ADD COLUMN audience_project_id VARCHAR(64)"
+    ))
+
+
+def _index_chat_run_end_time(eng) -> None:
+  """Find the most recent turn end without scanning the full history."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if not inspector.has_table("chat_runs"):
+    return
+  if "ended_at" not in {col["name"] for col in inspector.get_columns("chat_runs")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_runs_ended_at ON chat_runs (ended_at)"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8135,6 +8239,12 @@ _SCHEMA_MIGRATIONS = (
   ("0123_retire_transcript_mirror", _retire_transcript_mirror),
   ("0124_received_invite_remote_project", _add_received_invite_remote_project),
   ("0125_project_member_relay", _add_project_member_relay),
+  ("0126_delegation_stop_boundary", _add_delegation_stop_boundary),
+  ("0127_delegation_stop_resume", _add_delegation_stop_resume),
+  ("0128_text_sessions", _add_text_sessions),
+  ("0129_one_member_role", _one_member_role),
+  ("0130_peer_note_project_audience", _add_peer_note_project_audience),
+  ("0131_chat_run_end_index", _index_chat_run_end_time),
 )
 
 

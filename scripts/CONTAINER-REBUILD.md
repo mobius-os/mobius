@@ -562,9 +562,10 @@ therefore rerun the installer once before its next replacement.
 
 **Trust.** The worker runs as root on the host, so the authority to publish
 `ghcr.io/mobius-os/mobius:sha-*` becomes authority to publish host-root code on
-self-hosted installations that update. Only a push to `main` publishes (see
-`.github/workflows/main-image.yml`). The worker checks the image's labels
-(revision, source, architecture) for consistency. They are not a cryptographic
+self-hosted installations that update. Only a push to `main` or `stable`
+publishes (see `.github/workflows/main-image.yml`); both are protected branches
+that change only through a checked pull request. The worker checks the image's
+labels (revision, source, architecture) for consistency. They are not a cryptographic
 publisher identity, and it pins the verified image ID rather than the mutable
 tag. The app, even compromised, can only choose among published official SHAs,
 resend or withdraw requests, and consume pull and disk resources. It cannot

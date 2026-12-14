@@ -227,6 +227,11 @@ MANAGED_EXACT_ROUTES = frozenset({
   ("POST", "/api/instance/v1/credits/key"),
   ("POST", "/api/instance/v1/railway/connect/start"),
   ("POST", "/api/instance/v1/railway/plan/refresh"),
+  # Email reset of the vault password: the owner's account keeps one share
+  # of this installation's recovery key (the identity family covers its
+  # GET and POST routes).
+  ("PUT", "/api/instance/v1/identity/vault-recovery/share"),
+  ("DELETE", "/api/instance/v1/identity/vault-recovery/share"),
 })
 # Opt-in read extensions, each spelled exactly ``<name>=1`` in canonical order.
 MANAGED_QUERY_ROUTES = {
@@ -242,6 +247,10 @@ MANAGED_RAILWAY_INSTANCE_WRITES = (
   )),
 )
 MANAGED_USER_AGENT = "mobius-managed-deployment/1"
+# Each phase of a managed upstream call (connect, send, read) waits this long.
+# The app's vault-recovery calls wait longer than all three together, so the
+# app never gives up on a share write the broker may still hear back about.
+MANAGED_UPSTREAM_TIMEOUT = 30.0
 
 # Monotonic marker read (without importing this module) by the frozen launcher
 # and runtime provenance. Bump it whenever the served app starts depending on
@@ -252,8 +261,9 @@ MANAGED_USER_AGENT = "mobius-managed-deployment/1"
 # 5 = account review routes; 6 = shared access; 7 = recipient invitation response;
 # 8 = native push relay routes; 9 = Railway inventory read options;
 # 10 = community listing sort; 11 = Railway display-only cost read option;
-# 12 = managed credits key for one-tap credits pairing.
-BROKER_ROUTE_EPOCH = 12
+# 12 = managed credits key for one-tap credits pairing;
+# 13 = vault email reset share upload and removal.
+BROKER_ROUTE_EPOCH = 13
 
 # Declarative public forwarding policy. Callers never supply a target URL,
 # audience, or arbitrary upstream path. Contribution and community routes are
@@ -1504,7 +1514,7 @@ class Broker:
         issuer + managed_path,
         content=body if body else None,
         headers=forwarded,
-        timeout=30.0,
+        timeout=MANAGED_UPSTREAM_TIMEOUT,
       )
       return self.client.send(request, stream=True)
     declared = INFERENCE_ROUTES.get((method, route_path)) if not split.query else None

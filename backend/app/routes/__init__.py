@@ -136,6 +136,7 @@ project_member_access_router = _load("project_member_access")
 remote_projects_router = _load("remote_projects")
 remote_project_chats_router = _load("remote_project_chats")
 project_change_stream_router = _load("project_change_stream")
+project_documents_router = _load("project_documents")
 project_guest_chats_router = _load("project_guest_chats")
 shared_apps_router = _load("shared_apps")
 
@@ -222,6 +223,7 @@ __all__ = [
   "remote_projects_router",
   "remote_project_chats_router",
   "project_change_stream_router",
+  "project_documents_router",
   "project_guest_chats_router",
   "connect_offers_router",
   "shared_apps_router",

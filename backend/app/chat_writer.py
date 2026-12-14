@@ -1182,6 +1182,9 @@ class PromotePending(_Command):
   # the turn, so a refused or empty promotion leaves the queue as it was.
   owner_send: bool = False
   restore_archived: bool = False
+  # The idle sweep: like the terminal drain, an unattended start, so a
+  # parent's Stop hold admits only the answer accepted after that Stop.
+  unattended: bool = False
 
 
 @dataclass
@@ -4700,6 +4703,8 @@ class ChatWriterActor:
       derived_status,
       delegation_goal_id,
       delegation_source_work_filter,
+      held_at_stop_boundary,
+      not_held_at_stop_boundary,
       parent_wake_blocker,
     )
     from app.models import ChatRun
@@ -4715,12 +4720,16 @@ class ChatWriterActor:
       delegation_source_work_filter(cmd.source_work_id),
       models.Delegation.notify_parent_on_complete.is_(True),
       current_result_undelivered(),
+      # A Stop may have reached this helper after the caller planned the wake.
+      not_held_at_stop_boundary(),
       models.Delegation.cancelled_at.is_(None),
     ).first()
     if (
       trigger is None
       or derived_status(db, trigger, load_result=False)[0]
         not in WAKE_ELIGIBLE_STATUSES
+      # The recorded run may have been continued by a recovery under a new id.
+      or held_at_stop_boundary(db, trigger)
     ):
       db.rollback()
       return StartContinuationBlocked("activity_unavailable")
@@ -5985,6 +5994,21 @@ class ChatWriterActor:
     if activation_wait_id is not None:
       db.rollback()
       return PromotePendingBlocked("activation", wait_id=activation_wait_id)
+    # A parent's Stop holds this helper. Its own turn ending, or the idle
+    # sweep after an interrupt, is not a resume: nothing starts (no queued
+    # row, no Goal settlement) except the parent's answer accepted after its
+    # latest Stop (`admitted_under_stop_hold`). Every other row stays queued
+    # for the explicit act that resumes the helper.
+    from app.delegations import admitted_under_stop_hold, chat_stop_hold
+    stop_hold = None
+    if (cmd.ending_run_token or cmd.unattended) and not cmd.owner_send:
+      stop_hold = chat_stop_hold(db, cmd.chat_id)
+      if stop_hold is not None and not admitted_under_stop_hold(
+        chat.pending_messages or [], stop_hold,
+      ):
+        session_id = chat.session_id
+        db.rollback()
+        return {"history": [], "promoted": None, "session_id": session_id}
     pending = list(chat.pending_messages or [])
     # `/goal clear` and a retired automatic-Goal control are never runnable.
     from app.continuations import is_retired_goal_handoff
@@ -6030,14 +6054,34 @@ class ChatWriterActor:
     # only unheld rows run, unless this is the owner's empty Send.
     if cmd.owner_send:
       runnable = release_holds(runnable, datetime.now(UTC).isoformat())
-    pool = [row for row in runnable if not row.get("held")]
+    pool = admitted_under_stop_hold(
+      [row for row in runnable if not row.get("held")], stop_hold,
+    )
     if not pool:
-      settlement = self._settle_unhanded_goal(db, chat, cmd)
+      settlement = (
+        self._settle_unhanded_goal(db, chat, cmd) if stop_hold is None
+        else None
+      )
       if settlement is not None:
         return settlement
       if retired_control or rejected_changed:
         _commit_or_drop(db, "PromotePending could not retire stale control")
       return {"history": [], "promoted": None, "session_id": session_id}
+    if stop_hold is not None:
+      # Claim the answer's resume in this commit. A later Stop clears it in
+      # its own commit first, so one of the two wins on the row: a lost claim
+      # starts nothing, and a won one is the run that Stop then records.
+      claimed = db.query(models.Delegation).filter(
+        models.Delegation.id == stop_hold.id,
+        models.Delegation.stop_resume_question_id
+        == stop_hold.stop_resume_question_id,
+      ).update(
+        {models.Delegation.stop_resume_question_id: None},
+        synchronize_session=False,
+      )
+      if not claimed:
+        db.rollback()
+        return {"history": [], "promoted": None, "session_id": session_id}
     existing = transcript_rows.read_all(db, chat)
     from app.continuations import (
       continuation_reason,

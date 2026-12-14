@@ -49,13 +49,13 @@
 .project-git__guidance > button,
 .project-git__actions button.is-primary,
 .project-git__push-review button.is-primary {
-  border-color: var(--accent); color: var(--accent-fg); background: var(--accent);
+  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); color: var(--text); background: var(--btn-fill, var(--surface-2)); font-weight: 600;
 }
 .project-git__connect > button[type="submit"]:not(.is-secondary):hover:not(:disabled),
 .project-git__guidance > button:hover:not(:disabled),
 .project-git__actions button.is-primary:hover:not(:disabled),
 .project-git__push-review button.is-primary:hover:not(:disabled) {
-  border-color: var(--accent-fill-hover); background: var(--accent-fill-hover);
+  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
 }
 /* The alternative "connect an existing one" stays a quiet outline. */
 .project-git__connect > button.is-secondary {
@@ -81,7 +81,7 @@
   min-height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 12px; box-sizing: border-box;
   border: 1px solid var(--border); border-radius: 10px; background: transparent;
 }
-.project-git__connect > div:focus-within { border-color: color-mix(in srgb, var(--accent) 70%, var(--border)); box-shadow: 0 0 0 3px var(--accent-dim); }
+.project-git__connect > div:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .project-git__connect > div > svg { flex: none; color: var(--muted); }
 .project-git__connect input {
   min-width: 0; flex: 1; border: 0; outline: 0;

@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { appQueries, appSourceQueries } from '../../hooks/queries.js'
 
-export default function ApplyAppSourceButton({ app, projectId, onError, className = 'project-workspace__collaborate' }) {
+export default function ApplyAppSourceButton({ app, projectId, onError, onApplied, className = 'project-workspace__collaborate' }) {
   const [applying, setApplying] = useState(false)
   const [updated, setUpdated] = useState(false)
   const activeRequest = useRef(false)
@@ -25,6 +25,7 @@ export default function ApplyAppSourceButton({ app, projectId, onError, classNam
     try {
       await jsonOrThrow(await api.apps.applySource({ source_dir: app.source_dir }), 'App update failed:')
       setUpdated(true)
+      onApplied?.()
       await Promise.all([
         appQueries.list.invalidate(queryClient),
         appSourceQueries.invalidate(queryClient, app.id),

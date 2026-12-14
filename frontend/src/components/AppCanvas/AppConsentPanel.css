@@ -17,7 +17,7 @@
 .app-consent__head { display: flex; align-items: center; gap: 12px; }
 .app-consent__icon { flex: none; width: 48px; height: 48px; border-radius: 12px; font-size: 19px; }
 .app-consent__section { display: grid; gap: 8px; }
-.app-consent__eyebrow { margin: 0 0 2px; color: var(--accent); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.app-consent__eyebrow { margin: 0 0 2px; color: var(--text); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
 .app-consent__title { margin: 0; font-size: 17px; font-weight: 750; line-height: 1.25; letter-spacing: -.01em; }
 .app-consent__detail { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .app-consent__label { margin: 0; color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
@@ -35,7 +35,7 @@
 .app-consent__row div { display: grid; gap: 2px; min-width: 0; }
 .app-consent__row strong { font-size: 13.5px; }
 .app-consent__row span { color: var(--muted); font-size: 12.5px; line-height: 1.4; }
-.app-consent__row .app-consent__note { color: var(--accent-text); font-size: 12px; }
+.app-consent__row .app-consent__note { color: var(--text); font-size: 12px; }
 .app-consent__agents {
   display: grid; gap: 10px; padding: 12px 13px; border: 1px solid var(--border); border-radius: 12px;
   background: var(--surface-2);
@@ -46,7 +46,7 @@
 .app-consent__chip {
   margin-left: auto; padding: 2px 9px; border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
   border-radius: 999px; font-size: 11.5px; font-weight: 700; letter-spacing: .02em;
-  background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text);
 }
 .app-consent__chip--critical {
   border-color: color-mix(in srgb, var(--danger) 45%, transparent);
@@ -66,7 +66,7 @@
 .app-consent__agents-part { display: grid; gap: 5px; }
 .app-consent__agents-label { margin: 0; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
 .app-consent__agents-reason { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
-.app-consent__agents-note { margin: 0; color: var(--accent-text); font-size: 12px; }
+.app-consent__agents-note { margin: 0; color: var(--text); font-size: 12px; }
 .app-consent__agents-tools { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
 .app-consent__agents-tools li {
   display: grid; gap: 1px; padding: 6px 9px; border-left: 3px solid var(--border); border-radius: 6px;

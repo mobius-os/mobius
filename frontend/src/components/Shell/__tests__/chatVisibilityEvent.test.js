@@ -32,9 +32,9 @@ function harness(initialRows) {
       }))
     },
     async refreshAll() { completeReads += 1 },
-    fullReadInFlight: () => false,
-    fullReadMark: () => 0,
-    fullReadLandedSince: () => false,
+    listReadInFlight: () => false,
+    listReadMark: () => 0,
+    listReadCoveredSince: () => () => false,
     schedule: callback => { scheduled.push(callback); return scheduled.length },
     unschedule: () => {},
   })

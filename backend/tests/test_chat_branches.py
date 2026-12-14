@@ -635,6 +635,8 @@ def test_codex_branch_turn_runs_on_the_source_thread_forked_through_the_reply(mo
   [(thread_id, params)] = fork_calls
   assert thread_id == "source-thread"
   assert params["lastTurnId"] == "turn-7"
+  # Only the fork's id is used, so its copied history is not returned.
+  assert params["excludeTurns"] is True
   assert params["cwd"] == "/tmp"
   # The owner thread's own options, in their wire forms.
   assert params["approvalPolicy"] == "on-request"

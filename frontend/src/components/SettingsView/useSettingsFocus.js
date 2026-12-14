@@ -22,10 +22,13 @@ export function settingsFocusDestination({ section, page } = {}, modelsProvider 
  * section there. The destination is fixed when the request is taken, so a
  * later change (say, a fresh read reordering the providers before the focus
  * frame) cannot leave the open page waiting for a section it no longer shows.
+ * `onArrive(section)` runs once per request when its section is focused, so a
+ * caller can open that section's panel for every request, not only when the
+ * highlight changes.
  */
 export function useSettingsFocus({
   focusTarget, providerReady, providersFailed = false, modelsProvider = null, detailPage, setDetailPage,
-  setupFocusRefs, setAttentionSection,
+  setupFocusRefs, setAttentionSection, onArrive,
 }) {
   // { request, page, anchor } for the request being navigated.
   const taken = useRef(null)
@@ -52,6 +55,7 @@ export function useSettingsFocus({
       const node = setupFocusRefs.current[anchor]
       if (!node) return
       handled.current = focusTarget
+      onArrive?.(anchor)
       node.scrollIntoView({ behavior: 'smooth', block: 'start' })
       node.focus({ preventScroll: true })
       setAttentionSection(anchor)
@@ -63,5 +67,5 @@ export function useSettingsFocus({
       cancelAnimationFrame(raf)
       if (clearTimer) clearTimeout(clearTimer)
     }
-  }, [focusTarget, waiting, providerReady, detailPage, setupFocusRefs, setAttentionSection])
+  }, [focusTarget, waiting, providerReady, detailPage, setupFocusRefs, setAttentionSection, onArrive])
 }

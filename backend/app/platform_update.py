@@ -193,6 +193,9 @@ OWNER_UPDATE_FETCH_REFSPEC = (
 # earlier answer or a clean committed candidate). Keep the one parked side
 # reachable while it waits; the next park overwrites it.
 _CONFLICT_RIGHT_REF = "refs/mobius/platform-conflict-right"
+# Git's merge of the parked inputs, which the resolver checks its answer
+# against; a tree no commit holds, so it is kept reachable the same way.
+_CONFLICT_MERGED_REF = "refs/mobius/platform-conflict-merged"
 # The local commit chain most recently replaced by a net-tree update.
 _PRE_UPDATE_REF = "refs/mobius/platform-pre-update"
 
@@ -783,8 +786,9 @@ def _update_plan_id(
   """Deterministic identity for the exact local tip + reviewed release pair.
 
   ``evidence`` is ``app_git.overlay_evidence_fingerprint``: a disposition note
-  or merged-contribution witness written after Review changes what Apply
-  sets aside, so it makes the reviewed plan stale.
+  or merged-contribution witness written after Review, or an official branch
+  fetched or deepened after it, changes what Apply sets aside, so it makes
+  the reviewed plan stale.
   """
   if image_digest:
     material = f"mobius-platform-update-v2\0{current_sha}\0{target_sha}\0{image_digest}"
@@ -802,17 +806,22 @@ def _validate_update_plan(
   current_sha: str,
   target_sha: str,
   image_digest: str | None = None,
-) -> None:
-  """Reject a stale or substituted preview before reconcile mutates the tree."""
+) -> str:
+  """Reject a stale or substituted preview before reconcile mutates the tree.
+
+  Returns the overlay evidence the plan was validated against. A caller that
+  fetches afterwards must find that evidence unchanged before it touches the
+  checkout (``_deepen_before_reviewed_pass``).
+  """
   if not re.fullmatch(r"[0-9a-f]{40,64}", current_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
   if not re.fullmatch(r"[0-9a-f]{40,64}", target_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
   if image_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
     raise PlatformUpdateError("update_plan_invalid")
+  evidence = app_git.overlay_evidence_fingerprint(repo)
   if plan_id != _update_plan_id(
-    current_sha, target_sha, image_digest,
-    evidence=app_git.overlay_evidence_fingerprint(repo),
+    current_sha, target_sha, image_digest, evidence=evidence,
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
@@ -830,6 +839,7 @@ def _validate_update_plan(
     pending["target_sha"] != target_sha or pending["stage"] == "settling"
   ):
     raise PlatformUpdateError("finish_update_first")
+  return evidence
 
 
 def _scrubbed_git_env(repo: Path) -> dict:
@@ -973,6 +983,17 @@ def _is_ancestor(
     elif boundary is not None:
       _ancestry_cache[negative_key] = False
   return code == 0
+
+
+def release_contains(ancestor: str | None, descendant: str | None, repo: Path = PLATFORM_REPO) -> bool:
+  """Whether the ``descendant`` release carries ``ancestor`` (equal counts).
+
+  False when either is unknown or a commit is not in this clone, so a caller
+  never treats an unproven release as installed.
+  """
+  if not ancestor or not descendant:
+    return False
+  return ancestor == descendant or _is_ancestor(repo, ancestor, descendant)
 
 
 def _unmerged_paths(repo: Path = PLATFORM_REPO) -> list[str]:
@@ -3045,6 +3066,7 @@ def _reconcile_pass(
   *,
   target_ref: str,
   fetch_remote: bool,
+  deepen: bool,
   progress: Callable[[PlatformUpdatePhase], None] | None,
 ) -> ReconcileResult:
   """One reconcile pass; see :func:`reconcile_clone` for the contract."""
@@ -3131,8 +3153,9 @@ def _reconcile_pass(
     # chain, so Git can prove the overwhelmingly common fast-forward directly.
     # Only a shallow clone whose ancestry is still ambiguous needs the expensive
     # full-history fallback before we choose between fast-forward and merge.
+    # ``_pass_would_deepen`` answers this same question before the carry.
     fast_forward = bool(pre) and _is_ancestor(repo, pre, target)
-    if _is_shallow(repo) and not fast_forward:
+    if deepen and _is_shallow(repo) and not fast_forward:
       if progress:
         progress(PlatformUpdatePhase.FETCHING)
       _fetch_unshallow(repo)
@@ -3344,13 +3367,17 @@ def reconcile_clone(
   *,
   target_ref: str = DEFAULT_TARGET_REF,
   fetch_remote: bool = True,
+  deepen: bool = True,
   progress: Callable[[PlatformUpdatePhase], None] | None = None,
 ) -> ReconcileResult:
   """Reconcile the served clone onto ``target_ref``, safely.
 
   Explicit updates only; startup never calls this source-changing path.
   Owner Apply passes a full reviewed oid with ``fetch_remote=False`` so it does
-  not repeat network work or change the selected release. A success that
+  not repeat network work or change the selected release, and
+  ``deepen=False``: it deepened a shallow clone before its final validation
+  (``_deepen_before_reviewed_pass``), so the pass fetches nothing after the
+  plan was validated. A success that
   changes backend code still needs a restart. Never raises for an operational
   failure (offline, conflict, import-broken) — it returns a
   :class:`ReconcileResult` describing the outcome and normally leaves
@@ -3359,7 +3386,7 @@ def reconcile_clone(
   it must not be imported as a settled source.
   """
   result = _reconcile_pass(
-    repo, target_ref=target_ref, fetch_remote=fetch_remote,
+    repo, target_ref=target_ref, fetch_remote=fetch_remote, deepen=deepen,
     progress=progress,
   )
   if result.status == "skipped":
@@ -3553,6 +3580,7 @@ def _park_net_conflict(
     "mode": "net", "worktree": str(worktree), "served": carried.served,
     "pre": carried.pre, "target": target, "paths": paths,
     "stage": stage, "base": base, "right": right, "parked_at": _parked_at(target),
+    **_recorded_merge(repo, source, right, base),
     **_conflict_units(repo, carried.served, target, paths, reconciliation),
   }
   if stage == "committed" and source != carried.served:
@@ -3567,6 +3595,32 @@ def _park_net_conflict(
       repo, base, right, local=source, conflict_paths=paths,
     ),
   )
+
+
+def _recorded_merge(
+  repo: Path, left: str, right: str, base: str | None,
+) -> dict:
+  """What Git's own merge of the parked inputs gave, for the resolver.
+
+  ``merged`` is the tree, markers included; ``merged_conflicts`` names every
+  path Git reports as conflicted. The candidate marks only some of them: a
+  rename plus an edit of a binary is marked under the old name while Git
+  conflicts at the new one, with one side's bytes and no markers.
+
+  The resolver lists what its staged answer changes beyond this tree rather
+  than re-reading both sides' whole diffs: Git already merged the rest, so
+  only the marked files, and anything the answer touched besides them, show.
+  The tree is one no commit holds, so it is kept reachable like the parked
+  incoming side.
+  """
+  try:
+    merged = app_git.merge_refs(repo, left, right, merge_base=base)
+  except RuntimeError:
+    log.warning("platform: could not record Git's merge for the resolver", exc_info=True)
+    return {"merged": None}
+  tree = merged.merged_tree_oid or merged.conflict_tree_oid
+  _git("update-ref", _CONFLICT_MERGED_REF, tree, repo=repo)
+  return {"merged": tree, "merged_conflicts": merged.conflict_paths}
 
 
 def _conflict_units(
@@ -3638,7 +3692,9 @@ def _park_for_repair(
   parked = {
     "mode": "net", "worktree": str(worktree), "served": source, "pre": source,
     "target": target, "paths": paths, "stage": "committed", "base": base,
-    "right": target, "image_digest": image_digest, "parked_at": _parked_at(target),
+    # The candidate ran Git's ordinary merge above, so its own merge base.
+    "right": target, **_recorded_merge(repo, left, target, None),
+    "image_digest": image_digest, "parked_at": _parked_at(target),
     **({"left": left} if left != source else {}),
   }
   _write_conflict_flag(target, paths, overlay=parked)
@@ -4449,8 +4505,8 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     clone, and a container-only upgrade fetches nothing), so the image's
     build-recorded lineage (``image_lineage``) also proves the recorded
     release's own declarations are not newer;
-  - declared in the official history (``origin/main``) but never in the
-    image's: a newer official release (``newer``);
+  - declared in the official history (``app_git.official_history``) but never
+    in the image's: a newer official release (``newer``);
   - declared in neither: a local package declaration.
 
   Official history is the proof, not the recorded release marker, which older
@@ -4463,7 +4519,7 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     return []
   # Absence from history proves nothing in a shallow clone (images seed one),
   # so only a complete clone may call an input local by its absence.
-  official = "" if _is_shallow(repo) else _rev(repo, "refs/remotes/origin/main")
+  official = [] if _is_shallow(repo) else app_git.official_history(repo)
   release = recorded_upstream_sha(repo)
   release_in_image = bool(release) and release in image_lineage()
   unmet = []
@@ -4476,7 +4532,7 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     if release_in_image and _git_blob(repo, release, path) == served:
       continue
     if official:
-      newer = _declared_in_history(repo, official, path, served)
+      newer = any(_declared_in_history(repo, tip, path, served) for tip in official)
     else:
       newer = bool(release) and _git_blob(repo, release, path) == served
     unmet.append((path, served, newer))
@@ -4508,8 +4564,8 @@ def python_package_gap(
         name=name, declared=spec, installed=installed, kind=kind,
         origin="official_newer" if is_newer else "local",
       )
-  official = _rev(repo, "refs/remotes/origin/main")
-  excluded = ["--not", official] if official else []
+  official = app_git.official_history(repo)
+  excluded = ["--not", *official] if official else []
   local_commit = None
   if local:
     local_commit = _git(
@@ -4518,7 +4574,10 @@ def python_package_gap(
     ).stdout.strip() or None
   if newer:
     path, served = newer[0]
-    declared_by = _commit_declaring(repo, official or "HEAD", path, served)
+    declared_by = next((
+      commit for tip in official or ["HEAD"]
+      if (commit := _commit_declaring(repo, tip, path, served))
+    ), None)
     release = _latest_known_release(repo)
     if not (release and all(_git_blob(repo, release, p) == b for p, b in newer)):
       release = declared_by
@@ -4621,7 +4680,8 @@ def restart_blocker(repo: Path = PLATFORM_REPO) -> PackageGap | None:
   )
   key = (
     str(repo), frozen_image_sha(), image_boot_checks_packages(), inputs,
-    _rev(repo, "refs/remotes/origin/main"), recorded_upstream_sha(repo),
+    *(_rev(repo, ref) for ref in app_git.OFFICIAL_HISTORY_REFS),
+    recorded_upstream_sha(repo),
     _installed_distributions_stamp(),
   )
   with _RESTART_BLOCKER_LOCK:
@@ -5497,6 +5557,49 @@ def _drop_parked_resolution(repo: Path) -> None:
     PREPARED_UPDATE_PATH.unlink(missing_ok=True)
 
 
+def _pass_would_deepen(repo: Path, served: str, target: str) -> bool:
+  """Whether a pass from ``served`` to ``target`` reaches its deepening fetch.
+
+  Answers ``_reconcile_pass``'s own question without writing anything: the
+  pass deepens a shallow clone unless it returns first (the release is already
+  contained, or a merge is parked) or fast-forwards a tip that carries no
+  working edits. The carry commits when ``git status`` lists something,
+  which is asked here read-only; an interrupted merge counts too, since the
+  pass aborts it and carries what is left. Never narrower than the pass: a
+  wrong yes only deepens early, and the one carry a clean status hides, a
+  tracked runtime file leaving the index, needs a local commit that tracks
+  it, which already keeps the tip from fast-forwarding.
+  """
+  if not _is_shallow(repo) or _is_ancestor(repo, target, served):
+    return False
+  if _parked_overlay_for(repo, served) is not None:
+    return False
+  carries = _reconcile_in_progress(repo) or app_git.worktree_dirty(repo)
+  return carries or not _is_ancestor(repo, served, target)
+
+
+def _deepen_before_reviewed_pass(
+  repo: Path, served: str, target: str, evidence: str,
+  progress: Callable[[PlatformUpdatePhase], None] | None,
+) -> None:
+  """Do a reviewed pass's deepening before anything in the checkout moves.
+
+  The fetch follows the clone's own refspec, so it can bring in an official
+  branch the plan was not validated against, and deepening shows more of a
+  known one's history behind the same tip. Either changes ``evidence``: the
+  plan is then stale, and because the pass has not started, HEAD, the index,
+  working files, flags and recovery refs are as the owner left them. A fetch
+  that fails changes nothing, and the pass plans with the history it reviewed.
+  """
+  if not _pass_would_deepen(repo, served, target):
+    return
+  if progress:
+    progress(PlatformUpdatePhase.FETCHING)
+  _fetch_unshallow(repo)
+  if app_git.overlay_evidence_fingerprint(repo) != evidence:
+    raise PlatformUpdateError("update_plan_stale")
+
+
 def _reconcile_under_lock(
   repo: Path,
   *,
@@ -5511,15 +5614,18 @@ def _reconcile_under_lock(
   """Serialize source updates with startup recovery using RECONCILE_LOCK.
 
   Owner Apply additionally validates its immutable review plan under the same
-  lock. The lock covers source, dependency installation, the frontend build
-  and rollback; browser progress reads use the durable phase record.
+  lock and does all its fetching before the pass: deepening that changes the
+  evidence the plan was validated against refuses it as stale with the
+  checkout untouched. The lock covers source, dependency installation, the
+  frontend build and rollback; browser progress reads use the durable phase
+  record.
   """
   guard = contextlib.nullcontext() if lock_already_held else _reconcile_flock()
   with guard:
     if plan_id is not None:
       if current_sha is None:
         raise PlatformUpdateError("update_plan_invalid")
-      _validate_update_plan(
+      evidence = _validate_update_plan(
         repo,
         plan_id=plan_id,
         current_sha=current_sha,
@@ -5538,13 +5644,16 @@ def _reconcile_under_lock(
           impact["required_actions"]
         ):
           raise PlatformUpdateError("image_rebuild_required")
+      _deepen_before_reviewed_pass(repo, current_sha, target_ref, evidence, progress)
     result = reconcile_clone(
       repo,
       target_ref=target_ref,
       # A reviewed Apply already proved the immutable object exists. Fetching a
-      # moving remote again adds latency and changes no reviewed decision.
-      # Unreviewed operator calls refresh first; a shallow replay may deepen.
+      # moving remote again adds latency and changes no reviewed decision, and
+      # it deepened above. Unreviewed operator calls refresh first and deepen
+      # a shallow replay in the pass.
       fetch_remote=plan_id is None,
+      deepen=plan_id is None,
       progress=progress,
     )
     # `upstream` is moved only by a successful/contained reconcile to the
@@ -5981,8 +6090,8 @@ def park_update_for_agent(
 
 
 # Status is polled; the summary walks local history, so it is recomputed only
-# when the local tip, the installed release, the checked target, or a
-# disposition note or merged-contribution witness moves.
+# when the local tip, the installed release, the checked target, or the
+# overlay evidence (``app_git.overlay_evidence_fingerprint``) moves.
 _overlay_summary_cache: dict[tuple, dict | None] = {}
 _OVERLAY_SUMMARY_MISS = object()
 _LARGE_OVERLAY_FILES = 100
@@ -6498,6 +6607,10 @@ def _platform_update_preview_unlocked(
   image_digest: str | None = None,
 ) -> PlatformUpdatePreview:
   """Build one preview while the reconcile lock holds its source snapshot."""
+  # Read before the merge is planned: evidence written meanwhile then leaves
+  # this preview's id behind the plan it shows, which Apply refuses, instead
+  # of approving a plan the owner never saw.
+  evidence = app_git.overlay_evidence_fingerprint(repo)
   local_sha = _update_source_tip(repo)
   if target_sha:
     if not re.fullmatch(r"[0-9a-f]{40}", target_sha):
@@ -6526,8 +6639,7 @@ def _platform_update_preview_unlocked(
         actionable=True,
         operation="finish",
         plan_id=_update_plan_id(
-          local_sha, target, image_digest,
-          evidence=app_git.overlay_evidence_fingerprint(repo),
+          local_sha, target, image_digest, evidence=evidence,
         ),
         activation=activation,
       )
@@ -6544,10 +6656,8 @@ def _platform_update_preview_unlocked(
       actionable=True, operation="update",
       current_sha=local_sha, target_sha=target,
       plan_id=(
-        _update_plan_id(
-          local_sha, target, image_digest,
-          evidence=app_git.overlay_evidence_fingerprint(repo),
-        ) if local_sha else None
+        _update_plan_id(local_sha, target, image_digest, evidence=evidence)
+        if local_sha else None
       ),
       image_digest=image_digest,
       activation=incoming_activation,
@@ -6582,10 +6692,8 @@ def _platform_update_preview_unlocked(
     actionable=True, operation="update",
     current_sha=local_sha, target_sha=target,
     plan_id=(
-      _update_plan_id(
-        local_sha, target, image_digest,
-        evidence=app_git.overlay_evidence_fingerprint(repo),
-      ) if local_sha else None
+      _update_plan_id(local_sha, target, image_digest, evidence=evidence)
+      if local_sha else None
     ),
     image_digest=image_digest,
     activation=incoming_activation,
@@ -7229,7 +7337,7 @@ _resolver_creation_lock = asyncio.Lock()
 
 async def create_platform_conflict_resolver_chat(
   db: Session, repo: Path = PLATFORM_REPO, *, replace_chat_id: str | None = None,
-  agent=None,
+  agent=None, automatic: bool | None = None,
 ) -> PlatformConflictResolverChatOut:
   """Create or return the owner-clicked resolver chat for a platform conflict.
 
@@ -7254,14 +7362,17 @@ async def create_platform_conflict_resolver_chat(
     parked = flag.get("overlay")
     if not target_sha:
       raise PlatformUpdateError("Platform conflict target is unavailable.")
-    if agent is None:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked,
-      )
-    else:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked, agent=agent,
-      )
+    # The scheduled run passes True before it records its wait; every other
+    # caller (Settings, boot recovery) reads whether a run waits on this release.
+    if automatic is None:
+      automatic = _automatic_run_awaits_agent(target_sha)
+    # Only set choices are passed, so the manual path calls exactly as before.
+    choices: dict = {"agent": agent} if agent is not None else {}
+    if automatic:
+      choices["automatic"] = True
+    result = await spawn_platform_conflict_chat(
+      db, conflict_paths, target_sha, parked, **choices,
+    )
     if result is None:
       raise PlatformUpdateError("Could not open resolver chat.")
 
@@ -7303,6 +7414,18 @@ async def resume_platform_conflict_resolver(
   return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=started)
 
 
+def _automatic_run_awaits_agent(target_sha) -> bool:
+  # Imported here: the automatic update modules import this one.
+  from app.platform_auto_update import automatic_run_awaits_agent
+
+  try:
+    return automatic_run_awaits_agent(target_sha)
+  except Exception:
+    # An unreadable schedule record never blocks the owner's own resolver.
+    log.warning("could not read the automatic update record", exc_info=True)
+    return False
+
+
 def _platform_conflict_resolver_resume_message(flag: dict) -> str:
   """Where the stopped resolution stands, then the same instructions this
   kind of conflict was opened with (``_platform_conflict_resolver_message``):
@@ -7322,6 +7445,7 @@ def _platform_conflict_resolver_resume_message(flag: dict) -> str:
     "can retry or cancel the update in Settings.\n\n"
     + _platform_conflict_resolver_message(
       str(flag.get("upstream") or ""), list(flag.get("paths") or []), overlay,
+      automatic=_automatic_run_awaits_agent(flag.get("upstream")),
     )
   )
 
@@ -7341,6 +7465,18 @@ FINISH_UPDATE_INSTRUCTIONS = (
   "A plain restart never swaps in an update that needs a new image. If it "
   "cannot finish, say exactly why: Settings keeps offering Finish update for "
   "this release until it does, and Cancel update until it is swapped in."
+)
+
+# For an agent a scheduled automatic update is waiting on: that run finishes
+# the update by the owner's Settings choices, so the agent must not.
+AUTOMATIC_UPDATE_STOP_INSTRUCTIONS = (
+  "stop there. A scheduled automatic update started this merge and finishes "
+  "it by the owner's choices in Settings: a restart when no chat is working, "
+  "the container replacement, or Finish update for the owner. Do not request "
+  "a restart and do not POST to `/api/platform/rebuild`. Tell the owner the "
+  "merge is ready and that Settings shows how it finishes: the scheduled "
+  "update, or Restart / Finish update there if automatic updates were "
+  "turned off meanwhile."
 )
 
 
@@ -7390,18 +7526,27 @@ def _platform_conflict_resolver_message(
   target_sha: str,
   conflict_paths: list[str],
   overlay: dict | None = None,
+  *, automatic: bool = False,
 ) -> str:
-  """Instructions bound to the exact release the owner reviewed and applied."""
+  """Instructions bound to the exact release the owner reviewed and applied.
+  ``automatic``: a scheduled run waits on this agent and finishes the update
+  itself, so the agent prepares it and stops."""
   files = ", ".join(conflict_paths) if conflict_paths else "some files"
   review = ""
   # Working-edit conflicts include the saved uncommitted snapshot; the
   # incoming side may already contain the resolved committed changes. A flag
   # written without the fixed snapshots (an older updater) gets no
   # two-sided review text rather than an error.
-  source = right = base = None
+  source = right = base = merged = None
+  unmarked: list[str] = []
   if overlay and overlay.get("mode") == "net":
     source = _parked_left(overlay)
     right, base = overlay.get("right"), overlay.get("base")
+    merged = overlay.get("merged")
+    marked = set(overlay.get("paths") or conflict_paths)
+    unmarked = [
+      path for path in overlay.get("merged_conflicts") or [] if path not in marked
+    ]
   if source and right and base:
     review = (
       "Integrate the intended changes from both fixed snapshots, not a winning "
@@ -7409,13 +7554,17 @@ def _platform_conflict_resolver_message(
       "coherent implementation; ask the owner about genuinely incompatible "
       "behavior, not ordinary code conflicts. PR status is not evidence that "
       "this incoming snapshot contains a replacement.\n\n"
-      "In the candidate, read each side's changes from their common base: "
-      f"`git diff {base} {source} --` (local) and "
-      f"`git diff {base} {right} --` (incoming). After resolving and staging, "
-      "review the complete staged result against BOTH inputs: "
-      f"`git diff --cached {source} --` (what changes locally) and "
-      f"`git diff --cached {right} --` (what changes from incoming). "
-      "Include non-conflicting files and deletions. Use tests from both input "
+      "Git has already merged every other change, so do not read either "
+      "side's whole diff. For each marked file, read what each side changed "
+      f"from their common base: `git diff {base} {source} -- <file>` (local) "
+      f"and `git diff {base} {right} -- <file>` (incoming). When a side's "
+      "change there depends on other files (a renamed function, a new field, "
+      "a migration), find them with `git grep` in the candidate and read "
+      "their side diffs the same way. After resolving and staging, "
+      "check each marked file against both inputs, so neither side's intended "
+      f"change is undone: `git diff --cached {source} -- <file>` (what changes "
+      f"for local) and `git diff --cached {right} -- <file>` (what changes "
+      "for incoming). " + _beyond_git_merge_check(merged, unmarked) + "Use tests from both input "
       "snapshots as evidence of intended behavior; adapt tests when needed "
       "without dropping their protections. Verify the affected contracts from "
       "both sides in the candidate (`scripts/wt-pytest.sh <tests>` for Python; "
@@ -7438,8 +7587,10 @@ def _platform_conflict_resolver_message(
       "and import checks. If `result` is `conflict`, newer live edits "
       "overlap your answer; re-read the CURRENT unmerged paths and fresh "
       "markers in the candidate, then resolve and finish again. When "
-      "it is `updated`, request a restart so the server loads the merged "
-      "edits."
+      "it is `updated`, " + (
+        AUTOMATIC_UPDATE_STOP_INSTRUCTIONS if automatic else
+        "request a restart so the server loads the merged edits."
+      )
     )
   if overlay and overlay.get("mode") == "net":
     opening = (
@@ -7466,7 +7617,7 @@ def _platform_conflict_resolver_message(
       "the next boot will, without touching the live checkout. Edits other "
       "chats make meanwhile are not part of this update; they are merged "
       "back after it boots. When `result` is `prepared`, "
-      + FINISH_UPDATE_INSTRUCTIONS
+      + (AUTOMATIC_UPDATE_STOP_INSTRUCTIONS if automatic else FINISH_UPDATE_INSTRUCTIONS)
     )
   return (
     "This platform update conflict was recorded by an older updater "
@@ -7476,6 +7627,40 @@ def _platform_conflict_resolver_message(
     "app.platform_update import abandon_platform_overlay_update as a; "
     "print(a())\"` and ask the owner to review the update again, which "
     "compares the final local and upstream trees once."
+  )
+
+
+def _beyond_git_merge_check(merged: str | None, unmarked: list[str]) -> str:
+  """The short after-resolution check that still catches a lost side: a
+  file Git merged cleanly (often one side's test) that the answer changed or
+  dropped is listed by name. Paths Git itself reported as conflicted but the
+  candidate did not mark (a renamed and edited file's new name) are named
+  too, because the answer can match Git's merge there and still drop a side.
+  A flag from an older updater has no recorded merge, so it gets no check
+  rather than whole-tree diffs."""
+  if not merged:
+    return ""
+  conflicted = (
+    "Git's merge also recorded a conflict, with no markers in the candidate, "
+    f"at: {', '.join(f'`{path}`' for path in unmarked)}. Usually one side "
+    "renamed a file the other edited, or the file is binary, and Git left "
+    "one side's bytes there. Treat each as a marked file, and for a rename "
+    "read the per-file diffs above under both the old and the new name. "
+    "Your answer must carry both sides' changes at the name you keep; "
+    "deleting the old name while leaving Git's bytes at the new one drops "
+    "a side even when nothing is listed beyond Git's merge. "
+  ) if unmarked else ""
+  return (
+    "Then list what your answer changes beyond "
+    f"Git's merge: `git diff --cached --name-status {merged} --`. A path outside "
+    "the marked files may be a dropped test or a rename Git followed. "
+    "Use the same per-file staged diffs above to compare it with both inputs. "
+    "Keep your answer if it preserves both sides' intent. If it does not, "
+    "restore the recorded version only if it has no conflict markers and "
+    "Git's merge did not record a conflict there (a conflicted binary or "
+    "renamed file holds one side's bytes without markers), with "
+    f"`git restore --source {merged} --staged --worktree -- <file>`. "
+    + conflicted
   )
 
 
@@ -7517,7 +7702,7 @@ async def spawn_platform_conflict_chat(
   conflict_paths: list[str],
   target_sha: str,
   overlay: dict | None = None,
-  *, agent=None,
+  *, agent=None, automatic: bool = False,
 ) -> PlatformConflictResolverChatOut | None:
   """Open a visible agent chat to reconcile the new platform version into
   the checked-out working branch — the platform analogue of a per-app
@@ -7540,7 +7725,7 @@ async def spawn_platform_conflict_chat(
   agent_settings = _bg_choice["agent_settings"]
 
   content = _platform_conflict_resolver_message(
-    target_sha, conflict_paths, overlay,
+    target_sha, conflict_paths, overlay, automatic=automatic,
   )
 
   chat_id = str(uuid.uuid4())

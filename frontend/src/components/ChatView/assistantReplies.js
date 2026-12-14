@@ -5,12 +5,28 @@ import { assistantAnchorKey, messageKey } from '../../lib/chatDetailCache.js'
 import { assistantReplyRoot, isHiddenReplyCarrier, projectSteerContinuationMessage, projectSteerPrefixMessage } from './steerContinuity.js'
 import { splitSteerMarkdown } from './markdown/steerMarkdownRange.js'
 
+/** A row key no other row in this render uses. Two rows with one React key
+ * are not reconciled: React keeps the stale node and adds another copy of the
+ * row on every render until the list remounts. */
+function uniqueRowKey(row, { offset, activeIndex, activeKey, displayKeys, usedKeys }) {
+  if (row.index === activeIndex && activeKey) return activeKey
+  const ownKey = messageKey(row.message, offset + row.index)
+  const preferred = displayKeys.get(row.message.id) || ownKey
+  let key = usedKeys.has(preferred) ? ownKey : preferred
+  if (usedKeys.has(key)) key = `${ownKey}:${offset + row.index}`
+  usedKeys.add(key)
+  return key
+}
+
 /** Groups retain every source row/index, including the invisible delivery carriers.
  * Only a committed hidden steer can connect two explicit same-run identities. */
 const EMPTY_NOTES = Object.freeze([])
 
 export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), activeIndex = -1, activeKey, displayKeys = new Map(), previousGroups = null } = {}) {
   const groups = new Map()
+  // The active row keeps its scroll-anchor key; any other row that would
+  // repeat a key falls back to its own identity.
+  const usedKeys = new Set(activeIndex >= 0 && activeKey ? [activeKey] : [])
   const previousByKey = new Map()
   if (previousGroups) {
     for (const old of previousGroups.values()) previousByKey.set(old.rows[0].key, old)
@@ -41,8 +57,7 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
     const lastVisibleIndex = rows.findLast(row => !row.message.hidden)?.index ?? -1
     const keyedRows = rows.map(row => ({
       ...row,
-      key: row.index === activeIndex && activeKey ? activeKey
-        : displayKeys.get(row.message.id) || messageKey(row.message, offset + row.index),
+      key: uniqueRowKey(row, { offset, activeIndex, activeKey, displayKeys, usedKeys }),
       anchorKey: assistantAnchorKey(offset + row.index),
     }))
     // Physical indices shift on prepend, but the persisted message and its
@@ -63,6 +78,28 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
     start = end
   }
   return groups
+}
+
+/** Whether the running run's reply already ends the transcript in activity:
+ *  the last visible row is an assistant row of `runningRoot` whose last block
+ *  is activity and that ends in no finished Goal or Wait outcome (which
+ *  presentAssistantActivity never joins across), followed only by hidden
+ *  carriers that join it (the same proof as assistantReplyGroups). The
+ *  segment that run opens next, still empty, belongs to that reply and its
+ *  first activity extends that stretch, so the stretch shows the turn working
+ *  (presentAssistantActivity's live mark) instead of the turn's own Thinking
+ *  row, which would paint a separate row that collapses into the stretch at
+ *  the segment's first event. */
+export function runningReplyAtTail(messages, lastVisibleIndex, runningRoot) {
+  const last = messages[lastVisibleIndex]
+  if (!runningRoot || assistantReplyRoot(last) !== runningRoot) return false
+  const blocks = last.blocks || []
+  const tail = blocks.findLast(block => !(block?.type === 'text' && !block.content?.trim()))
+  if (!isActivityBlock(tail) || hasTrailingOutcome(last)) return false
+  for (let index = lastVisibleIndex + 1; index < messages.length; index += 1) {
+    if (!isHiddenReplyCarrier(messages[index], runningRoot)) return false
+  }
+  return true
 }
 
 /** Whether a reply has shown only the turn's opening rows so far: activity

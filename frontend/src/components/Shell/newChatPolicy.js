@@ -238,6 +238,17 @@ export function reusableProjectChatDetailVerdict(probe) {
   return detail.title_locked || detail.pinned_at != null ? 'kept' : 'empty'
 }
 
+/**
+ * Whether a project coming to the front with no tabs opens on its blank chat
+ * rather than a new one, given the blank's detail verdict. New chat creates
+ * unless the blank is proven empty; this passive open reuses it unless it is
+ * proven used, kept or gone, so an unanswered read (a slow server after a
+ * reload) never piles up another blank each time the project is restored.
+ */
+export function startingChatReusesBlank(verdict) {
+  return verdict === 'empty' || verdict === 'uncertain'
+}
+
 /** Convert a complete create response into ChatView's persisted cache shape.
  * Older/local backends that return only the historical summary fail closed and
  * keep the existing detail fetch path. */

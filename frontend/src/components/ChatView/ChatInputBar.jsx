@@ -106,8 +106,11 @@ import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import ComposerMicIcon from './ComposerMicIcon.jsx'
 import SlashMenu from './SlashMenu.jsx'
 import {
+  SLASH_COMMANDS,
   applySlashCommand,
+  chatCommandRejection,
   matchSlashCommands,
+  mobiusChatCommand,
   resolveSlashMenuKey,
   slashCommandIsAvailable,
   slashCommandUnavailableReason,
@@ -138,6 +141,16 @@ import {
 
 
 
+
+/** Whether the draft's first word is already a command, as in `/goal …`. */
+function draftLeadsWithCommand(text) {
+  // Exact case after leading space, as the composer and backend dispatch
+  // commands: `/Goal` is plain text, ` /compact` is still a command.
+  const word = text.trimStart().match(/^\/([a-z]+)(?:\s|$)/)?.[1]
+  return !!word && SLASH_COMMANDS.some(command => (
+    command.name === word || command.aliases?.includes(word)
+  ))
+}
 
 /** The primary action button — Steer / Send / Stop / Mic —
  *  auto-resolved from the bar's input/sending/listening/uploading state.
@@ -370,6 +383,7 @@ export default function ChatInputBar({
   leftButtons,
   rightButtons,
   attachTriggerRef,
+  slashTriggerRef,
   attachmentsDisabled = false,
   messageHistory = [],
   queuedMessages = [],
@@ -398,7 +412,16 @@ export default function ChatInputBar({
   const [slashIndex, setSlashIndex] = useState(0)
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashInputFocused, setSlashInputFocused] = useState(false)
-  const slashCandidates = matchSlashCommands(input)
+  // The Brain menu's Slash commands entry with a draft in the box: the menu
+  // lists every command, and accepting one puts it in front of the draft.
+  // It belongs to that exact draft, so any edit closes it.
+  const [slashPrefixDraft, setSlashPrefixDraft] = useState(null)
+  const composerChangeRef = useRef(null)
+  // Forgotten as soon as the box holds anything else (a send, a recall, a
+  // restore), so the same text coming back later never reopens the menu.
+  if (slashPrefixDraft !== null && slashPrefixDraft !== input) setSlashPrefixDraft(null)
+  const slashPrefixing = slashPrefixDraft !== null && input !== ''
+  const slashCandidates = slashPrefixing ? matchSlashCommands('/') : matchSlashCommands(input)
   const slashMatches = visibleSlashCommands(slashCandidates, {
     focused: slashInputFocused,
     dismissed: slashDismissed,
@@ -488,6 +511,8 @@ export default function ChatInputBar({
   // draft or a browsed message — without leaving history (contract 8).
   function noteComposerEdit() {
     pendingComposerCaretRef.current = null
+    // A Slash commands menu opened over the draft belongs to that exact draft.
+    setSlashPrefixDraft(null)
     composerHistory.noteEdit()
   }
 
@@ -523,6 +548,26 @@ export default function ChatInputBar({
     draftAside,
   })
   const { open: openInComposer, setAside: setAsideFromComposer, escape, openedQueuedKey } = composerHistory
+
+  // The Brain menu's Slash commands entry starts an empty message with "/",
+  // which opens the slash menu the same way typing it does. A draft is never
+  // replaced: with one in the box the menu opens over it, and the chosen
+  // command goes in front of the draft (a long message becomes `/goal …`).
+  // A draft that already leads with a command, or is one being typed, is left
+  // alone: a second command in front (`/btw /goal …`) would turn the first
+  // into plain text.
+  useLayoutEffect(() => {
+    if (!slashTriggerRef) return undefined
+    slashTriggerRef.current = () => {
+      setSlashDismissed(false)
+      if (!input) composerChangeRef.current('/')
+      else if (matchSlashCommands(input).length === 0 && !draftLeadsWithCommand(input)) {
+        setSlashPrefixDraft(input)
+      }
+      focusComposerElement(inputRef?.current)
+    }
+    return () => { slashTriggerRef.current = null }
+  }, [slashTriggerRef, input, inputRef])
   const editingFiles = openedQueuedKey ? queuedEditFiles.filter(file => file.group === openedQueuedKey) : []
   const activeFiles = openedQueuedKey ? editingFiles : pendingFiles
   const startedWithFiles = composerHistory.position?.kind === 'started' && editingFiles.length > 0
@@ -599,6 +644,8 @@ export default function ChatInputBar({
     restoreFocusAfterFilePicker()
   }
 
+  // The latest handler, for the Slash commands entry's click.
+  composerChangeRef.current = handleComposerChange
   function handleComposerChange(value) {
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
@@ -680,9 +727,19 @@ export default function ChatInputBar({
     applyControlledFallback()
   }
 
+  const slashCommandValue = command => (slashPrefixing
+    ? `${applySlashCommand(command)}${input.replace(/^\s+/, '')}`
+    : applySlashCommand(command))
+  // Over a draft, a command that cannot take the draft as its text (/context)
+  // is shown but cannot be chosen: sending would only be refused.
+  const slashCommandFitsDraft = command => !slashPrefixing
+    || !chatCommandRejection(mobiusChatCommand(slashCommandValue(command)), provider)
+  const slashCommandUsable = command => slashCommandIsAvailable(command, provider)
+    && slashCommandFitsDraft(command)
+
   function acceptSlashCommand(command) {
-    if (!command || !slashCommandIsAvailable(command, provider)) return
-    const value = applySlashCommand(command)
+    if (!command || !slashCommandUsable(command)) return
+    const value = slashCommandValue(command)
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
@@ -735,7 +792,10 @@ export default function ChatInputBar({
     if (slashAction) {
       e.preventDefault()
       const total = slashMatches.length
-      if (slashAction === 'dismiss') setSlashDismissed(true)
+      if (slashAction === 'dismiss') {
+        setSlashDismissed(true)
+        setSlashPrefixDraft(null)
+      }
       else if (slashAction === 'next') setSlashIndex((i) => (i + 1) % total)
       else if (slashAction === 'previous') setSlashIndex((i) => (i - 1 + total) % total)
       else if (slashAction === 'accept') acceptSlashCommand(slashMatches[slashActiveIndex])
@@ -807,6 +867,7 @@ export default function ChatInputBar({
   // attached files belong to the draft, so an earlier message sent again from
   // history goes without them (`fromHistory`).
   function submitComposer(e, { steer = false } = {}) {
+    setSlashPrefixDraft(null)
     const savesQueued = composerHistory.position?.kind === 'queued'
     // If the server just took the row, don't silently turn files from this
     // edit into a new message (or send only the edited text).
@@ -878,8 +939,10 @@ export default function ChatInputBar({
         commands={slashMatches}
         activeIndex={slashActiveIndex}
         onSelect={acceptSlashCommand}
-        isAvailable={(command) => slashCommandIsAvailable(command, provider)}
-        unavailableReason={(command) => slashCommandUnavailableReason(command, provider)}
+        isAvailable={slashCommandUsable}
+        unavailableReason={(command) => (slashCommandIsAvailable(command, provider)
+          ? 'Takes no text after it, so it can’t lead this draft.'
+          : slashCommandUnavailableReason(command, provider))}
         listId={slashListId}
         optionId={slashOptionId}
       />
@@ -922,7 +985,10 @@ export default function ChatInputBar({
               // Native editing owns selection; explicit app-driven focus
               // still places the caret through focusComposerElement.
               onFocus={() => setSlashInputFocused(true)}
-              onBlur={() => setSlashInputFocused(false)}
+              onBlur={() => {
+                setSlashInputFocused(false)
+                setSlashPrefixDraft(null)
+              }}
               placeholder="Message Möbius…"
               aria-label="Message Möbius…"
               aria-describedby={historyKeyHint ? historyKeyHintId : undefined}

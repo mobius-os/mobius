@@ -336,6 +336,11 @@ test('the goal rail confirms and clears directly, sourced domain-neutrally', () 
     /\.chat__progress-step--completed\s*\{\s*color: var\(--muted\)/,
     'completed Goal status should stay visually neutral',
   )
+  assert.match(chatCss, /\n\.chat__progress-step \{[^}]*font-weight: 600;/,
+    'every milestone shares one weight, so a label keeps its width when it becomes current')
+  assert.doesNotMatch(chatCss, /\.chat__progress-step--(current|completed)\s*\{[^}]*font-weight/)
+  assert.match(chatCss, /\n\.chat__progress-step--button \{[^}]*font: inherit;[^}]*font-weight: 600;/,
+    'a milestone rendered as one button keeps the shared weight after its font reset')
   assert.doesNotMatch(progressRail, /chat__progress-toggle-mark/,
     'the whole goal label should expand naturally without a disclosure arrow')
 })
@@ -435,6 +440,7 @@ function runtimeRefreshHarness(owner, server) {
     sharedRuntimeRead: (_chatId, read) => read(), inspectRuntimeSnapshot: () => ({ adopt: true, settled: null }),
     shouldAdoptRuntimeAssistantOwner: () => false, shouldRecoverSettledRuntime: () => false,
     shouldRetireSettledRunMarker: () => false, shouldRefetchTranscriptForRuntime,
+    liveStreamAssistantOwner: () => null,
     queryClient: { getQueryData: () => harness.cache }, chatMessagesQueryKey: chatId => ['chat', chatId],
     goalPresentationFromRuntime, normalizeBackgroundHelpers: value => value,
     hasPendingQuestionMessage: () => true, pendingQueue: { hydrate: noop },

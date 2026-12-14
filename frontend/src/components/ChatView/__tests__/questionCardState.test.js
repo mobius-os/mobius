@@ -197,7 +197,7 @@ test('unanswered question cards do not have a stale gray state', () => {
     'submit button should remain in place after an answer is submitted')
   assert.match(component, /let submitLabel = writtenRestartAction \? 'Continue' : 'Submit'[\s\S]*if \(answered\) submitLabel = 'Submitted'[\s\S]*if \(submitting\) submitLabel = 'Submitting…'/,
     'the retained submit button should explain pending and answered states without rewriting legacy Restart cards')
-  assert.match(component, /\{!completedAction && showsAnswerControls && hasOptions && \(\s*<div className="qcard__hint"/,
+  assert.match(component, /\{!completedAction && showsAnswerControls && hasOptions && (?:showsChoiceHint && )?\(\s*<div className="qcard__hint"/,
     'selection hints should stay in place after submission only when there are choices')
   assert.doesNotMatch(component, /qcard__opt--other/,
     'a custom answer should be a direct writing surface, not an Other option')

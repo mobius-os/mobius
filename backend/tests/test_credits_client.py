@@ -42,10 +42,18 @@ def owner_pays(request, monkeypatch):
   credits_confirmations.clear()
   if "real_payments" in request.fixturenames:
     return
-  confirmed = credits_confirmations.Payment(
-    id="test", app_id=0, app_name="", key="", seller="", priced_app="", action="",
-    max_price_micro=0, description="", currency="usd", state=credits_confirmations.CONFIRMED)
-  monkeypatch.setattr(credits_confirmations, "require", lambda **_kw: confirmed)
+
+  def confirmed(**charge):
+    credentials = credits_client.load_credentials()
+    return credits_confirmations.Payment(
+      id="test", app_id=charge["app_id"], app_name=charge["app_name"],
+      key=charge["key"], seller=charge["seller"], priced_app=charge["priced_app"],
+      action=charge["action"], max_price_micro=charge["max_price_micro"],
+      description="", currency="usd", price_micro=charge["max_price_micro"],
+      pairing=credentials["pairing"] if credentials else "",
+      state=credits_confirmations.CONFIRMED)
+
+  monkeypatch.setattr(credits_confirmations, "require", confirmed)
 
 
 @pytest.fixture
@@ -1143,6 +1151,21 @@ def _delegated_helper(db, app=None):
   return {"Authorization": f"Bearer {token}"}
 
 
+@pytest.mark.parametrize("lane", ["chat_id", "run_id", "via_agent_chat"])
+def test_credits_writes_require_owner_provenance(auth, db, lane):
+  owner = db.query(models.Owner).first()
+  store = _app(db, "credits-manager", spend_credits=(), credits_manage=True)
+  app_id = store.id if lane == "via_agent_chat" else None
+  browser = deps.Principal(owner=owner, app_id=app_id, scope="app" if app_id else "owner")
+  assert deps.get_credits_controller(principal=browser, db=db) is owner
+
+  agent = deps.Principal(owner=owner, app_id=app_id, scope=browser.scope, **{lane: "run"})
+  assert deps.get_credits_reader(principal=agent, db=db) is owner
+  with pytest.raises(HTTPException) as refused:
+    deps.get_credits_controller(principal=agent, db=db)
+  assert refused.value.status_code == 403
+
+
 @pytest.mark.parametrize("through_app", [False, True], ids=["owner-bearer", "credits-app"])
 def test_a_delegated_helper_cannot_move_the_owners_credits(
   client, auth, db, paired, through_app
@@ -1157,6 +1180,33 @@ def test_a_delegated_helper_cannot_move_the_owners_credits(
     assert refused.status_code == 403, (path, refused.text)
   assert len(paired.calls) == calls
   assert credits_client.load_credentials()["key"] == "mbc_example_key"
+
+
+@pytest.mark.parametrize("through_app", [False, True], ids=["agent-bearer", "agent-minted-app"])
+def test_an_agent_cannot_move_the_owners_credits(client, auth, db, paired, chat, through_app):
+  """A top-level agent acts for the owner but is not the owner's own input, and
+  an app token it minted keeps that lineage; the app's own grant still holds."""
+  app = _app(db, "credits-manager", spend_credits=(), credits_manage=True)
+  owner = db.query(models.Owner).first()
+  if through_app:
+    token = create_app_token(app.id, owner.username, owner.token_epoch, app.token_nonce,
+                             consent=app_consent.session_id(app), via_agent_chat=chat.id)
+  else:
+    token = create_agent_token(chat.id, owner.username, owner.token_epoch)
+  headers = {"Authorization": f"Bearer {token}"}
+  assert client.get("/api/identity/credits", headers=headers).status_code == 200
+  calls = len(paired.calls)
+  for method, path, body in OWNER_ACTION_ROUTES:
+    refused = client.request(method, path, json=body, headers=headers)
+    assert refused.status_code == 403, (path, refused.text)
+  assert len(paired.calls) == calls
+  assert credits_client.load_credentials()["key"] == "mbc_example_key"
+  # The owner's own input and the app's accepted grant are unaffected.
+  for headers in (auth, _as(db, app, None)):
+    funded = client.post("/api/identity/credits/model-funding",
+                         json={"amount_micro": 1_000_000, "idempotency_key": "fund-0001"},
+                         headers=headers)
+    assert funded.status_code == 200, funded.text
 
 
 @pytest.mark.parametrize("through_app", [False, True], ids=["owner-bearer", "credits-app"])
@@ -1437,7 +1487,7 @@ def _charges_upstream(service):
 def test_every_charge_waits_for_the_owners_pay(client, auth, db, paired, chat, real_payments):
   app = _app(db, "payer")
   headers = _as(db, app, "private")
-  paired.answers["charges"] = (200, {"charge_id": "c1", "amount": "0.50"})
+  paired.answers["charges"] = (200, {"charge_id": "c1", "amount": "0.40"})
 
   held = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert held.status_code == 409
@@ -1462,7 +1512,8 @@ def test_every_charge_waits_for_the_owners_pay(client, auth, db, paired, chat, r
   assert paid.status_code == 200 and paid.json()["state"] == "confirmed"
   charged = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert charged.status_code == 200 and charged.json()["charge_id"] == "c1"
-  assert len(_charges_upstream(paired)) == 1
+  [request] = _charges_upstream(paired)
+  assert request["json"]["max_price_micro"] == waiting[0]["price_micro"] == 400_000
   assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
   # The app's next step failed and it retries the same charge: the owner is
   # not asked to pay again, and the credits service replays the one charge.
@@ -1559,7 +1610,7 @@ def test_a_marketplace_cannot_name_the_wildcard_as_its_seller(client, auth, db, 
   assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
 
 
-def test_the_question_shows_the_creators_price_and_the_apps_ceiling(
+def test_the_pending_payment_records_the_quote_and_the_apps_ceiling(
   client, auth, db, paired, real_payments,
 ):
   app = _app(db, "payer")
@@ -1568,6 +1619,18 @@ def test_the_question_shows_the_creators_price_and_the_apps_ceiling(
   [shown] = client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"]
   assert (shown["price"], shown["price_micro"], shown["max_price"], shown["currency"]) == \
     ("0.40", 400_000, "0.50", "usd")
+
+
+def test_charge_client_uses_only_the_approved_pairing(paired):
+  _, pairing = credits_client.prices_for_confirmation("ana", "prompts")
+  credits_client.pair("https://credits.example", "mbc_other_key")
+  paired.calls.clear()
+
+  with pytest.raises(credits_client.CreditsUnavailable) as refused:
+    credits_client.charge("ana", "prompts", "run", "run-0001", 400_000,
+                          payer="app:1", buyer_app="prompts", pairing=pairing)
+  assert refused.value.code == credits_client.CHARGE_PAIRING_CHANGED
+  assert paired.calls == []
 
 
 def test_a_price_above_the_apps_ceiling_refuses_without_asking(client, auth, db, paired, real_payments):
@@ -1803,6 +1866,29 @@ def test_an_unknown_charge_outcome_keeps_the_confirmation_for_a_replay(
   paired.answers["charges"] = (200, {"charge_id": "c1", "replayed": True})
   retried = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert retried.status_code == 200 and retried.json()["replayed"] is True
+  # The replay sends the same key and exactly the price the owner confirmed.
+  sent = [c["json"] for c in _charges_upstream(paired)]
+  assert len(sent) == 2 and sent[0] == sent[1] and sent[0]["max_price_micro"] == 400_000
+
+
+def test_a_payment_confirmed_on_one_connection_is_never_charged_on_another(
+  client, auth, db, paired, real_payments,
+):
+  """Pay covers the credits connection that quoted the price. After a new
+  pairing the confirmed charge keeps refusing, without reaching any service,
+  rather than being forgotten and silently asked again under the new one."""
+  app = _app(db, "payer")
+  headers = _as(db, app, "private")
+  assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 409
+  pid = client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"][0]["id"]
+  client.post(f"/api/apps/{app.id}/credits-charges/{pid}", json={"pay": True}, headers=auth)
+
+  credits_client.pair("https://www.mobius.you/credits/", "mbc_other_key")
+  for _ in range(2):
+    moved = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+    assert moved.status_code == 409 and moved.json()["detail"]["code"] == "pairing_changed"
+  assert _charges_upstream(paired) == []
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
 
 
 def test_waiting_payments_are_the_owners_own_to_read(client, auth, db, paired, real_payments):

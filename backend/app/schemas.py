@@ -622,19 +622,31 @@ class AppScheduleUpdate(BaseModel):
   occurrence. Ambiguous times run once at their first occurrence; nonexistent
   times run at the first valid minute after the gap. Without ``timezone``,
   ``cron`` is interpreted in the server's local timezone as before.
+  Send only ``paused`` to keep the current cadence and change whether it runs.
+  A cadence edit that omits ``paused`` leaves the current pause state alone.
   """
 
-  cron: str
+  cron: str | None = None
   job: str | None = None
   timezone: str | None = None
+  paused: StrictBool | None = None
+
+  @model_validator(mode="after")
+  def require_cadence_or_pause_change(self):
+    if self.cron is None and (
+      self.paused is None or self.job is not None or self.timezone is not None
+    ):
+      raise ValueError("Provide a cron expression, or only the paused state.")
+    return self
 
 
 class AppScheduleOut(BaseModel):
   """Read-only metadata for an installed app's recurring cron job.
 
-  ``cron`` is always the live crontab cadence. For an IANA-owned schedule it
-  is the every-minute gate; ``timezone``/``zone_cron`` carry the durable wall
-  clock identity. ``server_timezone`` is the server clock's own IANA identity.
+  ``cron`` is the declared crontab cadence (not installed when paused). For an
+  IANA-owned schedule it is the every-minute gate; ``timezone``/``zone_cron``
+  carry the durable wall clock identity. ``server_timezone`` is the server
+  clock's own IANA identity.
   """
 
   id: int
@@ -646,6 +658,7 @@ class AppScheduleOut(BaseModel):
   timezone: str | None = None
   zone_cron: str | None = None
   server_timezone: str = "UTC"
+  paused: bool = False
 
 
 class HistoryRestartOut(BaseModel):
@@ -795,7 +808,7 @@ class ChatStopRequest(BaseModel):
 # One effort vocabulary for owner and app-attributed chat configuration.
 AgentEffort = Literal[
   "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-  "ultracode",
+  "persistent", "ultracode",
 ]
 
 
@@ -812,7 +825,8 @@ class AgentSettingsOverride(BaseModel):
   #   Codex `ReasoningEffort` (openai-codex): none, minimal, low,
   #     medium, high, xhigh — and, since rust-v0.145.0-alpha.13, a
   #     forgiving `str` enum that also accepts the efforts newer models
-  #     advertise (gpt-5.6-sol: max, ultra) instead of rejecting them.
+  #     advertise (gpt-5.6-sol: max, ultra; gpt-6.3-astra: persistent)
+  #     instead of rejecting them.
   #     The picker scopes which values it actually offers per model.
   #   Claude `EffortLevel` (claude-agent-sdk): low, medium, high,
   #     xhigh, max (xhigh + max are Opus-tier only).

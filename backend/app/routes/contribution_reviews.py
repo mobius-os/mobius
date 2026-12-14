@@ -1405,7 +1405,7 @@ async def core_report_outcome(run_id: str, body: ReviewOutcome, db: Session = De
              dependencies=[Depends(reject_cross_site), Depends(require_nondelegated_owner_or_app_control)])
 async def stop_review(app_id: int | None, run_id: str, db: Session = Depends(get_db),
                       principal: Principal = Depends(get_principal)):
-  from app.chat import stop_chat_for
+  from app.chat import stop_chat_tree
   row = _row(db, app_id, run_id, principal)
   # An app may stop only the dedicated app-created review chat, never the
   # owner's chat where a conversational approval happened to be recorded.
@@ -1428,11 +1428,14 @@ async def stop_review(app_id: int | None, run_id: str, db: Session = Depends(get
     db.refresh(row)
     if not _review_stop_requested(row):
       reviews.save_outcome(db, row, REVIEW_STOP_KEY, {"state": "requested", "actor": actor})
-  parent_stopped, _ = await stop_chat_for(row.chat_id, db=db, actor=actor,
-                                          actor_id=principal.run_id or principal.chat_id)
+  # One hold covers the parent's Stop and its helpers, which a review's Stop
+  # reaches even when the parent's own Stop did not settle.
+  parent_stopped = (await stop_chat_tree(
+    row.chat_id, db=db, actor=actor,
+    actor_id=principal.run_id or principal.chat_id, helpers_if_unstopped=True,
+  )).chat.stopped
+  db.rollback()
   from app.delegations import ACTIVE_DELEGATION_STATUSES, derived_status
-  from app.routes.delegations import cancel_active_for_parent
-  await cancel_active_for_parent(db, row.chat_id)
   remaining = db.query(models.Delegation).filter(
     models.Delegation.parent_chat_id == row.chat_id,
     models.Delegation.cancelled_at.is_(None),
@@ -2329,8 +2332,8 @@ async def repair_checkout(app_id: int | None, run_id: str, body: RepairCheckout,
     if any(r.get("state") in {"pushing", "push_unknown"} for r in attempts):
       raise HTTPException(409, "An earlier push has an unclear public outcome. Reconcile it; do not prepare another repair.")
     reviews.require_public_transition_clear(db, row, target, repair=True)
-    reviews.require_repair_round_available(row, attempts)
     cwd = Path(get_settings().data_dir) / "platform"
+    _require_round_for_rebuild(row, attempts, await _stale_proposals(attempts, target["head_sha"], target, cwd))
     async with _github_connection_transaction():
       actor = await asyncio.to_thread(reviews.read, _gh, cwd, "user")  # unsettled: read-only (GitHub observation; no mutation)
       if str(actor.get("id") or "") != row.github_actor_id:
@@ -2409,17 +2412,67 @@ def _require_repair_evidence(body, previous, target):
     raise HTTPException(409, "Prepare this exact head in its dedicated server checkout first.")
 
 
-async def _earlier_repair_answer(db, row, original, attempts, head_sha, cwd) -> dict | None:
-  """A repair of this head already pushed or waiting for the owner: reconcile or wait, never repeat."""
+def _waiting_proposals(attempts, head_sha) -> list:
+  return [r for r in attempts if r.get("from_sha") == head_sha and r.get("state") == reviews.REPAIR_PROPOSED]
+
+
+def _proposal_matches(proposal, base_sha, scope_extension) -> bool:
+  """Whether a waiting proposal could still be pushed: a push rechecks both its base and its scope."""
+  return (proposal.get("base_sha") == base_sha
+          and proposal.get("scope_extension", []) == scope_extension)
+
+
+async def _stale_proposals(attempts, head_sha, target, cwd) -> set:
+  """Ids of this head's waiting proposals proved on a base the target has since left,
+  or under a repair scope (`target["scope_extension"]`) that is no longer the active one.
+
+  Such a proposal can never be pushed, so it neither blocks its rebuild nor
+  spends a repair round; the rebuilt proposal supersedes it (`_supersede_stale`).
+  """
+  waiting = _waiting_proposals(attempts, head_sha)
+  if not waiting:
+    return set()
+  current_base = await asyncio.to_thread(reviews.base_head, _gh, cwd, target["repo"], target["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
+  return {r.get("id") for r in waiting
+          if not _proposal_matches(r, current_base, target["scope_extension"])}
+
+
+def _require_round_for_rebuild(row, attempts, stale) -> None:
+  reviews.require_repair_round_available(row, [a for a in attempts if a.get("id") not in stale])
+
+
+async def _earlier_repair_answer(db, row, original, attempts, head_sha, cwd, stale) -> dict | None:
+  """A repair of this head already pushed or waiting for the owner: reconcile or wait, never repeat.
+
+  A waiting proposal blocks only while the target base is still the one it was
+  proved against; a `stale` one can never be pushed, so the run's agent may
+  rebuild and propose a replacement.
+  """
   pending = next((r for r in attempts if r.get("from_sha") == head_sha
                   and r.get("state") in {"pushing", "push_unknown", "pushed"}), None)
   if pending:
     confirmed = await repair_actions.reconcile_push(db, row, original, pending, gh=_gh, cwd=cwd)
     return {"run": _run_view(db, row), **({} if confirmed else {
       "blocked": "The earlier push is not confirmed. It was not repeated."})}
-  if any(r.get("from_sha") == head_sha and r.get("state") == reviews.REPAIR_PROPOSED for r in attempts):
+  if any(r.get("id") not in stale for r in _waiting_proposals(attempts, head_sha)):
     return {"run": _run_view(db, row), "blocked": AWAITING_PUSH_DECISION}
   return None
+
+
+def _supersede_stale(attempts, head_sha, validation, successor_id) -> list | None:
+  """Mark this head's undecided proposals proved on an older base or another scope as replaced by the new one.
+
+  Returns None when a proposal on this exact base and scope is still waiting:
+  that one is the owner's to push or discard. Nothing public happened for a superseded
+  proposal; it stays in the history as an audited non-effect.
+  """
+  waiting = _waiting_proposals(attempts, head_sha)
+  if any(_proposal_matches(r, validation["base_sha"], validation.get("scope_extension", [])) for r in waiting):
+    return None
+  ids = {r.get("id") for r in waiting}
+  now = reviews.utc_now_iso()
+  return [{**a, "state": reviews.REPAIR_SUPERSEDED, "superseded_at": now, "superseded_by": successor_id}
+          if a.get("id") in ids else a for a in attempts]
 
 
 class _RunAuthority:
@@ -2437,7 +2490,9 @@ async def publish_repair(app_id: int | None, run_id: str, body: RepairPublish,
   """The agent's repair of one exact head, saved as a proposal for the owner; nothing is pushed.
 
   The owner pushes or discards it through /repairs/decision. A push for this head
-  that already started is only reconciled here, never repeated.
+  that already started is only reconciled here, never repeated. A proposal for this
+  head still waiting on its own base blocks a new one; one left behind by a moved
+  base is superseded by the rebuilt proposal, never pushed.
   """
   row = _row(db, app_id, run_id, principal)
   _repair_allowed(row)
@@ -2450,13 +2505,18 @@ async def publish_repair(app_id: int | None, run_id: str, body: RepairPublish,
     previous = row.outcomes_json.get(reviews.key(original), {})
     attempts = list(previous.get("repair_attempts", []))
     cwd = Path(get_settings().data_dir) / "platform"
-    earlier = await _earlier_repair_answer(db, row, original, attempts, body.head_sha, cwd)
+    # Only a waiting proposal needs the active scope; reading it otherwise must not
+    # stand in front of reconciling an earlier push.
+    scoped = (_repair_target_with_scope(reviews.effective_target(row, original), previous)
+              if _waiting_proposals(attempts, body.head_sha) else original)
+    stale = await _stale_proposals(attempts, body.head_sha, scoped, cwd)
+    earlier = await _earlier_repair_answer(db, row, original, attempts, body.head_sha, cwd, stale)
     if earlier is not None:
       return earlier
     target = _repair_target_with_scope(_target(row, body), previous)
     _require_ready_attempt_resolved(previous, target)
     _require_repair_evidence(body, previous, target)
-    reviews.require_repair_round_available(row, attempts)
+    _require_round_for_rebuild(row, attempts, stale)
     reviews.require_public_transition_clear(db, row, target, repair=True)
     agent = _RunAuthority(lambda: _parent(db, row, principal), principal.run_id, principal.chat_id)
     async with _github_connection_transaction():
@@ -2464,9 +2524,12 @@ async def publish_repair(app_id: int | None, run_id: str, body: RepairPublish,
     proposal = {**validation, "id": str(uuid.uuid4()), "state": reviews.REPAIR_PROPOSED,
       "from_sha": target["head_sha"], "summary": body.summary, "tests": body.tests, "tests_passed": True,
       "author_chat_id": principal.chat_id, "author_run_id": principal.run_id, "proposed_at": reviews.utc_now_iso()}
+    kept = _supersede_stale(attempts, target["head_sha"], validation, proposal["id"])
+    if kept is None:
+      return {"run": _run_view(db, row), "blocked": AWAITING_PUSH_DECISION}
     _parent(db, row, principal)
     reviews.save_outcome(db, row, reviews.key(target), {**previous, "state": "needs_you",
-      "summary": PUSH_DECISION_SUMMARY, "repair_attempts": [*attempts, proposal]}, expected=previous)
+      "summary": PUSH_DECISION_SUMMARY, "repair_attempts": [*kept, proposal]}, expected=previous)
     return {"run": _run_view(db, row), "proposed": proposal}
 
 
@@ -2528,7 +2591,8 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
         validation.get("scope_extension", [])) != (attempt["head_sha"], attempt["diff_sha256"],
                                                    attempt["base_sha"], attempt.get("scope_extension", [])):
       raise HTTPException(409, "The repair or its target branch changed since it was proposed. Nothing was pushed. "
-                               "Discard it; the agent proposes the new combined result.")
+                               "Discard it, or ask the agent to rebuild it on the current base: "
+                               "its new proposal replaces this one.")
     decided = {"pushed_by": "chat", "chat_approval": approval} if approval else {"pushed_by": "owner"}
     receipt = {**attempt, **validation, "state": "pushing", **decided, "decided_at": reviews.utc_now_iso()}
     return await repair_actions.publish_attempt(db, row, target, validation, receipt, owner,

@@ -1,9 +1,19 @@
 /* Wallet-specific amount choices, cancellation waiver and activity figures.
    Group, row, notice and button presentation comes from shared Settings CSS. */
 .settings__btn.credits__amount-choice { min-width: 0; padding-inline: 16px; border-radius: 999px; font-variant-numeric: tabular-nums; }
+/* The chosen amount: the strong inverted fill, so it reads against the
+   grey unchosen pills without colour. */
 .settings__btn.credits__amount-choice--on {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: var(--strong-fill, var(--text));
+  background: var(--strong-fill, var(--text));
+  color: var(--strong-fg, var(--bg));
+}
+/* Hover keeps the chosen fill: the shared Settings hover would put its grey
+   fill under this pill's page-coloured label. */
+@media (hover: hover) and (pointer: fine) {
+  .settings__btn.credits__amount-choice--on:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: var(--strong-fill, var(--text));
+  }
 }
 
 .credits__waiver {
@@ -20,7 +30,7 @@
   height: 16px;
   margin: 2px 0 0;
   flex: none;
-  accent-color: var(--accent);
+  accent-color: var(--text);
 }
 
 .credits__amounts-row { margin: 4px 0 12px; }

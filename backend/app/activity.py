@@ -43,6 +43,8 @@ read both):
                            # one per model run that keeps a chat note (app.silent_chat_note)
   {"ev":"owner_grant",   "ts", "app_id", "action", "outcome":"minted|consumed|refused", "by"?}
                            # the owner's confirmation of one action (owner_grants.py); never the request itself
+  {"ev":"app_connection", "ts", "app_id", "slug", "action":"allowed|withdrawn", "connection"}
+                           # one optional owner connection allowed or withdrawn for an app (app_connections.py)
 
 `app_id` may be 0 / null for platform-level events (the bootstrap store
 install has no numeric id when it fires; an `app_error` with NO `app_id`

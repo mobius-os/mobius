@@ -51,10 +51,15 @@
   margin: 4px 0 10px;
 }
 
-/* The space-saving choice is the suggested one. */
+/* The space-saving choice is the suggested one: the selected fill, a
+   brighter edge, a bold label and the word "Suggested", never colour alone. */
 .upload-folder-prompt__share {
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
+  background: var(--sel-fill, var(--surface-2));
+}
+
+.upload-folder-prompt__share .qcard__opt-label {
+  font-weight: 650;
 }
 
 .upload-folder-prompt__error {

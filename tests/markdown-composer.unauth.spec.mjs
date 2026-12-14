@@ -57,6 +57,13 @@ async function open(page, { touch = false, holdEditor = null } = {}) {
   return editor
 }
 const text = page => page.evaluate(() => window.composerFixture.text())
+// The fixture sets React state from outside React's event handling, so the
+// new text lands a moment later. Wait for it before anything that reads the
+// box, or that read sees the previous draft.
+async function replaceDraft(page, value) {
+  await page.evaluate(next => window.composerFixture.replace(next), value)
+  await expect.poll(() => text(page)).toBe(value)
+}
 const select = (page, from, to = from) => page.evaluate(([a,b])=>window.composerFixture.select(a,b), [from,to])
 const paste = (page, values) => page.evaluate(values => {
   const data = new DataTransfer()
@@ -557,3 +564,79 @@ for (const width of [412, 1280]) {
     expect(layout.pillHeight).toBeLessThanOrEqual(474 / 2 + 1)
   })
 }
+
+test('the Slash commands entry opens the menu over a draft and puts the command in front of it', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  // In the app the composer sits at the bottom of the chat pane, and the menu
+  // rises above it inside that pane.
+  await page.evaluate(() => {
+    Object.assign(document.querySelector('.chat').style, {
+      height: '860px', display: 'flex', flexDirection: 'column', justifyContent: 'flex-end',
+    })
+  })
+  // Empty box: the entry starts a command, as typing "/" does.
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(page.getByRole('listbox', { name: 'Commands' })).toBeVisible()
+  await expect.poll(() => text(page)).toBe('/')
+  await replaceDraft(page, '')
+
+  // With a draft the draft is never replaced; the chosen command leads it.
+  await page.keyboard.insertText('keep working on this')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  const menu = page.getByRole('listbox', { name: 'Commands' })
+  await expect(menu).toBeVisible()
+  await expect(menu.getByRole('option')).toHaveCount(5)
+  // /context takes no text, so it cannot lead the draft.
+  const context = menu.getByRole('option', { name: /\/context/ })
+  await expect(context).toContainText('can’t lead this draft')
+  await expect(context).toHaveAttribute('aria-disabled', 'true')
+  await menu.getByRole('option', { name: /\/goal/ }).click()
+  await expect.poll(() => text(page)).toBe('/goal keep working on this')
+  await expect(menu).toHaveCount(0)
+
+  // A draft that already leads with a command keeps it alone, with no second
+  // command put in front.
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => text(page)).toBe('/goal keep working on this')
+
+  // Any edit closes the menu without touching the draft.
+  await replaceDraft(page, 'another draft')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toBeVisible()
+  await page.keyboard.insertText('!')
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => text(page)).toBe('another draft!')
+  // Undoing that edit back to the same text does not bring the menu back.
+  await page.keyboard.press('Backspace')
+  await expect.poll(() => text(page)).toBe('another draft')
+  await expect(menu).toHaveCount(0)
+
+  // Sending forgets the menu: the same text put back later (a recall or a
+  // failed send restored) sends as written, with no command put in front.
+  await replaceDraft(page, 'fix the bug')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toBeVisible()
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => text(page)).toBe('')
+  await replaceDraft(page, 'fix the bug')
+  await expect(menu).toHaveCount(0)
+  await page.keyboard.press('Enter')
+  await expect.poll(() => page.evaluate(() => window.composerFixture.submissions.slice(-2)))
+    .toEqual(['fix the bug', 'fix the bug'])
+
+  // Leading space doesn't hide a command the draft already starts with.
+  await replaceDraft(page, ' /compact keep the plan')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => text(page)).toBe(' /compact keep the plan')
+
+  // Commands are matched in exact case: `/Goal` is text, so a command can
+  // still lead it.
+  await replaceDraft(page, '/Goal is a word here')
+  await page.evaluate(() => window.composerFixture.slashCommands())
+  await expect(menu).toBeVisible()
+  await menu.getByRole('option', { name: /\/btw/ }).click()
+  await expect.poll(() => text(page)).toBe('/btw /Goal is a word here')
+})
