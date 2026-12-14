@@ -613,9 +613,11 @@ async def update_app_schedule(
   Authorized for the owner OR for the app itself. This is the schedule
   counterpart to run-job: a mini-app settings screen can tune its own
   recurring job, but an app token cannot rewrite a sibling's crontab.
-  The scaffold writes both the live crontab and durable init-cron.sh so
-  the change survives container restarts, and the recorded owner provenance
-  keeps it across app updates that leave the schedule contract unchanged.
+  The scaffold writes the durable init-cron.sh declaration so the change
+  survives container restarts, and the recorded owner provenance keeps it
+  across app updates that leave the schedule contract unchanged. A body of
+  only ``{"paused": bool}`` keeps the saved cadence and decides whether the
+  live crontab entry is installed.
   """
   require_installation_owner_control(principal)
   if principal.app_id is not None and principal.app_id != app_id:
@@ -652,7 +654,12 @@ def _update_app_schedule_unlocked(app: models.App, body: schemas.AppScheduleUpda
   source = "owner"
   timezone = (body.timezone or "").strip() or None
   job_name = body.job or "fetch.sh"
-  if cron is None:
+  if cron is None and previous is not None and (accepted_root / previous.job).is_file():
+    # Pausing or resuming keeps the saved cadence, zone and who chose them.
+    cron, job_name, timezone, source = (
+      previous.cron, previous.job, previous.timezone, previous.source,
+    )
+  elif cron is None:
     live = app_cron.read_crontab()
     if live is None:
       raise app_cron.CronInfrastructureError(500, "Could not read the current schedule.")
@@ -660,14 +667,17 @@ def _update_app_schedule_unlocked(app: models.App, body: schemas.AppScheduleUpda
     if schedule is None:
       raise HTTPException(404, "This app has no recurring schedule.")
     cron, job_name = schedule
-    declaration = _app_zone_declaration(app)
+    try:
+      declaration = _app_zone_declaration(app)
+    except ValueError as exc:
+      raise HTTPException(409, str(exc)) from exc
     if declaration is not None:
       timezone, cron = declaration
     elif _has_live_wall_clock_gate(Path(app.source_dir), live):
       raise HTTPException(409, "The schedule's timezone declaration is missing.")
-    # Pausing a manifest default does not turn its time/zone into an owner override.
-    if previous is not None:
-      source = previous.source
+    # Pausing a manifest default does not turn it into an owner override.
+    if manifest_schedule == (cron, job_name):
+      source = "manifest"
   try:
     validate_cron_expr(cron)
   except ManifestContractError as exc:

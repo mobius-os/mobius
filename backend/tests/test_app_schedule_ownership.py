@@ -6,9 +6,10 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from app import app_cron, app_git, models
+from app import app_cron, app_git, models, schemas
 from app.app_cron import ScheduleChoice
 from app.config import get_settings
 
@@ -345,6 +346,8 @@ def test_pause_preserves_the_wall_time_and_does_not_block_manual_runs(
     True, True, [], "Europe/London",
   )
   assert spool.read_text() == unrelated
+  choice = app_cron.read_schedule_choice(app.id)
+  assert (choice.paused, choice.source, choice.cron) == (True, "manifest", "30 6 * * *")
   assert client.post(url, headers=app_auth, json={
     "cron": "15 7 * * *", "timezone": "Europe/London",
   }).status_code == 200
@@ -358,6 +361,46 @@ def test_pause_preserves_the_wall_time_and_does_not_block_manual_runs(
   assert resumed.json()["zone_cron"] == "15 7 * * *"
   assert str(source / "fetch.sh") in spool.read_text()
   assert spool.read_text().startswith(unrelated)
+
+
+def test_pausing_an_unrecorded_manifest_default_keeps_it_a_manifest_default(
+  client, auth, db, scheduled_app, tmp_path, monkeypatch,
+):
+  from app import install
+
+  app = scheduled_app
+  source = Path(app.source_dir)
+  _fake_crontab(tmp_path, monkeypatch)
+  monkeypatch.setenv("MOBIUS_APP_BASE", str(source.parent))
+  (source / "mobius.json").write_text(
+    json.dumps({"schedule": {"default": "0 6 * * *", "job": "fetch.sh"}}),
+  )
+  app_git.commit_local(source, "Declare the manifest schedule")
+  app.source_commit = app_git.head_sha(source, app_git.LOCAL_BRANCH)
+  from app.applied_app_runtime import prepare_runtime, publish_runtime
+  publish_runtime(app, prepare_runtime(source, app.source_commit))
+  db.commit()
+  install._sync_manifest_cron(
+    app, {"schedule": {"default": "0 6 * * *", "job": "fetch.sh"}},
+    False, True, [], "Europe/London",
+  )
+  # An install from before choices were recorded has only its declaration.
+  app_cron.clear_schedule_choice(app.id)
+
+  response = client.post(f"/api/apps/{app.id}/schedule", headers=auth, json={"paused": True})
+  assert response.status_code == 200, response.text
+  choice = app_cron.read_schedule_choice(app.id)
+  assert (choice.paused, choice.source, choice.cron, choice.timezone) == (
+    True, "manifest", "0 6 * * *", "Europe/London",
+  )
+
+
+@pytest.mark.parametrize("body", [
+  {}, {"paused": True, "job": "fetch.sh"}, {"timezone": "UTC"}, {"paused": "yes"},
+])
+def test_a_schedule_update_needs_a_cadence_or_only_the_pause(body):
+  with pytest.raises(ValidationError):
+    schemas.AppScheduleUpdate(**body)
 
 
 def test_rollback_restores_the_durable_declaration_when_only_the_live_write_fails(
