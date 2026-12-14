@@ -638,14 +638,19 @@ def _latest_compaction_brief(chat_row) -> str | None:
     if not isinstance(msg, dict) or msg.get("kind") != "compaction":
       continue
     content = msg.get("content")
-    if isinstance(content, str) and content.strip():
-      evidence = msg.get("source_evidence")
-      if (isinstance(evidence, dict) and evidence.get("chat_id") == chat_row.id
-          and type(evidence.get("message_count")) is int
-          and evidence["message_count"] >= 0):
-        from app.manual_compaction import evidence_reference
-        return content.strip() + "\n\n" + evidence_reference(chat_row.id, evidence["message_count"])
-      return content.strip()
+    if not isinstance(content, str) or not content.strip():
+      continue
+    briefing = [content.strip()]
+    source, target = msg.get("from_provider"), msg.get("to_provider")
+    if isinstance(source, str) and isinstance(target, str) and source and target:
+      briefing.append(f"Provider switch: from {source} to {target}.")
+    evidence = msg.get("source_evidence")
+    if (isinstance(evidence, dict) and evidence.get("chat_id") == chat_row.id
+        and type(evidence.get("message_count")) is int
+        and evidence["message_count"] >= 0):
+      from app.manual_compaction import evidence_reference
+      briefing.append(evidence_reference(chat_row.id, evidence["message_count"]))
+    return "\n\n".join(briefing)
   return None
 
 
