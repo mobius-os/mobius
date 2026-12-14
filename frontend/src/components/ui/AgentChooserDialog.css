@@ -1,0 +1,155 @@
+/* The job agent chooser. Its panel is the composer Brain menu's card (same
+   fill, hairline, radius and 6px inset) so the shared rows read exactly as
+   they do there; only the title and the two actions are added. A bottom sheet
+   on a narrow window, a centered dialog from 620px, as ModelSheet. The
+   overlay layer (overlayLayer.css) places it over its pane. */
+
+.agent-chooser {
+  z-index: 1000;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  box-sizing: border-box;
+  padding: max(56px, env(safe-area-inset-top, 0px)) 0 0;
+  background: color-mix(in srgb, black 32%, transparent);
+  overscroll-behavior: contain;
+  animation: agent-chooser-fade-in 160ms ease-out;
+}
+
+.agent-chooser__panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 560px;
+  max-height: 100%;
+  min-height: 0;
+  box-sizing: border-box;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  color: var(--text);
+  background: var(--surface); /* the Brain menu's card fill */
+  border: 1px solid var(--border-light);
+  border-bottom: 0;
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+  animation: agent-chooser-sheet-in 280ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+[data-theme="light"] .agent-chooser__panel {
+  box-shadow: 0 12px 32px -8px rgba(15, 18, 25, 0.18);
+}
+
+@media (min-width: 620px) {
+  .agent-chooser {
+    align-items: center;
+    padding:
+      max(24px, env(safe-area-inset-top, 0px))
+      max(24px, env(safe-area-inset-right, 0px))
+      max(24px, env(safe-area-inset-bottom, 0px))
+      max(24px, env(safe-area-inset-left, 0px));
+  }
+
+  .agent-chooser__panel {
+    width: min(380px, 100%);
+    max-height: min(600px, 100%);
+    padding-bottom: 0;
+    border-bottom: 1px solid var(--border-light);
+    border-radius: 14px;
+    animation: agent-chooser-dialog-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+}
+
+.agent-chooser__head {
+  flex: 0 0 auto;
+  padding: 14px 16px 8px;
+}
+
+.agent-chooser__head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.agent-chooser__head p {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* The Brain menu's list column: 6px inset, 1px between rows. */
+.agent-chooser__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 0 6px 6px;
+  overflow-y: auto;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+}
+
+.agent-chooser__actions {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border-light);
+}
+
+.agent-chooser__btn {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+/* Primary: the neutral button fill and a bold label; the secondary is an
+   outline at regular weight, so the pair differs without colour. */
+.agent-chooser__btn--primary {
+  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+  background: var(--btn-fill, var(--surface-2));
+  font-weight: 600;
+}
+
+.agent-chooser__btn:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .agent-chooser__btn:not(:disabled):hover {
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
+  }
+  .agent-chooser__btn--primary:not(:disabled):hover {
+    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
+  }
+}
+
+.agent-chooser__btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+  .agent-chooser__btn { min-height: 44px; flex: 1; }
+  .agent-chooser__list { padding-inline: 4px; }
+}
+
+@keyframes agent-chooser-fade-in { from { opacity: 0; } }
+@keyframes agent-chooser-dialog-in { from { opacity: 0; transform: translateY(6px) scale(0.98); } }
+@keyframes agent-chooser-sheet-in { from { transform: translateY(100%); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-chooser,
+  .agent-chooser__panel { animation: none; }
+}
