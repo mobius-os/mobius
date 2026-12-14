@@ -541,8 +541,15 @@ def _relay_claude_env(relay: str, home: str) -> dict[str, str]:
 
 
 def _codex_agent_text(stdout: bytes) -> str:
-  """Extract final agent-message text from ``codex exec --json`` output."""
+  """Extract final agent-message text from ``codex exec --json`` output.
+
+  Codex 0.176+ tags each message with the model's ``phase``. A preamble
+  marked ``commentary`` is not part of the summary, so it is left out
+  whenever answer text exists; messages without a phase (older CLIs) count
+  as answer text.
+  """
   parts: list[str] = []
+  commentary: list[str] = []
   for raw_line in stdout.decode("utf-8", "replace").splitlines():
     try:
       event = json.loads(raw_line)
@@ -555,8 +562,8 @@ def _codex_agent_text(stdout: bytes) -> str:
       continue
     text = item.get("text") or item.get("content")
     if isinstance(text, str) and text:
-      parts.append(text)
-  return "".join(parts)
+      (commentary if item.get("phase") == "commentary" else parts).append(text)
+  return "".join(parts or commentary)
 
 
 def _provider_compaction_failure(
