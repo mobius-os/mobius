@@ -210,12 +210,11 @@ test('genuine hidden failures have durable red drawer attention while restart pa
   assert.match(drawer, /needsOwnerInput[\s\S]*streaming[\s\S]*waiting[\s\S]*failed[\s\S]*building/)
   assert.match(drawer, /<DrawerStatusMarker/)
   // Accessible marker names and recovery/failure precedence are mounted in dependencyPresentation.test.js.
-  const failureRule = drawerCss.match(/\.drawer__failure-dot\s*\{[\s\S]*?\}/)?.[0] || ''
-  assert.match(failureRule, /border-radius:\s*50%/)
-  assert.match(failureRule, /background:\s*var\(--danger\)/)
-  assert.doesNotMatch(failureRule, /transform:/)
+  const failureRule = statusBadgeCss.match(/\.status-badge--failed\s*\{[\s\S]*?\}/)?.[0] || ''
+  assert.match(failureRule, /color:\s*var\(--danger\)/)
+  assert.match(statusBadgeCss, /\.status-badge__mark:not\(\.status-badge__mark--glyph\)::before\s*\{[\s\S]*?border-radius:\s*50%/)
   assert.match(drawer, /recoveryLabel, failed, building, attentionDot/)
-  const recoveryRule = drawerCss.match(/\.drawer__recovery-icon\s*\{[\s\S]*?\}/)?.[0] || ''
+  const recoveryRule = statusBadgeCss.match(/\.status-badge--recovery \.status-badge__mark\s*\{[\s\S]*?\}/)?.[0] || ''
   assert.match(recoveryRule, /border:/)
   assert.doesNotMatch(recoveryRule, /--danger/)
 })
@@ -431,6 +430,7 @@ test('keyboard pane focus is visible but stays off for mouse and touch', () => {
 const logoGestureSrc = readFileSync(new URL('../useLogoModeGesture.js', import.meta.url), 'utf8')
 const shellCss = readFileSync(new URL('../Shell.css', import.meta.url), 'utf8')
 const drawerCss = readFileSync(new URL('../../Drawer/Drawer.css', import.meta.url), 'utf8')
+const statusBadgeCss = readFileSync(new URL('../../ui/StatusBadge.css', import.meta.url), 'utf8')
 
 test('the docked sidebar offsets only direct shell layout rows', () => {
   // Pane strips reuse .shell__tabstrip inside .shell__content. A descendant
@@ -1063,11 +1063,10 @@ test('chat drawer indicators distinguish owner input, active work, waiting, and 
     /drawer__contribution-pending|chatFlags|pendingContribution/,
     'chat rows carry no persistent not-upstream-yet marker',
   )
-  assert.match(drawerCss, /\.drawer__attention-diamond\s*\{[\s\S]*?transform:\s*rotate\(45deg\)/)
-  assert.match(drawerCss, /\.drawer__owner-input-dot\s*\{[\s\S]*?var\(--warning\)/)
-  assert.match(drawerCss, /\.drawer__streaming-dot\s*\{[\s\S]*?background:\s*var\(--accent\)/)
-  assert.match(drawerCss, /\.drawer__waiting-icon\s*\{[\s\S]*?color:\s*var\(--accent\)/)
-  assert.match(drawerCss, /\.drawer__attention-dot\s*\{[\s\S]*?border:\s*1\.5px solid var\(--green\)/)
+  assert.match(statusBadgeCss, /--status-badge-needs-you:[^;]*var\(--warning\)/)
+  assert.match(statusBadgeCss, /\.status-badge--working\s*\{[^}]*color:\s*var\(--accent\)/)
+  assert.match(statusBadgeCss, /\.status-badge--waiting\s*\{[^}]*color:\s*var\(--accent\)/)
+  assert.match(statusBadgeCss, /\.status-badge--done \.status-badge__mark::before\s*\{[\s\S]*?border:\s*1\.5px solid currentColor/)
   assert.doesNotMatch(drawerCss, /\.drawer__contribution-pending/)
 })
 
@@ -1222,7 +1221,7 @@ test('a selected Recent is a full-contrast title on the composer pigment with a 
 })
 
 test('the Pinned heading and the Recents switch share one section level without excluding the switch', () => {
-  assert.match(drawer, /id="drawer-pinned-label" className="drawer__label"/)
+  assert.match(drawer, /id="drawer-pinned-label" className="drawer__label drawer__label--section"/)
   assert.match(drawer, /className="drawer__label drawer__tabs"/)
   assert.match(drawerCss, /\n\.drawer__label \{[^}]*font-size: 13px;[^}]*color: var\(--drawer-heading\);/)
   assert.doesNotMatch(drawerCss, /\.drawer__label:not\(\.drawer__tabs\)/)
@@ -1867,4 +1866,43 @@ test('Undo reverses a committed archive without creating another Undo', async ()
   await tick()
   assert.equal(h.row.archived_at, null)
   assert.equal(h.notices.length, 1)
+})
+
+test('pane layout actions live in the pane menu, apart from show-all and the close-only tab menu', () => {
+  // Splitting makes a pane; "Show all panes" only reveals the ones that exist.
+  assert.match(paneStrip, /export function PaneMenuButton\(/)
+  assert.match(paneStrip, /aria-label="Pane actions"/)
+  assert.match(paneStrip, /label: 'Split right', run: \(\) => onSplit\(paneId, 'right'\)/)
+  assert.match(paneStrip, /label: 'Split down', run: \(\) => onSplit\(paneId, 'bottom'\)/)
+  assert.match(paneStrip, /label: 'Close pane', run: \(\) => onClose\(paneId\)/)
+  assert.match(paneStrip, /\{paneActions && !paneFocused && \(\s*<PaneMenuButton/,
+    'a maximized pane offers only "Show all panes"')
+  // Same bounds as a drag split, and only while every pane is shown.
+  assert.match(chrome, /if \(!onSplitPane \|\| !onClosePane \|\| focusedPaneViewId != null\) return null/)
+  assert.match(chrome, /splitRight: canSplit\(workspace, paneId, 'right', mode, contentRect\)/)
+  assert.match(chrome, /close: projection\.visibleLeaves\.length > 1/)
+  // Split opens a new chat beside the pane (never steals a tab); close is undoable CLOSE_PANE.
+  assert.match(shell, /onSplitPane=\{\(paneId, edge\) => \{ void openNewChatPane\(\{ paneId, edge \}\) \}\}/)
+  assert.match(shell, /onClosePane=\{paneId => dispatchWorkspace\(\{ type: 'CLOSE_PANE', paneId \}\)\}/)
+  assert.match(shell, /target: \{ paneId: paneId \?\? ws\.focusedPaneId, edge \}/)
+  // The menu button is a trailing control the hidden-tab measurement respects.
+  assert.match(paneStrip, /':scope > \.shell__tab-overflow, :scope > \.workspace__pane-menu, :scope > \.workspace__pane-focus'/)
+})
+
+test('"+N" opens a searchable list of every tab in the strip, each closable', () => {
+  // Every tab, not only the hidden ones, so 20-30 open tabs stay findable.
+  assert.match(paneStrip, /const listed = tabs\s*\.map\(\(tab, index\) => \(\{ tab, label: fullLabels\[index\] \|\| '', key: tabModel\.tabKey\(tab\) \}\)\)\s*\.filter\(row => !needle \|\| row\.label\.toLowerCase\(\)\.includes\(needle\)\)/)
+  assert.match(paneStrip, /aria-label="All tabs"/)
+  assert.match(paneStrip, /placeholder="Search tabs"/)
+  assert.match(paneStrip, /focusSelector: '\.shell__tab-list-search input'/,
+    'opening the list puts the caret in search')
+  assert.match(paneStrip, /if \(event\.key === 'Enter' && listed\[0\]\)[\s\S]*?choose\(listed\[0\]\.tab\)/,
+    'Enter opens the first match')
+  assert.match(paneStrip, /aria-current=\{key === activeKey \? 'true' : undefined\}/)
+  assert.match(paneStrip, /aria-label=\{`Close \$\{title\}`\}[\s\S]*?onClick=\{\(\) => onClose\(tab\)\}/)
+  // Both strips pass the one shared close action.
+  assert.match(paneStrip, /onChoose=\{\(tab\) => onActivate\(pane\.id, tab\)\}\s*onClose=\{onClose\}/)
+  assert.match(shell, /onChoose=\{activateTab\}\s*onClose=\{closeTab\}/)
+  // The search field keeps its own caret keys inside the menu.
+  assert.match(paneStrip, /if \(event\.target\?\.tagName === 'INPUT' && event\.key !== 'Tab' && event\.key !== 'ArrowDown'\) return/)
 })
