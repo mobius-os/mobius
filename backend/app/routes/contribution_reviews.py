@@ -1296,7 +1296,7 @@ def _listed_chat_handoffs(db, chat_ids):
   from app.chat_waits import outstanding_wait_chat_ids
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import waiting_chat_ids
+  from app.owner_input_requests import owner_waiting_chat_ids
 
   parked = db.query(models.ChatRun.chat_id).filter(
     models.ChatRun.chat_id.in_(chat_ids),
@@ -1307,7 +1307,7 @@ def _listed_chat_handoffs(db, chat_ids):
   candidates = (
     secure_inputs.pending_chat_ids()
     | outstanding_wait_chat_ids(db) | background_helper_chat_ids(db, chat_ids)
-    | {r.chat_id for r in parked} | waiting_chat_ids(db, list(chat_ids), include_muted=True)
+    | {r.chat_id for r in parked} | owner_waiting_chat_ids(db, list(chat_ids))
     | set(presented_deferred_goals(db, chat_ids))
     | set(presented_dependency_goals(db, chat_ids))
   ) & chat_ids
@@ -1329,7 +1329,7 @@ def _chat_handoff(db, chat) -> dict:
   from app.chat_waits import outstanding_waits_for_chat, serialize_wait
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import shows_owner_requests
+  from app.owner_input_requests import owner_waiting as shown_requests_wait
   from app.questions import owner_waiting
   if chat is None:
     return {"kind": "none", "reason": None}
@@ -1337,7 +1337,7 @@ def _chat_handoff(db, chat) -> dict:
   running = is_chat_running(chat.id)
   live = project_handoff(
     owner_input=owner_waiting(
-      chat.pending_question_id, shows_owner_requests(db, chat.id), running=running,
+      chat.pending_question_id, shown_requests_wait(db, chat.id), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],

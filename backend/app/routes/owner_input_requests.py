@@ -77,12 +77,10 @@ def edit_input_requests(
   # cannot replace their words, choose their answer, or recycle their key.
   if body.op != "withdraw" and (body.key or "").startswith("pr-status-"):
     raise HTTPException(403, "This status approval is controlled by the platform.")
-  result = _edit(db, chat, run, principal, body, spec)
-  # A shown request the agent revised, withdrew or resolved changes the
-  # owner's block at once; a new one waits for the turn end.
-  from app.chat import publish_owner_requests_changed
-  publish_owner_requests_changed(chat_id)
-  return result
+  # A shown request the agent withdrew, resolved or reworded changes the
+  # owner's block at once (its commit publishes that); a new request waits
+  # for the turn end.
+  return _edit(db, chat, run, principal, body, spec)
 
 
 def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Principal,
@@ -108,7 +106,7 @@ def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princi
       # An update states only what changes; unstated content is kept.
       row, result = requests.revise_request(
         db, chat_id=chat_id, ref=body.key, spec=spec or None, blocks=body.blocks,
-        goal_id=run.goal_id, run_id=run.id,
+        goal_id=run.goal_id,
       )
       return _result(db, chat_id, result, row, revision=True)
     if body.op == "resolve":

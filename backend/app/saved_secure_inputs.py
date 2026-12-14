@@ -117,21 +117,18 @@ async def _run_consumer(spec: dict, values: dict[str, str], chat_id: str) -> int
 
 
 async def _publish_and_start(chat_id: str, request_id: str, result: dict, db) -> None:
-  if result.get("queued"):
+  # A secret request's settlement leaves the owner's block in its commit,
+  # which publishes that; the others stay open.
+  if result.get("queued") and not result.get("request"):
     from app.chat_event_sink import get_active_sink
-    if result.get("request"):
-      # A secret request: the owner's block drops it; the others stay open.
-      from app.chat import publish_owner_requests_changed
-      publish_owner_requests_changed(chat_id)
-    else:
-      event = {"type": "answers_applied", "question_id": request_id, "answers": result["answers"]}
-      sink = get_active_sink(chat_id)
-      bc = get_broadcast(chat_id)
-      if sink is not None:
-        sink.publish(event)
-      elif bc is not None:
-        bc.publish(event)
-      publish_owner_input_changed(chat_id, None, question_id=None)
+    event = {"type": "answers_applied", "question_id": request_id, "answers": result["answers"]}
+    sink = get_active_sink(chat_id)
+    bc = get_broadcast(chat_id)
+    if sink is not None:
+      sink.publish(event)
+    elif bc is not None:
+      bc.publish(event)
+    publish_owner_input_changed(chat_id, None, question_id=None)
   # Retry of a committed result may repair a lost wake, never a repeated
   # consumer. Ordinary pending-message admission is the sole scheduling owner.
   chat = db.get(models.Chat, chat_id, populate_existing=True)
@@ -221,11 +218,9 @@ async def submit(
         if _tasks.get(request_id, (None, None))[1] is done:
           _tasks.pop(request_id, None)
       task.add_done_callback(completed)
-      if revision is not None:
-        # A secret request: the owner's block shows it in progress.
-        from app.chat import publish_owner_requests_changed
-        publish_owner_requests_changed(chat_id)
-      else:
+      # A secret request's block shows it in progress from the claim's
+      # commit, which publishes that.
+      if revision is None:
         bc = get_broadcast(chat_id)
         if bc is not None:
           bc.publish({"type": "secure_input_consuming", "request_id": request_id, "status": "consuming"})

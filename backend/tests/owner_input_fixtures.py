@@ -155,13 +155,15 @@ def request_body(kind: str, tmp_path) -> dict:
 
 
 async def complete_turn(chat_id: str, monkeypatch, run_id: str, text: str = TURN_TEXT, *,
-                        db=None, schedule=None, side_tasks: bool = False, run_gen=None):
+                        db=None, schedule=None, side_tasks: bool = False, run_gen=None,
+                        parked: bool | str = False):
   """End a running turn through the real terminal path.
 
   ``schedule`` replaces the continuation launcher (by default nothing
   starts); ``side_tasks`` also waits for the turn end's notifications;
-  ``run_gen`` is the generation the turn owns, as a runner passes it. The
-  terminal path closes ``db``.
+  ``run_gen`` is the generation the turn owns, as a runner passes it;
+  ``parked`` ends it parked, for that reason (True: a provider rate limit).
+  The terminal path closes ``db``.
   """
   from app.broadcast import create_broadcast, remove_broadcast
   from app.chat_event_sink import ChatEventSink
@@ -177,6 +179,8 @@ async def complete_turn(chat_id: str, monkeypatch, run_id: str, text: str = TURN
       bc=broadcast, sink=sink, db=db if db is not None else SessionLocal(),
       chat_id=chat_id, run_gen=run_gen,
       provider_id="codex", cost_usd=0, close_browser=False,
+      **({"parked": True, "park_reason": parked if isinstance(parked, str) else "rate_limit"}
+         if parked else {}),
     )
     if side_tasks:
       await asyncio.gather(*list(sink._side_tasks))
@@ -257,11 +261,12 @@ def answer(client, headers: dict, chat_id: str, *items: dict, **body):
 
 
 def press_restart(client, headers: dict, chat_id: str, key: str = "restart", *,
-                  revision=None):
-  """Restart now, as the owner's block presses it."""
+                  revision=None, **body):
+  """Restart now, as the owner's block presses it (``body``: e.g. the
+  pinned site it claims, ``answer_site_run_id``)."""
   row = request_row(key)
   return client.post(f"/api/chats/{chat_id}/input-requests/{row.id}/restart", headers=headers,
-                     json={"revision": row.revision if revision is None else revision})
+                     json={"revision": row.revision if revision is None else revision, **body})
 
 
 def press_restart_in_writer(chat_id: str, key: str = "restart", revision=None):
@@ -355,12 +360,11 @@ def last_card(chat_id: str) -> dict | None:
 
 def _save_released_card(
   sink, payload: dict, *, identity: object, secure_request: dict | None = None,
-  activation_requirement: dict | None = None,
 ) -> str:
   """Commit a barring card as earlier releases saved it; its id.
 
   The card has no request row behind it: it sets `pending_question_id` and
-  settles through its own answer, restart or sealed path.
+  settles through its own answer or sealed path.
   """
   from app.owner_input import publish_owner_input_changed
 
@@ -371,24 +375,10 @@ def _save_released_card(
   for question in payload.get("questions", []):
     for index, option in enumerate(question.get("options", [])):
       option.setdefault("id", str(index))
-  activation_wait = None
-  if activation_requirement is not None:
-    with SessionLocal() as db:
-      run = db.get(models.ChatRun, sink.run_token)
-      activation_wait = {
-        "id": f"activation-{question_id}",
-        "description": "Load the exact committed platform changes",
-        "condition_owner": "Möbius startup", "condition_json": activation_requirement,
-        "created_by_run_id": run.id, "root_run_id": run.root_run_id or run.id,
-        "goal_id": run.goal_id, "linked_question_id": question_id,
-      }
-    payload["platform_action"]["wait_id"] = activation_wait["id"]
   event = {"type": "question", "question_id": question_id,
            "response_mode": "continuation", **payload}
   asyncio.run(sink.publish_question(event, **(
-    {"secure_request": secure_request} if secure_request is not None
-    else {"activation_wait": activation_wait} if activation_wait is not None
-    else {}
+    {"secure_request": secure_request} if secure_request is not None else {}
   )))
   publish_owner_input_changed(sink.chat_id, "question", question_id=question_id)
   return question_id
@@ -429,32 +419,6 @@ def save_legacy_approval(sink, prompt: dict) -> str:
   }
   _ensure_reply(sink, TURN_TEXT)
   return _save_released_card(sink, payload, identity=prompt)
-
-
-def save_legacy_restart(sink) -> str:
-  """Save a barring Restart card as earlier releases did; its id."""
-  from app import restart_ledger
-  from app.owner_input_cards import restart_requirement
-
-  requirement = {name: value for name, value in restart_requirement(
-    sink.run_token, restart_ledger.current_boot_id()).items() if name != "unsaved_edits"}
-  restart_now = str(uuid5(NAMESPACE_URL, f"{requirement['action_id']}:restart-now"))
-  payload = {
-    "questions": [{"id": "restart", "header": "Restart Möbius",
-                   "question": "Restart Möbius now? This interrupts active turns.",
-                   "options": [{"id": restart_now, "label": "Restart now",
-                                "on_answer": "close",
-                                "description": "Finish active work, then restart once."}]}],
-    "platform_action": {"version": 2, "type": "restart",
-                        "action_id": requirement["action_id"],
-                        "restart_option_id": restart_now, "requirement": requirement,
-                        "status": "awaiting_owner"},
-  }
-  _ensure_reply(sink, TURN_TEXT)
-  return _save_released_card(
-    sink, payload, activation_requirement=requirement,
-    identity={"type": "request_restart", "source_boot_id": requirement["source_boot_id"]},
-  )
 
 
 def save_legacy_secret(sink, spec: dict) -> str:

@@ -51,7 +51,9 @@ from app.chat_visibility import (
 from app.chat_event_sink import active_sink_assistant_message_id
 from app.chat_message_identity import assistant_message_run_id
 from app.run_end_times import run_ended_ts
-from app.owner_input_requests import owner_requests, waiting_chat_ids
+from app.owner_input_requests import (
+  needs_owner_chat_ids, owner_projection, owner_waiting_chat_ids, requests_need_owner,
+)
 from app.chat_activity import chat_activity_page
 from app.chat_waits import (
   outstanding_wait_chat_ids,
@@ -541,6 +543,16 @@ def _switch_request_fingerprint(provider_id: str, settings_patch: dict) -> str:
 
 
 _visible_in_owner_drawer = visible_in_owner_drawer
+
+
+def _owner_projection_fields(db: Session, chat) -> dict:
+  """Chat detail's and runtime's names for the one owner projection."""
+  projection = owner_projection(db, chat)
+  return {"owner_requests": projection["requests"],
+          "owner_block_run_id": projection["block_run_id"],
+          "owner_requests_version": projection["requests_version"]}
+
+
 _MAX_CHAT_SUMMARY_IDS = 200
 
 
@@ -1055,11 +1067,10 @@ def _chat_detail_response(
     "active_goal_objective": active_goal_objective,
     "goal": goal,
     "pending_question_id": _open_question_id_for(chat),
-    # The open requests the owner has been shown, as the block draws them.
-    # They never lock the composer or park a turn, unlike a barring card.
-    "owner_requests": owner_requests(db, chat),
-    "owner_block_run_id": chat.owner_block_run_id,
-    "owner_requests_version": chat.owner_requests_version,
+    # The open requests the owner has been shown, as the block draws them
+    # (one versioned projection, `owner_projection`). They never lock the
+    # composer or park a turn, unlike a barring card.
+    **_owner_projection_fields(db, chat),
     "session_id": chat.session_id if expose_session else None,
     "provider": provider,
     "created_by_app_id": chat.created_by_app_id,
@@ -1102,7 +1113,7 @@ def _chat_detail_response(
   response["handoff"] = project_handoff(
     owner_input=questions.owner_waiting(
       response["pending_question_id"],
-      any(not entry.get("muted") for entry in response["owner_requests"]), running=running,
+      requests_need_owner(response["owner_requests"]), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=response["waits"],
@@ -1328,7 +1339,7 @@ def list_chats(
   page_ids: set[str] = set()
   # Read the open requests and pending secure inputs once: the global sets
   # answer any scoped membership check too.
-  shows_requests = waiting_chat_ids(db, None if drawer_page else ids)
+  shows_requests = needs_owner_chat_ids(db, None if drawer_page else ids)
   secure_input_chats = secure_inputs.pending_chat_ids()
   if drawer_page:
     scope, next_cursor = _drawer_page(
@@ -2496,11 +2507,10 @@ def get_chat_runtime(
     "pending_messages": list(chat.pending_messages or []),
     "pending_revision": chat.pending_revision,
     "pending_question_id": _open_question_id_for(chat),
-    # The open requests the owner has been shown, as the block draws them.
-    # They never lock the composer or park a turn, unlike a barring card.
-    "owner_requests": owner_requests(db, chat),
-    "owner_block_run_id": chat.owner_block_run_id,
-    "owner_requests_version": chat.owner_requests_version,
+    # The open requests the owner has been shown, as the block draws them
+    # (one versioned projection, `owner_projection`). They never lock the
+    # composer or park a turn, unlike a barring card.
+    **_owner_projection_fields(db, chat),
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,
     "waits": [
       serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)
@@ -2513,7 +2523,7 @@ def get_chat_runtime(
   response["handoff"] = project_handoff(
     owner_input=questions.owner_waiting(
       response["pending_question_id"],
-      any(not entry.get("muted") for entry in response["owner_requests"]), running=running,
+      requests_need_owner(response["owner_requests"]), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running, waits=response["waits"],
     helper_count=response["background_helpers"]["count"],
@@ -4045,7 +4055,8 @@ def _app_chat_sort_ts(chat: models.Chat) -> float:
   return ts.timestamp()
 
 
-def _app_chat_summary(chat: models.Chat, usage: dict, shows_requests: bool) -> dict:
+def _app_chat_summary(chat: models.Chat, usage: dict, *, owner_waiting: bool,
+                      needs_owner: bool) -> dict:
   running = is_chat_running(chat.id)
   return {
     "id": chat.id,
@@ -4065,8 +4076,14 @@ def _app_chat_summary(chat: models.Chat, usage: dict, shows_requests: bool) -> d
     # Identity lets companions replace stale status controls; it exposes no
     # card contents or answers and grants no additional card access.
     "pending_question_id": chat.pending_question_id,
+    # Lifecycle: the chat waits on its owner, a muted question included, so
+    # an app keeping a chat alive while it is asked never abandons it.
     "awaiting_owner": questions.owner_waiting(
-      chat.pending_question_id, shows_requests, running=running,
+      chat.pending_question_id, owner_waiting, running=running,
+    ),
+    # Attention: the owner is being asked now (a muted question is not).
+    "needs_owner": questions.owner_waiting(
+      chat.pending_question_id, needs_owner, running=running,
     ),
     # An agent turn is live now; an app shows this rather than guessing.
     "running": running,
@@ -4214,9 +4231,12 @@ def list_app_chats(
     "coverage": {"runs": 0, "runs_with_usage": 0},
     "totals": dict.fromkeys(CHAT_TOKEN_FIELDS),
   }
-  shows_requests = waiting_chat_ids(db, [chat.id for chat in chats])
+  chat_ids = [chat.id for chat in chats]
+  waiting = owner_waiting_chat_ids(db, chat_ids)
+  needing = needs_owner_chat_ids(db, chat_ids)
   return [
-    _app_chat_summary(chat, usage_by_chat.get(chat.id, empty_usage), chat.id in shows_requests)
+    _app_chat_summary(chat, usage_by_chat.get(chat.id, empty_usage),
+                      owner_waiting=chat.id in waiting, needs_owner=chat.id in needing)
     for chat in chats
   ]
 

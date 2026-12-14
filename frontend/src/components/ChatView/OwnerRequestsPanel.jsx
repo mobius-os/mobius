@@ -14,15 +14,16 @@ import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
-  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT,
-  UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, heldAnswerCids, initialOwnerRequestsLocal, isEditable,
-  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles, withLingering,
+  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
+  UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, initialOwnerRequestsLocal, isEditable,
+  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
 
 // The panel row's transcript key: never a message id or cid.
 export const OWNER_REQUESTS_ROW_KEY = 'owner-requests'
+const NONE = []
 // Fixed copy only: server text never reaches the panel.
 const SUBMIT_ERRORS = {
   request_changed: 'A question changed while you were answering. Nothing was sent; your answers are kept.',
@@ -77,22 +78,29 @@ function newCid() {
 }
 
 /**
- * `requests` is the chat's shown `owner_requests`; `phase` names whether an
- * agent turn is running. `onSubmitAnswers({answers, attachments, cid})` and
+ * `requests` is the chat's shown `owner_requests`. `onSubmitAnswers({answers, attachments, cid})` and
  * `onPressRestart(entry)` reach the server and throw on failure;
  * `onPressRestart` reads the chat once after a failure and throws with
- * `pressOutcome` set to what that read showed.
+ * `pressOutcome` set to what that read showed; after a lost response
+ * `onSubmitAnswers` does too, and throws with `answersRecorded` when that
+ * read found the answers' own record (then accepted here, never resent).
  *
  * Where the block sits is the chat's choice; it tells the chat
- * `onEngagedChange(engaged)` whether the owner is in it (focus inside, or a
- * press held on it), so it is never moved under them, and
- * `onHeldAnswers(cids)` which submissions it still shows as sent, so their
- * records do not show twice. `onRescue({text, files, focus})` takes what the
+ * `onEngagedChange(engaged, how)` whether the owner is in it (focus inside,
+ * or a press held on it, while the page is shown), so it is never moved
+ * under them (`how.withdraw`: a press that turned into a scroll let go;
+ * `how.seen`: judged as the page was hidden or shown again), and
+ * `onDrawsChange(draws)` whether it draws any entry, so the asking reply's
+ * footer follows the block. An answer the server accepted is not drawn here:
+ * the chat commits its record, where the block stands, with the response.
+ * `onRescue({text, files, focus})` takes what the
  * owner had typed or attached for an entry closed by anything but their own
  * submit here (another tab or participant, the agent), so nothing typed is
  * dropped with it; `focus` is whether the owner was in that entry.
- * `onConfirmClosed()` asks the chat to read its open requests once, when an
- * entry with such text left the list, before that text is moved.
+ * `requests` changes only with an accepted, versioned server projection, so
+ * an entry missing from it is closed. `authoritative` says one was applied
+ * since the chat mounted; until then drafts restored for requests no longer
+ * listed are kept.
  *
  * `attachControl({ requestId, revision }, { disabled })` gives an entry's
  * paperclip the props that make it the label of the chat's file chooser
@@ -107,17 +115,20 @@ function newCid() {
  * what the block draws: `aside` while a turn runs or the owner's own message
  * waits (ownerBlockAside), when the owner is not counted as in the block;
  * `sentOnly` when only what this tab already sent or pressed is drawn, with
- * Submit reading "Submitted"; `reserveOpenSlots` while the owner's own partial
- * answer waits for the reply's first text, when each hidden entry keeps its
- * measured height. Drafts, picks and files stay as they were for when the
- * block is live again. `holdFootprint` keeps the block's measured height
- * through that answer turn. `placementHidden` draws nothing (a detached older
+ * Submit reading "Submitted"; the unanswered entries then fold away at once,
+ * leaving no slot. Drafts, picks and files stay as they were for when the
+ * block is live again. `placementHidden` draws nothing (a detached older
  * history window) while keeping the panel's state.
  *
- * `onSubmitAccepted(focusedUnanswered)` reports an accepted Submit and whether
- * the owner is still in an unanswered entry; `onHandoffMeasure(height)`
- * reports, at Submit, the list's content height the chat holds as its floor
- * until the reply's first text, and `null` when Submit is refused.
+ * `onSubmitAccepted(focusedUnanswered)` reports an accepted Submit (or a
+ * recorded Restart now press) and whether
+ * the owner is still in an unanswered entry.
+ *
+ * `recorded` lists the requests an answer record in the transcript shows
+ * settled (recordedSettlementIds): an answer, a Restart now press or a secure
+ * input. This tab's own settlement of them, or its answers still on their way
+ * when a read brought their record first, is then no longer drawn, so it is
+ * never drawn twice.
  *
  * `onMute({ muted, requests })` mutes or unmutes the open requests at the
  * revisions shown and throws on failure: they stop (or start again) needing
@@ -125,10 +136,10 @@ function newCid() {
  * it is muted (`request.muted`); a new or reworded one is not.
  */
 export default function OwnerRequestsPanel({
-  chatId, requests, requestsVersion = 0, projectionSerial = 0, confirmedClosed = null, hidden = false, placementHidden = false, phase, presentation = null, holdFootprint = false, onHandoffMeasure, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
-  onEngagedChange, onSubmitAccepted, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
+  chatId, requests, authoritative = false, hidden = false, placementHidden = false, presentation = null, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
+  onEngagedChange, onSubmitAccepted, onDrawsChange, onRescue, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
-  recordedRestarts = [],
+  recorded = NONE,
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
@@ -150,15 +161,8 @@ export default function OwnerRequestsPanel({
   const [muteFailed, setMuteFailed] = useState(false)
   const selectionRef = useRef(null)
   const panelId = useId()
-  // Before paint, so a turn's end never shows sent entries both here and in
-  // their record.
-  const phaseKind = phase?.kind ?? 'idle'
-  useLayoutEffect(() => { dispatch({ type: 'turn', active: phaseKind === 'running' }) }, [phaseKind])
-  const heldCids = heldAnswerCids(local).join('\n')
-  useLayoutEffect(() => { onHeldAnswers?.(heldCids ? heldCids.split('\n') : []) }, [heldCids]) // eslint-disable-line react-hooks/exhaustive-deps -- reported per change
   // Whether the owner is in the block: focus inside it, or a press held on it.
   const rowRef = useRef(null)
-  const [submittedHeight, setSubmittedHeight] = useState(null)
   const publishRow = useCallback(node => { rowRef.current = node; rowNodeRef?.(node) }, [rowNodeRef])
   const pressRef = useRef(false)
   const releasePressRef = useRef(null)
@@ -167,15 +171,30 @@ export default function OwnerRequestsPanel({
   const focusedEntryRef = useRef(null)
   const aside = Boolean(presentation?.aside)
   const asideRef = useRef(aside)
-  asideRef.current = aside
-  // A block stepped aside holds nothing the owner is in.
-  const reportEngaged = () => {
-    const engaged = !asideRef.current && (pressRef.current || Boolean(rowRef.current?.contains?.(document.activeElement)))
+  // A block stepped aside holds nothing the owner is in, and nor does a
+  // hidden page (the owner switched away or the device slept; the file
+  // chooser the block opened holds it apart, as the chat's `chooser`).
+  const reportEngaged = how => {
+    const shown = typeof document === 'undefined' || document.visibilityState !== 'hidden'
+    const engaged = !asideRef.current && shown
+      && (pressRef.current || Boolean(rowRef.current?.contains?.(document.activeElement)))
     if (engaged === engagedRef.current) return
     engagedRef.current = engaged
-    onEngagedChange?.(engaged)
+    onEngagedChange?.(engaged, how)
   }
-  useLayoutEffect(() => { reportEngaged() }, [aside]) // eslint-disable-line react-hooks/exhaustive-deps -- re-judged when it steps aside or back
+  const reportEngagedRef = useRef(reportEngaged)
+  reportEngagedRef.current = reportEngaged
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined
+    const seen = () => reportEngagedRef.current({ seen: true })
+    document.addEventListener('visibilitychange', seen)
+    return () => document.removeEventListener('visibilitychange', seen)
+  }, [])
+  // Re-judged, from the committed tree, when it steps aside or back.
+  useLayoutEffect(() => {
+    asideRef.current = aside
+    reportEngaged()
+  }, [aside]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per step
   useEffect(() => () => {
     if (deferredBlurRef.current) clearTimeout(deferredBlurRef.current)
     releasePressRef.current?.()
@@ -185,7 +204,8 @@ export default function OwnerRequestsPanel({
     focusedEntryRef.current = event.target?.closest?.('[data-request-id]')?.dataset?.requestId || null
     reportEngaged()
   }
-  // Leaving the window keeps focus where it was; only a real move away counts.
+  // Leaving the window keeps focus where it was; only a real move away (or
+  // the page being hidden) counts.
   const onRowBlur = event => {
     if (rowRef.current?.contains(event.relatedTarget)) return
     if (deferredBlurRef.current) clearTimeout(deferredBlurRef.current)
@@ -195,15 +215,18 @@ export default function OwnerRequestsPanel({
       reportEngaged()
     }, 0)
   }
+  // A press is held from pointerdown. Only one that ends as a press counts
+  // as having been in the block: a touch the browser took for a scroll
+  // (pointercancel) is withdrawn, with no grace.
   const onRowPointerDown = () => {
     pressRef.current = true
     reportEngaged()
-    const release = () => {
+    const release = event => {
       window.removeEventListener('pointerup', release, true)
       window.removeEventListener('pointercancel', release, true)
       releasePressRef.current = null
       pressRef.current = false
-      reportEngaged()
+      reportEngaged(event?.type === 'pointercancel' ? { withdraw: true } : undefined)
     }
     releasePressRef.current?.()
     releasePressRef.current = release
@@ -211,26 +234,15 @@ export default function OwnerRequestsPanel({
     window.addEventListener('pointercancel', release, true)
   }
   useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
-  // A press an answer's record in the conversation now shows leaves the
-  // block, so it is drawn once and reads as it stands there.
-  const recordedKey = recordedRestarts.join(' ')
-  useEffect(() => {
-    if (recordedRestarts.length) dispatch({ type: 'recorded', ids: recordedRestarts })
-  }, [recordedKey, local.held]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per recorded set and press
   // A request this panel showed that left the open list closed elsewhere
   // (answered in another tab or by another participant, withdrawn or
-  // resolved by the agent) goes once two lists in a row lack it, so one late
-  // or racing snapshot cannot drop a live draft. One with text or files the
-  // owner typed or attached stays on the block meanwhile, still editable,
-  // and the chat is asked to read the list once (`onConfirmClosed`); once
-  // closed, that text and those files move to the message box. Never on a
-  // list that is only `hidden` by a barring card, and never for the owner's
-  // own submission whose response was lost (it most likely landed).
-  const shownRef = useRef(new Map())
-  const checkingRef = useRef(new Map())
-  const failedCheckRef = useRef(new Map())
-  const seenFailureRef = useRef(null)
-  const [lingering, setLingering] = useState(() => new Map())
+  // resolved by the agent): the list is the server's versioned projection,
+  // where a late snapshot can never replace a newer one, so it goes at once,
+  // and text or files the owner typed or attached for it move to the message
+  // box. Never on a list that is only `hidden` by a barring card, and never
+  // for the owner's own submission whose response was lost while the read
+  // after it could not tell whether it was saved (it most likely landed).
+  const shownRef = useRef(new Set())
   // Files still uploading for a closed request: moved when they land.
   const rescueGroupsRef = useRef(new Set())
   const restoredDraftsCheckedRef = useRef(false)
@@ -246,58 +258,30 @@ export default function OwnerRequestsPanel({
       onRescue?.({ text: rescue.text, files: rescue.files, focus })
       for (const file of rescue.waiting) rescueGroupsRef.current.add(file.group)
     }
-    for (const id of ids) { shownRef.current.delete(id); checkingRef.current.delete(id); failedCheckRef.current.delete(id) }
+    for (const id of ids) shownRef.current.delete(id)
     dispatch({ type: 'closed', ids })
     const dropped = new Set(ids)
     const kept = file => !dropped.has(file.group) || (rescueGroupsRef.current.has(file.group) && file.status === 'uploading')
     if (filesRef.current.some(file => !kept(file))) restoreFiles(filesRef.current.filter(kept))
   }
   useLayoutEffect(() => {
-    // A barring card hides the list but never confirms closure.
-    if (hidden) { checkingRef.current.clear(); failedCheckRef.current.clear(); setLingering(prev => (prev.size ? new Map() : prev)); return }
-    if (confirmedClosed?.failed && confirmedClosed !== seenFailureRef.current && confirmedClosed.chatId === chatId) {
-      seenFailureRef.current = confirmedClosed
-      for (const id of checkingRef.current.keys()) failedCheckRef.current.set(id, confirmedClosed.serial)
-      checkingRef.current.clear()
-    }
-    const list = (requests || []).filter(request => request?.id)
-    const open = new Set(list.map(request => request.id))
-    list.forEach((request, index) => {
-      shownRef.current.set(request.id, { request, index, version: requestsVersion })
-      checkingRef.current.delete(request.id)
-      failedCheckRef.current.delete(request.id)
-    })
-    const gone = [...shownRef.current.keys()].filter(id => !open.has(id) && !local.held[id])
-    // Picks, as well as text and files, stay editable until an authoritative
-    // version confirms closure; only text and files need composer rescue.
-    const protectedIds = new Set(gone.filter(id => (local.drafts[id] || filesRef.current.some(file => file.group === id))
-      && !(local.unsent[id] && local.unsent[id] === local.drafts[id])))
-    const confirmedIds = confirmedClosed?.chatId === chatId && Number.isInteger(confirmedClosed.version)
-      && confirmedClosed.version >= requestsVersion ? new Set(confirmedClosed.ids) : null
-    const closed = gone.filter(id => !protectedIds.has(id) || (confirmedIds && !confirmedIds.has(id)
-      && confirmedClosed.version >= (checkingRef.current.get(id) ?? 0)
-      && confirmedClosed.version > (shownRef.current.get(id)?.version ?? 0)))
-    const waiting = gone.filter(id => protectedIds.has(id) && !closed.includes(id))
-    const ready = id => !checkingRef.current.has(id)
-      && projectionSerial > (failedCheckRef.current.get(id) ?? -1)
-    const needConfirm = waiting.some(ready)
-    for (const id of waiting) if (ready(id)) checkingRef.current.set(id, requestsVersion)
-    const nextLingering = new Map(waiting.map(id => [id, shownRef.current.get(id)]))
-    setLingering(prev => (prev.size === nextLingering.size && [...prev.keys()].every(id => nextLingering.has(id)) ? prev : nextLingering))
-    if (needConfirm) onConfirmClosed?.()
-    if (!closed.length) return
-    rescueClosed(closed)
-  }, [requests, requestsVersion, projectionSerial, confirmedClosed, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per authoritative projection
+    // A barring card hides the list but never closes anything.
+    if (hidden) return
+    const open = new Set((requests || []).filter(request => request?.id).map(request => request.id))
+    for (const id of open) shownRef.current.add(id)
+    rescueClosed([...shownRef.current].filter(id => !open.has(id) && !local.held[id]))
+    // Also once a submission settles: answers it held may have closed meanwhile.
+  }, [requests, hidden, local.submitting]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per server projection
   // A remount may restore drafts for requests closed while this chat was
   // away. Do not revive those choices in a later request with the same key.
   useLayoutEffect(() => {
-    if (restoredDraftsCheckedRef.current || !projectionSerial || hidden) return
+    if (restoredDraftsCheckedRef.current || !authoritative || hidden) return
     restoredDraftsCheckedRef.current = true
     const open = new Set((requests || []).map(request => request.id))
     const stale = [...new Set([...Object.keys(local.drafts), ...filesRef.current.map(file => file.group)])]
       .filter(id => id && !open.has(id) && !shownRef.current.has(id))
     rescueClosed(stale)
-  }, [projectionSerial, hidden, requests]) // eslint-disable-line react-hooks/exhaustive-deps -- one authoritative check after hydration
+  }, [authoritative, hidden, requests]) // eslint-disable-line react-hooks/exhaustive-deps -- one authoritative check after hydration
   useLayoutEffect(() => {
     if (!rescueGroupsRef.current.size) return
     const groups = rescueGroupsRef.current
@@ -314,7 +298,7 @@ export default function OwnerRequestsPanel({
     if (!engagedRef.current || pressRef.current || typeof document === 'undefined') return
     if (!rowRef.current?.contains?.(document.activeElement)) reportEngaged()
   })
-  const view = ownerRequestsView(withLingering(requests, lingering), local)
+  const view = ownerRequestsView(requests, local, new Set(recorded), new Set(presentation?.sending || NONE))
   const { submit } = view
 
   // The server bounds one submission's files: count those of open entries,
@@ -357,14 +341,21 @@ export default function OwnerRequestsPanel({
     attachRef.current = deliver
     return () => { if (attachRef.current === deliver) attachRef.current = null }
   })
-  // ChatView owns which entries remain live and which are hidden by this
-  // answer turn. A hidden middle entry keeps only its measured, inert slot
-  // until first text, so answered entries below it cannot jump upward.
+  // ChatView owns which entries remain live. Once the block steps aside (an
+  // accepted Submit starts or joins a turn in the commit that draws its
+  // record) only what is still being sent or was pressed is drawn: an
+  // unanswered entry folds away in that same frame, leaving no slot, and the
+  // chat draws its trace where it was (questionTracePlaces).
   const sentOnly = Boolean(presentation?.sentOnly)
-  const reserveOpenSlots = Boolean(presentation?.reserveOpenSlots)
-  const entries = sentOnly ? view.entries.filter(entry => !foldsAside(entry)
-    || (reserveOpenSlots && Number.isFinite(submittedHeight?.entries?.[entry.id]))) : view.entries
-  if (placementHidden || !entries.length) return null
+  const entries = sentOnly ? view.entries.filter(entry => !foldsAside(entry)) : view.entries
+  // Whether the block draws anything is this panel's to say: entries it
+  // still holds (a pressed Restart now, answers shown as sent) are drawn
+  // though the chat's open list no longer has them. Reported before paint, so
+  // the asking reply's footer is placed below the block in the same frame.
+  const draws = entries.length > 0
+  useLayoutEffect(() => { onDrawsChange?.(draws) }, [draws]) // eslint-disable-line react-hooks/exhaustive-deps -- reported per change
+  useLayoutEffect(() => () => onDrawsChange?.(false), []) // eslint-disable-line react-hooks/exhaustive-deps -- unmount draws nothing
+  if (placementHidden || !draws) return null
 
   async function submitAnswers() {
     if (!submit.ready) return
@@ -377,46 +368,54 @@ export default function OwnerRequestsPanel({
     for (const entry of presses) void pressRestart(entry)
   }
 
+  // Whether focus is in an entry this submission does not answer.
+  const inUnansweredEntry = sending => {
+    const id = rowRef.current?.contains?.(document.activeElement)
+      ? document.activeElement?.closest?.('[data-request-id]')?.dataset?.requestId : null
+    return Boolean(id) && !sending.some(sent => sent.id === id) && view.entries.some(entry => entry.id === id)
+  }
+
   async function sendAnswers(sending) {
-    // Keep the entire old row slot until the continuing reply has text.
-    onHandoffMeasure?.(listContentHeight(rowRef.current?.closest('.chat__list')))
-    setSubmittedHeight({
-      row: rowRef.current?.getBoundingClientRect().height || 0,
-      card: rowRef.current?.querySelector('.owner-requests')?.getBoundingClientRect().height || 0,
-      entries: Object.fromEntries([...(rowRef.current?.querySelectorAll('.owner-requests__entry[data-request-id]') || [])]
-        .map(node => [node.dataset.requestId, node.getBoundingClientRect().height])),
-    })
     const cid = local.cid || newCid()
+    // The owner still in an unanswered entry keeps the block live;
+    // otherwise it minimises on this press.
+    const fold = !inUnansweredEntry(sending)
     dispatch({ type: 'submit', entries: sending, cid })
     try {
-      await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid })
-      // Sent files now belong to their answers; the panel holds no chip of
-      // them. A failed upload was not sent and keeps its chip.
-      const sent = new Set(sending.flatMap(entry => sentPart(entry).files.filter(file => file.status === 'done').map(file => file.id)))
-      // A reply set aside by a pick was not sent; it moves to the message
-      // box rather than being lost with the entry.
-      const aside = sending.map(asideReply).filter(Boolean)
-      const moved = new Set(aside.flatMap(reply => reply.files.map(file => file.id)))
-      releaseFiles(filesRef.current.filter(file => sent.has(file.id)))
-      restoreFiles(filesRef.current.filter(file => !sent.has(file.id) && !moved.has(file.id)))
-      dispatch({ type: 'submit_ok' })
-      // Submit is a completed interaction, not a blur that should pin the
-      // remaining requests for another grace interval. A genuinely focused
-      // unanswered entry is the sole exception.
-      const focusedUnanswered = Boolean(rowRef.current?.contains?.(document.activeElement)
-        && view.entries.some(entry => !sending.some(sent => sent.id === entry.id)
-          && document.activeElement?.closest?.('[data-request-id]')?.dataset?.requestId === entry.id))
-      onSubmitAccepted?.(focusedUnanswered)
-      if (!focusedUnanswered && engagedRef.current) {
-        engagedRef.current = false
-        onEngagedChange?.(false)
-      }
-      moveAside(aside)
-      return true
+      await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid }, { fold })
     } catch (error) {
-      onHandoffMeasure?.(null)
-      dispatch({ type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids })
-      return false
+      // A lost response whose answers the chat then found recorded is an
+      // accepted Submit: never shown unsent, nor resent.
+      if (!error?.answersRecorded) {
+        dispatch({ type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids,
+          notRecorded: !!error?.answersNotRecorded })
+        return false
+      }
+    }
+    // Sent files now belong to their answers; the panel holds no chip of
+    // them. A failed upload was not sent and keeps its chip.
+    const sent = new Set(sending.flatMap(entry => sentPart(entry).files.filter(file => file.status === 'done').map(file => file.id)))
+    // A reply set aside by a pick was not sent; it moves to the message
+    // box rather than being lost with the entry.
+    const aside = sending.map(asideReply).filter(Boolean)
+    const moved = new Set(aside.flatMap(reply => reply.files.map(file => file.id)))
+    releaseFiles(filesRef.current.filter(file => sent.has(file.id)))
+    restoreFiles(filesRef.current.filter(file => !sent.has(file.id) && !moved.has(file.id)))
+    dispatch({ type: 'submit_ok' })
+    completed(sending)
+    moveAside(aside)
+    return true
+  }
+
+  // An accepted Submit or Restart now press is a completed interaction, not
+  // a blur that should pin the remaining requests for another grace
+  // interval. A genuinely focused unanswered entry is the sole exception.
+  function completed(sent) {
+    const focusedUnanswered = inUnansweredEntry(sent)
+    onSubmitAccepted?.(focusedUnanswered)
+    if (!focusedUnanswered && engagedRef.current) {
+      engagedRef.current = false
+      onEngagedChange?.(false)
     }
   }
 
@@ -426,14 +425,13 @@ export default function OwnerRequestsPanel({
     if (text || files.length) onRescue?.({ text, files, focus: false })
   }
 
-  const heldHeight = submittedHeight && (local.submitting || holdFootprint) ? submittedHeight : null
-
-  const showSubmit = submit.visible && (!sentOnly || entries.some(entry => entry.state === SENT || entry.state === SENDING))
+  const showSubmit = submit.visible && (!sentOnly || entries.some(wentFromBlock))
   // Mute: the open entries shown here stop needing the owner, as one state
   // the server keeps per request and revision. Muted only while every one is.
   // It joins Submit's foot and never makes one: a block with nothing to
-  // submit (a secure input alone) keeps its look and its size.
-  const muteable = sentOnly || !onMute || !showSubmit ? [] : entries.filter(foldsAside)
+  // submit (a secure input alone, or beside a pressed Restart now) keeps its
+  // look and its size, so "Not now" never sits beside "Submitted".
+  const muteable = sentOnly || !onMute || !showSubmit || !submit.total ? [] : entries.filter(foldsAside)
   const muted = muteable.length > 0 && muteable.every(entry => entry.request.muted)
   async function toggleMute() {
     if (muting || !muteable.length) return
@@ -473,23 +471,22 @@ export default function OwnerRequestsPanel({
       dispatch({ type: 'press_ok', id: entry.id })
       moveAside([asideReply(entry)].filter(Boolean))
     } catch (error) {
-      dispatch({ type: 'press_failed', id: entry.id, outcome: error?.pressOutcome || 'offered' })
+      const outcome = error?.pressOutcome || 'offered'
+      dispatch({ type: 'press_failed', id: entry.id, outcome })
+      if (outcome !== 'recorded') return
     }
+    completed([entry])
   }
 
   return (
     // Keyed like a transcript row so the scroll controller can hold the
     // reader's place on it, by entry (data-anchor-entries): the entry worked
     // in, or the one at the top of the view.
-    <li ref={publishRow} className="chat__msg chat__msg--assistant owner-requests-row" data-key={OWNER_REQUESTS_ROW_KEY} data-anchor-entries="" style={heldHeight ? { minHeight: heldHeight.row } : undefined}
+    <li ref={publishRow} className="chat__msg chat__msg--assistant owner-requests-row" data-key={OWNER_REQUESTS_ROW_KEY} data-anchor-entries=""
       onFocus={onRowFocus} onBlur={onRowBlur} onPointerDown={onRowPointerDown}>
-    <section className={`qcard qcard--grouped owner-requests${heldHeight ? ' owner-requests--held' : ''}`} aria-label="What the agent needs from you" style={heldHeight ? { minHeight: heldHeight.card } : undefined}>
+    <section className="qcard qcard--grouped owner-requests" aria-label="What the agent needs from you">
       <div className="qcard__questions">
-        {entries.map(entry => reserveOpenSlots && foldsAside(entry) ? (
-          <div key={entry.id} className="qcard__q owner-requests__entry owner-requests__entry--reserved"
-            data-request-slot={entry.id} aria-hidden="true" inert
-            style={{ height: submittedHeight.entries[entry.id] }} />
-        ) : (
+        {entries.map(entry => (
           <div key={entry.id} className={`qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}`} data-request-id={entry.id} data-state={entry.state}
             data-scroll-anchor-key={`request:${entry.id}`}>
             {entry.request.kind === 'secret'
@@ -536,15 +533,6 @@ const sentFileChips = files => (files || []).map((file, index) => ({
 }))
 
 /** An entry still open, which a block stepped aside folds into its line. */
-// The list's content height: the floor is applied as its min-height, which
-// sizes the content box, so its padding and border are not part of it.
-function listContentHeight(list) {
-  if (!list) return null
-  const style = getComputedStyle(list)
-  const edges = ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth']
-    .reduce((sum, name) => sum + (parseFloat(style[name]) || 0), 0)
-  return Math.max(0, list.getBoundingClientRect().height - edges) || null
-}
 
 const foldsAside = entry => isEditable(entry.state) || entry.state === SECRET_OPEN || entry.state === SECRET_CONSUMING
 
@@ -594,7 +582,7 @@ function answerEntry({
   }
   const options = request.kind === 'restart' ? [restartOption] : (request.options || [])
   const role = request.kind === 'question' && request.multiple ? 'checkbox' : 'radio'
-  const spent = state === SENT && !(files?.length)
+  const spent = (state === SENT || state === SENDING) && !(files?.length)
   // A reply set aside, when there is one: typed text or files beside a pick.
   const aside = Boolean(entry.replyAside) && editable && Boolean(answer?.text || files?.length)
   const replyOn = Boolean(answer?.text) && !aside
@@ -615,6 +603,7 @@ function answerEntry({
             const shown = shownOptionLabel(option.label)
             return optionRow({
               rowKey: option.id,
+              rowClass: 'owner-requests__opt',
               label: shown.label,
               tag: shown.recommended ? 'Recommended' : '',
               number: index + 1,
@@ -808,19 +797,21 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
 /**
  * The quiet, read-only mark a question leaves at the reply that first asked
  * it, once its open block is no longer drawn there: one short line per prompt
- * in the tool-call style. `asked` is a list of askedItem values; `rowKey` keys
- * it among the transcript's rows; `nativeHeader` drops the header when that
- * reply already shows its own owner_input activity row.
+ * in the tool-call style, always under its own "Asked …" header with the
+ * question icon, even at a reply whose own ask step line shows (unlabelled,
+ * the lines read as stray text in a long reply).
+ * `asked` is a list of askedItem values; `rowKey` keys it among the
+ * transcript's rows.
  */
-export function AsideTrace({ rowKey, asked, nativeHeader = false }) {
+export function AsideTrace({ rowKey, asked }) {
   if (!asked?.length) return null
   return (
-    <li className={`chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside${nativeHeader ? ' owner-requests-row--detail' : ''}`} data-key={rowKey}>
+    <li className="chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside" data-key={rowKey}>
       <div className="chat__tool chat__tool--done chat__tool--compact">
-        {!nativeHeader && <div className="chat__tool-header">
+        <div className="chat__tool-header">
           <span className="chat__tool-icon" data-tool-kind={toolActivityIcon('AskControl')} aria-hidden="true"><ActivityTypeIcon kind={toolActivityIcon('AskControl')} /></span>
           <span className="chat__tool-name">{asked.length === 1 ? 'Asked a question' : `Asked ${asked.length} questions`}</span>
-        </div>}
+        </div>
         <ul className="owner-requests__trace-list">
           {asked.map(item => <li key={item.id} title={item.prompt}>
             {item.kind === 'approval' && <span className="owner-requests__trace-kind">Approval · </span>}

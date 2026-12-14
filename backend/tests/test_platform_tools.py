@@ -2082,12 +2082,11 @@ def test_goal_completion_exposes_the_same_exact_work_report_contract(monkeypatch
     GoalUpdateRequest.model_validate({**payload, 'finished_claims': []})
 
 
-@pytest.mark.parametrize("name, kind", [
-  ("request_question", "question"), ("request_approval", "approval"),
-  ("request_restart", "restart"), ("request_secret", "secret"),
+@pytest.mark.parametrize("name", [
+  "request_question", "request_approval", "request_restart", "request_secret",
 ])
-def test_a_retired_card_tool_call_names_its_replacement_and_saves_nothing(monkeypatch, name, kind):
-  """A session whose instructions predate the change is told what to do instead."""
+def test_a_retired_card_tool_call_is_refused_and_saves_nothing(monkeypatch, name):
+  """The card tools are retired; a call is an unavailable tool."""
   control = _control_module()
   monkeypatch.setenv("CHAT_ID", "chat-1")
   monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
@@ -2097,6 +2096,5 @@ def test_a_retired_card_tool_call_names_its_replacement_and_saves_nothing(monkey
   result = control._call_tool_as_caller(name, {})
 
   assert result["isError"] is True
-  text = result["content"][0]["text"]
-  assert "owner_input" in text and f"kind {kind}" in text and "nothing was saved" in text
+  assert result["content"][0]["text"] == "Tool is unavailable for this agent run."
   assert calls == []
