@@ -87,3 +87,20 @@ test('the docked notifications panel covers the drawer content column', () => {
   )
   assert.doesNotMatch(panel, /max-width/)
 })
+
+test('Recents date heading keeps its 40px row and reaches 44px on touch', () => {
+  const heading = ruleBody(drawerCss, '.drawer__label.drawer__date-label')
+  assert.equal(px(heading, 'height'), DRAWER_ROW_HEIGHT)
+  const touch = drawerCss.slice(drawerCss.indexOf('@media (pointer: coarse) {\n  .drawer__date-toggle'))
+  const hit = ruleBody(touch, '.drawer__date-toggle::after')
+  assert.match(hit, /top:\s*-4px/)
+  assert.equal(px(heading, 'height') + 4, 44)
+})
+
+test('Updates small actions are 44px tall on touch and note buttons never touch', () => {
+  const css = readFileSync(new URL('../../SettingsView/PlatformUpdates.css', import.meta.url), 'utf8')
+  const at = css.indexOf('@media (pointer: coarse)')
+  assert.ok(at > 0 && !css.slice(0, at).includes('min-height: 44px'))
+  assert.match(css.slice(at), /\.platform-updates \.settings__btn--sm\s*\{\s*min-height:\s*44px/)
+  assert.match(css, /\.platform-updates__description > \.settings__btn\s*\{\s*margin:\s*0 8px 8px 0/)
+})
