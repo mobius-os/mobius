@@ -128,6 +128,9 @@ class Settings(BaseSettings):
   # Public origin of this installation, bound into self-hosted account grants.
   # Empty derives from FRONTEND_ORIGIN when that is HTTPS or loopback HTTP.
   mobius_account_client_origin: str = ""
+  # The paired credits service must explicitly support listing-bound payments.
+  # This only selects that protocol; it never enables a creator market or Stripe.
+  credits_listing_binding: bool = False
 
   model_config = SettingsConfigDict(env_file=".env")
 

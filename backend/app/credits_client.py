@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -80,12 +81,13 @@ def as_http(error: CreditsUnavailable) -> HTTPException:
     error.status, {**error.extra, "code": error.code, "message": error.message})
 
 
-# A server/transport failure or unreadable receipt on ``charges`` may follow a
-# committed charge, so its retry must replay the same payment rather than ask
-# again (see ``_charge_outcome_unknown``). Every other charge refusal is
-# definite: nothing was charged.
+# A server/transport failure or unreadable receipt on ``charges`` (or its
+# listing-bound ``v2/charges``) may follow a committed charge, so its retry must
+# replay the same payment rather than ask again (see ``_charge_outcome_unknown``).
+# Every other charge refusal is definite: nothing was charged.
 CHARGE_OUTCOME_UNKNOWN = "charge_outcome_unknown"
 CHARGE_PAIRING_CHANGED = "pairing_changed"
+_CHARGE_PATHS = ("charges", "v2/charges")
 
 # A charge answer from the service carries the owner's running balance
 # (``balance``/``balance_micro``), and a refusal can carry the owner's own
@@ -246,7 +248,7 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
   except httpx.InvalidURL as error:
     raise CreditsUnavailable("That does not look like a web address.", status=422) from error
   except httpx.HTTPError as error:
-    if path == "charges":
+    if path in _CHARGE_PATHS:
       raise _charge_outcome_unknown() from error
     host = urlsplit(credentials["operator_url"]).hostname
     raise CreditsUnavailable(f"Could not reach {host}.", status=503) from error
@@ -254,7 +256,7 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
     body = response.json()
   except ValueError:
     body = None
-  if path == "charges" and response.status_code >= 500:
+  if path in _CHARGE_PATHS and response.status_code >= 500:
     raise _charge_outcome_unknown()
   if response.status_code >= 400:
     # The service refuses with {"detail": {"code", "message", ...}}.
@@ -276,7 +278,7 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
       message or f"The credits service answered HTTP {response.status_code}.",
       status=response.status_code, code=code, extra=extra)
   if not isinstance(body, dict):
-    if path == "charges":
+    if path in _CHARGE_PATHS:
       raise _charge_outcome_unknown()
     raise CreditsUnavailable("The credits service sent something unreadable.")
   return body
@@ -450,7 +452,7 @@ def start_topup(amount_cents: int, waiver_accepted: bool,
     raise CreditsUnavailable(
       "This Möbius was connected to a different credits service after these "
       "amounts were shown. Check them and try again.",
-      status=409, code="pairing_changed")
+      status=409, code=CHARGE_PAIRING_CHANGED)
   started = _call("POST", "topups", credentials, {
     "amount_cents": int(amount_cents),
     "waiver_accepted": bool(waiver_accepted),
@@ -551,6 +553,106 @@ def charge(seller: str, app: str, action: str, idempotency_key: str,
     "max_price_micro": int(max_price_micro), "buyer_app": buyer_app})
 
 
+# --- Listing-bound Pay ----------------------------------------------------------
+#
+# A handle can be renamed or reused, so with ``credits_listing_binding`` a
+# payment names the seller's listing (its priced action's id) instead, and the
+# owner's grant names the creator by their durable account id at one credits
+# service: ``seller:<authority>.<seller_ref>``. A rename then changes only the
+# label shown, never who is paid. An older service without these routes
+# answers 404, which refuses; it never falls back to paying a handle.
+
+
+def listing_binding_enabled() -> bool:
+  return get_settings().credits_listing_binding
+
+
+@dataclass(frozen=True)
+class StableListing:
+  """One listing as read for Pay, under the pairing it was read with."""
+  listing_id: str
+  creator: str  # ``seller:<authority>.<seller_ref>``, what a grant names
+  seller: str  # the creator's handle when read, shown to the owner only
+  pairing: str
+  currency: str
+
+
+def _authority(credentials: dict) -> str:
+  # Seller ids belong to one credits service, not to whichever service is
+  # connected later. A new key for the same service keeps the same authority.
+  return hashlib.sha256(credentials["operator_url"].encode()).hexdigest()[:32]
+
+
+def listing_for_pay(listing_id: str, app: str, action: str) -> tuple[dict, StableListing]:
+  """The listing a payment names, checked to be the app and action asked for."""
+  credentials = _paired()
+  row = _call("GET", f"v2/listings/{_path_piece(listing_id, _UUID)}", credentials)
+  seller_ref, seller, currency = row.get("seller_ref"), row.get("seller"), row.get("currency")
+  if (
+    (row.get("listing_id"), row.get("app"), row.get("action")) != (listing_id, app, action)
+    or not isinstance(seller_ref, str) or not _UUID.fullmatch(seller_ref)
+    or not isinstance(seller, str) or not _HANDLE.fullmatch(seller)
+    or not isinstance(currency, str) or not re.fullmatch(r"[a-z]{3}", currency)
+    or row.get("enabled") is not True
+  ):
+    raise CreditsUnavailable("The original listing could not be verified.", code="listing_unverified")
+  binding = StableListing(listing_id, f"seller:{_authority(credentials)}.{seller_ref}", seller,
+                          credentials["pairing"], currency)
+  return row, binding
+
+
+def creator_review_labels(targets: list[str]) -> dict[str, tuple[str, str, str]]:
+  """Each ``seller:`` target's current handle, host and pairing, for review.
+
+  The labels come from the paired service under one pairing, never from the
+  app, and a creator from any other service is refused rather than named.
+  """
+  if not targets:
+    return {}
+  if not listing_binding_enabled():
+    raise CreditsUnavailable("Listing-bound seller permissions are not enabled.", status=409,
+                             code="stable_listing_unavailable")
+  credentials = _paired()
+  authority = _authority(credentials)
+  host = urlsplit(credentials["operator_url"]).hostname or ""
+  labels: dict[str, tuple[str, str, str]] = {}
+  resolved: dict[str, str] = {}
+  for target in targets:
+    namespace, dot, seller_ref = target.partition("/")[0].removeprefix("seller:").partition(".")
+    if not dot or namespace != authority or not _UUID.fullmatch(seller_ref):
+      raise CreditsUnavailable("This creator is not from the connected credits service.",
+                               status=409, code="seller_authority_changed")
+    if seller_ref not in resolved:
+      row = _call("GET", f"v2/creators/{seller_ref}", credentials)
+      handle = row.get("seller")
+      if row.get("seller_ref") != seller_ref or not isinstance(handle, str) \
+          or not _HANDLE.fullmatch(handle):
+        raise CreditsUnavailable("The creator's current name couldn't be verified.",
+                                 code="seller_unverified")
+      resolved[seller_ref] = handle
+    labels[target] = (resolved[seller_ref], host, credentials["pairing"])
+  return labels
+
+
+def charge_bound(binding: StableListing, scoped_key: str, price_micro: int, *,
+                 buyer_app: str) -> dict:
+  """Pay the listing the owner confirmed, at its confirmed price.
+
+  ``scoped_key`` is already ``app_scoped_key``'s. A service re-paired since the
+  owner saw the payment refuses with ``pairing_changed`` and charges nothing.
+  """
+  credentials = _paired()
+  if credentials["pairing"] != binding.pairing:
+    raise CreditsUnavailable("The credits connection changed since Pay was shown.",
+                             status=409, code=CHARGE_PAIRING_CHANGED)
+  result = _call("POST", "v2/charges", credentials, {
+    "listing_id": binding.listing_id, "idempotency_key": scoped_key,
+    "price_micro": int(price_micro), "buyer_app": buyer_app})
+  if result.get("listing_id") != binding.listing_id or not isinstance(result.get("charge_id"), str):
+    raise _charge_outcome_unknown()
+  return result
+
+
 def own_sale_receipt(charge_id: str, apps: list[str]) -> dict:
   """A charge that paid this owner for one of ``apps``: a claimed sale, checked.
 
@@ -559,16 +661,24 @@ def own_sale_receipt(charge_id: str, apps: list[str]) -> dict:
   any charge to any key holder who has its id, so the scope is applied here: an
   app sees only payments to this installation's own account for the priced
   apps it declared, never the owner's own purchases or a sale of another app.
-  The account's handle is read fresh each time, so a renamed account never
-  matches its old name. Reading a receipt moves no money, so its failures keep
-  the service's own refusal.
+  With listing-bound Pay the service proves the sale was to this wallet from
+  its key and the handle is never compared. Otherwise the account's handle is
+  read fresh each time, so a renamed account never matches its old name.
+  Reading a receipt moves no money, so its failures keep the service's own
+  refusal.
   """
   credentials = _paired()
-  receipt = _call("GET", f"charges/{_path_piece(charge_id, _UUID)}", credentials)
-  seller = receipt.get("seller")
-  if receipt.get("app") in apps and isinstance(seller, str) \
-      and seller == _call("GET", "balance", credentials).get("handle"):
-    return receipt
+  receipt_id = _path_piece(charge_id, _UUID)
+  if listing_binding_enabled():
+    receipt = _call("GET", f"v2/seller-receipts/{receipt_id}", credentials)
+    if receipt.get("charge_id") == charge_id and receipt.get("app") in apps:
+      return receipt
+  else:
+    receipt = _call("GET", f"charges/{receipt_id}", credentials)
+    seller = receipt.get("seller")
+    if receipt.get("app") in apps and isinstance(seller, str) \
+        and seller == _call("GET", "balance", credentials).get("handle"):
+      return receipt
   raise CreditsUnavailable(
     "No charge to you for this app has that id.", status=404, code="charge_not_found")
 
