@@ -636,6 +636,15 @@
   background: transparent;
 }
 
+/* The selected row reads as bold so the current chat is easy to spot. A
+   stroke over the regular glyphs thickens them like a semibold face while
+   keeping every glyph advance, so no letter moves when selection changes.
+   The fixed primary actions keep their one weight as the current view. */
+.drawer__item--active:not(.drawer__item--projects, .drawer__item--settings) .drawer__item-text,
+.drawer__row--active .drawer__item-text {
+  -webkit-text-stroke: 0.6px currentColor;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .drawer__row--project-owned:not(.drawer__row--active):hover {
     background-color: var(--surface);
@@ -941,11 +950,6 @@
   .drawer__item--projects,
   .drawer__item--settings {
     font-weight: 500;
-  }
-  /* Selection gains ink without changing glyph advances or row geometry. */
-  .drawer__item--active .drawer__item-text,
-  .drawer__row--active .drawer__item-text {
-    -webkit-text-stroke: 0.38px currentColor;
   }
   .drawer__row .drawer__item-text { line-height: calc(20 / 14); }
   /* 58px drawer header + 8px body inset matches the collapsed rail's 66px
