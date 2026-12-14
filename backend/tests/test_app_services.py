@@ -8,6 +8,7 @@ import os
 import random
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 import tracemalloc
@@ -2377,6 +2378,27 @@ def _resource_corpus():
   }
 
 
+# The parsed tree alone, measured in a fresh single-threaded interpreter.
+# Count only the blocks the stdlib json package allocated and still holds (its
+# C scanner runs under json/decoder.py, the pure-Python one in
+# json/scanner.py). In the test process another thread can run between
+# gc.collect() and the parse and leave freed lists and tuples on CPython's
+# interpreter-wide free lists; the parser then reuses them without a traced
+# allocation, and part of the tree goes uncounted.
+_PARSED_TREE_PROBE = """import gc, json, os, sys, tracemalloc
+raw = sys.stdin.buffer.read()
+json.loads(raw)
+gc.collect()
+tracemalloc.start()
+value = json.loads(raw)
+snapshot = tracemalloc.take_snapshot()
+tracemalloc.stop()
+package = os.path.join(os.path.dirname(json.__file__), "*")
+parsed = snapshot.filter_traces([tracemalloc.Filter(True, package)])
+print(sys.getsizeof(value), sum(trace.size for trace in parsed.traces))
+"""
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", sorted(_resource_corpus()))
 async def test_decode_estimates_cover_measured_allocation_peaks(shape):
@@ -2392,9 +2414,10 @@ async def test_decode_estimates_cover_measured_allocation_peaks(shape):
   from starlette.responses import JSONResponse
 
   raw = _resource_corpus()[shape]
-  # Exclude one-time codec module imports from the first measurement.
+  # Exclude one-time codec module imports, and a coverage tracer's growing
+  # record of newly started code objects, from the measurements.
   with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
-    await admission.decode(raw)
+    await app_services.render_json(await admission.decode(raw))
   for direction in ("request", "response"):
     gc.collect()
     with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
@@ -2417,25 +2440,12 @@ async def test_decode_estimates_cover_measured_allocation_peaks(shape):
         tracemalloc.stop()
     print(f"{shape} {direction}: {len(raw)} bytes, decode peak {decode_peak} <= {estimate}")
     del value
-  # The parsed tree alone, measured away from the event loop's own allocations.
-  # tracemalloc traces every thread, so count only the blocks the stdlib
-  # json package allocated and still holds (its C scanner runs under
-  # json/decoder.py, the pure-Python one in json/scanner.py), not what
-  # another thread did meanwhile.
-  gc.collect()
-  tracemalloc.start()
-  try:
-    value = json.loads(raw)
-    snapshot = tracemalloc.take_snapshot()
-  finally:
-    tracemalloc.stop()
-  package = os.path.join(os.path.dirname(json.__file__), "*")
-  parsed = snapshot.filter_traces([tracemalloc.Filter(True, package)])
-  tree = sum(trace.size for trace in parsed.traces)
-  del snapshot, parsed
+  top_level, tree = map(int, subprocess.run(
+    [sys.executable, "-I", "-S", "-c", _PARSED_TREE_PROBE], input=raw, capture_output=True, check=True,
+  ).stdout.split())
   # The filter must still see the value: at least its top-level object.
-  assert sys.getsizeof(value) <= tree <= retained
-  assert rendered == JSONResponse(value).body
+  assert top_level <= tree <= retained
+  assert rendered == JSONResponse(json.loads(raw)).body
   assert app_services._admitted_exchange_cost == 0
 
 
@@ -4729,8 +4739,9 @@ async def test_stdio_fits_its_execution_reservation_in_either_order(
 
   monkeypatch.setattr(app_services, "_read_bounded", read_then_release)
   monkeypatch.setattr(preload, "read_bounded", read_then_release)
-  tracemalloc.start()
-  try:
+
+  async def exchange():
+    collected.unlink(missing_ok=True)
     with app_services.ServiceExchangeAdmission(cap) as admission:
       part = min(16384, cap // 8)
       envelope = {"body": [str(i).ljust(part, "x") for i in range(cap // part - 2)], "actor": {}}
@@ -4750,11 +4761,24 @@ async def test_stdio_fits_its_execution_reservation_in_either_order(
       peak = tracemalloc.get_traced_memory()[1]
       assert code == 0 and len(stdout) == cap
       assert _stderr == b"e" * stderr_bytes
-      assert peak <= admission.cost, (peak, admission.cost)
+      return peak, admission.cost
+
+  try:
+    # Run the exchange once untraced: it may start code this process has not
+    # run before, and a coverage tracer records each newly started code object
+    # in a dict that, once it holds tens of thousands, grows by over a megabyte
+    # at a time. Measure a second exchange after the first one's transports
+    # have closed and been collected.
+    await exchange()
+    await asyncio.sleep(0)
+    gc.collect()
+    tracemalloc.start()
+    peak, cost = await exchange()
   finally:
     tracemalloc.stop()
     if host is not None:
       await preload.shutdown()
+  assert peak <= cost, (peak, cost)
   assert app_services._admitted_exchange_cost == 0
 
 
