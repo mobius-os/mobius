@@ -133,6 +133,7 @@
      making the bar taller, so the chat below does not move. */
   position: relative;
   top: 11px;
+  z-index: 1;
 }
 
 .shell__chat-details-toggle:hover,
