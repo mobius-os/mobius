@@ -193,6 +193,9 @@ OWNER_UPDATE_FETCH_REFSPEC = (
 # earlier answer or a clean committed candidate). Keep the one parked side
 # reachable while it waits; the next park overwrites it.
 _CONFLICT_RIGHT_REF = "refs/mobius/platform-conflict-right"
+# Git's merge of the parked inputs, which the resolver checks its answer
+# against; a tree no commit holds, so it is kept reachable the same way.
+_CONFLICT_MERGED_REF = "refs/mobius/platform-conflict-merged"
 # The local commit chain most recently replaced by a net-tree update.
 _PRE_UPDATE_REF = "refs/mobius/platform-pre-update"
 
@@ -3564,6 +3567,7 @@ def _park_net_conflict(
     "mode": "net", "worktree": str(worktree), "served": carried.served,
     "pre": carried.pre, "target": target, "paths": paths,
     "stage": stage, "base": base, "right": right, "parked_at": _parked_at(target),
+    **_recorded_merge(repo, source, right, base),
     **_conflict_units(repo, carried.served, target, paths, reconciliation),
   }
   if stage == "committed" and source != carried.served:
@@ -3578,6 +3582,32 @@ def _park_net_conflict(
       repo, base, right, local=source, conflict_paths=paths,
     ),
   )
+
+
+def _recorded_merge(
+  repo: Path, left: str, right: str, base: str | None,
+) -> dict:
+  """What Git's own merge of the parked inputs gave, for the resolver.
+
+  ``merged`` is the tree, markers included; ``merged_conflicts`` names every
+  path Git reports as conflicted. The candidate marks only some of them: a
+  rename plus an edit of a binary is marked under the old name while Git
+  conflicts at the new one, with one side's bytes and no markers.
+
+  The resolver lists what its staged answer changes beyond this tree rather
+  than re-reading both sides' whole diffs: Git already merged the rest, so
+  only the marked files, and anything the answer touched besides them, show.
+  The tree is one no commit holds, so it is kept reachable like the parked
+  incoming side.
+  """
+  try:
+    merged = app_git.merge_refs(repo, left, right, merge_base=base)
+  except RuntimeError:
+    log.warning("platform: could not record Git's merge for the resolver", exc_info=True)
+    return {"merged": None}
+  tree = merged.merged_tree_oid or merged.conflict_tree_oid
+  _git("update-ref", _CONFLICT_MERGED_REF, tree, repo=repo)
+  return {"merged": tree, "merged_conflicts": merged.conflict_paths}
 
 
 def _conflict_units(
@@ -3649,7 +3679,9 @@ def _park_for_repair(
   parked = {
     "mode": "net", "worktree": str(worktree), "served": source, "pre": source,
     "target": target, "paths": paths, "stage": "committed", "base": base,
-    "right": target, "image_digest": image_digest, "parked_at": _parked_at(target),
+    # The candidate ran Git's ordinary merge above, so its own merge base.
+    "right": target, **_recorded_merge(repo, left, target, None),
+    "image_digest": image_digest, "parked_at": _parked_at(target),
     **({"left": left} if left != source else {}),
   }
   _write_conflict_flag(target, paths, overlay=parked)
@@ -7440,10 +7472,16 @@ def _platform_conflict_resolver_message(
   # incoming side may already contain the resolved committed changes. A flag
   # written without the fixed snapshots (an older updater) gets no
   # two-sided review text rather than an error.
-  source = right = base = None
+  source = right = base = merged = None
+  unmarked: list[str] = []
   if overlay and overlay.get("mode") == "net":
     source = _parked_left(overlay)
     right, base = overlay.get("right"), overlay.get("base")
+    merged = overlay.get("merged")
+    marked = set(overlay.get("paths") or conflict_paths)
+    unmarked = [
+      path for path in overlay.get("merged_conflicts") or [] if path not in marked
+    ]
   if source and right and base:
     review = (
       "Integrate the intended changes from both fixed snapshots, not a winning "
@@ -7451,13 +7489,17 @@ def _platform_conflict_resolver_message(
       "coherent implementation; ask the owner about genuinely incompatible "
       "behavior, not ordinary code conflicts. PR status is not evidence that "
       "this incoming snapshot contains a replacement.\n\n"
-      "In the candidate, read each side's changes from their common base: "
-      f"`git diff {base} {source} --` (local) and "
-      f"`git diff {base} {right} --` (incoming). After resolving and staging, "
-      "review the complete staged result against BOTH inputs: "
-      f"`git diff --cached {source} --` (what changes locally) and "
-      f"`git diff --cached {right} --` (what changes from incoming). "
-      "Include non-conflicting files and deletions. Use tests from both input "
+      "Git has already merged every other change, so do not read either "
+      "side's whole diff. For each marked file, read what each side changed "
+      f"from their common base: `git diff {base} {source} -- <file>` (local) "
+      f"and `git diff {base} {right} -- <file>` (incoming). When a side's "
+      "change there depends on other files (a renamed function, a new field, "
+      "a migration), find them with `git grep` in the candidate and read "
+      "their side diffs the same way. After resolving and staging, "
+      "check each marked file against both inputs, so neither side's intended "
+      f"change is undone: `git diff --cached {source} -- <file>` (what changes "
+      f"for local) and `git diff --cached {right} -- <file>` (what changes "
+      "for incoming). " + _beyond_git_merge_check(merged, unmarked) + "Use tests from both input "
       "snapshots as evidence of intended behavior; adapt tests when needed "
       "without dropping their protections. Verify the affected contracts from "
       "both sides in the candidate (`scripts/wt-pytest.sh <tests>` for Python; "
@@ -7520,6 +7562,40 @@ def _platform_conflict_resolver_message(
     "app.platform_update import abandon_platform_overlay_update as a; "
     "print(a())\"` and ask the owner to review the update again, which "
     "compares the final local and upstream trees once."
+  )
+
+
+def _beyond_git_merge_check(merged: str | None, unmarked: list[str]) -> str:
+  """The short after-resolution check that still catches a lost side: a
+  file Git merged cleanly (often one side's test) that the answer changed or
+  dropped is listed by name. Paths Git itself reported as conflicted but the
+  candidate did not mark (a renamed and edited file's new name) are named
+  too, because the answer can match Git's merge there and still drop a side.
+  A flag from an older updater has no recorded merge, so it gets no check
+  rather than whole-tree diffs."""
+  if not merged:
+    return ""
+  conflicted = (
+    "Git's merge also recorded a conflict, with no markers in the candidate, "
+    f"at: {', '.join(f'`{path}`' for path in unmarked)}. Usually one side "
+    "renamed a file the other edited, or the file is binary, and Git left "
+    "one side's bytes there. Treat each as a marked file, and for a rename "
+    "read the per-file diffs above under both the old and the new name. "
+    "Your answer must carry both sides' changes at the name you keep; "
+    "deleting the old name while leaving Git's bytes at the new one drops "
+    "a side even when nothing is listed beyond Git's merge. "
+  ) if unmarked else ""
+  return (
+    "Then list what your answer changes beyond "
+    f"Git's merge: `git diff --cached --name-status {merged} --`. A path outside "
+    "the marked files may be a dropped test or a rename Git followed. "
+    "Use the same per-file staged diffs above to compare it with both inputs. "
+    "Keep your answer if it preserves both sides' intent. If it does not, "
+    "restore the recorded version only if it has no conflict markers and "
+    "Git's merge did not record a conflict there (a conflicted binary or "
+    "renamed file holds one side's bytes without markers), with "
+    f"`git restore --source {merged} --staged --worktree -- <file>`. "
+    + conflicted
   )
 
 
