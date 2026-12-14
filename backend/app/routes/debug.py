@@ -352,9 +352,13 @@ async def debug_sleep_status(
   whether its page is visible, so ``shell.visibility`` is ``unknown`` and every
   open stream counts. This read records nothing; ``/sleep-history`` is fed by
   the wedged-run sweep's existing once-a-minute tick, which writes a line only
-  when a verdict changes.
+  when a verdict changes. One reading runs at a time; while an earlier one is
+  stuck this answers 503 instead of queueing behind it.
   """
-  return await sleep_meter.current_status()
+  try:
+    return await sleep_meter.current_status()
+  except sleep_meter.LookUnavailable as exc:
+    raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/sleep-history")

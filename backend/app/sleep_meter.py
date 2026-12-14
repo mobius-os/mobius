@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, tzinfo
 from zoneinfo import ZoneInfo
 
@@ -41,6 +42,35 @@ MIN_GAP_BETWEEN_LOOKS = timedelta(seconds=45)
 # write that stalls must not hold the sweep it rides on. Collection never
 # records, so a late result is dropped; a stalled write is left to finish alone.
 LOOK_TIMEOUT_SECS = 20.0
+
+
+class LookUnavailable(RuntimeError):
+  """A reading was refused because an earlier one is still running."""
+
+
+# Collection runs on a worker of its own, one at a time, so a stalled reading can
+# never take a thread from the pool the rest of the server shares. A timeout
+# ends the wait, not the worker: the slot is freed only when the worker exits,
+# and the periodic look and the owner's fresh read ask for it the same way.
+_collector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sleep-meter")
+_collecting = threading.Lock()
+
+
+def collection_in_flight() -> bool:
+  return _collecting.locked()
+
+
+def _start_collection(live, now: datetime, since: datetime | None) -> asyncio.Future:
+  """Start one reading, or refuse while an earlier one has not finished."""
+  if not _collecting.acquire(blocking=False):
+    raise LookUnavailable("an earlier sleep reading is still running")
+  try:
+    future = _collector.submit(collect_signals, live, now, since)
+  except BaseException:
+    _collecting.release()
+    raise
+  future.add_done_callback(lambda _done: _collecting.release())
+  return asyncio.wrap_future(future)
 
 
 class SleepMeter:
@@ -109,10 +139,12 @@ async def observe_sleep_state() -> None:
     meter = _meter
     live = capture_live_state()
     async with asyncio.timeout(LOOK_TIMEOUT_SECS):
-      signals = await asyncio.to_thread(collect_signals, live, now, meter.looked_at)
+      signals = await _start_collection(live, now, meter.looked_at)
       await asyncio.to_thread(meter.observe, signals, now)
   except asyncio.CancelledError:
     raise
+  except LookUnavailable:
+    log.debug("sleep meter look skipped: an earlier reading is still running")
   except Exception:
     log.warning("sleep meter look failed", exc_info=True)
 
@@ -122,12 +154,12 @@ async def current_status() -> dict:
   now = datetime.now(UTC)
   live = capture_live_state()
 
-  def read() -> tuple[SleepSignals, SleepVerdict]:
-    signals = collect_signals(live, now, _meter.looked_at)
-    return signals, _meter.preview(signals, now)
-
-  signals, verdict = await asyncio.to_thread(read)
-  return status_payload(signals, verdict, now, _meter.looked_at)
+  try:
+    async with asyncio.timeout(LOOK_TIMEOUT_SECS):
+      signals = await _start_collection(live, now, _meter.looked_at)
+  except TimeoutError as exc:
+    raise LookUnavailable("the sleep reading timed out") from exc
+  return status_payload(signals, _meter.preview(signals, now), now, _meter.looked_at)
 
 
 async def history(days: int, zone_name: str | None) -> dict:

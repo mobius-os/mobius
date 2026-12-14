@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -157,30 +158,26 @@ async def test_the_tick_hook_never_raises_into_the_loop_that_calls_it(monkeypatc
   assert "sleep meter look failed" in caplog.text
 
 
+async def wait_until_collection_ends() -> None:
+  for _ in range(200):
+    if not sleep_meter.collection_in_flight():
+      return
+    await asyncio.sleep(0.01)
+  raise AssertionError("the collector never finished")
+
+
 @pytest.mark.asyncio
 async def test_a_timed_out_collector_cannot_overwrite_a_newer_sample(data_dir, monkeypatch, caplog):
   meter = SleepMeter(STARTED)
   release = threading.Event()
-  delivered = asyncio.Event()
-  loop = asyncio.get_running_loop()
-  run_in_thread = asyncio.to_thread
 
   def hangs(*_args):
     release.wait(timeout=3)
     return busy("old agent turn")
 
-  async def notify_when_thread_returns(func, *args):
-    def run():
-      try:
-        return func(*args)
-      finally:
-        loop.call_soon_threadsafe(delivered.set)
-    return await run_in_thread(run)
-
   monkeypatch.setattr(sleep_meter, "_meter", meter)
   monkeypatch.setattr(sleep_meter, "collect_signals", hangs)
   monkeypatch.setattr(sleep_meter, "LOOK_TIMEOUT_SECS", 0.05)
-  monkeypatch.setattr(asyncio, "to_thread", notify_when_thread_returns)
   try:
     await asyncio.wait_for(sleep_meter.observe_sleep_state(), timeout=0.5)
     assert "sleep meter look failed" in caplog.text
@@ -189,9 +186,47 @@ async def test_a_timed_out_collector_cannot_overwrite_a_newer_sample(data_dir, m
     expected_history = sleep_history.read_transitions(data_dir)
   finally:
     release.set()
-  await asyncio.wait_for(delivered.wait(), timeout=1)
+  await wait_until_collection_ends()
   assert meter.looked_at == newer
   assert sleep_history.read_transitions(data_dir) == expected_history
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_collector_keeps_its_slot_until_its_worker_exits(data_dir, monkeypatch):
+  """One collection at a time, shared by the periodic look and the owner's status read;
+  neither the sweep's timeout nor a new tick frees the slot, and the shared thread pool is
+  never touched, so unrelated work (the chat-wait sweep) still gets a worker."""
+  loop = asyncio.get_running_loop()
+  shared_pool = ThreadPoolExecutor(max_workers=2)
+  loop.set_default_executor(shared_pool)
+  release = threading.Event()
+  entered = []
+
+  def stalls(*_args):
+    entered.append(1)
+    release.wait(timeout=5)
+    return SleepSignals()
+
+  monkeypatch.setattr(sleep_meter, "_meter", SleepMeter(STARTED))
+  monkeypatch.setattr(sleep_meter, "capture_live_state", lambda: None)
+  monkeypatch.setattr(sleep_meter, "collect_signals", stalls)
+  monkeypatch.setattr(sleep_meter, "LOOK_TIMEOUT_SECS", 0.05)
+  monkeypatch.setattr(sleep_meter, "MIN_GAP_BETWEEN_LOOKS", timedelta(0))
+  try:
+    for _ in range(3):
+      await asyncio.wait_for(sleep_meter.observe_sleep_state(), timeout=1)
+      await asyncio.sleep(0.01)
+    with pytest.raises(sleep_meter.LookUnavailable):
+      await asyncio.wait_for(sleep_meter.current_status(), timeout=1)
+    # The shared pool still has both workers for the work the sweep actually owns.
+    assert await asyncio.wait_for(asyncio.to_thread(lambda: "ran"), timeout=1) == "ran"
+    assert len(entered) == 1 and sleep_meter.collection_in_flight()
+  finally:
+    release.set()
+    await wait_until_collection_ends()
+    shared_pool.shutdown(wait=True)
+  await sleep_meter.observe_sleep_state()  # the slot is free again, so the next look runs
+  assert len(entered) == 2
 
 
 @pytest.mark.asyncio
@@ -290,6 +325,19 @@ def test_the_status_route_reports_the_verdict_what_blocks_it_and_what_is_due(
     "due", "busy", "shell", "connect", "federation", "cron_jobs_running", "recording",
   }
   assert body["shell"]["visibility"] == "unknown"
+
+
+def test_the_status_route_answers_503_while_an_earlier_reading_is_still_running(
+  client, auth, quiet_instance,
+):
+  assert sleep_meter._collecting.acquire(blocking=False)
+  try:
+    response = client.get("/api/debug/sleep-status", headers=auth)
+  finally:
+    sleep_meter._collecting.release()
+
+  assert response.status_code == 503
+  assert client.get("/api/debug/sleep-status", headers=auth).status_code == 200
 
 
 def test_the_status_route_counts_an_open_stream_as_a_blocking_connection(
