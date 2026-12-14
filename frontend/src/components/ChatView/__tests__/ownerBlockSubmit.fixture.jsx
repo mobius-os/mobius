@@ -66,7 +66,9 @@ let requestsVersion = 1
 
 const detail = () => ({
   ...chats[0], messages, offset: 0, total: messages.length,
-  run_id: running ? 'a-answer' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : finished ? 6 : 3,
+  // As the server reports it, an ended run keeps its id with its final status.
+  run_id: running || finished ? 'a-answer' : null, run_status: running ? 'running' : finished ? 'completed' : null,
+  runtime_revision: running ? 5 : finished ? 6 : 3,
   active_assistant_message_id: running ? 'a-answer' : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: 'a-ask',
   owner_requests_version: requestsVersion, running,
@@ -97,6 +99,11 @@ const streamOpens = []
 let live = null
 let system = null
 let firstTextSent = false
+// With `?persistDelay=<ms>`, the ended reply is saved that long after the
+// first transcript read that follows the run's end, so that read always sees
+// the reply unsaved (or, with `?stalePartial=1`, saved only as a partial),
+// however long a busy browser takes to send it.
+let persistAfterRead = null
 window.compactReads = 0
 window.staleCompactReads = 0
 window.partialCompactReads = 0
@@ -130,8 +137,8 @@ window.endTurn = () => {
     const at = messages.length
     messages.push({ role: 'assistant', id: 'a-answer', ts: saved.ts,
       blocks: [{ type: 'text', content: 'Publishing' }] })
-    setTimeout(() => { messages[at] = saved }, persistDelay)
-  } else if (persistDelay) setTimeout(() => messages.push(saved), persistDelay)
+    persistAfterRead = () => setTimeout(() => { messages[at] = saved }, persistDelay)
+  } else if (persistDelay) persistAfterRead = () => setTimeout(() => messages.push(saved), persistDelay)
   else messages.push(saved)
   live?.enqueue(encode({ type: 'done', run_ended_ts: endedAt }))
   live?.close()
@@ -188,6 +195,8 @@ window.fetch = async (input, options = {}) => {
       window.compactReads += 1
       if (!messages.some(message => message.id === 'a-answer')) window.staleCompactReads += 1
       if (messages.some(message => message.id === 'a-answer' && !message.run_ended_ts)) window.partialCompactReads += 1
+      persistAfterRead?.()
+      persistAfterRead = null
     }
     return json(detail())
   }
