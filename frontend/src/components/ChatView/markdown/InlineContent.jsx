@@ -178,21 +178,30 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
 
 export function PrivateChatImageLink({ target, token }) {
   const linkRef = useRef(null)
+  const mounted = useRef(false)
   const [viewerSrc, setViewerSrc] = useState(null)
   const [error, setError] = useState(false)
   const historyDismiss = useHistoryDismiss(() => setViewerSrc(null))
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   async function open(event) {
     if (!isPlainLeftClick(event)) return
     event.preventDefault()
     setError(false)
     const param = await mediaTokenParam(target.chatId)
+    if (!mounted.current) return
     if (!param) {
       setError(true)
       return
     }
     historyDismiss.open()
-    setViewerSrc(`${target.path}${param}`)
+    // Through apiUrl, like embedded images: a remote project's chat is served
+    // under its own API root, which is also where the token was minted.
+    setViewerSrc(chatMediaSrc(target.path, param))
   }
 
   return <>
