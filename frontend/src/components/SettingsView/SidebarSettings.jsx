@@ -12,7 +12,7 @@ export default function SidebarSettings() {
         </div>
       </div>
       <div className="settings-list">
-        <div className="settings-item">
+        <label className="settings-item settings-item--toggle" htmlFor="settings-group-recents">
           <span className="settings-item__body">
             <span className="settings-item__title" id="settings-group-recents-title">Group recents by date</span>
             <span className="settings-item__sub settings-item__sub--wrap">Today, Yesterday, This week and Earlier. Off shows one list.</span>
@@ -20,7 +20,7 @@ export default function SidebarSettings() {
           <span className="settings-item__trail">
             <Switch className="settings-switch" id="settings-group-recents" aria-labelledby="settings-group-recents-title" checked={grouped} onCheckedChange={setGroupRecentsByDate} />
           </span>
-        </div>
+        </label>
       </div>
     </section>
   )

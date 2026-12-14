@@ -47,6 +47,16 @@ export function refreshProjectTopics(queryClient, projectId, topics) {
   }
 }
 
+// Knowledge files and their manifest are project files too: after anyone's
+// change, an open Knowledge editor learns of it before its own Save would be
+// refused (a draft stays on the revision it was typed on). The owner's
+// change events (Shell) and a member's change stream both call this.
+export function refreshProjectKnowledge(queryClient, projectId) {
+  const id = String(projectId)
+  readAfter(queryClient, { queryKey: ['projects', 'knowledge-file', id] })
+  readAfter(queryClient, { queryKey: ['projects', 'knowledge', id] })
+}
+
 // Read again, from now, what a stream that just registered cannot replay
 // (and, on its very first answer, the files read before it registered).
 function rereadSince(queryClient, projectId, { files = false } = {}) {
@@ -62,6 +72,7 @@ export function applyProjectChanges(queryClient, projectId, changes, { truncated
   const list = Array.isArray(changes) ? changes : []
   if (!truncated && list.length === 0) return
   readAfter(queryClient, { queryKey: ['projects', 'files', id] })
+  refreshProjectKnowledge(queryClient, id)
   readAfter(queryClient, { queryKey: ['projects', 'git', id] })
   readAfter(queryClient, { queryKey: ['projects', 'artwork', id] })
   // A result's "out of date" follows its files.

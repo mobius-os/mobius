@@ -9,7 +9,7 @@
 @keyframes project-settings-fade { from { opacity: 0; } }
 .project-settings {
   width: min(880px, 100%);
-  height: min(620px, calc(100dvh - 40px));
+  height: min(780px, calc(100dvh - 48px));
   display: grid;
   grid-template-columns: 236px minmax(0, 1fr);
   overflow: hidden;
@@ -50,8 +50,14 @@
    has nothing to scroll (General), and darker once a long section (Version
    control) scrolls and gets its own layer. A permanent layer keeps the dim the
    same in every section. */
-.project-settings__pane { min-width: 0; display: flex; flex-direction: column; overflow-y: auto; padding: 26px 32px 36px; scrollbar-width: thin; will-change: transform; }
-.project-settings__head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 18px; }
+.project-settings__pane { min-width: 0; display: flex; flex-direction: column; overflow-y: auto; padding: 0 32px 36px; scrollbar-width: thin; will-change: transform; }
+/* The section's title and close button stay in view while a long section scrolls. */
+.project-settings__head {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; align-items: flex-start; gap: 12px;
+  margin-bottom: 4px; padding: 26px 0 14px;
+  background: var(--surface);
+}
 .project-settings__head > div { flex: 1; min-width: 0; }
 .project-settings__head h2 { margin: 0 0 4px; font-size: 22px; font-weight: 650; letter-spacing: -.015em; }
 .project-settings__head p { margin: 0; color: var(--muted); line-height: 1.5; }
@@ -68,7 +74,7 @@
   border: 1px solid var(--border); border-radius: 12px;
   color: var(--text); background: transparent; font: inherit; font-size: 15px;
 }
-.project-settings__field input:focus-visible { outline: none; border-color: color-mix(in srgb, var(--accent) 70%, var(--border)); box-shadow: 0 0 0 3px var(--accent-dim); }
+.project-settings__field input:focus-visible { outline: none; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .project-settings__field > small { color: var(--muted); font-size: 12.5px; }
 
 .project-settings__danger-label { margin: 24px 0 8px; color: var(--danger); font-size: 13.5px; font-weight: 600; }
@@ -93,7 +99,7 @@
 .project-settings__button--danger.is-solid { border-color: var(--danger-fill); color: var(--accent-fg); background: var(--danger-fill); }
 .project-settings__button--danger.is-solid:hover:not(:disabled) { background: color-mix(in srgb, var(--danger-fill) 88%, var(--bg)); }
 .project-settings__button:disabled { opacity: .6; cursor: default; }
-.project-settings :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-settings button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Narrow screens: the window fills the screen and its sections become tabs. */
 @media (max-width: 700px) {
@@ -110,7 +116,8 @@
   }
   .project-settings__nav-title { display: none; }
   .project-settings__nav-item { flex: 0 0 auto; min-height: 44px; }
-  .project-settings__pane { padding: 20px 16px calc(32px + env(safe-area-inset-bottom, 0px)); }
+  .project-settings__pane { padding: 0 16px calc(32px + env(safe-area-inset-bottom, 0px)); }
+  .project-settings__head { padding-top: 20px; }
   .project-settings__row { flex-wrap: wrap; }
   .project-settings__button { min-height: 44px; }
 }

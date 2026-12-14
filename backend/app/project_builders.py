@@ -746,7 +746,23 @@ def _provider_script_env(
 def _copy_project_sources(
   root: Path, output_dir: Path, *, excluded_dirs: frozenset[str] = frozenset(),
 ) -> int:
-  """Copy preview assets without repository metadata, prior outputs or symlink targets."""
+  """Copy preview assets without repository metadata, prior outputs, symlink
+  targets or anything the project's ``.gitignore`` leaves out.
+
+  The output is served to everyone who may open the result, members
+  included, so a git-ignored folder (a project's held-back answers, local
+  secrets) must never ride along into it.
+  """
+  from app.project_scan import IgnoreRules
+
+  rules = IgnoreRules.for_root(root)
+
+  def ignored(path: Path) -> bool:
+    rel = path.relative_to(root).as_posix()
+    # ``ignores`` treats every part but the last as a folder, so a folder is
+    # asked about through a child path.
+    return rules.ignores(f"{rel}/-" if path.is_dir() else rel)
+
   if output_dir.exists():
     shutil.rmtree(output_dir)
   output_dir.mkdir(parents=True, exist_ok=True)
@@ -757,6 +773,7 @@ def _copy_project_sources(
       or child.name in excluded_dirs
       or child.name in workspace_files.GIT_METADATA_NAMES
       or child.is_symlink()
+      or ignored(child)
     ):
       continue
     dest = output_dir / child.name
@@ -771,6 +788,7 @@ def _copy_project_sources(
             name in workspace_files.GIT_METADATA_NAMES
             or name in excluded_dirs
             or (Path(directory) / name).is_symlink()
+            or ignored(Path(directory) / name)
           )
         ],
       )

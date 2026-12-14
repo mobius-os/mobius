@@ -71,6 +71,9 @@ def _view(chat: models.Chat, row: models.ProjectGuestChat, author: models.Projec
     "mine": author.id == member.id,
     "author": author.display_name,
     "shared": row.shared_at is not None,
+    # An untouched blank stays off the member's list, as in the Möbius
+    # sidebar; Start reopens it.
+    "has_messages": bool(chat.has_messages),
   }
 
 
@@ -82,6 +85,7 @@ def _owner_view(chat: models.Chat, owner_name: str) -> dict:
     "mine": False,
     "author": owner_name,
     "shared": True,
+    "has_messages": bool(chat.has_messages),
   }
 
 
@@ -191,7 +195,7 @@ async def delete_guest_chat(
   from app.routes.chats import soft_delete_chat
   _project, member = _member(db, project_id, principal)
   _own_chat(db, chat_id, member)
-  # soft_delete_chat tells everyone who saw it.
+  # soft_delete_chat tells everyone who saw it, the project's members too.
   await soft_delete_chat(chat_id, principal.owner, db)
   return Response(status_code=204)
 

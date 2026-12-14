@@ -2249,6 +2249,9 @@ function agentViewport(windowLike, height) {
 const EMBED_NS = "moebius:chat-embed:";
 const EMBED_INIT = EMBED_NS + "init";
 const EMBED_GUIDANCE = EMBED_NS + "guidance";
+const EMBED_DESKTOP = EMBED_NS + "desktop";
+const PROJECT_CHAT_EMBED_ID = "project-guest";
+const SHELL_DESKTOP_MEDIA = "(min-width: 1024px)";
 const EMBED_READY = EMBED_NS + "ready";
 const EMBED_MESSAGE_SENT = EMBED_NS + "message-sent";
 const EMBED_TURN_DONE = EMBED_NS + "turn-done";
@@ -2696,6 +2699,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 		const scopeValue = hasOwn(opts, "scope") && opts.scope != null ? String(opts.scope).trim() : "";
 		const controlsOn = opts.controls === true || opts.controls !== false && !!scopeValue;
 		let instanceId = `${appId}:${++_embedSeq}:${Date.now()}`;
+		const desktopMedia = appId === PROJECT_CHAT_EMBED_ID && typeof window.matchMedia === "function" ? window.matchMedia(SHELL_DESKTOP_MEDIA) : null;
 		let hasAuthorizedOnce = false;
 		let authorizationHandoff = null;
 		const { emit, on: onEvent } = makeEmbedEmitter();
@@ -2926,6 +2930,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 					if (grant.apiRoot) msg.apiRoot = grant.apiRoot;
 					if (quickActions && quickActions.length > 0) msg.quickActions = quickActions;
 					if (guidance) msg.guidance = guidance;
+					if (desktopMedia) msg.desktop = desktopMedia.matches;
 					targetFrame.contentWindow.postMessage(msg, "*");
 				},
 				onAttemptError: (error) => {
@@ -2955,6 +2960,14 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 				instanceId,
 				chatId,
 				guidance
+			}, "*");
+		}
+		function postDesktop() {
+			if (!iframe.contentWindow) return;
+			iframe.contentWindow.postMessage({
+				type: EMBED_DESKTOP,
+				instanceId,
+				desktop: desktopMedia.matches
 			}, "*");
 		}
 		function onMessage(e) {
@@ -3017,6 +3030,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 		}
 		authorizationHandoff = createAuthorizationHandoff();
 		window.addEventListener("message", onMessage);
+		desktopMedia?.addEventListener?.("change", postDesktop);
 		frameMount.appendChild(iframe);
 		armBootstrapWatchdog();
 		if (controlsShell) {
@@ -3046,6 +3060,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 			},
 			destroy() {
 				window.removeEventListener("message", onMessage);
+				desktopMedia?.removeEventListener?.("change", postDesktop);
 				disarmBootstrapWatchdog();
 				authorizationHandoff?.destroy();
 				frameReveal?.destroy();

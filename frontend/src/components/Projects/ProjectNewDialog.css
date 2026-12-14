@@ -40,7 +40,8 @@
   border: 1px solid var(--border); border-radius: 11px;
   color: var(--text); background: transparent; font: inherit; font-size: 14px;
 }
-.project-new__field input:focus-visible { outline: none; border-color: color-mix(in srgb, var(--accent) 70%, var(--border)); box-shadow: 0 0 0 3px var(--accent-dim); }
+.project-new__field input:focus-visible,
+.project-new__link input:focus-visible { outline: none; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .project-new__group { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; gap: 8px; }
 .project-new__group > legend { margin-bottom: 8px; padding: 0; }
 
@@ -79,7 +80,7 @@
   padding: 6px 10px; box-sizing: border-box;
   border: 1px solid var(--border); border-radius: 11px; background: transparent; color: var(--muted); cursor: text;
 }
-.project-new__handles:focus-within { border-color: color-mix(in srgb, var(--accent) 70%, var(--border)); box-shadow: 0 0 0 3px var(--accent-dim); }
+.project-new__handles:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .project-new__handles input { flex: 1; min-width: 140px; height: 30px; padding: 0; border: 0; outline: 0; color: var(--text); background: transparent; font: inherit; font-size: 14px; }
 .project-new__chip {
   display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 0 4px 0 9px;
@@ -87,9 +88,9 @@
 }
 .project-new__chip button { width: 20px; height: 20px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; color: inherit; background: transparent; cursor: pointer; }
 .project-new__chip button:hover { background: color-mix(in srgb, var(--text) 12%, transparent); }
-.project-new__check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13.5px; cursor: pointer; }
-.project-new__check input { appearance: auto; -webkit-appearance: checkbox; flex: 0 0 auto; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
-.project-new__check > svg { color: var(--muted); }
+.project-new__check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13.5px; }
+.project-new__check > span { flex: 1; min-width: 0; }
+.project-new__check > svg { flex: none; color: var(--muted); }
 .project-new__check small { color: var(--muted); font-size: 12px; }
 .project-new__notice {
   margin: 0; padding: 9px 11px; box-sizing: border-box;
@@ -97,6 +98,7 @@
   color: var(--muted); font-size: 12.5px; line-height: 1.45;
 }
 
+.project-new__error { margin: -6px 0 0; color: var(--danger); font-size: 13px; line-height: 1.45; }
 .project-new__actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; }
 .project-new__imports { display: flex; flex-wrap: wrap; gap: 4px; }
 .project-new__imports > button {
@@ -106,13 +108,12 @@
 .project-new__imports > button:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); }
 .project-new__primary {
   min-height: 42px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 18px;
-  border: 0; border-radius: 11px; color: var(--accent-fg); background: var(--accent);
+  border: 0; border-radius: 11px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
   font: inherit; font-size: 14px; font-weight: 650; cursor: pointer; margin-left: auto;
 }
-.project-new__primary:hover:not(:disabled) { background: var(--accent-hover, var(--accent)); }
+.project-new__primary:hover:not(:disabled) { background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text))); }
 .project-new__primary:disabled { opacity: .5; cursor: default; }
-.project-new :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.project-new__handles input:focus-visible { outline: none; }
+.project-new button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .project-new__summary { display: grid; gap: 10px; justify-items: start; }
 .project-new__summary h3 { margin: 0; font-size: 16px; }
