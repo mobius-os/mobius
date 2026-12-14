@@ -254,6 +254,9 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       {update.checkResult && <p className="platform-updates__description" role="status">{update.checkResult}</p>}
       {!review && update.notice && <p className="platform-updates__description" role="status">{update.notice}</p>}
       {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
+      </div>
+      {/* Outside the card: the card is positioned for its schedule panel, and
+          the review's overlay must cover the whole Settings pane. */}
       {review && (
         <UpdateReviewModal intent={review} platform={platform} rebuild={rebuild} onClose={closeReview}
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
@@ -263,7 +266,6 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} applyNotice={update.notice} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
-      </div>
       {active && previewChatId && <ChatPreviewSurface key={previewChatId} label="update-repair-preview"
         chatId={previewChatId} hostRef={previewHostRef} opener={actionRef} fallbackTitle="Finishing the update"
         onOpenChat={onOpenChat} onClose={closePreview} />}

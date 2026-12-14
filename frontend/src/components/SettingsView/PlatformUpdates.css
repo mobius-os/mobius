@@ -7,7 +7,7 @@
 .platform-updates__description { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .platform-updates__description p { margin: 0 0 8px; }
 .platform-updates__actions { display: flex; gap: 10px; flex-wrap: wrap; }
-.platform-updates .settings__btn { margin: 0; white-space: nowrap; }
+.platform-updates .settings__btn, .urm .settings__btn { margin: 0; white-space: nowrap; }
 /* Code, Container and the automatic update rows share one label column; a
    row action (Schedule) sits in the third column. */
 .platform-updates__version-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 16px; row-gap: 4px; align-items: center; }
@@ -15,7 +15,7 @@
 .platform-updates__rule { grid-column: 1 / -1; width: 100%; height: 1px; margin: 6px 0; border: 0; background: var(--border); }
 .platform-updates__versions dt { color: var(--text); }
 .platform-updates__versions dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.platform-updates code { font-family: var(--mono); font-size: 12px; }
+.platform-updates code, .urm code { font-family: var(--mono); font-size: 12px; }
 .platform-updates__versions code { margin-inline-start: 6px; color: var(--green); }
 @container settings (max-width: 340px) {
   .platform-updates { grid-template-columns: minmax(0, 1fr); }
