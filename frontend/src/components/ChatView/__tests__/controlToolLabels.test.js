@@ -96,7 +96,7 @@ test('a screenshot names what it captured, never a raw address', () => {
   assert.equal(toolCallLabel(tool('mobius_control:screenshot', JSON.stringify({ app_id: 15 }))), 'Took a screenshot of an app')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'app_id=9', 'running')), 'Taking a screenshot of an app')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', '')), 'Took a screenshot')
-  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/shell/?chat=4e0041a9-78b2-4e93…, content_only=True')), 'Took a screenshot of a chat')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/shell/?chat=00000000-0000-4000…, content_only=True')), 'Took a screenshot of a chat')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/apps/kanban-board/')), 'Took a screenshot of Kanban board')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/')), 'Took a screenshot of Möbius')
 })
@@ -130,8 +130,8 @@ test('a helper call names the helper, never its id or raw arguments', () => {
 })
 
 test('connected services read as the service, never an mcp__ identifier', () => {
-  const search = tool('mcp__mobius_connector_4_gmail__search_threads', 'query=from:anna newer_than:3d, view=THREAD_VIEW_MINIMAL')
-  assert.equal(toolCallLabel(search), 'Searched Gmail for from:anna newer_than:3d')
+  const search = tool('mcp__mobius_connector_4_gmail__search_threads', 'query=subject:invoice newer_than:3d, view=THREAD_VIEW_MINIMAL')
+  assert.equal(toolCallLabel(search), 'Searched Gmail for subject:invoice newer_than:3d')
   assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__send_message', 'draftId=r1')), 'Sent an email')
   assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__create_draft', 'to=a, subject=Hello', 'running')), 'Drafting an email: Hello')
   assert.equal(toolCallLabel(tool('mobius_connector_5_google_calendar:create_event', JSON.stringify({ summary: 'Dinner' }))), 'Added an event: Dinner')
