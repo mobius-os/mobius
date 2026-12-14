@@ -2,6 +2,7 @@
 import json
 
 import pytest
+from fastapi import HTTPException
 
 from app.routes import github as routes
 from tests.test_github_routes import (
@@ -333,6 +334,110 @@ def test_known_error_without_any_possible_effect_keeps_its_precise_answer(
   assert routes._read_personal_attempt(path, app_id=app_id, record_id=record["id"]) is None
   [event] = events
   assert event["certainty"] == "none"
+
+
+def test_fresh_signed_preupload_refusal_releases_without_dispatch(
+  client, owner_token, monkeypatch, events,
+):
+  from app.contribution_errors import ContributionSubmitError
+  _write_token(login="octocat", user_id=42)
+  app_id, _ = _app_token(client, owner_token, github_access=True)
+  _repo, record, _diff = _prepared_real_review(app_id, "preupload-proof")
+  record["plan"]["screenshots"] = [{"name": "header"}]
+  _write_contribution(app_id, record["id"], record, _diff)
+  _quiet_source(monkeypatch)
+  calls = []
+  def refuse(_record, _diff, *, attempt_event, **_kwargs):
+    calls.append("preflight")
+    attempt_event("preupload_refused", {"action": "screenshot_private_fork",
+      "repo": _record["plan"]["repo"], "branch": _record["plan"]["branch"]}, {})
+    raise ContributionSubmitError("Private fork refused.", code="screenshot_private_fork")
+  monkeypatch.setattr(routes, "_submit_prepared_pr", refuse)
+  response = client.post(
+    f"/api/github/contributions/{app_id}/{record['id']}/submit",
+    headers={"Authorization": f"Bearer {owner_token}"},
+  )
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "screenshot_private_fork"
+  assert calls == ["preflight"]
+  path, _ = routes._record_paths(app_id, record["id"])
+  assert routes._read_personal_attempt(path, app_id=app_id, record_id=record["id"]) is None
+  assert events[0]["certainty"] == "none"
+
+
+@pytest.mark.parametrize("earlier", ["replay", "partial"])
+def test_preupload_proof_cannot_replace_earlier_uncertain_execution(
+  client, owner_token, monkeypatch, earlier,
+):
+  from app.contribution_errors import ContributionSubmitError
+  _write_token(login="octocat", user_id=42)
+  app_id, _ = _app_token(client, owner_token, github_access=True)
+  _repo, record, _diff = _prepared_real_review(app_id, f"preupload-{earlier}")
+  _quiet_source(monkeypatch)
+  def refuse(_record, _diff, *, attempt_event, **_kwargs):
+    if earlier == "partial":
+      attempt_event("normalizing", {"action": "normalize"}, {})
+    attempt_event("preupload_refused", {"action": "screenshot_private_fork",
+      "repo": _record["plan"]["repo"], "branch": _record["plan"]["branch"]}, {})
+    raise ContributionSubmitError("Refused", code="screenshot_private_fork")
+  monkeypatch.setattr(routes, "_submit_prepared_pr", refuse)
+  path, _ = routes._record_paths(app_id, record["id"])
+  if earlier == "replay":
+    claimed = {**record, "status": "submitting", "submitter": "contribute-submit-button"}
+    claimed["personal_submit_input_sha256"] = routes._personal_publication_input_sha256(claimed)
+    routes._write_record(path, claimed)
+    owner = routes._PersonalAttemptOwner(app_id=app_id, record_id=record["id"],
+      record_path=path, claimed=claimed, action_input={"action": "submit"})
+    owner.arm_claim()
+  response = client.post(
+    f"/api/github/contributions/{app_id}/{record['id']}/submit",
+    headers={"Authorization": f"Bearer {owner_token}"},
+  )
+  assert response.status_code in {409, 503}, response.text
+  receipt = routes._read_personal_attempt(path, app_id=app_id, record_id=record["id"])
+  assert receipt is not None and receipt["phase"] in {"armed", "normalizing"}
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "wrong", "stale", "partial"])
+def test_crash_recovery_requires_exact_signed_preupload_proof_and_fresh_send(
+  client, owner_token, monkeypatch, damage,
+):
+  _write_token(login="octocat", user_id=42)
+  app_id, _ = _app_token(client, owner_token, github_access=True)
+  _repo, record, _diff = _prepared_real_review(app_id, f"crash-proof-{damage}")
+  record["plan"]["screenshots"] = [{"name": "header"}]
+  path, _ = routes._record_paths(app_id, record["id"])
+  claimed = {**record, "status": "submitting", "submitter": "test-submit"}
+  claimed["personal_submit_input_sha256"] = routes._personal_publication_input_sha256(claimed)
+  routes._write_record(path, claimed)
+  action = {"action": "test-submit"}
+  owner = routes._PersonalAttemptOwner(app_id=app_id, record_id=record["id"],
+    record_path=path, claimed=claimed, action_input=action)
+  owner.arm_claim()
+  owner.event("preupload_refused", {"action": "screenshot_private_fork",
+    "repo": claimed["plan"]["repo"], "branch": claimed["plan"]["branch"]}, {})
+  receipt_path = routes.contribution_runtime.personal_attempt_path(app_id, record["id"])
+  if damage in {"missing", "wrong", "partial"}:
+    raw = json.loads(receipt_path.read_text())
+    if damage == "missing":
+      raw.pop("hmac_sha256")
+    else:
+      raw["effective_request"]["action"] = "other" if damage == "wrong" else "screenshot_private_fork"
+      if damage == "partial":
+        raw["record_patch"] = {"last_submit_screenshots": {"commit": "a" * 40}}
+      raw = routes._signed_personal_attempt(raw)
+    receipt_path.write_text(json.dumps(raw))
+  if damage == "stale":
+    routes._write_record(path, {**claimed, "submitter": "another-attempt"})
+  with pytest.raises(HTTPException) as raised:
+    routes._personal_resume_allowed(app_id=app_id, record_id=record["id"],
+      record_path=path, action_input=action)
+  assert raised.value.status_code == 409
+  if damage is None:
+    assert routes._read_personal_attempt(path, app_id=app_id, record_id=record["id"]) is None
+    assert routes._read_record(path)["status"] == "prepared"
+  else:
+    assert routes._read_record(path)["status"] == "submitting"
 
 
 @pytest.mark.parametrize("where", ["layer", "preflight"])
