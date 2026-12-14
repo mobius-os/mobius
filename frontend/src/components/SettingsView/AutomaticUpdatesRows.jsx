@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { Calendar, X } from '@openai/apps-sdk-ui/components/Icon'
 import { lastRunSummary, runDateLabel, runOutcomeBrief, scheduleRule } from '../../lib/platformAutoUpdate.js'
 import useAutomaticUpdates from './useAutomaticUpdates.js'
+import { isEditingField, sheetKeyboardInset } from './sheetKeyboardInset.js'
 import AutomaticUpdatesForm from './AutomaticUpdatesForm.jsx'
 import './AutomaticUpdates.css'
 
@@ -49,14 +50,20 @@ export default function AutomaticUpdatesRows({ active }) {
     const panel = panelRef.current
     const fit = () => {
       panel?.style.setProperty('--auto-update-viewport', `${viewport.height}px`)
-      panel?.style.setProperty('--auto-update-keyboard-inset', `${Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)}px`)
+      const editing = isEditingField(document.activeElement) && panel?.contains(document.activeElement)
+      const inset = sheetKeyboardInset({ layoutHeight: window.innerHeight, viewportHeight: viewport.height, viewportTop: viewport.offsetTop, editing })
+      panel?.style.setProperty('--auto-update-keyboard-inset', `${inset}px`)
     }
     fit()
+    panel?.addEventListener('focusin', fit)
+    panel?.addEventListener('focusout', fit)
     viewport.addEventListener('resize', fit)
     viewport.addEventListener('scroll', fit)
     return () => {
       viewport.removeEventListener('resize', fit)
       viewport.removeEventListener('scroll', fit)
+      panel?.removeEventListener('focusin', fit)
+      panel?.removeEventListener('focusout', fit)
       panel?.style.removeProperty('--auto-update-viewport')
       panel?.style.removeProperty('--auto-update-keyboard-inset')
     }
