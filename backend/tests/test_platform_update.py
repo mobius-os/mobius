@@ -9974,6 +9974,9 @@ def _shallow_install_on_a_stable_release_origin_publishes_later(
     head_sha=release, merge_sha=merge, paths=["backend/app/main.py"],
   )
   _git(platform, "push", "-q", f"file://{origin}", f"{release}:refs/heads/stable")
+  # Some Git versions record the pushed branch as a remote-tracking ref when
+  # the URL is origin's. This install has not fetched stable yet.
+  _git(platform, "update-ref", "-d", _STABLE_REF)
   (platform / "backend/app/foo.py").write_text(_WORKING_EDIT)
   assert pu._is_shallow(platform) and not pu._rev(platform, _STABLE_REF)
   return platform
