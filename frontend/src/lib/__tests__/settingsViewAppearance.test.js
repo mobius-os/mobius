@@ -388,6 +388,6 @@ test('the Updates row keeps its status readable on a phone: actions wrap and sta
   // long label move under it instead of squeezing it to a few letters.
   assert.match(updateCss, /\.platform-updates__row \{ flex-wrap: wrap;/)
   assert.match(updateCss, /\.platform-updates__row > \.settings-item__body \{ flex: 1 1 160px; \}/)
-  assert.match(updateCss, /\.platform-updates__actions \{ flex: 0 1 auto; min-width: 0; flex-wrap: wrap;/)
-  assert.match(updateCss, /@container settings \(max-width: 340px\) \{[\s\S]*?\.platform-updates__row \{ flex-direction: column;/)
+  assert.match(updateCss, /\.platform-updates \.platform-updates__actions \{ flex: 0 1 auto; min-width: 0; flex-wrap: wrap;/)
+  assert.match(updateCss, /@container settings \(max-width: 340px\) \{[\s\S]*?\.platform-updates \.platform-updates__row \{ flex-direction: column;/)
 })
