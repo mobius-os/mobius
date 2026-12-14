@@ -543,9 +543,10 @@ class ReconcileResult:
   (fast-forward or merge applied and the import probe passed), ``conflict``
   (merge conflicted, aborted, serving the pre sha), ``rolled_back`` (text-clean
   merge failed the import probe, reset to the pre sha), ``offline`` (fetch
-  failed — kept serving unchanged), ``skipped`` (not a reconcilable clone), or
-  ``error`` (an unexpected git failure was caught and the served tree reset to
-  the pre sha).
+  failed — kept serving unchanged), ``skipped`` (not a reconcilable clone),
+  ``stale`` (the pass's own fetch changed the evidence a reviewed plan was
+  validated against, so nothing was planned or applied), or ``error`` (an
+  unexpected git failure was caught and the served tree reset to the pre sha).
   ``pre_sha`` is the served commit before the pass; ``new_sha`` the served commit
   after (== ``pre_sha`` unless ``updated``); ``target_sha`` the resolved
   ``origin/main``.
@@ -803,17 +804,22 @@ def _validate_update_plan(
   current_sha: str,
   target_sha: str,
   image_digest: str | None = None,
-) -> None:
-  """Reject a stale or substituted preview before reconcile mutates the tree."""
+) -> str:
+  """Reject a stale or substituted preview before reconcile mutates the tree.
+
+  Returns the overlay evidence the plan was validated against. A caller that
+  fetches before it plans must find that evidence unchanged afterwards
+  (``_reconcile_pass``).
+  """
   if not re.fullmatch(r"[0-9a-f]{40,64}", current_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
   if not re.fullmatch(r"[0-9a-f]{40,64}", target_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
   if image_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
     raise PlatformUpdateError("update_plan_invalid")
+  evidence = app_git.overlay_evidence_fingerprint(repo)
   if plan_id != _update_plan_id(
-    current_sha, target_sha, image_digest,
-    evidence=app_git.overlay_evidence_fingerprint(repo),
+    current_sha, target_sha, image_digest, evidence=evidence,
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
@@ -831,6 +837,7 @@ def _validate_update_plan(
     pending["target_sha"] != target_sha or pending["stage"] == "settling"
   ):
     raise PlatformUpdateError("finish_update_first")
+  return evidence
 
 
 def _scrubbed_git_env(repo: Path) -> dict:
@@ -3058,6 +3065,7 @@ def _reconcile_pass(
   target_ref: str,
   fetch_remote: bool,
   progress: Callable[[PlatformUpdatePhase], None] | None,
+  reviewed_evidence: str | None,
 ) -> ReconcileResult:
   """One reconcile pass; see :func:`reconcile_clone` for the contract."""
   if not (repo / ".git").exists():
@@ -3148,6 +3156,17 @@ def _reconcile_pass(
       if progress:
         progress(PlatformUpdatePhase.FETCHING)
       _fetch_unshallow(repo)
+      # That fetch follows the clone's own refspec, so it can bring in an
+      # official branch the reviewed plan was not validated against. Only
+      # the carried edits have moved so far: release them and stop, so the
+      # owner reviews what the update sets aside with that branch known.
+      if reviewed_evidence is not None and (
+        app_git.overlay_evidence_fingerprint(repo) != reviewed_evidence
+      ):
+        _clear_reconcile_pre()
+        return ReconcileResult.unchanged(
+          "stale", pre, target, error="update_plan_stale",
+        )
       if progress:
         progress(PlatformUpdatePhase.RECONCILING)
       fast_forward = bool(pre) and _is_ancestor(repo, pre, target)
@@ -3357,12 +3376,17 @@ def reconcile_clone(
   target_ref: str = DEFAULT_TARGET_REF,
   fetch_remote: bool = True,
   progress: Callable[[PlatformUpdatePhase], None] | None = None,
+  reviewed_evidence: str | None = None,
 ) -> ReconcileResult:
   """Reconcile the served clone onto ``target_ref``, safely.
 
   Explicit updates only; startup never calls this source-changing path.
   Owner Apply passes a full reviewed oid with ``fetch_remote=False`` so it does
-  not repeat network work or change the selected release. A success that
+  not repeat network work or change the selected release, and the
+  ``reviewed_evidence`` its plan was validated against
+  (``_validate_update_plan``): the one fetch left, deepening a diverged
+  shallow clone, then ends the pass as ``stale`` if it changed that evidence,
+  with the checkout and working edits as they were. A success that
   changes backend code still needs a restart. Never raises for an operational
   failure (offline, conflict, import-broken) — it returns a
   :class:`ReconcileResult` describing the outcome and normally leaves
@@ -3372,7 +3396,7 @@ def reconcile_clone(
   """
   result = _reconcile_pass(
     repo, target_ref=target_ref, fetch_remote=fetch_remote,
-    progress=progress,
+    progress=progress, reviewed_evidence=reviewed_evidence,
   )
   if result.status == "skipped":
     return result
@@ -5527,15 +5551,18 @@ def _reconcile_under_lock(
   """Serialize source updates with startup recovery using RECONCILE_LOCK.
 
   Owner Apply additionally validates its immutable review plan under the same
-  lock. The lock covers source, dependency installation, the frontend build
-  and rollback; browser progress reads use the durable phase record.
+  lock, and is refused as stale, with nothing applied, when the pass's own
+  fetch changed the evidence that plan was validated against. The lock covers
+  source, dependency installation, the frontend build and rollback; browser
+  progress reads use the durable phase record.
   """
   guard = contextlib.nullcontext() if lock_already_held else _reconcile_flock()
   with guard:
+    reviewed_evidence = None
     if plan_id is not None:
       if current_sha is None:
         raise PlatformUpdateError("update_plan_invalid")
-      _validate_update_plan(
+      reviewed_evidence = _validate_update_plan(
         repo,
         plan_id=plan_id,
         current_sha=current_sha,
@@ -5562,7 +5589,10 @@ def _reconcile_under_lock(
       # Unreviewed operator calls refresh first; a shallow replay may deepen.
       fetch_remote=plan_id is None,
       progress=progress,
+      reviewed_evidence=reviewed_evidence,
     )
+    if result.status == "stale":
+      raise PlatformUpdateError("update_plan_stale")
     # `upstream` is moved only by a successful/contained reconcile to the
     # fetched release target. Capture its immutable oid before releasing the
     # cross-process lock; local commits on main are intentionally not a

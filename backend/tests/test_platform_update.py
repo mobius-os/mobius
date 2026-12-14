@@ -2772,13 +2772,14 @@ def test_reconcile_pins_upstream_hook_source_before_unlock(monkeypatch, tmp_path
     events.append("unlocked")
 
   def fake_reconcile(
-    repo_path, *, target_ref, fetch_remote, progress,
+    repo_path, *, target_ref, fetch_remote, progress, reviewed_evidence,
   ):
     assert events == ["locked"]
     assert repo_path == repo
     assert target_ref == pu.DEFAULT_TARGET_REF
     assert fetch_remote is True
     assert progress is None
+    assert reviewed_evidence is None
     return pu.ReconcileResult("up_to_date", "pre", "pre", "target")
 
   def fake_rev(repo_path, ref):
@@ -9932,6 +9933,137 @@ def test_evidence_that_arrives_while_review_plans_makes_that_review_stale(
   assert reviewed["conflict_paths"] == ["backend/app/foo.py"]
   with pytest.raises(pu.PlatformUpdateError, match="update_plan_invalid"):
     pu.prepare_reviewed_update(**_reviewed_plan(reviewed), repo=platform)
+
+
+_LOCAL_HUNK = "LINE_A = 'LOCAL'"
+_MERGED_HUNK = "LINE_C = 300"
+_WORKING_EDIT = "VALUE = 'working edit'\n"
+
+
+def _shallow_install_on_a_stable_release_origin_publishes_later(
+  tmp_path: Path, origin: Path, *, track_all_branches: bool,
+) -> Path:
+  """A one-commit-deep install serving a stable release (the installed
+  release, then the main commit it ships) that keeps a local hunk, marked
+  ``owner-choice:local`` and witnessed as pull request #77's reviewed bytes.
+  Main merged #77 without that hunk, the owner has an uncommitted edit, and
+  origin publishes the release as ``stable`` only now: fetching every branch
+  brings it in, fetching main does not."""
+  _advance_origin(origin, edits={"backend/app/installed.py": "INSTALLED = 1\n"})
+  platform = tmp_path / "shallow"
+  _git(
+    tmp_path, "clone", "-q", "--depth", "1",
+    *(["--no-single-branch"] if track_all_branches else []),
+    f"file://{origin}", str(platform),
+  )
+  _git(platform, "branch", "-f", "upstream", "HEAD")
+  _write_frontend_build(platform)
+  shipped = _advance_origin(origin, edits={"backend/app/shipped.py": "SHIPPED = 1\n"})
+  pu._fetch(platform)
+  _git(platform, "merge", "-q", "--no-ff", "--no-commit", shipped)
+  release = _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", _LOCAL_HUNK),
+  }, msg="stable release")
+  app_git.mark_overlay_disposition(platform, release, "owner-choice:local")
+  merge = _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_C = 3", _MERGED_HUNK),
+  }, msg="Rewrite main (#77)")
+  pu._fetch(platform)
+  app_git.record_merged_contribution(
+    platform, number=77, repo_slug=app_git.PLATFORM_RELEASE_REPO,
+    head_sha=release, merge_sha=merge, paths=["backend/app/main.py"],
+  )
+  _git(platform, "push", "-q", f"file://{origin}", f"{release}:refs/heads/stable")
+  (platform / "backend/app/foo.py").write_text(_WORKING_EDIT)
+  assert pu._is_shallow(platform) and not pu._rev(platform, _STABLE_REF)
+  return platform
+
+
+def _checkout_state(platform: Path) -> dict:
+  return {
+    "head": _git(platform, "rev-parse", "HEAD", "main").stdout,
+    "attached": _git(platform, "symbolic-ref", "HEAD").stdout,
+    "status": _git(platform, "status", "--porcelain", "--untracked-files=all").stdout,
+    "unstaged": _git(platform, "diff").stdout,
+    "staged": _git(platform, "diff", "--cached").stdout,
+    "flags": [flag.exists() for flag in (
+      pu.CONFLICT_FLAG, pu.ROLLED_BACK_FLAG, pu.RECONCILE_PRE_FLAG,
+    )],
+  }
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_apply_whose_deepening_fetches_stable_is_stale_and_changes_nothing(
+  clone_env, tmp_path,
+):
+  """Apply deepens a diverged shallow checkout after it validated the plan.
+  On a checkout that tracks every branch that fetch brings in stable, which
+  would retire the local hunk Review showed as kept."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=True,
+  )
+  reviewed = pu.platform_update_preview(platform)
+  assert (reviewed["conflict_paths"], reviewed["retired_paths"]) == ([], [])
+  before = _checkout_state(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^update_plan_stale$"):
+    await pu.apply_platform_update(
+      SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+    )
+
+  assert pu._rev(platform, _STABLE_REF)
+  assert _checkout_state(platform) == before
+  assert before["flags"] == [False, False, False]
+  assert _LOCAL_HUNK in (platform / "backend/app/main.py").read_text()
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+  assert pu.platform_update_progress()["error"] == "update_plan_stale"
+  # The fresh Review shows what the update now sets aside.
+  fresh = pu.platform_update_preview(platform)
+  assert fresh["plan_id"] != reviewed["plan_id"]
+  assert [item["path"] for item in fresh["retired_paths"]] == ["backend/app/main.py"]
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_apply_that_deepens_a_main_only_checkout_still_applies(
+  clone_env, tmp_path,
+):
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=False,
+  )
+  reviewed = pu.platform_update_preview(platform)
+  assert (reviewed["conflict_paths"], reviewed["retired_paths"]) == ([], [])
+
+  await pu.apply_platform_update(
+    SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+  )
+
+  assert not pu._is_shallow(platform) and not pu._rev(platform, _STABLE_REF)
+  assert pu._is_ancestor(platform, reviewed["target_sha"], "main")
+  main_py = (platform / "backend/app/main.py").read_text()
+  assert _LOCAL_HUNK in main_py and _MERGED_HUNK in main_py
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+
+
+def test_an_unreviewed_reconcile_whose_deepening_fetches_stable_still_proceeds(
+  clone_env, tmp_path,
+):
+  """No owner reviewed a plan here, so there is none to go stale: the pass
+  plans with the history it just fetched."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=True,
+  )
+
+  res = pu.reconcile_clone(platform, fetch_remote=False)
+
+  assert res.status == "updated", res
+  assert not pu._is_shallow(platform) and pu._rev(platform, _STABLE_REF)
+  assert [item.path for item in res.reconciliation.retired_paths] == [
+    "backend/app/main.py",
+  ]
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
 
 
 # --- A stalled update is surfaced and resumable ------------------------------
