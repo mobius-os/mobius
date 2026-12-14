@@ -1018,6 +1018,8 @@
     grid-template-columns: 1fr 1fr;
     gap: 8px;
   }
+  /* The third choice is a button like the other two, so it spans the card. */
+  .chat__recovery-action--auto { width: 100%; margin-top: 6px; }
 }
 .chat__recovery-action--outline {
   border-color: var(--border);
@@ -5738,3 +5740,36 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
 .chat__foot .chat__foot-handoffs > * { width: 100%; margin-bottom: 0; }
 .chat__foot .chat__foot-handoffs[inert],
 .chat__foot .chat__foot-handoffs[inert] * { pointer-events: none; }
+
+/* Phone: a pending limit keeps its whole line (no ellipsis), the state words
+   sit under it, and View recovery shares the row instead of taking its own. */
+@media (max-width: 560px) {
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) > :not(.chat__wait-line):not(.chat__wait-action) {
+    grid-column: 1 / -1;
+  }
+  .chat__handoffs .chat__wait-card > .chat__wait-action { padding: 0 8px 0 0; }
+  .chat__handoffs .chat__wait-card > .chat__wait-action .chat__wait-cancel { padding-inline: 8px; }
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) .chat__wait-summary { gap: 8px; padding-right: 4px; }
+  .chat__handoffs .chat__wait-summary { flex-wrap: wrap; }
+  .chat__handoffs .chat__wait-text {
+    flex: 1 1 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .chat__handoffs .chat__wait-meta {
+    order: 1;
+    flex-basis: 100%;
+    margin-left: 28px;
+    white-space: normal;
+  }
+  /* The last transcript card sits closer to the status bar above the composer. */
+  .chat__list:has(.chat__recovery-actionbar) {
+    padding-bottom: calc(var(--composer-h, 80px) + var(--chat-foot-safe-bottom) + 4px);
+  }
+}
