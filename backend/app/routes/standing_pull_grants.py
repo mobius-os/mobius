@@ -174,7 +174,7 @@ async def act_under_standing_grant(intent: StandingIntent, db: Session = Depends
   if intent.action != "repair-push" and live["base_tip"] != evidence["base_sha"]:
     raise HTTPException(403, grants.BASE_MOVED)
   if intent.action == "merge":
-    grants.require_green(live["checks"])
+    grants.require_green(live["checks"], body.head_sha)
   grant_id = grant.id
 
   def authorize():
@@ -184,7 +184,7 @@ async def act_under_standing_grant(intent: StandingIntent, db: Session = Depends
     if intent.action == "repair-push":
       # Receipts and removals are append-only history, and the push path re-proves the proposal itself.
       return
-    db.refresh(row)
+    routes._parent(db, row, principal)  # the run is live and not stopped; refreshes it
     if _evidence(row, body, intent.action)[2] != evidence:
       raise HTTPException(409, "The review evidence changed. Nothing was sent.")
 

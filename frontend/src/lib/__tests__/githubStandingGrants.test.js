@@ -49,7 +49,7 @@ test('the owner allows an organization, sees it with its account, and turns it o
     },
     revokeStandingGrant: async id => { calls.push(['revoke', id]); grants = []; return json({ revoked: id }) },
   }
-  const view = renderHook(() => GithubStandingGrant())
+  const view = renderHook(() => GithubStandingGrant({}))
   t.after(() => view.unmount())
   await tick(20)
   assert.equal(findButton(view.result.current, 'Allow').props.disabled, true)
@@ -72,7 +72,7 @@ test('a refusal is shown in the server words', async t => {
     standingGrants: async () => json({ grants: [], uses: [] }),
     allowStandingGrant: async () => json({ detail: 'Connect GitHub in Settings first.' }, 409),
   }
-  const view = renderHook(() => GithubStandingGrant())
+  const view = renderHook(() => GithubStandingGrant({}))
   t.after(() => view.unmount())
   await tick(20)
   findInput(view.result.current).props.onChange({ target: { value: 'acme' } })
@@ -80,4 +80,15 @@ test('a refusal is shown in the server words', async t => {
   await findButton(view.result.current, 'Allow').props.onClick()
   view.rerender()
   assert.match(JSON.stringify(view.result.current), /Connect GitHub in Settings first\./)
+})
+
+test('while GitHub is disconnected a standing grant can still be turned off, not allowed', async t => {
+  const original = api.github
+  t.after(() => { api.github = original })
+  api.github = { standingGrants: async () => json({ grants: [{ id: 'g1', repo_owner: 'acme', account: 'old' }], uses: [] }) }
+  const view = renderHook(() => GithubStandingGrant({ connected: false }))
+  t.after(() => view.unmount())
+  await tick(20)
+  assert.ok(findButton(view.result.current, 'Turn off'))
+  assert.ok(!findButton(view.result.current, 'Allow'))
 })

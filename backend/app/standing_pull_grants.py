@@ -129,8 +129,10 @@ def require_own_pull(grant: models.StandingPullGrant, row, original: dict, live:
     raise HTTPException(403, NOT_OWN_PULL)
 
 
-def require_green(checks: dict) -> None:
+def require_green(checks: dict, head_sha: str) -> None:
   """Every check on the head has passed: unlike the owner's own merge, none registered yet is not enough."""
+  if checks.get("headRefOid") != head_sha:
+    raise HTTPException(403, CHECKS_NOT_GREEN)
   commits = (checks.get("commits") or {}).get("nodes") or []
   rollup = (commits[0].get("commit") or {}).get("statusCheckRollup") if len(commits) == 1 else None
   if not rollup or rollup.get("state") != "SUCCESS":
@@ -139,7 +141,12 @@ def require_green(checks: dict) -> None:
 
 def record_use(db: Session, grant: models.StandingPullGrant, principal, row, action: str,
                repo: str, number: int, head_sha: str, evidence: dict) -> models.StandingPullGrantUse:
-  """Save the use before its write; refuse while an earlier use of this exact action is unsettled."""
+  """Save the use before its write; refuse while an earlier use of this exact action is unsettled.
+
+  The lookup and insert are not one statement: two simultaneous calls are fenced by the
+  guarded paths themselves (the merge attempt key, repair arming). A use a crash left
+  `applying` keeps fencing that head under the grant; the owner's card still works.
+  """
   earlier = db.query(models.StandingPullGrantUse.id).filter(
     models.StandingPullGrantUse.owner_id == grant.owner_id, models.StandingPullGrantUse.action == action,
     models.StandingPullGrantUse.repo == repo.lower(), models.StandingPullGrantUse.number == number,

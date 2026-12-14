@@ -206,6 +206,7 @@ export default function GithubConnection({ active = true, focusRef, attention = 
         <div className="settings-actions">
           <button type="button" className="settings__btn settings__btn--sm" onClick={() => start(includePrivate)}>Connect GitHub</button>
         </div>
+        <GithubStandingGrant connected={false} />
         {note}
       </div>
     ) : <p className="settings-item-panel__text">GitHub sign-in is not configured for this Möbius instance.</p>
@@ -240,7 +241,7 @@ export default function GithubConnection({ active = true, focusRef, attention = 
             {button('Cancel', () => setRemovePrivateOpen(false))}
           </div>
         </div> : null}
-        {!needsReconnect ? <GithubStandingGrant /> : null}
+        <GithubStandingGrant />
         {note}
       </div>
     )

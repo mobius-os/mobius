@@ -117,7 +117,7 @@ def test_a_grant_opens_the_reviewed_draft_for_review(landing):
 @pytest.mark.parametrize("case,reason", [
   ("stale_head", "NOT_REVIEWED"), ("stale_base", "BASE_MOVED"), ("needs_you", "NOT_REVIEWED"),
   ("superseded", "NOT_REVIEWED"), ("failing_checks", "CHECKS_NOT_GREEN"), ("no_checks", "CHECKS_NOT_GREEN"),
-  ("other_author", "NOT_OWN_PULL"), ("other_org", "NO_GRANT"), ("other_account", "ACCOUNT_CHANGED"),
+  ("checks_of_another_head", "CHECKS_NOT_GREEN"), ("other_author", "NOT_OWN_PULL"), ("other_org", "NO_GRANT"), ("other_account", "ACCOUNT_CHANGED"),
   ("not_author_role", "NOT_OWN_PULL")])
 def test_the_card_is_still_needed_unless_every_condition_holds(landing, monkeypatch, case, reason):
   db, row, principal, effects = landing
@@ -137,6 +137,8 @@ def test_the_card_is_still_needed_unless_every_condition_holds(landing, monkeypa
   elif case == "no_checks":
     monkeypatch.setattr(reviews, "pull_checks", lambda *args: {
       **CHECKS, "commits": {"nodes": [{"commit": {"statusCheckRollup": None}}]}})
+  elif case == "checks_of_another_head":
+    monkeypatch.setattr(reviews, "pull_checks", lambda *args: {**CHECKS, "headRefOid": NEW})
   elif case == "other_author":
     monkeypatch.setattr(reviews, "current_pull", lambda *args: (REPO, {**PULL, "user": {"id": 7}}))
   elif case == "other_org":
@@ -151,6 +153,38 @@ def test_the_card_is_still_needed_unless_every_condition_holds(landing, monkeypa
   error = refused(act, db, principal, "merge")
   assert (error.status_code, error.detail) == (403, getattr(standing.grants, reason))
   assert effects == [] and uses(db) == []
+
+
+def test_the_pinned_identities_are_the_ones_the_guarded_paths_compare(landing):
+  db, row, principal, effects = landing
+  grant(db, principal)
+  act(db, principal, "merge")
+  act(db, principal, "ready")
+  target = {"repo": ITEM["repo"], "pr_id": "PR_7"}
+  merge_identity, _actor = routes.direct_merge.merge_identity(None, None, target, "squash")
+  assert effects[0][2] == merge_identity
+  assert effects[1][2] == routes.pull_status.status_identity({**target, "actor_id": 42})
+
+
+@pytest.mark.parametrize("change", ["evidence", "stopped"])
+def test_evidence_changing_or_the_run_stopping_mid_flight_sends_nothing(landing, monkeypatch, change):
+  db, row, principal, effects = landing
+  grant(db, principal)
+
+  async def merge(gh, cwd, body, authorize, db_, owner_id, **kwargs):
+    if change == "evidence":  # a new reviewer registered for this head resets the item
+      all_clear(db, row, state="reviewing")
+    else:
+      # The owner pressed Stop on this review; the conversation itself is still running.
+      row.outcomes_json = {**row.outcomes_json, routes.REVIEW_STOP_KEY: {"state": "requested"}}
+      db.commit()
+    authorize()
+
+  monkeypatch.setattr(routes.direct_merge, "merge_exact_pull", merge)
+  error = refused(act, db, principal, "merge")
+  assert error.detail == (standing.grants.NOT_REVIEWED if change == "evidence"
+                          else "This review was stopped. No new action was started.")
+  assert [use.state for use in uses(db)] == ["refused"]
 
 
 def test_revoking_the_grant_stops_the_next_action_and_one_already_under_way(landing, monkeypatch):
