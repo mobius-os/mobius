@@ -9940,6 +9940,27 @@ _MERGED_HUNK = "LINE_C = 300"
 _WORKING_EDIT = "VALUE = 'working edit'\n"
 
 
+def _origin_stable_release(
+  origin: Path, onto: str, ref: str, *, edits: dict | None = None,
+) -> str:
+  """Origin's own stable release: ``onto``, then main's tip, stored at ``ref``.
+
+  Built and pushed from origin's working clone, so no Git command that could
+  record a remote-tracking ref (a push does, and Git 2.56 records one even
+  for a push to a URL) runs in the install under test."""
+  work = origin.parent / "origin-work"
+  _git(work, "checkout", "-q", "--detach", onto)
+  _git(work, "merge", "-q", "--no-ff", "--no-commit", "main")
+  for rel, content in (edits or {}).items():
+    (work / rel).write_text(content)
+  _git(work, "add", "-A")
+  _git(work, "commit", "-q", "-m", "stable release")
+  release = _git(work, "rev-parse", "HEAD").stdout.strip()
+  _git(work, "push", "-q", "origin", f"HEAD:{ref}")
+  _git(work, "checkout", "-q", "main")
+  return release
+
+
 def _shallow_install_on_a_stable_release_origin_publishes_later(
   tmp_path: Path, origin: Path, *, track_all_branches: bool,
 ) -> Path:
@@ -9949,7 +9970,7 @@ def _shallow_install_on_a_stable_release_origin_publishes_later(
   Main merged #77 without that hunk, the owner has an uncommitted edit, and
   origin publishes the release as ``stable`` only now: fetching every branch
   brings it in, fetching main does not."""
-  _advance_origin(origin, edits={"backend/app/installed.py": "INSTALLED = 1\n"})
+  installed = _advance_origin(origin, edits={"backend/app/installed.py": "INSTALLED = 1\n"})
   platform = tmp_path / "shallow"
   _git(
     tmp_path, "clone", "-q", "--depth", "1",
@@ -9958,12 +9979,14 @@ def _shallow_install_on_a_stable_release_origin_publishes_later(
   )
   _git(platform, "branch", "-f", "upstream", "HEAD")
   _write_frontend_build(platform)
-  shipped = _advance_origin(origin, edits={"backend/app/shipped.py": "SHIPPED = 1\n"})
-  pu._fetch(platform)
-  _git(platform, "merge", "-q", "--no-ff", "--no-commit", shipped)
-  release = _local_commit(platform, edits={
+  _advance_origin(origin, edits={"backend/app/shipped.py": "SHIPPED = 1\n"})
+  # The install takes the release from a ref that is no branch, as an update
+  # to an exact release does, while origin has no stable branch at all.
+  release = _origin_stable_release(origin, installed, "refs/releases/next", edits={
     "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", _LOCAL_HUNK),
-  }, msg="stable release")
+  })
+  _git(platform, "fetch", "-q", "origin", "refs/releases/next")
+  _git(platform, "merge", "-q", "--ff-only", release)
   app_git.mark_overlay_disposition(platform, release, "owner-choice:local")
   merge = _advance_origin(origin, edits={
     "backend/app/main.py": _MAIN_PY.replace("LINE_C = 3", _MERGED_HUNK),
@@ -9973,10 +9996,7 @@ def _shallow_install_on_a_stable_release_origin_publishes_later(
     platform, number=77, repo_slug=app_git.PLATFORM_RELEASE_REPO,
     head_sha=release, merge_sha=merge, paths=["backend/app/main.py"],
   )
-  _git(platform, "push", "-q", f"file://{origin}", f"{release}:refs/heads/stable")
-  # Some Git versions record the pushed branch as a remote-tracking ref when
-  # the URL is origin's. This install has not fetched stable yet.
-  _git(platform, "update-ref", "-d", _STABLE_REF)
+  _git(origin, "update-ref", "refs/heads/stable", release)
   (platform / "backend/app/foo.py").write_text(_WORKING_EDIT)
   assert pu._is_shallow(platform) and not pu._rev(platform, _STABLE_REF)
   return platform
