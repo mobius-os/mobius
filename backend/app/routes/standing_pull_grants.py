@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
-from app import chat_queue, contribution_review_runs as reviews, models, standing_pull_grants as grants
+from app import chat_queue, contribution_review_runs as reviews, models, settled, standing_pull_grants as grants
 from app import contribution_direct_merge as direct_merge
 from app.config import get_settings
 from app.database import get_db
@@ -86,7 +86,8 @@ async def create_grant(body: GrantRequest, db: Session = Depends(get_db),
     raise HTTPException(409, "Connect GitHub in Settings first.") from exc
   if not isinstance(actor, dict) or not actor.get("id") or not actor.get("login"):
     raise HTTPException(409, "Connect GitHub in Settings first.")
-  async with chat_queue.get_transition_lock(f"standing-grant:{principal.owner.id}"):
+
+  def save() -> dict:
     for existing in grants.active_grants(db, principal.owner.id):
       if existing.repo_owner == body.repo_owner:
         if existing.actor_id == str(actor["id"]):
@@ -98,6 +99,9 @@ async def create_grant(body: GrantRequest, db: Session = Depends(get_db),
     db.add(grant)
     db.commit()
     return grants.view(grant)
+
+  async with chat_queue.get_transition_lock(f"standing-grant:{principal.owner.id}"):
+    return await settled.run_settled(save)
 
 
 @router.delete("/api/github/standing-grants/{grant_id}", dependencies=[Depends(reject_cross_site)])

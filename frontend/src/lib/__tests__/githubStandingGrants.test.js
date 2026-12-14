@@ -2,9 +2,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as tick } from 'node:timers/promises'
-import { api } from '../../api/client.js'
 import GithubStandingGrant from '../../components/SettingsView/GithubStandingGrant.jsx'
-import { describeUse, organizationName } from '../githubStandingGrants.js'
+import { describeUse, organizationName, standingGrantsApi } from '../githubStandingGrants.js'
 import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status })
@@ -36,19 +35,19 @@ test('each action under the grant reads as what happened to which version', () =
 })
 
 test('the owner allows an organization, sees it with its account, and turns it off', async t => {
-  const original = api.github
-  t.after(() => { api.github = original })
+  const original = { ...standingGrantsApi }
+  t.after(() => { Object.assign(standingGrantsApi, original) })
   let grants = []
   const calls = []
-  api.github = {
-    standingGrants: async () => json({ grants, uses: [] }),
-    allowStandingGrant: async name => {
+  Object.assign(standingGrantsApi, {
+    list: async () => json({ grants, uses: [] }),
+    allow: async name => {
       calls.push(['allow', name])
       grants = [{ id: 'g1', repo_owner: name, account: 'owner-login' }]
       return json(grants[0])
     },
-    revokeStandingGrant: async id => { calls.push(['revoke', id]); grants = []; return json({ revoked: id }) },
-  }
+    revoke: async id => { calls.push(['revoke', id]); grants = []; return json({ revoked: id }) },
+  })
   const view = renderHook(() => GithubStandingGrant({}))
   t.after(() => view.unmount())
   await tick(20)
@@ -66,12 +65,12 @@ test('the owner allows an organization, sees it with its account, and turns it o
 })
 
 test('a refusal is shown in the server words', async t => {
-  const original = api.github
-  t.after(() => { api.github = original })
-  api.github = {
-    standingGrants: async () => json({ grants: [], uses: [] }),
-    allowStandingGrant: async () => json({ detail: 'Connect GitHub in Settings first.' }, 409),
-  }
+  const original = { ...standingGrantsApi }
+  t.after(() => { Object.assign(standingGrantsApi, original) })
+  Object.assign(standingGrantsApi, {
+    list: async () => json({ grants: [], uses: [] }),
+    allow: async () => json({ detail: 'Connect GitHub in Settings first.' }, 409),
+  })
   const view = renderHook(() => GithubStandingGrant({}))
   t.after(() => view.unmount())
   await tick(20)
@@ -83,9 +82,9 @@ test('a refusal is shown in the server words', async t => {
 })
 
 test('while GitHub is disconnected a standing grant can still be turned off, not allowed', async t => {
-  const original = api.github
-  t.after(() => { api.github = original })
-  api.github = { standingGrants: async () => json({ grants: [{ id: 'g1', repo_owner: 'acme', account: 'old' }], uses: [] }) }
+  const original = { ...standingGrantsApi }
+  t.after(() => { Object.assign(standingGrantsApi, original) })
+  Object.assign(standingGrantsApi, { list: async () => json({ grants: [{ id: 'g1', repo_owner: 'acme', account: 'old' }], uses: [] }) })
   const view = renderHook(() => GithubStandingGrant({ connected: false }))
   t.after(() => view.unmount())
   await tick(20)

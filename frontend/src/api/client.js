@@ -1777,14 +1777,6 @@ export const api = {
       ...options, method: 'POST', body: JSON.stringify({ attempt_id: attemptId }),
     }),
     disconnect: (options = {}) => apiFetch('/github/connect', { ...options, method: 'DELETE' }),
-    // The owner's standing approval for their own reviewed PRs; only the owner's session can allow one.
-    standingGrants: (options = {}) => apiFetch('/github/standing-grants', options),
-    allowStandingGrant: (repoOwner, options = {}) => apiFetch('/github/standing-grants', {
-      ...options, method: 'POST', body: JSON.stringify({ repo_owner: repoOwner }),
-    }),
-    revokeStandingGrant: (grantId, options = {}) => apiFetch(`/github/standing-grants/${encodeURIComponent(grantId)}`, {
-      ...options, method: 'DELETE',
-    }),
   },
   // The sign-in behind a connection's permission card (Allow opens it).
   connectorConfirmations: {

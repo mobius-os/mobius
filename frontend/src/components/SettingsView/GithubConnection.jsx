@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import useAuthedImageUrl from '../../hooks/useAuthedImageUrl.js'
-import GithubStandingGrant from './GithubStandingGrant.jsx'
+import GithubStandingGrant from './LazyGithubStandingGrant.jsx'
 import {
   cancelGithubSignIn,
   disconnectGithub,
