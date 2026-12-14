@@ -86,7 +86,7 @@ OTHER_SESSION="${AGENT_BROWSER_SESSION:?}-phone"
 OTHER_PROFILE="${TMPDIR:?}/agent-browser-$OTHER_SESSION"
 AGENT_BROWSER_SESSION="$OTHER_SESSION" AGENT_BROWSER_PROFILE="$OTHER_PROFILE" \
   VIEWPORT_WIDTH=390 VIEWPORT_HEIGHT=844 \
-  bash "$SCRIPTS_DIR/agent-screenshot.sh" <route> "$OUT"
+  bash "$SCRIPTS_DIR/agent-screenshot.sh" <route> <out.png>
 AGENT_BROWSER_SESSION="$OTHER_SESSION" AGENT_BROWSER_PROFILE="$OTHER_PROFILE" agent-browser close
 python3 "$SCRIPTS_DIR/agent_browser_session_reset.py" "$OTHER_PROFILE" \
   && rm -rf "$OTHER_PROFILE" "$OTHER_PROFILE.capture.lock"
@@ -274,7 +274,7 @@ Loading a PNG into your vision (`Read` on Claude, `view_image` on Codex) lets YO
 1. Capture with the `screenshot` tool: the file lands in the chat's served media dir and the result carries the image itself **plus a ready-to-paste `![screenshot](/api/chats/…)` embed line**, so steps 2–3 are already done for it. For an already-open Möbius state, mint the unique final media path first and run `agent-screenshot.sh --current-page` with it; reserve raw `agent-browser screenshot "$OUT"` for non-Möbius pages. For an upload or unavoidable pre-existing tool output, publish the exact file with `publish_chat_image.py`. Only files under `media/` embed in replies; `/tmp` images preview only inside their protected tool activity.
 2. `Bash`: verify the final media file and authenticated response as above.
 3. `Read` / `view_image`: inspect that final media file.
-4. **Text** (same message, BEFORE interpreting): paste `![Meaningful caption](/api/chats/<resolved-chat-id>/media/<name>.png)`, then add a short explanation. Use the authenticated, relative `/api/` path, not a raw clickable protected URL; never put access tokens or signed query strings in links. The path must carry the resolved chat id; a literal `$CHAT_ID` only expands in Bash, never in markdown.
+4. **Text** (same message, BEFORE interpreting): paste the verified embed with a meaningful caption, `![Meaningful caption](/api/chats/<resolved-chat-id>/media/<name>.png)`, then add a short explanation. Use the authenticated, relative `/api/` path, not a raw clickable protected URL; never put access tokens or signed query strings in links. The path must carry the resolved chat id; a literal `$CHAT_ID` only expands in Bash, never in markdown.
 5. Continue.
 
 **If you've seen the app working, the partner should too.** Embed first renders (even broken ones — they let the partner redirect early), major visual changes, working interactions, and especially error/unexpected-state screenshots. Near-identical verification frames can be skipped (judgment call). For structural questions ("does button X exist?"), `snapshot` is enough.
@@ -285,24 +285,14 @@ Loading a PNG into your vision (`Read` on Claude, `view_image` on Codex) lets YO
 
 Before calling a phone-layout change done, check:
 
-- **Focus and keyboard:** tap or focus each changed input; the focused field
-  stays visible, the page does not jump, and dismissing the keyboard restores
-  the layout. Headless capture cannot open a real on-screen keyboard.
+- **Focused fields:** focus each changed input at the phone width; it stays
+  visible and the page does not jump. Headless capture opens no on-screen
+  keyboard, so keyboard behaviour itself needs a physical device.
 - **Measure movement, not looks:** read the moving element's position before
   and after the interaction (`agent-browser get box <sel>`) and report both
   numbers; a screenshot that "looks right" can hide a shift.
 - **Label the evidence:** say whether each result came from an emulated phone
-  width (the separate phone session above) or a physical device.
-- **Device-only symptoms:** when the partner saw it only on a real phone, ask
-  them to confirm on that device before calling it fixed.
-
-Record which served revision each capture shows, in a file beside the image
-(`$OUT` is the media path minted above):
-
-```bash
-mapi /api/version | python3 -c 'import json,sys; v=json.load(sys.stdin); print(v.get("served_sha") or "unknown", v.get("serving_source"))' \
-  > "${OUT%.png}.served.txt"
-```
+  width (the separate session above) or a physical device.
 
 ## Light and dark
 

@@ -24,9 +24,6 @@ will do what. Avoid paid test calls unless the owner approved them.
   plain-language phrase in sentence case free of jargon, such as "Fixing the
   tray's closing conversation". It is presentation only; `name` stays the
   helper's identity.
-- The owner can message a helper directly from the helper's own chat. That
-  message reaches the helper as the owner's own input, and the parent's next
-  turn gets a short note about it, so expect a changed result.
 - Make `task` self-contained: outcome, relevant file paths, exact work scope,
   any read-only or editing constraints, and what verification means. Helpers do
   not see the parent's conversation. They use one trusted execution mode;
@@ -70,6 +67,11 @@ combined outcome, and state which provider did what.
 Use `message_agent` for a finished helper's follow-up, `stop_agent` to cancel,
 and `list_agents` to inspect an existing result. For a decision-changing note
 to a still-working helper, use the peer coordination tools instead.
+
+The owner can also message a core helper directly from the helper's own chat.
+The helper receives it framed as the owner's own words, which do not approve
+any action that needs the owner's confirmation, and your next turn gets a short
+note quoting it. Expect the helper's result to change accordingly.
 
 A helper's `ask_parent` question is addressed to its parent agent, and the
 owner sees it only as internal activity. When it is genuinely the owner's
