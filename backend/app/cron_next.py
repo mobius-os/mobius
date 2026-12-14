@@ -15,6 +15,7 @@ Nothing here starts, changes or reads a job; it only answers "when".
 
 from __future__ import annotations
 
+import re
 import shlex
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
@@ -231,12 +232,17 @@ class CronLine:
     return None
 
 
+# ``NAME=value``, and ``NAME = value``, which cron also accepts: a first word
+# followed by optional blanks and ``=`` is a setting, never a schedule.
+_SETTING = re.compile(r"[^\s=]+\s*=")
+
+
 def crontab_lines(text: str, zone: tzinfo = UTC) -> list[CronLine]:
   """Every job line of a crontab; comments and variable settings are skipped."""
   jobs = []
   for raw in text.splitlines():
     line = raw.strip()
-    if not line or line.startswith("#") or "=" in line.split(None, 1)[0]:
+    if not line or line.startswith("#") or _SETTING.match(line):
       continue
     job = _parse_job_line(line, zone)
     jobs.append(replace(job, managed_app_job=True) if app_cron.is_supervised_crontab_entry(line) else job)

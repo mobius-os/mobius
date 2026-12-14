@@ -299,3 +299,18 @@ def test_the_servers_zone_applies_to_every_plain_line_of_a_crontab():
 
 def test_an_empty_crontab_has_no_lines():
   assert crontab_lines("") == []
+
+
+@pytest.mark.parametrize("setting", [
+  'MAILTO=""', 'MAILTO = ""', "MAILTO= x@example.com", "SHELL =/bin/bash", "PATH\t=\t/usr/bin",
+])
+def test_a_variable_setting_is_skipped_with_or_without_spaces_around_the_equals_sign(setting):
+  lines = crontab_lines(f"{setting}\n0 0 * * * /data/apps/tidy/job.sh\n")
+
+  assert [(line.label, line.problem) for line in lines] == [("tidy/job.sh", None)]
+
+
+def test_a_job_line_that_is_really_unreadable_is_still_reported_not_taken_for_a_setting():
+  lines = crontab_lines("5 4 * *\n0 0 * * * bad = value\nnot a schedule = at all\n")
+
+  assert [bool(line.problem) for line in lines] == [True, False, True]
