@@ -3,8 +3,11 @@ import { createPortal } from 'react-dom'
 import { FolderShared } from '@openai/apps-sdk-ui/components/Icon'
 import useSharedFolders from '../../hooks/useSharedFolders.js'
 import { stopEverywhere } from '../../lib/sharedFolders/folderActions.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 export default function SharedFolderActivity() {
+  // Window-scoped by design (PaneHost.jsx): shared folders pause on every device, not one pane.
+  const windowHost = useOverlayHost('window').host
   const { activity } = useSharedFolders()
   if (!activity || typeof document === 'undefined') return null
   const where = activity.deviceLabel ? `${activity.folderName} on ${activity.deviceLabel}` : activity.folderName
@@ -24,6 +27,6 @@ export default function SharedFolderActivity() {
       <span className="screen-control-button__live" aria-hidden="true" />
       <span className="screen-control-button__stop">Stop</span>
     </button>,
-    document.body,
+    windowHost,
   )
 }

@@ -11,6 +11,7 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open.mjs'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 import { roleAllows } from '../../lib/projectMembership.js'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
@@ -211,6 +212,9 @@ export function dismissSettingsFromHistory(guard, { closeNow, keepOpen, closeAft
 }
 
 export default function ProjectSettings(props) {
+  // Window-scoped by design (PaneHost.jsx): the settings window spans the
+  // whole workspace. The window host resolves to the document body.
+  const windowHost = useOverlayHost('window').host
   const cardRef = useRef(null)
   // Editors holding unsaved text, by key, with the name the question uses.
   const dirtyRef = useRef(new Map())
@@ -274,6 +278,6 @@ export default function ProjectSettings(props) {
     <div className="project-settings__overlay" onPointerDown={event => { if (event.target === event.currentTarget) close() }}>
       <ProjectSettingsCard {...props} onClose={close} onSection={showSection} onDirtyChange={onDirtyChange} cardRef={cardRef} />
     </div>,
-    document.body,
+    windowHost,
   )
 }
