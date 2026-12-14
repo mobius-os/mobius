@@ -77,9 +77,9 @@ def edit_input_requests(
   # cannot replace their words, choose their answer, or recycle their key.
   if body.op != "withdraw" and (body.key or "").startswith("pr-status-"):
     raise HTTPException(403, "This status approval is controlled by the platform.")
-  # A shown request the agent withdrew or resolved leaves the owner's block
-  # at once (its commit publishes that); a new one or new words wait for the
-  # turn end.
+  # A shown request the agent withdrew, resolved or reworded changes the
+  # owner's block at once (its commit publishes that); a new request waits
+  # for the turn end.
   return _edit(db, chat, run, principal, body, spec)
 
 

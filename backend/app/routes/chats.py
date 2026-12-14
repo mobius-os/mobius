@@ -551,6 +551,8 @@ def _owner_projection_fields(db: Session, chat) -> dict:
   return {"owner_requests": projection["requests"],
           "owner_block_run_id": projection["block_run_id"],
           "owner_requests_version": projection["requests_version"]}
+
+
 _MAX_CHAT_SUMMARY_IDS = 200
 
 
