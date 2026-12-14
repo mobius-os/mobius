@@ -64,6 +64,15 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   `backend/app/schema_migrations.py`; never edit a migration already in the
   ledger. Test both a fresh database and the frozen previous-release upgrade
   fixture.
+- **Pane overlays.** A dialog, sheet, preview or viewer opened inside a
+  workspace pane belongs to that pane: it mounts in the pane host
+  (`frontend/src/components/ui/PaneHost.jsx`: `useOverlayHost()`, `PanePortal`),
+  centres in that pane and inerts only it, so a split workspace keeps its other
+  panes usable. Window scope is explicit (`useOverlayHost('window')`) and only
+  for surfaces that belong to the whole workspace. Never portal into
+  `document.body` or use `position: fixed` in a component; `npm run
+  test:overlays` fails on both unless `frontend/pane-overlay-allowlist.json`
+  names the rule and says why it is window-scoped.
 - **Bootstrap and privileged runtime.** `platform_activation.py` is the source of
   truth for the image-owned bootstrap allowlist. `backend/runtime/identity_broker.py`
   is served privileged source: the frozen `/app/runtime/served_runtime_launcher.py`

@@ -12,21 +12,27 @@ import UpdateRepairAction from './UpdateRepairAction.jsx'
 import AutomaticUpdatesRows from './AutomaticUpdatesRows.jsx'
 import { ChatPreviewSurface } from '../Shell/AppChatPreview.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
+import { usePaneHost } from '../ui/PaneHost.jsx'
 import './PlatformUpdates.css'
 
 const RESTART_CONFIRM_MIN_MS = 500
 
-export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef, previewHostRef }) {
+export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
   const automatic = <AutomaticUpdatesRows active={active} />
   return <><PlatformUpdatesView update={update} active={active} onOpenChat={onOpenChat}
-    inertBoundaryRef={inertBoundaryRef} previewHostRef={previewHostRef} automatic={automatic} />{agentPicker}</>
+    inertBoundaryRef={inertBoundaryRef} automatic={automatic} />{agentPicker}</>
 }
 
 // Rendered with the real controller hook in Settings; an injected snapshot lets
 // isolated tests exercise recovery presentation without mutating owner state.
-export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef, automatic = null }) {
+// The update's repair chat previews in the pane Settings renders in
+// (PaneHost.jsx), or in `previewHostRef` when given; outside any pane, opening
+// it navigates to the chat instead.
+export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, automatic = null }) {
+  const paneHostRef = usePaneHost()
+  const previewHostRef = previewHostRefProp || paneHostRef
   const { platform, cachedPlatform, rebuild, version, phase, busy } = update
   const [review, setReview] = useState(null)
   const [previewChatId, setPreviewChatId] = useState(null)

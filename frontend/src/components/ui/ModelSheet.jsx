@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
+import { useOverlayHost } from './PaneHost.jsx'
 import EffortStepper from './EffortStepper.jsx'
 import { modelEfforts } from './modelEfforts.js'
 import './ModelSheet.css'
@@ -60,14 +61,18 @@ export default function ModelSheet({
   )
   const closeRef = useRef(null)
   const dialogRef = useRef(null)
+  // Opened from a pane (a provider page, the update chooser in Settings), it
+  // covers and inerts only that pane.
+  const overlay = useOverlayHost()
   useDialogFocus({
     open,
     containerRef: dialogRef,
     initialFocusRef: closeRef,
     onClose,
+    ...overlay.focus,
   })
 
-  if (!open) return null
+  if (!open || !overlay.host) return null
 
   const noneSelected = !provider
   const selectedGroup = groups?.find(group => group.key === provider && group.models.some(row => row.id === model))
@@ -75,7 +80,7 @@ export default function ModelSheet({
   const SelectedLogo = selectedGroup?.Logo
   return createPortal(
     <div
-      className="model-sheet__backdrop"
+      className={`model-sheet__backdrop ${overlay.layerClass}`}
       role="presentation"
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) onClose()
@@ -189,6 +194,6 @@ export default function ModelSheet({
         </div>}
       </div>
     </div>,
-    document.body,
+    overlay.host,
   )
 }

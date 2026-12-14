@@ -36,6 +36,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
+import { PaneHostProvider } from '../ui/PaneHost.jsx'
 import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
 import { invalidateSharedRuntimeRead, sharedRuntimeRead } from './runtimeReads.js'
 import {
@@ -7416,7 +7417,10 @@ export default function ChatView({
     </div>
   )
   // One helper preview per chat pane, docked beside it or a sheet over it:
-  // opening another helper replaces the open one.
-  return <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
-    onInternalNav={internalNav}>{pane}</HelperPanelHost>
+  // opening another helper replaces the open one. Other previews opened inside
+  // this chat (PaneHost.jsx) mount in it too.
+  return <PaneHostProvider hostRef={chatRef}>
+    <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
+      onInternalNav={internalNav}>{pane}</HelperPanelHost>
+  </PaneHostProvider>
 }
