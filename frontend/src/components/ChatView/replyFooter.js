@@ -95,7 +95,7 @@ export function replyFooters({
       : !turnStarting ? 'settled'
         : continues || (liveIndex >= 0 && end !== settledEnd) || !thinkingShown ? 'working' : null
     // The server branches through a section of the running run only once the
-    // owner message that sealed it is saved directly after it
+    // steered message that sealed it is saved directly after it
     // (chat_branches.branch_rows). A section still held live above a steer its
     // cut has not reached is not sealed yet.
     const throughId = String(group.rows.at(-1).message.id ?? '')
@@ -105,7 +105,7 @@ export function replyFooters({
       || (throughId.startsWith(continuation) && /^\d+$/.test(throughId.slice(continuation.length)))
     const following = messages[group.end + 1]
     const branchReady = !ofRun || (!holdsLive && knownSection && isOwnerUserMessage(following)
-      && following.steered === true && following.steered_owner === true && following.kind == null)
+      && following.steered === true && following.kind == null)
     byGroup.set(group, {
       group, groups, state, end, branchReady, start: before + 1,
       truncated: before < 0 && offset > 0,

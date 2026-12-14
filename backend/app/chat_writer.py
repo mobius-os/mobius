@@ -5489,14 +5489,6 @@ class ChatWriterActor:
     stored_messages: list[dict] = []
     for raw_msg in raw_user_msgs:
       new_msg = dict(raw_msg)
-      # The owner stamp is removed below. Keep only the fact that proves a
-      # later branch boundary is visible owner speech (chat_branches): hidden,
-      # app-initiated, guest and agent steers must not seal a reply for a fork.
-      new_msg["steered_owner"] = bool(
-        raw_msg.get("_owner_input_at") and not raw_msg.get("hidden")
-        and raw_msg.get("_initiated_by_app_id") is None
-        and raw_msg.get("_browser_grant_id") is None
-      )
       new_msg.pop("_owner_authored", None)
       new_msg.pop("_owner_input_at", None)
       new_msg.pop("_agent_input", None)
