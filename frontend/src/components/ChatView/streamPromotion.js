@@ -409,15 +409,14 @@ export function chooseActiveAssistantDataKey({
   mirrorIndex,
   hasLivePayload,
   appendIndex,
-  ownerId = null,
-  ownerDisplayKey = null,
+  ownerId,
+  ownerDisplayKey,
 }) {
   const mirroredKey = mirroredMsg?.role === 'assistant' && !mirroredMsg.hidden
     ? (mirroredMsg.id || `${mirroredMsg.role}-${mirroredMsg.ts ?? mirrorIndex}`)
     : null
-  const latchOwned = !latched?.ownerId || !ownerId
-    || String(latched.ownerId) === String(ownerId)
-  if (!latched?.key || !latchOwned) {
+  // A latch made before the answer's id was known belongs to whichever answer is live.
+  if (!latched?.key || !assistantStreamBelongsToActiveMessage(latched.ownerId || ownerId, ownerId)) {
     // An answer that already painted keeps the key it painted with.
     return ownerDisplayKey || mirroredKey || assistantAnchorKey(appendIndex)
   }

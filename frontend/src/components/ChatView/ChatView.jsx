@@ -1695,8 +1695,8 @@ export default function ChatView({
         runtimeRunning: !!data.running,
         localAuthoritative: preserveLocalTurn,
         authoritativeRefresh: authoritative,
-        runtimeOwnerId: data.active_assistant_message_id || null,
-        liveStreamOwnerId: liveStreamAssistantOwner(),
+        runtimeOwner: data.active_assistant_message_id,
+        liveOwner: liveStreamAssistantOwner(),
         messages: messagesRef.current,
       })
       if (adoptAssistantOwner) {
@@ -1855,8 +1855,8 @@ export default function ChatView({
       const adoptAssistantOwner = shouldAdoptRuntimeAssistantOwner({
         runtimeRunning: runtime.running,
         localAuthoritative,
-        runtimeOwnerId: runtime.activeAssistantMessageId,
-        liveStreamOwnerId: liveStreamAssistantOwner(),
+        runtimeOwner: runtime.activeAssistantMessageId,
+        liveOwner: liveStreamAssistantOwner(),
         messages: messagesRef.current,
       })
       if (adoptAssistantOwner) {
@@ -6155,7 +6155,7 @@ export default function ChatView({
     hasLivePayload: hasLiveAssistantPayload,
     appendIndex: offset + messages.length,
     ownerId: activeSourceId,
-    ownerDisplayKey: activeSourceId ? assistantDisplayKeys.get(activeSourceId) : null,
+    ownerDisplayKey: assistantDisplayKeys.get(activeSourceId),
   })
   const activeSteerContinuationIndex = activeMirrorMsgIdx >= 0
     ? activeMirrorMsgIdx
@@ -6184,14 +6184,12 @@ export default function ChatView({
     const latched = activeAssistantDataKeyRef.current
     if (latched?.key === streamingDataKey) {
       // A live answer can paint before its id is known; bind the latch once it is.
-      if (!latched.ownerId && activeSourceId) {
-        activeAssistantDataKeyRef.current = { ...latched, ownerId: activeSourceId }
-      }
+      latched.ownerId ||= activeSourceId
       return
     }
     activeAssistantDataKeyRef.current = {
       key: streamingDataKey,
-      ownerId: activeSourceId || null,
+      ownerId: activeSourceId,
       mirrorKey: activeMirrorMsg
         ? (activeMirrorMsg.id
             || `${activeMirrorMsg.role}-${activeMirrorMsg.ts ?? activeMirrorMsgIdx}`)

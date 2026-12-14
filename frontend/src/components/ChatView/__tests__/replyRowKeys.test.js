@@ -122,9 +122,9 @@ test('a latched key is reused only for the answer it was made for', () => {
 test('a running read cannot move the active answer back to a saved one under a live stream', () => {
   const messages = [savedAnswer('previous', 2, 'Merged.')]
   const read = extra => shouldAdoptRuntimeAssistantOwner({ runtimeRunning: true, localAuthoritative: true, messages, ...extra })
-  assert.equal(read({ runtimeOwnerId: 'previous', liveStreamOwnerId: 'current' }), false)
-  assert.equal(read({ runtimeOwnerId: 'previous', liveStreamOwnerId: 'current', authoritativeRefresh: true }), false)
-  assert.equal(read({ runtimeOwnerId: 'next', liveStreamOwnerId: 'current' }), true, 'an unsaved new run is adopted')
-  assert.equal(read({ runtimeOwnerId: 'previous', liveStreamOwnerId: null }), true, 'without a live stream the server decides')
-  assert.equal(read({ runtimeOwnerId: 'previous', liveStreamOwnerId: 'previous' }), true)
+  assert.equal(read({ runtimeOwner: 'previous', liveOwner: 'current' }), false)
+  assert.equal(read({ runtimeOwner: 'previous', liveOwner: 'current', authoritativeRefresh: true }), false)
+  assert.equal(read({ runtimeOwner: 'next', liveOwner: 'current' }), true, 'an unsaved new run is adopted')
+  assert.equal(read({ runtimeOwner: 'previous', liveOwner: null }), true, 'without a live stream the server decides')
+  assert.equal(read({ runtimeOwner: 'previous', liveOwner: 'previous' }), true)
 })

@@ -9,9 +9,9 @@ import { splitSteerMarkdown } from './markdown/steerMarkdownRange.js'
  * are not reconciled: React keeps the stale node and adds another copy of the
  * row on every render until the list remounts. */
 function uniqueRowKey(row, { offset, activeIndex, activeKey, displayKeys, usedKeys }) {
-  if (row.index === activeIndex && activeKey) return String(activeKey)
+  if (row.index === activeIndex && activeKey) return activeKey
   const ownKey = messageKey(row.message, offset + row.index)
-  const preferred = String(displayKeys.get(row.message.id) || ownKey)
+  const preferred = displayKeys.get(row.message.id) || ownKey
   let key = usedKeys.has(preferred) ? ownKey : preferred
   if (usedKeys.has(key)) key = `${ownKey}:${offset + row.index}`
   usedKeys.add(key)
@@ -26,7 +26,7 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
   const groups = new Map()
   // The active row keeps its scroll-anchor key; any other row that would
   // repeat a key falls back to its own identity.
-  const usedKeys = new Set(activeIndex >= 0 && activeKey ? [String(activeKey)] : [])
+  const usedKeys = new Set(activeIndex >= 0 && activeKey ? [activeKey] : [])
   const previousByKey = new Map()
   if (previousGroups) {
     for (const old of previousGroups.values()) previousByKey.set(old.rows[0].key, old)
