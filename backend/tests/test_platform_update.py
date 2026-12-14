@@ -9842,6 +9842,98 @@ def test_status_overlay_follows_a_newly_recorded_merge_witness(clone_env):
   )
 
 
+_STABLE_REF = "refs/remotes/origin/stable"
+
+
+def _unfetched_stable_release_keeping_a_merged_copy(platform: Path, origin: Path) -> str:
+  """Local main is a stable release (the installed release, then the main
+  commit it ships) that carries the reviewed bytes of pull request #77 and is
+  marked ``owner-choice:local``; main then merged a rewritten #77. Nothing is
+  fetched as ``origin/stable`` yet, so the release reads as local work."""
+  shipped = _advance_origin(origin, edits={"backend/app/shipped.py": "SHIPPED = 1\n"})
+  pu._fetch(platform)
+  _git(platform, "merge", "-q", "--no-ff", "--no-commit", shipped)
+  release = _local_commit(platform, edits={"backend/app/foo.py": _FOO_DRAFT},
+                          msg="stable release")
+  assert _parents(platform)[1] == shipped
+  app_git.mark_overlay_disposition(platform, release, "owner-choice:local")
+  merge = _advance_origin(origin, edits={"backend/app/foo.py": _FOO_MERGED},
+                          msg="Rewrite foo (#77)")
+  pu._fetch(platform)
+  app_git.record_merged_contribution(
+    platform, number=77, repo_slug=app_git.PLATFORM_RELEASE_REPO,
+    head_sha=release, merge_sha=merge, paths=["backend/app/foo.py"],
+  )
+  return release
+
+
+def _reviewed_plan(preview: dict) -> dict:
+  return {key: preview[key] for key in ("plan_id", "current_sha", "target_sha")}
+
+
+def test_a_stable_branch_fetched_after_review_makes_the_reviewed_plan_stale(clone_env):
+  """The stable tip decides which local commits are official, so it changes
+  what the planner sets aside without moving the local tip or the release."""
+  origin, platform = clone_env
+  release = _unfetched_stable_release_keeping_a_merged_copy(platform, origin)
+  reviewed = pu.platform_update_preview(platform)
+  assert reviewed["conflict_paths"] == ["backend/app/foo.py"]
+  assert reviewed["retired_paths"] == []
+
+  _git(platform, "update-ref", _STABLE_REF, release)
+
+  fresh = pu.platform_update_preview(platform)
+  assert fresh["conflict_paths"] == []
+  assert [item["path"] for item in fresh["retired_paths"]] == ["backend/app/foo.py"]
+  assert fresh["plan_id"] != reviewed["plan_id"]
+  # Prepare would now take the release's bytes where Review showed a conflict.
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_invalid"):
+    pu.prepare_reviewed_update(**_reviewed_plan(reviewed), repo=platform)
+  assert (platform / "backend/app/foo.py").read_text() == _FOO_DRAFT
+  assert not pu.CONFLICT_FLAG.exists()
+
+  record = pu.prepare_reviewed_update(**_reviewed_plan(fresh), repo=platform)
+  assert record["state"] == "prepared"
+  assert _git(
+    platform, "show", f"{record['prepared']}:backend/app/foo.py",
+  ).stdout == _FOO_MERGED
+
+
+def test_status_overlay_follows_a_newly_fetched_stable_branch(clone_env):
+  origin, platform = clone_env
+  release = _unfetched_stable_release_keeping_a_merged_copy(platform, origin)
+  assert pu.platform_status(platform)["local_overlay"]["retirable"]["files"] == 0
+
+  _git(platform, "update-ref", _STABLE_REF, release)
+
+  assert pu.platform_status(platform)["local_overlay"]["retirable"] == {
+    "files": 1, "prs": [77],
+  }
+
+
+def test_evidence_that_arrives_while_review_plans_makes_that_review_stale(
+  clone_env, monkeypatch,
+):
+  """Review reads the plan's evidence before it plans, so the id can only be
+  older than the plan it shows, which Apply refuses, and never newer."""
+  origin, platform = clone_env
+  release = _unfetched_stable_release_keeping_a_merged_copy(platform, origin)
+  planned = pu._final_tree_merge
+
+  def plan_then_fetch_stable(*args, **kwargs):
+    merged = planned(*args, **kwargs)
+    _git(platform, "update-ref", _STABLE_REF, release)
+    return merged
+
+  monkeypatch.setattr(pu, "_final_tree_merge", plan_then_fetch_stable)
+  reviewed = pu.platform_update_preview(platform)
+  monkeypatch.setattr(pu, "_final_tree_merge", planned)
+
+  assert reviewed["conflict_paths"] == ["backend/app/foo.py"]
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_invalid"):
+    pu.prepare_reviewed_update(**_reviewed_plan(reviewed), repo=platform)
+
+
 # --- A stalled update is surfaced and resumable ------------------------------
 
 _HOURS = 3600

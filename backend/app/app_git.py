@@ -1060,7 +1060,8 @@ def _resolve_commit(
 # ``stable`` (the previous release, then the main commit it ships), so main's
 # history never contains it. ``scripts/request-container-upgrade.py`` keeps a
 # copy, which ``test_request_container_upgrade`` pins.
-OFFICIAL_HISTORY_REFS = ("refs/remotes/origin/main", "refs/remotes/origin/stable")
+_MAIN_HISTORY_REF = "refs/remotes/origin/main"
+OFFICIAL_HISTORY_REFS = (_MAIN_HISTORY_REF, "refs/remotes/origin/stable")
 
 
 def official_history(source_dir: str | Path) -> list[str]:
@@ -4294,11 +4295,15 @@ def overlay_evidence_fingerprint(source_dir: str | Path) -> str:
 
   Disposition notes, merged-contribution witnesses and superseded drafts move
   without moving any branch, so the reviewed update plan and the status cache
-  key on this too. Empty when none exist.
+  key on this too. So does the fetched tip of an official branch, which
+  decides the commits ``overlay_units`` does not count as local. Main's tip
+  is not listed: a reviewed plan names its exact release and stays valid
+  when a later check advances main. Empty when none exist.
   """
   proc = _run(
     Path(source_dir), "for-each-ref", "--format=%(refname) %(objectname)",
     OVERLAY_NOTES_REF, MERGED_CONTRIBUTION_PREFIX, _SUPERSEDED_DRAFT_PREFIX,
+    *(ref for ref in OFFICIAL_HISTORY_REFS if ref != _MAIN_HISTORY_REF),
     check=False,
   )
   listing = proc.stdout.strip()

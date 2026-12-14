@@ -85,3 +85,19 @@ def test_a_stable_release_under_local_work_is_not_a_local_unit(clone):
   _git(repo, "update-ref", _STABLE, clone["release"])
 
   assert subjects() == ["local-work"]
+
+
+def test_the_stable_tip_is_overlay_evidence_and_main_s_is_not(clone):
+  """A reviewed update plan and the status summary key on the evidence. The
+  stable tip changes which commits are local without moving the local tip or
+  the release; a plan names its exact release, so main may advance under it."""
+  repo = clone["repo"]
+  assert app_git.overlay_evidence_fingerprint(repo) == ""
+
+  _git(repo, "update-ref", _MAIN, clone["shipped"])
+  assert app_git.overlay_evidence_fingerprint(repo) == ""
+
+  _git(repo, "update-ref", _STABLE, clone["previous"])
+  first = app_git.overlay_evidence_fingerprint(repo)
+  _git(repo, "update-ref", _STABLE, clone["release"])
+  assert first and app_git.overlay_evidence_fingerprint(repo) not in ("", first)

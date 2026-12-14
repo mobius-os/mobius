@@ -783,8 +783,9 @@ def _update_plan_id(
   """Deterministic identity for the exact local tip + reviewed release pair.
 
   ``evidence`` is ``app_git.overlay_evidence_fingerprint``: a disposition note
-  or merged-contribution witness written after Review changes what Apply
-  sets aside, so it makes the reviewed plan stale.
+  or merged-contribution witness written after Review, or an official branch
+  fetched after it, changes what Apply sets aside, so it makes the reviewed
+  plan stale.
   """
   if image_digest:
     material = f"mobius-platform-update-v2\0{current_sha}\0{target_sha}\0{image_digest}"
@@ -5996,8 +5997,8 @@ def park_update_for_agent(
 
 
 # Status is polled; the summary walks local history, so it is recomputed only
-# when the local tip, the installed release, the checked target, or a
-# disposition note or merged-contribution witness moves.
+# when the local tip, the installed release, the checked target, or the
+# overlay evidence (``app_git.overlay_evidence_fingerprint``) moves.
 _overlay_summary_cache: dict[tuple, dict | None] = {}
 _OVERLAY_SUMMARY_MISS = object()
 _LARGE_OVERLAY_FILES = 100
@@ -6513,6 +6514,10 @@ def _platform_update_preview_unlocked(
   image_digest: str | None = None,
 ) -> PlatformUpdatePreview:
   """Build one preview while the reconcile lock holds its source snapshot."""
+  # Read before the merge is planned: evidence written meanwhile then leaves
+  # this preview's id behind the plan it shows, which Apply refuses, instead
+  # of approving a plan the owner never saw.
+  evidence = app_git.overlay_evidence_fingerprint(repo)
   local_sha = _update_source_tip(repo)
   if target_sha:
     if not re.fullmatch(r"[0-9a-f]{40}", target_sha):
@@ -6541,8 +6546,7 @@ def _platform_update_preview_unlocked(
         actionable=True,
         operation="finish",
         plan_id=_update_plan_id(
-          local_sha, target, image_digest,
-          evidence=app_git.overlay_evidence_fingerprint(repo),
+          local_sha, target, image_digest, evidence=evidence,
         ),
         activation=activation,
       )
@@ -6559,10 +6563,8 @@ def _platform_update_preview_unlocked(
       actionable=True, operation="update",
       current_sha=local_sha, target_sha=target,
       plan_id=(
-        _update_plan_id(
-          local_sha, target, image_digest,
-          evidence=app_git.overlay_evidence_fingerprint(repo),
-        ) if local_sha else None
+        _update_plan_id(local_sha, target, image_digest, evidence=evidence)
+        if local_sha else None
       ),
       image_digest=image_digest,
       activation=incoming_activation,
@@ -6597,10 +6599,8 @@ def _platform_update_preview_unlocked(
     actionable=True, operation="update",
     current_sha=local_sha, target_sha=target,
     plan_id=(
-      _update_plan_id(
-        local_sha, target, image_digest,
-        evidence=app_git.overlay_evidence_fingerprint(repo),
-      ) if local_sha else None
+      _update_plan_id(local_sha, target, image_digest, evidence=evidence)
+      if local_sha else None
     ),
     image_digest=image_digest,
     activation=incoming_activation,
