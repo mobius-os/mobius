@@ -55,7 +55,8 @@ def moving_base(monkeypatch, live, *, status="ahead", base_files=None, pr_files=
   """GitHub reads: the live target tip and a compare from the reviewed base.
 
   base_files and pr_files, when given, are what the compare and the PR's file
-  list report; otherwise those reads carry no file list.
+  list report (a base_files entry may be a full compare file dict); otherwise
+  those reads carry no file list.
   """
   state = {"live": live, "status": status, "compares": []}
   monkeypatch.setattr(domain, "assert_current_base", REAL_ASSERT_CURRENT_BASE)
@@ -67,7 +68,8 @@ def moving_base(monkeypatch, live, *, status="ahead", base_files=None, pr_files=
       state["compares"].append((old, new))
       return {"status": state["status"], "base_commit": {"sha": old},
               "merge_base_commit": {"sha": old if state["status"] == "ahead" else "0" * 40},
-              **({"total_commits": 2, "files": [{"filename": f} for f in base_files]} if base_files is not None else {})}
+              **({"total_commits": 2, "files": [f if isinstance(f, dict) else {"filename": f} for f in base_files]}
+                 if base_files is not None else {})}
     if "/files?" in endpoint and pr_files is not None:
       return [{"filename": f} for f in pr_files]
     if "/pulls/" in endpoint:
@@ -382,6 +384,20 @@ def test_re_reviewer_is_briefed_with_the_earlier_verdict_and_what_the_base_gaine
   assert stale.value.status_code == 422
 
 
+def test_a_base_rename_of_a_file_this_pr_edits_counts_as_overlap(setup, monkeypatch):
+  db, row, principal = clear_takeover(setup, monkeypatch)
+  moving_base(monkeypatch, NEW_BASE, pr_files=["owned.py"], base_files=[
+    {"filename": "moved.py", "previous_filename": "owned.py", "status": "renamed"}, "elsewhere.py"])
+  from app import delegations
+  async def fake_start(db, child, prompt, **kwargs):
+    return True
+  monkeypatch.setattr(delegations, "ensure_delegation_started", fake_start)
+  advanced = item(asyncio.run(routes.start_independent_reviewer(1, row.id, routes.PullIdentity(**ITEM), db, principal)))
+  context = advanced["base_advance"]["review_context"]
+  assert context["base_files"] == ["elsewhere.py", "moved.py", "owned.py"]
+  assert context["overlap"] == ["owned.py"]
+
+
 def test_unreadable_base_delta_still_advances_and_says_so(setup, monkeypatch):
   from app import delegations
   db, row, principal = clear_takeover(setup, monkeypatch)
@@ -425,6 +441,10 @@ def test_a_reviewer_finishing_after_the_base_moved_still_records_its_verdict(set
                               scope=sorted(routes.SCOPE), tests="passed", tests_passed=True, reviewed_base_sha=BASE)
   recorded = asyncio.run(routes.independent_review(1, row.id, body, db, reviewer))
   assert NEW_BASE in recorded["base_moved"]
+  # A retried report of the same execution returns the same receipt and note.
+  retried = asyncio.run(routes.independent_review(1, row.id, body, db, reviewer))
+  assert retried["independent_receipt_id"] == recorded["independent_receipt_id"]
+  assert retried["base_moved"] == recorded["base_moved"]
   saved = row.outcomes_json[domain.key(ITEM)]["independent_reviews"][-1]
   assert (saved["head_sha"], saved["base_sha"]) == (SHA, BASE)
   # The owning review's all-clear observes the advance instead of merging.

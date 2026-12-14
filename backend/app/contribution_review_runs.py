@@ -1104,7 +1104,10 @@ def base_advance_review_context(gh, cwd, target, live, compare, previous) -> dic
     except _CONTEXT_READ_ERRORS:
       compare = None
   files = compare.get("files") if isinstance(compare, dict) else None
-  base_files = (sorted({f["filename"] for f in files if isinstance(f, dict) and isinstance(f.get("filename"), str)})
+  # Both sides of a base rename, as the PR's own list has: a PR editing the old
+  # name is the overlap most likely to conflict.
+  base_files = (sorted({name for f in files if isinstance(f, dict)
+                        for name in (f.get("filename"), f.get("previous_filename")) if isinstance(name, str)})
                 if isinstance(files, list) else None)
   # The PR's own files only matter for the overlap with a readable base list.
   pr_files = None if base_files is None else pull_files(gh, cwd, target)

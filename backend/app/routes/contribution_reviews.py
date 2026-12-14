@@ -2189,10 +2189,14 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
         "scope": body.scope, "tests": body.tests, "tests_passed": body.tests_passed,
         "review_chat_id": principal.chat_id, "review_run_id": principal.run_id,
         "delegation_id": child.id}
+      moved = {} if moved_to is None else {"base_moved": (
+        f"Recorded for head {target['head_sha']} against base {target['base_sha']} only. The target branch "
+        f"has since moved to {moved_to}, so this verdict cannot authorize a merge of the new base; that "
+        "needs a fresh independent review against it.")}
       if existing:
         if any(existing[k] != receipt[k] for k in receipt if k != "id"):
           raise HTTPException(409, "This independent review execution already recorded different evidence.")
-        return {"independent_receipt_id": existing["id"], "run": _run_view(db, row)}
+        return {"independent_receipt_id": existing["id"], "run": _run_view(db, row), **moved}
       if any(r.get("delegation_id") == child.id and r.get("head_sha") == body.head_sha
              and r.get("base_sha") == body.reviewed_base_sha for r in receipts):
         raise HTTPException(409, "This reviewer delegation already reported on this head and base. "
@@ -2202,10 +2206,6 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
       receipts.append(receipt)
       reviews.save_outcome(db, row, reviews.key(target), {**previous,
         "state": previous.get("state", "reviewing"), "independent_reviews": receipts})
-      moved = {} if moved_to is None else {"base_moved": (
-        f"Recorded for head {target['head_sha']} against base {target['base_sha']} only. The target branch "
-        f"has since moved to {moved_to}, so this verdict cannot authorize a merge of the new base; that "
-        "needs a fresh independent review against it.")}
       return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row), **moved}
 
 
