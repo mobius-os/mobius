@@ -71,6 +71,35 @@ def test_raw_cron_jobs_are_found_by_their_place_under_the_cron_daemon(tmp_path):
   assert jobs == ("_self-reminders/job.sh",)
 
 
+@pytest.mark.parametrize("command", [
+  "rsync -a /data /backup/app-job-runner.py",
+  "/bin/tar czf /backup/app-job-runner.py.tgz /data",
+  "python3 /data/apps/x/job.py --note app-job-runner.py",
+])
+def test_a_file_named_like_the_runner_does_not_hide_a_raw_job(tmp_path, command):
+  write_process(tmp_path, 1, 0, "init")
+  write_process(tmp_path, 10, 1, "cron")
+  write_process(tmp_path, 11, 10, "cron")
+  write_process(tmp_path, 12, 11, "sh", ["/bin/sh", "-c", command])
+
+  assert running_raw_cron_jobs(tmp_path) != ()
+
+
+def test_only_a_job_the_runner_invokes_is_left_to_its_own_lock(tmp_path):
+  write_process(tmp_path, 1, 0, "init")
+  write_process(tmp_path, 10, 1, "cron")
+  write_process(tmp_path, 11, 10, "cron")
+  write_process(tmp_path, 12, 11, "sh", [
+    "/bin/sh", "-c", "python3 /app/scripts/app-job-runner.py --scheduled 9 /data/apps/k/job.sh",
+  ])
+  write_process(tmp_path, 13, 10, "cron")
+  write_process(tmp_path, 14, 13, "python3", [  # the shell exec'd the runner directly
+    "python3", "/app/scripts/app-job-runner.py", "--wall-clock", "UTC", "0 3 * * *", "9", "/data/apps/k/job.sh",
+  ])
+
+  assert running_raw_cron_jobs(tmp_path) == ()
+
+
 def test_a_process_name_with_spaces_and_brackets_does_not_confuse_the_parent_lookup(tmp_path):
   write_process(tmp_path, 1, 0, "init")
   write_process(tmp_path, 10, 1, "cron")

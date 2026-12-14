@@ -402,9 +402,15 @@ def _supervised_job_path(tokens: list[str]) -> str | None:
   return argv[1]
 
 
+def is_supervised_command(tokens: list[str]) -> bool:
+  """Whether these shell words invoke the platform app-job runner, as a schedule
+  or a running process does; a file named like the runner is not evidence."""
+  return _supervised_job_path(tokens) is not None
+
+
 def is_supervised_crontab_entry(line: str) -> bool:
   """Whether cron actually invokes the platform app-job runner."""
-  return _supervised_job_path(_crontab_command_tokens(line)) is not None
+  return is_supervised_command(_crontab_command_tokens(line))
 
 
 def is_wall_clock_gate(line: str) -> bool:

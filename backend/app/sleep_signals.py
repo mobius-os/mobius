@@ -40,7 +40,6 @@ PROC_ROOT = Path("/proc")
 CRONTAB_REFRESH_SECS = 10 * 60
 _CRON_DAEMON_COMM = "cron"
 # Supervised app jobs hold a lock instance_idle already reports.
-_SUPERVISED_JOB_RUNNER = "app-job-runner.py"
 _SHELLS = frozenset({"sh", "bash", "dash"})
 _SCRIPT_INTERPRETERS = _SHELLS | {"python", "python3", "node"}
 _JOB_COMMAND = re.compile(r"[./a-zA-Z0-9_][./a-zA-Z0-9_-]*")
@@ -318,7 +317,7 @@ def running_raw_cron_jobs(proc_root: Path = PROC_ROOT) -> tuple[str, ...]:
   commands = [_command_line(proc_root, pid) for pid in shells]
   return tuple(
     _job_label(argv) for argv in commands
-    if argv and _SUPERVISED_JOB_RUNNER not in " ".join(argv)
+    if argv and not app_cron.is_supervised_command(_cron_job_words(argv))
   )
 
 
