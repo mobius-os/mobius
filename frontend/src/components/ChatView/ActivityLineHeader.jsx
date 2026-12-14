@@ -1,11 +1,20 @@
 import { forwardRef } from 'react'
 import {
   Agent,
+  Bell,
+  Brain,
+  Calendar,
+  CircleQuestion,
+  Clock,
+  ConnectApps,
   Dot,
   EditPencil,
   FileDocument,
+  Folder,
   Globe,
   ImageSquare,
+  Mail,
+  Reload,
   Search,
   Sparkle,
   Tasks,
@@ -27,6 +36,15 @@ const ACTIVITY_ICONS = {
   skill: Sparkle,
   sparkle: Sparkle,
   agents: Agent,
+  ask: CircleQuestion,
+  restart: Reload,
+  notify: Bell,
+  wait: Clock,
+  memory: Brain,
+  mail: Mail,
+  calendar: Calendar,
+  drive: Folder,
+  connector: ConnectApps,
 }
 
 export function ActivityTypeIcon({ kind }) {

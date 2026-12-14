@@ -10,7 +10,7 @@ import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
 import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
-import { toolActivityIcon } from './toolActivityLabel.js'
+import { ownerAskedHeading, ownerAskedIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
@@ -805,6 +805,8 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
   )
 }
 
+const TRACE_KIND_NAMES = { approval: 'Approval', restart: 'Restart', secret: 'Secure input' }
+
 /**
  * The quiet, read-only mark a question leaves at the reply that first asked
  * it, once its open block is no longer drawn there: one short line per prompt
@@ -814,16 +816,19 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
  */
 export function AsideTrace({ rowKey, asked, nativeHeader = false }) {
   if (!asked?.length) return null
+  // The heading names the kind of request; mixed lines name their own.
+  const mixed = new Set(asked.map(item => item.kind)).size > 1
+  const icon = ownerAskedIcon(asked)
   return (
     <li className={`chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside${nativeHeader ? ' owner-requests-row--detail' : ''}`} data-key={rowKey}>
       <div className="chat__tool chat__tool--done chat__tool--compact">
         {!nativeHeader && <div className="chat__tool-header">
-          <span className="chat__tool-icon" data-tool-kind={toolActivityIcon('AskControl')} aria-hidden="true"><ActivityTypeIcon kind={toolActivityIcon('AskControl')} /></span>
-          <span className="chat__tool-name">{asked.length === 1 ? 'Asked a question' : `Asked ${asked.length} questions`}</span>
+          <span className="chat__tool-icon" data-tool-kind={icon} aria-hidden="true"><ActivityTypeIcon kind={icon} /></span>
+          <span className="chat__tool-name">{ownerAskedHeading(asked)}</span>
         </div>}
         <ul className="owner-requests__trace-list">
           {asked.map(item => <li key={item.id} title={item.prompt}>
-            {item.kind === 'approval' && <span className="owner-requests__trace-kind">Approval · </span>}
+            {mixed && TRACE_KIND_NAMES[item.kind] && <span className="owner-requests__trace-kind">{TRACE_KIND_NAMES[item.kind]} · </span>}
             {item.prompt}
           </li>)}
         </ul>

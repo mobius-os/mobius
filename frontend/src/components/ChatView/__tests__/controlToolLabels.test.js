@@ -84,22 +84,62 @@ test('JSON control details preserve the same wording as summarized inputs', () =
 test('app and screenshot tools name their target', () => {
   assert.equal(
     toolCallLabel(tool('mobius_control:screenshot', 'route=/shell/?app=4, content_only=True')),
-    'Took a screenshot of /shell/?app=4',
+    'Took a screenshot of an app',
   )
   assert.equal(toolCallLabel(tool('mcp__mobius_control__apply_app', 'source_dir=/data/apps/notes')), 'Applied app notes')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__notify_owner', 'title=Ready, body=Built')), 'Notified you: Ready')
   assert.equal(toolActivityIcon(effectiveToolName(tool('mcp__mobius_control__screenshot', ''))), 'image')
 })
 
-test('a screenshot taken by app id names the app instead of ending at "of"', () => {
-  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'app_id=9')), 'Took a screenshot of app 9')
-  assert.equal(toolCallLabel(tool('mobius_control:screenshot', JSON.stringify({ app_id: 15 }))), 'Took a screenshot of app 15')
-  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'app_id=9', 'running')), 'Taking a screenshot of app 9')
+test('a screenshot names what it captured, never a raw address', () => {
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'app_id=9')), 'Took a screenshot of an app')
+  assert.equal(toolCallLabel(tool('mobius_control:screenshot', JSON.stringify({ app_id: 15 }))), 'Took a screenshot of an app')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'app_id=9', 'running')), 'Taking a screenshot of an app')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', '')), 'Took a screenshot')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/shell/?chat=4e0041a9-78b2-4e93…, content_only=True')), 'Took a screenshot of a chat')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/apps/kanban-board/')), 'Took a screenshot of Kanban board')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/')), 'Took a screenshot of Möbius')
 })
 
 test("an installed app's own tool reads as app work, not an identifier", () => {
-  const row = tool('mcp__mobius_control__memory_search', 'prompt=launch plans, limit=5')
-  assert.equal(toolCallLabel(row), 'Memory search: launch plans')
+  const row = tool('mcp__mobius_control__notes_add_entry', 'title=Launch plans')
+  assert.equal(toolCallLabel(row), 'Notes add entry: Launch plans')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__search_search', 'query=foo')), 'Search: foo')
   assert.equal(toolGroupPastSummary([row]), 'Used app tools')
+})
+
+test('Memory, waits, the plan and friction notes read in plain words', () => {
+  const search = tool('mcp__mobius_control__memory_search', 'query=launch plans')
+  assert.equal(toolCallLabel(search), 'Searched Memory for launch plans')
+  assert.equal(toolCallLabel(tool('mobius_control:memory_read', JSON.stringify({ lookup_id: 'abc', selection: 'all' }))), 'Read Memory notes')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__memory_remember', 'fact=Prefers short replies')), 'Saved to Memory: Prefers short replies')
+  assert.equal(toolGroupPastSummary([search]), 'Used Memory')
+  assert.equal(toolActivityIcon(effectiveToolName(search)), 'memory')
+  assert.equal(toolCallLabel(tool('mobius_control:wait_for_decision', JSON.stringify({ chat_id: 'c', question_id: 'q' }))), 'Set a wait on another chat’s decision')
+  assert.equal(toolCallLabel(tool('mobius_control:read_goal', JSON.stringify({ task: 'build' }))), 'Read the plan')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__reflection_log_friction', 'friction=Slow tool')), 'Noted friction for Reflection')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__list_apps', '')), 'Checked apps')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__google_status', '')), 'Checked the Google connection')
+  assert.equal(toolCallLabel(tool('TaskStop', 'task_id=b1')), 'Stopped background work')
+})
+
+test('a helper call names the helper, never its id or raw arguments', () => {
+  assert.equal(toolCallLabel(tool('mobius_control:message_agent', '3b436196-4077-4d8e-b012-79b4f8b1e2eb')), 'Messaged a helper')
+  assert.equal(toolCallLabel(tool('mobius_control:spawn_agent', JSON.stringify({ name: 'x', title: 'Reviewing the fix', task: 'long' }))), 'Started a helper: Reviewing the fix')
+  assert.equal(toolCallLabel(tool('mobius_control:message_agent', JSON.stringify({ helper: 'review-x', message: 'hi' }))), 'Messaged helper review-x')
+})
+
+test('connected services read as the service, never an mcp__ identifier', () => {
+  const search = tool('mcp__mobius_connector_4_gmail__search_threads', 'query=from:anna newer_than:3d, view=THREAD_VIEW_MINIMAL')
+  assert.equal(toolCallLabel(search), 'Searched Gmail for from:anna newer_than:3d')
+  assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__send_message', 'draftId=r1')), 'Sent an email')
+  assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__create_draft', 'to=a, subject=Hello', 'running')), 'Drafting an email: Hello')
+  assert.equal(toolCallLabel(tool('mobius_connector_5_google_calendar:create_event', JSON.stringify({ summary: 'Dinner' }))), 'Added an event: Dinner')
+  assert.equal(toolCallLabel(tool('mcp__mobius_connector_6_google_drive__search_files', 'query=budget')), 'Searched Drive for budget')
+  assert.equal(toolCallLabel(tool('mcp__mobius_connector_1_mobbin__search_screens', 'query=onboarding')), 'Mobbin: search screens')
+  assert.equal(toolCallLabel(tool('mcp__context7__resolve_library_id', 'libraryName=react')), 'Context7: resolve library id')
+  assert.equal(toolGroupPastSummary([search, tool('Bash', 'ls')]), 'Used Gmail, ran a command')
+  assert.equal(toolGroupSummary([tool('mcp__mobius_connector_5_google_calendar__list_events', '', 'running')]), 'Using Google Calendar')
+  assert.equal(toolActivityIcon(effectiveToolName(search)), 'mail')
+  assert.equal(toolActivityIcon(effectiveToolName(tool('mcp__context7__x', ''))), 'connector')
 })
