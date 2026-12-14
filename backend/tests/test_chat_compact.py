@@ -534,7 +534,7 @@ def test_resume_after_a_switch_continues_the_paused_work_on_the_new_provider(
     ("codex", "claude", "claude-opus-4-8"),
   ],
 )
-def test_next_real_runner_uses_target_fresh_session_and_handoff(
+def test_next_real_runner_uses_target_fresh_session_and_knows_switch_direction(
   client, auth, db, monkeypatch,
   source_provider, target_provider, target_model,
 ):
@@ -576,6 +576,9 @@ def test_next_real_runner_uses_target_fresh_session_and_handoff(
   assert captured["agent_settings"]["model"] == target_model
   assert "<compacted_chat>" in captured["user_message"]
   assert handoff in captured["user_message"]
+  direction = f"Provider switch: from {source_provider} to {target_provider}."
+  briefing = captured["user_message"].split("</compacted_chat>", 1)[0]
+  assert direction in briefing
   assert "original request" in captured["user_message"]
   assert "ACTUAL NEXT REQUEST" in captured["user_message"]
   assert captured["user_message"].index(handoff) < captured["user_message"].index(
