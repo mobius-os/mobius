@@ -139,15 +139,16 @@ test('drawer selection adds ink without moving glyphs or rows', { skip }, async 
   await open({ width: 1440 })
   const [plain, active] = await drawer()
   assert.equal(active.weight, '400')
-  assert.equal(active.stroke, '0.38px')
+  assert.equal(active.stroke, '0.6px')
   assert.equal(plain.stroke, '0px')
   assert.equal(active.textWidth, plain.textWidth)
   assert.equal(active.rowHeight, plain.rowHeight)
 
-  // Phone selection changes ink and fill, not weight, so the title keeps its width.
+  // Phone selection reads as bold the same way, so the title keeps its width.
   await open({ width: 390 })
   const [phonePlain, phoneActive] = await drawer()
   assert.equal(phoneActive.weight, '400')
-  assert.equal(phoneActive.stroke, '0px')
+  assert.equal(phoneActive.stroke, '0.6px')
+  assert.equal(phonePlain.stroke, '0px')
   assert.equal(phoneActive.textWidth, phonePlain.textWidth)
 })
