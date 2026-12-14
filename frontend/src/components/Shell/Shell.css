@@ -93,8 +93,12 @@
   gap: 8px;
 }
 
+/* An empty slot keeps the details button's 44px width, so search and the bell
+   stay put when the drawer or Settings removes that button. */
 .shell__phone-details-slot:empty {
-  display: none;
+  width: 44px;
+  height: 44px;
+  visibility: hidden;
 }
 
 .shell__phone-details-slot,
