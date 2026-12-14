@@ -312,20 +312,6 @@
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
-/* Touch: the heading row stays one windowed row (40px); the button's hit area
-   reaches 4px above it, into the empty foot of the row before (a later
-   windowed row paints over anything below), for 44px. */
-@media (pointer: coarse) {
-  .drawer__date-toggle { position: relative; }
-  .drawer__date-toggle::after {
-    content: '';
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: -4px;
-    bottom: 0;
-  }
-}
 @media (hover: hover) and (pointer: fine) {
   .drawer__date-toggle:hover,
   .drawer__date-toggle:hover .drawer__apps-card-chevron { color: var(--text); }
@@ -1325,3 +1311,14 @@
   color: currentColor;
 }
 .drawer__tab .drawer__section-icon { margin-right: 0; }
+
+/* Touch: every Recents row (headings, chats, pinned) is 44px, so each is its
+   own 44px target and neighbours never share or steal one. Last in the file so
+   it also wins over the desktop-width 40px rules above. drawerRowHeight() in
+   drawerRowWindow.js mirrors it for the windowing spacers. */
+@media (pointer: coarse) {
+  .drawer__item,
+  .drawer__item--new { min-height: 44px; }
+  .drawer__row { height: 44px; }
+  .drawer__label.drawer__date-label { height: 44px; }
+}

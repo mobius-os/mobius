@@ -72,6 +72,7 @@ import {
   drawerListMinHeight,
   drawerRowSpacerHeights,
   drawerRowWindow,
+  onDrawerRowHeightChange,
   drawerRowWindowForIndex,
   drawerRowWindowNearsEnd,
   initialDrawerRowWindow,
@@ -360,6 +361,14 @@ export default function Drawer({
       sameDrawerRowWindow(current, next) ? current : next
     ))
   }, [listItems.length])
+
+  // A change of pointer type changes the row height: re-measure so the window
+  // and spacers follow it at once.
+  const [, setRowHeightTick] = useState(0)
+  useEffect(() => onDrawerRowHeightChange(() => {
+    setRowHeightTick(tick => tick + 1)
+    measureListWindow()
+  }), [measureListWindow])
 
   // Measure once before an opened drawer paints, then update the small row
   // window at most once per animation frame while it scrolls. The scroll path

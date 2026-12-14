@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { DRAWER_ROW_HEIGHT } from '../../Drawer/drawerRowWindow.js'
+import { DRAWER_ROW_HEIGHT, DRAWER_ROW_HEIGHT_TOUCH } from '../../Drawer/drawerRowWindow.js'
 
 const drawerCss = readFileSync(new URL('../../Drawer/Drawer.css', import.meta.url), 'utf8')
 const shellCss = readFileSync(new URL('../Shell.css', import.meta.url), 'utf8')
@@ -88,13 +88,15 @@ test('the docked notifications panel covers the drawer content column', () => {
   assert.doesNotMatch(panel, /max-width/)
 })
 
-test('Recents date heading keeps its 40px row and reaches 44px on touch', () => {
-  const heading = ruleBody(drawerCss, '.drawer__label.drawer__date-label')
-  assert.equal(px(heading, 'height'), DRAWER_ROW_HEIGHT)
-  const touch = drawerCss.slice(drawerCss.indexOf('@media (pointer: coarse) {\n  .drawer__date-toggle'))
-  const hit = ruleBody(touch, '.drawer__date-toggle::after')
-  assert.match(hit, /top:\s*-4px/)
-  assert.equal(px(heading, 'height') + 4, 44)
+test('every Recents row is 44px on touch and DRAWER_ROW_HEIGHT on a mouse', () => {
+  assert.equal(px(ruleBody(drawerCss, '.drawer__label.drawer__date-label'), 'height'), DRAWER_ROW_HEIGHT)
+  assert.equal(px(ruleBody(drawerCss, '.drawer__row'), 'height'), DRAWER_ROW_HEIGHT)
+  const touch = drawerCss.slice(drawerCss.lastIndexOf('@media (pointer: coarse) {'))
+  assert.equal(px(ruleBody(touch, '.drawer__item,\n  .drawer__item--new'), 'min-height'), DRAWER_ROW_HEIGHT_TOUCH)
+  assert.equal(px(ruleBody(touch, '.drawer__row'), 'height'), DRAWER_ROW_HEIGHT_TOUCH)
+  assert.equal(px(ruleBody(touch, '.drawer__label.drawer__date-label'), 'height'), DRAWER_ROW_HEIGHT_TOUCH)
+  assert.equal(DRAWER_ROW_HEIGHT_TOUCH, 44)
+  assert.doesNotMatch(drawerCss, /date-toggle::after/)
 })
 
 test('Updates small actions are 44px tall on touch and note buttons never touch', () => {
