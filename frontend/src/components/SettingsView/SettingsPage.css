@@ -467,10 +467,15 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 .settings-meter--danger.settings-meter--compact .settings-meter__value { color: var(--danger-text, var(--danger)); }
 .settings-meter--compact .settings-meter__track { grid-column: 2 / 4; grid-row: 3; margin-top: 10px; }
 /* A phone is too narrow to share the Background line with the figure without
-   cutting the model name, so there the figure takes its own line above the bar. */
+   cutting the model name, so there the figure sits under the Background line,
+   left-aligned with it, and the bar follows. Desktop keeps it on the right. */
 @container settings (max-width: 480px) {
-  .settings-meter--compact .settings-meter__label { grid-column: 2 / 4; grid-row: 3; margin-top: 8px; }
-  .settings-meter--compact .settings-meter__track { grid-row: 4; margin-top: 4px; }
+  .settings-meter--compact .settings-meter__label { grid-column: 2 / 4; grid-row: 3; justify-self: start; margin-top: 0; }
+  .settings-meter--compact .settings-meter__track { grid-row: 4; margin-top: 8px; }
+}
+@media (max-width: 767.98px) {
+  .settings-meter--compact .settings-meter__label { grid-column: 2 / 4; grid-row: 3; justify-self: start; margin-top: 0; }
+  .settings-meter--compact .settings-meter__track { grid-row: 4; margin-top: 8px; }
 }
 
 /* A full usage window on a provider page: name and figure, bar, reset time. */
