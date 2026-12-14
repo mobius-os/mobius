@@ -7,13 +7,18 @@
  * may provide a nearer one. A dialog, sheet or preview opened from inside a
  * pane mounts there: it centres in that pane, covers only that pane, and only
  * that pane's content goes inert, so a split workspace keeps its other panes
- * usable. On a phone the single pane is the screen, so nothing changes there.
+ * usable. On a phone (or any single-pane layout) the pane is the content area
+ * below the shell header, so a pane overlay leaves the header usable, as chat
+ * image viewers already do.
  *
  * Window scope is the exception and is always explicit: `useOverlayHost(
  * 'window')` is for overlays that belong to the whole workspace (search, the
  * shortcut reference, things opened from the drawer). A page with no panes at
  * all (the standalone app window) is its own single pane, so a pane overlay
- * there covers the page.
+ * there covers the page. Context passes through portals, so a window-scoped
+ * dialog that itself opens a pane overlay should provide a null host
+ * (`<PaneHostProvider hostRef={null}>`) around its content, or that overlay
+ * would mount in the pane underneath it.
  *
  * `scripts/check-pane-overlays.mjs` keeps raw `document.body` portals and
  * `position: fixed` out of components unless an allowlist entry says why the
