@@ -543,10 +543,9 @@ class ReconcileResult:
   (fast-forward or merge applied and the import probe passed), ``conflict``
   (merge conflicted, aborted, serving the pre sha), ``rolled_back`` (text-clean
   merge failed the import probe, reset to the pre sha), ``offline`` (fetch
-  failed — kept serving unchanged), ``skipped`` (not a reconcilable clone),
-  ``stale`` (the pass's own fetch changed the evidence a reviewed plan was
-  validated against, so nothing was planned or applied), or ``error`` (an
-  unexpected git failure was caught and the served tree reset to the pre sha).
+  failed — kept serving unchanged), ``skipped`` (not a reconcilable clone), or
+  ``error`` (an unexpected git failure was caught and the served tree reset to
+  the pre sha).
   ``pre_sha`` is the served commit before the pass; ``new_sha`` the served commit
   after (== ``pre_sha`` unless ``updated``); ``target_sha`` the resolved
   ``origin/main``.
@@ -808,8 +807,8 @@ def _validate_update_plan(
   """Reject a stale or substituted preview before reconcile mutates the tree.
 
   Returns the overlay evidence the plan was validated against. A caller that
-  fetches before it plans must find that evidence unchanged afterwards
-  (``_reconcile_pass``).
+  fetches afterwards must find that evidence unchanged before it touches the
+  checkout (``_deepen_before_reviewed_pass``).
   """
   if not re.fullmatch(r"[0-9a-f]{40,64}", current_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
@@ -3064,8 +3063,8 @@ def _reconcile_pass(
   *,
   target_ref: str,
   fetch_remote: bool,
+  deepen: bool,
   progress: Callable[[PlatformUpdatePhase], None] | None,
-  reviewed_evidence: str | None,
 ) -> ReconcileResult:
   """One reconcile pass; see :func:`reconcile_clone` for the contract."""
   if not (repo / ".git").exists():
@@ -3151,23 +3150,12 @@ def _reconcile_pass(
     # chain, so Git can prove the overwhelmingly common fast-forward directly.
     # Only a shallow clone whose ancestry is still ambiguous needs the expensive
     # full-history fallback before we choose between fast-forward and merge.
+    # ``_pass_would_deepen`` answers this same question before the carry.
     fast_forward = bool(pre) and _is_ancestor(repo, pre, target)
-    if _is_shallow(repo) and not fast_forward:
+    if deepen and _is_shallow(repo) and not fast_forward:
       if progress:
         progress(PlatformUpdatePhase.FETCHING)
       _fetch_unshallow(repo)
-      # That fetch follows the clone's own refspec, so it can bring in an
-      # official branch the reviewed plan was not validated against, and
-      # deepening shows more of a known one's history behind the same tip.
-      # Only the carried edits have moved so far: release them and stop, so
-      # the owner reviews what the update sets aside with that history known.
-      if reviewed_evidence is not None and (
-        app_git.overlay_evidence_fingerprint(repo) != reviewed_evidence
-      ):
-        _clear_reconcile_pre()
-        return ReconcileResult.unchanged(
-          "stale", pre, target, error="update_plan_stale",
-        )
       if progress:
         progress(PlatformUpdatePhase.RECONCILING)
       fast_forward = bool(pre) and _is_ancestor(repo, pre, target)
@@ -3376,18 +3364,17 @@ def reconcile_clone(
   *,
   target_ref: str = DEFAULT_TARGET_REF,
   fetch_remote: bool = True,
+  deepen: bool = True,
   progress: Callable[[PlatformUpdatePhase], None] | None = None,
-  reviewed_evidence: str | None = None,
 ) -> ReconcileResult:
   """Reconcile the served clone onto ``target_ref``, safely.
 
   Explicit updates only; startup never calls this source-changing path.
   Owner Apply passes a full reviewed oid with ``fetch_remote=False`` so it does
-  not repeat network work or change the selected release, and the
-  ``reviewed_evidence`` its plan was validated against
-  (``_validate_update_plan``): the one fetch left, deepening a diverged
-  shallow clone, then ends the pass as ``stale`` if it changed that evidence,
-  with the checkout and working edits as they were. A success that
+  not repeat network work or change the selected release, and
+  ``deepen=False``: it deepened a shallow clone before its final validation
+  (``_deepen_before_reviewed_pass``), so the pass fetches nothing after the
+  plan was validated. A success that
   changes backend code still needs a restart. Never raises for an operational
   failure (offline, conflict, import-broken) — it returns a
   :class:`ReconcileResult` describing the outcome and normally leaves
@@ -3396,8 +3383,8 @@ def reconcile_clone(
   it must not be imported as a settled source.
   """
   result = _reconcile_pass(
-    repo, target_ref=target_ref, fetch_remote=fetch_remote,
-    progress=progress, reviewed_evidence=reviewed_evidence,
+    repo, target_ref=target_ref, fetch_remote=fetch_remote, deepen=deepen,
+    progress=progress,
   )
   if result.status == "skipped":
     return result
@@ -5538,6 +5525,49 @@ def _drop_parked_resolution(repo: Path) -> None:
     PREPARED_UPDATE_PATH.unlink(missing_ok=True)
 
 
+def _pass_would_deepen(repo: Path, served: str, target: str) -> bool:
+  """Whether a pass from ``served`` to ``target`` reaches its deepening fetch.
+
+  Answers ``_reconcile_pass``'s own question without writing anything: the
+  pass deepens a shallow clone unless it returns first (the release is already
+  contained, or a merge is parked) or fast-forwards a tip that carries no
+  working edits. The carry commits when ``git status`` lists something,
+  which is asked here read-only; an interrupted merge counts too, since the
+  pass aborts it and carries what is left. Never narrower than the pass: a
+  wrong yes only deepens early, and the one carry a clean status hides, a
+  tracked runtime file leaving the index, needs a local commit that tracks
+  it, which already keeps the tip from fast-forwarding.
+  """
+  if not _is_shallow(repo) or _is_ancestor(repo, target, served):
+    return False
+  if _parked_overlay_for(repo, served) is not None:
+    return False
+  carries = _reconcile_in_progress(repo) or app_git.worktree_dirty(repo)
+  return carries or not _is_ancestor(repo, served, target)
+
+
+def _deepen_before_reviewed_pass(
+  repo: Path, served: str, target: str, evidence: str,
+  progress: Callable[[PlatformUpdatePhase], None] | None,
+) -> None:
+  """Do a reviewed pass's deepening before anything in the checkout moves.
+
+  The fetch follows the clone's own refspec, so it can bring in an official
+  branch the plan was not validated against, and deepening shows more of a
+  known one's history behind the same tip. Either changes ``evidence``: the
+  plan is then stale, and because the pass has not started, HEAD, the index,
+  working files, flags and recovery refs are as the owner left them. A fetch
+  that fails changes nothing, and the pass plans with the history it reviewed.
+  """
+  if not _pass_would_deepen(repo, served, target):
+    return
+  if progress:
+    progress(PlatformUpdatePhase.FETCHING)
+  _fetch_unshallow(repo)
+  if app_git.overlay_evidence_fingerprint(repo) != evidence:
+    raise PlatformUpdateError("update_plan_stale")
+
+
 def _reconcile_under_lock(
   repo: Path,
   *,
@@ -5552,18 +5582,18 @@ def _reconcile_under_lock(
   """Serialize source updates with startup recovery using RECONCILE_LOCK.
 
   Owner Apply additionally validates its immutable review plan under the same
-  lock, and is refused as stale, with nothing applied, when the pass's own
-  fetch changed the evidence that plan was validated against. The lock covers
-  source, dependency installation, the frontend build and rollback; browser
-  progress reads use the durable phase record.
+  lock and does all its fetching before the pass: deepening that changes the
+  evidence the plan was validated against refuses it as stale with the
+  checkout untouched. The lock covers source, dependency installation, the
+  frontend build and rollback; browser progress reads use the durable phase
+  record.
   """
   guard = contextlib.nullcontext() if lock_already_held else _reconcile_flock()
   with guard:
-    reviewed_evidence = None
     if plan_id is not None:
       if current_sha is None:
         raise PlatformUpdateError("update_plan_invalid")
-      reviewed_evidence = _validate_update_plan(
+      evidence = _validate_update_plan(
         repo,
         plan_id=plan_id,
         current_sha=current_sha,
@@ -5582,18 +5612,18 @@ def _reconcile_under_lock(
           impact["required_actions"]
         ):
           raise PlatformUpdateError("image_rebuild_required")
+      _deepen_before_reviewed_pass(repo, current_sha, target_ref, evidence, progress)
     result = reconcile_clone(
       repo,
       target_ref=target_ref,
       # A reviewed Apply already proved the immutable object exists. Fetching a
-      # moving remote again adds latency and changes no reviewed decision.
-      # Unreviewed operator calls refresh first; a shallow replay may deepen.
+      # moving remote again adds latency and changes no reviewed decision, and
+      # it deepened above. Unreviewed operator calls refresh first and deepen
+      # a shallow replay in the pass.
       fetch_remote=plan_id is None,
+      deepen=plan_id is None,
       progress=progress,
-      reviewed_evidence=reviewed_evidence,
     )
-    if result.status == "stale":
-      raise PlatformUpdateError("update_plan_stale")
     # `upstream` is moved only by a successful/contained reconcile to the
     # fetched release target. Capture its immutable oid before releasing the
     # cross-process lock; local commits on main are intentionally not a
