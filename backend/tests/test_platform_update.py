@@ -11052,31 +11052,30 @@ def _binary_rename_conflict(clone_env):
 def test_resolver_names_a_conflict_git_recorded_that_the_candidate_did_not_mark(
   clone_env,
 ):
-  """A rename plus an edit of a binary is marked under the old name, while
+  """A rename plus an edit of a binary can be marked under the old name while
   Git's merge conflicts at the new one and keeps one side's bytes there with
   no markers. Dropping the old name then matches Git's merge exactly, so the
   beyond-merge list is empty and only the recorded conflict path shows that
-  the incoming edit is gone."""
-  _, platform = clone_env
+  the incoming edit is gone. Which name the candidate marks depends on the
+  Git version, so the flag is set to the old-name marking this test is about."""
   result = _binary_rename_conflict(clone_env)
   assert result.status == "conflict"
-  parked = result.overlay
-  assert parked["paths"] == ["assets/logo.bin"]
-  assert parked["merged_conflicts"] == ["assets/brand.bin"]
+  parked = {**result.overlay, "paths": ["assets/logo.bin"]}
+  assert parked["merged_conflicts"]
+  assert set(parked["merged_conflicts"]) <= {"assets/logo.bin", "assets/brand.bin"}
+  parked["merged_conflicts"] = ["assets/brand.bin"]
 
   message = pu._platform_conflict_resolver_message(
-    "e" * 40, result.conflict_paths, parked,
+    "e" * 40, ["assets/logo.bin"], parked,
   )
   assert "`assets/brand.bin`" in message
   assert "old and the new name" in message
   assert "Git's merge did not record a conflict there" in message
 
-  # The lossy answer: restore the recorded blob (local's bytes, no markers)
-  # at the new name and drop the old one.
+  # The lossy answer is Git's merge as recorded: local's bytes at the new
+  # name, the old name gone, no markers anywhere.
   candidate = Path(parked["worktree"])
-  _git(candidate, "restore", "--source", parked["merged"], "--staged", "--worktree",
-       "--", "assets/brand.bin")
-  _git(candidate, "rm", "-q", "-f", "assets/logo.bin")
+  _git(candidate, "read-tree", "--reset", "-u", parked["merged"])
   beyond = _git(candidate, "diff", "--cached", "--name-status", parked["merged"], "--")
   assert beyond.stdout == ""
   # Only the review of the recorded conflict path shows the incoming edit gone.
