@@ -927,6 +927,12 @@ test('mouse hover slides any clipped tab title to its end, measured on pointeren
   assert.equal((paneStrip.match(/new ResizeObserver/g) || []).length, 2,
     'no observer is added by hover (the two existing ones are untouched)')
   const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) and \(prefers-reduced-motion: no-preference\) \{\s*\.shell__tab-open:hover \.shell__tab-text\[data-clipped="true"\][\s\S]*?\n\}/)?.[0] || ''
+  assert.match(hover, /:is\(:not\(\[data-overflow="true"\]\), \[data-cycled="true"\]\)/,
+    'hover waits for a pending or running cycle')
+  assert.doesNotMatch(hover, /animation/, 'hover never touches the cycle animation')
+  assert.match(paneStrip, /e\.animationName === 'shell-tab-title-cycle'\) titleRef\.current\?\.setAttribute\('data-cycled', 'true'\)/)
+  assert.match(shellCss, /\[data-cycled="true"\] \.shell__tab-text-inner \{\s*animation: none !important;/,
+    'a finished cycle is removed so it can never restart')
   assert.match(hover, /transform: translate3d\(var\(--tab-hover-shift\), 0, 0\)/)
   assert.match(hover, /transition: transform var\(--tab-hover-duration\) linear 300ms/,
     'slide starts after 300ms at constant speed')
@@ -934,7 +940,8 @@ test('mouse hover slides any clipped tab title to its end, measured on pointeren
   assert.match(shellCss, /\.shell__tab-text\[data-clipped="true"\] \{\s*-webkit-mask-image: linear-gradient\(to right, #000 calc\(100% - var\(--tab-fade\)\), transparent\)/,
     'only clipped titles get the 16px edge fade (alpha mask, no colour)')
   assert.match(shellCss, /initial-value: 16px/)
-  assert.match(shellCss, /transition: transform 200ms var\(--m-ease-out/, 'leaving returns in 200ms')
+  assert.match(shellCss, /transform var\(--tab-return-duration, 200ms\) cubic-bezier\(0\.4, 0, 0\.2, 1\),\s*--tab-fade var\(--tab-return-duration, 200ms\) cubic-bezier\(0\.4, 0, 0\.2, 1\)/,
+    'leaving returns in about 200ms on a smooth curve, fade on the same one')
   assert.doesNotMatch(hover, /width|padding|margin/, 'hover never changes tab geometry')
 })
 

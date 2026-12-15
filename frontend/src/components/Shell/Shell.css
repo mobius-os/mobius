@@ -749,16 +749,24 @@
    reduced motion keep the title still (the native tooltip carries the full name). */
 .shell__tab-text-inner,
 .shell__tab-text[data-clipped="true"] {
-  transition: transform 200ms var(--m-ease-out, cubic-bezier(0.16, 1, 0.3, 1)), --tab-fade 200ms var(--m-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+  transition:
+    transform var(--tab-return-duration, 200ms) cubic-bezier(0.4, 0, 0.2, 1),
+    --tab-fade var(--tab-return-duration, 200ms) cubic-bezier(0.4, 0, 0.2, 1);
 }
+/* A finished one-shot cycle leaves no animation behind (the title already rests
+   at its start), so hover can never restart it and leaving never replays it. */
+.shell__tab .shell__tab-open .shell__tab-text[data-cycled="true"],
+.shell__tab .shell__tab-open .shell__tab-text[data-cycled="true"] .shell__tab-text-inner {
+  animation: none !important;
+}
+/* Hover waits for a pending or running cycle (data-overflow without data-cycled)
+   instead of cutting into it, so there is never a jump. */
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  .shell__tab-open:hover .shell__tab-text[data-clipped="true"] .shell__tab-text-inner {
-    animation: none !important;
+  .shell__tab-open:hover .shell__tab-text[data-clipped="true"]:is(:not([data-overflow="true"]), [data-cycled="true"]) .shell__tab-text-inner {
     transform: translate3d(var(--tab-hover-shift), 0, 0);
     transition: transform var(--tab-hover-duration) linear 300ms;
   }
-  .shell__tab-open:hover .shell__tab-text[data-clipped="true"] {
-    animation: none !important;
+  .shell__tab-open:hover .shell__tab-text[data-clipped="true"]:is(:not([data-overflow="true"]), [data-cycled="true"]) {
     --tab-fade: 0px;
     transition: --tab-fade var(--tab-hover-duration) linear 300ms;
   }

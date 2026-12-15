@@ -26,11 +26,15 @@ export function measureTitleClip(title) {
     title.dataset.clipped = 'true'
     title.style.setProperty('--tab-hover-shift', `-${shift}px`)
     title.style.setProperty('--tab-hover-duration', `${(shift / TITLE_HOVER_PX_PER_S).toFixed(2)}s`)
+    // Leaving eases back in about 200ms, a little longer for long travel so the
+    // per-frame step stays small.
+    title.style.setProperty('--tab-return-duration', `clamp(200ms, ${shift * 2}ms, 400ms)`)
     return shift
   }
   delete title.dataset.clipped
   title.style.removeProperty('--tab-hover-shift')
   title.style.removeProperty('--tab-hover-duration')
+  title.style.removeProperty('--tab-return-duration')
   return 0
 }
 
@@ -114,6 +118,8 @@ export function PaneTab({
     const title = titleRef.current
     if (!title) return undefined
     const text = title.firstElementChild
+    // A new activation may cycle again; hover waits for a running cycle to end.
+    delete title.dataset.cycled
     const clear = () => {
       delete title.dataset.overflow
       title.style.removeProperty('--tab-title-shift')
@@ -177,6 +183,9 @@ export function PaneTab({
         // when the splits flag is on so a flag-off build carries no drag hooks.
         data-drag-key={dragKey}
         onClick={onActivate}
+        // The one-shot cycle is finished: drop its animation for good (CSS keys on
+        // this) so neither hover nor leaving can restart or fight it.
+        onAnimationEnd={(e) => { if (e.animationName === 'shell-tab-title-cycle') titleRef.current?.setAttribute('data-cycled', 'true') }}
         onPointerEnter={(e) => { if (e.pointerType === 'mouse') measureTitleClip(titleRef.current) }}
         // Middle-click closes the tab (standard browser-tab convention), routed
         // through the SAME onClose the ✕ button uses — identical semantics (undo
