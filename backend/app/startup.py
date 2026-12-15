@@ -699,12 +699,21 @@ def _report_unshown_owner_requests(context: StartupContext) -> None:
 
   Boot has no live writer/sink for these terminal runs. The latest durable run
   supplies their reply root when available; otherwise the explicit end
-  fallback is safer than leaving an unanswerable old wording on screen.
+  fallback is safer than leaving an unanswerable old wording on screen. The
+  same show step as every turn end (`stage_turn_end_show`); its commit
+  publishes the change to any view already open.
+
+  A chat whose latest run is parked and will resume by itself is left to
+  that resumed turn's end, as a park that retries shortly shows nothing
+  (showing here would flash the block in just before the resume steps it
+  aside). A parked run that waits for the owner is no stopped turn: what it
+  asked is shown, but a restart stays unshown, since its wait is bound to
+  the run and boot that will verify it, as at a limit park
+  (`chat._show_open_owner_requests`).
   """
   from app import models
-  from app.owner_input_requests import (
-    chats_with_unshown_requests, restart_requirement_for_recovery, stage_shown,
-  )
+  from app.chat import continuation_handoff_for_chat
+  from app.owner_input_requests import chats_with_unshown_requests, stage_turn_end_show
 
   recovered = 0
   with SessionLocal() as db:
@@ -714,13 +723,12 @@ def _report_unshown_owner_requests(context: StartupContext) -> None:
         continue
       run = (db.query(models.ChatRun).filter(models.ChatRun.chat_id == chat_id)
              .order_by(models.ChatRun.started_at.desc()).first())
-      requirement = restart_requirement_for_recovery(db, chat.id, run)
-      shown = stage_shown(db, chat, run=run, restart_requirement=requirement, stopped=True)
-      if shown:
-        db.commit()
+      parked = run is not None and run.status in models.CONTINUATION_RUN_STATUSES
+      if parked and continuation_handoff_for_chat(db, chat_id)["kind"] == "automatic":
+        continue
+      if stage_turn_end_show(db, chat, run=None if parked else run, stopped=not parked):
         recovered += 1
-      else:
-        db.rollback()
+      db.commit()
   if recovered:
     context.logger.warning("recovered unshown owner requests in %d chat(s)", recovered)
 

@@ -64,6 +64,15 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   `backend/app/schema_migrations.py`; never edit a migration already in the
   ledger. Test both a fresh database and the frozen previous-release upgrade
   fixture.
+- **Pane overlays.** A dialog, sheet, preview or viewer opened inside a
+  workspace pane belongs to that pane: it mounts in the pane host
+  (`frontend/src/components/ui/PaneHost.jsx`: `useOverlayHost()`, `PanePortal`),
+  centres in that pane and inerts only it, so a split workspace keeps its other
+  panes usable. Window scope is explicit (`useOverlayHost('window')`) and only
+  for surfaces that belong to the whole workspace. Never portal into
+  `document.body` or use `position: fixed` in a component; `npm run
+  test:overlays` fails on both unless `frontend/pane-overlay-allowlist.json`
+  names the rule and says why it is window-scoped.
 - **Bootstrap and privileged runtime.** `platform_activation.py` is the source of
   truth for the image-owned bootstrap allowlist. `backend/runtime/identity_broker.py`
   is served privileged source: the frozen `/app/runtime/served_runtime_launcher.py`
@@ -143,6 +152,16 @@ hosted pull-request checks give full-suite evidence for the exact reviewed
 commit without merging it, and the merge queue remains the unconditional
 authoritative gate. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
+
+## Preparing a change for upstream
+
+To check whether one local platform change stands alone upstream, run
+`scripts/upstream-prep.sh <commit>...` (or `--paths <path>...` for
+repository-relative working-tree files). It refuses when free space is low,
+creates a detached checkout at the upstream tip carrying only that change,
+lists open upstream PRs touching the same files, runs the privacy checks and
+prints a summary. It never pushes or opens a PR; publishing stays with
+`contributing`. Remove the checkout when done (the summary prints the command).
 
 ## Platform internals behind the app skills
 

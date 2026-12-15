@@ -1190,7 +1190,7 @@ def test_responses_sdk_child_scrubs_inherited_credentials_but_preserves_control_
   assert captured["MOBIUS_RUN_TOKEN"] == "synthetic-run"
 
 
-@pytest.mark.parametrize("effort", ["none", "minimal", "xhigh", "ultra"])
+@pytest.mark.parametrize("effort", ["none", "minimal", "xhigh", "ultra", "persistent"])
 def test_messages_effort_protocol_rejects_responses_only_values(effort):
   manifest = _manifest(models=[{
     "id": "example/flash", "label": "Flash", "effort_levels": [effort],
@@ -1203,7 +1203,9 @@ def test_messages_effort_protocol_rejects_responses_only_values(effort):
 def test_responses_effort_protocol_preserves_its_complete_vocabulary(transport):
   manifest = _manifest(models=[{
     "id": "example/flash", "label": "Flash",
-    "effort_levels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+    "effort_levels": [
+      "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+    ],
   }])
   declaration = manifest["model_provider"]
   declaration.pop("protocol")

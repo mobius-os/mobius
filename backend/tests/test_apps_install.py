@@ -676,7 +676,7 @@ def test_register_cron_passes_job_name_to_scaffold(tmp_path):
   # The scaffold only declares; the backend then installs that declaration.
   assert mock_run.call_args.kwargs["env"]["MOBIUS_CRON_DECLARE_ONLY"] == "1"
   install_live.assert_called_once_with(
-    app_cron.schedule_state_dir(42) / "init-cron.sh",
+    app_cron.schedule_state_dir(42) / "init-cron.sh", paused=False,
   )
 
 

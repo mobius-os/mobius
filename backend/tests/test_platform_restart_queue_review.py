@@ -13,7 +13,7 @@ from app.platform_restart import activation_notice
 # These scenarios use the same card helpers and must inherit their hermetic
 # source preflight, rather than importing the live platform during a fake action.
 from tests.test_platform_restart_cards import (
-  _install, _submit, isolated_restart_source,
+  _install, _settled, _submit, isolated_restart_source,
 )
 
 
@@ -36,9 +36,7 @@ def test_answer_while_publisher_finishes_keeps_b_behind_activation(monkeypatch):
     run.status = "running"
     run.ended_at = None
     db.commit()
-  _submit(chat_writer.ResolvePlatformRestartCard(
-    chat_id="queue-publisher", question_id=qid, selected_option_id="restart-id",
-  ))
+  _settled("queue-publisher", qid, wait_id, choice="restart")
   async def finish(chat_id, token, status, end_reason=None):
     await chat_writer.await_ack(chat_writer.get_writer().submit(chat_writer.FinishRun(
       chat_id=chat_id, run_token=token, terminal_status=status,
@@ -77,12 +75,7 @@ def test_approved_restart_holds_b_without_an_open_question(wait_status):
 
 def test_not_now_releases_owner_queue_without_abandoning_activation(monkeypatch):
   qid, wait_id, root, _ = _install("deferred-owner", queued=True)
-  result = _submit(chat_writer.ResolvePlatformRestartCard(
-    chat_id="deferred-owner", question_id=qid, selected_option_id="cancel-id",
-  ))
-  assert result["answers"] == {"Restart?": "Not now"}
-  assert result["platform_action"]["status"] == "deferred"
-  assert not result["dispatch"]
+  _settled("deferred-owner", qid, wait_id, choice="cancel")
   with SessionLocal() as db:
     wait = db.get(models.ChatWait, wait_id)
     assert wait.status == "armed"
@@ -130,13 +123,6 @@ def test_goal_dismissal_cancels_only_its_activation_owner(status):
     assert list(transcript_rows.history(chat))[0]["blocks"][0]["platform_action"]["status"] == "awaiting_owner"
     assert "answers" not in list(transcript_rows.history(chat))[0]["blocks"][0]
     assert [m["content"] for m in chat.pending_messages] == ["B"]
-
-  restart = _submit(chat_writer.ResolvePlatformRestartCard(
-    chat_id=f"dismiss-{status}", question_id=qid,
-    selected_option_id="restart-id",
-  ))
-  assert restart["dispatch"] is True
-  assert restart["status"] == "restart_requested"
   assert asyncio.run(chat_waits._deliver_resume(wait_id)) is False
 
 
@@ -214,7 +200,7 @@ def test_stale_snapshots_preserve_settlement_even_without_forged_yes(monkeypatch
     db.commit()
     stale = copy.deepcopy(messages[0])
   if settled_by == "answer":
-    _submit(chat_writer.ResolvePlatformRestartCard(chat_id=cid, question_id=qid, selected_option_id="cancel-id"))
+    _settled(cid, qid, wait_id, choice="cancel")
     expected = "deferred"
   else:
     _submit(_activation_command(cid, wait_id, root, activation_attach_run_token=root))
@@ -236,10 +222,6 @@ def test_stale_snapshots_preserve_settlement_even_without_forged_yes(monkeypatch
       assert "answers" not in block
 
 
-def test_tokenless_restart_resolution_fences_publisher_snapshots():
-  assert chat_writer._needs_broad_chat_fence(chat_writer.ResolvePlatformRestartCard(chat_id="x"))
-
-
 @pytest.mark.parametrize("status", ["armed", "met"])
 def test_real_stop_cancels_even_met_undelivered_activation(status):
   from app import chat as chat_mod, chat_waits
@@ -253,10 +235,6 @@ def test_real_stop_cancels_even_met_undelivered_activation(status):
     block = list(transcript_rows.history(chat))[0]["blocks"][0]
     assert block["platform_action"]["status"] == "awaiting_owner"
     assert "answers" not in block
-  restart = _submit(chat_writer.ResolvePlatformRestartCard(
-    chat_id=cid, question_id=qid, selected_option_id="restart-id",
-  ))
-  assert restart["dispatch"] is True
   assert asyncio.run(chat_waits._deliver_resume(wait_id)) is False
 
 
@@ -342,25 +320,20 @@ def test_attached_activation_is_steered_into_the_running_recovery(monkeypatch):
   assert steered == [(cid, notice, [carrier], [carrier])]
 
 
-@pytest.mark.parametrize("settled_by", ["answer", "external_activation"])
-def test_restart_settlement_updates_separated_live_snapshot(monkeypatch, settled_by):
-  cid = f"live-settlement-{settled_by}"
-  qid, wait_id, root, _ = _install(cid, status="met" if settled_by == "external_activation" else "armed")
+def test_restart_settlement_updates_separated_live_snapshot(monkeypatch):
+  cid = "live-settlement-external_activation"
+  qid, wait_id, root, _ = _install(cid, status="met")
   with SessionLocal() as db:
     chat = db.get(models.Chat, cid)
     chat.live_assistant = copy.deepcopy(list(transcript_rows.history(chat))[0])
-    if settled_by == "external_activation":
-      run = db.get(models.ChatRun, root)
-      run.status = "running"
-      run.ended_at = None
+    run = db.get(models.ChatRun, root)
+    run.status = "running"
+    run.ended_at = None
     db.commit()
-  if settled_by == "answer":
-    _submit(chat_writer.ResolvePlatformRestartCard(chat_id=cid, question_id=qid, selected_option_id="cancel-id"))
-  else:
-    _submit(_activation_command(cid, wait_id, root, activation_attach_run_token=root))
+  _submit(_activation_command(cid, wait_id, root, activation_attach_run_token=root))
   with SessionLocal() as db:
     live = db.get(models.Chat, cid).live_assistant
-    assert live["blocks"][0]["platform_action"]["status"] == ("deferred" if settled_by == "answer" else "activated")
+    assert live["blocks"][0]["platform_action"]["status"] == "activated"
 
 
 @pytest.mark.parametrize("wait_status", ["armed", "met", "failed", "expired"])
@@ -391,9 +364,7 @@ def test_deferred_restart_monitor_does_not_suspend_other_work(db, wait_status):
     deadline_at=now + timedelta(days=1), interval_secs=60,
   ))
   db.commit()
-  _submit(chat_writer.ResolvePlatformRestartCard(
-    chat_id=cid, question_id=question_id, selected_option_id="cancel-id",
-  ))
+  _settled(cid, question_id, wait_id, choice="cancel")
   db.expire_all()
   wait = db.get(models.ChatWait, wait_id)
   wait.status = wait_status

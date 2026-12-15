@@ -3460,6 +3460,7 @@ def _sync_manifest_cron(
     app_cron.owner_schedule_to_keep(app.id, schedule["default"], cron_job_name)
     if has_cron else None
   )
+  previous = app_cron.read_schedule_choice(app.id)
   if drop_prior_cron and kept is None:
     _drop_app_cron(app_data_dir)
     (app_cron.schedule_state_dir(app.id) / "init-cron.sh").unlink(missing_ok=True)
@@ -3480,6 +3481,7 @@ def _sync_manifest_cron(
         job=cron_job_name,
         timezone=_manifest_default_timezone(default, owner_zone),
         manifest_default=default,
+        paused=previous is not None and previous.paused,
       )
     _apply_schedule_choice(app, choice, active_cron_scaffold)
   elif has_cron:

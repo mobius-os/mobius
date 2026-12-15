@@ -94,6 +94,9 @@ class ChatBroadcast:
     self.subscribers: list[asyncio.Queue] = []
     self.running = True
     self.completed_at: Optional[float] = None
+    # The loop that owns the subscriber queues (None outside one), so a
+    # change committed on another thread can hand its event here.
+    self.loop = _running_loop_or_none()
 
   def _coalesce_task_progress(self, event: dict) -> bool:
     """Move the latest same-task progress state to the log tail (card 187).
@@ -308,6 +311,13 @@ def get_broadcast(chat_id: str) -> Optional["ChatBroadcast"]:
       _broadcasts.pop(chat_id, None)
       return None
   return bc
+
+
+def broadcast_loop(chat_id: str) -> asyncio.AbstractEventLoop | None:
+  """From any thread: the loop that owns this chat's broadcast, if one is
+  registered. Never mutates the registry (`get_broadcast` may)."""
+  bc = _broadcasts.get(chat_id)
+  return bc.loop if bc is not None else None
 
 
 def create_broadcast(chat_id: str) -> "ChatBroadcast":

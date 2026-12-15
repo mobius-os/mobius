@@ -79,7 +79,8 @@ class ScheduleChoice:
   default the platform registered from the app's manifest. ``cron`` is the
   chosen cadence, zone-local when ``timezone`` is set. ``manifest_default`` is
   the manifest default in force when the choice was recorded; it tells a later
-  update whether the app has changed its schedule contract since.
+  update whether the app has changed its schedule contract since. Pausing
+  suppresses the live entry without changing the saved cadence or its source.
   """
 
   source: str
@@ -87,6 +88,7 @@ class ScheduleChoice:
   job: str
   timezone: str | None = None
   manifest_default: str | None = None
+  paused: bool = False
 
 
 def record_schedule_choice(app_id: int, choice: ScheduleChoice) -> None:
@@ -165,6 +167,7 @@ def read_schedule_choice(app_id: int) -> ScheduleChoice | None:
       job=str(raw["job"]),
       timezone=raw.get("timezone") or None,
       manifest_default=raw.get("manifest_default") or None,
+      paused=raw.get("paused") is True,
     )
   except (OSError, ValueError, TypeError, KeyError):
     return None
@@ -289,7 +292,11 @@ def register_cron(
     # must not claim an occurrence from before it did.
     # The record is this app's own state: when it cannot be read or written,
     # only this schedule is rejected (reconciliation disables its entry) and
-    # the other apps' cron carries on.
+    # the other apps' cron carries on. A paused schedule is not active: its
+    # record is cleared, so resuming starts a new interval and never catches
+    # up an occurrence that fell inside the pause.
+    choice = read_schedule_choice(app_id)
+    paused = choice is not None and choice.paused
     try:
       before = record.read_bytes()
       mode = record.stat().st_mode & 0o7777
@@ -301,7 +308,7 @@ def register_cron(
       ) from exc
     try:
       try:
-        if timezone is None:
+        if timezone is None or paused:
           cron_activation.clear_activation(state_dir)
         else:
           cron_activation.ensure_activation(
@@ -312,7 +319,7 @@ def register_cron(
         raise CronDeclarationError(
           500, f"Could not write this schedule's activation record: {exc}",
         ) from exc
-      _install_declared_entry(state_dir / "init-cron.sh")
+      _install_declared_entry(state_dir / "init-cron.sh", paused=paused)
     except BaseException:
       try:
         _restore_schedule_file(record, before, mode)
@@ -321,8 +328,8 @@ def register_cron(
       raise
 
 
-def _install_declared_entry(init_path: Path) -> None:
-  """Make the just-written declaration the app's one live crontab entry."""
+def _install_declared_entry(init_path: Path, *, paused: bool = False) -> None:
+  """Materialize the durable declaration, or keep it out of the live crontab."""
   try:
     match = _DECLARED_ENTRY.search(init_path.read_text())
   except OSError:
@@ -338,7 +345,8 @@ def _install_declared_entry(init_path: Path) -> None:
       500, "Cron registration could not read the live crontab; "
       "the declaration is kept for the next reconciliation.",
     )
-  if not write_crontab(replace_managed_schedule(current, entry)):
+  updated = replace_managed_schedule(current, entry, paused=paused)
+  if updated != current and not write_crontab(updated):
     raise CronInfrastructureError(
       500, "Cron registration could not write the live crontab; "
       "the declaration is kept for the next reconciliation.",
@@ -495,8 +503,8 @@ def crontab_command_path(line: str) -> str:
   return tokens[0] if tokens else ""
 
 
-def replace_managed_schedule(current: str, entry: str) -> str:
-  """Return ``current`` with ``entry`` as its app's only managed schedule.
+def replace_managed_schedule(current: str, entry: str, *, paused: bool = False) -> str:
+  """Make ``entry`` the only managed schedule for its app, or omit it if paused.
 
   A line is replaced when it runs the same job, or when it is a supervised
   line for the same app whose job has a different name (the app changed its
@@ -523,7 +531,9 @@ def replace_managed_schedule(current: str, entry: str) -> str:
     ):
       continue
     kept.append(line)
-  return "\n".join([*kept, entry]) + "\n"
+  if not paused:
+    kept.append(entry)
+  return "\n".join(kept) + "\n" if kept else ""
 
 
 def crontab_without_app(current: str, source_dir: Path) -> str | None:

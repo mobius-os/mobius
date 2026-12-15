@@ -1,0 +1,240 @@
+// The real App over an in-page fake backend, for the owner's block across a
+// restart and a wake-up. A chat at rest whose last reply asked a question
+// (`?restart=1`: and a restart). `window.turn` drives turns the owner did not
+// start (a resume after a restart, a helper's result): `start(id)`,
+// `text(words)`, `ask(request)` (the run asks a new question, shown at its
+// end) and `end()`. `window.server` is the platform: `restart()` parks the
+// running turn (its reply saved, the block site moved to it), drops every
+// stream and answers nothing until `up()`. `?lose=1`: an answer is saved
+// but its response is lost, as a restart's drain loses it (`&withdrawn=1`:
+// not saved, its question withdrawn meanwhile). All content is
+// invented.
+// The turn's end and the answer's commit publish in the server's recorded
+// order (ownerFakeServer.js).
+import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd, replayAnswerCommit } from './ownerFakeServer.js'
+
+const params = new URLSearchParams(location.search)
+const CHAT = 'restart'
+const now = Date.now()
+const chat = { id: CHAT, title: 'Release notes', created_at: new Date(now - 3600000).toISOString(),
+  updated_at: new Date(now - 60000).toISOString(), running: false, has_messages: true, provider: 'claude', model: null }
+const para = 'The changelog lists every merged change since the winter release, grouped by area, in short sentences. '
+const tone = { asking_run_id: 'a-ask', id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
+  { id: '0', label: 'Plain and friendly' }, { id: '1', label: 'Formal' }] }
+const restartRequest = { asking_run_id: 'a-ask', id: 'r-restart', key: 'restart', kind: 'restart', revision: 1,
+  prompt: 'Restart Möbius now to load the change?', options: [] }
+const messages = []
+for (let i = 0; i < 6; i += 1) {
+  messages.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: now - 3000000 + i * 60000, content: `Draft part ${i + 1} of the release notes, please.` })
+  messages.push({ role: 'assistant', id: `a${i}`, ts: now - 2990000 + i * 60000, run_ended_ts: now - 2980000 + i * 60000, blocks: [{ type: 'text', content: para + para }] })
+}
+messages.push({ role: 'user', id: 'u-ask', cid: 'c-ask', ts: now - 600000, content: 'Get the notes ready; ask me what you need.' })
+messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: now - 580000, blocks: [
+  { type: 'text', content: 'The notes are drafted. One thing is yours, below.' }] })
+
+const state = { open: params.get('restart') === '1' ? [tone, restartRequest] : [tone], site: 'a-ask', version: 1,
+  running: false, runId: null, reply: '', asked: [], down: false }
+const lose = params.get('lose') === '1'
+// `withdrawn=1` (with `lose`): the answers never commit; meanwhile the agent
+// withdraws the question answered (its closure record written), and the
+// response is lost all the same.
+const withdrawn = params.get('withdrawn') === '1'
+window.calls = { answers: 0, restarts: 0 }
+
+const nativeFetch = window.fetch.bind(window)
+const system = systemStream()
+let live = null
+const send = event => live?.enqueue(encode({ assistant_message_id: state.runId, ...event }))
+const projection = () => ({ requests: state.open, hidden: false, block_run_id: state.site, requests_version: state.version })
+const runStream = () => eventStream(controller => {
+  live = controller
+  controller.enqueue(encode({ type: 'stream_snapshot', assistant_message_id: state.runId,
+    items: state.reply ? [{ type: 'text', content: state.reply, text_item_id: `t-${state.runId}` }] : [] }))
+  controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
+})
+const begin = id => {
+  Object.assign(state, { running: true, runId: id, reply: '', asked: [] })
+  chat.running = true
+  chat.updated_at = new Date().toISOString()
+}
+// A run leaves running: its reply is saved and the block site moves to it,
+// with a version bump, as the server does.
+const close = () => {
+  const reply = { role: 'assistant', id: state.runId, ts: Date.now() - 500, run_ended_ts: Date.now(),
+    blocks: state.reply ? [{ type: 'text', content: state.reply }] : [] }
+  messages.push(reply)
+  state.site = state.runId
+  state.version += 1
+  state.running = false
+  chat.running = false
+  chat.updated_at = new Date().toISOString()
+  return reply
+}
+
+window.turn = {
+  start(id) {
+    begin(id)
+    system.send({ type: 'chat_run_started', chatId: CHAT, chat_id: CHAT, run_id: id })
+  },
+  text(words) {
+    state.reply += words
+    send({ type: 'text', content: words, text_item_id: `t-${state.runId}` })
+  },
+  ask(request) { state.asked.push({ ...request, asking_run_id: state.runId }) },
+  // The turn ends in the server's order: the show step of what it asked,
+  // then its close, then done.
+  end() {
+    const stream = live
+    live = null
+    const runId = state.runId
+    if (state.reply) stream?.enqueue(encode({ assistant_message_id: runId, type: 'text_final', content: state.reply, text_item_id: `t-${runId}` }))
+    let endedAt = Date.now()
+    return replayTurnEnd({
+      chatId: CHAT, runId, get endedAt() { return endedAt }, shows: state.asked.length > 0,
+      show() {
+        state.open = [...state.open, ...state.asked]
+        state.version += 1
+      },
+      finish() { endedAt = close().run_ended_ts },
+      projection,
+      chat: event => stream?.enqueue(encode({ assistant_message_id: runId, ...event })),
+      system: system.send,
+      closeStream: () => stream?.close(),
+    })
+  },
+}
+
+window.server = {
+  state,
+  // The restart's drain: the running turn parks (its reply is final), and
+  // the platform goes away.
+  restart() {
+    if (state.running) close()
+    state.down = true
+    window.server.onRestart?.()
+    try { live?.error(new TypeError('network error')) } catch {}
+    live = null
+    system.drop()
+  },
+  up() { state.down = false },
+}
+
+window.fetch = async (input, options = {}) => {
+  const parsed = new URL(String(input?.url || input), location.href)
+  if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
+  const path = parsed.pathname
+  const method = (options.method || 'GET').toUpperCase()
+  // While the platform is down nothing answers.
+  return respond(async () => {
+    if (state.down) throw new TypeError('Failed to fetch')
+    return serve(path, method, options)
+  })
+}
+
+async function serve(path, method, options) {
+  if (path === `/api/chats/${CHAT}/input-requests/answers` && method === 'POST') {
+    window.calls.answers += 1
+    const body = JSON.parse(options.body)
+    if (withdrawn) {
+      for (const item of body.answers) {
+        const request = state.open.find(entry => entry.id === item.request_id)
+        messages.push({ role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'owner_request_closed', content: '',
+          ts: Date.now(), cid: `owner-request-closed:${request.id}`, owner_answers: [], owner_block_run_id: state.site,
+          owner_unanswered: [{ id: request.id, kind: request.kind, prompt: request.prompt, options: request.options, asking_run_id: request.asking_run_id }] })
+      }
+      const ids = new Set(body.answers.map(item => item.request_id))
+      state.open = state.open.filter(entry => !ids.has(entry.id))
+      state.version += 1
+      await new Promise(resolve => { window.server.onRestart = resolve })
+      throw new TypeError('Failed to fetch')
+    }
+    const ids = new Set(body.answers.map(item => item.request_id))
+    const answers = body.answers.map(item => {
+      const request = state.open.find(entry => entry.id === item.request_id)
+      const labels = (item.selected || []).map(id => request.options.find(option => option.id === id)?.label)
+      return { key: request.key, kind: request.kind, prompt: request.prompt, ...(labels.length ? { selected: labels, chosen: item.selected } : {}),
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, options: request.options, asking_run_id: request.asking_run_id } }
+    })
+    const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
+      ts: Date.now(), cid: body.cid, owner_answers: answers, owner_block_run_id: body.answer_site_run_id || state.site }
+    messages.push(row)
+    state.open = state.open.filter(entry => !ids.has(entry.id))
+    state.version += 1
+    begin('a-answer')
+    if (lose) {
+      // Saved, and the turn started; the restart's drain cuts what the commit
+      // published, and drops the response.
+      await new Promise(resolve => { window.server.onRestart = resolve })
+      throw new TypeError('Failed to fetch')
+    }
+    await replayAnswerCommit({ chatId: CHAT, runId: 'a-answer', system: system.send, projection })
+    return json({ status: 'started', answer_turn: 'new', message: row, requests: state.open,
+      block_run_id: state.site, requests_version: state.version }, 202)
+  }
+  if (path === `/api/chats/${CHAT}/input-requests/r-restart/restart` && method === 'POST') {
+    window.calls.restarts += 1
+    const body = JSON.parse(options.body)
+    messages.push({ role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
+      ts: Date.now(), cid: 'restart-press:r-restart', owner_answers: [{ key: 'restart', kind: 'restart', prompt: restartRequest.prompt,
+        text: 'Restart now', restart: 'restart_requested', asked: { id: restartRequest.id, kind: 'restart', prompt: restartRequest.prompt, options: [], asking_run_id: 'a-ask' } }],
+      owner_block_run_id: body.answer_site_run_id || state.site })
+    state.open = state.open.filter(entry => entry.id !== 'r-restart')
+    state.version += 1
+    return json({ status: 'restart_requested', owner_requests: state.open, owner_block_run_id: state.site, owner_requests_version: state.version }, 202)
+  }
+  const detail = () => ({
+    ...chat, messages, offset: 0, total: messages.length,
+    run_id: state.running ? state.runId : null, run_status: state.running ? 'running' : null,
+    runtime_revision: 10 + state.version * 2 + (state.running ? 0 : 1),
+    active_assistant_message_id: state.running ? state.runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+    waits: [], background_helpers: [], owner_requests: state.open, owner_block_run_id: state.site,
+    owner_requests_version: state.version,
+  })
+  if (path === '/api/events/system') return system.open()
+  if (path === '/api/chats') return json([chat])
+  if (path === `/api/chats/${CHAT}`) return json(detail())
+  if (path === `/api/chats/${CHAT}/runtime`) {
+    const { messages: _m, offset: _o, total: _t, ...runtime } = detail()
+    return json(runtime)
+  }
+  if (path === `/api/chats/${CHAT}/stream`) return state.running ? runStream() : new Response(null, { status: 204 })
+  if (path === '/api/health') return json({ ok: true, boot_id: 'boot-1' })
+  return shellRead(path) || json({})
+}
+
+localStorage.setItem('token', 'fixture-token')
+
+// `document.visibilityState` as the test sets it (`window.setHidden`), so a
+// page hidden and shown again can be driven; a real visibilitychange follows.
+let hidden = false
+Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') })
+Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
+window.setHidden = value => {
+  hidden = value
+  document.dispatchEvent(new Event('visibilitychange'))
+}
+
+// The live block now: the requests it draws, the reply it follows, how many
+// replies follow it, and whether focus is in it.
+window.blockState = () => {
+  const row = [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
+    .find(node => node.checkVisibility({ checkVisibilityCSS: true }) && node.querySelector('[data-request-id]'))
+  if (!row) return { live: null }
+  const kids = [...row.parentElement.children]
+  const at = kids.indexOf(row)
+  const prose = node => node?.querySelector('.chat__text')
+  const before = kids.slice(0, at).reverse().find(prose)
+  return {
+    live: [...row.querySelectorAll('[data-request-id]')].map(node => `${node.dataset.requestId}:${node.dataset.state}`).join(','),
+    follows: prose(before)?.textContent.slice(0, 40) || null,
+    repliesAfter: kids.slice(at + 1).filter(node => node.classList.contains('chat__reply') && !node.classList.contains('chat__reply--foot')).length,
+    focused: row.contains(document.activeElement),
+    error: row.querySelector('.owner-requests__error')?.textContent || null,
+  }
+}
+
+const [{ default: App }, { createRoot }] = await Promise.all([
+  import('../../../App.jsx'),
+  import('react-dom/client'),
+])
+createRoot(document.getElementById('root')).render(<App />)

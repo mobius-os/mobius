@@ -12,8 +12,9 @@ nothing is inferred from a declaration's age or an old claim: a schedule
 declared before activation was recorded starts its interval at its first
 registration (the first boot after the upgrade). Registration records an
 activation; unchanged re-registration (boot replay, an unrelated apply) keeps
-it; a different job, zone or time replaces it; removing the schedule or
-deleting the app clears it, so restoring or recovering starts a new interval.
+it; a different job, zone or time replaces it; removing or pausing the
+schedule, or deleting the app, clears it, so restoring, resuming or recovering
+starts a new interval.
 The runner records one for a schedule it meets with none. Stdlib only: the
 every-minute gate loads it.
 """

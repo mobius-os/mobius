@@ -94,13 +94,18 @@ export function replyFooters({
     const state = group !== currentGroup ? (writtenByRun && !closedByOwner ? 'working' : 'settled')
       : !turnStarting ? 'settled'
         : continues || (liveIndex >= 0 && end !== settledEnd) || !thinkingShown ? 'working' : null
-    // The server refuses to branch through the section the running run is
-    // still writing (chat_branches.branch_rows), and until its next section
-    // is first saved that is still the one an owner message just sealed. So
-    // Branch on any section of the running run waits for the run to settle.
+    // The server branches through a section of the running run only once the
+    // steered message that sealed it is saved directly after it
+    // (chat_branches.branch_rows). A section still held live above a steer its
+    // cut has not reached is not sealed yet.
     const throughId = String(group.rows.at(-1).message.id ?? '')
-    const branchReady = !runningRoot
-      || (throughId !== runningRoot && !throughId.startsWith(`${runningRoot}:`))
+    const continuation = `${runningRoot}:assistant:`
+    const ofRun = !!runningRoot && (throughId === runningRoot || throughId.startsWith(`${runningRoot}:`))
+    const knownSection = throughId === runningRoot
+      || (throughId.startsWith(continuation) && /^\d+$/.test(throughId.slice(continuation.length)))
+    const following = messages[group.end + 1]
+    const branchReady = !ofRun || (!holdsLive && knownSection && isOwnerUserMessage(following)
+      && following.steered === true && following.kind == null)
     byGroup.set(group, {
       group, groups, state, end, branchReady, start: before + 1,
       truncated: before < 0 && offset > 0,

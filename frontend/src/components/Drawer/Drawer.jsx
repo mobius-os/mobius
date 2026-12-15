@@ -1,6 +1,7 @@
 import DrawerStatusMarker from './DrawerStatusMarker.jsx'
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { PaneHostProvider } from '../ui/PaneHost.jsx'
 import { useQueryClient } from '@tanstack/react-query'
 import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
@@ -185,6 +186,7 @@ export default function Drawer({
   // clear, then calls the matching row for menu/reorder work.
   drawerRowGesturesRef,
 }) {
+  const appsHostRef = useMemo(() => ({ current: appsHost }), [appsHost])
   const streamingSet = streamingChatIds || EMPTY_SET
   const ownerInputSet = ownerInputChatIds || EMPTY_SET
   const keyWaitingSet = keyWaitingAppIds || EMPTY_SET
@@ -1336,6 +1338,9 @@ export default function Drawer({
         </div>
       </nav>
       {appsActive && appsHost && createPortal((
+        // Portaled from the drawer, so the Apps pane's own host is provided
+        // here rather than inherited from the workspace tree.
+        <PaneHostProvider hostRef={appsHostRef}>
         <AppsDirectory
           empty={sortedApps.length === 0}
           status={appsStatus}
@@ -1363,6 +1368,7 @@ export default function Drawer({
             />
           ))}
         </AppsDirectory>
+        </PaneHostProvider>
       ), appsHost)}
       <DrawerItemMenu
         menu={openMenu}

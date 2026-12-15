@@ -102,8 +102,7 @@
 /* ── sheet ──────────────────────────────────────────────── */
 
 .model-sheet__backdrop {
-  position: fixed;
-  inset: 0;
+  /* Placed by its overlay layer (overlayLayer.css): its pane, or the window. */
   background: rgba(0, 0, 0, 0.5);
   display: flex;
   align-items: flex-end;

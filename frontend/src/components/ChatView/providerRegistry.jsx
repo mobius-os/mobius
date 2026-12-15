@@ -3,6 +3,7 @@
  *  the background-agent defaults. It lives in its own light module (no heavy
  *  panel dependencies) so every surface reads the same source of truth and can
  *  be exercised in isolation. */
+import './providerRegistry.css'
 
 
 /** Claude product mark — four-petal flower / starburst silhouette,

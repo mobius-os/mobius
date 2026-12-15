@@ -38,6 +38,7 @@ import {
   resolveRecentSelections,
 } from '../../lib/recentSelections.js'
 import './GlobalSearch.css'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 const SEARCH_DEBOUNCE_MS = 180
 
@@ -186,6 +187,8 @@ function GlobalSearchResult({
 }
 
 export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onRunCommand }) {
+  // Window-scoped by design (PaneHost.jsx): search spans the whole workspace.
+  const windowHost = useOverlayHost('window').host
   const dialogRef = useRef(null)
   const inputRef = useRef(null)
   const contentRef = useRef(null)
@@ -568,6 +571,6 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
 
       </div>
     </div>,
-    document.body,
+    windowHost,
   )
 }
