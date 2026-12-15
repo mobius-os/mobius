@@ -120,6 +120,7 @@ export function PaneTab({
     const text = title.firstElementChild
     // A new activation may cycle again; hover waits for a running cycle to end.
     delete title.dataset.cycled
+    delete title.dataset.hoverReady
     const clear = () => {
       delete title.dataset.overflow
       title.style.removeProperty('--tab-title-shift')
@@ -184,8 +185,18 @@ export function PaneTab({
         data-drag-key={dragKey}
         onClick={onActivate}
         // The one-shot cycle is finished: drop its animation for good (CSS keys on
-        // this) so neither hover nor leaving can restart or fight it.
-        onAnimationEnd={(e) => { if (e.animationName === 'shell-tab-title-cycle') titleRef.current?.setAttribute('data-cycled', 'true') }}
+        // data-cycled) so neither hover nor leaving can restart it. Hover is enabled
+        // two frames later: removing the animation and applying the hover state in
+        // one style pass would skip the transition and make the title jump.
+        onAnimationEnd={(e) => {
+          if (e.animationName !== 'shell-tab-title-cycle') return
+          const title = titleRef.current
+          if (!title) return
+          title.setAttribute('data-cycled', 'true')
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (title.isConnected && title.dataset.cycled) title.setAttribute('data-hover-ready', 'true')
+          }))
+        }}
         onPointerEnter={(e) => { if (e.pointerType === 'mouse') measureTitleClip(titleRef.current) }}
         // Middle-click closes the tab (standard browser-tab convention), routed
         // through the SAME onClose the ✕ button uses — identical semantics (undo

@@ -759,14 +759,15 @@
 .shell__tab .shell__tab-open .shell__tab-text[data-cycled="true"] .shell__tab-text-inner {
   animation: none !important;
 }
-/* Hover waits for a pending or running cycle (data-overflow without data-cycled)
+/* Hover waits for a pending or running cycle (data-overflow without data-hover-ready,
+   set two frames after the cycle's animation is removed so the transition starts)
    instead of cutting into it, so there is never a jump. */
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  .shell__tab-open:hover .shell__tab-text[data-clipped="true"]:is(:not([data-overflow="true"]), [data-cycled="true"]) .shell__tab-text-inner {
+  .shell__tab-open:hover .shell__tab-text[data-clipped="true"]:is(:not([data-overflow="true"]), [data-hover-ready="true"]) .shell__tab-text-inner {
     transform: translate3d(var(--tab-hover-shift), 0, 0);
     transition: transform var(--tab-hover-duration) linear 300ms;
   }
-  .shell__tab-open:hover .shell__tab-text[data-clipped="true"]:is(:not([data-overflow="true"]), [data-cycled="true"]) {
+  .shell__tab-open:hover .shell__tab-text[data-clipped="true"]:is(:not([data-overflow="true"]), [data-hover-ready="true"]) {
     --tab-fade: 0px;
     transition: --tab-fade var(--tab-hover-duration) linear 300ms;
   }

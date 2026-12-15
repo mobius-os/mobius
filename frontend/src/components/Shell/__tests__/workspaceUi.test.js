@@ -927,10 +927,12 @@ test('mouse hover slides any clipped tab title to its end, measured on pointeren
   assert.equal((paneStrip.match(/new ResizeObserver/g) || []).length, 2,
     'no observer is added by hover (the two existing ones are untouched)')
   const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) and \(prefers-reduced-motion: no-preference\) \{\s*\.shell__tab-open:hover \.shell__tab-text\[data-clipped="true"\][\s\S]*?\n\}/)?.[0] || ''
-  assert.match(hover, /:is\(:not\(\[data-overflow="true"\]\), \[data-cycled="true"\]\)/,
+  assert.match(hover, /:is\(:not\(\[data-overflow="true"\]\), \[data-hover-ready="true"\]\)/,
     'hover waits for a pending or running cycle')
   assert.doesNotMatch(hover, /animation/, 'hover never touches the cycle animation')
-  assert.match(paneStrip, /e\.animationName === 'shell-tab-title-cycle'\) titleRef\.current\?\.setAttribute\('data-cycled', 'true'\)/)
+  assert.match(paneStrip, /e\.animationName !== 'shell-tab-title-cycle'\) return/)
+  assert.match(paneStrip, /setAttribute\('data-cycled', 'true'\)\s*requestAnimationFrame\(\(\) => requestAnimationFrame\([\s\S]*?setAttribute\('data-hover-ready', 'true'\)/,
+    'hover is enabled frames after the animation is removed, so the transition starts instead of jumping')
   assert.match(shellCss, /\[data-cycled="true"\] \.shell__tab-text-inner \{\s*animation: none !important;/,
     'a finished cycle is removed so it can never restart')
   assert.match(hover, /transform: translate3d\(var\(--tab-hover-shift\), 0, 0\)/)
