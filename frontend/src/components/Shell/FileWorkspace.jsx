@@ -59,7 +59,7 @@ export default function FileWorkspace({ path, onBack }) {
           const response = await readFileResponse(`${url}&head=1`, signal)
           content = { kind: 'text', text: await response.text(), truncated: response.headers.has('X-Mobius-Truncated') }
         } else {
-          content = { kind: 'binary' }
+          content = { kind: 'no-preview', text: 'This file type doesn’t have a preview.' }
         }
         if (!signal.aborted) setView({ ...content, url, revision })
       } catch (error) {
@@ -77,7 +77,8 @@ export default function FileWorkspace({ path, onBack }) {
     setDownloading(true)
     setDownloadError('')
     try {
-      saveBlobAs(await (await readFileResponse(current.url)).blob(), name)
+      // The preview reads decode text for display; Download saves the exact bytes.
+      saveBlobAs(await (await readFileResponse(`${current.url}&raw=1`)).blob(), name)
     } catch (error) {
       setDownloadError(error.message)
     } finally {
@@ -101,12 +102,16 @@ export default function FileWorkspace({ path, onBack }) {
         <p>{current.text}</p>
         <button type="button" onClick={() => retry(value => value + 1)}>Try again</button>
       </div>}
-      {current?.kind === 'binary' && <p className="file-workspace__status">This file type doesn’t have a preview. Use Download to open it in a compatible app.</p>}
+      {current?.kind === 'no-preview' && <p className="file-workspace__status">{current.text} Use Download to open it in a compatible app.</p>}
       {current?.kind === 'text' && <>
         {current.truncated && <p className="file-workspace__status">Showing the beginning of a large file.</p>}
         <pre className="file-workspace__text" aria-label="File contents" tabIndex={0}>{current.text || 'Empty file'}</pre>
       </>}
-      {current?.kind === 'image' && <div className="file-workspace__image"><img src={current.src} alt={name} /></div>}
+      {current?.kind === 'image' && <div className="file-workspace__image">
+        <img src={current.src} alt={name} onError={() => setView({
+          kind: 'no-preview', text: 'This image couldn’t be displayed.', url: current.url, revision: current.revision,
+        })} />
+      </div>}
       {current?.kind === 'pdf' && <ProjectPdfPreview title={name} data={current.data} />}
     </section>
   )

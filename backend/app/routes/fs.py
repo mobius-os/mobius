@@ -481,6 +481,7 @@ def fs_read(
   path: str = Query(..., description="path relative to the FS root"),
   meta: int = Query(0, description="1 = return metadata only, no body"),
   head: int = Query(0, description="1 = peek the top of an oversized text file"),
+  raw: int = Query(0, description="1 = the file's exact bytes, for a download"),
   _owner: models.Owner = Depends(get_owner_or_app_with_filesystem_access),
 ):
   """Read a single file.
@@ -492,7 +493,9 @@ def fs_read(
   first 256 KB (utf-8, errors replaced) as text with `X-Mobius-Truncated: 1`
   and `X-Mobius-Total-Size` headers, so the UI can peek the top of a big log
   instead of refusing it; on a file within the cap `head` changes nothing, and
-  a binary over the cap still 413s (no partial binary)."""
+  a binary over the cap still 413s (no partial binary). `?raw=1` streams any
+  file within the cap byte for byte: the inline text path decodes and
+  normalizes line endings for display, which a download must not do."""
   root = _fs_root()
   resolved = _resolve(path, root)
   if _is_denied(resolved, root):
@@ -530,7 +533,7 @@ def fs_read(
       detail=f"File too large to preview ({size // 1024} KB > "
              f"{_READ_MAX // 1024} KB cap). Open it via the agent.",
     )
-  if is_binary:
+  if is_binary or raw:
     return FileResponse(resolved, media_type=mime or "application/octet-stream")
   if size <= _INLINE_READ_MAX:
     try:

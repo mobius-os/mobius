@@ -3570,6 +3570,64 @@ test.describe('Files mentioned in chat', () => {
     })
   }
 
+  test('a tall image fits inside the file pane', async ({ page }) => {
+    const file = '/data/notes/tall.png'
+    await setup(page, { width: 1512, height: 900 }, { assistantContent: `Open the file \`${file}\`.` })
+    const tallPng = Buffer.from((await page.evaluate(() => {
+      const canvas = Object.assign(document.createElement('canvas'), { width: 1400, height: 2700 })
+      canvas.getContext('2d').fillRect(0, 0, canvas.width, canvas.height)
+      return canvas.toDataURL('image/png')
+    })).split(',')[1], 'base64')
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'image/png', is_binary: true } }
+        : { contentType: 'image/png', body: tallPng },
+    ))
+    await page.locator('[data-chat-surface="painted"]').getByRole('link', { name: file, exact: true }).click()
+    const pane = page.getByRole('region', { name: 'File: tall.png' })
+    const image = pane.getByRole('img', { name: 'tall.png' })
+    await expect.poll(() => image.evaluate(img => img.complete && img.naturalHeight)).toBe(2700)
+    const [paneBox, imageBox] = await Promise.all([pane.boundingBox(), image.boundingBox()])
+    expect(imageBox.y + imageBox.height).toBeLessThanOrEqual(paneBox.y + paneBox.height + 1)
+    expect(imageBox.x + imageBox.width).toBeLessThanOrEqual(paneBox.x + paneBox.width + 1)
+  })
+
+  test('failed previews keep Download and Back, and Download saves the original bytes', async ({ page }) => {
+    const image = '/data/notes/broken.png'
+    const pdf = '/data/notes/empty.pdf'
+    const reads = []
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => {
+      const query = new URL(route.request().url()).searchParams
+      reads.push(query.toString())
+      const mime = query.get('path').endsWith('.pdf') ? 'application/pdf' : 'image/png'
+      return route.fulfill(query.has('meta')
+        ? { json: { mime_type: mime, is_binary: true } }
+        : { contentType: mime, body: query.get('path').endsWith('.pdf') ? '' : 'not an image' })
+    })
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${image}\` and \`${pdf}\`.` })
+    const chat = page.locator('[data-chat-surface="painted"]')
+
+    await chat.getByRole('link', { name: image, exact: true }).click()
+    const imagePane = page.getByRole('region', { name: 'File: broken.png' })
+    await expect(imagePane.getByText('This image couldn’t be displayed.')).toBeVisible()
+    await expect(imagePane.getByRole('img')).toHaveCount(0)
+    const download = page.waitForEvent('download')
+    await imagePane.getByRole('button', { name: 'Download', exact: true }).click()
+    expect((await download).suggestedFilename()).toBe('broken.png')
+    expect(reads.at(-1)).toBe(new URLSearchParams({ path: 'notes/broken.png', raw: '1' }).toString())
+    await imagePane.getByRole('button', { name: 'Back', exact: true }).click()
+
+    await chat.getByRole('link', { name: pdf, exact: true }).click()
+    const pdfPane = page.getByRole('region', { name: 'File: empty.pdf' })
+    await expect(pdfPane.getByText('The PDF file is empty.')).toBeVisible()
+    await expect(pdfPane.getByText('Loading PDF…')).toHaveCount(0)
+    await expect(pdfPane.getByRole('button', { name: 'Download', exact: true })).toBeVisible()
+    await pdfPane.getByRole('button', { name: 'Back', exact: true }).click()
+    await expect(chat.getByRole('link', { name: pdf, exact: true })).toBeVisible()
+  })
+
   test('a direct file link opens after a fresh load with a cache-buster', async ({ page }) => {
     await setup(page)
     await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
