@@ -777,8 +777,12 @@ test('a run that closes after Stop has stopped reading still ends the turn, and 
     await stop.waitFor()
     await stop.click()
     await page.waitForFunction(() => window.stopCalls > 0)
-    // Longer than every confirmation read (STOP_CLOSE_READS_MS) and their latency.
-    await page.waitForFunction(() => !document.querySelector('.chat__stop'), null, { timeout: 20000 }).catch(() => {})
+    // Wait out every confirmation read (STOP_CLOSE_READS_MS): the Stop in
+    // flight hides the block until its reads end, so the block coming back
+    // marks their end. Stop's own absence does not: the stream's done hides
+    // it for a moment and the next read shows the still-open run again.
+    await page.waitForFunction(() => [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
+      .some(node => node.checkVisibility({ checkVisibilityCSS: true }) && node.querySelector('[data-request-id]')), null, { timeout: 20000 }).catch(() => {})
     assert.equal(await page.locator('.chat__stop').count(), 0, 'the turn is not left running while the run closes')
     await page.evaluate(() => window.turn.stopped())
     await page.waitForFunction(() => {
