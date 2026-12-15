@@ -1103,10 +1103,11 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/input-requests/mute`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
-    // Restart now on one restart request, at the revision shown.
-    ownerRestart: (chatId, requestId, revision) => apiFetch(
+    // Restart now on one restart request, at the revision shown; while the
+    // block is pinned, at the reply it is pinned at (`answerSiteRunId`).
+    ownerRestart: (chatId, requestId, revision, { answerSiteRunId } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,
-      { method: 'POST', body: JSON.stringify({ revision }) },
+      { method: 'POST', body: JSON.stringify({ revision, ...(answerSiteRunId ? { answer_site_run_id: answerSiteRunId } : {}) }) },
     ),
     activity: (chatId, { before, limit = 50, ...options } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/activity?${new URLSearchParams({ limit, ...(before ? { before } : {}) })}`,
@@ -1263,6 +1264,15 @@ export const api = {
       body: JSON.stringify({ password, ...(forGood ? { for_good: true } : {}) }),
     }),
     relock: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/relock`, { method: 'POST' }),
+    // Email reset of a forgotten vault password: a code from the owner's mobius.you account.
+    recovery: (options = {}) => apiFetch('/keys/lock/recovery', options),
+    turnOnRecovery: (password) => apiFetch('/keys/lock/recovery', { method: 'POST', body: JSON.stringify({ password }) }),
+    sendResetCode: () => apiFetch('/keys/lock/recovery/code', { method: 'POST' }),
+    checkResetCode: (code) => apiFetch('/keys/lock/recovery/check', { method: 'POST', body: JSON.stringify({ code }) }),
+    resetPassword: (code, password) => apiFetch('/keys/lock/recovery/reset', {
+      method: 'POST',
+      body: JSON.stringify({ code, password }),
+    }),
     usage: (name, limit = 8) => apiFetch(
       `/keys/usage?${new URLSearchParams({ key: name, limit: String(limit) })}`,
     ),
@@ -1451,6 +1461,8 @@ export const api = {
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),
+    // The chats members shared with the owner's project, which she reads.
+    memberChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/member-chats`),
     // A member's own assistant chats (routes/project_guest_chats).
     guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
     startGuestChat: (projectId, choice) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
@@ -1506,10 +1518,6 @@ export const api = {
     removeReceivedInvite: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}`, { method: 'DELETE' },
     ),
-    updateMember: (projectId, memberId, payload) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}`,
-      { method: 'PATCH', body: JSON.stringify(payload) },
-    ),
     revokeMember: (projectId, memberId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}`,
       { method: 'DELETE' },
@@ -1529,7 +1537,15 @@ export const api = {
       body: payload ? JSON.stringify(payload) : undefined,
     }),
     chats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/chats`),
+    // Share one of the owner's project chats with its members (read-only), or stop.
+    shareChat: (projectId, chatId, shared) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/sharing`,
+      { method: 'PUT', body: JSON.stringify({ shared }) },
+    ),
     agents: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agents`),
+    // Every agent on the project and the notes between them: the owner and
+    // every member see the same.
+    agentNetwork: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agent-network`),
     agentMessages: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/agent-messages?chat_id=${encodeURIComponent(chatId)}`,
     ),
@@ -1542,6 +1558,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // The project's knowledge (project_knowledge): instructions, memory and skills.
+    knowledge: (projectId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
+    ),
+    // The owner turns on an imported repository's instructions and skills.
+    reviewKnowledge: projectId => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
+    ),
+    // Files one of the owner's existing chats under the project (moving it from another).
+    linkChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
+      { method: 'PUT' },
+    ),
     // Takes the chat out of the project, back to the owner's ordinary chats; the chat is kept.
     unlinkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,

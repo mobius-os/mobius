@@ -161,11 +161,13 @@ export function composerMarkdownDecorations(state, { focused = true, composing =
     const node = ref.node
     const name = node.name
     if (inlineClasses[name]) mark(node, inlineClasses[name])
-    if (/^(ATX|Setext)Heading/.test(name)) lineStyle(node, `cm-md-heading cm-md-heading-${name.at(-1)}`)
+    // A line over a lone `-` or `=` parses as a Setext heading, but in a draft
+    // it is almost always a list being started: present only `#` headings.
+    if (/^ATXHeading/.test(name)) lineStyle(node, `cm-md-heading cm-md-heading-${name.at(-1)}`)
     if (name === 'FencedCode' || name === 'CodeBlock') codeStyle(node)
     if (name === 'Blockquote') lineStyle(node, 'cm-md-quote')
     if (name === 'TaskMarker') mark(node, 'cm-md-task')
-    if (syntaxMarks.has(name)) {
+    if (syntaxMarks.has(name) && !(name === 'HeaderMark' && /^SetextHeading/.test(node.parent.name))) {
       if (active(node.parent)) mark(node, 'cm-md-syntax')
       else if (name === 'HeaderMark' && /^ATXHeading/.test(node.parent.name) && node.from === node.parent.from) {
         const separator = /^[\t ]*/.exec(doc.sliceString(node.to, doc.lineAt(node.to).to))[0]

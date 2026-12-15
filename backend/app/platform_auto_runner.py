@@ -21,8 +21,8 @@ from app import (
 )
 from app.platform_auto_schedule import AutoUpdateSchedule, due_slot
 from app.platform_auto_update import (
-  OUTCOMES, PendingStep, claim_slot, now, parse_time, pending_step, read_state,
-  record_run, update_state,
+  OUTCOMES, WAITS_FOR_OWNER, PendingStep, claim_slot, now, parse_time, pending_step,
+  read_state, record_run, update_state,
 )
 from app.run_state import running_chat_ids
 
@@ -66,6 +66,7 @@ async def tick(session_factory) -> None:
   else:
     slot = due_slot(state["schedule"], now(), parse_time(state.get("last_handled")))
     if slot is None:
+      await _catch_up_finished(state)
       return
     await asyncio.to_thread(claim_slot, slot)
     result = await run_update(session_factory, state["schedule"], state.get("owed_restart"))
@@ -188,13 +189,10 @@ async def _finish_prepared(
 ) -> RunResult:
   """An update already prepared (by an update agent, or before a postponed
   restart) is finished instead of skipped: its restart when quiet, or its
-  container replacement when the owner chose automatic (otherwise the owner
-  finishes it from Settings)."""
+  container replacement."""
   target = unfinished["target_sha"]
   if unfinished["action"] == "restart":
     return RunResult(None, pending=pending_step("restart", target, chat_id))
-  if schedule.container == "ask":
-    return RunResult("container_ready", target, chat_id)
   release, digest = await _release_target()
   preview = await asyncio.to_thread(
     platform_update.platform_update_preview, target_sha=release or target, image_digest=digest,
@@ -221,14 +219,14 @@ async def _after_apply(session_factory, schedule, plan: dict, result: dict) -> R
 
 async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) -> RunResult:
   """Overlapping local changes: an update agent merges them on a frozen copy,
-  exactly as Fix with an agent does, or the run stops for the owner."""
+  exactly as Fix with an agent does, on the background agent."""
   target = plan["target_sha"]
-  if schedule.on_conflict == "stop":
-    return RunResult("stopped_overlap", target)
   if park:
     await asyncio.to_thread(platform_update.park_update_for_agent, **plan)
   with session_factory() as db:
-    chat = await platform_update.create_platform_conflict_resolver_chat(db, agent=schedule.agent)
+    chat = await platform_update.create_platform_conflict_resolver_chat(
+      db, agent=None, automatic=True,
+    )
   chat_id = chat["chat_id"]
   return RunResult("agent_fixing", target, chat_id, pending=pending_step("agent", target, chat_id))
 
@@ -236,11 +234,9 @@ async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) ->
 async def _hand_container(
   session_factory, schedule, plan: dict, chat_id: str | None = None,
 ) -> RunResult:
-  """A new container is needed. By default the update waits for the owner's
-  review: nothing is prepared, so Settings offers Review update."""
+  """A new container is needed: replace it. A server that cannot do that
+  leaves the update waiting for the owner's review."""
   target = plan["target_sha"]
-  if schedule.container == "ask":
-    return RunResult("needs_review", target, chat_id)
   try:
     with session_factory() as db:
       owner = db.query(models.Owner).first()
@@ -253,6 +249,31 @@ async def _hand_container(
   if result.get("state") in ("conflict", "rolled_back"):
     return await _after_apply(session_factory, schedule, plan, result)
   return RunResult(None, pending=pending_step("container", target, chat_id))
+
+
+async def _catch_up_finished(state: dict) -> None:
+  """A run that stopped for the owner is often finished another way: Finish
+  update, Review update, or an update agent. Once that release is installed,
+  Last run says Updated (at the run's own time) instead of asking for a step
+  that no longer exists."""
+  last = state.get("last_run")
+  if not last or last["outcome"] not in WAITS_FOR_OWNER:
+    return
+  try:
+    status = await asyncio.to_thread(platform_update.platform_status)
+  except Exception as exc:
+    log.warning("automatic update could not read status: %r", exc)
+    return
+  if not await asyncio.to_thread(_installed, status, last["target_sha"]):
+    return
+
+  def mutate(fresh: dict) -> None:
+    if fresh.get("pending") or fresh.get("last_run") != last:
+      return
+    record_run(fresh, "updated", target_sha=last["target_sha"], chat_id=last["chat_id"])
+    fresh["last_run"]["at"] = last["at"]
+
+  await asyncio.to_thread(update_state, mutate)
 
 
 # ── steps that wait ───────────────────────────────────────────────────────
@@ -273,10 +294,12 @@ async def advance_pending(session_factory, state: dict) -> RunResult:
 
 
 def _installed(status: dict, target: str | None) -> bool:
-  """This exact release is installed and nothing is owed for it."""
+  """The run's release is installed, itself or inside a newer one, and nothing
+  is owed. Review update offers the latest release, which may be newer than the
+  one a run stopped on."""
   return (
-    status["installed_release_sha"] == target
-    and not status["needs_restart"] and status["unfinished_update"] is None
+    not status["needs_restart"] and status["unfinished_update"] is None
+    and platform_update.release_contains(target, status["installed_release_sha"])
   )
 
 
@@ -296,7 +319,7 @@ async def _await_quiet(session_factory, schedule, pending: PendingStep, status: 
     return _ended(pending, status)
   with session_factory() as db:
     busy = bool(running_chat_ids(db))
-  if schedule.restart == "when_idle" and busy:
+  if busy:
     if now() - parse_time(pending["since"]) > QUIET_RESTART_WAIT:
       return RunResult("restart_postponed", target, chat_id)
     return RunResult(None, pending=pending)
@@ -309,7 +332,7 @@ async def _await_quiet(session_factory, schedule, pending: PendingStep, status: 
 
 async def _await_agent(session_factory, schedule, pending: PendingStep, status: dict) -> RunResult:
   """The agent prepares the update; this run then finishes it: a restart when
-  quiet, or the container replacement the owner chose to leave automatic."""
+  quiet, or the container replacement."""
   target, chat_id = pending["target_sha"], pending["chat_id"]
   unfinished = status["unfinished_update"]
   if unfinished and unfinished["stage"] == "finish":

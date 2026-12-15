@@ -54,18 +54,9 @@ export function pressCounts({ armedAt, pressStartedAt, keyboard }) {
   return pressStartedAt != null && pressStartedAt >= armedAt
 }
 
-/**
- * What the payment sheet shows the owner: the creator's price, and the most
- * the app agreed to pay when that is higher. Credits read as the server wrote
- * them (`price`, `max_price`).
- */
+/** The amount approved in Pay is the quoted price, not the app's ceiling. */
 export function paymentAmount(payment) {
-  const maxMicro = Number(payment?.max_price_micro) || 0
-  const priceMicro = payment?.price_micro == null ? maxMicro : Number(payment.price_micro)
-  return {
-    figure: creditsMoney(payment?.price || payment?.max_price, payment?.currency),
-    ceiling: maxMicro > priceMicro ? creditsMoney(payment?.max_price, payment?.currency) : null,
-  }
+  return creditsMoney(payment?.price, payment?.currency)
 }
 
 /**

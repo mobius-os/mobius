@@ -34,7 +34,7 @@ def _project(client, auth, name="Shared"):
 def _member(client, auth, project_id, name="Mo"):
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth,
-    json={"invitee_name": name, "role": "editor"},
+    json={"invitee_name": name},
   )
   assert invite.status_code == 200, invite.text
   secret = urlsplit(invite.json()["join_url"]).fragment

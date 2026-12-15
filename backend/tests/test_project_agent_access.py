@@ -38,7 +38,7 @@ def _share(client, auth_headers, project_id):
   """Invite someone and have them join; returns their member id."""
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth_headers,
-    json={"invitee_name": "Sam", "role": "editor"},
+    json={"invitee_name": "Sam"},
   )
   assert invite.status_code == 200, invite.text
   secret = urlsplit(invite.json()["join_url"]).fragment
@@ -296,7 +296,7 @@ async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
   project = _project(client, auth)
   invite = client.post(
     f"/api/projects/{project['id']}/invites", headers=auth,
-    json={"invitee_name": "Sam", "role": "editor"},
+    json={"invitee_name": "Sam"},
   ).json()
   joined = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
@@ -493,8 +493,10 @@ def test_without_install_packages_a_project_room_is_an_app_room(tmp_path):
   # Its additions: its agent's copy is marked for Codex's tool hook...
   assert room.door is None
   assert room.fence_args() == [*plain.fence_args()[:-1], "--keep-env", "MOBIUS_PROJECT_COPY", "--"]
-  # ...and asking before the agent's copy removes many files.
-  assert room.control_tools == (*plain.control_tools, *DELETION_TOOL_NAMES)
+  # ...the peer tools, so it knows every agent on the project and leaves
+  # them notes, and asking before the agent's copy removes many files.
+  from app.platform_tools import PEER_TOOL_NAMES
+  assert room.control_tools == (*plain.control_tools, *PEER_TOOL_NAMES, *DELETION_TOOL_NAMES)
   env, plain_env = room.env("k"), plain.env("k")
   assert env.pop("MOBIUS_AGENT_TOOLS") == ",".join(room.control_tools)
   plain_env.pop("MOBIUS_AGENT_TOOLS")
@@ -882,3 +884,43 @@ def test_a_shared_project_on_an_apps_source_reads_it_only(client, auth, db):
   assert project_agent_access.role_for(db, row) == SHARED_APP_SOURCE_ROLE
   assert SHARED_APP_SOURCE_ROLE.spec.data == "read"
 
+
+
+def test_a_confined_project_agent_sees_and_mails_only_its_projects_agents(client, auth, db):
+  """A shared project's agent knows the project's other agents, never the
+  owner's unrelated chats, and its direct notes stay inside the project."""
+  from app.runner_registry import registry
+  project = _project(client, auth)["id"]
+  _share(client, auth, project)
+  key, chat, _ = _room_key(db, project, "edit", "ask", PACKAGES, "web")
+  teammate, _ = _chat_with_run(db, project)
+  outsider = chat_writer.create_chat(
+    id=str(uuid.uuid4()), title="Private errand", messages=[],
+  )
+  db.add(outsider)
+  outside_run = models.ChatRun(
+    id=str(uuid.uuid4()), root_run_id="r", chat_id=outsider.id, status="running",
+    provider="claude", goal_objective="Private plan",
+  )
+  outside_run.root_run_id = outside_run.id
+  db.add(outside_run)
+  db.commit()
+  for chat_id in (chat.id, teammate.id, outsider.id):
+    registry.mark_starting(chat_id)
+  headers = {"Authorization": f"Bearer {key}"}
+
+  room = client.get("/api/agent-coordination/room", headers=headers)
+  assert room.status_code == 200, room.text
+  listed = {peer["id"] for peer in room.json()["peers"]}
+  assert teammate.id in listed
+  assert outsider.id not in listed
+  assert "Private" not in room.text
+
+  refused = client.post("/api/agent-coordination/messages", headers=headers, json={
+    "recipients": [outsider.id], "kind": "note", "body": "hello",
+  })
+  assert refused.status_code == 422, refused.text
+  sent = client.post("/api/agent-coordination/messages", headers=headers, json={
+    "recipients": [teammate.id], "kind": "note", "body": "hello",
+  })
+  assert sent.status_code == 200, sent.text

@@ -35,6 +35,7 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
   const keysQuery = useKeys({ enabled: owner, refetchOnWindowFocus: true })
   const { names } = useAppNames()
   const queryClient = useQueryClient()
+  const refresh = () => queryClient.invalidateQueries({ queryKey: KEYS_QUERY })
   const seen = useSyncExternalStore(subscribeToPageVisibility, pageVisible, pageVisible)
   if (!owner || covered || !seen) return null
   const requests = appKeyRequestsToShow(keysQuery.data, appId)
@@ -51,7 +52,9 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
           request={{ ...request, app_paused: requestAppPaused(keysQuery.data?.keys, request) }}
           lockSet={Boolean(keysQuery.data?.lock?.password_set)}
           names={names}
-          onAnswered={() => queryClient.invalidateQueries({ queryKey: KEYS_QUERY })}
+          onAnswered={refresh}
+          // A request answered or changed elsewhere: re-read it, so a stale card never traps the app.
+          onStale={refresh}
           dialog
         >
           {more > 0 && (

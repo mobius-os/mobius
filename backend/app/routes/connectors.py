@@ -421,6 +421,8 @@ async def _open_broker_upstream(
   request: Request,
   snapshot: _BrokerSnapshot,
   body: bytes | None = None,
+  *,
+  stateless_headers: dict[str, str] | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
   try:
     pinned_url, host_header, sni_host = await asyncio.wait_for(
@@ -453,14 +455,29 @@ async def _open_broker_upstream(
       if has_body and snapshot.connector_id is not None else
       request.stream() if has_body else None
     )
+    headers = _broker_request_headers(request, snapshot)
+    if stateless_headers is not None:
+      # This POST is a stateless exchange, even when the agent opened a
+      # legacy MCP session with the broker. These routing values belong to
+      # the upstream envelope, not to the agent's transport.
+      headers.pop("mcp-session-id", None)
+      headers.pop("mcp-name", None)
+      headers.update(stateless_headers)
     upstream_request = client.build_request(
       request.method,
       pinned_url,
-      headers=_broker_request_headers(request, snapshot),
+      headers=headers,
       content=content,
     )
     upstream_request.headers["host"] = host_header
     upstream_request.extensions["sni_hostname"] = sni_host
+    # The last moment before the provider receives anything: access withdrawn
+    # while the request was read or the address resolved must stop it here,
+    # not only suppress the reply. Work already sent keeps its stream checks.
+    if snapshot.connector_id is not None and not await asyncio.to_thread(
+      _broker_lineage_active, snapshot.connector_id, snapshot,
+    ):
+      raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
     upstream = await client.send(upstream_request, stream=True)
     if upstream.status_code in _REDIRECT_STATUSES:
       await upstream.aclose()
@@ -669,6 +686,31 @@ async def _read_managed_response(
   return bytes(body)
 
 
+async def _open_managed_tool_upstream(
+  request: Request, snapshot: _BrokerSnapshot,
+  message: dict, manager: connection_managers.Manager,
+) -> tuple[httpx.AsyncClient, httpx.Response]:
+  """Translate a managed tool exchange and its routing headers together."""
+  if not manager.holds_actions:
+    return await _open_broker_upstream(request, snapshot, body=json.dumps(message).encode())
+  params = confirmations.declare_capability(message.get("params"))
+  message["params"] = params
+  method = message["method"]
+  headers = {
+    "mcp-protocol-version": confirmations.PROTOCOL_VERSION,
+    "mcp-method": method,
+  }
+  name = params.get("name")
+  # Only mirror a field-value-safe name. Leave malformed tool names to the
+  # upstream protocol error rather than inserting them into HTTP headers.
+  if (method == "tools/call" and isinstance(name, str) and name
+      and name == name.strip() and all(" " <= char <= "~" for char in name)):
+    headers["mcp-name"] = name
+  return await _open_broker_upstream(
+    request, snapshot, body=json.dumps(message).encode(), stateless_headers=headers,
+  )
+
+
 def _redacted_body(body: bytes, echoes) -> bytes:
   if echoes is None:
     return body
@@ -688,7 +730,7 @@ async def _granted_tool_list(
   """
   from fastapi.responses import Response
 
-  client, upstream = await _open_broker_upstream(request, snapshot, body=json.dumps(message).encode())
+  client, upstream = await _open_managed_tool_upstream(request, snapshot, message, manager)
   try:
     body = await _read_managed_response(connector_id, snapshot, client, upstream)
   except _ResponseTooLarge:
@@ -834,12 +876,8 @@ async def _broker_managed_exchange(
   if method not in ("tools/list", "tools/call"):
     client, upstream = await _open_broker_upstream(request, snapshot, body=raw)
     return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
-  if manager.holds_actions:
-    message["params"] = confirmations.declare_capability(message.get("params"))
   if method == "tools/list" and snapshot.granted_scopes is None:
-    client, upstream = await _open_broker_upstream(
-      request, snapshot, body=json.dumps(message).encode(),
-    )
+    client, upstream = await _open_managed_tool_upstream(request, snapshot, message, manager)
     return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
 
   if method == "tools/list":
@@ -908,9 +946,7 @@ async def _managed_call(
     # still the chat's live one, checked last, just before it is sent.
     if waited and not confirmations.turn_still_running(chat_id, turn):
       return _tool_error(original_id, _turn_ended(tool))
-    client, upstream = await _open_broker_upstream(
-      request, snapshot, body=json.dumps(message).encode(),
-    )
+    client, upstream = await _open_managed_tool_upstream(request, snapshot, message, manager)
     body = await _read_managed_response(connector_id, snapshot, client, upstream)
     headers = _broker_response_headers(upstream, echoes)
     rpc = confirmations.rpc_from_response(

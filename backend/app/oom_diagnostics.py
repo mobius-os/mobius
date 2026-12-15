@@ -18,21 +18,21 @@ looks wrong from inside the app — only this record and Railway's email witness
 it. The watchdog is therefore started early (with the process services, before
 chat supervisors trigger resume) and samples fast during the boot window.
 
-Persistence mirrors ``capacity_history``: a capped JSONL ring under
-``{data_dir}/logs`` with high-water trim and best-effort writes (any ``OSError``
-is swallowed), so the recorder can never amplify the very pressure it observes.
+Persistence mirrors ``capacity_history`` (both use ``jsonl_ring``): a capped
+JSONL ring under ``{data_dir}/logs`` with high-water trim and best-effort writes
+(any ``OSError`` is swallowed), so the recorder can never amplify the very
+pressure it observes.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import time
-from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.jsonl_ring import append_capped_jsonl, read_jsonl_records
 from app.memory_observability import (
   _cgroup_dir,
   _read_text,
@@ -59,55 +59,17 @@ def record_oom_event(data_dir: str | Path, event: dict[str, Any]) -> bool:
   running regardless — a disk-full box is exactly when OOMs are likeliest, and
   the recorder must never become the thing that fails).
   """
-  path = _events_path(data_dir)
-  line = json.dumps(event, separators=(",", ":"), default=str)
-  try:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-      f.write(line + "\n")
-  except OSError:
-    return False
-  try:
-    if _line_count(path) > _EVENTS_HIGH_WATER:
-      _trim(path)
-  except OSError:
-    pass
-  return True
-
-
-def _line_count(path: Path) -> int:
-  with open(path, encoding="utf-8") as f:
-    return sum(1 for _ in f)
-
-
-def _trim(path: Path) -> None:
-  with open(path, encoding="utf-8") as f:
-    retained = deque(f, maxlen=_EVENTS_TRIM_TARGET)
-  staging = path.with_name(f".{path.name}.tmp")
-  with open(staging, "w", encoding="utf-8") as f:
-    f.writelines(retained)
-  os.replace(staging, path)
+  return append_capped_jsonl(
+    _events_path(data_dir), event,
+    high_water=_EVENTS_HIGH_WATER, trim_target=_EVENTS_TRIM_TARGET,
+  )
 
 
 def recent_oom_events(
   data_dir: str | Path, *, limit: int = 20,
 ) -> list[dict[str, Any]]:
   """Most recent recorded OOM events, oldest→newest. Empty on any read error."""
-  path = _events_path(data_dir)
-  events: list[dict[str, Any]] = []
-  try:
-    with open(path, encoding="utf-8") as f:
-      for line in f:
-        line = line.strip()
-        if not line:
-          continue
-        try:
-          events.append(json.loads(line))
-        except ValueError:
-          continue
-  except OSError:
-    return []
-  return events[-limit:] if limit else events
+  return read_jsonl_records(_events_path(data_dir), limit=limit)
 
 
 def lightweight_process_sample(

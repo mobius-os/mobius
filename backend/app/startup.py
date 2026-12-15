@@ -13,11 +13,11 @@ import inspect
 import logging
 import re
 import shutil
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, Protocol
 
+from app.boot_timing import BootStopwatch
 from app.database import SessionLocal
 from app.memory_observability import record_memory_checkpoint
 from app.storage_io import atomic_write
@@ -82,6 +82,8 @@ class StartupContext:
   failed_tasks: list[str] = field(default_factory=list)
   # Default apps that failed only transiently, retried once serving.
   bootstrap_retry: BootstrapOutcome | None = None
+  # Times every task below and the lifespan phases around them (boot_timing).
+  stopwatch: BootStopwatch = field(default_factory=BootStopwatch)
 
 
 TaskAction = Callable[[StartupContext], object | Awaitable[object]]
@@ -109,7 +111,6 @@ async def run_startup_tasks(
 ) -> None:
   """Run the fixed boot plan in order with explicit failure semantics."""
   for task in tasks:
-    started = time.monotonic()
     try:
       result = task.action(context)
       if inspect.isawaitable(result):
@@ -131,7 +132,9 @@ async def run_startup_tasks(
       if task.checkpoint:
         record_memory_checkpoint(task.checkpoint)
     finally:
-      elapsed = time.monotonic() - started
+      # The boot stopwatch is the one clock: it records the step and hands back
+      # how long it took, which is what decides whether the task is named here.
+      elapsed = context.stopwatch.lap(task.name)
       if elapsed >= SLOW_STARTUP_TASK_SECONDS:
         context.logger.info(
           "startup task %s took %.1fs", task.name, elapsed,
@@ -640,12 +643,21 @@ def _report_unshown_owner_requests(context: StartupContext) -> None:
 
   Boot has no live writer/sink for these terminal runs. The latest durable run
   supplies their reply root when available; otherwise the explicit end
-  fallback is safer than leaving an unanswerable old wording on screen.
+  fallback is safer than leaving an unanswerable old wording on screen. The
+  same show step as every turn end (`stage_turn_end_show`); its commit
+  publishes the change to any view already open.
+
+  A chat whose latest run is parked and will resume by itself is left to
+  that resumed turn's end, as a park that retries shortly shows nothing
+  (showing here would flash the block in just before the resume steps it
+  aside). A parked run that waits for the owner is no stopped turn: what it
+  asked is shown, but a restart stays unshown, since its wait is bound to
+  the run and boot that will verify it, as at a limit park
+  (`chat._show_open_owner_requests`).
   """
   from app import models
-  from app.owner_input_requests import (
-    chats_with_unshown_requests, restart_requirement_for_recovery, stage_shown,
-  )
+  from app.chat import continuation_handoff_for_chat
+  from app.owner_input_requests import chats_with_unshown_requests, stage_turn_end_show
 
   recovered = 0
   with SessionLocal() as db:
@@ -655,13 +667,12 @@ def _report_unshown_owner_requests(context: StartupContext) -> None:
         continue
       run = (db.query(models.ChatRun).filter(models.ChatRun.chat_id == chat_id)
              .order_by(models.ChatRun.started_at.desc()).first())
-      requirement = restart_requirement_for_recovery(db, chat.id, run)
-      shown = stage_shown(db, chat, run=run, restart_requirement=requirement, stopped=True)
-      if shown:
-        db.commit()
+      parked = run is not None and run.status in models.CONTINUATION_RUN_STATUSES
+      if parked and continuation_handoff_for_chat(db, chat_id)["kind"] == "automatic":
+        continue
+      if stage_turn_end_show(db, chat, run=None if parked else run, stopped=not parked):
         recovered += 1
-      else:
-        db.rollback()
+      db.commit()
   if recovered:
     context.logger.warning("recovered unshown owner requests in %d chat(s)", recovered)
 
@@ -766,6 +777,11 @@ def _route_diagnostics_to_chat_log(_context: StartupContext) -> None:
     # Update phases, durations, local-test verdicts and client disconnects:
     # the progress file keeps only the latest phase.
     ("app.platform_update", logging.INFO),
+    # One summary line per boot; the full step list is in boot-timings.jsonl.
+    ("app.boot_timing", logging.INFO),
+    # One line per periodic cache pass: whether it achieves anything is the
+    # evidence the sweep exists to produce.
+    ("app.idle_cache_sweep", logging.INFO),
   ):
     logging.getLogger(name).setLevel(level)
   # Outside `app`, so it needs the handler itself.

@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy.orm.attributes import flag_modified
 
 from app import models, project_builders
+from tests._member_roles import set_member_role
 
 
 class _FakeTask:
@@ -659,7 +660,7 @@ def _share(client, auth, project_id):
   from urllib.parse import urlsplit
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth,
-    json={"invitee_name": "Sam", "role": "editor"},
+    json={"invitee_name": "Sam"},
   )
   assert invite.status_code == 200, invite.text
   joined = client.post(
@@ -969,13 +970,14 @@ def _guest_headers(client, auth, project_id, role):
 
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth,
-    json={"invitee_name": role, "role": role},
+    json={"invitee_name": role},
   )
   assert invite.status_code == 200, invite.text
   redeemed = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite.json()["join_url"]).fragment, "display_name": role,
   })
   assert redeemed.status_code == 200, redeemed.text
+  set_member_role(redeemed.json()["member_id"], role)
   return {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
 
 
@@ -1183,3 +1185,21 @@ def test_editor_delete_removes_a_linked_artifact_without_following_it(
   assert deleted.status_code == 204, deleted.text
   assert (outside / "keep.txt").read_text() == "owner data"
   assert not os.path.lexists(root / "artifacts" / "site")
+
+
+def test_build_output_leaves_out_what_the_gitignore_holds_back(client, auth, db):
+  """Result output is served to everyone who may open it, so a git-ignored
+  folder (a project's hidden answers) never rides along into it."""
+  project = _make_project(client, auth, name="Held back")
+  root = _project_root(db, project["id"])
+  _write_file(client, auth, project, ".gitignore", "hidden/\n*.secret\n")
+  _write_file(client, auth, project, "report.html", "<h1>Scores</h1>")
+  (root / "hidden").mkdir()
+  (root / "hidden" / "answers.jsonl").write_text('{"answer": "x"}\n')
+  (root / "keys.secret").write_text("k")
+  out = root / "copy"
+  project_builders._copy_project_sources(root, out)
+  assert (out / "report.html").is_file()
+  assert (out / ".gitignore").is_file()
+  assert not (out / "hidden").exists()
+  assert not (out / "keys.secret").exists()

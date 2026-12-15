@@ -82,13 +82,13 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
     </div></section>
   }
   if (artifactsQuery.isLoading) {
-    return <section className="artifact-workspace" aria-busy="true"><p className="projects-empty" role="status">Loading Result…</p></section>
+    return <section className="artifact-workspace" aria-busy="true"><p className="projects-empty" role="status">Loading artifact…</p></section>
   }
   if (!artifact) {
     return (
       <section className="artifact-workspace">
         <div className="projects-empty" role="alert">
-          <p>This Result is no longer available.</p>
+          <p>This artifact is no longer available.</p>
           {onOpenProject && <button type="button" onClick={onOpenProject}>Back to project</button>}
         </div>
       </section>
@@ -102,7 +102,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
   const openInNewTab = hasOutput && preview === 'html' && allowOpenInNewTab
   const fullscreen = viewable && canFullscreen
   const resultActions = (rebuild || openInNewTab || fullscreen) && (
-    <div className="artifact-viewer__actions" role="toolbar" aria-label="Result actions">
+    <div className="artifact-viewer__actions" role="toolbar" aria-label="Artifact actions">
       {rebuild && <button type="button" disabled={busy || isBuilding(artifact)} onClick={build}>{busy || isBuilding(artifact) ? 'Building…' : 'Rebuild'}</button>}
       {openInNewTab && <a href={`${BASE}/shell/?${new URLSearchParams({ project: projectId, result: artifactId })}`} target="_blank" rel="noopener noreferrer">Open in new tab</a>}
       {fullscreen && <button type="button" onClick={() => void surfaceRef.current?.requestFullscreen?.().catch(() => {})}>Full screen</button>}
@@ -110,7 +110,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
   )
 
   return (
-    <section className="artifact-workspace" aria-label={`${name} Result`}>
+    <section className="artifact-workspace" aria-label={`${name} artifact`}>
       {onOpenProject && <header className="artifact-workspace__header">
         <button type="button" className="project-icon-button" aria-label="Back to project" title={projectName ? `Back to ${projectName}` : 'Back to project'} onClick={onOpenProject}><ArrowLeft width={18} height={18} /></button>
         <ArtifactIdentityIcon artifact={artifact} size={34} />
@@ -124,18 +124,25 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
 
       {error && <p className="projects-error" role="alert">{error}</p>}
 
-      {hasOutput && status === 'error' && <p className="projects-error" role="status">The latest build failed. Showing the last successful Result.</p>}
-      {!onOpenProject && resultActions}
+      {hasOutput && status === 'error' && <p className="projects-error" role="status">The latest build failed. Showing the last successful artifact.</p>}
+      {!onOpenProject && (
+        <div className="artifact-workspace__bar">
+          <ArtifactIdentityIcon artifact={artifact} size={20} />
+          <strong className="artifact-workspace__bar-name">{name}</strong>
+          <span className={`artifact-pill artifact-pill--${pill.variant}`} role="status">{pill.label}</span>
+          {resultActions}
+        </div>
+      )}
       <div className="artifact-workspace__surface" ref={surfaceRef}>
         {!hasOutput ? (
           <div className="project-document__empty" role="status">
             <Hammer width={42} height={42} aria-hidden="true" />
-            <h2>{status === 'building' ? 'Building your Result…' : 'Nothing built yet'}</h2>
-            <p>{status === 'building' ? 'The preview will appear here when it is ready.' : status === 'error' ? 'The last build failed. Fix the source and build again.' : 'Build this Result to see it here.'}</p>
+            <h2>{status === 'building' ? 'Building your artifact…' : 'Nothing built yet'}</h2>
+            <p>{status === 'building' ? 'The preview will appear here when it is ready.' : status === 'error' ? 'The last build failed. Fix the source and build again.' : 'Build this artifact to see it here.'}</p>
             {!readOnly && <button type="button" className="project-build-button" disabled={busy || status === 'building'} onClick={build}><Hammer width={16} height={16} aria-hidden="true" /><span>Build</span></button>}
           </div>
         ) : !viewable ? (
-          <div className="project-document__empty" role="alert"><h2>Result declaration unavailable</h2><p>This Project does not declare how to open its built output.</p></div>
+          <div className="project-document__empty" role="alert"><h2>Artifact declaration unavailable</h2><p>This Project does not declare how to open its built output.</p></div>
         ) : (
           <ResultPreview projectId={projectId} artifact={artifact} version={previewVersion} />
         )}
@@ -192,7 +199,7 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
       try {
         const res = await api.projects.artifactOutput(projectId, artifactId, entry, { signal: controller.signal })
         if (!active) return
-        if (!res.ok) throw new Error(`The Result could not be loaded (${res.status}).`)
+        if (!res.ok) throw new Error(`The artifact could not be loaded (${res.status}).`)
         const html = await res.text()
         const loadText = async (path) => {
           const dep = await api.projects.artifactOutput(projectId, artifactId, path, { signal: controller.signal })
@@ -215,7 +222,7 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
         const assembled = await assembleProjectHtmlPreview(html, entry, loadText, loadDataUri)
         if (active) setDoc(assembled)
       } catch (cause) {
-        if (active && cause?.name !== 'AbortError') setError(cause?.message || 'The Result could not be loaded.')
+        if (active && cause?.name !== 'AbortError') setError(cause?.message || 'The artifact could not be loaded.')
       } finally {
         if (active) setLoading(false)
       }
@@ -223,8 +230,8 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
     return () => { active = false; controller.abort() }
   }, [projectId, artifactId, entry, version, reload])
 
-  if (error) return <div className="project-document__empty" role="alert"><h2>Couldn’t load this Result</h2><p>{error}</p></div>
-  if (loading && !doc) return <div className="project-document__empty" role="status"><p>Loading Result…</p></div>
+  if (error) return <div className="project-document__empty" role="alert"><h2>Couldn’t load this artifact</h2><p>{error}</p></div>
+  if (loading && !doc) return <div className="project-document__empty" role="status"><p>Loading artifact…</p></div>
   return (
     <div className="artifact-viewer__website">
       {!thumbnail && <div className="artifact-viewer__actions" role="toolbar" aria-label="Website preview controls">
@@ -277,9 +284,9 @@ function PdfPreview({ projectId, artifactId, entryPath, version, name, thumbnail
 
   if (error) return <div className="project-document__empty" role="alert"><h2>Couldn’t load the document</h2><p>{error}</p></div>
   if (loading && !data) return <div className="project-document__empty" role="status"><p>Rendering document…</p></div>
-  if (thumbnail) return <ProjectPdfPreview data={data} title="Result document" defaultFit="page" />
+  if (thumbnail) return <ProjectPdfPreview data={data} title="Artifact document" defaultFit="page" />
   const defaultFit = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 700px)').matches ? 'width' : 'page'
-  return <ProjectPdfPreview data={data} title="Result document" defaultFit={defaultFit} controls
+  return <ProjectPdfPreview data={data} title="Artifact document" defaultFit={defaultFit} controls
     onDownload={() => saveBlobAs(new Blob([data], { type: 'application/pdf' }), entryPath.split('/').pop() || `${name}.pdf`)} />
 }
 

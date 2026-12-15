@@ -37,6 +37,23 @@ export function useKeyUsage(name, { enabled = true } = {}) {
   })
 }
 
+// Apart from KEYS_QUERY: each key change refreshes that, and this one asks mobius.you.
+export const RECOVERY_QUERY = ['settings', 'keys-recovery']
+
+/**
+ * Whether a forgotten vault password can be reset by an emailed code
+ * (``available``, else ``reason``) and whether that is on. Owner only.
+ */
+export function useVaultRecovery({ enabled = true } = {}) {
+  return useQuery({
+    queryKey: RECOVERY_QUERY,
+    queryFn: async ({ signal }) => jsonOrThrow(await api.keys.recovery({ signal }), 'Email reset'),
+    staleTime: 30_000,
+    retry: false,
+    enabled: enabled && !isSharedBrowserAuth(),
+  })
+}
+
 /** Installed apps by numeric id: names and slugs can be reused. */
 export function useAppNames() {
   const appsQuery = appQueries.list.useQuery()

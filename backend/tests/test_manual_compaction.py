@@ -140,7 +140,7 @@ def test_a_queue_held_by_stop_does_not_block_compaction(client, auth, db, fake_s
   assert [row["cid"] for row in db.get(models.Chat, chat_id).pending_messages] == ["h"]
 
 
-def test_missing_or_unbound_notes_do_not_replace_original_history(client, auth, db, fake_synthesis):
+def test_a_note_never_replaces_original_history(client, auth, db, fake_synthesis):
   chat_id, original = make_chat(client, auth, db)
   path = note_path(get_settings().data_dir, chat_id)
   path.parent.mkdir(parents=True, exist_ok=True)
@@ -151,32 +151,56 @@ def test_missing_or_unbound_notes_do_not_replace_original_history(client, auth, 
   assert "Unbound old note" in fake_synthesis[0][0]
 
 
-def test_verified_full_digest_replaces_only_its_covered_prefix(client, auth, db, fake_synthesis):
+def test_batches_synthesise_the_whole_transcript_with_summary_and_journal_as_guidance(
+  client, auth, db, fake_synthesis,
+):
+  """Even a legacy coverage binding claiming the first messages hides none of them."""
   from app.chat_continuity import apply_checkpoint
-  from app.chat_writer import messages_fingerprint
 
   source = [
-    {"role": "user", "content": "COVERED ORIGINAL" * 60000},
-    {"role": "assistant", "content": "Covered response"},
-    {"role": "user", "content": "Fresh uncovered decision"},
+    {"role": "user", "content": "EARLY ORIGINAL request"},
+    {"role": "assistant", "content": "Early response"},
+    {"role": "user", "content": "Fresh decision"},
   ]
   chat_id, _ = make_chat(client, auth, db, messages=source)
   path = note_path(get_settings().data_dir, chat_id)
   path.parent.mkdir(parents=True, exist_ok=True)
-  path.write_text(apply_checkpoint(
-    None, name="Fixture", summary="SHORT SUMMARY IS NOT SOURCE",
-    digest="Verified detailed handoff", coverage={
-      "message_count": 2, "messages_sha256": messages_fingerprint(source[:2]),
-    },
-  ), encoding="utf-8")
+  note = apply_checkpoint(
+    None, name="Fixture", summary="SHORT SUMMARY GUIDANCE",
+    digest="Journal decision",
+  ).replace(
+    "type: chat\n",
+    'type: chat\nrecovery_coverage: {"digest_sha256": "d", "message_count": 2, '
+    '"messages_sha256": "m"}\n', 1,
+  )
+  path.write_text(note, encoding="utf-8")
 
   assert batch(client, auth, chat_id).json()["ok"]
   assert len(fake_synthesis) == 1
   prompt = fake_synthesis[0][0]
-  assert "Verified detailed handoff" in prompt
-  assert "Fresh uncovered decision" in prompt
-  assert "COVERED ORIGINAL" not in prompt
-  assert "SHORT SUMMARY IS NOT SOURCE" not in prompt
+  for text in ("EARLY ORIGINAL request", "Early response", "Fresh decision",
+               "Journal decision", "SHORT SUMMARY GUIDANCE"):
+    assert text in prompt
+  assert prompt.index("Journal decision") < prompt.index("EARLY ORIGINAL request")
+  db.expire_all()
+  assert list(transcript_rows.history(db.get(models.Chat, chat_id)))[:-1] == source
+
+
+def test_batches_after_an_earlier_compaction_start_from_its_briefing(
+  client, auth, db, fake_synthesis,
+):
+  """A chat compacted before re-reads only what came after its briefing."""
+  source = [
+    {"role": "user", "content": "EARLY ORIGINAL request"},
+    {"role": "assistant", "kind": "compaction", "content": "EARLIER BRIEFING text"},
+    {"role": "user", "content": "LATER decision"},
+  ]
+  chat_id, _ = make_chat(client, auth, db, messages=source)
+
+  assert batch(client, auth, chat_id).json()["ok"]
+  prompt = fake_synthesis[0][0]
+  assert "EARLIER BRIEFING text" in prompt and "LATER decision" in prompt
+  assert "EARLY ORIGINAL request" not in prompt
   db.expire_all()
   assert list(transcript_rows.history(db.get(models.Chat, chat_id)))[:-1] == source
 
@@ -485,6 +509,39 @@ def test_tool_only_source_uses_retrievable_reference_not_invented_contents(clien
   assert "tool-output/<tool_use_id>" in _latest_compaction_brief(row)
 
 
+def test_repeated_compact_with_nothing_new_keeps_the_briefing_and_saves_nothing(
+  client, auth, db, fake_synthesis,
+):
+  """Tool output before the briefing is already summarized: a second press
+  with nothing new is refused instead of replacing the briefing with
+  evidence pointers."""
+  source = [
+    {"role": "assistant", "content": "", "blocks": [{"type": "tool", "tool_use_id": "old-tool", "output": "OLD"}]},
+    {"role": "assistant", "kind": "compaction", "content": "REAL BRIEFING text"},
+  ]
+  chat_id, _ = make_chat(client, auth, db, messages=source)
+  response = batch(client, auth, chat_id)
+  assert not response.json().get("ok")
+  assert fake_synthesis == []
+  db.expire_all()
+  assert list(transcript_rows.history(db.get(models.Chat, chat_id))) == source
+
+
+def test_tool_output_after_the_briefing_still_gets_evidence_synthesis(
+  client, auth, db, fake_synthesis,
+):
+  source = [
+    {"role": "assistant", "kind": "compaction", "content": "REAL BRIEFING text"},
+    {"role": "assistant", "content": "", "blocks": [{"type": "tool", "tool_use_id": "new-tool", "output": "NEW"}]},
+  ]
+  chat_id, _ = make_chat(client, auth, db, messages=source)
+  assert batch(client, auth, chat_id).json()["ok"]
+  prompt = fake_synthesis[0][0]
+  # The evidence pointers extend the earlier briefing; they never replace it.
+  assert "REAL BRIEFING text" in prompt
+  assert "ORIGINAL EVIDENCE REFERENCES" in prompt
+
+
 def test_expired_chat_purge_removes_its_compaction_drafts(client, auth, db, fake_synthesis, monkeypatch):
   from datetime import UTC, datetime, timedelta
   from app import chat_retention
@@ -652,3 +709,18 @@ def test_lost_final_receipt_reconciles_durable_success_without_new_provider_call
   row = db.get(models.Chat, chat_id)
   assert row.session_id is None
   assert list(transcript_rows.history(row))[:-1] == original
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_a_running_compaction_batch_task():
+  cancelled = asyncio.Event()
+  async def wait():
+    try:
+      await asyncio.Event().wait()
+    finally:
+      cancelled.set()
+  task = asyncio.create_task(wait())
+  await asyncio.sleep(0)
+  handle = compaction.RecoverySynthesisHandle("chat", task)
+  assert await handle.stop()
+  assert cancelled.is_set() and task.cancelled()

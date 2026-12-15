@@ -41,6 +41,18 @@ export function __setRerender(fn) {
   _rerender = fn
 }
 
+// Context without a component tree: a hook driven by renderHook sits under
+// no provider, so it reads the context's default value.
+export function createContext(defaultValue) {
+  const context = { _defaultValue: defaultValue }
+  context.Provider = ({ children }) => children
+  return context
+}
+
+export function useContext(context) {
+  return context?._defaultValue
+}
+
 export function useState(initial) {
   const i = _slotIndex++
   if (_slots[i] === undefined) {
@@ -79,6 +91,14 @@ export function useRef(initial) {
     _slots[i] = { current: initial }
   }
   return _slots[i]
+}
+
+// A stable id per hook slot, as React's useId gives one per component.
+let idCounter = 0
+export function useId() {
+  const ref = useRef(null)
+  if (ref.current == null) ref.current = `:shim${(idCounter += 1)}:`
+  return ref.current
 }
 
 export function useCallback(fn, deps) {

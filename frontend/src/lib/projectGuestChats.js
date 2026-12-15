@@ -15,6 +15,19 @@ export function guestChatsQuery(projectId) {
   }
 }
 
+// The chats members shared with the owner's project: she reads them, never
+// writes in them, and never sees their private ones.
+export function memberChatsKey(projectId) {
+  return ['projects', 'member-chats', String(projectId)]
+}
+
+export function memberChatsQuery(projectId) {
+  return {
+    queryKey: memberChatsKey(projectId),
+    queryFn: async () => jsonOrThrow(await api.projects.memberChats(projectId), 'Shared chats failed:'),
+  }
+}
+
 // In a remote project the member's runs are paid for by this Möbius's own
 // subscription, so a new chat starts on this Möbius's model choice.
 async function ownChoice(projectId) {

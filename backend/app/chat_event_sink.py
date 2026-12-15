@@ -14,7 +14,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Awaitable
 
-from app import tracing
+from app import project_watch, tracing
 from app.activity import log_event
 from app.agent_lifecycle import normalize_chat_event
 from app.broadcast import get_broadcast
@@ -1387,6 +1387,8 @@ class ChatEventSink:
           event["content"] = event["content"][-TOOL_OUTPUT_INLINE_THRESHOLD:]
       else:
         output_reduced = self._reduce_tool_output(event)
+        # Its edits reach everyone on the project now, not at the turn's end.
+        project_watch.tool_finished(self.chat_id)
       if not output_reduced and event.get("output_exit_code") is None:
         exit_code = tool_output_exit_code(full_tool_output)
         if exit_code is not None:
@@ -1751,7 +1753,6 @@ class ChatEventSink:
     event: ChatEvent,
     *,
     secure_request: dict | None = None,
-    activation_wait: dict | None = None,
   ) -> None:
     """Save-before-broadcast for an AskUserQuestion card.
 
@@ -1808,7 +1809,6 @@ class ChatEventSink:
         chat_id=self.chat_id, run_token=self.run_token or "", snapshot=snapshot,
         thinking_stashes=stashes,
         **({"secure_request": secure_request} if secure_request is not None else {}),
-        **({"activation_wait": activation_wait} if activation_wait is not None else {}),
       )
     )
     try:

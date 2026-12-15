@@ -1,6 +1,7 @@
 import DrawerStatusMarker from './DrawerStatusMarker.jsx'
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { PaneHostProvider } from '../ui/PaneHost.jsx'
 import { useQueryClient } from '@tanstack/react-query'
 import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
@@ -74,6 +75,7 @@ import {
   DESKTOP_SIDEBAR_MIN_WIDTH,
 } from '../Shell/useDesktopSidebar.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
+import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import { drawerNameMaxLength, saveDrawerRename } from './drawerRename.js'
 import { drawerRowUnread } from './appBadge.js'
@@ -184,6 +186,7 @@ export default function Drawer({
   // clear, then calls the matching row for menu/reorder work.
   drawerRowGesturesRef,
 }) {
+  const appsHostRef = useMemo(() => ({ current: appsHost }), [appsHost])
   const streamingSet = streamingChatIds || EMPTY_SET
   const ownerInputSet = ownerInputChatIds || EMPTY_SET
   const keyWaitingSet = keyWaitingAppIds || EMPTY_SET
@@ -203,7 +206,6 @@ export default function Drawer({
       ? activeView === 'chat' && activeChatId === item.id
       : activeView === 'canvas' && Number(activeAppId) === Number(item.id)
   )
-  const resizeRef = useRef(null)
   const pinnedReorderGenerationRef = useRef(0)
   const [pinnedOrderHandoff, setPinnedOrderHandoff] = useState(null)
   // Recents and Archived are two lists in one panel, windowed by the same
@@ -1006,74 +1008,6 @@ export default function Drawer({
     // It must never leave a click guard behind for a later destination tap.
   }
 
-  function applyResizeWidth(nextWidth) {
-    const next = clampDesktopSidebarWidth(nextWidth)
-    resizeRef.current.width = next
-    drawerRef.current?.closest('.shell')?.style.setProperty(
-      '--desktop-sidebar-width',
-      `${next}px`,
-    )
-  }
-
-  function onResizePointerDown(e) {
-    if (e.button !== 0) return
-    e.preventDefault()
-    e.stopPropagation()
-    const panel = drawerRef.current
-    const panelRect = panel?.getBoundingClientRect()
-    const handleRect = e.currentTarget.getBoundingClientRect()
-    const handleCenter = handleRect.left + (handleRect.width / 2)
-    const panelCenter = panelRect
-      ? panelRect.left + (panelRect.width / 2)
-      : handleCenter
-    resizeRef.current = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startWidth: clampDesktopSidebarWidth(width),
-      edgeDirection: handleCenter < panelCenter ? -1 : 1,
-      width: clampDesktopSidebarWidth(width),
-      layoutSpace: captureLayoutSpace(panel || document.documentElement),
-    }
-    e.currentTarget.setPointerCapture(e.pointerId)
-    drawerRef.current?.classList.add('drawer--resizing')
-  }
-
-  function onResizePointerMove(e) {
-    if (resizeRef.current?.pointerId !== e.pointerId) return
-    const layoutDelta = clientLengthToLayout(
-      e.clientX - resizeRef.current.startX,
-      resizeRef.current.layoutSpace,
-    )
-    applyResizeWidth(drawerWidthFromPointerDelta({
-      startWidth: resizeRef.current.startWidth,
-      delta: layoutDelta,
-      edgeDirection: resizeRef.current.edgeDirection,
-    }))
-  }
-
-  function finishResize(e) {
-    if (resizeRef.current?.pointerId !== e.pointerId) return
-    const next = resizeRef.current.width
-    resizeRef.current = null
-    drawerRef.current?.classList.remove('drawer--resizing')
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId)
-    }
-    onWidthChange?.(next)
-  }
-
-  function onResizeKeyDown(e) {
-    let next = width
-    const step = e.shiftKey ? 48 : 16
-    if (e.key === 'ArrowLeft') next -= step
-    else if (e.key === 'ArrowRight') next += step
-    else if (e.key === 'Home') next = DESKTOP_SIDEBAR_MIN_WIDTH
-    else if (e.key === 'End') next = DESKTOP_SIDEBAR_MAX_WIDTH
-    else return
-    e.preventDefault()
-    onWidthChange?.(next)
-  }
-
   rowActionInputsRef.current = {
     onChat,
     onAppsOpen,
@@ -1138,26 +1072,7 @@ export default function Drawer({
         onTransitionEnd={handleDrawerTransitionEnd}
       >
         {persistent && open && (
-          <div
-            className="drawer__resize-handle"
-            role="separator"
-            tabIndex={0}
-            aria-label="Resize navigation drawer"
-            aria-orientation="vertical"
-            aria-valuemin={DESKTOP_SIDEBAR_MIN_WIDTH}
-            aria-valuemax={DESKTOP_SIDEBAR_MAX_WIDTH}
-            aria-valuenow={clampDesktopSidebarWidth(width)}
-            title="Drag to resize navigation"
-            onPointerDown={onResizePointerDown}
-            onPointerMove={onResizePointerMove}
-            onPointerUp={finishResize}
-            onPointerCancel={finishResize}
-            onLostPointerCapture={finishResize}
-            onKeyDown={onResizeKeyDown}
-            onDoubleClick={() => onWidthChange?.(DESKTOP_SIDEBAR_DEFAULT_WIDTH)}
-          >
-            <span aria-hidden="true" />
-          </div>
+          <SidebarResizeHandle width={width} onWidthChange={onWidthChange} panelRef={drawerRef} resizingClass="drawer--resizing" />
         )}
         <div className="drawer__body">
           <div className="drawer__scroll-wrap">
@@ -1423,6 +1338,9 @@ export default function Drawer({
         </div>
       </nav>
       {appsActive && appsHost && createPortal((
+        // Portaled from the drawer, so the Apps pane's own host is provided
+        // here rather than inherited from the workspace tree.
+        <PaneHostProvider hostRef={appsHostRef}>
         <AppsDirectory
           empty={sortedApps.length === 0}
           status={appsStatus}
@@ -1450,6 +1368,7 @@ export default function Drawer({
             />
           ))}
         </AppsDirectory>
+        </PaneHostProvider>
       ), appsHost)}
       <DrawerItemMenu
         menu={openMenu}

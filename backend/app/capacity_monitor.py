@@ -10,9 +10,15 @@ retries instead of being suppressed as though it succeeded.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable
 
 from app.capacity import TIER_RANK, capacity_snapshot, set_latest_snapshot
+from app.capacity_attribution import (
+  TICK_MAX_AGE_SECONDS,
+  domains_not_measured,
+  measure_domains,
+)
 from app.capacity_history import (
   alert_body,
   alert_notification_id,
@@ -27,17 +33,38 @@ from app.capacity_history import (
 )
 
 
+def _tick_domains(
+  data_dir: str,
+  snapshot: dict[str, Any],
+  reader: Callable[[str | Path], dict[str, dict[str, Any]]] | None,
+) -> dict[str, Any]:
+  """Size the folders only while free space is at the notice tier or worse."""
+  tier = snapshot.get("alert_tier")
+  if tier is not None:
+    return measure_domains(
+      data_dir, tier=tier, max_age_seconds=TICK_MAX_AGE_SECONDS, reader=reader,
+    )
+  unreadable = snapshot.get("data_free_bytes") is None
+  return domains_not_measured(
+    data_dir,
+    "free space could not be read" if unreadable
+    else "free space is above the notice tier",
+  )
+
+
 def run_capacity_tick(
   data_dir: str,
   *,
   snapshot_fn: Callable[..., dict[str, Any]] = capacity_snapshot,
-  include_domains: bool = True,
+  domains_reader: Callable[[str | Path], dict[str, dict[str, Any]]] | None = None,
   notify: Callable[..., None] | None = None,
   day: str | None = None,
 ) -> dict[str, Any]:
   """Run one monitor tick and return what happened (for tests + logging).
 
-  * takes a capacity snapshot (with per-domain attribution by default),
+  * takes a capacity snapshot, and sizes the folders only when the disk is at
+    the notice tier or worse (``capacity_attribution``); the snapshot's
+    ``domains_status`` says whether they were measured, reused or skipped,
   * appends a compact row to the bounded history ring,
   * computes the forecast over the retained window,
   * caches the enriched snapshot for the operator status route,
@@ -51,8 +78,9 @@ def run_capacity_tick(
   forecast)`` — the loop supplies one that opens a DB session and calls
   ``push.notify_owner``; tests supply a fake.
   """
-  snapshot = snapshot_fn(data_dir, include_domains=include_domains)
+  snapshot = snapshot_fn(data_dir)
   record_sample(data_dir, sample_from_snapshot(snapshot))
+  snapshot.update(_tick_domains(data_dir, snapshot, domains_reader))
   forecast_result = compute_forecast(load_samples(data_dir, limit=1000))
   snapshot["forecast"] = forecast_result
   set_latest_snapshot(snapshot)

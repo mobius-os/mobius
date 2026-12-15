@@ -812,7 +812,7 @@ def test_discard_refuses_without_a_commit_a_conflict_or_the_owner(client, auth, 
   (root / "a.txt").write_text("changed\n")
   invite = client.post(
     f"/api/projects/{project['id']}/invites", headers=auth,
-    json={"invitee_name": "Mo", "role": "maintainer"},
+    json={"invitee_name": "Mo"},
   )
   assert invite.status_code == 200, invite.text
   redeemed = client.post("/api/projects/invites/redeem", json={

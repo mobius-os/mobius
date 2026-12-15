@@ -179,23 +179,24 @@ def test_rejected_owner_send_keeps_an_archived_chat_archived(client, auth, chat,
   assert chat.pending_messages == []
 
 
-def test_rejected_restart_choice_keeps_an_archived_chat_archived(
+def test_refused_legacy_restart_answer_keeps_an_archived_chat_archived(
   client, auth, chat, db, monkeypatch,
 ):
   monkeypatch.setattr(
-    "app.platform_restart.restart_action_block",
-    lambda _chat, _qid: {"type": "question", "question_id": "restart-card"},
+    "app.questions.saved_question",
+    lambda _chat, _qid: {"type": "question", "question_id": "restart-card",
+                         "platform_action": {"type": "restart", "version": 2}},
   )
   client.post(f"/api/chats/{chat.id}/archive", headers=auth)
 
   response = client.post(
     f"/api/chats/{chat.id}/messages",
     json={"content": "", "hidden": True, "question_id": "restart-card",
-          "selected_options": {"restart": []}},
+          "selected_options": {"restart": ["restart-id"]}},
     headers=auth,
   )
 
-  assert response.status_code == 409, response.text
+  assert response.status_code == 410, response.text
   db.refresh(chat)
   assert chat.archived_at is not None
 
@@ -719,7 +720,7 @@ def test_project_collaborators_cannot_see_or_archive_project_chats(
 ):
   """Project chats, and so their archive state, belong to the owner alone.
 
-  An invited editor shares the project's files and previews but receives no
+  An invited member shares the project's files and previews but receives no
   chat list, cannot open, message, search, or archive a project chat, and the
   owner archiving one changes nothing in the collaborator's project view.
   """
@@ -734,7 +735,7 @@ def test_project_collaborators_cannot_see_or_archive_project_chats(
   transcript_rows.replace_all(object_session(row), row, [{"role": "user", "content": "owner-only notes", "ts": 1}])
   row.has_messages = True
   db.commit()
-  _invite_payload, secret = _invite(client, auth, project["id"], role="editor")
+  _invite_payload, secret = _invite(client, auth, project["id"])
   _joined, sam = _redeem(client, secret)
 
   before = client.get(f"/api/projects/{project['id']}", headers=sam)
