@@ -904,7 +904,7 @@ test('an active overflowing chat title cycles once, then becomes idle', () => {
     'long titles must not accelerate through a duration cap')
   assert.match(paneStrip, /const TITLE_CYCLE_MS_PER_PX = 1000 \/ 14\.4/)
   assert.match(paneStrip, /className="shell__tab-text-inner"/)
-  const cycle = shellCss.match(/\.shell__tabstrip:not\(\.workspace__strip\)[\s\S]*?shell-tab-title-cycle var\(--tab-title-duration\) linear 700ms 1 both/)?.[0] || ''
+  const cycle = shellCss.match(/\.shell__tabstrip:not\(\.workspace__strip\)[\s\S]*?shell-tab-title-cycle var\(--tab-title-duration\) linear 700ms 1 backwards/)?.[0] || ''
   assert.match(cycle, /\.workspace__strip--focused/)
   assert.doesNotMatch(cycle, /infinite/)
   const keyframes = shellCss.match(/@keyframes shell-tab-title-cycle\s*\{[\s\S]*?\n\}/)?.[0] || ''
@@ -913,6 +913,29 @@ test('an active overflowing chat title cycles once, then becomes idle', () => {
   assert.match(keyframes, /95%, 100% \{ transform: translate3d\(0, 0, 0\)/,
     'the one pass returns to the beginning and rests there')
   assert.match(shellCss, /\.shell__tab-text-inner \{ animation: none !important; \}/)
+})
+
+test('mouse hover slides any clipped tab title to its end, measured on pointerenter only', () => {
+  assert.match(paneStrip, /const TITLE_HOVER_PX_PER_S = 40/)
+  assert.match(paneStrip, /\(shift \/ TITLE_HOVER_PX_PER_S\)\.toFixed\(2\)\}s/,
+    'duration is the measured distance divided by 40px/s')
+  assert.match(paneStrip, /onPointerEnter=\{\(e\) => \{ if \(e\.pointerType === 'mouse'\) measureTitleClip\(titleRef\.current\) \}\}/,
+    'only a mouse pointerenter measures; touch and pen do nothing')
+  const effect = paneStrip.match(/One-off measurement per label[\s\S]*?\}, \[label\]\)/)?.[0] || ''
+  assert.match(effect, /measureTitleClip\(titleRef\.current\)/)
+  assert.doesNotMatch(effect, /ResizeObserver/, 'hover adds no observer')
+  assert.equal((paneStrip.match(/new ResizeObserver/g) || []).length, 2,
+    'no observer is added by hover (the two existing ones are untouched)')
+  const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) and \(prefers-reduced-motion: no-preference\) \{\s*\.shell__tab-open:hover \.shell__tab-text\[data-clipped="true"\][\s\S]*?\n\}/)?.[0] || ''
+  assert.match(hover, /transform: translate3d\(var\(--tab-hover-shift\), 0, 0\)/)
+  assert.match(hover, /transition: transform var\(--tab-hover-duration\) linear 300ms/,
+    'slide starts after 300ms at constant speed')
+  assert.match(hover, /--tab-fade: 0px/, 'the edge fade leaves as the end is reached')
+  assert.match(shellCss, /\.shell__tab-text\[data-clipped="true"\] \{\s*-webkit-mask-image: linear-gradient\(to right, #000 calc\(100% - var\(--tab-fade\)\), transparent\)/,
+    'only clipped titles get the 16px edge fade (alpha mask, no colour)')
+  assert.match(shellCss, /initial-value: 16px/)
+  assert.match(shellCss, /transition: transform 200ms var\(--m-ease-out/, 'leaving returns in 200ms')
+  assert.doesNotMatch(hover, /width|padding|margin/, 'hover never changes tab geometry')
 })
 
 test('tab hover and selection never change a tab\'s size or tint its text', () => {

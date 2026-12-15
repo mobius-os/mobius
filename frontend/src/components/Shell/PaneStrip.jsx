@@ -11,6 +11,28 @@ import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.
 // and stops; duration therefore scales with distance instead of making long manual
 // titles accelerate.
 const TITLE_CYCLE_MS_PER_PX = 1000 / 14.4
+// Mouse hover on any clipped title slides it to its end at 40px/s, so the
+// duration is shift / 40 seconds. Measured only on pointerenter and written to
+// CSS variables on the DOM node: no ResizeObserver, no React render.
+const TITLE_HOVER_PX_PER_S = 40
+
+// Measures one title and marks it clipped (drives the right-edge fade and the
+// hover slide). Returns the clipped distance in px, 0 when the whole title fits.
+export function measureTitleClip(title) {
+  const text = title?.firstElementChild
+  if (!text) return 0
+  const shift = Math.ceil(text.scrollWidth - title.clientWidth)
+  if (shift > 3) {
+    title.dataset.clipped = 'true'
+    title.style.setProperty('--tab-hover-shift', `-${shift}px`)
+    title.style.setProperty('--tab-hover-duration', `${(shift / TITLE_HOVER_PX_PER_S).toFixed(2)}s`)
+    return shift
+  }
+  delete title.dataset.clipped
+  title.style.removeProperty('--tab-hover-shift')
+  title.style.removeProperty('--tab-hover-duration')
+  return 0
+}
 
 function paneDomToken(value) {
   return encodeURIComponent(String(value))
@@ -123,6 +145,13 @@ export function PaneTab({
     }
   }, [active, focused, label, tab.kind])
 
+  // One-off measurement per label (no observer): marks clipped titles so they
+  // show the edge fade. pointerenter re-measures, so a resized strip is corrected
+  // before the hover slide starts.
+  useLayoutEffect(() => {
+    measureTitleClip(titleRef.current)
+  }, [label])
+
   // A tab activated from outside the strip (drawer/history restore) must not stay
   // clipped beyond an overflow edge. Browser focus already handles keyboard
   // navigation; this covers state-driven activation without a React state loop.
@@ -148,6 +177,7 @@ export function PaneTab({
         // when the splits flag is on so a flag-off build carries no drag hooks.
         data-drag-key={dragKey}
         onClick={onActivate}
+        onPointerEnter={(e) => { if (e.pointerType === 'mouse') measureTitleClip(titleRef.current) }}
         // Middle-click closes the tab (standard browser-tab convention), routed
         // through the SAME onClose the ✕ button uses — identical semantics (undo
         // slot, history retargeting); no parallel close path. auxclick is the
