@@ -4872,8 +4872,16 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   margin: 0;
 }
 
+/* An openable helper row is a button with its own hover/focus wash: it bleeds
+   past the card padding so the wash and ring sit inside the card edge. */
+.chat__helper-list .chat__subagent--openable {
+  width: calc(100% + 12px);
+  margin: 0 -4px 0 -8px;
+  padding: 2px 9px 2px 8px;
+}
+
 .chat__helper-list-note {
-  margin: 2px 0 2px 16px;
+  margin: 4px 0 2px 16px;
   color: var(--muted);
   font-size: 11px;
 }
